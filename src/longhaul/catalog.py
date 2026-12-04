@@ -61,9 +61,12 @@ class Catalog:
         return min(drives, key=lambda d: (abs(d - drive), -d))
 
 
-def read_subckts(paths: Sequence[Path]) -> dict[str, tuple[str, ...]]:
-    """Map lower-cased subckt name to its ports, joining `+` continuations."""
+def _scan_subckts(
+    paths: Sequence[Path],
+) -> tuple[dict[str, tuple[str, ...]], set[str]]:
+    """Return (lower-cased name -> ports, names defined more than once)."""
     result: dict[str, tuple[str, ...]] = {}
+    duplicates: set[str] = set()
     for path in paths:
         logical: list[str] = []
         for raw in Path(path).read_text().splitlines():
@@ -74,9 +77,20 @@ def read_subckts(paths: Sequence[Path]) -> dict[str, tuple[str, ...]]:
         for line in logical:
             tokens = line.split()
             if len(tokens) >= 2 and tokens[0].lower() == ".subckt":
-                ports = tuple(t for t in tokens[2:] if "=" not in t)
-                result[tokens[1].lower()] = ports
-    return result
+                key = tokens[1].lower()
+                if key in result:
+                    duplicates.add(key)
+                result[key] = tuple(t for t in tokens[2:] if "=" not in t)
+    return result, duplicates
+
+
+def read_subckts(paths: Sequence[Path]) -> dict[str, tuple[str, ...]]:
+    """Map lower-cased subckt name to its ports, joining `+` continuations.
+
+    A repeated name keeps the last definition; build_catalog rejects repeats
+    for selected cells.
+    """
+    return _scan_subckts(paths)[0]
 
 
 def _classify(function: str | None, input_pin: str) -> bool | None:
@@ -135,7 +149,10 @@ def _lef_details(name: str, macro, in_pin: str, out_pin: str):
             f"found power={power} ground={ground}")
     layers = set()
     for pin_name in (in_pin, out_pin):
-        pin = macro.pin(pin_name)
+        try:
+            pin = macro.pin(pin_name)
+        except KeyError:
+            raise ConfigError(f"{name}: LEF macro has no pin {pin_name}") from None
         for port in pin.ports():
             layers.update(r.layer for r in port.rects())
     if len(layers) != 1:
@@ -148,7 +165,8 @@ def _lef_details(name: str, macro, in_pin: str, out_pin: str):
 def build_catalog(cfg: Config, libraries: list[LoadedLibrary]) -> Catalog:
     rx = re.compile(cfg.cell_regex)
     lef = lef_tools.parse_lef(list(cfg.lef_files))
-    subckts = read_subckts(cfg.netlists)
+    subckts, dup_subckts = _scan_subckts(cfg.netlists)
+    dup_macros = set(lef.duplicate_macro_names())
     cells: dict[tuple[str, str, int], Cell] = {}
     warnings: list[str] = []
 
@@ -188,7 +206,11 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary]) -> Catalog:
                 macro = lef.macro(name)
             except KeyError:
                 raise ConfigError(f"{name}: no LEF macro in {[str(p) for p in cfg.lef_files]}") from None
+            if name in dup_macros:
+                raise ConfigError(f"{name}: LEF macro is defined more than once")
             power, ground, layer = _lef_details(name, macro, inp.name, out.name)
+            if name.lower() in dup_subckts:
+                raise ConfigError(f"{name}: .subckt is defined more than once")
             ports = subckts.get(name.lower())
             if ports is None:
                 raise ConfigError(

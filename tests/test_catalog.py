@@ -1,7 +1,11 @@
+import re
+import shutil
+from dataclasses import replace
+
 import pytest
 
 from conftest import CONFIG
-from helpers import config_with_cell_regex, config_with_netlists
+from helpers import config_with, config_with_cell_regex, config_with_netlists
 from longhaul.catalog import build_catalog, read_subckts
 from longhaul.config import load_config
 from longhaul.errors import ConfigError
@@ -79,3 +83,79 @@ def test_read_subckts_continuation_and_case(tmp_path):
     net = tmp_path / "n.spice"
     net.write_text(".SUBCKT Foo_1 Y A\n+ VDD VSS\nM1 Y A VSS VSS n\n.ends\n")
     assert read_subckts([net]) == {"foo_1": ("Y", "A", "VDD", "VSS")}
+
+
+def _subckt_text():
+    return load_config(CONFIG).netlists[0].read_text()
+
+
+def _lef_paths():
+    return load_config(CONFIG).lef_files
+
+
+def _macro_block(text, name):
+    m = re.search(rf"^MACRO {name}\b.*?^END {name}\b[^\n]*\n", text, re.M | re.S)
+    assert m
+    return m
+
+
+def test_duplicate_subckt_is_error(tmp_path):
+    text = _subckt_text()
+    m = re.search(
+        r"^\.subckt sg13cmos5l_inv_8 .*?^\.ends[^\n]*\n", text, re.M | re.S | re.I)
+    assert m
+    net = tmp_path / "dup.spice"
+    net.write_text(text + "\n" + m.group(0))
+    cfg = config_with_netlists(tmp_path, [net])
+    libs, _, _ = load_libraries(cfg)
+    with pytest.raises(ConfigError, match="sg13cmos5l_inv_8.*more than once"):
+        build_catalog(cfg, libs)
+
+
+def test_duplicate_subckt_of_unselected_cell_is_ignored(tmp_path):
+    text = _subckt_text()
+    m = re.search(
+        r"^\.subckt sg13cmos5l_and2_1 .*?^\.ends[^\n]*\n", text, re.M | re.S | re.I)
+    assert m
+    net = tmp_path / "dup.spice"
+    net.write_text(text + "\n" + m.group(0))
+    cfg = config_with_netlists(tmp_path, [net])
+    libs, _, _ = load_libraries(cfg)
+    assert len(build_catalog(cfg, libs).cells) == 10
+
+
+def test_missing_lef_macro_is_error(tmp_path):
+    tech, cells = _lef_paths()
+    text = cells.read_text()
+    m = _macro_block(text, "sg13cmos5l_buf_2")
+    lef = tmp_path / "cells.lef"
+    lef.write_text(text[:m.start()] + text[m.end():])
+    cfg = replace(load_config(CONFIG), lef_files=(tech, lef))
+    libs, _, _ = load_libraries(cfg)
+    with pytest.raises(ConfigError, match="sg13cmos5l_buf_2"):
+        build_catalog(cfg, libs)
+
+
+def test_duplicate_lef_macro_is_error(tmp_path):
+    tech, cells = _lef_paths()
+    text = cells.read_text()
+    m = _macro_block(text, "sg13cmos5l_buf_2")
+    lef = tmp_path / "cells.lef"
+    lef.write_text(text[:m.end()] + m.group(0) + text[m.end():])
+    cfg = replace(load_config(CONFIG), lef_files=(tech, lef))
+    libs, _, _ = load_libraries(cfg)
+    with pytest.raises(ConfigError, match="sg13cmos5l_buf_2.*more than once"):
+        build_catalog(cfg, libs)
+
+
+def test_duplicate_catalog_key_is_error(tmp_path):
+    cfg = load_config(CONFIG)
+    lib = load_libraries(cfg)[0][0].path
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    shutil.copy(lib, extra / lib.name)
+    cfg = config_with(tmp_path, search_paths=[lib.parent, extra])
+    libs, _, _ = load_libraries(cfg)
+    assert len(libs) == 2
+    with pytest.raises(ConfigError, match="duplicate"):
+        build_catalog(cfg, libs)
