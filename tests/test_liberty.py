@@ -56,3 +56,31 @@ def test_name_vs_nom_mismatch_rejected(tmp_path):
     with pytest.raises(ConfigError, match="nom_voltage") as e:
         load_libraries(cfg)
     assert "a_slow_1p08V_125C" in str(e.value)
+
+
+def _two_libs_config(tmp_path, **second):
+    write_synthetic_lib(tmp_path, "a_slow_1p08V_125C")
+    write_synthetic_lib(tmp_path, "b_slow_1p08V_125C", **second)
+    return config_with(tmp_path, search_paths=[tmp_path], source_regex=r"\.lib$")
+
+
+def test_time_unit_disagreement_rejected(tmp_path):
+    cfg = _two_libs_config(tmp_path, time_unit="1ps")
+    with pytest.raises(ConfigError, match="time_unit_s") as e:
+        load_libraries(cfg)
+    assert str(tmp_path / "a_slow_1p08V_125C.lib") in str(e.value)
+    assert str(tmp_path / "b_slow_1p08V_125C.lib") in str(e.value)
+
+
+def test_slew_derate_disagreement_rejected(tmp_path):
+    cfg = _two_libs_config(tmp_path, slew_derate_from_library=0.5)
+    with pytest.raises(ConfigError, match="slew_derate"):
+        load_libraries(cfg)
+
+
+def test_omitted_derate_defaults_to_one(tmp_path):
+    write_synthetic_lib(tmp_path, "a_slow_1p08V_125C")
+    write_synthetic_lib(tmp_path, "b_slow_1p08V_125C", slew_derate_from_library=1.0)
+    cfg = config_with(tmp_path, search_paths=[tmp_path], source_regex=r"\.lib$")
+    _, _, th = load_libraries(cfg)
+    assert th.slew_derate == 1.0

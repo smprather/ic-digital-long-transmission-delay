@@ -144,7 +144,7 @@ def load_libraries(cfg: Config) -> tuple[list[LoadedLibrary], Pvt, Thresholds]:
     if bad:
         detail = "; ".join(
             f"{name}: " + ", ".join(
-                f"{l.path.name}={getattr(t, name)}" for l, t in zip(libs, ths))
+                f"{l.path}={getattr(t, name)}" for l, t in zip(libs, ths))
             for name in bad)
         raise ConfigError(f"Liberty libraries disagree on thresholds: {detail}")
     return libs, pvts[0], ths[0]

@@ -36,6 +36,8 @@ def write_synthetic_lib(
     name: str,
     nom_voltage: float = 1.08,
     nom_temperature: float = 125.0,
+    time_unit: str = "1ns",
+    slew_derate_from_library: float | None = None,
     **thresholds: float,
 ) -> Path:
     """Write a minimal valid Liberty file named <name>.lib.
@@ -54,10 +56,12 @@ def write_synthetic_lib(
         "output_threshold_pct_fall": 50,
     }
     attrs.update(thresholds)
+    if slew_derate_from_library is not None:
+        attrs["slew_derate_from_library"] = slew_derate_from_library
     lines = "\n".join(f"  {k} : {v};" for k, v in attrs.items())
     text = f"""library ({name}) {{
   delay_model : table_lookup;
-  time_unit : "1ns";
+  time_unit : "{time_unit}";
   voltage_unit : "1V";
   nom_voltage : {nom_voltage};
   nom_temperature : {nom_temperature};
