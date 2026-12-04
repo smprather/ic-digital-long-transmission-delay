@@ -111,3 +111,28 @@ def fake_cap(geometry) -> CapPerUm:
 def route(pdk, **changes):
     """The default route with fields replaced."""
     return replace(default_route(pdk.cfg, pdk.catalog, pdk.stack), **changes)
+
+
+def _config_copy(tmp_path: Path, pattern: str, repl: str, flags: int = re.M) -> Path:
+    """Write a copy of the reference config with one regex substitution; return its path."""
+    text, n = re.subn(pattern, lambda m: m.group(1) + repl if m.groups() else repl,
+                      CONFIG.read_text(), count=1, flags=flags)
+    assert n == 1, pattern
+    copy = tmp_path / "config_copy.toml"
+    copy.write_text(text)
+    return copy
+
+
+def config_with_osdi(tmp_path: Path, osdi_path: str) -> Path:
+    """Config file whose osdi list is the single given path."""
+    return _config_copy(tmp_path, r"^(osdi = )\[.*?\]$", f'["{osdi_path}"]', re.M | re.S)
+
+
+def config_without_magic_layer(tmp_path: Path, layer: str) -> Path:
+    """Config file with `layer` removed from [rc.magic_layers]."""
+    return _config_copy(tmp_path, rf"^{layer} = \"metal\d\"\n", "")
+
+
+def config_with_end_load_drive(tmp_path: Path, drive: int) -> Path:
+    """Config file with [end_load] drive replaced."""
+    return _config_copy(tmp_path, r"(\[end_load\].*?^drive = )\d+", str(drive), re.M | re.S)

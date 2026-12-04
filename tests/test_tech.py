@@ -1,0 +1,60 @@
+import pytest
+
+from conftest import CONFIG
+from helpers import config_with_end_load_drive, config_with_osdi, config_without_magic_layer
+from longhaul.deck import build_deck
+from longhaul.errors import ConfigError
+from longhaul.model import default_route
+from longhaul.ngspice import run_with_retry
+from longhaul.tech import load_tech
+
+
+def test_missing_ngspice_named(monkeypatch):
+    monkeypatch.setenv("PATH", "/nonexistent")
+    with pytest.raises(ConfigError, match="ngspice"):
+        load_tech(CONFIG)
+
+
+def test_missing_magic_named(monkeypatch, tmp_path):
+    ngspice = tmp_path / "ngspice"
+    ngspice.write_text("#!/bin/sh\n")
+    ngspice.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(ConfigError, match="magic"):
+        load_tech(CONFIG)
+
+
+def test_missing_file_named(tmp_path):
+    with pytest.raises(ConfigError, match="no_such.osdi"):
+        load_tech(config_with_osdi(tmp_path, "/tmp/no_such.osdi"))
+
+
+def test_unmapped_layer_named(tmp_path):
+    with pytest.raises(ConfigError, match="magic_layers has no entry for Metal3"):
+        load_tech(config_without_magic_layer(tmp_path, "Metal3"))
+
+
+def test_missing_end_load_cell_named(tmp_path):
+    with pytest.raises(ConfigError, match=r"end_load cell buf_3 missing for vth \w+"):
+        load_tech(config_with_end_load_drive(tmp_path, 3))
+
+
+@pytest.mark.slow
+def test_tech_loads_with_identities(tech):
+    assert "ngspice-" in tech.ngspice_id and tech.magic_id
+    assert tech.file_hashes and tech.workers >= 1
+
+
+@pytest.mark.slow
+def test_one_stage_deck_runs(tech, tmp_path):
+    from dataclasses import replace
+
+    route = replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=1000)
+    wire = tech.wire(route)
+
+    def make(tstop):
+        return build_deck(tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, 1, "rise", tstop)
+
+    deck, out = run_with_retry(make, tmp_path, None)
+    assert set(out.values) == {"delay", "tr_1"}
+    assert all(0 < v < 5e-9 for v in out.values.values())

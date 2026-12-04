@@ -34,3 +34,10 @@ def pdk():
     libs, pvt, th = load_libraries(cfg)
     return Pdk(cfg, pvt, th, build_catalog(cfg, libs), read_tech_lef(cfg.lef_files[0]),
                read_magic_rules(cfg.magic_tech, cfg.magic_style))
+
+
+@pytest.fixture(scope="session")
+def tech(tmp_path_factory):
+    from longhaul.tech import load_tech
+
+    return load_tech(CONFIG, cache_dir=tmp_path_factory.mktemp("cache"))

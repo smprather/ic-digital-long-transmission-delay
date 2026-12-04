@@ -10,12 +10,16 @@ import re
 import shutil
 from collections.abc import Iterable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import longhaul
 from longhaul.config import Config
 from longhaul.errors import ConfigError
 from longhaul.liberty import find_libraries
 from longhaul.model import RouteInputs
+
+if TYPE_CHECKING:
+    from longhaul.tech import Tech
 
 _PATH = r"""(?:"([^"]+)"|'([^']+)'|(\S+))"""
 _INCLUDE = re.compile(rf"^\s*\.(?:include|inc)\s+{_PATH}", re.I)
@@ -74,7 +78,7 @@ def input_file_hashes(cfg: Config) -> dict[str, str]:
     return {str(p): _sha256(p) for p in sorted({Path(f).resolve() for f in files})}
 
 
-def probe_key(tech, route: RouteInputs, n_stages: int) -> str:
+def probe_key(tech: "Tech", route: RouteInputs, n_stages: int) -> str:
     """Cache key of a probe. The max-transition limit is not part of it."""
     cfg = tech.cfg
     payload = {
