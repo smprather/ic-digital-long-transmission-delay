@@ -1,10 +1,13 @@
 """Shared test helpers."""
 
 import re
+from dataclasses import replace
 from pathlib import Path
 
 from conftest import CONFIG
 from longhaul.config import Config, load_config
+from longhaul.magic_cap import CapPerUm
+from longhaul.model import default_route
 
 
 def config_with(tmp_path: Path, search_paths=None, source_regex=None) -> Config:
@@ -99,3 +102,12 @@ def config_with_netlists(tmp_path: Path, netlists) -> Config:
     copy = tmp_path / "config_copy.toml"
     copy.write_text(text)
     return load_config(copy)
+
+
+def fake_cap(geometry) -> CapPerUm:
+    return CapPerUm(500.0, 40.0, 0.0, 0.0)
+
+
+def route(pdk, **changes):
+    """The default route with fields replaced."""
+    return replace(default_route(pdk.cfg, pdk.catalog, pdk.stack), **changes)

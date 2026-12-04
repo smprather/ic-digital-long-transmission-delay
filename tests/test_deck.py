@@ -3,15 +3,10 @@ from dataclasses import dataclass, replace
 
 import pytest
 
-from conftest import CONFIG
-from longhaul.catalog import build_catalog
-from longhaul.config import load_config
 from longhaul.deck import Deck, build_deck, initial_tstop, ramp_seconds, stage_edges
-from longhaul.liberty import load_libraries
-from longhaul.magic_cap import CapPerUm
-from longhaul.magic_rules import read_magic_rules
-from longhaul.model import default_route, wire_model
-from longhaul.techlef import read_tech_lef
+from longhaul.model import wire_model
+
+from helpers import fake_cap, route
 
 SUFFIX = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3}
 
@@ -31,32 +26,25 @@ def sum_values(text, pattern):
 
 @dataclass
 class Ctx:
-    cfg: object
-    pvt: object
-    th: object
-    catalog: object
-    stack: object
-    rules: object
+    pdk: object
+
+    def __getattr__(self, name):
+        return getattr(self.pdk, name)
 
     def route(self, **changes):
-        return replace(default_route(self.cfg, self.catalog, self.stack), **changes)
+        return route(self.pdk, **changes)
 
     def wire(self, route):
-        return wire_model(self.cfg, self.pvt, self.catalog, self.stack, self.rules, route,
-                          cap_fn=lambda g: CapPerUm(500.0, 40.0, 0.0, 0.0))
+        return wire_model(*self.pdk.model_args, route, cap_fn=fake_cap)
 
     def deck(self, route, n_stages, edge="rise", cfg=None, **kw):
         return build_deck(cfg or self.cfg, self.pvt, self.th, self.catalog, route,
                           self.wire(route), n_stages, edge, **kw)
 
 
-@pytest.fixture(scope="module")
-def ctx():
-    cfg = load_config(CONFIG)
-    libs, pvt, th = load_libraries(cfg)
-    catalog = build_catalog(cfg, libs)
-    return Ctx(cfg, pvt, th, catalog, read_tech_lef(cfg.lef_files[0]),
-               read_magic_rules(cfg.magic_tech, cfg.magic_style))
+@pytest.fixture
+def ctx(pdk):
+    return Ctx(pdk)
 
 
 def cell_of(ctx, family, drive=4):
