@@ -246,17 +246,27 @@ Each stage is one wire run of length `L_stage = length / N`.
 - *Fringe shielding*: the neighbors shield part of the fringe to P and O.
   Reproduce Magic 8.3's own treatment, including its `sidehalo` of 8 um.
 
-Required check: for a grid of layer, P, O, width and spacing, build a test
-structure (three parallel wires, solid planes extending at least `sidehalo`
-beyond the outer wires), extract it with the installed Magic (8.3.685) at
-the same RC variant, and compare the center wire's capacitance per um. The
-target is within 2%. Use the same structure to confirm the units and the
-`sidewall` formula. Magic is used only by this check, not at runtime.
+**How the capacitance is computed (revised during planning).** The engine
+does not reimplement these rules. It runs Magic's own extraction at runtime,
+once per combination of layer, P, O, `W`, `S` and RC corner, and caches the
+capacitance per um. The planning-time check below showed that coupling
+follows `cap / (S + offset)` exactly, but fringe shielding does not reduce
+to the documented rules. Magic's result for the fringe to the plane fits
+`(2/pi) x atan(S / 0.676)` capped at the 8 um halo, with a constant whose
+origin is unknown, and a stray capacitance to substrate appears beyond the
+halo.
 
-Fallback: if the reimplemented formulas cannot reach 2%, the engine runs
-that Magic extraction itself at runtime instead. It extracts once per
-combination of layer, P, O, `W`, `S` and RC corner, and caches the
-capacitance per um. (Builder's call.)
+- **Test structure.** Three parallel wires on the routing layer: the route
+  in the center and a neighbor on each side at spacing `S`, all of width
+  `W`. P and O are solid sheets extending 20 um beyond the outer wires.
+  FOX means no sheet below.
+- **Per um.** Extract at lengths of 100 um and 200 um; the difference over
+  100 um cancels the end effects.
+- **Corner.** Extraction style `ngspice(<rc_corner>)`.
+- **Speed.** About 65 ms per extraction with Magic 8.3.710.
+- **Pinned values** (Metal4, `W` = 0.2, `S` = 0.21, `hrhc`, Metal3 below):
+  coupling 253.9 aF/um per side, down 35.7 aF/um. At `S` = 2.1: coupling
+  31.84 aF/um per side, down 102.2 aF/um.
 
 **Pi segments.** A stage's wire is split into
 `ceil(L_stage / max_pi_segment_um)` equal pieces. Each piece is a pi:
@@ -616,7 +626,7 @@ and lean on the results store.
   for limits more than that tolerance away from the boundary. (The chosen
   N is a step function: a limit placed exactly on a boundary can flip under
   any numerical change.)
-- The Magic capacitance check (section 7.4).
+- Magic extraction returns the pinned values in section 7.4.
 
 **GUI:** a smoke test that the window builds from the config and a solve
 round-trips through the worker. The tool is left to the builder.
@@ -667,8 +677,7 @@ Prototype decks, SG13CMOS5L, `buf_4` repeaters, placeholder wire RC:
   via cut.
 - Via stacks are lumped resistors, without capacitance or temperature
   scaling.
-- Fringe shielding follows Magic, checked against Magic extraction, with
-  runtime Magic extraction as the fallback.
+- Capacitance comes from runtime Magic extraction, cached per geometry.
 - The layers between the route and each plane are empty.
 - Cache and results store under `~/.cache/longhaul/`.
 - OSDI comes from `~/SG13CMOS5L-custom-cells/tech/osdi`.
@@ -679,8 +688,6 @@ Prototype decks, SG13CMOS5L, `buf_4` repeaters, placeholder wire RC:
 - Widget details, the quiet-period length, and slider step resolution.
 - How the stop time is estimated.
 - The cache file format beyond `result.json` and `results.jsonl`.
-- How the Magic capacitance check generates its test layout (KLayout's
-  Python API or Magic's own commands).
 - The GUI test tool.
 
 ## 12. Later
@@ -711,3 +718,8 @@ Prototype decks, SG13CMOS5L, `buf_4` repeaters, placeholder wire RC:
     the RSM.
   - User clarification: each probe runs its rising and falling decks as two
     separate ngspice runs in parallel.
+- **2026-12-04: planning.** Capacitance now comes from runtime Magic
+  extraction instead of reimplemented formulas, which was the documented
+  fallback. Fringe shielding does not reduce to the documented rules
+  (section 7.4). The config gains `[rc] magicrc` and `magic_style`, and a
+  default cell (`[cells] default_family`, `default_drive`).

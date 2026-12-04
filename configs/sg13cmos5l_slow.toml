@@ -32,6 +32,11 @@ vth = "std"
 # one-input, one-output buffer or inverter is dropped with a warning.
 regex = '^sg13cmos5l_(?P<family>buf|inv)_(?P<drive>\d+)$'
 
+# Cell selected at startup. Vth starts at the first catalog Vth; when this
+# family and drive do not exist there, the nearest drive is used.
+default_family = "buf"
+default_drive = 4
+
 [path]
 # Total wire length from point A (the drive cell) to point B (the final
 # loading buffer, or the open wire end when that is disabled). The GUI's
@@ -101,6 +106,12 @@ pull_ohms = 0.0
 # the slow corner.
 magic_tech = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.tech/magic/ihp-sg13cmos5l-extract.tech"
 corner = "hrhc"
+
+# Wire capacitance per um comes from running Magic's own extraction on a
+# test structure, once per geometry (cached). Magic starts with this rc
+# file and extracts with style "<magic_style>(<corner>)".
+magicrc = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.tech/magic/ihp-sg13cmos5l.magicrc"
+magic_style = "ngspice"
 
 # Metal sheet resistance scales with temperature (the libraries' corner
 # temperature): R(T) = R(T0) * (1 + TC1 * (T - T0)), T0 = 300 K.
