@@ -1,0 +1,115 @@
+"""One probe: both input edges simulated in parallel, cached by key."""
+
+import dataclasses
+import json
+import os
+import shutil
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from longhaul.cache import append_jsonl, probe_key, publish_atomic
+from longhaul.deck import build_deck
+from longhaul.errors import SimulationFailed
+from longhaul.model import RouteInputs
+from longhaul.ngspice import CancelToken, run_with_retry
+from longhaul.tech import Tech
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """Raw measurements of one probe. Transition times are in Liberty table units."""
+
+    key: str
+    n_stages: int
+    stage_length_um: float
+    delay_rise_s: float  # rising-input deck
+    delay_fall_s: float  # falling-input deck
+    tran_rise_s: tuple[float, ...]  # stage-end transitions, rising-input deck
+    tran_fall_s: tuple[float, ...]
+    run_dir: Path
+    seconds: float
+    ngspice_runs: int
+    cached: bool
+
+    def worst_tran_s(self) -> float:
+        return max(*self.tran_rise_s, *self.tran_fall_s)
+
+    def to_json(self) -> dict:
+        d = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
+             if f.name not in ("run_dir", "cached")}
+        d["tran_rise_s"] = list(self.tran_rise_s)
+        d["tran_fall_s"] = list(self.tran_fall_s)
+        return d
+
+    @classmethod
+    def from_json(cls, d: dict, run_dir: Path, cached: bool = True) -> "ProbeResult":
+        return cls(
+            key=d["key"], n_stages=d["n_stages"], stage_length_um=d["stage_length_um"],
+            delay_rise_s=d["delay_rise_s"], delay_fall_s=d["delay_fall_s"],
+            tran_rise_s=tuple(d["tran_rise_s"]), tran_fall_s=tuple(d["tran_fall_s"]),
+            run_dir=run_dir, seconds=d["seconds"], ngspice_runs=d["ngspice_runs"],
+            cached=cached)
+
+
+def _is_cancel(cancel: CancelToken | None, e: SimulationFailed) -> bool:
+    return (cancel is not None and cancel.cancelled) or str(e) == "cancelled"
+
+
+def simulate(tech: Tech, route: RouteInputs, n_stages: int,
+             cancel: CancelToken | None = None) -> ProbeResult:
+    """Simulate the route as `n_stages` stages, or return the cached probe."""
+    key = probe_key(tech, route, n_stages)
+    probes = tech.cache_dir / "probes"
+    final = probes / key
+    if (final / "result.json").is_file():
+        record = json.loads((final / "result.json").read_text())
+        return ProbeResult.from_json(record, final, cached=True)
+
+    wire = tech.wire(route)
+    probes.mkdir(parents=True, exist_ok=True)
+    staging = probes / f".staging-{key}-{uuid.uuid4().hex}"
+    staging.mkdir()
+    start = time.monotonic()
+
+    def run(edge: str):
+        def make_deck(tstop_s):
+            return build_deck(tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire,
+                              n_stages, edge, tstop_s)
+        return run_with_retry(make_deck, staging, cancel)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run, "rise"), pool.submit(run, "fall")]
+        # The pool context waited for both futures.
+        (rise_deck, rise), (fall_deck, fall) = (f.result() for f in futures)
+    except SimulationFailed as e:
+        if _is_cancel(cancel, e):
+            shutil.rmtree(staging, ignore_errors=True)
+            raise SimulationFailed("cancelled") from None
+        failed = probes / "failed" / f"{key}-{uuid.uuid4().hex}"
+        failed.parent.mkdir(exist_ok=True)
+        os.rename(staging, failed)
+        raise SimulationFailed(str(e), sorted(failed.glob("*.log"))) from None
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    def trans(deck, out):
+        return tuple(out.values[f"tr_{k}"] / deck.derate for k in range(1, n_stages + 1))
+
+    result = ProbeResult(
+        key=key, n_stages=n_stages, stage_length_um=route.length_um / n_stages,
+        delay_rise_s=rise.values["delay"], delay_fall_s=fall.values["delay"],
+        tran_rise_s=trans(rise_deck, rise), tran_fall_s=trans(fall_deck, fall),
+        run_dir=final, seconds=time.monotonic() - start,
+        ngspice_runs=rise.runs + fall.runs, cached=False)
+    record = {**result.to_json(), "route": dataclasses.asdict(route),
+              "timestamp": datetime.now(UTC).isoformat()}
+    (staging / "result.json").write_text(json.dumps(record, indent=2, sort_keys=True))
+    if publish_atomic(staging, final):
+        append_jsonl(tech.cache_dir / "probes.jsonl", record)
+    return result

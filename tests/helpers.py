@@ -136,3 +136,16 @@ def config_without_magic_layer(tmp_path: Path, layer: str) -> Path:
 def config_with_end_load_drive(tmp_path: Path, drive: int) -> Path:
     """Config file with [end_load] drive replaced."""
     return _config_copy(tmp_path, r"(\[end_load\].*?^drive = )\d+", str(drive), re.M | re.S)
+
+
+def fake_tech(pdk, cache_dir: Path):
+    """A Tech stand-in built from the PDK fixture, with a fake wire extraction."""
+    from types import SimpleNamespace
+
+    from longhaul.model import wire_model
+
+    return SimpleNamespace(
+        cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog, stack=pdk.stack,
+        rules=pdk.rules, file_hashes={}, ngspice_id="ngspice-test", magic_id="magic-test",
+        cache_dir=cache_dir, workers=2,
+        wire=lambda r: wire_model(*pdk.model_args, r, fake_cap))
