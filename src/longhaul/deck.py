@@ -1,0 +1,152 @@
+"""Build ngspice decks for N repeated stages with a rising or falling input."""
+
+import math
+from dataclasses import dataclass
+
+from longhaul.catalog import Catalog, Cell
+from longhaul.config import Config
+from longhaul.liberty import Pvt, Thresholds
+from longhaul.model import RouteInputs, WireModel
+
+QUIET_S = 100e-12
+
+
+@dataclass(frozen=True)
+class Deck:
+    text: str
+    edge: str  # input edge, "rise" or "fall"
+    n_stages: int
+    tstop_s: float
+    names: tuple[str, ...]  # ("delay", "tr_1", ..., "tr_N")
+    derate: float
+
+
+def _check_edge(edge: str) -> None:
+    if edge not in ("rise", "fall"):
+        raise ValueError(f"edge must be 'rise' or 'fall', not {edge!r}")
+
+
+def _slew_pcts(th: Thresholds, edge: str) -> tuple[float, float]:
+    if edge == "rise":
+        return th.slew_lower_rise, th.slew_upper_rise
+    return th.slew_lower_fall, th.slew_upper_fall
+
+
+def ramp_seconds(cell: Cell, th: Thresholds, edge: str) -> float:
+    _check_edge(edge)
+    lower, upper = _slew_pcts(th, edge)
+    slew = cell.min_slew_rise_in if edge == "rise" else cell.min_slew_fall_in
+    return slew * th.time_unit_s * th.slew_derate / ((upper - lower) / 100)
+
+
+def stage_edges(cell: Cell, n_stages: int, edge: str) -> tuple[str, ...]:
+    _check_edge(edge)
+    flip = {"rise": "fall", "fall": "rise"}
+    out = []
+    current = edge
+    for _ in range(n_stages):
+        if cell.inverting:
+            current = flip[current]
+        out.append(current)
+    return tuple(out)
+
+
+def initial_tstop(wire: WireModel, route: RouteInputs, n_stages: int, ramp_s: float) -> float:
+    seg = route.length_um / n_stages
+    r_stage = wire.r_ohm_per_um * seg + wire.via_up_ohm + wire.via_down_ohm
+    c_stage = wire.c_f_per_um * seg
+    return 200e-12 + ramp_s + 3 * n_stages * (0.5 * r_stage * c_stage + 200e-12)
+
+
+def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float) -> list[str]:
+    lines = []
+    if supply_ohms > 0:
+        vp, vg = f"vp{tag}", f"vg{tag}"
+        lines.append(f"Rvp{tag} vdd {vp} {supply_ohms:.6g}")
+        lines.append(f"Rvg{tag} {vg} 0 {supply_ohms:.6g}")
+    else:
+        vp, vg = "vdd", "0"
+    nodes = {cell.input_pin: inp, cell.output_pin: out, cell.power_pin: vp, cell.ground_pin: vg}
+    lines.append(f"X{tag} " + " ".join(nodes[p] for p in cell.subckt_ports) + f" {cell.name}")
+    return lines
+
+
+def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: RouteInputs,
+               wire: WireModel, n_stages: int, edge: str,
+               tstop_s: float | None = None) -> Deck:
+    _check_edge(edge)
+    if n_stages < 1:
+        raise ValueError("n_stages must be at least 1")
+    cell = catalog.get(route.vth, route.family, route.drive)
+    vdd = pvt.voltage
+    ramp = ramp_seconds(cell, th, edge)
+    if tstop_s is None:
+        tstop_s = initial_tstop(wire, route, n_stages, ramp)
+
+    seg_total = route.length_um / n_stages
+    m = max(1, math.ceil(seg_total / cfg.max_pi_segment_um - 1e-9))
+    seg = seg_total / m
+    r_seg = wire.r_ohm_per_um * seg
+    c_half = wire.c_f_per_um * seg / 2
+
+    L = [f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um {edge} input"]
+    L += [".control"] + [f"pre_osdi {p}" for p in cfg.osdi] + [".endc"]
+    L.append(f".option TEMP={pvt.temperature:g}")
+    for lib in cfg.models:
+        L.append(f".lib {lib.path} {lib.section.format(corner=pvt.corner.lower())}")
+    L += [f".include {n}" for n in cfg.netlists]
+    L.append(f"VDD vdd 0 {vdd:.6g}")
+    v0, v1 = (0.0, vdd) if edge == "rise" else (vdd, 0.0)
+    L.append(f"VIN in 0 PWL(0 {v0:.6g} {QUIET_S:.6g} {v0:.6g} {QUIET_S + ramp:.6g} {v1:.6g})")
+
+    ends = []
+    node_in = "in"
+    for k in range(1, n_stages + 1):
+        last = k == n_stages
+        # without an up-via the cell output node is w{k}_0 itself
+        out = f"o{k}" if wire.via_up_ohm > 0 else f"w{k}_0"
+        L += _cell_lines(cell, str(k), node_in, out, route.supply_pin_ohms)
+        gnd = f"g{k}" if cfg.pull_ohms > 0 else "0"
+        if wire.via_up_ohm > 0:
+            L.append(f"Rup{k} o{k} w{k}_0 {wire.via_up_ohm:.6g}")
+        names = [f"w{k}_{i}" for i in range(m + 1)]
+        for i in range(m):
+            L.append(f"Ca{k}_{i} {names[i]} {gnd} {c_half:.6e}")
+            L.append(f"Cb{k}_{i} {names[i + 1]} {gnd} {c_half:.6e}")
+            L.append(f"R{k}_{i} {names[i]} {names[i + 1]} {r_seg:.6g}")
+        wend = names[-1]
+        via = wire.via_down_end_ohm if last else wire.via_down_ohm
+        if (not last or route.end_load) and via > 0:
+            L.append(f"Rdn{k} {wend} p{k} {via:.6g}")
+            end = f"p{k}"
+        else:
+            end = wend
+        if cfg.pull_ohms > 0:
+            L.append(f"Rpull{k} g{k} 0 {cfg.pull_ohms:.6g}")
+        ends.append(end)
+        node_in = end
+
+    if route.end_load:
+        load = catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
+        L += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms)
+
+    L += [".control", f"tran {cfg.tran_step_ps:g}p {tstop_s:.6g} 0 {cfg.tran_step_ps:g}p"]
+    arrivals = stage_edges(cell, n_stages, edge)
+    for k, (node, arr) in enumerate(zip(ends, arrivals), start=1):
+        lo, hi = (x / 100 * vdd for x in _slew_pcts(th, arr))
+        if arr == "rise":
+            L.append(f"meas tran tr_{k} trig v({node}) val={lo:.6g} rise=1 "
+                     f"targ v({node}) val={hi:.6g} rise=1")
+        else:
+            L.append(f"meas tran tr_{k} trig v({node}) val={hi:.6g} fall=1 "
+                     f"targ v({node}) val={lo:.6g} fall=1")
+    in_pct = th.input_rise if edge == "rise" else th.input_fall
+    x = cfg.delay_target_swing_pct
+    final = arrivals[-1]
+    target = (x if final == "rise" else 100 - x) / 100 * vdd
+    L.append(f"meas tran delay trig v(in) val={in_pct / 100 * vdd:.6g} {edge}=1 "
+             f"targ v({ends[-1]}) val={target:.6g} {final}=1")
+    L += [".endc", ".end"]
+
+    names = ("delay",) + tuple(f"tr_{k}" for k in range(1, n_stages + 1))
+    return Deck("\n".join(L) + "\n", edge, n_stages, tstop_s, names, th.slew_derate)
