@@ -74,3 +74,28 @@ def write_synthetic_lib(
     path = directory / f"{name}.lib"
     path.write_text(text)
     return path
+
+
+def config_with_cell_regex(tmp_path: Path, regex: str) -> Config:
+    """Load a copy of the reference config with cells.regex replaced."""
+    text = CONFIG.read_text()
+    text, n = re.subn(
+        r"^(\[cells\].*?^regex = )[^\n]*$", lambda m: f"{m.group(1)}'{regex}'",
+        text, count=1, flags=re.M | re.S)
+    assert n == 1
+    copy = tmp_path / "config_copy.toml"
+    copy.write_text(text)
+    return load_config(copy)
+
+
+def config_with_netlists(tmp_path: Path, netlists) -> Config:
+    """Load a copy of the reference config with spice.netlists replaced."""
+    text = CONFIG.read_text()
+    arr = ", ".join(f'"{p}"' for p in netlists)
+    text, n = re.subn(
+        r"^netlists = \[.*?\]$", lambda m: f"netlists = [{arr}]",
+        text, count=1, flags=re.M | re.S)
+    assert n == 1
+    copy = tmp_path / "config_copy.toml"
+    copy.write_text(text)
+    return load_config(copy)

@@ -1,0 +1,210 @@
+"""Build the selectable-cell catalog from Liberty, LEF and SPICE netlists."""
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import lef_tools
+
+from longhaul.config import Config
+from longhaul.errors import ConfigError
+from longhaul.liberty import LoadedLibrary
+
+
+@dataclass(frozen=True)
+class Cell:
+    name: str
+    vth: str
+    family: str
+    drive: int
+    inverting: bool
+    input_pin: str
+    output_pin: str
+    power_pin: str
+    ground_pin: str
+    subckt_ports: tuple[str, ...]
+    pin_layer: str
+    min_slew_rise_in: float  # Liberty time units
+    min_slew_fall_in: float
+    max_slew: float
+    width_um: float
+    height_um: float
+
+
+@dataclass
+class Catalog:
+    cells: dict[tuple[str, str, int], Cell]
+    warnings: list[str] = field(default_factory=list)
+
+    def vths(self) -> list[str]:
+        return sorted({v for v, _, _ in self.cells})
+
+    def families(self, vth: str) -> list[str]:
+        return sorted({f for v, f, _ in self.cells if v == vth})
+
+    def drives(self, vth: str, family: str) -> list[int]:
+        return sorted(d for v, f, d in self.cells if v == vth and f == family)
+
+    def get(self, vth: str, family: str, drive: int) -> Cell:
+        try:
+            return self.cells[(vth, family, drive)]
+        except KeyError:
+            raise ConfigError(
+                f"no cell for vth={vth!r} family={family!r} drive={drive}"
+            ) from None
+
+    def nearest_drive(self, vth: str, family: str, drive: int) -> int:
+        drives = self.drives(vth, family)
+        if not drives:
+            raise ConfigError(f"no cells for vth={vth!r} family={family!r}")
+        return min(drives, key=lambda d: (abs(d - drive), -d))
+
+
+def read_subckts(paths: Sequence[Path]) -> dict[str, tuple[str, ...]]:
+    """Map lower-cased subckt name to its ports, joining `+` continuations."""
+    result: dict[str, tuple[str, ...]] = {}
+    for path in paths:
+        logical: list[str] = []
+        for raw in Path(path).read_text().splitlines():
+            if raw.lstrip().startswith("+") and logical:
+                logical[-1] += " " + raw.lstrip()[1:]
+            else:
+                logical.append(raw)
+        for line in logical:
+            tokens = line.split()
+            if len(tokens) >= 2 and tokens[0].lower() == ".subckt":
+                ports = tuple(t for t in tokens[2:] if "=" not in t)
+                result[tokens[1].lower()] = ports
+    return result
+
+
+def _classify(function: str | None, input_pin: str) -> bool | None:
+    """Return inverting flag, or None when the function is neither."""
+    if function is None:
+        return None
+    f = "".join(function.split()).strip('"')
+    if f == input_pin:
+        return False
+    if f in (f"!{input_pin}", f"!({input_pin})", f"{input_pin}'"):
+        return True
+    return None
+
+
+def _slew_axis(cell_name: str, out_pin, input_pin: str, kind: str) -> list[float]:
+    arcs = out_pin.timing_arcs(related_pin=input_pin)
+    values: list[float] = []
+    for arc in arcs:
+        table = arc.table(kind)
+        if table is None:
+            continue
+        roles = table.axis_roles()
+        if "input_net_transition" not in roles:
+            raise ConfigError(
+                f"{cell_name}: {kind} table has no input_net_transition axis")
+        axis = table.index_1 if roles.index("input_net_transition") == 0 else table.index_2
+        values.extend(axis)
+    if not values:
+        raise ConfigError(f"{cell_name}: no {kind} table for pin {input_pin}")
+    return values
+
+
+def _attributes(cfg: Config, lib: LoadedLibrary, name: str, cell, m) -> tuple[str, str, int]:
+    groups = m.groupdict()
+    family = groups.get("family") or cell.cell_footprint
+    if family is not None:
+        family = family.strip('"')
+    if not family:
+        raise ConfigError(f"{name}: no family (no regex group, no cell_footprint)")
+    drive_text = groups.get("drive")
+    if drive_text is None:
+        t = re.search(r"(\d+)$", name)
+        if t is None:
+            raise ConfigError(f"{name}: no drive (no regex group, no trailing integer)")
+        drive_text = t.group(1)
+    vth = groups.get("vth") or lib.vth
+    return vth, family, int(drive_text)
+
+
+def _lef_details(name: str, macro, in_pin: str, out_pin: str):
+    power = [p.name for p in macro.pins() if p.use == "power"]
+    ground = [p.name for p in macro.pins() if p.use == "ground"]
+    if len(power) != 1 or len(ground) != 1:
+        raise ConfigError(
+            f"{name}: LEF needs exactly one power and one ground pin, "
+            f"found power={power} ground={ground}")
+    layers = set()
+    for pin_name in (in_pin, out_pin):
+        pin = macro.pin(pin_name)
+        for port in pin.ports():
+            layers.update(r.layer for r in port.rects())
+    if len(layers) != 1:
+        raise ConfigError(
+            f"{name}: input and output pin rects must share one layer, "
+            f"found {sorted(layers)}")
+    return power[0], ground[0], layers.pop()
+
+
+def build_catalog(cfg: Config, libraries: list[LoadedLibrary]) -> Catalog:
+    rx = re.compile(cfg.cell_regex)
+    lef = lef_tools.parse_lef(list(cfg.lef_files))
+    subckts = read_subckts(cfg.netlists)
+    cells: dict[tuple[str, str, int], Cell] = {}
+    warnings: list[str] = []
+
+    for lib in libraries:
+        for name in lib.doc.cells():
+            m = rx.fullmatch(name)
+            if m is None:
+                continue
+            cell = lib.doc.cell(name)
+            pins = [cell.pin(p) for p in cell.pins()]
+            ins = [p for p in pins if p.direction == "input"]
+            outs = [p for p in pins if p.direction == "output"]
+            if len(ins) != 1 or len(outs) != 1:
+                warnings.append(
+                    f"{name} dropped: needs exactly one input and one output "
+                    f"pin, found {len(ins)} input and {len(outs)} output")
+                continue
+            inp, out = ins[0], outs[0]
+            if out.three_state:
+                warnings.append(f"{name} dropped: output is three-state")
+                continue
+            inverting = _classify(out.function, inp.name)
+            if inverting is None:
+                warnings.append(
+                    f"{name} dropped: output function {out.function!r} is "
+                    f"neither a buffer nor an inverter of {inp.name}")
+                continue
+
+            vth, family, drive = _attributes(cfg, lib, name, cell, m)
+            key = (vth, family, drive)
+            if key in cells:
+                raise ConfigError(
+                    f"{name}: duplicate catalog key {key}, already used by "
+                    f"{cells[key].name}")
+
+            try:
+                macro = lef.macro(name)
+            except KeyError:
+                raise ConfigError(f"{name}: no LEF macro in {[str(p) for p in cfg.lef_files]}") from None
+            power, ground, layer = _lef_details(name, macro, inp.name, out.name)
+            ports = subckts.get(name.lower())
+            if ports is None:
+                raise ConfigError(
+                    f"{name}: no .subckt in {[str(p) for p in cfg.netlists]}")
+
+            rise_kind, fall_kind = (
+                ("cell_fall", "cell_rise") if inverting else ("cell_rise", "cell_fall"))
+            rise_axis = _slew_axis(name, out, inp.name, rise_kind)
+            fall_axis = _slew_axis(name, out, inp.name, fall_kind)
+            cells[key] = Cell(
+                name=name, vth=vth, family=family, drive=drive,
+                inverting=inverting, input_pin=inp.name, output_pin=out.name,
+                power_pin=power, ground_pin=ground, subckt_ports=ports,
+                pin_layer=layer,
+                min_slew_rise_in=min(rise_axis),
+                min_slew_fall_in=min(fall_axis),
+                max_slew=max(rise_axis + fall_axis),
+                width_um=macro.width_microns, height_um=macro.height_microns)
+    return Catalog(cells, warnings)

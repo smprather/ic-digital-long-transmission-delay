@@ -1,0 +1,81 @@
+import pytest
+
+from conftest import CONFIG
+from helpers import config_with_cell_regex, config_with_netlists
+from longhaul.catalog import build_catalog, read_subckts
+from longhaul.config import load_config
+from longhaul.errors import ConfigError
+from longhaul.liberty import load_libraries
+
+
+@pytest.fixture(scope="module")
+def catalog():
+    cfg = load_config(CONFIG)
+    libs, _, _ = load_libraries(cfg)
+    return build_catalog(cfg, libs)
+
+
+def test_ten_cells(catalog):
+    assert len(catalog.cells) == 10 and catalog.warnings == []
+    assert catalog.vths() == ["std"]
+    assert catalog.drives("std", "buf") == [1, 2, 4, 8, 16]
+    assert catalog.drives("std", "inv") == [1, 2, 4, 8, 16]
+
+
+def test_buf4_and_inv4(catalog):
+    b = catalog.get("std", "buf", 4)
+    assert (b.name, b.input_pin, b.output_pin, b.inverting) == (
+        "sg13cmos5l_buf_4", "A", "X", False)
+    assert (b.power_pin, b.ground_pin, b.pin_layer) == ("VDD", "VSS", "Metal1")
+    assert b.subckt_ports == ("X", "A", "VDD", "VSS")
+    assert (b.min_slew_rise_in, b.min_slew_fall_in, b.max_slew) == (
+        0.0186, 0.0186, 2.5074)
+    assert b.width_um == pytest.approx(3.84)
+    i = catalog.get("std", "inv", 4)
+    assert (i.output_pin, i.inverting, i.width_um) == (
+        "Y", True, pytest.approx(2.88))
+
+
+def test_nearest_drive(catalog):
+    assert catalog.nearest_drive("std", "inv", 3) == 4
+    assert catalog.nearest_drive("std", "buf", 32) == 16
+
+
+def test_get_missing_is_error(catalog):
+    with pytest.raises(ConfigError):
+        catalog.get("std", "buf", 3)
+
+
+def test_tristate_dropped_with_warning(tmp_path):
+    cfg = config_with_cell_regex(
+        tmp_path, r"^sg13cmos5l_(?P<family>ebufn|buf|inv)_(?P<drive>\d+)$")
+    cat = build_catalog(cfg, load_libraries(cfg)[0])
+    assert len(cat.cells) == 10
+    assert sorted(w.split()[0] for w in cat.warnings) == [
+        "sg13cmos5l_ebufn_2", "sg13cmos5l_ebufn_4", "sg13cmos5l_ebufn_8"]
+
+
+def test_missing_subckt_is_error(tmp_path):
+    cfg = load_config(CONFIG)
+    src = cfg.netlists[0].read_text().splitlines(keepends=True)
+    out, skip = [], False
+    for line in src:
+        if line.lower().startswith(".subckt sg13cmos5l_inv_8 "):
+            skip = True
+        if not skip:
+            out.append(line)
+        elif line.lower().startswith(".ends"):
+            skip = False
+    assert skip is False and len(out) < len(src)
+    net = tmp_path / "cells.spice"
+    net.write_text("".join(out))
+    cfg = config_with_netlists(tmp_path, [net])
+    libs, _, _ = load_libraries(cfg)
+    with pytest.raises(ConfigError, match="sg13cmos5l_inv_8"):
+        build_catalog(cfg, libs)
+
+
+def test_read_subckts_continuation_and_case(tmp_path):
+    net = tmp_path / "n.spice"
+    net.write_text(".SUBCKT Foo_1 Y A\n+ VDD VSS\nM1 Y A VSS VSS n\n.ends\n")
+    assert read_subckts([net]) == {"foo_1": ("Y", "A", "VDD", "VSS")}
