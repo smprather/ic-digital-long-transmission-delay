@@ -90,7 +90,9 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     c_half = wire.c_f_per_um * seg / 2
 
     L = [f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um {edge} input"]
-    L += [".control"] + [f"pre_osdi {p}" for p in cfg.osdi] + [".endc"]
+    # Parallelism is across ngspice processes, but the installed spinit asks for 8 OpenMP
+    # threads per process (OMP_NUM_THREADS is overridden), so concurrent runs thrash.
+    L += [".control", "set num_threads=1"] + [f"pre_osdi {p}" for p in cfg.osdi] + [".endc"]
     L.append(f".option TEMP={pvt.temperature:g}")
     for lib in cfg.models:
         L.append(f".lib {lib.path} {lib.section.format(corner=pvt.corner.lower())}")

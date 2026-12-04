@@ -63,6 +63,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           simulate_fn=simulate) -> SolveResult:
     """Return the smallest N whose worst stage-end transition is within the limit."""
     validate_route(tech.cfg, tech.catalog, tech.stack, route)
+    # Warm the Magic cache once; otherwise every first-batch probe misses and extracts at once.
+    tech.wire(route)
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
     max_stages = tech.cfg.max_stages

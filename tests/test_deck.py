@@ -77,6 +77,8 @@ def test_two_stage_buf_structure(ctx):
     assert len(re.findall(r"^Rv[pg]\d+ ", t, re.M)) == 4 and re.search(r"^Rv[pg]L ", t, re.M)
     assert "pre_osdi" in t and "mos_ss" in t and re.search(r"tran 10p \S+ 0 10p", t)
     assert "\t" not in t and t.endswith(".end\n")
+    assert t.index("set num_threads=1") < t.index("pre_osdi")
+    assert t.index(".control") < t.index("set num_threads=1")
     assert re.search(r"^XL .*\beo\b", t, re.M) and "p2" in re.search(r"^XL .*$", t, re.M).group()
 
 
