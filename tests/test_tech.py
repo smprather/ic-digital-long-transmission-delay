@@ -58,3 +58,13 @@ def test_one_stage_deck_runs(tech, tmp_path):
     deck, out = run_with_retry(make, tmp_path, None)
     assert set(out.values) == {"delay", "tr_1"}
     assert all(0 < v < 5e-9 for v in out.values.values())
+
+
+@pytest.mark.parametrize("field,value", [("layer", "Metal9"), ("ground_plane", "Metal4")])
+def test_bad_default_wire_named(tmp_path, field, value):
+    import re
+    text = re.sub(rf"^{field} = .*$", f'{field} = "{value}"', CONFIG.read_text(), flags=re.M)
+    copy = tmp_path / "c.toml"
+    copy.write_text(text)
+    with pytest.raises(ConfigError, match=field):
+        load_tech(copy)

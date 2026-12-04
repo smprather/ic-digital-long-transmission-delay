@@ -1,4 +1,5 @@
 import math
+import time
 from dataclasses import replace
 
 import pytest
@@ -107,15 +108,17 @@ def test_run_deck_parses_stdout_and_stderr(tmp_path, monkeypatch):
 
 
 def test_cancel_kills_running_process(tmp_path, monkeypatch):
-    _fake_ngspice(tmp_path, monkeypatch, "sleep 30\n")
+    _fake_ngspice(tmp_path, monkeypatch, "exec sleep 30\n")
     work = tmp_path / "w"
     work.mkdir()
     token = CancelToken()
     import threading
     threading.Timer(0.3, token.cancel).start()
+    start = time.monotonic()
     with pytest.raises(SimulationFailed, match="cancelled"):
         run_deck(_deck(1e-9), work, token)
     assert token.cancelled
+    assert time.monotonic() - start < 5
 
 
 def test_cancelled_before_start(tmp_path):

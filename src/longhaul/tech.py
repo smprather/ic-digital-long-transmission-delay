@@ -2,17 +2,17 @@
 
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from longhaul.cache import input_file_hashes
+from longhaul.cache import check_configured_files, input_file_hashes
 from longhaul.catalog import Catalog, build_catalog
 from longhaul.config import Config, load_config
-from longhaul.errors import ConfigError
+from longhaul.errors import ConfigError, RouteError
 from longhaul.liberty import Pvt, Thresholds, load_libraries
 from longhaul.magic_cap import CapGeometry, CapPerUm, extract_cap_per_um, magic_identity
 from longhaul.magic_rules import MagicRules, read_magic_rules
-from longhaul.model import RouteInputs, WireModel, resolve_over, wire_model
+from longhaul.model import RouteInputs, WireModel, default_route, validate_route, wire_model
 from longhaul.ngspice import ngspice_identity
 from longhaul.techlef import LayerStack, read_tech_lef
 
@@ -40,14 +40,6 @@ class Tech:
                           self.cap)
 
 
-def _check_files(cfg: Config) -> None:
-    files = [*cfg.lef_files, *cfg.netlists, *(m.path for m in cfg.models), *cfg.osdi,
-             cfg.magic_tech, cfg.magicrc]
-    for path in files:
-        if not path.is_file():
-            raise ConfigError(f"configured file does not exist: {path}")
-
-
 def _check_mappings(cfg: Config, stack: LayerStack) -> None:
     for name in stack.names():
         if name not in cfg.magic_layers:
@@ -61,19 +53,15 @@ def _check_mappings(cfg: Config, stack: LayerStack) -> None:
             raise ConfigError(f"magic_vias has no entry for {cut}")
 
 
-def _check_defaults(cfg: Config, stack: LayerStack) -> None:
-    names = stack.names()
-    if cfg.layer not in names:
-        raise ConfigError(f"layer {cfg.layer!r} is not a routing layer of the stack")
-    index = stack.index(cfg.layer)
-    if cfg.ground_plane != "FOX" and (
-            cfg.ground_plane not in names or stack.index(cfg.ground_plane) >= index):
-        raise ConfigError(f"ground_plane {cfg.ground_plane!r} must be FOX or a layer below "
-                          f"{cfg.layer}")
-    over = resolve_over(stack, cfg.layer, cfg.over_layer)
-    if over != "none" and (over not in names or stack.index(over) <= index):
-        raise ConfigError(f"over_layer {cfg.over_layer!r} must be none, top or a layer above "
-                          f"{cfg.layer}")
+def _check_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> None:
+    try:
+        route = default_route(cfg, catalog, stack)
+        # The end-load cell is checked for every Vth afterwards.
+        validate_route(cfg, catalog, stack, replace(route, end_load=False))
+    except RouteError as e:
+        raise ConfigError(f"wire.{e}") from None
+    except KeyError:
+        raise ConfigError(f"wire.layer: unknown routing layer {cfg.layer!r}") from None
 
 
 def _check_end_load(cfg: Config, catalog: Catalog) -> None:
@@ -88,13 +76,13 @@ def _check_end_load(cfg: Config, catalog: Catalog) -> None:
 def load_tech(config_path: Path, cache_dir: Path | None = None,
               workers: int | None = None) -> Tech:
     cfg = load_config(config_path)
-    _check_files(cfg)
+    check_configured_files(cfg)
     libs, pvt, th = load_libraries(cfg)
     catalog = build_catalog(cfg, libs)
     stack = read_tech_lef(cfg.lef_files[0])
     rules = read_magic_rules(cfg.magic_tech, cfg.magic_style)
     _check_mappings(cfg, stack)
-    _check_defaults(cfg, stack)
+    _check_defaults(cfg, catalog, stack)
     _check_end_load(cfg, catalog)
     for tool in ("ngspice", "magic"):
         if shutil.which(tool) is None:

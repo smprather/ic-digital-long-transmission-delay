@@ -63,17 +63,23 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def input_file_hashes(cfg: Config) -> dict[str, str]:
-    """sha256 of every file a simulation reads, keyed by absolute path."""
-    configured = [
-        *cfg.lef_files, *cfg.netlists, *(m.path for m in cfg.models),
-        *cfg.osdi, cfg.magic_tech,
-    ]
-    for path in configured:
+def configured_files(cfg: Config) -> list[Path]:
+    """Every file the config names that a simulation or extraction reads."""
+    return [*cfg.lef_files, *cfg.netlists, *(m.path for m in cfg.models), *cfg.osdi,
+            cfg.magic_tech, cfg.magicrc]
+
+
+def check_configured_files(cfg: Config) -> None:
+    for path in configured_files(cfg):
         if not path.is_file():
             raise ConfigError(f"configured file does not exist: {path}")
+
+
+def input_file_hashes(cfg: Config) -> dict[str, str]:
+    """sha256 of every file a simulation reads, keyed by absolute path."""
+    check_configured_files(cfg)
     files = [p for p, _vth in find_libraries(cfg)]
-    files += cfg.lef_files + cfg.osdi + (cfg.magic_tech,)
+    files += cfg.lef_files + cfg.osdi + (cfg.magic_tech, cfg.magicrc)
     files += file_closure([*cfg.netlists, *(m.path for m in cfg.models)])
     return {str(p): _sha256(p) for p in sorted({Path(f).resolve() for f in files})}
 
