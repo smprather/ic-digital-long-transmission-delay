@@ -1,0 +1,150 @@
+"""Find and load Liberty sources; check PVT and threshold agreement."""
+
+import re
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+import liberty_tools
+
+from longhaul.config import Config
+from longhaul.errors import ConfigError
+
+_TOL = 1e-9
+_TIME_UNITS = {"1ns": 1e-9, "1ps": 1e-12}
+
+# Thresholds field -> Liberty header attribute.
+_THRESHOLD_ATTRS = {
+    "slew_lower_rise": "slew_lower_threshold_pct_rise",
+    "slew_upper_rise": "slew_upper_threshold_pct_rise",
+    "slew_lower_fall": "slew_lower_threshold_pct_fall",
+    "slew_upper_fall": "slew_upper_threshold_pct_fall",
+    "input_rise": "input_threshold_pct_rise",
+    "input_fall": "input_threshold_pct_fall",
+    "output_rise": "output_threshold_pct_rise",
+    "output_fall": "output_threshold_pct_fall",
+}
+
+
+@dataclass(frozen=True)
+class Pvt:
+    corner: str
+    voltage: float
+    temperature: float
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    slew_lower_rise: float
+    slew_upper_rise: float
+    slew_lower_fall: float
+    slew_upper_fall: float
+    slew_derate: float
+    input_rise: float
+    input_fall: float
+    output_rise: float
+    output_fall: float
+    time_unit_s: float
+
+
+@dataclass(eq=False)
+class LoadedLibrary:
+    path: Path
+    vth: str
+    doc: liberty_tools.LibertyDocument
+
+
+def find_libraries(cfg: Config) -> list[tuple[Path, str]]:
+    sources = [(re.compile(s.regex), s.vth) for s in cfg.liberty_sources]
+    found: dict[Path, str] = {}
+    for root in cfg.liberty_search_paths:
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            for rx, vth in sources:
+                if rx.search(str(path)):
+                    found.setdefault(path, vth)
+                    break
+    return sorted(found.items())
+
+
+def _number(path: Path, doc, key: str) -> float:
+    text = doc.get(key)
+    if text is None:
+        raise ConfigError(f"{path}: missing Liberty attribute {key}")
+    try:
+        return float(text)
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {key} is not a number: {text!r}") from exc
+
+
+def _thresholds(path: Path, doc) -> Thresholds:
+    unit = doc.get("time_unit")
+    if unit is None:
+        raise ConfigError(f"{path}: missing Liberty attribute time_unit")
+    unit = unit.strip().strip('"')
+    if unit not in _TIME_UNITS:
+        raise ConfigError(f"{path}: unsupported time_unit {unit!r}")
+    derate = doc.get("slew_derate_from_library")
+    values = {f: _number(path, doc, a) for f, a in _THRESHOLD_ATTRS.items()}
+    return Thresholds(
+        slew_derate=1.0 if derate is None else _number(
+            path, doc, "slew_derate_from_library"),
+        time_unit_s=_TIME_UNITS[unit],
+        **values,
+    )
+
+
+def _pvt(cfg: Config, path: Path, doc) -> Pvt:
+    m = re.search(cfg.pvt_regex, doc.library_name)
+    if m is None:
+        raise ConfigError(
+            f"{path}: library name {doc.library_name!r} does not match "
+            f"pvt_regex {cfg.pvt_regex!r}")
+    corner = m.group("corner")
+    if corner not in cfg.corner_names:
+        raise ConfigError(f"{path}: corner {corner!r} not in liberty.corner_names")
+    voltage = float(m.group("voltage").replace("p", "."))
+    temp_text = m.group("temperature")
+    temperature = -float(temp_text[1:]) if temp_text.startswith("m") else float(temp_text)
+    for label, named, nominal in (
+        ("nom_voltage", voltage, doc.nom_voltage),
+        ("nom_temperature", temperature, doc.nom_temperature),
+    ):
+        if nominal is None or abs(named - nominal) > _TOL:
+            raise ConfigError(
+                f"{path}: library name {doc.library_name!r} says {named} but "
+                f"{label} is {nominal}")
+    return Pvt(cfg.corner_names[corner], voltage, temperature)
+
+
+def load_libraries(cfg: Config) -> tuple[list[LoadedLibrary], Pvt, Thresholds]:
+    found = find_libraries(cfg)
+    if not found:
+        raise ConfigError(
+            "no Liberty file matches liberty.sources under "
+            + ", ".join(str(p) for p in cfg.liberty_search_paths))
+    libs: list[LoadedLibrary] = []
+    pvts: list[Pvt] = []
+    ths: list[Thresholds] = []
+    for path, vth in found:
+        doc = liberty_tools.parse_file(path)
+        libs.append(LoadedLibrary(path, vth, doc))
+        pvts.append(_pvt(cfg, path, doc))
+        ths.append(_thresholds(path, doc))
+
+    if any(p != pvts[0] for p in pvts):
+        detail = "; ".join(f"{l.path}: {p}" for l, p in zip(libs, pvts))
+        raise ConfigError(f"Liberty libraries disagree on PVT: {detail}")
+    bad = [
+        f.name for f in fields(Thresholds)
+        if any(getattr(t, f.name) != getattr(ths[0], f.name) for t in ths)
+    ]
+    if bad:
+        detail = "; ".join(
+            f"{name}: " + ", ".join(
+                f"{l.path.name}={getattr(t, name)}" for l, t in zip(libs, ths))
+            for name in bad)
+        raise ConfigError(f"Liberty libraries disagree on thresholds: {detail}")
+    return libs, pvts[0], ths[0]

@@ -1,0 +1,72 @@
+"""Shared test helpers."""
+
+import re
+from pathlib import Path
+
+from conftest import CONFIG
+from longhaul.config import Config, load_config
+
+
+def config_with(tmp_path: Path, search_paths=None, source_regex=None) -> Config:
+    """Load a copy of the reference config with Liberty settings replaced."""
+    text = CONFIG.read_text()
+    if search_paths is not None:
+        arr = ", ".join(f'"{p}"' for p in search_paths)
+        text, n = re.subn(
+            r"^search_paths = .*$", lambda m: f"search_paths = [{arr}]",
+            text, count=1, flags=re.M)
+        assert n == 1
+    if source_regex is not None:
+        text, n = re.subn(
+            r"(\[\[liberty\.sources\]\]\nregex = ).*$",
+            lambda m: f"{m.group(1)}'{source_regex}'",
+            text, count=1, flags=re.M)
+        assert n == 1
+    copy = tmp_path / "config_copy.toml"
+    copy.write_text(text)
+    return load_config(copy)
+
+
+def config_with_source_regex(tmp_path: Path, regex: str) -> Config:
+    return config_with(tmp_path, source_regex=regex)
+
+
+def write_synthetic_lib(
+    directory: Path,
+    name: str,
+    nom_voltage: float = 1.08,
+    nom_temperature: float = 125.0,
+    **thresholds: float,
+) -> Path:
+    """Write a minimal valid Liberty file named <name>.lib.
+
+    `thresholds` overrides header attributes by Liberty name, e.g.
+    slew_upper_threshold_pct_rise=90.
+    """
+    attrs = {
+        "slew_lower_threshold_pct_rise": 20,
+        "slew_upper_threshold_pct_rise": 80,
+        "slew_lower_threshold_pct_fall": 20,
+        "slew_upper_threshold_pct_fall": 80,
+        "input_threshold_pct_rise": 50,
+        "input_threshold_pct_fall": 50,
+        "output_threshold_pct_rise": 50,
+        "output_threshold_pct_fall": 50,
+    }
+    attrs.update(thresholds)
+    lines = "\n".join(f"  {k} : {v};" for k, v in attrs.items())
+    text = f"""library ({name}) {{
+  delay_model : table_lookup;
+  time_unit : "1ns";
+  voltage_unit : "1V";
+  nom_voltage : {nom_voltage};
+  nom_temperature : {nom_temperature};
+{lines}
+  cell (synthetic_cell) {{
+    area : 1.0;
+  }}
+}}
+"""
+    path = directory / f"{name}.lib"
+    path.write_text(text)
+    return path
