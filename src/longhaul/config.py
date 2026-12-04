@@ -1,0 +1,216 @@
+"""Load and validate the TOML config into a frozen Config."""
+
+import os
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from longhaul.errors import ConfigError
+
+
+@dataclass(frozen=True)
+class Range:
+    default: float
+    min: float
+    max: float
+
+
+@dataclass(frozen=True)
+class LibertySource:
+    regex: str
+    vth: str
+
+
+@dataclass(frozen=True)
+class ModelLib:
+    path: Path
+    section: str  # keeps the {corner} template
+
+
+@dataclass(frozen=True)
+class Config:
+    path: Path
+    liberty_search_paths: tuple[Path, ...]
+    liberty_sources: tuple[LibertySource, ...]
+    pvt_regex: str
+    corner_names: dict[str, str]
+    cell_regex: str
+    default_family: str
+    default_drive: int
+    default_length_um: float
+    max_pi_segment_um: float
+    layer: str
+    ground_plane: str
+    over_layer: str
+    via_cut_choices: tuple[int, ...]
+    via_cuts_default: int
+    width_factor: Range
+    spacing_factor: Range
+    cap_multiplier: Range
+    pull_ohms: float
+    magic_tech: Path
+    magicrc: Path
+    magic_style: str
+    rc_corner: str
+    tc_reference_c: float
+    magic_layers: dict[str, str]
+    magic_vias: dict[str, str]
+    tc1_ppm_per_k: dict[str, float]
+    supply_pin_ohms: Range
+    default_max_tran_ns: float
+    max_stages: int
+    tran_step_ps: float
+    delay_target_swing_pct: float
+    end_load_enabled: bool
+    end_load_family: str
+    end_load_drive: int
+    lef_files: tuple[Path, ...]
+    netlists: tuple[Path, ...]
+    osdi: tuple[Path, ...]
+    models: tuple[ModelLib, ...]
+
+
+def _get(table: dict[str, Any], key: str, prefix: str) -> Any:
+    dotted = f"{prefix}.{key}" if prefix else key
+    if not isinstance(table, dict) or key not in table:
+        raise ConfigError(f"missing config key {dotted}")
+    return table[key]
+
+
+def _typed(value: Any, kind: str, dotted: str) -> Any:
+    if kind == "str":
+        ok = isinstance(value, str)
+    elif kind == "int":
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif kind == "float":
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+    elif kind == "bool":
+        ok = isinstance(value, bool)
+    else:
+        raise AssertionError(kind)
+    if not ok:
+        raise ConfigError(f"config key {dotted} must be {kind}, got {value!r}")
+    return float(value) if kind == "float" else value
+
+
+def _scalar(root: dict, dotted: str, kind: str) -> Any:
+    *parents, key = dotted.split(".")
+    table = root
+    for i, name in enumerate(parents):
+        table = _get(table, name, ".".join(parents[:i]))
+    return _typed(_get(table, key, ".".join(parents)), kind, dotted)
+
+
+def _table(root: dict, dotted: str) -> dict:
+    parts = dotted.split(".")
+    table = root
+    for i, name in enumerate(parts):
+        table = _get(table, name, ".".join(parts[:i]))
+    if not isinstance(table, dict):
+        raise ConfigError(f"config key {dotted} must be a table")
+    return table
+
+
+def _list(root: dict, dotted: str) -> list:
+    *parents, key = dotted.split(".")
+    value = _get(_table(root, ".".join(parents)), key, ".".join(parents))
+    if not isinstance(value, list):
+        raise ConfigError(f"config key {dotted} must be a list")
+    return value
+
+
+def _path(text: str) -> Path:
+    return Path(os.path.expandvars(text)).expanduser()
+
+
+def _paths(root: dict, dotted: str) -> tuple[Path, ...]:
+    items = _list(root, dotted)
+    for item in items:
+        _typed(item, "str", dotted)
+    return tuple(_path(item) for item in items)
+
+
+def _range(root: dict, dotted: str) -> Range:
+    return Range(
+        _scalar(root, f"{dotted}.default", "float"),
+        _scalar(root, f"{dotted}.min", "float"),
+        _scalar(root, f"{dotted}.max", "float"),
+    )
+
+
+def _str_map(root: dict, dotted: str, kind: str) -> dict:
+    table = _table(root, dotted)
+    return {k: _typed(v, kind, f"{dotted}.{k}") for k, v in table.items()}
+
+
+def load_config(path: Path) -> Config:
+    path = Path(path)
+    try:
+        with path.open("rb") as f:
+            root = tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from exc
+
+    sources = []
+    for i, entry in enumerate(_list(root, "liberty.sources")):
+        where = f"liberty.sources[{i}]"
+        sources.append(LibertySource(
+            _typed(_get(entry, "regex", where), "str", f"{where}.regex"),
+            _typed(_get(entry, "vth", where), "str", f"{where}.vth"),
+        ))
+    models = []
+    for i, entry in enumerate(_list(root, "spice.models")):
+        where = f"spice.models[{i}]"
+        models.append(ModelLib(
+            _path(_typed(_get(entry, "path", where), "str", f"{where}.path")),
+            _typed(_get(entry, "section", where), "str", f"{where}.section"),
+        ))
+    cuts = _list(root, "wire.via_cuts.choices")
+    for c in cuts:
+        _typed(c, "int", "wire.via_cuts.choices")
+
+    return Config(
+        path=path,
+        liberty_search_paths=_paths(root, "liberty.search_paths"),
+        liberty_sources=tuple(sources),
+        pvt_regex=_scalar(root, "liberty.pvt_regex", "str"),
+        corner_names=_str_map(root, "liberty.corner_names", "str"),
+        cell_regex=_scalar(root, "cells.regex", "str"),
+        default_family=_scalar(root, "cells.default_family", "str"),
+        default_drive=_scalar(root, "cells.default_drive", "int"),
+        default_length_um=_scalar(root, "path.default_length_um", "float"),
+        max_pi_segment_um=_scalar(root, "path.max_pi_segment_um", "float"),
+        layer=_scalar(root, "wire.layer", "str"),
+        ground_plane=_scalar(root, "wire.ground_plane", "str"),
+        over_layer=_scalar(root, "wire.over_layer", "str"),
+        via_cut_choices=tuple(cuts),
+        via_cuts_default=_scalar(root, "wire.via_cuts.default", "int"),
+        width_factor=_range(root, "wire.width_factor"),
+        spacing_factor=_range(root, "wire.spacing_factor"),
+        cap_multiplier=_range(root, "wire.cap_multiplier"),
+        pull_ohms=_scalar(root, "experimental.pull_ohms", "float"),
+        magic_tech=_path(_scalar(root, "rc.magic_tech", "str")),
+        magicrc=_path(_scalar(root, "rc.magicrc", "str")),
+        magic_style=_scalar(root, "rc.magic_style", "str"),
+        rc_corner=_scalar(root, "rc.corner", "str"),
+        tc_reference_c=_scalar(root, "rc.tc_reference_c", "float"),
+        magic_layers=_str_map(root, "rc.magic_layers", "str"),
+        magic_vias=_str_map(root, "rc.magic_vias", "str"),
+        tc1_ppm_per_k=_str_map(root, "rc.tc1_ppm_per_k", "float"),
+        supply_pin_ohms=_range(root, "supply.pin_ohms"),
+        default_max_tran_ns=_scalar(root, "solve.default_max_tran_ns", "float"),
+        max_stages=_scalar(root, "solve.max_stages", "int"),
+        tran_step_ps=_scalar(root, "solve.tran_step_ps", "float"),
+        delay_target_swing_pct=_scalar(
+            root, "measure.delay_target_swing_pct", "float"),
+        end_load_enabled=_scalar(root, "end_load.enabled", "bool"),
+        end_load_family=_scalar(root, "end_load.family", "str"),
+        end_load_drive=_scalar(root, "end_load.drive", "int"),
+        lef_files=_paths(root, "lef.files"),
+        netlists=_paths(root, "spice.netlists"),
+        osdi=_paths(root, "spice.osdi"),
+        models=tuple(models),
+    )

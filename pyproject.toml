@@ -1,0 +1,33 @@
+[project]
+name = "longhaul"
+version = "0.1.0"
+description = "Repeater count and delay for long ASIC routes, simulated with ngspice"
+requires-python = ">=3.14"
+dependencies = [
+    "open-eda-file-tools",
+    "PyQt6>=6.12,<7",
+    "matplotlib>=3.10",
+]
+
+[project.scripts]
+longhaul = "longhaul.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-qt",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/longhaul"]
+
+[tool.uv.sources]
+open-eda-file-tools = { path = "../open-eda-file-tools", editable = true }
+
+[tool.pytest.ini_options]
+markers = ["slow: needs ngspice, Magic and the PDK"]
+testpaths = ["tests"]

@@ -1,0 +1,37 @@
+import pytest
+
+from conftest import CONFIG
+from longhaul.config import Range, load_config
+from longhaul.errors import ConfigError
+
+
+def test_loads_reference_config():
+    cfg = load_config(CONFIG)
+    assert cfg.default_length_um == 5000.0
+    assert cfg.max_pi_segment_um == 50.0
+    assert cfg.via_cut_choices == (1, 2) and cfg.via_cuts_default == 1
+    assert cfg.cap_multiplier == Range(1.1, 1.0, 2.0)
+    assert cfg.rc_corner == "hrhc" and cfg.magic_style == "ngspice"
+    assert cfg.max_stages == 64 and cfg.tran_step_ps == 10.0
+    assert cfg.default_family == "buf" and cfg.default_drive == 4
+    assert cfg.tc1_ppm_per_k["Metal4"] == 3500
+    assert cfg.magic_layers["TopMetal1"] == "metal5"
+    assert cfg.models[0].section == "mos_{corner}"
+    assert all(p.is_absolute() for p in cfg.netlists + cfg.osdi + cfg.lef_files)
+    assert "~" not in str(cfg.magicrc)
+
+
+def test_missing_key_names_it(tmp_path):
+    text = CONFIG.read_text().replace("max_stages = 64\n", "")
+    bad = tmp_path / "bad.toml"
+    bad.write_text(text)
+    with pytest.raises(ConfigError, match=r"solve\.max_stages"):
+        load_config(bad)
+
+
+def test_wrong_type_names_it(tmp_path):
+    text = CONFIG.read_text().replace("max_stages = 64", 'max_stages = "many"')
+    bad = tmp_path / "bad.toml"
+    bad.write_text(text)
+    with pytest.raises(ConfigError, match=r"solve\.max_stages"):
+        load_config(bad)
