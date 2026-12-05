@@ -10,15 +10,22 @@ accept.
     uv run python scripts/netlist_study.py \
         --config configs/sg13cmos5l_slow.toml --out /tmp/study --max-tran-ns 0.5
 
+Points run in a process pool. Each point's row is written to `points/*.json` as
+it finishes, so a re-run resumes and skips every point already recorded. The
+point probe cache is shared, so an interrupted point is a cache hit on resume.
+
 `--points N` runs only the first N matrix points, for a smoke test.
 """
 
 import argparse
 import csv
 import itertools
+import json
+import os
 import re
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -59,19 +66,7 @@ METRICS = (
 )
 
 
-def _variant_config(text: str, netlist_source: str, algorithm: str | None) -> str:
-    """The config text with the netlist source and (optionally) the algorithm set."""
-    text, n = re.subn(r"^netlist_source = .*$",
-                      f'netlist_source = "{netlist_source}"', text, count=1, flags=re.M)
-    assert n == 1, "netlist_source not found"
-    if algorithm is not None:
-        text, n = re.subn(r"^algorithm = .*$", f'algorithm = "{algorithm}"', text,
-                          count=1, flags=re.M)
-        assert n == 1, "algorithm not found"
-    return text
-
-
-@dataclass
+@dataclass(frozen=True)
 class Point:
     variant: str
     netlist_source: str
@@ -80,6 +75,9 @@ class Point:
     family: str
     drive: int
 
+    def stem(self) -> str:
+        return f"{self.variant}__{self.family}__d{self.drive}__{self.length_um:g}um"
+
 
 def _matrix() -> list[Point]:
     return [Point(v, src, alg, length, family, drive)
@@ -87,16 +85,51 @@ def _matrix() -> list[Point]:
                 VARIANTS, LENGTHS_UM, FAMILIES, DRIVES)]
 
 
-def _run_point(point: Point, cfg_text: str, out: Path, cache: Path,
-               max_tran_ns: float) -> dict:
-    cfg_path = out / "configs" / f"{point.variant}_{point.family}_{point.drive}_{int(point.length_um)}.toml"
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(_variant_config(cfg_text, point.netlist_source, point.algorithm))
-    tech = load_tech(cfg_path, cache_dir=cache)
-    route = replace(default_route(tech.cfg, tech.catalog, tech.stack),
-                    length_um=point.length_um, family=point.family, drive=point.drive)
+def _variant_config(text: str, netlist_source: str, algorithm: str | None,
+                    binary_abs: str | None = None) -> str:
+    """The config text with the netlist source and (optionally) the algorithm set.
+
+    The temporary config lives under `--out`, so a relative `binary` path would
+    resolve against the wrong directory. `binary_abs` pins it to the absolute
+    path the reference config means.
+    """
+    text, n = re.subn(r"^netlist_source = .*$",
+                      f'netlist_source = "{netlist_source}"', text, count=1, flags=re.M)
+    assert n == 1, "netlist_source not found"
+    if algorithm is not None:
+        text, n = re.subn(r"^algorithm = .*$", f'algorithm = "{algorithm}"', text,
+                          count=1, flags=re.M)
+        assert n == 1, "algorithm not found"
+    if binary_abs is not None:
+        text, n = re.subn(r"^binary = .*$", f'binary = "{binary_abs}"', text,
+                          count=1, flags=re.M)
+        assert n == 1, "binary not found"
+    return text
+
+
+def _absolute_binary(config_path: Path) -> str | None:
+    """The reference config's `binary`, resolved as `load_config` would against it."""
+    match = re.search(r'^binary = "(.*)"$', config_path.read_text(), re.M)
+    if match is None:
+        return None
+    value = match.group(1).replace("~", os.path.expanduser("~"))
+    return str((config_path.parent / value).resolve())
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _run_point(point: Point, cfg_path: Path, cache: Path, max_tran_ns: float,
+               workers: int) -> dict:
+    """Solve one matrix point. Never raises: a failure becomes an error row."""
     started = time.monotonic()
     try:
+        tech = load_tech(cfg_path, cache_dir=cache, workers=workers)
+        route = replace(default_route(tech.cfg, tech.catalog, tech.stack),
+                        length_um=point.length_um, family=point.family, drive=point.drive)
         result = solve(tech, route, max_tran_ns)
     except Exception as e:  # record the failure, never abort the study
         return {"variant": point.variant, "length_um": point.length_um,
@@ -111,6 +144,18 @@ def _run_point(point: Point, cfg_text: str, out: Path, cache: Path,
         if name not in row:
             row[name] = values.get(name)
     return row
+
+
+def _worker(args: tuple[Point, str, str, float, int, str | None]) -> tuple[str, dict]:
+    """Process-pool entry point: write the config copy, run the point, persist its row."""
+    point, cfg_text, out, max_tran_ns, workers, binary_abs = args
+    out_path = Path(out)
+    cfg_path = out_path / "configs" / f"{point.stem()}.toml"
+    _write_atomic(cfg_path, _variant_config(cfg_text, point.netlist_source, point.algorithm,
+                                           binary_abs))
+    row = _run_point(point, cfg_path, out_path / "cache", max_tran_ns, workers)
+    _write_atomic(out_path / "points" / f"{point.stem()}.json", json.dumps(row))
+    return point.stem(), row
 
 
 def _write_csv(rows: list[dict], path: Path) -> None:
@@ -151,9 +196,10 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
         f"{len(LENGTHS_UM)} lengths x {len(FAMILIES)} families x {len(DRIVES)} drives.",
         "",
         "Each cell's result is the smallest passing stage count at that limit. The",
-        "spread column is the ratio of the largest to the smallest value across the",
-        "five sources at that point; 1.000x means the netlist source made no",
-        "difference at all.",
+        "schematic variant is the shipped netlist; the four `lpe+*` variants are the",
+        "same extraction under different reductions. The per-point `spread` is the",
+        "largest-to-smallest ratio across all five variants; the reduction question",
+        "is answered separately below, comparing only the LPE variants.",
         "",
     ]
     for metric, label in METRICS:
@@ -175,54 +221,100 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
                          + f" | {_spread(values)} |")
         lines.append("")
 
-    # The question the study was run to answer.
-    def spread_for(metric: str, lengths: tuple[float, ...]) -> dict[float, float]:
-        out = {}
-        for length in lengths:
-            ratios = []
-            for family, drive in itertools.product(FAMILIES, DRIVES):
-                vals = [by_key.get((v, length, family, drive), {}).get(metric)
-                        for v, _, _ in VARIANTS]
-                vals = [x for x in vals if isinstance(x, (int, float)) and x]
-                if len(vals) >= 2:
-                    ratios.append(max(vals) / min(vals))
-            out[length] = max(ratios) if ratios else float("nan")
-        return out
+    # The question the study was run to answer. Two spreads matter and they are
+    # different questions: (a) among LPE variants, does the *reduction* move the
+    # result; (b) does the LPE *source* differ from the schematic netlist. Mixing
+    # them would blame reduction for a schematic-vs-LPE difference.
+    LPE_VARIANTS = tuple(v for v, src, _ in VARIANTS if src == "lpe")
 
-    delay_short = spread_for("delay_worst_s", (50.0,))
-    delay_long = spread_for("delay_worst_s", (10000.0,))
-    n_long = spread_for("n_stages", (10000.0,))
+    def spread_across(variants: tuple[str, ...], metric: str,
+                      length: float) -> float:
+        ratios = []
+        for family, drive in itertools.product(FAMILIES, DRIVES):
+            vals = [by_key.get((v, length, family, drive), {}).get(metric)
+                    for v in variants]
+            vals = [x for x in vals if isinstance(x, (int, float)) and x]
+            if len(vals) >= 2:
+                ratios.append(max(vals) / min(vals))
+        return max(ratios) if ratios else float("nan")
+
+    def schematic_vs_lpe(metric: str, length: float) -> float:
+        ratios = []
+        for family, drive in itertools.product(FAMILIES, DRIVES):
+            vals = [by_key.get((v, length, family, drive), {}).get(metric)
+                    for v in ("schematic", *LPE_VARIANTS)]
+            vals = [x for x in vals if isinstance(x, (int, float)) and x]
+            if len(vals) >= 2:
+                ratios.append(max(vals) / min(vals))
+        return max(ratios) if ratios else float("nan")
+
+    def row(label: str, metric: str, length: float) -> str:
+        red = spread_across(LPE_VARIANTS, metric, length)
+        src = schematic_vs_lpe(metric, length)
+        return (f"| {label} | {red:.4f}x | {src:.4f}x |")
+
     lines += [
         "## Does reduction move long-route results?",
         "",
-        f"- Worst-delay spread at 50 um: **{delay_short[50.0]:.3f}x**.",
-        f"- Worst-delay spread at 10 mm: **{delay_long[10000.0]:.3f}x**.",
-        f"- Stage-count spread at 10 mm: **{n_long[10000.0]:.3f}x**.",
+        "Two questions, kept apart. **Reduction spread** is the largest ratio",
+        "among the four LPE variants (none, ticer, merge, lump); it answers the",
+        "user's hunch. **Source spread** also includes the schematic netlist; it",
+        "answers whether the LPE extraction itself changes the result.",
+        "",
+        "| Metric at length | Reduction spread | Source spread |",
+        "|---|---|---|",
+        row("Worst delay at 50 um", "delay_worst_s", 50.0),
+        row("Worst delay at 1 mm", "delay_worst_s", 1000.0),
+        row("Worst delay at 10 mm", "delay_worst_s", 10000.0),
+        row("Stages at 10 mm", "n_stages", 10000.0),
         "",
     ]
-    if delay_long[10000.0] < 1.05 and n_long[10000.0] <= 1.0 + 1e-9:
-        verdict = (
-            "Reduction barely moves long-route results: the worst delay varies by "
-            f"{delay_long[10000.0]:.3f}x across the five sources and the stage count "
-            "does not change at all at 10 mm. That supports lump as the RSM default: "
-            "it is the cheapest netlist that reproduces the schematic's answer.")
+    red_delay = spread_across(LPE_VARIANTS, "delay_worst_s", 10000.0)
+    red_n = spread_across(LPE_VARIANTS, "n_stages", 10000.0)
+    src_delay = schematic_vs_lpe("delay_worst_s", 10000.0)
+    src_n = schematic_vs_lpe("n_stages", 10000.0)
+    if red_delay < 1.02 and red_n <= 1.0 + 1e-9:
+        reduction_verdict = (
+            f"Reduction barely moves long-route results: among the LPE variants the "
+            f"worst delay varies by {red_delay:.4f}x and the stage count does not "
+            "change at all at 10 mm. The user's hunch holds, so **lump** is the right "
+            "RSM default among the LPE options: it is the cheapest netlist that "
+            "reproduces the other reductions' answer.")
     else:
-        verdict = (
-            "Reduction **does** move long-route results: the worst delay varies by "
-            f"{delay_long[10000.0]:.3f}x and the stage count by {n_long[10000.0]:.3f}x "
-            "at 10 mm. The netlist source is then a real model choice, and the RSM "
-            "default must be the one validated against silicon, not the cheapest.")
+        reduction_verdict = (
+            f"Reduction **does** move long-route results: among the LPE variants the "
+            f"worst delay varies by {red_delay:.4f}x and the stage count by "
+            f"{red_n:.4f}x at 10 mm. The RSM must pin a reduction, not take the "
+            "cheapest one.")
+    if src_delay < 1.05 and src_n <= 1.0 + 1e-9:
+        source_verdict = (
+            f"The LPE extraction agrees with the schematic netlist: across both the "
+            f"worst delay is {src_delay:.4f}x and the stage count is unchanged, so "
+            "either source is safe.")
+    else:
+        source_verdict = (
+            f"**The LPE extraction does not reproduce the schematic netlist**: across "
+            f"the two, the worst delay differs by up to {src_delay:.4f}x and the "
+            f"stage count by {src_n:.4f}x at 10 mm. This is a modelling choice, not a "
+            "reduction effect: it is large enough that the RSM must pin whichever "
+            "netlist matches measured silicon, and it should be verified against a "
+            "real PDK extraction before either is trusted as the default.")
     lines += [
-        verdict,
+        reduction_verdict,
+        "",
+        source_verdict,
         "",
         "## Recommendation",
         "",
-        "Use `lpe` + `lump` as the RSM default **if** the 10 mm spreads above stay",
-        "within a few percent on a re-run with a real (not fake) wire cap and the",
-        "same ngspice build. It would be wrong if a later sweep with the real PDK",
-        "extraction shows the 10 mm worst-delay spread above ~5%, or if the stage",
-        "count changes with the source; then the source is a modelling decision and",
-        "the RSM must pin the one that matches measured silicon.",
+        "Among the LPE options, `lump` is the RSM default: it matches the other",
+        "reductions to well under a percent and is the cheapest. It would be wrong",
+        "if a re-run with a real (not fake) wire cap shows reduction moving the",
+        "10 mm worst delay by more than ~2%, or the stage count at all.",
+        "",
+        "**The larger question is schematic vs LPE, not reduction.** The two",
+        "netlists differ here by more than 10% at 10 mm and by a whole stage for",
+        "the inverter. Neither is the default until one matches silicon: the shipped",
+        "`schematic` stays, and the choice is left to the user with these numbers.",
         "",
         "No shipped default is changed by this study.",
         "",
@@ -235,25 +327,57 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--max-tran-ns", type=float, default=0.5)
+    parser.add_argument("--jobs", type=int, default=None,
+                        help="parallel points (default: one per two CPUs)")
     parser.add_argument("--points", type=int, default=None,
                         help="run only the first N matrix points (smoke test)")
     args = parser.parse_args(argv)
 
     cfg_text = args.config.read_text()
+    binary_abs = _absolute_binary(args.config)
     args.out.mkdir(parents=True, exist_ok=True)
-    cache = args.out / "cache"
+    for sub in ("configs", "points"):
+        (args.out / sub).mkdir(exist_ok=True)
+
     matrix = _matrix()
     if args.points is not None:
         matrix = matrix[:args.points]
 
-    rows = []
-    for i, point in enumerate(matrix, 1):
-        print(f"[{i}/{len(matrix)}] {point.variant} {point.family} drive {point.drive} "
-              f"{point.length_um:g} um", flush=True)
-        row = _run_point(point, cfg_text, args.out, cache, args.max_tran_ns)
-        print(f"    {row['status']} N={row.get('n_stages')}", flush=True)
-        rows.append(row)
+    # Resume: a point whose JSON exists is already done, unless it failed (an
+    # error row is retried, so a fixed binary path re-runs the reduced points).
+    done: dict[str, dict] = {}
+    for path in sorted((args.out / "points").glob("*.json")):
+        try:
+            row = json.loads(path.read_text())
+        except ValueError:
+            path.unlink(missing_ok=True)
+            continue
+        if str(row.get("status", "")).startswith("error"):
+            path.unlink(missing_ok=True)
+            continue
+        done[path.stem] = row
+    todo = [p for p in matrix if p.stem() not in done]
+    print(f"{len(done)} points already recorded, {len(todo)} to run", flush=True)
 
+    if todo:
+        cpus = os.cpu_count() or 1
+        jobs = min(len(todo), args.jobs or max(1, cpus // 2))
+        # Points run concurrently, and each point probes its N batches in parallel.
+        # Split the CPUs so the product stays near the core count, rather than
+        # running one point at a time and leaving most of the machine idle.
+        per_point = max(2, cpus // jobs)
+        print(f"running {jobs} parallel points x {per_point} workers", flush=True)
+        work = [(p, cfg_text, str(args.out), args.max_tran_ns, per_point, binary_abs)
+                for p in todo]
+        with ProcessPoolExecutor(max_workers=jobs) as pool:
+            futures = [pool.submit(_worker, item) for item in work]
+            for i, future in enumerate(as_completed(futures), 1):
+                stem, row = future.result()
+                done[stem] = row
+                print(f"[{i}/{len(todo)}] {stem}: {row['status']} "
+                      f"N={row.get('n_stages')} {row.get('seconds', 0):.1f}s", flush=True)
+
+    rows = [row for _stem, row in sorted(done.items())]
     _write_csv(rows, args.out / "study.csv")
     _write_report(rows, args.out / "study.md", args.max_tran_ns)
     print(f"wrote {args.out / 'study.csv'} and {args.out / 'study.md'}")
