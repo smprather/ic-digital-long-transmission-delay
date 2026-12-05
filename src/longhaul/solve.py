@@ -41,6 +41,7 @@ class SolveResult:
     polarity_delay_even_s: float | None = None
     polarity_delay_restorer_s: float | None = None
     warnings: tuple[str, ...] = ()
+    sweep_id: str | None = None
 
     def to_json(self) -> dict:
         probe = None
@@ -70,6 +71,7 @@ class SolveResult:
             "polarity_delay_even_s": self.polarity_delay_even_s,
             "polarity_delay_restorer_s": self.polarity_delay_restorer_s,
             "warnings": list(self.warnings),
+            "sweep_id": self.sweep_id,
             "timestamp": datetime.now(UTC).isoformat(),
         }
         # The registry names are the JSON field names, so the panel, the CLI, the
@@ -177,7 +179,7 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
 def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           cancel: CancelToken | None = None,
           progress: Callable[[str], None] | None = None,
-          simulate_fn=simulate) -> SolveResult:
+          simulate_fn=simulate, sweep_id: str | None = None) -> SolveResult:
     """Return the smallest N whose worst stage-end transition is within the limit."""
     validate_route(tech.cfg, tech.catalog, tech.stack, route)
     # Warm the Magic cache once; otherwise every first-batch probe misses and extracts at once.
@@ -297,6 +299,6 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         error_logs=error_logs, settings=run_settings(tech),
         facts=facts, polarity_fix=polarity_fix,
         polarity_delay_even_s=polarity_even, polarity_delay_restorer_s=polarity_restorer,
-        warnings=tuple(warnings))
+        warnings=tuple(warnings), sweep_id=sweep_id)
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())
     return result

@@ -488,3 +488,14 @@ def test_the_restorer_is_billed_at_its_own_area(tmp_tech, inv_route):
     expected = (3 * route_cell.width_um * route_cell.height_um
                 + restorer.width_um * restorer.height_um)
     assert r.cell_area_um2 == pytest.approx(expected, rel=1e-9, abs=0.0)
+
+
+def test_a_sweep_solve_records_its_sweep_id(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    fake_sim = fake({n: 10 for n in range(1, 9)})
+    result = solve(tech, make_route(pdk), 0.5, simulate_fn=fake_sim, sweep_id="s1")
+    assert result.sweep_id == "s1"
+    last = json.loads((tmp_path / "solves.jsonl").read_text().splitlines()[-1])
+    assert last["sweep_id"] == "s1"
+    solve(tech, make_route(pdk), 0.5, simulate_fn=fake_sim)
+    assert json.loads((tmp_path / "solves.jsonl").read_text().splitlines()[-1])["sweep_id"] is None

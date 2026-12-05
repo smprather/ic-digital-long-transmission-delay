@@ -228,3 +228,27 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
         c for c in (tech.catalog.get(route.vth, route.family, route.drive), end.cell)
         if c is not None))
     return tech
+
+
+def canned_result(route, max_tran_ns, status="met", n_stages=3, polarity_fix=None,
+                  sweep_id=None, seconds=1.0, simulated=1, probe_keys=()):
+    """A SolveResult for a fake solve: delays scale with the route length."""
+    from longhaul.probe import ProbeResult
+    from longhaul.solve import SolveResult
+
+    probe = None
+    if status == "met":
+        delay = route.length_um * 1.4e-12
+        probe = ProbeResult(
+            key="k", n_stages=n_stages, stage_length_um=route.length_um / n_stages,
+            delay_rise_s=delay, delay_fall_s=delay * 1.2,
+            tran_rise_s=(1e-10,) * n_stages, tran_fall_s=(1e-10,) * n_stages,
+            run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False)
+    return SolveResult(
+        route=route, max_tran_s=max_tran_ns * 1e-9, status=status,
+        n_stages=n_stages if status == "met" else None, probe=probe,
+        best_n=8 if status == "cannot_meet" else None, best_worst_tran_s=None,
+        probe_keys=tuple(probe_keys), simulated=simulated, cached=0, ngspice_runs=2,
+        seconds=seconds, cell_count=n_stages if status == "met" else None,
+        cell_area_um2=None, error="boom" if status == "failed" else None,
+        facts=None, polarity_fix=polarity_fix, sweep_id=sweep_id)

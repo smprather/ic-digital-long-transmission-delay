@@ -1,0 +1,126 @@
+# tests/test_sweep_run.py
+import json
+from dataclasses import asdict
+
+import pytest
+
+from helpers import canned_result, fake_tech
+from longhaul.cache import run_settings
+from longhaul.errors import RouteError
+from longhaul.ngspice import CancelToken
+from longhaul.sweep import (describe, format_duration, plan_sweep, preview, run_sweep)
+from longhaul.sweep_spec import parse_sweep
+
+
+def small_plan(pdk):  # 2 curves x 3 lengths, two limits each
+    return plan_sweep(parse_sweep({"sweep": {
+        "x": {"param": "length_um", "from": 1000.0, "to": 3000.0}, "max_points": 6,
+        "group_by": [{"param": "drive", "values": [1, 4]},
+                     {"param": "max_tran_ns", "values": [0.5, 0.3]}]}}),
+        pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+
+def test_routes_run_in_plan_order_tightest_limit_first(pdk, tmp_path):
+    plan, calls = small_plan(pdk), []
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        calls.append((route, max_tran_ns, sweep_id))
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+    got = list(run_sweep(fake_tech(pdk, tmp_path), plan, "s1", solve_fn=fake))
+    assert [(c[0], c[1]) for c in calls] == [
+        (r.route, p.max_tran_ns) for r in plan.routes for p in r.points]
+    assert calls[0][1] == 0.3 and calls[1][1] == 0.5
+    assert {c[2] for c in calls} == {"s1"} and len(got) == plan.point_count == 12
+
+
+def test_cancel_stops_before_the_next_solve(pdk, tmp_path):
+    token, calls = CancelToken(), []
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        calls.append(route)
+        if len(calls) == 2:
+            token.cancel()
+        return canned_result(route, max_tran_ns)
+    got = list(run_sweep(fake_tech(pdk, tmp_path), small_plan(pdk), "s", cancel=token,
+                         solve_fn=fake))
+    assert len(got) == 2 and len(calls) == 2
+
+
+def test_a_cancelled_result_is_kept_and_ends_the_run(pdk, tmp_path):
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        return canned_result(route, max_tran_ns, status="cancelled")
+    got = list(run_sweep(fake_tech(pdk, tmp_path), small_plan(pdk), "s", solve_fn=fake))
+    assert [g.status for g in got] == ["cancelled"]
+
+
+def test_a_raising_solve_is_a_failed_point_and_the_run_goes_on(pdk, tmp_path):
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        if route.drive == 1:
+            raise RouteError("drive: nope")
+        return canned_result(route, max_tran_ns)
+    got = list(run_sweep(fake_tech(pdk, tmp_path), small_plan(pdk), "s", solve_fn=fake))
+    assert [g.status for g in got] == ["failed"] * 6 + ["met"] * 6
+    assert got[0].error == "drive: nope"
+
+
+def record(tech, route, limit_ns, probe_keys=(), **changes):
+    doc = canned_result(route, limit_ns, probe_keys=probe_keys).to_json()
+    doc["settings"] = run_settings(tech)
+    doc.update(changes)
+    with open(tech.cache_dir / "solves.jsonl", "a") as f:
+        f.write(json.dumps(doc) + "\n")
+
+
+def probe_dir(tech, key="abc"):
+    (tech.cache_dir / "probes" / key).mkdir(parents=True, exist_ok=True)
+    return [{"n": 3, "key": key, "cached": False}]
+
+
+def test_a_route_with_a_recorded_solve_and_its_probes_is_cached(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    record(tech, plan.routes[0].route, 0.3, probe_dir(tech))
+    assert preview(tech, plan).cached == 1
+
+
+def test_a_missing_probe_directory_is_not_cached(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    record(tech, plan.routes[0].route, 0.3, [{"n": 3, "key": "gone", "cached": False}])
+    assert preview(tech, plan).cached == 0
+
+
+def test_a_record_at_a_looser_limit_is_not_cached(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    record(tech, plan.routes[0].route, 1.0, probe_dir(tech))
+    assert preview(tech, plan).cached == 0
+
+
+def test_the_estimate_is_the_median_of_similar_solves(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    base = plan.routes[0].route
+    assert base.drive == 1
+    for seconds in (4.0, 6.0):
+        record(tech, base, 5.0, seconds=seconds, simulated=1)
+    pv = preview(tech, plan)
+    assert pv.seconds == 6 * 5.0
+    assert (pv.x_count, pv.curves, pv.routes, pv.points) == (3, 4, 6, 12)
+
+
+def test_with_no_history_each_route_costs_two_seconds(pdk, tmp_path):
+    assert preview(fake_tech(pdk, tmp_path), small_plan(pdk)).seconds == 12.0
+
+
+def test_format_duration():
+    assert format_duration(45) == "45 s"
+    assert format_duration(396) == "6.6 min"
+    assert format_duration(8280) == "2.3 h"
+
+
+def test_describe_lists_the_values_and_elides_long_ones(pdk, tmp_path):
+    plan = small_plan(pdk)
+    lines = describe(plan, preview(fake_tech(pdk, tmp_path), plan))
+    assert lines[0] == ("x: length_um, 3 values · 4 curves · 6 routes (12 points) · "
+                        "0 cached · about 12 s")
+    assert lines[1] == "x values: 1000, 2000, 3000"
+    from dataclasses import replace
+    long = replace(plan, x_values=tuple(float(i) for i in range(20)), skipped=("a: b",))
+    lines = describe(long, preview(fake_tech(pdk, tmp_path), long))
+    assert lines[1] == "x values: 0, 1, 2, 3, 4, …, 15, 16, 17, 18, 19"
+    assert lines[2] == "a: b"

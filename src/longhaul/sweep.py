@@ -1,15 +1,21 @@
 """Plan a sweep: turn a sweep spec into routes to solve and the points to plot."""
 
 import itertools
+import json
 import math
-from dataclasses import dataclass, replace
+import statistics
+from collections.abc import Callable, Iterator
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from longhaul import grid
+from longhaul.cache import run_settings
 from longhaul.catalog import Catalog
 from longhaul.config import Config
-from longhaul.errors import PlanError, RouteError
+from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.liberty import Thresholds
+from longhaul.ngspice import CancelToken
+from longhaul.solve import SolveResult, solve
 from longhaul.model import (RouteInputs, default_route, resolve_over, tran_bounds_ns,
                             validate_route)
 from longhaul.sweep_spec import DEFAULT_COUNT, NUMERIC, Axis, SweepSpec
@@ -326,3 +332,132 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
     if plan.point_count == 0:
         raise PlanError(f"no valid points: {skipped[0]}")
     return plan
+
+
+@dataclass(frozen=True)
+class PointResult:
+    route: RouteInputs
+    point: Point
+    result: SolveResult | None  # None when solve raised
+    error: str | None = None
+
+    @property
+    def status(self) -> str:
+        return "failed" if self.result is None else self.result.status
+
+
+def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None = None,
+              progress: Callable[[str], None] | None = None,
+              solve_fn=solve) -> Iterator[PointResult]:
+    """Solve every point, one route at a time, tightest limit first so the probe cache
+    answers the looser limits."""
+    for planned in plan.routes:
+        for point in planned.points:
+            if cancel is not None and cancel.cancelled:
+                return
+            try:
+                result = solve_fn(tech, planned.route, point.max_tran_ns, cancel=cancel,
+                                  progress=progress, sweep_id=sweep_id)
+            except (ConfigError, RouteError, SimulationFailed) as e:
+                yield PointResult(planned.route, point, None, str(e))
+                continue
+            yield PointResult(planned.route, point, result)
+            if result.status == "cancelled":
+                return
+
+
+FALLBACK_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class PlanPreview:
+    x_count: int
+    curves: int
+    routes: int
+    points: int
+    cached: int
+    seconds: float
+    skipped: tuple[str, ...]
+
+
+def _records(tech) -> list[dict]:
+    path = tech.cache_dir / "solves.jsonl"
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(doc, dict):
+            out.append(doc)
+    return out
+
+
+def _is_cached(tech, records: list[dict], settings: dict, planned: PlannedRoute) -> bool:
+    """Decision 6: an equal-route, equal-settings record no looser than the tightest
+    limit, whose probe directories all still exist."""
+    route = json.loads(json.dumps(asdict(planned.route)))
+    limit_s = planned.points[0].max_tran_ns * 1e-9
+    for rec in records:
+        if rec.get("status") not in ("met", "cannot_meet") or rec.get("route") != route:
+            continue
+        if rec.get("settings") != settings:
+            continue
+        got = rec.get("max_tran_s")
+        if not isinstance(got, (int, float)) or got > limit_s * (1 + 1e-9):
+            continue
+        keys = rec.get("probe_keys") or []
+        if keys and all((tech.cache_dir / "probes" / k["key"]).is_dir() for k in keys):
+            return True
+    return False
+
+
+def _median_seconds(records: list[dict], route: RouteInputs | None) -> float | None:
+    secs = []
+    for rec in records:
+        r = rec.get("route") or {}
+        if not (rec.get("simulated") or 0) > 0 or not isinstance(rec.get("seconds"), (int, float)):
+            continue
+        if route is None or (r.get("family"), r.get("drive"), r.get("layer")) == (
+                route.family, route.drive, route.layer):
+            secs.append(rec["seconds"])
+    return statistics.median(secs) if secs else None
+
+
+def preview(tech, plan: SweepPlan) -> PlanPreview:
+    records = _records(tech)
+    settings = run_settings(tech)
+    overall = _median_seconds(records, None)
+    cached, seconds = 0, 0.0
+    for planned in plan.routes:
+        if _is_cached(tech, records, settings, planned):
+            cached += 1
+            continue
+        est = _median_seconds(records, planned.route)
+        if est is None:
+            est = overall if overall is not None else FALLBACK_SECONDS
+        seconds += est
+    return PlanPreview(len(plan.x_values), len(plan.curves), len(plan.routes),
+                       plan.point_count, cached, seconds, plan.skipped)
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.0f} s"
+    if seconds < 3600:
+        return f"{seconds / 60:.1f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def describe(plan: SweepPlan, pv: PlanPreview) -> list[str]:
+    values = [f"{v:g}" if isinstance(v, float) else str(v) for v in plan.x_values]
+    if len(values) > 12:
+        values = [*values[:5], "…", *values[-5:]]
+    return [
+        f"x: {plan.x_param}, {pv.x_count} values · {pv.curves} curves · {pv.routes} routes "
+        f"({pv.points} points) · {pv.cached} cached · about {format_duration(pv.seconds)}",
+        "x values: " + ", ".join(values),
+        *pv.skipped,
+    ]
