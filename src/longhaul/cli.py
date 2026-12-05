@@ -1,20 +1,26 @@
-"""Command line: check, solve and gui."""
+"""Command line: check, solve, sweep and gui."""
 
 import argparse
 import dataclasses
 import json
 import math
+import queue
+import signal
 import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
 
 from longhaul import outputs
-from longhaul.errors import ConfigError, RouteError
+from longhaul.errors import ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.model import RouteInputs, default_route
 from longhaul.ngspice import CancelToken
 from longhaul.solve import SolveResult, solve
+from longhaul.sweep import PointResult, curve_label, describe, plan_sweep, preview, run_sweep
+from longhaul.sweep_io import PointsCsv, new_sweep_dir, replay_changes, write_sweep_toml
+from longhaul.sweep_plot import write_html, write_pngs
+from longhaul.sweep_spec import load_sweep
 from longhaul.tech import Tech, load_tech
 
 _BOOLS = {"true": True, "false": False, "1": True, "0": False}
@@ -134,6 +140,106 @@ def _solve(args) -> int:
     return 0 if result.status in ("met", "cannot_meet") else 1
 
 
+def _point_line(k: int, total: int, pr: PointResult, x_param: str) -> str:
+    res = pr.result
+    if res is None:
+        outcome = f"failed: {pr.error}"
+    elif res.status == "met":
+        worst = outputs.by_name("delay_worst_s")
+        outcome = (f"met, N={res.n_stages}, worst delay "
+                   f"{outputs.format_output(worst, worst.derive(res))}")
+        if res.simulated == 0:
+            outcome += " (cached)"
+    elif res.status == "cannot_meet":
+        outcome = f"cannot meet, best N={res.best_n}"
+    elif res.status == "failed":
+        outcome = f"failed: {res.error}"
+    else:
+        outcome = "cancelled"
+    return (f"[{k}/{total}] {curve_label(pr.point.curve)} | {x_param}={pr.point.x} | "
+            f"max_tran {pr.point.max_tran_ns:g} ns: {outcome}")
+
+
+def _run_points(tech: Tech, plan, sweep_id: str, csv_out: PointsCsv) -> tuple[list[PointResult], bool]:
+    """Run the plan in a worker thread, printing and saving each point as it arrives.
+    On Ctrl-C cancel and wait for the worker. Returns (points, interrupted)."""
+    cancel = CancelToken()
+    done = object()
+    inbox: queue.Queue = queue.Queue()
+    box: dict = {}
+
+    def work() -> None:
+        try:
+            # `solve` is read here, not bound at import, so tests can patch longhaul.cli.solve.
+            for point in run_sweep(tech, plan, sweep_id, cancel=cancel, solve_fn=solve):
+                inbox.put(point)
+        except BaseException as e:  # re-raised in the main thread
+            box["error"] = e
+        finally:
+            inbox.put(done)
+
+    interrupted = False
+
+    def on_sigint(signum, frame) -> None:
+        # Cancel instead of raising, so Ctrl-C never lands between a point and its CSV row.
+        nonlocal interrupted
+        interrupted = True
+        cancel.cancel()
+
+    previous = signal.signal(signal.SIGINT, on_sigint)
+    try:
+        threading.Thread(target=work, daemon=True).start()
+        points: list[PointResult] = []
+        while (item := inbox.get()) is not done:
+            points.append(item)
+            csv_out.write(item, sweep_id)
+            print(_point_line(len(points), plan.point_count, item, plan.x_param), flush=True)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if "error" in box:
+        raise box["error"]
+    return points, interrupted
+
+
+def _sweep(args) -> int:
+    spec = load_sweep(args.sweep)  # before load_tech: a bad sweep file needs no tools
+    tech = load_tech(args.config)
+    changed = replay_changes(spec, tech)
+    if changed:
+        print(f"warning: settings changed since this sweep was recorded: {', '.join(changed)}",
+              file=sys.stderr)
+        if args.strict:
+            return 2
+    if args.max_points is not None:
+        spec = replace(spec, max_points=args.max_points)
+    plan = plan_sweep(spec, tech.cfg, tech.catalog, tech.stack, tech.th)
+    print("\n".join(describe(plan, preview(tech, plan))))
+    if args.out is not None:
+        directory = args.out
+        if (directory / "points.csv").exists():
+            return _fail(f"{directory} already holds a sweep (points.csv)")
+        directory.mkdir(parents=True, exist_ok=True)
+    else:
+        directory = new_sweep_dir(tech.cache_dir / "sweeps", spec.name)
+    sweep_id = directory.name
+    write_sweep_toml(directory, plan, tech, sweep_id)
+    with PointsCsv(directory / "points.csv") as csv_out:
+        points, interrupted = _run_points(tech, plan, sweep_id, csv_out)
+    write_pngs(directory, plan, points, spec.outputs)
+    if args.html:
+        write_html(directory / "index.html", plan, points, spec.outputs)
+    count = {status: sum(p.status == status for p in points)
+             for status in ("met", "cannot_meet", "failed", "cancelled")}
+    print(f"points: met {count['met']}, cannot meet {count['cannot_meet']}, "
+          f"failed {count['failed']}, cancelled {count['cancelled']}")
+    if interrupted:
+        print(f"cancelled after {len(points) - count['cancelled']} of {plan.point_count} points")
+    print(f"wrote {directory}")
+    if interrupted:
+        return 130
+    return 1 if count["failed"] else 0
+
+
 def _gui(args) -> int:
     # Qt is imported here so check and solve never load it.
     from PyQt6.QtWidgets import QApplication
@@ -158,6 +264,7 @@ def _parser() -> argparse.ArgumentParser:
     for name, handler, help_text in (
         ("check", _check, "validate the config and list the catalog"),
         ("solve", _solve, "find the repeater count for a route"),
+        ("sweep", _sweep, "sweep route parameters and plot the results"),
         ("gui", _gui, "open the GUI"),
     ):
         p = sub.add_parser(name, help=help_text)
@@ -169,6 +276,15 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--max-tran-ns", type=float, default=None,
                            help="maximum stage transition in ns (default: from config)")
             p.add_argument("--json", action="store_true", help="print the full result as JSON")
+        if name == "sweep":
+            p.add_argument("--sweep", type=Path, required=True, help="path to the sweep TOML")
+            p.add_argument("--max-points", type=int, default=None,
+                           help="route budget (overrides the sweep file)")
+            p.add_argument("--out", type=Path, default=None,
+                           help="run directory (default: a new one under the cache)")
+            p.add_argument("--html", action="store_true", help="also write index.html")
+            p.add_argument("--strict", action="store_true",
+                           help="refuse a replay whose settings changed")
     return parser
 
 
@@ -176,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         return args.handler(args)
-    except (ConfigError, RouteError) as e:
+    except (ConfigError, RouteError, PlanError) as e:
         return _fail(str(e))
 
 

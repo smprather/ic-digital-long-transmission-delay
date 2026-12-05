@@ -48,6 +48,9 @@ uv run longhaul solve --config configs/sg13cmos5l_slow.toml --set length_um=3000
 uv run longhaul solve --config configs/sg13cmos5l_slow.toml \
   --set length_um=5000 --set layer=Metal5 --max-tran-ns 0.4 --json
 
+# Sweep route parameters and plot the results
+uv run longhaul sweep --config configs/sg13cmos5l_slow.toml --sweep my-sweep.toml
+
 # Open the GUI
 uv run longhaul gui --config configs/sg13cmos5l_slow.toml
 ```
@@ -207,6 +210,83 @@ step from the fastest stage's estimated transition as
 `clamp(estimate / 20, 1 ps, 10 ps)`, so a short, fast route gets 1–3 ps and a long
 one keeps the 10 ps cap. `[solve] tran_step_scale` multiplies the result after
 the clamp; only the convergence tests change it.
+
+## Sweeps
+
+`longhaul sweep` solves a grid of routes and draws one plot per output.
+
+```
+uv run longhaul sweep --config configs/sg13cmos5l_slow.toml --sweep my-sweep.toml \
+  [--max-points N] [--out DIR] [--html] [--strict]
+```
+
+### Sweep file
+
+```toml
+[sweep]
+name = "drive-vs-length"   # names the run directory
+max_points = 200           # route budget; --max-points overrides it
+x = { param = "length_um", from = 1000.0, to = 20000.0 }
+group_by = [               # one curve per combination
+  { param = "drive", values = [1, 4, 16] },
+  { param = "layer", values = ["Metal3", "TopMetal1"] },
+]
+plane = "one_below"        # ground plane rule, used when layer varies
+over = "top"               # over-layer rule, used when layer varies
+outputs = "all"            # or a list of output names, e.g. ["delay_worst_s", "n_stages"]
+
+[sweep.fixed]              # anything omitted takes the config default
+family = "buf"
+max_tran_ns = 0.5
+```
+
+Any `RouteInputs` field, and `max_tran_ns`, can be the x axis or a group-by
+parameter, but not both. Output names are the field names of `longhaul solve
+--json`, so the CSV columns, the sweep file and the plots share one vocabulary.
+
+When `layer` varies, `ground_plane` and `over_layer` cannot be swept as well:
+they follow the layer through `plane` and `over`. `plane` is `one_below` (the
+highest layer below), `fox`, or a layer name that applies where it is valid.
+`over` is `top`, `none`, `one_above`, or a layer name. A `(vth, family, drive)`
+combination missing from the catalog is skipped and listed under `skipped:`.
+
+### Budget
+
+`max_points` limits the number of distinct routes solved; max-tran values cost
+nothing, because probes are cached per route and stage count. The curve count
+is the product of the group-by value counts (a numeric group-by range takes
+`count` values, default 5). If it exceeds the budget the plan is refused, and
+the message names the two fixes: raise the budget or group by fewer values. A
+numeric x axis gets `min(grid size, max_points // curves)` values spread evenly
+over its range, endpoints included, snapped to the slider grid. A categorical x
+axis is never thinned. Before running, the command prints the plan with the
+number of cached points and an estimated time.
+
+### Exit codes
+
+- 0: every point finished as `met` or `cannot_meet`
+- 1: at least one point failed
+- 2: a sweep file, config or plan error, an `--out` directory that already
+  holds a `points.csv`, or `--strict` refusing a changed replay
+- 130: Ctrl-C; the run is cancelled and the partial results are written
+
+### The run directory
+
+Without `--out` the run goes to `<cache>/sweeps/<timestamp>-<name>/`. The
+directory name is the run's `sweep_id`, which every solve record carries.
+
+- `sweep.toml`: the sweep as run, with a `[provenance]` table (config path,
+  version, setting digests, x values, curves, skipped points)
+- `points.csv`: one row per point, written as each point finishes
+- `<output>.png`: one plot per output
+- `index.html`: all plots on one interactive page (`--html`)
+
+### Replays
+
+A `sweep.toml` from a run directory is itself a sweep file. On a replay the
+recorded setting digests are compared with the current ones; a difference
+prints `warning: settings changed since this sweep was recorded: ...`, and
+`--strict` turns that warning into exit 2. A plot draws at most 32 curves.
 
 ## Cache
 

@@ -39,6 +39,19 @@ def test_points_csv_schema_and_rows(pdk, tmp_path):
     assert rows[0]["end_load"] in ("true", "false") and rows[0]["sweep_id"] == "s1"
 
 
+def test_points_csv_lists_the_probe_keys_of_a_real_solve(pdk, tmp_path):
+    from dataclasses import replace
+
+    from helpers import canned_result
+    pr = three_points(pdk)[0]
+    keys = ({"n": 1, "key": "k1", "cached": True}, {"n": 2, "key": "k2", "cached": False})
+    pr = replace(pr, result=canned_result(pr.route, 0.5, probe_keys=keys))
+    path = tmp_path / "points.csv"
+    with PointsCsv(path) as out:
+        out.write(pr, "s1")
+    assert list(csv.DictReader(path.open()))[0]["probe_keys"] == "k1;k2"
+
+
 def test_sweep_toml_records_provenance_and_round_trips(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     plan = small_plan(pdk)

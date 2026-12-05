@@ -100,7 +100,7 @@ class PointsCsv:
             row.update(best_n=res.best_n, best_worst_tran_s=res.best_worst_tran_s,
                        simulated=res.simulated, cached=res.cached, seconds=res.seconds,
                        error=res.error or point.error,
-                       probe_keys=";".join(res.probe_keys))
+                       probe_keys=";".join(k["key"] for k in res.probe_keys))
         self._writer.writerow(_cell(row.get(c)) for c in CSV_COLUMNS)
         self._file.flush()
 
