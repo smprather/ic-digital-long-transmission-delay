@@ -99,12 +99,13 @@ def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float) -> tuple[Solv
 def _print_summary(result: SolveResult) -> None:
     print(f"status: {result.status}")
     if result.status == "met":
-        for group in ("timing", "repeaters", "energy"):
+        for group in ("timing", "repeaters", "energy", "polarity"):
+            shown = [o for o in outputs.in_group(group) if outputs.shown(o, result)]
+            if not shown:
+                continue
             print(f"{group}:")
-            for output in outputs.in_group(group):
-                value = output.derive(result)
-                if value is not None:
-                    print(f"  {output.label}: {outputs.format_output(output, value)}")
+            for output in shown:
+                print(f"  {output.label}: {outputs.format_output(output, output.derive(result))}")
         print(f"simulated: {result.simulated}, cached: {result.cached}, seconds: {result.seconds:.4g}")
     elif result.status == "cannot_meet":
         print(f"best: {result.best_n} stages, worst transition {result.best_worst_tran_s * 1e9:.4g} ns")

@@ -94,25 +94,30 @@ def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s:
         # skipped between windows.
         window = [k for k in range(n, min(n + 2 * batch, tech.cfg.max_stages + 1))
                   if k % 2 == 0]
-        counts = window
-        if not counts:
+        if not window:
             break
         if cancel is not None and cancel.cancelled:
-            return None
-        say(f"probing even N={counts[0]}..{counts[-1]}")
-        with ThreadPoolExecutor(len(counts)) as pool:
-            futures = [(k, pool.submit(simulate_fn, tech, route, k, cancel)) for k in counts]
-        for k, future in futures:
-            try:
-                probe = future.result()
-            except SimulationFailed:
-                continue
-            done[k] = probe
-            say(f"N={k}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
-        for k in counts:
+            raise Cancelled("cancelled")
+        # A count the base scan already probed (and failed) is reused, not re-run.
+        counts = [k for k in window if k not in done]
+        if counts:
+            say(f"probing even N={counts[0]}..{counts[-1]}")
+            with ThreadPoolExecutor(len(counts)) as pool:
+                futures = [(k, pool.submit(simulate_fn, tech, route, k, cancel))
+                           for k in counts]
+            for k, future in futures:
+                try:
+                    probe = future.result()
+                except Cancelled:
+                    raise
+                except SimulationFailed:
+                    continue
+                done[k] = probe
+                say(f"N={k}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
+        for k in window:
             if k in done and done[k].worst_tran_s() <= max_tran_s:
                 return done[k]
-        n = counts[-1] + 2
+        n = window[-1] + 2
     return None
 
 
@@ -140,6 +145,8 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
         end = end_spec(cfg, tech.catalog, route, "restorer")
         try:
             restorer_probe = simulate_fn(tech, route, n, cancel, end=end)
+        except Cancelled:
+            raise
         except SimulationFailed as e:
             warnings.append(f"[polarity] the restorer probe at N={n} failed: {e}")
             restorer_probe = None
@@ -240,17 +247,28 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     extra_probes: list[ProbeResult] = []
     polarity_fix = polarity_even = polarity_restorer = None
     if chosen is not None and cell.inverting and chosen.n_stages % 2 == 1:
-        (polarity_fix, chosen, polarity_even, polarity_restorer, warnings,
-         extra_probes) = _fix_polarity(
-            tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done)
+        interrupted = False
+        try:
+            (polarity_fix, chosen, polarity_even, polarity_restorer, warnings,
+             extra_probes) = _fix_polarity(
+                tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done)
+        except Cancelled:
+            interrupted = True
+        # A cancel can also land while a cached candidate returns normally, so
+        # re-check the token: half a polarity phase is not a "met" result.
+        if interrupted or (cancel is not None and cancel.cancelled):
+            status, chosen = "cancelled", None
+            polarity_fix = polarity_even = polarity_restorer = None
+            warnings, extra_probes = [], []
 
     cell_count = cell_area = None
     if chosen is not None:
         restorer = tech.catalog.get(route.vth, tech.cfg.restore_family,
                                     tech.cfg.restore_drive) if polarity_fix == "restorer" else None
         cell_count = chosen.n_stages + (1 if restorer is not None else 0)
-        cell_area = ((chosen.n_stages + (1 if restorer is not None else 0))
-                     * cell.width_um * cell.height_um)
+        cell_area = chosen.n_stages * cell.width_um * cell.height_um
+        if restorer is not None:
+            cell_area += restorer.width_um * restorer.height_um
 
     facts = None
     if chosen is not None:

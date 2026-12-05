@@ -51,3 +51,38 @@ def tech(tmp_path_factory):
     from longhaul.tech import load_tech
 
     return load_tech(CONFIG, cache_dir=tmp_path_factory.mktemp("cache"))
+
+
+@pytest.fixture
+def result():
+    """A met buffer SolveResult built by hand, for tests that need no tools."""
+    from longhaul.model import RouteFacts, RouteInputs
+    from longhaul.probe import ProbeResult
+    from longhaul.solve import SolveResult
+
+    probe = ProbeResult(
+        key="k", n_stages=3, stage_length_um=1000.0,
+        delay_rise_s=3.0e-10, delay_fall_s=3.4e-10,
+        tran_rise_s=(1.0e-11, 1.2e-11, 1.5e-11), tran_fall_s=(1.1e-11, 1.3e-11, 1.4e-11),
+        run_dir=Path("/tmp"), seconds=1.0, ngspice_runs=2, cached=False,
+        end_kind="end_load", end_cell="sg13cmos5l_buf_4", end_fanout=1,
+        energy_rise_j=2.0e-14, energy_fall_j=1.8e-14,
+        i_init_rise_a=1.0e-6, i_init_fall_a=3.0e-6,
+        t_settle_rise_s=4.0e-10, t_settle_fall_s=4.2e-10, tran_step_ps=10e-12)
+    route = RouteInputs(
+        vth="std", family="buf", drive=4, length_um=3000.0, layer="Metal4",
+        ground_plane="Metal3", over_layer="TopMetal1", width_factor=1.0,
+        spacing_factor=1.0, cap_multiplier=1.1, via_cuts=1, supply_pin_ohms=50.0,
+        end_load=True)
+    facts = RouteFacts(
+        vdd=1.08, r_ohm_per_um=0.69, c_f_per_um=5.94e-16,
+        c_ground_f_per_um=3.0e-16, c_couple_f_per_um=2.94e-16,
+        r_total_ohm=2070.0, c_total_f=1.782e-12, c_sw_f=1.9e-12,
+        drive_ohms=1093.0, via_up_ohm=60.0, via_down_end_ohm=60.0,
+        end_input_cap_f=5.0e-15, cell_name="sg13cmos5l_buf_4",
+        cell_width_um=3.84, cell_height_um=3.5, restorer_cell=None)
+    return SolveResult(
+        route=route, max_tran_s=0.5e-9, status="met", n_stages=3, probe=probe,
+        best_n=3, best_worst_tran_s=1.5e-11, probe_keys=(), simulated=1, cached=0,
+        ngspice_runs=2, seconds=1.0, cell_count=3, cell_area_um2=40.32, error=None,
+        facts=facts)

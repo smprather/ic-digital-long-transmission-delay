@@ -1,14 +1,10 @@
 """The output registry: names, derivations and SI formatting."""
 
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
 from longhaul import outputs
-from longhaul.model import RouteFacts, RouteInputs
-from longhaul.probe import ProbeResult
-from longhaul.solve import SolveResult
 
 SWEEP_NAMES = {
     "delay_rise_s", "delay_fall_s", "delay_worst_s", "delay_per_um_s",
@@ -33,35 +29,6 @@ def exact(value):
     """
     return pytest.approx(value, rel=1e-9, abs=0.0)
 
-
-@pytest.fixture
-def result():
-    probe = ProbeResult(
-        key="k", n_stages=3, stage_length_um=1000.0,
-        delay_rise_s=3.0e-10, delay_fall_s=3.4e-10,
-        tran_rise_s=(1.0e-11, 1.2e-11, 1.5e-11), tran_fall_s=(1.1e-11, 1.3e-11, 1.4e-11),
-        run_dir=Path("/tmp"), seconds=1.0, ngspice_runs=2, cached=False,
-        end_kind="end_load", end_cell="sg13cmos5l_buf_4", end_fanout=1,
-        energy_rise_j=2.0e-14, energy_fall_j=1.8e-14,
-        i_init_rise_a=1.0e-6, i_init_fall_a=3.0e-6,
-        t_settle_rise_s=4.0e-10, t_settle_fall_s=4.2e-10, tran_step_ps=10e-12)
-    route = RouteInputs(
-        vth="std", family="buf", drive=4, length_um=3000.0, layer="Metal4",
-        ground_plane="Metal3", over_layer="TopMetal1", width_factor=1.0,
-        spacing_factor=1.0, cap_multiplier=1.1, via_cuts=1, supply_pin_ohms=50.0,
-        end_load=True)
-    facts = RouteFacts(
-        vdd=1.08, r_ohm_per_um=0.69, c_f_per_um=5.94e-16,
-        c_ground_f_per_um=3.0e-16, c_couple_f_per_um=2.94e-16,
-        r_total_ohm=2070.0, c_total_f=1.782e-12, c_sw_f=1.9e-12,
-        drive_ohms=1093.0, via_up_ohm=60.0, via_down_end_ohm=60.0,
-        end_input_cap_f=5.0e-15, cell_name="sg13cmos5l_buf_4",
-        cell_width_um=3.84, cell_height_um=3.5, restorer_cell=None)
-    return SolveResult(
-        route=route, max_tran_s=0.5e-9, status="met", n_stages=3, probe=probe,
-        best_n=3, best_worst_tran_s=1.5e-11, probe_keys=(), simulated=1, cached=0,
-        ngspice_runs=2, seconds=1.0, cell_count=3, cell_area_um2=40.32, error=None,
-        facts=facts)
 
 
 def test_plottable_names_match_the_sweep_design():
@@ -112,8 +79,12 @@ def test_wire_values_come_from_the_facts(result):
 
 
 def test_polarity_outputs(result):
-    assert outputs.values(result)["polarity_fix"] == "none"
+    # No fix was needed (a buffer, or an even N): null, so a reader can tell it
+    # apart from "none", an odd N that no fix could restore.
+    assert outputs.values(result)["polarity_fix"] is None
     assert outputs.values(result)["polarity_alt_delay_s"] is None
+    unfixed = replace(result, polarity_fix="none")
+    assert outputs.values(unfixed)["polarity_fix"] == "none"
     fixed = replace(result, polarity_fix="even", polarity_delay_restorer_s=2.7e-10)
     assert outputs.values(fixed)["polarity_fix"] == "even"
     assert outputs.values(fixed)["polarity_alt_delay_s"] == exact(2.7e-10)
@@ -151,3 +122,24 @@ def test_format_output_display_and_template():
     assert outputs.format_output(outputs.by_name("polarity_fix"), "restorer") == "restorer"
     assert outputs.format_output(outputs.by_name("cells"), 12.0) == "12"
     assert outputs.format_output(outputs.by_name("delay_rise_s"), None) == outputs.EM_DASH
+
+
+@pytest.mark.parametrize("value,unit,text", [
+    (float("nan"), "s", "nan s"),
+    (float("inf"), "J", "inf J"),
+    (float("-inf"), "W", "-inf W"),
+])
+def test_format_si_renders_non_finite_values(value, unit, text):
+    assert outputs.format_si(value, unit) == text
+
+
+def test_a_squared_unit_takes_no_prefix():
+    # A prefix scales the metre before squaring, so 40.32 um2 is not "40.3 pm2".
+    assert outputs.format_si(40.32, "um2") == "40.3 um2"
+
+
+def test_a_zero_delay_gives_no_velocity_rather_than_raising(result):
+    probe = replace(result.probe, delay_rise_s=0.0, delay_fall_s=0.0)
+    values = outputs.values(replace(result, probe=probe))
+    assert values["velocity_m_per_s"] is None
+    assert values["delay_per_um_s"] == 0.0

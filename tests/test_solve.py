@@ -72,8 +72,9 @@ def test_to_json_carries_every_registry_name(tmp_tech, route):
     # No absolute floor: the default abs=1e-12 would pass a nanosecond value
     # that is wrong by a factor of two.
     assert doc["delay_worst_s"] == pytest.approx(1e-9, rel=1e-9, abs=0.0)
+    assert doc["delay_worst_s"] == exact(max(r.probe.delay_rise_s, r.probe.delay_fall_s))
     assert doc["repeaters"] == 0
-    assert doc["polarity_fix"] == "none"
+    assert doc["polarity_fix"] is None  # a buffer needs no fix
     json.dumps(doc)
 
 
@@ -129,7 +130,7 @@ def test_whole_batch_evaluated(tmp_tech, route):
 def test_cannot_meet_after_all_counts(tmp_tech, route):
     curve = {n: 30 - n for n in range(1, 9)}
     r = solve(tmp_tech, route, 0.010, simulate_fn=fake(curve))
-    assert (r.status, r.best_n, r.best_worst_tran_s) == ("cannot_meet", 8, pytest.approx(22e-12))
+    assert (r.status, r.best_n, r.best_worst_tran_s) == ("cannot_meet", 8, pytest.approx(22e-12, rel=1e-9, abs=0.0))
     assert len(r.probe_keys) == 8
     assert r.cell_count is None and r.n_stages is None
 
@@ -354,9 +355,14 @@ def test_the_even_candidate_reuses_a_probe_from_the_batch(tmp_tech, inv_route):
 
 
 def test_the_even_scan_continues_past_a_failing_n_plus_one(tmp_tech, inv_route):
-    sim = fake_polarity({3: 18, 4: 30, 5: 25, 6: 17, 7: 30, 8: 30}, restorer={3: 25})
+    seen = []
+    sim = fake_polarity({3: 18, 4: 30, 5: 25, 6: 17, 7: 30, 8: 30}, restorer={3: 25},
+                        seen=seen)
     r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
     assert (r.n_stages, r.polarity_fix) == (6, "even")
+    # N=4 failed in the base batch; the even scan reuses it rather than probing again.
+    base = [n for n, kind in seen if kind == "base"]
+    assert len(base) == len(set(base))
 
 
 def test_a_restorer_over_the_limit_is_discarded_with_a_warning(tmp_tech, inv_route):
@@ -411,11 +417,51 @@ def test_solving_reports_route_facts(tmp_tech, inv_route):
     assert r.facts is not None and r.facts.vdd == exact(1.08)
 
 
-def test_to_json_carries_every_registry_name(tmp_tech, route):
-    # A buffer route never needs a polarity fix, so the fix reads "none".
-    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 30}))
-    doc = r.to_json()
-    assert set(outputs.names()) <= set(doc)
-    assert doc["polarity_fix"] == "none"
-    assert doc["delay_worst_s"] == exact(max(r.probe.delay_rise_s, r.probe.delay_fall_s))
-    json.dumps(doc)
+@pytest.mark.parametrize("policy", ["even", "restorer"])
+def test_a_cancel_during_the_polarity_phase_gives_cancelled(tmp_tech, inv_route, policy):
+    # Cancelled is a SimulationFailed. The polarity phase must not swallow it as
+    # an ordinary failed candidate and report "met" with false warnings.
+    token = CancelToken()
+    inner = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15})
+
+    def sim(tech, route, n, cancel=None, end=None, netlists=None):
+        if n >= 4 or (end is not None and end.kind == "restorer"):
+            token.cancel()
+            raise Cancelled("cancelled")
+        return inner(tech, route, n, cancel, end=end)
+
+    tech = replace_tech(tmp_tech, polarity_policy=policy)
+    tech.workers = 2  # batches of one, so N=4 is never in the base scan
+    r = solve(tech, inv_route, 0.020, cancel=token, simulate_fn=sim)
+    assert r.status == "cancelled"
+    assert (r.n_stages, r.probe, r.warnings) == (None, None, ())
+
+
+def test_a_cancel_seen_only_after_a_cached_candidate_still_gives_cancelled(tmp_tech, inv_route):
+    # A cache hit returns normally even after a cancel, so solve re-checks the token.
+    token = CancelToken()
+    inner = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15})
+
+    def sim(tech, route, n, cancel=None, end=None, netlists=None):
+        if end is not None and end.kind == "restorer":
+            token.cancel()
+        return inner(tech, route, n, cancel, end=end)
+
+    tech = replace_tech(tmp_tech, polarity_policy="restorer")
+    r = solve(tech, inv_route, 0.020, cancel=token, simulate_fn=sim)
+    assert (r.status, r.n_stages) == ("cancelled", None)
+
+
+def test_the_restorer_is_billed_at_its_own_area(tmp_tech, inv_route):
+    sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15},
+                        wave={(3, "restorer"): (3e-10, 3.2e-10),
+                              (4, "base"): (4e-10, 4.1e-10)})
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    assert r.polarity_fix == "restorer"
+    cat = tmp_tech.catalog
+    route_cell = cat.get(inv_route.vth, inv_route.family, inv_route.drive)
+    restorer = cat.get(inv_route.vth, tmp_tech.cfg.restore_family, tmp_tech.cfg.restore_drive)
+    assert restorer.width_um != route_cell.width_um  # inv_2 against inv_4
+    expected = (3 * route_cell.width_um * route_cell.height_um
+                + restorer.width_um * restorer.height_um)
+    assert r.cell_area_um2 == pytest.approx(expected, rel=1e-9, abs=0.0)

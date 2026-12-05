@@ -205,6 +205,10 @@ def _step_policy(root: dict, dotted: str) -> tuple[float | None, bool]:
     table = root
     for i, name in enumerate(parents):
         table = _get(table, name, ".".join(parents[:i]))
+    if key not in table and f"{key}_ps" in table:
+        raise ConfigError(
+            f'{dotted}_ps was renamed {dotted} in 0.3.0: set {dotted} = "auto" (the '
+            f"step follows the route) or a number of picoseconds")
     value = _get(table, key, ".".join(parents))
     if isinstance(value, str):
         if value != "auto":

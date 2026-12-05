@@ -211,8 +211,9 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
                           cap_fn, end_cell=end_cell)
 
     tech.wire = wire
-    # The schematic library is the configured source in every fake; no LPE work.
-    tech.cell_netlists = lambda cells: {c.name: tech.cfg.netlists[0] for c in cells}
+    # The schematic library is the configured source in every fake, so, like the
+    # real Tech, no cell maps to a generated file and decks include it whole.
+    tech.cell_netlists = lambda cells: {}
     tech.cells_for = lambda route, end: tuple(
         c for c in (tech.catalog.get(route.vth, route.family, route.drive), end.cell)
         if c is not None)

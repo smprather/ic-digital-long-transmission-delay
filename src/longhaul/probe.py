@@ -33,7 +33,7 @@ class ProbeResult:
     stage_length_um: float
     delay_rise_s: float  # rising-input deck
     delay_fall_s: float  # falling-input deck
-    tran_rise_s: tuple[float, ...]  # stage-end transitions, rising-input deck
+    tran_rise_s: tuple[float, ...]  # stage-end transitions (+ the restorer's), rising-input deck
     tran_fall_s: tuple[float, ...]
     run_dir: Path
     seconds: float
@@ -129,6 +129,14 @@ def _wave_rows(path: Path) -> list[tuple[float, str, str]] | None:
     return rows or None
 
 
+def _numeric(line: str) -> bool:
+    try:
+        [float(x) for x in line.split()]
+    except ValueError:
+        return False
+    return True
+
+
 def _decimate_waveforms(staging: Path) -> None:
     """Replace each full waveform with at most MAX_WAVE_POINTS samples.
 
@@ -145,7 +153,10 @@ def _decimate_waveforms(staging: Path) -> None:
         if len(rows) > MAX_WAVE_POINTS:
             step = (len(rows) - 1) / (MAX_WAVE_POINTS - 1)
             rows = [rows[round(i * step)] for i in range(MAX_WAVE_POINTS)]
-        head = [line for line in full.read_text().splitlines() if len(line.split()) != 3]
+        # Every line that is not a sample, wr_vecnames' header included (which,
+        # like a sample, has three tokens).
+        head = [line for line in full.read_text().splitlines()
+                if line.strip() and not _numeric(line)]
         body = [f"{t:.6e} {a} {b}" for t, a, b in rows]
         (staging / f"{edge}_wave.dat").write_text("\n".join(head + body) + "\n")
         full.unlink()
@@ -205,7 +216,10 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     (rise_deck, rise), (fall_deck, fall) = outcomes["rise"], outcomes["fall"]
 
     def trans(deck, out):
-        return tuple(out.values[f"tr_{k}"] / deck.derate for k in range(1, n_stages + 1))
+        # Every transition the deck measured: the N stage ends, plus tr_{N+1} at
+        # the restorer's output when there is one, so worst_tran_s() sees it.
+        return tuple(out.values[name] / deck.derate
+                     for name in deck.names if name.startswith("tr_"))
 
     vdd = tech.pvt.voltage
     edge_energy = {}

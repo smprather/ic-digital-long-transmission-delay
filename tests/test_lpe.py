@@ -138,3 +138,27 @@ def test_timeout_is_a_config_error(tmp_path):
     with pytest.raises(ConfigError, match="timed out"):
         extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
                          PORTS, timeout_s=0.001)
+
+
+def test_a_failed_extraction_keeps_its_log_beside_the_cache(tmp_path, monkeypatch):
+    # The error names the log, so the log must outlive Magic's scratch directory.
+    gds = tmp_path / "cells.gds"
+    gds.write_bytes(b"not really gds")
+    rc = tmp_path / "magicrc"
+    rc.write_text("# rc\n")
+
+    class FailedMagic:
+        pid, returncode = 0, 1
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def communicate(self, timeout=None):
+            return "magic stdout", "magic: cell not found"
+
+    monkeypatch.setattr(lpe.subprocess, "Popen", FailedMagic)
+    with pytest.raises(ConfigError, match="failed") as info:
+        extract_cell_lpe("sg13cmos5l_buf_4", gds, rc, tmp_path / "cache", "magic-test", PORTS)
+    log = Path(str(info.value).rsplit("log ", 1)[1])
+    assert log.parent == tmp_path / "cache" / "lpe"
+    assert "magic: cell not found" in log.read_text()

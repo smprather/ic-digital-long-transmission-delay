@@ -19,8 +19,9 @@ from longhaul.probe import ProbeResult, simulate
 def _values(deck):
     base = 1e-9 if deck.edge == "rise" else 2e-9
     vals = {"delay": base}
-    for k in range(1, deck.n_stages + 1):
-        vals[f"tr_{k}"] = base * k * deck.derate
+    # Every transition the deck measures, including tr_{N+1} at a restorer.
+    for k, name in enumerate((n for n in deck.names if n.startswith("tr_")), start=1):
+        vals[name] = base * k * deck.derate
     # The energy measurements the deck now requires. rise and fall differ so a
     # test can tell the two decks' i_init apart.
     vals["t_settle"] = 4e-10 if deck.edge == "rise" else 4.2e-10
@@ -305,8 +306,10 @@ def test_waveforms_are_decimated_and_the_full_file_removed(pdk, tmp_path, monkey
     monkeypatch.setattr(probe, "run_with_retry", good_runner())
     p = simulate(tech, route(pdk), 1)
     for edge in ("rise", "fall"):
-        rows = [line for line in (p.run_dir / f"{edge}_wave.dat").read_text().splitlines()
-                if len(line.split()) == 3]
+        lines = (p.run_dir / f"{edge}_wave.dat").read_text().splitlines()
+        # wr_vecnames' header has three tokens too; it survives as the first line.
+        assert lines[0] == "time v(in) v(x)"
+        rows = lines[1:]
         assert len(rows) == probe.MAX_WAVE_POINTS
         assert not (p.run_dir / f"{edge}_wave_full.dat").exists()
     # The first and last samples survive the decimation.
@@ -326,9 +329,8 @@ def test_short_waveforms_are_kept_whole(pdk, tmp_path, monkeypatch):
 
     monkeypatch.setattr(probe, "run_with_retry", short)
     p = simulate(tech, route(pdk), 1)
-    rows = [line for line in (p.run_dir / "rise_wave.dat").read_text().splitlines()
-            if len(line.split()) == 3]
-    assert len(rows) == 3
+    lines = (p.run_dir / "rise_wave.dat").read_text().splitlines()
+    assert lines == ["time v(in) v(x)"] + [f"{i:.6e} 0.0 0.0" for i in range(3)]
 
 
 def test_a_missing_waveform_is_not_a_failure(pdk, tmp_path, monkeypatch):
@@ -364,3 +366,23 @@ def test_probe_publishes_energy_and_decimated_waveforms(tech):
         assert 2 <= len(rows) <= probe.MAX_WAVE_POINTS
     again = simulate(tech, r, 2)
     assert again.cached and again.energy_rise_j == p.energy_rise_j
+
+
+def test_the_restorer_output_transition_reaches_the_probe(pdk, tmp_path, monkeypatch):
+    # A restorer deck measures one transition more than the route has stages:
+    # tr_{N+1} at the restorer's output. The polarity check reads it through
+    # worst_tran_s(), so the probe must keep it.
+    tech = fake_tech(pdk, tmp_path)
+    base = good_runner()
+
+    def slow_restorer(make_deck, workdir, cancel, retries=3):
+        deck, out = base(make_deck, workdir, cancel, retries)
+        assert f"tr_{deck.n_stages + 1}" in deck.names
+        values = dict(out.values, **{f"tr_{deck.n_stages + 1}": 50e-9 * deck.derate})
+        return deck, replace(out, values=values)
+
+    monkeypatch.setattr(probe, "run_with_retry", slow_restorer)
+    r = route(pdk, family="inv")
+    p = simulate(tech, r, 3, end=end_spec(pdk.cfg, pdk.catalog, r, "restorer"))
+    assert len(p.tran_rise_s) == len(p.tran_fall_s) == 4
+    assert p.worst_tran_s() == pytest.approx(50e-9, rel=1e-9, abs=0.0)

@@ -56,15 +56,17 @@ class Tech:
         return tuple(cells)
 
     def cell_netlists(self, cells: Iterable[Cell]) -> dict[str, Path]:
-        """The netlist file each cell's `.subckt` comes from, for the deck's includes.
+        """The generated netlist file each cell's `.subckt` comes from, for the deck's includes.
 
-        The schematic library backs every cell under `netlist_source = "schematic"`.
-        Under "lpe", each cell is extracted (and reduced) on demand and cached; the
-        work is memoised per cell name, so a solve touches Magic once per cell.
+        Under `netlist_source = "schematic"` nothing is generated, so the mapping is
+        empty and the deck includes every `[spice] netlists` file: a cell's subckt
+        may live in any of them, or instantiate one from another. Under "lpe", each
+        cell is extracted (and reduced) on demand and cached; the work is memoised
+        per cell name, so a solve touches Magic once per cell.
         """
-        names = list(dict.fromkeys(cell.name for cell in cells))
         if self.cfg.netlist_source == "schematic":
-            return {name: self.cfg.netlists[0] for name in names}
+            return {}
+        names = list(dict.fromkeys(cell.name for cell in cells))
         out = {}
         for name in names:
             if name not in self._netlists:
@@ -115,11 +117,17 @@ def _check_end_load(cfg: Config, catalog: Catalog) -> None:
 def _check_restorer(cfg: Config, catalog: Catalog) -> None:
     for vth in catalog.vths():
         try:
-            catalog.get(vth, cfg.restore_family, cfg.restore_drive)
+            restorer = catalog.get(vth, cfg.restore_family, cfg.restore_drive)
         except ConfigError:
             raise ConfigError(
                 f"[polarity] restorer cell {cfg.restore_family}_{cfg.restore_drive} "
                 f"missing for vth {vth}") from None
+        # The deck measures the restorer as one more inversion; a buffer would
+        # leave the signal inverted and the edges measured the wrong way round.
+        if not restorer.inverting:
+            raise ConfigError(
+                f"[polarity] restore_family = {cfg.restore_family!r} does not invert "
+                f"({restorer.name}); the restorer must be an inverting cell")
 
 
 def _check_lpe(cfg: Config) -> None:

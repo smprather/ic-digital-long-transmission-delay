@@ -30,8 +30,7 @@ _CANONICAL = {
     "A": ("A", 1.0),
     "ohm": ("ohm", 1.0),
     "um": ("m", 1e-6),
-    "um2": ("m2", 1e-12),
-}
+}  # No squared units: a prefix scales the metre before squaring (um2 is not 1e-6 m2).
 
 SIG_DIGITS = 3
 
@@ -120,7 +119,9 @@ def _area_per_mm(result: "SolveResult") -> float | None:
 
 
 def _polarity_fix(result: "SolveResult") -> str | None:
-    return None if result.probe is None else (result.polarity_fix or "none")
+    """None when no fix applied (a buffer, or an even N); "none" when an odd N
+    inverts and no fix was usable; otherwise "even" or "restorer"."""
+    return None if result.probe is None else result.polarity_fix
 
 
 def _polarity_alt(result: "SolveResult") -> float | None:
@@ -150,7 +151,7 @@ REGISTRY: tuple[Output, ...] = (
            lambda r: None if _delay_worst(r) is None else _delay_worst(r) / r.route.length_um,
            display=("ps/um", 1e12)),
     Output("velocity_m_per_s", "Signal velocity", "m/s", "timing",
-           lambda r: None if _delay_worst(r) is None
+           lambda r: None if not _delay_worst(r)  # no delay, or zero: no velocity
            else r.route.length_um * 1e-6 / _delay_worst(r),
            display=("mm/ns", 1e-6)),
     Output("worst_tran_s", "Worst transition", "s", "timing", _worst_tran),
@@ -228,6 +229,18 @@ def in_group(group: str) -> tuple[Output, ...]:
     return tuple(o for o in REGISTRY if o.group == group)
 
 
+def shown(output: Output, result: "SolveResult") -> bool:
+    """Whether the results panel and the CLI summary list `output` for `result`.
+
+    An entry with no value is left out. The polarity group is the exception: it
+    appears exactly when the solve applied, or tried to apply, a polarity fix,
+    so a buffer route and an inverter whose smallest N was already even omit it.
+    """
+    if output.group == "polarity":
+        return result.polarity_fix is not None
+    return output.derive(result) is not None
+
+
 def values(result: "SolveResult") -> dict[str, Any]:
     """Every registry name mapped to its value for `result`."""
     return {o.name: o.derive(result) for o in REGISTRY}
@@ -235,6 +248,8 @@ def values(result: "SolveResult") -> dict[str, Any]:
 
 def _render(mantissa: float, sig: int = SIG_DIGITS) -> str:
     """`mantissa` at `sig` significant digits, trailing zeros kept."""
+    if not math.isfinite(mantissa):
+        return f"{mantissa}"
     rounded = float(f"{mantissa:.{sig}g}")
     if rounded == 0:
         return "0"
@@ -254,6 +269,8 @@ def format_si(value: float | None, unit: str) -> str:
         return EM_DASH
     if value == 0:
         return f"0 {unit}"
+    if not math.isfinite(value):
+        return f"{value} {unit}"
     leading, _, suffix = unit.partition("/")
     suffix = f"/{suffix}" if suffix else ""
     canonical = _CANONICAL.get(leading)

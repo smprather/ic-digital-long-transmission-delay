@@ -187,10 +187,15 @@ def test_cancel_still_kills_a_live_process(monkeypatch):
     monkeypatch.setattr(ngspice.os, "killpg", lambda pid, sig: killed.append(pid))
     token = CancelToken()
     proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
-    token.track(proc)
-    token.cancel()
-    proc.wait()
-    assert killed == [proc.pid]
+    try:
+        token.track(proc)
+        token.cancel()
+        assert killed == [proc.pid]
+    finally:
+        # killpg is stubbed, so the sleep is still running: end it here rather
+        # than wait out its 30 s.
+        proc.kill()
+        proc.wait()
 
 
 def _alive(pid: int) -> bool:

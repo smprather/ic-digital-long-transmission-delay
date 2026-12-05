@@ -1,10 +1,11 @@
 import json
+from dataclasses import replace
 
 import pytest
 
 from conftest import CONFIG
 from longhaul import outputs
-from longhaul.cli import main
+from longhaul.cli import _print_summary, main
 
 
 @pytest.mark.slow
@@ -58,3 +59,14 @@ def test_json_carries_every_registry_name(capsys):
     assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert set(outputs.names()) <= set(doc)
+
+
+def test_summary_shows_the_polarity_fix_only_when_one_was_applied(result, capsys):
+    # A buffer route, and an inverter whose smallest N was already even, carry no fix.
+    _print_summary(result)
+    assert "olarity" not in capsys.readouterr().out
+    fixed = replace(result, polarity_fix="even", polarity_delay_even_s=3.4e-10,
+                    polarity_delay_restorer_s=3.6e-10)
+    _print_summary(fixed)
+    out = capsys.readouterr().out
+    assert "\npolarity:\n  Polarity fix: even\n  Alternative fix delay: 360 ps\n" in out

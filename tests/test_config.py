@@ -79,12 +79,15 @@ def test_old_tran_step_key_is_gone(tmp_path):
     assert 'tran_step = "auto"' not in text
     bad = tmp_path / "bad.toml"
     bad.write_text(text)
-    with pytest.raises(ConfigError, match=r"solve\.tran_step"):
+    # A 0.2.0 config gets told what the key became, not only that it is missing.
+    with pytest.raises(ConfigError, match=r"solve\.tran_step_ps was renamed solve\.tran_step"):
         load_config(bad)
 
 
-def test_version_is_0_3_0():
-    assert longhaul.__version__ == "0.3.0"
+def test_version_is_0_3_1():
+    # 0.3.1: a restorer probe now carries the restorer's own output transition,
+    # so the version (part of every probe key) moves and older probes miss.
+    assert longhaul.__version__ == "0.3.1"
 
 
 def test_missing_key_names_it(tmp_path):

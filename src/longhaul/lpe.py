@@ -114,14 +114,18 @@ def _script(gds: Path, cell: str, out: Path) -> str:
     ]) + "\n"
 
 
-def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float) -> str:
-    """Run the LPE flow, returning the raw netlist text."""
+def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float, log: Path) -> str:
+    """Run the LPE flow, returning the raw netlist text.
+
+    Magic's output goes to `log`, next to the cached netlist, so the log an
+    error names still exists after the scratch directory is removed.
+    """
+    log.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="longhaul-lpe-"))
     try:
         out = work / f"{cell}.spice"
         script = work / "lpe.tcl"
         script.write_text(_script(gds, cell, out))
-        log = work / "magic.log"
         # Its own session, so a timeout can kill whatever the magic wrapper started.
         proc = subprocess.Popen(
             ["magic", "-dnull", "-noconsole", "-rcfile", str(magicrc), str(script)],
@@ -187,7 +191,8 @@ def extract_cell_lpe(cell: str, gds: Path, magicrc: Path, cache_dir: Path, magic
     if cached is not None:
         return netlist
 
-    raw = _run_magic(gds, cell, Path(magicrc).expanduser(), timeout_s)
+    raw = _run_magic(gds, cell, Path(magicrc).expanduser(), timeout_s,
+                     cache_dir / "lpe" / f"{key}.log")
     text = reorder_subckt_ports(raw, cell, ports)
     resistors, capacitors, devices = count_elements(text)
     _atomic_write(netlist, text)
