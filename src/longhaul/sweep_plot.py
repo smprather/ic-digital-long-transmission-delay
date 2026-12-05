@@ -1,0 +1,236 @@
+"""Draw a sweep: one plot per output, as matplotlib PNGs and one plotly HTML page.
+
+The PNGs use the object-oriented matplotlib API (a Figure with an Agg canvas),
+never pyplot, so importing this module leaves the global backend alone.
+"""
+
+import math
+from collections.abc import Sequence
+from pathlib import Path
+
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
+from matplotlib.transforms import blended_transform_factory
+
+from longhaul import outputs
+from longhaul.sweep import PointResult, SweepPlan, curve_label
+from longhaul.sweep_spec import NUMERIC
+
+PALETTE_LIGHT = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17",
+                 "#6a4ce2", "#ec4647")
+PALETTE_DARK = ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23",
+                "#9887ef", "#eb6263")
+DASHES = ("-", "--", ":", "-.")
+FAILED_COLOR = "#dc3c3d"
+SURFACE = {False: "#ffffff", True: "#191919"}
+INK = {False: "#666666", True: "#9c9c9c"}
+GRID = {False: "#e7e7e7", True: "#303030"}
+
+_FIX_MARKER = {"none": "o", "even": "s", "restorer": "^"}
+_PLOTLY_DASH = {"-": "solid", "--": "dash", ":": "dot", "-.": "dashdot"}
+_X_LABELS = {"length_um": "Length (mm)", "max_tran_ns": "Max transition (ns)",
+             "supply_pin_ohms": "Supply R (ohm)"}
+_LINE_WIDTH = 1.5
+_MARKER_SIZE = 6
+
+
+def curve_style(index: int, dark: bool = False) -> tuple[str, str]:
+    """(colour, dash) of the index-th curve: the palette round, then the next dash."""
+    palette = PALETTE_DARK if dark else PALETTE_LIGHT
+    return palette[index % len(palette)], DASHES[index // len(palette)]
+
+
+def x_position(plan: SweepPlan, x) -> float:
+    """Where `x` sits on the axis: its value (lengths in mm), or its index when categorical."""
+    if plan.x_param not in NUMERIC:
+        return float(plan.x_values.index(x))
+    return float(x) / 1000.0 if plan.x_param == "length_um" else float(x)
+
+
+def x_axis_label(param: str) -> str:
+    return _X_LABELS.get(param, param.replace("_", " ").capitalize())
+
+
+def _fix_key(pr: PointResult) -> str:
+    return pr.result.polarity_fix or "none"
+
+
+def _curve_points(plan: SweepPlan, points: Sequence[PointResult], index: int):
+    """The drawn (not cancelled) points of one curve, left to right."""
+    curve = plan.curves[index]
+    mine = [p for p in points if p.point.curve == curve and p.status != "cancelled"]
+    return sorted(mine, key=lambda p: x_position(plan, p.point.x))
+
+
+def _value(pr: PointResult, name: str) -> float | None:
+    if pr.status != "met":
+        return None
+    v = outputs.by_name(name).derive(pr.result)
+    return None if v is None else float(v)
+
+
+def _y_scale(output: outputs.Output, values: Sequence[float]) -> tuple[float, str]:
+    if output.display is not None:
+        symbol, scale = output.display
+        return scale, symbol
+    return outputs.si_prefix(max((abs(v) for v in values), default=0.0), output.unit)
+
+
+def _all_values(plan: SweepPlan, points: Sequence[PointResult], name: str) -> list[float]:
+    vals = (_value(p, name) for p in points if p.status != "cancelled")
+    return [v for v in vals if v is not None]
+
+
+def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
+         dark: bool = False) -> None:
+    output = outputs.by_name(name)
+    factor, unit = _y_scale(output, _all_values(plan, points, name))
+    surface = SURFACE[dark]
+    bottom = blended_transform_factory(ax.transData, ax.transAxes)
+    drawn = False
+    for i in range(len(plan.curves)):
+        color, dash = curve_style(i, dark)
+        pts = _curve_points(plan, points, i)
+        xs = [x_position(plan, p.point.x) for p in pts]
+        vals = [_value(p, name) for p in pts]
+        ys = [math.nan if v is None else v * factor for v in vals]
+        if any(v is not None for v in vals):
+            drawn = True
+            ax.plot(xs, ys, color=color, linestyle=dash, linewidth=_LINE_WIDTH,
+                    drawstyle="steps-mid" if name == "n_stages" else "default",
+                    gid=f"curve:{i}", zorder=2)
+        for fix, shape in _FIX_MARKER.items():
+            sel = [(x, y) for x, y, p, v in zip(xs, ys, pts, vals)
+                   if v is not None and _fix_key(p) == fix]
+            if sel:
+                ax.plot(*zip(*sel), linestyle="none", marker=shape, markersize=_MARKER_SIZE,
+                        markerfacecolor=color, markeredgecolor=surface, markeredgewidth=1.5,
+                        gid=f"met:{fix}", zorder=3)
+        for status, kwargs in (
+                ("cannot_meet", dict(marker="o", markerfacecolor="none", markeredgecolor=color,
+                                     markeredgewidth=1.5, color=color)),
+                ("failed", dict(marker="x", color=FAILED_COLOR, markeredgewidth=1.5))):
+            sx = [x for x, p in zip(xs, pts) if p.status == status]
+            if sx:
+                ax.plot(sx, [0.0] * len(sx), transform=bottom, clip_on=False, linestyle="none",
+                        markersize=_MARKER_SIZE, gid=status, zorder=4, **kwargs)
+    if not drawn:
+        ax.text(0.5, 0.5, "no data", transform=ax.transAxes, ha="center", va="center",
+                color=INK[dark])
+    if plan.x_param not in NUMERIC:
+        ax.set_xticks(range(len(plan.x_values)), [str(v) for v in plan.x_values])
+    if output.kind == "integer":
+        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+    ax.set_title(output.label, color=INK[dark])
+    ax.set_xlabel(x_axis_label(plan.x_param), color=INK[dark])
+    ax.set_ylabel(unit, color=INK[dark])
+    ax.set_facecolor(surface)
+    ax.grid(axis="y", color=GRID[dark])
+    ax.grid(axis="x", visible=False)
+    ax.set_axisbelow(True)
+    ax.tick_params(colors=INK[dark])
+    for side, spine in ax.spines.items():
+        spine.set_color(GRID[dark])
+        spine.set_visible(side in ("left", "bottom"))
+
+
+def legend_handles(plan: SweepPlan, points: Sequence[PointResult],
+                   dark: bool = False) -> tuple[list, list[str]]:
+    handles: list = []
+    labels: list[str] = []
+    for i, curve in enumerate(plan.curves):
+        color, dash = curve_style(i, dark)
+        handles.append(Line2D([], [], color=color, linestyle=dash, linewidth=_LINE_WIDTH))
+        labels.append(curve_label(curve))
+    ink = INK[dark]
+    statuses = {p.status for p in points}
+    fixes = {_fix_key(p) for p in points if p.status == "met"}
+    keys = (
+        ("cannot meet", "cannot_meet" in statuses,
+         dict(marker="o", markerfacecolor="none", markeredgecolor=ink)),
+        ("failed", "failed" in statuses, dict(marker="x", color=FAILED_COLOR)),
+        ("even fix", "even" in fixes, dict(marker="s", markerfacecolor=ink,
+                                           markeredgecolor=ink)),
+        ("restorer fix", "restorer" in fixes, dict(marker="^", markerfacecolor=ink,
+                                                   markeredgecolor=ink)),
+    )
+    for label, present, style in keys:
+        if present:
+            handles.append(Line2D([], [], linestyle="none", markersize=_MARKER_SIZE, **style))
+            labels.append(label)
+    return handles, labels
+
+
+def write_pngs(directory: Path, plan: SweepPlan, points: Sequence[PointResult],
+               names: Sequence[str], dark: bool = False) -> list[Path]:
+    paths = []
+    for name in names:
+        fig = Figure(figsize=(6.4, 4.0), dpi=120, layout="constrained",
+                     facecolor=SURFACE[dark])
+        FigureCanvasAgg(fig)
+        draw(fig.add_subplot(), plan, points, name, dark)
+        handles, labels = legend_handles(plan, points, dark)
+        legend = fig.legend(handles, labels, loc="outside right upper", frameon=False)
+        for text in legend.get_texts():
+            text.set_color(INK[dark])
+        path = Path(directory) / f"{name}.png"
+        fig.savefig(path, facecolor=SURFACE[dark])
+        paths.append(path)
+    return paths
+
+
+def write_html(path: Path, plan: SweepPlan, points: Sequence[PointResult],
+               names: Sequence[str]) -> Path:
+    """One plotly page, a subplot per output. Hollow bottom markers and the polarity
+    shapes are left to the PNGs."""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    outs = [outputs.by_name(n) for n in names]
+    fig = make_subplots(rows=math.ceil(len(outs) / 3), cols=min(3, len(outs)),
+                        subplot_titles=[o.label for o in outs])
+    categorical = plan.x_param not in NUMERIC
+    xlabel = x_axis_label(plan.x_param)
+    failed_shown = False
+    for k, output in enumerate(outs):
+        row, col = k // 3 + 1, k % 3 + 1
+        factor, unit = _y_scale(output, _all_values(plan, points, output.name))
+        met_ys = []
+        failed_x, failed_text = [], []
+        for i, curve in enumerate(plan.curves):
+            color, dash = curve_style(i)
+            pts = _curve_points(plan, points, i)
+            xs = [x_position(plan, p.point.x) for p in pts]
+            ys, text = [], []
+            for p in pts:
+                v = _value(p, output.name)
+                ys.append(None if v is None else v * factor)
+                text.append(f"{p.status}: {p.error}" if p.error else p.status)
+            met_ys += [y for y in ys if y is not None]
+            fig.add_trace(go.Scatter(
+                x=xs, y=ys, text=text, mode="lines+markers", name=curve_label(curve),
+                legendgroup=curve_label(curve), showlegend=(k == 0), connectgaps=False,
+                line=dict(color=color, dash=_PLOTLY_DASH[dash], width=_LINE_WIDTH,
+                          shape="hv" if output.name == "n_stages" else "linear"),
+                marker=dict(color=color)), row=row, col=col)
+            for x, p in zip(xs, pts):
+                if p.status == "failed":
+                    failed_x.append(x)
+                    failed_text.append(f"{curve_label(curve)}: failed: {p.error}")
+        if failed_x:
+            fig.add_trace(go.Scatter(
+                x=failed_x, y=[min(met_ys, default=0.0)] * len(failed_x), text=failed_text,
+                mode="markers", name="failed", legendgroup="failed",
+                showlegend=not failed_shown, marker_symbol="x", marker_color=FAILED_COLOR),
+                row=row, col=col)
+            failed_shown = True
+        fig.update_xaxes(title_text=xlabel, row=row, col=col)
+        fig.update_yaxes(title_text=unit, row=row, col=col)
+        if categorical:
+            fig.update_xaxes(tickvals=list(range(len(plan.x_values))),
+                             ticktext=[str(v) for v in plan.x_values], row=row, col=col)
+    path = Path(path)
+    fig.write_html(path, include_plotlyjs=True, full_html=True)
+    return path

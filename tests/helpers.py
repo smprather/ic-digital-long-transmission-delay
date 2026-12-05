@@ -275,3 +275,42 @@ def three_points(pdk):
     return [PointResult(r, pt, canned_result(r, 0.5, "met")),
             PointResult(r, pt, canned_result(r, 0.1, "cannot_meet")),
             PointResult(r, pt, None, "boom")]
+
+
+def _plan_points(plan, status_of, fixes=None):
+    """PointResults for every planned point; status_of(i) names the i-th status."""
+    from longhaul.sweep import PointResult
+
+    out = []
+    for i, (pr, pt) in enumerate((pr, pt) for pr in plan.routes for pt in pr.points):
+        status = status_of(i)
+        fix = fixes[i] if fixes else None
+        if status == "failed":
+            out.append(PointResult(pr.route, pt, None, "boom"))
+        else:
+            out.append(PointResult(pr.route, pt, canned_result(
+                pr.route, pt.max_tran_ns, status, polarity_fix=fix)))
+    return out
+
+
+def line_plan(pdk, statuses, fixes=None):
+    """One curve over lengths 1000..3000 (three points); the PointResults follow `statuses`."""
+    from longhaul.sweep import plan_sweep
+    from longhaul.sweep_spec import parse_sweep
+
+    plan = plan_sweep(parse_sweep({"sweep": {
+        "x": {"param": "length_um", "from": 1000.0, "to": 3000.0}, "max_points": 3}}),
+        pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+    return plan, _plan_points(plan, lambda i: statuses[i], fixes)
+
+
+def two_curve_plan(pdk):
+    """drive=1 and drive=4 over three lengths, every point met."""
+    from longhaul.sweep import plan_sweep
+    from longhaul.sweep_spec import parse_sweep
+
+    plan = plan_sweep(parse_sweep({"sweep": {
+        "x": {"param": "length_um", "from": 1000.0, "to": 3000.0}, "max_points": 6,
+        "group_by": [{"param": "drive", "values": [1, 4]}]}}),
+        pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+    return plan, _plan_points(plan, lambda i: "met")
