@@ -123,9 +123,10 @@ per-stage delay `d_k`: `d_1` runs from the input to stage end 1, and `d_k` from
 stage end k-1 to stage end k, each end read at the `delay_target_swing_pct`
 level for its own arrival edge. They are not derated, and `sum(d_k) = delay`
 up to ngspice's six printed digits. A restorer end adds `tr` and `d` for its
-output. Every standard-cell output node starts from `.ic` at its pre-edge level
-(0 V for a node that will rise, VDD for one that will fall), without `uic`, to
-help the operating point converge. `result.json` and `probes.jsonl` carry the
+output. Every standard-cell output node also gets a `.nodeset` at its settled pre-edge
+level (0 V for a node that will rise, VDD for one that will fall) to help the
+operating point converge. It guides the solve without biasing its solution, and
+the transient runs without `uic`. `result.json` and `probes.jsonl` carry the
 per-stage delays as `stage_delay_rise_s` and `stage_delay_fall_s`.
 
 ### Energy

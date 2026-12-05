@@ -449,64 +449,75 @@ def test_a_restorer_adds_its_own_stage_delay(ctx):
     assert _side(_meas(d, "d_4"), "targ") == _side(_meas(d, "delay"), "targ")
 
 
-def _ic_lines(deck):
-    return [line for line in deck.text.splitlines() if line.startswith(".ic ")]
+def _hint_lines(deck):
+    return [line for line in deck.text.splitlines() if line.startswith(".nodeset ")]
 
 
-def _ic(node, level):
-    return f".ic v({node})={level:.6g}"
+def _hint(node, level):
+    return f".nodeset v({node})={level:.6g}"
+
+
+def test_no_line_starts_with_ic(ctx):
+    r = ctx.route(family="inv")
+    for end in ("end_load", "restorer", "open"):
+        d = ctx.deck(r, 2, "rise", end=end_spec(ctx.cfg, ctx.catalog, r, end))
+        assert not [line for line in d.text.splitlines() if line.lower().startswith(".ic")]
+        assert _hint_lines(d)
 
 
 @pytest.mark.parametrize("family", ["buf", "inv"])
 @pytest.mark.parametrize("edge", ["rise", "fall"])
-def test_ic_sets_every_stage_output_to_its_pre_edge_level(ctx, family, edge):
+def test_hint_sets_every_stage_output_to_its_pre_edge_level(ctx, family, edge):
     vdd = ctx.pvt.voltage
     r = ctx.route(family=family)
     d = ctx.deck(r, 3, edge)
     cell = ctx.catalog.get(r.vth, r.family, r.drive)
     arrivals = stage_edges(cell, 3, edge)
     # A stage output arrives as a rise from 0 V, as a fall from VDD.
-    expected = [_ic(f"o{k}", 0.0 if arr == "rise" else vdd)
+    expected = [_hint(f"o{k}", 0.0 if arr == "rise" else vdd)
                 for k, arr in enumerate(arrivals, start=1)]
     load = end_spec(ctx.cfg, ctx.catalog, r).cell
     last = arrivals[-1] if not load.inverting else {"rise": "fall", "fall": "rise"}[arrivals[-1]]
-    expected.append(_ic("eo", 0.0 if last == "rise" else vdd))
-    assert _ic_lines(d) == expected
+    expected.append(_hint("eo", 0.0 if last == "rise" else vdd))
+    assert _hint_lines(d) == expected
 
 
-def test_ic_at_an_open_end_has_only_stage_outputs(ctx):
+def test_hint_at_an_open_end_has_only_stage_outputs(ctx):
     r = ctx.route(family="inv")
     d = ctx.deck(r, 2, "rise", end=end_spec(ctx.cfg, ctx.catalog, r, "open"))
-    assert [line.split("=")[0] for line in _ic_lines(d)] == [".ic v(o1)", ".ic v(o2)"]
+    assert [line.split("=")[0] for line in _hint_lines(d)] == [
+        ".nodeset v(o1)", ".nodeset v(o2)"]
 
 
-def test_ic_at_a_restorer_end_includes_ro_and_its_fanout(ctx):
+def test_hint_at_a_restorer_end_includes_ro_and_its_fanout(ctx):
     vdd = ctx.pvt.voltage
     r = ctx.route(family="inv")
     end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
     d = ctx.deck(r, 3, "rise", end=end)
     # Three inverters: o1 falls, o2 rises, o3 falls; ro rises; the fanout falls.
-    assert _ic_lines(d) == [_ic("o1", vdd), _ic("o2", 0.0), _ic("o3", vdd),
-                            _ic("ro", 0.0), _ic("eo", vdd)]
+    assert _hint_lines(d) == [_hint("o1", vdd), _hint("o2", 0.0),
+                              _hint("o3", vdd), _hint("ro", 0.0),
+                              _hint("eo", vdd)]
 
 
-def test_ic_names_w_k_0_when_there_is_no_up_via(ctx):
+def test_hint_names_w_k_0_when_there_is_no_up_via(ctx):
     r = ctx.route(layer="Metal1", ground_plane="FOX", over_layer="TopMetal1",
                   length_um=1000, end_load=True)
-    d = ctx.deck(r, 2)
+    d = ctx.deck(r, 2, "rise")
     assert "Rup" not in d.text
-    assert [line.split("=")[0] for line in _ic_lines(d)][:2] == [".ic v(w1_0)", ".ic v(w2_0)"]
+    assert [line.split("=")[0] for line in _hint_lines(d)][:2] == [
+        ".nodeset v(w1_0)", ".nodeset v(w2_0)"]
 
 
-def test_ic_lines_precede_the_tran_line_and_follow_the_elements(ctx):
+def test_hint_lines_precede_the_tran_line_and_follow_the_elements(ctx):
     for end in ("end_load", "restorer", "open"):
         r = ctx.route(family="inv")
         d = ctx.deck(r, 2, "fall", end=end_spec(ctx.cfg, ctx.catalog, r, end))
         lines = d.text.splitlines()
         tran = next(i for i, line in enumerate(lines) if line.startswith("tran "))
-        ics = [i for i, line in enumerate(lines) if line.startswith(".ic ")]
-        assert ics and max(ics) < tran
-        assert lines[tran - 1].startswith(".control") and max(ics) == tran - 2
+        hints = [i for i, line in enumerate(lines) if line.startswith((".ic ", ".nodeset "))]
+        assert hints and max(hints) < tran
+        assert lines[tran - 1].startswith(".control") and max(hints) == tran - 2
         last_element = max(i for i, line in enumerate(lines) if line[:1] in "XRCV")
-        assert last_element < min(ics)
+        assert last_element < min(hints)
         assert "uic" not in lines[tran].lower()

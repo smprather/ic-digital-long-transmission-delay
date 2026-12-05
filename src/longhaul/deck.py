@@ -267,24 +267,24 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     # last transition are measured at the restorer's output.
     target = ends[-1]
     arrivals = list(stage_edges(cell, n_stages, edge))
-    # Every standard-cell output starts at its settled pre-edge level, to help the
+    # Every standard-cell output gets its settled pre-edge level as a starting value, to help the
     # operating point converge: (node, arrival edge).
-    ic_nodes = list(zip(drivers, arrivals))
+    nodeset_nodes = list(zip(drivers, arrivals))
     if load is not None:
         L += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms, "vddl_r")
-        ic_nodes.append(("eo", _flip(arrivals[-1]) if load.inverting else arrivals[-1]))
+        nodeset_nodes.append(("eo", _flip(arrivals[-1]) if load.inverting else arrivals[-1]))
     elif restorer is not None:
         L += _cell_lines(restorer, "R", ends[-1], "ro", route.supply_pin_ohms, "vdd_r")
         L += _cell_lines(restorer, "F", "ro", "eo", route.supply_pin_ohms, "vddl_r",
                          m=resolved_end.fanout)
         target = "ro"
         arrivals.append("rise" if arrivals[-1] == "fall" else "fall")
-        ic_nodes.append(("ro", arrivals[-1]))
-        ic_nodes.append(("eo", _flip(arrivals[-1]) if restorer.inverting else arrivals[-1]))
+        nodeset_nodes.append(("ro", arrivals[-1]))
+        nodeset_nodes.append(("eo", _flip(arrivals[-1]) if restorer.inverting else arrivals[-1]))
 
-    # No `uic` on tran: ngspice solves the operating point with these held, then
-    # releases them for the transient.
-    L += [f".ic v({node})={initial_level(arr, vdd):.6g}" for node, arr in ic_nodes]
+    # `.nodeset` only guides the operating-point solve and leaves its solution
+    # unbiased; `.ic` would hold the nodes through it and bias i_init. No `uic`.
+    L += [f".nodeset v({node})={initial_level(arr, vdd):.6g}" for node, arr in nodeset_nodes]
     step = tran_step_ps(cfg, wire, route, n_stages, cell, last_cap)
     L += [".control", f"tran {step:g}p {tstop_s:.6g} 0 {step:g}p"]
     measured = list(zip(ends, arrivals))
