@@ -49,8 +49,11 @@ alongside this plan. The section numbers below (§n) refer to it.
   - 2: a config, plan or route error;
   - 130: Ctrl-C, after cancelling and writing the partial results.
 - Every `pytest.approx` on an SI-scale value passes `abs=0.0`.
-- The version is 0.4.0 from Task 1 onwards, and `pyproject.toml` carries the
-  same version.
+- The version is 0.4.0 after Task 1 and 0.5.0 from Task 1b onwards, and
+  `pyproject.toml` carries the same version.
+- **The deck text is frozen after Task 1b,** and so is `run_settings`. SPICE
+  sims for the RSM run all day against that commit's decks, and any change
+  makes every one of their probes miss. No later task may change either.
 
 ## Decisions this plan makes beyond the spec
 
@@ -288,6 +291,23 @@ falls back to `cfg.netlists`, and solve calls `simulate` first.
 git add -A src tests configs scripts README.md pyproject.toml docs/superpowers/reports
 git commit -m "One netlist source per cell: always extract, vary only the reduction"
 ```
+
+---
+
+### Task 1b (inserted 2026-12-05): Per-stage delays, `.nodeset`, version 0.5.0
+
+This task was inserted by controller ruling, from the RSM spec
+(`../specs/2026-12-05-rsm-design.md` §4), so the all-day RSM sims could start
+on a final deck. It was delivered in commits 62e4c5b and 2d02ab5:
+
+- Every deck measures `d_1 … d_M`, the stage-end-to-stage-end delays at the
+  delay-target level. `Σ d_k = delay` to ngspice's 6-digit print precision.
+- Probes carry `stage_delay_rise_s` and `stage_delay_fall_s`.
+- **`.nodeset`** (user, 2026-12-05). Every standard-cell output gets a
+  `.nodeset` at its settled level, to help the operating point converge.
+  `.ic` was tried and dropped, because releasing the held nodes biased the
+  leakage current by up to 32%. `.nodeset` changes no measurement.
+- The version is 0.5.0.
 
 ---
 
