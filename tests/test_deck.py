@@ -86,7 +86,7 @@ def test_two_stage_buf_structure(ctx):
     d = ctx.deck(r, 2)
     t = d.text
     assert isinstance(d, Deck)
-    assert d.names == ("delay", "tr_1", "tr_2", "t_settle", "i_init", "q_route")
+    assert d.names == ("delay", "tr_1", "tr_2", "d_1", "d_2", "t_settle", "i_init", "q_route")
     assert d.n_stages == 2
     assert len(re.findall(r"^R1_\d+ ", t, re.M)) == 50
     assert len(re.findall(r"^R2_\d+ ", t, re.M)) == 50
@@ -224,6 +224,7 @@ def test_restorer_structure(ctx):
     # The delay is measured to the restorer output, and its transition is checked too.
     assert "targ v(ro)" in t
     assert d.names[:5] == ("delay", "tr_1", "tr_2", "tr_3", "tr_4")
+    assert d.names[5:9] == ("d_1", "d_2", "d_3", "d_4")
     assert re.search(r"meas tran tr_4 trig v\(ro\)", t)
 
 
@@ -415,3 +416,97 @@ def test_one_deck_measures_energy_and_writes_the_full_waveform(ctx, tmp_path):
     # The first column is time, the second the input, the third the end of line.
     assert first[1] == pytest.approx(0.0, abs=1e-3)
     assert not (tmp_path / "rise_wave.dat").exists()
+
+
+def _meas(deck, name):
+    return next(line for line in deck.text.splitlines() if line.startswith(f"meas tran {name} "))
+
+
+def _side(line, side):  # "trig v(n) val=... rise=1" -> that clause
+    return line.split(f" {side} ", 1)[1].split(" targ ")[0] if side == "trig" else line.split(" targ ", 1)[1]
+
+
+@pytest.mark.parametrize("family, n", [("buf", 3), ("inv", 3), ("inv", 2)])
+def test_stage_delays_chain_the_stage_ends(ctx, family, n):
+    for edge in ("rise", "fall"):
+        d = ctx.deck(ctx.route(family=family), n, edge)
+        names = d.names
+        assert names[1 + n:1 + 2 * n] == tuple(f"d_{k}" for k in range(1, n + 1))
+        assert _side(_meas(d, "d_1"), "trig") == _side(_meas(d, "delay"), "trig")
+        assert _side(_meas(d, f"d_{n}"), "targ") == _side(_meas(d, "delay"), "targ")
+        for k in range(2, n + 1):
+            # d_k starts where d_{k-1} ended: same node, level and edge.
+            assert _side(_meas(d, f"d_{k}"), "trig") == _side(_meas(d, f"d_{k - 1}"), "targ")
+            node = _meas(d, f"tr_{k}").split("trig ")[1].split(" ")[0]
+            assert _side(_meas(d, f"d_{k}"), "targ").startswith(node)
+
+
+def test_a_restorer_adds_its_own_stage_delay(ctx):
+    route = ctx.route(family="inv")
+    end = end_spec(ctx.cfg, ctx.catalog, route, "restorer")
+    d = ctx.deck(route, 3, "rise", end=end)
+    assert "d_4" in d.names and _side(_meas(d, "d_4"), "targ").startswith("v(ro)")
+    assert _side(_meas(d, "d_4"), "targ") == _side(_meas(d, "delay"), "targ")
+
+
+def _ic_lines(deck):
+    return [line for line in deck.text.splitlines() if line.startswith(".ic ")]
+
+
+def _ic(node, level):
+    return f".ic v({node})={level:.6g}"
+
+
+@pytest.mark.parametrize("family", ["buf", "inv"])
+@pytest.mark.parametrize("edge", ["rise", "fall"])
+def test_ic_sets_every_stage_output_to_its_pre_edge_level(ctx, family, edge):
+    vdd = ctx.pvt.voltage
+    r = ctx.route(family=family)
+    d = ctx.deck(r, 3, edge)
+    cell = ctx.catalog.get(r.vth, r.family, r.drive)
+    arrivals = stage_edges(cell, 3, edge)
+    # A stage output arrives as a rise from 0 V, as a fall from VDD.
+    expected = [_ic(f"o{k}", 0.0 if arr == "rise" else vdd)
+                for k, arr in enumerate(arrivals, start=1)]
+    load = end_spec(ctx.cfg, ctx.catalog, r).cell
+    last = arrivals[-1] if not load.inverting else {"rise": "fall", "fall": "rise"}[arrivals[-1]]
+    expected.append(_ic("eo", 0.0 if last == "rise" else vdd))
+    assert _ic_lines(d) == expected
+
+
+def test_ic_at_an_open_end_has_only_stage_outputs(ctx):
+    r = ctx.route(family="inv")
+    d = ctx.deck(r, 2, "rise", end=end_spec(ctx.cfg, ctx.catalog, r, "open"))
+    assert [line.split("=")[0] for line in _ic_lines(d)] == [".ic v(o1)", ".ic v(o2)"]
+
+
+def test_ic_at_a_restorer_end_includes_ro_and_its_fanout(ctx):
+    vdd = ctx.pvt.voltage
+    r = ctx.route(family="inv")
+    end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
+    d = ctx.deck(r, 3, "rise", end=end)
+    # Three inverters: o1 falls, o2 rises, o3 falls; ro rises; the fanout falls.
+    assert _ic_lines(d) == [_ic("o1", vdd), _ic("o2", 0.0), _ic("o3", vdd),
+                            _ic("ro", 0.0), _ic("eo", vdd)]
+
+
+def test_ic_names_w_k_0_when_there_is_no_up_via(ctx):
+    r = ctx.route(layer="Metal1", ground_plane="FOX", over_layer="TopMetal1",
+                  length_um=1000, end_load=True)
+    d = ctx.deck(r, 2)
+    assert "Rup" not in d.text
+    assert [line.split("=")[0] for line in _ic_lines(d)][:2] == [".ic v(w1_0)", ".ic v(w2_0)"]
+
+
+def test_ic_lines_precede_the_tran_line_and_follow_the_elements(ctx):
+    for end in ("end_load", "restorer", "open"):
+        r = ctx.route(family="inv")
+        d = ctx.deck(r, 2, "fall", end=end_spec(ctx.cfg, ctx.catalog, r, end))
+        lines = d.text.splitlines()
+        tran = next(i for i, line in enumerate(lines) if line.startswith("tran "))
+        ics = [i for i, line in enumerate(lines) if line.startswith(".ic ")]
+        assert ics and max(ics) < tran
+        assert lines[tran - 1].startswith(".control") and max(ics) == tran - 2
+        last_element = max(i for i, line in enumerate(lines) if line[:1] in "XRCV")
+        assert last_element < min(ics)
+        assert "uic" not in lines[tran].lower()

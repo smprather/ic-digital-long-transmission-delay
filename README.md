@@ -115,6 +115,19 @@ the status line, the CLI output and the result's `warnings`). The restorer probe
 is an extra probe at the odd N and never drives the N search. When no fix is
 available the result stays `met` with `polarity_fix = "none"` and a warning.
 
+### What each deck measures
+
+Besides `delay` (the input threshold crossing to the last node's delay-target
+level), each deck measures the transition `tr_k` at every stage end and the
+per-stage delay `d_k`: `d_1` runs from the input to stage end 1, and `d_k` from
+stage end k-1 to stage end k, each end read at the `delay_target_swing_pct`
+level for its own arrival edge. They are not derated, and `sum(d_k) = delay`
+up to ngspice's six printed digits. A restorer end adds `tr` and `d` for its
+output. Every standard-cell output node starts from `.ic` at its pre-edge level
+(0 V for a node that will rise, VDD for one that will fall), without `uic`, to
+help the operating point converge. `result.json` and `probes.jsonl` carry the
+per-stage delays as `stage_delay_rise_s` and `stage_delay_fall_s`.
+
 ### Energy
 
 Each deck carries two ideal supplies with 0 V sense sources: a **route** rail

@@ -64,7 +64,7 @@ def test_one_stage_deck_runs(tech, tmp_path):
                           netlists=netlists)
 
     deck, out = run_with_retry(make, tmp_path, None)
-    assert {"delay", "tr_1", "t_settle", "i_init", "q_route"} == set(out.values)
+    assert {"delay", "tr_1", "d_1", "t_settle", "i_init", "q_route"} == set(out.values)
     # Times in seconds, on this 1 mm route.
     assert all(0 < out.values[name] < 5e-9 for name in ("delay", "tr_1", "t_settle"))
     # The route supply delivers charge from the DC operating point it leaks at.
