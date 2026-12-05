@@ -50,13 +50,12 @@ def _read_wave(path: Path) -> list[tuple[float, float, float]]:
     return rows
 
 
-def _show_output(output, result: SolveResult) -> bool:
-    """A panel entry is shown when it is not plottable-only and it has a value
-    (or is the polarity group, which only inverters report)."""
-    if output.group == "polarity":
-        return result.polarity_fix is not None
-    return output.derive(result) is not None
-
+def _first_crossing_s(times: list[float], values: list[float], level: float) -> float | None:
+    """The first time `values` crosses `level`, interpolated linearly, or None."""
+    for t0, v0, t1, v1 in zip(times, values, times[1:], values[1:]):
+        if v0 != v1 and (v0 - level) * (v1 - level) <= 0:
+            return t0 + (level - v0) * (t1 - t0) / (v1 - v0)
+    return None
 
 
 class SolveWorker(QThread):
@@ -214,6 +213,7 @@ class MainWindow(QMainWindow):
         self.copy_button.clicked.connect(self._copy_results)
 
         panel = QWidget()
+        self.panel = panel
         self.panel_grid = QGridLayout(panel)
         self.panel_grid.setContentsMargins(4, 4, 4, 4)
         self.panel_grid.setHorizontalSpacing(18)
@@ -222,9 +222,17 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
+        # Shown above the greyed values while they belong to an older route.
+        self.stale_label = QLabel("(stale: the inputs changed since this result)")
+        self.stale_label.setVisible(False)
+        results = QWidget()
+        results_column = QVBoxLayout(results)
+        results_column.setContentsMargins(0, 0, 0, 0)
+        results_column.addWidget(self.stale_label)
+        results_column.addWidget(scroll, 1)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(scroll, "Results")
+        self.tabs.addTab(results, "Results")
         self.tabs.addTab(self.canvas, "Stage transitions")
         self.tabs.addTab(self.wave_canvas, "End-of-line waveform")
 
@@ -428,6 +436,7 @@ class MainWindow(QMainWindow):
             self._stale = True
             self._refresh_result_text()
             self._draw_chart(self._shown, stale=True)
+            self._draw_waveform(self._shown, stale=True)
 
     def _start_solve(self) -> None:
         self._mark_stale()
@@ -511,6 +520,8 @@ class MainWindow(QMainWindow):
             text += "\n(stale)"
         self._result_base = text
         self.result_label.setText(text)
+        self.stale_label.setVisible(self._stale)
+        self.panel.setEnabled(not self._stale)
 
     def _clear_result(self) -> None:
         self._shown = None
@@ -518,6 +529,8 @@ class MainWindow(QMainWindow):
         self._result_base = ""
         self._panel_pairs = []
         self.result_label.setText("")
+        self.stale_label.setVisible(False)
+        self.panel.setEnabled(True)
         self.figure.clear()
         self.canvas.draw_idle()
         self.wave_figure.clear()
@@ -536,7 +549,7 @@ class MainWindow(QMainWindow):
         pairs: list[tuple[str, str, str]] = []
         row = 0
         for group in outputs.groups():
-            entries = [o for o in outputs.in_group(group) if _show_output(o, result)]
+            entries = [o for o in outputs.in_group(group) if outputs.shown(o, result)]
             if not entries:
                 continue
             heading = QLabel(group.capitalize())
@@ -563,7 +576,7 @@ class MainWindow(QMainWindow):
         self._stale = stale
         self._build_panel(result)
         self._draw_chart(result, stale)
-        self._draw_waveform(result)
+        self._draw_waveform(result, stale)
         warning = next((w for w in result.warnings if "[polarity]" in w), None)
         self._set_status(
             warning or f"done: {result.simulated} simulated, {result.cached} cached, "
@@ -591,7 +604,7 @@ class MainWindow(QMainWindow):
         self.figure.set_layout_engine("constrained")
         self.canvas.draw_idle()
 
-    def _draw_waveform(self, result: SolveResult) -> None:
+    def _draw_waveform(self, result: SolveResult, stale: bool = False) -> None:
         """Both edges against time in ns, with the levels and the delays marked."""
         probe = result.probe
         self.wave_figure.clear()
@@ -605,11 +618,20 @@ class MainWindow(QMainWindow):
                 continue
             times = [r[0] * 1e9 for r in rows]
             end = [r[2] for r in rows]
-            ax.plot(times, end, color=colour, label=f"{edge} end of line")
+            ax.plot(times, end, color=colour, label=f"{edge} end of line",
+                    alpha=0.4 if stale else None)
             drew = True
             delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
-            ax.axvline(delay * 1e9, color=colour, linestyle=":", alpha=0.7)
-            ax.annotate(f"{edge} delay {delay * 1e12:.3g} ps", (delay * 1e9, end[-1]),
+            # The deck measures the delay from the input's Liberty threshold
+            # crossing, so the marker goes there plus the delay: where the
+            # end-of-line trace crosses its swing level.
+            v_in = [r[1] for r in rows]
+            in_pct = self.tech.th.input_rise if edge == "rise" else self.tech.th.input_fall
+            level = min(v_in) + (max(v_in) - min(v_in)) * in_pct / 100
+            start = _first_crossing_s(times, v_in, level) or 0.0
+            at = start + delay * 1e9
+            ax.axvline(at, color=colour, linestyle=":", alpha=0.7)
+            ax.annotate(f"{edge} delay {outputs.format_si(delay, 's')}", (at, end[-1]),
                         xytext=(4, 0), textcoords="offset points", color=colour,
                         fontsize="small", va="center")
         if vdd is not None:

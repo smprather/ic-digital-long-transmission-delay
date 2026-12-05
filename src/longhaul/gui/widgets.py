@@ -2,7 +2,7 @@
 
 import itertools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 from PyQt6.QtCore import QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QFontMetrics, QPainter, QPalette
@@ -121,7 +121,6 @@ class _TickStrip(QWidget):
         super().__init__()
         self._slider = slider
         self._texts: list[str] = []
-        self._is_label: Callable[[int, int], bool] = lambda k, stride: True
         self._phase: int | None = None  # first interior label position at stride 1
         self._stride = 1
         metrics = QFontMetrics(self.font())
@@ -131,11 +130,12 @@ class _TickStrip(QWidget):
     def set_model(self, texts: list[str], first_labeled: int = 0) -> None:
         """`texts[k]` labels position k; interior labels step from `first_labeled`.
 
-        `first_labeled` is the phase: labels fall on absolute multiples of the
-        step, which need not include index 0, so the walk must start there.
+        `first_labeled` is the phase: an index (possibly negative or past the end)
+        where a label would fall at every stride, so labels land on absolute
+        multiples of the label spacing rather than counting from index 0.
         """
         self._texts = texts
-        self._phase = max(0, first_labeled)
+        self._phase = first_labeled
         self._labels: list[int] = []
         self._update_stride()
         self.update()
@@ -154,6 +154,15 @@ class _TickStrip(QWidget):
     def _label_indices(self, stride: int) -> list[int]:
         """The label indices a given stride would produce. O(n / stride)."""
         return even_labels(len(self._texts) - 1, stride, self._phase)
+
+    def minor_ticks(self) -> list[int]:
+        """The unlabelled positions that get a short tick, at a stride that keeps
+        them MIN_DRAWN_TICK_PX apart: O(width / MIN_DRAWN_TICK_PX), not O(steps)."""
+        tick_stride = self._tick_stride()
+        if tick_stride == 0:
+            return []
+        labelled = set(self._label_indices(self._stride))
+        return [k for k in range(0, len(self._texts), tick_stride) if k not in labelled]
 
     def _tick_stride(self) -> int:
         """Minor-tick spacing in steps, or 0 when ticks would smear into a bar."""
@@ -234,16 +243,10 @@ class _TickStrip(QWidget):
             left = min(max(x - width / 2, 0), max(self.width() - width, 0))
             painter.drawText(QRectF(left, MAJOR_TICK_PX, width, metrics.height()),
                              Qt.AlignmentFlag.AlignCenter, text)
-        # Minor ticks at a stride that keeps them MIN_DRAWN_TICK_PX apart, so a
-        # 10 000-step range costs O(width / MIN_DRAWN_TICK_PX) lines, not O(steps).
-        tick_stride = self._tick_stride()
-        if tick_stride > 0:
-            painter.setPen(minor_pen)
-            for k in range(0, len(self._texts), tick_stride):
-                if self._is_label(k, self._stride):
-                    continue
-                x = self._slider.tick_x(k)
-                painter.drawLine(round(x), 0, round(x), MINOR_TICK_PX)
+        painter.setPen(minor_pen)
+        for k in self.minor_ticks():
+            x = self._slider.tick_x(k)
+            painter.drawLine(round(x), 0, round(x), MINOR_TICK_PX)
         painter.end()
 
 
@@ -371,16 +374,6 @@ class FloatSlider(_Row, QWidget):
 
     # -- internals ----------------------------------------------------------------
 
-    def _step_multiple(self, k: int, stride: int) -> bool:
-        """Label absolute multiples of the step, so the grid is readable across bounds.
-
-        A stride of 2 must label every *other* position, not the positions whose
-        value happens to be an even multiple: `round(value/step) % 2` is 1 at an
-        odd multiple, so that form labels nothing at even strides.
-        """
-        multiple = round(self._at(self._lo + k) / self._step)
-        return multiple % stride == 0
-
     def _refresh(self) -> None:
         n = self._hi - self._lo
         self._slider.blockSignals(True)
@@ -391,10 +384,12 @@ class FloatSlider(_Row, QWidget):
         self._readout.setText(f"{self.value():.{self._d}f}{unit}")
         self._max_box.setText(f"{self.maximum():.{self._d}f}")
         texts = [f"{self._at(self._lo + k):.{self._d}f}" for k in range(n + 1)]
-        # Labels sit on values that are absolute multiples of the step; the offset
-        # of the first such position is the phase the strip walks from.
-        first = next((k for k in range(n + 1) if self._step_multiple(k, 1)), 0)
-        self.track.strip.set_model(texts, first)
+        # Interior labels sit on absolute multiples of the label spacing (0.25,
+        # 0.50, ... rather than 0.30, 0.55, ... off a 0.05 minimum). The phase is
+        # the index where the value would be 0; even_labels takes it modulo the
+        # stride, so a negative index is fine.
+        phase = -round(self._at(self._lo) / self._step)
+        self.track.strip.set_model(texts, phase)
         # PageUp/PageDown land on labelled values rather than a fixed stride.
         self._slider.set_page_positions(
             [k - self._lo for k in self.track.strip.labelled()])
@@ -451,10 +446,6 @@ class ChoiceSlider(_Row, QWidget):
 
     def labelled_choices(self) -> list[str]:
         return [self._choices[k] for k in self._track.strip.labelled()]
-
-    def _is_label(self, k: int, stride: int) -> bool:
-        last = len(self._choices) - 1
-        return k in (0, last) or (k % stride == 0 and last - k >= stride)
 
     def _apply(self, index: int) -> None:
         self._slider.blockSignals(True)

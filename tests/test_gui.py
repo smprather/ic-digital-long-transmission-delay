@@ -244,7 +244,7 @@ def test_paint_is_not_linear_in_steps(qtbot):
     # 10 001 positions: the strip must thin its ticks instead of drawing one per step.
     s = FloatSlider("Width", "x min", Range(1.0, 1.0, 501.0, 0.05))
     qtbot.addWidget(s)
-    s.resize(300, 60)
+    s.resize(600, 60)
     s.show()
     qtbot.waitExposed(s)
     strip = s.track.strip
@@ -253,9 +253,23 @@ def test_paint_is_not_linear_in_steps(qtbot):
     assert strip._px_per_step() < MIN_DRAWN_TICK_PX
     assert len(strip._labelled_steps()) <= 60
     assert len(strip.label_rects()) <= 60
-    # The strided tick walk visits O(width / MIN_DRAWN_TICK_PX) positions.
-    assert len(range(0, len(strip._texts), max(1, math.ceil(
-        MIN_DRAWN_TICK_PX / max(strip._px_per_step(), 1e-9))))) <= 120
+    # The ticks actually painted are O(width / MIN_DRAWN_TICK_PX), not O(steps).
+    assert 0 < len(strip.minor_ticks()) <= strip.width() / MIN_DRAWN_TICK_PX + 1
+
+
+def test_minor_ticks_fill_the_unlabelled_positions(qtbot):
+    # 41 positions at 15 px a step: every position gets a tick, a labelled one
+    # or a minor one, and no position gets both.
+    s = FloatSlider("Spacing", "x min", Range(1.0, 1.0, 5.0, 0.1))
+    qtbot.addWidget(s)
+    s.resize(600, 60)
+    s.show()
+    qtbot.waitExposed(s)
+    strip = s.track.strip
+    assert strip._px_per_step() >= MIN_DRAWN_TICK_PX
+    labelled, minor = set(strip.labelled()), set(strip.minor_ticks())
+    assert minor and not labelled & minor
+    assert labelled | minor == set(range(len(strip._texts)))
 
 
 def test_integer_ticks_and_label_multiples(qtbot):
@@ -267,6 +281,21 @@ def test_integer_ticks_and_label_multiples(qtbot):
     assert s.labelled_values() == sorted(values)
     # The ends are always labelled.
     assert s.minimum() in values and s.maximum() in values
+
+
+def test_interior_labels_sit_on_multiples_of_the_label_spacing(qtbot):
+    # Max tran runs 0.05..2.50 ns in 0.05 steps. Labelled every 5 steps, the
+    # interior labels must read 0.25, 0.50, ..., not 0.30, 0.55, ... off the minimum.
+    s = FloatSlider("Max tran", "ns", Range(0.5, 0.05, 2.5, 0.05))
+    qtbot.addWidget(s)
+    s.resize(900, 60)
+    s.show()
+    qtbot.waitExposed(s)
+    stride = s.track.strip.stride()
+    spacing = stride * 0.05
+    interior = s.labelled_values()[1:-1]
+    assert stride > 1 and interior
+    assert all(abs(v / spacing - round(v / spacing)) < 1e-9 for v in interior), interior
 
 
 def test_choice_slider_labels_every_drive(qtbot, gui_tech):
@@ -680,3 +709,42 @@ def test_stale_marking_survives_the_panel(qtbot, gui_tech, tmp_path):
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     w._mark_stale()
     assert w.result_text().endswith("(stale)")
+
+
+def test_the_delay_markers_sit_at_the_input_crossing_plus_the_delay(qtbot, gui_tech, tmp_path):
+    # The deck measures each delay from the input's threshold crossing, which is
+    # 0.1 ns in, so a marker drawn at t = delay would sit left of the crossing.
+    vdd = 1.08
+    write_canned = canned_with(tmp_path)
+
+    def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
+        result = write_canned(tech, route, max_tran_ns, cancel, progress)
+        for edge, (lo, hi) in (("rise", (0.0, vdd)), ("fall", (vdd, 0.0))):
+            rows = ["time v(in) v(x)", f"0 {lo} {lo}", f"1e-10 {lo} {lo}",
+                    f"1.3e-10 {hi} {lo}", f"3e-09 {hi} {hi}"]
+            (tmp_path / f"{edge}_wave.dat").write_text("\n".join(rows) + "\n")
+        return result
+
+    w = window(qtbot, gui_tech, solve_fn=solve_fn)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    th = gui_tech.th
+    expected = sorted([0.1 + 0.03 * th.input_rise / 100 + 1.2,          # canned rise delay 1.2 ns
+                       0.1 + 0.03 * (1 - th.input_fall / 100) + 1.3])   # canned fall delay 1.3 ns
+    markers = sorted(line.get_xdata()[0] for line in w.wave_axes.lines
+                     if list(line.get_ydata()) == [0, 1])
+    assert markers == pytest.approx(expected, rel=1e-9)
+    labels = [t.get_text() for t in w.wave_axes.texts]
+    assert "rise delay 1.20 ns" in labels
+    assert "fall delay 1.30 ns" in labels
+
+
+def test_a_stale_result_is_marked_in_the_results_and_waveform_tabs(qtbot, gui_tech, tmp_path):
+    # The text view is not on screen, so the visible tabs carry the stale cue.
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert not w.stale_label.isVisibleTo(w) and w.panel.isEnabled()
+    w._mark_stale()
+    assert w.stale_label.isVisibleTo(w) and "stale" in w.stale_label.text()
+    assert not w.panel.isEnabled()  # the values grey out
+    traces = [ln for ln in w.wave_axes.lines if ln.get_label().endswith("end of line")]
+    assert len(traces) == 2 and all(ln.get_alpha() == 0.4 for ln in traces)
