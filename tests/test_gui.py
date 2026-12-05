@@ -632,6 +632,10 @@ def test_the_waveform_tab_plots_both_edges(qtbot, gui_tech, tmp_path):
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     assert len(w.wave_axes.lines) >= 2
     assert w.wave_axes.get_xlabel() == "time (ns)"
+    # Each delay is marked with a line and annotated with its value.
+    labels = [t.get_text() for t in w.wave_axes.texts]
+    assert any(t.startswith("rise delay") for t in labels)
+    assert any(t.startswith("fall delay") for t in labels)
 
 
 def test_a_missing_waveform_does_not_raise(qtbot, gui_tech, tmp_path):

@@ -63,6 +63,19 @@ def test_probe_result_json_roundtrip():
     assert p.worst_tran_s() == 5e-10
 
 
+def test_a_0_2_0_probe_on_disk_is_a_miss_not_a_crash(tmp_path):
+    # A published directory from before addendum 1 lacks the energy and end
+    # fields. `_read_cached` must treat it as a miss (None), never raise.
+    old = {
+        "key": "k", "n_stages": 2, "stage_length_um": 100.0,
+        "delay_rise_s": 1e-9, "delay_fall_s": 2e-9,
+        "tran_rise_s": [1e-10], "tran_fall_s": [2e-10],
+        "seconds": 0.5, "ngspice_runs": 2,
+    }
+    (tmp_path / "result.json").write_text(json.dumps(old))
+    assert probe._read_cached(tmp_path) is None
+
+
 @pytest.mark.parametrize("name", [
     "end_kind", "end_cell", "end_fanout", "energy_rise_j", "energy_fall_j",
     "i_init_rise_a", "i_init_fall_a", "t_settle_rise_s", "t_settle_fall_s",

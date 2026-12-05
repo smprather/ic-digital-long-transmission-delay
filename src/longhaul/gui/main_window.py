@@ -598,6 +598,7 @@ class MainWindow(QMainWindow):
         ax = self.wave_figure.add_subplot()
         drew = False
         vdd = result.facts.vdd if result.facts is not None else None
+        pct = self.tech.cfg.delay_target_swing_pct
         for edge, colour in (("rise", "tab:blue"), ("fall", "tab:orange")):
             rows = _read_wave(probe.run_dir / f"{edge}_wave.dat")
             if not rows:
@@ -608,10 +609,17 @@ class MainWindow(QMainWindow):
             drew = True
             delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
             ax.axvline(delay * 1e9, color=colour, linestyle=":", alpha=0.7)
+            ax.annotate(f"{edge} delay {delay * 1e12:.3g} ps", (delay * 1e9, end[-1]),
+                        xytext=(4, 0), textcoords="offset points", color=colour,
+                        fontsize="small", va="center")
         if vdd is not None:
             ax.axhline(vdd / 2, color="grey", linestyle="--", linewidth=0.8, label="VDD/2")
-            ax.axhline(vdd * self.tech.cfg.delay_target_swing_pct / 100,
-                       color="grey", linestyle=":", linewidth=0.8, label="swing %")
+            # The deck measures a rise at x% of VDD and a fall at (100 - x)%; at
+            # x = 50 the two levels coincide, so draw the line once.
+            levels = {vdd * pct / 100, vdd * (100 - pct) / 100}
+            for level in sorted(levels):
+                ax.axhline(level, color="grey", linestyle=":", linewidth=0.8,
+                           label=f"{level / vdd * 100:.4g}% swing")
         if drew:
             ax.set_xlabel("time (ns)")
             ax.set_ylabel("voltage (V)")
