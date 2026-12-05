@@ -1,5 +1,8 @@
 import math
+import os
+import signal
 import time
+from pathlib import Path
 from dataclasses import replace
 
 import pytest
@@ -7,7 +10,7 @@ import pytest
 from helpers import fake_cap, route
 from longhaul import ngspice
 from longhaul.deck import Deck, build_deck
-from longhaul.errors import SimulationFailed
+from longhaul.errors import Cancelled, MeasurementMissing, SimulationFailed
 from longhaul.model import wire_model
 from longhaul.ngspice import (CancelToken, RunOutput, ngspice_identity, parse_measurements,
                               run_deck, run_with_retry)
@@ -27,42 +30,77 @@ def test_parse_is_case_insensitive_and_returns_only_requested():
 
 def test_missing_meas_raises_even_on_clean_exit():
     text = OK + "Error: measure  tr_2  (TRIG) : out of interval\n"
-    with pytest.raises(SimulationFailed, match="tr_2"):
+    with pytest.raises(MeasurementMissing, match="tr_2"):
         parse_measurements(text, ["delay", "tr_1", "tr_2"])
 
 
 @pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "garbage"])
 def test_nonfinite_rejected(bad):
-    with pytest.raises(SimulationFailed, match="delay"):
+    with pytest.raises(MeasurementMissing, match="delay"):
         parse_measurements(f"delay = {bad}\n", ["delay"])
+
+
+@pytest.mark.parametrize("bad", ["0", "-2e-11"])
+def test_nonpositive_transition_rejected(bad):
+    with pytest.raises(SimulationFailed, match="tr_1") as e:
+        parse_measurements(f"delay = 1e-10\ntr_1 = {bad}\n", ["delay", "tr_1"])
+    assert not isinstance(e.value, MeasurementMissing)
 
 
 def _deck(tstop: float) -> Deck:
     return Deck("* x\n", "rise", 1, tstop, ("delay", "tr_1"), 1.0)
 
 
-def test_retry_doubles_tstop(tmp_path, monkeypatch):
-    calls = []
-
+def _short_until(limit_s, calls):
     def fake_run(deck, workdir, cancel):
         calls.append(deck.tstop_s)
-        if deck.tstop_s < 4e-9 - 1e-15:
-            raise SimulationFailed("short")
+        if deck.tstop_s < limit_s - 1e-15:
+            raise MeasurementMissing("short")
         return RunOutput({"delay": 1e-10}, "", 0.0)
+    return fake_run
 
-    monkeypatch.setattr(ngspice, "run_deck", fake_run)
+
+def test_retry_doubles_tstop(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ngspice, "run_deck", _short_until(4e-9, calls))
     deck, out = run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, None)
     assert deck.tstop_s == pytest.approx(4e-9)
     assert out.runs == 3 and len(calls) == 3
 
 
+def test_retry_budget_is_six_doublings(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(ngspice, "run_deck", _short_until(64e-9, calls))
+    deck, out = run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, None)
+    assert deck.tstop_s == pytest.approx(64e-9) and out.runs == 7
+    calls.clear()
+    monkeypatch.setattr(ngspice, "run_deck", _short_until(128e-9, calls))
+    with pytest.raises(MeasurementMissing, match="short.*7 runs"):
+        run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, None)
+    assert calls[-1] == pytest.approx(64e-9) and len(calls) == 7
+
+
 def test_retry_gives_up_and_reraises(tmp_path, monkeypatch):
     def fake_run(deck, workdir, cancel):
-        raise SimulationFailed("always")
+        raise MeasurementMissing("always", [workdir / "rise.log"])
 
     monkeypatch.setattr(ngspice, "run_deck", fake_run)
-    with pytest.raises(SimulationFailed, match="always"):
+    with pytest.raises(MeasurementMissing, match="always") as e:
         run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, None, retries=2)
+    assert e.value.log_paths == [tmp_path / "rise.log"]
+
+
+def test_retry_does_not_retry_a_real_error(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(deck, workdir, cancel):
+        calls.append(1)
+        raise SimulationFailed("ngspice exited with status 1")
+
+    monkeypatch.setattr(ngspice, "run_deck", fake_run)
+    with pytest.raises(SimulationFailed, match="status 1"):
+        run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, None)
+    assert len(calls) == 1
 
 
 def test_retry_does_not_retry_cancel(tmp_path, monkeypatch):
@@ -70,10 +108,10 @@ def test_retry_does_not_retry_cancel(tmp_path, monkeypatch):
 
     def fake_run(deck, workdir, cancel):
         calls.append(1)
-        raise SimulationFailed("cancelled")
+        raise Cancelled("cancelled")
 
     monkeypatch.setattr(ngspice, "run_deck", fake_run)
-    with pytest.raises(SimulationFailed, match="cancelled"):
+    with pytest.raises(Cancelled):
         run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, CancelToken())
     assert len(calls) == 1
 
@@ -94,8 +132,18 @@ def test_nonzero_exit_is_failure_even_when_values_parse(tmp_path, monkeypatch):
     work.mkdir()
     with pytest.raises(SimulationFailed) as e:
         run_deck(_deck(1e-9), work, None)
+    assert not isinstance(e.value, MeasurementMissing)
     assert work / "rise.log" in e.value.log_paths
     assert (work / "rise.sp").read_text() == "* x\n"
+
+
+def test_missing_meas_on_clean_exit_is_retryable(tmp_path, monkeypatch):
+    _fake_ngspice(tmp_path, monkeypatch, "echo 'delay = 1e-10'\n")
+    work = tmp_path / "w"
+    work.mkdir()
+    with pytest.raises(MeasurementMissing, match="tr_1") as e:
+        run_deck(_deck(1e-9), work, None)
+    assert e.value.log_paths == [work / "rise.log"]
 
 
 def test_run_deck_parses_stdout_and_stderr(tmp_path, monkeypatch):
@@ -115,16 +163,92 @@ def test_cancel_kills_running_process(tmp_path, monkeypatch):
     import threading
     threading.Timer(0.3, token.cancel).start()
     start = time.monotonic()
-    with pytest.raises(SimulationFailed, match="cancelled"):
+    with pytest.raises(Cancelled):
         run_deck(_deck(1e-9), work, token)
     assert token.cancelled
     assert time.monotonic() - start < 5
 
 
+def _alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def test_cancel_kills_the_whole_process_group(tmp_path, monkeypatch):
+    # A wrapper that does not exec: its child must die with it.
+    _fake_ngspice(tmp_path, monkeypatch, "sleep 30 &\necho $! > child.pid\nwait\n")
+    work = tmp_path / "w"
+    work.mkdir()
+    token = CancelToken()
+    import threading
+    threading.Timer(0.3, token.cancel).start()
+    with pytest.raises(Cancelled):
+        run_deck(_deck(1e-9), work, token)
+    child = int((work / "child.pid").read_text())
+    try:
+        deadline = time.monotonic() + 3
+        while _alive(child) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _alive(child)
+    finally:
+        try:
+            os.kill(child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _install(prefix: Path, spinit: str | None) -> Path:
+    """A relocatable ngspice install under `prefix`; returns its bin directory."""
+    bin_dir = prefix / "bin"
+    bin_dir.mkdir(parents=True)
+    script = bin_dir / "ngspice"
+    script.write_text("#!/bin/sh\necho ngspice-46\n")
+    script.chmod(0o755)
+    if spinit is not None:
+        path = prefix / "share/ngspice/scripts/spinit"
+        path.parent.mkdir(parents=True)
+        path.write_text(spinit)
+    return bin_dir
+
+
+def test_identity_tracks_spinit_and_spiceinit(tmp_path, monkeypatch):
+    bin_dir = _install(tmp_path / "inst", "set num_threads=8\n")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("SPICE_LIB_DIR", raising=False)
+    spinit = tmp_path / "inst/share/ngspice/scripts/spinit"
+    a = ngspice_identity()
+    assert f"spinit {spinit} sha256=" in a and ".spiceinit" not in a
+    spinit.write_text("set num_threads=4\n")
+    b = ngspice_identity()
+    assert b != a
+    (home / ".spiceinit").write_text("set ngbehavior=hs\n")
+    c = ngspice_identity()
+    assert c != b and f".spiceinit {home / '.spiceinit'} sha256=" in c
+    (home / ".spiceinit").write_text("set ngbehavior=ps\n")
+    assert ngspice_identity() != c
+
+
+def test_identity_uses_spice_lib_dir_when_set(tmp_path, monkeypatch):
+    bin_dir = _install(tmp_path / "inst", "* packaged\n")
+    lib = tmp_path / "lib"
+    (lib / "scripts").mkdir(parents=True)
+    (lib / "scripts/spinit").write_text("* override\n")
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPICE_LIB_DIR", str(lib))
+    assert f"spinit {lib / 'scripts/spinit'} sha256=" in ngspice_identity()
+
+
 def test_cancelled_before_start(tmp_path):
     token = CancelToken()
     token.cancel()
-    with pytest.raises(SimulationFailed, match="cancelled"):
+    with pytest.raises(Cancelled):
         run_deck(_deck(1e-9), tmp_path, token)
 
 

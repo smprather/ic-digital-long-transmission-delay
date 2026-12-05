@@ -3,6 +3,7 @@
 import argparse
 import dataclasses
 import json
+import math
 import sys
 import threading
 from dataclasses import replace
@@ -111,8 +112,11 @@ def _print_summary(result: SolveResult) -> None:
 
 
 def _solve(args) -> int:
-    # Validate --set before load_tech so a typo needs no tools.
+    # Validate --set and --max-tran-ns before load_tech so a typo needs no tools.
     overrides = _parse_sets(args.set)
+    if args.max_tran_ns is not None and not (math.isfinite(args.max_tran_ns)
+                                             and args.max_tran_ns > 0):
+        return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
     tech = load_tech(args.config)
     route = replace(default_route(tech.cfg, tech.catalog, tech.stack), **overrides)
     max_tran_ns = args.max_tran_ns if args.max_tran_ns is not None else tech.cfg.default_max_tran_ns

@@ -88,3 +88,11 @@ def test_validate_route_checks_end_load_cell(pdk):
     with pytest.raises(RouteError, match="end_load"):
         validate_route(bad, catalog, stack, route(pdk))
     validate_route(bad, catalog, stack, route(pdk, end_load=False))
+
+
+@pytest.mark.parametrize("field", ["length_um", "width_factor", "spacing_factor",
+                                   "cap_multiplier", "supply_pin_ohms"])
+@pytest.mark.parametrize("value", [float("inf"), float("nan"), float("-inf")])
+def test_validate_route_rejects_non_finite(pdk, field, value):
+    with pytest.raises(RouteError, match=rf"^{field}: "):
+        validate_route(pdk.cfg, pdk.catalog, pdk.stack, route(pdk, **{field: value}))

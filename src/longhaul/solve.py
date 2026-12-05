@@ -6,8 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
-from longhaul.cache import append_jsonl
-from longhaul.errors import SimulationFailed
+from longhaul.cache import append_jsonl, run_settings
+from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.model import RouteInputs, validate_route
 from longhaul.ngspice import CancelToken
 from longhaul.probe import ProbeResult, simulate
@@ -23,7 +23,7 @@ class SolveResult:
     probe: ProbeResult | None
     best_n: int | None
     best_worst_tran_s: float | None
-    probe_keys: tuple[str, ...]
+    probe_keys: tuple[dict, ...]  # {"n", "key", "cached"} per probe used, by N
     simulated: int
     cached: int
     ngspice_runs: int
@@ -32,6 +32,7 @@ class SolveResult:
     cell_area_um2: float | None
     error: str | None
     error_logs: tuple[str, ...] = ()
+    settings: dict | None = None  # run_settings(): config-only inputs, file digest, tools
 
     def to_json(self) -> dict:
         probe = None
@@ -55,6 +56,7 @@ class SolveResult:
             "cell_area_um2": self.cell_area_um2,
             "error": self.error,
             "error_logs": list(self.error_logs),
+            "settings": self.settings,
             "timestamp": datetime.now(UTC).isoformat(),
         }
 
@@ -88,25 +90,29 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         say(f"probing N={counts[0]}..{counts[-1]}")
         with ThreadPoolExecutor(len(counts)) as pool:
             futures = [(n, pool.submit(simulate_fn, tech, route, n, cancel)) for n in counts]
-        failures: list[str] = []
-        failure_logs: list[tuple[str, ...]] = []
+        failures: dict[int, SimulationFailed] = {}
+        cancelled = False
         for n, future in futures:
             try:
                 probe = future.result()
+            except Cancelled:
+                cancelled = True
+                continue
             except SimulationFailed as e:
-                failures.append(str(e))
-                failure_logs.append(tuple(str(x) for x in e.log_paths))
+                failures[n] = e
                 continue
             done[n] = probe
             say(f"N={n}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
-        if "cancelled" in failures or (cancel is not None and cancel.cancelled):
+        if cancelled or (cancel is not None and cancel.cancelled):
             status = "cancelled"
             break
-        if failures:
-            status, error = "failed", failures[0]
-            error_logs = failure_logs[0]
+        passing = [n for n in counts if n in done and done[n].worst_tran_s() <= max_tran_s]
+        # A failure only matters below the first pass: the answer is the smallest passing N.
+        blocking = [n for n in counts if n in failures and (not passing or n < passing[0])]
+        if blocking:
+            status, error = "failed", str(failures[blocking[0]])
+            error_logs = tuple(str(x) for x in failures[blocking[0]].log_paths)
             break
-        passing = [n for n in counts if done[n].worst_tran_s() <= max_tran_s]
         if passing:
             status, chosen = "met", done[passing[0]]
             break
@@ -130,12 +136,14 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         route=route, max_tran_s=max_tran_s, status=status,
         n_stages=chosen.n_stages if chosen else None, probe=chosen,
         best_n=best_n, best_worst_tran_s=best,
-        probe_keys=tuple(done[n].key for n in ordered),
+        probe_keys=tuple({"n": n, "key": done[n].key, "cached": done[n].cached}
+                         for n in ordered),
         simulated=sum(not done[n].cached for n in ordered),
         cached=sum(done[n].cached for n in ordered),
-        ngspice_runs=sum(done[n].ngspice_runs for n in ordered),
+        # A cached probe reports the runs that produced it; count only this solve's.
+        ngspice_runs=sum(done[n].ngspice_runs for n in ordered if not done[n].cached),
         seconds=time.monotonic() - start,
         cell_count=cell_count, cell_area_um2=cell_area, error=error,
-        error_logs=error_logs)
+        error_logs=error_logs, settings=run_settings(tech))
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())
     return result

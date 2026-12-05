@@ -11,6 +11,7 @@ from longhaul.errors import ConfigError
 
 _TOL = 1e-9
 _TIME_UNITS = {"1ns": 1e-9, "1ps": 1e-12}
+_CAP_UNITS = {"ff": 1e-15, "pf": 1e-12}
 
 # Thresholds field -> Liberty header attribute.
 _THRESHOLD_ATTRS = {
@@ -79,19 +80,34 @@ def _number(path: Path, doc, key: str) -> float:
         raise ConfigError(f"{path}: {key} is not a number: {text!r}") from exc
 
 
-def _thresholds(path: Path, doc) -> Thresholds:
+def _time_unit_s(path: Path, doc) -> float:
     unit = doc.get("time_unit")
     if unit is None:
         raise ConfigError(f"{path}: missing Liberty attribute time_unit")
     unit = unit.strip().strip('"')
     if unit not in _TIME_UNITS:
         raise ConfigError(f"{path}: unsupported time_unit {unit!r}")
+    return _TIME_UNITS[unit]
+
+
+def library_units(lib: LoadedLibrary) -> tuple[float, float]:
+    """(seconds per Liberty time unit, farads per Liberty capacitance unit)."""
+    unit, multiplier = lib.doc.capacitive_load_unit, lib.doc.capacitive_load_multiplier
+    if unit is None or multiplier is None:
+        raise ConfigError(f"{lib.path}: missing Liberty attribute capacitive_load_unit")
+    if unit.strip().lower() not in _CAP_UNITS:
+        raise ConfigError(f"{lib.path}: unsupported capacitive_load_unit {unit!r}")
+    return _time_unit_s(lib.path, lib.doc), multiplier * _CAP_UNITS[unit.strip().lower()]
+
+
+def _thresholds(path: Path, doc) -> Thresholds:
+    time_unit_s = _time_unit_s(path, doc)
     derate = doc.get("slew_derate_from_library")
     values = {f: _number(path, doc, a) for f, a in _THRESHOLD_ATTRS.items()}
     return Thresholds(
         slew_derate=1.0 if derate is None else _number(
             path, doc, "slew_derate_from_library"),
-        time_unit_s=_TIME_UNITS[unit],
+        time_unit_s=time_unit_s,
         **values,
     )
 

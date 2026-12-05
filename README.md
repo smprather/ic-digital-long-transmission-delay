@@ -70,16 +70,32 @@ debounce, so dragging a slider does not queue up simulations.
 ## Cache
 
 Simulation results live in `$XDG_CACHE_HOME/longhaul/`, or
-`~/.cache/longhaul/` when that is unset. It holds:
+`~/.cache/longhaul/` when that is unset, empty or relative. It holds:
 
-- `probes.jsonl`: one line per simulated probe (route, N, delays, transitions)
-- `solves.jsonl`: one line per completed solve
+- `probes.jsonl`: one line per newly simulated probe (route, settings, N,
+  delays, transitions)
+- `solves.jsonl`: one line per solve request, including cancelled and failed
+  ones (route, limit, status, settings, and the key of every probe used and
+  whether it came from cache). A route rejected as invalid is not recorded.
 - `probes/<key>/`: the run directory of each probe, with `probes/failed/` for
-  rejected runs
+  rejected runs and unreadable entries
 - `magic/<key>.json`: extracted wire capacitances
 
-A probe's cache key covers everything that affects the simulation but never
-the max-transition limit, so changing the limit reuses earlier probes.
+The settings recorded with each probe and solve are the config-only inputs,
+one digest of the input files, the tool identities and the config path.
+
+A probe's cache key hashes:
+
+- the route and N;
+- the rise and fall decks as generated, with the stop time left out, which
+  covers the config-only settings and the extracted wire capacitance;
+- the content of the Liberty, LEF, netlist, OSDI and Magic tech files, and of
+  the model libraries with everything they include;
+- the ngspice build with its spinit and `~/.spiceinit`, the Magic build, and
+  the longhaul version.
+
+The max-transition limit is never part of it, so changing the limit reuses
+earlier probes.
 
 ## Tests
 
@@ -96,8 +112,10 @@ when the pi-segment length or the transient time step is refined.
 - `[experimental] pull_ohms` is an experiment hook that adds a pull resistor
   from each stage's ground to true ground. It is off (0) by default and is not
   validated.
-- The first transient stop time is often too short for long stages. The probe
-  then retries with a longer stop time; the retry carries the correctness, and
-  a probe is accepted only when all delays and transitions are finite.
+- The first transient stop time is an estimate: the wire's RC plus the
+  driver's Liberty resistance charging each stage. When a measurement is
+  missing, the probe doubles the stop time, up to 64 times the estimate; the
+  retry carries the correctness, and a probe is accepted only when all delays
+  and transitions are finite and the transitions positive.
 - Wire capacitance comes from Magic extraction of a three-wire test structure,
   so it models a wire with neighbours on both sides, not an isolated one.

@@ -1,7 +1,8 @@
 """Route inputs and the wire and via electrical model."""
 
+import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 from longhaul.catalog import Catalog
 from longhaul.config import Config
@@ -82,6 +83,10 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
             catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
         except ConfigError as e:
             raise RouteError(f"end_load: {e}") from None
+    for f in fields(RouteInputs):
+        value = getattr(route, f.name)
+        if f.type in (float, "float") and not math.isfinite(value):
+            raise RouteError(f"{f.name}: must be finite, got {value}")
     if not route.length_um > 0:
         raise RouteError(f"length_um: must be positive, got {route.length_um}")
     for name in ("width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms"):

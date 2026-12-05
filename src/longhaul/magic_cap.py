@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
@@ -14,6 +15,7 @@ from pathlib import Path
 from longhaul.errors import ConfigError
 
 LENGTHS_UM = (100, 200)
+MAGIC_TIMEOUT_S = 60.0  # bounds a hung extraction
 _SUFFIX_TO_FF = {"f": 1.0, "a": 1e-3, "p": 1e3, "": 1e15}
 _CAP_LINE = re.compile(r"^C\d+\s+(\S+)\s+(\S+)\s+([-+0-9.eE]+)([fap]?)\s*$")
 
@@ -124,13 +126,26 @@ def _run_magic(geom: CapGeometry, length_um: int, magicrc: Path, style: str) -> 
     script = tmp / "ext.tcl"
     script.write_text(_script(geom, length_um, style))
     log = tmp / "magic.log"
-    result = subprocess.run(
+    # Its own session, so a timeout can kill whatever the magic wrapper started.
+    proc = subprocess.Popen(
         ["magic", "-dnull", "-noconsole", "-rcfile", str(magicrc), str(script)],
-        cwd=tmp, capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    log.write_text(f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}\n")
+        cwd=tmp, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=MAGIC_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+        log.write_text(f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
+        raise ConfigError(f"Magic capacitance extraction timed out after {MAGIC_TIMEOUT_S:g} s; "
+                          f"work directory kept at {tmp}, log {log}") from None
+    log.write_text(f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
     spice = tmp / "capt.spice"
-    if result.returncode != 0 or not spice.exists():
-        raise ConfigError(f"Magic capacitance extraction failed (exit {result.returncode}); "
+    if proc.returncode != 0 or not spice.exists():
+        raise ConfigError(f"Magic capacitance extraction failed (exit {proc.returncode}); "
                           f"work directory kept at {tmp}, log {log}")
     buckets = _parse_spice(spice.read_text())
     shutil.rmtree(tmp)

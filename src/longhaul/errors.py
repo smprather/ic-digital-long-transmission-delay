@@ -15,3 +15,11 @@ class SimulationFailed(Exception):
     def __init__(self, message: str, log_paths: list[Path] | None = None):
         super().__init__(message)
         self.log_paths: list[Path] = list(log_paths or [])
+
+
+class Cancelled(SimulationFailed):
+    """The run was cancelled; it says nothing about the route."""
+
+
+class MeasurementMissing(SimulationFailed):
+    """A measurement found no crossing; a longer stop time may fix it."""

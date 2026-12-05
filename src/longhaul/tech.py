@@ -5,7 +5,8 @@ import shutil
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from longhaul.cache import check_configured_files, input_file_hashes
+from longhaul.cache import (check_configured_files, default_cache_dir, input_file_hashes,
+                            remove_stale_staging)
 from longhaul.catalog import Catalog, build_catalog
 from longhaul.config import Config, load_config
 from longhaul.errors import ConfigError, RouteError
@@ -73,7 +74,7 @@ def _check_end_load(cfg: Config, catalog: Catalog) -> None:
                               f"missing for vth {vth}") from None
 
 
-def load_tech(config_path: Path, cache_dir: Path | None = None,
+def load_tech(config_path: Path, cache_dir: Path | str | None = None,
               workers: int | None = None) -> Tech:
     cfg = load_config(config_path)
     check_configured_files(cfg)
@@ -90,7 +91,7 @@ def load_tech(config_path: Path, cache_dir: Path | None = None,
     ngspice_id = ngspice_identity()
     magic_id = magic_identity()
     file_hashes = input_file_hashes(cfg)
-    if cache_dir is None:
-        cache_dir = Path(os.environ.get("XDG_CACHE_HOME", "~/.cache")).expanduser() / "longhaul"
+    cache_dir = default_cache_dir() if cache_dir is None else Path(cache_dir).resolve()
+    remove_stale_staging(cache_dir / "probes")
     return Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,
                 cache_dir, workers or os.cpu_count() or 1)

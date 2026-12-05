@@ -5,7 +5,7 @@ from conftest import CONFIG
 from helpers import config_with, config_with_source_regex, write_synthetic_lib
 from longhaul.config import load_config
 from longhaul.errors import ConfigError
-from longhaul.liberty import Pvt, load_libraries
+from longhaul.liberty import LoadedLibrary, Pvt, library_units, load_libraries
 
 
 def test_synthetic_lib_parses(tmp_path):
@@ -84,3 +84,22 @@ def test_omitted_derate_defaults_to_one(tmp_path):
     cfg = config_with(tmp_path, search_paths=[tmp_path], source_regex=r"\.lib$")
     _, _, th = load_libraries(cfg)
     assert th.slew_derate == 1.0
+
+
+def _units(path):
+    return library_units(LoadedLibrary(path, "std", liberty_tools.parse_file(path)))
+
+
+def test_library_units(tmp_path):
+    ff = write_synthetic_lib(tmp_path, "a_slow_1p08V_125C", time_unit="1ps",
+                             capacitive_load_unit="ff")
+    assert _units(ff) == (1e-12, 1e-15)
+    pf = write_synthetic_lib(tmp_path, "b_slow_1p08V_125C", capacitive_load_unit="pf")
+    assert _units(pf) == (1e-9, 1e-12)
+
+
+@pytest.mark.parametrize("unit", [None, "nf"])
+def test_library_units_missing_or_unknown_cap_unit(tmp_path, unit):
+    path = write_synthetic_lib(tmp_path, "a_slow_1p08V_125C", capacitive_load_unit=unit)
+    with pytest.raises(ConfigError, match="capacitive_load_unit"):
+        _units(path)

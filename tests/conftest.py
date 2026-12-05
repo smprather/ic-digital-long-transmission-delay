@@ -11,6 +11,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 CONFIG = Path(__file__).parents[1] / "configs/sg13cmos5l_slow.toml"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_cache_home(tmp_path_factory, monkeypatch):
+    """Keep every test out of the user's real results store."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("xdg-cache")))
+
+
 @dataclass(frozen=True)
 class Pdk:
     cfg: Any

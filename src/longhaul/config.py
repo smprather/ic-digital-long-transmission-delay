@@ -170,6 +170,16 @@ def _str_map(root: dict, dotted: str, kind: str) -> dict:
     return {k: _typed(v, kind, f"{dotted}.{k}") for k, v in table.items()}
 
 
+def _check_values(cfg: Config) -> None:
+    """Range checks on values the solve and the deck divide by or count with."""
+    if cfg.max_stages < 1:
+        raise ConfigError(f"config key solve.max_stages must be at least 1, got {cfg.max_stages}")
+    for dotted, value in (("path.max_pi_segment_um", cfg.max_pi_segment_um),
+                          ("solve.tran_step_ps", cfg.tran_step_ps)):
+        if not (math.isfinite(value) and value > 0):
+            raise ConfigError(f"config key {dotted} must be finite and above 0, got {value}")
+
+
 def load_config(path: Path) -> Config:
     path = Path(path)
     try:
@@ -198,7 +208,7 @@ def load_config(path: Path) -> Config:
     for c in cuts:
         _typed(c, "int", "wire.via_cuts.choices")
 
-    return Config(
+    cfg = Config(
         path=path,
         liberty_search_paths=_paths(root, "liberty.search_paths"),
         liberty_sources=tuple(sources),
@@ -241,3 +251,5 @@ def load_config(path: Path) -> Config:
         osdi=_paths(root, "spice.osdi"),
         models=tuple(models),
     )
+    _check_values(cfg)
+    return cfg

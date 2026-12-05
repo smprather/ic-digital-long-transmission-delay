@@ -41,12 +41,14 @@ def write_synthetic_lib(
     nom_temperature: float = 125.0,
     time_unit: str = "1ns",
     slew_derate_from_library: float | None = None,
+    capacitive_load_unit: str | None = None,
     **thresholds: float,
 ) -> Path:
     """Write a minimal valid Liberty file named <name>.lib.
 
     `thresholds` overrides header attributes by Liberty name, e.g.
-    slew_upper_threshold_pct_rise=90.
+    slew_upper_threshold_pct_rise=90. `capacitive_load_unit` is the unit
+    word, e.g. "ff"; the header line is left out when it is None.
     """
     attrs = {
         "slew_lower_threshold_pct_rise": 20,
@@ -62,10 +64,12 @@ def write_synthetic_lib(
     if slew_derate_from_library is not None:
         attrs["slew_derate_from_library"] = slew_derate_from_library
     lines = "\n".join(f"  {k} : {v};" for k, v in attrs.items())
+    cap_line = ("" if capacitive_load_unit is None
+                else f"  capacitive_load_unit (1, {capacitive_load_unit});\n")
     text = f"""library ({name}) {{
   delay_model : table_lookup;
   time_unit : "{time_unit}";
-  voltage_unit : "1V";
+{cap_line}  voltage_unit : "1V";
   nom_voltage : {nom_voltage};
   nom_temperature : {nom_temperature};
 {lines}
@@ -138,14 +142,20 @@ def config_with_end_load_drive(tmp_path: Path, drive: int) -> Path:
     return _config_copy(tmp_path, r"(\[end_load\].*?^drive = )\d+", str(drive), re.M | re.S)
 
 
-def fake_tech(pdk, cache_dir: Path):
-    """A Tech stand-in built from the PDK fixture, with a fake wire extraction."""
+def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
+    """A Tech stand-in built from the PDK fixture, with a fake wire extraction.
+
+    `wire` reads the namespace's `cfg` at call time, so replacing `tech.cfg` reaches the
+    wire model too.
+    """
     from types import SimpleNamespace
 
     from longhaul.model import wire_model
 
-    return SimpleNamespace(
+    tech = SimpleNamespace(
         cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog, stack=pdk.stack,
         rules=pdk.rules, file_hashes={}, ngspice_id="ngspice-test", magic_id="magic-test",
-        cache_dir=cache_dir, workers=2,
-        wire=lambda r: wire_model(*pdk.model_args, r, fake_cap))
+        cache_dir=cache_dir, workers=2)
+    tech.wire = lambda r: wire_model(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules,
+                                     r, cap_fn)
+    return tech
