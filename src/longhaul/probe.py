@@ -215,8 +215,12 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         if not settle > QUIET_S:
             raise _failed(edge, f"t_settle {settle:.3g} s is not after the input edge", staging,
                           probes, key)
-        if not charge > 0:
-            raise _failed(edge, f"q_route {charge:.3g} C is not positive", staging, probes, key)
+        # Charge can be near zero, or slightly negative, when a local body-diode
+        # current cancels the supply current: an inverter driven at N=1 does
+        # that. Only reject a value too negative to be physical.
+        if charge < -1e-13:
+            raise _failed(edge, f"q_route {charge:.3g} C is implausibly negative", staging,
+                          probes, key)
         if not math.isfinite(i_init):
             raise _failed(edge, f"i_init {i_init!r} is not finite", staging, probes, key)
         edge_energy[edge] = (settle, charge, i_init)

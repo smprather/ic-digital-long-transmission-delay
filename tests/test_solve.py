@@ -30,12 +30,21 @@ def route(pdk):
     return make_route(pdk)
 
 
-def fake(curve, seen=None, cached=False, fail=None, logs=None, on_call=None):
+def replace_tech(tech, **changes):
+    """The fake Tech (a SimpleNamespace) with its config replaced."""
+    import types
+    return types.SimpleNamespace(**{**vars(tech),
+                                    "cfg": dataclasses.replace(tech.cfg, **changes)})
+
+
+def fake(curve, seen=None, cached=False, fail=None, logs=None, on_call=None, default=30):
     """A simulate() stand-in. `cached` is a bool or the set of N served from cache; like a
-    real cached probe, a cached one still reports the ngspice runs that produced it."""
+    real cached probe, a cached one still reports the ngspice runs that produced it.
+    An N missing from `curve` gets `default` ps, since a batch probes more counts than
+    the test names."""
     lock = threading.Lock()
 
-    def sim(tech, route, n, cancel=None):
+    def sim(tech, route, n, cancel=None, end=None, netlists=None):
         if seen is not None:
             with lock:
                 seen.append(n)
@@ -45,7 +54,7 @@ def fake(curve, seen=None, cached=False, fail=None, logs=None, on_call=None):
             if isinstance(fail[n], BaseException):
                 raise fail[n]
             raise SimulationFailed(fail[n], logs.get(n) if logs else None)
-        t = curve[n] * 1e-12
+        t = curve.get(n, default) * 1e-12
         hit = n in cached if isinstance(cached, (set, frozenset)) else cached
         return ProbeResult(
             key=f"k{n}", n_stages=n, stage_length_um=1.0, delay_rise_s=1e-9,
@@ -249,3 +258,164 @@ def test_weak_driver_on_wide_wire_does_not_fail(tech):
         assert math.isfinite(p.worst_tran_s()) and p.worst_tran_s() > 0
     res = solve(tech, r, 2.5)
     assert res.status in ("met", "cannot_meet"), res.error
+
+
+# --- Task 11: polarity fixes, route facts and flat outputs ---------------------
+
+
+def exact(value):
+    return pytest.approx(value, rel=1e-9, abs=0.0)
+
+
+@pytest.fixture
+def inv_route(pdk):
+    return make_route(pdk, family="inv", drive=4)
+
+
+def fake_polarity(curve, restorer=None, seen=None, wave=None):
+    """A simulate() stand-in that also answers the restorer end.
+
+    `curve[n]` is the worst transition in ps for the base end; `restorer[n]` the
+    same for the restorer end, with its delay. `wave[n]` overrides delays.
+    """
+    restorer = restorer or {}
+    seen = seen if seen is not None else []
+    lock = threading.Lock()
+
+    def delays(n, end_kind):
+        if wave and (n, end_kind) in wave:
+            return wave[(n, end_kind)]
+        base = 1e-9 + n * 1e-10
+        return (base, base + 1e-11)
+
+    def sim(tech, route, n, cancel=None, end=None, netlists=None):
+        kind = end.kind if end is not None else "base"
+        with lock:
+            seen.append((n, kind))
+        table = restorer if kind == "restorer" else curve
+        t = table.get(n, 30) * 1e-12
+        d_rise, d_fall = delays(n, kind)
+        if kind == "restorer":
+            transitions = (t,) * n + (t,)
+        else:
+            transitions = (t,) * n
+        return ProbeResult(
+            key=f"k{n}{'-r' if kind == 'restorer' else ''}", n_stages=n,
+            stage_length_um=1.0, delay_rise_s=d_rise, delay_fall_s=d_fall,
+            tran_rise_s=transitions, tran_fall_s=transitions,
+            run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False,
+            end_kind=kind or ("end_load" if route.end_load else "open"),
+            end_cell="sg13cmos5l_inv_2" if kind == "restorer" else "sg13cmos5l_buf_4",
+            end_fanout=end.fanout if end is not None else 1)
+
+    return sim
+
+
+def test_a_buffer_route_needs_no_fix(tmp_tech, route):
+    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 50, 2: 30, 3: 18}))
+    assert (r.status, r.n_stages, r.polarity_fix, r.warnings) == ("met", 3, None, ())
+
+
+def test_an_even_n_needs_no_fix(tmp_tech, inv_route):
+    # N=2 passes, so the smallest passing N is even and no fix is needed.
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=fake({1: 50, 2: 18, 3: 15, 4: 12}))
+    assert (r.n_stages, r.polarity_fix, r.warnings) == (2, None, ())
+
+
+def test_an_odd_n_keeps_the_restorer_when_it_is_faster(tmp_tech, inv_route):
+    # Stage ends pass at N=3; the restorer candidate is the lower delay.
+    sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15},
+                        wave={(3, "restorer"): (3e-10, 3.2e-10),
+                              (4, "base"): (4e-10, 4.1e-10)})
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    assert (r.n_stages, r.polarity_fix) == (3, "restorer")
+    assert r.polarity_delay_restorer_s == exact(3.2e-10)
+    assert r.polarity_delay_even_s == exact(4.1e-10)
+    # N route cells plus the restorer.
+    assert r.cell_count == 4
+
+
+def test_an_odd_n_keeps_the_even_candidate_when_it_is_faster(tmp_tech, inv_route):
+    sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15},
+                        wave={(3, "restorer"): (5e-10, 5.1e-10),
+                              (4, "base"): (2e-10, 2.1e-10)})
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    assert (r.n_stages, r.polarity_fix) == (4, "even")
+    assert r.cell_count == 4
+
+
+def test_the_even_candidate_reuses_a_probe_from_the_batch(tmp_tech, inv_route):
+    seen = []
+    sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 25}, seen=seen)
+    solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    base = [n for n, kind in seen if kind == "base"]
+    # N=4 was in the same batch as N=3, so it is never re-probed.
+    assert sorted(base) == [1, 2, 3, 4]
+
+
+def test_the_even_scan_continues_past_a_failing_n_plus_one(tmp_tech, inv_route):
+    sim = fake_polarity({3: 18, 4: 30, 5: 25, 6: 17, 7: 30, 8: 30}, restorer={3: 25})
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    assert (r.n_stages, r.polarity_fix) == (6, "even")
+
+
+def test_a_restorer_over_the_limit_is_discarded_with_a_warning(tmp_tech, inv_route):
+    # The restorer's own output transition fails, though the stage ends pass.
+    sim = fake_polarity({3: 18, 4: 19}, restorer={3: 25})
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    assert (r.n_stages, r.polarity_fix) == (4, "even")
+    assert any("[polarity]" in w for w in r.warnings)
+
+
+def test_policy_even_never_evaluates_the_restorer(tmp_tech, inv_route):
+    seen = []
+    sim = fake_polarity({3: 18, 4: 19}, restorer={3: 25}, seen=seen)
+    tech = replace_tech(tmp_tech, polarity_policy="even")
+    r = solve(tech, inv_route, 0.020, simulate_fn=sim)
+    assert r.polarity_fix == "even" and r.polarity_delay_restorer_s is None
+    assert all(kind != "restorer" for _n, kind in seen)
+
+
+def test_policy_restorer_never_scans_for_even(tmp_tech, inv_route):
+    seen = []
+    sim = fake_polarity({3: 18, 4: 22}, restorer={3: 15}, seen=seen)
+    tech = replace_tech(tmp_tech, polarity_policy="restorer")
+    r = solve(tech, inv_route, 0.020, simulate_fn=sim)
+    assert r.polarity_fix == "restorer" and r.polarity_delay_even_s is None
+    assert all(kind != "restorer" or n == 3 for n, kind in seen)
+
+
+def test_no_usable_fix_keeps_met_and_warns(tmp_tech, inv_route):
+    # max_stages is 8 in tmp_tech; give every even count a failing transition.
+    curve = {n: (18 if n % 2 else 30) for n in range(1, 9)}
+    sim = fake_polarity(curve, restorer={3: 25})
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    assert (r.status, r.polarity_fix) == ("met", "none")
+    assert any("[polarity]" in w for w in r.warnings)
+
+
+def test_extra_probes_are_counted(tmp_tech, inv_route):
+    r = solve(tmp_tech, inv_route, 0.020,
+              simulate_fn=fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15}))
+    # N=1..4 from the batch, plus the extra restorer probe at N=3, which shares
+    # its N but is a distinct cache entry.
+    assert sorted(k["n"] for k in r.probe_keys) == [1, 2, 3, 3, 4]
+    assert r.polarity_fix == "restorer"
+    keys_at_three = [k["key"] for k in r.probe_keys if k["n"] == 3]
+    assert "k3-r" in keys_at_three and len(keys_at_three) == 2
+    assert r.simulated + r.cached == len(r.probe_keys)
+
+
+def test_solving_reports_route_facts(tmp_tech, inv_route):
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=fake({1: 10, 2: 30}))
+    assert r.facts is not None and r.facts.vdd == exact(1.08)
+
+
+def test_to_json_carries_every_registry_name(tmp_tech, route):
+    # A buffer route never needs a polarity fix, so the fix reads "none".
+    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 30}))
+    doc = r.to_json()
+    assert set(outputs.names()) <= set(doc)
+    assert doc["polarity_fix"] == "none"
+    assert doc["delay_worst_s"] == exact(max(r.probe.delay_rise_s, r.probe.delay_fall_s))
+    json.dumps(doc)

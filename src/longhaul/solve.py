@@ -9,7 +9,9 @@ from datetime import UTC, datetime
 from longhaul import outputs
 from longhaul.cache import append_jsonl, run_settings
 from longhaul.errors import Cancelled, SimulationFailed
-from longhaul.model import RouteFacts, RouteInputs, validate_route
+from longhaul.model import (
+    RouteFacts, RouteInputs, end_spec, route_facts, validate_route,
+)
 from longhaul.ngspice import CancelToken
 from longhaul.probe import ProbeResult, simulate
 from longhaul.tech import Tech
@@ -76,6 +78,95 @@ class SolveResult:
         return doc
 
 
+def _worst_delay(probe: ProbeResult) -> float:
+    return max(probe.delay_rise_s, probe.delay_fall_s)
+
+
+def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s: float,
+                    cancel: CancelToken | None, say, simulate_fn, done: dict[int, ProbeResult],
+                    batch: int) -> ProbeResult | None:
+    """The smallest passing even N above the odd one, reusing probes already made."""
+    if first_even in done and done[first_even].worst_tran_s() <= max_tran_s:
+        return done[first_even]
+    n = first_even
+    while n <= tech.cfg.max_stages:
+        # A window that always covers at least two even counts, so no even N is
+        # skipped between windows.
+        window = [k for k in range(n, min(n + 2 * batch, tech.cfg.max_stages + 1))
+                  if k % 2 == 0]
+        counts = window
+        if not counts:
+            break
+        if cancel is not None and cancel.cancelled:
+            return None
+        say(f"probing even N={counts[0]}..{counts[-1]}")
+        with ThreadPoolExecutor(len(counts)) as pool:
+            futures = [(k, pool.submit(simulate_fn, tech, route, k, cancel)) for k in counts]
+        for k, future in futures:
+            try:
+                probe = future.result()
+            except SimulationFailed:
+                continue
+            done[k] = probe
+            say(f"N={k}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
+        for k in counts:
+            if k in done and done[k].worst_tran_s() <= max_tran_s:
+                return done[k]
+        n = counts[-1] + 2
+    return None
+
+
+def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tran_s: float,
+                  cancel: CancelToken | None, say, simulate_fn,
+                  done: dict[int, ProbeResult]) -> tuple[str, ProbeResult, float | None,
+                                                         float | None, list[str],
+                                                         list[ProbeResult]]:
+    """Choose between the restorer and the next even N. Returns the fix, the probe to report,
+    both candidate delays and any warnings."""
+    cfg = tech.cfg
+    policy = cfg.polarity_policy
+    n = odd_probe.n_stages
+    warnings: list[str] = []
+    extras: list[ProbeResult] = []
+    even_probe = restorer_probe = None
+    even_delay = restorer_delay = None
+
+    if policy in ("auto", "even"):
+        even_probe = _even_candidate(tech, route, n + 1, max_tran_s, cancel, say, simulate_fn,
+                                     done, max(1, tech.workers // 2))
+        if even_probe is not None:
+            even_delay = _worst_delay(even_probe)
+    if policy in ("auto", "restorer"):
+        end = end_spec(cfg, tech.catalog, route, "restorer")
+        try:
+            restorer_probe = simulate_fn(tech, route, n, cancel, end=end)
+        except SimulationFailed as e:
+            warnings.append(f"[polarity] the restorer probe at N={n} failed: {e}")
+            restorer_probe = None
+        if restorer_probe is not None:
+            extras.append(restorer_probe)
+            # The restorer's own output transition counts too: every transition
+            # in the probe, not only the stage ends.
+            worst = restorer_probe.worst_tran_s()
+            if worst > max_tran_s:
+                warnings.append(
+                    f"[polarity] the restorer output transition at N={n} is "
+                    f"{worst * 1e9:.3f} ns, over the {max_tran_s * 1e9:.3f} ns limit; "
+                    f"the restorer fix is not used (check [polarity] in the config)")
+                restorer_probe = None
+
+    if restorer_probe is not None:
+        restorer_delay = _worst_delay(restorer_probe)
+    if restorer_probe is not None and (even_probe is None or restorer_delay <= even_delay):
+        return "restorer", restorer_probe, even_delay, restorer_delay, warnings, extras
+    if even_probe is not None:
+        return "even", even_probe, even_delay, restorer_delay, warnings, extras
+    warnings.append(
+        f"[polarity] N={n} inverts the polarity and no fix is available: the restorer "
+        f"failed and no even count up to {cfg.max_stages} passes")
+    return "none", odd_probe, even_delay, restorer_delay, warnings, extras
+
+
 def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           cancel: CancelToken | None = None,
           progress: Callable[[str], None] | None = None,
@@ -83,7 +174,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     """Return the smallest N whose worst stage-end transition is within the limit."""
     validate_route(tech.cfg, tech.catalog, tech.stack, route)
     # Warm the Magic cache once; otherwise every first-batch probe misses and extracts at once.
-    tech.wire(route)
+    wire = tech.wire(route)
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
     max_stages = tech.cfg.max_stages
@@ -141,24 +232,50 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         best_n = min(ordered, key=lambda n: (done[n].worst_tran_s(), n))
         best = done[best_n].worst_tran_s()
 
+    # Polarity. An inverting cell flips the edge once per stage, so an odd N
+    # arrives inverted. The fix is either a restorer cell at B or the smallest
+    # passing even N above it, whichever has the lower delay.
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
+    warnings: list[str] = []
+    extra_probes: list[ProbeResult] = []
+    polarity_fix = polarity_even = polarity_restorer = None
+    if chosen is not None and cell.inverting and chosen.n_stages % 2 == 1:
+        (polarity_fix, chosen, polarity_even, polarity_restorer, warnings,
+         extra_probes) = _fix_polarity(
+            tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done)
+
     cell_count = cell_area = None
     if chosen is not None:
-        cell = tech.catalog.get(route.vth, route.family, route.drive)
-        cell_count = chosen.n_stages
-        cell_area = chosen.n_stages * cell.width_um * cell.height_um
+        restorer = tech.catalog.get(route.vth, tech.cfg.restore_family,
+                                    tech.cfg.restore_drive) if polarity_fix == "restorer" else None
+        cell_count = chosen.n_stages + (1 if restorer is not None else 0)
+        cell_area = ((chosen.n_stages + (1 if restorer is not None else 0))
+                     * cell.width_um * cell.height_um)
+
+    facts = None
+    if chosen is not None:
+        end = end_spec(tech.cfg, tech.catalog, route, "restorer" if polarity_fix == "restorer"
+                       else None)
+        facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, wire, end,
+                            chosen.n_stages)
 
     result = SolveResult(
         route=route, max_tran_s=max_tran_s, status=status,
         n_stages=chosen.n_stages if chosen else None, probe=chosen,
         best_n=best_n, best_worst_tran_s=best,
-        probe_keys=tuple({"n": n, "key": done[n].key, "cached": done[n].cached}
-                         for n in ordered),
-        simulated=sum(not done[n].cached for n in ordered),
-        cached=sum(done[n].cached for n in ordered),
+        probe_keys=tuple(
+            [{"n": n, "key": done[n].key, "cached": done[n].cached} for n in sorted(done)]
+            + [{"n": p.n_stages, "key": p.key, "cached": p.cached} for p in extra_probes]),
+        simulated=sum(not p.cached for p in [*(done[n] for n in done), *extra_probes]),
+        cached=sum(p.cached for p in [*(done[n] for n in done), *extra_probes]),
         # A cached probe reports the runs that produced it; count only this solve's.
-        ngspice_runs=sum(done[n].ngspice_runs for n in ordered if not done[n].cached),
+        ngspice_runs=sum(p.ngspice_runs for p in [*(done[n] for n in done), *extra_probes]
+                         if not p.cached),
         seconds=time.monotonic() - start,
         cell_count=cell_count, cell_area_um2=cell_area, error=error,
-        error_logs=error_logs, settings=run_settings(tech))
+        error_logs=error_logs, settings=run_settings(tech),
+        facts=facts, polarity_fix=polarity_fix,
+        polarity_delay_even_s=polarity_even, polarity_delay_restorer_s=polarity_restorer,
+        warnings=tuple(warnings))
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())
     return result

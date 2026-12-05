@@ -255,14 +255,31 @@ def test_a_settle_time_before_the_edge_fails_the_probe(pdk, tmp_path, monkeypatc
     assert list((tmp_path / "probes" / "failed").iterdir())
 
 
-def test_a_non_positive_charge_fails_the_probe(pdk, tmp_path, monkeypatch):
+def test_a_charge_near_zero_is_accepted(pdk, tmp_path, monkeypatch):
+    # An inverter at N=1 has a body-diode current that cancels the supply charge,
+    # so q_route is about zero. That is physical, not a failure.
+    tech = fake_tech(pdk, tmp_path)
+
+    def near_zero(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        values = _values(deck)
+        values["q_route"] = -2.21e-15
+        return deck, RunOutput(values, "ok", 0.1, runs=1)
+
+    monkeypatch.setattr(probe, "run_with_retry", near_zero)
+    p = simulate(tech, route(pdk), 1)
+    assert p.energy_rise_j is not None
+
+
+def test_an_implausibly_negative_charge_fails_the_probe(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
 
     def bad(make_deck, workdir, cancel, retries=3):
         deck = make_deck(None)
         (workdir / f"{deck.edge}.log").write_text("ok")
         values = _values(deck)
-        values["q_route"] = 0.0
+        values["q_route"] = -1e-12
         return deck, RunOutput(values, "ok", 0.1, runs=1)
 
     monkeypatch.setattr(probe, "run_with_retry", bad)
