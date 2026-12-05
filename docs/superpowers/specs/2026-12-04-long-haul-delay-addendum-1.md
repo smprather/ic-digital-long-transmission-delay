@@ -87,6 +87,9 @@ stated here so they can be corrected.
   - **Wire:** R and C per µm (C split into ground and coupling), and total R
     and C.
   - **Polarity** (inverters only): the fix chosen and the alternative's delay.
+- The panel, the CLI summary and the JSON read every value through the
+  output registry `src/longhaul/outputs.py`, which defines each name,
+  label, unit and derivation (sweep design section 6). *(call)*
 - The charts go in tabs: "Stage transitions" and "End-of-line waveform".
 - A "Copy results" button puts the result as text and JSON on the clipboard.
   *(call)*
@@ -114,20 +117,17 @@ reduction stands in for a CDL netlist, so there is no CDL option. *(user)*
     and `sg13_lv_pmos`, which ngspice can simulate with the configured models.
 - **Reduction.** The reducer is vendored from
   `github.com/smprather/spice-subckt-rc-reduce` as a git subtree at
-  `vendor/spice-subckt-rc-reduce`, pinned at 0.1.1 and built with cargo. The
+  `vendor/spice-subckt-rc-reduce`, pinned at 8b80671 and built with cargo. The
   `[spice.lpe.reduce]` table controls it:
   - `algorithm = "none" | "ticer" | "merge" | "lump"`
   - `tau`, `max_fill`, `r_threshold`, `short_body_to_rail`, and `binary`
     (the path to the built tool)
   - The output is cached per cell. The key covers the LPE netlist hash, the
     reducer settings and the reducer's version.
-- **`lump`** (the upstream name for the new mode) is maximum reduction: every resistor shorted, and lumped C
-  on each net, with coupling kept as coupling. The reducer cannot do this
-  today: in a cell, every internal node is a device terminal and is
-  protected. With buf_4, `merge --r-threshold 1e30 --short-body-to-rail`
-  still leaves 26 R. This is requested upstream in
-  smprather/spice-subckt-rc-reduce#1. Until it lands, `lump` is a
-  ConfigError that names the issue.
+- **`lump`** is maximum reduction: every resistor shorted, and one lumped C
+  per net pair, with coupling kept as coupling. It landed upstream for
+  smprather/spice-subckt-rc-reduce#1 in commit 8b80671, which is the
+  pinned vendor commit. Verified on buf_4: 27 to 5 nodes, 0 R, 10 C.
 - **Cache key.** The deck text hash from fix C1 does not cover an included
   file's contents. So the content hash of every generated or reduced cell
   netlist a deck includes goes into the probe key.
