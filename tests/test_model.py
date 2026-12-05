@@ -83,7 +83,7 @@ def test_metal4_min_width_at_ss(pdk):
     assert isinstance(w, WireModel)
     assert w.width_um == pytest.approx(0.20) and w.spacing_um == pytest.approx(0.21)
     assert w.r_ohm_per_um == pytest.approx(0.103 / 0.2 * (1 + 3500e-6 * (125 - 26.85)))
-    assert w.c_f_per_um == pytest.approx(540e-18 * 1.1)
+    assert w.c_f_per_um == pytest.approx(540e-18 * 1.1, rel=1e-9, abs=0.0)
     assert w.cap == CapPerUm(500.0, 40.0, 0.0, 0.0)
     assert (w.cuts, w.via_up_ohm, w.via_down_ohm) == (1, pytest.approx(60.0), pytest.approx(60.0))
     assert w.via_down_end_ohm == pytest.approx(60.0)

@@ -48,8 +48,8 @@ def test_drive_ohms_and_input_cap_from_liberty(catalog):
     assert b1.drive_ohms > b4.drive_ohms > b16.drive_ohms
     assert catalog.get("std", "inv", 4).drive_ohms == pytest.approx(1086.1, rel=1e-4)
     # The largest of capacitance, rise_capacitance and fall_capacitance.
-    assert b1.input_cap_f == pytest.approx(2.14982e-15)
-    assert b16.input_cap_f == pytest.approx(1.62359e-14)
+    assert b1.input_cap_f == pytest.approx(2.14982e-15, rel=1e-6, abs=0.0)
+    assert b16.input_cap_f == pytest.approx(1.62359e-14, rel=1e-6, abs=0.0)
 
 
 def test_nearest_drive(catalog):

@@ -64,9 +64,9 @@ def test_variant_matches_baseline(conv_tech, route, baseline, changes):
     v_n = simulate(var, route, n)
     v_nm1 = simulate(var, route, n - 1)
     assert not v_n.cached and not v_nm1.cached
-    assert v_n.worst_tran_s() == pytest.approx(base_n.worst_tran_s(), rel=REL)
-    assert v_n.delay_rise_s == pytest.approx(base_n.delay_rise_s, rel=REL)
-    assert v_n.delay_fall_s == pytest.approx(base_n.delay_fall_s, rel=REL)
+    assert v_n.worst_tran_s() == pytest.approx(base_n.worst_tran_s(), rel=REL, abs=0.0)
+    assert v_n.delay_rise_s == pytest.approx(base_n.delay_rise_s, rel=REL, abs=0.0)
+    assert v_n.delay_fall_s == pytest.approx(base_n.delay_fall_s, rel=REL, abs=0.0)
     # The chosen N stays N*.
     assert v_n.worst_tran_s() <= MAX_TRAN_S
     assert v_nm1.worst_tran_s() > MAX_TRAN_S
@@ -110,9 +110,9 @@ def test_short_point_halving_the_step_matches_baseline(conv_tech, short_route, s
     v_nm1 = simulate(var, short_route, n - 1)
     assert not v_n.cached and not v_nm1.cached
     assert v_n.tran_step_ps == pytest.approx(base_n.tran_step_ps / 2.0)
-    assert v_n.worst_tran_s() == pytest.approx(base_n.worst_tran_s(), rel=REL)
-    assert v_n.delay_rise_s == pytest.approx(base_n.delay_rise_s, rel=REL)
-    assert v_n.delay_fall_s == pytest.approx(base_n.delay_fall_s, rel=REL)
+    assert v_n.worst_tran_s() == pytest.approx(base_n.worst_tran_s(), rel=REL, abs=0.0)
+    assert v_n.delay_rise_s == pytest.approx(base_n.delay_rise_s, rel=REL, abs=0.0)
+    assert v_n.delay_fall_s == pytest.approx(base_n.delay_fall_s, rel=REL, abs=0.0)
     # The chosen N stays N*.
     assert v_n.worst_tran_s() <= limit_s
     assert v_nm1.worst_tran_s() > limit_s

@@ -61,7 +61,7 @@ def cell_of(ctx, family, drive=4):
 
 
 def test_ramp_is_31ps(ctx):
-    assert ramp_seconds(cell_of(ctx, "buf"), ctx.th, "rise") == pytest.approx(0.0186e-9 / 0.6)
+    assert ramp_seconds(cell_of(ctx, "buf"), ctx.th, "rise") == pytest.approx(0.0186e-9 / 0.6, rel=1e-9, abs=0.0)
 
 
 def test_stage_edges(ctx):
@@ -297,17 +297,20 @@ def test_auto_step_matches_the_estimate(ctx):
 # --- Task 5: the first stop time covers the settle point ----------------------
 
 
-def test_settle_term_is_part_of_the_estimate(ctx):
+def test_settle_term_is_part_of_the_estimate(ctx, monkeypatch):
+    import longhaul.deck as deck_module
+
     r = ctx.route(length_um=1000.0)
     w, cell = ctx.wire(r), cell_of(ctx, "buf", 4)
     load = cell_of(ctx, ctx.cfg.end_load_family, ctx.cfg.end_load_drive)
-    tstop = initial_tstop(w, r, 4, ramp_seconds(cell, ctx.th, "rise"), cell,
-                          load.input_cap_f)
+    ramp = ramp_seconds(cell, ctx.th, "rise")
+    tstop = initial_tstop(w, r, 4, ramp, cell, load.input_cap_f)
+    monkeypatch.setattr(deck_module, "SETTLE_TAIL", 0.0)
+    without = initial_tstop(w, r, 4, ramp, cell, load.input_cap_f)
     # The last stage drives the end load, the earlier ones a repeater's pin.
     fastest = min(stage_transition_estimates(w, r, 4, cell, load.input_cap_f))
-    without = tstop - SETTLE_TAIL * fastest
-    assert without > 0
-    assert tstop > without
+    assert fastest > 0
+    assert tstop - without == pytest.approx(SETTLE_TAIL * fastest, rel=1e-9, abs=0.0)
 
 
 @pytest.mark.slow
