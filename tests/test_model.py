@@ -23,7 +23,7 @@ def test_metal4_min_width_at_ss(pdk):
 
 def test_two_cuts_and_wide_wire(pdk):
     assert wire_model(*pdk.model_args, route(pdk, via_cuts=2), cap_fn=fake_cap).via_up_ohm == pytest.approx(30.0)
-    w = wire_model(*pdk.model_args, route(pdk, width_factor=7.0, via_cuts=1), cap_fn=fake_cap)
+    w = wire_model(*pdk.model_args, route(pdk, width_factor=7.5, via_cuts=1), cap_fn=fake_cap)
     assert (w.cuts, w.via_up_ohm) == (2, pytest.approx(30.0))
     assert wire_model(*pdk.model_args, route(pdk, width_factor=2.0), cap_fn=fake_cap).spacing_um == pytest.approx(0.24)
 

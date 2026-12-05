@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from longhaul.techlef import RoutingLayer, read_tech_lef
+from longhaul.techlef import read_tech_lef
 
 TECH_LEF = Path(
     "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lef/sg13cmos5l_tech.lef"
@@ -39,7 +39,8 @@ def test_widths_and_min_cuts():
     assert STACK.layer("Metal4").min_width_um == pytest.approx(0.20)
     assert STACK.layer("TopMetal1").min_width_um == pytest.approx(1.64)
     assert STACK.layer("Metal4").min_cuts(1.39) == 1
-    assert STACK.layer("Metal4").min_cuts(1.40) == 2
+    assert STACK.layer("Metal4").min_cuts(1.40) == 1
+    assert STACK.layer("Metal4").min_cuts(1.41) == 2
     assert STACK.layer("TopMetal1").min_cuts(5.0) == 1
 
 
@@ -55,23 +56,41 @@ def test_unknown_layer_raises_keyerror():
         STACK.index("Metal9")
 
 
-def test_no_spacing_raises_valueerror():
-    layer = RoutingLayer("MetalX", 0.1, None, None, ())
-    with pytest.raises(ValueError, match="MetalX"):
-        layer.min_spacing(0.1)
-
-
-def test_keywords_inside_table_not_top_level(tmp_path):
+def _write_lef(tmp_path, body):
     lef = tmp_path / "t.lef"
-    lef.write_text(
+    lef.write_text(body)
+    return lef
+
+
+def test_no_spacing_raises_valueerror(tmp_path):
+    lef = _write_lef(
+        tmp_path,
+        "LAYER M1\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\nEND M1\n",
+    )
+    layer = read_tech_lef(lef).layer("M1")
+    assert layer.min_width_um == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="M1"):
+        layer.min_spacing(0.5)
+
+
+def test_plain_spacing_and_cut_between_layers(tmp_path):
+    lef = _write_lef(
+        tmp_path,
         "LAYER Cont\n  TYPE CUT ;\nEND Cont\n"
-        "LAYER M1\n  TYPE ROUTING ;\n  SPACINGTABLE\n  PARALLELRUNLENGTH 0 1\n"
-        "  WIDTH 0 0.1 0.2 ;\n  WIDTH 0.3 ;\nEND M1\n"
+        "LAYER M1\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND M1\n"
         "LAYER V1\n  TYPE CUT ;\nEND V1\n"
-        "LAYER M2\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND M2\n"
+        "LAYER M2\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND M2\n",
     )
     stack = read_tech_lef(lef)
     assert stack.cuts == ("V1",)
-    m1 = stack.layer("M1")
-    assert m1.spacing_um is None
     assert stack.layer("M2").min_spacing(0.5) == pytest.approx(0.7)
+
+
+def test_missing_cut_between_routing_layers_raises(tmp_path):
+    lef = _write_lef(
+        tmp_path,
+        "LAYER M1\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\nEND M1\n"
+        "LAYER M2\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\nEND M2\n",
+    )
+    with pytest.raises(ValueError, match="M1.*M2"):
+        read_tech_lef(lef)

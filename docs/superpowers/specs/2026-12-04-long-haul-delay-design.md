@@ -653,14 +653,13 @@ Prototype decks, SG13CMOS5L, `buf_4` repeaters, placeholder wire RC:
   thresholds, functions, tables with axis roles) and cell LEF (pins, supply
   use, pin layers, macro size).
 - **[#25](https://github.com/smprather/open-eda-file-tools/issues/25)**:
-  Python access to tech-LEF layers and vias. Being implemented.
+  Python access to tech-LEF layers and vias. Landed.
 - **[#27](https://github.com/smprather/open-eda-file-tools/issues/27)**:
   `SPACINGTABLE` and `MINIMUMCUT` parsing, with lookups.
-- **Until both land**, a small local reader gets the routing-layer data from
-  the tech LEF text: order, `WIDTH`, `SPACINGTABLE` or `SPACING`,
-  `MINIMUMCUT`, and cut layer names. It sits behind one interface, so
-  switching to `lef_tools` later touches one module. Further needs go to
-  that repo as issues, and the user is told when its agent needs a poke.
+- **Resolved.** Both landed (PRs #26 and #28). The interim text reader was
+  replaced by `lef_tools` behind the same `longhaul.techlef` interface. Further
+  needs go to that repo as issues, and the user is told when its agent needs a
+  poke.
 
 ## 10. Calls made by the builder, for review
 
