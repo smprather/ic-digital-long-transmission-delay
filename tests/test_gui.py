@@ -7,12 +7,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QLineEdit
 
 from longhaul.config import Range
 from longhaul.errors import ConfigError
 from longhaul.gui.main_window import MainWindow
-from longhaul.gui.widgets import ChoiceSlider, FloatSlider, label_stride
+from longhaul.gui.widgets import MIN_DRAWN_TICK_PX, ChoiceSlider, FloatSlider, label_stride
 from longhaul.probe import ProbeResult
 from longhaul.solve import SolveResult, solve
 
@@ -188,11 +189,14 @@ def test_float_slider_labels_are_absolute_multiples(qtbot):
     s.show()
     qtbot.waitExposed(s)
     labelled = s.labelled_values()
-    assert labelled and all(round(v / 0.05) % 5 == 0 or round(v / 0.05) % 2 == 0
-                            for v in labelled)
-    stride = round((labelled[1] - labelled[0]) / 0.05)
-    assert all(round(v / 0.05) % stride == 0 for v in labelled)
-    assert 0.25 in labelled or stride != 5
+    # Every label is an exact multiple of the step, so the grid reads as 0.05,
+    # 0.10, ... with no float noise and no offset.
+    assert labelled and all(abs(v / 0.05 - round(v / 0.05)) < 1e-9 for v in labelled)
+    # Interior labels are evenly spaced, and both ends are labelled.
+    interior = [v for v in labelled if s.minimum() < v < s.maximum()]
+    gaps = {round((b - a) / 0.05) for a, b in zip(interior, interior[1:])}
+    assert len(gaps) <= 1
+    assert labelled[0] == s.minimum() and labelled[-1] == s.maximum()
 
 
 def test_page_step_follows_label_stride(qtbot):
@@ -201,8 +205,65 @@ def test_page_step_follows_label_stride(qtbot):
     s.resize(160, 60)
     s.show()
     qtbot.waitExposed(s)
-    assert s._slider.pageStep() == s._track.strip.stride() > 1
+    assert s._slider.pageStep() == s.track.strip.stride() > 1
     assert s._slider.singleStep() == 1
+
+
+def test_single_value_range_is_rejected_with_a_reason(qtbot):
+    s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
+    qtbot.addWidget(s)
+    s.setValue(8.0)
+    box = s.findChild(QLineEdit, "max")
+    _enter(box, "1.2")  # snaps to 1.0, leaving a single value
+    assert s.maximum() == 10.0 and s.value() == 8.0
+    assert "one step" in box.toolTip()
+    # A legal edit clears the complaint.
+    _enter(box, "6")
+    assert s.maximum() == 6.0 and box.toolTip() == ""
+
+
+def test_page_keys_land_on_labelled_values(qtbot):
+    s = FloatSlider("Cap", "x", Range(1.0, 1.0, 2.0, 0.05))
+    qtbot.addWidget(s)
+    s.resize(160, 60)
+    s.show()
+    qtbot.waitExposed(s)
+    s.setValue(1.13)
+    labelled = s.labelled_values()
+    assert labelled and s.value() not in labelled
+    qtbot.keyClick(s.track.slider, Qt.Key.Key_PageUp)
+    assert s.value() in labelled and s.value() > 1.13
+    qtbot.keyClick(s.track.slider, Qt.Key.Key_PageDown)
+    assert s.value() in labelled
+
+
+def test_paint_is_not_linear_in_steps(qtbot):
+    # 10 001 positions: the strip must thin its ticks instead of drawing one per step.
+    s = FloatSlider("Width", "x min", Range(1.0, 1.0, 501.0, 0.05))
+    qtbot.addWidget(s)
+    s.resize(300, 60)
+    s.show()
+    qtbot.waitExposed(s)
+    strip = s.track.strip
+    assert len(strip._texts) == 10_001
+    # One pixel per step or less: ticks must be strided, not drawn per step.
+    assert strip._px_per_step() < MIN_DRAWN_TICK_PX
+    assert len(strip._labelled_steps()) <= 60
+    assert len(strip.label_rects()) <= 60
+    # The strided tick walk visits O(width / MIN_DRAWN_TICK_PX) positions.
+    assert len(range(0, len(strip._texts), max(1, math.ceil(
+        MIN_DRAWN_TICK_PX / max(strip._px_per_step(), 1e-9))))) <= 120
+
+
+def test_integer_ticks_and_label_multiples(qtbot):
+    s = FloatSlider("Drive", "", Range(1.0, 1.0, 16.0, 1.0))
+    qtbot.addWidget(s)
+    s.setBounds(1.0, 16.0)
+    values = s.labelled_values()
+    assert values and all(abs(v - round(v)) < 1e-9 for v in values)
+    assert s.labelled_values() == sorted(values)
+    # The ends are always labelled.
+    assert s.minimum() in values and s.maximum() in values
 
 
 def test_choice_slider_labels_every_drive(qtbot, gui_tech):

@@ -37,6 +37,31 @@ def label_stride(n_steps: int, px_per_step: float, label_px: float) -> int:
     raise AssertionError("unreachable")
 
 
+def _label_strides(n_steps: int) -> list[int]:
+    """The strides that can label interior positions: 1, 2, 5, 10, ... below n_steps."""
+    out = []
+    for decade in itertools.count():
+        for base in (1, 2, 5):
+            stride = base * 10 ** decade
+            if stride >= n_steps:
+                return out
+            out.append(stride)
+    raise AssertionError("unreachable")
+
+
+def even_labels(n_steps: int, stride: int, start: int = 0) -> list[int]:
+    """Indices to label: every `stride`-th index of the absolute-multiple grid, ends included.
+
+    Labels sit on values that are absolute multiples of the step, so on a range
+    whose minimum is not a multiple they start at an offset (`start` is exactly
+    that offset). Both ends are always labelled.
+    """
+    last = max(n_steps, 0)
+    phase = start % stride if stride else 0
+    interior = {k for k in range(phase, last, stride) if 0 < k < last}
+    return sorted({0, last, *interior}) if last > 0 else [0]
+
+
 def _next_stride(stride: int) -> int:
     """The next of 1, 2, 5, 10, 20, 50, ... after `stride`."""
     return stride * 5 // 2 if str(stride)[0] == "2" else stride * 2
@@ -51,6 +76,26 @@ class _Slider(QSlider):
     def __init__(self) -> None:
         super().__init__(Qt.Orientation.Horizontal)
         self.setTickPosition(QSlider.TickPosition.NoTicks)
+        # PageUp/PageDown land on labelled values, set by the owning row.
+        self._page_positions: list[int] | None = None
+
+    def set_page_positions(self, positions: list[int] | None) -> None:
+        self._page_positions = positions
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if key in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown) and self._page_positions:
+            here = self.value()
+            if key == Qt.Key.Key_PageUp:
+                higher = [p for p in self._page_positions if p > here]
+                target = higher[0] if higher else here
+            else:
+                lower = [p for p in self._page_positions if p < here]
+                target = lower[-1] if lower else here
+            if target != here:
+                self.setValue(target)
+            return
+        super().keyPressEvent(event)
 
     def tick_x(self, value: int) -> float:
         """x of the handle centre for `value`, from the style's own geometry."""
@@ -77,15 +122,21 @@ class _TickStrip(QWidget):
         self._slider = slider
         self._texts: list[str] = []
         self._is_label: Callable[[int, int], bool] = lambda k, stride: True
+        self._phase: int | None = None  # first interior label position at stride 1
         self._stride = 1
         metrics = QFontMetrics(self.font())
         self.setFixedHeight(MAJOR_TICK_PX + metrics.height() + 3)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
-    def set_model(self, texts: list[str], is_label: Callable[[int, int], bool]) -> None:
-        """`texts[k]` labels position k; `is_label(k, stride)` picks the labelled ones."""
+    def set_model(self, texts: list[str], first_labeled: int = 0) -> None:
+        """`texts[k]` labels position k; interior labels step from `first_labeled`.
+
+        `first_labeled` is the phase: labels fall on absolute multiples of the
+        step, which need not include index 0, so the walk must start there.
+        """
         self._texts = texts
-        self._is_label = is_label
+        self._phase = max(0, first_labeled)
+        self._labels: list[int] = []
         self._update_stride()
         self.update()
 
@@ -94,19 +145,33 @@ class _TickStrip(QWidget):
         return self._stride
 
     def labelled(self) -> list[int]:
-        stride = self.stride()
-        return [k for k in range(len(self._texts)) if self._is_label(k, stride)]
+        return self._labelled_steps()
+
+    def _labelled_steps(self) -> list[int]:
+        """The indices that carry a label at the current stride. O(n / stride)."""
+        return list(self._labels)
+
+    def _label_indices(self, stride: int) -> list[int]:
+        """The label indices a given stride would produce. O(n / stride)."""
+        return even_labels(len(self._texts) - 1, stride, self._phase)
+
+    def _tick_stride(self) -> int:
+        """Minor-tick spacing in steps, or 0 when ticks would smear into a bar."""
+        px = self._px_per_step()
+        if px <= 0:
+            return 0
+        return max(1, math.ceil(MIN_DRAWN_TICK_PX / px))
 
     def _rects(self, stride: int) -> list[tuple[int, float, float]]:
         """(k, left, right) of each label as painted, after clamping into the strip."""
         metrics = QFontMetrics(self.font())
         out = []
-        for k, text in enumerate(self._texts):
-            if self._is_label(k, stride):
-                width = metrics.horizontalAdvance(text)
-                x = self._slider.tick_x(k)
-                left = min(max(x - width / 2, 0), max(self.width() - width, 0))
-                out.append((k, left, left + width))
+        for k in self._label_indices(stride):
+            text = self._texts[k]
+            width = metrics.horizontalAdvance(text)
+            x = self._slider.tick_x(k)
+            left = min(max(x - width / 2, 0), max(self.width() - width, 0))
+            out.append((k, left, left + width))
         return out
 
     def label_rects(self) -> list[QRectF]:
@@ -127,12 +192,23 @@ class _TickStrip(QWidget):
 
     def _update_stride(self) -> None:
         n = len(self._texts) - 1
+        if n < 1:
+            self._labels = [0]
+            return
         metrics = QFontMetrics(self.font())
         widest = max((metrics.horizontalAdvance(t) for t in self._texts), default=0)
-        stride = label_stride(n, self._px_per_step(), widest + LABEL_GAP_PX)
-        # Clamping an end label into the strip shifts it off its tick; thin until clear.
-        while stride < n and self._overlaps(stride):
-            stride = _next_stride(stride)
+        start = label_stride(n, self._px_per_step(), widest + LABEL_GAP_PX)
+        # Walk the candidate strides upwards until the labels would not overlap.
+        # Clamping an end label into the strip shifts it off its tick, so the
+        # first stride that fits is the one to use.
+        stride, labels = n, even_labels(n, n, self._phase)
+        for candidate in _label_strides(n):
+            if candidate < start:
+                continue
+            if not self._overlaps(candidate):
+                stride, labels = candidate, even_labels(n, candidate, self._phase)
+                break
+        self._labels = labels
         if stride != self._stride:
             self._stride = stride
             self.strideChanged.emit(stride)
@@ -148,18 +224,25 @@ class _TickStrip(QWidget):
         major_pen = palette.color(QPalette.ColorRole.WindowText)
         minor_pen = palette.color(QPalette.ColorRole.Mid)
         metrics = painter.fontMetrics()
-        draw_minor = self._px_per_step() >= MIN_DRAWN_TICK_PX
-        for k, text in enumerate(self._texts):
+        # Labelled ticks and their text: one pass over the labelled indices only.
+        for k in self._label_indices(self._stride):
+            text = self._texts[k]
             x = self._slider.tick_x(k)
-            if self._is_label(k, self._stride):
-                painter.setPen(major_pen)
-                painter.drawLine(round(x), 0, round(x), MAJOR_TICK_PX)
-                width = metrics.horizontalAdvance(text)
-                left = min(max(x - width / 2, 0), max(self.width() - width, 0))
-                painter.drawText(QRectF(left, MAJOR_TICK_PX, width, metrics.height()),
-                                 Qt.AlignmentFlag.AlignCenter, text)
-            elif draw_minor:
-                painter.setPen(minor_pen)
+            painter.setPen(major_pen)
+            painter.drawLine(round(x), 0, round(x), MAJOR_TICK_PX)
+            width = metrics.horizontalAdvance(text)
+            left = min(max(x - width / 2, 0), max(self.width() - width, 0))
+            painter.drawText(QRectF(left, MAJOR_TICK_PX, width, metrics.height()),
+                             Qt.AlignmentFlag.AlignCenter, text)
+        # Minor ticks at a stride that keeps them MIN_DRAWN_TICK_PX apart, so a
+        # 10 000-step range costs O(width / MIN_DRAWN_TICK_PX) lines, not O(steps).
+        tick_stride = self._tick_stride()
+        if tick_stride > 0:
+            painter.setPen(minor_pen)
+            for k in range(0, len(self._texts), tick_stride):
+                if self._is_label(k, self._stride):
+                    continue
+                x = self._slider.tick_x(k)
                 painter.drawLine(round(x), 0, round(x), MINOR_TICK_PX)
         painter.end()
 
@@ -223,8 +306,9 @@ class FloatSlider(_Row, QWidget):
         self._hi = self._index(rng.max)
         self._idx = min(max(self._index(rng.default), self._lo), self._hi)
 
-        self._track = _Track()
-        self._slider = self._track.slider
+        self.track = _Track()
+        self._track = self.track  # kept for the tests that reach into it
+        self._slider = self.track.slider
         self._slider.setSingleStep(1)
         self._readout = QLabel()
         self._max_box = QLineEdit()
@@ -288,7 +372,14 @@ class FloatSlider(_Row, QWidget):
     # -- internals ----------------------------------------------------------------
 
     def _step_multiple(self, k: int, stride: int) -> bool:
-        return round(self._at(self._lo + k) / self._step) % stride == 0
+        """Label absolute multiples of the step, so the grid is readable across bounds.
+
+        A stride of 2 must label every *other* position, not the positions whose
+        value happens to be an even multiple: `round(value/step) % 2` is 1 at an
+        odd multiple, so that form labels nothing at even strides.
+        """
+        multiple = round(self._at(self._lo + k) / self._step)
+        return multiple % stride == 0
 
     def _refresh(self) -> None:
         n = self._hi - self._lo
@@ -300,7 +391,13 @@ class FloatSlider(_Row, QWidget):
         self._readout.setText(f"{self.value():.{self._d}f}{unit}")
         self._max_box.setText(f"{self.maximum():.{self._d}f}")
         texts = [f"{self._at(self._lo + k):.{self._d}f}" for k in range(n + 1)]
-        self._track.strip.set_model(texts, self._step_multiple)
+        # Labels sit on values that are absolute multiples of the step; the offset
+        # of the first such position is the phase the strip walks from.
+        first = next((k for k in range(n + 1) if self._step_multiple(k, 1)), 0)
+        self.track.strip.set_model(texts, first)
+        # PageUp/PageDown land on labelled values rather than a fixed stride.
+        self._slider.set_page_positions(
+            [k - self._lo for k in self.track.strip.labelled()])
 
     def _on_slider(self, pos: int) -> None:
         self.setValue(self._at(self._lo + pos))
@@ -314,7 +411,13 @@ class FloatSlider(_Row, QWidget):
             high = self._index(new_max)
             if 0 < high - self._lo <= MAX_STEPS:
                 self.setBounds(self.minimum(), self._at(high))
+                self._max_box.setToolTip("")
                 return
+            if high <= self._lo:
+                # A range that snaps to one value is not a range: say so.
+                self._max_box.setToolTip("range must span at least one step")
+            else:
+                self._max_box.setToolTip(f"range must span at most {MAX_STEPS} steps")
         self._max_box.setText(f"{self.maximum():.{self._d}f}")
 
 
@@ -327,8 +430,9 @@ class ChoiceSlider(_Row, QWidget):
                  grid: QGridLayout | None = None, row: int = 0) -> None:
         super().__init__()
         self._choices: list[str] = list(choices)
-        self._track = _Track()
-        self._slider = self._track.slider
+        self.track = _Track()
+        self._track = self.track  # kept for the tests that reach into it
+        self._slider = self.track.slider
         self._readout = QLabel()
         self._build_row(grid, row, label, self._track, self._readout)
         self._slider.valueChanged.connect(self._on_slider)
@@ -358,7 +462,8 @@ class ChoiceSlider(_Row, QWidget):
         self._slider.setValue(index)
         self._slider.blockSignals(False)
         self._readout.setText(self._choices[index] if self._choices else "")
-        self._track.strip.set_model(list(self._choices), self._is_label)
+        self.track.strip.set_model(list(self._choices), 0)
+        self._slider.set_page_positions(self.track.strip.labelled())
 
     def _on_slider(self, index: int) -> None:
         self._readout.setText(self._choices[index])
