@@ -252,3 +252,26 @@ def canned_result(route, max_tran_ns, status="met", n_stages=3, polarity_fix=Non
         seconds=seconds, cell_count=n_stages if status == "met" else None,
         cell_area_um2=None, error="boom" if status == "failed" else None,
         facts=None, polarity_fix=polarity_fix, sweep_id=sweep_id)
+
+
+def small_plan(pdk):  # 2 curves x 3 lengths, two limits each
+    from longhaul.sweep import plan_sweep
+    from longhaul.sweep_spec import parse_sweep
+
+    return plan_sweep(parse_sweep({"sweep": {
+        "x": {"param": "length_um", "from": 1000.0, "to": 3000.0}, "max_points": 6,
+        "group_by": [{"param": "drive", "values": [1, 4]},
+                     {"param": "max_tran_ns", "values": [0.5, 0.3]}]}}),
+        pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+
+def three_points(pdk):
+    """A met, a cannot_meet and a failed PointResult on the default route."""
+    from longhaul.sweep import Point, PointResult
+
+    r = route(pdk)
+    curve = (("drive", 1),)
+    pt = Point(0.5, 1000.0, curve)
+    return [PointResult(r, pt, canned_result(r, 0.5, "met")),
+            PointResult(r, pt, canned_result(r, 0.1, "cannot_meet")),
+            PointResult(r, pt, None, "boom")]

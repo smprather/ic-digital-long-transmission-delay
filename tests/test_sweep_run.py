@@ -4,20 +4,12 @@ from dataclasses import asdict
 
 import pytest
 
-from helpers import canned_result, fake_tech
+from helpers import canned_result, fake_tech, small_plan
 from longhaul.cache import run_settings
 from longhaul.errors import RouteError
 from longhaul.ngspice import CancelToken
 from longhaul.sweep import (describe, format_duration, plan_sweep, preview, run_sweep)
 from longhaul.sweep_spec import parse_sweep
-
-
-def small_plan(pdk):  # 2 curves x 3 lengths, two limits each
-    return plan_sweep(parse_sweep({"sweep": {
-        "x": {"param": "length_um", "from": 1000.0, "to": 3000.0}, "max_points": 6,
-        "group_by": [{"param": "drive", "values": [1, 4]},
-                     {"param": "max_tran_ns", "values": [0.5, 0.3]}]}}),
-        pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
 
 
 def test_routes_run_in_plan_order_tightest_limit_first(pdk, tmp_path):

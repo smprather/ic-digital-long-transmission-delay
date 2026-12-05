@@ -1,0 +1,114 @@
+"""A sweep run's output directory: its name, its provenance and its points CSV."""
+
+import csv
+import hashlib
+import json
+import re
+from dataclasses import fields, replace
+from datetime import datetime
+from pathlib import Path
+
+import longhaul
+from longhaul import outputs
+from longhaul.cache import run_settings
+from longhaul.model import RouteInputs
+from longhaul.sweep import PointResult, SweepPlan, curve_label
+from longhaul.sweep_spec import Provenance, SweepSpec, dump_sweep
+
+
+def safe_name(name: str) -> str:
+    """`name` as a file-name part: unsafe runs become one `-`, edges are trimmed."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "sweep"
+
+
+def new_sweep_dir(root: Path, name: str, now: datetime | None = None) -> Path:
+    """Create and return a fresh timestamped directory under `root`."""
+    now = now or datetime.now()
+    base = f"{now:%Y%m%d-%H%M%S}-{safe_name(name)}"
+    path, n = Path(root) / base, 1
+    while True:
+        try:
+            path.mkdir(parents=True)
+            return path
+        except FileExistsError:
+            n += 1
+            path = Path(root) / f"{base}-{n}"
+
+
+def settings_digests(settings: dict) -> dict[str, str]:
+    """A short digest per top-level setting, the config path excepted."""
+    return {k: hashlib.sha256(json.dumps(v, sort_keys=True).encode()).hexdigest()[:16]
+            for k, v in settings.items() if k != "config"}
+
+
+def changed_settings(recorded: dict, current: dict) -> list[str]:
+    return sorted(k for k in recorded.keys() | current.keys()
+                  if recorded.get(k) != current.get(k) or (k in recorded) != (k in current))
+
+
+def replay_changes(spec: SweepSpec, tech) -> list[str]:
+    """The settings that differ from the ones this sweep was recorded with."""
+    if spec.provenance is None:
+        return []
+    return changed_settings(spec.provenance.settings, settings_digests(run_settings(tech)))
+
+
+def write_sweep_toml(directory: Path, plan: SweepPlan, tech, sweep_id: str) -> Path:
+    prov = Provenance(
+        config=str(Path(tech.cfg.path).resolve()), version=longhaul.__version__,
+        sweep_id=sweep_id, settings=settings_digests(run_settings(tech)),
+        x_values=plan.x_values, curves=tuple(map(curve_label, plan.curves)),
+        skipped=plan.skipped)
+    path = Path(directory) / "sweep.toml"
+    path.write_text(dump_sweep(replace(plan.spec, provenance=prov)))
+    return path
+
+
+CSV_COLUMNS = (
+    ("sweep_id", "curve", "x")
+    + tuple(f.name for f in fields(RouteInputs))
+    + ("max_tran_ns", "status")
+    + outputs.names()
+    + ("best_n", "best_worst_tran_s", "simulated", "cached", "seconds", "error", "probe_keys"))
+
+
+def _cell(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+class PointsCsv:
+    """points.csv, written row by row and flushed so a Ctrl-C keeps what was solved."""
+
+    def __init__(self, path: Path):
+        self._file = open(path, "w", newline="")
+        self._writer = csv.writer(self._file)
+        self._writer.writerow(CSV_COLUMNS)
+        self._file.flush()
+
+    def write(self, point: PointResult, sweep_id: str) -> None:
+        res = point.result
+        row = {"sweep_id": sweep_id, "curve": curve_label(point.point.curve),
+               "x": point.point.x, "max_tran_ns": point.point.max_tran_ns,
+               "status": point.status, "error": point.error}
+        row.update({f.name: getattr(point.route, f.name) for f in fields(RouteInputs)})
+        if res is not None:
+            row.update(outputs.values(res))
+            row.update(best_n=res.best_n, best_worst_tran_s=res.best_worst_tran_s,
+                       simulated=res.simulated, cached=res.cached, seconds=res.seconds,
+                       error=res.error or point.error,
+                       probe_keys=";".join(res.probe_keys))
+        self._writer.writerow(_cell(row.get(c)) for c in CSV_COLUMNS)
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+
+    def __enter__(self) -> "PointsCsv":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
