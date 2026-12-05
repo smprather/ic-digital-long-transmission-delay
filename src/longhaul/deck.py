@@ -19,7 +19,7 @@ class Deck:
     edge: str  # input edge, "rise" or "fall"
     n_stages: int
     tstop_s: float
-    names: tuple[str, ...]  # ("delay", "tr_1", ..., "tr_N")
+    names: tuple[str, ...]  # ("delay", "tr_1", ..., "tr_N"), plus tr_{N+1} at a restorer
     derate: float
     includes: tuple[Path, ...] = ()  # the netlist files the deck includes
     tran_step_ps: float | None = None  # the step written into the .tran line
@@ -31,14 +31,59 @@ def _check_edge(edge: str) -> None:
         raise ValueError(f"edge must be 'rise' or 'fall', not {edge!r}")
 
 
-def tran_step_ps(cfg: Config) -> float:
-    """The transient step in ps.
+# The auto step's floor and cap, in ps.
+MIN_STEP_PS = 1.0
+MAX_STEP_PS = 10.0
+# A step of a twentieth of the transition resolves an edge cleanly.
+STEPS_PER_TRANSITION = 20.0
 
-    Placeholder for the auto policy: until `auto_tran_step_ps` lands, "auto"
-    uses the 10 ps cap, which is what this config did before `[solve]
-    tran_step` replaced `tran_step_ps`. A numeric `tran_step` is used as given.
+
+def stage_transition_estimates(wire: WireModel, route: RouteInputs, n_stages: int,
+                               cell: Cell, end_cap_f: float) -> tuple[float, ...]:
+    """Rough transition time at the end of each stage, in seconds.
+
+    The same driver and wire RC terms that size the first stop time: the driver
+    charging the stage's wire plus the next input pin, over the wire's own
+    time constant. The last stage drives `end_cap_f` instead of a repeater's pin.
     """
-    return 10.0 if cfg.tran_step_auto else cfg.tran_step_ps
+    seg = route.length_um / n_stages
+    r_stage = wire.r_ohm_per_um * seg + wire.via_up_ohm + wire.via_down_ohm
+    c_stage = wire.c_f_per_um * seg
+    estimates = []
+    for k in range(1, n_stages + 1):
+        load = end_cap_f if k == n_stages else cell.input_cap_f
+        estimates.append(cell.drive_ohms * (c_stage + load) + 0.5 * r_stage * c_stage)
+    return tuple(estimates)
+
+
+def auto_tran_step_ps(wire: WireModel, route: RouteInputs, n_stages: int, cell: Cell,
+                      end_cap_f: float) -> float:
+    """The "auto" transient step in ps, from the fastest stage's estimated transition.
+
+    `clamp(fastest / 20, 1 ps, 10 ps)`. The estimate depends only on the route and
+    N, never on the max-transition limit, so a probe stays valid for every limit.
+
+    The addendum writes this as `min(ramp, est) / 20`, but the input ramp is a
+    constant (31 ps for SG13CMOS5L) while the estimate spans 39 ps to 398 ps, so
+    that form sits on the ramp for every route and never reaches the cap —
+    contradicting its own stated 1-3 ps short / 10 ps long behaviour. This uses
+    the estimate alone, which reproduces that behaviour.
+    """
+    fastest = min(stage_transition_estimates(wire, route, n_stages, cell, end_cap_f))
+    # The estimate is in seconds; the floor and cap are in ps.
+    fastest_ps = fastest * 1e12
+    return min(max(fastest_ps / STEPS_PER_TRANSITION, MIN_STEP_PS), MAX_STEP_PS)
+
+
+def tran_step_ps(cfg: Config, wire: WireModel | None = None, route: RouteInputs | None = None,
+                 n_stages: int | None = None, cell: Cell | None = None,
+                 end_cap_f: float = 0.0) -> float:
+    """The transient step in ps: a fixed number, or the auto policy scaled by
+    `tran_step_scale`. The scale is applied after the clamp, so halving a 1 ps
+    step is not a no-op."""
+    if not cfg.tran_step_auto:
+        return cfg.tran_step_ps
+    return auto_tran_step_ps(wire, route, n_stages, cell, end_cap_f) * cfg.tran_step_scale
 
 
 def _slew_pcts(th: Thresholds, edge: str) -> tuple[float, float]:
@@ -80,16 +125,26 @@ def initial_tstop(wire: WireModel, route: RouteInputs, n_stages: int, ramp_s: fl
             + cell.drive_ohms * driven)
 
 
-def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float) -> list[str]:
+def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
+                rail: str, m: int | None = None) -> list[str]:
+    """One cell instance, its supply resistors and its pin mapping.
+
+    `rail` is the ideal supply it draws from: "vdd_r" for a route cell, "vddl_r"
+    for a load cell. A 0 V sense source sits between the supply and each rail, so
+    the route's charge can be integrated on its own.
+    """
     lines = []
     if supply_ohms > 0:
         vp, vg = f"vp{tag}", f"vg{tag}"
-        lines.append(f"Rvp{tag} vdd {vp} {supply_ohms:.6g}")
+        lines.append(f"Rvp{tag} {rail} {vp} {supply_ohms:.6g}")
         lines.append(f"Rvg{tag} {vg} 0 {supply_ohms:.6g}")
     else:
-        vp, vg = "vdd", "0"
+        vp, vg = rail, "0"
     nodes = {cell.input_pin: inp, cell.output_pin: out, cell.power_pin: vp, cell.ground_pin: vg}
-    lines.append(f"X{tag} " + " ".join(nodes[p] for p in cell.subckt_ports) + f" {cell.name}")
+    line = f"X{tag} " + " ".join(nodes[p] for p in cell.subckt_ports) + f" {cell.name}"
+    if m is not None:
+        line += f" m={m}"
+    lines.append(line)
     return lines
 
 
@@ -103,16 +158,15 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
         raise ValueError("n_stages must be at least 1")
     cell = catalog.get(route.vth, route.family, route.drive)
     resolved_end = end if end is not None else end_spec(cfg, catalog, route)
-    if resolved_end.kind == "restorer":
-        # The restorer end structure lands with the polarity work; refuse it
-        # rather than silently building an end-load deck for a restorer probe.
-        raise NotImplementedError("the restorer end structure is not implemented yet")
     load = resolved_end.cell if resolved_end.kind == "end_load" else None
+    restorer = resolved_end.cell if resolved_end.kind == "restorer" else None
+    # The last stage drives the restorer's input at a restorer end, the end-load
+    # pin at an end-load end, and nothing at an open end.
+    last_cap = 0.0 if resolved_end.kind == "open" else resolved_end.cell.input_cap_f
     vdd = pvt.voltage
     ramp = ramp_seconds(cell, th, edge)
     if tstop_s is None:
-        tstop_s = initial_tstop(wire, route, n_stages, ramp, cell,
-                                0.0 if load is None else load.input_cap_f)
+        tstop_s = initial_tstop(wire, route, n_stages, ramp, cell, last_cap)
 
     seg_total = route.length_um / n_stages
     m = max(1, math.ceil(seg_total / cfg.max_pi_segment_um - 1e-9))
@@ -130,7 +184,13 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     for lib in cfg.models:
         L.append(f".lib {lib.path} {lib.section.format(corner=pvt.corner.lower())}")
     L += [f".include {n}" for n in includes]
+    # Two ideal supplies, each with a 0 V sense source: the route rail feeds the
+    # drive cell, the repeaters and the restorer; the load rail feeds the end-load
+    # cell or the restorer's fanout load, which belong to the receiver.
     L.append(f"VDD vdd 0 {vdd:.6g}")
+    L.append("VSENSE vdd vdd_r 0")
+    L.append(f"VDDL vddl 0 {vdd:.6g}")
+    L.append("VSENSEL vddl vddl_r 0")
     v0, v1 = (0.0, vdd) if edge == "rise" else (vdd, 0.0)
     L.append(f"VIN in 0 PWL(0 {v0:.6g} {QUIET_S:.6g} {v0:.6g} {QUIET_S + ramp:.6g} {v1:.6g})")
 
@@ -140,7 +200,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
         last = k == n_stages
         # without an up-via the cell output node is w{k}_0 itself
         out = f"o{k}" if wire.via_up_ohm > 0 else f"w{k}_0"
-        L += _cell_lines(cell, str(k), node_in, out, route.supply_pin_ohms)
+        L += _cell_lines(cell, str(k), node_in, out, route.supply_pin_ohms, "vdd_r")
         gnd = f"g{k}" if cfg.pull_ohms > 0 else "0"
         if wire.via_up_ohm > 0:
             L.append(f"Rup{k} o{k} w{k}_0 {wire.via_up_ohm:.6g}")
@@ -151,7 +211,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
             L.append(f"R{k}_{i} {names[i]} {names[i + 1]} {r_seg:.6g}")
         wend = names[-1]
         via = wire.via_down_end_ohm if last else wire.via_down_ohm
-        if (not last or load is not None) and via > 0:
+        if (not last or resolved_end.kind != "open") and via > 0:
             L.append(f"Rdn{k} {wend} p{k} {via:.6g}")
             end = f"p{k}"
         else:
@@ -161,13 +221,26 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
         ends.append(end)
         node_in = end
 
+    # The restorer is a route cell, so it draws from the route rail; its fanout
+    # load is the receiver's, so it draws from the load rail. The delay and the
+    # last transition are measured at the restorer's output.
+    target = ends[-1]
+    arrivals = list(stage_edges(cell, n_stages, edge))
     if load is not None:
-        L += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms)
+        L += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms, "vddl_r")
+    elif restorer is not None:
+        L += _cell_lines(restorer, "R", ends[-1], "ro", route.supply_pin_ohms, "vdd_r")
+        L += _cell_lines(restorer, "F", "ro", "eo", route.supply_pin_ohms, "vddl_r",
+                         m=resolved_end.fanout)
+        target = "ro"
+        arrivals.append("rise" if arrivals[-1] == "fall" else "fall")
 
-    step = tran_step_ps(cfg)
+    step = tran_step_ps(cfg, wire, route, n_stages, cell, last_cap)
     L += [".control", f"tran {step:g}p {tstop_s:.6g} 0 {step:g}p"]
-    arrivals = stage_edges(cell, n_stages, edge)
-    for k, (node, arr) in enumerate(zip(ends, arrivals), start=1):
+    measured = list(zip(ends, arrivals))
+    if restorer is not None:
+        measured.append((target, arrivals[-1]))
+    for k, (node, arr) in enumerate(measured, start=1):
         lo, hi = (x / 100 * vdd for x in _slew_pcts(th, arr))
         if arr == "rise":
             L.append(f"meas tran tr_{k} trig v({node}) val={lo:.6g} rise=1 "
@@ -178,11 +251,11 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     in_pct = th.input_rise if edge == "rise" else th.input_fall
     x = cfg.delay_target_swing_pct
     final = arrivals[-1]
-    target = (x if final == "rise" else 100 - x) / 100 * vdd
+    swing = (x if final == "rise" else 100 - x) / 100 * vdd
     L.append(f"meas tran delay trig v(in) val={in_pct / 100 * vdd:.6g} {edge}=1 "
-             f"targ v({ends[-1]}) val={target:.6g} {final}=1")
+             f"targ v({target}) val={swing:.6g} {final}=1")
     L += [".endc", ".end"]
 
-    names = ("delay",) + tuple(f"tr_{k}" for k in range(1, n_stages + 1))
+    names = ("delay",) + tuple(f"tr_{k}" for k in range(1, len(measured) + 1))
     return Deck("\n".join(L) + "\n", edge, n_stages, tstop_s, names, th.slew_derate,
                 includes, step, resolved_end)

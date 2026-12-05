@@ -3,12 +3,21 @@ from dataclasses import dataclass, replace
 
 import pytest
 
-from longhaul.deck import Deck, build_deck, initial_tstop, ramp_seconds, stage_edges
-from longhaul.model import wire_model
+from longhaul.deck import (
+    Deck, auto_tran_step_ps, build_deck, initial_tstop, ramp_seconds, stage_edges,
+    stage_transition_estimates,
+)
+from longhaul.model import end_spec, wire_model
 
 from helpers import fake_cap, route
 
 SUFFIX = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3}
+
+
+def exact(value):
+    """pytest.approx with no absolute floor: the default abs=1e-12 swamps
+    picofarad and picosecond values."""
+    return pytest.approx(value, rel=1e-9, abs=0.0)
 
 
 def spice_value(token):
@@ -70,12 +79,20 @@ def test_two_stage_buf_structure(ctx):
     assert isinstance(d, Deck) and d.names == ("delay", "tr_1", "tr_2") and d.n_stages == 2
     assert len(re.findall(r"^R1_\d+ ", t, re.M)) == 50
     assert len(re.findall(r"^R2_\d+ ", t, re.M)) == 50
-    assert sum_values(t, r"^R1_\d+ ") == pytest.approx(w.r_ohm_per_um * 2500, rel=1e-5)
-    assert sum_values(t, r"^C[ab]1_\d+ ") == pytest.approx(w.c_f_per_um * 2500, rel=1e-5)
+    # The deck writes each value at ~6 significant digits, so a sum of 50 of
+    # them carries text-rounding noise; rel=1e-6 is the precision of the text,
+    # not a floor that would hide a wrong value.
+    assert sum_values(t, r"^R1_\d+ ") == pytest.approx(
+        w.r_ohm_per_um * 2500, rel=1e-6, abs=0.0)
+    assert sum_values(t, r"^C[ab]1_\d+ ") == pytest.approx(
+        w.c_f_per_um * 2500, rel=1e-6, abs=0.0)
     assert re.search(r"^Rup1 o1 w1_0 60", t, re.M)
     assert re.search(r"^Rdn2 w2_50 p2 60", t, re.M)
-    assert len(re.findall(r"^Rv[pg]\d+ ", t, re.M)) == 4 and re.search(r"^Rv[pg]L ", t, re.M)
-    assert "pre_osdi" in t and "mos_ss" in t and re.search(r"tran 10p \S+ 0 10p", t)
+    # Four route-cell supply resistors (two per stage) and the end load's two.
+    assert len(re.findall(r"^Rv[pg]\d+ ", t, re.M)) == 4
+    assert re.search(r"^RvpL vddl_r vpL ", t, re.M) and re.search(r"^RvgL vgL 0 ", t, re.M)
+    assert "pre_osdi" in t and "mos_ss" in t
+    assert re.search(rf"^tran {d.tran_step_ps:g}p \S+ 0 {d.tran_step_ps:g}p$", t, re.M)
     assert "\t" not in t and t.endswith(".end\n")
     assert t.index("set num_threads=1") < t.index("pre_osdi")
     assert t.index(".control") < t.index("set num_threads=1")
@@ -156,3 +173,120 @@ def test_transition_meas_lines_follow_the_arriving_edge(ctx):
             f"targ v(p1) val={lo_f:.6g} fall=1") in t
     assert (f"meas tran tr_2 trig v(p2) val={lo_r:.6g} rise=1 "
             f"targ v(p2) val={hi_r:.6g} rise=1") in t
+
+
+# --- Task 3: end structures, includes and the auto step -----------------------
+
+
+def test_two_rails_and_sense_sources(ctx):
+    t = ctx.deck(ctx.route(), 2).text
+    assert re.search(r"^VDD vdd 0 1\.08$", t, re.M)
+    assert re.search(r"^VSENSE vdd vdd_r 0$", t, re.M)
+    assert re.search(r"^VDDL vddl 0 1\.08$", t, re.M)
+    assert re.search(r"^VSENSEL vddl vddl_r 0$", t, re.M)
+    # Route cells draw from the route rail, the end load from the load rail.
+    assert re.search(r"^Rvp1 vdd_r vp1 ", t, re.M) and re.search(r"^Rvp2 vdd_r vp2 ", t, re.M)
+    assert re.search(r"^RvpL vddl_r vpL ", t, re.M)
+    assert not re.search(r"^Rvp\w+ vdd ", t, re.M)
+
+
+def test_zero_supply_ohms_uses_the_rail_node(ctx):
+    t = ctx.deck(ctx.route(supply_pin_ohms=0.0), 1).text
+    assert not re.search(r"^Rv[pg]", t, re.M)
+    assert re.search(r"^X1 .* vdd_r 0 sg13cmos5l_buf_4$", t, re.M)
+    assert re.search(r"^XL .* vddl_r 0 sg13cmos5l_buf_4$", t, re.M)
+
+
+def test_restorer_structure(ctx):
+    r = ctx.route(family="inv", drive=4)
+    end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
+    d = ctx.deck(r, 3, end=end)
+    t = d.text
+    assert d.end == end
+    # The restorer is a route cell: it draws from the route rail.
+    assert re.search(r"^XR .* sg13cmos5l_inv_2$", t, re.M)
+    assert re.search(r"^RvpR vdd_r vpR ", t, re.M)
+    # Its fanout load belongs to the receiver: one instance with m=, on the load rail.
+    assert re.search(r"^XF .* sg13cmos5l_inv_2 m=3$", t, re.M)
+    assert re.search(r"^RvpF vddl_r vpF ", t, re.M)
+    assert "XL" not in t
+    # The delay is measured to the restorer output, and its transition is checked too.
+    assert "targ v(ro)" in t
+    assert d.names == ("delay", "tr_1", "tr_2", "tr_3", "tr_4")
+    assert re.search(r"meas tran tr_4 trig v\(ro\)", t)
+
+
+def test_restorer_delay_uses_the_restorer_output_edge(ctx):
+    # inv route, N=3, rising input: the stage ends see fall, rise, fall; the
+    # restorer inverts once more, so its output rises.
+    r = ctx.route(family="inv", drive=4)
+    end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
+    t = ctx.deck(r, 3, "rise", end=end).text
+    assert "targ v(ro) val=0.54 rise=1" in t
+
+
+def test_explicit_open_end_overrides_the_route_flag(ctx):
+    r = ctx.route(end_load=True)
+    end = end_spec(ctx.cfg, ctx.catalog, r, "open")
+    d = ctx.deck(r, 1, end=end)
+    assert d.end.kind == "open" and "XL" not in d.text and "Rdn1" not in d.text
+    assert "v(w1_100)" in d.text
+
+
+def test_includes_from_a_mapping(ctx, tmp_path):
+    a = tmp_path / "a.spice"
+    a.write_text("* a\n")
+    # Two cell names, one file: the deck includes it once.
+    d = ctx.deck(ctx.route(), 2, netlists={"sg13cmos5l_buf_4": a, "sg13cmos5l_buf_4 ": a})
+    assert d.includes == (a,) and f".include {a}" in d.text
+    assert not any(str(n) in d.text for n in ctx.cfg.netlists)
+
+
+def test_stage_transition_estimates(ctx):
+    r = ctx.route(family="inv", drive=4, end_load=True)
+    w = ctx.wire(r)
+    cell, load = cell_of(ctx, "inv", 4), cell_of(ctx, "buf", 4)
+    est = stage_transition_estimates(w, r, 3, cell, load.input_cap_f)
+    assert len(est) == 3 and est[0] == est[1]
+    # The last stage drives the end load, whose input pin is smaller than a repeater's.
+    assert est[2] < est[0]
+    seg = r.length_um / 3
+    r_stage = w.r_ohm_per_um * seg + w.via_up_ohm + w.via_down_ohm
+    c_stage = w.c_f_per_um * seg
+    assert est[0] == exact(cell.drive_ohms * (c_stage + cell.input_cap_f)
+                           + 0.5 * r_stage * c_stage)
+
+
+def test_auto_step_short_and_long(ctx):
+    short = ctx.deck(ctx.route(length_um=50.0, family="inv", drive=4), 1)
+    assert 1.0 <= short.tran_step_ps <= 3.0
+    ps = short.tran_step_ps
+    assert re.search(rf"^tran {ps:g}p \S+ 0 {ps:g}p$", short.text, re.M)
+    # A 10 mm route clamps at the cap.
+    long = ctx.deck(ctx.route(length_um=10000.0), 20)
+    assert long.tran_step_ps == exact(10.0)
+    assert "tran 10p" in long.text
+    # The default 5 mm route sits just under it.
+    mid = ctx.deck(ctx.route(length_um=5000.0), 20)
+    assert 9.0 <= mid.tran_step_ps <= 10.0
+
+
+def test_auto_step_scale_halves_after_the_clamp(ctx):
+    cfg = replace(ctx.cfg, tran_step_scale=0.5)
+    d = ctx.deck(ctx.route(length_um=10000.0), 20, cfg=cfg)
+    assert d.tran_step_ps == exact(5.0)
+    assert "tran 5p" in d.text
+
+
+def test_fixed_step_reproduces_today(ctx):
+    cfg = replace(ctx.cfg, tran_step_auto=False, tran_step_ps=10.0)
+    d = ctx.deck(ctx.route(), 2, cfg=cfg)
+    assert "tran 10p" in d.text and d.tran_step_ps == exact(10.0)
+
+
+def test_auto_step_matches_the_estimate(ctx):
+    r = ctx.route(length_um=5000.0)
+    d = ctx.deck(r, 20)
+    cell = cell_of(ctx, "buf", 4)
+    assert d.tran_step_ps == exact(
+        auto_tran_step_ps(ctx.wire(r), r, 20, cell, cell.input_cap_f))
