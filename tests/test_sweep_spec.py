@@ -6,7 +6,14 @@ import pytest
 
 from longhaul import outputs
 from longhaul.errors import PlanError
-from longhaul.sweep_spec import Axis, Provenance, dump_sweep, load_sweep, parse_sweep, value_from_text
+from longhaul.sweep_spec import (
+    Axis,
+    Provenance,
+    dump_sweep,
+    load_sweep,
+    parse_sweep,
+    value_from_text,
+)
 
 EXAMPLE = '''
 [sweep]
@@ -111,5 +118,17 @@ def test_bad_sweep_files_name_the_key(doc, key):
 def test_load_sweep_names_a_file_that_is_not_toml(tmp_path):
     bad = tmp_path / "s.toml"
     bad.write_text("[sweep\n")
+    with pytest.raises(PlanError, match="s.toml"):
+        load_sweep(bad)
+
+
+def test_empty_outputs_are_refused():
+    with pytest.raises(PlanError, match="sweep.outputs.*at least one"):
+        parse_sweep({"sweep": {"x": {"param": "drive", "values": [1, 4]}, "outputs": []}})
+
+
+def test_load_sweep_turns_a_non_utf8_file_into_a_plan_error(tmp_path):
+    bad = tmp_path / "s.toml"
+    bad.write_bytes(b'[sweep]\nname = "\xff\xfe"\n')
     with pytest.raises(PlanError, match="s.toml"):
         load_sweep(bad)

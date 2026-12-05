@@ -1,15 +1,12 @@
 # tests/test_sweep_run.py
 import json
-from dataclasses import asdict
-
-import pytest
 
 from helpers import canned_result, fake_tech, small_plan
+
 from longhaul.cache import run_settings
 from longhaul.errors import RouteError
 from longhaul.ngspice import CancelToken
-from longhaul.sweep import (describe, format_duration, plan_sweep, preview, run_sweep)
-from longhaul.sweep_spec import parse_sweep
+from longhaul.sweep import describe, format_duration, preview, run_sweep
 
 
 def test_routes_run_in_plan_order_tightest_limit_first(pdk, tmp_path):
@@ -112,7 +109,7 @@ def test_describe_lists_the_values_and_elides_long_ones(pdk, tmp_path):
                         "0 cached · about 12 s")
     assert lines[1] == "x values: 1000, 2000, 3000"
     from dataclasses import replace
-    long = replace(plan, x_values=tuple(float(i) for i in range(20)), skipped=("a: b",))
+    long = replace(plan, x_values=tuple(float(i) for i in range(20)), skip_groups=(("c", "why", ("1", "2")),))
     lines = describe(long, preview(fake_tech(pdk, tmp_path), long))
     assert lines[1] == "x values: 0, 1, 2, 3, 4, …, 15, 16, 17, 18, 19"
-    assert lines[2] == "a: b"
+    assert lines[2] == "c | skipped length_um 1, 2: why"

@@ -8,7 +8,6 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -37,6 +36,7 @@ from longhaul.sweep import (
     PointResult,
     SweepPlan,
     describe,
+    fixed_defaults,
     plan_sweep,
     preview,
     run_sweep,
@@ -61,6 +61,8 @@ LEFT_WIDTH = 400
 REDRAW_MS = 200  # live plots redraw at most this often
 PLOT_COLUMNS = 3
 DIALOG_SIZE = (900, 600)
+PREVIEW_SKIPS = 8  # skip lines the preview shows before "... and N more"
+PREVIEW_HEIGHT = 170  # the preview scrolls past this, so the controls keep their space
 
 
 def _text(value) -> str:
@@ -300,7 +302,7 @@ class SweepTab(QWidget):
         left.addWidget(self.copy_button)
         left.addStretch(1)
 
-        scroll = QScrollArea()
+        scroll = self.controls_scroll = QScrollArea()
         scroll.setWidget(controls)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -314,7 +316,13 @@ class SweepTab(QWidget):
             for b in buttons:
                 line.addWidget(b)
             bottom.addLayout(line)
-        bottom.addWidget(self.preview_label)
+        preview_scroll = QScrollArea()
+        preview_scroll.setWidget(self.preview_label)
+        preview_scroll.setWidgetResizable(True)
+        preview_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        preview_scroll.setMaximumHeight(PREVIEW_HEIGHT)
+        bottom.addWidget(preview_scroll)
         left_column = QWidget()
         left_column.setFixedWidth(LEFT_WIDTH)
         column = QVBoxLayout(left_column)
@@ -395,8 +403,8 @@ class SweepTab(QWidget):
         return out
 
     def set_fixed(self, values: dict) -> None:
-        # The table is the user's working state: names absent from `values` (for example
-        # the parameters a loaded sweep varies) keep their current text.
+        # Names absent from `values` keep their current text; a load fills them first
+        # with the config defaults (see set_spec).
         for name, value in values.items():
             self.fixed_table.item(self._fixed_row[name], 1).setText(_text(value))
 
@@ -463,7 +471,9 @@ class SweepTab(QWidget):
             item.setCheckState(Qt.CheckState.Checked
                                if item.data(Qt.ItemDataRole.UserRole) in wanted
                                else Qt.CheckState.Unchecked)
-        self.set_fixed(spec.fixed)
+        # A key the file leaves out takes the config default, as `longhaul sweep` fills it.
+        tech = self.tech
+        self.set_fixed({**fixed_defaults(tech.cfg, tech.catalog, tech.stack), **spec.fixed})
         self._refresh_rules()
 
     # -- planning, saving, loading ------------------------------------------------
@@ -474,7 +484,7 @@ class SweepTab(QWidget):
             spec = self.spec()
             plan = plan_sweep(spec, self.tech.cfg, self.tech.catalog, self.tech.stack,
                               self.tech.th)
-            lines = describe(plan, preview(self.tech, plan))
+            lines = describe(plan, preview(self.tech, plan), max_skip_lines=PREVIEW_SKIPS)
         except PlanError as exc:
             self.preview_label.setText(str(exc))
             return None

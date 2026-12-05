@@ -17,7 +17,14 @@ from longhaul.liberty import find_libraries
 from longhaul.model import RouteInputs, default_route
 from longhaul.ngspice import CancelToken
 from longhaul.solve import SolveResult, solve
-from longhaul.sweep import PointResult, curve_label, describe, plan_sweep, preview, run_sweep
+from longhaul.sweep import (
+    PointResult,
+    curve_label,
+    describe,
+    plan_sweep,
+    preview,
+    run_sweep,
+)
 from longhaul.sweep_io import PointsCsv, new_sweep_dir, replay_changes, write_sweep_toml
 from longhaul.sweep_plot import write_html, write_pngs
 from longhaul.sweep_spec import load_sweep
@@ -173,7 +180,7 @@ def _run_points(tech: Tech, plan, sweep_id: str, csv_out: PointsCsv) -> tuple[li
             # `solve` is read here, not bound at import, so tests can patch longhaul.cli.solve.
             for point in run_sweep(tech, plan, sweep_id, cancel=cancel, solve_fn=solve):
                 inbox.put(point)
-        except BaseException as e:  # re-raised in the main thread
+        except BaseException as e:  # noqa: BLE001  re-raised in the main thread
             box["error"] = e
         finally:
             inbox.put(done)
@@ -221,7 +228,7 @@ def _sweep(args) -> int:
         directory.mkdir(parents=True, exist_ok=True)
     else:
         directory = new_sweep_dir(tech.cache_dir / "sweeps", spec.name)
-    sweep_id = directory.name
+    sweep_id = directory.resolve().name
     write_sweep_toml(directory, plan, tech, sweep_id)
     with PointsCsv(directory / "points.csv") as csv_out:
         points, interrupted = _run_points(tech, plan, sweep_id, csv_out)

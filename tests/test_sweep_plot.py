@@ -2,13 +2,22 @@
 import math
 
 import pytest
+from helpers import line_plan, two_curve_plan
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
-from helpers import line_plan, two_curve_plan
-from longhaul.sweep_plot import (FAILED_COLOR, PALETTE_DARK, PALETTE_LIGHT, curve_style, draw,
-                                 legend_handles, write_html, write_pngs, x_axis_label,
-                                 x_position)
+from longhaul.sweep_plot import (
+    FAILED_COLOR,
+    PALETTE_DARK,
+    PALETTE_LIGHT,
+    curve_style,
+    draw,
+    legend_handles,
+    write_html,
+    write_pngs,
+    x_axis_label,
+    x_position,
+)
 
 
 def fig_ax():
@@ -105,6 +114,7 @@ def drawn_ax(plan, points, name, dark=False):
 
 def stage_points(pdk, counts):
     from helpers import canned_result
+
     from longhaul.sweep import PointResult
 
     plan, points = line_plan(pdk, ["met"] * len(counts))
@@ -125,7 +135,7 @@ def test_integer_outputs_have_whole_number_ticks(pdk, counts):
 def test_failed_and_cannot_meet_sit_on_the_axis_bottom_without_moving_the_limits(pdk):
     plan, points = line_plan(pdk, ["met", "failed", "cannot_meet"])
     ax = drawn_ax(plan, points, "delay_worst_s")
-    lo, hi = ax.get_ylim()
+    lo, _ = ax.get_ylim()
     assert lo > 0  # the markers at y = 0 of the axes did not drag the data limits to 0
     bottom = ax.transAxes.transform((0, 0))[1]
     for gid in ("failed", "cannot_meet"):

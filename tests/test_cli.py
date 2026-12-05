@@ -197,3 +197,12 @@ def test_cli_sweep_end_to_end(tmp_path):
         assert delays == sorted(delays)
     assert {p.stem for p in out.glob("*.png")} == set(outputs.plottable_names())
     assert (out / "index.html").exists()
+
+
+def test_out_dot_names_the_sweep_after_the_directory(fake_cli, monkeypatch):
+    run = fake_cli.out
+    run.mkdir()
+    monkeypatch.chdir(run)
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--out", "."]) == 0
+    assert load_sweep(run / "sweep.toml").provenance.sweep_id == "out"

@@ -136,7 +136,7 @@ def test_max_tran_group_orders_routes_by_the_rest_of_the_curve_then_x(pdk):
                        {"param": "drive", "values": [4, 1]}])
     assert [(r.route.drive, r.route.length_um) for r in p.routes][:2] == [(4, 1000.0), (4, 1500.0)]
     assert [pt.max_tran_ns for pt in p.routes[0].points] == [0.3, 0.5]
-    assert [curve_label(c) for c in p.curves][0] == "max_tran_ns=0.3, drive=4"
+    assert curve_label(p.curves[0]) == "max_tran_ns=0.3, drive=4"
 
 
 @pytest.mark.parametrize("key, rule", [("ground_plane", "sweep.plane"), ("over_layer", "sweep.over")])
@@ -144,3 +144,37 @@ def test_fixed_plane_or_over_is_refused_while_layer_varies(pdk, key, rule):
     value = "FOX" if key == "ground_plane" else "none"
     with pytest.raises(PlanError, match=rf"fixed\.{key}.*layer varies.*{rule}"):
         plan(pdk, x={"param": "layer"}, fixed={key: value})
+
+
+GROUND_PLANE = {"param": "ground_plane"}
+
+
+def test_the_same_parameter_as_x_and_group_by_is_refused(pdk):
+    spec = replace(parse_sweep({"sweep": {"x": {"param": "drive", "values": [1, 4]}}}),
+                   group_by=(parse_sweep({"sweep": {"x": {"param": "drive", "values": [1]}}}).x,))
+    with pytest.raises(PlanError, match="drive is already the x axis or grouped"):
+        plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+
+def test_a_parameter_grouped_twice_is_refused(pdk):
+    base = parse_sweep({"sweep": {"x": LENGTH}})
+    axis = parse_sweep({"sweep": {"x": {"param": "drive", "values": [1]}}}).x
+    spec = replace(base, group_by=(axis, axis))
+    with pytest.raises(PlanError, match=r"group_by\[1\].*drive is already the x axis or grouped"):
+        plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+
+def test_skips_collapse_to_one_line_per_curve_and_reason(pdk, tmp_path):
+    from helpers import fake_tech
+
+    from longhaul.sweep import describe, preview
+    p = plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 3000.0},
+             group_by=[GROUND_PLANE], max_points=500)
+    assert len(p.skipped) > 20  # every skipped point stays recorded
+    pv = preview(fake_tech(pdk, tmp_path), p)
+    lines = describe(p, pv)
+    skip_lines = lines[2:]
+    assert 0 < len(skip_lines) <= 6
+    assert any("values)" in s for s in skip_lines)
+    capped = describe(p, pv, max_skip_lines=1)
+    assert len(capped) == 4 and "more" in capped[-1]

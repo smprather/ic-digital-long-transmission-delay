@@ -109,9 +109,9 @@ def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
                         markerfacecolor=color, markeredgecolor=surface, markeredgewidth=1.5,
                         gid=f"met:{fix}", zorder=3)
         for status, kwargs in (
-                ("cannot_meet", dict(marker="o", markerfacecolor="none", markeredgecolor=color,
-                                     markeredgewidth=1.5, color=color)),
-                ("failed", dict(marker="x", color=FAILED_COLOR, markeredgewidth=1.5))):
+                ("cannot_meet", {"marker": "o", "markerfacecolor": "none", "markeredgecolor": color,
+                                     "markeredgewidth": 1.5, "color": color}),
+                ("failed", {"marker": "x", "color": FAILED_COLOR, "markeredgewidth": 1.5})):
             sx = [x for x, p in zip(xs, pts) if p.status == status]
             if sx:
                 ax.plot(sx, [0.0] * len(sx), transform=bottom, clip_on=False, linestyle="none",
@@ -152,12 +152,12 @@ def legend_handles(plan: SweepPlan, points: Sequence[PointResult],
     fixes = {_fix_key(p) for p in points if p.status == "met"}
     keys = (
         ("cannot meet", "cannot_meet" in statuses,
-         dict(marker="o", markerfacecolor="none", markeredgecolor=ink)),
-        ("failed", "failed" in statuses, dict(marker="x", color=FAILED_COLOR)),
-        ("even fix", "even" in fixes, dict(marker="s", markerfacecolor=ink,
-                                           markeredgecolor=ink)),
-        ("restorer fix", "restorer" in fixes, dict(marker="^", markerfacecolor=ink,
-                                                   markeredgecolor=ink)),
+         {"marker": "o", "markerfacecolor": "none", "markeredgecolor": ink}),
+        ("failed", "failed" in statuses, {"marker": "x", "color": FAILED_COLOR}),
+        ("even fix", "even" in fixes, {"marker": "s", "markerfacecolor": ink,
+                                           "markeredgecolor": ink}),
+        ("restorer fix", "restorer" in fixes, {"marker": "^", "markerfacecolor": ink,
+                                                   "markeredgecolor": ink}),
     )
     for label, present, style in keys:
         if present:
@@ -215,9 +215,9 @@ def write_html(path: Path, plan: SweepPlan, points: Sequence[PointResult],
             fig.add_trace(go.Scatter(
                 x=xs, y=ys, text=text, mode="lines+markers", name=curve_label(curve),
                 legendgroup=curve_label(curve), showlegend=(k == 0), connectgaps=False,
-                line=dict(color=color, dash=_PLOTLY_DASH[dash], width=_LINE_WIDTH,
-                          shape="hv" if output.name == "n_stages" else "linear"),
-                marker=dict(color=color)), row=row, col=col)
+                line={"color": color, "dash": _PLOTLY_DASH[dash], "width": _LINE_WIDTH,
+                          "shape": "hv" if output.name == "n_stages" else "linear"},
+                marker={"color": color}), row=row, col=col)
             for x, p in zip(xs, pts):
                 if p.status == "failed":
                     failed_x.append(x)

@@ -222,6 +222,8 @@ def parse_sweep(doc: dict) -> SweepSpec:
         bad = [o for o in outs if o not in plottable]
         if bad:
             raise PlanError(f"sweep.outputs: not plottable: {', '.join(bad)}")
+        if not outs:
+            raise PlanError("sweep.outputs: list at least one output, or use \"all\"")
         outs = tuple(outs)
     else:
         raise PlanError('sweep.outputs: must be "all" or a list of output names')
@@ -248,6 +250,8 @@ def load_sweep(path: Path) -> SweepSpec:
         raise PlanError(f"{path}: not valid TOML: {exc}") from None
     except OSError as exc:
         raise PlanError(f"{path}: cannot be read: {exc}") from None
+    except ValueError as exc:  # not UTF-8 text
+        raise PlanError(f"{path}: cannot be decoded: {exc}") from None
     return parse_sweep(doc)
 
 

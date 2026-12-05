@@ -282,7 +282,7 @@ def _plan_points(plan, status_of, fixes=None):
     from longhaul.sweep import PointResult
 
     out = []
-    for i, (pr, pt) in enumerate((pr, pt) for pr in plan.routes for pt in pr.points):
+    for i, (pr, pt) in enumerate((r, p) for r in plan.routes for p in r.points):
         status = status_of(i)
         fix = fixes[i] if fixes else None
         if status == "failed":

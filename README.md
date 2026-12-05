@@ -278,7 +278,7 @@ the message names the two fixes: raise the budget or group by fewer values. A
 numeric x axis gets `min(grid size, max_points // curves)` values spread evenly
 over its range, endpoints included, snapped to the slider grid. A categorical x
 axis is never thinned. Before running, the command prints the plan with the
-number of cached points and an estimated time.
+number of cached routes and an estimated time.
 
 ### Exit codes
 

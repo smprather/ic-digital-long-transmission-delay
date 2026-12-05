@@ -7,6 +7,7 @@ import re
 from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
+from typing import Self
 
 import longhaul
 from longhaul import outputs
@@ -84,7 +85,7 @@ class PointsCsv:
     """points.csv, written row by row and flushed so a Ctrl-C keeps what was solved."""
 
     def __init__(self, path: Path):
-        self._file = open(path, "w", newline="")
+        self._file = open(path, "w", newline="")  # noqa: SIM115  kept open between writes
         self._writer = csv.writer(self._file)
         self._writer.writerow(CSV_COLUMNS)
         self._file.flush()
@@ -107,7 +108,7 @@ class PointsCsv:
     def close(self) -> None:
         self._file.close()
 
-    def __enter__(self) -> "PointsCsv":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc) -> None:

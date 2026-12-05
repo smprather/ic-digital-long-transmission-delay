@@ -221,16 +221,6 @@ def test_an_empty_row_for_the_swept_parameter_still_plans(win):
     assert "6 routes" in tab.preview_label.text()
 
 
-def test_loading_keeps_the_fixed_row_of_a_swept_parameter(win, tmp_path):
-    win.main_tabs.setCurrentIndex(1)
-    tab = win.sweep_tab
-    configure(tab)
-    tab.save_to(tmp_path / "s.toml")
-    tab.set_fixed({"length_um": 4321.0})
-    tab.load_from(tmp_path / "s.toml")
-    assert tab.fixed_values()["length_um"] == 4321.0
-
-
 def blocking_solve(release: threading.Event, after: int):
     seen = []
 
@@ -407,3 +397,56 @@ def test_shutdown_drops_queued_points_and_resumes_the_main_tab(qtbot, pdk, tmp_p
     qtbot.wait(100)
     assert not w._paused
     assert (w.sweep_tab.status_label.text(), len(w.sweep_tab.points)) == (text, count)
+
+
+def test_a_parameter_used_twice_is_refused_in_the_preview(win):
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    tab.x_combo.setCurrentText("drive")
+    tab._x.values.setText("1, 4")
+    tab.group_rows[0].param.setCurrentText("drive")
+    tab.group_rows[0].values.setText("1, 4")
+    tab.plan_button.click()
+    assert "already the x axis or grouped" in tab.preview_label.text()
+    assert tab.plan is None
+    tab.run_button.click()
+    assert not tab.running
+
+
+def test_loading_a_sparse_file_plans_what_the_cli_plans(win, tmp_path):
+    from longhaul.model import default_route
+    from longhaul.sweep import plan_sweep
+    from longhaul.sweep_spec import load_sweep
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    sparse = tmp_path / "sparse.toml"
+    sparse.write_text('[sweep]\nmax_points = 6\n'
+                      '[sweep.x]\nparam = "length_um"\nfrom = 1000\nto = 3000\n'
+                      '[[sweep.group_by]]\nparam = "drive"\nvalues = [1, 4]\n')
+    tab.set_fixed({"supply_pin_ohms": 100.0, "width_factor": 2.0})
+    tab.load_from(sparse)
+    tech = win.tech
+    cli_plan = plan_sweep(load_sweep(sparse), tech.cfg, tech.catalog, tech.stack, tech.th)
+    gui_plan = plan_sweep(tab.spec(), tech.cfg, tech.catalog, tech.stack, tech.th)
+    assert gui_plan.routes == cli_plan.routes
+    assert tab.fixed_values()["supply_pin_ohms"] == default_route(
+        tech.cfg, tech.catalog, tech.stack).supply_pin_ohms
+
+
+def test_many_skips_do_not_squeeze_the_controls(win, qtbot):
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    win.resize(1400, 900)
+    win.show()
+    qtbot.waitExposed(win)
+    tab.x_combo.setCurrentText("length_um")
+    tab.x_from.setText("1000")
+    tab.x_to.setText("3000")
+    tab.group_rows[0].param.setCurrentText("ground_plane")
+    tab.max_points.setValue(500)
+    tab.plan_button.click()
+    assert tab.plan is not None and len(tab.plan.skipped) > 20
+    win.repaint()
+    qtbot.wait(50)
+    assert tab.controls_scroll.height() > 300
+    assert tab.preview_label.text().count("\n") < 20

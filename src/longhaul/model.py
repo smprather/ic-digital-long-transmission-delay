@@ -4,10 +4,10 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 
+from longhaul import grid
 from longhaul.catalog import Catalog, Cell
 from longhaul.config import Config
 from longhaul.errors import ConfigError, RouteError
-from longhaul import grid
 from longhaul.liberty import Pvt, Thresholds
 from longhaul.magic_cap import CapGeometry, CapPerUm
 from longhaul.magic_rules import MagicRules

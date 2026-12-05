@@ -14,10 +14,15 @@ from longhaul.catalog import Catalog
 from longhaul.config import Config
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.liberty import Thresholds
+from longhaul.model import (
+    RouteInputs,
+    default_route,
+    resolve_over,
+    tran_bounds_ns,
+    validate_route,
+)
 from longhaul.ngspice import CancelToken
 from longhaul.solve import SolveResult, solve
-from longhaul.model import (RouteInputs, default_route, resolve_over, tran_bounds_ns,
-                            validate_route)
 from longhaul.sweep_spec import DEFAULT_COUNT, NUMERIC, Axis, SweepSpec
 from longhaul.techlef import LayerStack
 
@@ -48,6 +53,8 @@ class SweepPlan:
     curves: tuple[_CURVE, ...]
     routes: tuple[PlannedRoute, ...]
     skipped: tuple[str, ...]
+    # (curve, reason, x values) per skipped group, for the human-readable summary
+    skip_groups: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
 
     @property
     def point_count(self) -> int:
@@ -117,7 +124,7 @@ def _dedupe(values) -> list:
 def _index_range(cfg: Config, axis: Axis, key: str) -> tuple[int, int]:
     """First and last grid index of a numeric axis given as a range or by default."""
     param = axis.param
-    anchor, step, low, high = _grid(cfg, param)
+    anchor, step, *_ = _grid(cfg, param)
     first, last = _bounds(_grid(cfg, param))
     if axis.start is None:
         if last is None:
@@ -136,7 +143,7 @@ def _index_range(cfg: Config, axis: Axis, key: str) -> tuple[int, int]:
 def _explicit(cfg: Config, catalog: Catalog, stack: LayerStack, axis: Axis, key: str) -> list:
     """The listed values of an axis, checked, snapped and de-duplicated."""
     if axis.param in NUMERIC:
-        return sorted(set(_snap(cfg, axis.param, v, f"{key}.values") for v in axis.values))
+        return sorted({_snap(cfg, axis.param, v, f"{key}.values") for v in axis.values})
     full = _full_list(axis.param, cfg, catalog, stack)
     for v in axis.values:
         if v not in full:
@@ -186,12 +193,23 @@ def _check_rules(spec: SweepSpec, stack: LayerStack) -> None:
         raise PlanError(f"sweep.over: {spec.over!r} is not top, none, one_above or a layer name")
 
 
+def fixed_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> dict:
+    """Every fixed value a sweep file may leave out, as plan_sweep fills it."""
+    return {**asdict(default_route(cfg, catalog, stack)),
+            "max_tran_ns": cfg.default_max_tran_ns}
+
+
 def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack,
                th: Thresholds) -> SweepPlan:
     x_axis = spec.x
     xp = x_axis.param
     axes = [(a, f"sweep.group_by[{i}]") for i, a in enumerate(spec.group_by)]
-    swept = {xp, *(a.param for a, _ in axes)}
+    seen = {xp}
+    for a, key in axes:
+        if a.param in seen:
+            raise PlanError(f"{key}.param: {a.param} is already the x axis or grouped")
+        seen.add(a.param)
+    swept = seen
 
     if "layer" in swept:
         for p in ("ground_plane", "over_layer"):
@@ -241,8 +259,9 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                         "group by fewer values")
 
     # the fixed route
+    defaults = fixed_defaults(cfg, catalog, stack)
     base = default_route(cfg, catalog, stack)
-    fixed_tran = cfg.default_max_tran_ns
+    fixed_tran = defaults["max_tran_ns"]
     for k, v in spec.fixed.items():
         if k == "max_tran_ns":
             fixed_tran = v
@@ -260,7 +279,16 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                    for combo in itertools.product(*(v for _, v in group_vals)))
 
     skipped: list[str] = []
+    skip_groups: dict[tuple[str, str], list[str]] = {}
     routes: list[PlannedRoute] = []
+
+    def skip(curve, xtext, why, group_why=None):
+        skipped.append(f"{curve_label(curve)} | {xp}={xtext}: {why}")
+        skip_groups.setdefault((curve_label(curve), group_why or why), []).append(xtext)
+
+    def label_for(limit, assigned):
+        return tuple((p, limit if p == "max_tran_ns" else assigned[p]) for p, _ in group_vals)
+
     for combo in itertools.product(*(v for _, v in route_groups)):
         assigned = dict(zip((p for p, _ in route_groups), combo))
         xs = [None] if xp == "max_tran_ns" else x_values
@@ -285,16 +313,7 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                 limits = [(t, x) for t in (tran_group or [fixed_tran])]
             shown_x = "any" if xp == "max_tran_ns" else _text(x)
 
-            def label_for(limit):
-                pairs = []
-                for p, _ in group_vals:
-                    pairs.append((p, limit if p == "max_tran_ns" else assigned[p]))
-                return tuple(pairs)
-
             prefix_curve = tuple((p, assigned[p]) for p, _ in route_groups)
-
-            def skip(curve, xtext, why):
-                skipped.append(f"{curve_label(curve)} | {xp}={xtext}: {why}")
 
             if (route.vth, route.family, route.drive) not in catalog.cells:
                 skip(prefix_curve, shown_x, "no such cell")
@@ -318,17 +337,20 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             lo, hi = tran_bounds_ns(cfg, th, cell)
             points = []
             for limit, px in sorted(limits, key=lambda t: t[0]):
-                curve = label_for(limit) if tran_group is not None else prefix_curve
+                curve = label_for(limit, assigned) if tran_group is not None else prefix_curve
                 if not lo <= limit <= hi:
                     skip(curve, _text(px),
                          f"max_tran_ns={limit:g} outside the {lo:g}..{hi:g} ns span "
-                         f"of {cell.name}")
+                         f"of {cell.name}",
+                         (f"max_tran_ns outside the {lo:g}..{hi:g} ns span of {cell.name}"
+                          if xp == "max_tran_ns" else None))
                     continue
                 points.append(Point(limit, px, curve))
             if points:
                 routes.append(PlannedRoute(route, tuple(points)))
 
-    plan = SweepPlan(spec, xp, tuple(x_values), curves, tuple(routes), tuple(skipped))
+    groups = tuple((c, why, tuple(xs)) for (c, why), xs in skip_groups.items())
+    plan = SweepPlan(spec, xp, tuple(x_values), curves, tuple(routes), tuple(skipped), groups)
     if plan.point_count == 0:
         raise PlanError(f"no valid points: {skipped[0]}")
     return plan
@@ -451,13 +473,29 @@ def format_duration(seconds: float) -> str:
     return f"{seconds / 3600:.1f} h"
 
 
-def describe(plan: SweepPlan, pv: PlanPreview) -> list[str]:
+def _x_list(xs: tuple[str, ...]) -> str:
+    if len(xs) <= 4:
+        return ", ".join(xs)
+    return f"{xs[0]}–{xs[-1]} ({len(xs)} values)"
+
+
+def skip_summary(plan: SweepPlan) -> list[str]:
+    """One line per (curve, reason), listing the skipped x values compactly."""
+    return [f"{curve} | skipped {plan.x_param} {_x_list(xs)}: {why}"
+            for curve, why, xs in plan.skip_groups]
+
+
+def describe(plan: SweepPlan, pv: PlanPreview, max_skip_lines: int | None = None) -> list[str]:
     values = [f"{v:g}" if isinstance(v, float) else str(v) for v in plan.x_values]
     if len(values) > 12:
         values = [*values[:5], "…", *values[-5:]]
-    return [
-        f"x: {plan.x_param}, {pv.x_count} values · {pv.curves} curves · {pv.routes} routes "
-        f"({pv.points} points) · {pv.cached} cached · about {format_duration(pv.seconds)}",
+    head = [
+        (f"x: {plan.x_param}, {pv.x_count} values · {pv.curves} curves · {pv.routes} routes "
+         f"({pv.points} points) · {pv.cached} cached · about {format_duration(pv.seconds)}"),
         "x values: " + ", ".join(values),
-        *pv.skipped,
     ]
+    lines = skip_summary(plan)
+    if max_skip_lines is not None and len(lines) > max_skip_lines:
+        more = len(lines) - max_skip_lines
+        lines = [*lines[:max_skip_lines], f"… and {more} more"]
+    return [*head, *lines]

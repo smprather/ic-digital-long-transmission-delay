@@ -3,10 +3,17 @@ import csv
 from datetime import datetime
 
 import pytest
-
 from helpers import fake_tech, small_plan, three_points
-from longhaul.sweep_io import (CSV_COLUMNS, PointsCsv, changed_settings, new_sweep_dir,
-                               replay_changes, safe_name, write_sweep_toml)
+
+from longhaul.sweep_io import (
+    CSV_COLUMNS,
+    PointsCsv,
+    changed_settings,
+    new_sweep_dir,
+    replay_changes,
+    safe_name,
+    write_sweep_toml,
+)
 from longhaul.sweep_spec import load_sweep
 
 
@@ -49,7 +56,7 @@ def test_points_csv_lists_the_probe_keys_of_a_real_solve(pdk, tmp_path):
     path = tmp_path / "points.csv"
     with PointsCsv(path) as out:
         out.write(pr, "s1")
-    assert list(csv.DictReader(path.open()))[0]["probe_keys"] == "k1;k2"
+    assert next(iter(csv.DictReader(path.open())))["probe_keys"] == "k1;k2"
 
 
 def test_sweep_toml_records_provenance_and_round_trips(pdk, tmp_path):
