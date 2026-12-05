@@ -1,0 +1,18 @@
+[package]
+name = "spice-subckt-rc-reduce"
+version = "0.1.1"
+edition = "2024"
+description = "RC reduction tool for SPICE subcircuit models"
+license = "MIT"
+
+[lib]
+name = "rcreduce"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spice-subckt-rc-reduce"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
