@@ -3,25 +3,22 @@
 import threading
 
 import pytest
+from helpers import canned_result, fake_solve, fake_sweep_solve, fake_tech, keep_alive
 from matplotlib.backend_bases import MouseEvent
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QDialog
-
-from helpers import canned_result, fake_sweep_solve, fake_tech
 from test_gui import make_fake
+
+from longhaul.gui import sweep_tab as sweep_tab_module
 from longhaul.gui.main_window import MainWindow
 from longhaul.sweep_spec import Axis
-
-
-def fake_solve(tech, route, max_tran_ns, cancel=None, progress=None):
-    return canned_result(route, max_tran_ns)
 
 
 @pytest.fixture
 def win(qtbot, pdk, tmp_path):
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
                    sweep_solve_fn=fake_sweep_solve)
-    qtbot.addWidget(w)
+    qtbot.addWidget(keep_alive(w))
     return w
 
 
@@ -265,7 +262,7 @@ def test_cancel_keeps_the_finished_points(qtbot, pdk, tmp_path):
     fake, _ = blocking_solve(release, after=2)
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
                    sweep_solve_fn=fake)
-    qtbot.addWidget(w)
+    qtbot.addWidget(keep_alive(w))
     w.main_tabs.setCurrentIndex(1)
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
@@ -275,7 +272,6 @@ def test_cancel_keeps_the_finished_points(qtbot, pdk, tmp_path):
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     assert [p.status for p in w.sweep_tab.points][:2] == ["met", "met"]
     assert w.sweep_tab.status_label.text() == "cancelled after 2 of 6 points"
-    w.sweep_tab.shutdown()
 
 
 def test_the_main_tab_pauses_during_a_sweep_and_solves_the_edits_after(qtbot, pdk, tmp_path):
@@ -283,7 +279,7 @@ def test_the_main_tab_pauses_during_a_sweep_and_solves_the_edits_after(qtbot, pd
     fake, _ = blocking_solve(release, after=0)
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(main_calls), debounce_ms=0,
                    sweep_solve_fn=fake)
-    qtbot.addWidget(w)
+    qtbot.addWidget(keep_alive(w))
     qtbot.waitUntil(lambda: len(main_calls) == 1)
     w.main_tabs.setCurrentIndex(1)
     configure(w.sweep_tab)
@@ -297,7 +293,6 @@ def test_the_main_tab_pauses_during_a_sweep_and_solves_the_edits_after(qtbot, pd
     qtbot.waitUntil(lambda: len(main_calls) == 2, timeout=5000)
     qtbot.wait(100)
     assert len(main_calls) == 2 and main_calls[-1].length_um == 4321.0
-    w.sweep_tab.shutdown()
 
 
 def test_closing_the_window_mid_sweep_cancels_it(qtbot, pdk, tmp_path):
@@ -305,7 +300,7 @@ def test_closing_the_window_mid_sweep_cancels_it(qtbot, pdk, tmp_path):
     fake, _ = blocking_solve(release, after=0)
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
                    sweep_solve_fn=fake)
-    qtbot.addWidget(w)
+    qtbot.addWidget(keep_alive(w))
     w.main_tabs.setCurrentIndex(1)
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
@@ -334,3 +329,81 @@ def test_export_writes_pngs_csv_and_html(win, qtbot, tmp_path):
     win.sweep_tab.export_to(tmp_path / "exp")
     names = {p.name for p in (tmp_path / "exp").iterdir()}
     assert {"points.csv", "sweep.toml", "index.html", "delay_worst_s.png"} <= names
+
+
+def test_the_main_status_comes_back_when_a_sweep_ends_with_nothing_pending(qtbot, pdk, tmp_path):
+    calls = []
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(calls), debounce_ms=0,
+                   sweep_solve_fn=fake_sweep_solve)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: w.status_text().startswith("done:"), timeout=5000)
+    before = w.status_text()
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    assert w.status_text() == before and len(calls) == 1
+
+
+def test_an_unwritable_cache_dir_shows_an_error_and_leaves_the_tab_usable(win, tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    win.tech.cache_dir = blocker / "cache"
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.run_button.click()
+    assert tab.status_label.text().startswith("error: ")
+    assert not tab.running and tab.run_button.isEnabled()
+    assert "sweep running" not in win.status_text()
+
+
+def test_an_export_failure_is_shown_not_raised(win, qtbot, tmp_path, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+    def boom(*a, **k):
+        raise RuntimeError("no plots today")
+    monkeypatch.setattr(sweep_tab_module, "write_pngs", boom)
+    monkeypatch.setattr(sweep_tab_module.QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: str(tmp_path / "exp"))
+    tab.export_button.click()
+    assert tab.status_label.text() == "error: RuntimeError: no plots today"
+
+
+def test_an_error_while_finishing_still_resumes_the_main_tab(win, qtbot, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+
+    def boom():
+        if not tab.running:
+            return
+        raise RuntimeError("redraw failed")
+    monkeypatch.setattr(tab, "_redraw", boom)
+    with qtbot.capture_exceptions():
+        tab.run_button.click()
+        qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+        qtbot.wait(50)
+    assert not win._paused
+
+
+def test_shutdown_drops_queued_points_and_resumes_the_main_tab(qtbot, pdk, tmp_path):
+    release = threading.Event()
+    fake, _ = blocking_solve(release, after=1)
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=fake)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: len(w.sweep_tab.points) == 1, timeout=5000)
+    threading.Timer(0.1, release.set).start()
+    w.sweep_tab.shutdown()
+    text, count = w.sweep_tab.status_label.text(), len(w.sweep_tab.points)
+    qtbot.wait(100)
+    assert not w._paused
+    assert (w.sweep_tab.status_label.text(), len(w.sweep_tab.points)) == (text, count)

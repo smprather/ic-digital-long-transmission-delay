@@ -111,6 +111,7 @@ class MainWindow(QMainWindow):
         self._stale = False
         self._paused = False  # a sweep is running: no solves start
         self._pending = False  # a solve was wanted while paused
+        self._status_before = ("", Qt.TextFormat.PlainText)
         self.setWindowTitle(_title(tech))
 
         cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
@@ -448,6 +449,7 @@ class MainWindow(QMainWindow):
     def pause_auto_solve(self) -> None:
         """Stop solving while a sweep runs; remember that an edit still wants a solve."""
         self._paused = True
+        self._status_before = (self.status_label.text(), self.status_label.textFormat())
         if self._timer.isActive():
             self._timer.stop()
             self._pending = True
@@ -462,6 +464,10 @@ class MainWindow(QMainWindow):
         if self._pending:
             self._pending = False
             self._schedule()
+        elif self.status_label.text() == "sweep running":
+            text, fmt = self._status_before
+            self.status_label.setTextFormat(fmt)
+            self.status_label.setText(text)
 
     def _mark_stale(self) -> None:
         """Flag the displayed result, if any, as belonging to an older route."""

@@ -8,20 +8,52 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
-    QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
 )
 
 from longhaul import outputs
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.ngspice import CancelToken
-from longhaul.sweep import PointResult, SweepPlan, describe, plan_sweep, preview, run_sweep
+from longhaul.sweep import (
+    PointResult,
+    SweepPlan,
+    describe,
+    plan_sweep,
+    preview,
+    run_sweep,
+)
 from longhaul.sweep_io import PointsCsv, new_sweep_dir, write_sweep_toml
 from longhaul.sweep_plot import SURFACE, draw, legend_handles, write_html, write_pngs
 from longhaul.sweep_spec import (
-    DEFAULT_COUNT, DEFAULT_MAX_POINTS, MAX_GROUP_BY, NUMERIC, PARAMS, Axis, SweepSpec,
-    dump_sweep, load_sweep, value_from_text,
+    DEFAULT_COUNT,
+    DEFAULT_MAX_POINTS,
+    MAX_GROUP_BY,
+    NUMERIC,
+    PARAMS,
+    Axis,
+    SweepSpec,
+    dump_sweep,
+    load_sweep,
+    value_from_text,
 )
 
 NONE_ITEM = "(none)"
@@ -59,7 +91,7 @@ class SweepWorker(QThread):
                                         cancel=self.token, solve_fn=self._solve_fn):
                     csv_out.write(result, sweep_id)
                     self.point.emit(result)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - an exception escaping QThread.run is fatal
             known = isinstance(e, (ConfigError, RouteError, SimulationFailed, PlanError))
             self.error = str(e) if known else f"{type(e).__name__}: {e}"
 
@@ -494,9 +526,14 @@ class SweepTab(QWidget):
         plan = self.make_plan()
         if plan is None:
             return
-        directory = new_sweep_dir(self.tech.cache_dir / "sweeps", plan.spec.name)
+        try:
+            directory = new_sweep_dir(self.tech.cache_dir / "sweeps", plan.spec.name)
+        except OSError as exc:
+            self.status_label.setText(f"error: {exc}")
+            return
         self._run_plan, self._total, self.points = plan, plan.point_count, []
         self._build_plots(plan.spec.outputs)
+        self._redraw()
         self.main.pause_auto_solve()
         worker = SweepWorker(self.solve_fn, self.tech, plan, directory)
         worker.point.connect(self._on_point)
@@ -506,7 +543,6 @@ class SweepTab(QWidget):
         self.cancel_button.setEnabled(True)
         self.export_button.setEnabled(False)
         self._set_running_status()
-        self._redraw()
         worker.start()
 
     def cancel(self) -> None:
@@ -531,8 +567,10 @@ class SweepTab(QWidget):
         if worker is None:
             return
         worker.wait()
-        self._end_run(worker)
-        self.main.resume_auto_solve()
+        try:
+            self._end_run(worker)
+        finally:
+            self.main.resume_auto_solve()
 
     def _end_run(self, worker: SweepWorker) -> None:
         self._worker = None
@@ -559,9 +597,13 @@ class SweepTab(QWidget):
         if worker is None:
             return
         worker.finished.disconnect(self._on_finished)
+        worker.point.disconnect(self._on_point)  # points still queued must not land
         worker.token.cancel()
         worker.wait()
-        self._end_run(worker)
+        try:
+            self._end_run(worker)
+        finally:
+            self.main.resume_auto_solve()
 
     # -- plots --------------------------------------------------------------------
 
@@ -651,3 +693,5 @@ class SweepTab(QWidget):
             self.export_to(path)
         except OSError as exc:
             self.status_label.setText(f"error: {exc}")
+        except Exception as exc:  # noqa: BLE001 - an exception escaping a slot aborts the app
+            self.status_label.setText(f"error: {type(exc).__name__}: {exc}")

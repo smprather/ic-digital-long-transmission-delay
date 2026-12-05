@@ -319,3 +319,40 @@ def two_curve_plan(pdk):
 def fake_sweep_solve(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
     """A stand-in for the solve a sweep runs."""
     return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+
+HELD: list = []
+
+
+def keep_alive(widget):
+    """Hold a test window strongly until pytest-qt has closed it (see conftest).
+
+    A MainWindow is in a reference cycle (window -> sweep tab -> main) and pytest-qt holds
+    windows by weakref, so without this the cyclic GC can delete the C++ window while Qt
+    is still processing events during teardown."""
+    HELD.append(widget)
+    return widget
+
+
+def canned(route, max_tran_ns, status="met"):
+    from longhaul.probe import ProbeResult
+    from longhaul.solve import SolveResult
+
+    probe = ProbeResult(
+        key="k", n_stages=3, stage_length_um=route.length_um / 3, delay_rise_s=1.2e-9,
+        delay_fall_s=1.3e-9, tran_rise_s=(0.3e-9, 0.4e-9, 0.35e-9),
+        tran_fall_s=(0.25e-9, 0.45e-9, 0.3e-9), run_dir=Path("."), seconds=0.1,
+        ngspice_runs=2, cached=False)
+    met = status == "met"
+    return SolveResult(
+        route=route, max_tran_s=max_tran_ns * 1e-9, status=status,
+        n_stages=3 if met else None, probe=probe if met else None,
+        best_n=None if met else 8, best_worst_tran_s=None if met else 0.9e-9,
+        probe_keys=("k",), simulated=1, cached=0, ngspice_runs=2, seconds=0.1,
+        cell_count=3 if met else None, cell_area_um2=10.0 if met else None,
+        error="boom" if status == "failed" else None)
+
+
+def fake_solve(tech, route, max_tran_ns, cancel=None, progress=None):
+    """A stand-in for the main tab's solve."""
+    return canned(route, max_tran_ns)
