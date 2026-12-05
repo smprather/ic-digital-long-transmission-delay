@@ -314,3 +314,8 @@ def two_curve_plan(pdk):
         "group_by": [{"param": "drive", "values": [1, 4]}]}}),
         pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
     return plan, _plan_points(plan, lambda i: "met")
+
+
+def fake_sweep_solve(**kw):
+    """A stand-in for the solve a sweep runs: takes the sweep's keyword arguments."""
+    return canned_result(kw["route"], kw["max_tran_ns"])

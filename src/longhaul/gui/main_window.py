@@ -20,6 +20,7 @@ from matplotlib.ticker import MaxNLocator
 from longhaul import outputs
 from longhaul.config import Range
 from longhaul.errors import ConfigError, RouteError, SimulationFailed
+from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.widgets import (
     COL_NAME, COL_TRACK, GRID_COLUMNS, ChoiceSlider, FloatSlider,
 )
@@ -94,7 +95,8 @@ def _title(tech) -> str:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300) -> None:
+    def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300,
+                 sweep_solve_fn=None) -> None:
         super().__init__()
         self.tech = tech
         self._solve_fn = solve_fn
@@ -242,7 +244,13 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.copy_button)
         bottom.addWidget(self.status_label, 1)
         column.addLayout(bottom)
-        self.setCentralWidget(central)
+        self.main_tabs = QTabWidget()
+        self.main_tabs.addTab(central, "Solve")
+        self.sweep_tab = SweepTab(tech, self, sweep_solve_fn or solve_fn)
+        self.main_tabs.addTab(self.sweep_tab, "Sweep")
+        self._sweep_opened = False
+        self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
+        self.setCentralWidget(self.main_tabs)
 
         self._refresh_family_buttons()
         self._refresh_drives(start.drive)
@@ -267,6 +275,11 @@ class MainWindow(QMainWindow):
         self._panel_pairs: list[tuple[str, str, str]] = []
         self._building = False
         self._schedule()
+
+    def _on_main_tab_changed(self, index: int) -> None:
+        if index == 1 and not self._sweep_opened:
+            self._sweep_opened = True
+            self.sweep_tab.copy_from_main()
 
     # -- layout helpers -----------------------------------------------------------
 
