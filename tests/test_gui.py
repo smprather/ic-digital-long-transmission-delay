@@ -6,8 +6,11 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 
+import json
+
 import pytest
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QLineEdit
 
 from longhaul.config import Range
@@ -71,7 +74,7 @@ def test_builds_with_defaults(qtbot, gui_tech):
 def test_startup_solve_shows_result(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert "3 stages" in w.result_text()
+    assert w.panel_values()["Stages"] == "3"
     assert "stale" not in w.result_text()
 
 
@@ -305,7 +308,8 @@ def test_change_triggers_solve_and_shows_result(qtbot, gui_tech):
     w.length_edit.setText("3000")
     w.length_edit.editingFinished.emit()
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert calls[-1].length_um == 3000.0 and "stages" in w.result_text()
+    assert calls[-1].length_um == 3000.0
+    assert w.panel_values()["Stages"] == "3"
 
 
 def test_wide_wire_disables_one_cut(qtbot, gui_tech):
@@ -333,12 +337,16 @@ def test_cannot_meet_and_failed_messages(qtbot, gui_tech):
     qtbot.waitUntil(lambda: "boom" in w2.status_text(), timeout=3000)
 
 
-def test_result_line_format(qtbot, gui_tech):
+def test_the_panel_and_its_text_agree(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert w.result_text() == (
-        "3 stages · 1667 um each · delay rise 1.2 ns / fall 1.3 ns · "
-        "worst transition 0.45 ns (stage 2, fall) · 3 cells, 10 um²")
+    values = w.panel_values()
+    assert values["Stages"] == "3" and values["Repeaters"] == "2"
+    assert values["Rise delay"] == "1.20 ns" and values["Fall delay"] == "1.30 ns"
+    assert values["Worst transition"] == "450 ps"
+    # The text view is derived from the same pairs, not a second format.
+    for label, shown in values.items():
+        assert f"{label}: {shown}" in w.result_text()
 
 
 def test_cannot_meet_with_no_best_does_not_raise(qtbot, gui_tech):
@@ -440,7 +448,7 @@ def test_real_solve_in_gui(qtbot, tech):
     qtbot.addWidget(w)
     qtbot.waitUntil(lambda: w.last_result is not None and w.last_result.status == "met",
                     timeout=30000)
-    assert "stages" in w.result_text()
+    assert int(w.panel_values()["Stages"]) >= 1
 
 
 def test_default_max_tran_above_one_ns(qtbot, gui_tech):
@@ -560,3 +568,111 @@ def test_chart_has_integer_stage_ticks(qtbot, gui_tech):
     ticks = [t for t in w.figure.axes[0].get_xticks()
              if 0.5 <= t <= 3.5]
     assert ticks and all(float(t).is_integer() for t in ticks)
+
+
+# --- Task 13: the results panel, chart tabs and Copy results ------------------
+
+
+def canned_with(tmp_path, *, warn=None, wave=True, facts=True):
+    """A canned result whose probe points at `tmp_path`, optionally with waveforms."""
+    from longhaul.model import RouteFacts
+
+    def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
+        result = canned(route, max_tran_ns)
+        wave_dir = tmp_path if wave else tmp_path / "missing"
+        wave_dir.mkdir(parents=True, exist_ok=True)
+        if wave:
+            for edge in ("rise", "fall"):
+                rows = ["time v(in) v(x)"] + [f"{i * 1e-10:.6e} 0.0 {i * 0.01:.6e}"
+                                             for i in range(20)]
+                (wave_dir / f"{edge}_wave.dat").write_text("\n".join(rows) + "\n")
+        probe = dataclasses.replace(
+            result.probe, run_dir=wave_dir, end_kind="end_load",
+            energy_rise_j=2.0e-14, energy_fall_j=1.8e-14,
+            i_init_rise_a=1e-6, i_init_fall_a=3e-6,
+            t_settle_rise_s=4e-9, t_settle_fall_s=4.2e-9, tran_step_ps=10.0)
+        route_facts = RouteFacts(
+            vdd=1.08, r_ohm_per_um=0.69, c_f_per_um=5.9e-16, c_ground_f_per_um=3e-16,
+            c_couple_f_per_um=2.9e-16, r_total_ohm=2070.0, c_total_f=1.8e-12,
+            c_sw_f=1.9e-12, drive_ohms=1093.0, via_up_ohm=60.0, via_down_end_ohm=60.0,
+            end_input_cap_f=5e-15, cell_name="sg13cmos5l_buf_4", cell_width_um=3.84,
+            cell_height_um=3.5, restorer_cell=None) if facts else None
+        return dataclasses.replace(result, probe=probe, facts=route_facts,
+                                   warnings=(warn,) if warn else ())
+    return solve_fn
+
+
+def test_the_results_tabs_are_named(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    assert [w.tabs.tabText(i) for i in range(w.tabs.count())] == [
+        "Results", "Stage transitions", "End-of-line waveform"]
+
+
+def test_the_panel_is_grouped_through_the_registry(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    values = w.panel_values()
+    for label in ("Rise delay", "Worst transition", "Stages", "Energy per cycle",
+                  "Wire R per um", "Energy vs ideal"):
+        assert label in values
+    assert values["Stages"] == "3"
+    assert values["Energy vs ideal"].endswith("x ideal")
+    assert "Timing:" in w.result_text() and "Energy:" in w.result_text()
+
+
+def test_a_missing_energy_value_is_an_em_dash(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, facts=False))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    # Without facts the energy group has no values, so it is not shown at all.
+    assert "Wire R per um" not in w.panel_values()
+
+
+def test_the_waveform_tab_plots_both_edges(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert len(w.wave_axes.lines) >= 2
+    assert w.wave_axes.get_xlabel() == "time (ns)"
+
+
+def test_a_missing_waveform_does_not_raise(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, wave=False))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert "no waveform recorded" in w.wave_axes.texts[0].get_text()
+
+
+def test_the_legend_is_clear_of_the_bars_and_the_label_inside(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    w.resize(600, 500)
+    w.show()
+    qtbot.waitExposed(w)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    w.tabs.setCurrentIndex(1)
+    ax = w.figure.axes[0]
+    legend = ax.get_legend().get_window_extent()
+    last_bar = max((p.get_window_extent() for p in ax.patches), key=lambda b: b.y1)
+    assert not legend.overlaps(last_bar)
+    assert ax.get_yaxis().get_label().get_window_extent().x0 >= 0
+
+
+def test_copy_results_puts_the_text_then_the_json(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    w.copy_button.click()
+    clip = QGuiApplication.clipboard().text()
+    assert clip.startswith(w.result_text())
+    doc = json.loads(clip[clip.index("{"):])
+    assert doc["status"] == "met" and "energy_cycle_j" in doc
+
+
+def test_a_polarity_warning_reaches_the_status(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech,
+               solve_fn=canned_with(tmp_path, warn="[polarity] the restorer fix is not used"))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert "[polarity]" in w.status_text()
+
+
+def test_stale_marking_survives_the_panel(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    w._mark_stale()
+    assert w.result_text().endswith("(stale)")

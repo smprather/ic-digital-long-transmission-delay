@@ -5,16 +5,20 @@ import math
 import re
 from pathlib import Path
 
+import json
+
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QCloseEvent, QDoubleValidator, QFont
+from PyQt6.QtGui import QCloseEvent, QDoubleValidator, QFont, QGuiApplication
 from PyQt6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QRadioButton, QVBoxLayout, QWidget,
+    QMainWindow, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QTabWidget,
+    QVBoxLayout, QWidget,
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
 
+from longhaul import outputs
 from longhaul.config import Range
 from longhaul.errors import ConfigError, RouteError, SimulationFailed
 from longhaul.gui.widgets import (
@@ -25,6 +29,34 @@ from longhaul.model import RouteInputs, default_route, resolve_over, validate_ro
 from longhaul.ngspice import CancelToken
 from longhaul.solve import SolveResult, solve
 from longhaul.tech import Tech
+
+
+
+def _read_wave(path: Path) -> list[tuple[float, float, float]]:
+    """The numeric samples of a decimated waveform, or an empty list."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return []
+    rows = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            rows.append((float(parts[0]), float(parts[1]), float(parts[2])))
+        except ValueError:
+            continue
+    return rows
+
+
+def _show_output(output, result: SolveResult) -> bool:
+    """A panel entry is shown when it is not plottable-only and it has a value
+    (or is the polarity group, which only inverters report)."""
+    if output.group == "polarity":
+        return result.polarity_fix is not None
+    return output.derive(result) is not None
+
 
 
 class SolveWorker(QThread):
@@ -169,17 +201,38 @@ class MainWindow(QMainWindow):
         end_load.addWidget(self.end_load_check)
         self._labelled_row(grid, "", end_load)
 
-        # Results
+        # Results: a grouped panel, the stage-transition chart and the waveform.
         self.result_label = QLabel("")
         self.result_label.setWordWrap(True)
         self.figure = Figure(figsize=(6, 2.5), tight_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
+        self.wave_figure = Figure(figsize=(6, 2.5), tight_layout=True)
+        self.wave_canvas = FigureCanvasQTAgg(self.wave_figure)
         self.status_label = QLabel("")
         self.status_label.setOpenExternalLinks(True)
+        self.copy_button = QPushButton("Copy results")
+        self.copy_button.clicked.connect(self._copy_results)
 
-        column.addWidget(self.result_label)
-        column.addWidget(self.canvas, 1)
-        column.addWidget(self.status_label)
+        panel = QWidget()
+        self.panel_grid = QGridLayout(panel)
+        self.panel_grid.setContentsMargins(4, 4, 4, 4)
+        self.panel_grid.setHorizontalSpacing(18)
+        self.panel_grid.setVerticalSpacing(2)
+        panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(panel)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(scroll, "Results")
+        self.tabs.addTab(self.canvas, "Stage transitions")
+        self.tabs.addTab(self.wave_canvas, "End-of-line waveform")
+
+        column.addWidget(self.tabs, 1)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.copy_button)
+        bottom.addWidget(self.status_label, 1)
+        column.addLayout(bottom)
         self.setCentralWidget(central)
 
         self._refresh_family_buttons()
@@ -202,6 +255,7 @@ class MainWindow(QMainWindow):
         self._cut_group.buttonToggled.connect(self._schedule)
         self.end_load_check.toggled.connect(self._schedule)
 
+        self._panel_pairs: list[tuple[str, str, str]] = []
         self._building = False
         self._schedule()
 
@@ -372,7 +426,7 @@ class MainWindow(QMainWindow):
         """Flag the displayed result, if any, as belonging to an older route."""
         if self._shown is not None and not self._stale:
             self._stale = True
-            self.result_label.setText(self._result_base + " (stale)")
+            self._refresh_result_text()
             self._draw_chart(self._shown, stale=True)
 
     def _start_solve(self) -> None:
@@ -444,34 +498,78 @@ class MainWindow(QMainWindow):
                     text += f" (log: {html.escape(str(path))})"
             self._set_status(text, rich=True)
 
+    def _refresh_result_text(self) -> None:
+        """The plain-text rendering of the panel; the stale marker lives here."""
+        lines, group = [], None
+        for name, label, shown in self._panel_pairs:
+            if name != group:
+                group = name
+                lines.append(f"{name.capitalize()}:")
+            lines.append(f"  {label}: {shown}")
+        text = "\n".join(lines)
+        if self._stale:
+            text += "\n(stale)"
+        self._result_base = text
+        self.result_label.setText(text)
+
     def _clear_result(self) -> None:
         self._shown = None
         self._stale = False
         self._result_base = ""
+        self._panel_pairs = []
         self.result_label.setText("")
         self.figure.clear()
         self.canvas.draw_idle()
+        self.wave_figure.clear()
+        self.wave_canvas.draw_idle()
+
+    def panel_values(self) -> dict[str, str]:
+        """The formatted label -> value pairs the panel shows."""
+        return {label: shown for _group, label, shown in self._panel_pairs}
+
+    def _build_panel(self, result: SolveResult) -> None:
+        """Fill the Results grid from the registry, grouped, em dash for a missing value."""
+        while self.panel_grid.count():
+            item = self.panel_grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        pairs: list[tuple[str, str, str]] = []
+        row = 0
+        for group in outputs.groups():
+            entries = [o for o in outputs.in_group(group) if _show_output(o, result)]
+            if not entries:
+                continue
+            heading = QLabel(group.capitalize())
+            font = heading.font()
+            font.setBold(True)
+            heading.setFont(font)
+            self.panel_grid.addWidget(heading, row, 0, 1, 2)
+            row += 1
+            for output in entries:
+                value = output.derive(result)
+                name = QLabel(output.label)
+                shown = outputs.format_output(output, value)
+                amount = QLabel(shown)
+                amount.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.panel_grid.addWidget(name, row, 0)
+                self.panel_grid.addWidget(amount, row, 1)
+                pairs.append((group, output.label, shown))
+                row += 1
+        self.panel_grid.setColumnStretch(1, 1)
+        self._panel_pairs = pairs
 
     def _show_result(self, result: SolveResult, stale: bool = False) -> None:
-        probe = result.probe
-        rise = [t * 1e9 for t in probe.tran_rise_s]
-        fall = [t * 1e9 for t in probe.tran_fall_s]
-        worst = max(max(rise), max(fall))
-        edge, edges = ("rise", rise) if max(rise) >= max(fall) else ("fall", fall)
-        stage = edges.index(worst) + 1
-        self._result_base = (
-            f"{result.n_stages} stages · {probe.stage_length_um:.4g} um each · "
-            f"delay rise {probe.delay_rise_s * 1e9:.4g} ns / "
-            f"fall {probe.delay_fall_s * 1e9:.4g} ns · "
-            f"worst transition {worst:.4g} ns (stage {stage}, {edge}) · "
-            f"{result.cell_count} cells, {result.cell_area_um2:.4g} um²")
         self._shown = result
         self._stale = stale
-        self.result_label.setText(self._result_base + (" (stale)" if stale else ""))
-        self._set_status(
-            f"done: {result.simulated} simulated, {result.cached} cached, "
-            f"{result.seconds:.1f} s")
+        self._build_panel(result)
         self._draw_chart(result, stale)
+        self._draw_waveform(result)
+        warning = next((w for w in result.warnings if "[polarity]" in w), None)
+        self._set_status(
+            warning or f"done: {result.simulated} simulated, {result.cached} cached, "
+                       f"{result.seconds:.1f} s")
+        # The text view is the panel's own rendering, so there is one format only.
+        self._refresh_result_text()
 
     def _draw_chart(self, result: SolveResult, stale: bool = False) -> None:
         probe = result.probe
@@ -487,8 +585,53 @@ class MainWindow(QMainWindow):
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         ax.set_xlabel("stage")
         ax.set_ylabel("worst transition (ns)")
+        # Headroom keeps the legend clear of the tallest bar; the y label stays inside.
+        ax.set_ylim(0, max(max(worst, default=0) * 1.25, result.max_tran_s * 1e9 * 1.25))
         ax.legend(loc="upper right")
+        self.figure.set_layout_engine("constrained")
         self.canvas.draw_idle()
+
+    def _draw_waveform(self, result: SolveResult) -> None:
+        """Both edges against time in ns, with the levels and the delays marked."""
+        probe = result.probe
+        self.wave_figure.clear()
+        ax = self.wave_figure.add_subplot()
+        drew = False
+        vdd = result.facts.vdd if result.facts is not None else None
+        for edge, colour in (("rise", "tab:blue"), ("fall", "tab:orange")):
+            rows = _read_wave(probe.run_dir / f"{edge}_wave.dat")
+            if not rows:
+                continue
+            times = [r[0] * 1e9 for r in rows]
+            end = [r[2] for r in rows]
+            ax.plot(times, end, color=colour, label=f"{edge} end of line")
+            drew = True
+            delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
+            ax.axvline(delay * 1e9, color=colour, linestyle=":", alpha=0.7)
+        if vdd is not None:
+            ax.axhline(vdd / 2, color="grey", linestyle="--", linewidth=0.8, label="VDD/2")
+            ax.axhline(vdd * self.tech.cfg.delay_target_swing_pct / 100,
+                       color="grey", linestyle=":", linewidth=0.8, label="swing %")
+        if drew:
+            ax.set_xlabel("time (ns)")
+            ax.set_ylabel("voltage (V)")
+            ax.legend(loc="lower right", fontsize="small")
+        else:
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.text(0.5, 0.5, "no waveform recorded", ha="center", va="center",
+                    transform=ax.transAxes)
+        self.wave_axes = ax
+        self.wave_figure.set_layout_engine("constrained")
+        self.wave_canvas.draw_idle()
+
+    def _copy_results(self) -> None:
+        """Put the text rendering and the JSON on the clipboard."""
+        if self._shown is None:
+            return
+        text = self._result_base.replace("\n(stale)", "")
+        payload = f"{text}\n\n{json.dumps(self._shown.to_json(), indent=2, sort_keys=True)}"
+        QGuiApplication.clipboard().setText(payload)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._timer.stop()
