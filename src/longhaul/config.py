@@ -236,7 +236,7 @@ def _optional_positive(root: dict, dotted: str, default: float) -> float:
 def _path_under(root: dict, dotted: str, base: Path) -> Path:
     """A path key that resolves against `base` when it is relative."""
     path = _path(_scalar(root, dotted, "str"))
-    return path if path.is_absolute() else base / path
+    return (path if path.is_absolute() else base / path).resolve()
 
 
 def _check_values(cfg: Config) -> None:

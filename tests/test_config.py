@@ -35,7 +35,12 @@ def test_reference_config_addendum_values():
     assert cfg.lpe_gds.name == "sg13cmos5l_stdcell.gds" and cfg.lpe_gds.is_absolute()
     assert (cfg.reduce_algorithm, cfg.reduce_tau, cfg.reduce_max_fill) == ("lump", 1e-14, 6)
     assert cfg.reduce_r_threshold == 0.0 and cfg.reduce_short_body_to_rail is True
-    assert cfg.reduce_binary.is_absolute() and cfg.reduce_binary.name == "spice-subckt-rc-reduce"
+    # Relative to the config file, so it lands on the vendored reducer.
+    assert cfg.reduce_binary.name == "spice-subckt-rc-reduce"
+    assert cfg.reduce_binary.is_absolute()
+    assert cfg.reduce_binary == (
+        CONFIG.parent.parent / "vendor/spice-subckt-rc-reduce/target/release/"
+                               "spice-subckt-rc-reduce").resolve()
     assert cfg.tran_step_auto is True and cfg.tran_step_ps is None
     assert cfg.tran_step_scale == 1.0
 

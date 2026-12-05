@@ -261,8 +261,9 @@ tau = 1e-14
 max_fill = 6
 r_threshold = 0.0
 short_body_to_rail = true
-# A relative path resolves against this config file's directory.
-binary = "vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+# Relative paths resolve against this config file's directory, so a config kept
+# in configs/ reaches the project root with ../.
+binary = "../vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
 
 # Loaded as `.lib <path> <section>`. {corner} is the libraries' corner in
 # lower case: SS -> mos_ss.
