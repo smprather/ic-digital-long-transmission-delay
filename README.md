@@ -91,6 +91,24 @@ The results area has three tabs:
 **Copy results** puts the panel's text rendering and the full result JSON on the
 clipboard, in that order.
 
+The **Sweep** tab runs the same sweeps as `longhaul sweep`:
+
+- Pick the x axis and up to three group-by parameters, each with values or a
+  range. The fixed-values table holds every parameter the sweep does not vary;
+  **Copy from main tab** fills it from the Solve tab (it also fills when the
+  tab is first opened).
+- **Plan** previews the routes, points, cache hits and time. **Run** starts the
+  sweep on a worker thread and **Cancel** stops it, keeping the finished points.
+  The status line reads `running: k of M points`, then `done`, `cancelled after
+  k of M points` or `error`.
+- One plot per ticked output fills in live (redrawn at most every 200 ms), with
+  one legend above. Click a plot to open it enlarged in its own window.
+- The run is recorded under the cache directory's `sweeps` folder, like the CLI.
+- **Save** and **Load** write and read a sweep file; **Export** copies
+  `points.csv` and `sweep.toml` and writes a PNG per output and `index.html`.
+- The Solve tab pauses while a sweep runs, shows "sweep running", and solves
+  any edit made meanwhile once the sweep ends.
+
 ### Output registry
 
 `src/longhaul/outputs.py` defines one vocabulary — name, label, unit, group and

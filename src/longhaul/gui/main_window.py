@@ -109,6 +109,8 @@ class MainWindow(QMainWindow):
         self._result_base = ""
         self._cut_error: str | None = None
         self._stale = False
+        self._paused = False  # a sweep is running: no solves start
+        self._pending = False  # a solve was wanted while paused
         self.setWindowTitle(_title(tech))
 
         cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
@@ -438,7 +440,28 @@ class MainWindow(QMainWindow):
         if self._building:
             return
         self._mark_stale()
+        if self._paused:
+            self._pending = True
+            return
         self._timer.start()
+
+    def pause_auto_solve(self) -> None:
+        """Stop solving while a sweep runs; remember that an edit still wants a solve."""
+        self._paused = True
+        if self._timer.isActive():
+            self._timer.stop()
+            self._pending = True
+        if self._current is not None:
+            self._current.token.cancel()
+            self._current = None
+            self._pending = True
+        self._set_status("sweep running")
+
+    def resume_auto_solve(self) -> None:
+        self._paused = False
+        if self._pending:
+            self._pending = False
+            self._schedule()
 
     def _mark_stale(self) -> None:
         """Flag the displayed result, if any, as belonging to an older route."""
@@ -674,6 +697,7 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(payload)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.sweep_tab.shutdown()
         self._timer.stop()
         for worker in list(self._workers):
             worker.token.cancel()

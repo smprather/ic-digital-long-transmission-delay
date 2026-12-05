@@ -1,18 +1,24 @@
-"""The Sweep tab: build a sweep, plan it, save it and load it."""
+"""The Sweep tab: build a sweep, plan it, run it with live plots, save, load, export."""
 
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton,
     QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from longhaul import outputs
-from longhaul.errors import PlanError, RouteError
-from longhaul.sweep import SweepPlan, describe, plan_sweep, preview
+from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
+from longhaul.ngspice import CancelToken
+from longhaul.sweep import PointResult, SweepPlan, describe, plan_sweep, preview, run_sweep
+from longhaul.sweep_io import PointsCsv, new_sweep_dir, write_sweep_toml
+from longhaul.sweep_plot import SURFACE, draw, legend_handles, write_html, write_pngs
 from longhaul.sweep_spec import (
     DEFAULT_COUNT, DEFAULT_MAX_POINTS, MAX_GROUP_BY, NUMERIC, PARAMS, Axis, SweepSpec,
     dump_sweep, load_sweep, value_from_text,
@@ -20,6 +26,9 @@ from longhaul.sweep_spec import (
 
 NONE_ITEM = "(none)"
 LEFT_WIDTH = 400
+REDRAW_MS = 200  # live plots redraw at most this often
+PLOT_COLUMNS = 3
+DIALOG_SIZE = (900, 600)
 
 
 def _text(value) -> str:
@@ -27,6 +36,32 @@ def _text(value) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     return repr(value) if isinstance(value, float) else str(value)
+
+
+class SweepWorker(QThread):
+    """Runs a sweep into `directory`. Every exception is captured in `error`."""
+
+    point = pyqtSignal(object)
+
+    def __init__(self, solve_fn, tech, plan: SweepPlan, directory: Path) -> None:
+        super().__init__()
+        self.token = CancelToken()
+        self.error: str | None = None
+        self.directory = directory
+        self._solve_fn, self._tech, self._plan = solve_fn, tech, plan
+
+    def run(self) -> None:
+        sweep_id = self.directory.name
+        try:
+            write_sweep_toml(self.directory, self._plan, self._tech, sweep_id)
+            with PointsCsv(self.directory / "points.csv") as csv_out:
+                for result in run_sweep(self._tech, self._plan, sweep_id,
+                                        cancel=self.token, solve_fn=self._solve_fn):
+                    csv_out.write(result, sweep_id)
+                    self.point.emit(result)
+        except Exception as e:
+            known = isinstance(e, (ConfigError, RouteError, SimulationFailed, PlanError))
+            self.error = str(e) if known else f"{type(e).__name__}: {e}"
 
 
 class AxisEdit(QWidget):
@@ -205,13 +240,12 @@ class SweepTab(QWidget):
 
         self.copy_button = QPushButton("Copy from main tab")
         self.plan_button = QPushButton("Plan")
-        # Run and Cancel are wired when the sweep runs in the GUI.
         self.run_button = QPushButton("Run")
         self.cancel_button = QPushButton("Cancel")
         self.save_button = QPushButton("Save...")
         self.load_button = QPushButton("Load...")
         self.export_button = QPushButton("Export...")
-        for b in (self.run_button, self.cancel_button, self.export_button):
+        for b in (self.cancel_button, self.export_button):
             b.setEnabled(False)
         self.preview_label = QLabel()
         self.preview_label.setWordWrap(True)
@@ -256,7 +290,34 @@ class SweepTab(QWidget):
         column.addWidget(scroll, 1)
         column.addLayout(bottom)
 
-        self.plot_area = QWidget()  # the legend and the plot grid go here
+        self.points: list[PointResult] = []
+        self.plot_canvases: dict[str, FigureCanvasQTAgg] = {}
+        self._worker: SweepWorker | None = None
+        self._last_directory: Path | None = None
+        self._run_plan: SweepPlan | None = None
+        self._total = 0
+        self._dialogs: list[tuple[QDialog, Figure, str]] = []
+        self._redraw_timer = QTimer(self)
+        self._redraw_timer.setSingleShot(True)
+        self._redraw_timer.setInterval(REDRAW_MS)
+        self._redraw_timer.timeout.connect(self._redraw)
+
+        self.legend_figure = Figure(figsize=(6, 0.8))
+        self.legend_canvas = FigureCanvasQTAgg(self.legend_figure)
+        self.legend_canvas.setFixedHeight(70)
+        self.status_label = QLabel("")
+        self._grid = QGridLayout()
+        grid_host = QWidget()
+        grid_host.setLayout(self._grid)
+        self._plot_scroll = QScrollArea()
+        self._plot_scroll.setWidgetResizable(True)
+        self._plot_scroll.setWidget(grid_host)
+        self.plot_area = QWidget()
+        plots = QVBoxLayout(self.plot_area)
+        plots.setContentsMargins(0, 0, 0, 0)
+        plots.addWidget(self.legend_canvas)
+        plots.addWidget(self.status_label)
+        plots.addWidget(self._plot_scroll, 1)
         outer = QHBoxLayout(self)
         outer.addWidget(left_column)
         outer.addWidget(self.plot_area, 1)
@@ -269,6 +330,9 @@ class SweepTab(QWidget):
         self.copy_button.clicked.connect(self.copy_from_main)
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button.clicked.connect(self._load_dialog)
+        self.run_button.clicked.connect(self.run)
+        self.cancel_button.clicked.connect(self.cancel)
+        self.export_button.clicked.connect(self._export_dialog)
 
     # -- layout state -------------------------------------------------------------
 
@@ -410,3 +474,180 @@ class SweepTab(QWidget):
             self.load_from(path)
         except PlanError as exc:
             self.preview_label.setText(str(exc))
+
+    # -- running ------------------------------------------------------------------
+
+    @property
+    def worker(self) -> SweepWorker | None:
+        return self._worker
+
+    @property
+    def running(self) -> bool:
+        return self._worker is not None
+
+    def _dark(self) -> bool:
+        return self.palette().window().color().lightness() < 128
+
+    def run(self) -> None:
+        if self.running:
+            return
+        plan = self.make_plan()
+        if plan is None:
+            return
+        directory = new_sweep_dir(self.tech.cache_dir / "sweeps", plan.spec.name)
+        self._run_plan, self._total, self.points = plan, plan.point_count, []
+        self._build_plots(plan.spec.outputs)
+        self.main.pause_auto_solve()
+        worker = SweepWorker(self.solve_fn, self.tech, plan, directory)
+        worker.point.connect(self._on_point)
+        worker.finished.connect(self._on_finished)
+        self._worker = worker
+        self.run_button.setEnabled(False)
+        self.cancel_button.setEnabled(True)
+        self.export_button.setEnabled(False)
+        self._set_running_status()
+        self._redraw()
+        worker.start()
+
+    def cancel(self) -> None:
+        if self._worker is not None:
+            self._worker.token.cancel()
+
+    def _finished_count(self) -> int:
+        return sum(p.status != "cancelled" for p in self.points)
+
+    def _set_running_status(self) -> None:
+        self.status_label.setText(
+            f"running: {self._finished_count()} of {self._total} points")
+
+    def _on_point(self, result: PointResult) -> None:
+        self.points.append(result)
+        self._set_running_status()
+        if not self._redraw_timer.isActive():
+            self._redraw_timer.start()
+
+    def _on_finished(self) -> None:
+        worker = self._worker
+        if worker is None:
+            return
+        worker.wait()
+        self._end_run(worker)
+        self.main.resume_auto_solve()
+
+    def _end_run(self, worker: SweepWorker) -> None:
+        self._worker = None
+        self._redraw_timer.stop()
+        done = self._finished_count()
+        if worker.error is not None:
+            text = f"error: {worker.error}"
+        elif worker.token.cancelled and done < self._total:
+            text = f"cancelled after {done} of {self._total} points"
+        else:
+            results = [p.result for p in self.points if p.result is not None]
+            text = (f"done: {self._total} points ({sum(r.simulated for r in results)} "
+                    f"simulated, {sum(r.cached for r in results)} cached)")
+        self.status_label.setText(text)
+        self._last_directory = worker.directory
+        self.run_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
+        self.export_button.setEnabled(True)
+        self._redraw()
+
+    def shutdown(self) -> None:
+        """Cancel a running sweep and wait for its thread."""
+        worker = self._worker
+        if worker is None:
+            return
+        worker.finished.disconnect(self._on_finished)
+        worker.token.cancel()
+        worker.wait()
+        self._end_run(worker)
+
+    # -- plots --------------------------------------------------------------------
+
+    def _build_plots(self, names) -> None:
+        while self._grid.count():
+            item = self._grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        self.plot_canvases = {}
+        for k, name in enumerate(names):
+            canvas = FigureCanvasQTAgg(Figure(figsize=(4, 3)))
+            canvas.setMinimumSize(300, 240)
+            canvas.mpl_connect("button_press_event",
+                               lambda event, n=name: self._on_click(event, n))
+            self.plot_canvases[name] = canvas
+            self._grid.addWidget(canvas, k // PLOT_COLUMNS, k % PLOT_COLUMNS)
+
+    def _on_click(self, event, name: str) -> None:
+        if event.button == 1:
+            self.enlarge(name)
+
+    def _paint(self, fig: Figure, name: str, legend: bool) -> None:
+        dark = self._dark()
+        fig.clear()
+        fig.set_facecolor(SURFACE[dark])
+        draw(fig.add_subplot(), self._run_plan, self.points, name, dark)
+        if legend:
+            handles, labels = legend_handles(self._run_plan, self.points, dark)
+            fig.legend(handles, labels, loc="outside right upper", frameon=False,
+                       labelcolor="#9c9c9c" if dark else "#666666")
+        fig.set_layout_engine("constrained")
+
+    def _redraw(self) -> None:
+        plan = self._run_plan
+        if plan is None:
+            return
+        for name, canvas in self.plot_canvases.items():
+            self._paint(canvas.figure, name, legend=False)
+            canvas.draw_idle()
+        dark = self._dark()
+        fig = self.legend_figure
+        fig.clear()
+        fig.set_facecolor(SURFACE[dark])
+        handles, labels = legend_handles(plan, self.points, dark)
+        fig.legend(handles, labels, loc="center", ncols=max(1, min(len(labels), 4)),
+                   frameon=False, labelcolor="#9c9c9c" if dark else "#666666")
+        self.legend_canvas.draw_idle()
+        for _dialog, dfig, name in self._dialogs:
+            self._paint(dfig, name, legend=True)
+            dfig.canvas.draw_idle()
+
+    def enlarge(self, name: str) -> QDialog:
+        """A non-modal window with one output and its legend."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle(outputs.by_name(name).label)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        fig = Figure(figsize=(9, 6))
+        canvas = FigureCanvasQTAgg(fig)
+        column = QVBoxLayout(dialog)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(canvas)
+        dialog.resize(*DIALOG_SIZE)
+        entry = (dialog, fig, name)
+        self._dialogs.append(entry)
+        dialog.destroyed.connect(lambda *_: self._dialogs.remove(entry)
+                                 if entry in self._dialogs else None)
+        self._paint(fig, name, legend=True)
+        dialog.show()
+        return dialog
+
+    # -- export -------------------------------------------------------------------
+
+    def export_to(self, directory) -> None:
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        for name in ("points.csv", "sweep.toml"):
+            shutil.copy(self._last_directory / name, directory / name)
+        names = self._run_plan.spec.outputs
+        write_pngs(directory, self._run_plan, self.points, names, dark=False)
+        write_html(directory / "index.html", self._run_plan, self.points, names)
+
+    def _export_dialog(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Export sweep")
+        if not path:
+            return
+        try:
+            self.export_to(path)
+        except OSError as exc:
+            self.status_label.setText(f"error: {exc}")

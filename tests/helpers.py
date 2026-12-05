@@ -316,6 +316,6 @@ def two_curve_plan(pdk):
     return plan, _plan_points(plan, lambda i: "met")
 
 
-def fake_sweep_solve(**kw):
-    """A stand-in for the solve a sweep runs: takes the sweep's keyword arguments."""
-    return canned_result(kw["route"], kw["max_tran_ns"])
+def fake_sweep_solve(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+    """A stand-in for the solve a sweep runs."""
+    return canned_result(route, max_tran_ns, sweep_id=sweep_id)
