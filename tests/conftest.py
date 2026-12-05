@@ -1,8 +1,12 @@
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+# Must be set before Qt is imported.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 CONFIG = Path(__file__).parents[1] / "configs/sg13cmos5l_slow.toml"
 
