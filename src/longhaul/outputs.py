@@ -1,0 +1,285 @@
+"""The output registry: one vocabulary for the results panel, the CLI summary,
+the sweep CSV, the sweep file's `outputs` list and the plot titles.
+
+Every entry is a name, a label, a unit, a group and a function from a
+`SolveResult` to a value. Derived values are computed here, so the panel, the
+CLI and the JSON can never disagree about what a number means.
+"""
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from longhaul.solve import SolveResult
+
+EM_DASH = "\u2014"
+
+# Prefix ladder with "" at index 8, so a prefix index of -8..8 maps to y..Y.
+_PREFIXES = ("y", "z", "a", "f", "p", "n", "u", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y")
+
+# Leading unit token -> (canonical symbol, scale to that symbol's base unit).
+_CANONICAL = {
+    "s": ("s", 1.0),
+    "m": ("m", 1.0),
+    "J": ("J", 1.0),
+    "W": ("W", 1.0),
+    "F": ("F", 1.0),
+    "V": ("V", 1.0),
+    "A": ("A", 1.0),
+    "ohm": ("ohm", 1.0),
+    "um": ("m", 1e-6),
+    "um2": ("m2", 1e-12),
+}
+
+SIG_DIGITS = 3
+
+
+@dataclass(frozen=True)
+class Output:
+    name: str
+    label: str
+    unit: str
+    group: str
+    derive: Callable[["SolveResult"], Any]
+    kind: str = "number"  # "number", "integer" or "text"
+    display: tuple[str, float] | None = None  # fixed (symbol, scale) for the panel
+    template: str | None = None  # renders the value itself, e.g. "{value:.2f}x ideal"
+    plottable: bool = True
+
+
+def _probe(result: "SolveResult"):
+    return result.probe
+
+
+def _delay_worst(result: "SolveResult") -> float | None:
+    p = result.probe
+    return None if p is None else max(p.delay_rise_s, p.delay_fall_s)
+
+
+def _worst_tran(result: "SolveResult") -> float | None:
+    p = result.probe
+    if p is None or not p.tran_rise_s or not p.tran_fall_s:
+        return None
+    return max(*p.tran_rise_s, *p.tran_fall_s)
+
+
+def _worst_tran_where(result: "SolveResult") -> tuple[int | None, str | None]:
+    p = result.probe
+    if p is None or not p.tran_rise_s or not p.tran_fall_s:
+        return None, None
+    rise, fall = max(p.tran_rise_s), max(p.tran_fall_s)
+    if rise >= fall:
+        return p.tran_rise_s.index(rise) + 1, "rise"
+    return p.tran_fall_s.index(fall) + 1, "fall"
+
+
+def _energy_cycle(result: "SolveResult") -> float | None:
+    p = result.probe
+    if p is None or p.energy_rise_j is None or p.energy_fall_j is None:
+        return None
+    return p.energy_rise_j + p.energy_fall_j
+
+
+def _ideal_ratio(result: "SolveResult") -> float | None:
+    cycle, f = _energy_cycle(result), result.facts
+    if cycle is None or f is None or f.c_sw_f <= 0:
+        return None
+    return cycle / (f.c_sw_f * f.vdd ** 2)
+
+
+def _leakage(result: "SolveResult") -> float | None:
+    p, f = result.probe, result.facts
+    if p is None or f is None or p.i_init_rise_a is None or p.i_init_fall_a is None:
+        return None
+    return f.vdd * (p.i_init_rise_a + p.i_init_fall_a) / 2.0
+
+
+def _elmore(result: "SolveResult") -> float | None:
+    f = result.facts
+    if f is None:
+        return None
+    driver = f.drive_ohms + f.via_up_ohm + f.via_down_end_ohm
+    return driver * (f.c_total_f + f.end_input_cap_f) + 0.5 * f.r_total_ohm * f.c_total_f
+
+
+def _cells(result: "SolveResult") -> int | None:
+    return None if result.probe is None else result.cell_count
+
+
+def _area(result: "SolveResult") -> float | None:
+    return None if result.probe is None else result.cell_area_um2
+
+
+def _area_per_mm(result: "SolveResult") -> float | None:
+    area = _area(result)
+    if area is None or result.route.length_um <= 0:
+        return None
+    return area / (result.route.length_um / 1000.0)
+
+
+def _polarity_fix(result: "SolveResult") -> str | None:
+    return None if result.probe is None else (result.polarity_fix or "none")
+
+
+def _polarity_alt(result: "SolveResult") -> float | None:
+    if result.probe is None or result.polarity_fix is None:
+        return None
+    if result.polarity_fix == "even":
+        return result.polarity_delay_restorer_s
+    if result.polarity_fix == "restorer":
+        return result.polarity_delay_even_s
+    return None
+
+
+def _fact(name: str) -> Callable[["SolveResult"], float | None]:
+    return lambda result: None if result.facts is None else getattr(result.facts, name)
+
+
+def _probe_field(name: str) -> Callable[["SolveResult"], Any]:
+    return lambda result: None if result.probe is None else getattr(result.probe, name)
+
+
+REGISTRY: tuple[Output, ...] = (
+    # Timing
+    Output("delay_rise_s", "Rise delay", "s", "timing", _probe_field("delay_rise_s")),
+    Output("delay_fall_s", "Fall delay", "s", "timing", _probe_field("delay_fall_s")),
+    Output("delay_worst_s", "Worst delay", "s", "timing", _delay_worst),
+    Output("delay_per_um_s", "Delay per length", "s/um", "timing",
+           lambda r: None if _delay_worst(r) is None else _delay_worst(r) / r.route.length_um,
+           display=("ps/um", 1e12)),
+    Output("velocity_m_per_s", "Signal velocity", "m/s", "timing",
+           lambda r: None if _delay_worst(r) is None
+           else r.route.length_um * 1e-6 / _delay_worst(r),
+           display=("mm/ns", 1e-6)),
+    Output("worst_tran_s", "Worst transition", "s", "timing", _worst_tran),
+    Output("elmore_delay_s", "Elmore estimate (unrepeated)", "s", "timing", _elmore,
+           plottable=False),
+    Output("worst_tran_stage", "Worst transition stage", "", "timing",
+           lambda r: _worst_tran_where(r)[0], kind="integer", plottable=False),
+    Output("worst_tran_edge", "Worst transition edge", "", "timing",
+           lambda r: _worst_tran_where(r)[1], kind="text", plottable=False),
+    # Repeaters
+    Output("n_stages", "Stages", "", "repeaters", _probe_field("n_stages"), kind="integer"),
+    Output("repeaters", "Repeaters", "", "repeaters",
+           lambda r: None if r.probe is None else r.probe.n_stages - 1, kind="integer"),
+    Output("stage_length_um", "Stage length", "um", "repeaters",
+           _probe_field("stage_length_um")),
+    Output("cells", "Cells", "", "repeaters", _cells, kind="integer"),
+    Output("area_um2", "Area", "um2", "repeaters", _area, display=("um2", 1.0)),
+    Output("area_per_mm_um2", "Area per mm", "um2/mm", "repeaters", _area_per_mm,
+           display=("um2/mm", 1.0)),
+    # Energy
+    Output("energy_rise_j", "E(0->1)", "J", "energy", _probe_field("energy_rise_j")),
+    Output("energy_fall_j", "E(1->0)", "J", "energy", _probe_field("energy_fall_j")),
+    Output("energy_cycle_j", "Energy per cycle", "J", "energy", _energy_cycle),
+    Output("power_per_ghz_w", "Power per toggle rate", "W/GHz", "energy",
+           lambda r: None if _energy_cycle(r) is None else _energy_cycle(r) * 1e9),
+    Output("energy_per_mm_j", "Energy per mm", "J/mm", "energy",
+           lambda r: None if _energy_cycle(r) is None
+           else _energy_cycle(r) / (r.route.length_um / 1000.0)),
+    Output("ideal_ratio", "Energy vs ideal", "", "energy", _ideal_ratio,
+           template="{value:.2f}x ideal"),
+    Output("leakage_w", "Leakage power", "W", "energy", _leakage),
+    # Wire
+    Output("r_ohm_per_um", "Wire R per um", "ohm/um", "wire", _fact("r_ohm_per_um"),
+           plottable=False),
+    Output("c_f_per_um", "Wire C per um", "F/um", "wire", _fact("c_f_per_um"),
+           plottable=False),
+    Output("c_ground_f_per_um", "C to ground per um", "F/um", "wire",
+           _fact("c_ground_f_per_um"), plottable=False),
+    Output("c_couple_f_per_um", "Coupling C per um", "F/um", "wire",
+           _fact("c_couple_f_per_um"), plottable=False),
+    Output("r_total_ohm", "Total wire R", "ohm", "wire", _fact("r_total_ohm"),
+           plottable=False),
+    Output("c_total_f", "Total wire C", "F", "wire", _fact("c_total_f"), plottable=False),
+    # Polarity
+    Output("polarity_fix", "Polarity fix", "", "polarity", _polarity_fix, kind="text",
+           plottable=False),
+    Output("polarity_alt_delay_s", "Alternative fix delay", "s", "polarity", _polarity_alt,
+           plottable=False),
+)
+
+_BY_NAME = {o.name: o for o in REGISTRY}
+
+
+def names() -> tuple[str, ...]:
+    return tuple(o.name for o in REGISTRY)
+
+
+def plottable_names() -> tuple[str, ...]:
+    return tuple(o.name for o in REGISTRY if o.plottable)
+
+
+def by_name(name: str) -> Output:
+    return _BY_NAME[name]
+
+
+def groups() -> tuple[str, ...]:
+    seen: list[str] = []
+    for o in REGISTRY:
+        if o.group not in seen:
+            seen.append(o.group)
+    return tuple(seen)
+
+
+def in_group(group: str) -> tuple[Output, ...]:
+    return tuple(o for o in REGISTRY if o.group == group)
+
+
+def values(result: "SolveResult") -> dict[str, Any]:
+    """Every registry name mapped to its value for `result`."""
+    return {o.name: o.derive(result) for o in REGISTRY}
+
+
+def _render(mantissa: float, sig: int = SIG_DIGITS) -> str:
+    """`mantissa` at `sig` significant digits, trailing zeros kept."""
+    rounded = float(f"{mantissa:.{sig}g}")
+    if rounded == 0:
+        return "0"
+    exponent = math.floor(math.log10(abs(rounded)))
+    decimals = max(0, sig - 1 - exponent)
+    return f"{rounded:.{decimals}f}"
+
+
+def format_si(value: float | None, unit: str) -> str:
+    """`value` with an SI prefix chosen from its magnitude, at 3 significant digits.
+
+    The leading unit token carries the prefix; a denominator such as `/um` or
+    `/GHz` is left alone. A token that is not a prefixable SI unit renders
+    unprefixed. Never emits a mantissa of 1000: the prefix is bumped instead.
+    """
+    if value is None:
+        return EM_DASH
+    if value == 0:
+        return f"0 {unit}"
+    leading, _, suffix = unit.partition("/")
+    suffix = f"/{suffix}" if suffix else ""
+    canonical = _CANONICAL.get(leading)
+    if canonical is None:
+        return f"{_render(value)} {unit}"
+    symbol, scale = canonical
+    base = value * scale
+    index = max(-8, min(8, math.floor(math.log10(abs(base)) / 3)))
+    mantissa = base / 10.0 ** (3 * index)
+    if float(f"{mantissa:.{SIG_DIGITS}g}") >= 1000.0:
+        index += 1
+        mantissa = base / 10.0 ** (3 * index)
+    return f"{_render(mantissa)} {_PREFIXES[index + 8]}{symbol}{suffix}"
+
+
+def format_output(output: Output, value: Any) -> str:
+    """The panel and CLI rendering of one registry value."""
+    if value is None:
+        return EM_DASH
+    if output.template is not None:
+        return output.template.format(value=value)
+    if output.kind == "text":
+        return str(value)
+    if output.kind == "integer":
+        return f"{int(value)}"
+    if output.display is not None:
+        symbol, scale = output.display
+        return f"{_render(value * scale)} {symbol}"
+    return format_si(value, output.unit)

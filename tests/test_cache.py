@@ -185,6 +185,18 @@ def test_probe_key_accepts_a_precomputed_wire(pdk, fake_tech):
     assert probe_key(fake_tech, r, 3, wire) != probe_key(fake_tech, r, 3)
 
 
+def test_probe_key_follows_the_included_netlist(pdk, fake_tech, tmp_path):
+    # The deck text names the file but not its content, so the content hash of
+    # every included netlist is part of the key.
+    net = tmp_path / "cell.spice"
+    net.write_text("* a\n")
+    k1 = probe_key(fake_tech, route(pdk), 2, netlists={"sg13cmos5l_buf_4": net})
+    net.write_text("* b\n")
+    k2 = probe_key(fake_tech, route(pdk), 2, netlists={"sg13cmos5l_buf_4": net})
+    assert k1 != k2
+    assert k1 != probe_key(fake_tech, route(pdk), 2)
+
+
 def test_run_settings_is_the_key_payload_without_route_and_n(pdk, fake_tech):
     s = run_settings(fake_tech)
     assert "route" not in s and "n_stages" not in s and "file_hashes" not in s

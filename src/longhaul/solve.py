@@ -6,9 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
+from longhaul import outputs
 from longhaul.cache import append_jsonl, run_settings
 from longhaul.errors import Cancelled, SimulationFailed
-from longhaul.model import RouteInputs, validate_route
+from longhaul.model import RouteFacts, RouteInputs, validate_route
 from longhaul.ngspice import CancelToken
 from longhaul.probe import ProbeResult, simulate
 from longhaul.tech import Tech
@@ -33,13 +34,18 @@ class SolveResult:
     error: str | None
     error_logs: tuple[str, ...] = ()
     settings: dict | None = None  # run_settings(): config-only inputs, file digest, tools
+    facts: RouteFacts | None = None
+    polarity_fix: str | None = None  # None when no fix was needed or possible
+    polarity_delay_even_s: float | None = None
+    polarity_delay_restorer_s: float | None = None
+    warnings: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
         probe = None
         if self.probe is not None:
             probe = self.probe.to_json()
             probe["run_dir"] = str(self.probe.run_dir)
-        return {
+        doc = {
             "route": asdict(self.route),
             "max_tran_s": self.max_tran_s,
             "status": self.status,
@@ -57,8 +63,17 @@ class SolveResult:
             "error": self.error,
             "error_logs": list(self.error_logs),
             "settings": self.settings,
+            "facts": asdict(self.facts) if self.facts is not None else None,
+            "polarity_fix": self.polarity_fix,
+            "polarity_delay_even_s": self.polarity_delay_even_s,
+            "polarity_delay_restorer_s": self.polarity_delay_restorer_s,
+            "warnings": list(self.warnings),
             "timestamp": datetime.now(UTC).isoformat(),
         }
+        # The registry names are the JSON field names, so the panel, the CLI, the
+        # sweep CSV and the plots all read one vocabulary.
+        doc.update(outputs.values(self))
+        return doc
 
 
 def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,

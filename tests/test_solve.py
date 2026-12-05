@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from helpers import fake_tech, route as make_route
+from longhaul import outputs
 from longhaul.cache import run_settings
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.model import default_route
@@ -52,6 +53,27 @@ def fake(curve, seen=None, cached=False, fail=None, logs=None, on_call=None):
             run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=hit)
 
     return sim
+
+
+def test_to_json_carries_every_registry_name(tmp_tech, route):
+    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 30}))
+    doc = r.to_json()
+    assert set(outputs.names()) <= set(doc)
+    assert doc["n_stages"] == outputs.values(r)["n_stages"] == 1
+    # No absolute floor: the default abs=1e-12 would pass a nanosecond value
+    # that is wrong by a factor of two.
+    assert doc["delay_worst_s"] == pytest.approx(1e-9, rel=1e-9, abs=0.0)
+    assert doc["repeaters"] == 0
+    assert doc["polarity_fix"] == "none"
+    json.dumps(doc)
+
+
+def test_to_json_without_a_probe_is_all_none(tmp_tech, route):
+    r = solve(tmp_tech, route, 1e-12, simulate_fn=fake({n: 10 for n in range(1, 9)}))
+    assert r.status == "cannot_meet" and r.probe is None
+    doc = r.to_json()
+    assert set(outputs.names()) <= set(doc)
+    assert all(doc[name] is None for name in outputs.names())
 
 
 def test_wire_warmed_once_before_any_probe(tmp_tech, route):

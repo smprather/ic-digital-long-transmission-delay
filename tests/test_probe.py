@@ -54,6 +54,22 @@ def test_probe_result_json_roundtrip():
     assert p.worst_tran_s() == 5e-10
 
 
+@pytest.mark.parametrize("name", [
+    "end_kind", "end_cell", "end_fanout", "energy_rise_j", "energy_fall_j",
+    "i_init_rise_a", "i_init_fall_a", "t_settle_rise_s", "t_settle_fall_s",
+    "tran_step_ps",
+])
+def test_from_json_requires_every_new_field(name):
+    # A record written by an older version must be a miss, never a crash-free
+    # result with silently missing energy.
+    p = ProbeResult("k", 2, 100.0, 1e-9, 2e-9, (1e-10, 3e-10), (2e-10, 5e-10),
+                    Path("/x"), 0.5, 2, False)
+    d = p.to_json()
+    d.pop(name)
+    with pytest.raises(KeyError):
+        ProbeResult.from_json(d, Path("/y"))
+
+
 def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls = []

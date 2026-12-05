@@ -6,8 +6,76 @@ from helpers import fake_cap, route
 from longhaul.errors import RouteError
 from longhaul.magic_cap import CapPerUm
 from longhaul.model import (
-    RouteInputs, WireModel, default_route, resolve_over, validate_route, wire_model,
+    RouteInputs, WireModel, default_route, end_spec, resolve_over, route_facts,
+    validate_route, wire_model,
 )
+
+
+def exact(value):
+    """pytest.approx with no absolute floor: the default abs=1e-12 would make an
+    assertion on a picofarad or femtojoule value vacuous."""
+    return pytest.approx(value, rel=1e-9, abs=0.0)
+
+
+def test_end_spec_variants(pdk):
+    cfg, catalog = pdk.cfg, pdk.catalog
+    r = route(pdk)
+    assert end_spec(cfg, catalog, r).kind == "end_load"
+    assert end_spec(cfg, catalog, r).cell.name == "sg13cmos5l_buf_4"
+    assert end_spec(cfg, catalog, replace(r, end_load=False)).kind == "open"
+    assert end_spec(cfg, catalog, replace(r, end_load=False)).cell is None
+    rest = end_spec(cfg, catalog, r, "restorer")
+    assert (rest.kind, rest.cell.name, rest.fanout) == ("restorer", "sg13cmos5l_inv_2", 3)
+    with pytest.raises(ValueError):
+        end_spec(cfg, catalog, r, "nope")
+
+
+def test_route_facts_splits_and_c_sw(pdk):
+    cfg, catalog = pdk.cfg, pdk.catalog
+    r = route(pdk)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 4)
+    assert f.vdd == exact(pdk.pvt.voltage)
+    assert f.c_f_per_um == exact(f.c_ground_f_per_um + f.c_couple_f_per_um)
+    assert f.r_total_ohm == exact(wire.r_ohm_per_um * r.length_um)
+    assert f.c_total_f == exact(wire.c_f_per_um * r.length_um)
+    cell = catalog.get(r.vth, r.family, r.drive)
+    load = catalog.get(r.vth, cfg.end_load_family, cfg.end_load_drive)
+    assert f.end_input_cap_f == exact(load.input_cap_f)
+    assert f.c_sw_f == exact(f.c_total_f + 3 * cell.input_cap_f + load.input_cap_f)
+    assert f.restorer_cell is None and f.cell_name == cell.name
+
+
+def test_route_facts_restorer_end_counts_the_fanout(pdk):
+    cfg, catalog = pdk.cfg, pdk.catalog
+    r = route(pdk)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    end = end_spec(cfg, catalog, r, "restorer")
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end, 2)
+    rest = catalog.get(r.vth, cfg.restore_family, cfg.restore_drive)
+    cell = catalog.get(r.vth, r.family, r.drive)
+    assert f.end_input_cap_f == exact(rest.input_cap_f * (1 + cfg.restore_fanout))
+    assert f.restorer_cell == rest.name
+    assert f.c_sw_f == exact(f.c_total_f + cell.input_cap_f + f.end_input_cap_f)
+
+
+def test_route_facts_open_end_charges_no_input(pdk):
+    cfg, catalog = pdk.cfg, pdk.catalog
+    r = replace(route(pdk), end_load=False)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 2)
+    assert f.end_input_cap_f == 0.0
+
+
+def test_wire_model_end_cell_override(pdk):
+    # The restorer's pin layer decides the last stage's down-via resistance.
+    r = route(pdk)
+    rest = pdk.catalog.get(r.vth, pdk.cfg.restore_family, pdk.cfg.restore_drive)
+    plain = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    over = wire_model(*pdk.model_args, r, cap_fn=fake_cap, end_cell=rest)
+    assert over.via_down_end_ohm == exact(
+        plain.via_down_end_ohm)  # every SG13CMOS5L cell pin is on Metal1
+    assert over.via_up_ohm == exact(plain.via_up_ohm)
 
 
 def test_metal4_min_width_at_ss(pdk):

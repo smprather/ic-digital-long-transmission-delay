@@ -4,7 +4,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 
-from longhaul.catalog import Catalog
+from longhaul.catalog import Catalog, Cell
 from longhaul.config import Config
 from longhaul.errors import ConfigError, RouteError
 from longhaul.liberty import Pvt
@@ -41,6 +41,94 @@ class WireModel:
     via_up_ohm: float
     via_down_ohm: float
     via_down_end_ohm: float
+
+
+@dataclass(frozen=True)
+class EndSpec:
+    """What sits at point B: nothing, the end-load cell, or a restorer cell."""
+
+    kind: str  # "open", "end_load" or "restorer"
+    cell: Cell | None = None
+    fanout: int = 1  # restorer load copies, written as one instance with m=
+
+
+@dataclass(frozen=True)
+class RouteFacts:
+    """The electrical facts the output registry needs, gathered where they are known."""
+
+    vdd: float
+    r_ohm_per_um: float
+    c_f_per_um: float
+    c_ground_f_per_um: float
+    c_couple_f_per_um: float
+    r_total_ohm: float
+    c_total_f: float
+    c_sw_f: float
+    drive_ohms: float
+    via_up_ohm: float
+    via_down_end_ohm: float
+    end_input_cap_f: float
+    cell_name: str
+    cell_width_um: float
+    cell_height_um: float
+    restorer_cell: str | None
+
+
+def end_spec(cfg: Config, catalog: Catalog, route: RouteInputs,
+             kind: str | None = None) -> EndSpec:
+    """The end structure for `route`. `kind=None` follows the route's end-load flag."""
+    if kind is None:
+        kind = "end_load" if route.end_load else "open"
+    if kind == "open":
+        return EndSpec("open")
+    if kind == "end_load":
+        return EndSpec("end_load",
+                       catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive))
+    if kind == "restorer":
+        return EndSpec("restorer",
+                       catalog.get(route.vth, cfg.restore_family, cfg.restore_drive),
+                       cfg.restore_fanout)
+    raise ValueError(f"unknown end kind {kind!r}")
+
+
+def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
+                wire: WireModel, end: EndSpec, n_stages: int) -> RouteFacts:
+    """Wire totals, the switched capacitance and the cell facts for `n_stages` stages."""
+    cell = catalog.get(route.vth, route.family, route.drive)
+    scale = 1e-18 * route.cap_multiplier
+    c_ground = (wire.cap.down_af + wire.cap.up_af + wire.cap.sub_af) * scale
+    c_couple = wire.cap.couple_af * scale
+    r_total = wire.r_ohm_per_um * route.length_um
+    c_total = wire.c_f_per_um * route.length_um
+    restorer_cell = None
+    if end.kind == "restorer":
+        # The restorer drives its own input and `fanout` copies of it; the route
+        # supply charges all of them.
+        end_input_cap = end.cell.input_cap_f * (1 + end.fanout)
+        restorer_cell = end.cell.name
+    elif end.kind == "end_load":
+        end_input_cap = end.cell.input_cap_f
+    else:
+        end_input_cap = 0.0
+    c_sw = c_total + (n_stages - 1) * cell.input_cap_f + end_input_cap
+    return RouteFacts(
+        vdd=pvt.voltage,
+        r_ohm_per_um=wire.r_ohm_per_um,
+        c_f_per_um=wire.c_f_per_um,
+        c_ground_f_per_um=c_ground,
+        c_couple_f_per_um=c_couple,
+        r_total_ohm=r_total,
+        c_total_f=c_total,
+        c_sw_f=c_sw,
+        drive_ohms=cell.drive_ohms,
+        via_up_ohm=wire.via_up_ohm,
+        via_down_end_ohm=wire.via_down_end_ohm,
+        end_input_cap_f=end_input_cap,
+        cell_name=cell.name,
+        cell_width_um=cell.width_um,
+        cell_height_um=cell.height_um,
+        restorer_cell=restorer_cell,
+    )
 
 
 def resolve_over(stack: LayerStack, layer: str, value: str) -> str:
@@ -116,10 +204,15 @@ def _via_stack_ohm(cfg: Config, rules: MagicRules, stack: LayerStack,
 
 
 def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules: MagicRules,
-               route: RouteInputs, cap_fn: Callable[[CapGeometry], CapPerUm]) -> WireModel:
-    """Electrical model of one route. The route must already be valid."""
+               route: RouteInputs, cap_fn: Callable[[CapGeometry], CapPerUm],
+               end_cell: Cell | None = None) -> WireModel:
+    """Electrical model of one route. The route must already be valid.
+
+    `end_cell` overrides which cell's pin layer the last stage's down-via uses,
+    for a restorer end; it defaults to the configured end-load cell.
+    """
     cell = catalog.get(route.vth, route.family, route.drive)
-    end_cell = catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
+    end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
     layer = stack.layer(route.layer)
     width = route.width_factor * layer.min_width_um
     spacing = route.spacing_factor * layer.min_spacing(width)

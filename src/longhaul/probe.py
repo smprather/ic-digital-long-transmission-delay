@@ -6,6 +6,7 @@ import os
 import shutil
 import time
 import uuid
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -14,7 +15,7 @@ from pathlib import Path
 from longhaul.cache import append_jsonl, probe_key, publish_atomic, run_settings
 from longhaul.deck import build_deck
 from longhaul.errors import Cancelled, SimulationFailed
-from longhaul.model import RouteInputs
+from longhaul.model import EndSpec, RouteInputs
 from longhaul.ngspice import CancelToken, run_with_retry
 from longhaul.tech import Tech
 
@@ -34,6 +35,16 @@ class ProbeResult:
     seconds: float
     ngspice_runs: int
     cached: bool
+    end_kind: str = "end_load"  # "open", "end_load" or "restorer"
+    end_cell: str | None = None
+    end_fanout: int = 1
+    energy_rise_j: float | None = None
+    energy_fall_j: float | None = None
+    i_init_rise_a: float | None = None  # mean route-rail current before the edge
+    i_init_fall_a: float | None = None
+    t_settle_rise_s: float | None = None  # end-of-line node at 99% of its swing
+    t_settle_fall_s: float | None = None
+    tran_step_ps: float | None = None  # the step the decks actually ran with
 
     def worst_tran_s(self) -> float:
         return max(*self.tran_rise_s, *self.tran_fall_s)
@@ -47,12 +58,19 @@ class ProbeResult:
 
     @classmethod
     def from_json(cls, d: dict, run_dir: Path, cached: bool = True) -> "ProbeResult":
+        """Every field is required: a record from an older version raises KeyError,
+        which the cache treats as a miss."""
         return cls(
             key=d["key"], n_stages=d["n_stages"], stage_length_um=d["stage_length_um"],
             delay_rise_s=d["delay_rise_s"], delay_fall_s=d["delay_fall_s"],
             tran_rise_s=tuple(d["tran_rise_s"]), tran_fall_s=tuple(d["tran_fall_s"]),
             run_dir=run_dir, seconds=d["seconds"], ngspice_runs=d["ngspice_runs"],
-            cached=cached)
+            cached=cached,
+            end_kind=d["end_kind"], end_cell=d["end_cell"], end_fanout=d["end_fanout"],
+            energy_rise_j=d["energy_rise_j"], energy_fall_j=d["energy_fall_j"],
+            i_init_rise_a=d["i_init_rise_a"], i_init_fall_a=d["i_init_fall_a"],
+            t_settle_rise_s=d["t_settle_rise_s"], t_settle_fall_s=d["t_settle_fall_s"],
+            tran_step_ps=d["tran_step_ps"])
 
 
 def _read_cached(final: Path) -> ProbeResult | None:
@@ -79,10 +97,12 @@ def _move_to_failed(src: Path, probes: Path, name: str) -> Path:
 
 
 def simulate(tech: Tech, route: RouteInputs, n_stages: int,
-             cancel: CancelToken | None = None) -> ProbeResult:
+             cancel: CancelToken | None = None,
+             end: EndSpec | None = None,
+             netlists: Mapping[str, Path] | None = None) -> ProbeResult:
     """Simulate the route as `n_stages` stages, or return the cached probe."""
     wire = tech.wire(route)
-    key = probe_key(tech, route, n_stages, wire)
+    key = probe_key(tech, route, n_stages, wire, end=end, netlists=netlists)
     probes = tech.cache_dir / "probes"
     final = probes / key
     cached = _read_cached(final)
@@ -97,7 +117,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     def run(edge: str):
         def make_deck(tstop_s):
             return build_deck(tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire,
-                              n_stages, edge, tstop_s)
+                              n_stages, edge, tstop_s, end=end, netlists=netlists)
         return run_with_retry(make_deck, staging, cancel)
 
     outcomes, errors = {}, {}

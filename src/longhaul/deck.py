@@ -1,12 +1,14 @@
 """Build ngspice decks for N repeated stages with a rising or falling input."""
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 from longhaul.catalog import Catalog, Cell
 from longhaul.config import Config
 from longhaul.liberty import Pvt, Thresholds
-from longhaul.model import RouteInputs, WireModel
+from longhaul.model import EndSpec, RouteInputs, WireModel, end_spec
 
 QUIET_S = 100e-12
 
@@ -19,6 +21,9 @@ class Deck:
     tstop_s: float
     names: tuple[str, ...]  # ("delay", "tr_1", ..., "tr_N")
     derate: float
+    includes: tuple[Path, ...] = ()  # the netlist files the deck includes
+    tran_step_ps: float | None = None  # the step written into the .tran line
+    end: EndSpec | None = None  # the structure at point B
 
 
 def _check_edge(edge: str) -> None:
@@ -90,13 +95,19 @@ def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float) ->
 
 def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: RouteInputs,
                wire: WireModel, n_stages: int, edge: str,
-               tstop_s: float | None = None) -> Deck:
+               tstop_s: float | None = None,
+               end: EndSpec | None = None,
+               netlists: Mapping[str, Path] | None = None) -> Deck:
     _check_edge(edge)
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")
     cell = catalog.get(route.vth, route.family, route.drive)
-    load = (catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
-            if route.end_load else None)
+    resolved_end = end if end is not None else end_spec(cfg, catalog, route)
+    if resolved_end.kind == "restorer":
+        # The restorer end structure lands with the polarity work; refuse it
+        # rather than silently building an end-load deck for a restorer probe.
+        raise NotImplementedError("the restorer end structure is not implemented yet")
+    load = resolved_end.cell if resolved_end.kind == "end_load" else None
     vdd = pvt.voltage
     ramp = ramp_seconds(cell, th, edge)
     if tstop_s is None:
@@ -109,6 +120,8 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     r_seg = wire.r_ohm_per_um * seg
     c_half = wire.c_f_per_um * seg / 2
 
+    includes = tuple(dict.fromkeys(netlists.values())) if netlists else tuple(cfg.netlists)
+
     L = [f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um {edge} input"]
     # Parallelism is across ngspice processes, but the installed spinit asks for 8 OpenMP
     # threads per process (OMP_NUM_THREADS is overridden), so concurrent runs thrash.
@@ -116,7 +129,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     L.append(f".option TEMP={pvt.temperature:g}")
     for lib in cfg.models:
         L.append(f".lib {lib.path} {lib.section.format(corner=pvt.corner.lower())}")
-    L += [f".include {n}" for n in cfg.netlists]
+    L += [f".include {n}" for n in includes]
     L.append(f"VDD vdd 0 {vdd:.6g}")
     v0, v1 = (0.0, vdd) if edge == "rise" else (vdd, 0.0)
     L.append(f"VIN in 0 PWL(0 {v0:.6g} {QUIET_S:.6g} {v0:.6g} {QUIET_S + ramp:.6g} {v1:.6g})")
@@ -138,7 +151,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
             L.append(f"R{k}_{i} {names[i]} {names[i + 1]} {r_seg:.6g}")
         wend = names[-1]
         via = wire.via_down_end_ohm if last else wire.via_down_ohm
-        if (not last or route.end_load) and via > 0:
+        if (not last or load is not None) and via > 0:
             L.append(f"Rdn{k} {wend} p{k} {via:.6g}")
             end = f"p{k}"
         else:
@@ -171,4 +184,5 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     L += [".endc", ".end"]
 
     names = ("delay",) + tuple(f"tr_{k}" for k in range(1, n_stages + 1))
-    return Deck("\n".join(L) + "\n", edge, n_stages, tstop_s, names, th.slew_derate)
+    return Deck("\n".join(L) + "\n", edge, n_stages, tstop_s, names, th.slew_derate,
+                includes, step, resolved_end)
