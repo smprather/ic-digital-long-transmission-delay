@@ -1,21 +1,24 @@
 """The main window: controls on the left, results below, debounced cancellable solves."""
 
 import html
+import math
 import re
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QCloseEvent, QDoubleValidator
+from PyQt6.QtGui import QCloseEvent, QDoubleValidator, QFont
 from PyQt6.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QRadioButton, QVBoxLayout, QWidget,
+    QButtonGroup, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QRadioButton, QVBoxLayout, QWidget,
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
 from longhaul.config import Range
-from longhaul.errors import RouteError
-from longhaul.gui.widgets import ChoiceSlider, FloatSlider
+from longhaul.errors import ConfigError, RouteError, SimulationFailed
+from longhaul.gui.widgets import (
+    COL_NAME, COL_TRACK, GRID_COLUMNS, ChoiceSlider, FloatSlider,
+)
 from longhaul.liberty import find_libraries
 from longhaul.model import RouteInputs, default_route, resolve_over, validate_route
 from longhaul.ngspice import CancelToken
@@ -42,7 +45,8 @@ class SolveWorker(QThread):
             self.result = self._solve_fn(*self._args, cancel=self.token,
                                          progress=self.progress.emit)
         except Exception as e:
-            self.error = str(e)
+            known = isinstance(e, (ConfigError, RouteError, SimulationFailed))
+            self.error = str(e) if known else f"{type(e).__name__}: {e}"
 
 
 def _title(tech) -> str:
@@ -61,7 +65,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.tech = tech
         self._solve_fn = solve_fn
+        # The newest non-cancelled result of any status (met, cannot_meet or failed).
         self.last_result: SolveResult | None = None
+        self._shown: SolveResult | None = None  # the met result the label and chart show
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
         self._building = True
@@ -78,92 +84,98 @@ class MainWindow(QMainWindow):
         self._timer.setInterval(debounce_ms)
         self._timer.timeout.connect(self._start_solve)
 
+        central = QWidget()
+        column = QVBoxLayout(central)
+        grid = QGridLayout()
+        column.addLayout(grid)
+        self._grid = grid
+        self._next_row = 0
+        grid.setColumnStretch(COL_TRACK, 1)
+        grid.setVerticalSpacing(6)
+
         # Cell
+        self._section(grid, "Cell")
         self.vth_combo = QComboBox()
         self.vth_combo.addItems(catalog.vths())
         self.vth_combo.setCurrentText(start.vth)
+        self._labelled_row(grid, "Vth", self.vth_combo)
         self.family_buttons: dict[str, QRadioButton] = {}
         self._family_group = QButtonGroup(self)
-        cell_row = QHBoxLayout()
-        cell_row.addWidget(QLabel("Cell   Vth"))
-        cell_row.addWidget(self.vth_combo)
-        cell_row.addWidget(QLabel("Family"))
+        families = QHBoxLayout()
         for family in sorted({f for v in catalog.vths() for f in catalog.families(v)}):
             button = QRadioButton(family)
             self.family_buttons[family] = button
             self._family_group.addButton(button)
-            cell_row.addWidget(button)
+            families.addWidget(button)
         self.family_buttons[start.family].setChecked(True)
-        self.drive_slider = ChoiceSlider("Drive", [])
-        cell_row.addWidget(self.drive_slider, 1)
+        self._labelled_row(grid, "Family", families)
+        self.drive_slider = ChoiceSlider("Drive", [], grid, self._take_row())
 
-        # Length
+        # Route
+        self._section(grid, "Route")
         self.length_edit = QLineEdit(f"{start.length_um:g}")
+        self.length_edit.setMaximumWidth(120)
         validator = QDoubleValidator(1e-9, 1e12, 6)
         validator.setNotation(QDoubleValidator.Notation.StandardNotation)
         self.length_edit.setValidator(validator)
-        length_row = QHBoxLayout()
-        length_row.addWidget(QLabel("Length"))
-        length_row.addWidget(self.length_edit)
-        length_row.addWidget(QLabel("um"))
-        length_row.addStretch(1)
-
+        length = QHBoxLayout()
+        length.addWidget(self.length_edit)
+        length.addWidget(QLabel("um"))
+        self._labelled_row(grid, "Length", length)
         # Max transition; real bounds are set from the cell below.
         low, high = self._tran_bounds(start.vth, start.family, start.drive)
-        self.tran_slider = FloatSlider("Max tran", "ns",
-                                       Range(cfg.default_max_tran_ns, low, high), 3)
+        step = cfg.max_tran_step_ns
+        default = min(max(round(cfg.default_max_tran_ns / step) * step, low), high)
+        self.tran_slider = FloatSlider("Max tran", "ns", Range(default, low, high, step),
+                                       grid, self._take_row())
 
-        # Layer
-        self.layer_slider = ChoiceSlider("Layer", stack.names())
+        # Wire
+        self._section(grid, "Wire")
+        self.layer_slider = ChoiceSlider("Layer", stack.names(), grid, self._take_row())
         self.layer_slider.setValue(start.layer)
         self.plane_combo = QComboBox()
         self.over_combo = QComboBox()
-        layer_row = QHBoxLayout()
-        layer_row.addWidget(self.layer_slider, 1)
-        layer_row.addWidget(QLabel("Plane"))
-        layer_row.addWidget(self.plane_combo)
-        layer_row.addWidget(QLabel("Over"))
-        layer_row.addWidget(self.over_combo)
-
-        self.width_slider = FloatSlider("Width", "x min", cfg.width_factor, 2)
-        self.spacing_slider = FloatSlider("Spacing", "x min", cfg.spacing_factor, 2)
-        self.cap_slider = FloatSlider("Cap mult", "", cfg.cap_multiplier, 2)
-        self.supply_slider = FloatSlider("Supply R", "ohm", cfg.supply_pin_ohms, 1)
-
-        # Via cuts and end load
+        planes = QHBoxLayout()
+        planes.addWidget(self.plane_combo)
+        planes.addWidget(QLabel("Over"))
+        planes.addWidget(self.over_combo)
+        self._labelled_row(grid, "Plane", planes)
+        self.width_slider = FloatSlider("Width", "x min", cfg.width_factor,
+                                        grid, self._take_row())
+        self.spacing_slider = FloatSlider("Spacing", "x min", cfg.spacing_factor,
+                                          grid, self._take_row())
+        self.cap_slider = FloatSlider("Cap mult", "", cfg.cap_multiplier,
+                                      grid, self._take_row())
         self.cut_buttons: dict[int, QRadioButton] = {}
         self._cut_group = QButtonGroup(self)
         cuts_row = QHBoxLayout()
-        cuts_row.addWidget(QLabel("Via cuts"))
         for cuts in cfg.via_cut_choices:
             button = QRadioButton(str(cuts))
             self.cut_buttons[cuts] = button
             self._cut_group.addButton(button)
             cuts_row.addWidget(button)
         self.cut_buttons[start.via_cuts].setChecked(True)
+        self._labelled_row(grid, "Via cuts", cuts_row)
+
+        # Supply and load
+        self._section(grid, "Supply and load")
+        self.supply_slider = FloatSlider("Supply R", "ohm", cfg.supply_pin_ohms,
+                                         grid, self._take_row())
         self.end_load_check = QCheckBox(
             f"End load ({cfg.end_load_family}_{cfg.end_load_drive})")
         self.end_load_check.setChecked(start.end_load)
-        cuts_row.addWidget(self.end_load_check)
-        cuts_row.addStretch(1)
+        end_load = QHBoxLayout()
+        end_load.addWidget(self.end_load_check)
+        self._labelled_row(grid, "", end_load)
 
         # Results
         self.result_label = QLabel("")
+        self.result_label.setWordWrap(True)
         self.figure = Figure(figsize=(6, 2.5), tight_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.status_label = QLabel("")
         self.status_label.setOpenExternalLinks(True)
 
-        central = QWidget()
-        column = QVBoxLayout(central)
-        for row in (cell_row, length_row):
-            column.addLayout(row)
-        column.addWidget(self.tran_slider)
-        column.addLayout(layer_row)
-        for slider in (self.width_slider, self.spacing_slider, self.cap_slider,
-                       self.supply_slider):
-            column.addWidget(slider)
-        column.addLayout(cuts_row)
         column.addWidget(self.result_label)
         column.addWidget(self.canvas, 1)
         column.addWidget(self.status_label)
@@ -191,6 +203,37 @@ class MainWindow(QMainWindow):
 
         self._building = False
         self._schedule()
+
+    # -- layout helpers -----------------------------------------------------------
+
+    def _take_row(self) -> int:
+        row = self._next_row
+        self._next_row += 1
+        return row
+
+    def _section(self, grid: QGridLayout, title: str) -> None:
+        header = QLabel(title)
+        font = QFont(header.font())
+        font.setBold(True)
+        header.setFont(font)
+        row = self._take_row()
+        grid.addWidget(header, row, 0, 1, GRID_COLUMNS)
+        if row:
+            grid.setRowMinimumHeight(row, header.sizeHint().height() + 10)
+            header.setAlignment(Qt.AlignmentFlag.AlignBottom)
+
+    def _labelled_row(self, grid: QGridLayout, label: str, content: QHBoxLayout | QWidget) -> None:
+        """A name in the first column, left-packed controls across the rest."""
+        row = self._take_row()
+        if label:
+            grid.addWidget(QLabel(label), row, COL_NAME)
+        if isinstance(content, QWidget):
+            box = QHBoxLayout()
+            box.addWidget(content)
+            content = box
+        content.setContentsMargins(0, 0, 0, 0)
+        content.addStretch(1)
+        grid.addLayout(content, row, COL_TRACK, 1, GRID_COLUMNS - COL_TRACK)
 
     # -- public state -------------------------------------------------------------
 
@@ -242,7 +285,10 @@ class MainWindow(QMainWindow):
     def _tran_bounds(self, vth: str, family: str, drive: int) -> tuple[float, float]:
         cell = self.tech.catalog.get(vth, family, drive)
         scale = self.tech.th.time_unit_s * 1e9
-        return min(cell.min_slew_rise_in, cell.min_slew_fall_in) * scale, cell.max_slew * scale
+        step = self.tech.cfg.max_tran_step_ns
+        low = min(cell.min_slew_rise_in, cell.min_slew_fall_in) * scale
+        high = cell.max_slew * scale
+        return (math.ceil(low / step - 1e-9) * step, math.floor(high / step + 1e-9) * step)
 
     def _refresh_tran_bounds(self) -> None:
         self.tran_slider.setBounds(*self._tran_bounds(
@@ -318,12 +364,18 @@ class MainWindow(QMainWindow):
     def _schedule(self, *_) -> None:
         if self._building:
             return
-        if self.last_result is not None and not self._stale:
-            self._stale = True
-            self.result_label.setText(self._result_base + " (stale)")
+        self._mark_stale()
         self._timer.start()
 
+    def _mark_stale(self) -> None:
+        """Flag the displayed result, if any, as belonging to an older route."""
+        if self._shown is not None and not self._stale:
+            self._stale = True
+            self.result_label.setText(self._result_base + " (stale)")
+            self._draw_chart(self._shown, stale=True)
+
     def _start_solve(self) -> None:
+        self._mark_stale()
         if self._current is not None:
             self._current.token.cancel()
             self._current = None
@@ -368,41 +420,69 @@ class MainWindow(QMainWindow):
         result = worker.result
         if result is None or result.status == "cancelled":
             return
+        self.last_result = result
         if result.status == "met":
-            self.last_result = result
-            self._show_result(result)
-        elif result.status == "cannot_meet":
-            self._set_status(
-                f"cannot meet: best {result.best_n} stages, "
-                f"worst {result.best_worst_tran_s * 1e9:.4g} ns")
+            # A pending debounce means the controls already moved past this result's route.
+            self._show_result(result, stale=self._timer.isActive())
+            return
+        self._clear_result()
+        if result.status == "cannot_meet":
+            if result.best_n is None:
+                self._set_status("cannot meet: no stage count was tried")
+            else:
+                self._set_status(
+                    f"cannot meet: best {result.best_n} stages, "
+                    f"worst {result.best_worst_tran_s * 1e9:.4g} ns")
         else:
             text = html.escape(f"error: {result.error}")
             if result.error_logs:
-                uri = Path(result.error_logs[0]).as_uri()
-                text += f' (<a href="{uri}">log</a>)'
+                path = Path(result.error_logs[0])
+                if path.is_absolute():
+                    text += f' (<a href="{path.as_uri()}">log</a>)'
+                else:
+                    text += f" (log: {html.escape(str(path))})"
             self._set_status(text, rich=True)
 
-    def _show_result(self, result: SolveResult) -> None:
+    def _clear_result(self) -> None:
+        self._shown = None
+        self._stale = False
+        self._result_base = ""
+        self.result_label.setText("")
+        self.figure.clear()
+        self.canvas.draw_idle()
+
+    def _show_result(self, result: SolveResult, stale: bool = False) -> None:
         probe = result.probe
+        rise = [t * 1e9 for t in probe.tran_rise_s]
+        fall = [t * 1e9 for t in probe.tran_fall_s]
+        worst = max(max(rise), max(fall))
+        edge, edges = ("rise", rise) if max(rise) >= max(fall) else ("fall", fall)
+        stage = edges.index(worst) + 1
         self._result_base = (
             f"{result.n_stages} stages · {probe.stage_length_um:.4g} um each · "
             f"delay rise {probe.delay_rise_s * 1e9:.4g} ns / "
             f"fall {probe.delay_fall_s * 1e9:.4g} ns · "
-            f"worst transition {probe.worst_tran_s() * 1e9:.4g} ns")
-        self._stale = False
-        self.result_label.setText(self._result_base)
+            f"worst transition {worst:.4g} ns (stage {stage}, {edge}) · "
+            f"{result.cell_count} cells, {result.cell_area_um2:.4g} um²")
+        self._shown = result
+        self._stale = stale
+        self.result_label.setText(self._result_base + (" (stale)" if stale else ""))
         self._set_status(
             f"done: {result.simulated} simulated, {result.cached} cached, "
             f"{result.seconds:.1f} s")
-        self._draw_chart(result)
+        self._draw_chart(result, stale)
 
-    def _draw_chart(self, result: SolveResult) -> None:
+    def _draw_chart(self, result: SolveResult, stale: bool = False) -> None:
         probe = result.probe
         worst = [max(r, f) * 1e9 for r, f in zip(probe.tran_rise_s, probe.tran_fall_s)]
         self.figure.clear()
         ax = self.figure.add_subplot()
-        ax.bar(range(1, len(worst) + 1), worst)
-        ax.axhline(result.max_tran_s * 1e9, color="red", linestyle="--", label="limit")
+        if stale:
+            ax.bar(range(1, len(worst) + 1), worst, color="grey", alpha=0.4)
+        else:
+            ax.bar(range(1, len(worst) + 1), worst)
+        ax.axhline(result.max_tran_s * 1e9, color="red", linestyle="--", label="limit",
+                   alpha=0.4 if stale else 1.0)
         ax.set_xlabel("stage")
         ax.set_ylabel("worst transition (ns)")
         ax.legend(loc="upper right")

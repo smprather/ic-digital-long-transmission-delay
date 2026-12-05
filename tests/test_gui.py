@@ -1,6 +1,7 @@
 """GUI tests: a fake solver keeps ngspice and Magic out of the unmarked ones."""
 
 import dataclasses
+import math
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from PyQt6.QtWidgets import QLineEdit
 from longhaul.config import Range
 from longhaul.errors import ConfigError
 from longhaul.gui.main_window import MainWindow
-from longhaul.gui.widgets import ChoiceSlider, FloatSlider
+from longhaul.gui.widgets import ChoiceSlider, FloatSlider, label_stride
 from longhaul.probe import ProbeResult
 from longhaul.solve import SolveResult, solve
 
@@ -96,29 +97,133 @@ def test_max_tran_range_follows_cell(qtbot, gui_tech):
     r = w.route()
     cell = gui_tech.catalog.get(r.vth, r.family, r.drive)
     scale = gui_tech.th.time_unit_s * 1e9
-    assert w.tran_slider.maximum() == pytest.approx(cell.max_slew * scale)
+    assert w.tran_slider.maximum() == pytest.approx(
+        math.floor(cell.max_slew * scale / 0.05 + 1e-9) * 0.05)
     assert w.max_tran_ns() == pytest.approx(gui_tech.cfg.default_max_tran_ns)
 
 
-def test_max_box_reverts_and_clamps(qtbot):
-    s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0), 2)
+def _enter(box, text):
+    box.setText(text)
+    box.editingFinished.emit()
+
+
+def test_float_slider_snaps_to_grid(qtbot):
+    s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
     qtbot.addWidget(s)
-    s.setValue(8.0)
+    s.setValue(3.3)
+    assert s.value() == 3.5
+    s.setValue(99)
+    assert s.value() == 10.0
+    s.setValue(-4)
+    assert s.value() == 1.0
+
+
+def test_float_slider_value_has_no_float_noise(qtbot):
+    s = FloatSlider("Cap", "", Range(1.1, 1.0, 2.0, 0.05))
+    qtbot.addWidget(s)
+    assert s.value() == 1.1
+    for k in range(21):
+        s.setValue(1.0 + k * 0.05)
+        assert s.value() == round(1.0 + k * 0.05, 2)
+
+
+def test_max_box_snaps_reverts_and_clamps(qtbot):
+    s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
+    qtbot.addWidget(s)
     box = s.findChild(QLineEdit, "max")
-    box.setText("abc")
-    box.editingFinished.emit()
+    s.setValue(9.0)
+    _enter(box, "abc")
     assert s.maximum() == 10.0
-    box.setText("inf")
-    box.editingFinished.emit()
-    assert s.maximum() == 10.0 and box.text() == "10"
-    s.setValue(5.0)
-    assert s.value() == 5.0
-    box.setText("0.5")
-    box.editingFinished.emit()
-    assert s.maximum() == 10.0
-    box.setText("4")
-    box.editingFinished.emit()
-    assert (s.maximum(), s.value()) == (4.0, 4.0)
+    _enter(box, "inf")
+    assert s.maximum() == 10.0 and box.text() == "10.0"
+    _enter(box, "1.2")  # snaps to 1.0, not above the minimum
+    assert s.maximum() == 10.0 and box.text() == "10.0"
+    _enter(box, "7.3")
+    assert s.maximum() == 7.5 and box.text() == "7.5"
+    assert s.value() == 7.5
+    _enter(box, "20")
+    assert s.maximum() == 20.0
+
+
+def test_max_box_rejects_absurd_range(qtbot):
+    s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
+    qtbot.addWidget(s)
+    box = s.findChild(QLineEdit, "max")
+    _enter(box, "1e300")
+    assert s.maximum() == 10.0 and box.text() == "10.0"
+
+
+def test_set_bounds_ignores_bad_input(qtbot):
+    s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
+    qtbot.addWidget(s)
+    s.setBounds(float("nan"), 5.0)
+    s.setBounds(5.0, 2.0)
+    assert (s.minimum(), s.maximum()) == (1.0, 10.0)
+    s.setBounds(2.0, 4.0)
+    assert (s.minimum(), s.maximum(), s.value()) == (2.0, 4.0, 2.0)
+
+
+def test_max_tran_slider_on_real_catalog(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    assert (w.tran_slider.minimum(), w.tran_slider.maximum()) == (0.05, 2.5)
+    assert w.max_tran_ns() == 0.5
+
+
+@pytest.mark.parametrize("n, px, label, expected", [
+    (20, 40.0, 30.0, 1),
+    (20, 20.0, 30.0, 2),
+    (20, 7.0, 30.0, 5),
+    (50, 3.0, 30.0, 10),
+    (50, 1.0, 30.0, 50),
+    (4, 1.0, 100.0, 5),  # never beyond what the track spans
+])
+def test_label_stride(n, px, label, expected):
+    assert label_stride(n, px, label) == expected
+
+
+def test_float_slider_labels_are_absolute_multiples(qtbot):
+    s = FloatSlider("Max tran", "ns", Range(0.5, 0.05, 2.5, 0.05))
+    qtbot.addWidget(s)
+    s.resize(600, 60)
+    s.show()
+    qtbot.waitExposed(s)
+    labelled = s.labelled_values()
+    assert labelled and all(round(v / 0.05) % 5 == 0 or round(v / 0.05) % 2 == 0
+                            for v in labelled)
+    stride = round((labelled[1] - labelled[0]) / 0.05)
+    assert all(round(v / 0.05) % stride == 0 for v in labelled)
+    assert 0.25 in labelled or stride != 5
+
+
+def test_page_step_follows_label_stride(qtbot):
+    s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
+    qtbot.addWidget(s)
+    s.resize(160, 60)
+    s.show()
+    qtbot.waitExposed(s)
+    assert s._slider.pageStep() == s._track.strip.stride() > 1
+    assert s._slider.singleStep() == 1
+
+
+def test_choice_slider_labels_every_drive(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    w.resize(1100, 800)
+    w.show()
+    qtbot.waitExposed(w)
+    r = w.route()
+    assert w.drive_slider.labelled_choices() == [
+        str(d) for d in gui_tech.catalog.drives(r.vth, r.family)]
+
+
+def test_choice_slider_thins_but_keeps_ends(qtbot):
+    names = [f"LongLayerName{i}" for i in range(9)]
+    c = ChoiceSlider("Layer", names)
+    qtbot.addWidget(c)
+    c.resize(260, 60)
+    c.show()
+    qtbot.waitExposed(c)
+    got = c.labelled_choices()
+    assert got[0] == names[0] and got[-1] == names[-1] and len(got) < len(names)
 
 
 def test_choice_slider_keeps_value(qtbot):
@@ -162,8 +267,81 @@ def test_cannot_meet_and_failed_messages(qtbot, gui_tech):
     w = window(qtbot, gui_tech, make_fake(status="cannot_meet"))
     qtbot.waitUntil(lambda: "cannot meet" in w.status_text(), timeout=3000)
     assert "best 8 stages" in w.status_text()
+    assert w.result_text() == ""
     w2 = window(qtbot, gui_tech, make_fake(status="failed"))
     qtbot.waitUntil(lambda: "boom" in w2.status_text(), timeout=3000)
+
+
+def test_result_line_format(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert w.result_text() == (
+        "3 stages · 1667 um each · delay rise 1.2 ns / fall 1.3 ns · "
+        "worst transition 0.45 ns (stage 2, fall) · 3 cells, 10 um²")
+
+
+def test_cannot_meet_with_no_best_does_not_raise(qtbot, gui_tech):
+    def untried(tech, route, max_tran_ns, cancel=None, progress=None):
+        return dataclasses.replace(canned(route, max_tran_ns, "cannot_meet"),
+                                   best_n=None, best_worst_tran_s=None)
+    w = window(qtbot, gui_tech, untried)
+    qtbot.waitUntil(lambda: w.status_text() == "cannot meet: no stage count was tried",
+                    timeout=3000)
+
+
+def test_cannot_meet_clears_old_result(qtbot, gui_tech):
+    status = ["met"]
+
+    def solver(tech, route, max_tran_ns, cancel=None, progress=None):
+        return canned(route, max_tran_ns, status[0])
+
+    w = window(qtbot, gui_tech, solver)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert w.result_text()
+    status[0] = "cannot_meet"
+    w.length_edit.setText("4000")
+    qtbot.waitUntil(lambda: "cannot meet" in w.status_text(), timeout=3000)
+    assert w.result_text() == "" and w.last_result.status == "cannot_meet"
+
+
+def test_stale_result_is_drawn_greyed(qtbot, gui_tech):
+    w = window(qtbot, gui_tech, debounce_ms=5000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=10000)
+    w.length_edit.setText("4000")
+    assert w.result_text().endswith("(stale)")
+    bars = w.figure.axes[0].patches
+    assert bars and all(bar.get_alpha() == 0.4 for bar in bars)
+
+
+def test_result_landing_during_debounce_is_shown_as_stale(qtbot, gui_tech):
+    release = threading.Event()
+    calls = []
+
+    def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
+        calls.append(route)
+        if len(calls) == 1:
+            release.wait(5)  # the first solve is still running
+        else:
+            threading.Event().wait(5)  # the second runs "forever"
+        return canned(route, max_tran_ns)
+
+    w = window(qtbot, gui_tech, solve_fn, debounce_ms=400)
+    qtbot.waitUntil(lambda: len(calls) == 1, timeout=3000)
+    w.length_edit.setText("1234")  # a debounce is now pending
+    release.set()  # the first solve finishes inside the debounce
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert "stale" in w.result_text()
+    qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)  # the second solve runs
+    assert "stale" in w.result_text()
+    release.clear()
+    w.close()
+
+
+def test_unexpected_exception_shows_type(qtbot, gui_tech):
+    def broken(tech, route, max_tran_ns, cancel=None, progress=None):
+        raise KeyError("nope")
+    w = window(qtbot, gui_tech, broken)
+    qtbot.waitUntil(lambda: w.status_text() == "error: KeyError: 'nope'", timeout=3000)
 
 
 def test_exception_shows_in_status(qtbot, gui_tech):
@@ -230,6 +408,15 @@ def test_failed_status_links_log(qtbot, gui_tech):
     w = window(qtbot, gui_tech, failing)
     qtbot.waitUntil(lambda: "file://" in w.status_text(), timeout=3000)
     assert "boom" in w.status_text()
+
+
+def test_relative_log_path_is_plain_text(qtbot, gui_tech):
+    def failing(tech, route, max_tran_ns, cancel=None, progress=None):
+        return dataclasses.replace(canned(route, max_tran_ns, "failed"),
+                                   error_logs=("runs/a.log",))
+    w = window(qtbot, gui_tech, failing)
+    qtbot.waitUntil(lambda: "boom" in w.status_text(), timeout=3000)
+    assert "file://" not in w.status_text() and "runs/a.log" in w.status_text()
 
 
 def test_startup_error_dialog(tmp_path, monkeypatch, capsys, qapp):

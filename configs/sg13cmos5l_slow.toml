@@ -75,6 +75,8 @@ default = 1
 default = 1.0
 min = 1.0
 max = 10.0
+# Sliders snap to step, and a tick marks every step.
+step = 0.5
 
 # Same-layer neighbor wire on each side, at this many times the layer's
 # minimum spacing for a wire of the chosen width (the LEF spacing table
@@ -84,6 +86,8 @@ max = 10.0
 default = 1.0
 min = 1.0
 max = 10.0
+# Sliders snap to step, and a tick marks every step.
+step = 0.5
 
 # All wire capacitance (to the neighbors, the ground plane and the over
 # layer) goes straight to ground and is scaled by this factor. (min and max
@@ -92,6 +96,8 @@ max = 10.0
 default = 1.1
 min = 1.0
 max = 2.0
+# Sliders snap to step, and a tick marks every step.
+step = 0.05
 
 # Not in the GUI. For the experiment on whether the coupled nets' pulling
 # strength matters: when above 0, each stage's wire caps join one node that
@@ -150,12 +156,18 @@ TopMetal1 = 3700
 default = 50.0
 min = 0.0
 max = 200.0
+# Sliders snap to step, and a tick marks every step.
+step = 10.0
 
 [solve]
 # Max-transition slider default, in ns. The slider's range runs from the
 # smallest to the largest input-slew index of the selected cell's Liberty
 # delay tables. (0.5 is a placeholder.)
 default_max_tran_ns = 0.5
+
+# The max-transition slider snaps to multiples of this, in ns, and a tick
+# marks every one.
+max_tran_step_ns = 0.05
 
 # Upper limit on the stage count search (an upward scan, so a limit the
 # cell cannot meet costs this many probes). Past it, the cell is reported as

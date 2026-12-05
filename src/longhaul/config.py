@@ -1,5 +1,6 @@
 """Load and validate the TOML config into a frozen Config."""
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ class Range:
     default: float
     min: float
     max: float
+    step: float  # sliders snap to min + k*step
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ class Config:
     tc1_ppm_per_k: dict[str, float]
     supply_pin_ohms: Range
     default_max_tran_ns: float
+    max_tran_step_ns: float
     max_stages: int
     tran_step_ps: float
     delay_target_swing_pct: float
@@ -131,12 +134,35 @@ def _paths(root: dict, dotted: str) -> tuple[Path, ...]:
     return tuple(_path(item) for item in items)
 
 
+def _positive(root: dict, dotted: str) -> float:
+    value = _scalar(root, dotted, "float")
+    if not (math.isfinite(value) and value > 0):
+        raise ConfigError(f"config key {dotted} must be finite and > 0, got {value!r}")
+    return value
+
+
+def _on_grid(offset: float, step: float) -> bool:
+    ratio = offset / step
+    return abs(ratio - round(ratio)) <= 1e-6
+
+
 def _range(root: dict, dotted: str) -> Range:
-    return Range(
-        _scalar(root, f"{dotted}.default", "float"),
-        _scalar(root, f"{dotted}.min", "float"),
-        _scalar(root, f"{dotted}.max", "float"),
-    )
+    default = _scalar(root, f"{dotted}.default", "float")
+    low = _scalar(root, f"{dotted}.min", "float")
+    high = _scalar(root, f"{dotted}.max", "float")
+    step = _scalar(root, f"{dotted}.step", "float")
+    if not (math.isfinite(step) and step > 0):
+        raise ConfigError(f"config key {dotted}.step must be finite and > 0, got {step!r}")
+    if not (math.isfinite(low) and math.isfinite(high) and low < high):
+        raise ConfigError(f"config key {dotted}: min must be below max, got {low!r}, {high!r}")
+    if not low <= default <= high:
+        raise ConfigError(f"config key {dotted}.default {default!r} is outside {low!r}..{high!r}")
+    if not _on_grid(high - low, step):
+        raise ConfigError(f"config key {dotted}: max - min must be a multiple of step {step!r}")
+    if not _on_grid(default - low, step):
+        raise ConfigError(
+            f"config key {dotted}.default must be min plus a multiple of step {step!r}")
+    return Range(default, low, high, step)
 
 
 def _str_map(root: dict, dotted: str, kind: str) -> dict:
@@ -202,6 +228,7 @@ def load_config(path: Path) -> Config:
         tc1_ppm_per_k=_str_map(root, "rc.tc1_ppm_per_k", "float"),
         supply_pin_ohms=_range(root, "supply.pin_ohms"),
         default_max_tran_ns=_scalar(root, "solve.default_max_tran_ns", "float"),
+        max_tran_step_ns=_positive(root, "solve.max_tran_step_ns"),
         max_stages=_scalar(root, "solve.max_stages", "int"),
         tran_step_ps=_scalar(root, "solve.tran_step_ps", "float"),
         delay_target_swing_pct=_scalar(

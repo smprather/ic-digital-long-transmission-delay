@@ -54,9 +54,13 @@ uv run longhaul gui --config configs/sg13cmos5l_slow.toml
 
 - Cell controls choose the threshold-voltage flavour, cell family and drive
   strength of the repeater.
-- Sliders set the route length, wire width and spacing factors, capacitance
-  multiplier and supply-pin resistance. Each slider has an editable max box
-  next to it, to widen or narrow its range.
+- Sliders snap to a quantum, with a tick at every quantum and a value label
+  under the major ticks (wire width and spacing factors, capacitance
+  multiplier, supply-pin resistance and the max transition). The quanta are
+  the `step` keys in the config and `solve.max_tran_step_ns`. Arrow keys move
+  one quantum and PageUp/PageDown move one label. Each continuous slider has
+  an editable max box next to it, which snaps to the grid, to widen or narrow
+  its range.
 - Via-cut radio buttons choose the number of via cuts.
 - The end-load checkbox switches the load on the last stage on or off.
 

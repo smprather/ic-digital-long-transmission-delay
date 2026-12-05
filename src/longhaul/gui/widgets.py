@@ -1,136 +1,306 @@
-"""Slider widgets: a continuous one with an editable maximum, and a discrete one."""
+"""Quantized slider widgets with a tick and a value label for every quantum."""
 
+import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
-from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QSlider, QWidget
+from PyQt6.QtCore import QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QFontMetrics, QPainter, QPalette
+from PyQt6.QtWidgets import (
+    QGridLayout, QLabel, QLineEdit, QSizePolicy, QSlider, QStyle, QStyleOptionSlider,
+    QVBoxLayout, QWidget,
+)
 
 from longhaul.config import Range
 
-_STEPS = 1000
+LABEL_GAP_PX = 6
+MINOR_TICK_PX = 4
+MAJOR_TICK_PX = 8
+MIN_DRAWN_TICK_PX = 3  # below this spacing minor ticks would just smear into a bar
+MAX_STEPS = 10_000  # a max box that would make more steps than this is rejected
+NAME_WIDTH = 80
+VALUE_WIDTH = 104
+MAX_BOX_WIDTH = 64
+
+# Grid columns shared by every slider row of a window.
+COL_NAME, COL_TRACK, COL_VALUE, COL_MAX_LABEL, COL_MAX_BOX = range(5)
+GRID_COLUMNS = 5
 
 
-class FloatSlider(QWidget):
-    """A continuous slider with a value read-out and a box that sets its maximum."""
+def label_stride(n_steps: int, px_per_step: float, label_px: float) -> int:
+    """Smallest of 1, 2, 5, 10, 20, 50, ... whose label spacing is at least `label_px`."""
+    for decade in itertools.count():
+        for base in (1, 2, 5):
+            stride = base * 10 ** decade
+            if stride >= n_steps or stride * px_per_step >= label_px:
+                return stride
+    raise AssertionError("unreachable")
+
+
+def _decimals(step: float) -> int:
+    text = f"{step:.10g}"
+    return len(text.split(".")[1]) if "." in text else 0
+
+
+class _Slider(QSlider):
+    def __init__(self) -> None:
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setTickPosition(QSlider.TickPosition.NoTicks)
+
+    def tick_x(self, value: int) -> float:
+        """x of the handle centre for `value`, from the style's own geometry."""
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        style = self.style()
+        groove = style.subControlRect(
+            QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderGroove, self)
+        handle = style.subControlRect(
+            QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderHandle, self)
+        span = max(groove.width() - handle.width(), 0)
+        offset = QStyle.sliderPositionFromValue(
+            self.minimum(), self.maximum(), value, span, False)
+        return groove.x() + handle.width() / 2 + offset
+
+
+class _TickStrip(QWidget):
+    """Ticks and value labels under a slider, aligned with its handle centres."""
+
+    strideChanged = pyqtSignal(int)
+
+    def __init__(self, slider: _Slider) -> None:
+        super().__init__()
+        self._slider = slider
+        self._texts: list[str] = []
+        self._is_label: Callable[[int, int], bool] = lambda k, stride: True
+        self._stride = 1
+        metrics = QFontMetrics(self.font())
+        self.setFixedHeight(MAJOR_TICK_PX + metrics.height() + 3)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_model(self, texts: list[str], is_label: Callable[[int, int], bool]) -> None:
+        """`texts[k]` labels position k; `is_label(k, stride)` picks the labelled ones."""
+        self._texts = texts
+        self._is_label = is_label
+        self._update_stride()
+        self.update()
+
+    def stride(self) -> int:
+        self._update_stride()
+        return self._stride
+
+    def labelled(self) -> list[int]:
+        stride = self.stride()
+        return [k for k in range(len(self._texts)) if self._is_label(k, stride)]
+
+    def _px_per_step(self) -> float:
+        n = len(self._texts) - 1
+        if n < 1:
+            return 0.0
+        return (self._slider.tick_x(n) - self._slider.tick_x(0)) / n
+
+    def _update_stride(self) -> None:
+        n = len(self._texts) - 1
+        metrics = QFontMetrics(self.font())
+        widest = max((metrics.horizontalAdvance(t) for t in self._texts), default=0)
+        stride = label_stride(n, self._px_per_step(), widest + LABEL_GAP_PX)
+        if stride != self._stride:
+            self._stride = stride
+            self.strideChanged.emit(stride)
+
+    def resizeEvent(self, event) -> None:
+        self._update_stride()
+        super().resizeEvent(event)
+
+    def paintEvent(self, event) -> None:
+        self._update_stride()
+        painter = QPainter(self)
+        palette = self.palette()
+        major_pen = palette.color(QPalette.ColorRole.WindowText)
+        minor_pen = palette.color(QPalette.ColorRole.Mid)
+        metrics = painter.fontMetrics()
+        draw_minor = self._px_per_step() >= MIN_DRAWN_TICK_PX
+        for k, text in enumerate(self._texts):
+            x = self._slider.tick_x(k)
+            if self._is_label(k, self._stride):
+                painter.setPen(major_pen)
+                painter.drawLine(round(x), 0, round(x), MAJOR_TICK_PX)
+                width = metrics.horizontalAdvance(text)
+                left = min(max(x - width / 2, 0), self.width() - width)
+                painter.drawText(QRectF(left, MAJOR_TICK_PX, width, metrics.height()),
+                                 Qt.AlignmentFlag.AlignCenter, text)
+            elif draw_minor:
+                painter.setPen(minor_pen)
+                painter.drawLine(round(x), 0, round(x), MINOR_TICK_PX)
+        painter.end()
+
+
+class _Track(QWidget):
+    """A slider with its tick strip below."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.slider = _Slider()
+        self.strip = _TickStrip(self.slider)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.slider)
+        column.addWidget(self.strip)
+        self.strip.strideChanged.connect(self.slider.setPageStep)
+        self.slider.setPageStep(1)
+
+
+class _Row:
+    """Mixin: place the name, track and read-out widgets in a (possibly shared) grid."""
+
+    def _build_row(self, grid: QGridLayout | None, row: int, label: str,
+                   track: _Track, readout: QLabel) -> QGridLayout:
+        if grid is None:
+            grid = QGridLayout(self)
+            grid.setContentsMargins(0, 0, 0, 0)
+        grid.setColumnStretch(COL_TRACK, 1)
+        name = QLabel(label)
+        name.setMinimumWidth(NAME_WIDTH)
+        readout.setFixedWidth(VALUE_WIDTH)
+        readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        height = track.slider.sizeHint().height()
+        for label_widget in (name, readout):
+            label_widget.setFixedHeight(height)
+        top = Qt.AlignmentFlag.AlignTop
+        grid.addWidget(name, row, COL_NAME, alignment=top)
+        grid.addWidget(track, row, COL_TRACK)
+        grid.addWidget(readout, row, COL_VALUE, alignment=top)
+        return grid
+
+
+class FloatSlider(_Row, QWidget):
+    """A quantized slider with a value read-out and a box that sets its maximum.
+
+    The grid is `anchor + k * step`, anchored at `rng.min`; values are exact grid values.
+    """
 
     valueChanged = pyqtSignal(float)
 
-    def __init__(self, label: str, unit: str, rng: Range, decimals: int,
-                 log: bool = False) -> None:
+    def __init__(self, label: str, unit: str, rng: Range,
+                 grid: QGridLayout | None = None, row: int = 0) -> None:
         super().__init__()
         self._unit = unit
-        self._decimals = decimals
-        self._log = log
-        self._min = rng.min
-        self._max = rng.max
-        self._value = min(max(rng.default, rng.min), rng.max)
+        self._step = rng.step
+        self._anchor = rng.min
+        self._d = _decimals(rng.step)
+        self._lo = 0  # absolute grid indices: value = anchor + index * step
+        self._hi = self._index(rng.max)
+        self._idx = min(max(self._index(rng.default), self._lo), self._hi)
 
-        self._slider = QSlider(Qt.Orientation.Horizontal)
-        self._slider.setRange(0, _STEPS)
+        self._track = _Track()
+        self._slider = self._track.slider
+        self._slider.setSingleStep(1)
         self._readout = QLabel()
-        self._readout.setMinimumWidth(110)
         self._max_box = QLineEdit()
         self._max_box.setObjectName("max")
-        self._max_box.setMaximumWidth(80)
-
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        name = QLabel(label)
-        name.setMinimumWidth(70)
-        row.addWidget(name)
-        row.addWidget(self._slider, 1)
-        row.addWidget(self._readout)
-        row.addWidget(QLabel("max"))
-        row.addWidget(self._max_box)
+        self._max_box.setFixedWidth(MAX_BOX_WIDTH)
+        grid = self._build_row(grid, row, label, self._track, self._readout)
+        max_label = QLabel("max")
+        max_label.setFixedHeight(self._slider.sizeHint().height())
+        top = Qt.AlignmentFlag.AlignTop
+        grid.addWidget(max_label, row, COL_MAX_LABEL, alignment=top)
+        grid.addWidget(self._max_box, row, COL_MAX_BOX, alignment=top)
 
         self._slider.valueChanged.connect(self._on_slider)
         self._max_box.editingFinished.connect(self._on_max_edited)
         self._refresh()
 
+    # -- grid arithmetic ----------------------------------------------------------
+
+    def _index(self, value: float) -> int:
+        return round((value - self._anchor) / self._step)
+
+    def _at(self, index: int) -> float:
+        return round(self._anchor + index * self._step, self._d)
+
+    # -- public -------------------------------------------------------------------
+
     def value(self) -> float:
-        return self._value
+        return self._at(self._idx)
+
+    def minimum(self) -> float:
+        return self._at(self._lo)
 
     def maximum(self) -> float:
-        return self._max
+        return self._at(self._hi)
+
+    def labelled_values(self) -> list[float]:
+        return [self._at(self._lo + k) for k in self._track.strip.labelled()]
 
     def setValue(self, value: float) -> None:
-        value = min(max(float(value), self._min), self._max)
-        if value == self._value:
+        index = min(max(self._index(float(value)), self._lo), self._hi)
+        if index == self._idx:
             return
-        self._value = value
+        self._idx = index
         self._refresh()
-        self.valueChanged.emit(value)
+        self.valueChanged.emit(self.value())
 
     def setBounds(self, low: float, high: float) -> None:
+        """Both bounds should be grid values; others snap to the nearest grid value."""
         if not (math.isfinite(low) and math.isfinite(high) and high > low):
             return
-        self._min, self._max = low, high
-        old = self._value
-        self._value = min(max(old, low), high)
+        lo, hi = self._index(low), self._index(high)
+        if hi <= lo or hi - lo > MAX_STEPS:
+            return
+        self._lo, self._hi = lo, hi
+        old = self._idx
+        self._idx = min(max(old, lo), hi)
         self._refresh()
-        if self._value != old:
-            self.valueChanged.emit(self._value)
+        if self._idx != old:
+            self.valueChanged.emit(self.value())
 
-    def _position(self) -> int:
-        span = self._max - self._min
-        if span <= 0:
-            return 0
-        if self._log and self._min > 0:
-            frac = math.log(self._value / self._min) / math.log(self._max / self._min)
-        else:
-            frac = (self._value - self._min) / span
-        return round(frac * _STEPS)
+    # -- internals ----------------------------------------------------------------
 
-    def _from_position(self, pos: int) -> float:
-        frac = pos / _STEPS
-        if self._log and self._min > 0:
-            return self._min * (self._max / self._min) ** frac
-        return self._min + frac * (self._max - self._min)
+    def _step_multiple(self, k: int, stride: int) -> bool:
+        return round(self._at(self._lo + k) / self._step) % stride == 0
 
     def _refresh(self) -> None:
+        n = self._hi - self._lo
         self._slider.blockSignals(True)
-        self._slider.setValue(self._position())
+        self._slider.setRange(0, n)
+        self._slider.setValue(self._idx - self._lo)
         self._slider.blockSignals(False)
-        self._readout.setText(f"{self._value:.{self._decimals}f} {self._unit}")
-        self._max_box.setText(f"{self._max:g}")
+        unit = f" {self._unit}" if self._unit else ""
+        self._readout.setText(f"{self.value():.{self._d}f}{unit}")
+        self._max_box.setText(f"{self.maximum():.{self._d}f}")
+        texts = [f"{self._at(self._lo + k):.{self._d}f}" for k in range(n + 1)]
+        self._track.strip.set_model(texts, self._step_multiple)
 
     def _on_slider(self, pos: int) -> None:
-        self.setValue(self._from_position(pos))
+        self.setValue(self._at(self._lo + pos))
 
     def _on_max_edited(self) -> None:
         try:
             new_max = float(self._max_box.text())
         except ValueError:
             new_max = math.nan
-        if not (math.isfinite(new_max) and new_max > self._min):
-            self._max_box.setText(f"{self._max:g}")
-            return
-        self.setBounds(self._min, new_max)
+        if math.isfinite(new_max):
+            high = self._index(new_max)
+            if 0 < high - self._lo <= MAX_STEPS:
+                self.setBounds(self.minimum(), self._at(high))
+                return
+        self._max_box.setText(f"{self.maximum():.{self._d}f}")
 
 
-class ChoiceSlider(QWidget):
-    """A discrete slider over named choices, with a label showing the current one."""
+class ChoiceSlider(_Row, QWidget):
+    """A discrete slider over named choices, with a tick and label at every choice."""
 
     changed = pyqtSignal(str)
 
-    def __init__(self, label: str, choices: Sequence[str]) -> None:
+    def __init__(self, label: str, choices: Sequence[str],
+                 grid: QGridLayout | None = None, row: int = 0) -> None:
         super().__init__()
         self._choices: list[str] = list(choices)
-        self._slider = QSlider(Qt.Orientation.Horizontal)
-        self._slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self._slider.setPageStep(1)
+        self._track = _Track()
+        self._slider = self._track.slider
         self._readout = QLabel()
-        self._readout.setMinimumWidth(80)
-
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        name = QLabel(label)
-        name.setMinimumWidth(70)
-        row.addWidget(name)
-        row.addWidget(self._slider, 1)
-        row.addWidget(self._readout)
-
+        self._build_row(grid, row, label, self._track, self._readout)
         self._slider.valueChanged.connect(self._on_slider)
         self._apply(0)
 
@@ -145,12 +315,20 @@ class ChoiceSlider(QWidget):
         self._choices = list(choices)
         self._apply(self._choices.index(keep) if keep in self._choices else 0)
 
+    def labelled_choices(self) -> list[str]:
+        return [self._choices[k] for k in self._track.strip.labelled()]
+
+    def _is_label(self, k: int, stride: int) -> bool:
+        last = len(self._choices) - 1
+        return k in (0, last) or (k % stride == 0 and last - k >= stride)
+
     def _apply(self, index: int) -> None:
         self._slider.blockSignals(True)
         self._slider.setRange(0, max(len(self._choices) - 1, 0))
         self._slider.setValue(index)
         self._slider.blockSignals(False)
         self._readout.setText(self._choices[index] if self._choices else "")
+        self._track.strip.set_model(list(self._choices), self._is_label)
 
     def _on_slider(self, index: int) -> None:
         self._readout.setText(self._choices[index])
