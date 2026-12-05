@@ -1,5 +1,8 @@
 import math
+import os
+import signal
 import time
+from pathlib import Path
 from dataclasses import replace
 
 import pytest
@@ -164,6 +167,82 @@ def test_cancel_kills_running_process(tmp_path, monkeypatch):
         run_deck(_deck(1e-9), work, token)
     assert token.cancelled
     assert time.monotonic() - start < 5
+
+
+def _alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def test_cancel_kills_the_whole_process_group(tmp_path, monkeypatch):
+    # A wrapper that does not exec: its child must die with it.
+    _fake_ngspice(tmp_path, monkeypatch, "sleep 30 &\necho $! > child.pid\nwait\n")
+    work = tmp_path / "w"
+    work.mkdir()
+    token = CancelToken()
+    import threading
+    threading.Timer(0.3, token.cancel).start()
+    with pytest.raises(Cancelled):
+        run_deck(_deck(1e-9), work, token)
+    child = int((work / "child.pid").read_text())
+    try:
+        deadline = time.monotonic() + 3
+        while _alive(child) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _alive(child)
+    finally:
+        try:
+            os.kill(child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _install(prefix: Path, spinit: str | None) -> Path:
+    """A relocatable ngspice install under `prefix`; returns its bin directory."""
+    bin_dir = prefix / "bin"
+    bin_dir.mkdir(parents=True)
+    script = bin_dir / "ngspice"
+    script.write_text("#!/bin/sh\necho ngspice-46\n")
+    script.chmod(0o755)
+    if spinit is not None:
+        path = prefix / "share/ngspice/scripts/spinit"
+        path.parent.mkdir(parents=True)
+        path.write_text(spinit)
+    return bin_dir
+
+
+def test_identity_tracks_spinit_and_spiceinit(tmp_path, monkeypatch):
+    bin_dir = _install(tmp_path / "inst", "set num_threads=8\n")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("SPICE_LIB_DIR", raising=False)
+    spinit = tmp_path / "inst/share/ngspice/scripts/spinit"
+    a = ngspice_identity()
+    assert f"spinit {spinit} sha256=" in a and ".spiceinit" not in a
+    spinit.write_text("set num_threads=4\n")
+    b = ngspice_identity()
+    assert b != a
+    (home / ".spiceinit").write_text("set ngbehavior=hs\n")
+    c = ngspice_identity()
+    assert c != b and f".spiceinit {home / '.spiceinit'} sha256=" in c
+    (home / ".spiceinit").write_text("set ngbehavior=ps\n")
+    assert ngspice_identity() != c
+
+
+def test_identity_uses_spice_lib_dir_when_set(tmp_path, monkeypatch):
+    bin_dir = _install(tmp_path / "inst", "* packaged\n")
+    lib = tmp_path / "lib"
+    (lib / "scripts").mkdir(parents=True)
+    (lib / "scripts/spinit").write_text("* override\n")
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SPICE_LIB_DIR", str(lib))
+    assert f"spinit {lib / 'scripts/spinit'} sha256=" in ngspice_identity()
 
 
 def test_cancelled_before_start(tmp_path):

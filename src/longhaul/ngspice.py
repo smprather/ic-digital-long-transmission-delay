@@ -3,8 +3,10 @@
 import dataclasses
 import hashlib
 import math
+import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -47,9 +49,10 @@ class CancelToken:
 
 
 def _kill(proc: subprocess.Popen) -> None:
+    """Kill the process's whole group: the wrapper script and whatever it started."""
     try:
-        proc.kill()
-    except ProcessLookupError:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
         pass
 
 
@@ -93,8 +96,10 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
         raise Cancelled("cancelled")
     start = time.monotonic()
     with open(log, "w") as log_file:
+        # Its own session, so a cancel can kill the whole process group.
         proc = subprocess.Popen(["ngspice", "-b", sp.name], cwd=workdir, stdin=subprocess.DEVNULL,
-                                stdout=log_file, stderr=subprocess.STDOUT)
+                                stdout=log_file, stderr=subprocess.STDOUT,
+                                start_new_session=True)
         if cancel is not None:
             cancel.track(proc)
         code = proc.wait()
@@ -134,9 +139,21 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _spinit(exe_path: Path) -> Path | None:
+    """The spinit ngspice reads: $SPICE_LIB_DIR/scripts/spinit when that is set, otherwise
+    the one in the share directory beside the executable's bin directory."""
+    candidates = []
+    if os.environ.get("SPICE_LIB_DIR"):
+        candidates.append(Path(os.environ["SPICE_LIB_DIR"]) / "scripts/spinit")
+    for exe in (exe_path, exe_path.resolve()):
+        candidates.append(exe.parent.parent / "share/ngspice/scripts/spinit")
+    return next((p for p in candidates if p.is_file()), None)
+
+
 def ngspice_identity() -> str:
     """`ngspice --version`, the sha256 of the PATH executable and, for a shell wrapper, of
-    the `ngspice.bin` beside it."""
+    the `ngspice.bin` beside it, plus the sha256 of the spinit and of `~/.spiceinit` when
+    they exist (both run before every deck)."""
     exe = shutil.which("ngspice")
     if exe is None:
         raise ConfigError("ngspice is not on the PATH")
@@ -148,4 +165,10 @@ def ngspice_identity() -> str:
     binary = exe_path.parent / "ngspice.bin"
     if wrapper and binary.is_file():
         parts.append(f"ngspice.bin sha256={_sha256(binary)}")
+    spinit = _spinit(exe_path)
+    if spinit is not None:
+        parts.append(f"spinit {spinit} sha256={_sha256(spinit)}")
+    spiceinit = Path.home() / ".spiceinit"
+    if spiceinit.is_file():
+        parts.append(f".spiceinit {spiceinit} sha256={_sha256(spiceinit)}")
     return "\n".join(parts)
