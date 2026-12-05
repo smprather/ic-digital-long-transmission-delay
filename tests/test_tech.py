@@ -68,3 +68,17 @@ def test_bad_default_wire_named(tmp_path, field, value):
     copy.write_text(text)
     with pytest.raises(ConfigError, match=field):
         load_tech(copy)
+
+
+@pytest.mark.slow
+def test_load_tech_resolves_cache_dir_and_clears_stale_staging(tmp_path, monkeypatch):
+    import os
+    import time
+
+    stale = tmp_path / "c/probes/.staging-x-1"
+    stale.mkdir(parents=True)
+    os.utime(stale, (time.time() - 7200,) * 2)
+    monkeypatch.chdir(tmp_path)
+    tech = load_tech(CONFIG, cache_dir="c")
+    assert tech.cache_dir == (tmp_path / "c").resolve()
+    assert not stale.exists()

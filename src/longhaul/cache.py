@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -147,6 +148,30 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
         "file_hashes": tech.file_hashes,
         "decks": decks,
     })
+
+
+def default_cache_dir() -> Path:
+    """`$XDG_CACHE_HOME/longhaul`, absolute. An unset, empty or relative XDG_CACHE_HOME
+    means `~/.cache`, as the XDG spec says."""
+    xdg = Path(os.environ.get("XDG_CACHE_HOME", "")).expanduser()
+    base = xdg if xdg.is_absolute() else Path.home() / ".cache"
+    return (base / "longhaul").resolve()
+
+
+STALE_STAGING_S = 3600.0
+
+
+def remove_stale_staging(probes: Path, max_age_s: float = STALE_STAGING_S) -> None:
+    """Remove `.staging-*` directories older than `max_age_s`, left by killed runs."""
+    if not probes.is_dir():
+        return
+    cutoff = time.time() - max_age_s
+    for path in probes.glob(".staging-*"):
+        try:
+            if path.is_dir() and path.stat().st_mtime < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+        except FileNotFoundError:
+            pass  # another process removed or published it
 
 
 def publish_atomic(staging: Path, final: Path) -> bool:

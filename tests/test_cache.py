@@ -16,7 +16,9 @@ from longhaul.cache import (
     file_closure,
     input_file_hashes,
     probe_key,
+    default_cache_dir,
     publish_atomic,
+    remove_stale_staging,
     run_settings,
 )
 from longhaul.errors import ConfigError
@@ -225,3 +227,37 @@ def test_append_jsonl_creates_parents_and_one_line(tmp_path):
     append_jsonl(p, {"z": 1, "a": "x\ny"})
     assert p.read_text() == '{"a":"x\\ny","z":1}\n'
     assert len(p.read_text().splitlines()) == 1
+
+
+def test_remove_stale_staging(tmp_path):
+    import os
+    import time
+
+    probes = tmp_path / "probes"
+    old, new, kept = probes / ".staging-a-1", probes / ".staging-b-2", probes / "KEY"
+    for d in (old, new, kept):
+        d.mkdir(parents=True)
+        (d / "rise.log").write_text("x")
+    two_hours_ago = time.time() - 7200
+    for d in (old, kept):
+        os.utime(d, (two_hours_ago, two_hours_ago))
+    remove_stale_staging(probes)
+    assert sorted(p.name for p in probes.iterdir()) == [".staging-b-2", "KEY"]
+    remove_stale_staging(tmp_path / "missing")
+
+
+@pytest.mark.parametrize("xdg", [None, "", "relative/cache"])
+def test_default_cache_dir_falls_back_to_home(tmp_path, monkeypatch, xdg):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if xdg is None:
+        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_CACHE_HOME", xdg)
+    assert default_cache_dir() == (tmp_path / ".cache/longhaul").resolve()
+
+
+def test_default_cache_dir_uses_absolute_xdg_resolved(tmp_path, monkeypatch):
+    (tmp_path / "x").mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "x" / ".." / "y"))
+    got = default_cache_dir()
+    assert got == (tmp_path / "y/longhaul").resolve() and got.is_absolute()
