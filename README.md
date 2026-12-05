@@ -17,7 +17,7 @@ Magic extraction. Results are cached, so repeated queries are fast.
 - Magic 8.3
 - The IHP Open PDK at `~/pdk`
 - The OSDI files in `~/SG13CMOS5L-custom-cells/tech/osdi`
-- Rust and cargo, only for `[spice] netlist_source = "lpe"` with reduction
+- Rust and cargo, unless `[spice.lpe.reduce] algorithm = "none"`
   (see [LPE netlists and RC reduction](#lpe-netlists-and-rc-reduction))
 
 After pulling `~/open-eda-file-tools`, rebuild its compiled extension:
@@ -148,14 +148,16 @@ probe, and the GUI's waveform tab says "no waveform recorded".
 
 ### LPE netlists and RC reduction
 
-By default the decks include the schematic library in `[spice] netlists`. With
-`[spice] netlist_source = "lpe"`, longhaul extracts one netlist per cell at
+Every cell has one netlist source: longhaul extracts one netlist per cell at
 runtime with Magic from `[spice.lpe] gds` (using `[rc] magicrc`), reorders the
 `.subckt` ports to the schematic order, and caches it under `lpe/`. The PDK ships
-no LPE netlists.
+no LPE netlists. `[spice] netlists` only supplies the catalog's cells and their
+port order; decks never include it. The old `[spice] netlist_source` key was
+removed in 0.4.0 and is refused.
 
-`[spice.lpe.reduce] algorithm` optionally reduces each extracted netlist with the
-vendored reducer before the deck includes it:
+The reduction is the only netlist setting. `[spice.lpe.reduce] algorithm` reduces
+each extracted netlist with the vendored reducer before the deck includes it.
+`lump` is the shipped default and the most reduced:
 
 - `none` uses the extracted netlist untouched and never needs the binary;
 - `ticer` (`tau`, `max_fill`) and `merge` (`r_threshold`) are the classical
@@ -256,6 +258,6 @@ the ideal ratio on a short and a long route, the leakage magnitude, and that
   and transitions are finite and the transitions positive.
 - Wire capacitance comes from Magic extraction of a three-wire test structure,
   so it models a wire with neighbours on both sides, not an isolated one.
-- The LPE flow needs a built reducer binary (`[spice.lpe.reduce] algorithm`
+- Every solve needs a built reducer binary (`[spice.lpe.reduce] algorithm`
   other than `none`). A fresh clone has no `target/`; build the subtree once, as
-  shown above, before `netlist_source = "lpe"` will solve.
+  shown above, before it will solve.

@@ -4,6 +4,8 @@
 > `tran_step = "auto"`. Raw data: `2026-12-05-netlist-sensitivity.csv` beside this
 > report. Regenerated from the same 90 points with `scripts/netlist_study.py`.
 
+> Since 0.4.0 the schematic source is gone (user ruling 2026-12-05: one netlist source per cell; only the reduction varies); scripts/netlist_study.py now compares the four reductions only.
+
 Max transition 0.5 ns, shipped config, real ngspice and Magic.
 The wire capacitance is Magic's extraction of the default wire, as in any
 solve. Treat the *ratios* as the result: absolute delays are only as good

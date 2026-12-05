@@ -117,11 +117,26 @@ def route(pdk, **changes):
     return replace(default_route(pdk.cfg, pdk.catalog, pdk.stack), **changes)
 
 
+_SHIPPED_BINARY = 'binary = "../vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"'
+
+
+def _absolute_reducer(text: str) -> str:
+    """Point the reducer at this tree's vendor build.
+
+    The copy lives outside configs/, so the shipped relative `binary` would not
+    resolve; an absolute path finds the reducer the way the shipped config does.
+    """
+    assert text.count(_SHIPPED_BINARY) == 1
+    binary = CONFIG.parents[1] / "vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+    return text.replace(_SHIPPED_BINARY, f'binary = "{binary}"')
+
+
 def _config_copy(tmp_path: Path, pattern: str, repl: str, flags: int = re.M) -> Path:
     """Write a copy of the reference config with one regex substitution; return its path."""
     text, n = re.subn(pattern, lambda m: m.group(1) + repl if m.groups() else repl,
                       CONFIG.read_text(), count=1, flags=flags)
     assert n == 1, pattern
+    text = _absolute_reducer(text)
     copy = tmp_path / "config_copy.toml"
     copy.write_text(text)
     return copy
@@ -173,18 +188,13 @@ def config_with_key(tmp_path: Path, dotted: str, value) -> Path:
         out.append(line)
     assert replaced, dotted
     copy = tmp_path / "config_copy.toml"
-    copy.write_text("\n".join(out) + "\n")
+    copy.write_text(_absolute_reducer("\n".join(out) + "\n"))
     return copy
 
 
 def config_with_tran_step(tmp_path: Path, value) -> Path:
     """Config file with [solve] tran_step replaced."""
     return config_with_key(tmp_path, "solve.tran_step", value)
-
-
-def config_with_netlist_source(tmp_path: Path, source: str) -> Path:
-    """Config file with [spice] netlist_source replaced."""
-    return config_with_key(tmp_path, "spice.netlist_source", source)
 
 
 def config_with_reduce(tmp_path: Path, algorithm: str) -> Path:
@@ -211,10 +221,10 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
                           cap_fn, end_cell=end_cell)
 
     tech.wire = wire
-    # The schematic library is the configured source in every fake, so, like the
-    # real Tech, no cell maps to a generated file and decks include it whole.
-    tech.cell_netlists = lambda cells: {}
-    tech.cells_for = lambda route, end: tuple(
+    # Stands in for the extraction, which needs Magic: every cell maps to the first
+    # PDK netlist, so a fake deck includes a real file with the cells' subckts.
+    tech.cell_netlists = lambda cells: {c.name: pdk.cfg.netlists[0] for c in cells}
+    tech.cells_for = lambda route, end: tuple(dict.fromkeys(
         c for c in (tech.catalog.get(route.vth, route.family, route.drive), end.cell)
-        if c is not None)
+        if c is not None))
     return tech

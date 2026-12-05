@@ -182,6 +182,9 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     validate_route(tech.cfg, tech.catalog, tech.stack, route)
     # Warm the Magic cache once; otherwise every first-batch probe misses and extracts at once.
     wire = tech.wire(route, end_cell=None)
+    # Likewise extract the cells once; a cold batch would otherwise extract the same
+    # cell in every worker at once.
+    tech.cell_netlists(tech.cells_for(route, end_spec(tech.cfg, tech.catalog, route)))
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
     max_stages = tech.cfg.max_stages

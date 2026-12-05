@@ -169,7 +169,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     """Simulate the route as `n_stages` stages, or return the cached probe."""
     resolved_end = end if end is not None else end_spec(tech.cfg, tech.catalog, route)
     if netlists is None:
-        # Which cell netlists the deck includes: the schematic library, or LPE.
+        # The deck includes each cell's extracted, reduced netlist.
         netlists = tech.cell_netlists(tech.cells_for(route, resolved_end))
     wire = tech.wire(route, end_cell=resolved_end.cell)
     key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists)

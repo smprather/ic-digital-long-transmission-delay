@@ -30,7 +30,10 @@ def conv_tech(tmp_path_factory):
 @pytest.fixture(scope="module")
 def route(conv_tech):
     r = default_route(conv_tech.cfg, conv_tech.catalog, conv_tech.stack)
-    return dataclasses.replace(r, length_um=3000.0)
+    # 3200 um, not the schematic-era 3000: the extracted cells are slower, which put
+    # N*-1 at 3000 um 0.3% over the limit, inside the 0.5% clearance the baseline
+    # demands. At 3200 um N* = 8 with 6% clearance on N* and 7% on N*-1.
+    return dataclasses.replace(r, length_um=3200.0)
 
 
 @pytest.fixture(scope="module")
@@ -82,9 +85,10 @@ def test_pull_ohms_experiment_runs(conv_tech, route, baseline):
 # The short point: `inv_4` over 50 um, where a stage is only a few time constants.
 # At the plan's 0.5 ns limit the smallest passing count is N=1, so N*-1 does not
 # exist and the "the chosen N stays N*" precondition cannot hold. 0.06 ns puts
-# N*=2 with N*=1 failing, which is the check the plan asks for; measured
-# (ledger R7): N*=2 worst 50.4 ps, N*=1 worst 66.0 ps.
-SHORT_MAX_TRAN_NS = 0.06
+# N*=2 with N*=1 failing, which is the check the plan asks for. With the
+# extracted (slower) cells 0.06 ns puts N*=2 within 0.03% of the limit, so the
+# limit is 0.062 ns: N*=2 worst 60.0 ps (97% of the limit), N*=1 worst 71.5 ps.
+SHORT_MAX_TRAN_NS = 0.062
 
 
 @pytest.fixture(scope="module")

@@ -169,7 +169,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
                wire: WireModel, n_stages: int, edge: str,
                tstop_s: float | None = None,
                end: EndSpec | None = None,
-               netlists: Mapping[str, Path] | None = None) -> Deck:
+               *, netlists: Mapping[str, Path]) -> Deck:
     _check_edge(edge)
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")
@@ -191,7 +191,11 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     r_seg = wire.r_ohm_per_um * seg
     c_half = wire.c_f_per_um * seg / 2
 
-    includes = tuple(dict.fromkeys(netlists.values())) if netlists else tuple(cfg.netlists)
+    cells = [cell] if resolved_end.cell is None else [cell, resolved_end.cell]
+    for c in cells:
+        if c.name not in netlists:
+            raise ValueError(f"no netlist for cell {c.name}")
+    includes = tuple(dict.fromkeys(netlists[c.name] for c in cells))
 
     L = [f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um {edge} input"]
     # Parallelism is across ngspice processes, but the installed spinit asks for 8 OpenMP

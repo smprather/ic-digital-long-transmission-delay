@@ -146,7 +146,6 @@ CONFIG_ONLY = {
     "polarity_policy": lambda c: {"polarity_policy": "even"},
     "restore_drive": lambda c: {"restore_drive": 4},
     "restore_fanout": lambda c: {"restore_fanout": 5},
-    "netlist_source": lambda c: {"netlist_source": "lpe"},
     "reduce_algorithm": lambda c: {"reduce_algorithm": "ticer"},
     "reduce_short_body_to_rail": lambda c: {"reduce_short_body_to_rail": False},
     "tran_step_scale": lambda c: {"tran_step_scale": 0.5},
@@ -206,7 +205,7 @@ def test_run_settings_is_the_key_payload_without_route_and_n(pdk, fake_tech):
     assert s["end_load"] == {"family": "buf", "drive": 4}
     assert s["tran_step_auto"] is True and s["tran_step_ps"] is None
     assert s["polarity"] == {"policy": "auto", "family": "inv", "drive": 2, "fanout": 3}
-    assert s["netlist_source"] == "schematic" and s["reduce"]["algorithm"] == "lump"
+    assert "netlist_source" not in s and s["reduce"]["algorithm"] == "lump"
     json.dumps(s)
     other = make_fake_tech(pdk, fake_tech.cache_dir)
     other.file_hashes = {"/a": "2"}

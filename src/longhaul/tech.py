@@ -56,16 +56,11 @@ class Tech:
         return tuple(cells)
 
     def cell_netlists(self, cells: Iterable[Cell]) -> dict[str, Path]:
-        """The generated netlist file each cell's `.subckt` comes from, for the deck's includes.
+        """The extracted, reduced netlist file each cell's `.subckt` comes from, for the deck.
 
-        Under `netlist_source = "schematic"` nothing is generated, so the mapping is
-        empty and the deck includes every `[spice] netlists` file: a cell's subckt
-        may live in any of them, or instantiate one from another. Under "lpe", each
-        cell is extracted (and reduced) on demand and cached; the work is memoised
-        per cell name, so a solve touches Magic once per cell.
+        Each cell is extracted (and reduced) on demand and cached; the work is
+        memoised per cell name, so a solve touches Magic once per cell.
         """
-        if self.cfg.netlist_source == "schematic":
-            return {}
         names = list(dict.fromkeys(cell.name for cell in cells))
         out = {}
         for name in names:
@@ -131,9 +126,7 @@ def _check_restorer(cfg: Config, catalog: Catalog) -> None:
 
 
 def _check_lpe(cfg: Config) -> None:
-    """Only the LPE source needs the GDS and the reducer; the schematic path checks neither."""
-    if cfg.netlist_source != "lpe":
-        return
+    """Every cell is extracted, so the GDS is always needed; the reducer unless `none`."""
     if not cfg.lpe_gds.is_file():
         raise ConfigError(f"LPE source GDS not found: {cfg.lpe_gds} (spice.lpe.gds)")
     if cfg.reduce_algorithm == "none":

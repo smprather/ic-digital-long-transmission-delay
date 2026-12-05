@@ -109,6 +109,29 @@ def test_wire_warmed_once_before_any_probe(tmp_tech, route):
     assert "sim" in calls
 
 
+def test_solve_extracts_the_cells_before_the_first_probe(tmp_tech, route):
+    events = []
+    lock = threading.Lock()
+    real = tmp_tech.cell_netlists
+
+    def netlists(cells):
+        with lock:
+            events.append(("netlists", tuple(c.name for c in cells)))
+        return real(cells)
+
+    tmp_tech.cell_netlists = netlists
+    inner = fake({n: 10 for n in range(1, 9)})
+
+    def sim(tech, r, n, cancel=None, end=None, netlists=None):
+        with lock:
+            events.append(("sim", n))
+        return inner(tech, r, n, cancel)
+
+    solve(tmp_tech, route, 0.05, simulate_fn=sim)
+    assert events[0] == ("netlists", ("sg13cmos5l_buf_4",))
+    assert events[1][0] == "sim"
+
+
 def test_non_monotonic_returns_smallest_pass(tmp_tech, route):
     curve = {1: 50, 2: 30, 3: 18, 4: 22, 5: 19, 6: 17, 7: 16, 8: 15}
     r = solve(tmp_tech, route, 0.020, simulate_fn=fake(curve))

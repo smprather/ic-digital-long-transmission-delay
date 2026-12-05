@@ -1,4 +1,5 @@
 import re
+import tomllib
 
 import pytest
 
@@ -31,7 +32,6 @@ def test_reference_config_addendum_values():
     cfg = load_config(CONFIG)
     assert (cfg.polarity_policy, cfg.restore_family, cfg.restore_drive, cfg.restore_fanout) == (
         "auto", "inv", 2, 3)
-    assert cfg.netlist_source == "schematic"
     assert cfg.lpe_gds.name == "sg13cmos5l_stdcell.gds" and cfg.lpe_gds.is_absolute()
     assert (cfg.reduce_algorithm, cfg.reduce_tau, cfg.reduce_max_fill) == ("lump", 1e-14, 6)
     assert cfg.reduce_r_threshold == 0.0 and cfg.reduce_short_body_to_rail is True
@@ -60,7 +60,6 @@ def test_bad_tran_step(value, tmp_path):
     ("polarity.policy", "sometimes"),
     ("polarity.restore_fanout", 0),
     ("polarity.restore_drive", 0),
-    ("spice.netlist_source", "cdl"),
     ("spice.lpe.reduce.algorithm", "gp"),
     ("spice.lpe.reduce.tau", 0.0),
     ("spice.lpe.reduce.max_fill", -1),
@@ -84,10 +83,20 @@ def test_old_tran_step_key_is_gone(tmp_path):
         load_config(bad)
 
 
-def test_version_is_0_3_1():
-    # 0.3.1: a restorer probe now carries the restorer's own output transition,
-    # so the version (part of every probe key) moves and older probes miss.
-    assert longhaul.__version__ == "0.3.1"
+def test_netlist_source_key_was_removed(tmp_path):
+    text = CONFIG.read_text().replace("[spice]\n", '[spice]\nnetlist_source = "schematic"\n', 1)
+    bad = tmp_path / "bad.toml"
+    bad.write_text(text)
+    with pytest.raises(ConfigError, match=r"spice\.netlist_source was removed in 0\.4\.0"):
+        load_config(bad)
+
+
+def test_version_is_0_4_0():
+    # 0.4.0: every cell netlist is extracted, so the version (part of every probe
+    # key) moves and probes simulated on the schematic library miss.
+    assert longhaul.__version__ == "0.4.0"
+    pyproject = tomllib.loads((CONFIG.parents[1] / "pyproject.toml").read_text())
+    assert pyproject["project"]["version"] == longhaul.__version__
 
 
 def test_missing_key_names_it(tmp_path):

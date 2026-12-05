@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""The netlist sensitivity study: does the netlist source move route results?
+"""The netlist sensitivity study: does the RC reduction move route results?
 
-Runs `solve` over a matrix of netlist source x route length x cell family x
+Runs `solve` over a matrix of reduction x route length x cell family x
 drive, writes a CSV and a markdown report, and answers whether RC reduction
 (even to lump) changes long-route results. It changes no shipped default: each
 variant is a temporary config copy, and the recommendation is for the user to
@@ -34,14 +34,13 @@ from longhaul.model import default_route
 from longhaul.solve import solve
 from longhaul.tech import load_tech
 
-# Each variant is a (label, netlist_source, reduce_algorithm) triple. "none"
-# still leaves netlist_source = "lpe"; only "schematic" skips LPE entirely.
+# Each variant is a (label, reduce_algorithm) pair. Every cell netlist is the
+# Magic extraction; only the reduction varies.
 VARIANTS = (
-    ("schematic", "schematic", None),
-    ("lpe+none", "lpe", "none"),
-    ("lpe+ticer", "lpe", "ticer"),
-    ("lpe+merge", "lpe", "merge"),
-    ("lpe+lump", "lpe", "lump"),
+    ("lpe+none", "none"),
+    ("lpe+ticer", "ticer"),
+    ("lpe+merge", "merge"),
+    ("lpe+lump", "lump"),
 )
 LENGTHS_UM = (50.0, 1000.0, 10000.0)
 FAMILIES = ("buf", "inv")
@@ -54,7 +53,7 @@ CSV_FIELDS = (
     "ngspice_runs", "seconds", "polarity_fix",
 )
 
-# Metrics compared across the sources at each point, and their report labels.
+# Metrics compared across the variants at each point, and their report labels.
 METRICS = (
     ("delay_worst_s", "Worst delay"),
     ("worst_tran_s", "Worst transition"),
@@ -69,8 +68,7 @@ METRICS = (
 @dataclass(frozen=True)
 class Point:
     variant: str
-    netlist_source: str
-    algorithm: str | None
+    algorithm: str
     length_um: float
     family: str
     drive: int
@@ -80,26 +78,21 @@ class Point:
 
 
 def _matrix() -> list[Point]:
-    return [Point(v, src, alg, length, family, drive)
-            for (v, src, alg), length, family, drive in itertools.product(
+    return [Point(v, alg, length, family, drive)
+            for (v, alg), length, family, drive in itertools.product(
                 VARIANTS, LENGTHS_UM, FAMILIES, DRIVES)]
 
 
-def _variant_config(text: str, netlist_source: str, algorithm: str | None,
-                    binary_abs: str | None = None) -> str:
-    """The config text with the netlist source and (optionally) the algorithm set.
+def _variant_config(text: str, algorithm: str, binary_abs: str | None = None) -> str:
+    """The config text with the reduction algorithm set.
 
     The temporary config lives under `--out`, so a relative `binary` path would
     resolve against the wrong directory. `binary_abs` pins it to the absolute
     path the reference config means.
     """
-    text, n = re.subn(r"^netlist_source = .*$",
-                      f'netlist_source = "{netlist_source}"', text, count=1, flags=re.M)
-    assert n == 1, "netlist_source not found"
-    if algorithm is not None:
-        text, n = re.subn(r"^algorithm = .*$", f'algorithm = "{algorithm}"', text,
-                          count=1, flags=re.M)
-        assert n == 1, "algorithm not found"
+    text, n = re.subn(r"^algorithm = .*$", f'algorithm = "{algorithm}"', text,
+                      count=1, flags=re.M)
+    assert n == 1, "algorithm not found"
     if binary_abs is not None:
         text, n = re.subn(r"^binary = .*$", f'binary = "{binary_abs}"', text,
                           count=1, flags=re.M)
@@ -151,8 +144,7 @@ def _worker(args: tuple[Point, str, str, float, int, str | None]) -> tuple[str, 
     point, cfg_text, out, max_tran_ns, workers, binary_abs = args
     out_path = Path(out)
     cfg_path = out_path / "configs" / f"{point.stem()}.toml"
-    _write_atomic(cfg_path, _variant_config(cfg_text, point.netlist_source, point.algorithm,
-                                           binary_abs))
+    _write_atomic(cfg_path, _variant_config(cfg_text, point.algorithm, binary_abs))
     row = _run_point(point, cfg_path, out_path / "cache", max_tran_ns, workers)
     _write_atomic(out_path / "points" / f"{point.stem()}.json", json.dumps(row))
     return point.stem(), row
@@ -175,7 +167,7 @@ def _fmt(value) -> str:
 
 
 def _spread(values: list[float]) -> str:
-    """The min-max spread of a metric across the five sources, as a ratio."""
+    """The min-max spread of a metric across the variants, as a ratio."""
     vals = [v for v in values if v is not None]
     if len(vals) < 2:
         return "-"
@@ -195,7 +187,7 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
         "The wire capacitance is Magic's extraction of the default wire, as in any",
         "solve. Treat the *ratios* as the result: absolute delays are only as good",
         "as the cell netlists, which is the question below.",
-        f"{len(rows)} points: {len(VARIANTS)} netlist sources x "
+        f"{len(rows)} points: {len(VARIANTS)} reductions x "
         f"{len(LENGTHS_UM)} lengths x {len(FAMILIES)} families x {len(DRIVES)} drives.",
         "",
     ]
@@ -206,31 +198,29 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
                            for length, family, drive, status in not_met)
         lines += [
             (f"{sum(r.get('status') != 'met' for r in rows)} of {len(rows)} points did not "
-             "meet the limit at any stage count. By route, across the netlist sources:"),
+             "meet the limit at any stage count. By route, across the reductions:"),
             f"{listed}. They show as `-` and are left out of every spread, so a",
             "length's spread rests on the family and drive pairs that met.",
             "",
         ]
     lines += [
         "Each cell's result is the smallest passing stage count at that limit. The",
-        "schematic variant is the shipped netlist; the four `lpe+*` variants are the",
-        "same extraction under different reductions, at the shipped `tau`,",
-        "`max_fill` and `r_threshold`. The per-point `spread` is the",
-        "largest-to-smallest ratio across all five variants; the reduction question",
-        "is answered separately below, comparing only the LPE variants.",
+        "four `lpe+*` variants are the same extraction under different reductions,",
+        "at the shipped `tau`, `max_fill` and `r_threshold`. The per-point `spread`",
+        "is the largest-to-smallest ratio across the variants.",
         "",
     ]
     for metric, label in METRICS:
         lines.append(f"## {label}")
         lines.append("")
-        header = "| length (um) | family | drive | " + " | ".join(v for v, _, _ in VARIANTS) \
+        header = "| length (um) | family | drive | " + " | ".join(v for v, _ in VARIANTS) \
             + " | spread |"
         lines.append(header)
         lines.append("|" + "---|" * (3 + len(VARIANTS) + 1))
         for length, family, drive in points:
             cells = []
             values = []
-            for variant, _, _ in VARIANTS:
+            for variant, _ in VARIANTS:
                 row = by_key.get((variant, length, family, drive), {})
                 value = row.get(metric)
                 values.append(value if isinstance(value, (int, float)) else None)
@@ -239,11 +229,8 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
                          + f" | {_spread(values)} |")
         lines.append("")
 
-    # The question the study was run to answer. Two spreads matter and they are
-    # different questions: (a) among LPE variants, does the *reduction* move the
-    # result; (b) does the LPE *source* differ from the schematic netlist. Mixing
-    # them would blame reduction for a schematic-vs-LPE difference.
-    LPE_VARIANTS = tuple(v for v, src, _ in VARIANTS if src == "lpe")
+    # The question the study was run to answer: does the *reduction* move the result.
+    LPE_VARIANTS = tuple(v for v, _ in VARIANTS)
 
     def spread_across(variants: tuple[str, ...], metric: str,
                       length: float) -> float:
@@ -256,20 +243,8 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
                 ratios.append(max(vals) / min(vals))
         return max(ratios) if ratios else float("nan")
 
-    def schematic_vs_lpe(metric: str, length: float) -> float:
-        ratios = []
-        for family, drive in itertools.product(FAMILIES, DRIVES):
-            vals = [by_key.get((v, length, family, drive), {}).get(metric)
-                    for v in ("schematic", *LPE_VARIANTS)]
-            vals = [x for x in vals if isinstance(x, (int, float)) and x]
-            if len(vals) >= 2:
-                ratios.append(max(vals) / min(vals))
-        return max(ratios) if ratios else float("nan")
-
     def row(label: str, metric: str, length: float) -> str:
-        red = spread_across(LPE_VARIANTS, metric, length)
-        src = schematic_vs_lpe(metric, length)
-        return (f"| {label} | {red:.4f}x | {src:.4f}x |")
+        return f"| {label} | {spread_across(LPE_VARIANTS, metric, length):.4f}x |"
 
     # A reduction that left every netlist unchanged reproduces lpe+none exactly,
     # so it is not a separate data point. Name such variants rather than count them.
@@ -296,14 +271,12 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
     lines += [
         "## Does reduction move long-route results?",
         "",
-        "Two questions, kept apart. **Reduction spread** is the largest ratio",
-        "among the four LPE variants (none, ticer, merge, lump); it answers the",
-        "user's hunch. **Source spread** also includes the schematic netlist; it",
-        "answers whether the LPE extraction itself changes the result.",
+        "**Reduction spread** is the largest ratio among the four variants (none,",
+        "ticer, merge, lump); it answers the user's hunch.",
         "",
         *unchanged_note,
-        "| Metric at length | Reduction spread | Source spread |",
-        "|---|---|---|",
+        "| Metric at length | Reduction spread |",
+        "|---|---|",
         row("Worst delay at 50 um", "delay_worst_s", 50.0),
         row("Worst delay at 1 mm", "delay_worst_s", 1000.0),
         row("Worst delay at 10 mm", "delay_worst_s", 10000.0),
@@ -312,8 +285,6 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
     ]
     red_delay = spread_across(LPE_VARIANTS, "delay_worst_s", 10000.0)
     red_n = spread_across(LPE_VARIANTS, "n_stages", 10000.0)
-    src_delay = schematic_vs_lpe("delay_worst_s", 10000.0)
-    src_n = schematic_vs_lpe("n_stages", 10000.0)
     red_worst = max(spread_across(LPE_VARIANTS, "delay_worst_s", length)
                     for length in LENGTHS_UM)
     if red_delay < 1.02 and red_n <= 1.0 + 1e-9:
@@ -329,37 +300,16 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
             f"worst delay varies by {red_delay:.4f}x and the stage count by "
             f"{red_n:.4f}x at 10 mm. The RSM must pin a reduction, not take the "
             "cheapest one.")
-    if src_delay < 1.05 and src_n <= 1.0 + 1e-9:
-        source_verdict = (
-            f"The LPE extraction agrees with the schematic netlist: across both the "
-            f"worst delay is {src_delay:.4f}x and the stage count is unchanged, so "
-            "either source is safe.")
-    else:
-        source_verdict = (
-            f"**The LPE extraction does not reproduce the schematic netlist**: across "
-            f"the two, the worst delay differs by up to {src_delay:.4f}x and the "
-            f"stage count by {src_n:.4f}x at 10 mm. This is a modelling choice, not a "
-            "reduction effect: it is large enough that the RSM must pin whichever "
-            "netlist matches measured silicon, and neither should be trusted as the "
-            "default until one has been checked against it.")
     lines += [
         reduction_verdict,
         "",
-        source_verdict,
-        "",
         "## Recommendation",
         "",
-        "Among the LPE options, `lump` is the RSM default: it matches the unreduced",
+        "Among the reductions, `lump` is the RSM default: it matches the unreduced",
         f"extraction to within {(red_worst - 1) * 100:.1f}% on worst delay at every",
         "length and is the smallest netlist. It would be wrong if a wider matrix",
         "(other layers, widths or limits) showed reduction moving the 10 mm worst",
         "delay by more than ~2%, or the stage count at all.",
-        "",
-        "**The larger question is schematic vs LPE, not reduction.** The two",
-        f"netlists differ here by {(src_delay - 1) * 100:.1f}% on worst delay at 10 mm",
-        f"and by {src_n:.4f}x on stage count. Neither is the default until one",
-        "matches silicon: the shipped `schematic` stays, and the choice is left to",
-        "the user with these numbers.",
         "",
         "No shipped default is changed by this study.",
         "",

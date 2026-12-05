@@ -76,7 +76,6 @@ class Config:
     restore_fanout: int
     lef_files: tuple[Path, ...]
     netlists: tuple[Path, ...]
-    netlist_source: str
     lpe_gds: Path
     reduce_algorithm: str
     reduce_tau: float
@@ -263,6 +262,11 @@ def load_config(path: Path) -> Config:
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
 
+    if "netlist_source" in root.get("spice", {}):
+        raise ConfigError(
+            "spice.netlist_source was removed in 0.4.0: every cell netlist is extracted from "
+            '[spice.lpe] gds; vary [spice.lpe.reduce] algorithm instead ("lump" is the most '
+            "reduced)")
     sources = []
     for i, entry in enumerate(_list(root, "liberty.sources")):
         where = f"liberty.sources[{i}]"
@@ -329,7 +333,6 @@ def load_config(path: Path) -> Config:
         restore_fanout=_at_least(root, "polarity.restore_fanout", "int", 1),
         lef_files=_paths(root, "lef.files"),
         netlists=_paths(root, "spice.netlists"),
-        netlist_source=_enum(root, "spice.netlist_source", ("schematic", "lpe")),
         lpe_gds=_path(_scalar(root, "spice.lpe.gds", "str")),
         reduce_algorithm=_enum(
             root, "spice.lpe.reduce.algorithm", ("none", "ticer", "merge", "lump")),

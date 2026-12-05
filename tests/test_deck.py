@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import pytest
 
@@ -47,6 +48,14 @@ class Ctx:
         return wire_model(*self.pdk.model_args, route, cap_fn=fake_cap)
 
     def deck(self, route, n_stages, edge="rise", cfg=None, **kw):
+        if "netlists" not in kw:
+            # The route cell and its end cell, both mapped to the first PDK netlist.
+            cfg_ = cfg or self.cfg
+            end = kw.get("end") or end_spec(cfg_, self.catalog, route)
+            cells = [self.catalog.get(route.vth, route.family, route.drive)]
+            if end.cell is not None:
+                cells.append(end.cell)
+            kw["netlists"] = {c.name: cfg_.netlists[0] for c in cells}
         return build_deck(cfg or self.cfg, self.pvt, self.th, self.catalog, route,
                           self.wire(route), n_stages, edge, **kw)
 
@@ -233,6 +242,18 @@ def test_explicit_open_end_overrides_the_route_flag(ctx):
     d = ctx.deck(r, 1, end=end)
     assert d.end.kind == "open" and "XL" not in d.text and "Rdn1" not in d.text
     assert "v(w1_100)" in d.text
+
+
+def test_a_deck_includes_exactly_its_cells_netlists(ctx):
+    route = ctx.route(end_load=False)
+    d = ctx.deck(route, 2, netlists={"sg13cmos5l_buf_4": Path("/x/buf_4.sp")})
+    assert d.includes == (Path("/x/buf_4.sp"),)
+    assert all(str(p) not in d.text for p in ctx.cfg.netlists)
+
+
+def test_a_cell_without_a_netlist_is_refused(ctx):
+    with pytest.raises(ValueError, match="no netlist for cell sg13cmos5l_buf_4"):
+        ctx.deck(ctx.route(end_load=False), 2, netlists={})
 
 
 def test_includes_from_a_mapping(ctx, tmp_path):
