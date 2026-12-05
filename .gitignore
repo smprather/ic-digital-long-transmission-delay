@@ -1,0 +1,14 @@
+# Build artifacts
+/target/
+
+# Coverage / profiling output
+*.profraw
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*~
+
+# OS
+.DS_Store
