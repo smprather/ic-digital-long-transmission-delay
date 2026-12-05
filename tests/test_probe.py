@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import os
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -84,15 +85,68 @@ def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
 def test_failed_probe_not_published(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     monkeypatch.setattr(probe, "run_with_retry", failing_runner)
-    with pytest.raises(SimulationFailed, match="measurement missing") as exc:
+    with pytest.raises(SimulationFailed, match="fall-input deck: measurement missing") as exc:
         simulate(tech, route(pdk), 1)
     probes = tmp_path / "probes"
     assert [d.name for d in probes.iterdir()] == ["failed"]
     failed = list((probes / "failed").iterdir())
     assert len(failed) == 1
-    assert {p.name for p in exc.value.log_paths} == {"rise.log", "fall.log"}
+    assert [p.name for p in exc.value.log_paths] == ["fall.log", "rise.log"]
     assert all(p.parent == failed[0] for p in exc.value.log_paths)
     assert not (tmp_path / "probes.jsonl").exists()
+
+
+def test_both_edges_failing_reports_rise_first(pdk, tmp_path, monkeypatch):
+    def both_fail(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.log").write_text("boom")
+        raise SimulationFailed(f"{deck.edge} broke", [workdir / f"{deck.edge}.log"])
+
+    monkeypatch.setattr(probe, "run_with_retry", both_fail)
+    with pytest.raises(SimulationFailed, match="rise-input deck: rise broke") as exc:
+        simulate(fake_tech(pdk, tmp_path), route(pdk), 1)
+    assert [p.name for p in exc.value.log_paths] == ["rise.log", "fall.log"]
+
+
+@pytest.mark.parametrize("content", ["{not json", "{}", None])
+def test_unreadable_result_is_a_cache_miss(pdk, tmp_path, monkeypatch, content):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    r = route(pdk)
+    first = simulate(tech, r, 1)
+    result = first.run_dir / "result.json"
+    if content is None:
+        result.unlink()
+    else:
+        result.write_text(content)
+    again = simulate(tech, r, 1)
+    assert not again.cached and again.run_dir == first.run_dir
+    assert json.loads(result.read_text())["key"] == first.key
+    assert len((tmp_path / "probes.jsonl").read_text().splitlines()) == 2
+    assert len(list((tmp_path / "probes" / "failed").iterdir())) == 1
+    assert simulate(tech, r, 1).cached
+
+
+def test_result_json_is_fsynced_before_publish(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    events = []
+    real_fsync, real_publish = os.fsync, probe.publish_atomic
+
+    def fsync(fd):
+        events.append(("fsync", os.readlink(f"/proc/self/fd/{fd}")))
+        real_fsync(fd)
+
+    def publish(staging, final):
+        events.append(("publish", str(staging)))
+        return real_publish(staging, final)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(probe, "publish_atomic", publish)
+    simulate(tech, route(pdk), 1)
+    synced = [i for i, e in enumerate(events) if e[0] == "fsync" and e[1].endswith("result.json")]
+    published = [i for i, e in enumerate(events) if e[0] == "publish"]
+    assert synced and published and synced[0] < published[0]
 
 
 def test_cancel_removes_staging(pdk, tmp_path, monkeypatch):

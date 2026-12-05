@@ -55,8 +55,27 @@ class ProbeResult:
             cached=cached)
 
 
-def _is_cancel(cancel: CancelToken | None, e: SimulationFailed) -> bool:
-    return (cancel is not None and cancel.cancelled) or isinstance(e, Cancelled)
+def _read_cached(final: Path) -> ProbeResult | None:
+    """The published probe in `final`, or None when it is missing or unreadable."""
+    try:
+        record = json.loads((final / "result.json").read_text())
+        return ProbeResult.from_json(record, final, cached=True)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _write_synced(path: Path, text: str) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _move_to_failed(src: Path, probes: Path, name: str) -> Path:
+    dest = probes / "failed" / f"{name}-{uuid.uuid4().hex}"
+    dest.parent.mkdir(exist_ok=True)
+    os.rename(src, dest)
+    return dest
 
 
 def simulate(tech: Tech, route: RouteInputs, n_stages: int,
@@ -66,9 +85,9 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     key = probe_key(tech, route, n_stages, wire)
     probes = tech.cache_dir / "probes"
     final = probes / key
-    if (final / "result.json").is_file():
-        record = json.loads((final / "result.json").read_text())
-        return ProbeResult.from_json(record, final, cached=True)
+    cached = _read_cached(final)
+    if cached is not None:
+        return cached
 
     probes.mkdir(parents=True, exist_ok=True)
     staging = probes / f".staging-{key}-{uuid.uuid4().hex}"
@@ -81,22 +100,29 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
                               n_stages, edge, tstop_s)
         return run_with_retry(make_deck, staging, cancel)
 
+    outcomes, errors = {}, {}
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(run, "rise"), pool.submit(run, "fall")]
+            futures = {edge: pool.submit(run, edge) for edge in ("rise", "fall")}
         # The pool context waited for both futures.
-        (rise_deck, rise), (fall_deck, fall) = (f.result() for f in futures)
-    except SimulationFailed as e:
-        if _is_cancel(cancel, e):
-            shutil.rmtree(staging, ignore_errors=True)
-            raise Cancelled("cancelled") from None
-        failed = probes / "failed" / f"{key}-{uuid.uuid4().hex}"
-        failed.parent.mkdir(exist_ok=True)
-        os.rename(staging, failed)
-        raise SimulationFailed(str(e), sorted(failed.glob("*.log"))) from None
+        for edge, future in futures.items():
+            try:
+                outcomes[edge] = future.result()
+            except SimulationFailed as e:
+                errors[edge] = e
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+    if errors:
+        if (cancel is not None and cancel.cancelled) or any(
+                isinstance(e, Cancelled) for e in errors.values()):
+            shutil.rmtree(staging, ignore_errors=True)
+            raise Cancelled("cancelled")
+        edge, error = next(iter(errors.items()))  # the rise deck's, when both failed
+        failed = _move_to_failed(staging, probes, key)
+        logs = sorted(failed.glob("*.log"), key=lambda p: (p.name != f"{edge}.log", p.name))
+        raise SimulationFailed(f"{edge}-input deck: {error}", logs)
+    (rise_deck, rise), (fall_deck, fall) = outcomes["rise"], outcomes["fall"]
 
     def trans(deck, out):
         return tuple(out.values[f"tr_{k}"] / deck.derate for k in range(1, n_stages + 1))
@@ -109,7 +135,13 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         ngspice_runs=rise.runs + fall.runs, cached=False)
     record = {**result.to_json(), "route": dataclasses.asdict(route),
               "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
-    (staging / "result.json").write_text(json.dumps(record, indent=2, sort_keys=True))
+    _write_synced(staging / "result.json", json.dumps(record, indent=2, sort_keys=True))
+    if final.exists() and _read_cached(final) is None:
+        # A published probe that cannot be read: set it aside so this one takes its place.
+        try:
+            _move_to_failed(final, probes, f"{key}-unreadable")
+        except FileNotFoundError:
+            pass  # another process moved it first
     if publish_atomic(staging, final):
         append_jsonl(tech.cache_dir / "probes.jsonl", record)
     return result
