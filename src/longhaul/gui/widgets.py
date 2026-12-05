@@ -37,6 +37,11 @@ def label_stride(n_steps: int, px_per_step: float, label_px: float) -> int:
     raise AssertionError("unreachable")
 
 
+def _next_stride(stride: int) -> int:
+    """The next of 1, 2, 5, 10, 20, 50, ... after `stride`."""
+    return stride * 5 // 2 if str(stride)[0] == "2" else stride * 2
+
+
 def _decimals(step: float) -> int:
     text = f"{step:.10g}"
     return len(text.split(".")[1]) if "." in text else 0
@@ -92,6 +97,28 @@ class _TickStrip(QWidget):
         stride = self.stride()
         return [k for k in range(len(self._texts)) if self._is_label(k, stride)]
 
+    def _rects(self, stride: int) -> list[tuple[int, float, float]]:
+        """(k, left, right) of each label as painted, after clamping into the strip."""
+        metrics = QFontMetrics(self.font())
+        out = []
+        for k, text in enumerate(self._texts):
+            if self._is_label(k, stride):
+                width = metrics.horizontalAdvance(text)
+                x = self._slider.tick_x(k)
+                left = min(max(x - width / 2, 0), max(self.width() - width, 0))
+                out.append((k, left, left + width))
+        return out
+
+    def label_rects(self) -> list[QRectF]:
+        """The painted label rectangles, in strip coordinates."""
+        height = QFontMetrics(self.font()).height()
+        return [QRectF(left, MAJOR_TICK_PX, right - left, height)
+                for _k, left, right in self._rects(self.stride())]
+
+    def _overlaps(self, stride: int) -> bool:
+        rects = self._rects(stride)
+        return any(b[1] - a[2] < LABEL_GAP_PX / 2 for a, b in zip(rects, rects[1:]))
+
     def _px_per_step(self) -> float:
         n = len(self._texts) - 1
         if n < 1:
@@ -103,6 +130,9 @@ class _TickStrip(QWidget):
         metrics = QFontMetrics(self.font())
         widest = max((metrics.horizontalAdvance(t) for t in self._texts), default=0)
         stride = label_stride(n, self._px_per_step(), widest + LABEL_GAP_PX)
+        # Clamping an end label into the strip shifts it off its tick; thin until clear.
+        while stride < n and self._overlaps(stride):
+            stride = _next_stride(stride)
         if stride != self._stride:
             self._stride = stride
             self.strideChanged.emit(stride)
@@ -125,7 +155,7 @@ class _TickStrip(QWidget):
                 painter.setPen(major_pen)
                 painter.drawLine(round(x), 0, round(x), MAJOR_TICK_PX)
                 width = metrics.horizontalAdvance(text)
-                left = min(max(x - width / 2, 0), self.width() - width)
+                left = min(max(x - width / 2, 0), max(self.width() - width, 0))
                 painter.drawText(QRectF(left, MAJOR_TICK_PX, width, metrics.height()),
                                  Qt.AlignmentFlag.AlignCenter, text)
             elif draw_minor:

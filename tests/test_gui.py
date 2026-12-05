@@ -430,3 +430,72 @@ def test_startup_error_dialog(tmp_path, monkeypatch, capsys, qapp):
     assert main(["gui", "--config", str(cfg)]) == 2
     assert len(shown) == 1 and "nonexistent" in shown[0]
     assert capsys.readouterr().err.startswith("error:")
+
+
+def _shown(qtbot, widget, width):
+    widget.resize(width, 70)
+    widget.show()
+    qtbot.waitExposed(widget)
+    widget.resize(width, 70)
+    qtbot.wait(20)
+
+
+@pytest.mark.parametrize("width", [300, 350, 450, 600, 900])
+def test_painted_labels_never_overlap(qtbot, width):
+    from longhaul.config import Range as R
+    names = ["Metal1", "Metal2", "Metal3", "Metal4", "Metal5", "TopMetal1"]
+    widgets = [ChoiceSlider("Layer", names),
+               FloatSlider("Max tran", "ns", R(0.5, 0.05, 2.5, 0.05))]
+    for widget in widgets:
+        qtbot.addWidget(widget)
+        widget._track.setFixedWidth(width)  # the track width, not the whole row
+        _shown(qtbot, widget, width + 400)
+        rects = widget._track.strip.label_rects()
+        assert len(rects) >= 2
+        for a, b in zip(rects, rects[1:]):
+            assert a.right() < b.left(), (width, a, b)
+        assert rects[0].left() >= 0 and rects[-1].right() <= widget._track.strip.width()
+
+
+def test_end_label_clamp_thins_labels(qtbot):
+    # At this track width the clamped end label would hit its neighbour without the post-check.
+    names = [f"Metal{i}" for i in range(1, 6)] + ["TopMetal1"]
+    c = ChoiceSlider("Layer", names)
+    qtbot.addWidget(c)
+    c._track.setFixedWidth(350)
+    _shown(qtbot, c, 750)
+    rects = c._track.strip.label_rects()
+    assert all(a.right() < b.left() for a, b in zip(rects, rects[1:]))
+    assert len(rects) < len(names)
+
+
+def _check_alignment(qtbot, widget, values, setter):
+    from PyQt6.QtWidgets import QStyle, QStyleOptionSlider
+    _shown(qtbot, widget, 640)
+    slider, strip = widget._track.slider, widget._track.strip
+    for v in values:
+        setter(v)
+        opt = QStyleOptionSlider()
+        slider.initStyleOption(opt)
+        handle = slider.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderHandle, slider)
+        centre = strip.mapFromGlobal(slider.mapToGlobal(handle.center())).x()
+        assert abs(slider.tick_x(slider.value()) - centre) <= 1.0, (v, centre)
+
+
+def test_ticks_align_with_handle_centres(qtbot):
+    f = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
+    qtbot.addWidget(f)
+    _check_alignment(qtbot, f, [1.0, 2.5, 5.0, 7.5, 10.0], f.setValue)
+    c = ChoiceSlider("Drive", ["1", "2", "4", "8", "16"])
+    qtbot.addWidget(c)
+    _check_alignment(qtbot, c, ["1", "2", "4", "8", "16"], c.setValue)
+
+
+def test_chart_has_integer_stage_ticks(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    w.canvas.draw()
+    ticks = [t for t in w.figure.axes[0].get_xticks()
+             if 0.5 <= t <= 3.5]
+    assert ticks and all(float(t).is_integer() for t in ticks)

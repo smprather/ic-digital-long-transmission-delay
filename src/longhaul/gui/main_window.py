@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
+from matplotlib.ticker import MaxNLocator
 
 from longhaul.config import Range
 from longhaul.errors import ConfigError, RouteError, SimulationFailed
@@ -483,6 +484,7 @@ class MainWindow(QMainWindow):
             ax.bar(range(1, len(worst) + 1), worst)
         ax.axhline(result.max_tran_s * 1e9, color="red", linestyle="--", label="limit",
                    alpha=0.4 if stale else 1.0)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         ax.set_xlabel("stage")
         ax.set_ylabel("worst transition (ns)")
         ax.legend(loc="upper right")
