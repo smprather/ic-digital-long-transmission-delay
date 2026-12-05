@@ -37,6 +37,40 @@ def test_fox_with_topmetal_above(tmp_path):
     assert c.sub_af == pytest.approx(3.54, rel=2e-2) and c.down_af == 0
 
 
+def test_a_capacitor_magic_marks_floating_is_counted():
+    # A wire with no coupling partner is only capacitively connected, and ext2spice
+    # appends "**FLOATING" to its lines; skipping them read the wire as 0 F/um.
+    text = ("* SPICE3 file created from capt.ext\n\n"
+            "C0 nr sub 17.0012f **FLOATING\n"
+            "C1 sig sub 17.0012f **FLOATING\n"
+            "C2 nl sub 17.0012f **FLOATING\n")
+    assert magic_cap._parse_spice(text) == {"couple": 0.0, "down": 0.0, "up": 0.0,
+                                            "sub": 17.0012}
+
+
+def test_no_capacitor_on_the_wire_is_an_error_not_zero():
+    with pytest.raises(ValueError, match="no capacitor on sig"):
+        magic_cap._parse_spice("C0 nl sub 1.0f\nC1 nr sub 1.0f\n")
+
+
+def test_the_cache_key_changes_with_the_parser_version(tmp_path, monkeypatch):
+    rc = tmp_path / "x.magicrc"
+    rc.write_text("")
+    g = CapGeometry("metal5", 1.64, 8.2, None, None, "hrhc")
+    before = magic_cap._cache_key(g, rc, "ngspice", "magic 8")
+    monkeypatch.setattr(magic_cap, "PARSER_VERSION", magic_cap.PARSER_VERSION + 1)
+    assert magic_cap._cache_key(g, rc, "ngspice", "magic 8") != before
+
+
+@pytest.mark.slow
+def test_a_wide_spaced_top_metal_over_fox_keeps_its_substrate_cap(tmp_path):
+    # Beyond the sidewall halo there is no coupling, and no plane above or below:
+    # the substrate cap is all there is, and it must not read as zero.
+    c = extract(tmp_path, CapGeometry("metal5", 1.64, 8.2, None, None, "hrhc"))
+    assert c.couple_af == 0 and c.down_af == 0 and c.up_af == 0
+    assert c.sub_af > 10.0
+
+
 @pytest.mark.slow
 def test_second_call_is_cached(tmp_path, monkeypatch):
     g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
