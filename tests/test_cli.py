@@ -3,6 +3,7 @@ import json
 import pytest
 
 from conftest import CONFIG
+from longhaul import outputs
 from longhaul.cli import main
 
 
@@ -41,3 +42,19 @@ def test_bad_route_value_exits_2(capsys):
 def test_solve_json(capsys):
     assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "met"
+
+
+@pytest.mark.slow
+def test_summary_has_the_headline_metrics(capsys):
+    assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000"]) == 0
+    out = capsys.readouterr().out
+    for label in ("Rise delay", "Worst delay", "Worst transition", "Stages",
+                  "Energy per cycle", "Energy vs ideal"):
+        assert label in out
+
+
+@pytest.mark.slow
+def test_json_carries_every_registry_name(capsys):
+    assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000", "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert set(outputs.names()) <= set(doc)

@@ -9,6 +9,7 @@ import threading
 from dataclasses import replace
 from pathlib import Path
 
+from longhaul import outputs
 from longhaul.errors import ConfigError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.model import RouteInputs, default_route
@@ -98,17 +99,19 @@ def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float) -> tuple[Solv
 def _print_summary(result: SolveResult) -> None:
     print(f"status: {result.status}")
     if result.status == "met":
-        probe = result.probe
-        print(f"stages: {result.n_stages}")
-        print(f"stage length: {probe.stage_length_um:.4g} um")
-        print(f"delay rise: {probe.delay_rise_s * 1e9:.4g} ns")
-        print(f"delay fall: {probe.delay_fall_s * 1e9:.4g} ns")
-        print(f"worst transition: {probe.worst_tran_s() * 1e9:.4g} ns")
+        for group in ("timing", "repeaters", "energy"):
+            print(f"{group}:")
+            for output in outputs.in_group(group):
+                value = output.derive(result)
+                if value is not None:
+                    print(f"  {output.label}: {outputs.format_output(output, value)}")
         print(f"simulated: {result.simulated}, cached: {result.cached}, seconds: {result.seconds:.4g}")
     elif result.status == "cannot_meet":
         print(f"best: {result.best_n} stages, worst transition {result.best_worst_tran_s * 1e9:.4g} ns")
     elif result.status == "failed":
         print(f"error: {result.error}")
+    for warning in result.warnings:
+        print(f"warning: {warning}")
 
 
 def _solve(args) -> int:
