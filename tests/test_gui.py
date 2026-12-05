@@ -682,6 +682,9 @@ def test_the_legend_is_clear_of_the_bars_and_the_label_inside(qtbot, gui_tech, t
     qtbot.waitExposed(w)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     w.tabs.setCurrentIndex(1)
+    # The layout is applied at draw time: measure what a draw at this size renders,
+    # not whatever an earlier draw (before the resize took effect) left behind.
+    w.figure.canvas.draw()
     ax = w.figure.axes[0]
     legend = ax.get_legend().get_window_extent()
     last_bar = max((p.get_window_extent() for p in ax.patches), key=lambda b: b.y1)
