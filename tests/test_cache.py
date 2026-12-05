@@ -31,6 +31,13 @@ def fake_tech(pdk):
         cfg=pdk.cfg, pvt=pdk.pvt, file_hashes={"/a": "1"}, ngspice_id="ng1", magic_id="mg1")
 
 
+def test_cache_home_is_isolated(tmp_path_factory):
+    import os
+
+    home = Path(os.environ["XDG_CACHE_HOME"])
+    assert home.is_relative_to(tmp_path_factory.getbasetemp())
+
+
 def test_closure_follows_model_includes():
     names = {p.name for p in file_closure([MODELS / "cornerMOSlv.lib"])}
     assert {"cornerMOSlv.lib", "sg13g2_moslv_mod.lib", "sg13g2_moslv_parm.lib"} <= names
