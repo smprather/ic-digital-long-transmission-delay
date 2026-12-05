@@ -90,10 +90,10 @@ def test_wire_warmed_once_before_any_probe(tmp_tech, route):
     real_wire = tmp_tech.wire
     lock = threading.Lock()
 
-    def wire(r):
+    def wire(r, end_cell=None):
         with lock:
             calls.append("wire")
-        return real_wire(r)
+        return real_wire(r, end_cell)
 
     tmp_tech.wire = wire
     inner = fake({n: 10 for n in range(1, 9)})

@@ -156,8 +156,12 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              end: EndSpec | None = None,
              netlists: Mapping[str, Path] | None = None) -> ProbeResult:
     """Simulate the route as `n_stages` stages, or return the cached probe."""
-    wire = tech.wire(route)
-    key = probe_key(tech, route, n_stages, wire, end=end, netlists=netlists)
+    resolved_end = end if end is not None else end_spec(tech.cfg, tech.catalog, route)
+    if netlists is None:
+        # Which cell netlists the deck includes: the schematic library, or LPE.
+        netlists = tech.cell_netlists(tech.cells_for(route, resolved_end))
+    wire = tech.wire(route, end_cell=resolved_end.cell)
+    key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists)
     probes = tech.cache_dir / "probes"
     final = probes / key
     cached = _read_cached(final)
@@ -172,7 +176,8 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     def run(edge: str):
         def make_deck(tstop_s):
             return build_deck(tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire,
-                              n_stages, edge, tstop_s, end=end, netlists=netlists)
+                              n_stages, edge, tstop_s, end=resolved_end,
+                              netlists=netlists)
         return run_with_retry(make_deck, staging, cancel)
 
     outcomes, errors = {}, {}
@@ -202,10 +207,6 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     def trans(deck, out):
         return tuple(out.values[f"tr_{k}"] / deck.derate for k in range(1, n_stages + 1))
 
-    if end is None:
-        resolved_end = end_spec(tech.cfg, tech.catalog, route)
-    else:
-        resolved_end = end
     vdd = tech.pvt.voltage
     edge_energy = {}
     for edge, (deck, out) in (("rise", (rise_deck, rise)), ("fall", (fall_deck, fall))):

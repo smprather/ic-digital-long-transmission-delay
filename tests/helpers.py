@@ -206,6 +206,14 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
         cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog, stack=pdk.stack,
         rules=pdk.rules, file_hashes={}, ngspice_id="ngspice-test", magic_id="magic-test",
         cache_dir=cache_dir, workers=2)
-    tech.wire = lambda r: wire_model(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules,
-                                     r, cap_fn)
+    def wire(route, end_cell=None):
+        return wire_model(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules, route,
+                          cap_fn, end_cell=end_cell)
+
+    tech.wire = wire
+    # The schematic library is the configured source in every fake; no LPE work.
+    tech.cell_netlists = lambda cells: {c.name: tech.cfg.netlists[0] for c in cells}
+    tech.cells_for = lambda route, end: tuple(
+        c for c in (tech.catalog.get(route.vth, route.family, route.drive), end.cell)
+        if c is not None)
     return tech

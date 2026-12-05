@@ -2,19 +2,24 @@
 
 import os
 import shutil
-from dataclasses import dataclass, replace
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from longhaul.cache import (check_configured_files, default_cache_dir, input_file_hashes,
                             remove_stale_staging)
-from longhaul.catalog import Catalog, build_catalog
+from longhaul.catalog import Catalog, Cell, build_catalog
 from longhaul.config import Config, load_config
 from longhaul.errors import ConfigError, RouteError
 from longhaul.liberty import Pvt, Thresholds, load_libraries
 from longhaul.magic_cap import CapGeometry, CapPerUm, extract_cap_per_um, magic_identity
 from longhaul.magic_rules import MagicRules, read_magic_rules
-from longhaul.model import RouteInputs, WireModel, default_route, validate_route, wire_model
+from longhaul.lpe import extract_cell_lpe
+from longhaul.model import (
+    EndSpec, RouteInputs, WireModel, default_route, end_spec, validate_route, wire_model,
+)
 from longhaul.ngspice import ngspice_identity
+from longhaul.reduce import reduced_cell_netlist
 from longhaul.techlef import LayerStack, read_tech_lef
 
 
@@ -36,9 +41,42 @@ class Tech:
         return extract_cap_per_um(geom, self.cfg.magicrc, self.cfg.magic_style, self.cache_dir,
                                   self.magic_id)
 
-    def wire(self, route: RouteInputs) -> WireModel:
+    def wire(self, route: RouteInputs, end_cell: Cell | None = None) -> WireModel:
         return wire_model(self.cfg, self.pvt, self.catalog, self.stack, self.rules, route,
-                          self.cap)
+                          self.cap, end_cell=end_cell)
+
+    def end_spec(self, route: RouteInputs, kind: str | None = None) -> EndSpec:
+        return end_spec(self.cfg, self.catalog, route, kind)
+
+    def cells_for(self, route: RouteInputs, end: EndSpec) -> tuple[Cell, ...]:
+        """The route cell plus the end structure's cell, without duplicates."""
+        cells = [self.catalog.get(route.vth, route.family, route.drive)]
+        if end.cell is not None and end.cell.name not in {c.name for c in cells}:
+            cells.append(end.cell)
+        return tuple(cells)
+
+    def cell_netlists(self, cells: Iterable[Cell]) -> dict[str, Path]:
+        """The netlist file each cell's `.subckt` comes from, for the deck's includes.
+
+        The schematic library backs every cell under `netlist_source = "schematic"`.
+        Under "lpe", each cell is extracted (and reduced) on demand and cached; the
+        work is memoised per cell name, so a solve touches Magic once per cell.
+        """
+        names = list(dict.fromkeys(cell.name for cell in cells))
+        if self.cfg.netlist_source == "schematic":
+            return {name: self.cfg.netlists[0] for name in names}
+        out = {}
+        for name in names:
+            if name not in self._netlists:
+                cell = next(c for c in cells if c.name == name)
+                generated = extract_cell_lpe(
+                    name, self.cfg.lpe_gds, self.cfg.magicrc, self.cache_dir, self.magic_id,
+                    cell.subckt_ports)
+                self._netlists[name] = reduced_cell_netlist(self.cfg, self.cache_dir, generated)
+            out[name] = self._netlists[name]
+        return out
+
+    _netlists: dict[str, Path] = field(default_factory=dict, init=False, repr=False)
 
 
 def _check_mappings(cfg: Config, stack: LayerStack) -> None:
@@ -74,6 +112,32 @@ def _check_end_load(cfg: Config, catalog: Catalog) -> None:
                               f"missing for vth {vth}") from None
 
 
+def _check_restorer(cfg: Config, catalog: Catalog) -> None:
+    for vth in catalog.vths():
+        try:
+            catalog.get(vth, cfg.restore_family, cfg.restore_drive)
+        except ConfigError:
+            raise ConfigError(
+                f"[polarity] restorer cell {cfg.restore_family}_{cfg.restore_drive} "
+                f"missing for vth {vth}") from None
+
+
+def _check_lpe(cfg: Config) -> None:
+    """Only the LPE source needs the GDS and the reducer; the schematic path checks neither."""
+    if cfg.netlist_source != "lpe":
+        return
+    if not cfg.lpe_gds.is_file():
+        raise ConfigError(f"LPE source GDS not found: {cfg.lpe_gds} (spice.lpe.gds)")
+    if cfg.reduce_algorithm == "none":
+        return
+    binary = Path(cfg.reduce_binary)
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        raise ConfigError(
+            f"the RC reducer is missing or not executable: {binary} "
+            f"(spice.lpe.reduce.binary); build it with "
+            f"`cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml`")
+
+
 def load_tech(config_path: Path, cache_dir: Path | str | None = None,
               workers: int | None = None) -> Tech:
     cfg = load_config(config_path)
@@ -85,6 +149,8 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
     _check_mappings(cfg, stack)
     _check_defaults(cfg, catalog, stack)
     _check_end_load(cfg, catalog)
+    _check_restorer(cfg, catalog)
+    _check_lpe(cfg)
     for tool in ("ngspice", "magic"):
         if shutil.which(tool) is None:
             raise ConfigError(f"{tool} is not on the PATH")
