@@ -127,13 +127,18 @@ def _solve(args) -> int:
 
 
 def _gui(args) -> int:
-    tech = load_tech(args.config)
     # Qt is imported here so check and solve never load it.
     from PyQt6.QtWidgets import QApplication
 
+    import longhaul.gui as gui
     from longhaul.gui.main_window import MainWindow
 
-    app = QApplication([sys.argv[0]])
+    app = QApplication.instance() or QApplication([sys.argv[0]])
+    try:
+        tech = load_tech(args.config)
+    except ConfigError as e:
+        gui.show_startup_error(str(e))
+        return _fail(str(e))
     window = MainWindow(tech)
     window.show()
     return app.exec()

@@ -27,7 +27,7 @@ def route(pdk):
     return make_route(pdk)
 
 
-def fake(curve, seen=None, cached=False, fail=None):
+def fake(curve, seen=None, cached=False, fail=None, logs=None):
     lock = threading.Lock()
 
     def sim(tech, route, n, cancel=None):
@@ -35,7 +35,7 @@ def fake(curve, seen=None, cached=False, fail=None):
             with lock:
                 seen.append(n)
         if fail is not None and n in fail:
-            raise SimulationFailed(fail[n])
+            raise SimulationFailed(fail[n], logs.get(n) if logs else None)
         t = curve[n] * 1e-12
         return ProbeResult(
             key=f"k{n}", n_stages=n, stage_length_um=1.0, delay_rise_s=1e-9,
@@ -120,6 +120,14 @@ def test_failed_reports_first_message(tmp_tech, route):
     r = solve(tmp_tech, route, 0.020,
               simulate_fn=fake({1: 50, 2: 50}, fail={1: "boom", 2: "bang"}))
     assert (r.status, r.error) == ("failed", "boom")
+
+
+def test_failed_carries_first_log_paths(tmp_tech, route):
+    r = solve(tmp_tech, route, 0.020,
+              simulate_fn=fake({1: 50, 2: 50}, fail={1: "x", 2: "y"},
+                               logs={1: [Path("/tmp/a.log")], 2: [Path("/tmp/b.log")]}))
+    assert r.error_logs == ("/tmp/a.log",)
+    assert r.to_json()["error_logs"] == ["/tmp/a.log"]
 
 
 def test_cancelled_probe_gives_cancelled(tmp_tech, route):

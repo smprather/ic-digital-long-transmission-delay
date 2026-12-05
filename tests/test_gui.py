@@ -1,5 +1,6 @@
 """GUI tests: a fake solver keeps ngspice and Magic out of the unmarked ones."""
 
+import dataclasses
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -107,6 +108,11 @@ def test_max_box_reverts_and_clamps(qtbot):
     box.setText("abc")
     box.editingFinished.emit()
     assert s.maximum() == 10.0
+    box.setText("inf")
+    box.editingFinished.emit()
+    assert s.maximum() == 10.0 and box.text() == "10"
+    s.setValue(5.0)
+    assert s.value() == 5.0
     box.setText("0.5")
     box.editingFinished.emit()
     assert s.maximum() == 10.0
@@ -196,3 +202,44 @@ def test_real_solve_in_gui(qtbot, tech):
     qtbot.waitUntil(lambda: w.last_result is not None and w.last_result.status == "met",
                     timeout=30000)
     assert "stages" in w.result_text()
+
+
+def test_default_max_tran_above_one_ns(qtbot, gui_tech):
+    cfg = dataclasses.replace(gui_tech.cfg, default_max_tran_ns=1.5)
+    w = window(qtbot, SimpleNamespace(**{**vars(gui_tech), "cfg": cfg}))
+    assert w.max_tran_ns() == 1.5
+
+
+def test_infeasible_cuts_disable_all_and_block_solve(qtbot, gui_tech):
+    cfg = dataclasses.replace(gui_tech.cfg, via_cut_choices=(1,), via_cuts_default=1)
+    calls = []
+    w = window(qtbot, SimpleNamespace(**{**vars(gui_tech), "cfg": cfg}), make_fake(calls))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    n = len(calls)
+    w.width_slider.setValue(7.5)
+    assert not w.cut_buttons[1].isEnabled()
+    qtbot.waitUntil(lambda: w.status_text().startswith("via cuts:"), timeout=3000)
+    assert "needs 2 cuts" in w.status_text() and "[1]" in w.status_text()
+    assert len(calls) == n
+
+
+def test_failed_status_links_log(qtbot, gui_tech):
+    def failing(tech, route, max_tran_ns, cancel=None, progress=None):
+        return dataclasses.replace(canned(route, max_tran_ns, "failed"),
+                                   error_logs=("/tmp/a.log",))
+    w = window(qtbot, gui_tech, failing)
+    qtbot.waitUntil(lambda: "file://" in w.status_text(), timeout=3000)
+    assert "boom" in w.status_text()
+
+
+def test_startup_error_dialog(tmp_path, monkeypatch, capsys, qapp):
+    import longhaul.gui
+    from helpers import config_with_osdi
+    from longhaul.cli import main
+
+    shown = []
+    monkeypatch.setattr(longhaul.gui, "show_startup_error", shown.append)
+    cfg = config_with_osdi(tmp_path, "/nonexistent/x.osdi")
+    assert main(["gui", "--config", str(cfg)]) == 2
+    assert len(shown) == 1 and "nonexistent" in shown[0]
+    assert capsys.readouterr().err.startswith("error:")

@@ -63,6 +63,8 @@ class FloatSlider(QWidget):
         self.valueChanged.emit(value)
 
     def setBounds(self, low: float, high: float) -> None:
+        if not (math.isfinite(low) and math.isfinite(high) and high > low):
+            return
         self._min, self._max = low, high
         old = self._value
         self._value = min(max(old, low), high)
@@ -101,7 +103,7 @@ class FloatSlider(QWidget):
             new_max = float(self._max_box.text())
         except ValueError:
             new_max = math.nan
-        if not new_max > self._min:  # also rejects nan
+        if not (math.isfinite(new_max) and new_max > self._min):
             self._max_box.setText(f"{self._max:g}")
             return
         self.setBounds(self._min, new_max)

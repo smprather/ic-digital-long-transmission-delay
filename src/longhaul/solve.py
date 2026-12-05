@@ -31,6 +31,7 @@ class SolveResult:
     cell_count: int | None
     cell_area_um2: float | None
     error: str | None
+    error_logs: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
         probe = None
@@ -53,6 +54,7 @@ class SolveResult:
             "cell_count": self.cell_count,
             "cell_area_um2": self.cell_area_um2,
             "error": self.error,
+            "error_logs": list(self.error_logs),
             "timestamp": datetime.now(UTC).isoformat(),
         }
 
@@ -74,6 +76,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     done: dict[int, ProbeResult] = {}
     status = "cannot_meet"
     error: str | None = None
+    error_logs: tuple[str, ...] = ()
     chosen: ProbeResult | None = None
 
     first = 1
@@ -86,11 +89,13 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         with ThreadPoolExecutor(len(counts)) as pool:
             futures = [(n, pool.submit(simulate_fn, tech, route, n, cancel)) for n in counts]
         failures: list[str] = []
+        failure_logs: list[tuple[str, ...]] = []
         for n, future in futures:
             try:
                 probe = future.result()
             except SimulationFailed as e:
                 failures.append(str(e))
+                failure_logs.append(tuple(str(x) for x in e.log_paths))
                 continue
             done[n] = probe
             say(f"N={n}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
@@ -99,6 +104,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             break
         if failures:
             status, error = "failed", failures[0]
+            error_logs = failure_logs[0]
             break
         passing = [n for n in counts if done[n].worst_tran_s() <= max_tran_s]
         if passing:
@@ -129,6 +135,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         cached=sum(done[n].cached for n in ordered),
         ngspice_runs=sum(done[n].ngspice_runs for n in ordered),
         seconds=time.monotonic() - start,
-        cell_count=cell_count, cell_area_um2=cell_area, error=error)
+        cell_count=cell_count, cell_area_um2=cell_area, error=error,
+        error_logs=error_logs)
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())
     return result
