@@ -177,8 +177,11 @@ max_stages = 64
 
 # ngspice transient step; written as both tstep and tmax in `.tran`.
 # "auto" sizes it from the fastest stage's estimated transition:
-# clamp(min(input ramp, estimate) / 20, 1 ps, 10 ps), so long routes keep the
-# 10 ps cap and short, fast ones get 1-3 ps. A number is a fixed step in ps.
+# clamp(estimate / 20, 1 ps, 10 ps), so a short, fast route gets 1-3 ps and a
+# long one keeps the 10 ps cap (measured: 2.0 ps at 50 um, 10 ps from 1 mm up).
+# A number is a fixed step in ps. The input ramp is not part of the formula: it
+# is a constant 31 ps for every SG13CMOS5L route, so min(ramp, estimate) would
+# pin every route to 1.55 ps (ledger ruling R3).
 tran_step = "auto"
 
 # Multiplies the auto step, applied after the 1-10 ps clamp so that halving a

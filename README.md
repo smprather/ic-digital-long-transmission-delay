@@ -17,6 +17,8 @@ Magic extraction. Results are cached, so repeated queries are fast.
 - Magic 8.3
 - The IHP Open PDK at `~/pdk`
 - The OSDI files in `~/SG13CMOS5L-custom-cells/tech/osdi`
+- Rust and cargo, only for `[spice] netlist_source = "lpe"` with reduction
+  (see [LPE netlists and RC reduction](#lpe-netlists-and-rc-reduction))
 
 After pulling `~/open-eda-file-tools`, rebuild its compiled extension:
 
@@ -67,28 +69,144 @@ uv run longhaul gui --config configs/sg13cmos5l_slow.toml
 Each change cancels the running solve and starts a new one after a short
 debounce, so dragging a slider does not queue up simulations.
 
+The results area has three tabs:
+
+- **Results**: a grouped panel (timing, repeaters, energy, wire, polarity) whose
+  every value is formatted through the output registry (below). A value that a
+  probe does not carry renders an em dash, and a result belonging to an older
+  route is marked `(stale)`.
+- **Stage transitions**: the per-stage transition bar chart, one series per edge.
+- **End-of-line waveform**: both edges against time in ns, with the VDD/2 and
+  `[measure] delay_target_swing_pct` levels marked and each delay annotated.
+
+**Copy results** puts the panel's text rendering and the full result JSON on the
+clipboard, in that order.
+
+### Output registry
+
+`src/longhaul/outputs.py` defines one vocabulary — name, label, unit, group and
+a function from a `SolveResult` to a value — that the results panel, the CLI
+summary, the JSON and (later) the sweep tool all read. That keeps the three from
+disagreeing about what a number means. Every name is a flat top-level key in
+`longhaul solve --json`, so a script never parses the summary text. The panel-only
+entries (Elmore estimate, wire R/C, worst-transition stage and edge, polarity) are
+marked `plottable = False`.
+
+### Polarity
+
+An inverting cell flips the edge once per stage, so an odd stage count arrives
+inverted at point B. When the smallest passing N is odd, `[polarity] policy`
+chooses a fix:
+
+- `auto` evaluates both fixes and keeps the lower delay;
+- `even` uses the smallest passing even count above the odd one;
+- `restorer` places a restorer cell at point B (it replaces the end load and
+  drives `restore_fanout` copies of itself).
+
+The restorer's own output transition must also meet the max transition; when it
+does not, that fix is discarded and a warning naming `[polarity]` is reported (in
+the status line, the CLI output and the result's `warnings`). The restorer probe
+is an extra probe at the odd N and never drives the N search. When no fix is
+available the result stays `met` with `polarity_fix = "none"` and a warning.
+
+### Energy
+
+Each deck carries two ideal supplies with 0 V sense sources: a **route** rail
+for the drive cell and repeaters (and the restorer), and a **load** rail for the
+end-load cell (or the restorer's fanout). Route energy integrates the route rail
+only, so the load cell's own supply is never counted:
+
+```
+E = VDD * q_route - VDD * (i_init_this + i_init_other) / 2 * (t_settle - t_edge)
+```
+
+`q_route` is the charge the route rail delivers from the input edge to
+`t_settle` (99% of the swing); `i_init` is the mean route-rail current over the
+quiet interval before the edge (the deck's DC operating point), and the leakage
+term subtracts the mean of this deck's initial current and the other edge's,
+because that deck starts in this deck's final state. `ideal_ratio` compares the
+cycle energy to `c_sw * VDD^2`, where `c_sw` counts every input a route cell
+drives. On this hardware a long route measures 1.03–1.10× ideal and a very short
+one is 3–4×, because the driver cell's own switching charge dominates when the
+wire is negligible; see the ledger ruling R7.
+
+### End-of-line waveform
+
+Each deck writes the full end-of-line waveform (`wrdata` with the input and the
+delay-target node), and `probe` keeps the first and last sample of at most 2000
+rows, writing `<edge>_wave.dat` and deleting the full file. A published probe
+directory holds `rise.sp`, `fall.sp`, the logs, the decimated `rise_wave.dat` and
+`fall_wave.dat`, and `result.json`; it never holds a `_wave_full.dat`. A missing
+or unparsable waveform leaves the decimated file absent and adds a warning; it
+does not fail the probe.
+
+### LPE netlists and RC reduction
+
+By default the decks include the schematic library in `[spice] netlists`. With
+`[spice] netlist_source = "lpe"`, longhaul extracts one netlist per cell at
+runtime with Magic from `[spice.lpe] gds` (using `[rc] magicrc`), reorders the
+`.subckt` ports to the schematic order, and caches it under `lpe/`. The PDK ships
+no LPE netlists.
+
+`[spice.lpe.reduce] algorithm` optionally reduces each extracted netlist with the
+vendored reducer before the deck includes it:
+
+- `none` uses the extracted netlist untouched and never needs the binary;
+- `ticer` (`tau`, `max_fill`) and `merge` (`r_threshold`) are the classical
+  reductions;
+- `lump` (the shipped default) collapses each net pair to one resistor and one
+  capacitor and ignores `tau`, `max_fill` and `r_threshold`.
+
+The reducer is a git subtree pinned in `vendor/PINNED.md`. Build it once (it is
+git-ignored) before using any algorithm but `none`:
+
+```
+cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
+```
+
+A missing or non-executable binary raises a `ConfigError` naming
+`spice.lpe.reduce.binary` and the build command; a failed reduction carries the
+reducer's stderr. Reduced netlists are cached under `lpe_reduced/`, keyed on the
+source content, the settings and the sha256 of the binary.
+
+### Transient step
+
+`[solve] tran_step` is either `"auto"` or a fixed step in ps. `"auto"` sizes the
+step from the fastest stage's estimated transition as
+`clamp(estimate / 20, 1 ps, 10 ps)`, so a short, fast route gets 1–3 ps and a long
+one keeps the 10 ps cap. `[solve] tran_step_scale` multiplies the result after
+the clamp; only the convergence tests change it.
+
 ## Cache
 
 Simulation results live in `$XDG_CACHE_HOME/longhaul/`, or
 `~/.cache/longhaul/` when that is unset, empty or relative. It holds:
 
 - `probes.jsonl`: one line per newly simulated probe (route, settings, N,
-  delays, transitions)
-- `solves.jsonl`: one line per solve request, including cancelled and failed
-  ones (route, limit, status, settings, and the key of every probe used and
-  whether it came from cache). A route rejected as invalid is not recorded.
+  delays, transitions, energy)
+- `solves.jsonl`: one line per solve that returns, including cancelled and
+  failed ones (route, limit, status, settings, and the key of every probe used
+  and whether it came from cache). A route rejected as invalid, or a solve that
+  **raises** before returning (for example a Magic timeout during the warm-up),
+  is not recorded.
 - `probes/<key>/`: the run directory of each probe, with `probes/failed/` for
   rejected runs and unreadable entries
 - `magic/<key>.json`: extracted wire capacitances
+- `lpe/<key>.spice`: LPE cell netlists extracted by Magic, one per cell
+- `lpe_reduced/<key>.spice`: the same netlists after RC reduction
 
 The settings recorded with each probe and solve are the config-only inputs,
 one digest of the input files, the tool identities and the config path.
 
 A probe's cache key hashes:
 
-- the route and N;
+- the route and N, and the end structure (open, end load or restorer), because
+  each writes a different deck;
 - the rise and fall decks as generated, with the stop time left out, which
-  covers the config-only settings and the extracted wire capacitance;
+  covers the config-only settings, the extracted wire capacitance, the sense
+  sources, the measurements, the waveform line and the auto transient step;
+- **the content of every netlist the deck includes**, so an LPE or reduced
+  netlist that changes invalidates the probe that used it;
 - the content of the Liberty, LEF, netlist, OSDI and Magic tech files, and of
   the model libraries with everything they include;
 - the ngspice build with its spinit and `~/.spiceinit`, the Magic build, and
@@ -105,7 +223,11 @@ uv run pytest                 # includes slow tests (ngspice, Magic, the PDK)
 ```
 
 The slow convergence tests check that results do not change by more than 0.5%
-when the pi-segment length or the transient time step is refined.
+when the pi-segment length or the transient time step is refined, at a long
+point (`buf_4`, 3000 um) and a short one (`inv_4`, 50 um). `tests/test_energy.py`
+checks the energy sanity bounds on real ngspice: positive energies that add up,
+the ideal ratio on a short and a long route, the leakage magnitude, and that
+`t_settle` is after each delay.
 
 ## Known limitations
 
@@ -119,3 +241,6 @@ when the pi-segment length or the transient time step is refined.
   and transitions are finite and the transitions positive.
 - Wire capacitance comes from Magic extraction of a three-wire test structure,
   so it models a wire with neighbours on both sides, not an isolated one.
+- The LPE flow needs a built reducer binary (`[spice.lpe.reduce] algorithm`
+  other than `none`). A fresh clone has no `target/`; build the subtree once, as
+  shown above, before `netlist_source = "lpe"` will solve.
