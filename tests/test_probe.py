@@ -11,7 +11,7 @@ from helpers import fake_tech, route
 from longhaul import probe
 from longhaul.cache import probe_key, run_settings
 from longhaul.errors import Cancelled, SimulationFailed
-from longhaul.model import default_route
+from longhaul.model import default_route, end_spec
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.probe import ProbeResult, simulate
 
@@ -21,16 +21,25 @@ def _values(deck):
     vals = {"delay": base}
     for k in range(1, deck.n_stages + 1):
         vals[f"tr_{k}"] = base * k * deck.derate
+    # The energy measurements the deck now requires. rise and fall differ so a
+    # test can tell the two decks' i_init apart.
+    vals["t_settle"] = 4e-10 if deck.edge == "rise" else 4.2e-10
+    vals["q_route"] = 2e-13 if deck.edge == "rise" else 1.8e-13
+    vals["i_init"] = 1e-6 if deck.edge == "rise" else 3e-6
     return vals
 
 
-def good_runner(calls=None):
+def good_runner(calls=None, waves=True):
     def run(make_deck, workdir, cancel, retries=3):
         deck = make_deck(None)
         if calls is not None:
             calls.append(deck.edge)
         (workdir / f"{deck.edge}.sp").write_text(deck.text)
         (workdir / f"{deck.edge}.log").write_text("ok")
+        if waves:
+            rows = ["time v(in) v(x)"]
+            rows += [f"{i * 1e-12:.6e} 0.0 {i * 1e-3:.6e}" for i in range(5000)]
+            (workdir / f"{deck.edge}_wave_full.dat").write_text("\n".join(rows) + "\n")
         return deck, RunOutput(_values(deck), "ok", 0.1, runs=1)
     return run
 
@@ -203,3 +212,125 @@ def test_probe_runs_both_edges_and_caches(tech):
     assert (p.run_dir / "rise.sp").exists() and (p.run_dir / "fall.sp").exists()
     again = simulate(tech, r, 2)
     assert again.cached and again.delay_rise_s == p.delay_rise_s
+
+
+# --- Task 10: energy assembly, decimation and the end structure ----------------
+
+
+def exact(value):
+    """pytest.approx with no absolute floor: the default abs=1e-12 would swamp
+    femtojoule and picosecond values."""
+    return pytest.approx(value, rel=1e-9, abs=0.0)
+
+
+def test_energy_uses_this_decks_charge_and_the_mean_leakage(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    p = simulate(tech, route(pdk), 1)
+    vdd = pdk.pvt.voltage
+    # rise: q=2e-13, t_settle=4e-10, i_init=1e-6; fall: 1.8e-13, 4.2e-10, 3e-6.
+    rise = vdd * 2e-13 - vdd * (1e-6 + 3e-6) / 2 * (4e-10 - 100e-12)
+    fall = vdd * 1.8e-13 - vdd * (3e-6 + 1e-6) / 2 * (4.2e-10 - 100e-12)
+    assert p.energy_rise_j == exact(rise)
+    assert p.energy_fall_j == exact(fall)
+    assert p.i_init_rise_a == 1e-6 and p.i_init_fall_a == 3e-6
+    assert p.t_settle_rise_s == 4e-10 and p.t_settle_fall_s == 4.2e-10
+    assert p.end_kind == "end_load" and p.end_cell == "sg13cmos5l_buf_4"
+    assert p.tran_step_ps is not None
+
+
+def test_a_settle_time_before_the_edge_fails_the_probe(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+
+    def bad(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        values = _values(deck)
+        values["t_settle"] = 5e-11  # before the 100 ps edge
+        return deck, RunOutput(values, "ok", 0.1, runs=1)
+
+    monkeypatch.setattr(probe, "run_with_retry", bad)
+    with pytest.raises(SimulationFailed, match="t_settle"):
+        simulate(tech, route(pdk), 1)
+    assert list((tmp_path / "probes" / "failed").iterdir())
+
+
+def test_a_non_positive_charge_fails_the_probe(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+
+    def bad(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        values = _values(deck)
+        values["q_route"] = 0.0
+        return deck, RunOutput(values, "ok", 0.1, runs=1)
+
+    monkeypatch.setattr(probe, "run_with_retry", bad)
+    with pytest.raises(SimulationFailed, match="q_route"):
+        simulate(tech, route(pdk), 1)
+
+
+def test_waveforms_are_decimated_and_the_full_file_removed(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    p = simulate(tech, route(pdk), 1)
+    for edge in ("rise", "fall"):
+        rows = [line for line in (p.run_dir / f"{edge}_wave.dat").read_text().splitlines()
+                if len(line.split()) == 3]
+        assert len(rows) == probe.MAX_WAVE_POINTS
+        assert not (p.run_dir / f"{edge}_wave_full.dat").exists()
+    # The first and last samples survive the decimation.
+    first = [float(x) for x in rows[0].split()]
+    assert first[0] == 0.0
+
+
+def test_short_waveforms_are_kept_whole(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+
+    def short(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        rows = ["time v(in) v(x)"] + [f"{i:.6e} 0.0 0.0" for i in range(3)]
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("\n".join(rows) + "\n")
+        return deck, RunOutput(_values(deck), "ok", 0.1, runs=1)
+
+    monkeypatch.setattr(probe, "run_with_retry", short)
+    p = simulate(tech, route(pdk), 1)
+    rows = [line for line in (p.run_dir / "rise_wave.dat").read_text().splitlines()
+            if len(line.split()) == 3]
+    assert len(rows) == 3
+
+
+def test_a_missing_waveform_is_not_a_failure(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe, "run_with_retry", good_runner(waves=False))
+    p = simulate(tech, route(pdk), 1)
+    assert not p.cached
+    assert not (p.run_dir / "rise_wave.dat").exists()
+    assert not (p.run_dir / "rise_wave_full.dat").exists()
+
+
+def test_restorer_probe_keeps_its_end_structure(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    r = route(pdk, family="inv")
+    end = end_spec(pdk.cfg, pdk.catalog, r, "restorer")
+    p = simulate(tech, r, 3, end=end)
+    assert (p.end_kind, p.end_cell, p.end_fanout) == ("restorer", "sg13cmos5l_inv_2", 3)
+    assert p.worst_tran_s() > 0
+
+
+@pytest.mark.slow
+def test_probe_publishes_energy_and_decimated_waveforms(tech):
+    r = replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=2000.0)
+    p = simulate(tech, r, 2)
+    assert p.energy_rise_j > 0 and p.energy_fall_j > 0
+    assert p.t_settle_rise_s > 100e-12 and p.tran_step_ps is not None
+    for edge in ("rise", "fall"):
+        assert (p.run_dir / f"{edge}_wave.dat").exists()
+        assert not (p.run_dir / f"{edge}_wave_full.dat").exists()
+        rows = [line for line in (p.run_dir / f"{edge}_wave.dat").read_text().splitlines()
+                if len(line.split()) == 3]
+        assert 2 <= len(rows) <= probe.MAX_WAVE_POINTS
+    again = simulate(tech, r, 2)
+    assert again.cached and again.energy_rise_j == p.energy_rise_j

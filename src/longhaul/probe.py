@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import math
 import os
 import shutil
 import time
@@ -13,11 +14,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from longhaul.cache import append_jsonl, probe_key, publish_atomic, run_settings
-from longhaul.deck import build_deck
+from longhaul.deck import QUIET_S, build_deck
 from longhaul.errors import Cancelled, SimulationFailed
-from longhaul.model import EndSpec, RouteInputs
+from longhaul.model import EndSpec, RouteInputs, end_spec
 from longhaul.ngspice import CancelToken, run_with_retry
 from longhaul.tech import Tech
+
+# The GUI and any later consumer read at most this many waveform samples.
+MAX_WAVE_POINTS = 2000
 
 
 @dataclass(frozen=True)
@@ -96,6 +100,57 @@ def _move_to_failed(src: Path, probes: Path, name: str) -> Path:
     return dest
 
 
+def _failed(edge: str, message: str, staging: Path, probes: Path,
+            key: str) -> SimulationFailed:
+    """Move a bad staging directory aside and build the error that names the edge."""
+    failed = _move_to_failed(staging, probes, key)
+    return SimulationFailed(f"{edge}-input deck: {message}", sorted(failed.glob("*.log")))
+
+
+def _wave_rows(path: Path) -> list[tuple[float, str, str]] | None:
+    """The numeric samples of a `wrdata` file, or None when it is missing/unusable.
+
+    `wr_vecnames` writes a header line per vector, so rows that do not parse as
+    three numbers are skipped.
+    """
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    rows = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            rows.append((float(parts[0]), parts[1], parts[2]))
+        except ValueError:
+            continue
+    return rows or None
+
+
+def _decimate_waveforms(staging: Path) -> None:
+    """Replace each full waveform with at most MAX_WAVE_POINTS samples.
+
+    The deck writes undecimated data so the measurements are untouched; the
+    published directory carries only the decimated copy, keeping the first and
+    last sample. A missing or unusable file leaves the decimated one absent.
+    """
+    for edge in ("rise", "fall"):
+        full = staging / f"{edge}_wave_full.dat"
+        rows = _wave_rows(full)
+        if rows is None:
+            full.unlink(missing_ok=True)
+            continue
+        if len(rows) > MAX_WAVE_POINTS:
+            step = (len(rows) - 1) / (MAX_WAVE_POINTS - 1)
+            rows = [rows[round(i * step)] for i in range(MAX_WAVE_POINTS)]
+        head = [line for line in full.read_text().splitlines() if len(line.split()) != 3]
+        body = [f"{t:.6e} {a} {b}" for t, a, b in rows]
+        (staging / f"{edge}_wave.dat").write_text("\n".join(head + body) + "\n")
+        full.unlink()
+
+
 def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              cancel: CancelToken | None = None,
              end: EndSpec | None = None,
@@ -147,12 +202,47 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     def trans(deck, out):
         return tuple(out.values[f"tr_{k}"] / deck.derate for k in range(1, n_stages + 1))
 
+    if end is None:
+        resolved_end = end_spec(tech.cfg, tech.catalog, route)
+    else:
+        resolved_end = end
+    vdd = tech.pvt.voltage
+    edge_energy = {}
+    for edge, (deck, out) in (("rise", (rise_deck, rise)), ("fall", (fall_deck, fall))):
+        settle = out.values["t_settle"]
+        charge = out.values["q_route"]
+        i_init = out.values["i_init"]
+        if not settle > QUIET_S:
+            raise _failed(edge, f"t_settle {settle:.3g} s is not after the input edge", staging,
+                          probes, key)
+        if not charge > 0:
+            raise _failed(edge, f"q_route {charge:.3g} C is not positive", staging, probes, key)
+        if not math.isfinite(i_init):
+            raise _failed(edge, f"i_init {i_init!r} is not finite", staging, probes, key)
+        edge_energy[edge] = (settle, charge, i_init)
+
+    def energy(edge: str) -> float:
+        # Leakage subtraction the way cell characterization does it: subtract the
+        # mean of this deck's initial current and the other deck's, over the
+        # integration window. The other deck starts in this deck's final state.
+        settle, charge, i_init = edge_energy[edge]
+        other = edge_energy["fall" if edge == "rise" else "rise"][2]
+        return vdd * charge - vdd * (i_init + other) / 2.0 * (settle - QUIET_S)
+
+    _decimate_waveforms(staging)
     result = ProbeResult(
         key=key, n_stages=n_stages, stage_length_um=route.length_um / n_stages,
         delay_rise_s=rise.values["delay"], delay_fall_s=fall.values["delay"],
         tran_rise_s=trans(rise_deck, rise), tran_fall_s=trans(fall_deck, fall),
         run_dir=final, seconds=time.monotonic() - start,
-        ngspice_runs=rise.runs + fall.runs, cached=False)
+        ngspice_runs=rise.runs + fall.runs, cached=False,
+        end_kind=resolved_end.kind,
+        end_cell=resolved_end.cell.name if resolved_end.cell is not None else None,
+        end_fanout=resolved_end.fanout,
+        energy_rise_j=energy("rise"), energy_fall_j=energy("fall"),
+        i_init_rise_a=edge_energy["rise"][2], i_init_fall_a=edge_energy["fall"][2],
+        t_settle_rise_s=edge_energy["rise"][0], t_settle_fall_s=edge_energy["fall"][0],
+        tran_step_ps=rise_deck.tran_step_ps)
     record = {**result.to_json(), "route": dataclasses.asdict(route),
               "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
     _write_synced(staging / "result.json", json.dumps(record, indent=2, sort_keys=True))
