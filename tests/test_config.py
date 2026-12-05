@@ -35,3 +35,21 @@ def test_wrong_type_names_it(tmp_path):
     bad.write_text(text)
     with pytest.raises(ConfigError, match=r"solve\.max_stages"):
         load_config(bad)
+
+
+@pytest.mark.parametrize("line,value,key", [
+    ("max_stages = 64", "0", r"solve\.max_stages"),
+    ("max_pi_segment_um = 50.0", "0.0", r"path\.max_pi_segment_um"),
+    ("max_pi_segment_um = 50.0", "-5.0", r"path\.max_pi_segment_um"),
+    ("max_pi_segment_um = 50.0", "nan", r"path\.max_pi_segment_um"),
+    ("max_pi_segment_um = 50.0", "inf", r"path\.max_pi_segment_um"),
+    ("tran_step_ps = 10.0", "0.0", r"solve\.tran_step_ps"),
+    ("tran_step_ps = 10.0", "inf", r"solve\.tran_step_ps"),
+])
+def test_out_of_range_value_names_key(tmp_path, line, value, key):
+    text = CONFIG.read_text()
+    assert line in text
+    bad = tmp_path / "bad.toml"
+    bad.write_text(text.replace(line, f"{line.split(' = ')[0]} = {value}"))
+    with pytest.raises(ConfigError, match=key):
+        load_config(bad)

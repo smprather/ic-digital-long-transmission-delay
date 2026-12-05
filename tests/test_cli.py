@@ -24,6 +24,13 @@ def test_bad_set_value_exits_2(capsys):
     assert main(["solve", "--config", str(CONFIG), "--set", "end_load=maybe"]) == 2
 
 
+@pytest.mark.parametrize("value", ["0", "-0.5", "nan", "inf"])
+def test_bad_max_tran_exits_2_before_loading_tools(capsys, monkeypatch, value):
+    monkeypatch.setenv("PATH", "/nonexistent")
+    assert main(["solve", "--config", str(CONFIG), "--max-tran-ns", value]) == 2
+    assert "--max-tran-ns" in capsys.readouterr().err
+
+
 @pytest.mark.slow
 def test_bad_route_value_exits_2(capsys):
     assert main(["solve", "--config", str(CONFIG), "--set", "length_um=-5"]) == 2
