@@ -123,6 +123,9 @@ def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
         ax.set_xticks(range(len(plan.x_values)), [str(v) for v in plan.x_values])
     if output.kind == "integer":
         ax.yaxis.set_major_locator(MaxNLocator(integer=True))
+        scaled = [v * factor for v in _all_values(plan, points, name)]
+        if scaled:  # whole-number limits, so a flat or narrow plot still has whole ticks
+            ax.set_ylim(math.floor(min(scaled)) - 1, math.ceil(max(scaled)) + 1)
     ax.set_title(output.label, color=INK[dark])
     ax.set_xlabel(x_axis_label(plan.x_param), color=INK[dark])
     ax.set_ylabel(unit, color=INK[dark])

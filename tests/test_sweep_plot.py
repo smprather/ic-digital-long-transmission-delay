@@ -94,3 +94,70 @@ def test_write_html_has_every_plot_and_curve(pdk, tmp_path):
     text = write_html(tmp_path / "index.html", plan, points, ["delay_worst_s", "n_stages"]).read_text()
     for label in ("Worst delay", "Stages", "drive=1", "drive=4", "legendgroup"):
         assert label in text
+
+
+def drawn_ax(plan, points, name, dark=False):
+    fig, ax = fig_ax()
+    draw(ax, plan, points, name, dark)
+    fig.canvas.draw()
+    return ax
+
+
+def stage_points(pdk, counts):
+    from helpers import canned_result
+    from longhaul.sweep import PointResult
+
+    plan, points = line_plan(pdk, ["met"] * len(counts))
+    return plan, [PointResult(p.route, p.point, canned_result(p.route, 0.5, n_stages=n))
+                  for p, n in zip(points, counts)]
+
+
+@pytest.mark.parametrize("counts", [[3, 3, 3], [1, 30, 60]])
+def test_integer_outputs_have_whole_number_ticks(pdk, counts):
+    plan, points = stage_points(pdk, counts)
+    ax = drawn_ax(plan, points, "n_stages")
+    ticks = ax.get_yticks()
+    assert len(ticks) >= 2 and all(float(t).is_integer() for t in ticks)
+    lo, hi = ax.get_ylim()
+    assert lo <= min(counts) and hi >= max(counts) and len(ticks) <= 12
+
+
+def test_failed_and_cannot_meet_sit_on_the_axis_bottom_without_moving_the_limits(pdk):
+    plan, points = line_plan(pdk, ["met", "failed", "cannot_meet"])
+    ax = drawn_ax(plan, points, "delay_worst_s")
+    lo, hi = ax.get_ylim()
+    assert lo > 0  # the markers at y = 0 of the axes did not drag the data limits to 0
+    bottom = ax.transAxes.transform((0, 0))[1]
+    for gid in ("failed", "cannot_meet"):
+        line = by_gid(ax, gid)[0]
+        assert line.get_clip_on() is False
+        assert line.get_transform().transform((1.0, 0.0))[1] == pytest.approx(bottom, abs=1e-6)
+        assert line.get_transform().transform((1.0, 0.0))[0] == pytest.approx(
+            ax.transData.transform((1.0, 0.0))[0], abs=1e-6)
+
+
+def test_a_curve_without_points_keeps_its_colour_slot(pdk):
+    from helpers import _plan_points
+
+    plan, _ = two_curve_plan(pdk)
+    points = _plan_points(plan, lambda i: "failed" if i < 3 else "met")  # curve 0 has no values
+    ax = drawn_ax(plan, points, "delay_worst_s")
+    assert by_gid(ax, "curve:0") == []
+    assert by_gid(ax, "curve:1")[0].get_color() == PALETTE_LIGHT[1]
+
+
+def test_html_with_no_data_still_writes(pdk, tmp_path):
+    plan, points = line_plan(pdk, ["cannot_meet"] * 3)
+    text = write_html(tmp_path / "x.html", plan, points, ["delay_worst_s"]).read_text()
+    assert "Worst delay" in text
+
+
+def test_dark_mode_uses_the_dark_palette_and_surface(pdk):
+    from longhaul.sweep_plot import SURFACE
+
+    plan, points = line_plan(pdk, ["met", "failed", "met"])
+    ax = drawn_ax(plan, points, "delay_worst_s", dark=True)
+    assert by_gid(ax, "curve:0")[0].get_color() == PALETTE_DARK[0]
+    assert ax.get_facecolor()[:3] == pytest.approx(
+        tuple(int(SURFACE[True][i:i + 2], 16) / 255 for i in (1, 3, 5)), abs=1e-3)
+    assert by_gid(ax, "failed")[0].get_color() == FAILED_COLOR
