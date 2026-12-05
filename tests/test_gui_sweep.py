@@ -1,9 +1,11 @@
 """The Sweep tab: building, planning, saving and loading a sweep."""
 
 import pytest
+from PyQt6.QtCore import Qt
 
 from helpers import canned_result, fake_sweep_solve, fake_tech
 from longhaul.gui.main_window import MainWindow
+from longhaul.sweep_spec import Axis
 
 
 def fake_solve(tech, route, max_tran_ns, cancel=None, progress=None):
@@ -120,3 +122,108 @@ def test_a_swept_parameter_is_not_also_fixed(win):
     assert not {"length_um", "drive", "layer", "ground_plane", "over_layer"} & set(fixed)
     tab.plan_button.click()
     assert "routes" in tab.preview_label.text()
+
+
+def _load_via_dialog(tab, monkeypatch, path):
+    from longhaul.gui import sweep_tab
+
+    monkeypatch.setattr(sweep_tab.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(path), "")))
+    tab.load_button.click()
+
+
+def test_round_trip_of_every_control_with_a_varying_layer(win, tmp_path):
+    from dataclasses import replace
+
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    tab.x_combo.setCurrentText("width_factor")
+    tab.x_from.setText("1.0")
+    tab.x_to.setText("2.0")
+    tab.group_rows[0].param.setCurrentText("layer")
+    tab.group_rows[1].param.setCurrentText("cap_multiplier")
+    tab.group_rows[1].start.setText("1.0")
+    tab.group_rows[1].stop.setText("1.2")
+    tab.group_rows[1].count.setValue(3)
+    tab.max_points.setValue(77)
+    tab.plane_combo.setCurrentText("fox")
+    tab.over_combo.setCurrentText("none")
+    tab.outputs_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+    tab.set_fixed({"drive": 2, "supply_pin_ohms": 123.5, "end_load": True})
+    saved = tab.spec()
+    assert saved.plane == "fox" and saved.over == "none" and saved.fixed["drive"] == 2
+    tab.save_to(tmp_path / "s.toml")
+    tab.set_spec(replace(
+        saved, max_points=5, plane="one_below", over="top", fixed={"drive": 4},
+        x=Axis("length_um"), group_by=(), outputs=saved.outputs[:1]))
+    tab.load_from(tmp_path / "s.toml")
+    assert tab.spec() == saved
+
+
+def test_a_file_with_an_unknown_key_leaves_the_tab_unchanged(win, tmp_path, monkeypatch):
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    configure(tab)
+    before = tab.spec()
+    bad = tmp_path / "bad.toml"
+    bad.write_text(tab_text(tab).replace("[sweep]\n", "[sweep]\nbogus = 1\n"))
+    _load_via_dialog(tab, monkeypatch, bad)
+    assert "bogus" in tab.preview_label.text()
+    assert tab.spec() == before
+
+
+def tab_text(tab):
+    from longhaul.sweep_spec import dump_sweep
+
+    return dump_sweep(tab.spec())
+
+
+def test_a_file_with_a_bad_plane_leaves_the_tab_unchanged(win, tmp_path, monkeypatch):
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    configure(tab)
+    before = tab.spec()
+    other = tmp_path / "other.toml"
+    other.write_text(tab_text(tab).replace('param = "length_um"', 'param = "width_factor"')
+                     .replace('plane = "one_below"', 'plane = "nowhere"')
+                     .replace("max_points = 6", "max_points = 9"))
+    _load_via_dialog(tab, monkeypatch, other)
+    assert "plane" in tab.preview_label.text()
+    assert tab.spec() == before and tab.x_combo.currentText() == "length_um"
+
+
+def test_a_run_file_with_provenance_loads(win, tmp_path):
+    from dataclasses import replace
+
+    from longhaul.sweep_spec import Provenance, dump_sweep
+
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    configure(tab)
+    spec = tab.spec()
+    prov = Provenance("cfg.toml", "1.0", "id1", {"a": "b"}, (1000.0,), ("all points",), ())
+    path = tmp_path / "sweep.toml"
+    path.write_text(dump_sweep(replace(spec, provenance=prov)))
+    tab.max_points.setValue(99)
+    tab.load_from(path)
+    assert tab.spec() == spec
+
+
+def test_an_empty_row_for_the_swept_parameter_still_plans(win):
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    configure(tab)
+    tab.fixed_table.item(tab._fixed_row["length_um"], 1).setText("")
+    tab.fixed_table.item(tab._fixed_row["drive"], 1).setText("")
+    tab.plan_button.click()
+    assert "6 routes" in tab.preview_label.text()
+
+
+def test_loading_keeps_the_fixed_row_of_a_swept_parameter(win, tmp_path):
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    configure(tab)
+    tab.save_to(tmp_path / "s.toml")
+    tab.set_fixed({"length_um": 4321.0})
+    tab.load_from(tmp_path / "s.toml")
+    assert tab.fixed_values()["length_um"] == 4321.0

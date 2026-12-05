@@ -276,6 +276,9 @@ class SweepTab(QWidget):
         self._x.set_param(name)
         self._refresh_rules()
 
+    def _group_count_max(self, i: int) -> int:
+        return self.group_rows[i].count.maximum()
+
     def _swept(self) -> list[str]:
         return [self.x_combo.currentText(),
                 *(g.chosen() for g in self.group_rows if g.chosen())]
@@ -286,12 +289,18 @@ class SweepTab(QWidget):
     # -- fixed values -------------------------------------------------------------
 
     def fixed_values(self) -> dict:
+        return self._fixed(PARAMS)
+
+    def _fixed(self, names) -> dict:
         out = {}
-        for name, r in self._fixed_row.items():
+        for name in names:
+            r = self._fixed_row[name]
             out[name] = value_from_text(name, self.fixed_table.item(r, 1).text(), name)
         return out
 
     def set_fixed(self, values: dict) -> None:
+        # The table is the user's working state: names absent from `values` (for example
+        # the parameters a loaded sweep varies) keep their current text.
         for name, value in values.items():
             self.fixed_table.item(self._fixed_row[name], 1).setText(_text(value))
 
@@ -315,10 +324,10 @@ class SweepTab(QWidget):
             if axis is not None:
                 groups.append(axis)
         swept = {x_param, *(a.param for a in groups)}
-        fixed = self.fixed_values()
         # A swept parameter has no fixed value, and a varying layer sets its own planes.
+        # Their rows are not read, so an empty or bad row there cannot block planning.
         drop = swept | ({"ground_plane", "over_layer"} if "layer" in swept else set())
-        fixed = {k: v for k, v in fixed.items() if k not in drop}
+        fixed = self._fixed([k for k in PARAMS if k not in drop])
         chosen = tuple(
             self.outputs_list.item(i).data(Qt.ItemDataRole.UserRole)
             for i in range(self.outputs_list.count())
@@ -331,6 +340,18 @@ class SweepTab(QWidget):
             over=self.over_combo.currentText(), outputs=chosen, fixed=fixed)
 
     def set_spec(self, spec: SweepSpec) -> None:
+        # Check everything first: a failure must leave the controls as they were.
+        for combo, value, key in ((self.plane_combo, spec.plane, "plane"),
+                                  (self.over_combo, spec.over, "over")):
+            if combo.findText(value) < 0:
+                raise PlanError(f"sweep.{key}: {value!r} is not one of "
+                                f"{', '.join(combo.itemText(i) for i in range(combo.count()))}")
+        if spec.max_points > self.max_points.maximum():
+            raise PlanError(f"sweep.max_points: at most {self.max_points.maximum()}")
+        for i, axis in enumerate(spec.group_by):
+            if axis.count is not None and axis.count > self._group_count_max(i):
+                raise PlanError(f"sweep.group_by[{i}].count: at most "
+                                f"{self._group_count_max(i)}")
         self._name = spec.name
         self.x_combo.setCurrentText(spec.x.param)
         self._x.set_param(spec.x.param)
@@ -338,12 +359,8 @@ class SweepTab(QWidget):
         for i, row in enumerate(self.group_rows):
             row.set_axis(spec.group_by[i] if i < len(spec.group_by) else None)
         self.max_points.setValue(spec.max_points)
-        for combo, value, key in ((self.plane_combo, spec.plane, "plane"),
-                                  (self.over_combo, spec.over, "over")):
-            if combo.findText(value) < 0:
-                raise PlanError(f"sweep.{key}: {value!r} is not one of "
-                                f"{', '.join(combo.itemText(i) for i in range(combo.count()))}")
-            combo.setCurrentText(value)
+        self.plane_combo.setCurrentText(spec.plane)
+        self.over_combo.setCurrentText(spec.over)
         wanted = set(spec.outputs)
         for i in range(self.outputs_list.count()):
             item = self.outputs_list.item(i)
