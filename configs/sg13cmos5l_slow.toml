@@ -257,7 +257,9 @@ gds = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/gds/sg13cmo
 # Reduction of the extracted netlists with the vendored reducer
 # (vendor/spice-subckt-rc-reduce, built with cargo). `tau` and `max_fill` apply
 # to "ticer", `r_threshold` to "merge"; "lump" ignores all three. "none" skips
-# reduction and never needs the binary.
+# reduction and never needs the binary. On standard cells only "lump" changes
+# the netlist at these settings: every node of a cell extraction is a port or a
+# device terminal, which TICER keeps, and merge is off at r_threshold = 0.
 [spice.lpe.reduce]
 algorithm = "lump"
 tau = 1e-14

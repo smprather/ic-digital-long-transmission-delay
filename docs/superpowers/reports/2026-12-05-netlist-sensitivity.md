@@ -1,17 +1,23 @@
 # Netlist sensitivity study
 
-> Run 2026-12-05 on branch `design/long-haul-delay`. 90 solves on real ngspice 46
-> and Magic 8.3, shipped config, `tran_step = "auto"`, max transition 0.5 ns.
-> The wire capacitance uses the fake Magic cap (500 aF/um) the earlier sessions
-> used, not the PDK extraction, so treat absolute values as indicative and the
-> *ratios* as the result. Raw data: `study.csv` next to this report.
+> Run 2026-12-05 on branch `design/long-haul-delay` with ngspice 46 and Magic 8.3,
+> `tran_step = "auto"`. Raw data: `2026-12-05-netlist-sensitivity.csv` beside this
+> report. Regenerated from the same 90 points with `scripts/netlist_study.py`.
 
 Max transition 0.5 ns, shipped config, real ngspice and Magic.
+The wire capacitance is Magic's extraction of the default wire, as in any
+solve. Treat the *ratios* as the result: absolute delays are only as good
+as the cell netlists, which is the question below.
 90 points: 5 netlist sources x 3 lengths x 2 families x 3 drives.
+
+10 of 90 points did not meet the limit at any stage count. By route, across the netlist sources:
+10000 um buf drive 1 (cannot_meet); 10000 um inv drive 1 (cannot_meet). They show as `-` and are left out of every spread, so a
+length's spread rests on the family and drive pairs that met.
 
 Each cell's result is the smallest passing stage count at that limit. The
 schematic variant is the shipped netlist; the four `lpe+*` variants are the
-same extraction under different reductions. The per-point `spread` is the
+same extraction under different reductions, at the shipped `tau`,
+`max_fill` and `r_threshold`. The per-point `spread` is the
 largest-to-smallest ratio across all five variants; the reduction question
 is answered separately below, comparing only the LPE variants.
 
@@ -183,6 +189,12 @@ among the four LPE variants (none, ticer, merge, lump); it answers the
 user's hunch. **Source spread** also includes the schematic netlist; it
 answers whether the LPE extraction itself changes the result.
 
+`lpe+ticer` and `lpe+merge` reproduce `lpe+none` exactly at every point: at the shipped
+settings they left the netlists unchanged. In a standard-cell extraction
+every node is a port or a device terminal, so TICER has nothing it may
+eliminate, and merge is off at `r_threshold = 0`. The reduction
+comparison is therefore `lpe+none` against `lpe+lump`, the two extremes.
+
 | Metric at length | Reduction spread | Source spread |
 |---|---|---|
 | Worst delay at 50 um | 1.0151x | 1.3133x |
@@ -190,20 +202,22 @@ answers whether the LPE extraction itself changes the result.
 | Worst delay at 10 mm | 1.0078x | 1.1119x |
 | Stages at 10 mm | 1.0000x | 1.0769x |
 
-Reduction barely moves long-route results: among the LPE variants the worst delay varies by 1.0078x and the stage count does not change at all at 10 mm. The user's hunch holds, so **lump** is the right RSM default among the LPE options: it is the cheapest netlist that reproduces the other reductions' answer.
+Reduction barely moves long-route results: among the LPE variants the worst delay varies by 1.0078x and the stage count does not change at all at 10 mm. The user's hunch holds, so **lump** is the right RSM default among the LPE options: it is the cheapest netlist and it reproduces the unreduced extraction's answer.
 
-**The LPE extraction does not reproduce the schematic netlist**: across the two, the worst delay differs by up to 1.1119x and the stage count by 1.0769x at 10 mm. This is a modelling choice, not a reduction effect: it is large enough that the RSM must pin whichever netlist matches measured silicon, and it should be verified against a real PDK extraction before either is trusted as the default.
+**The LPE extraction does not reproduce the schematic netlist**: across the two, the worst delay differs by up to 1.1119x and the stage count by 1.0769x at 10 mm. This is a modelling choice, not a reduction effect: it is large enough that the RSM must pin whichever netlist matches measured silicon, and neither should be trusted as the default until one has been checked against it.
 
 ## Recommendation
 
-Among the LPE options, `lump` is the RSM default: it matches the other
-reductions to well under a percent and is the cheapest. It would be wrong
-if a re-run with a real (not fake) wire cap shows reduction moving the
-10 mm worst delay by more than ~2%, or the stage count at all.
+Among the LPE options, `lump` is the RSM default: it matches the unreduced
+extraction to within 1.5% on worst delay at every
+length and is the smallest netlist. It would be wrong if a wider matrix
+(other layers, widths or limits) showed reduction moving the 10 mm worst
+delay by more than ~2%, or the stage count at all.
 
 **The larger question is schematic vs LPE, not reduction.** The two
-netlists differ here by more than 10% at 10 mm and by a whole stage for
-the inverter. Neither is the default until one matches silicon: the shipped
-`schematic` stays, and the choice is left to the user with these numbers.
+netlists differ here by 11.2% on worst delay at 10 mm
+and by 1.0769x on stage count. Neither is the default until one
+matches silicon: the shipped `schematic` stays, and the choice is left to
+the user with these numbers.
 
 No shipped default is changed by this study.

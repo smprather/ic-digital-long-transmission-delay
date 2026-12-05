@@ -192,12 +192,30 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
         "# Netlist sensitivity study",
         "",
         f"Max transition {max_tran_ns:g} ns, shipped config, real ngspice and Magic.",
+        "The wire capacitance is Magic's extraction of the default wire, as in any",
+        "solve. Treat the *ratios* as the result: absolute delays are only as good",
+        "as the cell netlists, which is the question below.",
         f"{len(rows)} points: {len(VARIANTS)} netlist sources x "
         f"{len(LENGTHS_UM)} lengths x {len(FAMILIES)} families x {len(DRIVES)} drives.",
         "",
+    ]
+    not_met = sorted({(r["length_um"], r["family"], r["drive"], r["status"])
+                      for r in rows if r.get("status") != "met"})
+    if not_met:
+        listed = "; ".join(f"{length:g} um {family} drive {drive} ({status})"
+                           for length, family, drive, status in not_met)
+        lines += [
+            (f"{sum(r.get('status') != 'met' for r in rows)} of {len(rows)} points did not "
+             "meet the limit at any stage count. By route, across the netlist sources:"),
+            f"{listed}. They show as `-` and are left out of every spread, so a",
+            "length's spread rests on the family and drive pairs that met.",
+            "",
+        ]
+    lines += [
         "Each cell's result is the smallest passing stage count at that limit. The",
         "schematic variant is the shipped netlist; the four `lpe+*` variants are the",
-        "same extraction under different reductions. The per-point `spread` is the",
+        "same extraction under different reductions, at the shipped `tau`,",
+        "`max_fill` and `r_threshold`. The per-point `spread` is the",
         "largest-to-smallest ratio across all five variants; the reduction question",
         "is answered separately below, comparing only the LPE variants.",
         "",
@@ -253,6 +271,28 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
         src = schematic_vs_lpe(metric, length)
         return (f"| {label} | {red:.4f}x | {src:.4f}x |")
 
+    # A reduction that left every netlist unchanged reproduces lpe+none exactly,
+    # so it is not a separate data point. Name such variants rather than count them.
+    compared = ("delay_worst_s", "worst_tran_s", "n_stages", "energy_cycle_j")
+
+    def same_as_none(variant: str) -> bool:
+        return all(by_key.get((variant, *pt), {}).get(m)
+                   == by_key.get(("lpe+none", *pt), {}).get(m)
+                   for pt in points for m in compared)
+
+    unchanged = [v for v in LPE_VARIANTS if v != "lpe+none" and same_as_none(v)]
+    if unchanged:
+        names = " and ".join(f"`{v}`" for v in unchanged)
+        unchanged_note = [
+            f"{names} reproduce `lpe+none` exactly at every point: at the shipped",
+            "settings they left the netlists unchanged. In a standard-cell extraction",
+            "every node is a port or a device terminal, so TICER has nothing it may",
+            "eliminate, and merge is off at `r_threshold = 0`. The reduction",
+            "comparison is therefore `lpe+none` against `lpe+lump`, the two extremes.",
+            "",
+        ]
+    else:
+        unchanged_note = []
     lines += [
         "## Does reduction move long-route results?",
         "",
@@ -261,6 +301,7 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
         "user's hunch. **Source spread** also includes the schematic netlist; it",
         "answers whether the LPE extraction itself changes the result.",
         "",
+        *unchanged_note,
         "| Metric at length | Reduction spread | Source spread |",
         "|---|---|---|",
         row("Worst delay at 50 um", "delay_worst_s", 50.0),
@@ -273,13 +314,15 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
     red_n = spread_across(LPE_VARIANTS, "n_stages", 10000.0)
     src_delay = schematic_vs_lpe("delay_worst_s", 10000.0)
     src_n = schematic_vs_lpe("n_stages", 10000.0)
+    red_worst = max(spread_across(LPE_VARIANTS, "delay_worst_s", length)
+                    for length in LENGTHS_UM)
     if red_delay < 1.02 and red_n <= 1.0 + 1e-9:
         reduction_verdict = (
             f"Reduction barely moves long-route results: among the LPE variants the "
             f"worst delay varies by {red_delay:.4f}x and the stage count does not "
             "change at all at 10 mm. The user's hunch holds, so **lump** is the right "
-            "RSM default among the LPE options: it is the cheapest netlist that "
-            "reproduces the other reductions' answer.")
+            "RSM default among the LPE options: it is the cheapest netlist and it "
+            "reproduces the unreduced extraction's answer.")
     else:
         reduction_verdict = (
             f"Reduction **does** move long-route results: among the LPE variants the "
@@ -297,8 +340,8 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
             f"the two, the worst delay differs by up to {src_delay:.4f}x and the "
             f"stage count by {src_n:.4f}x at 10 mm. This is a modelling choice, not a "
             "reduction effect: it is large enough that the RSM must pin whichever "
-            "netlist matches measured silicon, and it should be verified against a "
-            "real PDK extraction before either is trusted as the default.")
+            "netlist matches measured silicon, and neither should be trusted as the "
+            "default until one has been checked against it.")
     lines += [
         reduction_verdict,
         "",
@@ -306,15 +349,17 @@ def _write_report(rows: list[dict], path: Path, max_tran_ns: float) -> None:
         "",
         "## Recommendation",
         "",
-        "Among the LPE options, `lump` is the RSM default: it matches the other",
-        "reductions to well under a percent and is the cheapest. It would be wrong",
-        "if a re-run with a real (not fake) wire cap shows reduction moving the",
-        "10 mm worst delay by more than ~2%, or the stage count at all.",
+        "Among the LPE options, `lump` is the RSM default: it matches the unreduced",
+        f"extraction to within {(red_worst - 1) * 100:.1f}% on worst delay at every",
+        "length and is the smallest netlist. It would be wrong if a wider matrix",
+        "(other layers, widths or limits) showed reduction moving the 10 mm worst",
+        "delay by more than ~2%, or the stage count at all.",
         "",
         "**The larger question is schematic vs LPE, not reduction.** The two",
-        "netlists differ here by more than 10% at 10 mm and by a whole stage for",
-        "the inverter. Neither is the default until one matches silicon: the shipped",
-        "`schematic` stays, and the choice is left to the user with these numbers.",
+        f"netlists differ here by {(src_delay - 1) * 100:.1f}% on worst delay at 10 mm",
+        f"and by {src_n:.4f}x on stage count. Neither is the default until one",
+        "matches silicon: the shipped `schematic` stays, and the choice is left to",
+        "the user with these numbers.",
         "",
         "No shipped default is changed by this study.",
         "",

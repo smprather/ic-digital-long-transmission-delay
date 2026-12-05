@@ -1,5 +1,8 @@
 # Handoff: long-haul delay tool, 2026-12-05 (addendum 1, after Task 17)
 
+> **Superseded** by `2026-12-05-handoff-after-review.md`: Task 18 is done, and a
+> review of Tasks 1-17 found and fixed several bugs. Kept for history.
+
 Read this first after a context flush. It supersedes
 `docs/superpowers/2026-12-05-handoff-task13.md` (that file is stale — Task 13 is
 committed) and the "Next steps" of `docs/superpowers/2026-12-05-handoff.md`.

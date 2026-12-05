@@ -72,12 +72,18 @@ debounce, so dragging a slider does not queue up simulations.
 The results area has three tabs:
 
 - **Results**: a grouped panel (timing, repeaters, energy, wire, polarity) whose
-  every value is formatted through the output registry (below). A value that a
-  probe does not carry renders an em dash, and a result belonging to an older
-  route is marked `(stale)`.
-- **Stage transitions**: the per-stage transition bar chart, one series per edge.
+  every value is formatted through the output registry (below). A value the
+  result does not carry is left out, and the polarity group appears only when
+  the solve applied, or tried to apply, a polarity fix. A result belonging to
+  an older route is marked stale: a line above the greyed values, and greyed
+  charts.
+- **Stage transitions**: one bar per stage, the worse of its rise and fall
+  transitions, against the limit. At a restorer end the last bar is the
+  restorer's own output.
 - **End-of-line waveform**: both edges against time in ns, with the VDD/2 and
-  `[measure] delay_target_swing_pct` levels marked and each delay annotated.
+  `[measure] delay_target_swing_pct` levels marked and each delay annotated at
+  the input's threshold crossing plus the delay, where its trace crosses the
+  swing level.
 
 **Copy results** puts the panel's text rendering and the full result JSON on the
 clipboard, in that order.
@@ -126,8 +132,8 @@ quiet interval before the edge (the deck's DC operating point), and the leakage
 term subtracts the mean of this deck's initial current and the other edge's,
 because that deck starts in this deck's final state. `ideal_ratio` compares the
 cycle energy to `c_sw * VDD^2`, where `c_sw` counts every input a route cell
-drives. On this hardware a long route measures 1.03–1.10× ideal and a very short
-one is 3–4×, because the driver cell's own switching charge dominates when the
+drives. On this hardware a 1–10 mm route measures about 1.03–1.2× ideal and a
+very short one 3–4×, because the driver cell's own switching charge dominates when the
 wire is negligible; see the ledger ruling R7.
 
 ### End-of-line waveform
@@ -137,8 +143,8 @@ delay-target node), and `probe` keeps the first and last sample of at most 2000
 rows, writing `<edge>_wave.dat` and deleting the full file. A published probe
 directory holds `rise.sp`, `fall.sp`, the logs, the decimated `rise_wave.dat` and
 `fall_wave.dat`, and `result.json`; it never holds a `_wave_full.dat`. A missing
-or unparsable waveform leaves the decimated file absent and adds a warning; it
-does not fail the probe.
+or unparsable waveform leaves the decimated file absent; it does not fail the
+probe, and the GUI's waveform tab says "no waveform recorded".
 
 ### LPE netlists and RC reduction
 
@@ -153,9 +159,18 @@ vendored reducer before the deck includes it:
 
 - `none` uses the extracted netlist untouched and never needs the binary;
 - `ticer` (`tau`, `max_fill`) and `merge` (`r_threshold`) are the classical
-  reductions;
-- `lump` (the shipped default) collapses each net pair to one resistor and one
-  capacitor and ignores `tau`, `max_fill` and `r_threshold`.
+  reductions. On a standard cell neither changes the netlist at the shipped
+  settings: every node of a cell extraction is a port or a device terminal,
+  which TICER keeps, and merge is off at `r_threshold = 0`;
+- `lump` (the shipped default) shorts every resistor and keeps one lumped
+  capacitor per net pair, coupling kept as coupling. It ignores `tau`,
+  `max_fill` and `r_threshold`. On `sg13cmos5l_buf_4` it takes 44 R and 23 C to
+  0 R and 10 C.
+
+The netlist sensitivity study
+(`docs/superpowers/reports/2026-12-05-netlist-sensitivity.md`) found `lump`
+within about 1.5% of the unreduced extraction on worst delay, with the same
+stage count.
 
 The reducer is a git subtree pinned in `vendor/PINNED.md`. Build it once (it is
 git-ignored) before using any algorithm but `none`:
