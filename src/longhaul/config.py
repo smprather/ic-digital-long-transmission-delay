@@ -63,13 +63,27 @@ class Config:
     default_max_tran_ns: float
     max_tran_step_ns: float
     max_stages: int
-    tran_step_ps: float
+    tran_step_ps: float | None  # None when tran_step is "auto"
+    tran_step_auto: bool
+    tran_step_scale: float
     delay_target_swing_pct: float
     end_load_enabled: bool
     end_load_family: str
     end_load_drive: int
+    polarity_policy: str
+    restore_family: str
+    restore_drive: int
+    restore_fanout: int
     lef_files: tuple[Path, ...]
     netlists: tuple[Path, ...]
+    netlist_source: str
+    lpe_gds: Path
+    reduce_algorithm: str
+    reduce_tau: float
+    reduce_max_fill: int
+    reduce_r_threshold: float
+    reduce_short_body_to_rail: bool
+    reduce_binary: Path
     osdi: tuple[Path, ...]
     models: tuple[ModelLib, ...]
 
@@ -170,14 +184,69 @@ def _str_map(root: dict, dotted: str, kind: str) -> dict:
     return {k: _typed(v, kind, f"{dotted}.{k}") for k, v in table.items()}
 
 
+def _enum(root: dict, dotted: str, allowed: tuple[str, ...]) -> str:
+    value = _scalar(root, dotted, "str")
+    if value not in allowed:
+        raise ConfigError(
+            f"config key {dotted} must be one of {', '.join(allowed)}, got {value!r}")
+    return value
+
+
+def _at_least(root: dict, dotted: str, kind: str, low: float) -> Any:
+    value = _scalar(root, dotted, kind)
+    if not (math.isfinite(value) and value >= low):
+        raise ConfigError(f"config key {dotted} must be finite and >= {low}, got {value!r}")
+    return value
+
+
+def _step_policy(root: dict, dotted: str) -> tuple[float | None, bool]:
+    """`"auto"`, or a fixed transient step in picoseconds."""
+    *parents, key = dotted.split(".")
+    table = root
+    for i, name in enumerate(parents):
+        table = _get(table, name, ".".join(parents[:i]))
+    value = _get(table, key, ".".join(parents))
+    if isinstance(value, str):
+        if value != "auto":
+            raise ConfigError(
+                f'config key {dotted} must be "auto" or a number of picoseconds, got {value!r}')
+        return None, True
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(
+            f'config key {dotted} must be "auto" or a number of picoseconds, got {value!r}')
+    step = float(value)
+    if not (math.isfinite(step) and step > 0):
+        raise ConfigError(f"config key {dotted} must be finite and > 0, got {value!r}")
+    return step, False
+
+
+def _optional_positive(root: dict, dotted: str, default: float) -> float:
+    *parents, key = dotted.split(".")
+    table = root
+    for i, name in enumerate(parents):
+        table = _get(table, name, ".".join(parents[:i]))
+    if not isinstance(table, dict) or key not in table:
+        return default
+    value = _typed(table[key], "float", dotted)
+    if not (math.isfinite(value) and value > 0):
+        raise ConfigError(f"config key {dotted} must be finite and > 0, got {value!r}")
+    return value
+
+
+def _path_under(root: dict, dotted: str, base: Path) -> Path:
+    """A path key that resolves against `base` when it is relative."""
+    path = _path(_scalar(root, dotted, "str"))
+    return path if path.is_absolute() else base / path
+
+
 def _check_values(cfg: Config) -> None:
     """Range checks on values the solve and the deck divide by or count with."""
     if cfg.max_stages < 1:
         raise ConfigError(f"config key solve.max_stages must be at least 1, got {cfg.max_stages}")
-    for dotted, value in (("path.max_pi_segment_um", cfg.max_pi_segment_um),
-                          ("solve.tran_step_ps", cfg.tran_step_ps)):
-        if not (math.isfinite(value) and value > 0):
-            raise ConfigError(f"config key {dotted} must be finite and above 0, got {value}")
+    if not (math.isfinite(cfg.max_pi_segment_um) and cfg.max_pi_segment_um > 0):
+        raise ConfigError(
+            f"config key path.max_pi_segment_um must be finite and above 0, "
+            f"got {cfg.max_pi_segment_um}")
 
 
 def load_config(path: Path) -> Config:
@@ -207,6 +276,8 @@ def load_config(path: Path) -> Config:
     cuts = _list(root, "wire.via_cuts.choices")
     for c in cuts:
         _typed(c, "int", "wire.via_cuts.choices")
+    tran_step_ps, tran_step_auto = _step_policy(root, "solve.tran_step")
+    base = Path(path).expanduser().resolve().parent
 
     cfg = Config(
         path=path,
@@ -237,17 +308,33 @@ def load_config(path: Path) -> Config:
         magic_vias=_str_map(root, "rc.magic_vias", "str"),
         tc1_ppm_per_k=_str_map(root, "rc.tc1_ppm_per_k", "float"),
         supply_pin_ohms=_range(root, "supply.pin_ohms"),
-        default_max_tran_ns=_scalar(root, "solve.default_max_tran_ns", "float"),
+        default_max_tran_ns=_positive(root, "solve.default_max_tran_ns"),
         max_tran_step_ns=_positive(root, "solve.max_tran_step_ns"),
         max_stages=_scalar(root, "solve.max_stages", "int"),
-        tran_step_ps=_scalar(root, "solve.tran_step_ps", "float"),
+        tran_step_ps=tran_step_ps,
+        tran_step_auto=tran_step_auto,
+        tran_step_scale=_optional_positive(root, "solve.tran_step_scale", 1.0),
         delay_target_swing_pct=_scalar(
             root, "measure.delay_target_swing_pct", "float"),
         end_load_enabled=_scalar(root, "end_load.enabled", "bool"),
         end_load_family=_scalar(root, "end_load.family", "str"),
         end_load_drive=_scalar(root, "end_load.drive", "int"),
+        polarity_policy=_enum(root, "polarity.policy", ("auto", "even", "restorer")),
+        restore_family=_scalar(root, "polarity.restore_family", "str"),
+        restore_drive=_at_least(root, "polarity.restore_drive", "int", 1),
+        restore_fanout=_at_least(root, "polarity.restore_fanout", "int", 1),
         lef_files=_paths(root, "lef.files"),
         netlists=_paths(root, "spice.netlists"),
+        netlist_source=_enum(root, "spice.netlist_source", ("schematic", "lpe")),
+        lpe_gds=_path(_scalar(root, "spice.lpe.gds", "str")),
+        reduce_algorithm=_enum(
+            root, "spice.lpe.reduce.algorithm", ("none", "ticer", "merge", "lump")),
+        reduce_tau=_positive(root, "spice.lpe.reduce.tau"),
+        reduce_max_fill=_at_least(root, "spice.lpe.reduce.max_fill", "int", 0),
+        reduce_r_threshold=_at_least(root, "spice.lpe.reduce.r_threshold", "float", 0.0),
+        reduce_short_body_to_rail=_scalar(
+            root, "spice.lpe.reduce.short_body_to_rail", "bool"),
+        reduce_binary=_path_under(root, "spice.lpe.reduce.binary", base),
         osdi=_paths(root, "spice.osdi"),
         models=tuple(models),
     )

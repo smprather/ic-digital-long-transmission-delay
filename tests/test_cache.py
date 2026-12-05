@@ -128,7 +128,7 @@ def test_probe_key_ignores_limit_and_tracks_inputs(pdk, fake_tech):
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
     other = types.SimpleNamespace(**{**vars(fake_tech), "ngspice_id": "ng2"})
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
-    other = tech_with(pdk, fake_tech.cache_dir, tran_step_ps=pdk.cfg.tran_step_ps * 2)
+    other = tech_with(pdk, fake_tech.cache_dir, tran_step_ps=5.0, tran_step_auto=False)
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
 
 
@@ -143,6 +143,13 @@ CONFIG_ONLY = {
         "models": tuple(replace(m, section=m.section + "_x") for m in c.models)},
     "magic_layers": lambda c: {"magic_layers": {**c.magic_layers, "Metal4": "metal5"}},
     "magic_vias": lambda c: {"magic_vias": {**c.magic_vias, "Via1": "via4"}},
+    "polarity_policy": lambda c: {"polarity_policy": "even"},
+    "restore_drive": lambda c: {"restore_drive": 4},
+    "restore_fanout": lambda c: {"restore_fanout": 5},
+    "netlist_source": lambda c: {"netlist_source": "lpe"},
+    "reduce_algorithm": lambda c: {"reduce_algorithm": "ticer"},
+    "reduce_short_body_to_rail": lambda c: {"reduce_short_body_to_rail": False},
+    "tran_step_scale": lambda c: {"tran_step_scale": 0.5},
 }
 
 
@@ -184,7 +191,10 @@ def test_run_settings_is_the_key_payload_without_route_and_n(pdk, fake_tech):
     assert s["config"] == str(pdk.cfg.path.resolve())
     assert len(s["files_sha256"]) == 64
     assert s["ngspice_id"] == "ngspice-test" and s["version"] == longhaul.__version__
-    assert s["end_load"] == {"family": "buf", "drive": 4} and s["tran_step_ps"] == 10.0
+    assert s["end_load"] == {"family": "buf", "drive": 4}
+    assert s["tran_step_auto"] is True and s["tran_step_ps"] is None
+    assert s["polarity"] == {"policy": "auto", "family": "inv", "drive": 2, "fanout": 3}
+    assert s["netlist_source"] == "schematic" and s["reduce"]["algorithm"] == "lump"
     json.dumps(s)
     other = make_fake_tech(pdk, fake_tech.cache_dir)
     other.file_hashes = {"/a": "2"}

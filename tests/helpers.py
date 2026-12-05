@@ -142,6 +142,56 @@ def config_with_end_load_drive(tmp_path: Path, drive: int) -> Path:
     return _config_copy(tmp_path, r"(\[end_load\].*?^drive = )\d+", str(drive), re.M | re.S)
 
 
+def _toml_literal(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return f'"{value}"'
+
+
+def config_with_key(tmp_path: Path, dotted: str, value) -> Path:
+    """Config file whose dotted key is set to `value`, replacing the reference line.
+
+    The key must already exist in the reference config; the section is found by
+    its header, so a dotted key such as `spice.lpe.reduce.algorithm` works.
+    """
+    *section_parts, key = dotted.split(".")
+    section = ".".join(section_parts)
+    literal = _toml_literal(value)
+    out = []
+    in_section = not section
+    replaced = False
+    for line in CONFIG.read_text().splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_section = stripped.strip("[]") == section
+        elif in_section and "=" in stripped and stripped.split("=", 1)[0].strip() == key:
+            out.append(f"{key} = {literal}")
+            replaced = True
+            continue
+        out.append(line)
+    assert replaced, dotted
+    copy = tmp_path / "config_copy.toml"
+    copy.write_text("\n".join(out) + "\n")
+    return copy
+
+
+def config_with_tran_step(tmp_path: Path, value) -> Path:
+    """Config file with [solve] tran_step replaced."""
+    return config_with_key(tmp_path, "solve.tran_step", value)
+
+
+def config_with_netlist_source(tmp_path: Path, source: str) -> Path:
+    """Config file with [spice] netlist_source replaced."""
+    return config_with_key(tmp_path, "spice.netlist_source", source)
+
+
+def config_with_reduce(tmp_path: Path, algorithm: str) -> Path:
+    """Config file with [spice.lpe.reduce] algorithm replaced."""
+    return config_with_key(tmp_path, "spice.lpe.reduce.algorithm", algorithm)
+
+
 def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
     """A Tech stand-in built from the PDK fixture, with a fake wire extraction.
 

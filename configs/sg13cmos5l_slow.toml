@@ -176,9 +176,14 @@ max_tran_step_ns = 0.05
 max_stages = 64
 
 # ngspice transient step; written as both tstep and tmax in `.tran`.
-# 10 ps moved a 10 mm result by 0.4 ps against 1 ps, at a sixth of the
-# run time.
-tran_step_ps = 10.0
+# "auto" sizes it from the fastest stage's estimated transition:
+# clamp(min(input ramp, estimate) / 20, 1 ps, 10 ps), so long routes keep the
+# 10 ps cap and short, fast ones get 1-3 ps. A number is a fixed step in ps.
+tran_step = "auto"
+
+# Multiplies the auto step, applied after the 1-10 ps clamp so that halving a
+# 1 ps step is not a no-op. Only the convergence tests change it.
+tran_step_scale = 1.0
 
 # Not in the GUI. Delay ends when the target (the final loading buffer's
 # input pin, or the open wire end) has completed this much of its swing:
@@ -197,6 +202,21 @@ enabled = true
 family = "buf"
 drive = 4
 
+# Inverter routes only. An even stage count preserves polarity; an odd one does
+# not, so the solver picks a fix:
+#   "auto"     - evaluate both and keep the lower delay
+#   "even"     - the smallest passing even stage count above the odd one
+#   "restorer" - a restorer cell at point B
+# The restorer replaces the end load and drives `restore_fanout` copies of
+# itself, written as one instance with m=. Its output transition must also meet
+# the max transition; when it does not, the fix is not used and the result
+# carries a warning naming [polarity]. Buffer routes ignore this section.
+[polarity]
+policy = "auto"
+restore_family = "inv"
+restore_drive = 2
+restore_fanout = 3
+
 [lef]
 # Tech LEF first (routing layers), then cell LEFs. Each selectable cell's
 # supply pins come from its LEF pins with USE POWER / USE GROUND; the IHP
@@ -209,6 +229,10 @@ files = [
 [spice]
 simulator = "ngspice"
 
+# Which cell netlists the decks include: the schematic library below, or
+# per-cell LPE netlists extracted at runtime and cached.
+netlist_source = "schematic"
+
 # Transistor netlists. Every selectable cell needs a .subckt here.
 netlists = [
   "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/spice/sg13cmos5l_stdcell.spice",
@@ -219,6 +243,26 @@ osdi = [
   "~/SG13CMOS5L-custom-cells/tech/osdi/psp103.osdi",
   "~/SG13CMOS5L-custom-cells/tech/osdi/psp103_nqs.osdi",
 ]
+
+# The PDK ships no LPE netlists, so longhaul makes them at runtime with Magic
+# from this GDS, using [rc] magicrc, and caches one per cell. The .subckt
+# ports are reordered to the schematic order. Only read when
+# netlist_source = "lpe".
+[spice.lpe]
+gds = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/gds/sg13cmos5l_stdcell.gds"
+
+# Reduction of the extracted netlists with the vendored reducer
+# (vendor/spice-subckt-rc-reduce, built with cargo). `tau` and `max_fill` apply
+# to "ticer", `r_threshold` to "merge"; "lump" ignores all three. "none" skips
+# reduction and never needs the binary.
+[spice.lpe.reduce]
+algorithm = "lump"
+tau = 1e-14
+max_fill = 6
+r_threshold = 0.0
+short_body_to_rail = true
+# A relative path resolves against this config file's directory.
+binary = "vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
 
 # Loaded as `.lib <path> <section>`. {corner} is the libraries' corner in
 # lower case: SS -> mos_ss.

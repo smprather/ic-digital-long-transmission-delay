@@ -26,6 +26,16 @@ def _check_edge(edge: str) -> None:
         raise ValueError(f"edge must be 'rise' or 'fall', not {edge!r}")
 
 
+def tran_step_ps(cfg: Config) -> float:
+    """The transient step in ps.
+
+    Placeholder for the auto policy: until `auto_tran_step_ps` lands, "auto"
+    uses the 10 ps cap, which is what this config did before `[solve]
+    tran_step` replaced `tran_step_ps`. A numeric `tran_step` is used as given.
+    """
+    return 10.0 if cfg.tran_step_auto else cfg.tran_step_ps
+
+
 def _slew_pcts(th: Thresholds, edge: str) -> tuple[float, float]:
     if edge == "rise":
         return th.slew_lower_rise, th.slew_upper_rise
@@ -141,7 +151,8 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     if load is not None:
         L += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms)
 
-    L += [".control", f"tran {cfg.tran_step_ps:g}p {tstop_s:.6g} 0 {cfg.tran_step_ps:g}p"]
+    step = tran_step_ps(cfg)
+    L += [".control", f"tran {step:g}p {tstop_s:.6g} 0 {step:g}p"]
     arrivals = stage_edges(cell, n_stages, edge)
     for k, (node, arr) in enumerate(zip(ends, arrivals), start=1):
         lo, hi = (x / 100 * vdd for x in _slew_pcts(th, arr))

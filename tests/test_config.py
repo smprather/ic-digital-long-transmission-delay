@@ -1,6 +1,10 @@
+import re
+
 import pytest
 
+import longhaul
 from conftest import CONFIG
+from helpers import config_with_key, config_with_tran_step
 from longhaul.config import Range, load_config
 from longhaul.errors import ConfigError
 
@@ -14,13 +18,68 @@ def test_loads_reference_config():
     assert cfg.width_factor.step == 0.5 and cfg.spacing_factor.step == 0.5
     assert cfg.supply_pin_ohms.step == 10.0 and cfg.max_tran_step_ns == 0.05
     assert cfg.rc_corner == "hrhc" and cfg.magic_style == "ngspice"
-    assert cfg.max_stages == 64 and cfg.tran_step_ps == 10.0
+    assert cfg.max_stages == 64
     assert cfg.default_family == "buf" and cfg.default_drive == 4
     assert cfg.tc1_ppm_per_k["Metal4"] == 3500
     assert cfg.magic_layers["TopMetal1"] == "metal5"
     assert cfg.models[0].section == "mos_{corner}"
     assert all(p.is_absolute() for p in cfg.netlists + cfg.osdi + cfg.lef_files)
     assert "~" not in str(cfg.magicrc)
+
+
+def test_reference_config_addendum_values():
+    cfg = load_config(CONFIG)
+    assert (cfg.polarity_policy, cfg.restore_family, cfg.restore_drive, cfg.restore_fanout) == (
+        "auto", "inv", 2, 3)
+    assert cfg.netlist_source == "schematic"
+    assert cfg.lpe_gds.name == "sg13cmos5l_stdcell.gds" and cfg.lpe_gds.is_absolute()
+    assert (cfg.reduce_algorithm, cfg.reduce_tau, cfg.reduce_max_fill) == ("lump", 1e-14, 6)
+    assert cfg.reduce_r_threshold == 0.0 and cfg.reduce_short_body_to_rail is True
+    assert cfg.reduce_binary.is_absolute() and cfg.reduce_binary.name == "spice-subckt-rc-reduce"
+    assert cfg.tran_step_auto is True and cfg.tran_step_ps is None
+    assert cfg.tran_step_scale == 1.0
+
+
+def test_numeric_tran_step(tmp_path):
+    cfg = load_config(config_with_tran_step(tmp_path, 5.0))
+    assert cfg.tran_step_auto is False and cfg.tran_step_ps == 5.0
+
+
+@pytest.mark.parametrize("value", ["fast", 0, -1.0, "10p"])
+def test_bad_tran_step(value, tmp_path):
+    with pytest.raises(ConfigError, match=r"solve\.tran_step"):
+        load_config(config_with_tran_step(tmp_path, value))
+
+
+@pytest.mark.parametrize("key,value", [
+    ("polarity.policy", "sometimes"),
+    ("polarity.restore_fanout", 0),
+    ("polarity.restore_drive", 0),
+    ("spice.netlist_source", "cdl"),
+    ("spice.lpe.reduce.algorithm", "gp"),
+    ("spice.lpe.reduce.tau", 0.0),
+    ("spice.lpe.reduce.max_fill", -1),
+    ("spice.lpe.reduce.r_threshold", -1.0),
+    ("solve.tran_step_scale", 0.0),
+    ("solve.default_max_tran_ns", 0.0),
+    ("solve.default_max_tran_ns", float("nan")),
+])
+def test_new_keys_rejected_naming_them(key, value, tmp_path):
+    with pytest.raises(ConfigError, match=re.escape(key)):
+        load_config(config_with_key(tmp_path, key, value))
+
+
+def test_old_tran_step_key_is_gone(tmp_path):
+    text = CONFIG.read_text().replace('tran_step = "auto"\n', "tran_step_ps = 10.0\n")
+    assert 'tran_step = "auto"' not in text
+    bad = tmp_path / "bad.toml"
+    bad.write_text(text)
+    with pytest.raises(ConfigError, match=r"solve\.tran_step"):
+        load_config(bad)
+
+
+def test_version_is_0_3_0():
+    assert longhaul.__version__ == "0.3.0"
 
 
 def test_missing_key_names_it(tmp_path):
@@ -71,8 +130,10 @@ def test_missing_max_tran_step_raises(tmp_path):
     ("max_pi_segment_um = 50.0", "-5.0", r"path\.max_pi_segment_um"),
     ("max_pi_segment_um = 50.0", "nan", r"path\.max_pi_segment_um"),
     ("max_pi_segment_um = 50.0", "inf", r"path\.max_pi_segment_um"),
-    ("tran_step_ps = 10.0", "0.0", r"solve\.tran_step_ps"),
-    ("tran_step_ps = 10.0", "inf", r"solve\.tran_step_ps"),
+    ('tran_step = "auto"', "0.0", r"solve\.tran_step"),
+    ('tran_step = "auto"', "inf", r"solve\.tran_step"),
+    ('tran_step = "auto"', '"auto2"', r"solve\.tran_step"),
+    ("tran_step_scale = 1.0", "inf", r"solve\.tran_step_scale"),
 ])
 def test_out_of_range_value_names_key(tmp_path, line, value, key):
     text = CONFIG.read_text()
