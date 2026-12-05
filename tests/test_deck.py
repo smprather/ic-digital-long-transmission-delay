@@ -4,8 +4,8 @@ from dataclasses import dataclass, replace
 import pytest
 
 from longhaul.deck import (
-    Deck, auto_tran_step_ps, build_deck, initial_tstop, ramp_seconds, stage_edges,
-    stage_transition_estimates,
+    SETTLE_TAIL, Deck, auto_tran_step_ps, build_deck, initial_tstop, ramp_seconds,
+    stage_edges, stage_transition_estimates,
 )
 from longhaul.model import end_spec, wire_model
 
@@ -294,7 +294,39 @@ def test_auto_step_matches_the_estimate(ctx):
         auto_tran_step_ps(ctx.wire(r), r, 20, cell, cell.input_cap_f))
 
 
-# --- Task 4: energy measurements and the end-of-line waveform -----------------
+# --- Task 5: the first stop time covers the settle point ----------------------
+
+
+def test_settle_term_is_part_of_the_estimate(ctx):
+    r = ctx.route(length_um=1000.0)
+    w, cell = ctx.wire(r), cell_of(ctx, "buf", 4)
+    load = cell_of(ctx, ctx.cfg.end_load_family, ctx.cfg.end_load_drive)
+    tstop = initial_tstop(w, r, 4, ramp_seconds(cell, ctx.th, "rise"), cell,
+                          load.input_cap_f)
+    # The last stage drives the end load, the earlier ones a repeater's pin.
+    fastest = min(stage_transition_estimates(w, r, 4, cell, load.input_cap_f))
+    without = tstop - SETTLE_TAIL * fastest
+    assert without > 0
+    assert tstop > without
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("family,length_um,n_stages", [
+    ("inv", 50.0, 2), ("buf", 3000.0, 10), ("buf", 10000.0, 20),
+])
+def test_first_tstop_covers_the_settle_point(ctx, family, length_um, n_stages, tmp_path):
+    from longhaul.ngspice import run_with_retry
+
+    r = ctx.route(family=family, length_um=length_um)
+    deck = ctx.deck(r, n_stages)
+    _, out = run_with_retry(lambda t: replace(deck, tstop_s=t) if t else deck, tmp_path, None)
+    assert out.runs == 1, "the first stop time was too short"
+    cell = cell_of(ctx, family, r.drive)
+    load = cell_of(ctx, ctx.cfg.end_load_family, ctx.cfg.end_load_drive)
+    estimate = initial_tstop(ctx.wire(r), r, n_stages,
+                             ramp_seconds(cell, ctx.th, "rise"), cell, load.input_cap_f)
+    settle = max(out.values["t_settle"], 0.0)
+    assert settle < estimate * 0.95
 
 
 def test_energy_meas_lines(ctx):

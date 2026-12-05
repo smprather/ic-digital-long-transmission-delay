@@ -114,18 +114,32 @@ def stage_edges(cell: Cell, n_stages: int, edge: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+# The 99%-versus-50% tail of an RC step: a settle term is SETTLE_TAIL times the
+# stage's own driver-plus-wire transition estimate, on top of the delay allowance.
+SETTLE_TAIL = 4.0
+
+
 def initial_tstop(wire: WireModel, route: RouteInputs, n_stages: int, ramp_s: float,
                   cell: Cell, end_cap_f: float) -> float:
     """Estimated stop time: the wire's own RC and a fixed per-stage allowance, plus the
     driver's resistance charging each stage's wire and the next input pin (`end_cap_f` is
     the end load's pin, or 0). Each earlier stage gets about Rd*C; the last gets 5*Rd*C so
-    its edge completes. Weak drivers on low-RC wires depend on the driver term."""
+    its edge completes. Weak drivers on low-RC wires depend on the driver term.
+
+    A settle term covers the end-of-line node reaching 99% of its swing, so the energy
+    measurement does not force a retry: 1.2 tau of the route is about a third of the
+    total delay to 99% of swing, hence SETTLE_TAIL times the fastest stage's estimate.
+    The terms are summed rather than maxed (ruling R16): avoiding a retry costs more
+    than the extra simulated time.
+    """
     seg = route.length_um / n_stages
     r_stage = wire.r_ohm_per_um * seg + wire.via_up_ohm + wire.via_down_ohm
     c_stage = wire.c_f_per_um * seg
     driven = (n_stages - 1) * (c_stage + cell.input_cap_f) + 5 * (c_stage + end_cap_f)
+    settle = SETTLE_TAIL * min(
+        stage_transition_estimates(wire, route, n_stages, cell, end_cap_f))
     return (200e-12 + ramp_s + 3 * n_stages * (0.5 * r_stage * c_stage + 200e-12)
-            + cell.drive_ohms * driven)
+            + cell.drive_ohms * driven + settle)
 
 
 def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
