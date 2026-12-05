@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 from longhaul.cache import append_jsonl, run_settings
-from longhaul.errors import SimulationFailed
+from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.model import RouteInputs, validate_route
 from longhaul.ngspice import CancelToken
 from longhaul.probe import ProbeResult, simulate
@@ -92,16 +92,20 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             futures = [(n, pool.submit(simulate_fn, tech, route, n, cancel)) for n in counts]
         failures: list[str] = []
         failure_logs: list[tuple[str, ...]] = []
+        cancelled = False
         for n, future in futures:
             try:
                 probe = future.result()
+            except Cancelled:
+                cancelled = True
+                continue
             except SimulationFailed as e:
                 failures.append(str(e))
                 failure_logs.append(tuple(str(x) for x in e.log_paths))
                 continue
             done[n] = probe
             say(f"N={n}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
-        if "cancelled" in failures or (cancel is not None and cancel.cancelled):
+        if cancelled or (cancel is not None and cancel.cancelled):
             status = "cancelled"
             break
         if failures:

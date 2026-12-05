@@ -40,6 +40,18 @@ def test_buf4_and_inv4(catalog):
         "Y", True, pytest.approx(2.88))
 
 
+def test_drive_ohms_and_input_cap_from_liberty(catalog):
+    b1, b4, b16 = (catalog.get("std", "buf", d) for d in (1, 4, 16))
+    # Least-squares slope of cell_rise (the larger edge) against load at the
+    # 0.0186 ns slew row: 4.3523 ns/pF.
+    assert b1.drive_ohms == pytest.approx(4352.3, rel=1e-4)
+    assert b1.drive_ohms > b4.drive_ohms > b16.drive_ohms
+    assert catalog.get("std", "inv", 4).drive_ohms == pytest.approx(1086.1, rel=1e-4)
+    # The largest of capacitance, rise_capacitance and fall_capacitance.
+    assert b1.input_cap_f == pytest.approx(2.14982e-15)
+    assert b16.input_cap_f == pytest.approx(1.62359e-14)
+
+
 def test_nearest_drive(catalog):
     assert catalog.nearest_drive("std", "inv", 3) == 4
     assert catalog.nearest_drive("std", "buf", 32) == 16

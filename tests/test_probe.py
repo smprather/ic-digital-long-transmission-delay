@@ -9,7 +9,7 @@ import pytest
 from helpers import fake_tech, route
 from longhaul import probe
 from longhaul.cache import probe_key, run_settings
-from longhaul.errors import SimulationFailed
+from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.model import default_route
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.probe import ProbeResult, simulate
@@ -102,11 +102,11 @@ def test_cancel_removes_staging(pdk, tmp_path, monkeypatch):
     def blocking(make_deck, workdir, cancel, retries=3):
         while not cancel.cancelled:
             threading.Event().wait(0.01)
-        raise SimulationFailed("cancelled")
+        raise Cancelled("cancelled")
 
     monkeypatch.setattr(probe, "run_with_retry", blocking)
     threading.Timer(0.1, token.cancel).start()
-    with pytest.raises(SimulationFailed, match="cancelled"):
+    with pytest.raises(Cancelled):
         simulate(tech, route(pdk), 1, token)
     assert not list((tmp_path / "probes").glob(".staging-*"))
     assert not (tmp_path / "probes" / "failed").exists() or \

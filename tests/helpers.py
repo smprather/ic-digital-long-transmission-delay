@@ -41,12 +41,14 @@ def write_synthetic_lib(
     nom_temperature: float = 125.0,
     time_unit: str = "1ns",
     slew_derate_from_library: float | None = None,
+    capacitive_load_unit: str | None = None,
     **thresholds: float,
 ) -> Path:
     """Write a minimal valid Liberty file named <name>.lib.
 
     `thresholds` overrides header attributes by Liberty name, e.g.
-    slew_upper_threshold_pct_rise=90.
+    slew_upper_threshold_pct_rise=90. `capacitive_load_unit` is the unit
+    word, e.g. "ff"; the header line is left out when it is None.
     """
     attrs = {
         "slew_lower_threshold_pct_rise": 20,
@@ -62,10 +64,12 @@ def write_synthetic_lib(
     if slew_derate_from_library is not None:
         attrs["slew_derate_from_library"] = slew_derate_from_library
     lines = "\n".join(f"  {k} : {v};" for k, v in attrs.items())
+    cap_line = ("" if capacitive_load_unit is None
+                else f"  capacitive_load_unit (1, {capacitive_load_unit});\n")
     text = f"""library ({name}) {{
   delay_model : table_lookup;
   time_unit : "{time_unit}";
-  voltage_unit : "1V";
+{cap_line}  voltage_unit : "1V";
   nom_voltage : {nom_voltage};
   nom_temperature : {nom_temperature};
 {lines}

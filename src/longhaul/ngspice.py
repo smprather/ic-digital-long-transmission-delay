@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from longhaul.deck import Deck
-from longhaul.errors import ConfigError, SimulationFailed
+from longhaul.errors import Cancelled, ConfigError, MeasurementMissing, SimulationFailed
 
 _MEASURE = re.compile(r"^\s*(\w+)\s*=\s*(\S+)", re.I | re.M)
 
@@ -62,7 +62,11 @@ class RunOutput:
 
 
 def parse_measurements(stdout: str, names: Sequence[str]) -> dict[str, float]:
-    """The named measurements in ngspice's output; raise if any is missing or not finite."""
+    """The named measurements in ngspice's output.
+
+    Raises MeasurementMissing if any is missing or not finite, and SimulationFailed if a
+    transition time (`tr_*`) is not positive.
+    """
     found: dict[str, float] = {}
     for m in _MEASURE.finditer(stdout):
         try:
@@ -73,8 +77,12 @@ def parse_measurements(stdout: str, names: Sequence[str]) -> dict[str, float]:
             found[m.group(1).lower()] = value
     missing = [n for n in names if n.lower() not in found]
     if missing:
-        raise SimulationFailed(f"measurement missing or not finite: {', '.join(missing)}")
-    return {n: found[n.lower()] for n in names}
+        raise MeasurementMissing(f"measurement missing or not finite: {', '.join(missing)}")
+    values = {n: found[n.lower()] for n in names}
+    bad = [n for n, v in values.items() if n.lower().startswith("tr_") and not v > 0]
+    if bad:
+        raise SimulationFailed(f"transition time not positive: {', '.join(bad)}")
+    return values
 
 
 def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput:
@@ -82,7 +90,7 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
     sp, log = workdir / f"{deck.edge}.sp", workdir / f"{deck.edge}.log"
     sp.write_text(deck.text)
     if cancel is not None and cancel.cancelled:
-        raise SimulationFailed("cancelled")
+        raise Cancelled("cancelled")
     start = time.monotonic()
     with open(log, "w") as log_file:
         proc = subprocess.Popen(["ngspice", "-b", sp.name], cwd=workdir, stdin=subprocess.DEVNULL,
@@ -92,28 +100,30 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
         code = proc.wait()
     seconds = time.monotonic() - start
     if cancel is not None and cancel.cancelled:
-        raise SimulationFailed("cancelled", [log])
+        raise Cancelled("cancelled", [log])
     text = log.read_text(errors="replace")
     if code != 0:
         raise SimulationFailed(f"ngspice exited with status {code}", [log])
     try:
         values = parse_measurements(text, deck.names)
     except SimulationFailed as e:
-        raise SimulationFailed(str(e), [log]) from None
+        raise type(e)(str(e), [log]) from None
     return RunOutput(values, text, seconds)
 
 
 def run_with_retry(make_deck: Callable[[float | None], Deck], workdir: Path,
-                   cancel: CancelToken | None, retries: int = 3) -> tuple[Deck, RunOutput]:
-    """Run the deck; after a failure rebuild it with twice the stop time, `retries` times."""
+                   cancel: CancelToken | None, retries: int = 6) -> tuple[Deck, RunOutput]:
+    """Run the deck. While measurements are missing, rebuild it with twice the stop time, up
+    to `retries` times (64x the estimate by default). Any other failure is raised at once."""
     deck = make_deck(None)
     for attempt in range(retries + 1):
         try:
             out = run_deck(deck, workdir, cancel)
-        except SimulationFailed as e:
-            if (cancel is not None and cancel.cancelled) or str(e) == "cancelled" \
-                    or attempt == retries:
-                raise
+        except MeasurementMissing as e:
+            if attempt == retries:
+                raise MeasurementMissing(
+                    f"{e} after {attempt + 1} runs, last stop time {deck.tstop_s:.3g} s",
+                    e.log_paths) from None
             deck = make_deck(deck.tstop_s * 2)
         else:
             return deck, dataclasses.replace(out, runs=attempt + 1)

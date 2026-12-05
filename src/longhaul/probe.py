@@ -13,7 +13,7 @@ from pathlib import Path
 
 from longhaul.cache import append_jsonl, probe_key, publish_atomic, run_settings
 from longhaul.deck import build_deck
-from longhaul.errors import SimulationFailed
+from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.model import RouteInputs
 from longhaul.ngspice import CancelToken, run_with_retry
 from longhaul.tech import Tech
@@ -56,7 +56,7 @@ class ProbeResult:
 
 
 def _is_cancel(cancel: CancelToken | None, e: SimulationFailed) -> bool:
-    return (cancel is not None and cancel.cancelled) or str(e) == "cancelled"
+    return (cancel is not None and cancel.cancelled) or isinstance(e, Cancelled)
 
 
 def simulate(tech: Tech, route: RouteInputs, n_stages: int,
@@ -89,7 +89,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     except SimulationFailed as e:
         if _is_cancel(cancel, e):
             shutil.rmtree(staging, ignore_errors=True)
-            raise SimulationFailed("cancelled") from None
+            raise Cancelled("cancelled") from None
         failed = probes / "failed" / f"{key}-{uuid.uuid4().hex}"
         failed.parent.mkdir(exist_ok=True)
         os.rename(staging, failed)

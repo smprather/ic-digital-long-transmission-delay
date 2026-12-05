@@ -120,10 +120,39 @@ def test_falling_deck_and_tstop(ctx):
     d = ctx.deck(r, 2, "fall")
     assert d.edge == "fall" and re.search(r"^VIN in 0 PWL\(0 1.08 ", d.text, re.M)
     w = ctx.wire(r)
-    ramp = ramp_seconds(cell_of(ctx, r.family, r.drive), ctx.th, "fall")
-    assert d.tstop_s == pytest.approx(initial_tstop(w, r, 2, ramp))
+    cell = cell_of(ctx, r.family, r.drive)
+    ramp = ramp_seconds(cell, ctx.th, "fall")
+    end_cap = cell_of(ctx, ctx.cfg.end_load_family, ctx.cfg.end_load_drive).input_cap_f
+    assert d.tstop_s == pytest.approx(initial_tstop(w, r, 2, ramp, cell, end_cap))
     assert ctx.deck(r, 2, tstop_s=3e-9).tstop_s == 3e-9
     with pytest.raises(ValueError):
         ctx.deck(r, 0)
     with pytest.raises(ValueError):
         ctx.deck(r, 1, "up")
+
+
+def test_initial_tstop_covers_the_driver(ctx):
+    # buf_1 on a wide (low-R) wire: the driver's R*C dominates the wire's own RC.
+    r = ctx.route(family="buf", drive=1, width_factor=10.0, via_cuts=2, end_load=True)
+    buf1, end = cell_of(ctx, "buf", 1), cell_of(ctx, "buf", 4)
+    c_wire = ctx.wire(r).c_f_per_um * r.length_um
+    one = ctx.deck(r, 1).tstop_s
+    assert one >= 5 * buf1.drive_ohms * (c_wire + end.input_cap_f)
+    # Every earlier stage adds about Rd * C_stage; the last one 5 * Rd * C_stage.
+    c4 = c_wire / 4
+    assert ctx.deck(r, 4).tstop_s >= buf1.drive_ohms * (
+        3 * (c4 + buf1.input_cap_f) + 5 * (c4 + end.input_cap_f))
+    assert ctx.deck(replace(r, end_load=False), 1).tstop_s < one
+    assert ctx.deck(replace(r, drive=4), 1).tstop_s < one
+
+
+def test_transition_meas_lines_follow_the_arriving_edge(ctx):
+    th, vdd = ctx.th, ctx.pvt.voltage
+    t = ctx.deck(ctx.route(family="inv", drive=4, end_load=True), 2, "rise").text
+    lo_f, hi_f = th.slew_lower_fall / 100 * vdd, th.slew_upper_fall / 100 * vdd
+    lo_r, hi_r = th.slew_lower_rise / 100 * vdd, th.slew_upper_rise / 100 * vdd
+    # Stage 1 of an inverter chain falls: trigger on the upper threshold, target the lower.
+    assert (f"meas tran tr_1 trig v(p1) val={hi_f:.6g} fall=1 "
+            f"targ v(p1) val={lo_f:.6g} fall=1") in t
+    assert (f"meas tran tr_2 trig v(p2) val={lo_r:.6g} rise=1 "
+            f"targ v(p2) val={hi_r:.6g} rise=1") in t

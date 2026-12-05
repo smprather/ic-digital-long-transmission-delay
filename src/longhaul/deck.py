@@ -51,11 +51,18 @@ def stage_edges(cell: Cell, n_stages: int, edge: str) -> tuple[str, ...]:
     return tuple(out)
 
 
-def initial_tstop(wire: WireModel, route: RouteInputs, n_stages: int, ramp_s: float) -> float:
+def initial_tstop(wire: WireModel, route: RouteInputs, n_stages: int, ramp_s: float,
+                  cell: Cell, end_cap_f: float) -> float:
+    """Estimated stop time: the wire's own RC and a fixed per-stage allowance, plus the
+    driver's resistance charging each stage's wire and the next input pin (`end_cap_f` is
+    the end load's pin, or 0). Each earlier stage gets about Rd*C; the last gets 5*Rd*C so
+    its edge completes. Weak drivers on low-RC wires depend on the driver term."""
     seg = route.length_um / n_stages
     r_stage = wire.r_ohm_per_um * seg + wire.via_up_ohm + wire.via_down_ohm
     c_stage = wire.c_f_per_um * seg
-    return 200e-12 + ramp_s + 3 * n_stages * (0.5 * r_stage * c_stage + 200e-12)
+    driven = (n_stages - 1) * (c_stage + cell.input_cap_f) + 5 * (c_stage + end_cap_f)
+    return (200e-12 + ramp_s + 3 * n_stages * (0.5 * r_stage * c_stage + 200e-12)
+            + cell.drive_ohms * driven)
 
 
 def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float) -> list[str]:
@@ -78,10 +85,13 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")
     cell = catalog.get(route.vth, route.family, route.drive)
+    load = (catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
+            if route.end_load else None)
     vdd = pvt.voltage
     ramp = ramp_seconds(cell, th, edge)
     if tstop_s is None:
-        tstop_s = initial_tstop(wire, route, n_stages, ramp)
+        tstop_s = initial_tstop(wire, route, n_stages, ramp, cell,
+                                0.0 if load is None else load.input_cap_f)
 
     seg_total = route.length_um / n_stages
     m = max(1, math.ceil(seg_total / cfg.max_pi_segment_um - 1e-9))
@@ -128,8 +138,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
         ends.append(end)
         node_in = end
 
-    if route.end_load:
-        load = catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
+    if load is not None:
         L += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms)
 
     L += [".control", f"tran {cfg.tran_step_ps:g}p {tstop_s:.6g} 0 {cfg.tran_step_ps:g}p"]

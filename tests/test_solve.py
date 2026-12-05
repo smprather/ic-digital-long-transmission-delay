@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import math
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -8,7 +9,7 @@ import pytest
 
 from helpers import fake_tech, route as make_route
 from longhaul.cache import run_settings
-from longhaul.errors import RouteError, SimulationFailed
+from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.model import default_route
 from longhaul.ngspice import CancelToken
 from longhaul.probe import ProbeResult, simulate
@@ -36,6 +37,8 @@ def fake(curve, seen=None, cached=False, fail=None, logs=None):
             with lock:
                 seen.append(n)
         if fail is not None and n in fail:
+            if isinstance(fail[n], BaseException):
+                raise fail[n]
             raise SimulationFailed(fail[n], logs.get(n) if logs else None)
         t = curve[n] * 1e-12
         return ProbeResult(
@@ -134,8 +137,14 @@ def test_failed_carries_first_log_paths(tmp_tech, route):
 
 def test_cancelled_probe_gives_cancelled(tmp_tech, route):
     r = solve(tmp_tech, route, 0.020,
-              simulate_fn=fake({1: 50, 2: 50}, fail={2: "cancelled"}))
+              simulate_fn=fake({1: 50, 2: 50}, fail={2: Cancelled("cancelled")}))
     assert r.status == "cancelled"
+
+
+def test_cancelled_is_a_type_not_a_message(tmp_tech, route):
+    r = solve(tmp_tech, route, 0.020,
+              simulate_fn=fake({1: 50, 2: 50}, fail={1: "cancelled"}))
+    assert (r.status, r.error) == ("failed", "cancelled")
 
 
 def test_progress(tmp_tech, route):
@@ -151,3 +160,15 @@ def test_real_solve_meets_limit(tech):
     if r.n_stages > 1:
         smaller = simulate(tech, r.route, r.n_stages - 1)
         assert smaller.worst_tran_s() > 0.5e-9
+
+
+@pytest.mark.slow
+def test_weak_driver_on_wide_wire_does_not_fail(tech):
+    # buf_1 on a 10x-wide wire (2 cuts): the driver's R*C needs far more than the wire's RC.
+    r = replace(default_route(tech.cfg, tech.catalog, tech.stack), drive=1,
+                width_factor=10.0, via_cuts=2, length_um=5000.0)
+    for n in (1, 2):
+        p = simulate(tech, r, n)
+        assert math.isfinite(p.worst_tran_s()) and p.worst_tran_s() > 0
+    res = solve(tech, r, 2.5)
+    assert res.status in ("met", "cannot_meet"), res.error
