@@ -11,6 +11,9 @@ from longhaul.liberty import Pvt, Thresholds
 from longhaul.model import EndSpec, RouteInputs, WireModel, end_spec
 
 QUIET_S = 100e-12
+# How `q_route` refers to the settle time measured just above it: ngspice's
+# control language substitutes `$&vector` before the integ command runs.
+SETTLE_REF = "$&t_settle"
 
 
 @dataclass(frozen=True)
@@ -254,8 +257,24 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     swing = (x if final == "rise" else 100 - x) / 100 * vdd
     L.append(f"meas tran delay trig v(in) val={in_pct / 100 * vdd:.6g} {edge}=1 "
              f"targ v({target}) val={swing:.6g} {final}=1")
+
+    # Energy: settle time at 99% of the swing, the route supply's mean current
+    # over the quiet interval before the edge (the DC operating point), and the
+    # charge it delivers from the edge to settle. `$&t_settle` resolves the
+    # earlier measurement inside the control block.
+    settle = (0.99 if final == "rise" else 0.01) * vdd
+    quiet_ps = QUIET_S * 1e12
+    L.append(f"meas tran t_settle when v({target})={settle:.6g} {final}=1")
+    L.append(f"meas tran i_init avg i(vsense) from=0 to={quiet_ps:g}p")
+    L.append(f"meas tran q_route integ i(vsense) from={quiet_ps:g}p to={SETTLE_REF}")
+
+    # The waveform is written undecimated: probe reads it and writes the
+    # decimated copy, so decimation can never affect a measurement.
+    L += ["set wr_singlescale", "set wr_vecnames"]
+    L.append(f"wrdata {edge}_wave_full.dat v(in) v({target})")
     L += [".endc", ".end"]
 
     names = ("delay",) + tuple(f"tr_{k}" for k in range(1, len(measured) + 1))
+    names += ("t_settle", "i_init", "q_route")
     return Deck("\n".join(L) + "\n", edge, n_stages, tstop_s, names, th.slew_derate,
                 includes, step, resolved_end)

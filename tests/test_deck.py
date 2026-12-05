@@ -76,7 +76,9 @@ def test_two_stage_buf_structure(ctx):
     w = ctx.wire(r)
     d = ctx.deck(r, 2)
     t = d.text
-    assert isinstance(d, Deck) and d.names == ("delay", "tr_1", "tr_2") and d.n_stages == 2
+    assert isinstance(d, Deck)
+    assert d.names == ("delay", "tr_1", "tr_2", "t_settle", "i_init", "q_route")
+    assert d.n_stages == 2
     assert len(re.findall(r"^R1_\d+ ", t, re.M)) == 50
     assert len(re.findall(r"^R2_\d+ ", t, re.M)) == 50
     # The deck writes each value at ~6 significant digits, so a sum of 50 of
@@ -212,7 +214,7 @@ def test_restorer_structure(ctx):
     assert "XL" not in t
     # The delay is measured to the restorer output, and its transition is checked too.
     assert "targ v(ro)" in t
-    assert d.names == ("delay", "tr_1", "tr_2", "tr_3", "tr_4")
+    assert d.names[:5] == ("delay", "tr_1", "tr_2", "tr_3", "tr_4")
     assert re.search(r"meas tran tr_4 trig v\(ro\)", t)
 
 
@@ -290,3 +292,70 @@ def test_auto_step_matches_the_estimate(ctx):
     cell = cell_of(ctx, "buf", 4)
     assert d.tran_step_ps == exact(
         auto_tran_step_ps(ctx.wire(r), r, 20, cell, cell.input_cap_f))
+
+
+# --- Task 4: energy measurements and the end-of-line waveform -----------------
+
+
+def test_energy_meas_lines(ctx):
+    t = ctx.deck(ctx.route(), 2).text
+    vdd = ctx.pvt.voltage
+    settle = 0.99 * vdd
+    assert f"meas tran t_settle when v(p2)={settle:.6g} rise=1" in t
+    assert "meas tran i_init avg i(vsense) from=0 to=100p" in t
+    assert "meas tran q_route integ i(vsense) from=100p to=$&t_settle" in t
+
+
+def test_falling_deck_settle_threshold(ctx):
+    t = ctx.deck(ctx.route(), 2, "fall").text
+    assert f"meas tran t_settle when v(p2)={0.01 * ctx.pvt.voltage:.6g} fall=1" in t
+
+
+def test_settle_targets_the_end_of_line_node(ctx):
+    r = ctx.route(family="inv", drive=4)
+    end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
+    t = ctx.deck(r, 3, end=end).text
+    # The restorer output is the end-of-line node there.
+    assert "meas tran t_settle when v(ro)=" in t
+    open_end = ctx.deck(ctx.route(end_load=False), 1).text
+    assert "meas tran t_settle when v(w1_100)=" in open_end
+
+
+def test_energy_names_are_required(ctx):
+    assert {"t_settle", "q_route", "i_init"} <= set(ctx.deck(ctx.route(), 2).names)
+
+
+def test_waveform_line(ctx):
+    t = ctx.deck(ctx.route(), 2).text
+    assert "set wr_singlescale" in t and "set wr_vecnames" in t
+    assert "wrdata rise_wave_full.dat" in t
+    wr = next(line for line in t.splitlines() if line.startswith("wrdata"))
+    assert "v(in)" in wr and "v(p2)" in wr
+    # Decimation happens in probe, so the measurements must come first.
+    assert t.index("meas tran delay") < t.index("wrdata")
+
+
+@pytest.mark.slow
+def test_one_deck_measures_energy_and_writes_the_full_waveform(ctx, tmp_path):
+    from longhaul.ngspice import run_with_retry
+
+    r = ctx.route(length_um=1000.0, supply_pin_ohms=10.0)
+    deck = ctx.deck(r, 2)
+
+    def make(tstop):
+        return replace(deck, tstop_s=tstop) if tstop else deck
+
+    _, out = run_with_retry(make, tmp_path, None)
+    assert out.values["q_route"] > 0 and out.values["t_settle"] > 100e-12
+    assert 0 < out.values["i_init"] < 1e-3
+    rows = (tmp_path / "rise_wave_full.dat").read_text().splitlines()
+    # wr_vecnames writes a header row per vector, then the samples.
+    samples = [row for row in rows if len(row.split()) == 3
+               and all(part.replace(".", "").replace("-", "").replace("e", "")
+                       .replace("+", "").isdigit() for part in row.split())]
+    assert len(samples) >= 2
+    first = [float(x) for x in samples[0].split()]
+    assert first[0] == pytest.approx(0.0, abs=1e-15)
+    # The first column is time, the second the input, the third the end of line.
+    assert first[1] == pytest.approx(0.0, abs=1e-3)
+    assert not (tmp_path / "rise_wave.dat").exists()

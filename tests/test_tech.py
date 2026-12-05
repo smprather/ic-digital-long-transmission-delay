@@ -56,8 +56,11 @@ def test_one_stage_deck_runs(tech, tmp_path):
         return build_deck(tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, 1, "rise", tstop)
 
     deck, out = run_with_retry(make, tmp_path, None)
-    assert set(out.values) == {"delay", "tr_1"}
-    assert all(0 < v < 5e-9 for v in out.values.values())
+    assert {"delay", "tr_1", "t_settle", "i_init", "q_route"} == set(out.values)
+    # Times in seconds, on this 1 mm route.
+    assert all(0 < out.values[name] < 5e-9 for name in ("delay", "tr_1", "t_settle"))
+    # The route supply delivers charge from the DC operating point it leaks at.
+    assert out.values["q_route"] > 0 and out.values["i_init"] > 0
 
 
 @pytest.mark.parametrize("field,value", [("layer", "Metal9"), ("ground_plane", "Metal4")])

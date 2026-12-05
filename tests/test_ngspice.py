@@ -270,5 +270,5 @@ def test_retry_with_real_ngspice_and_tiny_first_tstop(pdk, tmp_path):
     deck, out = run_with_retry(make, tmp_path, None)
     assert out.runs >= 2
     assert deck.tstop_s > 0.3e-9
-    assert set(out.values) == {"delay", "tr_1"}
+    assert set(out.values) == {"delay", "tr_1", "t_settle", "i_init", "q_route"}
     assert all(math.isfinite(v) and v > 0 for v in out.values.values())
