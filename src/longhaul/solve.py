@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
-from longhaul.cache import append_jsonl
+from longhaul.cache import append_jsonl, run_settings
 from longhaul.errors import SimulationFailed
 from longhaul.model import RouteInputs, validate_route
 from longhaul.ngspice import CancelToken
@@ -32,6 +32,7 @@ class SolveResult:
     cell_area_um2: float | None
     error: str | None
     error_logs: tuple[str, ...] = ()
+    settings: dict | None = None  # run_settings(): config-only inputs, file digest, tools
 
     def to_json(self) -> dict:
         probe = None
@@ -55,6 +56,7 @@ class SolveResult:
             "cell_area_um2": self.cell_area_um2,
             "error": self.error,
             "error_logs": list(self.error_logs),
+            "settings": self.settings,
             "timestamp": datetime.now(UTC).isoformat(),
         }
 
@@ -136,6 +138,6 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         ngspice_runs=sum(done[n].ngspice_runs for n in ordered),
         seconds=time.monotonic() - start,
         cell_count=cell_count, cell_area_um2=cell_area, error=error,
-        error_logs=error_logs)
+        error_logs=error_logs, settings=run_settings(tech))
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())
     return result

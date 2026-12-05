@@ -8,7 +8,7 @@ import pytest
 
 from helpers import fake_tech, route
 from longhaul import probe
-from longhaul.cache import probe_key
+from longhaul.cache import probe_key, run_settings
 from longhaul.errors import SimulationFailed
 from longhaul.model import default_route
 from longhaul.ngspice import CancelToken, RunOutput
@@ -68,8 +68,10 @@ def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
     assert (p.run_dir / "rise.sp").exists() and (p.run_dir / "fall.log").exists()
     rec = json.loads((p.run_dir / "result.json").read_text())
     assert rec["route"] == dataclasses.asdict(r) and "timestamp" in rec
+    assert rec["settings"] == run_settings(tech)
     lines = (tmp_path / "probes.jsonl").read_text().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["key"] == key
+    assert json.loads(lines[0])["settings"] == run_settings(tech)
     assert not list((tmp_path / "probes").glob(".staging-*"))
 
     monkeypatch.setattr(probe, "run_with_retry", lambda *a, **k: pytest.fail("ran"))

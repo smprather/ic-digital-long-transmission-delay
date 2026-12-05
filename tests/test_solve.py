@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from helpers import fake_tech, route as make_route
+from longhaul.cache import run_settings
 from longhaul.errors import RouteError, SimulationFailed
 from longhaul.model import default_route
 from longhaul.ngspice import CancelToken
@@ -100,6 +101,7 @@ def test_records_every_solve(tmp_tech, route):
     rec = json.loads((tmp_tech.cache_dir / "solves.jsonl").read_text().splitlines()[-1])
     assert rec["status"] == "met" and rec["n_stages"] == 1 and rec["probe_keys"]
     assert rec["cached"] == 2 and rec["simulated"] == 0 and rec["timestamp"]
+    assert rec["settings"] == run_settings(tmp_tech)
 
 
 def test_invalid_route_raises(tmp_tech, route):

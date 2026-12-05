@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from longhaul.cache import append_jsonl, probe_key, publish_atomic
+from longhaul.cache import append_jsonl, probe_key, publish_atomic, run_settings
 from longhaul.deck import build_deck
 from longhaul.errors import SimulationFailed
 from longhaul.model import RouteInputs
@@ -62,14 +62,14 @@ def _is_cancel(cancel: CancelToken | None, e: SimulationFailed) -> bool:
 def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              cancel: CancelToken | None = None) -> ProbeResult:
     """Simulate the route as `n_stages` stages, or return the cached probe."""
-    key = probe_key(tech, route, n_stages)
+    wire = tech.wire(route)
+    key = probe_key(tech, route, n_stages, wire)
     probes = tech.cache_dir / "probes"
     final = probes / key
     if (final / "result.json").is_file():
         record = json.loads((final / "result.json").read_text())
         return ProbeResult.from_json(record, final, cached=True)
 
-    wire = tech.wire(route)
     probes.mkdir(parents=True, exist_ok=True)
     staging = probes / f".staging-{key}-{uuid.uuid4().hex}"
     staging.mkdir()
@@ -108,7 +108,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         run_dir=final, seconds=time.monotonic() - start,
         ngspice_runs=rise.runs + fall.runs, cached=False)
     record = {**result.to_json(), "route": dataclasses.asdict(route),
-              "timestamp": datetime.now(UTC).isoformat()}
+              "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
     (staging / "result.json").write_text(json.dumps(record, indent=2, sort_keys=True))
     if publish_atomic(staging, final):
         append_jsonl(tech.cache_dir / "probes.jsonl", record)

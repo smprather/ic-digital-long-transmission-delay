@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING
 
 import longhaul
 from longhaul.config import Config
+from longhaul.deck import build_deck
 from longhaul.errors import ConfigError
 from longhaul.liberty import find_libraries
-from longhaul.model import RouteInputs
+from longhaul.model import RouteInputs, WireModel
 
 if TYPE_CHECKING:
     from longhaul.tech import Tech
@@ -84,26 +85,68 @@ def input_file_hashes(cfg: Config) -> dict[str, str]:
     return {str(p): _sha256(p) for p in sorted({Path(f).resolve() for f in files})}
 
 
-def probe_key(tech: "Tech", route: RouteInputs, n_stages: int) -> str:
-    """Cache key of a probe. The max-transition limit is not part of it."""
+def _digest(value) -> str:
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _config_settings(tech: "Tech") -> dict:
+    """The config-only settings and tool identities that change a simulation."""
     cfg = tech.cfg
-    payload = {
-        "route": dataclasses.asdict(route),
-        "n_stages": n_stages,
+    return {
         "pull_ohms": cfg.pull_ohms,
         "delay_target_swing_pct": cfg.delay_target_swing_pct,
         "max_pi_segment_um": cfg.max_pi_segment_um,
         "tran_step_ps": cfg.tran_step_ps,
         "rc_corner": cfg.rc_corner,
         "magic_style": cfg.magic_style,
+        "tc_reference_c": cfg.tc_reference_c,
+        "tc1_ppm_per_k": dict(cfg.tc1_ppm_per_k),
+        "magic_layers": dict(cfg.magic_layers),
+        "magic_vias": dict(cfg.magic_vias),
+        "end_load": {"family": cfg.end_load_family, "drive": cfg.end_load_drive},
+        "models": [{"path": str(m.path), "section": m.section} for m in cfg.models],
         "pvt": dataclasses.asdict(tech.pvt),
-        "file_hashes": tech.file_hashes,
         "ngspice_id": tech.ngspice_id,
         "magic_id": tech.magic_id,
         "version": longhaul.__version__,
     }
-    text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def run_settings(tech: "Tech") -> dict:
+    """The probe key's inputs other than the route, N and the deck digests, with the file
+    hashes reduced to one digest, plus the config path. Recorded with every probe and solve."""
+    return {**_config_settings(tech), "files_sha256": _digest(tech.file_hashes),
+            "config": str(Path(tech.cfg.path).resolve())}
+
+
+# The decks are hashed with this stop time in place of the estimate, so a better estimate
+# (or a retry's longer stop time) does not change the key.
+_KEY_TSTOP_S = 1.0
+
+
+def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
+              wire: WireModel | None = None) -> str:
+    """Cache key of a probe. The max-transition limit is not part of it.
+
+    It hashes the rise and fall deck text (with the stop time normalised), so every input
+    that reaches the simulation, from the config or from Magic's extraction, is covered.
+    """
+    if wire is None:
+        wire = tech.wire(route)
+    decks = {
+        edge: hashlib.sha256(build_deck(
+            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+            _KEY_TSTOP_S).text.encode()).hexdigest()
+        for edge in ("rise", "fall")
+    }
+    return _digest({
+        "route": dataclasses.asdict(route),
+        "n_stages": n_stages,
+        **_config_settings(tech),
+        "file_hashes": tech.file_hashes,
+        "decks": decks,
+    })
 
 
 def publish_atomic(staging: Path, final: Path) -> bool:

@@ -138,14 +138,20 @@ def config_with_end_load_drive(tmp_path: Path, drive: int) -> Path:
     return _config_copy(tmp_path, r"(\[end_load\].*?^drive = )\d+", str(drive), re.M | re.S)
 
 
-def fake_tech(pdk, cache_dir: Path):
-    """A Tech stand-in built from the PDK fixture, with a fake wire extraction."""
+def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
+    """A Tech stand-in built from the PDK fixture, with a fake wire extraction.
+
+    `wire` reads the namespace's `cfg` at call time, so replacing `tech.cfg` reaches the
+    wire model too.
+    """
     from types import SimpleNamespace
 
     from longhaul.model import wire_model
 
-    return SimpleNamespace(
+    tech = SimpleNamespace(
         cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog, stack=pdk.stack,
         rules=pdk.rules, file_hashes={}, ngspice_id="ngspice-test", magic_id="magic-test",
-        cache_dir=cache_dir, workers=2,
-        wire=lambda r: wire_model(*pdk.model_args, r, fake_cap))
+        cache_dir=cache_dir, workers=2)
+    tech.wire = lambda r: wire_model(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules,
+                                     r, cap_fn)
+    return tech

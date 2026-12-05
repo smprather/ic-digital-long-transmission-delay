@@ -8,15 +8,20 @@ from pathlib import Path
 
 import pytest
 
-from helpers import route
+import longhaul
+from helpers import fake_tech as make_fake_tech, route
+from longhaul import deck
 from longhaul.cache import (
     append_jsonl,
     file_closure,
     input_file_hashes,
     probe_key,
     publish_atomic,
+    run_settings,
 )
 from longhaul.errors import ConfigError
+from longhaul.magic_cap import CapPerUm
+from longhaul.model import wire_model
 
 MODELS = Path("~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.tech/ngspice/models").expanduser()
 
@@ -26,9 +31,18 @@ def hashes_of(paths):
 
 
 @pytest.fixture
-def fake_tech(pdk):
-    return types.SimpleNamespace(
-        cfg=pdk.cfg, pvt=pdk.pvt, file_hashes={"/a": "1"}, ngspice_id="ng1", magic_id="mg1")
+def fake_tech(pdk, tmp_path):
+    tech = make_fake_tech(pdk, tmp_path)
+    tech.file_hashes = {"/a": "1"}
+    return tech
+
+
+def tech_with(pdk, tmp_path, **cfg_changes):
+    """A fake Tech whose config has fields replaced; the wire model sees them too."""
+    tech = make_fake_tech(pdk, tmp_path)
+    tech.file_hashes = {"/a": "1"}
+    tech.cfg = replace(pdk.cfg, **cfg_changes)
+    return tech
 
 
 def test_cache_home_is_isolated(tmp_path_factory):
@@ -112,9 +126,67 @@ def test_probe_key_ignores_limit_and_tracks_inputs(pdk, fake_tech):
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
     other = types.SimpleNamespace(**{**vars(fake_tech), "ngspice_id": "ng2"})
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
-    cfg = replace(pdk.cfg, tran_step_ps=pdk.cfg.tran_step_ps * 2)
-    other = types.SimpleNamespace(**{**vars(fake_tech), "cfg": cfg})
+    other = tech_with(pdk, fake_tech.cache_dir, tran_step_ps=pdk.cfg.tran_step_ps * 2)
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
+
+
+# Config-only inputs that change the deck; each must change the probe key.
+CONFIG_ONLY = {
+    "end_load_drive": lambda c: {"end_load_drive": 8},
+    "end_load_family": lambda c: {"end_load_family": "inv"},
+    "tc1_ppm_per_k": lambda c: {
+        "tc1_ppm_per_k": {**c.tc1_ppm_per_k, "Metal4": 2 * c.tc1_ppm_per_k["Metal4"]}},
+    "tc_reference_c": lambda c: {"tc_reference_c": 0.0},
+    "model_section": lambda c: {
+        "models": tuple(replace(m, section=m.section + "_x") for m in c.models)},
+    "magic_layers": lambda c: {"magic_layers": {**c.magic_layers, "Metal4": "metal5"}},
+    "magic_vias": lambda c: {"magic_vias": {**c.magic_vias, "Via1": "via4"}},
+}
+
+
+@pytest.mark.parametrize("name", sorted(CONFIG_ONLY))
+def test_probe_key_tracks_config_only_input(pdk, tmp_path, name):
+    r = route(pdk)
+    base = probe_key(tech_with(pdk, tmp_path), r, 3)
+    changed = tech_with(pdk, tmp_path, **CONFIG_ONLY[name](pdk.cfg))
+    assert probe_key(changed, r, 3) != base
+
+
+def test_probe_key_tracks_extracted_cap(pdk, tmp_path):
+    # A Magic tech file change reaches the simulation only through the extracted cap.
+    r = route(pdk)
+    base = probe_key(tech_with(pdk, tmp_path), r, 3)
+    other = make_fake_tech(pdk, tmp_path, cap_fn=lambda g: CapPerUm(510.0, 40.0, 0.0, 0.0))
+    other.file_hashes = {"/a": "1"}
+    assert probe_key(other, r, 3) != base
+
+
+def test_probe_key_ignores_limit_search_bound_and_stop_time(pdk, tmp_path, monkeypatch):
+    r = route(pdk)
+    base = probe_key(tech_with(pdk, tmp_path), r, 3)
+    assert probe_key(tech_with(pdk, tmp_path, default_max_tran_ns=1.5), r, 3) == base
+    assert probe_key(tech_with(pdk, tmp_path, max_stages=7), r, 3) == base
+    monkeypatch.setattr(deck, "initial_tstop", lambda *a, **k: 123e-9)
+    assert probe_key(tech_with(pdk, tmp_path), r, 3) == base
+
+
+def test_probe_key_accepts_a_precomputed_wire(pdk, fake_tech):
+    r = route(pdk)
+    wire = wire_model(*pdk.model_args, r, lambda g: CapPerUm(510.0, 40.0, 0.0, 0.0))
+    assert probe_key(fake_tech, r, 3, wire) != probe_key(fake_tech, r, 3)
+
+
+def test_run_settings_is_the_key_payload_without_route_and_n(pdk, fake_tech):
+    s = run_settings(fake_tech)
+    assert "route" not in s and "n_stages" not in s and "file_hashes" not in s
+    assert s["config"] == str(pdk.cfg.path.resolve())
+    assert len(s["files_sha256"]) == 64
+    assert s["ngspice_id"] == "ngspice-test" and s["version"] == longhaul.__version__
+    assert s["end_load"] == {"family": "buf", "drive": 4} and s["tran_step_ps"] == 10.0
+    json.dumps(s)
+    other = make_fake_tech(pdk, fake_tech.cache_dir)
+    other.file_hashes = {"/a": "2"}
+    assert run_settings(other)["files_sha256"] != s["files_sha256"]
 
 
 def test_concurrent_publish_leaves_one_complete_dir(tmp_path):
