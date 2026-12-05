@@ -49,7 +49,13 @@ class CancelToken:
 
 
 def _kill(proc: subprocess.Popen) -> None:
-    """Kill the process's whole group: the wrapper script and whatever it started."""
+    """Kill the process's whole group: the wrapper script and whatever it started.
+
+    A process that has already been reaped is skipped: its PID may have been
+    reused, and killpg would then take an unrelated process group with it.
+    """
+    if proc.returncode is not None or proc.poll() is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):

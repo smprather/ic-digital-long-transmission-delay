@@ -1,6 +1,7 @@
 import math
 import os
 import signal
+import subprocess
 import time
 from pathlib import Path
 from dataclasses import replace
@@ -169,10 +170,37 @@ def test_cancel_kills_running_process(tmp_path, monkeypatch):
     assert time.monotonic() - start < 5
 
 
+def test_cancel_skips_already_reaped_processes(monkeypatch):
+    # A reused PID must not take an unrelated process group with it.
+    killed = []
+    monkeypatch.setattr(ngspice.os, "killpg", lambda pid, sig: killed.append(pid))
+    token = CancelToken()
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    token.track(proc)
+    token.cancel()
+    assert token.cancelled and killed == []
+
+
+def test_cancel_still_kills_a_live_process(monkeypatch):
+    killed = []
+    monkeypatch.setattr(ngspice.os, "killpg", lambda pid, sig: killed.append(pid))
+    token = CancelToken()
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    token.track(proc)
+    token.cancel()
+    proc.wait()
+    assert killed == [proc.pid]
+
+
 def _alive(pid: int) -> bool:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
     except FileNotFoundError:
+        return False
+    except ProcessLookupError:
+        # The process vanished between the existence check and the read; on this
+        # kernel that surfaces as ProcessLookupError rather than FileNotFoundError.
         return False
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
