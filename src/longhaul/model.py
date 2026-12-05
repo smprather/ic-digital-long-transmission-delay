@@ -7,7 +7,8 @@ from dataclasses import dataclass, fields
 from longhaul.catalog import Catalog, Cell
 from longhaul.config import Config
 from longhaul.errors import ConfigError, RouteError
-from longhaul.liberty import Pvt
+from longhaul import grid
+from longhaul.liberty import Pvt, Thresholds
 from longhaul.magic_cap import CapGeometry, CapPerUm
 from longhaul.magic_rules import MagicRules
 from longhaul.techlef import LayerStack
@@ -129,6 +130,16 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
         cell_height_um=cell.height_um,
         restorer_cell=restorer_cell,
     )
+
+
+def tran_bounds_ns(cfg: Config, th: Thresholds, cell: Cell) -> tuple[float, float]:
+    """The .tran max-slew range (ns) for a start cell, on the max_tran_step_ns grid."""
+    scale = th.time_unit_s * 1e9
+    step = cfg.max_tran_step_ns
+    low = min(cell.min_slew_rise_in, cell.min_slew_fall_in) * scale
+    high = cell.max_slew * scale
+    return (grid.value_at(0.0, step, math.ceil(low / step - 1e-9)),
+            grid.value_at(0.0, step, math.floor(high / step + 1e-9)))
 
 
 def resolve_over(stack: LayerStack, layer: str, value: str) -> str:

@@ -1,7 +1,6 @@
 """The main window: controls on the left, results below, debounced cancellable solves."""
 
 import html
-import math
 import re
 from pathlib import Path
 
@@ -25,7 +24,9 @@ from longhaul.gui.widgets import (
     COL_NAME, COL_TRACK, GRID_COLUMNS, ChoiceSlider, FloatSlider,
 )
 from longhaul.liberty import find_libraries
-from longhaul.model import RouteInputs, default_route, resolve_over, validate_route
+from longhaul.model import (
+    RouteInputs, default_route, resolve_over, tran_bounds_ns, validate_route,
+)
 from longhaul.ngspice import CancelToken
 from longhaul.solve import SolveResult, solve
 from longhaul.tech import Tech
@@ -346,12 +347,8 @@ class MainWindow(QMainWindow):
         self.drive_slider.setChoices([str(d) for d in drives], keep=str(keep))
 
     def _tran_bounds(self, vth: str, family: str, drive: int) -> tuple[float, float]:
-        cell = self.tech.catalog.get(vth, family, drive)
-        scale = self.tech.th.time_unit_s * 1e9
-        step = self.tech.cfg.max_tran_step_ns
-        low = min(cell.min_slew_rise_in, cell.min_slew_fall_in) * scale
-        high = cell.max_slew * scale
-        return (math.ceil(low / step - 1e-9) * step, math.floor(high / step + 1e-9) * step)
+        return tran_bounds_ns(self.tech.cfg, self.tech.th,
+                              self.tech.catalog.get(vth, family, drive))
 
     def _refresh_tran_bounds(self) -> None:
         self.tran_slider.setBounds(*self._tran_bounds(

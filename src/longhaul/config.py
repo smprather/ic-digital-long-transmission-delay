@@ -42,6 +42,7 @@ class Config:
     default_drive: int
     default_length_um: float
     max_pi_segment_um: float
+    length_step_um: float
     layer: str
     ground_plane: str
     over_layer: str
@@ -298,6 +299,7 @@ def load_config(path: Path) -> Config:
         default_drive=_scalar(root, "cells.default_drive", "int"),
         default_length_um=_scalar(root, "path.default_length_um", "float"),
         max_pi_segment_um=_scalar(root, "path.max_pi_segment_um", "float"),
+        length_step_um=_positive(root, "path.length_step_um"),
         layer=_scalar(root, "wire.layer", "str"),
         ground_plane=_scalar(root, "wire.ground_plane", "str"),
         over_layer=_scalar(root, "wire.over_layer", "str"),

@@ -14,6 +14,7 @@ def test_loads_reference_config():
     cfg = load_config(CONFIG)
     assert cfg.default_length_um == 5000.0
     assert cfg.max_pi_segment_um == 50.0
+    assert cfg.length_step_um == 100.0
     assert cfg.via_cut_choices == (1, 2) and cfg.via_cuts_default == 1
     assert cfg.cap_multiplier == Range(1.1, 1.0, 2.0, 0.05)
     assert cfg.width_factor.step == 0.5 and cfg.spacing_factor.step == 0.5
@@ -144,6 +145,7 @@ def test_missing_max_tran_step_raises(tmp_path):
 @pytest.mark.parametrize("line,value,key", [
     ("max_stages = 64", "0", r"solve\.max_stages"),
     ("max_pi_segment_um = 50.0", "0.0", r"path\.max_pi_segment_um"),
+    ("length_step_um = 100.0", "0.0", r"path\.length_step_um"),
     ("max_pi_segment_um = 50.0", "-5.0", r"path\.max_pi_segment_um"),
     ("max_pi_segment_um = 50.0", "nan", r"path\.max_pi_segment_um"),
     ("max_pi_segment_um = 50.0", "inf", r"path\.max_pi_segment_um"),

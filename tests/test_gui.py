@@ -15,8 +15,10 @@ from PyQt6.QtWidgets import QLineEdit
 
 from longhaul.config import Range
 from longhaul.errors import ConfigError
+from longhaul.grid import value_at
 from longhaul.gui.main_window import MainWindow
 from longhaul.gui.widgets import MIN_DRAWN_TICK_PX, ChoiceSlider, FloatSlider, label_stride
+from longhaul.model import tran_bounds_ns
 from longhaul.probe import ProbeResult
 from longhaul.solve import SolveResult, solve
 
@@ -748,3 +750,18 @@ def test_a_stale_result_is_marked_in_the_results_and_waveform_tabs(qtbot, gui_te
     assert not w.panel.isEnabled()  # the values grey out
     traces = [ln for ln in w.wave_axes.lines if ln.get_label().endswith("end of line")]
     assert len(traces) == 2 and all(ln.get_alpha() == 0.4 for ln in traces)
+
+
+def test_slider_values_are_the_sweep_grid(qtbot):
+    s = FloatSlider("Cap", "", Range(1.1, 1.0, 2.0, 0.05))
+    qtbot.addWidget(s)
+    for k in range(21):
+        s.setValue(value_at(1.0, 0.05, k))
+        assert s.value() == value_at(1.0, 0.05, k)
+
+
+def test_tran_bounds_match_the_model(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    cell = gui_tech.catalog.get("std", "buf", 4)
+    assert (w.tran_slider.minimum(), w.tran_slider.maximum()) == tran_bounds_ns(
+        gui_tech.cfg, gui_tech.th, cell)
