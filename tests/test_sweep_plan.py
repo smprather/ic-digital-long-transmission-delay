@@ -137,3 +137,10 @@ def test_max_tran_group_orders_routes_by_the_rest_of_the_curve_then_x(pdk):
     assert [(r.route.drive, r.route.length_um) for r in p.routes][:2] == [(4, 1000.0), (4, 1500.0)]
     assert [pt.max_tran_ns for pt in p.routes[0].points] == [0.3, 0.5]
     assert [curve_label(c) for c in p.curves][0] == "max_tran_ns=0.3, drive=4"
+
+
+@pytest.mark.parametrize("key, rule", [("ground_plane", "sweep.plane"), ("over_layer", "sweep.over")])
+def test_fixed_plane_or_over_is_refused_while_layer_varies(pdk, key, rule):
+    value = "FOX" if key == "ground_plane" else "none"
+    with pytest.raises(PlanError, match=rf"fixed\.{key}.*layer varies.*{rule}"):
+        plan(pdk, x={"param": "layer"}, fixed={key: value})

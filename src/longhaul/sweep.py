@@ -194,6 +194,11 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                                 "swept together with layer; its value follows the layer "
                                 "(see sweep.plane and sweep.over)")
         _check_rules(spec, stack)
+        for key, rule, kinds in (("ground_plane", "sweep.plane", "one_below, fox or a layer name"),
+                                 ("over_layer", "sweep.over", "top, none, one_above or a layer name")):
+            if key in spec.fixed:
+                raise PlanError(f"fixed.{key} cannot be used while layer varies: "
+                                f"set {rule} ({kinds}) instead")
 
     group_vals = [(a.param, _group_values(cfg, catalog, stack, a, key)) for a, key in axes]
     curves_budget = math.prod(len(v) for p, v in group_vals if p != "max_tran_ns")
