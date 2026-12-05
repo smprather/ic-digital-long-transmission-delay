@@ -1,12 +1,13 @@
 import subprocess
+import time
 
 import pytest
 
 from conftest import CONFIG
+from longhaul import magic_cap
 from longhaul.config import load_config
+from longhaul.errors import ConfigError
 from longhaul.magic_cap import CapGeometry, extract_cap_per_um, magic_identity
-
-pytestmark = pytest.mark.slow
 
 
 def extract(tmp, g):
@@ -14,6 +15,7 @@ def extract(tmp, g):
     return extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp, magic_identity())
 
 
+@pytest.mark.slow
 def test_metal4_over_metal3_min_spacing(tmp_path):
     c = extract(tmp_path, CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc"))
     assert c.couple_af == pytest.approx(2 * 253.93, rel=5e-3)
@@ -21,20 +23,42 @@ def test_metal4_over_metal3_min_spacing(tmp_path):
     assert c.up_af == 0 and abs(c.sub_af) < 0.1
 
 
+@pytest.mark.slow
 def test_coupling_follows_magic_sidewall_rule(tmp_path):
     c = extract(tmp_path, CapGeometry("metal4", 0.2, 2.1, "metal3", None, "hrhc"))
     assert c.couple_af / 2 == pytest.approx(68.814 / (2.1 + 0.061), rel=5e-3)
     assert c.down_af == pytest.approx(102.23, rel=5e-3)
 
 
+@pytest.mark.slow
 def test_fox_with_topmetal_above(tmp_path):
     c = extract(tmp_path, CapGeometry("metal4", 0.2, 0.21, None, "metal5", "hrhc"))
     assert c.up_af == pytest.approx(19.00, rel=1e-2)
     assert c.sub_af == pytest.approx(3.54, rel=2e-2) and c.down_af == 0
 
 
+@pytest.mark.slow
 def test_second_call_is_cached(tmp_path, monkeypatch):
     g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
     first = extract(tmp_path, g)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("Magic re-run"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("Magic re-run"))
     assert extract(tmp_path, g) == first
+
+
+def test_magic_timeout_is_a_config_error_with_the_log(tmp_path, monkeypatch):
+    # A wrapper that does not exec: the timeout must kill its child too, or the pipes
+    # stay open until the child exits.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "magic").write_text("#!/bin/sh\necho starting\nsleep 30\n")
+    (bin_dir / "magic").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.setattr(magic_cap, "MAGIC_TIMEOUT_S", 0.5)
+    cfg = load_config(CONFIG)
+    g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
+    start = time.monotonic()
+    with pytest.raises(ConfigError, match=r"timed out after 0\.5 s.*log (\S+)") as e:
+        extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp_path / "cache", "magic-test")
+    assert time.monotonic() - start < 5
+    log = e.value.args[0].rsplit("log ", 1)[1]
+    assert "starting" in open(log).read()
