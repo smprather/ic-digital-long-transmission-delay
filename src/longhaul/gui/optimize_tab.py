@@ -6,9 +6,10 @@ from pathlib import Path
 import mplcursors
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QFrame,
     QGroupBox,
@@ -22,6 +23,7 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -48,6 +50,7 @@ from longhaul.optimize_spec import (
     CATEGORICAL,
     FIXED_FIELDS,
     KNOBS,
+    KnobRange,
     Problem,
     check_problem,
     dump_problem,
@@ -65,10 +68,12 @@ from longhaul.sweep_plot import PALETTE_LIGHT, apply_style, qt_style
 LEFT_WIDTH = 470
 PLOT_HEIGHT = 300
 GREY = "#9aa4b2"
+REFRESH_MS = 80  # the most often a burst of waves may rebuild the table and plot
+FILTERS = ("Feasible", "Rejected", "Failed", "All")
 
-KNOB_COLUMNS = ("Parameter", "Free", "Value / range")
 RESULT_COLUMNS = ("Layer", "Drive", "Width", "Spacing", "Family", "N",
-                  "Delay ps", "Energy pJ", "Area um2", "Objective")
+                  "Delay ps", "Energy pJ", "Area um2", "Objective", "Reason")
+REASON_COLUMN = len(RESULT_COLUMNS) - 1
 
 
 def _grid_default(knob: str, route: RouteInputs, cfg, main=None) -> str:
@@ -90,6 +95,184 @@ def _grid_default(knob: str, route: RouteInputs, cfg, main=None) -> str:
         return f"{lo:g}:{hi:g}:{step:g}"
     rng: Range = getattr(cfg, knob)
     return f"{rng.min:g}:{rng.max:g}:{rng.step:g}"
+
+
+class KnobEdit(QWidget):
+    """One knob: a Locked value, or a Search grid with an explicit list/range editor.
+
+    The mode is typed rather than implied by the cell's text, so a value that
+    happens to contain a colon is still a value. A numeric grid has separate
+    editors for a range (min/max/step) and a list, and switching modes clears the
+    editor being left so a stale half cannot be read as the current grid.
+    """
+
+    changed = pyqtSignal(str)
+
+    def __init__(self, knob: str, default_spec) -> None:
+        super().__init__()
+        self.knob = knob
+        self.numeric = knob not in CATEGORICAL
+        self._default_spec = default_spec
+        self._sync = False
+
+        self.mode = QComboBox()
+        self.mode.addItems(["Locked", "Search"])
+        self.locked = QLineEdit()
+        self.locked.setMinimumWidth(90)
+        self.kind = QComboBox()
+        self.kind.addItems(["Range", "List"])
+        self.lo = QLineEdit()
+        self.hi = QLineEdit()
+        self.step = QLineEdit()
+        for edit in (self.lo, self.hi, self.step):
+            edit.setFixedWidth(56)
+        self.values = QLineEdit()
+        self.values.setPlaceholderText("a, b, c or all")
+
+        self.range_box = QWidget()
+        range_row = QHBoxLayout(self.range_box)
+        range_row.setContentsMargins(0, 0, 0, 0)
+        for label, edit in (("min", self.lo), ("max", self.hi), ("step", self.step)):
+            range_row.addWidget(QLabel(label))
+            range_row.addWidget(edit)
+        range_row.addStretch(1)
+
+        self.free_box = QWidget()
+        free_column = QVBoxLayout(self.free_box)
+        free_column.setContentsMargins(0, 0, 0, 0)
+        free_column.setSpacing(3)
+        first_line = QHBoxLayout()
+        if self.numeric:
+            first_line.addWidget(self.kind)
+        first_line.addWidget(self.values, 1)
+        free_column.addLayout(first_line)
+        free_column.addWidget(self.range_box)
+
+        name = QLabel(knob)
+        name.setMinimumWidth(108)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addWidget(name)
+        top.addWidget(self.mode)
+        top.addWidget(self.locked, 1)
+
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(3)
+        column.addLayout(top)
+        column.addWidget(self.free_box)
+
+        self.mode.currentTextChanged.connect(self._on_mode)
+        self.kind.currentTextChanged.connect(self._on_kind)
+        self._show_mode()
+
+    # -- state --------------------------------------------------------------------
+
+    def free(self) -> bool:
+        return self.mode.currentText() == "Search"
+
+    def set_mode(self, name: str) -> None:
+        self.mode.setCurrentText(name)
+
+    def set_kind(self, name: str) -> None:
+        self.kind.setCurrentText(name)
+
+    def set_locked(self, value) -> None:
+        self._sync = True
+        try:
+            self.mode.setCurrentText("Locked")
+            self.locked.setText(format_value(value))
+        finally:
+            self._sync = False
+        self._show_mode()
+
+    def set_spec(self, spec) -> None:
+        """Show a typed free grid (a KnobRange, a tuple or "all")."""
+        self._sync = True
+        try:
+            self.mode.setCurrentText("Search")
+            self._apply_spec(spec)
+        finally:
+            self._sync = False
+        self._show_mode()
+
+    def set_spec_text(self, text: str) -> None:
+        """Show a grid written in the cells' own syntax."""
+        self._sync = True
+        try:
+            self.mode.setCurrentText("Search")
+            self._apply_text(text)
+        finally:
+            self._sync = False
+        self._show_mode()
+
+    def spec_text(self) -> str:
+        if self.numeric and self.kind.currentText() == "Range":
+            return f"{self.lo.text()}:{self.hi.text()}:{self.step.text()}"
+        return self.values.text()
+
+    # -- internals -----------------------------------------------------------------
+
+    def _apply_spec(self, spec) -> None:
+        if self.numeric and isinstance(spec, KnobRange):
+            self.kind.setCurrentText("Range")
+            self.lo.setText(format_value(spec.min))
+            self.hi.setText(format_value(spec.max))
+            self.step.setText(format_value(spec.step))
+        else:
+            if self.numeric:
+                self.kind.setCurrentText("List")
+            self.values.setText(format_spec(spec))
+
+    def _apply_text(self, text: str) -> None:
+        if self.numeric:
+            pieces = text.split(":")
+            if len(pieces) == 3:
+                self.kind.setCurrentText("Range")
+                self.lo.setText(pieces[0].strip())
+                self.hi.setText(pieces[1].strip())
+                self.step.setText(pieces[2].strip())
+                return
+            self.kind.setCurrentText("List")
+        self.values.setText(text.strip())
+
+    def _on_mode(self, name: str) -> None:
+        if not self._sync and name == "Search":
+            self._sync = True
+            try:
+                self._apply_text(self._default_spec(self.knob))
+            finally:
+                self._sync = False
+        self._show_mode()
+        self.changed.emit(self.knob)
+
+    def _on_kind(self, name: str) -> None:
+        if self._sync:
+            return
+        if name == "List":
+            self.lo.clear()
+            self.hi.clear()
+            self.step.clear()
+        else:
+            self.values.clear()
+        self._show_mode()
+        self.changed.emit(self.knob)
+
+    def _show_mode(self) -> None:
+        free = self.free()
+        self.locked.setVisible(not free)
+        self.free_box.setVisible(free)
+        if not free:
+            return
+        if not self.numeric:
+            self.kind.setVisible(False)
+            self.range_box.setVisible(False)
+            self.values.setVisible(True)
+            return
+        self.kind.setVisible(True)
+        ranged = self.kind.currentText() == "Range"
+        self.range_box.setVisible(ranged)
+        self.values.setVisible(not ranged)
 
 
 class OptimizeWorker(QThread):
@@ -140,13 +323,22 @@ class OptimizeTab(QWidget):
         self._defaults: dict = {}
         self._base_source = "the Solve tab"
         self._jobs: int | None = None
+        self.selection_mark = None  # the ring around the selected candidate
+        self._filling = False
+        self._user_sorted = False
+        self._sort_section = 0
+        self._sort_order = Qt.SortOrder.AscendingOrder
 
         # -- objective -------------------------------------------------------------
         self.weight_delay = self._entry(1.0)
         self.weight_energy = self._entry(0.0)
         self.weight_area = self._entry(0.0)
-        objective_box = QGroupBox("Objective")
-        weights = QVBoxLayout(objective_box)
+        self.objective_combo = QComboBox()
+        self.objective_combo.addItems(["Minimize delay", "Weighted objective"])
+        self.objective_combo.currentTextChanged.connect(self._on_objective_changed)
+        self.weighted_box = QWidget()
+        weights = QVBoxLayout(self.weighted_box)
+        weights.setContentsMargins(0, 0, 0, 0)
         for label, spin in (("delay", self.weight_delay),
                             ("energy", self.weight_energy),
                             ("area", self.weight_area)):
@@ -158,11 +350,19 @@ class OptimizeTab(QWidget):
         note.setWordWrap(True)
         note.setStyleSheet("color: palette(mid);")
         weights.addWidget(note)
+        self.weighted_box.setVisible(False)
+        objective_box = QGroupBox("Objective")
+        objective_layout = QVBoxLayout(objective_box)
+        goal = QHBoxLayout()
+        goal.addWidget(QLabel("Goal"))
+        goal.addWidget(self.objective_combo, 1)
+        objective_layout.addLayout(goal)
+        objective_layout.addWidget(self.weighted_box)
 
         # -- constraints -----------------------------------------------------------
         self.cap_energy = self._entry(0.0)
         self.cap_area = self._entry(0.0)
-        constraint_box = QGroupBox("Constraints (0 = no cap)")
+        constraint_box = QGroupBox("Constraints (optional caps; 0 = none)")
         constraints = QVBoxLayout(constraint_box)
         for label, spin in (("energy (pJ)", self.cap_energy), ("area (um2)", self.cap_area)):
             row = QHBoxLayout()
@@ -171,41 +371,18 @@ class OptimizeTab(QWidget):
             constraints.addLayout(row)
 
         # -- knobs -----------------------------------------------------------------
-        self.table = QTableWidget(len(KNOBS), len(KNOB_COLUMNS))
-        self.table.setHorizontalHeaderLabels(KNOB_COLUMNS)
-        self.table.verticalHeader().setVisible(False)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.table.resizeColumnsToContents()
-        self._rows = {name: i for i, name in enumerate(KNOBS)}
-        for r, name in enumerate(KNOBS):
-            label = QTableWidgetItem(name)
-            label.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            self.table.setItem(r, 0, label)
-            free = QTableWidgetItem()
-            free.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-            free.setCheckState(Qt.CheckState.Unchecked)
-            self.table.setItem(r, 1, free)
-            self.table.setItem(r, 2, QTableWidgetItem(""))
-        self.table.itemChanged.connect(self._on_item_changed)
-        self.table.setFixedHeight(
-            header.sizeHint().height()
-            + sum(self.table.rowHeight(r) for r in range(len(KNOBS))) + 8)
-        knob_box = QGroupBox("Knobs (free = search; value = lock)")
+        self.knobs: dict[str, KnobEdit] = {}
+        knob_box = QGroupBox("Knobs (Locked = one value; Search = a grid)")
         knob_layout = QVBoxLayout(knob_box)
-        knob_layout.addWidget(self.table)
-        tip = QLabel("A range is min:max:step; anything else is a list. "
+        for name in KNOBS:
+            row = KnobEdit(name, self._default_spec)
+            self.knobs[name] = row
+            knob_layout.addWidget(row)
+        tip = QLabel("Search accepts all, a comma list, or min:max:step. "
                      "Plane/over accept one_below, fox, top, one_above, none, a layer, or all.")
         tip.setWordWrap(True)
         tip.setStyleSheet("color: palette(mid);")
         knob_layout.addWidget(tip)
-        self.base_label = QLabel("")
-        self.base_label.setWordWrap(True)
-        self.base_label.setStyleSheet("color: palette(mid);")
-        knob_layout.addWidget(self.base_label)
 
         # -- search ----------------------------------------------------------------
         self.name_edit = QLineEdit("optimize")
@@ -222,33 +399,56 @@ class OptimizeTab(QWidget):
         self.restarts = QSpinBox()
         self.restarts.setRange(1, 64)
         self.restarts.setValue(1)
-        search_box = QGroupBox("Search")
-        search_layout = QVBoxLayout(search_box)
-        for label, widget in (("name", self.name_edit), ("budget (new probes)", self.budget),
-                              ("candidates in flight", self.jobs),
+        self.tuning_button = QToolButton()
+        self.tuning_button.setText("Search tuning")
+        self.tuning_button.setCheckable(True)
+        self.tuning_button.setArrowType(Qt.ArrowType.RightArrow)
+        self.tuning_button.toggled.connect(self._on_tuning_toggled)
+        self.search_box = QWidget()
+        tuning_layout = QVBoxLayout(self.search_box)
+        tuning_layout.setContentsMargins(0, 0, 0, 0)
+        for label, widget in (("candidates in flight", self.jobs),
                               ("improvement (%)", self.tol), ("restarts", self.restarts)):
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             row.addWidget(widget, 1)
+            tuning_layout.addLayout(row)
+        self.search_box.setVisible(False)
+        search_box = QGroupBox("Search")
+        search_layout = QVBoxLayout(search_box)
+        for label, widget in (("name", self.name_edit), ("budget (new probes)", self.budget)):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label))
+            row.addWidget(widget, 1)
             search_layout.addLayout(row)
+        search_layout.addWidget(self.tuning_button)
+        search_layout.addWidget(self.search_box)
 
         # -- buttons and status ----------------------------------------------------
         self.run_button = QPushButton("Run")
         self.cancel_button = QPushButton("Cancel")
         self.copy_button = QPushButton("Use Solve route")
         self.apply_button = QPushButton("Apply best")
+        self.apply_selected_button = QPushButton("Apply selected")
         self.save_button = QPushButton("Save...")
         self.load_button = QPushButton("Load...")
         self.cancel_button.setEnabled(False)
         self.apply_button.setEnabled(False)
+        self.apply_selected_button.setEnabled(False)
         self.copy_button.clicked.connect(self.copy_from_main)
         self.run_button.clicked.connect(self.run)
         self.cancel_button.clicked.connect(self.cancel)
         self.apply_button.clicked.connect(self.apply_best)
+        self.apply_selected_button.clicked.connect(self.apply_selected)
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button.clicked.connect(self._load_dialog)
-        self.status_label = QLabel("")
-        self.status_label.setWordWrap(True)
+        self.progress_label = QLabel("")
+        self.progress_label.setWordWrap(True)
+        self.status_label = self.progress_label  # the name the earlier views used
+
+        self.base_label = QLabel("")
+        self.base_label.setWordWrap(True)
+        self.base_label.setStyleSheet("color: palette(mid);")
 
         controls = QWidget()
         left = QVBoxLayout(controls)
@@ -257,44 +457,65 @@ class OptimizeTab(QWidget):
         left.addWidget(constraint_box)
         left.addWidget(knob_box)
         left.addWidget(search_box)
-        for buttons in ((self.run_button, self.cancel_button),
-                        (self.copy_button, self.apply_button),
-                        (self.save_button, self.load_button)):
-            row = QHBoxLayout()
-            for button in buttons:
-                row.addWidget(button)
-            left.addLayout(row)
+        files = QHBoxLayout()
+        files.addWidget(self.save_button)
+        files.addWidget(self.load_button)
+        left.addLayout(files)
         left.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidget(controls)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.settings_scroll = QScrollArea()
+        self.settings_scroll.setWidget(controls)
+        self.settings_scroll.setWidgetResizable(True)
+        self.settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.settings_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         left_column = QWidget()
         left_column.setFixedWidth(LEFT_WIDTH)
         left_layout = QVBoxLayout(left_column)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.addWidget(scroll, 1)
-        left_layout.addWidget(self.status_label)
+        left_layout.addWidget(self.base_label)
+        left_layout.addWidget(self.copy_button)
+        left_layout.addWidget(self.settings_scroll, 1)
+        left_layout.addWidget(self.progress_label)
+        actions = QHBoxLayout()
+        actions.addWidget(self.run_button)
+        actions.addWidget(self.cancel_button)
+        left_layout.addLayout(actions)
 
         # -- results ---------------------------------------------------------------
         self.summary_label = QLabel("Free the knobs to search, then Run.")
         self.summary_label.setWordWrap(True)
+        self.run_label = QLabel("")
+        self.run_label.setWordWrap(True)
+        self.run_label.setStyleSheet("color: palette(mid);")
+        self.filter_combo = QComboBox()
+        self.filter_combo.addItems(FILTERS)
+        self.filter_combo.currentTextChanged.connect(self._refresh)
         self.results = QTableWidget(0, len(RESULT_COLUMNS))
         self.results.setHorizontalHeaderLabels(RESULT_COLUMNS)
         self.results.verticalHeader().setVisible(False)
         self.results.setSortingEnabled(True)
         self.results.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents)
+        self.results.horizontalHeader().sortIndicatorChanged.connect(
+            self._on_sort_indicator)
         self.results.cellDoubleClicked.connect(self._apply_row)
+        self.results.itemSelectionChanged.connect(self._on_selection_changed)
         self.figure = Figure(figsize=(8, 3.0), tight_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumHeight(PLOT_HEIGHT)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding,
                                   QSizePolicy.Policy.Expanding)
+        result_actions = QHBoxLayout()
+        result_actions.addWidget(QLabel("Show:"))
+        result_actions.addWidget(self.filter_combo)
+        result_actions.addStretch(1)
+        result_actions.addWidget(self.apply_selected_button)
+        result_actions.addWidget(self.apply_button)
         right = QWidget()
         right_layout = QVBoxLayout(right)
+        right_layout.addWidget(self.run_label)
         right_layout.addWidget(self.summary_label)
+        right_layout.addLayout(result_actions)
         right_layout.addWidget(self.results, 3)
         right_layout.addWidget(self.canvas, 2)
 
@@ -302,6 +523,10 @@ class OptimizeTab(QWidget):
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(left_column)
         column.addWidget(right, 1)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(REFRESH_MS)
+        self._refresh_timer.timeout.connect(self._refresh)
         self._refresh()
 
     # -- construction helpers -------------------------------------------------------
@@ -313,33 +538,41 @@ class OptimizeTab(QWidget):
         box.setMaximumWidth(140)
         return box
 
+    def _default_spec(self, knob: str) -> str:
+        """The grid a knob starts with when it is switched to Search."""
+        return _grid_default(knob, self._base_route(), self.tech.cfg, self.main)
+
     def _set_cell(self, knob: str, text: str) -> None:
-        self.table.blockSignals(True)
-        self.table.item(self._rows[knob], 2).setText(text)
-        self.table.blockSignals(False)
+        """The text form the tests and file helpers use, typed into the right editor."""
+        row = self.knobs[knob]
+        if row.free():
+            row.set_spec_text(text)
+        else:
+            row.locked.setText(text)
 
     def _free(self, knob: str) -> bool:
-        return self.table.item(self._rows[knob], 1).checkState() == Qt.CheckState.Checked
+        return self.knobs[knob].free()
 
     def _set_free(self, knob: str, free: bool) -> None:
-        self.table.blockSignals(True)
-        item = self.table.item(self._rows[knob], 1)
-        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-        item.setCheckState(Qt.CheckState.Checked if free else Qt.CheckState.Unchecked)
-        self.table.blockSignals(False)
+        self.knobs[knob].set_mode("Search" if free else "Locked")
 
     def _on_jobs_edited(self, value: int) -> None:
         self._jobs = value
 
-    def _on_item_changed(self, item: QTableWidgetItem) -> None:
-        if item.column() != 1:
+    def _on_objective_changed(self, text: str) -> None:
+        self.weighted_box.setVisible(text == "Weighted objective")
+
+    def _on_tuning_toggled(self, shown: bool) -> None:
+        self.search_box.setVisible(shown)
+        self.tuning_button.setArrowType(
+            Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
+
+    def _on_sort_indicator(self, section: int, order: Qt.SortOrder) -> None:
+        if self._filling:
             return
-        knob = KNOBS[item.row()]
-        if item.checkState() == Qt.CheckState.Checked:
-            self._set_cell(knob, _grid_default(knob, self._base_route(), self.tech.cfg,
-                                               self.main))
-        else:
-            self._set_cell(knob, format_value(self._default_for(knob)))
+        self._user_sorted = True
+        self._sort_section = section
+        self._sort_order = order
 
     def _route(self) -> RouteInputs:
         try:
@@ -403,7 +636,7 @@ class OptimizeTab(QWidget):
         for knob in KNOBS:
             if self._free(knob):
                 continue
-            self._set_cell(knob, format_value(self._defaults[knob]))
+            self.knobs[knob].set_locked(self._defaults[knob])
         self._show_base()
 
     def set_problem(self, problem: Problem) -> None:
@@ -418,17 +651,21 @@ class OptimizeTab(QWidget):
         self._defaults["max_tran_ns"] = problem.max_tran_ns
         self._base_source = f"the file {problem.name!r}"
         for knob in KNOBS:
-            free = knob in problem.free
-            self._set_free(knob, free)
-            if free:
-                self._set_cell(knob, format_spec(problem.free[knob]))
+            row = self.knobs[knob]
+            if knob in problem.free:
+                row.set_spec(problem.free[knob])
             elif knob in problem.locked:
-                self._set_cell(knob, format_value(problem.locked[knob]))
+                row.set_locked(problem.locked[knob])
             elif knob == "max_tran_ns":
-                self._set_cell(knob, format_value(problem.max_tran_ns))
+                row.set_locked(problem.max_tran_ns)
             else:
-                self._set_cell(knob, format_value(getattr(base, knob)))
+                row.set_locked(getattr(base, knob))
         self.name_edit.setText(problem.name)
+        defaults = {"delay": 1.0, "energy": 0.0, "area": 0.0}
+        weighted = any(problem.weights.get(metric, 0.0) != value
+                       for metric, value in defaults.items())
+        self.objective_combo.setCurrentText(
+            "Weighted objective" if weighted else "Minimize delay")
         for box, metric in ((self.weight_delay, "delay"), (self.weight_energy, "energy"),
                             (self.weight_area, "area")):
             box.setText(format_value(problem.weights.get(metric, 0.0)))
@@ -445,6 +682,8 @@ class OptimizeTab(QWidget):
         self._show_base()
 
     def _weights(self) -> dict[str, float]:
+        if self.objective_combo.currentText() == "Minimize delay":
+            return {"delay": 1.0, "energy": 0.0, "area": 0.0}
         out = {}
         for box, metric in ((self.weight_delay, "delay"), (self.weight_energy, "energy"),
                             (self.weight_area, "area")):
@@ -475,11 +714,22 @@ class OptimizeTab(QWidget):
         locked = self._fixed_fields()
         free = {}
         for knob in KNOBS:
-            text = self.table.item(self._rows[knob], 2).text()
-            if self._free(knob):
-                free[knob] = parse_free_spec(knob, text)
+            row = self.knobs[knob]
+            if not row.free():
+                locked[knob] = parse_value(knob, row.locked.text(), number=locale_number)
+            elif row.numeric and row.kind.currentText() == "Range":
+                low = parse_number(row.lo.text(), f"free.{knob}.min",
+                                   number=locale_number)
+                high = parse_number(row.hi.text(), f"free.{knob}.max",
+                                    number=locale_number)
+                step = parse_number(row.step.text(), f"free.{knob}.step",
+                                    number=locale_number)
+                # Normalize the locale's decimal commas before the shared range
+                # reader sees the text: a comma there separates list entries.
+                free[knob] = parse_free_spec(knob, f"{low!r}:{high!r}:{step!r}")
             else:
-                locked[knob] = parse_value(knob, text, number=locale_number)
+                free[knob] = parse_free_spec(knob, row.values.text(),
+                                             number=locale_number)
         # `max_tran_ns` is a knob in its own right: it stays in lock when it is
         # locked, so a saved file names it, and the reference limit follows the
         # loader's rule.
@@ -506,6 +756,11 @@ class OptimizeTab(QWidget):
     def worker(self) -> OptimizeWorker | None:
         return self._worker
 
+    @property
+    def run_problem(self) -> Problem | None:
+        """The frozen input snapshot the shown rows were produced from."""
+        return self._problem
+
     def run(self) -> None:
         if self.running:
             return
@@ -521,13 +776,18 @@ class OptimizeTab(QWidget):
             self.status_label.setText(
                 f"busy: {active.mode} is running" if active is not None else "closing")
             return
+        self._refresh_timer.stop()
         self.rows = []
+        self.views = []
         self.result = None
         self._refs = {}
         self._problem = problem
+        self._clear_selection_mark()
         self.results.setRowCount(0)
         self.apply_button.setEnabled(False)
+        self.apply_selected_button.setEnabled(False)
         self.summary_label.setText("running...")
+        self.run_label.setText(f"running {problem.name!r}...")
         worker = OptimizeWorker(self.search_fn, self.tech, problem, job)
         job.worker = worker
         worker.wave.connect(self._on_wave)
@@ -549,7 +809,10 @@ class OptimizeTab(QWidget):
             return  # a late wave from a finished run
         self.rows.extend(rows)
         self._refs = self._worker.refs if self._worker is not None else {}
-        self._refresh()
+        # A burst of waves rebuilds the table and plot once per interval, not once
+        # per wave; the finish flushes the last one.
+        if not self._refresh_timer.isActive():
+            self._refresh_timer.start()
         wave = max((r.wave for r in self.rows), default=0)
         self.status_label.setText(
             f"running: wave {wave} · {len(self.rows)} candidates · "
@@ -560,11 +823,15 @@ class OptimizeTab(QWidget):
         worker = self.sender()
         if worker is not self._worker:
             return  # a late finish from a run this tab has already left behind
+        self._refresh_timer.stop()
         worker.wait()
         self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
         self._worker = None
         if worker.error is not None:
             self.status_label.setText(f"error: {worker.error}")
+            self.summary_label.setText(f"error: {worker.error}")
+            self.run_label.setText("run failed")
+            self._refresh()
         else:
             self.result = worker.result
             self._refs = worker.result.refs if worker.result is not None else self._refs
@@ -587,15 +854,26 @@ class OptimizeTab(QWidget):
                 f"{result.stopped} · {len(result.rows)} candidates · "
                 f"{result.simulated} new probes · {result.cached} cached · "
                 f"{result.waves} waves")
+        name = self._problem.name if self._problem is not None else "run"
+        self.run_label.setText(
+            f"run {name!r}: {len(result.rows)} candidates · {result.stopped}")
         best = find_view(self.views, result.best) if result.best is not None else None
         if best is None:
             self.summary_label.setText("no feasible design in the searched space")
             return
+
+        def with_delta(value, metric: str) -> str:
+            shown = _shown(value, metric)
+            reference = self._refs.get(metric)
+            if value is not None and reference:
+                shown += f" ({100.0 * (value / reference - 1.0):+.0f}% vs base)"
+            return shown
+
         text = (f"best: {best.route.layer} {best.route.family}_{best.route.drive} "
                 f"w={best.route.width_factor:g} s={best.route.spacing_factor:g} "
-                f"N={best.n_stages} · delay {_shown(best.delay_worst_s, 'delay')} · "
-                f"energy {_shown(best.energy_cycle_j, 'energy')} · "
-                f"area {_shown(best.area_um2, 'area')} · "
+                f"N={best.n_stages} · delay {with_delta(best.delay_worst_s, 'delay')} · "
+                f"energy {with_delta(best.energy_cycle_j, 'energy')} · "
+                f"area {with_delta(best.area_um2, 'area')} · "
                 f"objective {score_text(best.score)}")
         if limits_vary(result.rows):
             text += f" · limit {best.max_tran_ns:g} ns"
@@ -614,47 +892,131 @@ class OptimizeTab(QWidget):
                       if self._problem is not None else [])
         self._fill_table(self.views)
         self._draw(self.views)
+        self._update_selection_mark()
+
+    def _filtered(self, views: list[ScoredCandidate]) -> list[ScoredCandidate]:
+        mode = self.filter_combo.currentText()
+        if mode == "All":
+            return list(views)
+        if mode == "Feasible":
+            return [v for v in views if v.feasible]
+        if mode == "Rejected":
+            return [v for v in views if v.transition_met and not v.feasible]
+        return [v for v in views if not v.transition_met]
 
     def _fill_table(self, views: list[ScoredCandidate]) -> None:
-        shown = [v for v in views if v.feasible]
+        shown = self._filtered(views)
 
-        def key(i):
-            score = shown[i].score
+        def key(view: ScoredCandidate):
+            score = view.score
             return (score is None, score if score is not None else 0.0,
-                    shown[i].delay_worst_s or 0.0)
-        order = sorted(range(len(shown)), key=key)
-        self.results.setSortingEnabled(False)
-        self.results.setRowCount(len(order))
-        bold = QFont()
-        bold.setBold(True)
-        for r, index in enumerate(order):
-            view = shown[index]
-            row = view.row
-            cells = (
-                (row.route.layer, None),
-                (str(row.route.drive), row.route.drive),
-                (f"{row.route.width_factor:g}", row.route.width_factor),
-                (f"{row.route.spacing_factor:g}", row.route.spacing_factor),
-                (row.route.family, None),
-                ("" if row.n_stages is None else str(row.n_stages), row.n_stages),
-                (display_text("delay", row.delay_worst_s, ".1f"), row.delay_worst_s),
-                (display_text("energy", row.energy_cycle_j, ".3g"), row.energy_cycle_j),
-                (f"{row.area_um2:.4g}" if row.area_um2 is not None else "", row.area_um2),
-                ("" if view.score is None else score_text(view.score), view.score),
-            )
-            for c, (text, sort_value) in enumerate(cells):
-                item = _ResultItem(text, sort_value)
-                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                if view.pareto:
-                    item.setFont(bold)
-                # Every cell remembers its candidate, so sorting cannot pair a row
-                # with another candidate's design when Apply or a double-click reads it.
-                item.setData(Qt.ItemDataRole.UserRole, view)
-                self.results.setItem(r, c, item)
-        self.results.setSortingEnabled(True)
+                    view.delay_worst_s or 0.0)
+
+        order = sorted(shown, key=key)
+        selected = self.selected_candidate()
+        identity = None if selected is None else selected.identity
+        column = self.results.currentColumn()
+        self._filling = True
+        try:
+            self.results.setSortingEnabled(False)
+            self.results.setRowCount(len(order))
+            bold = QFont()
+            bold.setBold(True)
+            for r, view in enumerate(order):
+                row = view.row
+                reason = "" if view.feasible else (
+                    "; ".join(view.rejections) or view.reason or view.status)
+                cells = (
+                    (row.route.layer, None),
+                    (str(row.route.drive), row.route.drive),
+                    (f"{row.route.width_factor:g}", row.route.width_factor),
+                    (f"{row.route.spacing_factor:g}", row.route.spacing_factor),
+                    (row.route.family, None),
+                    ("" if row.n_stages is None else str(row.n_stages), row.n_stages),
+                    (display_text("delay", row.delay_worst_s, ".1f"), row.delay_worst_s),
+                    (display_text("energy", row.energy_cycle_j, ".3g"),
+                     row.energy_cycle_j),
+                    (f"{row.area_um2:.4g}" if row.area_um2 is not None else "",
+                     row.area_um2),
+                    ("" if view.score is None else score_text(view.score), view.score),
+                    (reason, None),
+                )
+                for c, (text, sort_value) in enumerate(cells):
+                    item = _ResultItem(text, sort_value)
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    if view.pareto:
+                        item.setFont(bold)
+                    # Every cell remembers its candidate, so sorting cannot pair a
+                    # row with another candidate's design when Apply reads it.
+                    item.setData(Qt.ItemDataRole.UserRole, view)
+                    self.results.setItem(r, c, item)
+            self.results.setSortingEnabled(True)
+            if self._user_sorted:
+                self.results.sortItems(self._sort_section, self._sort_order)
+        finally:
+            self._filling = False
+        self._restore_selection(identity, column)
+        self._update_selection_mark()
+
+    def _restore_selection(self, identity, column: int) -> None:
+        if identity is None:
+            self.results.clearSelection()
+            self._on_selection_changed()
+            return
+        column = max(0, min(column, self.results.columnCount() - 1))
+        for row in range(self.results.rowCount()):
+            item = self.results.item(row, 0)
+            candidate = None if item is None else item.data(Qt.ItemDataRole.UserRole)
+            if candidate is not None and candidate.identity == identity:
+                self.results.setCurrentCell(row, column)
+                break
+        else:
+            self.results.clearSelection()
+        self._on_selection_changed()
+
+    def selected_candidate(self) -> ScoredCandidate | None:
+        row = self.results.currentRow()
+        if row < 0:
+            return None
+        item = self.results.item(row, 0)
+        return None if item is None else item.data(Qt.ItemDataRole.UserRole)
+
+    def _on_selection_changed(self) -> None:
+        if self._filling:
+            return
+        self.apply_selected_button.setEnabled(self.selected_candidate() is not None)
+        self._update_selection_mark()
+
+    def _clear_selection_mark(self) -> None:
+        if self.selection_mark is not None:
+            try:
+                self.selection_mark.remove()
+            except Exception:  # noqa: BLE001 - a redraw may already own the axes
+                pass
+            self.selection_mark = None
+
+    def _update_selection_mark(self) -> None:
+        """Ring the selected design on the scatter, so row and point agree."""
+        self._clear_selection_mark()
+        view = self.selected_candidate()
+        if view is None:
+            self.apply_selected_button.setEnabled(False)
+            return
+        self.apply_selected_button.setEnabled(True)
+        if not (view.feasible and view.plottable()) or not self.figure.axes:
+            return
+        style = qt_style(self.palette())
+        ax = self.figure.axes[0]
+        self.selection_mark = ax.scatter(
+            [display("delay", view.delay_worst_s)[0]],
+            [display("energy", view.energy_cycle_j)[0]],
+            s=150, facecolors="none", edgecolors=style.accent, linewidths=2.0,
+            zorder=6)
+        self.canvas.draw_idle()
 
     def _draw(self, views: list[ScoredCandidate]) -> None:
         self.figure.clear()
+        self.selection_mark = None
         self._cursors = None
         self._artists = {}
         ax = self.figure.add_subplot()
@@ -750,6 +1112,13 @@ class OptimizeTab(QWidget):
             self.status_label.setText("no best design to apply")
             return
         self._apply(best)
+
+    def apply_selected(self) -> None:
+        view = self.selected_candidate()
+        if view is None:
+            self.status_label.setText("select a candidate first")
+            return
+        self._apply(view.row)
 
     def _apply(self, candidate: CandidateRow) -> None:
         try:

@@ -1,11 +1,13 @@
 """The Optimize tab: knobs, weights, the run and Apply best."""
 
 import threading
+import time
 from dataclasses import replace
 
 import pytest
 from conftest import CONFIG
 from helpers import canned_result, fake_tech, keep_alive
+from PyQt6.QtCore import QPoint, Qt, QTimer
 from test_gui import make_fake
 from test_gui_sweep import configure
 
@@ -54,22 +56,22 @@ def test_opening_the_optimize_tab_locks_the_main_controls(win):
     win.length_edit.setText("3000")
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
-    # The anchored knobs are not in the table at all, so they cannot be freed.
-    assert "length_um" not in tab._rows and "via_cuts" not in tab._rows
-    assert "ground_plane" not in tab._rows and "end_load" not in tab._rows
-    # The searched knobs are all present.
+    # The anchored knobs have no editor at all, so they cannot be freed.
+    assert "length_um" not in tab.knobs and "via_cuts" not in tab.knobs
+    assert "ground_plane" not in tab.knobs and "end_load" not in tab.knobs
+    # The searched knobs are all present, each with a Locked/Search field.
     for knob in ("layer", "drive", "width_factor", "spacing_factor", "max_tran_ns"):
-        assert knob in tab._rows
+        assert [tab.knobs[knob].mode.itemText(i)
+                for i in range(tab.knobs[knob].mode.count())] == ["Locked", "Search"]
 
 
 def test_freeing_a_knob_fills_a_sensible_grid(win):
     tab = win.optimize_tab
     tab._set_free("width_factor", True)
-    tab._on_item_changed(tab.table.item(tab._rows["width_factor"], 1))
-    assert tab.table.item(tab._rows["width_factor"], 2).text() == "1:10:0.5"
+    width = tab.knobs["width_factor"]
+    assert (width.lo.text(), width.hi.text(), width.step.text()) == ("1", "10", "0.5")
     tab._set_free("layer", True)
-    tab._on_item_changed(tab.table.item(tab._rows["layer"], 1))
-    assert tab.table.item(tab._rows["layer"], 2).text() == "all"
+    assert tab.knobs["layer"].values.text() == "all"
 
 
 def test_the_problem_round_trips_through_the_controls(win):
@@ -90,13 +92,10 @@ def test_the_problem_round_trips_through_the_controls(win):
 
 def test_max_tran_can_go_free_with_the_solve_tabs_range(win):
     tab = win.optimize_tab
-    item = tab.table.item(tab._rows["max_tran_ns"], 1)
-    assert item.flags() & item.flags().ItemIsUserCheckable
     tab.copy_from_main()
     tab._set_free("max_tran_ns", True)
-    tab._on_item_changed(tab.table.item(tab._rows["max_tran_ns"], 1))
     low, high = win.tran_bounds()
-    assert tab.table.item(tab._rows["max_tran_ns"], 2).text() == (
+    assert tab.knobs["max_tran_ns"].spec_text() == (
         f"{low:g}:{high:g}:{tab.tech.cfg.max_tran_step_ns:g}")
     problem = tab.problem()
     # The reference limit follows the loader's rule: the loosest value in the grid.
@@ -544,3 +543,278 @@ def test_a_cap_rejected_candidate_is_kept_as_a_diagnostic(qtbot, pdk, tmp_path):
     assert not rejected[0].pareto and rejected[0].score is None
     assert tab.results.rowCount() == 1
     assert all(v.feasible for views in tab.artist_candidates().values() for v in views)
+
+
+# --- Task 12: the Optimize tab from setup through applying a result ------------
+
+
+def test_run_and_cancel_stay_visible_at_a_short_window(win, qtbot):
+    win.resize(1000, 650)
+    win.show()
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    qtbot.waitUntil(lambda: tab.run_button.isVisible(), timeout=2000)
+    # Run, Cancel and progress are pinned outside the scrolling settings, so a
+    # short window cannot hide the action that starts or stops the study.
+    for widget in (tab.run_button, tab.cancel_button, tab.progress_label):
+        assert widget.isVisibleTo(tab)
+        top_left = widget.mapTo(tab, QPoint(0, 0))
+        bottom_right = top_left + QPoint(widget.width(), widget.height())
+        assert tab.rect().contains(top_left), f"{widget.text()} starts off-screen"
+        assert (bottom_right.x() <= tab.width()
+                and bottom_right.y() <= tab.height()), f"{widget.text()} ends off-screen"
+    assert not tab.settings_scroll.isAncestorOf(tab.run_button)
+
+
+def test_minimize_delay_is_the_default_and_weighted_is_opt_in(win):
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    assert tab.objective_combo.currentText() == "Minimize delay"
+    assert tab.problem().weights == {"delay": 1.0, "energy": 0.0, "area": 0.0}
+    # The weighted terms only take room when the user asks for them.
+    assert not tab.weight_energy.isVisibleTo(tab)
+    tab.objective_combo.setCurrentText("Weighted objective")
+    assert tab.weight_energy.isVisibleTo(tab)
+    tab.weight_delay.setText("0")
+    tab.weight_energy.setText("2")
+    assert tab.problem().weights == {"delay": 0.0, "energy": 2.0, "area": 0.0}
+    # Search tuning is behind its own explicit control.
+    assert tab.search_box.isHidden()
+    tab.tuning_button.click()
+    assert not tab.search_box.isHidden()
+
+
+def test_optional_caps_are_visible_and_typed(win):
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    for box in (tab.cap_energy, tab.cap_area):
+        assert box.isVisibleTo(tab)
+    tab.cap_energy.setText("3")
+    tab.cap_area.setText("120")
+    caps = tab.problem().caps
+    assert caps["max_energy_j"] == pytest.approx(3e-12)
+    assert caps["max_area_um2"] == 120.0
+
+
+def test_every_knob_offers_locked_search_and_list_range_editors(win):
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    width = tab.knobs["width_factor"]
+    assert [width.mode.itemText(i) for i in range(width.mode.count())] == \
+        ["Locked", "Search"]
+    width.set_mode("Search")
+    assert [width.kind.itemText(i) for i in range(width.kind.count())] == \
+        ["Range", "List"]
+    assert not width.range_box.isHidden() and width.values.isHidden()
+    width.lo.setText("1")
+    width.hi.setText("3")
+    width.step.setText("0.5")
+    assert tab.problem().free["width_factor"] == KnobRange(1.0, 3.0, 0.5)
+    width.set_kind("List")
+    assert width.range_box.isHidden() is True and width.values.isHidden() is False
+    width.values.setText("1.25, 2.5")
+    assert tab.problem().free["width_factor"] == (1.25, 2.5)
+    # A categorical knob has only a typed list, and "all" stays "all".
+    layer = tab.knobs["layer"]
+    layer.set_mode("Search")
+    layer.values.setText("all")
+    assert tab.problem().free["layer"] == "all"
+
+
+def test_apply_selected_uses_the_sorted_selected_row(win, qtbot):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    tab.results.sortItems(6, Qt.SortOrder.DescendingOrder)
+    tab.results.setCurrentCell(0, 0)
+    chosen = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
+    tab.apply_selected_button.click()
+    assert win.main_tabs.currentIndex() == 0
+    assert win.route() == chosen.route
+    assert win.max_tran_ns() == chosen.max_tran_ns
+
+
+def test_capped_and_failed_rows_expose_their_reason_under_a_filter(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        feasible = a_row(replace(base, length_um=1000.0), delay=2e-9, energy=2e-12)
+        capped = a_row(replace(base, length_um=2000.0), delay=1e-10, energy=4e-12)
+        failed = CandidateRow(route=replace(base, length_um=3000.0),
+                              status="cannot_meet", max_tran_ns=problem.max_tran_ns,
+                              n_stages=None, reason="no stage count met the limit",
+                              wave=1)
+        rows = [feasible, capped, failed]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        if on_wave is not None:
+            on_wave(rows)
+        return OptimizeResult(rows=rows, best=feasible, refs={"delay": 2e-9}, waves=1,
+                              simulated=3, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.cap_energy.setText("3")
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    labels = [tab.filter_combo.itemText(i) for i in range(tab.filter_combo.count())]
+    assert labels == ["Feasible", "Rejected", "Failed", "All"]
+    headers = [tab.results.horizontalHeaderItem(c).text()
+               for c in range(tab.results.columnCount())]
+    reason_column = headers.index("Reason")
+    assert tab.results.rowCount() == 1
+    tab.filter_combo.setCurrentText("Rejected")
+    assert tab.results.rowCount() == 1
+    reason = tab.results.item(0, reason_column).text()
+    assert "energy" in reason and "cap" in reason
+    tab.filter_combo.setCurrentText("Failed")
+    assert tab.results.rowCount() == 1
+    assert "no stage count met" in tab.results.item(0, reason_column).text()
+    tab.filter_combo.setCurrentText("All")
+    assert tab.results.rowCount() == 3
+
+
+def test_a_new_wave_keeps_the_selected_candidate(qtbot, pdk, tmp_path):
+    first_wave, release = threading.Event(), threading.Event()
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows1 = [a_row(replace(base, length_um=1000.0), delay=1.0e-9),
+                 a_row(replace(base, length_um=2000.0), delay=3.0e-9)]
+        rows2 = [a_row(replace(base, length_um=3000.0), delay=1.5e-9),
+                 a_row(replace(base, length_um=4000.0), delay=2.5e-9)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        on_wave(rows1)
+        first_wave.set()
+        release.wait(5)
+        on_wave(rows2)
+        return OptimizeResult(rows=rows1 + rows2, best=rows2[0], refs={"delay": 2e-9},
+                              waves=2, simulated=4, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
+    tab.results.setCurrentCell(1, 0)
+    selected = tab.selected_candidate()
+    assert selected is not None
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.results.rowCount() == 4
+    # The newer batch may re-sort the table, but it never moves the user's
+    # selection to another design.
+    assert tab.selected_candidate().identity == selected.identity
+
+
+def test_waves_are_coalesced_and_the_ui_stays_responsive(qtbot, pdk, tmp_path, monkeypatch):
+    release = threading.Event()
+    total = 200
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = []
+        for wave in range(40):
+            batch = [a_row(replace(base, length_um=1000.0 + wave * 10 + i),
+                           delay=1.0e-9 + wave * 1e-12, energy=1.0e-12 + i * 1e-15)
+                     for i in range(5)]
+            rows.extend(batch)
+            if refs is not None:
+                refs.update({"delay": 2e-9})
+            on_wave(batch)
+        release.wait(5)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=40,
+                              simulated=total, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    fills = []
+    original = tab._fill_table
+
+    def counting(views):
+        fills.append(len(views))
+        original(views)
+
+    monkeypatch.setattr(tab, "_fill_table", counting)
+    ticks = []
+    timer = QTimer()
+    timer.setInterval(1)
+    timer.timeout.connect(lambda: ticks.append(1))
+    timer.start()
+    started = time.monotonic()
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: tab.results.rowCount() == total, timeout=10000)
+    elapsed = time.monotonic() - started
+    assert ticks, "the event loop never handled anything while waves arrived"
+    # Forty waves must not mean forty table rebuilds and forty redraws.
+    assert 1 <= len(fills) <= 8, f"{len(fills)} fills for 40 waves"
+    assert elapsed < 10, f"a 200-candidate view took {elapsed:.1f}s to update"
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.results.rowCount() == total
+    assert len(fills) <= 10
+    timer.stop()
+
+
+def test_editing_the_draft_keeps_the_accepted_run(win, qtbot):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    accepted = tab.run_problem
+    views = list(tab.views)
+    summary = tab.summary_label.text()
+    tab.objective_combo.setCurrentText("Weighted objective")
+    tab.weight_delay.setText("0")
+    tab.weight_energy.setText("2")
+    tab.cap_energy.setText("5")
+    tab.knobs["width_factor"].set_mode("Search")
+    # The shown result still belongs to the run that produced it.
+    assert tab.run_problem is accepted
+    assert tab.views == views
+    assert tab.summary_label.text() == summary
+    assert tab.problem().weights["energy"] == 2.0
+
+
+def test_the_best_summary_shows_units_and_deltas_against_the_base(win, qtbot):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    text = tab.summary_label.text()
+    assert "delay" in text and "ps" in text
+    assert "-25%" in text and "vs base" in text
+
+
+def test_selecting_a_row_highlights_that_candidate_on_the_plot(win, qtbot):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    tab.results.setCurrentCell(0, 0)
+    chosen = tab.selected_candidate()
+    assert tab.selection_mark is not None
+    (x, y), = tab.selection_mark.get_offsets()
+    assert x == pytest.approx(chosen.delay_worst_s * 1e12)
+    assert y == pytest.approx(chosen.energy_cycle_j * 1e12)
+    tab.results.setCurrentCell(1, 0)
+    other = tab.selected_candidate()
+    assert other.identity != chosen.identity
+    (x, y), = tab.selection_mark.get_offsets()
+    assert x == pytest.approx(other.delay_worst_s * 1e12)
+    assert y == pytest.approx(other.energy_cycle_j * 1e12)
