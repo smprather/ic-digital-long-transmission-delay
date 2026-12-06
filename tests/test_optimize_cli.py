@@ -1,0 +1,134 @@
+import csv
+import json
+
+import pytest
+from conftest import CONFIG
+from helpers import fake_tech
+from helpers import route as make_route
+
+from longhaul import cli
+from longhaul.cli import main
+from longhaul.optimize import CandidateRow, OptimizeResult
+
+PROBLEM = """
+[optimize]
+name = "demo"
+budget_sims = 10
+
+[objective]
+delay = 1.0
+
+[lock]
+length_um = 5000.0
+max_tran_ns = 0.5
+spacing_factor = 1.0
+ground_plane = "one_below"
+over_layer = "top"
+family = "buf"
+end_load = true
+supply_pin_ohms = 50.0
+cap_multiplier = 1.1
+via_cuts = 1
+
+[free]
+layer = "all"
+drive = [1, 2]
+width_factor = { min = 1.0, max = 2.0, step = 0.5 }
+"""
+
+
+def write(tmp_path, text=PROBLEM):
+    path = tmp_path / "opt.toml"
+    path.write_text(text)
+    return path
+
+
+def a_result(pdk, stopped="converged", best=True):
+    route = make_route(pdk)
+    row = CandidateRow(route=route, status="met", n_stages=3, delay_worst_s=2e-9,
+                       worst_tran_s=1e-10, energy_cycle_j=2e-12, area_um2=100.0)
+    return OptimizeResult(rows=[row], best=row if best else None,
+                          refs={"delay": 2e-9}, waves=2, simulated=4, cached=1,
+                          stopped=stopped)
+
+
+@pytest.fixture
+def run_under(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(cli, "load_tech", lambda *a, **k: tech)
+    return tech
+
+
+def test_the_cli_writes_the_run_directory_and_prints_the_best(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    def fake(schedule, problem, **kwargs):
+        result = a_result(pdk)
+        kwargs["on_wave"](result.rows)
+        return result
+
+    monkeypatch.setattr(cli, "search", fake)
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "best: N=3" in out and "pareto: 1 designs" in out
+    assert "wrote" in out
+    assert list(csv.DictReader((out_dir / "candidates.csv").open()))
+    assert (out_dir / "best.json").exists() and (out_dir / "optimize.toml").exists()
+    assert (out_dir / "pareto.csv").exists()
+
+
+def test_the_cli_exits_1_when_nothing_is_feasible(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "search", lambda *a, **k: a_result(pdk, best=False))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run")]) == 1
+    assert "no feasible design" in capsys.readouterr().out
+
+
+def test_the_cli_exits_130_on_cancel(pdk, tmp_path, run_under, monkeypatch):
+    monkeypatch.setattr(cli, "search",
+                        lambda *a, **k: a_result(pdk, stopped="cancelled"))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run")]) == 130
+
+
+def test_the_cli_exits_2_on_a_bad_problem_file(pdk, tmp_path, run_under, capsys):
+    assert main(["optimize", "--config", str(CONFIG),
+                 "--opt", str(write(tmp_path, "not toml"))]) == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_the_cli_prints_the_best_json(pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "search", lambda *a, **k: a_result(pdk))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run"), "--json"]) == 0
+    out = capsys.readouterr().out
+    doc = json.loads(out[out.index("{"):])
+    assert doc["n_stages"] == 3 and doc["route"]["layer"]
+
+
+def test_the_cli_refuses_an_occupied_out_directory(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    out_dir = tmp_path / "run"
+    out_dir.mkdir()
+    (out_dir / "candidates.csv").write_text("")
+    monkeypatch.setattr(cli, "search", lambda *a, **k: pytest.fail("should not run"))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir)]) == 2
+    assert "already holds" in capsys.readouterr().err
+
+
+def test_overrides_replace_the_file_budget_and_jobs(
+        pdk, tmp_path, run_under, monkeypatch):
+    seen = {}
+
+    def fake(schedule, problem, **kwargs):
+        seen["budget"], seen["jobs"] = problem.budget_sims, problem.jobs
+        return a_result(pdk)
+
+    monkeypatch.setattr(cli, "search", fake)
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run"), "--budget-sims", "7",
+                 "--jobs", "3"]) == 0
+    assert (seen["budget"], seen["jobs"]) == (7, 3)

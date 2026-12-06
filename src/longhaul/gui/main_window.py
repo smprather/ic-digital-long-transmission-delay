@@ -1,37 +1,57 @@
 """The main window: controls on the left, results below, debounced cancellable solves."""
 
 import html
+import json
 import re
 from pathlib import Path
 
-import json
-
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QCloseEvent, QDoubleValidator, QFont, QGuiApplication
-from PyQt6.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QTabWidget,
-    QVBoxLayout, QWidget,
-)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QCloseEvent, QDoubleValidator, QFont, QGuiApplication
+from PyQt6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizePolicy,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
 from longhaul import outputs
 from longhaul.config import Range
 from longhaul.errors import ConfigError, RouteError, SimulationFailed
+from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.widgets import (
-    COL_NAME, COL_TRACK, GRID_COLUMNS, ChoiceSlider, FloatSlider,
+    COL_NAME,
+    COL_TRACK,
+    GRID_COLUMNS,
+    ChoiceSlider,
+    FloatSlider,
 )
 from longhaul.liberty import find_libraries
 from longhaul.model import (
-    RouteInputs, default_route, resolve_over, tran_bounds_ns, validate_route,
+    RouteInputs,
+    default_route,
+    resolve_over,
+    tran_bounds_ns,
+    validate_route,
 )
 from longhaul.ngspice import CancelToken
+from longhaul.optimize import search
 from longhaul.solve import SolveResult, solve
 from longhaul.tech import Tech
-
 
 
 def _read_wave(path: Path) -> list[tuple[float, float, float]]:
@@ -96,7 +116,7 @@ def _title(tech) -> str:
 
 class MainWindow(QMainWindow):
     def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300,
-                 sweep_solve_fn=None) -> None:
+                 sweep_solve_fn=None, optimize_search_fn=None) -> None:
         super().__init__()
         self.tech = tech
         self._solve_fn = solve_fn
@@ -112,6 +132,7 @@ class MainWindow(QMainWindow):
         self._paused = False  # a sweep is running: no solves start
         self._pending = False  # a solve was wanted while paused
         self._status_before = ("", Qt.TextFormat.PlainText)
+        self._pause_text = "sweep running"
         self.setWindowTitle(_title(tech))
 
         cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
@@ -251,7 +272,10 @@ class MainWindow(QMainWindow):
         self.main_tabs.addTab(central, "Solve")
         self.sweep_tab = SweepTab(tech, self, sweep_solve_fn or solve_fn)
         self.main_tabs.addTab(self.sweep_tab, "Sweep")
+        self.optimize_tab = OptimizeTab(tech, self, optimize_search_fn or search)
+        self.main_tabs.addTab(self.optimize_tab, "Optimize")
         self._sweep_opened = False
+        self._optimize_opened = False
         self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
         self.setCentralWidget(self.main_tabs)
 
@@ -283,6 +307,9 @@ class MainWindow(QMainWindow):
         if index == 1 and not self._sweep_opened:
             self._sweep_opened = True
             self.sweep_tab.copy_from_main()
+        if index == 2 and not self._optimize_opened:
+            self._optimize_opened = True
+            self.optimize_tab.copy_from_main()
 
     # -- layout helpers -----------------------------------------------------------
 
@@ -335,6 +362,34 @@ class MainWindow(QMainWindow):
 
     def max_tran_ns(self) -> float:
         return self.tran_slider.value()
+
+    def show_route(self, route: RouteInputs, max_tran_ns: float) -> None:
+        """Set every control from a route, then solve. Used by Apply best."""
+        self._building = True
+        try:
+            self.vth_combo.setCurrentText(route.vth)
+            self._refresh_family_buttons()
+            self.family_buttons[route.family].setChecked(True)
+            self._refresh_drives(route.drive)
+            self.drive_slider.setValue(str(route.drive))
+            self.length_edit.setText(f"{route.length_um:g}")
+            self.layer_slider.setValue(route.layer)
+            self._refresh_layer_choices(route.ground_plane, route.over_layer)
+            self.plane_combo.setCurrentText(route.ground_plane)
+            self.over_combo.setCurrentText(route.over_layer)
+            self.width_slider.setValue(route.width_factor)
+            self.spacing_slider.setValue(route.spacing_factor)
+            self.cap_slider.setValue(route.cap_multiplier)
+            self._refresh_cuts()
+            if route.via_cuts in self.cut_buttons:
+                self.cut_buttons[route.via_cuts].setChecked(True)
+            self.supply_slider.setValue(route.supply_pin_ohms)
+            self.end_load_check.setChecked(route.end_load)
+            self._refresh_tran_bounds()
+            self.tran_slider.setValue(max_tran_ns)
+        finally:
+            self._building = False
+        self._schedule()
 
     def result_text(self) -> str:
         return self.result_label.text()
@@ -446,9 +501,11 @@ class MainWindow(QMainWindow):
             return
         self._timer.start()
 
-    def pause_auto_solve(self) -> None:
-        """Stop solving while a sweep runs; remember that an edit still wants a solve."""
+    def pause_auto_solve(self, text: str = "sweep running") -> None:
+        """Stop solving while a sweep or optimization runs; remember that an edit
+        still wants a solve."""
         self._paused = True
+        self._pause_text = text
         self._status_before = (self.status_label.text(), self.status_label.textFormat())
         if self._timer.isActive():
             self._timer.stop()
@@ -457,7 +514,7 @@ class MainWindow(QMainWindow):
             self._current.token.cancel()
             self._current = None
             self._pending = True
-        self._set_status("sweep running")
+        self._set_status(text)
 
     def resume_auto_solve(self) -> None:
         self._paused = False

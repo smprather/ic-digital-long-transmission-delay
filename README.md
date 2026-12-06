@@ -1,84 +1,313 @@
 # longhaul
 
-longhaul computes how many repeaters (buffer stages) a long ASIC route needs,
-and the resulting delay. It builds an ngspice deck of the route on the IHP
-SG13CMOS5L standard cells (buffer chain, distributed RC wire, via and supply
-resistance), simulates it, and searches for the smallest stage count N whose
-worst stage transition is within a maximum limit. Wire capacitance comes from
-Magic extraction. Results are cached, so repeated queries are fast.
+[![release](https://img.shields.io/github/v/release/smprather/ic-digital-long-transmission-delay)](https://github.com/smprather/ic-digital-long-transmission-delay/releases)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![python 3.14](https://img.shields.io/badge/python-3.14-blue.svg)](pyproject.toml)
 
-## Prerequisites
+**How many repeaters does a long on-chip route need — and how fast is it?**
+
+longhaul builds an ngspice deck of an ASIC route on the IHP SG13CMOS5L
+standard cells, simulates it, and searches for the smallest number of buffer
+stages whose worst stage transition meets a limit you set. It reports delay,
+every stage's transition and delay, energy, cell area and the end-of-line
+waveform. Wire R and C come from Magic extraction of the real stack, and every
+result is cached, so asking again is instant.
+
+```
+A ──▶ [buf 1] ──wire L/N── [buf 2] ──wire L/N── … ── [buf N] ──wire L/N── [load] ──▶ B
+```
+
+The stage count `N`, the cell, the metal layer, the wire width and spacing, the
+via cuts and the load are all inputs. The tool returns the design, or the
+reason it cannot meet the limit.
+
+It ships as a **GUI**, a scriptable **CLI**, a **sweep** tool that solves a grid
+of routes and plots the results, and an **optimizer** that simulates candidate
+designs in batches to find the best layer, width and driver for a route.
+
+## Contents
+
+- [What it answers](#what-it-answers)
+- [Quick start](#quick-start)
+- [How it works](#how-it-works)
+- [Commands](#commands)
+- [Sweeps](#sweeps)
+- [Optimizing a route](#optimizing-a-route)
+- [Results and JSON](#results-and-json)
+- [Cache](#cache)
+- [Tests](#tests)
+- [Project layout](#project-layout)
+- [Known limitations](#known-limitations)
+- [License](#license)
+
+## What it answers
+
+- **Repeater count.** The smallest `N` whose worst stage transition is within
+  `max_tran_ns`, on a route of a given length, layer, width, spacing and
+  driver.
+- **Timing.** Worst delay, rise and fall delay, per-stage delays and
+  transitions, the worst stage, and the Elmore estimate for comparison.
+- **Cost.** Energy per cycle, energy vs. the ideal `C·V²`, leakage, cell area,
+  area per mm.
+- **Trends.** A sweep of any route parameter against any output, as CSV, PNG
+  and an interactive HTML page.
+- **Fixes.** An inverter at an odd stage count arrives inverted; the tool
+  chooses an even count or a restorer at point B, whichever is faster.
+
+## Quick start
+
+### Prerequisites
 
 - [uv](https://docs.astral.sh/uv/)
-- A sibling checkout of `open-eda-file-tools` (the project depends on it as an
-  editable path dependency, `../open-eda-file-tools`; the shipped config
-  expects it at `~/open-eda-file-tools`)
-- ngspice 46
-- Magic 8.3
+- A sibling checkout of
+  [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools) at
+  `../open-eda-file-tools` (the project depends on it as an editable path
+  dependency)
+- ngspice 46 and Magic 8.3
 - The IHP Open PDK at `~/pdk`
 - The OSDI files in `~/SG13CMOS5L-custom-cells/tech/osdi`
 - Rust and cargo, unless `[spice.lpe.reduce] algorithm = "none"`
-  (see [LPE netlists and RC reduction](#lpe-netlists-and-rc-reduction))
 
-After pulling `~/open-eda-file-tools`, rebuild its compiled extension:
+### Install
 
-```
-uv sync --reinstall-package open-eda-file-tools
-```
-
-## Install
-
-```
+```sh
 uv sync
+uv sync --reinstall-package open-eda-file-tools   # after pulling the sibling repo
+cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 ```
 
-## Usage
+The last line builds the RC reducer that every solve uses. It is a git subtree
+and is not checked in.
+
+### Check the setup
+
+```sh
+uv run longhaul check --config configs/sg13cmos5l_slow.toml
+```
+
+It prints the PVT corner, the Liberty libraries, every catalog cell and the
+routing layers. The shipped config simulates the slow corner (SS, 1.08 V,
+125 °C).
+
+### Solve a route
+
+```sh
+uv run longhaul solve --config configs/sg13cmos5l_slow.toml --set length_um=3000
+```
+
+```
+status: met
+timing:
+  Rise delay: 4.86 ns
+  Fall delay: 4.05 ns
+  Worst delay: 4.86 ns
+  Delay per length: 1.62 ps/um
+  Signal velocity: 0.617 mm/ns
+  Worst transition: 441 ps
+  Elmore estimate (unrepeated): 4.18 ns
+  Worst transition stage: 7
+  Worst transition edge: rise
+repeaters:
+  Stages: 8
+  Repeaters: 7
+  Stage length: 375 um
+  Cells: 8
+  Area: 116 um2
+  Area per mm: 38.7 um2/mm
+energy:
+  E(0->1): 2.32 pJ
+  E(1->0): 167 fJ
+  Energy per cycle: 2.49 pJ
+  Power per toggle rate: 2.49 mW/GHz
+  Energy per mm: 830 fJ/mm
+  Energy vs ideal: 1.13x ideal
+  Leakage power: 13.2 nW
+simulated: 0, cached: 12, seconds: 0.03431
+```
+
+That run reused twelve cached probes. Change any route input with `--set`
+(repeatable), set the limit with `--max-tran-ns`, and ask for the full result
+with `--json`:
+
+```sh
+uv run longhaul solve --config configs/sg13cmos5l_slow.toml \
+  --set length_um=5000 --set layer=TopMetal1 --set drive=8 \
+  --max-tran-ns 0.4 --json
+```
+
+### Open the GUI
+
+```sh
+uv run longhaul gui --config configs/sg13cmos5l_slow.toml
+```
+
+Cell controls, grid-snapping sliders, a results panel, per-stage transition
+bars, the end-of-line waveform, and a Sweep tab that runs the same sweeps as
+the CLI with live plots. Each edit cancels the running solve and starts a new
+one after a short debounce, so dragging a slider never queues simulations.
+
+## How it works
+
+### The deck
+
+Each solve writes two ngspice decks (a rising and a falling input) for `N`
+stages. A stage is one standard-cell instance driving one wire run of
+`length_um / N`, modelled as `ceil((L/N) / max_pi_segment_um)` equal π
+sections. The deck also carries via resistance, the supply-pin resistance and
+the end structure: an open wire end, a load cell, or a restorer.
+
+Every cell output is biased with a `.nodeset` at its settled pre-edge level
+(0 V for a node about to rise, VDD for one about to fall). That helps the
+operating point converge without biasing the transient; the decks do not use
+`.ic` or `uic`.
+
+### The stage-count search
+
+The solver probes `N = 1, 2, …` in batches and stops at the first `N` whose
+worst stage-end transition is within the limit. It stops at the first passing
+count, not the fastest one; a longer route needs more stages, and a shorter one
+needs fewer. `solve.max_stages` caps the search; when nothing passes, the
+result is `cannot_meet` with the best `N` found.
+
+### Polarity
+
+An inverting cell flips the edge once per stage, so an odd stage count arrives
+inverted at point B. When the smallest passing `N` is odd, `[polarity] policy`
+chooses a fix:
+
+- `auto` evaluates both fixes and keeps the lower delay;
+- `even` uses the smallest passing even count above the odd one;
+- `restorer` places a restorer cell at point B (it replaces the end load and
+  drives `restore_fanout` copies of itself).
+
+The restorer's own output transition must also meet the limit; when it does
+not, that fix is discarded and a warning naming `[polarity]` is reported. The
+restorer probe is an extra probe at the odd `N` and never drives the `N`
+search. When no fix is available the result stays `met` with
+`polarity_fix = "none"` and a warning.
+
+### One netlist source per cell
+
+Every cell has one netlist source: longhaul extracts it at runtime with Magic
+from `[spice.lpe] gds`, reorders the `.subckt` ports to the schematic order,
+and caches it under `lpe/`. The PDK ships no LPE netlists. `[spice] netlists`
+only supplies the catalog's cells and their port order; decks never include it.
+The old `[spice] netlist_source` key was removed in 0.4.0 and is refused.
+
+`[spice.lpe.reduce] algorithm` then reduces each extracted netlist before the
+deck includes it:
+
+- `none` uses the extraction untouched and never needs the binary;
+- `ticer` (`tau`, `max_fill`) and `merge` (`r_threshold`) are the classical
+  reductions. On a standard cell neither changes the netlist at the shipped
+  settings: every node of a cell extraction is a port or a device terminal,
+  which TICER keeps, and merge is off at `r_threshold = 0`;
+- `lump` (the shipped default) shorts every resistor and keeps one lumped
+  capacitor per net pair, coupling kept as coupling. On `sg13cmos5l_buf_4` it
+  takes 44 R and 23 C to 0 R and 10 C.
+
+The [netlist sensitivity study](docs/superpowers/reports/2026-12-05-netlist-sensitivity.md)
+found `lump` within about 1.5% of the unreduced extraction on worst delay, with
+the same stage count, and about 1.8× faster.
+
+### Energy
+
+Each deck carries two ideal supplies with 0 V sense sources: a **route** rail
+for the drive cell and repeaters (and the restorer), and a **load** rail for
+the end-load cell (or the restorer's fanout). Route energy integrates the route
+rail only, so the load cell's own supply is never counted:
+
+```
+E = VDD * q_route - VDD * (i_init_this + i_init_other) / 2 * (t_settle - t_edge)
+```
+
+`q_route` is the charge the route rail delivers from the input edge to
+`t_settle` (99% of the swing); `i_init` is the mean route-rail current over the
+quiet interval before the edge, and the leakage term subtracts the mean of this
+deck's initial current and the other edge's, because that deck starts in this
+deck's final state. `ideal_ratio` compares the cycle energy to `c_sw · VDD²`,
+where `c_sw` counts every input a route cell drives. On this hardware a 1–10 mm
+route measures about 1.03–1.2× ideal and a very short one 3–4×, because the
+driver cell's own switching charge dominates when the wire is negligible.
+
+### What each deck measures
+
+Besides `delay` (the input threshold crossing to the last node's delay-target
+level), each deck measures the transition `tr_k` at every stage end and the
+per-stage delay `d_k`: `d_1` runs from the input to stage end 1, and `d_k` from
+stage end `k-1` to stage end `k`, each read at the `delay_target_swing_pct`
+level for its own arrival edge. They are not derated, and `sum(d_k) = delay` up
+to ngspice's six printed digits. A restorer end adds `tr` and `d` for its
+output. `result.json` and `probes.jsonl` carry the per-stage delays as
+`stage_delay_rise_s` and `stage_delay_fall_s`.
+
+### End-of-line waveform
+
+Each deck writes the full end-of-line waveform (`wrdata` with the input and the
+delay-target node), and a probe keeps the first and last sample of at most 2000
+rows, writing `<edge>_wave.dat` and deleting the full file. A published probe
+directory holds `rise.sp`, `fall.sp`, the logs, the decimated `rise_wave.dat`
+and `fall_wave.dat`, and `result.json`; it never holds a `_wave_full.dat`. A
+missing or unparsable waveform leaves the decimated file absent; it does not
+fail the probe, and the GUI's waveform tab says "no waveform recorded".
+
+### Transient step
+
+`[solve] tran_step` is either `"auto"` or a fixed step in ps. `"auto"` sizes
+the step from the fastest stage's estimated transition as
+`clamp(estimate / 20, 1 ps, 10 ps)`, so a short, fast route gets 1–3 ps and a
+long one keeps the 10 ps cap. `[solve] tran_step_scale` multiplies the result
+after the clamp; only the convergence tests change it.
+
+## Commands
 
 All commands take `--config`; the shipped config is
 `configs/sg13cmos5l_slow.toml`.
 
-```
-# Check that the tools, PDK and OSDI files are found
-uv run longhaul check --config configs/sg13cmos5l_slow.toml
+| Command | What it does |
+|---|---|
+| `longhaul check` | Validate the config, tools, PDK and catalog. |
+| `longhaul solve` | Find the repeater count and the delay for one route. |
+| `longhaul sweep` | Solve a grid of routes and plot the outputs. |
+| `longhaul optimize` | Search designs by simulation: layer, width, driver, N. |
+| `longhaul gui` | Open the PyQt6 interface. |
 
-# Solve for the repeater count of a 3000 um route
-uv run longhaul solve --config configs/sg13cmos5l_slow.toml --set length_um=3000
+### `longhaul solve`
 
-# Override any route input (repeatable), set the limit, get JSON
-uv run longhaul solve --config configs/sg13cmos5l_slow.toml \
-  --set length_um=5000 --set layer=Metal5 --max-tran-ns 0.4 --json
-
-# Sweep route parameters and plot the results
-uv run longhaul sweep --config configs/sg13cmos5l_slow.toml --sweep my-sweep.toml
-
-# Open the GUI
-uv run longhaul gui --config configs/sg13cmos5l_slow.toml
+```sh
+uv run longhaul solve --config X [--set KEY=VALUE ...] [--max-tran-ns T] [--json]
 ```
 
-### GUI
+`--set` overrides any `RouteInputs` field: `vth`, `family`, `drive`,
+`length_um`, `layer`, `ground_plane`, `over_layer`, `width_factor`,
+`spacing_factor`, `cap_multiplier`, `via_cuts`, `supply_pin_ohms`, `end_load`.
+`--json` prints the full result, a flat document whose keys are the output
+registry names below. Exit code 0 for `met` or `cannot_meet`, 1 for a failed
+simulation, 2 for a bad input.
 
-- Cell controls choose the threshold-voltage flavour, cell family and drive
-  strength of the repeater.
-- Sliders snap to a quantum, with a tick at every quantum and a value label
-  under the major ticks (wire width and spacing factors, capacitance
-  multiplier, supply-pin resistance and the max transition). The quanta are
-  the `step` keys in the config and `solve.max_tran_step_ns`. Arrow keys move
-  one quantum and PageUp/PageDown move one label. Each continuous slider has
-  an editable max box next to it, which snaps to the grid, to widen or narrow
-  its range.
-- Via-cut radio buttons choose the number of via cuts.
-- The end-load checkbox switches the load on the last stage on or off.
+### `longhaul sweep`
 
-Each change cancels the running solve and starts a new one after a short
-debounce, so dragging a slider does not queue up simulations.
+```sh
+uv run longhaul sweep --config X --sweep F [--max-points N] [--out DIR] [--html] [--strict]
+```
 
-The results area has three tabs:
+See [Sweeps](#sweeps).
+
+### `longhaul gui`
+
+```sh
+uv run longhaul gui --config X
+```
+
+The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The
+Solve tab has the cell controls, grid-snapping sliders, via-cut radios and the
+end-load switch. Its results area has three tabs:
 
 - **Results**: a grouped panel (timing, repeaters, energy, wire, polarity) whose
-  every value is formatted through the output registry (below). A value the
-  result does not carry is left out, and the polarity group appears only when
-  the solve applied, or tried to apply, a polarity fix. A result belonging to
-  an older route is marked stale: a line above the greyed values, and greyed
+  every value is formatted through the output registry. A value the result
+  does not carry is left out, and the polarity group appears only when the
+  solve applied, or tried to apply, a polarity fix. A result belonging to an
+  older route is marked stale: a line above the greyed values, and greyed
   charts.
 - **Stage transitions**: one bar per stage, the worse of its rise and fall
   transitions, against the limit. At a restorer end the last bar is the
@@ -109,133 +338,12 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 - The Solve tab pauses while a sweep runs, shows "sweep running", and solves
   any edit made meanwhile once the sweep ends.
 
-### Output registry
-
-`src/longhaul/outputs.py` defines one vocabulary — name, label, unit, group and
-a function from a `SolveResult` to a value — that the results panel, the CLI
-summary, the JSON and (later) the sweep tool all read. That keeps the three from
-disagreeing about what a number means. Every name is a flat top-level key in
-`longhaul solve --json`, so a script never parses the summary text. The panel-only
-entries (Elmore estimate, wire R/C, worst-transition stage and edge, polarity) are
-marked `plottable = False`.
-
-### Polarity
-
-An inverting cell flips the edge once per stage, so an odd stage count arrives
-inverted at point B. When the smallest passing N is odd, `[polarity] policy`
-chooses a fix:
-
-- `auto` evaluates both fixes and keeps the lower delay;
-- `even` uses the smallest passing even count above the odd one;
-- `restorer` places a restorer cell at point B (it replaces the end load and
-  drives `restore_fanout` copies of itself).
-
-The restorer's own output transition must also meet the max transition; when it
-does not, that fix is discarded and a warning naming `[polarity]` is reported (in
-the status line, the CLI output and the result's `warnings`). The restorer probe
-is an extra probe at the odd N and never drives the N search. When no fix is
-available the result stays `met` with `polarity_fix = "none"` and a warning.
-
-### What each deck measures
-
-Besides `delay` (the input threshold crossing to the last node's delay-target
-level), each deck measures the transition `tr_k` at every stage end and the
-per-stage delay `d_k`: `d_1` runs from the input to stage end 1, and `d_k` from
-stage end k-1 to stage end k, each end read at the `delay_target_swing_pct`
-level for its own arrival edge. They are not derated, and `sum(d_k) = delay`
-up to ngspice's six printed digits. A restorer end adds `tr` and `d` for its
-output. Every standard-cell output node also gets a `.nodeset` at its settled pre-edge
-level (0 V for a node that will rise, VDD for one that will fall) to help the
-operating point converge. It guides the solve without biasing its solution, and
-the transient runs without `uic`. `result.json` and `probes.jsonl` carry the
-per-stage delays as `stage_delay_rise_s` and `stage_delay_fall_s`.
-
-### Energy
-
-Each deck carries two ideal supplies with 0 V sense sources: a **route** rail
-for the drive cell and repeaters (and the restorer), and a **load** rail for the
-end-load cell (or the restorer's fanout). Route energy integrates the route rail
-only, so the load cell's own supply is never counted:
-
-```
-E = VDD * q_route - VDD * (i_init_this + i_init_other) / 2 * (t_settle - t_edge)
-```
-
-`q_route` is the charge the route rail delivers from the input edge to
-`t_settle` (99% of the swing); `i_init` is the mean route-rail current over the
-quiet interval before the edge (the deck's DC operating point), and the leakage
-term subtracts the mean of this deck's initial current and the other edge's,
-because that deck starts in this deck's final state. `ideal_ratio` compares the
-cycle energy to `c_sw * VDD^2`, where `c_sw` counts every input a route cell
-drives. On this hardware a 1–10 mm route measures about 1.03–1.2× ideal and a
-very short one 3–4×, because the driver cell's own switching charge dominates when the
-wire is negligible; see the ledger ruling R7.
-
-### End-of-line waveform
-
-Each deck writes the full end-of-line waveform (`wrdata` with the input and the
-delay-target node), and `probe` keeps the first and last sample of at most 2000
-rows, writing `<edge>_wave.dat` and deleting the full file. A published probe
-directory holds `rise.sp`, `fall.sp`, the logs, the decimated `rise_wave.dat` and
-`fall_wave.dat`, and `result.json`; it never holds a `_wave_full.dat`. A missing
-or unparsable waveform leaves the decimated file absent; it does not fail the
-probe, and the GUI's waveform tab says "no waveform recorded".
-
-### LPE netlists and RC reduction
-
-Every cell has one netlist source: longhaul extracts one netlist per cell at
-runtime with Magic from `[spice.lpe] gds` (using `[rc] magicrc`), reorders the
-`.subckt` ports to the schematic order, and caches it under `lpe/`. The PDK ships
-no LPE netlists. `[spice] netlists` only supplies the catalog's cells and their
-port order; decks never include it. The old `[spice] netlist_source` key was
-removed in 0.4.0 and is refused.
-
-The reduction is the only netlist setting. `[spice.lpe.reduce] algorithm` reduces
-each extracted netlist with the vendored reducer before the deck includes it.
-`lump` is the shipped default and the most reduced:
-
-- `none` uses the extracted netlist untouched and never needs the binary;
-- `ticer` (`tau`, `max_fill`) and `merge` (`r_threshold`) are the classical
-  reductions. On a standard cell neither changes the netlist at the shipped
-  settings: every node of a cell extraction is a port or a device terminal,
-  which TICER keeps, and merge is off at `r_threshold = 0`;
-- `lump` (the shipped default) shorts every resistor and keeps one lumped
-  capacitor per net pair, coupling kept as coupling. It ignores `tau`,
-  `max_fill` and `r_threshold`. On `sg13cmos5l_buf_4` it takes 44 R and 23 C to
-  0 R and 10 C.
-
-The netlist sensitivity study
-(`docs/superpowers/reports/2026-12-05-netlist-sensitivity.md`) found `lump`
-within about 1.5% of the unreduced extraction on worst delay, with the same
-stage count.
-
-The reducer is a git subtree pinned in `vendor/PINNED.md`. Build it once (it is
-git-ignored) before using any algorithm but `none`:
-
-```
-cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
-```
-
-A missing or non-executable binary raises a `ConfigError` naming
-`spice.lpe.reduce.binary` and the build command; a failed reduction carries the
-reducer's stderr. Reduced netlists are cached under `lpe_reduced/`, keyed on the
-source content, the settings and the sha256 of the binary.
-
-### Transient step
-
-`[solve] tran_step` is either `"auto"` or a fixed step in ps. `"auto"` sizes the
-step from the fastest stage's estimated transition as
-`clamp(estimate / 20, 1 ps, 10 ps)`, so a short, fast route gets 1–3 ps and a long
-one keeps the 10 ps cap. `[solve] tran_step_scale` multiplies the result after
-the clamp; only the convergence tests change it.
-
 ## Sweeps
 
 `longhaul sweep` solves a grid of routes and draws one plot per output.
 
-```
-uv run longhaul sweep --config configs/sg13cmos5l_slow.toml --sweep my-sweep.toml \
-  [--max-points N] [--out DIR] [--html] [--strict]
+```sh
+uv run longhaul sweep --config configs/sg13cmos5l_slow.toml --sweep my-sweep.toml
 ```
 
 ### Sweep file
@@ -280,14 +388,6 @@ over its range, endpoints included, snapped to the slider grid. A categorical x
 axis is never thinned. Before running, the command prints the plan with the
 number of cached routes and an estimated time.
 
-### Exit codes
-
-- 0: every point finished as `met` or `cannot_meet`
-- 1: at least one point failed
-- 2: a sweep file, config or plan error, an `--out` directory that already
-  holds a `points.csv`, or `--strict` refusing a changed replay
-- 130: Ctrl-C; the run is cancelled and the partial results are written
-
 ### The run directory
 
 Without `--out` the run goes to `<cache>/sweeps/<timestamp>-<name>/`. The
@@ -305,6 +405,159 @@ A `sweep.toml` from a run directory is itself a sweep file. On a replay the
 recorded setting digests are compared with the current ones; a difference
 prints `warning: settings changed since this sweep was recorded: ...`, and
 `--strict` turns that warning into exit 2. A plot draws at most 32 curves.
+
+### Exit codes
+
+- 0: every point finished as `met` or `cannot_meet`
+- 1: at least one point failed
+- 2: a sweep file, config or plan error, an `--out` directory that already
+  holds a `points.csv`, or `--strict` refusing a changed replay
+- 130: Ctrl-C; the run is cancelled and the partial results are written
+
+## Optimizing a route
+
+Anchoring the things you cannot change and searching the rest is a different
+question from a sweep: instead of "what does each point do", it is "which design
+is best". `longhaul optimize` answers it by simulating candidates, in batches,
+with no surrogate model — every number it reports is a real SPICE solve.
+
+Say the length, the transition limit, the spacing and the plane/over rules are
+fixed, and the layer, the driver and the wire width are yours to choose. Then:
+
+```toml
+# delay-example.toml
+[optimize]
+name = "delay-example"
+budget_sims = 400     # newly simulated probes; cached ones are free
+
+[objective]
+delay = 1.0           # delay, energy, area, or a weighted blend of them
+
+[lock]
+length_um = 5000.0
+max_tran_ns = 0.4
+spacing_factor = 1.0
+ground_plane = "one_below"
+over_layer = "top"
+family = "buf"
+end_load = true
+supply_pin_ohms = 50.0
+cap_multiplier = 1.1
+via_cuts = 1
+
+[free]
+layer = "all"
+drive = [1, 2, 4, 8, 16]
+width_factor = { min = 1.0, max = 4.0, step = 0.5 }
+```
+
+```sh
+uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
+  --opt delay-example.toml --html
+```
+
+It prints each wave as it finishes and the winning design:
+
+```
+wave 1 (reference): 1 candidates, 0 new probes, 15 cached
+wave 2 (seed): 24 candidates, 87 new probes, 425 cached, best 1174.1 ps N=3 TopMetal1 buf_16 w=1
+reference: N=15 Metal4 buf_4 w=1 s=1 delay 8.56 ns energy 4.218 pJ area 217.7 um2
+best: N=3 TopMetal1 buf_16 w=1 s=1 | delay 1.174 ns, energy 2.237 pJ, area 136.1 um2, objective 0.1372
+rows: 25, new probes: 87, cached: 440, waves: 2, stopped: budget
+pareto: 2 designs
+```
+
+Anchoring the plane and the over layer to `one_below` and `top` is deliberate:
+they then follow the layer, so every candidate is compared like for like. A
+concrete layer in those keys narrows the layers they are valid for, and the run
+reports the combinations it skipped.
+
+### How the search spends its budget
+
+- **The budget is in new probes, not candidates.** `SolveResult.simulated`
+  counts what a candidate actually simulated; probes already in the cache are
+  free. A re-run of the same problem is nearly instant, and the number in
+  `budget_sims` is a real ceiling on ngspice work.
+- **Candidates run in waves.** One pool holds `jobs` candidates (default: half
+  the machine's workers) and each candidate's stage-count scan runs with
+  `batch = 1`, so a probe is the unit of parallelism and the machine is never
+  oversubscribed. A wave is submitted in chunks, and the budget is checked
+  between chunks, so stopping costs at most one chunk of overshoot.
+- **The seed wave is a factorial.** With `layer` and `drive` free it evaluates
+  every combination at the current width and spacing, which is where these
+  knobs interact: a narrow wire on TopMetal1 and a wide one on Metal1 are not
+  neighbours on a single axis.
+- **Then a pattern search.** Around the best design it moves one step each way
+  on every free numeric knob and to every value of each free categorical knob,
+  all in one wave. An improving numeric move is extended up to four more steps
+  in that direction; when nothing improves, the steps halve down to one grid
+  quantum, and the search stops at `converged`.
+- **Every candidate is recorded**, including `cannot_meet`, failures and
+  skipped combinations, so you can see what the search rejected.
+
+### The objective, constraints and the Pareto front
+
+The objective is `Σ weight · metric / reference`, where the reference is the
+locked base design's value for that metric. That makes the weights comparable:
+`delay = 1, energy = 0.5` means half a picosecond is worth one doubling of the
+energy ratio. Constraints (`max_energy_j`, `max_area_um2`) mark a candidate
+infeasible without dropping its row.
+
+The delay-optimal design is rarely the energy-optimal one, so every run also
+writes the non-dominated designs over delay, energy and area as `pareto.csv`
+and `pareto.png`, and the GUI marks those rows in bold.
+
+### The run directory
+
+Without `--out` a run goes to `<cache>/optimizations/<timestamp>-<name>/`:
+
+- `optimize.toml`: the problem as run, with provenance (config, version,
+  setting digests, candidate count)
+- `candidates.csv`: one row per evaluated candidate, written as it finishes
+- `pareto.csv`, `pareto.png`, and `optimize.html` with `--html`
+- `best.json`: the winning route, ready to paste into `longhaul solve` or the
+  Solve tab
+
+Exit codes: 0 when a feasible design was found, 1 when none was, 2 for a bad
+problem file or a refused replay, 130 on Ctrl-C.
+
+### The Optimize tab
+
+The GUI's third tab does the same search:
+
+- a knob table with a **free** box per parameter; a locked row takes the Solve
+  tab's value, and **Copy from main tab** fills every locked row;
+- weight sliders for delay, energy and area, and the two constraint fields;
+- the search name, budget, candidates in flight, improvement threshold and
+  restarts;
+- **Run** and **Cancel** on a worker thread, with a live log line;
+- a sortable results table (Pareto rows in bold) and a delay-vs-energy scatter
+  that fills in as waves finish;
+- **Apply best** (or a double-click on any row) sets the Solve tab to that
+  design and re-solves it;
+- **Save** and **Load** for the problem file.
+
+The Solve tab pauses while an optimization runs and comes back when it ends.
+
+## Results and JSON
+
+`src/longhaul/outputs.py` defines one vocabulary — name, label, unit, group and
+a function from a `SolveResult` to a value — that the results panel, the CLI
+summary, the JSON and the sweep tool all read. That keeps them from disagreeing
+about what a number means. Every name is a flat top-level key in `longhaul
+solve --json`, so a script never parses the summary text. The panel-only
+entries (Elmore estimate, wire R/C, worst-transition stage and edge, polarity)
+are marked `plottable = False`.
+
+The names are:
+
+| Group | Names |
+|---|---|
+| timing | `delay_rise_s`, `delay_fall_s`, `delay_worst_s`, `delay_per_um_s`, `velocity_m_per_s`, `worst_tran_s`, `elmore_delay_s`, `worst_tran_stage`, `worst_tran_edge` |
+| repeaters | `n_stages`, `repeaters`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2` |
+| energy | `energy_rise_j`, `energy_fall_j`, `energy_cycle_j`, `power_per_ghz_w`, `energy_per_mm_j`, `ideal_ratio`, `leakage_w` |
+| wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `c_total_f` |
+| polarity | `polarity_fix`, `polarity_alt_delay_s` |
 
 ## Cache
 
@@ -346,30 +599,65 @@ earlier probes.
 
 ## Tests
 
-```
+```sh
 uv run pytest -m "not slow"   # fast; needs no ngspice or Magic
 uv run pytest                 # includes slow tests (ngspice, Magic, the PDK)
 ```
 
 The slow convergence tests check that results do not change by more than 0.5%
-when the pi-segment length or the transient time step is refined, at a long
-point (`buf_4`, 3000 um) and a short one (`inv_4`, 50 um). `tests/test_energy.py`
-checks the energy sanity bounds on real ngspice: positive energies that add up,
-the ideal ratio on a short and a long route, the leakage magnitude, and that
-`t_settle` is after each delay.
+when the π-segment length or the transient time step is refined, at a long
+point (`buf_4`, 3000 µm) and a short one (`inv_4`, 50 µm).
+`tests/test_energy.py` checks the energy sanity bounds on real ngspice:
+positive energies that add up, the ideal ratio on a short and a long route, the
+leakage magnitude, and that `t_settle` is after each delay.
+
+## Project layout
+
+```
+src/longhaul/
+  cli.py            command line: check, solve, sweep, gui
+  solve.py          the smallest-passing-N search
+  probe.py          one probe: both decks, cache, waveform decimation
+  deck.py           the ngspice deck builder
+  model.py          RouteInputs, the π wire model, the Elmore estimate
+  tech.py           config + catalog + stack + tool identities
+  config.py         the TOML schema and validation
+  catalog.py        Liberty → selectable cells
+  liberty.py        find and load Liberty sources
+  techlef.py        LEF layers and vias
+  magic_cap.py      wire R/C from Magic extraction
+  magic_rules.py    Magic tech rules
+  lpe.py            cell extraction and RC reduction
+  reduce.py         the vendored reducer's interface
+  ngspice.py        run decks, parse measurements, cancel
+  outputs.py        one vocabulary for every number
+  sweep*.py         sweep file, planner, runner, plots
+  gui/              PyQt6 interface, Solve and Sweep tabs
+tests/              fast and slow tests
+configs/            shipped TOML config
+vendor/             the pinned RC reducer subtree
+docs/               design, plans and studies
+```
 
 ## Known limitations
 
 - `[experimental] pull_ohms` is an experiment hook that adds a pull resistor
   from each stage's ground to true ground. It is off (0) by default and is not
   validated.
-- The first transient stop time is an estimate: the wire's RC plus the
-  driver's Liberty resistance charging each stage. When a measurement is
-  missing, the probe doubles the stop time, up to 64 times the estimate; the
-  retry carries the correctness, and a probe is accepted only when all delays
-  and transitions are finite and the transitions positive.
+- The first transient stop time is an estimate: the wire's RC plus the driver's
+  Liberty resistance charging each stage. When a measurement is missing, the
+  probe doubles the stop time, up to 64 times the estimate; the retry carries
+  the correctness, and a probe is accepted only when all delays and
+  transitions are finite and the transitions positive.
 - Wire capacitance comes from Magic extraction of a three-wire test structure,
   so it models a wire with neighbours on both sides, not an isolated one.
 - Every solve needs a built reducer binary (`[spice.lpe.reduce] algorithm`
-  other than `none`). A fresh clone has no `target/`; build the subtree once, as
-  shown above, before it will solve.
+  other than `none`). A fresh clone has no `target/`; build the subtree once,
+  as shown above, before it will solve.
+- The stage count is the first that meets the transition limit, not the
+  delay-optimal one. If the limit is loose, a longer route may be able to use
+  fewer, slower stages; lower the limit to explore that trade.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

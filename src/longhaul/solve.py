@@ -125,9 +125,9 @@ def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s:
 
 def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tran_s: float,
                   cancel: CancelToken | None, say, simulate_fn,
-                  done: dict[int, ProbeResult]) -> tuple[str, ProbeResult, float | None,
-                                                         float | None, list[str],
-                                                         list[ProbeResult]]:
+                  done: dict[int, ProbeResult],
+                  batch: int) -> tuple[str, ProbeResult, float | None,
+                                      float | None, list[str], list[ProbeResult]]:
     """Choose between the restorer and the next even N. Returns the fix, the probe to report,
     both candidate delays and any warnings."""
     cfg = tech.cfg
@@ -140,7 +140,7 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
 
     if policy in ("auto", "even"):
         even_probe = _even_candidate(tech, route, n + 1, max_tran_s, cancel, say, simulate_fn,
-                                     done, max(1, tech.workers // 2))
+                                     done, batch)
         if even_probe is not None:
             even_delay = _worst_delay(even_probe)
     if policy in ("auto", "restorer"):
@@ -179,8 +179,13 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
 def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           cancel: CancelToken | None = None,
           progress: Callable[[str], None] | None = None,
-          simulate_fn=simulate, sweep_id: str | None = None) -> SolveResult:
-    """Return the smallest N whose worst stage-end transition is within the limit."""
+          simulate_fn=simulate, sweep_id: str | None = None,
+          batch: int | None = None) -> SolveResult:
+    """Return the smallest N whose worst stage-end transition is within the limit.
+
+    `batch` is how many N values are probed at once; the default is half the
+    machine's workers. The optimizer runs many candidates at once and passes 1,
+    so its width goes to the candidate wave instead."""
     validate_route(tech.cfg, tech.catalog, tech.stack, route)
     # Warm the Magic cache once; otherwise every first-batch probe misses and extracts at once.
     wire = tech.wire(route, end_cell=None)
@@ -190,7 +195,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
     max_stages = tech.cfg.max_stages
-    batch = max(1, tech.workers // 2)
+    batch = max(1, tech.workers // 2) if batch is None else max(1, batch)
     say = progress or (lambda _msg: None)
 
     done: dict[int, ProbeResult] = {}
@@ -256,7 +261,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         try:
             (polarity_fix, chosen, polarity_even, polarity_restorer, warnings,
              extra_probes) = _fix_polarity(
-                tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done)
+                tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done, batch)
         except Cancelled:
             interrupted = True
         # A cancel can also land while a cached candidate returns normally, so

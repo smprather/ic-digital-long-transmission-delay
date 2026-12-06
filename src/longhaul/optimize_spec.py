@@ -1,0 +1,376 @@
+"""The optimizer's problem: objective, constraints, locks, free knobs and grids."""
+
+import itertools
+import math
+import tomllib
+from dataclasses import dataclass, fields, replace
+from pathlib import Path
+
+from longhaul.config import Range
+from longhaul.errors import PlanError
+from longhaul.model import RouteInputs, default_route, validate_route
+
+KNOBS = tuple(f.name for f in fields(RouteInputs)) + ("max_tran_ns",)
+NUMERIC = ("length_um", "width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms")
+CATEGORICAL = ("vth", "family", "drive", "layer", "ground_plane", "over_layer",
+               "via_cuts", "end_load")
+METRICS = ("delay", "energy", "area")
+_CAP_KEYS = ("max_energy_j", "max_area_um2")
+_SEARCH_KEYS = ("tol", "restarts", "seed_max")
+
+
+@dataclass(frozen=True)
+class KnobRange:
+    min: float
+    max: float
+    step: float
+
+    def values(self) -> tuple[float, ...]:
+        if self.step <= 0 or self.max < self.min:
+            return ()
+        n = math.floor((self.max - self.min) / self.step + 1e-9)
+        return tuple(round(self.min + i * self.step, 10) for i in range(n + 1))
+
+
+@dataclass(frozen=True)
+class Grid:
+    """A knob's ordered candidate values. `rule` means plane/over rules that
+    resolve against the layer."""
+
+    values: tuple
+    quantum: float = 0.0
+    rule: bool = False
+
+
+@dataclass(frozen=True)
+class Provenance:
+    config: str
+    version: str
+    settings: dict[str, str]
+    candidates: int = 0
+
+
+@dataclass(frozen=True)
+class Problem:
+    name: str
+    locked: dict
+    free: dict
+    weights: dict[str, float]
+    caps: dict[str, float]
+    max_tran_ns: float
+    jobs: int | None = None
+    budget_sims: int = 400
+    tol: float = 0.001
+    restarts: int = 1
+    seed_max: int = 64
+    provenance: Provenance | None = None
+
+    @property
+    def free_knobs(self) -> tuple[str, ...]:
+        return tuple(k for k in KNOBS if k in self.free)
+
+    def base_route(self, cfg, catalog, stack) -> RouteInputs:
+        route = default_route(cfg, catalog, stack)
+        route = replace(route, **{k: v for k, v in self.locked.items()
+                                  if k != "max_tran_ns"})
+        return resolve_rules(route, stack)
+
+    def grid(self, tech, knob: str) -> Grid:
+        """`knob`'s ordered candidate values. Raises PlanError when the knob is
+        not free or its grid is empty."""
+        if knob not in self.free:
+            raise PlanError(f"{knob} is not free")
+        spec = self.free[knob]
+        grid = _grid(tech, knob, spec)
+        if not grid.values:
+            raise PlanError(f"free.{knob}: the grid is empty")
+        return grid
+
+
+def resolve_rules(route: RouteInputs, stack) -> RouteInputs:
+    """Resolve the plane/over rule values against the route's layer."""
+    names = stack.names()
+    index = stack.index(route.layer)
+    plane, over = route.ground_plane, route.over_layer
+    if plane == "one_below":
+        plane = names[index - 1] if index > 0 else "FOX"
+    elif plane == "fox":
+        plane = "FOX"
+    if over in ("top", "one_above"):
+        over = names[index + 1] if index + 1 < len(names) else "none"
+    return replace(route, ground_plane=plane, over_layer=over)
+
+
+def _range_values(rng: Range) -> tuple[float, ...]:
+    return KnobRange(rng.min, rng.max, rng.step).values()
+
+
+def _values_quantum(values: tuple) -> float:
+    nums = sorted(set(values))
+    gaps = [b - a for a, b in itertools.pairwise(nums) if b > a]
+    return min(gaps) if gaps else 0.0
+
+
+def _grid(tech, knob: str, spec) -> Grid:
+    cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
+    if knob in CATEGORICAL:
+        if knob == "layer":
+            return Grid(tuple(stack.names())) if spec == "all" else Grid(tuple(spec))
+        if knob == "ground_plane":
+            return Grid(("FOX", "one_below"), rule=True) if spec == "all" \
+                else Grid(tuple(spec), rule=True)
+        if knob == "over_layer":
+            return Grid(("none", "top", "one_above"), rule=True) if spec == "all" \
+                else Grid(tuple(spec), rule=True)
+        if knob == "vth":
+            return Grid(tuple(catalog.vths())) if spec == "all" else Grid(tuple(spec))
+        if knob == "family":
+            return Grid(tuple(sorted({f for v in catalog.vths()
+                                      for f in catalog.families(v)}))) if spec == "all" \
+                else Grid(tuple(spec))
+        if knob == "drive":
+            if spec == "all":
+                return Grid(tuple(sorted({d for v in catalog.vths()
+                                          for f in catalog.families(v)
+                                          for d in catalog.drives(v, f)})))
+            return Grid(tuple(spec))
+        if knob == "via_cuts":
+            return Grid(tuple(cfg.via_cut_choices)) if spec == "all" else Grid(tuple(spec))
+        if knob == "end_load":
+            return Grid((False, True)) if spec == "all" else Grid(tuple(spec))
+        raise PlanError(f"{knob} is not a knob")
+    # numeric
+    if spec == "all":
+        if knob == "length_um":
+            raise PlanError("free.length_um: give a range or a list, not \"all\"")
+        rng = getattr(cfg, knob)
+        return Grid(_range_values(rng), rng.step)
+    if isinstance(spec, KnobRange):
+        return Grid(spec.values(), spec.step)
+    return Grid(tuple(spec), _values_quantum(tuple(spec)))
+
+
+# -- reading and writing ----------------------------------------------------------
+
+def _table(doc: dict, name: str) -> dict:
+    value = doc.get(name, {})
+    if not isinstance(value, dict):
+        raise PlanError(f"{name} must be a table")
+    return value
+
+
+def _only(table: dict, allowed: tuple[str, ...], prefix: str) -> None:
+    for key in table:
+        if key not in allowed:
+            raise PlanError(f"unknown key {prefix}.{key}")
+
+
+def _number(value, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PlanError(f"{where} must be a number")
+    if not math.isfinite(value):
+        raise PlanError(f"{where} must be finite")
+    return float(value)
+
+
+def _typed(name: str, value, where: str):
+    if name == "max_tran_ns":
+        v = _number(value, where)
+        if v <= 0:
+            raise PlanError(f"{where} must be above 0")
+        return v
+    kind = {f.name: f.type for f in fields(RouteInputs)}[name]
+    if kind in (bool, "bool"):
+        if not isinstance(value, bool):
+            raise PlanError(f"{where} must be true or false")
+        return value
+    if kind in (int, "int"):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise PlanError(f"{where} must be an integer")
+        return value
+    if kind in (float, "float"):
+        return _number(value, where)
+    if not isinstance(value, str):
+        raise PlanError(f"{where} must be a string")
+    return value
+
+
+def _free_spec(name: str, value, where: str):
+    if value == "all":
+        if name == "length_um":
+            raise PlanError(f"{where}: give a range or a list, not \"all\"")
+        return "all"
+    if isinstance(value, list):
+        if not value:
+            raise PlanError(f"{where} must not be empty")
+        return tuple(_typed(name, v, where) for v in value)
+    if isinstance(value, dict):
+        _only(value, ("min", "max", "step"), where)
+        for key in ("min", "max", "step"):
+            if key not in value:
+                raise PlanError(f"{where}.{key} is required")
+        rng = KnobRange(_number(value["min"], f"{where}.min"),
+                        _number(value["max"], f"{where}.max"),
+                        _number(value["step"], f"{where}.step"))
+        if not (rng.min < rng.max) or rng.step <= 0:
+            raise PlanError(f"{where}: need min < max and step > 0")
+        return rng
+    raise PlanError(f"{where} must be \"all\", a list, or a {{min, max, step}} table")
+
+
+def load_problem(path: Path) -> Problem:
+    """Parse and validate the file's shape. `check_problem` validates it against a Tech."""
+    try:
+        doc = tomllib.loads(Path(path).read_text())
+    except OSError as e:
+        raise PlanError(f"{path}: {e}") from None
+    except tomllib.TOMLDecodeError as e:
+        raise PlanError(f"{path}: {e}") from None
+    for key in doc:
+        if key not in ("optimize", "objective", "constraints", "lock", "free", "search",
+                       "provenance"):
+            raise PlanError(f"unknown table {key!r}")
+
+    opt = _table(doc, "optimize")
+    _only(opt, ("name", "budget_sims", "jobs"), "optimize")
+    name = opt.get("name", "optimize")
+    if not isinstance(name, str) or not name:
+        raise PlanError("optimize.name must be a non-empty string")
+    budget = opt.get("budget_sims", 400)
+    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
+        raise PlanError("optimize.budget_sims must be an integer of at least 1")
+    jobs = opt.get("jobs")
+    if jobs is not None and (isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1):
+        raise PlanError("optimize.jobs must be an integer of at least 1")
+
+    obj = _table(doc, "objective")
+    _only(obj, METRICS, "objective")
+    weights = {m: _number(obj.get(m, 0.0), f"objective.{m}") for m in METRICS}
+    if any(w < 0 for w in weights.values()) or sum(weights.values()) <= 0:
+        raise PlanError("objective: weights must be at least 0 and not all 0")
+
+    con = _table(doc, "constraints")
+    _only(con, _CAP_KEYS, "constraints")
+    caps = {k: _number(con.get(k, 0.0), f"constraints.{k}") for k in _CAP_KEYS}
+    if any(v < 0 for v in caps.values()):
+        raise PlanError("constraints: caps must be at least 0 (0 means no cap)")
+
+    lock = _table(doc, "lock")
+    _only(lock, KNOBS, "lock")
+    locked = {k: _typed(k, v, f"lock.{k}") for k, v in lock.items()}
+    if "max_tran_ns" not in locked:
+        raise PlanError("lock.max_tran_ns is required")
+
+    free = _table(doc, "free")
+    _only(free, tuple(k for k in KNOBS if k != "max_tran_ns"), "free")
+    both = sorted(set(lock) & set(free))
+    if both:
+        raise PlanError(f"{both[0]} is in both lock and free")
+    free_specs = {k: _free_spec(k, v, f"free.{k}") for k, v in free.items()}
+
+    search = _table(doc, "search")
+    _only(search, _SEARCH_KEYS, "search")
+    tol = _number(search.get("tol", 0.001), "search.tol")
+    if not 0 < tol < 1:
+        raise PlanError("search.tol must lie between 0 and 1")
+    restarts = search.get("restarts", 1)
+    if isinstance(restarts, bool) or not isinstance(restarts, int) or restarts < 1:
+        raise PlanError("search.restarts must be an integer of at least 1")
+    seed_max = search.get("seed_max", 64)
+    if isinstance(seed_max, bool) or not isinstance(seed_max, int) or seed_max < 1:
+        raise PlanError("search.seed_max must be an integer of at least 1")
+
+    prov = doc.get("provenance")
+    provenance = None
+    if isinstance(prov, dict):
+        settings = prov.get("settings", {})
+        if not isinstance(settings, dict):
+            raise PlanError("provenance.settings must be a table")
+        provenance = Provenance(
+            config=str(prov.get("config", "")), version=str(prov.get("version", "")),
+            settings={str(k): str(v) for k, v in settings.items()},
+            candidates=int(prov.get("candidates", 0)))
+
+    return Problem(name=name, locked=locked, free=free_specs, weights=weights, caps=caps,
+                   max_tran_ns=locked["max_tran_ns"], jobs=jobs, budget_sims=budget,
+                   tol=tol, restarts=restarts, seed_max=seed_max, provenance=provenance)
+
+
+def check_problem(problem: Problem, tech) -> None:
+    """Validate the locks against the config grid and the base route against the stack."""
+    for name in ("width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms"):
+        if name not in problem.locked:
+            continue
+        value = problem.locked[name]
+        rng = getattr(tech.cfg, name)
+        if not (rng.min <= value <= rng.max):
+            raise PlanError(f"lock.{name}: {value} lies outside [{rng.min}, {rng.max}]")
+        index = round((value - rng.min) / rng.step)
+        if abs(rng.min + index * rng.step - value) > 1e-9 * max(1.0, abs(value)):
+            raise PlanError(f"lock.{name}: {value} is not on the step-{rng.step} grid")
+    if "length_um" in problem.locked:
+        step = tech.cfg.length_step_um
+        value = problem.locked["length_um"]
+        if abs(round(value / step) * step - value) > 1e-9 * max(1.0, abs(value)):
+            raise PlanError(f"lock.length_um: {value} is not on the step-{step} grid")
+    if "via_cuts" in problem.locked and problem.locked["via_cuts"] not in tech.cfg.via_cut_choices:
+        raise PlanError(f"lock.via_cuts: {problem.locked['via_cuts']} is not one of "
+                        f"{list(tech.cfg.via_cut_choices)}")
+    validate_route(tech.cfg, tech.catalog, tech.stack,
+                   problem.base_route(tech.cfg, tech.catalog, tech.stack))
+    for knob in problem.free:
+        problem.grid(tech, knob)
+
+
+# -- writing ---------------------------------------------------------------------
+
+def _toml_value(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    raise TypeError(f"cannot write {value!r}")
+
+
+def _free_value(spec) -> str:
+    if spec == "all":
+        return '"all"'
+    if isinstance(spec, KnobRange):
+        return (f"{{ min = {_toml_value(spec.min)}, max = {_toml_value(spec.max)}, "
+                f"step = {_toml_value(spec.step)} }}")
+    return _toml_value(spec)
+
+
+def dump_problem(problem: Problem) -> str:
+    lines = ["[optimize]", f"name = {_toml_value(problem.name)}",
+             f"budget_sims = {problem.budget_sims}"]
+    if problem.jobs is not None:
+        lines.append(f"jobs = {problem.jobs}")
+    lines += ["", "[objective]"]
+    lines += [f"{m} = {_toml_value(problem.weights.get(m, 0.0))}" for m in METRICS]
+    lines += ["", "[constraints]"]
+    lines += [f"{k} = {_toml_value(problem.caps.get(k, 0.0))}" for k in _CAP_KEYS]
+    lines += ["", "[lock]"]
+    lines += [f"{k} = {_toml_value(v)}" for k, v in problem.locked.items()]
+    lines += ["", "[free]"]
+    if problem.free:
+        lines += [f"{k} = {_free_value(v)}" for k, v in problem.free.items()]
+    lines += ["", "[search]",
+              f"tol = {_toml_value(problem.tol)}",
+              f"restarts = {problem.restarts}",
+              f"seed_max = {problem.seed_max}"]
+    if problem.provenance is not None:
+        prov = problem.provenance
+        lines += ["", "[provenance]",
+                  f"config = {_toml_value(prov.config)}",
+                  f"version = {_toml_value(prov.version)}",
+                  f"candidates = {prov.candidates}",
+                  "", "[provenance.settings]"]
+        lines += [f"{k} = {_toml_value(v)}" for k, v in sorted(prov.settings.items())]
+    return "\n".join(lines) + "\n"

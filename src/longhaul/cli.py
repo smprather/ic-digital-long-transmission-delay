@@ -12,10 +12,22 @@ from dataclasses import replace
 from pathlib import Path
 
 from longhaul import outputs
+from longhaul.cache import run_settings
 from longhaul.errors import ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.model import RouteInputs, default_route
 from longhaul.ngspice import CancelToken
+from longhaul.optimize import Schedule, objective, search
+from longhaul.optimize_io import (
+    CandidatesCsv,
+    best_document,
+    new_optimization_dir,
+    write_best,
+    write_pareto,
+    write_problem,
+)
+from longhaul.optimize_io import write_html as write_optimize_html
+from longhaul.optimize_spec import check_problem, load_problem
 from longhaul.solve import SolveResult, solve
 from longhaul.sweep import (
     PointResult,
@@ -25,7 +37,14 @@ from longhaul.sweep import (
     preview,
     run_sweep,
 )
-from longhaul.sweep_io import PointsCsv, new_sweep_dir, replay_changes, write_sweep_toml
+from longhaul.sweep_io import (
+    PointsCsv,
+    changed_settings,
+    new_sweep_dir,
+    replay_changes,
+    settings_digests,
+    write_sweep_toml,
+)
 from longhaul.sweep_plot import write_html, write_pngs
 from longhaul.sweep_spec import load_sweep
 from longhaul.tech import Tech, load_tech
@@ -247,6 +266,92 @@ def _sweep(args) -> int:
     return 1 if count["failed"] else 0
 
 
+def _ns(value: float | None) -> str:
+    return "n/a" if value is None else f"{value * 1e9:.4g} ns"
+
+
+def _value(value: float | None, scale: float, unit: str) -> str:
+    return "n/a" if value is None else f"{value * scale:.4g} {unit}"
+
+
+def _summary_row(row) -> str:
+    return (f"N={row.n_stages} {row.route.layer} {row.route.family}_{row.route.drive} "
+            f"w={row.route.width_factor:g} s={row.route.spacing_factor:g} "
+            f"delay {_ns(row.delay_worst_s)} "
+            f"energy {_value(row.energy_cycle_j, 1e12, 'pJ')} "
+            f"area {_value(row.area_um2, 1.0, 'um2')}")
+
+
+def _optimize(args) -> int:
+    problem = load_problem(args.opt)
+    tech = load_tech(args.config)
+    check_problem(problem, tech)
+    if args.jobs is not None:
+        problem = replace(problem, jobs=args.jobs)
+    if args.budget_sims is not None:
+        problem = replace(problem, budget_sims=args.budget_sims)
+    if problem.provenance is not None:
+        changed = changed_settings(problem.provenance.settings,
+                                   settings_digests(run_settings(tech)))
+        if changed:
+            print(f"warning: settings changed since this run was recorded: "
+                  f"{', '.join(changed)}", file=sys.stderr)
+            if args.strict:
+                return 2
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    if args.out is not None:
+        directory = args.out
+        if (directory / "candidates.csv").exists():
+            return _fail(f"{directory} already holds an optimization (candidates.csv)")
+        directory.mkdir(parents=True, exist_ok=True)
+    else:
+        directory = new_optimization_dir(tech.cache_dir / "optimizations", problem.name)
+    refs: dict[str, float] = {}
+    cancel = CancelToken()
+
+    def on_wave(rows) -> None:
+        for row in rows:
+            csv_out.write(row)
+
+    with Schedule(tech, problem.jobs) as schedule:
+        with CandidatesCsv(directory / "candidates.csv", problem, refs,
+                           base=base) as csv_out:
+            result = search(schedule, problem, cancel=cancel, progress=print,
+                            on_wave=on_wave, refs=refs)
+    write_problem(directory, problem, tech, candidates=len(result.rows))
+    if result.best is not None:
+        write_best(directory, result.best, problem)
+    front = write_pareto(directory, result.rows, problem, result.refs)
+    if args.html:
+        write_optimize_html(directory / "optimize.html", result.rows, problem, result.refs)
+
+    reference = result.rows[0] if result.rows else None
+    if reference is not None:
+        print(f"reference: {_summary_row(reference)}")
+    if result.best is not None:
+        score = objective(problem, result.best, result.refs)
+        best = result.best
+        print(f"best: N={best.n_stages} {best.route.layer} {best.route.family}_"
+              f"{best.route.drive} w={best.route.width_factor:g} "
+              f"s={best.route.spacing_factor:g} | delay {_ns(best.delay_worst_s)}, "
+              f"energy {_value(best.energy_cycle_j, 1e12, 'pJ')}, "
+              f"area {_value(best.area_um2, 1.0, 'um2')}, "
+              f"objective {_value(score, 1.0, '')}")
+    else:
+        print("no feasible design")
+    print(f"rows: {len(result.rows)}, new probes: {result.simulated}, "
+          f"cached: {result.cached}, waves: {result.waves}, stopped: {result.stopped}")
+    print(f"pareto: {front} designs")
+    print(f"wrote {directory}")
+    if args.json:
+        if result.best is None:
+            return 1
+        print(json.dumps(best_document(result.best, problem), indent=2))
+    if result.stopped == "cancelled":
+        return 130
+    return 0 if result.best is not None else 1
+
+
 def _gui(args) -> int:
     # Qt is imported here so check and solve never load it.
     from PyQt6.QtWidgets import QApplication
@@ -272,6 +377,7 @@ def _parser() -> argparse.ArgumentParser:
         ("check", _check, "validate the config and list the catalog"),
         ("solve", _solve, "find the repeater count for a route"),
         ("sweep", _sweep, "sweep route parameters and plot the results"),
+        ("optimize", _optimize, "search route designs by simulation"),
         ("gui", _gui, "open the GUI"),
     ):
         p = sub.add_parser(name, help=help_text)
@@ -292,6 +398,19 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--html", action="store_true", help="also write index.html")
             p.add_argument("--strict", action="store_true",
                            help="refuse a replay whose settings changed")
+        if name == "optimize":
+            p.add_argument("--opt", type=Path, required=True,
+                           help="path to the optimizer problem TOML")
+            p.add_argument("--jobs", type=int, default=None,
+                           help="candidates in flight (default: half the workers)")
+            p.add_argument("--budget-sims", type=int, default=None,
+                           help="newly simulated probes allowed (overrides the file)")
+            p.add_argument("--out", type=Path, default=None,
+                           help="run directory (default: a new one under the cache)")
+            p.add_argument("--html", action="store_true", help="also write optimize.html")
+            p.add_argument("--strict", action="store_true",
+                           help="refuse a replay whose settings changed")
+            p.add_argument("--json", action="store_true", help="print the best design as JSON")
     return parser
 
 

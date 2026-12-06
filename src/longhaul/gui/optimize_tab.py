@@ -1,0 +1,648 @@
+"""The Optimize tab: knobs, objective, a batched simulation search, best design."""
+
+from pathlib import Path
+
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QFont
+from PyQt6.QtWidgets import (
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from longhaul.config import Range
+from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
+from longhaul.model import RouteInputs
+from longhaul.ngspice import CancelToken
+from longhaul.optimize import (
+    CandidateRow,
+    OptimizeResult,
+    Schedule,
+    objective,
+    pareto,
+    search,
+)
+from longhaul.optimize_spec import (
+    CATEGORICAL,
+    KNOBS,
+    NUMERIC,
+    KnobRange,
+    Problem,
+    check_problem,
+    dump_problem,
+    load_problem,
+)
+
+LEFT_WIDTH = 440
+KNOB_HEIGHT = 320
+PLOT_HEIGHT = 240
+ACCENT = "#257de0"
+GREY = "#9aa4b2"
+
+KNOB_COLUMNS = ("Parameter", "Free", "Value / range")
+RESULT_COLUMNS = ("Layer", "Drive", "Width", "Spacing", "Family", "N",
+                  "Delay ps", "Energy pJ", "Area um2", "Objective")
+
+
+def _text(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:g}"
+    return str(value)
+
+
+def _spec_text(spec) -> str:
+    if spec == "all":
+        return "all"
+    if isinstance(spec, KnobRange):
+        return f"{spec.min:g}:{spec.max:g}:{spec.step:g}"
+    return ", ".join(_text(v) for v in spec)
+
+
+def _scalar(knob: str, text: str):
+    """One knob value from a cell, by the field's type."""
+    text = text.strip()
+    if knob == "max_tran_ns":
+        return float(text)
+    if knob == "end_load":
+        low = text.lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+        raise ValueError(f"{knob}: {text!r} is not true or false")
+    if knob in ("drive", "via_cuts"):
+        return int(text)
+    if knob in NUMERIC:
+        return float(text)
+    if not text:
+        raise ValueError(f"{knob}: a value is required")
+    return text
+
+
+def _free_spec(knob: str, text: str):
+    text = text.strip()
+    if text.lower() == "all":
+        return "all"
+    if knob in CATEGORICAL:
+        pieces = [p.strip() for p in text.split(",")]
+        if not all(pieces):
+            raise ValueError(f"{knob}: empty entry in {text!r}")
+        return tuple(_scalar(knob, p) for p in pieces)
+    parts = text.replace(":", " ").replace(",", " ").split()
+    if len(parts) == 3:  # min max step
+        lo, hi, step = (float(p) for p in parts)
+        if not (lo < hi) or step <= 0:
+            raise ValueError(f"{knob}: need min < max and step > 0")
+        return KnobRange(lo, hi, step)
+    values = tuple(float(p) for p in parts)
+    if not values:
+        raise ValueError(f"{knob}: give a range, a list, or all")
+    return values
+
+
+def _grid_default(knob: str, route: RouteInputs, cfg) -> str:
+    if knob in CATEGORICAL:
+        return "all"
+    if knob == "length_um":
+        step = cfg.length_step_um
+        lo = max(step, round(route.length_um * 0.5 / step) * step)
+        hi = max(lo + step, round(route.length_um * 2.0 / step) * step)
+        return f"{lo:g}:{hi:g}:{step:g}"
+    rng: Range = getattr(cfg, knob)
+    return f"{rng.min:g}:{rng.max:g}:{rng.step:g}"
+
+
+class OptimizeWorker(QThread):
+    """Run `search` off the GUI thread; emit each finished wave."""
+
+    wave = pyqtSignal(object)
+
+    def __init__(self, search_fn, tech, problem: Problem):
+        super().__init__()
+        self.search_fn = search_fn
+        self.tech = tech
+        self.problem = problem
+        self.token = CancelToken()
+        self.refs: dict[str, float] = {}
+        self.result: OptimizeResult | None = None
+        self.error: str | None = None
+
+    def run(self) -> None:
+        try:
+            with Schedule(self.tech, self.problem.jobs) as schedule:
+                self.result = self.search_fn(
+                    schedule, self.problem, cancel=self.token,
+                    on_wave=self.wave.emit, refs=self.refs)
+        except Exception as e:  # noqa: BLE001 - a QThread.run exception is fatal
+            known = isinstance(e, (ConfigError, RouteError, PlanError, SimulationFailed))
+            self.error = str(e) if known else f"{type(e).__name__}: {e}"
+
+
+class OptimizeTab(QWidget):
+    def __init__(self, tech, main, search_fn=search):
+        super().__init__()
+        self.tech = tech
+        self.main = main
+        self.search_fn = search_fn
+        self.rows: list[CandidateRow] = []
+        self.result: OptimizeResult | None = None
+        self._problem: Problem | None = None
+        self._worker: OptimizeWorker | None = None
+        self._refs: dict[str, float] = {}
+        self._result_rows: dict[int, CandidateRow] = {}
+
+        # -- objective -------------------------------------------------------------
+        self.weight_delay = self._weight(1.0)
+        self.weight_energy = self._weight(0.0)
+        self.weight_area = self._weight(0.0)
+        objective_box = QGroupBox("Objective")
+        weights = QVBoxLayout(objective_box)
+        for label, spin in (("delay", self.weight_delay),
+                            ("energy", self.weight_energy),
+                            ("area", self.weight_area)):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label))
+            row.addWidget(spin, 1)
+            weights.addLayout(row)
+        note = QLabel("Each term is divided by the locked base design's value.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(mid);")
+        weights.addWidget(note)
+
+        # -- constraints -----------------------------------------------------------
+        self.cap_energy = self._cap()
+        self.cap_area = self._cap()
+        constraint_box = QGroupBox("Constraints (0 = no cap)")
+        constraints = QVBoxLayout(constraint_box)
+        for label, spin in (("energy (pJ)", self.cap_energy), ("area (um2)", self.cap_area)):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label))
+            row.addWidget(spin, 1)
+            constraints.addLayout(row)
+
+        # -- knobs -----------------------------------------------------------------
+        self.table = QTableWidget(len(KNOBS), len(KNOB_COLUMNS))
+        self.table.setHorizontalHeaderLabels(KNOB_COLUMNS)
+        self.table.verticalHeader().setVisible(False)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setFixedHeight(KNOB_HEIGHT)
+        self._rows = {name: i for i, name in enumerate(KNOBS)}
+        for r, name in enumerate(KNOBS):
+            label = QTableWidgetItem(name)
+            label.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self.table.setItem(r, 0, label)
+            free = QTableWidgetItem()
+            free.setFlags(Qt.ItemFlag.ItemIsEnabled
+                          | (Qt.ItemFlag.ItemIsUserCheckable
+                             if name != "max_tran_ns" else Qt.ItemFlag.NoItemFlags))
+            free.setCheckState(Qt.CheckState.Unchecked)
+            self.table.setItem(r, 1, free)
+            self.table.setItem(r, 2, QTableWidgetItem(""))
+        self.table.itemChanged.connect(self._on_item_changed)
+        knob_box = QGroupBox("Knobs (free = search; value = lock)")
+        knob_layout = QVBoxLayout(knob_box)
+        knob_layout.addWidget(self.table)
+        tip = QLabel("Plane/over accept one_below, fox, top, one_above, none, a layer, or all.")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: palette(mid);")
+        knob_layout.addWidget(tip)
+
+        # -- search ----------------------------------------------------------------
+        self.name_edit = QLineEdit("optimize")
+        self.budget = QSpinBox()
+        self.budget.setRange(1, 100000)
+        self.budget.setValue(400)
+        self.jobs = QSpinBox()
+        self.jobs.setRange(1, max(1, tech.workers if hasattr(tech, "workers") else 1))
+        self.jobs.setValue(max(1, (getattr(tech, "workers", 1) or 1) // 2))
+        self.tol = QDoubleSpinBox()
+        self.tol.setRange(0.0, 10.0)
+        self.tol.setDecimals(2)
+        self.tol.setSingleStep(0.05)
+        self.tol.setSuffix(" %")
+        self.tol.setValue(0.1)
+        self.restarts = QSpinBox()
+        self.restarts.setRange(1, 8)
+        self.restarts.setValue(1)
+        search_box = QGroupBox("Search")
+        search_layout = QVBoxLayout(search_box)
+        for label, widget in (("name", self.name_edit), ("budget (new probes)", self.budget),
+                              ("candidates in flight", self.jobs),
+                              ("improvement", self.tol), ("restarts", self.restarts)):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label))
+            row.addWidget(widget, 1)
+            search_layout.addLayout(row)
+
+        # -- buttons and status ----------------------------------------------------
+        self.run_button = QPushButton("Run")
+        self.cancel_button = QPushButton("Cancel")
+        self.copy_button = QPushButton("Copy from main tab")
+        self.apply_button = QPushButton("Apply best")
+        self.save_button = QPushButton("Save...")
+        self.load_button = QPushButton("Load...")
+        self.cancel_button.setEnabled(False)
+        self.apply_button.setEnabled(False)
+        self.copy_button.clicked.connect(self.copy_from_main)
+        self.run_button.clicked.connect(self.run)
+        self.cancel_button.clicked.connect(self.cancel)
+        self.apply_button.clicked.connect(self.apply_best)
+        self.save_button.clicked.connect(self._save_dialog)
+        self.load_button.clicked.connect(self._load_dialog)
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+
+        controls = QWidget()
+        left = QVBoxLayout(controls)
+        left.setSpacing(8)
+        left.addWidget(objective_box)
+        left.addWidget(constraint_box)
+        left.addWidget(knob_box)
+        left.addWidget(search_box)
+        for buttons in ((self.run_button, self.cancel_button),
+                        (self.copy_button, self.apply_button),
+                        (self.save_button, self.load_button)):
+            row = QHBoxLayout()
+            for button in buttons:
+                row.addWidget(button)
+            left.addLayout(row)
+        left.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidget(controls)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_column = QWidget()
+        left_column.setFixedWidth(LEFT_WIDTH)
+        left_layout = QVBoxLayout(left_column)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addWidget(scroll, 1)
+        left_layout.addWidget(self.status_label)
+
+        # -- results ---------------------------------------------------------------
+        self.summary_label = QLabel("Free the knobs to search, then Run.")
+        self.summary_label.setWordWrap(True)
+        self.results = QTableWidget(0, len(RESULT_COLUMNS))
+        self.results.setHorizontalHeaderLabels(RESULT_COLUMNS)
+        self.results.verticalHeader().setVisible(False)
+        self.results.setSortingEnabled(True)
+        self.results.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents)
+        self.results.cellDoubleClicked.connect(self._apply_row)
+        self.figure = Figure(figsize=(6, 2.4), tight_layout=True)
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.setMinimumHeight(PLOT_HEIGHT)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.addWidget(self.summary_label)
+        right_layout.addWidget(self.results, 1)
+        right_layout.addWidget(self.canvas)
+
+        column = QHBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(left_column)
+        column.addWidget(right, 1)
+        self._draw()
+
+    # -- construction helpers -------------------------------------------------------
+
+    @staticmethod
+    def _weight(value: float) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(0.0, 1.0)
+        spin.setDecimals(2)
+        spin.setSingleStep(0.05)
+        spin.setValue(value)
+        return spin
+
+    @staticmethod
+    def _cap() -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(0.0, 1e9)
+        spin.setDecimals(3)
+        spin.setValue(0.0)
+        return spin
+
+    def _set_cell(self, knob: str, text: str) -> None:
+        self.table.blockSignals(True)
+        self.table.item(self._rows[knob], 2).setText(text)
+        self.table.blockSignals(False)
+
+    def _free(self, knob: str) -> bool:
+        return self.table.item(self._rows[knob], 1).checkState() == Qt.CheckState.Checked
+
+    def _set_free(self, knob: str, free: bool) -> None:
+        self.table.blockSignals(True)
+        item = self.table.item(self._rows[knob], 1)
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+                      if knob != "max_tran_ns" else Qt.ItemFlag.ItemIsEnabled)
+        item.setCheckState(Qt.CheckState.Checked if free else Qt.CheckState.Unchecked)
+        self.table.blockSignals(False)
+
+    def _on_item_changed(self, item: QTableWidgetItem) -> None:
+        if item.column() != 1:
+            return
+        knob = KNOBS[item.row()]
+        if knob == "max_tran_ns":
+            return
+        route = self.main.route()
+        if item.checkState() == Qt.CheckState.Checked:
+            self._set_cell(knob, _grid_default(knob, route, self.tech.cfg))
+        else:
+            self._set_cell(knob, _text(getattr(route, knob)))
+
+    # -- state ---------------------------------------------------------------------
+
+    def copy_from_main(self) -> None:
+        """Locked knobs take the Solve tab's values; the plane/over rules stay
+        relative so a free layer keeps every candidate comparable."""
+        try:
+            route = self.main.route()
+        except RouteError as exc:
+            self.status_label.setText(str(exc))
+            return
+        for knob in KNOBS:
+            if self._free(knob):
+                continue
+            if knob == "max_tran_ns":
+                value = self.main.max_tran_ns()
+            elif knob == "ground_plane":
+                value = "one_below"
+            elif knob == "over_layer":
+                value = "top"
+            else:
+                value = getattr(route, knob)
+            self._set_cell(knob, _text(value))
+
+    def set_problem(self, problem: Problem) -> None:
+        base = problem.base_route(self.tech.cfg, self.tech.catalog, self.tech.stack)
+        for knob in KNOBS:
+            free = knob in problem.free
+            self._set_free(knob, free)
+            if free:
+                self._set_cell(knob, _spec_text(problem.free[knob]))
+            elif knob in problem.locked:
+                self._set_cell(knob, _text(problem.locked[knob]))
+            elif knob == "max_tran_ns":
+                self._set_cell(knob, _text(problem.max_tran_ns))
+            else:
+                self._set_cell(knob, _text(getattr(base, knob)))
+        self.name_edit.setText(problem.name)
+        self.weight_delay.setValue(problem.weights.get("delay", 0.0))
+        self.weight_energy.setValue(problem.weights.get("energy", 0.0))
+        self.weight_area.setValue(problem.weights.get("area", 0.0))
+        self.cap_energy.setValue(problem.caps.get("max_energy_j", 0.0) * 1e12)
+        self.cap_area.setValue(problem.caps.get("max_area_um2", 0.0))
+        self.budget.setValue(problem.budget_sims)
+        if problem.jobs is not None:
+            self.jobs.setValue(problem.jobs)
+        self.tol.setValue(problem.tol * 100)
+        self.restarts.setValue(problem.restarts)
+
+    def problem(self) -> Problem:
+        locked = {}
+        free = {}
+        for knob in KNOBS:
+            text = self.table.item(self._rows[knob], 2).text()
+            try:
+                if self._free(knob):
+                    free[knob] = _free_spec(knob, text)
+                else:
+                    locked[knob] = _scalar(knob, text)
+            except ValueError as exc:
+                raise PlanError(f"{knob}: {exc}") from None
+        return Problem(
+            name=self.name_edit.text().strip() or "optimize",
+            locked=locked, free=free,
+            weights={"delay": self.weight_delay.value(),
+                     "energy": self.weight_energy.value(),
+                     "area": self.weight_area.value()},
+            caps={"max_energy_j": self.cap_energy.value() * 1e-12,
+                  "max_area_um2": self.cap_area.value()},
+            max_tran_ns=locked["max_tran_ns"],
+            jobs=self.jobs.value(), budget_sims=self.budget.value(),
+            tol=self.tol.value() / 100.0, restarts=self.restarts.value())
+
+    # -- the run -------------------------------------------------------------------
+
+    @property
+    def running(self) -> bool:
+        return self._worker is not None
+
+    def run(self) -> None:
+        if self.running:
+            return
+        try:
+            problem = self.problem()
+            check_problem(problem, self.tech)
+        except (PlanError, RouteError) as exc:
+            self.status_label.setText(f"error: {exc}")
+            return
+        self.rows = []
+        self.result = None
+        self._refs = {}
+        self._problem = problem
+        self.results.setRowCount(0)
+        self._result_rows.clear()
+        self.apply_button.setEnabled(False)
+        self.summary_label.setText("running...")
+        worker = OptimizeWorker(self.search_fn, self.tech, problem)
+        worker.wave.connect(self._on_wave)
+        worker.finished.connect(self._on_finished)
+        self._worker = worker
+        self.run_button.setEnabled(False)
+        self.cancel_button.setEnabled(True)
+        self.status_label.setText("running: wave 0")
+        self.main.pause_auto_solve("optimize running")
+        worker.start()
+
+    def cancel(self) -> None:
+        if self._worker is not None:
+            self._worker.token.cancel()
+
+    def _on_wave(self, rows: list[CandidateRow]) -> None:
+        self.rows.extend(rows)
+        self._refs = self._worker.refs if self._worker is not None else {}
+        self._fill_table()
+        self._draw()
+        wave = max((r.wave for r in self.rows), default=0)
+        self.status_label.setText(
+            f"running: wave {wave} · {len(self.rows)} candidates · "
+            f"{sum(r.simulated for r in self.rows)} new probes")
+
+    def _on_finished(self) -> None:
+        worker = self._worker
+        if worker is None:
+            return
+        worker.wait()
+        self._worker = None
+        if worker.error is not None:
+            self.status_label.setText(f"error: {worker.error}")
+        else:
+            self.result = worker.result
+            self._refs = worker.result.refs if worker.result is not None else self._refs
+            if self.result is not None:
+                self._show_summary()
+        self.run_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
+        self.main.resume_auto_solve()
+
+    def _show_summary(self) -> None:
+        result = self.result
+        if result is None:
+            return
+        self.status_label.setText(
+            f"{result.stopped} · {len(result.rows)} candidates · "
+            f"{result.simulated} new probes · {result.cached} cached · "
+            f"{result.waves} waves")
+        best = result.best
+        if best is None:
+            self.summary_label.setText("no feasible design in the searched space")
+            return
+        score = objective(self._problem, best, result.refs)
+        self.summary_label.setText(
+            f"best: {best.route.layer} {best.route.family}_{best.route.drive} "
+            f"w={best.route.width_factor:g} s={best.route.spacing_factor:g} "
+            f"N={best.n_stages} · delay {_ps(best.delay_worst_s)} · "
+            f"energy {_pj(best.energy_cycle_j)} · area {best.area_um2:.4g} um2 · "
+            f"objective {score:.4g}")
+        self.apply_button.setEnabled(True)
+
+    # -- the table and the plot ----------------------------------------------------
+
+    def _met_rows(self) -> list[CandidateRow]:
+        return [r for r in self.rows if r.feasible]
+
+    def _fill_table(self) -> None:
+        rows = self._met_rows()
+        flags = pareto(rows)
+        problem = self._problem
+
+        def key(i):
+            score = objective(problem, rows[i], self._refs) if self._refs else None
+            return (score is None, score if score is not None else 0.0,
+                    rows[i].delay_worst_s or 0.0)
+        order = sorted(range(len(rows)), key=key)
+        self.results.setSortingEnabled(False)
+        self.results.setRowCount(len(order))
+        self._result_rows.clear()
+        bold = QFont()
+        bold.setBold(True)
+        for r, index in enumerate(order):
+            row = rows[index]
+            values = (row.route.layer, row.route.drive, f"{row.route.width_factor:g}",
+                      f"{row.route.spacing_factor:g}", row.route.family, row.n_stages,
+                      _ps(row.delay_worst_s), _pj(row.energy_cycle_j),
+                      f"{row.area_um2:.4g}" if row.area_um2 is not None else "",
+                      _objective_text(problem, row, self._refs))
+            for c, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                if flags[index]:
+                    item.setFont(bold)
+                self.results.setItem(r, c, item)
+            self._result_rows[r] = row
+        self.results.setSortingEnabled(True)
+
+    def _draw(self) -> None:
+        self.figure.clear()
+        ax = self.figure.add_subplot()
+        rows = self._met_rows()
+        points = [r for r in rows
+                  if r.delay_worst_s is not None and r.energy_cycle_j is not None]
+        flags = pareto(rows)
+        keep = {(id(r)) for r, front in zip(rows, flags) if front}
+        if points:
+            other = [r for r in points if id(r) not in keep]
+            front = [r for r in points if id(r) in keep]
+            if other:
+                ax.scatter([r.delay_worst_s * 1e12 for r in other],
+                           [r.energy_cycle_j * 1e12 for r in other],
+                           s=14, c=GREY, label="evaluated", zorder=2)
+            if front:
+                ax.scatter([r.delay_worst_s * 1e12 for r in front],
+                           [r.energy_cycle_j * 1e12 for r in front],
+                           s=26, c=ACCENT, edgecolors="black", linewidths=0.4,
+                           label="Pareto", zorder=3)
+                ax.legend(loc="best", frameon=False, fontsize=8)
+        else:
+            ax.text(0.5, 0.5, "no feasible candidate yet", ha="center", va="center",
+                    transform=ax.transAxes, color="#666666")
+        ax.set_xlabel("worst delay (ps)", fontsize=8)
+        ax.set_ylabel("energy per cycle (fJ)", fontsize=8)
+        ax.tick_params(labelsize=7)
+        ax.grid(alpha=0.25)
+        self.canvas.draw_idle()
+
+    def _apply_row(self, row: int, _column: int) -> None:
+        candidate = self._result_rows.get(row)
+        if candidate is not None:
+            self._apply(candidate)
+
+    def apply_best(self) -> None:
+        best = self.result.best if self.result is not None else None
+        if best is None:
+            self.status_label.setText("no best design to apply")
+            return
+        self._apply(best)
+
+    def _apply(self, candidate: CandidateRow) -> None:
+        self.main.show_route(candidate.route, self._problem.max_tran_ns)
+        self.main.main_tabs.setCurrentIndex(0)
+
+    # -- files ---------------------------------------------------------------------
+
+    def _save_dialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save problem", "optimize.toml",
+                                              "Optimizer files (*.toml)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(dump_problem(self.problem()))
+        except (PlanError, OSError) as exc:
+            self.status_label.setText(f"error: {exc}")
+
+    def _load_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Load problem", "optimize.toml",
+                                              "Optimizer files (*.toml)")
+        if not path:
+            return
+        try:
+            problem = load_problem(Path(path))
+            check_problem(problem, self.tech)
+        except (PlanError, RouteError, OSError) as exc:
+            self.status_label.setText(f"error: {exc}")
+            return
+        self.set_problem(problem)
+
+
+def _ps(value: float | None) -> str:
+    return "" if value is None else f"{value * 1e12:.1f}"
+
+
+def _pj(value: float | None) -> str:
+    return "" if value is None else f"{value * 1e12:.3g}"
+
+
+def _objective_text(problem: Problem, row: CandidateRow, refs: dict[str, float]) -> str:
+    score = objective(problem, row, refs) if refs else None
+    return "" if score is None else f"{score:.4g}"

@@ -1,0 +1,50 @@
+# Find the fastest layer, wire width and driver for a 5 mm route, with the
+# transition limit, spacing and plane/over rules anchored.
+#
+#   uv run longhaul optimize --config configs/sg13cmos5l_slow.toml --opt delay-example.toml
+#
+# The budget counts newly simulated probes; cached probes are free, so a re-run
+# of the same problem is nearly instant.
+
+[optimize]
+name = "delay-example"
+budget_sims = 400     # newly simulated probes allowed
+jobs = 12             # candidates in flight; default is half the machine's workers
+
+[objective]
+# The score is sum(weight * metric / the locked base design's metric).
+delay = 1.0
+energy = 0.0
+area = 0.0
+
+[constraints]
+# 0 means no cap. A candidate over a cap is kept in the CSV as infeasible.
+max_energy_j = 0.0
+max_area_um2 = 0.0
+
+[lock]
+# Every RouteInputs field not listed under [free] must be locked here.
+length_um = 5000.0
+max_tran_ns = 0.4
+spacing_factor = 1.0
+# Relative rules: the plane follows one layer below, the over layer is the top
+# one, so every candidate layer is compared like for like.
+ground_plane = "one_below"
+over_layer = "top"
+family = "buf"
+end_load = true
+supply_pin_ohms = 50.0
+cap_multiplier = 1.1
+via_cuts = 1
+
+[free]
+# "all" expands to every routing layer / catalog value; a list names values; a
+# { min, max, step } table is a range on the slider grid.
+layer = "all"
+drive = [1, 2, 4, 8, 16]
+width_factor = { min = 1.0, max = 4.0, step = 0.5 }
+
+[search]
+tol = 0.001           # relative improvement that counts as a move
+restarts = 1          # independent descents from the best distinct seeds
+seed_max = 64         # the seed factorial's candidate budget
