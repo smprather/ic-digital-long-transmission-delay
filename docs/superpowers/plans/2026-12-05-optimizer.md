@@ -1,5 +1,11 @@
 # Route Optimizer and Frequency-Aware Energy: Implementation Plan
 
+> **Status 2026-12-06:** the search half of this plan (Tasks O3/O4,
+> RSM-screen-then-verify) is superseded by
+> `2026-12-06-simulation-optimizer.md`, which searches with exact `solve` calls
+> in batched waves and does not depend on the RSM. Tasks O1 and O2
+> (frequency-aware energy) remain valid and independent.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Two things, in order:
