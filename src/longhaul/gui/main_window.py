@@ -476,7 +476,7 @@ class MainWindow(QMainWindow):
         for _ in range(PANEL_COLUMNS):
             table = self._result_table()
             self.panel_tables.append(table)
-            self.panel_columns.addWidget(table, 1)
+            self.panel_columns.addWidget(table, 1, Qt.AlignmentFlag.AlignTop)
         panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.panel_columns.setSizeConstraint(QHBoxLayout.SizeConstraint.SetMinimumSize)
         scroll = QScrollArea()

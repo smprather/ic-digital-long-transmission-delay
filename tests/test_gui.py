@@ -1098,6 +1098,19 @@ def test_a_results_column_fits_its_rows_without_scrolling(qtbot, gui_tech):
         assert table.height() >= sum(table.rowHeight(i) for i in range(table.rowCount()))
 
 
+def test_the_results_columns_start_at_the_top_of_a_tall_pane(qtbot, gui_tech):
+    """A tall window leaves the spare height below the rows, not above them."""
+    w = window(qtbot, gui_tech)
+    w.resize(1440, 900)
+    w.show()
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: all(table.rowCount() for table in w.panel_tables),
+                    timeout=3000)
+    for table in w.panel_tables:
+        top = table.mapTo(w.panel, QPoint(0, 0)).y()
+        assert top <= 4, f"the first row starts {top} px below the pane"
+
+
 
 def test_the_result_headings_follow_the_palette(qtbot, gui_tech):
     """A dark theme must not put a light band behind dark text: the heading fill and

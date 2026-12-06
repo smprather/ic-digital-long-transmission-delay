@@ -53,7 +53,6 @@ from longhaul.sweep_io import (
     replay_report,
     write_sweep_toml,
 )
-from longhaul.sweep_plot import write_html, write_pngs
 from longhaul.sweep_spec import load_sweep
 from longhaul.tech import Tech, load_tech
 
@@ -303,6 +302,9 @@ def _sweep(args) -> int:
     write_sweep_toml(directory, plan, tech, sweep_id)
     with PointsCsv(directory / "points.csv") as csv_out:
         points, interrupted = _run_points(tech, plan, sweep_id, csv_out)
+    # Matplotlib is a plot extra: importing it here keeps check and solve light.
+    from longhaul.sweep_plot import write_html, write_pngs
+
     write_pngs(directory, plan, points, spec.outputs)
     if args.html:
         write_html(directory / "index.html", plan, points, spec.outputs)

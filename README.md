@@ -60,17 +60,18 @@ designs in batches to find the best layer, width and driver for a route.
 
 ### Prerequisites
 
-- [uv](https://docs.astral.sh/uv/)
+- Python 3.14 and [uv](https://docs.astral.sh/uv/)
 - A sibling checkout of
   [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools) at
-  `../open-eda-file-tools` (the project depends on it as an editable path
-  dependency)
+  commit `400af718be47c25345f62543c27688d63569838d`. It is not published on
+  PyPI, so both the editable development install and the clean wheel install
+  take it from that pinned source.
 - ngspice 46 and Magic 8.3
 - The IHP Open PDK at `~/pdk`
 - The OSDI files in `~/SG13CMOS5L-custom-cells/tech/osdi`
 - Rust and cargo, unless `[spice.lpe.reduce] algorithm = "none"`
 
-### Install
+### Install for development
 
 ```sh
 uv sync
@@ -78,8 +79,43 @@ uv sync --reinstall-package open-eda-file-tools   # after pulling the sibling re
 cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 ```
 
-The last line builds the RC reducer that every solve uses. It is a git subtree
-and is not checked in.
+`uv sync` installs the dev group, so the GUI and plotting stack are present and
+the whole test suite runs. For the bare CLI without Qt or plotting packages:
+
+```sh
+uv sync --no-dev
+```
+
+The cargo line builds the RC reducer that every LPE cell netlist uses. It is a
+git subtree in `vendor/`, not a package dependency; `[spice.lpe.reduce].binary`
+may instead point at a reducer built or installed elsewhere.
+
+The command-line core, `check` and `solve` never import Qt, matplotlib, plotly
+or mplcursors. Install the optional extras when you need the rest:
+
+| Install | Adds |
+|---|---|
+| `longhaul` | `check`, `solve`, the optimizer search, and JSON/text output |
+| `longhaul[plots]` | Sweep PNGs, `--html` exports, `pareto.png`/`optimize.html` |
+| `longhaul[gui]` | the PyQt6 desktop interface |
+| `longhaul[all]` | every optional package |
+
+For a checkout used only through the GUI and exports, `uv sync --extra gui
+--extra plots` adds both extras; `uv sync` already includes them through the dev
+group. The shipped `configs/` and the reducer subtree are in the source archive
+and repository; a wheel carries the code only, so take a config from the
+checkout or from the sdist (`uv build --sdist`).
+
+### Clean install smoke check
+
+`scripts/smoke_install.sh` builds a wheel and sdist, builds
+`open-eda-file-tools` from the pinned sibling commit, installs both into a
+fresh virtual environment with the `gui` and `plots` extras, then runs
+`longhaul check` from outside the checkout. It also verifies that a plain CLI
+import loads no Qt or plotting module, that the sdist carries the sample
+config, and that the reducer is built or can be built. Override `OPEN_EDA_DIR`,
+`OPEN_EDA_COMMIT`, `PYTHON` or `SMOKE_DIR` if the sibling or scratch location
+differs; the artifacts are kept for inspection.
 
 ### Check the setup
 
@@ -143,10 +179,12 @@ uv run longhaul solve --config configs/sg13cmos5l_slow.toml \
 uv run longhaul gui --config configs/sg13cmos5l_slow.toml
 ```
 
-Cell controls, grid-snapping sliders, a results panel, per-stage transition
-bars, the end-of-line waveform, and a Sweep tab that runs the same sweeps as
-the CLI with live plots. Each edit cancels the running solve and starts a new
-one after a short debounce, so dragging a slider never queues simulations.
+The desktop entry point needs the `gui` extra (`uv sync` has it through the dev
+group). Cell controls, grid-snapping sliders, a results panel, a route schematic,
+per-stage measurements, the end-of-line waveform, a Sweep tab that runs the same
+sweeps as the CLI with live plots, and an Optimize tab that runs the same search
+as `longhaul optimize`. Each edit cancels the running solve and starts a new one
+after a short debounce, so dragging a slider never queues simulations.
 
 ## How it works
 
@@ -534,7 +572,7 @@ Say the length, the transition limit, the spacing and the plane/over rules are
 fixed, and the layer, the driver and the wire width are yours to choose. Then:
 
 ```toml
-# delay-example.toml
+# configs/delay-example.optimize.toml (the shipped copy)
 [optimize]
 name = "delay-example"
 budget_sims = 400     # newly simulated probes; cached ones are free
@@ -562,7 +600,7 @@ width_factor = { min = 1.0, max = 4.0, step = 0.5 }
 
 ```sh
 uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
-  --opt delay-example.toml --html
+  --opt configs/delay-example.optimize.toml --html
 ```
 
 It prints each wave as it finishes and the winning design:
@@ -648,19 +686,32 @@ cancelled search, winner or not.
 
 The GUI's third tab does the same search:
 
-![The Optimize tab after a search: Pareto rows in bold, best ringed in the plot](docs/images/optimize-tab.png)
+![The Optimize tab after a search: Pareto rows in bold, the selected candidate ringed in the plot](docs/images/optimize-tab.png)
 
-- a knob table with a **free** box per parameter; a locked row takes the Solve
-  tab's value, and **Copy from main tab** fills every locked row;
-- weight sliders for delay, energy and area, and the two constraint fields;
-- the search name, budget, candidates in flight, improvement threshold and
-  restarts;
-- **Run** and **Cancel** on a worker thread, with a live log line;
-- a sortable results table (Pareto rows in bold) and a delay-vs-energy scatter
-  that fills in as waves finish;
-- **Apply best** (or a double-click on any row) sets the Solve tab to that
-  design and re-solves it;
-- **Save** and **Load** for the problem file.
+- The base geometry is shown above the settings, with **Use Solve route** to
+  replace the snapshot explicitly. The settings scroll; **Run**, **Cancel**,
+  progress and the activity line stay pinned.
+- **Goal** opens on **Minimize delay**. **Weighted objective** reveals the delay,
+  energy and area weights; the optional energy and area caps sit beside them.
+- Each knob has a typed **Locked / Search** field, including the transition
+  limit. A numeric search knob has an explicit **Range** (`min`, `max`, `step`)
+  or **List** editor; categorical knobs take a comma list or `all`. Search
+  tuning (candidates in flight, improvement threshold, restarts) is behind its
+  own collapsible control, next to the search name and new-probe budget.
+- The summary above the table carries units and the percentage change against
+  the locked base design, and says how many candidates were rejected.
+- The sortable results table keeps Pareto rows in bold. **Show** filters
+  **Feasible**, **Rejected**, **Failed** or **All** rows, and a **Reason** column
+  names the cap or failure for the rows that have one.
+- **Apply selected** uses the row currently selected; **Apply best** and a
+  double-click use the winning candidate. Both set the Solve tab to that exact
+  route and transition limit and re-solve it.
+- Selecting a row rings the matching point on the delay-vs-energy scatter by
+  candidate identity. Waves are coalesced at a bounded rate, so a burst of
+  updates does not rebuild the table and plot per wave; selection and sort order
+  survive a newer batch. Editing the draft leaves the accepted run and its
+  summary on screen until the next run.
+- **Save** and **Load** read and write the problem file.
 
 The Solve tab pauses while an optimization runs and comes back when it ends.
 
@@ -773,6 +824,12 @@ uv run pytest -m "not slow"   # fast; needs no ngspice or Magic
 uv run pytest                 # includes slow tests (ngspice, Magic, the PDK)
 ```
 
+`tests/test_packaging.py` checks that importing the CLI pulls in no Qt or
+plotting module and that those packages stay optional. The separate
+clean-install check is `scripts/smoke_install.sh`, described under
+[Quick start](#quick-start). Tests that need ngspice, Magic, the PDK or cargo
+carry the `slow` marker, so `-m "not slow"` exercises the fast paths.
+
 The slow convergence tests check that results do not change by more than 0.5%
 when the π-segment length or the transient time step is refined, at a long
 point (`buf_4`, 3000 µm) and a short one (`inv_4`, 50 µm).
@@ -801,7 +858,8 @@ src/longhaul/
   ngspice.py        run decks, parse measurements, cancel
   outputs.py        one vocabulary for every number
   sweep*.py         sweep file, planner, runner, plots
-  gui/              PyQt6 interface, Solve and Sweep tabs
+  optimize*.py      optimizer search, problem file, run exports
+  gui/              PyQt6 interface, Solve, Sweep and Optimize tabs
 tests/              fast and slow tests
 configs/            shipped TOML config
 vendor/             the pinned RC reducer subtree

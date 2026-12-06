@@ -1,7 +1,8 @@
 # Find the fastest layer, wire width and driver for a 5 mm route, with the
 # transition limit, spacing and plane/over rules anchored.
 #
-#   uv run longhaul optimize --config configs/sg13cmos5l_slow.toml --opt delay-example.toml
+#   uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
+#     --opt configs/delay-example.optimize.toml
 #
 # The budget counts newly simulated probes; cached probes are free, so a re-run
 # of the same problem is nearly instant.

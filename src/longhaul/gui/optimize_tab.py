@@ -403,6 +403,8 @@ class OptimizeTab(QWidget):
         self.tuning_button.setText("Search tuning")
         self.tuning_button.setCheckable(True)
         self.tuning_button.setArrowType(Qt.ArrowType.RightArrow)
+        self.tuning_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.tuning_button.toggled.connect(self._on_tuning_toggled)
         self.search_box = QWidget()
         tuning_layout = QVBoxLayout(self.search_box)

@@ -580,6 +580,9 @@ def test_minimize_delay_is_the_default_and_weighted_is_opt_in(win):
     assert tab.problem().weights == {"delay": 0.0, "energy": 2.0, "area": 0.0}
     # Search tuning is behind its own explicit control.
     assert tab.search_box.isHidden()
+    assert tab.tuning_button.text() == "Search tuning"
+    assert tab.tuning_button.toolButtonStyle() == \
+        Qt.ToolButtonStyle.ToolButtonTextBesideIcon
     tab.tuning_button.click()
     assert not tab.search_box.isHidden()
 

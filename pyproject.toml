@@ -5,6 +5,21 @@ description = "Repeater count and delay for long ASIC routes, simulated with ngs
 requires-python = ">=3.14"
 dependencies = [
     "open-eda-file-tools",
+]
+
+[project.optional-dependencies]
+# The CLI, check and solve need neither Qt nor a plotting stack. Install the
+# extras for the GUI and for the PNG/HTML exports.
+gui = [
+    "PyQt6>=6.12,<7",
+    "matplotlib>=3.10",
+    "mplcursors>=0.7.1",
+]
+plots = [
+    "matplotlib>=3.10",
+    "plotly>=7.2.0",
+]
+all = [
     "PyQt6>=6.12,<7",
     "matplotlib>=3.10",
     "plotly>=7.2.0",
@@ -18,6 +33,10 @@ longhaul = "longhaul.cli:main"
 dev = [
     "pytest",
     "pytest-qt",
+    "PyQt6>=6.12,<7",
+    "matplotlib>=3.10",
+    "plotly>=7.2.0",
+    "mplcursors>=0.7.1",
 ]
 
 [build-system]
@@ -26,6 +45,26 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/longhaul"]
+
+[tool.hatch.build.targets.sdist]
+# Keep a source archive reproducible and free of local scratch state. The
+# configs and the reducer subtree make the archive usable on its own.
+include = [
+    "/src",
+    "/tests",
+    "/configs",
+    "/scripts",
+    "/vendor",
+    "/docs/images",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+    "/uv.lock",
+]
+exclude = [
+    "/vendor/spice-subckt-rc-reduce/target",
+    "**/__pycache__",
+]
 
 [tool.uv.sources]
 open-eda-file-tools = { path = "../open-eda-file-tools", editable = true }

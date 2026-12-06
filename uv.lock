@@ -346,30 +346,57 @@ name = "longhaul"
 version = "0.5.0"
 source = { editable = "." }
 dependencies = [
+    { name = "open-eda-file-tools" },
+]
+
+[package.optional-dependencies]
+all = [
     { name = "matplotlib" },
     { name = "mplcursors" },
-    { name = "open-eda-file-tools" },
     { name = "plotly" },
     { name = "pyqt6" },
+]
+gui = [
+    { name = "matplotlib" },
+    { name = "mplcursors" },
+    { name = "pyqt6" },
+]
+plots = [
+    { name = "matplotlib" },
+    { name = "plotly" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "matplotlib" },
+    { name = "mplcursors" },
+    { name = "plotly" },
+    { name = "pyqt6" },
     { name = "pytest" },
     { name = "pytest-qt" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "matplotlib", specifier = ">=3.10" },
-    { name = "mplcursors", specifier = ">=0.7.1" },
+    { name = "matplotlib", marker = "extra == 'all'", specifier = ">=3.10" },
+    { name = "matplotlib", marker = "extra == 'gui'", specifier = ">=3.10" },
+    { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.10" },
+    { name = "mplcursors", marker = "extra == 'all'", specifier = ">=0.7.1" },
+    { name = "mplcursors", marker = "extra == 'gui'", specifier = ">=0.7.1" },
     { name = "open-eda-file-tools", editable = "../open-eda-file-tools" },
-    { name = "plotly", specifier = ">=7.2.0" },
-    { name = "pyqt6", specifier = ">=6.12,<7" },
+    { name = "plotly", marker = "extra == 'all'", specifier = ">=7.2.0" },
+    { name = "plotly", marker = "extra == 'plots'", specifier = ">=7.2.0" },
+    { name = "pyqt6", marker = "extra == 'all'", specifier = ">=6.12,<7" },
+    { name = "pyqt6", marker = "extra == 'gui'", specifier = ">=6.12,<7" },
 ]
+provides-extras = ["gui", "plots", "all"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "matplotlib", specifier = ">=3.10" },
+    { name = "mplcursors", specifier = ">=0.7.1" },
+    { name = "plotly", specifier = ">=7.2.0" },
+    { name = "pyqt6", specifier = ">=6.12,<7" },
     { name = "pytest" },
     { name = "pytest-qt" },
 ]
