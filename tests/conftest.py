@@ -17,6 +17,15 @@ def _isolated_cache_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("xdg-cache")))
 
 
+@pytest.fixture(autouse=True)
+def _held_windows():
+    """Set up before qtbot, so it is finalized after qtbot has closed the windows."""
+    from helpers import HELD
+
+    yield
+    HELD.clear()
+
+
 @dataclass(frozen=True)
 class Pdk:
     cfg: Any

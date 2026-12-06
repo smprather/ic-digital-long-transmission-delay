@@ -18,7 +18,7 @@ from longhaul.config import Config
 from longhaul.deck import build_deck
 from longhaul.errors import ConfigError
 from longhaul.liberty import find_libraries
-from longhaul.model import RouteInputs, WireModel
+from longhaul.model import RouteInputs, WireModel, end_spec
 
 if TYPE_CHECKING:
     from longhaul.tech import Tech
@@ -110,7 +110,6 @@ def _config_settings(tech: "Tech") -> dict:
         "end_load": {"family": cfg.end_load_family, "drive": cfg.end_load_drive},
         "polarity": {"policy": cfg.polarity_policy, "family": cfg.restore_family,
                      "drive": cfg.restore_drive, "fanout": cfg.restore_fanout},
-        "netlist_source": cfg.netlist_source,
         "lpe_gds": str(cfg.lpe_gds),
         "reduce": {"algorithm": cfg.reduce_algorithm, "tau": cfg.reduce_tau,
                    "max_fill": cfg.reduce_max_fill, "r_threshold": cfg.reduce_r_threshold,
@@ -150,6 +149,10 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
     """
     if wire is None:
         wire = tech.wire(route)
+    if end is None:
+        end = end_spec(tech.cfg, tech.catalog, route)
+    if netlists is None:
+        netlists = tech.cell_netlists(tech.cells_for(route, end))
     decks = {}
     includes: dict[str, str] = {}
     for edge in ("rise", "fall"):

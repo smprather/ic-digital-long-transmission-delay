@@ -49,6 +49,9 @@ class ProbeResult:
     t_settle_rise_s: float | None = None  # end-of-line node at 99% of its swing
     t_settle_fall_s: float | None = None
     tran_step_ps: float | None = None  # the step the decks actually ran with
+    # Per-stage delays d_1..d_M, in seconds and not derated; they sum to the delay.
+    stage_delay_rise_s: tuple[float, ...] = ()
+    stage_delay_fall_s: tuple[float, ...] = ()
 
     def worst_tran_s(self) -> float:
         return max(*self.tran_rise_s, *self.tran_fall_s)
@@ -58,6 +61,8 @@ class ProbeResult:
              if f.name not in ("run_dir", "cached")}
         d["tran_rise_s"] = list(self.tran_rise_s)
         d["tran_fall_s"] = list(self.tran_fall_s)
+        d["stage_delay_rise_s"] = list(self.stage_delay_rise_s)
+        d["stage_delay_fall_s"] = list(self.stage_delay_fall_s)
         return d
 
     @classmethod
@@ -74,7 +79,15 @@ class ProbeResult:
             energy_rise_j=d["energy_rise_j"], energy_fall_j=d["energy_fall_j"],
             i_init_rise_a=d["i_init_rise_a"], i_init_fall_a=d["i_init_fall_a"],
             t_settle_rise_s=d["t_settle_rise_s"], t_settle_fall_s=d["t_settle_fall_s"],
-            tran_step_ps=d["tran_step_ps"])
+            tran_step_ps=d["tran_step_ps"],
+            stage_delay_rise_s=tuple(d["stage_delay_rise_s"]),
+            stage_delay_fall_s=tuple(d["stage_delay_fall_s"]))
+
+
+def stage_delays(deck, out) -> tuple[float, ...]:
+    """The deck's per-stage delays d_1..d_M in order. Not derated: only
+    transitions are divided by the Liberty slew derate."""
+    return tuple(out.values[name] for name in deck.names if name.startswith("d_"))
 
 
 def _read_cached(final: Path) -> ProbeResult | None:
@@ -169,7 +182,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     """Simulate the route as `n_stages` stages, or return the cached probe."""
     resolved_end = end if end is not None else end_spec(tech.cfg, tech.catalog, route)
     if netlists is None:
-        # Which cell netlists the deck includes: the schematic library, or LPE.
+        # The deck includes each cell's extracted, reduced netlist.
         netlists = tech.cell_netlists(tech.cells_for(route, resolved_end))
     wire = tech.wire(route, end_cell=resolved_end.cell)
     key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists)
@@ -261,7 +274,9 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         energy_rise_j=energy("rise"), energy_fall_j=energy("fall"),
         i_init_rise_a=edge_energy["rise"][2], i_init_fall_a=edge_energy["fall"][2],
         t_settle_rise_s=edge_energy["rise"][0], t_settle_fall_s=edge_energy["fall"][0],
-        tran_step_ps=rise_deck.tran_step_ps)
+        tran_step_ps=rise_deck.tran_step_ps,
+        stage_delay_rise_s=stage_delays(rise_deck, rise),
+        stage_delay_fall_s=stage_delays(fall_deck, fall))
     record = {**result.to_json(), "route": dataclasses.asdict(route),
               "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
     _write_synced(staging / "result.json", json.dumps(record, indent=2, sort_keys=True))

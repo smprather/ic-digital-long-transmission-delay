@@ -23,3 +23,7 @@ class Cancelled(SimulationFailed):
 
 class MeasurementMissing(SimulationFailed):
     """A measurement found no crossing; a longer stop time may fix it."""
+
+
+class PlanError(Exception):
+    """A sweep file or plan is invalid; the message starts with the dotted key."""

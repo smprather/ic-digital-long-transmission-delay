@@ -22,7 +22,7 @@ class Deck:
     edge: str  # input edge, "rise" or "fall"
     n_stages: int
     tstop_s: float
-    names: tuple[str, ...]  # ("delay", "tr_1", ..., "tr_N"), plus tr_{N+1} at a restorer
+    names: tuple[str, ...]  # ("delay", tr_1..tr_M, d_1..d_M, t_settle, i_init, q_route); M = N, or N+1 at a restorer
     derate: float
     includes: tuple[Path, ...] = ()  # the netlist files the deck includes
     tran_step_ps: float | None = None  # the step written into the .tran line
@@ -87,6 +87,24 @@ def tran_step_ps(cfg: Config, wire: WireModel | None = None, route: RouteInputs 
     if not cfg.tran_step_auto:
         return cfg.tran_step_ps
     return auto_tran_step_ps(wire, route, n_stages, cell, end_cap_f) * cfg.tran_step_scale
+
+
+def delay_target_level(cfg: Config, vdd: float, arrival: str) -> float:
+    """The voltage at which a node's delay is read for its own arrival edge: the
+    `delay_target_swing_pct` of the swing for a rise, its complement for a fall.
+    `delay` and every `d_k` use this one function, so they cannot drift apart."""
+    x = cfg.delay_target_swing_pct
+    return (x if arrival == "rise" else 100 - x) / 100 * vdd
+
+
+def initial_level(arrival: str, vdd: float) -> float:
+    """The settled level of a node before the input edge: 0 V when its edge
+    arrives as a rise, VDD when it arrives as a fall."""
+    return 0.0 if arrival == "rise" else vdd
+
+
+def _flip(edge: str) -> str:
+    return "fall" if edge == "rise" else "rise"
 
 
 def _slew_pcts(th: Thresholds, edge: str) -> tuple[float, float]:
@@ -169,7 +187,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
                wire: WireModel, n_stages: int, edge: str,
                tstop_s: float | None = None,
                end: EndSpec | None = None,
-               netlists: Mapping[str, Path] | None = None) -> Deck:
+               *, netlists: Mapping[str, Path]) -> Deck:
     _check_edge(edge)
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")
@@ -191,7 +209,11 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     r_seg = wire.r_ohm_per_um * seg
     c_half = wire.c_f_per_um * seg / 2
 
-    includes = tuple(dict.fromkeys(netlists.values())) if netlists else tuple(cfg.netlists)
+    cells = [cell] if resolved_end.cell is None else [cell, resolved_end.cell]
+    for c in cells:
+        if c.name not in netlists:
+            raise ValueError(f"no netlist for cell {c.name}")
+    includes = tuple(dict.fromkeys(netlists[c.name] for c in cells))
 
     L = [f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um {edge} input"]
     # Parallelism is across ngspice processes, but the installed spinit asks for 8 OpenMP
@@ -212,12 +234,14 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     L.append(f"VIN in 0 PWL(0 {v0:.6g} {QUIET_S:.6g} {v0:.6g} {QUIET_S + ramp:.6g} {v1:.6g})")
 
     ends = []
+    drivers = []  # each route stage's cell output node
     node_in = "in"
     for k in range(1, n_stages + 1):
         last = k == n_stages
         # without an up-via the cell output node is w{k}_0 itself
         out = f"o{k}" if wire.via_up_ohm > 0 else f"w{k}_0"
         L += _cell_lines(cell, str(k), node_in, out, route.supply_pin_ohms, "vdd_r")
+        drivers.append(out)
         gnd = f"g{k}" if cfg.pull_ohms > 0 else "0"
         if wire.via_up_ohm > 0:
             L.append(f"Rup{k} o{k} w{k}_0 {wire.via_up_ohm:.6g}")
@@ -243,15 +267,24 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     # last transition are measured at the restorer's output.
     target = ends[-1]
     arrivals = list(stage_edges(cell, n_stages, edge))
+    # Every standard-cell output gets its settled pre-edge level as a starting value, to help the
+    # operating point converge: (node, arrival edge).
+    nodeset_nodes = list(zip(drivers, arrivals))
     if load is not None:
         L += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms, "vddl_r")
+        nodeset_nodes.append(("eo", _flip(arrivals[-1]) if load.inverting else arrivals[-1]))
     elif restorer is not None:
         L += _cell_lines(restorer, "R", ends[-1], "ro", route.supply_pin_ohms, "vdd_r")
         L += _cell_lines(restorer, "F", "ro", "eo", route.supply_pin_ohms, "vddl_r",
                          m=resolved_end.fanout)
         target = "ro"
         arrivals.append("rise" if arrivals[-1] == "fall" else "fall")
+        nodeset_nodes.append(("ro", arrivals[-1]))
+        nodeset_nodes.append(("eo", _flip(arrivals[-1]) if restorer.inverting else arrivals[-1]))
 
+    # `.nodeset` only guides the operating-point solve and leaves its solution
+    # unbiased; `.ic` would hold the nodes through it and bias i_init. No `uic`.
+    L += [f".nodeset v({node})={initial_level(arr, vdd):.6g}" for node, arr in nodeset_nodes]
     step = tran_step_ps(cfg, wire, route, n_stages, cell, last_cap)
     L += [".control", f"tran {step:g}p {tstop_s:.6g} 0 {step:g}p"]
     measured = list(zip(ends, arrivals))
@@ -266,11 +299,17 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
             L.append(f"meas tran tr_{k} trig v({node}) val={hi:.6g} fall=1 "
                      f"targ v({node}) val={lo:.6g} fall=1")
     in_pct = th.input_rise if edge == "rise" else th.input_fall
-    x = cfg.delay_target_swing_pct
     final = arrivals[-1]
-    swing = (x if final == "rise" else 100 - x) / 100 * vdd
     L.append(f"meas tran delay trig v(in) val={in_pct / 100 * vdd:.6g} {edge}=1 "
-             f"targ v({target}) val={swing:.6g} {final}=1")
+             f"targ v({target}) val={delay_target_level(cfg, vdd, final):.6g} {final}=1")
+    # Each stage's own delay: d_1 from the input threshold, d_k from stage end k-1,
+    # each end read at the delay-target level for its own arrival edge. They share
+    # delay's trig, its targ and every intermediate crossing, so they sum to delay.
+    trig = f"v(in) val={in_pct / 100 * vdd:.6g} {edge}=1"
+    for k, (node, arr) in enumerate(measured, start=1):
+        targ = f"v({node}) val={delay_target_level(cfg, vdd, arr):.6g} {arr}=1"
+        L.append(f"meas tran d_{k} trig {trig} targ {targ}")
+        trig = targ
 
     # Energy: settle time at 99% of the swing, the route supply's mean current
     # over the quiet interval before the edge (the DC operating point), and the
@@ -289,6 +328,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     L += [".endc", ".end"]
 
     names = ("delay",) + tuple(f"tr_{k}" for k in range(1, len(measured) + 1))
+    names += tuple(f"d_{k}" for k in range(1, len(measured) + 1))
     names += ("t_settle", "i_init", "q_route")
     return Deck("\n".join(L) + "\n", edge, n_stages, tstop_s, names, th.slew_derate,
                 includes, step, resolved_end)

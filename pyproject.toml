@@ -1,12 +1,13 @@
 [project]
 name = "longhaul"
-version = "0.1.0"
+version = "0.5.0"
 description = "Repeater count and delay for long ASIC routes, simulated with ngspice"
 requires-python = ">=3.14"
 dependencies = [
     "open-eda-file-tools",
     "PyQt6>=6.12,<7",
     "matplotlib>=3.10",
+    "plotly>=7.2.0",
 ]
 
 [project.scripts]

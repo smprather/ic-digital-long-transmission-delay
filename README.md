@@ -17,7 +17,7 @@ Magic extraction. Results are cached, so repeated queries are fast.
 - Magic 8.3
 - The IHP Open PDK at `~/pdk`
 - The OSDI files in `~/SG13CMOS5L-custom-cells/tech/osdi`
-- Rust and cargo, only for `[spice] netlist_source = "lpe"` with reduction
+- Rust and cargo, unless `[spice.lpe.reduce] algorithm = "none"`
   (see [LPE netlists and RC reduction](#lpe-netlists-and-rc-reduction))
 
 After pulling `~/open-eda-file-tools`, rebuild its compiled extension:
@@ -47,6 +47,9 @@ uv run longhaul solve --config configs/sg13cmos5l_slow.toml --set length_um=3000
 # Override any route input (repeatable), set the limit, get JSON
 uv run longhaul solve --config configs/sg13cmos5l_slow.toml \
   --set length_um=5000 --set layer=Metal5 --max-tran-ns 0.4 --json
+
+# Sweep route parameters and plot the results
+uv run longhaul sweep --config configs/sg13cmos5l_slow.toml --sweep my-sweep.toml
 
 # Open the GUI
 uv run longhaul gui --config configs/sg13cmos5l_slow.toml
@@ -88,6 +91,24 @@ The results area has three tabs:
 **Copy results** puts the panel's text rendering and the full result JSON on the
 clipboard, in that order.
 
+The **Sweep** tab runs the same sweeps as `longhaul sweep`:
+
+- Pick the x axis and up to three group-by parameters, each with values or a
+  range. The fixed-values table holds every parameter the sweep does not vary;
+  **Copy from main tab** fills it from the Solve tab (it also fills when the
+  tab is first opened).
+- **Plan** previews the routes, points, cache hits and time. **Run** starts the
+  sweep on a worker thread and **Cancel** stops it, keeping the finished points.
+  The status line reads `running: k of M points`, then `done`, `cancelled after
+  k of M points` or `error`.
+- One plot per ticked output fills in live (redrawn at most every 200 ms), with
+  one legend above. Click a plot to open it enlarged in its own window.
+- The run is recorded under the cache directory's `sweeps` folder, like the CLI.
+- **Save** and **Load** write and read a sweep file; **Export** copies
+  `points.csv` and `sweep.toml` and writes a PNG per output and `index.html`.
+- The Solve tab pauses while a sweep runs, shows "sweep running", and solves
+  any edit made meanwhile once the sweep ends.
+
 ### Output registry
 
 `src/longhaul/outputs.py` defines one vocabulary — name, label, unit, group and
@@ -114,6 +135,20 @@ does not, that fix is discarded and a warning naming `[polarity]` is reported (i
 the status line, the CLI output and the result's `warnings`). The restorer probe
 is an extra probe at the odd N and never drives the N search. When no fix is
 available the result stays `met` with `polarity_fix = "none"` and a warning.
+
+### What each deck measures
+
+Besides `delay` (the input threshold crossing to the last node's delay-target
+level), each deck measures the transition `tr_k` at every stage end and the
+per-stage delay `d_k`: `d_1` runs from the input to stage end 1, and `d_k` from
+stage end k-1 to stage end k, each end read at the `delay_target_swing_pct`
+level for its own arrival edge. They are not derated, and `sum(d_k) = delay`
+up to ngspice's six printed digits. A restorer end adds `tr` and `d` for its
+output. Every standard-cell output node also gets a `.nodeset` at its settled pre-edge
+level (0 V for a node that will rise, VDD for one that will fall) to help the
+operating point converge. It guides the solve without biasing its solution, and
+the transient runs without `uic`. `result.json` and `probes.jsonl` carry the
+per-stage delays as `stage_delay_rise_s` and `stage_delay_fall_s`.
 
 ### Energy
 
@@ -148,14 +183,16 @@ probe, and the GUI's waveform tab says "no waveform recorded".
 
 ### LPE netlists and RC reduction
 
-By default the decks include the schematic library in `[spice] netlists`. With
-`[spice] netlist_source = "lpe"`, longhaul extracts one netlist per cell at
+Every cell has one netlist source: longhaul extracts one netlist per cell at
 runtime with Magic from `[spice.lpe] gds` (using `[rc] magicrc`), reorders the
 `.subckt` ports to the schematic order, and caches it under `lpe/`. The PDK ships
-no LPE netlists.
+no LPE netlists. `[spice] netlists` only supplies the catalog's cells and their
+port order; decks never include it. The old `[spice] netlist_source` key was
+removed in 0.4.0 and is refused.
 
-`[spice.lpe.reduce] algorithm` optionally reduces each extracted netlist with the
-vendored reducer before the deck includes it:
+The reduction is the only netlist setting. `[spice.lpe.reduce] algorithm` reduces
+each extracted netlist with the vendored reducer before the deck includes it.
+`lump` is the shipped default and the most reduced:
 
 - `none` uses the extracted netlist untouched and never needs the binary;
 - `ticer` (`tau`, `max_fill`) and `merge` (`r_threshold`) are the classical
@@ -191,6 +228,83 @@ step from the fastest stage's estimated transition as
 `clamp(estimate / 20, 1 ps, 10 ps)`, so a short, fast route gets 1–3 ps and a long
 one keeps the 10 ps cap. `[solve] tran_step_scale` multiplies the result after
 the clamp; only the convergence tests change it.
+
+## Sweeps
+
+`longhaul sweep` solves a grid of routes and draws one plot per output.
+
+```
+uv run longhaul sweep --config configs/sg13cmos5l_slow.toml --sweep my-sweep.toml \
+  [--max-points N] [--out DIR] [--html] [--strict]
+```
+
+### Sweep file
+
+```toml
+[sweep]
+name = "drive-vs-length"   # names the run directory
+max_points = 200           # route budget; --max-points overrides it
+x = { param = "length_um", from = 1000.0, to = 20000.0 }
+group_by = [               # one curve per combination
+  { param = "drive", values = [1, 4, 16] },
+  { param = "layer", values = ["Metal3", "TopMetal1"] },
+]
+plane = "one_below"        # ground plane rule, used when layer varies
+over = "top"               # over-layer rule, used when layer varies
+outputs = "all"            # or a list of output names, e.g. ["delay_worst_s", "n_stages"]
+
+[sweep.fixed]              # anything omitted takes the config default
+family = "buf"
+max_tran_ns = 0.5
+```
+
+Any `RouteInputs` field, and `max_tran_ns`, can be the x axis or a group-by
+parameter, but not both. Output names are the field names of `longhaul solve
+--json`, so the CSV columns, the sweep file and the plots share one vocabulary.
+
+When `layer` varies, `ground_plane` and `over_layer` cannot be swept as well:
+they follow the layer through `plane` and `over`. `plane` is `one_below` (the
+highest layer below), `fox`, or a layer name that applies where it is valid.
+`over` is `top`, `none`, `one_above`, or a layer name. A `(vth, family, drive)`
+combination missing from the catalog is skipped and listed under `skipped:`.
+
+### Budget
+
+`max_points` limits the number of distinct routes solved; max-tran values cost
+nothing, because probes are cached per route and stage count. The curve count
+is the product of the group-by value counts (a numeric group-by range takes
+`count` values, default 5). If it exceeds the budget the plan is refused, and
+the message names the two fixes: raise the budget or group by fewer values. A
+numeric x axis gets `min(grid size, max_points // curves)` values spread evenly
+over its range, endpoints included, snapped to the slider grid. A categorical x
+axis is never thinned. Before running, the command prints the plan with the
+number of cached routes and an estimated time.
+
+### Exit codes
+
+- 0: every point finished as `met` or `cannot_meet`
+- 1: at least one point failed
+- 2: a sweep file, config or plan error, an `--out` directory that already
+  holds a `points.csv`, or `--strict` refusing a changed replay
+- 130: Ctrl-C; the run is cancelled and the partial results are written
+
+### The run directory
+
+Without `--out` the run goes to `<cache>/sweeps/<timestamp>-<name>/`. The
+directory name is the run's `sweep_id`, which every solve record carries.
+
+- `sweep.toml`: the sweep as run, with a `[provenance]` table (config path,
+  version, setting digests, x values, curves, skipped points)
+- `points.csv`: one row per point, written as each point finishes
+- `<output>.png`: one plot per output
+- `index.html`: all plots on one interactive page (`--html`)
+
+### Replays
+
+A `sweep.toml` from a run directory is itself a sweep file. On a replay the
+recorded setting digests are compared with the current ones; a difference
+prints `warning: settings changed since this sweep was recorded: ...`, and
+`--strict` turns that warning into exit 2. A plot draws at most 32 curves.
 
 ## Cache
 
@@ -256,6 +370,6 @@ the ideal ratio on a short and a long route, the leakage magnitude, and that
   and transitions are finite and the transitions positive.
 - Wire capacitance comes from Magic extraction of a three-wire test structure,
   so it models a wire with neighbours on both sides, not an isolated one.
-- The LPE flow needs a built reducer binary (`[spice.lpe.reduce] algorithm`
+- Every solve needs a built reducer binary (`[spice.lpe.reduce] algorithm`
   other than `none`). A fresh clone has no `target/`; build the subtree once, as
-  shown above, before `netlist_source = "lpe"` will solve.
+  shown above, before it will solve.

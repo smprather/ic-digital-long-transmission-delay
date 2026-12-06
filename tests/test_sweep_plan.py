@@ -1,0 +1,180 @@
+# tests/test_sweep_plan.py
+from dataclasses import replace
+
+import pytest
+
+from longhaul.catalog import Catalog
+from longhaul.errors import PlanError
+from longhaul.grid import value_at
+from longhaul.sweep import curve_label, plan_sweep
+from longhaul.sweep_spec import parse_sweep
+
+
+def plan(pdk, catalog=None, **sweep):
+    return plan_sweep(parse_sweep({"sweep": sweep}), pdk.cfg, catalog or pdk.catalog,
+                      pdk.stack, pdk.th)
+
+
+LENGTH = {"param": "length_um", "from": 1000.0, "to": 20000.0}
+SIX_CURVES = [{"param": "drive", "values": [1, 4, 16]},
+              {"param": "layer", "values": ["Metal3", "TopMetal1"]}]
+
+
+def test_the_budget_is_split_across_curves_with_endpoints_kept(pdk):
+    p = plan(pdk, x=LENGTH, group_by=SIX_CURVES, max_points=200)
+    assert len(p.x_values) == 33 and (p.x_values[0], p.x_values[-1]) == (1000.0, 20000.0)
+    assert all(x % 100.0 == 0 for x in p.x_values)
+    assert len(p.routes) == 198 and len(p.curves) == 6
+    assert curve_label(p.routes[0].points[0].curve) == "drive=1, layer=Metal3"
+    assert [r.route.length_um for r in p.routes[:33]] == list(p.x_values)
+
+
+def test_a_short_grid_is_not_padded(pdk):
+    p = plan(pdk, x={"param": "width_factor", "from": 1.0, "to": 2.0})
+    assert p.x_values == (1.0, 1.5, 2.0)
+
+
+def test_values_snap_to_the_grid_and_dedupe(pdk):
+    p = plan(pdk, x={"param": "cap_multiplier", "values": [1.10, 1.12, 1.3]},
+             fixed={"length_um": 1012.0})
+    assert p.x_values == (1.1, 1.3)
+    assert p.routes[0].route.length_um == 1000.0
+
+
+def test_sweep_values_are_the_slider_grid(pdk):
+    p = plan(pdk, x={"param": "cap_multiplier"})
+    assert p.x_values == tuple(value_at(1.0, 0.05, k) for k in range(21))
+
+
+@pytest.mark.parametrize("sweep, match", [
+    ({"x": LENGTH, "group_by": [{"param": "drive"}, {"param": "layer"}], "max_points": 20},
+     r"25 curves exceed max_points = 20"),
+    ({"x": {"param": "length_um", "from": 1000.0, "to": 2000.0},
+      "group_by": [{"param": "drive"}], "max_points": 9}, r"at least 2"),
+    ({"x": {"param": "layer"}, "group_by": [{"param": "drive"}], "max_points": 20},
+     r"max_points = 20"),
+    ({"x": {"param": "layer"}, "group_by": [{"param": "ground_plane"}]}, r"ground_plane"),
+    ({"x": {"param": "drive"}, "group_by": [{"param": "layer"}, {"param": "vth"},
+      {"param": "max_tran_ns", "values": [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]}],
+      "max_points": 10000}, r"32"),
+    ({"x": {"param": "length_um"}}, r"sweep\.x.*from and to"),
+    ({"x": {"param": "length_um", "from": 2000.0, "to": 1000.0}}, r"sweep\.x"),
+    ({"x": {"param": "layer", "values": ["Metal9"]}}, r"Metal9"),
+    ({"x": {"param": "layer"}, "plane": "Metal9"}, r"sweep\.plane"),
+    ({"x": {"param": "drive"}, "fixed": {"layer": "Metal9"}}, r"no valid points.*Metal9"),
+])
+def test_refusals(pdk, sweep, match):
+    with pytest.raises(PlanError, match=match):
+        plan(pdk, **sweep)
+
+
+def test_max_tran_costs_nothing(pdk):
+    p = plan(pdk, x=LENGTH, max_points=10,
+             group_by=[{"param": "max_tran_ns", "values": [1.0, 0.3, 0.5]}])
+    assert len(p.routes) == 10 and p.point_count == 30 and len(p.curves) == 3
+    assert [pt.max_tran_ns for pt in p.routes[0].points] == [0.3, 0.5, 1.0]
+
+
+def test_max_tran_on_x_plots_every_grid_value(pdk):
+    p = plan(pdk, x={"param": "max_tran_ns", "from": 0.1, "to": 1.0},
+             group_by=[{"param": "drive", "values": [1, 4]}])
+    assert len(p.routes) == 2 and len(p.x_values) == 19
+    assert [pt.x for pt in p.routes[0].points] == list(p.x_values)
+
+
+def test_limits_outside_a_cells_span_are_skipped_and_listed(pdk):
+    p = plan(pdk, x={"param": "drive", "values": [1, 4]},
+             group_by=[{"param": "max_tran_ns", "values": [0.5, 3.0]}])
+    assert all([pt.max_tran_ns for pt in r.points] == [0.5] for r in p.routes)
+    assert len(p.skipped) == 2 and all("3" in s and "2.5" in s for s in p.skipped)
+
+
+def test_missing_cells_are_skipped_and_listed(pdk):
+    cells = {k: v for k, v in pdk.catalog.cells.items() if k != ("std", "inv", 16)}
+    p = plan(pdk, catalog=Catalog(cells), x={"param": "drive", "values": [4, 16]},
+             group_by=[{"param": "family", "values": ["buf", "inv"]}])
+    assert len(p.routes) == 3
+    assert len(p.skipped) == 1 and "family=inv" in p.skipped[0] and "no such cell" in p.skipped[0]
+
+
+def test_plane_and_over_rules_follow_the_layer(pdk):
+    p = plan(pdk, x={"param": "layer"})
+    assert [(r.route.layer, r.route.ground_plane, r.route.over_layer) for r in p.routes] == [
+        ("Metal1", "FOX", "TopMetal1"), ("Metal2", "Metal1", "TopMetal1"),
+        ("Metal3", "Metal2", "TopMetal1"), ("Metal4", "Metal3", "TopMetal1"),
+        ("TopMetal1", "Metal4", "none")]
+    p = plan(pdk, x={"param": "layer"}, plane="Metal2", over="one_above")
+    assert [(r.route.ground_plane, r.route.over_layer) for r in p.routes] == [
+        ("FOX", "Metal2"), ("Metal1", "Metal3"), ("Metal2", "Metal4"),
+        ("Metal2", "TopMetal1"), ("Metal2", "none")]
+
+
+def test_wide_wires_take_the_smallest_feasible_via_cut_count(pdk):
+    p = plan(pdk, x={"param": "width_factor"}, fixed={"layer": "Metal4", "via_cuts": 1})
+    by_width = {r.route.width_factor: r.route.via_cuts for r in p.routes}
+    assert by_width[1.0] == 1 and by_width[10.0] == 2
+
+
+@pytest.mark.parametrize("axis", [
+    {"param": "length_um", "from": float("nan"), "to": 2000.0},
+    {"param": "length_um", "from": 1000.0, "to": float("inf")},
+    {"param": "length_um", "values": [float("nan")]},
+])
+def test_non_finite_numbers_are_refused_not_crashed(pdk, axis):
+    with pytest.raises(PlanError, match=r"sweep\.x.*finite"):
+        plan(pdk, x=axis)
+
+
+def test_duplicate_listed_values_are_dropped(pdk):
+    p = plan(pdk, x={"param": "drive", "values": [4, 1, 4]})
+    assert p.x_values == (4, 1) and len(p.routes) == 2
+
+
+def test_max_tran_group_orders_routes_by_the_rest_of_the_curve_then_x(pdk):
+    p = plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 2000.0}, max_points=6,
+             group_by=[{"param": "max_tran_ns", "values": [0.5, 0.3]},
+                       {"param": "drive", "values": [4, 1]}])
+    assert [(r.route.drive, r.route.length_um) for r in p.routes][:2] == [(4, 1000.0), (4, 1500.0)]
+    assert [pt.max_tran_ns for pt in p.routes[0].points] == [0.3, 0.5]
+    assert curve_label(p.curves[0]) == "max_tran_ns=0.3, drive=4"
+
+
+@pytest.mark.parametrize("key, rule", [("ground_plane", "sweep.plane"), ("over_layer", "sweep.over")])
+def test_fixed_plane_or_over_is_refused_while_layer_varies(pdk, key, rule):
+    value = "FOX" if key == "ground_plane" else "none"
+    with pytest.raises(PlanError, match=rf"fixed\.{key}.*layer varies.*{rule}"):
+        plan(pdk, x={"param": "layer"}, fixed={key: value})
+
+
+GROUND_PLANE = {"param": "ground_plane"}
+
+
+def test_the_same_parameter_as_x_and_group_by_is_refused(pdk):
+    spec = replace(parse_sweep({"sweep": {"x": {"param": "drive", "values": [1, 4]}}}),
+                   group_by=(parse_sweep({"sweep": {"x": {"param": "drive", "values": [1]}}}).x,))
+    with pytest.raises(PlanError, match="drive is already the x axis or grouped"):
+        plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+
+def test_a_parameter_grouped_twice_is_refused(pdk):
+    base = parse_sweep({"sweep": {"x": LENGTH}})
+    axis = parse_sweep({"sweep": {"x": {"param": "drive", "values": [1]}}}).x
+    spec = replace(base, group_by=(axis, axis))
+    with pytest.raises(PlanError, match=r"group_by\[1\].*drive is already the x axis or grouped"):
+        plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+
+def test_skips_collapse_to_one_line_per_curve_and_reason(pdk, tmp_path):
+    from helpers import fake_tech
+
+    from longhaul.sweep import describe, preview
+    p = plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 3000.0},
+             group_by=[GROUND_PLANE], max_points=500)
+    assert len(p.skipped) > 20  # every skipped point stays recorded
+    pv = preview(fake_tech(pdk, tmp_path), p)
+    lines = describe(p, pv)
+    skip_lines = lines[2:]
+    assert 0 < len(skip_lines) <= 6
+    assert any("values)" in s for s in skip_lines)
+    capped = describe(p, pv, max_skip_lines=1)
+    assert len(capped) == 4 and "more" in capped[-1]

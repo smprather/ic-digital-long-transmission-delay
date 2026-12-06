@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from longhaul.grid import decimals, index_of, value_at
 from longhaul.config import Range
 
 LABEL_GAP_PX = 6
@@ -65,11 +66,6 @@ def even_labels(n_steps: int, stride: int, start: int = 0) -> list[int]:
 def _next_stride(stride: int) -> int:
     """The next of 1, 2, 5, 10, 20, 50, ... after `stride`."""
     return stride * 5 // 2 if str(stride)[0] == "2" else stride * 2
-
-
-def _decimals(step: float) -> int:
-    text = f"{step:.10g}"
-    return len(text.split(".")[1]) if "." in text else 0
 
 
 class _Slider(QSlider):
@@ -304,8 +300,8 @@ class FloatSlider(_Row, QWidget):
         self._unit = unit
         self._step = rng.step
         self._anchor = rng.min
-        self._d = _decimals(rng.step)
         self._lo = 0  # absolute grid indices: value = anchor + index * step
+        self._d = decimals(rng.step)
         self._hi = self._index(rng.max)
         self._idx = min(max(self._index(rng.default), self._lo), self._hi)
 
@@ -331,10 +327,10 @@ class FloatSlider(_Row, QWidget):
     # -- grid arithmetic ----------------------------------------------------------
 
     def _index(self, value: float) -> int:
-        return round((value - self._anchor) / self._step)
+        return index_of(value, self._anchor, self._step)
 
     def _at(self, index: int) -> float:
-        return round(self._anchor + index * self._step, self._d)
+        return value_at(self._anchor, self._step, index)
 
     # -- public -------------------------------------------------------------------
 

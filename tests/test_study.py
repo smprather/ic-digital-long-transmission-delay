@@ -26,7 +26,7 @@ def test_two_point_matrix_writes_a_csv_and_a_report(tmp_path, monkeypatch):
         "--jobs", "1"]) == 0
     rows = list(csv.DictReader((tmp_path / "study.csv").open()))
     assert len(rows) == 2
-    assert rows[0]["variant"] == "schematic" and rows[0]["status"] == "met"
+    assert rows[0]["variant"] == "lpe+none" and rows[0]["status"] == "met"
     assert rows[0]["ngspice_runs"]
     report = (tmp_path / "study.md").read_text()
     assert "# Netlist sensitivity study" in report
