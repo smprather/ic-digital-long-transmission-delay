@@ -81,9 +81,27 @@ def test_an_unknown_key_is_refused_with_the_dotted_key(tmp_path):
         load_problem(write(tmp_path, text))
 
 
-def test_max_tran_must_be_locked(tmp_path):
+def test_a_missing_limit_is_refused(tmp_path):
     text = BASE.replace("max_tran_ns = 0.5\n", "")
-    with pytest.raises(PlanError, match="lock.max_tran_ns is required"):
+    with pytest.raises(PlanError, match="max_tran_ns must be in lock or in free"):
+        load_problem(write(tmp_path, text))
+
+
+def test_the_limit_can_be_free(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    text = BASE.replace("max_tran_ns = 0.5\n", "").replace(
+        "layer = \"all\"", "max_tran_ns = [0.3, 0.5, 1.0]\nlayer = \"all\"")
+    problem = load_problem(write(tmp_path, text))
+    check_problem(problem, tech)
+    assert problem.limit_is_free
+    assert problem.grid(tech, "max_tran_ns").values == (0.3, 0.5, 1.0)
+    assert problem.max_tran_ns == 1.0  # the reference is the loosest limit
+
+
+def test_free_max_tran_rejects_a_nonpositive_value(tmp_path):
+    text = BASE.replace("max_tran_ns = 0.5\n", "").replace(
+        "layer = \"all\"", "max_tran_ns = [0.0, 0.5]\nlayer = \"all\"")
+    with pytest.raises(PlanError, match="above 0"):
         load_problem(write(tmp_path, text))
 
 

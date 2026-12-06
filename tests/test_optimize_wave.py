@@ -31,7 +31,7 @@ def test_a_wave_runs_every_candidate_and_bounds_concurrency(pdk, tmp_path):
     state = {"now": 0, "max": 0}
     routes = [replace(make_route(pdk), length_um=100.0 * (i + 1)) for i in range(6)]
     with Schedule(tech, jobs=2) as schedule:
-        wave = run_wave(schedule, routes, max_tran_ns=0.5,
+        wave = run_wave(schedule, [(r, 0.5) for r in routes],
                         solve_fn=a_fake_solve(state))
     assert [r.status for r in wave.rows] == ["met"] * 6
     assert state["max"] == 2
@@ -46,7 +46,7 @@ def test_a_cached_candidate_costs_no_budget(pdk, tmp_path):
 
     routes = [replace(make_route(pdk), length_um=100.0 * (i + 1)) for i in range(4)]
     with Schedule(tech, jobs=2) as schedule:
-        wave = run_wave(schedule, routes, max_tran_ns=0.5, solve_fn=fake)
+        wave = run_wave(schedule, [(r, 0.5) for r in routes], solve_fn=fake)
     assert (wave.simulated, wave.cached) == (0, 12)
 
 
@@ -57,7 +57,7 @@ def test_a_failed_candidate_is_a_row_not_an_error(pdk, tmp_path):
         return canned_result(route, limit, status="failed")
 
     with Schedule(tech, jobs=1) as schedule:
-        wave = run_wave(schedule, [make_route(pdk)], max_tran_ns=0.5, solve_fn=fake)
+        wave = run_wave(schedule, [(make_route(pdk), 0.5)], solve_fn=fake)
     assert wave.rows[0].status == "failed" and wave.rows[0].reason == "boom"
 
 
@@ -65,7 +65,7 @@ def test_a_route_rejected_before_the_solve_is_skipped(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     bad = replace(make_route(pdk), layer="Metal2", ground_plane="Metal4")
     with Schedule(tech, jobs=1) as schedule:
-        wave = run_wave(schedule, [bad], max_tran_ns=0.5,
+        wave = run_wave(schedule, [(bad, 0.5)],
                         solve_fn=lambda *a, **k: pytest.fail("should not solve"))
     assert wave.rows[0].status == "skipped"
     assert "ground_plane" in wave.rows[0].reason
@@ -76,7 +76,7 @@ def test_cancel_before_the_wave_runs_nothing(pdk, tmp_path):
     token = CancelToken()
     token.cancel()
     with Schedule(tech, jobs=2) as schedule:
-        wave = run_wave(schedule, [make_route(pdk)], max_tran_ns=0.5, cancel=token,
+        wave = run_wave(schedule, [(make_route(pdk), 0.5)], cancel=token,
                         solve_fn=lambda *a, **k: pytest.fail("should not solve"))
     assert wave.rows == []
 
@@ -85,7 +85,7 @@ def test_the_budget_stops_the_wave_within_one_chunk(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     routes = [replace(make_route(pdk), length_um=100.0 * (i + 1)) for i in range(6)]
     with Schedule(tech, jobs=2) as schedule:
-        wave = run_wave(schedule, routes, max_tran_ns=0.5,
+        wave = run_wave(schedule, [(r, 0.5) for r in routes],
                         solve_fn=a_fake_solve({"now": 0, "max": 0}, delay=0.0),
                         budget=1)
     assert len(wave.rows) == 2 and wave.simulated == 2

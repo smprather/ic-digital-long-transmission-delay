@@ -397,6 +397,10 @@ class MainWindow(QMainWindow):
     def max_tran_ns(self) -> float:
         return self.tran_slider.value()
 
+    def tran_bounds(self) -> tuple[float, float]:
+        """The transition slider's current bounds, for the optimizer's grid default."""
+        return self.tran_slider.minimum(), self.tran_slider.maximum()
+
     def show_route(self, route: RouteInputs, max_tran_ns: float) -> None:
         """Set every control from a route, then solve. Used by Apply best."""
         self._building = True

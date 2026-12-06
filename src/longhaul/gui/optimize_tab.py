@@ -27,7 +27,7 @@ from PyQt6.QtWidgets import (
 
 from longhaul.config import Range
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
-from longhaul.model import RouteInputs
+from longhaul.model import RouteInputs, default_route
 from longhaul.ngspice import CancelToken
 from longhaul.optimize import (
     CandidateRow,
@@ -116,9 +116,18 @@ def _free_spec(knob: str, text: str):
     return values
 
 
-def _grid_default(knob: str, route: RouteInputs, cfg) -> str:
+def _grid_default(knob: str, route: RouteInputs, cfg, main=None) -> str:
     if knob in CATEGORICAL:
         return "all"
+    if knob == "max_tran_ns":
+        # The Solve tab's transition slider bounds are derived from the chosen cell,
+        # so ask it rather than inventing a range.
+        step = cfg.max_tran_step_ns
+        if main is not None:
+            low, high = main.tran_bounds()
+        else:
+            low, high = step, step * 20
+        return f"{low:g}:{high:g}:{step:g}"
     if knob == "length_um":
         step = cfg.length_step_um
         lo = max(step, round(route.length_um * 0.5 / step) * step)
@@ -212,9 +221,7 @@ class OptimizeTab(QWidget):
             label.setFlags(Qt.ItemFlag.ItemIsEnabled)
             self.table.setItem(r, 0, label)
             free = QTableWidgetItem()
-            free.setFlags(Qt.ItemFlag.ItemIsEnabled
-                          | (Qt.ItemFlag.ItemIsUserCheckable
-                             if name != "max_tran_ns" else Qt.ItemFlag.NoItemFlags))
+            free.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
             free.setCheckState(Qt.CheckState.Unchecked)
             self.table.setItem(r, 1, free)
             self.table.setItem(r, 2, QTableWidgetItem(""))
@@ -359,8 +366,7 @@ class OptimizeTab(QWidget):
     def _set_free(self, knob: str, free: bool) -> None:
         self.table.blockSignals(True)
         item = self.table.item(self._rows[knob], 1)
-        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
-                      if knob != "max_tran_ns" else Qt.ItemFlag.ItemIsEnabled)
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
         item.setCheckState(Qt.CheckState.Checked if free else Qt.CheckState.Unchecked)
         self.table.blockSignals(False)
 
@@ -368,13 +374,19 @@ class OptimizeTab(QWidget):
         if item.column() != 1:
             return
         knob = KNOBS[item.row()]
-        if knob == "max_tran_ns":
-            return
-        route = self.main.route()
         if item.checkState() == Qt.CheckState.Checked:
-            self._set_cell(knob, _grid_default(knob, route, self.tech.cfg))
+            self._set_cell(knob, _grid_default(knob, self._route(), self.tech.cfg,
+                                               self.main))
+        elif knob == "max_tran_ns":
+            self._set_cell(knob, _text(self.main.max_tran_ns()))
         else:
-            self._set_cell(knob, _text(getattr(route, knob)))
+            self._set_cell(knob, _text(getattr(self._route(), knob)))
+
+    def _route(self) -> RouteInputs:
+        try:
+            return self.main.route()
+        except RouteError:
+            return default_route(self.tech.cfg, self.tech.catalog, self.tech.stack)
 
     # -- state ---------------------------------------------------------------------
 
@@ -436,6 +448,8 @@ class OptimizeTab(QWidget):
                     locked[knob] = _scalar(knob, text)
             except ValueError as exc:
                 raise PlanError(f"{knob}: {exc}") from None
+        # `max_tran_ns` is a knob in its own right: it appears in lock or in free.
+        limit = locked.pop("max_tran_ns", None)
         return Problem(
             name=self.name_edit.text().strip() or "optimize",
             locked=locked, free=free,
@@ -444,7 +458,7 @@ class OptimizeTab(QWidget):
                      "area": self.weight_area.value()},
             caps={"max_energy_j": self.cap_energy.value() * 1e-12,
                   "max_area_um2": self.cap_area.value()},
-            max_tran_ns=locked["max_tran_ns"],
+            max_tran_ns=limit if limit is not None else _smallest_limit(free),
             jobs=self.jobs.value(), budget_sims=self.budget.value(),
             tol=self.tol.value() / 100.0, restarts=self.restarts.value())
 
@@ -621,7 +635,7 @@ class OptimizeTab(QWidget):
         self._apply(best)
 
     def _apply(self, candidate: CandidateRow) -> None:
-        self.main.show_route(candidate.route, self._problem.max_tran_ns)
+        self.main.show_route(candidate.route, candidate.max_tran_ns)
         self.main.main_tabs.setCurrentIndex(0)
 
     # -- files ---------------------------------------------------------------------
@@ -661,3 +675,10 @@ def _pj(value: float | None) -> str:
 def _objective_text(problem: Problem, row: CandidateRow, refs: dict[str, float]) -> str:
     score = objective(problem, row, refs) if refs else None
     return "" if score is None else f"{score:.4g}"
+
+
+def _smallest_limit(free: dict) -> float:
+    """The starting limit when max_tran_ns is free: the smallest in its grid."""
+    spec = free["max_tran_ns"]
+    values = spec.values() if isinstance(spec, KnobRange) else tuple(spec)
+    return min(values)

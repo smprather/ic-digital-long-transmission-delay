@@ -63,7 +63,7 @@ class CandidatesCsv:
                     row.metric(m) is not None for m in weighted):
                 score = 1.0
         doc = {f.name: getattr(row.route, f.name) for f in fields(RouteInputs)}
-        doc.update(max_tran_ns=self.problem.max_tran_ns, status=row.status,
+        doc.update(max_tran_ns=row.max_tran_ns, status=row.status,
                    reason=row.reason, n_stages=row.n_stages,
                    delay_worst_s=row.delay_worst_s, worst_tran_s=row.worst_tran_s,
                    energy_cycle_j=row.energy_cycle_j, area_um2=row.area_um2,
@@ -86,7 +86,7 @@ class CandidatesCsv:
 def best_document(best: CandidateRow, problem: Problem) -> dict:
     doc = {
         "route": asdict(best.route),
-        "max_tran_ns": problem.max_tran_ns,
+        "max_tran_ns": best.max_tran_ns,
         "status": best.status,
         "n_stages": best.n_stages,
         "delay_worst_s": best.delay_worst_s,

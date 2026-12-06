@@ -475,6 +475,15 @@ rows: 25, new probes: 87, cached: 440, waves: 2, stopped: budget
 pareto: 2 designs
 ```
 
+`max_tran_ns` can be locked (above) or searched, like any other knob: put it under
+`[free]` as a list or a range and drop it from `[lock]`. It is worth searching
+because the delay is U-shaped in it — a loose limit picks few stages, a tight one
+picks many, and the fastest design is usually in between. Across the 1,626 routes
+with a full stage-count scan in this project's cache, the delay minimum sat
+strictly inside the scanned range for 16% of them, by a median of 21% over the
+loosest limit. The limit is not part of the probe cache key, so trying several
+limits reuses the same probes.
+
 Anchoring the plane and the over layer to `one_below` and `top` is deliberate:
 they then follow the layer, so every candidate is compared like for like. A
 concrete layer in those keys narrows the layers they are valid for, and the run

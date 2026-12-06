@@ -31,6 +31,7 @@ class CandidateRow:
 
     route: RouteInputs
     status: str
+    max_tran_ns: float = 0.0  # the limit this candidate was solved at
     wave: int = 0
     seconds: float = 0.0
     n_stages: int | None = None
@@ -96,9 +97,11 @@ def _derive(result: SolveResult, name: str) -> float | None:
     return outputs.by_name(name).derive(result)
 
 
-def _row(route: RouteInputs, result: SolveResult, wave: int) -> CandidateRow:
+def _row(route: RouteInputs, result: SolveResult, wave: int,
+         max_tran_ns: float) -> CandidateRow:
     return CandidateRow(
-        route=route, status=result.status, wave=wave, seconds=result.seconds,
+        route=route, status=result.status, max_tran_ns=max_tran_ns, wave=wave,
+        seconds=result.seconds,
         n_stages=result.n_stages,
         delay_worst_s=_derive(result, "delay_worst_s"),
         worst_tran_s=_derive(result, "worst_tran_s"),
@@ -108,12 +111,14 @@ def _row(route: RouteInputs, result: SolveResult, wave: int) -> CandidateRow:
         simulated=result.simulated, cached=result.cached)
 
 
-def _skipped(route: RouteInputs, message: str, wave: int) -> CandidateRow:
-    return CandidateRow(route=route, status="skipped", wave=wave, reason=message)
+def _skipped(route: RouteInputs, message: str, wave: int,
+             max_tran_ns: float) -> CandidateRow:
+    return CandidateRow(route=route, status="skipped", max_tran_ns=max_tran_ns, wave=wave,
+                        reason=message)
 
 
-def run_wave(schedule: Schedule, routes: Iterable[RouteInputs], *,
-             max_tran_ns: float, cancel: CancelToken | None = None,
+def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]], *,
+             cancel: CancelToken | None = None,
              solve_fn=solve, wave: int = 0,
              budget: int | None = None) -> WaveResult:
     """Evaluate a wave of candidates concurrently, one chunk of `schedule.jobs` at a
@@ -124,25 +129,26 @@ def run_wave(schedule: Schedule, routes: Iterable[RouteInputs], *,
     start = time.monotonic()
     rows: list[CandidateRow] = []
     simulated = cached = 0
-    pending: list[tuple[RouteInputs, object]] = []
+    pending: list[tuple[RouteInputs, float, object]] = []
 
     def flush() -> None:
         nonlocal simulated, cached
-        for route, future in pending:
+        for route, limit, future in pending:
             try:
                 result = future.result()
             except Cancelled:
-                rows.append(CandidateRow(route=route, status="cancelled", wave=wave))
+                rows.append(CandidateRow(route=route, status="cancelled",
+                                         max_tran_ns=limit, wave=wave))
             except (ConfigError, RouteError, SimulationFailed) as e:
-                rows.append(CandidateRow(route=route, status="failed", wave=wave,
-                                         reason=str(e)))
+                rows.append(CandidateRow(route=route, status="failed", max_tran_ns=limit,
+                                         wave=wave, reason=str(e)))
             else:
-                rows.append(_row(route, result, wave))
+                rows.append(_row(route, result, wave, limit))
                 simulated += result.simulated
                 cached += result.cached
         pending.clear()
 
-    for route in routes:
+    for route, limit in candidates:
         if cancel is not None and cancel.cancelled:
             break
         if budget is not None and simulated >= budget:
@@ -150,10 +156,11 @@ def run_wave(schedule: Schedule, routes: Iterable[RouteInputs], *,
         try:
             validate_route(tech.cfg, tech.catalog, tech.stack, route)
         except RouteError as e:
-            rows.append(_skipped(route, str(e), wave))
+            rows.append(_skipped(route, str(e), wave, limit))
             continue
-        pending.append((route, schedule.submit(solve_fn, tech, route, max_tran_ns,
-                                               cancel=cancel, batch=1)))
+        pending.append((route, limit,
+                        schedule.submit(solve_fn, tech, route, limit,
+                                        cancel=cancel, batch=1)))
         if len(pending) >= schedule.jobs:
             flush()
             if budget is not None and simulated >= budget:
@@ -257,26 +264,62 @@ def apply(problem: Problem, stack, route: RouteInputs, **changes) -> RouteInputs
     return resolve_rules(out, stack)
 
 
-def seed_routes(problem: Problem, tech, base: RouteInputs) -> list[RouteInputs]:
+Candidate = tuple[RouteInputs, float]  # a route and the transition limit it is solved at
+
+
+def _limits(problem: Problem, tech) -> tuple[float, ...]:
+    """The limits to try: one when locked, the grid when free, loosest first.
+
+    Loosest first is both cheaper and kinder to the budget: a loose limit usually
+    passes at a small N, while a tight one may scan every stage count and then
+    report `cannot_meet`, spending the whole allowance on the reference."""
+    if problem.limit_is_free:
+        return tuple(sorted(problem.grid(tech, "max_tran_ns").values, reverse=True))
+    return (problem.max_tran_ns,)
+
+
+def seed_candidates(problem: Problem, tech, base: RouteInputs) -> list[Candidate]:
     """The base plus a factorial of the free categorical knobs (all of them when the
-    product fits `seed_max`, else layer x drive when both are free)."""
+    product fits `seed_max`, else layer x drive when both are free), crossed with the
+    limits to try.
+
+    `seed_max` bounds the whole seed wave, limits included: the limit grid can be long,
+    and they multiply. When the cross is too big, the limits are thinned to evenly
+    spaced values (endpoints kept) so every route still sees the spread of limits."""
     grids = {k: problem.grid(tech, k) for k in problem.free_knobs if k in CATEGORICAL}
+    limits = list(_limits(problem, tech))
     if not grids:
-        return [base]
-    product = 1
-    for grid in grids.values():
-        product *= len(grid.values)
-    keys = list(grids)
-    if product <= problem.seed_max:
-        combos = itertools.product(*(grids[k].values for k in keys))
-        out = [apply(problem, tech.stack, base, **dict(zip(keys, combo, strict=True)))
-               for combo in combos]
-    elif "layer" in grids and "drive" in grids:
-        out = [apply(problem, tech.stack, base, layer=layer, drive=drive)
-               for layer in grids["layer"].values for drive in grids["drive"].values]
+        routes = [base]
     else:
-        out = [base]
-    return [base, *out]
+        product = 1
+        for grid in grids.values():
+            product *= len(grid.values)
+        keys = list(grids)
+        if product <= problem.seed_max:
+            combos = itertools.product(*(grids[k].values for k in keys))
+            routes = [apply(problem, tech.stack, base,
+                            **dict(zip(keys, combo, strict=True)))
+                      for combo in combos]
+        elif "layer" in grids and "drive" in grids:
+            routes = [apply(problem, tech.stack, base, layer=layer, drive=drive)
+                      for layer in grids["layer"].values for drive in grids["drive"].values]
+        else:
+            routes = [base]
+    routes = [base, *routes]
+    # Keep the wave within seed_max. The limit grid is the cheap dimension to thin:
+    # evenly spaced limits (both ends kept) still show the whole spread, while a
+    # route the seed drops is a design it never sees.
+    if len(limits) > 1 and len(routes) * len(limits) > problem.seed_max:
+        keep = max(2, problem.seed_max // max(1, len(routes)))
+        if keep < len(limits):
+            picks = [round(i * (len(limits) - 1) / (keep - 1)) for i in range(keep)]
+            limits = [limits[i] for i in sorted(set(picks))]
+    if len(routes) * len(limits) > problem.seed_max:
+        keep = max(1, problem.seed_max // max(1, len(limits)))
+        picks = [round(i * (len(routes) - 1) / (keep - 1)) for i in range(keep)] \
+            if keep > 1 else [0]
+        routes = [routes[i] for i in sorted(set(picks))]
+    return [(route, limit) for limit in limits for route in routes]
 
 
 def _near_index(values: Sequence[float], value: float) -> int:
@@ -295,30 +338,39 @@ def step_value(grid: Grid, value: float, delta: float) -> float | None:
     return None if candidate == grid.values[index] else candidate
 
 
-def neighbours(problem: Problem, tech, incumbent: RouteInputs,
-               steps: dict[str, float]) -> list[RouteInputs]:
-    """Every value of each free categorical knob and one step each way on each free
-    numeric knob, deduped."""
-    out: list[RouteInputs] = []
-    seen: set[RouteInputs] = set()
+def neighbours(problem: Problem, tech, incumbent: Candidate,
+               steps: dict[str, float]) -> list[Candidate]:
+    """Every value of each free categorical knob, one step each way on each free
+    numeric knob, and one step each way on a free limit, deduped."""
+    route, limit = incumbent
+    out: list[Candidate] = []
+    seen: set[Candidate] = set()
 
-    def add(route: RouteInputs) -> None:
-        if route not in seen:
-            seen.add(route)
-            out.append(route)
+    def add(candidate: Candidate) -> None:
+        if candidate not in seen:
+            seen.add(candidate)
+            out.append(candidate)
 
     for knob in problem.free_knobs:
         grid = problem.grid(tech, knob)
-        if knob in CATEGORICAL:
+        if knob == "max_tran_ns":
+            for delta in (-steps.get(knob, grid.quantum), steps.get(knob, grid.quantum)):
+                moved = step_value(grid, limit, delta)
+                if moved is not None:
+                    add((route, moved))
+        elif knob in CATEGORICAL:
             for value in grid.values:
-                if value != getattr(incumbent, knob):
-                    add(apply(problem, tech.stack, incumbent, **{knob: value}))
+                if value != getattr(route, knob):
+                    add((apply(problem, tech.stack, route, **{knob: value}), limit))
         else:
-            value = getattr(incumbent, knob)
-            for delta in (-steps[knob], steps[knob]):
+            value = getattr(route, knob)
+            step = steps.get(knob)
+            if not step:
+                continue  # a single-valued knob has nowhere to move
+            for delta in (-step, step):
                 moved = step_value(grid, value, delta)
                 if moved is not None:
-                    add(apply(problem, tech.stack, incumbent, **{knob: moved}))
+                    add((apply(problem, tech.stack, route, **{knob: moved}), limit))
     return out
 
 
@@ -360,7 +412,7 @@ class _Run:
     solve_fn: Callable
     on_wave: Callable[[list[CandidateRow]], None] | None
     refs: dict[str, float] = field(default_factory=dict)
-    evaluated: dict[RouteInputs, CandidateRow] = field(default_factory=dict)
+    evaluated: dict[Candidate, CandidateRow] = field(default_factory=dict)
     rows: list[CandidateRow] = field(default_factory=list)
     wave: int = 0
     simulated: int = 0
@@ -376,15 +428,15 @@ class _Run:
     def cancelled(self) -> bool:
         return self.cancel is not None and self.cancel.cancelled
 
-    def wave_run(self, routes: Iterable[RouteInputs], label: str) -> list[CandidateRow]:
+    def wave_run(self, candidates: Iterable[Candidate], label: str) -> list[CandidateRow]:
         if self.exhausted() or self.cancelled():
             return []
-        new: list[RouteInputs] = []
-        seen: set[RouteInputs] = set()
-        for route in routes:
-            if route not in self.evaluated and route not in seen:
-                seen.add(route)
-                new.append(route)
+        new: list[Candidate] = []
+        seen: set[Candidate] = set()
+        for candidate in candidates:
+            if candidate not in self.evaluated and candidate not in seen:
+                seen.add(candidate)
+                new.append(candidate)
         if not new:
             return []
         self.wave += 1
@@ -397,8 +449,7 @@ class _Run:
             if self.exhausted() or self.cancelled():
                 break
             result = run_wave(
-                self.schedule, new[start:start + chunk],
-                max_tran_ns=self.problem.max_tran_ns, cancel=self.cancel,
+                self.schedule, new[start:start + chunk], cancel=self.cancel,
                 solve_fn=self.solve_fn, wave=self.wave,
                 budget=self.problem.budget_sims - self.simulated)
             rows.extend(result.rows)
@@ -407,7 +458,7 @@ class _Run:
             self.simulated += result.simulated
             self.cached += result.cached
             for row in result.rows:
-                self.evaluated[row.route] = row
+                self.evaluated[(row.route, row.max_tran_ns)] = row
                 self.rows.append(row)
             if self.on_wave is not None:
                 self.on_wave(result.rows)
@@ -435,33 +486,55 @@ class _Run:
         return current is None or score < current * (1.0 - self.problem.tol)
 
 
+def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
+            steps: dict[str, float]) -> CandidateRow:
+    """Continue a numeric move that improved, up to four more steps in the same
+    direction. The limit is one of those numerics when it is free."""
+    changed = [k for k in run.problem.free_knobs
+               if k in NUMERIC and k in run.grids]
+    numeric_moves = []
+    for knob in changed:
+        if knob == "max_tran_ns":
+            delta = incumbent.max_tran_ns - previous.max_tran_ns
+        else:
+            delta = getattr(incumbent.route, knob) - getattr(previous.route, knob)
+        if delta:
+            numeric_moves.append((knob, delta))
+    if not numeric_moves:
+        return incumbent
+    knob, delta = numeric_moves[0]
+    grid = run.grids[knob]
+    for _ in range(4):
+        if knob == "max_tran_ns":
+            moved = step_value(grid, incumbent.max_tran_ns, delta)
+            wave = [(incumbent.route, moved)] if moved is not None else []
+        else:
+            value = getattr(incumbent.route, knob)
+            moved = step_value(grid, value, delta)
+            wave = ([(apply(run.problem, run.tech.stack, incumbent.route,
+                            **{knob: moved}), incumbent.max_tran_ns)]
+                    if moved is not None else [])
+        if not wave:
+            break
+        rows = run.wave_run(wave, "expand")
+        better = best_row(run.problem, rows, run.refs)
+        if better is None or not run.improves(better, incumbent):
+            break
+        incumbent = better
+    return incumbent
+
+
 def _descend(run: _Run, incumbent: CandidateRow,
              steps: dict[str, float]) -> CandidateRow:
     """Pattern search: neighbourhood waves, expansion on a numeric move, coarsening."""
     while not run.exhausted() and not run.cancelled():
-        previous = incumbent.route
-        rows = run.wave_run(neighbours(run.problem, run.tech, previous, steps), "neighbour")
+        rows = run.wave_run(
+            neighbours(run.problem, run.tech, (incumbent.route, incumbent.max_tran_ns),
+                       steps), "neighbour")
         candidate = best_row(run.problem, rows, run.refs)
         if candidate is not None and run.improves(candidate, incumbent):
-            incumbent = candidate
-            changed = [k for k in run.problem.free_knobs if k in NUMERIC
-                       and getattr(candidate.route, k) != getattr(previous, k)]
-            if changed:
-                knob = changed[0]
-                delta = getattr(candidate.route, knob) - getattr(previous, knob)
-                grid = run.grids[knob]
-                for _ in range(4):
-                    value = getattr(incumbent.route, knob)
-                    moved = step_value(grid, value, delta)
-                    if moved is None:
-                        break
-                    rows = run.wave_run(
-                        [apply(run.problem, run.tech.stack, incumbent.route,
-                               **{knob: moved})], "expand")
-                    better = best_row(run.problem, rows, run.refs)
-                    if better is None or not run.improves(better, incumbent):
-                        break
-                    incumbent = better
+            previous, incumbent = incumbent, candidate
+            incumbent = _expand(run, incumbent, previous, steps)
             continue
         new_steps = coarsen(steps, run.grids)
         if new_steps == steps:
@@ -481,13 +554,13 @@ def search(schedule: Schedule, problem: Problem, *,
     run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave,
                refs if refs is not None else {})
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-    base_rows = run.wave_run([base], "reference")
+    base_rows = run.wave_run([(base, problem.max_tran_ns)], "reference")
     base_row = base_rows[0] if base_rows else None
     # `run.refs` is the caller's dict when one is given, so an observer holding it
     # sees the normalisers appear as the reference is solved.
     run.refs.update(references(problem, base_row))
 
-    seeds = run.wave_run(seed_routes(problem, tech, base), "seed")
+    seeds = run.wave_run(seed_candidates(problem, tech, base), "seed")
     # A base that cannot meet (or lacks a weighted metric) leaves refs incomplete;
     # normalise on the best row that carries the missing ones.
     for metric in METRICS:
@@ -507,8 +580,9 @@ def search(schedule: Schedule, problem: Problem, *,
     # Rank every feasible row, the reference included, so the search starts from the
     # best design the seed wave found.
     pool = [r for r in run.rows if objective(problem, r, run.refs) is not None]
-    candidates = sorted(pool, key=lambda r: (objective(problem, r, run.refs) or math.inf,
-                                             _route_key(r.route)))
+    candidates = sorted(pool,
+                        key=lambda r: (objective(problem, r, run.refs) or math.inf,
+                                       _route_key(r.route), r.max_tran_ns))
     steps = initial_steps(problem, tech)
     best: CandidateRow | None = None
     tried: set[RouteInputs] = set()

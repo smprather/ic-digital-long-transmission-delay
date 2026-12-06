@@ -8,7 +8,7 @@ from longhaul.optimize import (
     Schedule,
     coarsen,
     search,
-    seed_routes,
+    seed_candidates,
 )
 from longhaul.optimize_spec import KnobRange, Problem
 from longhaul.probe import ProbeResult
@@ -60,10 +60,11 @@ def landscape(tech):
 
 def test_the_seed_wave_is_one_factorial(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
-    base = problem().base_route(tech.cfg, tech.catalog, tech.stack)
-    seeds = seed_routes(problem(), tech, base)
+    p = problem()
+    base = p.base_route(tech.cfg, tech.catalog, tech.stack)
+    seeds = seed_candidates(p, tech, base)
     assert len(seeds) >= 5 * 5
-    assert seeds[0] == base
+    assert seeds[0] == (base, p.max_tran_ns)
 
 
 def test_pattern_search_finds_the_known_optimum(pdk, tmp_path):
@@ -133,3 +134,53 @@ def test_the_callers_refs_are_filled_so_observers_can_score(pdk, tmp_path):
     with Schedule(tech, jobs=2) as schedule:
         search(schedule, problem(), solve_fn=landscape(tech), refs=seen)
     assert seen.get("delay", 0.0) > 0.0
+
+
+def a_u_shaped_landscape(tech):
+    """Delay is U-shaped in the stage budget: too loose picks too-few stages, too
+    tight picks too many. The optimum sits in the middle of the limit grid."""
+    def fake(tech_, route, limit, cancel=None, batch=None):
+        # A looser limit selects fewer stages: N = 6 at 0.5 ns, 1 at 3 ns.
+        n = max(1, min(12, round(3.0 / limit)))
+        # Delay is U-shaped in N, so it is U-shaped in the limit: N = 5 is optimal,
+        # which puts the optimum in the middle of the [0.2, 1.5] grid.
+        delay = 1e-10 * ((n - 5) ** 2 + 2 + abs(route.width_factor - 1.0))
+        return result(route, limit, delay).__class__(
+            route=route, max_tran_s=limit * 1e-9, status="met", n_stages=n,
+            probe=result(route, limit, delay).probe, best_n=n, best_worst_tran_s=1e-11,
+            probe_keys=(), simulated=1, cached=0, ngspice_runs=2, seconds=0.0,
+            cell_count=n, cell_area_um2=100.0, error=None)
+
+    return fake
+
+
+def test_a_free_limit_is_searched_to_an_interior_optimum(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(locked={k: v for k, v in problem().locked.items() if k != "max_tran_ns"},
+                free={"max_tran_ns": [0.2, 0.3, 0.5, 0.75, 1.0, 1.5],
+                      "width_factor": KnobRange(1.0, 1.0, 0.5)},
+                max_tran_ns=0.2)
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=a_u_shaped_landscape(tech))
+    assert found.best is not None
+    limits = {r.max_tran_ns for r in found.rows}
+    assert len(limits) > 1, "the limit grid should be explored"
+    # The winner is not at either end of the limit grid.
+    best_limit = found.best.max_tran_ns
+    assert 0.2 < best_limit < 1.5
+
+
+def test_the_seed_wave_stays_within_seed_max_with_a_free_limit(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    limits = tuple(0.1 * i for i in range(1, 16))  # 15 limits
+    p = problem(locked={k: v for k, v in problem().locked.items() if k != "max_tran_ns"},
+                free={"max_tran_ns": limits, "layer": "all",
+                      "drive": [4, 8, 16], "width_factor": WIDTH},
+                max_tran_ns=0.1, seed_max=24)
+    base = p.base_route(tech.cfg, tech.catalog, tech.stack)
+    seeds = seed_candidates(p, tech, base)
+    assert len(seeds) <= 24
+    # The thinned limits keep both ends of the grid.
+    kept = sorted({limit for _route, limit in seeds})
+    assert kept[0] == limits[0] and kept[-1] == limits[-1]
+    assert len(kept) > 1

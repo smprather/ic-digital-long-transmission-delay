@@ -57,7 +57,7 @@ class Problem:
     free: dict
     weights: dict[str, float]
     caps: dict[str, float]
-    max_tran_ns: float
+    max_tran_ns: float  # the locked limit, or the grid's starting value when free
     jobs: int | None = None
     budget_sims: int = 400
     tol: float = 0.001
@@ -68,6 +68,10 @@ class Problem:
     @property
     def free_knobs(self) -> tuple[str, ...]:
         return tuple(k for k in KNOBS if k in self.free)
+
+    @property
+    def limit_is_free(self) -> bool:
+        return "max_tran_ns" in self.free
 
     def base_route(self, cfg, catalog, stack) -> RouteInputs:
         route = default_route(cfg, catalog, stack)
@@ -111,6 +115,15 @@ def _values_quantum(values: tuple) -> float:
     return min(gaps) if gaps else 0.0
 
 
+def _limit_values(spec) -> tuple[float, ...]:
+    """The limit grid's values. Its spec needs no Tech, so this works before a load."""
+    if isinstance(spec, KnobRange):
+        return spec.values()
+    if spec == "all":
+        raise PlanError('free.max_tran_ns: give a range or a list, not "all"')
+    return tuple(spec)
+
+
 def _grid(tech, knob: str, spec) -> Grid:
     cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
     if knob in CATEGORICAL:
@@ -143,11 +156,19 @@ def _grid(tech, knob: str, spec) -> Grid:
     if spec == "all":
         if knob == "length_um":
             raise PlanError("free.length_um: give a range or a list, not \"all\"")
+        if knob == "max_tran_ns":
+            # The transition limit has no config range: it is derived from the cell.
+            raise PlanError("free.max_tran_ns: give a range or a list, not \"all\"")
         rng = getattr(cfg, knob)
         return Grid(_range_values(rng), rng.step)
     if isinstance(spec, KnobRange):
+        if knob == "max_tran_ns" and spec.min <= 0:
+            raise PlanError("free.max_tran_ns: the range must start above 0")
         return Grid(spec.values(), spec.step)
-    return Grid(tuple(spec), _values_quantum(tuple(spec)))
+    values = tuple(spec)
+    if knob == "max_tran_ns" and any(v <= 0 for v in values):
+        raise PlanError("free.max_tran_ns: every value must be above 0")
+    return Grid(values, _values_quantum(values))
 
 
 # -- reading and writing ----------------------------------------------------------
@@ -258,15 +279,16 @@ def load_problem(path: Path) -> Problem:
     lock = _table(doc, "lock")
     _only(lock, KNOBS, "lock")
     locked = {k: _typed(k, v, f"lock.{k}") for k, v in lock.items()}
-    if "max_tran_ns" not in locked:
-        raise PlanError("lock.max_tran_ns is required")
 
     free = _table(doc, "free")
-    _only(free, tuple(k for k in KNOBS if k != "max_tran_ns"), "free")
+    _only(free, KNOBS, "free")
     both = sorted(set(lock) & set(free))
     if both:
         raise PlanError(f"{both[0]} is in both lock and free")
     free_specs = {k: _free_spec(k, v, f"free.{k}") for k, v in free.items()}
+    # The transition limit is always a knob: either locked or searched, never absent.
+    if "max_tran_ns" not in locked and "max_tran_ns" not in free_specs:
+        raise PlanError("max_tran_ns must be in lock or in free")
 
     search = _table(doc, "search")
     _only(search, _SEARCH_KEYS, "search")
@@ -291,8 +313,17 @@ def load_problem(path: Path) -> Problem:
             settings={str(k): str(v) for k, v in settings.items()},
             candidates=int(prov.get("candidates", 0)))
 
+    # A locked limit is the single limit; a free one starts at the smallest in its
+    # grid, and every candidate carries its own.
+    if "max_tran_ns" in locked:
+        single_limit = locked["max_tran_ns"]
+    else:
+        # The loosest limit is the reference: it is the one most likely to be feasible,
+        # and it costs the fewest stage-count probes.
+        single_limit = max(_limit_values(free_specs["max_tran_ns"]))
+
     return Problem(name=name, locked=locked, free=free_specs, weights=weights, caps=caps,
-                   max_tran_ns=locked["max_tran_ns"], jobs=jobs, budget_sims=budget,
+                   max_tran_ns=single_limit, jobs=jobs, budget_sims=budget,
                    tol=tol, restarts=restarts, seed_max=seed_max, provenance=provenance)
 
 

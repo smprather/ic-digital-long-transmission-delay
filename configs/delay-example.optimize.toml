@@ -40,7 +40,11 @@ via_cuts = 1
 [free]
 # "all" expands to every routing layer / catalog value; a list names values; a
 # { min, max, step } table is a range on the slider grid.
-layer = "all"
+#
+# max_tran_ns can be searched too, as a list or a range, instead of locked above.
+# It is the one knob whose delay response is U-shaped: a loose limit selects fewer
+# stages and a tight one selects more, and neither end is usually the fastest.
+# layer = "all"
 drive = [1, 2, 4, 8, 16]
 width_factor = { min = 1.0, max = 4.0, step = 0.5 }
 

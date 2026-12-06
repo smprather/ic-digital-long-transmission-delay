@@ -76,10 +76,18 @@ def test_the_problem_round_trips_through_the_controls(win):
     assert problem.max_tran_ns == win.max_tran_ns()
 
 
-def test_max_tran_never_goes_free(win):
+def test_max_tran_can_go_free_with_the_solve_tabs_range(win):
     tab = win.optimize_tab
     item = tab.table.item(tab._rows["max_tran_ns"], 1)
-    assert not (item.flags() & item.flags().ItemIsUserCheckable)
+    assert item.flags() & item.flags().ItemIsUserCheckable
+    tab.copy_from_main()
+    tab._set_free("max_tran_ns", True)
+    tab._on_item_changed(tab.table.item(tab._rows["max_tran_ns"], 1))
+    low, high = win.tran_bounds()
+    assert tab.table.item(tab._rows["max_tran_ns"], 2).text() == (
+        f"{low:g}:{high:g}:{tab.tech.cfg.max_tran_step_ns:g}")
+    problem = tab.problem()
+    assert problem.limit_is_free and problem.max_tran_ns == low
 
 
 def test_a_run_fills_the_table_and_marks_pareto_rows(win, qtbot):
