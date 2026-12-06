@@ -1,4 +1,5 @@
-"""The main window: controls on the left, results below, debounced cancellable solves."""
+"""The main window: controls on the left, the schematic and results on the right,
+debounced cancellable solves."""
 
 import html
 import json
@@ -10,7 +11,6 @@ from pathlib import Path
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from matplotlib.ticker import MaxNLocator
 from PyQt6.QtCore import QCoreApplication, QEventLoop, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QCloseEvent,
@@ -25,6 +25,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -34,6 +35,7 @@ from PyQt6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSizePolicy,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -46,6 +48,7 @@ from longhaul.config import Range
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.gui.jobs import SOLVE, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
+from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.widgets import (
     COL_NAME,
@@ -77,11 +80,20 @@ PANEL_MIN_HEIGHT = 360
 PANEL_ROW_PAD = 0  # px above and below the text: a dense, spreadsheet-like row
 # The states one render path draws: nothing submitted, a snapshot waiting for the
 # debounce, a worker running, and each outcome of a finished solve.
-SOLVE_STATES = ("idle", "pending", "running", "met", "cannot_meet", "failed", "cancelled")
+SOLVE_STATES = ("idle", "pending", "running", "met", "cannot_meet", "failed",
+                "cancelled", "budget")
 _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
-                 "failed": "failed", "cancelled": "was cancelled"}
+                 "failed": "failed", "cancelled": "was cancelled",
+                 "budget": "stopped: the probe budget ran out"}
 # How long a close waits for cancelled workers to unwind before it gives up on them.
 SHUTDOWN_TIMEOUT_S = 30.0
+# The five numbers the Solve pane leads with; every other registry entry is Details.
+SUMMARY_METRICS = (("Delay", "delay_worst_s"), ("Worst transition", "worst_tran_s"),
+                   ("Repeaters", "repeaters"), ("Energy per cycle", "energy_cycle_j"),
+                   ("Area", "area_um2"))
+# Narrower than this the input rows cannot show a slider track wide enough to label
+# every choice, so the splitter never squeezes the input pane below it.
+INPUTS_MIN_WIDTH = 430
 
 
 @dataclass(frozen=True)
@@ -93,6 +105,56 @@ class SolveRequest:
     revision: int
     route: RouteInputs
     max_tran_ns: float
+
+
+class _Rows:
+    """A grid and the next free row in it."""
+
+    def __init__(self, grid: QGridLayout) -> None:
+        self.grid = grid
+        self.row = 0
+
+    def take(self) -> int:
+        row = self.row
+        self.row += 1
+        return row
+
+
+class _SummaryMetrics(QWidget):
+    """The numbers a Solve is read for, grouped above the Details table."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(10)
+        self._grid.setVerticalSpacing(2)
+        self._grid.setColumnStretch(1, 1)
+        self._names: list[QLabel] = []
+        self._values: list[QLabel] = []
+
+    def set_rows(self, rows: list[tuple[str, str]]) -> None:
+        for _ in range(self._grid.count()):
+            item = self._grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._names, self._values = [], []
+        for row, (label, shown) in enumerate(rows):
+            name = QLabel(label)
+            value = QLabel(shown)
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            font = QFont(value.font())
+            font.setBold(True)
+            value.setFont(font)
+            self._grid.addWidget(name, row, 0)
+            self._grid.addWidget(value, row, 1)
+            self._names.append(name)
+            self._values.append(value)
+
+    def text(self) -> str:
+        return "\n".join(f"{name.text()}: {value.text()}"
+                         for name, value in zip(self._names, self._values))
 
 
 def _identity(request: SolveRequest) -> str:
@@ -213,41 +275,20 @@ class MainWindow(QMainWindow):
         self._timer.timeout.connect(self._start_solve)
 
         central = QWidget()
-        column = QVBoxLayout(central)
+        central_column = QVBoxLayout(central)
+        central_column.setContentsMargins(0, 0, 0, 0)
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+
         grid = QGridLayout()
         controls = QWidget()
         controls.setLayout(grid)
-        control_scroll = QScrollArea()
-        control_scroll.setWidget(controls)
-        control_scroll.setWidgetResizable(True)
-        control_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        control_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        column.addWidget(control_scroll, 1)
-        self._grid = grid
-        self._next_row = 0
         grid.setColumnStretch(COL_TRACK, 1)
         grid.setVerticalSpacing(6)
+        primary = _Rows(grid)
 
-        # Cell
-        self._section(grid, "Cell")
-        self.vth_combo = QComboBox()
-        self.vth_combo.addItems(catalog.vths())
-        self.vth_combo.setCurrentText(start.vth)
-        self._labelled_row(grid, "Vth", self.vth_combo)
-        self.family_buttons: dict[str, QRadioButton] = {}
-        self._family_group = QButtonGroup(self)
-        families = QHBoxLayout()
-        for family in sorted({f for v in catalog.vths() for f in catalog.families(v)}):
-            button = QRadioButton(family)
-            self.family_buttons[family] = button
-            self._family_group.addButton(button)
-            families.addWidget(button)
-        self.family_buttons[start.family].setChecked(True)
-        self._labelled_row(grid, "Family", families)
-        self.drive_slider = ChoiceSlider("Drive", [], grid, self._take_row())
-
-        # Route
-        self._section(grid, "Route")
+        # The primary inputs lead: Length, Cell, Drive, Layer, Transition limit.
+        self._section(primary, "Inputs")
         self.length_edit = QLineEdit(f"{start.length_um:g}")
         self.length_edit.setMaximumWidth(120)
         validator = QDoubleValidator(1e-9, 1e12, 12)
@@ -256,31 +297,54 @@ class MainWindow(QMainWindow):
         length = QHBoxLayout()
         length.addWidget(self.length_edit)
         length.addWidget(QLabel("um"))
-        self._labelled_row(grid, "Length", length)
+        self._labelled_row(primary, "Length", length)
+
+        self.vth_combo = QComboBox()
+        self.vth_combo.addItems(catalog.vths())
+        self.vth_combo.setCurrentText(start.vth)
+        self.family_buttons: dict[str, QRadioButton] = {}
+        self._family_group = QButtonGroup(self)
+        cell_row = QHBoxLayout()
+        cell_row.addWidget(self.vth_combo)
+        for family in sorted({f for v in catalog.vths() for f in catalog.families(v)}):
+            button = QRadioButton(family)
+            self.family_buttons[family] = button
+            self._family_group.addButton(button)
+            cell_row.addWidget(button)
+        self.family_buttons[start.family].setChecked(True)
+        self._labelled_row(primary, "Cell", cell_row)
+
+        self.drive_slider = ChoiceSlider("Drive", [], grid, primary.take())
+        self.layer_slider = ChoiceSlider("Layer", stack.names(), grid, primary.take())
+        self.layer_slider.setValue(start.layer)
         # Max transition; real bounds are set from the cell below.
         low, high = self._tran_bounds(start.vth, start.family, start.drive)
         step = cfg.max_tran_step_ns
         default = min(max(round(cfg.default_max_tran_ns / step) * step, low), high)
         self.tran_slider = FloatSlider("Max tran", "ns", Range(default, low, high, step),
-                                       grid, self._take_row())
+                                       grid, primary.take())
 
-        # Wire
-        self._section(grid, "Wire")
-        self.layer_slider = ChoiceSlider("Layer", stack.names(), grid, self._take_row())
-        self.layer_slider.setValue(start.layer)
+        # Everything else sits under Advanced, collapsed until it is needed.
+        self.advanced_group = QGroupBox("Advanced")
+        self.advanced_group.setCheckable(True)
+        self.advanced_group.setChecked(False)
+        adv_grid = QGridLayout(self.advanced_group)
+        adv_grid.setColumnStretch(COL_TRACK, 1)
+        adv_grid.setVerticalSpacing(6)
+        advanced = _Rows(adv_grid)
+
+        self._section(advanced, "Geometry")
         self.plane_combo = QComboBox()
         self.over_combo = QComboBox()
         planes = QHBoxLayout()
         planes.addWidget(self.plane_combo)
         planes.addWidget(QLabel("Over"))
         planes.addWidget(self.over_combo)
-        self._labelled_row(grid, "Plane", planes)
+        self._labelled_row(advanced, "Plane", planes)
         self.width_slider = FloatSlider("Width", "x min", cfg.width_factor,
-                                        grid, self._take_row())
+                                        adv_grid, advanced.take())
         self.spacing_slider = FloatSlider("Spacing", "x min", cfg.spacing_factor,
-                                          grid, self._take_row())
-        self.cap_slider = FloatSlider("Cap mult", "", cfg.cap_multiplier,
-                                      grid, self._take_row())
+                                          adv_grid, advanced.take())
         self.cut_buttons: dict[int, QRadioButton] = {}
         self._cut_group = QButtonGroup(self)
         cuts_row = QHBoxLayout()
@@ -290,20 +354,56 @@ class MainWindow(QMainWindow):
             self._cut_group.addButton(button)
             cuts_row.addWidget(button)
         self.cut_buttons[start.via_cuts].setChecked(True)
-        self._labelled_row(grid, "Via cuts", cuts_row)
+        self._labelled_row(advanced, "Via cuts", cuts_row)
 
-        # Supply and load
-        self._section(grid, "Supply and load")
-        self.supply_slider = FloatSlider("Supply R", "ohm", cfg.supply_pin_ohms,
-                                         grid, self._take_row())
+        self._section(advanced, "Coupling")
+        self.cap_slider = FloatSlider("Cap mult", "", cfg.cap_multiplier,
+                                      adv_grid, advanced.take())
+
+        self._section(advanced, "Load")
         self.end_load_check = QCheckBox(
             f"End load ({cfg.end_load_family}_{cfg.end_load_drive})")
         self.end_load_check.setChecked(start.end_load)
         end_load = QHBoxLayout()
         end_load.addWidget(self.end_load_check)
-        self._labelled_row(grid, "", end_load)
+        self._labelled_row(advanced, "", end_load)
 
-        # Results: a grouped panel, the stage-transition chart and the waveform.
+        self._section(advanced, "Supply")
+        self.supply_slider = FloatSlider("Supply R", "ohm", cfg.supply_pin_ohms,
+                                         adv_grid, advanced.take())
+        grid.addWidget(self.advanced_group, primary.take(), 0, 1, GRID_COLUMNS)
+
+        control_scroll = QScrollArea()
+        control_scroll.setWidget(controls)
+        control_scroll.setWidgetResizable(True)
+        control_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        control_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        # One primary action, plus the option that submits as the inputs settle.
+        self.run_button = QPushButton("Run solve")
+        self.run_button.setDefault(True)
+        self.run_button.clicked.connect(self._run_now)
+        self.auto_update_check = QCheckBox("Auto update")
+        self.auto_update_check.setChecked(True)
+        self.auto_update_check.setToolTip(
+            "Submit the latest valid inputs automatically once they settle.")
+        self.auto_update_check.toggled.connect(self._on_auto_update_changed)
+
+        left = QWidget()
+        left_column = QVBoxLayout(left)
+        left_column.setContentsMargins(0, 0, 0, 0)
+        left_column.addWidget(control_scroll, 1)
+        actions = QHBoxLayout()
+        actions.addWidget(self.run_button)
+        actions.addWidget(self.auto_update_check)
+        actions.addStretch(1)
+        left_column.addLayout(actions)
+        # The slider rows need their name, read-out and max columns before the track can
+        # label every choice; below this the splitter would starve them.
+        left.setMinimumWidth(INPUTS_MIN_WIDTH)
+        self.splitter.addWidget(left)
+
+        # Results: the route schematic on top, then the grouped values and the waveform.
         self.result_label = QLabel("")  # the plain-text rendering the copy actions use
         self.result_label.setWordWrap(True)
         self.summary_label = QLabel("")  # which snapshot the shown values belong to
@@ -312,8 +412,8 @@ class MainWindow(QMainWindow):
         self.logs_label.setOpenExternalLinks(True)
         self.logs_label.setWordWrap(True)
         self.logs_label.setVisible(False)
-        self.figure = Figure(figsize=(6, 2.5), tight_layout=True)
-        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.summary_metrics = _SummaryMetrics()
+        self.diagram = RouteDiagramWidget()
         self.wave_figure = Figure(figsize=(6, 2.5), tight_layout=True)
         self.wave_canvas = FigureCanvasQTAgg(self.wave_figure)
         self.status_label = QLabel("")
@@ -344,30 +444,47 @@ class MainWindow(QMainWindow):
         self.stale_label = QLabel("")
         self.stale_label.setWordWrap(True)
         self.stale_label.setVisible(False)
+        self.details_group = QGroupBox("Details")
+        self.details_group.setCheckable(True)
+        self.details_group.setChecked(True)
+        details_column = QVBoxLayout(self.details_group)
+        details_column.setContentsMargins(0, 0, 0, 0)
+        details_column.addWidget(scroll)
         results = QWidget()
         results_column = QVBoxLayout(results)
         results_column.setContentsMargins(0, 0, 0, 0)
         results_column.addWidget(self.summary_label)
         results_column.addWidget(self.stale_label)
         results_column.addWidget(self.logs_label)
-        results_column.addWidget(scroll, 1)
+        results_column.addWidget(self.summary_metrics)
+        results_column.addWidget(self.details_group, 1)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(results, "Results")
-        self.tabs.addTab(self.canvas, "Stage transitions")
         self.tabs.addTab(self.wave_canvas, "End-of-line waveform")
         # The results are the point of the tab: keep them a readable height even when
         # the window is short, and let the control block scroll instead of squeezing
         # the results into a few rows.
         self.tabs.setMinimumHeight(PANEL_MIN_HEIGHT)
 
-        column.addWidget(self.tabs, 1)
+        # The schematic sits above the tab stack, so it stays visible in both views.
+        right = QWidget()
+        right_column = QVBoxLayout(right)
+        right_column.setContentsMargins(0, 0, 0, 0)
+        right_column.addWidget(self.diagram)
+        right_column.addWidget(self.tabs, 1)
+        self.splitter.addWidget(right)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([340, 660])
+        central_column.addWidget(self.splitter, 1)
+
         bottom = QHBoxLayout()
         bottom.addWidget(self.copy_text_button)
         bottom.addWidget(self.copy_json_button)
         bottom.addWidget(self.copy_previous_button)
         bottom.addWidget(self.status_label, 1)
-        column.addLayout(bottom)
+        central_column.addLayout(bottom)
         self.main_tabs = QTabWidget()
         self.main_tabs.addTab(central, "Solve")
         self.sweep_tab = SweepTab(tech, self, sweep_solve_fn or solve_fn)
@@ -427,34 +544,30 @@ class MainWindow(QMainWindow):
 
     # -- layout helpers -----------------------------------------------------------
 
-    def _take_row(self) -> int:
-        row = self._next_row
-        self._next_row += 1
-        return row
-
-    def _section(self, grid: QGridLayout, title: str) -> None:
+    def _section(self, rows: _Rows, title: str) -> None:
         header = QLabel(title)
         font = QFont(header.font())
         font.setBold(True)
         header.setFont(font)
-        row = self._take_row()
-        grid.addWidget(header, row, 0, 1, GRID_COLUMNS)
+        row = rows.take()
+        rows.grid.addWidget(header, row, 0, 1, GRID_COLUMNS)
         if row:
-            grid.setRowMinimumHeight(row, header.sizeHint().height() + 10)
+            rows.grid.setRowMinimumHeight(row, header.sizeHint().height() + 10)
             header.setAlignment(Qt.AlignmentFlag.AlignBottom)
 
-    def _labelled_row(self, grid: QGridLayout, label: str, content: QHBoxLayout | QWidget) -> None:
+    def _labelled_row(self, rows: _Rows, label: str,
+                      content: QHBoxLayout | QWidget) -> None:
         """A name in the first column, left-packed controls across the rest."""
-        row = self._take_row()
+        row = rows.take()
         if label:
-            grid.addWidget(QLabel(label), row, COL_NAME)
+            rows.grid.addWidget(QLabel(label), row, COL_NAME)
         if isinstance(content, QWidget):
             box = QHBoxLayout()
             box.addWidget(content)
             content = box
         content.setContentsMargins(0, 0, 0, 0)
         content.addStretch(1)
-        grid.addLayout(content, row, COL_TRACK, 1, GRID_COLUMNS - COL_TRACK)
+        rows.grid.addLayout(content, row, COL_TRACK, 1, GRID_COLUMNS - COL_TRACK)
 
     # -- public state -------------------------------------------------------------
 
@@ -732,7 +845,25 @@ class MainWindow(QMainWindow):
         if self._paused:
             self._pending = True
             return
+        if not self.auto_update_check.isChecked():
+            return  # the snapshot waits for Run solve
         self._timer.start()
+
+    def _run_now(self) -> None:
+        """The primary action: submit the snapshot the controls hold right now."""
+        if self._building or self._closing:
+            return
+        self._timer.stop()
+        self._start_solve()
+
+    def _on_auto_update_changed(self, enabled: bool) -> None:
+        if self._building:
+            return
+        if enabled:
+            self._schedule()
+        else:
+            self._timer.stop()
+            self._render()
 
     def _mark_stale(self) -> None:
         """The inputs changed: a new revision starts and the accepted result, if any,
@@ -835,8 +966,14 @@ class MainWindow(QMainWindow):
         self._accepted, self._accepted_request = result, request
         self._notice = None
         self._state = result.status if result.status in SOLVE_STATES else "failed"
-        self._failure = ((f"error: {result.error}", tuple(result.error_logs))
-                         if result.status == "failed" else None)
+        if result.status == "failed":
+            self._failure = (f"error: {result.error}", tuple(result.error_logs))
+        elif result.status == "budget":
+            # A budget stop keeps the retained failed counts' logs reachable.
+            logs = tuple(log for entry in result.failed for log in entry.get("logs", ()))
+            self._failure = ("the probe budget ran out", logs)
+        else:
+            self._failure = None
         self._render()
 
     # -- one render path for every state -------------------------------------------
@@ -854,6 +991,18 @@ class MainWindow(QMainWindow):
             return self._previous, self._previous_request, False
         return None, None, False
 
+    def _diagram_view(self) -> tuple[SolveResult | None, str]:
+        """The result the schematic describes, and whether it is the current one.
+
+        Only a result with a selected probe has a confirmed topology, so a failed,
+        budget-stopped or cancelled solve leaves the previous schematic on screen,
+        labelled as previous, and never shows one as current."""
+        if self._accepted is not None and self._accepted.probe is not None:
+            return self._accepted, "current"
+        if self._previous is not None and self._previous.probe is not None:
+            return self._previous, "previous"
+        return None, "awaiting"
+
     def _render(self) -> None:
         result, request, current = self._displayed()
         key = (id(result), current) if result is not None else None
@@ -861,11 +1010,13 @@ class MainWindow(QMainWindow):
             self._drawn = key
             if result is not None:
                 self._build_panel(result)
-                self._draw_chart(result, previous=not current, identity=_identity(request))
                 self._draw_waveform(result, previous=not current,
                                     identity=_identity(request))
             else:
                 self._blank_results()
+        shown, state = self._diagram_view()
+        self.diagram.set_data(RouteDiagramData.from_result(self.tech, shown)
+                              if shown is not None else None, state)
         self.result_label.setText(self._text_for(request, result, previous=not current)
                                   if result is not None else "")
         self.summary_label.setText(self._summary_text())
@@ -889,6 +1040,29 @@ class MainWindow(QMainWindow):
         text, rich = self._status()
         self._set_status(text, rich)
 
+    def summary_metrics_text(self) -> str:
+        """The grouped summary the Solve pane leads with."""
+        return self.summary_metrics.text()
+
+    def _summary_rows(self, result: SolveResult) -> list[tuple[str, str]]:
+        values = outputs.values(result)
+        rows = []
+        for label, name in SUMMARY_METRICS:
+            value = values[name]
+            if value is None:
+                continue
+            shown = outputs.format_output(outputs.by_name(name), value)
+            if name == "worst_tran_s":
+                extras = [f"limit {result.max_tran_s * 1e9:g} ns"]
+                stage, edge = values["worst_tran_stage"], values["worst_tran_edge"]
+                if stage is not None:
+                    extras.append(f"stage {stage}")
+                if edge is not None:
+                    extras.append(str(edge))
+                shown = f"{shown} ({' \u00b7 '.join(extras)})"
+            rows.append((label, shown))
+        return rows
+
     def _summary_text(self) -> str:
         if self._accepted is not None and self._accepted_request is not None:
             word = _STATUS_WORDS.get(self._accepted.status, self._accepted.status)
@@ -901,6 +1075,8 @@ class MainWindow(QMainWindow):
             return "No current result — the solve failed"
         if self._state == "cancelled":
             return "No current result — the solve was cancelled"
+        if self._state == "budget":
+            return "No current result — the probe budget ran out"
         return "No current result"
 
     def _status(self) -> tuple[str, bool]:
@@ -910,6 +1086,8 @@ class MainWindow(QMainWindow):
         if state == "running":
             return (f"solving: {self._progress}" if self._progress else "solving …"), False
         if state == "pending":
+            if not self.auto_update_check.isChecked():
+                return "inputs changed — press Run solve", False
             return "waiting for the inputs to settle …", False
         if state == "idle":
             return self._notice or "", False
@@ -921,12 +1099,15 @@ class MainWindow(QMainWindow):
             return message, False
         if result is None:
             return "", False
+        warnings = "; ".join(w for w in result.warnings if "[polarity]" in w)
         if state == "met":
-            warning = next((w for w in result.warnings if "[polarity]" in w), None)
-            if warning is not None:
-                return warning, False
+            if warnings:
+                return warnings, False
             return (f"done: {result.simulated} simulated, {result.cached} cached, "
                     f"{result.seconds:.1f} s"), False
+        if state == "budget":
+            return warnings or ("budget: the probe budget ran out before a passing "
+                                "stage count was found"), False
         if state == "cannot_meet":
             if result.best_n is None:
                 return "cannot meet: no stage count was tried", False
@@ -954,8 +1135,7 @@ class MainWindow(QMainWindow):
         self._panel_pairs = []
         for table in self.panel_tables:
             self._fill_table(table, [])
-        self.figure.clear()
-        self.canvas.draw_idle()
+        self.summary_metrics.set_rows([])
         self.wave_figure.clear()
         ax = self.wave_figure.add_subplot()
         ax.set_xticks([])
@@ -1030,6 +1210,7 @@ class MainWindow(QMainWindow):
         for table, column in zip(self.panel_tables, columns + [[]] * PANEL_COLUMNS):
             self._fill_table(table, column)
         self._panel_pairs = self._pairs_for(result)
+        self.summary_metrics.set_rows(self._summary_rows(result))
         self.panel.adjustSize()
 
     @staticmethod
@@ -1094,29 +1275,6 @@ class MainWindow(QMainWindow):
         for i in range(table.rowCount()):
             table.setRowHeight(i, row_height)
         table.setFixedHeight(table._content_height())
-
-    def _draw_chart(self, result: SolveResult, previous: bool = False,
-                    identity: str = "") -> None:
-        probe = result.probe
-        worst = [max(r, f) * 1e9 for r, f in zip(probe.tran_rise_s, probe.tran_fall_s)]
-        self.figure.clear()
-        ax = self.figure.add_subplot()
-        if previous:
-            ax.bar(range(1, len(worst) + 1), worst, color="grey", alpha=0.4)
-        else:
-            ax.bar(range(1, len(worst) + 1), worst)
-        ax.axhline(result.max_tran_s * 1e9, color="red", linestyle="--", label="limit",
-                   alpha=0.4 if previous else 1.0)
-        ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-        ax.set_xlabel("stage")
-        ax.set_ylabel("worst transition (ns)")
-        if previous:
-            ax.set_title(f"previous result — {identity}", fontsize="small")
-        # Headroom keeps the legend clear of the tallest bar; the y label stays inside.
-        ax.set_ylim(0, max(max(worst, default=0) * 1.25, result.max_tran_s * 1e9 * 1.25))
-        ax.legend(loc="upper right")
-        self.figure.set_layout_engine("constrained")
-        self.canvas.draw_idle()
 
     def _draw_waveform(self, result: SolveResult, previous: bool = False,
                        identity: str = "") -> None:

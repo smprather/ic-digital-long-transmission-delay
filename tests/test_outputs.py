@@ -78,6 +78,21 @@ def test_wire_values_come_from_the_facts(result):
     assert v["c_total_f"] == result.facts.c_total_f
 
 
+def test_the_summary_metrics_and_the_per_stage_json_survive(result):
+    """The schematic replaces the stage chart, so the per-stage numbers must still be
+    reachable: the summary reads them from the registry and the JSON keeps them."""
+    values = outputs.values(result)
+    for name in ("delay_worst_s", "worst_tran_s", "repeaters", "energy_cycle_j",
+                 "area_um2", "worst_tran_stage", "worst_tran_edge"):
+        assert name in outputs.names() and values[name] is not None
+    assert values["worst_tran_stage"] == 3 and values["worst_tran_edge"] == "rise"
+    probe = result.to_json()["probe"]
+    assert probe["tran_rise_s"] == list(result.probe.tran_rise_s)
+    assert probe["tran_fall_s"] == list(result.probe.tran_fall_s)
+    assert probe["stage_delay_rise_s"] == list(result.probe.stage_delay_rise_s)
+    assert probe["stage_delay_fall_s"] == list(result.probe.stage_delay_fall_s)
+
+
 def test_polarity_outputs(result):
     # No fix was needed (a buffer, or an even N): null, so a reader can tell it
     # apart from "none", an odd N that no fix could restore.

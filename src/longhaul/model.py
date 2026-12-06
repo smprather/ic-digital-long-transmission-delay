@@ -207,6 +207,18 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
             f"over_layer: {route.over_layer!r} must be none or a layer above {route.layer}")
 
 
+def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, int]:
+    """The wire's width, spacing and via cuts, from the LEF rules alone.
+
+    The physical geometry of a route needs no extraction, so a presentation can show
+    it without running Magic; `wire_model` builds the electrical model on top of it.
+    """
+    layer = stack.layer(route.layer)
+    width = route.width_factor * layer.min_width_um
+    spacing = route.spacing_factor * layer.min_spacing(width)
+    return width, spacing, max(route.via_cuts, layer.min_cuts(width))
+
+
 def _via_stack_ohm(cfg: Config, rules: MagicRules, stack: LayerStack,
                    pin_layer: str, layer: str, cuts: int) -> float:
     total_mohm = sum(rules.contact(cfg.rc_corner, cfg.magic_vias[via])
@@ -224,10 +236,7 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
     """
     cell = catalog.get(route.vth, route.family, route.drive)
     end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
-    layer = stack.layer(route.layer)
-    width = route.width_factor * layer.min_width_um
-    spacing = route.spacing_factor * layer.min_spacing(width)
-    cuts = max(route.via_cuts, layer.min_cuts(width))
+    width, spacing, cuts = wire_geometry(stack, route)
     sheet_ohm = rules.sheet(cfg.rc_corner, cfg.magic_layers[route.layer]) / 1000.0
     tc = cfg.tc1_ppm_per_k[route.layer] * 1e-6 * (pvt.temperature - cfg.tc_reference_c)
     r_per_um = sheet_ohm * (1.0 + tc) / width

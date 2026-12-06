@@ -4,20 +4,25 @@ import dataclasses
 import math
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import json
 
 import pytest
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import QPoint, Qt, QTimer
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QLineEdit
 
-from helpers import canned, fake_solve, fake_tech, keep_alive
+from helpers import canned, fake_solve, fake_tech, keep_alive, route as make_route
 from longhaul.config import Range
 from longhaul.errors import ConfigError
 from longhaul.grid import value_at
 from longhaul.gui.main_window import MainWindow
+from longhaul.gui.route_diagram import (
+    DiagramCell, DiagramNode, DiagramOmission, DiagramSpan, RouteDiagramData,
+    RouteDiagramWidget,
+)
 from longhaul.gui.widgets import MIN_DRAWN_TICK_PX, ChoiceSlider, FloatSlider, label_stride
 from longhaul.model import tran_bounds_ns
 from longhaul.optimize import OptimizeResult
@@ -512,14 +517,15 @@ def test_copy_during_debounce_identifies_previous_route(qtbot, gui_tech):
 
 
 def test_stale_result_is_drawn_greyed(qtbot, gui_tech):
+    """Replaced by the schematic: a stale result keeps its identity and says so."""
     w = window(qtbot, gui_tech, debounce_ms=5000)
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
     w.length_edit.setText("4000")
     assert w.solve_state == "pending" and w.accepted_result is None
     assert w.previous_result.route.length_um == 5000.0
     assert "previous" in w.stale_label.text().lower() and "5000 um" in w.stale_label.text()
-    bars = w.figure.axes[0].patches
-    assert bars and all(bar.get_alpha() == 0.4 for bar in bars)
+    assert w.diagram.state == "previous"
+    assert w.diagram.data is not None and w.diagram.data.n_stages == 3
 
 
 def test_result_landing_during_debounce_is_shown_as_stale(qtbot, gui_tech):
@@ -710,15 +716,6 @@ def test_ticks_align_with_handle_centres(qtbot):
     _check_alignment(qtbot, c, ["1", "2", "4", "8", "16"], c.setValue)
 
 
-def test_chart_has_integer_stage_ticks(qtbot, gui_tech):
-    w = window(qtbot, gui_tech)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    w.canvas.draw()
-    ticks = [t for t in w.figure.axes[0].get_xticks()
-             if 0.5 <= t <= 3.5]
-    assert ticks and all(float(t).is_integer() for t in ticks)
-
-
 # --- Task 13: the results panel, chart tabs and Copy results ------------------
 
 
@@ -754,7 +751,7 @@ def canned_with(tmp_path, *, warn=None, wave=True, facts=True):
 def test_the_results_tabs_are_named(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     assert [w.tabs.tabText(i) for i in range(w.tabs.count())] == [
-        "Results", "Stage transitions", "End-of-line waveform"]
+        "Results", "End-of-line waveform"]
 
 
 def test_the_panel_is_grouped_through_the_registry(qtbot, gui_tech, tmp_path):
@@ -794,20 +791,16 @@ def test_a_missing_waveform_does_not_raise(qtbot, gui_tech, tmp_path):
 
 
 def test_the_legend_is_clear_of_the_bars_and_the_label_inside(qtbot, gui_tech, tmp_path):
+    """Replaced by the schematic: the route diagram sits above both result views."""
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     w.resize(600, 500)
     w.show()
     qtbot.waitExposed(w)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    w.tabs.setCurrentIndex(1)
-    # The layout is applied at draw time: measure what a draw at this size renders,
-    # not whatever an earlier draw (before the resize took effect) left behind.
-    w.figure.canvas.draw()
-    ax = w.figure.axes[0]
-    legend = ax.get_legend().get_window_extent()
-    last_bar = max((p.get_window_extent() for p in ax.patches), key=lambda b: b.y1)
-    assert not legend.overlaps(last_bar)
-    assert ax.get_yaxis().get_label().get_window_extent().x0 >= 0
+    assert not w.tabs.isAncestorOf(w.diagram)
+    assert (w.diagram.mapTo(w, QPoint(0, 0)).y()
+            < w.tabs.mapTo(w, QPoint(0, 0)).y())
 
 
 def test_copy_results_puts_the_text_then_the_json(qtbot, gui_tech, tmp_path):
@@ -1019,3 +1012,287 @@ def test_the_activity_and_cancel_live_outside_the_tabs(qtbot, pdk, tmp_path):
     assert "optimize" not in w.activity_text
     qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
     assert not w.cancel_button.isEnabled()
+
+
+# --- Task 9: the route schematic and the focused Solve pane -------------------
+
+
+def diagram_result(route, n_stages, *, end_kind="end_load", end_cell=None, end_fanout=1,
+                   polarity_fix=None, warnings=(), max_tran_ns=0.5):
+    """A SolveResult whose probe describes exactly the end structure under test."""
+    from longhaul.probe import ProbeResult
+    from longhaul.solve import SolveResult
+
+    edges = n_stages + (1 if end_kind == "restorer" else 0)
+    probe = ProbeResult(
+        key="k", n_stages=n_stages, stage_length_um=route.length_um / n_stages,
+        delay_rise_s=1.2e-9, delay_fall_s=1.3e-9,
+        tran_rise_s=tuple(0.3e-9 for _ in range(edges)),
+        tran_fall_s=tuple(0.25e-9 for _ in range(edges)),
+        run_dir=Path("."), seconds=0.1, ngspice_runs=2, cached=False,
+        end_kind=end_kind, end_cell=end_cell, end_fanout=end_fanout)
+    return SolveResult(
+        route=route, max_tran_s=max_tran_ns * 1e-9, status="met", n_stages=n_stages,
+        probe=probe, best_n=n_stages, best_worst_tran_s=0.3e-9, probe_keys=(),
+        simulated=1, cached=0, ngspice_runs=2, seconds=0.1,
+        cell_count=n_stages + (1 if end_kind == "restorer" else 0),
+        cell_area_um2=10.0, error=None, polarity_fix=polarity_fix,
+        warnings=tuple(warnings))
+
+
+def diagram_solver(n_stages, **changes):
+    def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
+        return diagram_result(route, n_stages, max_tran_ns=max_tran_ns, **changes)
+    return solve_fn
+
+
+def _boundary(parts):
+    return next(i for i, p in enumerate(parts)
+                if isinstance(p, DiagramNode) and p.name == "B")
+
+
+def test_route_diagram_end_load_boundary(pdk):
+    route = make_route(pdk, length_um=5000.0, family="buf", drive=4, end_load=True)
+    result = diagram_result(route, 12, end_kind="end_load", end_cell="sg13cmos5l_buf_4")
+    data = RouteDiagramData.from_result(pdk, result)
+    assert data is not None
+    assert [c.caption for c in data.cells] == [f"Stage {n}" for n in range(1, 13)] + ["End load"]
+    assert {c.name for c in data.cells} == {"sg13cmos5l_buf_4"}
+    assert not any(c.inverting for c in data.cells)
+    assert [c.role for c in data.cells][-1] == "end_load"
+    assert data.end_kind == "end_load" and data.n_stages == 12
+    parts = data.parts
+    boundary = _boundary(parts)
+    last_span = parts[boundary - 1]
+    assert isinstance(last_span, DiagramSpan) and last_span.kind == "route"
+    assert last_span.layer == "Metal4" and last_span.labelled
+    assert last_span.length_um == pytest.approx(5000.0 / 12)
+    assert isinstance(parts[boundary + 1], DiagramSpan)
+    assert parts[boundary + 1].kind == "terminal"
+    assert parts[boundary + 2] == data.cells[-1]
+    route_spans = [p for p in parts if isinstance(p, DiagramSpan) and p.kind == "route"]
+    assert len(route_spans) == 12
+    assert all(s.length_um == pytest.approx(5000.0 / 12) for s in route_spans)
+    assert data.facts == (
+        "Metal4 · 416.7 µm per span",
+        "0.20 µm width · 0.21 µm spacing",
+        "Metal3 below · TopMetal1 above · 1 via cut")
+    assert data.title == "5.00 mm route"
+    assert data.subtitle == "12 stages · 11 repeaters"
+    assert data.notes == ()
+    assert "before the sg13cmos5l_buf_4 end load" in data.aria_label
+    # A long route keeps the first stages, an explicit omitted range and the last stage.
+    elided = data.elided(3)
+    assert [c.caption for c in elided.cells] == ["Stage 1", "Stage 2", "Stage 12", "End load"]
+    (omission,) = elided.omissions
+    assert (omission.first, omission.last) == (3, 11)
+    assert omission.label == "Stages 3–11"
+
+
+def test_route_diagram_open_boundary(pdk):
+    route = make_route(pdk, length_um=5000.0, family="buf", drive=4, end_load=False)
+    result = diagram_result(route, 12, end_kind="open", end_cell=None)
+    data = RouteDiagramData.from_result(pdk, result)
+    assert [c.caption for c in data.cells] == [f"Stage {n}" for n in range(1, 13)]
+    assert not any(c.role in ("end_load", "fanout", "restorer") for c in data.cells)
+    assert data.end_kind == "open"
+    # The path ends at B: no receiver symbol after it.
+    assert isinstance(data.parts[-1], DiagramNode) and data.parts[-1].name == "B"
+    assert isinstance(data.parts[-2], DiagramSpan) and data.parts[-2].kind == "route"
+    assert data.parts[-2].labelled
+    assert "open end" in data.aria_label
+    assert data.notes == ()
+
+
+def test_route_diagram_restorer_replaces_load(pdk):
+    route = make_route(pdk, length_um=1500.0, family="inv", drive=4, end_load=True)
+    result = diagram_result(route, 5, end_kind="restorer", end_cell="sg13cmos5l_inv_2",
+                            end_fanout=3, polarity_fix="restorer", max_tran_ns=0.4)
+    data = RouteDiagramData.from_result(pdk, result)
+    assert [c.caption for c in data.cells] == ([f"Stage {n}" for n in range(1, 6)]
+                                               + ["Restorer", "Fanout × 3"])
+    assert all(c.inverting for c in data.cells)
+    restorer, fanout = data.cells[-2], data.cells[-1]
+    assert (restorer.role, restorer.name) == ("restorer", "sg13cmos5l_inv_2")
+    assert (fanout.role, fanout.name, fanout.fanout) == ("fanout", "sg13cmos5l_inv_2", 3)
+    # The normal end-load symbol is omitted and the replacement is stated.
+    assert not any(c.role == "end_load" for c in data.cells)
+    assert data.notes == ("End load replaced by restorer",)
+    parts = data.parts
+    boundary = _boundary(parts)
+    assert parts[boundary - 2] == restorer       # B follows the restorer ...
+    assert isinstance(parts[boundary - 1], DiagramSpan)
+    assert parts[boundary - 1].kind == "terminal"  # ... after its inversion bubble
+    assert parts[boundary + 2] == fanout
+    assert "Metal4 · 300 µm per span" in data.facts
+    assert "fanout loads beyond B" in data.aria_label
+    elided = data.elided(2)
+    assert [c.caption for c in elided.cells] == ["Stage 1", "Stage 5", "Restorer",
+                                                 "Fanout × 3"]
+    (omission,) = elided.omissions
+    assert (omission.first, omission.last) == (2, 4)
+    assert omission.label == "Stages 2–4"
+
+
+def test_route_diagram_unfixed_odd_inverter(pdk):
+    route = make_route(pdk, length_um=1500.0, family="inv", drive=4, end_load=True)
+    warning = ("[polarity] N=5 inverts the polarity and no fix is available: the restorer "
+               "failed and no even count up to 64 passes")
+    result = diagram_result(route, 5, end_kind="end_load", end_cell="sg13cmos5l_buf_4",
+                            polarity_fix="none", warnings=(warning,))
+    data = RouteDiagramData.from_result(pdk, result)
+    # The warning survives and the schematic shows the end structure that actually ran;
+    # a repair is never inferred from the configuration alone.
+    assert result.warnings == (warning,)
+    assert data.end_kind == "end_load"
+    assert not any(c.role == "restorer" for c in data.cells)
+    assert data.cells[-1].role == "end_load"
+    assert "restorer" not in data.aria_label.lower()
+    assert "polarity" in data.subtitle.lower()
+    assert data.notes == ()
+    # No selected probe means no confirmed topology: nothing is derived at all.
+    bare = dataclasses.replace(result, probe=None, n_stages=None)
+    assert RouteDiagramData.from_result(pdk, bare) is None
+
+
+def test_route_diagram_tracks_result_revision(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    assert w.diagram.state == "current"
+    assert w.diagram.data is not None and w.diagram.data.n_stages == 3
+    assert [c.caption for c in w.diagram.data.cells][-1] == "End load"
+    assert "previous" not in w.diagram.accessibleName().lower()
+    # The inputs moved on: the schematic stays, but it can no longer pass for current.
+    w._mark_stale()
+    assert w.diagram.state == "previous"
+    assert w.diagram.data is not None
+    assert "previous" in w.diagram.accessibleName().lower()
+    assert "previous" in w.diagram.accessibleDescription().lower()
+    # A solve with no selected probe never shows a current schematic.
+    w2 = window(qtbot, gui_tech, make_fake(status="failed"))
+    qtbot.waitUntil(lambda: w2.solve_state == "failed", timeout=3000)
+    assert w2.diagram.state == "awaiting" and w2.diagram.data is None
+    assert "awaiting" in w2.diagram.accessibleName().lower()
+
+
+def test_a_narrow_schematic_elides_the_middle_stages(qtbot, pdk):
+    data = RouteDiagramData.from_result(
+        pdk, diagram_result(make_route(pdk, length_um=5000.0), 12))
+    widget = RouteDiagramWidget()
+    qtbot.addWidget(widget)
+    widget.set_data(data, state="current")
+    widget.resize(460, 120)
+    widget.show()
+    qtbot.waitExposed(widget)
+    qtbot.wait(20)
+    assert len(widget.data.cells) == 13  # the model keeps every stage
+    captions = [p.caption for p in widget.parts if isinstance(p, DiagramCell)]
+    assert captions[0] == "Stage 1"
+    assert captions[-2] == "Stage 12" and captions[-1] == "End load"
+    (omission,) = widget.omissions()
+    assert 2 <= omission.first <= omission.last <= 11
+    assert omission.label.startswith("Stage")
+
+
+def test_a_wide_schematic_draws_every_stage(qtbot, pdk):
+    data = RouteDiagramData.from_result(
+        pdk, diagram_result(make_route(pdk, length_um=5000.0), 3))
+    widget = RouteDiagramWidget()
+    qtbot.addWidget(widget)
+    widget.set_data(data, state="current")
+    widget.resize(1400, 120)
+    widget.show()
+    qtbot.waitExposed(widget)
+    qtbot.wait(20)
+    assert widget.omissions() == ()
+    assert [p.caption for p in widget.parts if isinstance(p, DiagramCell)] == [
+        "Stage 1", "Stage 2", "Stage 3", "End load"]
+
+
+def test_the_summary_shows_the_limit_worst_stage_and_edge(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    summary = w.summary_metrics_text()
+    for label in ("Delay", "Worst transition", "Repeaters", "Energy per cycle", "Area"):
+        assert label in summary
+    assert "450 ps" in summary
+    assert "limit 0.5 ns" in summary
+    assert "stage 2" in summary and "fall" in summary
+
+
+def test_per_stage_measurements_stay_in_the_json(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    w.copy_json_button.click()
+    doc = json.loads(QGuiApplication.clipboard().text())
+    probe = doc["probe"]
+    assert probe["tran_rise_s"] == [3e-10, 4e-10, 3.5e-10]
+    assert probe["tran_fall_s"] == [2.5e-10, 4.5e-10, 3e-10]
+    assert "stage_delay_rise_s" in probe and "stage_delay_fall_s" in probe
+    assert doc["worst_tran_stage"] == 2 and doc["worst_tran_edge"] == "fall"
+
+
+def test_the_remaining_metrics_live_under_details(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    assert w.details_group.title() == "Details"
+    assert w.details_group.isAncestorOf(w.panel)
+    assert not w.details_group.isAncestorOf(w.summary_metrics)
+    values = w.panel_values()
+    for label in ("Rise delay", "Stage length", "Wire R per um", "Energy vs ideal"):
+        assert label in values
+
+
+def test_the_primary_inputs_lead_and_advanced_holds_the_rest(qtbot, gui_tech):
+    def inside(group, widget):
+        # A slider's own widget is never laid out: its track is what the pane holds.
+        return group.isAncestorOf(getattr(widget, "track", widget))
+
+    w = window(qtbot, gui_tech)
+    assert w.advanced_group.title() == "Advanced"
+    for widget in (w.plane_combo, w.over_combo, w.width_slider, w.spacing_slider,
+                   w.cap_slider, w.supply_slider, w.end_load_check):
+        assert inside(w.advanced_group, widget)
+    for widget in (w.length_edit, w.vth_combo, w.drive_slider, w.layer_slider,
+                   w.tran_slider, w.run_button, w.auto_update_check):
+        assert not inside(w.advanced_group, widget)
+    assert w.run_button.text() == "Run solve"
+    assert w.auto_update_check.text() == "Auto update"
+    assert w.auto_update_check.isChecked()
+
+
+def test_auto_update_holds_the_snapshot_until_run_solve(qtbot, gui_tech):
+    calls = []
+    w = window(qtbot, gui_tech, make_fake(calls), debounce_ms=0)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    n = len(calls)
+    w.auto_update_check.setChecked(False)
+    w.length_edit.setText("3000")
+    qtbot.wait(150)
+    assert len(calls) == n and w.solve_state == "pending"
+    assert "Run solve" in w.status_text()
+    w.run_button.click()
+    qtbot.waitUntil(lambda: len(calls) == n + 1, timeout=3000)
+    assert calls[-1].length_um == 3000.0
+    # Auto update submits the latest valid snapshot on its own again.
+    w.auto_update_check.setChecked(True)
+    w.length_edit.setText("2000")
+    qtbot.waitUntil(lambda: len(calls) == n + 2, timeout=3000)
+    assert calls[-1].length_um == 2000.0
+
+
+def test_a_budget_stop_reports_its_reason_and_retained_logs(qtbot, gui_tech, tmp_path):
+    def spent(tech, route, max_tran_ns, cancel=None, progress=None):
+        return dataclasses.replace(
+            canned(route, max_tran_ns, "cannot_meet"), status="budget", probe=None,
+            n_stages=None, best_n=None, best_worst_tran_s=None, error=None,
+            warnings=("[polarity] the polarity fix was not evaluated: the probe budget "
+                      "ran out",),
+            failed=({"n": 4, "phase": "scan", "error": "boom", "logs": ["/tmp/n4.log"]},))
+    w = window(qtbot, gui_tech, spent)
+    qtbot.waitUntil(lambda: w.solve_state == "budget", timeout=3000)
+    assert "[polarity]" in w.status_text()
+    assert "budget" in w.summary_label.text().lower()
+    assert w.error_logs == ("/tmp/n4.log",) and "file://" in w.logs_label.text()
+    # No probe was selected, so no schematic may pass for the current result.
+    assert w.diagram.state == "awaiting" and w.diagram.data is None

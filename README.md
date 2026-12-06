@@ -360,30 +360,61 @@ See [Sweeps](#sweeps).
 uv run longhaul gui --config X
 ```
 
-The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The
-Solve tab has the cell controls, grid-snapping sliders, via-cut radios and the
-end-load switch. Its results area has three tabs:
+The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
+tab puts the inputs and the results side by side in a draggable splitter. The
+input pane leads with Length, Cell, Drive, Layer and the transition limit;
+geometry, coupling, load and supply settings sit under **Advanced**. **Run
+solve** submits the snapshot the controls hold, and **Auto update** (on by
+default) debounces and submits the latest valid snapshot as the inputs settle.
 
-- **Results**: a grouped panel (timing, repeaters, energy, wire, polarity) whose
-  every value is formatted through the output registry. A value the result
-  does not carry is left out, and the polarity group appears only when the
-  solve applied, or tried to apply, a polarity fix. A result belonging to an
-  older route is marked stale: a line above the greyed values, and greyed
-  charts.
-- **Stage transitions**: one bar per stage, the worse of its rise and fall
-  transitions, against the limit. At a restorer end the last bar is the
-  restorer's own output.
+A route schematic sits at the top of the results pane, above the result views,
+so it stays visible in both. It is derived from the accepted result only:
+
+- One left-to-right signal path. The actual cell name sits above each shown
+  triangle and an inverter gets a small output bubble; `Stage 1`, `Stage 2` and
+  the final stage sit below their symbols. Every stage is drawn when they fit;
+  a long route shows the first stages, an explicit omitted stage range and the
+  last stage.
+- Layer and physical length are printed on a representative interconnect span,
+  and the common width, spacing, reference layers and via cuts appear in one
+  compact line underneath.
+- The end treatment follows the selected probe. With an end load, node B and the
+  dashed boundary sit at the end-load input, after the last route span, and the
+  actual load cell follows B: its input loading is in the simulation and its
+  output is beyond the measured path. With a restorer, the boundary is the
+  restorer output, after the inversion bubble; the restorer is shown in the
+  timed path, the note **End load replaced by restorer** appears when that load
+  was requested, the configured restorer fanout follows B and the normal
+  end-load symbol is omitted. With an open end, the path ends at B with no
+  receiver symbol.
+- A result with no selected probe has no confirmed stage count or topology, so
+  the previous schematic stays on screen labelled as previous, or the pane shows
+  an awaiting-result state. A polarity repair is never inferred from the config.
+
+The results area has two tabs:
+
+- **Results**: the summary groups delay, worst transition (with its limit, worst
+  stage and edge), repeater count, energy per cycle and area. Every remaining
+  registry value (timing, repeaters, energy, wire, polarity) is under
+  **Details**, formatted through the output registry; a value the result does not
+  carry is left out, and the polarity group appears only when the solve applied,
+  or tried to apply, a polarity fix. A result belonging to an older route is
+  marked stale: a line above the greyed values, a greyed schematic and greyed
+  traces.
 - **End-of-line waveform**: both edges against time in ns, with the VDD/2 and
   `[measure] delay_target_swing_pct` levels marked and each delay annotated at
   the input's threshold crossing plus the delay, where its trace crosses the
   swing level.
 
-**Copy results** puts the panel's text rendering and the full result JSON on the
-clipboard, in that order.
+  ![Both edges against time, with the delay markers](docs/images/waveform.png)
 
-| Stage transitions | End-of-line waveform |
-|---|---|
-| ![One bar per stage, the worse of its edges, against the limit](docs/images/stage-transitions.png) | ![Both edges against time, with the delay markers](docs/images/waveform.png) |
+Per-stage measurements are no longer a chart: they stay in the result data, in
+`longhaul solve --json` (`probe.tran_rise_s`, `probe.tran_fall_s`,
+`probe.stage_delay_rise_s`, `probe.stage_delay_fall_s`) and in the CLI exports.
+
+**Copy text**, **Copy JSON** and **Copy previous result** put the current
+result's text rendering, its JSON, and the previous result (explicitly labelled)
+on the clipboard.
 
 The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 
