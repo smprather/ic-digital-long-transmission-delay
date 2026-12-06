@@ -19,6 +19,8 @@ from longhaul.logging_setup import logger
 from longhaul.errors import Cancelled, ConfigError, MeasurementMissing, SimulationFailed
 
 _MEASURE = re.compile(r"^\s*(\w+)\s*=\s*(\S+)", re.I | re.M)
+# A hung deck must not hold a probe open forever; the stop-time retries get one each.
+DECK_TIMEOUT_S = 600.0
 
 
 class CancelToken:
@@ -49,6 +51,12 @@ class CancelToken:
             _kill(proc)
 
 
+def raise_if_cancelled(cancel: CancelToken | None) -> None:
+    """The check every phase boundary makes before it starts the next tool."""
+    if cancel is not None and cancel.cancelled:
+        raise Cancelled("cancelled")
+
+
 def _kill(proc: subprocess.Popen) -> None:
     """Kill the process's whole group: the wrapper script and whatever it started.
 
@@ -61,6 +69,59 @@ def _kill(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+@dataclass(frozen=True)
+class ToolOutput:
+    """What one bounded tool run produced."""
+
+    code: int
+    stdout: str
+    stderr: str
+    seconds: float
+
+
+def _write_log(log: Path | None, stdout: str, stderr: str) -> None:
+    if log is None:
+        return
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
+
+
+def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
+             timeout_s: float | None = None, cancel: CancelToken | None = None,
+             tool: str = "", phase: str = "", log: Path | None = None) -> ToolOutput:
+    """Run one external tool with a deadline and a cancel token.
+
+    Returns its exit code and captured output; `log` receives both streams whether
+    the run succeeded or not. The whole process group dies with the deadline or
+    the token and is reaped before the typed error is raised.
+    """
+    raise_if_cancelled(cancel)
+    start = time.monotonic()
+    # Its own session, so a deadline or a cancel can kill whatever the tool started.
+    proc = subprocess.Popen(list(argv), cwd=cwd, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    if cancel is not None:
+        cancel.track(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill(proc)
+        stdout, stderr = proc.communicate()
+        _write_log(log, stdout, stderr)
+        raise SimulationFailed(
+            f"{tool or argv[0]} timed out after {timeout_s:g} s during {phase}"
+            + (f"; log {log}" if log is not None else "")) from None
+    except BaseException:
+        _kill(proc)
+        proc.wait()
+        raise
+    _write_log(log, stdout, stderr)
+    if cancel is not None and cancel.cancelled:
+        raise Cancelled("cancelled", [log] if log is not None else None)
+    return ToolOutput(proc.returncode, stdout, stderr, time.monotonic() - start)
 
 
 @dataclass(frozen=True)
@@ -99,33 +160,29 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
     """Run `ngspice -b <edge>.sp` in `workdir`; the output goes to `<edge>.log`."""
     sp, log = workdir / f"{deck.edge}.sp", workdir / f"{deck.edge}.log"
     sp.write_text(deck.text)
-    if cancel is not None and cancel.cancelled:
-        raise Cancelled("cancelled")
-    start = time.monotonic()
+    raise_if_cancelled(cancel)
     log_it = logger("ngspice")
     log_it.verbose("%s: ngspice start, tstop %.4g ns, step %s ps",
                    deck.edge, deck.tstop_s * 1e9,
                    "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}")
-    with open(log, "w") as log_file:
-        # Its own session, so a cancel can kill the whole process group.
-        proc = subprocess.Popen(["ngspice", "-b", sp.name], cwd=workdir, stdin=subprocess.DEVNULL,
-                                stdout=log_file, stderr=subprocess.STDOUT,
-                                start_new_session=True)
-        if cancel is not None:
-            cancel.track(proc)
-        code = proc.wait()
-    seconds = time.monotonic() - start
-    log_it.verbose("%s: ngspice exit %d in %.2f s", deck.edge, code, seconds)
-    if cancel is not None and cancel.cancelled:
-        raise Cancelled("cancelled", [log])
-    text = log.read_text(errors="replace")
-    if code != 0:
-        raise SimulationFailed(f"ngspice exited with status {code}", [log])
+    phase = f"the {deck.edge} deck"
+    try:
+        out = run_tool(["ngspice", "-b", sp.name], cwd=workdir, timeout_s=DECK_TIMEOUT_S,
+                       cancel=cancel, tool="ngspice", phase=phase, log=log)
+    except SimulationFailed as e:
+        if isinstance(e, Cancelled):
+            raise
+        raise type(e)(str(e), [log]) from None
+    log_it.verbose("%s: ngspice exit %d in %.2f s", deck.edge, out.code, out.seconds)
+    text = out.stdout + out.stderr
+    if out.code != 0:
+        raise SimulationFailed(f"ngspice exited with status {out.code} in {phase}; "
+                               f"log {log}", [log])
     try:
         values = parse_measurements(text, deck.names)
     except SimulationFailed as e:
         raise type(e)(str(e), [log]) from None
-    return RunOutput(values, text, seconds)
+    return RunOutput(values, text, out.seconds)
 
 
 def run_with_retry(make_deck: Callable[[float | None], Deck], workdir: Path,

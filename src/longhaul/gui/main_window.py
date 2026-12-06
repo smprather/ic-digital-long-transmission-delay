@@ -3,13 +3,14 @@
 import html
 import json
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QEventLoop, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QCloseEvent,
     QDoubleValidator,
@@ -42,6 +43,7 @@ from PyQt6.QtWidgets import (
 from longhaul import outputs
 from longhaul.config import Range
 from longhaul.errors import ConfigError, RouteError, SimulationFailed
+from longhaul.gui.jobs import SOLVE, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.widgets import (
@@ -59,7 +61,6 @@ from longhaul.model import (
     tran_bounds_ns,
     validate_route,
 )
-from longhaul.ngspice import CancelToken
 from longhaul.optimize import search
 from longhaul.solve import SolveResult, solve
 from longhaul.tech import Tech
@@ -76,6 +77,8 @@ PANEL_ROW_PAD = 0  # px above and below the text: a dense, spreadsheet-like row
 SOLVE_STATES = ("idle", "pending", "running", "met", "cannot_meet", "failed", "cancelled")
 _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
                  "failed": "failed", "cancelled": "was cancelled"}
+# How long a close waits for cancelled workers to unwind before it gives up on them.
+SHUTDOWN_TIMEOUT_S = 30.0
 
 
 @dataclass(frozen=True)
@@ -138,9 +141,10 @@ class SolveWorker(QThread):
 
     progress = pyqtSignal(str)
 
-    def __init__(self, solve_fn, tech, request: SolveRequest) -> None:
+    def __init__(self, solve_fn, tech, request: SolveRequest, job: Job) -> None:
         super().__init__()
-        self.token = CancelToken()
+        self.job = job
+        self.token = job.token
         self.request = request
         self.result: SolveResult | None = None
         self.error: str | None = None
@@ -189,11 +193,12 @@ class MainWindow(QMainWindow):
         self._drawn: tuple[int, bool] | None = None  # what the panel and plots show
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
+        self._solve_job = None  # the job of the solve worker that is running
         self._building = True
+        self._closing = False
         self._cut_error: str | None = None
-        self._paused = False  # a sweep is running: no solves start
-        self._pending = False  # a solve was wanted while paused
-        self._pause_text = "sweep running"
+        self._pending = False  # a solve was wanted while a study owned the slot
+        self.jobs = JobCoordinator(self)
         self.setWindowTitle(_title(tech))
 
         cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
@@ -369,7 +374,21 @@ class MainWindow(QMainWindow):
         self._sweep_opened = False
         self._optimize_opened = False
         self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
-        self.setCentralWidget(self.main_tabs)
+        # Current activity and Cancel sit outside the tab stack, so every mode sees them.
+        self.activity_label = QLabel("")
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel_active_job)
+        root = QWidget()
+        root_column = QVBoxLayout(root)
+        root_column.setContentsMargins(0, 0, 0, 0)
+        root_column.addWidget(self.main_tabs, 1)
+        activity = QHBoxLayout()
+        activity.addWidget(self.activity_label, 1)
+        activity.addWidget(self.cancel_button)
+        root_column.addLayout(activity)
+        self.setCentralWidget(root)
+        self.jobs.changed.connect(self._on_jobs_changed)
 
         self._refresh_family_buttons()
         self._refresh_drives(start.drive)
@@ -632,36 +651,50 @@ class MainWindow(QMainWindow):
 
     # -- solving ------------------------------------------------------------------
 
-    def _schedule(self, *_) -> None:
+    @property
+    def _paused(self) -> bool:
+        """A study owns the slot: no solves start."""
+        active = self.jobs.active
+        return active is not None and active.mode != SOLVE
+
+    @property
+    def _pause_text(self) -> str:
+        active = self.jobs.active
+        return f"{active.mode} running" if active is not None else ""
+
+    @property
+    def activity_text(self) -> str:
+        """What the persistent activity line shows, whatever tab is in front."""
+        active = self.jobs.active
+        if active is None:
+            return "idle"
+        detail = f" · {active.progress}" if active.progress else ""
+        return f"{active.mode} running{detail}"
+
+    def cancel_active_job(self) -> None:
+        self.jobs.cancel(self.jobs.active_id)
+
+    def _on_jobs_changed(self) -> None:
         if self._building:
+            return
+        active = self.jobs.active
+        if active is not None and active.mode != SOLVE and self._solve_job is not None:
+            # A study took the slot from a running solve: the inputs still want one.
+            self._pending = True
+            self._solve_job = None
+        if active is None and self._pending and not self._closing:
+            self._pending = False
+            self._schedule()
+        self._render()
+
+    def _schedule(self, *_) -> None:
+        if self._building or self._closing:
             return
         self._mark_stale()
         if self._paused:
             self._pending = True
             return
         self._timer.start()
-
-    def pause_auto_solve(self, text: str = "sweep running") -> None:
-        """Stop solving while a sweep or optimization runs; remember that an edit
-        still wants a solve."""
-        self._paused = True
-        self._pause_text = text
-        if self._timer.isActive():
-            self._timer.stop()
-            self._pending = True
-        if self._current is not None:
-            self._current.token.cancel()
-            self._current = None
-            self._pending = True
-        self._render()
-
-    def resume_auto_solve(self) -> None:
-        self._paused = False
-        if self._pending:
-            self._pending = False
-            self._schedule()
-        else:
-            self._render()
 
     def _mark_stale(self) -> None:
         """The inputs changed: a new revision starts and the accepted result, if any,
@@ -676,11 +709,17 @@ class MainWindow(QMainWindow):
         self._render()
 
     def _start_solve(self) -> None:
-        if self._current is not None:
-            self._current.token.cancel()
-            self._current = None
+        if self._closing:
+            return
+        job = self.jobs.acquire(SOLVE)
+        if job is None:
+            # A study owns the slot: only the newest snapshot is kept, and it runs
+            # when that job finishes.
+            self._pending = True
+            return
         self._progress = None
         if self._cut_error is not None:
+            self.jobs.release(job.id)
             self._state, self._notice = "idle", self._cut_error
             self._render()
             return
@@ -688,16 +727,19 @@ class MainWindow(QMainWindow):
             route = self.route()
             validate_route(self.tech.cfg, self.tech.catalog, self.tech.stack, route)
         except RouteError as e:
+            self.jobs.release(job.id)
             self._state, self._notice = "idle", str(e)
             self._render()
             return
         request = SolveRequest(self._revision, route, self.max_tran_ns())
         self._submitted = request
-        worker = SolveWorker(self._solve_fn, self.tech, request)
+        worker = SolveWorker(self._solve_fn, self.tech, request, job)
+        job.worker = worker
         worker.progress.connect(self._on_progress)
         worker.finished.connect(self._on_finished)
         self._workers.append(worker)
         self._current = worker
+        self._solve_job = job
         self._state, self._notice = "running", None
         self._render()
         worker.start()
@@ -708,8 +750,10 @@ class MainWindow(QMainWindow):
         self.status_label.setText(text)
 
     def _on_progress(self, message: str) -> None:
-        if self.sender() is self._current:
+        worker = self.sender()
+        if self.jobs.owns(worker.job.id):
             self._progress = message
+            self.jobs.report(worker.job.id, message)
             self._render()
 
     def _on_finished(self) -> None:
@@ -717,10 +761,14 @@ class MainWindow(QMainWindow):
         worker.wait()
         if worker in self._workers:
             self._workers.remove(worker)
-        owned = worker is self._current  # the worker of the newest submission
+        # Only the job that still owns the slot may settle the busy state and the
+        # presentation; a superseded job's late finish is ignored by ID.
+        owned = self.jobs.owns(worker.job.id)
         if owned:
+            self.jobs.release(worker.job.id)
             self._current = None
-        self._progress = None
+            self._solve_job = None
+            self._progress = None
         if worker.token.cancelled:
             # A cancelled solve has no answer to give, not even a previous one.
             if owned:
@@ -798,6 +846,8 @@ class MainWindow(QMainWindow):
         self.copy_text_button.setEnabled(has_current)
         self.copy_json_button.setEnabled(has_current)
         self.copy_previous_button.setEnabled(show_previous)
+        self.activity_label.setText(self.activity_text)
+        self.cancel_button.setEnabled(self.jobs.busy)
         text, rich = self._status()
         self._set_status(text, rich)
 
@@ -1108,10 +1158,27 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(payload)
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        self.sweep_tab.shutdown()
+        self._closing = True
         self._timer.stop()
+        self.jobs.close()  # cancels the active job and refuses new ones
         for worker in list(self._workers):
             worker.token.cancel()
-        for worker in list(self._workers):
-            worker.wait()
+        pending = list(self._workers)
+        active = self.jobs.active
+        if active is not None and active.worker is not None:
+            pending.append(active.worker)
+        self._drain(pending)
         super().closeEvent(event)
+
+    def _drain(self, workers: list[QThread]) -> None:
+        """Keep the event loop turning until every cancelled worker has exited.
+
+        A deck or an extraction can take seconds to die, so blocking here would freeze
+        the window; the close completes once the workers are gone.
+        """
+        deadline = time.monotonic() + SHUTDOWN_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if not self.jobs.busy and not any(w.isRunning() for w in workers):
+                return
+            QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 10)
+            time.sleep(0.005)

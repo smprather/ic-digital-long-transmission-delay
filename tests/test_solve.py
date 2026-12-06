@@ -22,6 +22,9 @@ def tmp_tech(pdk, tmp_path):
     t = fake_tech(pdk, tmp_path)
     t.cfg = dataclasses.replace(pdk.cfg, max_stages=8)
     t.workers = 4
+    wire, netlists = t.wire, t.cell_netlists
+    t.wire = lambda route, end_cell=None, cancel=None: wire(route, end_cell)
+    t.cell_netlists = lambda cells, cancel=None: netlists(cells)
     return t
 
 
@@ -91,7 +94,7 @@ def test_wire_warmed_once_before_any_probe(tmp_tech, route):
     real_wire = tmp_tech.wire
     lock = threading.Lock()
 
-    def wire(r, end_cell=None):
+    def wire(r, end_cell=None, cancel=None):
         with lock:
             calls.append("wire")
         return real_wire(r, end_cell)
@@ -114,7 +117,7 @@ def test_solve_extracts_the_cells_before_the_first_probe(tmp_tech, route):
     lock = threading.Lock()
     real = tmp_tech.cell_netlists
 
-    def netlists(cells):
+    def netlists(cells, cancel=None):
         with lock:
             events.append(("netlists", tuple(c.name for c in cells)))
         return real(cells)
@@ -499,3 +502,65 @@ def test_a_sweep_solve_records_its_sweep_id(pdk, tmp_path):
     assert last["sweep_id"] == "s1"
     solve(tech, make_route(pdk), 0.5, simulate_fn=fake_sim)
     assert json.loads((tmp_path / "solves.jsonl").read_text().splitlines()[-1])["sweep_id"] is None
+
+
+# --- Task 2: cancellation between the preparation phases -----------------------
+
+
+def test_cancel_during_preparation_stops_before_next_phase(pdk, tmp_path, monkeypatch):
+    from longhaul import tech as tech_module
+    from longhaul.errors import Cancelled
+    from longhaul.tech import Tech
+
+    calls = []
+    token = CancelToken()
+
+    def extraction(cell, gds, magicrc, cache_dir, magic_id, ports, timeout_s=None,
+                   cancel=None):
+        calls.append("extract")
+        token.cancel()
+        return tmp_path / f"{cell}.spice"
+
+    def reduction(cfg, cache_dir, src, cancel=None):
+        calls.append("reduce")
+        return src
+
+    monkeypatch.setattr(tech_module, "extract_cell_lpe", extraction)
+    monkeypatch.setattr(tech_module, "reduced_cell_netlist", reduction)
+    tech = Tech(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules, {},
+                "ngspice-test", "magic-test", tmp_path, 2)
+    cell = pdk.catalog.get("std", "buf", 4)
+    with pytest.raises(Cancelled):
+        tech.cell_netlists([cell], cancel=token)
+    # The cancelled extraction must not start the reduction.
+    assert calls == ["extract"]
+
+
+def test_a_cancelled_preparation_never_reaches_the_first_probe(tmp_tech, route):
+    token = CancelToken()
+    seen = []
+    inner = fake({n: 10 for n in range(1, 9)})
+    real_wire = tmp_tech.wire
+
+    def wire(r, end_cell=None, cancel=None):
+        token.cancel()
+        return real_wire(r, end_cell)
+
+    def sim(tech, r, n, cancel=None, end=None, netlists=None):
+        seen.append(n)
+        return inner(tech, r, n, cancel)
+
+    tmp_tech.wire = wire
+    result = solve(tmp_tech, route, 0.5, cancel=token, simulate_fn=sim)
+    assert result.status == "cancelled"
+    assert seen == []
+
+
+def test_preparation_and_probing_are_distinct_progress_phases(tmp_tech, route):
+    messages = []
+    solve(tmp_tech, route, 0.020, progress=messages.append,
+          simulate_fn=fake({1: 10, 2: 10}))
+    assert any(m.startswith("preparing:") for m in messages)
+    assert any(m.startswith("probing") for m in messages)
+    assert messages.index(next(m for m in messages if m.startswith("preparing:"))) < (
+        messages.index(next(m for m in messages if m.startswith("probing"))))

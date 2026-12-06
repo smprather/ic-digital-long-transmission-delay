@@ -96,3 +96,42 @@ def test_magic_timeout_is_a_config_error_with_the_log(tmp_path, monkeypatch):
     assert time.monotonic() - start < 5
     log = e.value.args[0].rsplit("log ", 1)[1]
     assert "starting" in open(log).read()
+
+
+def test_a_cancelled_extraction_starts_no_magic(tmp_path, monkeypatch):
+    from longhaul.errors import Cancelled
+    from longhaul.ngspice import CancelToken
+
+    monkeypatch.setattr(magic_cap.subprocess, "Popen",
+                        lambda *a, **k: pytest.fail("Magic ran a cancelled extraction"))
+    token = CancelToken()
+    token.cancel()
+    cfg = load_config(CONFIG)
+    g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
+    with pytest.raises(Cancelled):
+        extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp_path / "cache",
+                           "magic-test", cancel=token)
+    assert not (tmp_path / "cache").exists()
+
+
+def test_a_cancel_between_the_two_lengths_stops_the_second(tmp_path, monkeypatch):
+    from longhaul.errors import Cancelled
+    from longhaul.ngspice import CancelToken
+
+    token = CancelToken()
+    lengths = []
+
+    def fake_run(geom, length_um, magicrc, style, cancel=None):
+        lengths.append(length_um)
+        token.cancel()
+        return {"couple": 1.0, "down": 1.0, "up": 0.0, "sub": 0.0}
+
+    monkeypatch.setattr(magic_cap, "_run_magic", fake_run)
+    cfg = load_config(CONFIG)
+    g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
+    with pytest.raises(Cancelled):
+        extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp_path / "cache",
+                           "magic-test", cancel=token)
+    assert lengths == [magic_cap.LENGTHS_UM[0]]
+    # Nothing half-extracted is published.
+    assert not (tmp_path / "cache" / "magic").exists()

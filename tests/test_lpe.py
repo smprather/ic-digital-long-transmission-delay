@@ -162,3 +162,48 @@ def test_a_failed_extraction_keeps_its_log_beside_the_cache(tmp_path, monkeypatc
     log = Path(str(info.value).rsplit("log ", 1)[1])
     assert log.parent == tmp_path / "cache" / "lpe"
     assert "magic: cell not found" in log.read_text()
+
+
+def test_a_cancelled_extraction_starts_no_magic_and_publishes_nothing(tmp_path, monkeypatch):
+    from longhaul.errors import Cancelled
+    from longhaul.ngspice import CancelToken
+
+    gds = tmp_path / "cells.gds"
+    gds.write_bytes(b"not really gds")
+    rc = tmp_path / "magicrc"
+    rc.write_text("# rc\n")
+    monkeypatch.setattr(lpe.subprocess, "Popen",
+                        lambda *a, **k: pytest.fail("Magic ran a cancelled extraction"))
+    token = CancelToken()
+    token.cancel()
+    with pytest.raises(Cancelled):
+        extract_cell_lpe("sg13cmos5l_buf_4", gds, rc, tmp_path / "cache", "magic-test",
+                         PORTS, cancel=token)
+    assert not (tmp_path / "cache" / "lpe").exists()
+
+
+def test_a_cancelled_extraction_keeps_its_netlist_out_of_the_cache(tmp_path, monkeypatch):
+    from longhaul.errors import Cancelled
+    from longhaul.ngspice import CancelToken
+
+    gds = tmp_path / "cells.gds"
+    gds.write_bytes(b"not really gds")
+    rc = tmp_path / "magicrc"
+    rc.write_text("# rc\n")
+    token = CancelToken()
+
+    class CancellingMagic:
+        pid, returncode = 0, 0
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def communicate(self, timeout=None):
+            token.cancel()
+            return "magic stdout", ""
+
+    monkeypatch.setattr(lpe.subprocess, "Popen", CancellingMagic)
+    with pytest.raises(Cancelled):
+        extract_cell_lpe("sg13cmos5l_buf_4", gds, rc, tmp_path / "cache", "magic-test",
+                         PORTS, cancel=token)
+    assert not list((tmp_path / "cache" / "lpe").glob("*.spice"))

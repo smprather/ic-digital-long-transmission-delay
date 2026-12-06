@@ -1,18 +1,23 @@
 """Wire capacitance per um, extracted at runtime with Magic."""
 
+from __future__ import annotations
+
 import functools
 import hashlib
 import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from longhaul.errors import ConfigError
+from longhaul.errors import Cancelled, ConfigError, SimulationFailed
+
+if TYPE_CHECKING:  # the deck's model imports this module, so the import must be deferred
+    from longhaul.ngspice import CancelToken
 
 LENGTHS_UM = (100, 200)
 MAGIC_TIMEOUT_S = 60.0  # bounds a hung extraction
@@ -133,31 +138,28 @@ def _parse_spice(text: str) -> dict[str, float]:
     return buckets
 
 
-def _run_magic(geom: CapGeometry, length_um: int, magicrc: Path, style: str) -> dict[str, float]:
+def _run_magic(geom: CapGeometry, length_um: int, magicrc: Path, style: str,
+               cancel: CancelToken | None = None) -> dict[str, float]:
+    from longhaul.ngspice import run_tool
+
     tmp = Path(tempfile.mkdtemp(prefix="longhaul-magic-"))
     script = tmp / "ext.tcl"
     script.write_text(_script(geom, length_um, style))
     log = tmp / "magic.log"
-    # Its own session, so a timeout can kill whatever the magic wrapper started.
-    proc = subprocess.Popen(
-        ["magic", "-dnull", "-noconsole", "-rcfile", str(magicrc), str(script)],
-        cwd=tmp, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, start_new_session=True)
     try:
-        stdout, stderr = proc.communicate(timeout=MAGIC_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        stdout, stderr = proc.communicate()
-        log.write_text(f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
+        out = run_tool(
+            ["magic", "-dnull", "-noconsole", "-rcfile", str(magicrc), str(script)],
+            cwd=tmp, timeout_s=MAGIC_TIMEOUT_S, cancel=cancel, tool="magic",
+            phase="capacitance extraction", log=log)
+    except SimulationFailed as e:
+        if isinstance(e, Cancelled):
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
         raise ConfigError(f"Magic capacitance extraction timed out after {MAGIC_TIMEOUT_S:g} s; "
                           f"work directory kept at {tmp}, log {log}") from None
-    log.write_text(f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
     spice = tmp / "capt.spice"
-    if proc.returncode != 0 or not spice.exists():
-        raise ConfigError(f"Magic capacitance extraction failed (exit {proc.returncode}); "
+    if out.code != 0 or not spice.exists():
+        raise ConfigError(f"Magic capacitance extraction failed (exit {out.code}); "
                           f"work directory kept at {tmp}, log {log}")
     try:
         buckets = _parse_spice(spice.read_text())
@@ -169,12 +171,17 @@ def _run_magic(geom: CapGeometry, length_um: int, magicrc: Path, style: str) -> 
 
 
 def extract_cap_per_um(geom: CapGeometry, magicrc: Path, style: str, cache_dir: Path,
-                       magic_id: str) -> CapPerUm:
+                       magic_id: str, cancel: CancelToken | None = None) -> CapPerUm:
+    from longhaul.ngspice import raise_if_cancelled
+
     geom = _rounded(geom)
     cache_file = cache_dir / "magic" / f"{_cache_key(geom, magicrc, style, magic_id)}.json"
     if cache_file.exists():
         return CapPerUm(**json.loads(cache_file.read_text()))
-    short, long = (_run_magic(geom, n, magicrc, style) for n in LENGTHS_UM)
+    raise_if_cancelled(cancel)
+    short = _run_magic(geom, LENGTHS_UM[0], magicrc, style, cancel)
+    raise_if_cancelled(cancel)  # the second length is a separate Magic run
+    long = _run_magic(geom, LENGTHS_UM[1], magicrc, style, cancel)
     span = LENGTHS_UM[1] - LENGTHS_UM[0]
     # fF/um -> aF/um is a factor of 1000.
     values = {key: (long[key] - short[key]) / span * 1000.0 for key in short}

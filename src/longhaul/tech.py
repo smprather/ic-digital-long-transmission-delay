@@ -18,7 +18,7 @@ from longhaul.lpe import extract_cell_lpe
 from longhaul.model import (
     EndSpec, RouteInputs, WireModel, default_route, end_spec, validate_route, wire_model,
 )
-from longhaul.ngspice import ngspice_identity
+from longhaul.ngspice import CancelToken, ngspice_identity, raise_if_cancelled
 from longhaul.reduce import reduced_cell_netlist
 from longhaul.techlef import LayerStack, read_tech_lef
 
@@ -37,13 +37,17 @@ class Tech:
     cache_dir: Path
     workers: int
 
-    def cap(self, geom: CapGeometry) -> CapPerUm:
+    def cap(self, geom: CapGeometry, cancel: CancelToken | None = None) -> CapPerUm:
         return extract_cap_per_um(geom, self.cfg.magicrc, self.cfg.magic_style, self.cache_dir,
-                                  self.magic_id)
+                                  self.magic_id, cancel=cancel)
 
-    def wire(self, route: RouteInputs, end_cell: Cell | None = None) -> WireModel:
+    def wire(self, route: RouteInputs, end_cell: Cell | None = None,
+             cancel: CancelToken | None = None) -> WireModel:
+        def cap(geom: CapGeometry) -> CapPerUm:
+            return self.cap(geom, cancel=cancel)
+
         return wire_model(self.cfg, self.pvt, self.catalog, self.stack, self.rules, route,
-                          self.cap, end_cell=end_cell)
+                          cap, end_cell=end_cell)
 
     def end_spec(self, route: RouteInputs, kind: str | None = None) -> EndSpec:
         return end_spec(self.cfg, self.catalog, route, kind)
@@ -55,7 +59,8 @@ class Tech:
             cells.append(end.cell)
         return tuple(cells)
 
-    def cell_netlists(self, cells: Iterable[Cell]) -> dict[str, Path]:
+    def cell_netlists(self, cells: Iterable[Cell],
+                      cancel: CancelToken | None = None) -> dict[str, Path]:
         """The extracted, reduced netlist file each cell's `.subckt` comes from, for the deck.
 
         Each cell is extracted (and reduced) on demand and cached; the work is
@@ -66,10 +71,14 @@ class Tech:
         for name in names:
             if name not in self._netlists:
                 cell = next(c for c in cells if c.name == name)
+                raise_if_cancelled(cancel)
                 generated = extract_cell_lpe(
                     name, self.cfg.lpe_gds, self.cfg.magicrc, self.cache_dir, self.magic_id,
-                    cell.subckt_ports)
-                self._netlists[name] = reduced_cell_netlist(self.cfg, self.cache_dir, generated)
+                    cell.subckt_ports, cancel=cancel)
+                # A cancelled extraction must not start the reduction.
+                raise_if_cancelled(cancel)
+                self._netlists[name] = reduced_cell_netlist(self.cfg, self.cache_dir,
+                                                            generated, cancel=cancel)
             out[name] = self._netlists[name]
         return out
 

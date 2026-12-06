@@ -28,8 +28,8 @@ from PyQt6.QtWidgets import (
 
 from longhaul.config import Range
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
+from longhaul.gui.jobs import OPTIMIZE, Job
 from longhaul.model import RouteInputs, default_route
-from longhaul.ngspice import CancelToken
 from longhaul.optimize import (
     CandidateRow,
     OptimizeResult,
@@ -145,12 +145,13 @@ class OptimizeWorker(QThread):
 
     wave = pyqtSignal(object)
 
-    def __init__(self, search_fn, tech, problem: Problem):
+    def __init__(self, search_fn, tech, problem: Problem, job: Job):
         super().__init__()
         self.search_fn = search_fn
         self.tech = tech
         self.problem = problem
-        self.token = CancelToken()
+        self.job = job
+        self.token = job.token
         self.refs: dict[str, float] = {}
         self.result: OptimizeResult | None = None
         self.error: str | None = None
@@ -477,6 +478,10 @@ class OptimizeTab(QWidget):
     def running(self) -> bool:
         return self._worker is not None
 
+    @property
+    def worker(self) -> OptimizeWorker | None:
+        return self._worker
+
     def run(self) -> None:
         if self.running:
             return
@@ -486,6 +491,12 @@ class OptimizeTab(QWidget):
         except (PlanError, RouteError) as exc:
             self.status_label.setText(f"error: {exc}")
             return
+        job = self.main.jobs.acquire(OPTIMIZE)
+        if job is None:
+            active = self.main.jobs.active
+            self.status_label.setText(
+                f"busy: {active.mode} is running" if active is not None else "closing")
+            return
         self.rows = []
         self.result = None
         self._refs = {}
@@ -493,21 +504,25 @@ class OptimizeTab(QWidget):
         self.results.setRowCount(0)
         self.apply_button.setEnabled(False)
         self.summary_label.setText("running...")
-        worker = OptimizeWorker(self.search_fn, self.tech, problem)
+        worker = OptimizeWorker(self.search_fn, self.tech, problem, job)
+        job.worker = worker
         worker.wave.connect(self._on_wave)
         worker.finished.connect(self._on_finished)
         self._worker = worker
         self.run_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.status_label.setText("running: wave 0")
-        self.main.pause_auto_solve("optimize running")
         worker.start()
 
     def cancel(self) -> None:
-        if self._worker is not None:
-            self._worker.token.cancel()
+        worker = self._worker
+        if worker is not None:
+            self.main.jobs.cancel(worker.job.id)
 
     def _on_wave(self, rows: list[CandidateRow]) -> None:
+        worker = self.sender()
+        if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
+            return  # a late wave from a finished run
         self.rows.extend(rows)
         self._refs = self._worker.refs if self._worker is not None else {}
         self._fill_table()
@@ -516,12 +531,14 @@ class OptimizeTab(QWidget):
         self.status_label.setText(
             f"running: wave {wave} · {len(self.rows)} candidates · "
             f"{sum(r.simulated for r in self.rows)} new probes")
+        self.main.jobs.report(worker.job.id, f"wave {wave} · {len(self.rows)} candidates")
 
     def _on_finished(self) -> None:
-        worker = self._worker
-        if worker is None:
-            return
+        worker = self.sender()
+        if worker is not self._worker:
+            return  # a late finish from a run this tab has already left behind
         worker.wait()
+        self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
         self._worker = None
         if worker.error is not None:
             self.status_label.setText(f"error: {worker.error}")
@@ -533,16 +550,20 @@ class OptimizeTab(QWidget):
                 self._draw()
         self.run_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
-        self.main.resume_auto_solve()
 
     def _show_summary(self) -> None:
         result = self.result
         if result is None:
             return
-        self.status_label.setText(
-            f"{result.stopped} · {len(result.rows)} candidates · "
-            f"{result.simulated} new probes · {result.cached} cached · "
-            f"{result.waves} waves")
+        if result.stopped == "cancelled":
+            self.status_label.setText(
+                f"cancelled: {len(result.rows)} candidates kept · "
+                f"{result.simulated} new probes · {result.cached} cached")
+        else:
+            self.status_label.setText(
+                f"{result.stopped} · {len(result.rows)} candidates · "
+                f"{result.simulated} new probes · {result.cached} cached · "
+                f"{result.waves} waves")
         best = result.best
         if best is None:
             self.summary_label.setText("no feasible design in the searched space")

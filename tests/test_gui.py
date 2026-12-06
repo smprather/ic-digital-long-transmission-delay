@@ -3,22 +3,24 @@
 import dataclasses
 import math
 import threading
+import time
 from types import SimpleNamespace
 
 import json
 
 import pytest
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QLineEdit
 
-from helpers import canned, fake_solve, keep_alive
+from helpers import canned, fake_solve, fake_tech, keep_alive
 from longhaul.config import Range
 from longhaul.errors import ConfigError
 from longhaul.grid import value_at
 from longhaul.gui.main_window import MainWindow
 from longhaul.gui.widgets import MIN_DRAWN_TICK_PX, ChoiceSlider, FloatSlider, label_stride
 from longhaul.model import tran_bounds_ns
+from longhaul.optimize import OptimizeResult
 from longhaul.solve import solve
 
 
@@ -921,3 +923,68 @@ def test_a_short_window_keeps_the_results_readable(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     assert w.tabs.minimumHeight() == PANEL_MIN_HEIGHT
+
+
+# --- Task 2: one active job, cancelled from preparation through shutdown -------
+
+
+def blocking_search(started: threading.Event, release: threading.Event):
+    """An optimizer that only returns once cancelled, and then takes its time."""
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        started.set()
+        while not (cancel is not None and cancel.cancelled):
+            time.sleep(0.01)
+        release.wait(5)
+        return OptimizeResult(rows=[], best=None, refs={}, waves=0, simulated=0,
+                              cached=0, stopped="cancelled")
+    return search
+
+
+def test_closing_cancels_an_active_optimizer(qtbot, pdk, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   optimize_search_fn=blocking_search(started, release))
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    w.optimize_tab.run_button.click()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    worker = w.optimize_tab._worker
+    assert worker is not None
+    # A UI heartbeat must keep firing while the cancelled worker unwinds.
+    beats = []
+    heartbeat = QTimer()
+    heartbeat.setInterval(10)
+    heartbeat.timeout.connect(lambda: beats.append(1))
+    heartbeat.start()
+    threading.Timer(0.3, release.set).start()
+    w.close()
+    heartbeat.stop()
+    assert worker.token.cancelled, "closing did not cancel the active optimizer"
+    assert worker.isFinished(), "the close completed before the worker exited"
+    assert beats, "the window stopped processing UI events while cleanup was pending"
+    assert not w.jobs.busy
+    assert "optimize" not in w.activity_text
+
+
+def test_the_activity_and_cancel_live_outside_the_tabs(qtbot, pdk, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   optimize_search_fn=blocking_search(started, release))
+    qtbot.addWidget(keep_alive(w))
+    assert not w.cancel_button.isEnabled()
+    w.main_tabs.setCurrentIndex(2)
+    w.optimize_tab.run_button.click()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    w.main_tabs.setCurrentIndex(0)  # the activity bar stays visible on another tab
+    assert "optimize" in w.activity_text
+    assert w.cancel_button.isEnabled()
+    # The controls sit outside the tab stack, so every tab sees them.
+    assert not w.main_tabs.isAncestorOf(w.cancel_button)
+    assert not w.main_tabs.isAncestorOf(w.activity_label)
+    w.cancel_button.click()
+    release.set()
+    qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
+    assert "optimize" not in w.activity_text
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+    assert not w.cancel_button.isEnabled()

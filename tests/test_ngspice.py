@@ -285,6 +285,46 @@ def test_cancelled_before_start(tmp_path):
         run_deck(_deck(1e-9), tmp_path, token)
 
 
+def test_a_deck_timeout_kills_and_reaps_the_group(tmp_path, monkeypatch):
+    # A wrapper that does not exec: the deadline must take its child with it, and
+    # both must be reaped rather than left behind.
+    _fake_ngspice(tmp_path, monkeypatch, "sleep 30 &\necho $! > child.pid\nwait\n")
+    monkeypatch.setattr(ngspice, "DECK_TIMEOUT_S", 0.5)
+    work = tmp_path / "w"
+    work.mkdir()
+    start = time.monotonic()
+    with pytest.raises(SimulationFailed, match=r"timed out after 0\.5 s") as e:
+        run_deck(_deck(1e-9), work, None)
+    assert time.monotonic() - start < 5
+    assert not isinstance(e.value, Cancelled)
+    # The message names the tool, the phase and the log.
+    assert "ngspice" in str(e.value) and "rise deck" in str(e.value)
+    assert work / "rise.log" in e.value.log_paths
+    child = int((work / "child.pid").read_text())
+    try:
+        deadline = time.monotonic() + 3
+        while _alive(child) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _alive(child), "the timed-out deck left a live child behind"
+    finally:
+        try:
+            os.kill(child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def test_a_cancel_kills_a_deck_before_its_timeout(tmp_path, monkeypatch):
+    _fake_ngspice(tmp_path, monkeypatch, "exec sleep 30\n")
+    monkeypatch.setattr(ngspice, "DECK_TIMEOUT_S", 30.0)
+    work = tmp_path / "w"
+    work.mkdir()
+    token = CancelToken()
+    import threading
+    threading.Timer(0.3, token.cancel).start()
+    with pytest.raises(Cancelled):
+        run_deck(_deck(1e-9), work, token)
+
+
 @pytest.mark.slow
 def test_identity_has_version_and_hash():
     text = ngspice_identity()

@@ -13,7 +13,7 @@ from longhaul.logging_setup import logger
 from longhaul.model import (
     RouteFacts, RouteInputs, end_spec, route_facts, validate_route,
 )
-from longhaul.ngspice import CancelToken
+from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.probe import ProbeResult, simulate
 from longhaul.tech import Tech
 
@@ -188,11 +188,6 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     machine's workers. The optimizer runs many candidates at once and passes 1,
     so its width goes to the candidate wave instead."""
     validate_route(tech.cfg, tech.catalog, tech.stack, route)
-    # Warm the Magic cache once; otherwise every first-batch probe misses and extracts at once.
-    wire = tech.wire(route, end_cell=None)
-    # Likewise extract the cells once; a cold batch would otherwise extract the same
-    # cell in every worker at once.
-    tech.cell_netlists(tech.cells_for(route, end_spec(tech.cfg, tech.catalog, route)))
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
     max_stages = tech.cfg.max_stages
@@ -201,12 +196,29 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     log = logger("solve")
     log.debug("route %s/%s %s L=%g, limit %g ns, batch %d", route.vth, route.family,
               route.layer, route.length_um, max_tran_ns, batch)
+    # A Tech stand-in that predates the keyword still works when nothing can be cancelled.
+    cancellable = {"cancel": cancel} if cancel is not None else {}
 
     done: dict[int, ProbeResult] = {}
     status = "cannot_meet"
     error: str | None = None
     error_logs: tuple[str, ...] = ()
     chosen: ProbeResult | None = None
+    wire = None
+    try:
+        # Warm the Magic cache once; otherwise every first-batch probe misses and extracts
+        # at once.
+        raise_if_cancelled(cancel)
+        say("preparing: wire capacitance extraction")
+        wire = tech.wire(route, end_cell=None, **cancellable)
+        # Likewise extract the cells once; a cold batch would otherwise extract the same
+        # cell in every worker at once.
+        raise_if_cancelled(cancel)
+        say("preparing: cell extraction and reduction")
+        tech.cell_netlists(tech.cells_for(route, end_spec(tech.cfg, tech.catalog, route)),
+                           **cancellable)
+    except Cancelled:
+        pass  # the token is set, so the scan below stops before its first probe
 
     first = 1
     while first <= max_stages:

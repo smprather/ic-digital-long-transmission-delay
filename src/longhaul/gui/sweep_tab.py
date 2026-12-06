@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
 
 from longhaul import outputs
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
-from longhaul.ngspice import CancelToken
+from longhaul.gui.jobs import SWEEP, Job
 from longhaul.sweep import (
     PointResult,
     SweepPlan,
@@ -77,9 +77,11 @@ class SweepWorker(QThread):
 
     point = pyqtSignal(object)
 
-    def __init__(self, solve_fn, tech, plan: SweepPlan, directory: Path) -> None:
+    def __init__(self, solve_fn, tech, plan: SweepPlan, directory: Path,
+                 job: Job) -> None:
         super().__init__()
-        self.token = CancelToken()
+        self.job = job
+        self.token = job.token
         self.error: str | None = None
         self.directory = directory
         self._solve_fn, self._tech, self._plan = solve_fn, tech, plan
@@ -541,11 +543,17 @@ class SweepTab(QWidget):
         except OSError as exc:
             self.status_label.setText(f"error: {exc}")
             return
+        job = self.main.jobs.acquire(SWEEP)
+        if job is None:
+            active = self.main.jobs.active
+            self.status_label.setText(
+                f"busy: {active.mode} is running" if active is not None else "closing")
+            return
         self._run_plan, self._total, self.points = plan, plan.point_count, []
         self._build_plots(plan.spec.outputs)
         self._redraw()
-        self.main.pause_auto_solve()
-        worker = SweepWorker(self.solve_fn, self.tech, plan, directory)
+        worker = SweepWorker(self.solve_fn, self.tech, plan, directory, job)
+        job.worker = worker
         worker.point.connect(self._on_point)
         worker.finished.connect(self._on_finished)
         self._worker = worker
@@ -556,8 +564,9 @@ class SweepTab(QWidget):
         worker.start()
 
     def cancel(self) -> None:
-        if self._worker is not None:
-            self._worker.token.cancel()
+        worker = self._worker
+        if worker is not None:
+            self.main.jobs.cancel(worker.job.id)
 
     def _finished_count(self) -> int:
         return sum(p.status != "cancelled" for p in self.points)
@@ -565,22 +574,27 @@ class SweepTab(QWidget):
     def _set_running_status(self) -> None:
         self.status_label.setText(
             f"running: {self._finished_count()} of {self._total} points")
+        worker = self._worker
+        if worker is not None:
+            self.main.jobs.report(worker.job.id,
+                                  f"{self._finished_count()} of {self._total} points")
 
     def _on_point(self, result: PointResult) -> None:
+        worker = self.sender()
+        if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
+            return  # a late point from a finished run
         self.points.append(result)
         self._set_running_status()
         if not self._redraw_timer.isActive():
             self._redraw_timer.start()
 
     def _on_finished(self) -> None:
-        worker = self._worker
-        if worker is None:
-            return
+        worker = self.sender()
+        if worker is not self._worker:
+            return  # a late finish from a run this tab has already left behind
         worker.wait()
-        try:
-            self._end_run(worker)
-        finally:
-            self.main.resume_auto_solve()
+        self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
+        self._end_run(worker)
 
     def _end_run(self, worker: SweepWorker) -> None:
         self._worker = None
@@ -608,12 +622,10 @@ class SweepTab(QWidget):
             return
         worker.finished.disconnect(self._on_finished)
         worker.point.disconnect(self._on_point)  # points still queued must not land
-        worker.token.cancel()
+        self.main.jobs.cancel(worker.job.id)
         worker.wait()
-        try:
-            self._end_run(worker)
-        finally:
-            self.main.resume_auto_solve()
+        self.main.jobs.release(worker.job.id)
+        self._end_run(worker)
 
     # -- plots --------------------------------------------------------------------
 

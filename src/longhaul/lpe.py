@@ -11,15 +11,15 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import tempfile
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-from longhaul.errors import ConfigError
+from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.magic_cap import _tech_digest
+from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
 
 # Bumped whenever the generated Tcl changes, so cached netlists cannot outlive
 # the flow that made them.
@@ -114,7 +114,8 @@ def _script(gds: Path, cell: str, out: Path) -> str:
     ]) + "\n"
 
 
-def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float, log: Path) -> str:
+def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float, log: Path,
+               cancel: CancelToken | None = None) -> str:
     """Run the LPE flow, returning the raw netlist text.
 
     Magic's output goes to `log`, next to the cached netlist, so the log an
@@ -126,27 +127,20 @@ def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float, log: Path)
         out = work / f"{cell}.spice"
         script = work / "lpe.tcl"
         script.write_text(_script(gds, cell, out))
-        # Its own session, so a timeout can kill whatever the magic wrapper started.
-        proc = subprocess.Popen(
-            ["magic", "-dnull", "-noconsole", "-rcfile", str(magicrc), str(script)],
-            cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
-            stdout, stderr = proc.communicate(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            stdout, stderr = proc.communicate()
-            log.write_text(f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
+            run = run_tool(
+                ["magic", "-dnull", "-noconsole", "-rcfile", str(magicrc), str(script)],
+                cwd=work, timeout_s=timeout_s, cancel=cancel, tool="magic",
+                phase=f"LPE extraction of {cell}", log=log)
+        except SimulationFailed as e:
+            if isinstance(e, Cancelled):
+                raise
             raise ConfigError(
                 f"LPE extraction of {cell} timed out after {timeout_s:g} s; "
                 f"log {log}") from None
-        log.write_text(f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
-        if proc.returncode != 0 or not out.exists():
+        if run.code != 0 or not out.exists():
             raise ConfigError(
-                f"LPE extraction of {cell} failed (exit {proc.returncode}); log {log}")
+                f"LPE extraction of {cell} failed (exit {run.code}); log {log}")
         return out.read_text()
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -175,7 +169,8 @@ def _read_cached(netlist: Path, sidecar: Path) -> str | None:
 
 def extract_cell_lpe(cell: str, gds: Path, magicrc: Path, cache_dir: Path, magic_id: str,
                      ports: Sequence[str],
-                     timeout_s: float = LPE_TIMEOUT_S) -> Path:
+                     timeout_s: float = LPE_TIMEOUT_S,
+                     cancel: CancelToken | None = None) -> Path:
     """Extract `cell` to `cache_dir/lpe/<key>.spice`, with ports reordered.
 
     A cache hit returns at once. Everything that changes the netlist is in the
@@ -191,8 +186,10 @@ def extract_cell_lpe(cell: str, gds: Path, magicrc: Path, cache_dir: Path, magic
     if cached is not None:
         return netlist
 
+    raise_if_cancelled(cancel)
     raw = _run_magic(gds, cell, Path(magicrc).expanduser(), timeout_s,
-                     cache_dir / "lpe" / f"{key}.log")
+                     cache_dir / "lpe" / f"{key}.log", cancel)
+    raise_if_cancelled(cancel)  # a cancelled extraction publishes nothing
     text = reorder_subckt_ports(raw, cell, ports)
     resistors, capacitors, devices = count_elements(text)
     _atomic_write(netlist, text)

@@ -14,7 +14,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from longhaul.errors import ConfigError, SimulationFailed
+from longhaul.errors import Cancelled, ConfigError, SimulationFailed
+from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
 
 REDUCE_TIMEOUT_S = 120.0
 _BUILD_COMMAND = ("cargo build --release --manifest-path "
@@ -60,13 +61,14 @@ def _argv(binary: Path, algorithm: str, settings: ReduceSettings, src: Path,
     return argv
 
 
-def _describe(proc: subprocess.CompletedProcess) -> str:
-    lines = (proc.stderr or proc.stdout or "").strip().splitlines()
+def _describe(run) -> str:
+    lines = (run.stderr or run.stdout or "").strip().splitlines()
     return f": {lines[-1]}" if lines else ""
 
 
 def reduce_netlist(binary: Path, algorithm: str, settings: ReduceSettings, src: Path,
-                   dst: Path, timeout_s: float = REDUCE_TIMEOUT_S) -> Path:
+                   dst: Path, timeout_s: float = REDUCE_TIMEOUT_S,
+                   cancel: CancelToken | None = None) -> Path:
     """Reduce `src` into `dst` with `algorithm`. Raises rather than half-writing."""
     binary, src, dst = Path(binary), Path(src), Path(dst)
     if not (binary.is_file() and os.access(binary, os.X_OK)):
@@ -76,15 +78,18 @@ def reduce_netlist(binary: Path, algorithm: str, settings: ReduceSettings, src: 
     if not src.is_file():
         raise ConfigError(f"cannot reduce a missing netlist: {src}")
     dst.parent.mkdir(parents=True, exist_ok=True)
+    raise_if_cancelled(cancel)
     try:
-        proc = subprocess.run(_argv(binary, algorithm, settings, src, dst),
-                              capture_output=True, text=True, timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+        run = run_tool(_argv(binary, algorithm, settings, src, dst), timeout_s=timeout_s,
+                       cancel=cancel, tool=binary.name, phase=f"reducing {src.name}")
+    except SimulationFailed as e:
+        if isinstance(e, Cancelled):
+            raise
         raise SimulationFailed(
-            f"reducing {src.name} timed out after {timeout_s:g} s") from None
-    if proc.returncode != 0 or not dst.is_file():
+            f"{binary.name} timed out reducing {src.name} after {timeout_s:g} s") from None
+    if run.code != 0 or not dst.is_file():
         raise SimulationFailed(
-            f"reducing {src.name} failed (exit {proc.returncode}){_describe(proc)}")
+            f"reducing {src.name} failed (exit {run.code}){_describe(run)}")
     return dst
 
 
@@ -92,7 +97,8 @@ def _read_cached(path: Path) -> Path | None:
     return path if path.is_file() else None
 
 
-def reduced_cell_netlist(cfg, cache_dir: Path, src: Path) -> Path:
+def reduced_cell_netlist(cfg, cache_dir: Path, src: Path,
+                         cancel: CancelToken | None = None) -> Path:
     """The reduced form of `src`, cached under `cache_dir/lpe_reduced/`.
 
     `algorithm == "none"` returns the source untouched and never looks at the
@@ -111,12 +117,14 @@ def reduced_cell_netlist(cfg, cache_dir: Path, src: Path) -> Path:
     if cached is not None:
         return cached
 
+    raise_if_cancelled(cancel)
     final.parent.mkdir(parents=True, exist_ok=True)
     fd, staging_name = tempfile.mkstemp(dir=final.parent, suffix=".tmp")
     os.close(fd)
     staging = Path(staging_name)
     try:
-        reduce_netlist(binary, algorithm, settings, Path(src), staging)
+        reduce_netlist(binary, algorithm, settings, Path(src), staging, cancel=cancel)
+        raise_if_cancelled(cancel)  # nothing half-reduced is ever published
         os.replace(staging, final)
     except BaseException:
         staging.unlink(missing_ok=True)

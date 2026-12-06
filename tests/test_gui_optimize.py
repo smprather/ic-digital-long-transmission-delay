@@ -1,10 +1,12 @@
 """The Optimize tab: knobs, weights, the run and Apply best."""
 
+import threading
 from dataclasses import replace
 
 import pytest
-from helpers import fake_tech, keep_alive
+from helpers import canned_result, fake_tech, keep_alive
 from test_gui import make_fake
+from test_gui_sweep import configure
 
 from longhaul.gui.main_window import MainWindow
 from longhaul.optimize import CandidateRow, OptimizeResult
@@ -196,3 +198,88 @@ def test_apply_uses_the_row_after_sorting(win, qtbot):
     slowest = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
     tab._apply_row(0, 0)
     assert win.route().layer == slowest.route.layer
+
+
+# --- Task 2: one active job shared by every mode -------------------------------
+
+
+def test_optimize_and_sweep_share_one_active_job(qtbot, pdk, tmp_path):
+    started, release = threading.Event(), threading.Event()
+    sweep_started, sweep_release = threading.Event(), threading.Event()
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        started.set()
+        release.wait(5)
+        return OptimizeResult(rows=[], best=None, refs={}, waves=0, simulated=0,
+                              cached=0, stopped="converged")
+
+    def sweep_solve(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        sweep_started.set()
+        sweep_release.wait(5)
+        return canned_result(route, max_tran_ns)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   sweep_solve_fn=sweep_solve, optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    w.optimize_tab.run_button.click()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+
+    # A second job cannot start while the optimizer owns the slot.
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    assert not w.sweep_tab.running, "a sweep started while the optimizer was active"
+    assert not sweep_started.is_set()
+    # The optimizer's job still owns the busy state and the activity line.
+    job_id = w.jobs.active_id
+    assert job_id is not None and w.jobs.active.mode == "optimize"
+    assert "optimize" in w.activity_text
+
+    release.set()
+    qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
+    assert w.jobs.active is None or w.jobs.active.mode != "optimize"
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+    # With the slot free the same sweep starts, and then owns it.
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(sweep_started.is_set, timeout=5000)
+    assert w.jobs.active is not None and w.jobs.active.mode == "sweep"
+    w.optimize_tab.run_button.click()
+    assert not w.optimize_tab.running
+    sweep_release.set()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+
+
+def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path):
+    started, release = threading.Event(), threading.Event()
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(base), a_row(replace(base, layer="Metal3"), delay=1.5e-9)]
+        if on_wave is not None:
+            on_wave(rows)
+        started.set()
+        while not (cancel is not None and cancel.cancelled):
+            threading.Event().wait(0.01)
+        release.wait(5)
+        return OptimizeResult(rows=rows, best=rows[1], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="cancelled")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.run_button.click()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
+    tab.cancel_button.click()
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    # Cancel is its own outcome, and the rows that finished stay on screen.
+    assert tab.status_label.text().startswith("cancelled:")
+    assert "2 candidates kept" in tab.status_label.text()
+    assert len(tab.rows) == 2 and tab.results.rowCount() == 2

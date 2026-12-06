@@ -2,6 +2,7 @@
 
 import os
 import stat
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -106,6 +107,22 @@ def test_reducer_id_is_the_binary_hash(tmp_path):
     assert reducer_id(a) == reducer_id(a)
     a.write_bytes(b"two")
     assert reducer_id(a) != "9a6cd7ae79f5a1e0d45c1b0c8f2c6c4ae5c5d8b8b9e6d7e5f4c3b2a1908f7e6d"
+
+
+def test_a_cancelled_reduction_leaves_no_staging_behind(tmp_path):
+    from longhaul.errors import Cancelled
+    from longhaul.ngspice import CancelToken
+
+    src = tmp_path / "in.spice"
+    src.write_text("* x\n")
+    binary = script_binary(tmp_path / "reduce", "sleep 30")
+    cfg = replace(load_config(CONFIG), reduce_algorithm="lump",
+                  reduce_binary=str(binary))
+    token = CancelToken()
+    threading.Timer(0.2, token.cancel).start()
+    with pytest.raises(Cancelled):
+        reduced_cell_netlist(cfg, tmp_path, src, cancel=token)
+    assert list((tmp_path / "lpe_reduced").glob("*")) == []
 
 
 @pytest.mark.slow
