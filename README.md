@@ -25,6 +25,8 @@ It ships as a **GUI**, a scriptable **CLI**, a **sweep** tool that solves a grid
 of routes and plots the results, and an **optimizer** that simulates candidate
 designs in batches to find the best layer, width and driver for a route.
 
+![The Solve tab: a met result for a 5 mm route](docs/images/solve-results.png)
+
 ## Contents
 
 - [What it answers](#what-it-answers)
@@ -320,7 +322,13 @@ end-load switch. Its results area has three tabs:
 **Copy results** puts the panel's text rendering and the full result JSON on the
 clipboard, in that order.
 
+| Stage transitions | End-of-line waveform |
+|---|---|
+| ![One bar per stage, the worse of its edges, against the limit](docs/images/stage-transitions.png) | ![Both edges against time, with the delay markers](docs/images/waveform.png) |
+
 The **Sweep** tab runs the same sweeps as `longhaul sweep`:
+
+![A finished sweep: length against delay, one curve per drive](docs/images/sweep-tab.png)
 
 - Pick the x axis and up to three group-by parameters, each with values or a
   range. The fixed-values table holds every parameter the sweep does not vary;
@@ -524,6 +532,8 @@ problem file or a refused replay, 130 on Ctrl-C.
 ### The Optimize tab
 
 The GUI's third tab does the same search:
+
+![The Optimize tab after a search: Pareto rows in bold, best ringed in the plot](docs/images/optimize-tab.png)
 
 - a knob table with a **free** box per parameter; a locked row takes the Solve
   tab's value, and **Copy from main tab** fills every locked row;

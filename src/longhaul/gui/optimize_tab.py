@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -47,9 +48,8 @@ from longhaul.optimize_spec import (
     load_problem,
 )
 
-LEFT_WIDTH = 440
-KNOB_HEIGHT = 320
-PLOT_HEIGHT = 240
+LEFT_WIDTH = 470
+PLOT_HEIGHT = 300
 ACCENT = "#257de0"
 GREY = "#9aa4b2"
 
@@ -204,7 +204,8 @@ class OptimizeTab(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.setFixedHeight(KNOB_HEIGHT)
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.table.resizeColumnsToContents()
         self._rows = {name: i for i, name in enumerate(KNOBS)}
         for r, name in enumerate(KNOBS):
             label = QTableWidgetItem(name)
@@ -218,6 +219,9 @@ class OptimizeTab(QWidget):
             self.table.setItem(r, 1, free)
             self.table.setItem(r, 2, QTableWidgetItem(""))
         self.table.itemChanged.connect(self._on_item_changed)
+        self.table.setFixedHeight(
+            header.sizeHint().height()
+            + sum(self.table.rowHeight(r) for r in range(len(KNOBS))) + 8)
         knob_box = QGroupBox("Knobs (free = search; value = lock)")
         knob_layout = QVBoxLayout(knob_box)
         knob_layout.addWidget(self.table)
@@ -308,14 +312,16 @@ class OptimizeTab(QWidget):
         self.results.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.ResizeToContents)
         self.results.cellDoubleClicked.connect(self._apply_row)
-        self.figure = Figure(figsize=(6, 2.4), tight_layout=True)
+        self.figure = Figure(figsize=(8, 3.0), tight_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumHeight(PLOT_HEIGHT)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                  QSizePolicy.Policy.Expanding)
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.addWidget(self.summary_label)
-        right_layout.addWidget(self.results, 1)
-        right_layout.addWidget(self.canvas)
+        right_layout.addWidget(self.results, 3)
+        right_layout.addWidget(self.canvas, 2)
 
         column = QHBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
@@ -502,6 +508,7 @@ class OptimizeTab(QWidget):
             self._refs = worker.result.refs if worker.result is not None else self._refs
             if self.result is not None:
                 self._show_summary()
+                self._draw()
         self.run_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
         self.main.resume_auto_solve()
@@ -587,9 +594,17 @@ class OptimizeTab(QWidget):
         else:
             ax.text(0.5, 0.5, "no feasible candidate yet", ha="center", va="center",
                     transform=ax.transAxes, color="#666666")
-        ax.set_xlabel("worst delay (ps)", fontsize=8)
-        ax.set_ylabel("energy per cycle (fJ)", fontsize=8)
-        ax.tick_params(labelsize=7)
+        ax.set_xlabel("worst delay (ps)", fontsize=9)
+        ax.set_ylabel("energy per cycle (fJ)", fontsize=9)
+        ax.tick_params(labelsize=8)
+        # A tight cluster of near-optimal designs is the point; leave the axes
+        # to scale themselves, and mark the best design.
+        best = self.result.best if self.result is not None else None
+        if best is not None and best.delay_worst_s is not None \
+                and best.energy_cycle_j is not None:
+            ax.scatter([best.delay_worst_s * 1e12], [best.energy_cycle_j * 1e12],
+                       s=90, facecolors="none", edgecolors=ACCENT, linewidths=1.6,
+                       zorder=4, label="best")
         ax.grid(alpha=0.25)
         self.canvas.draw_idle()
 

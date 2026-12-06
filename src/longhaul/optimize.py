@@ -359,9 +359,9 @@ class _Run:
     progress: Callable[[str], None] | None
     solve_fn: Callable
     on_wave: Callable[[list[CandidateRow]], None] | None
+    refs: dict[str, float] = field(default_factory=dict)
     evaluated: dict[RouteInputs, CandidateRow] = field(default_factory=dict)
     rows: list[CandidateRow] = field(default_factory=list)
-    refs: dict[str, float] = field(default_factory=dict)
     wave: int = 0
     simulated: int = 0
     cached: int = 0
@@ -483,7 +483,8 @@ def search(schedule: Schedule, problem: Problem, *,
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     base_rows = run.wave_run([base], "reference")
     base_row = base_rows[0] if base_rows else None
-    run.refs.clear()
+    # `run.refs` is the caller's dict when one is given, so an observer holding it
+    # sees the normalisers appear as the reference is solved.
     run.refs.update(references(problem, base_row))
 
     seeds = run.wave_run(seed_routes(problem, tech, base), "seed")

@@ -125,3 +125,11 @@ def test_everything_locked_still_solves_the_base(pdk, tmp_path):
         found = search(schedule, p, solve_fn=landscape(tech))
     assert found.best is not None and found.best.route == (
         p.base_route(tech.cfg, tech.catalog, tech.stack))
+
+
+def test_the_callers_refs_are_filled_so_observers_can_score(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    seen = {}
+    with Schedule(tech, jobs=2) as schedule:
+        search(schedule, problem(), solve_fn=landscape(tech), refs=seen)
+    assert seen.get("delay", 0.0) > 0.0
