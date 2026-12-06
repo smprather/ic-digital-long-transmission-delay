@@ -47,7 +47,7 @@ designs in batches to find the best layer, width and driver for a route.
 - **Repeater count.** The smallest `N` whose worst stage transition is within
   `max_tran_ns`, on a route of a given length, layer, width, spacing and
   driver.
-- **Timing.** Worst delay, rise and fall delay, per-stage delays and
+- **Timing.** Delay, rise and fall delay, per-stage delays and
   transitions, the worst stage, and the Elmore estimate for comparison.
 - **Cost.** Energy per cycle, energy vs. the ideal `C·V²`, leakage, cell area,
   area per mm.
@@ -102,7 +102,7 @@ status: met
 timing:
   Rise delay: 4.86 ns
   Fall delay: 4.05 ns
-  Worst delay: 4.86 ns
+  Delay: 4.86 ns
   Delay per length: 1.62 ps/um
   Signal velocity: 0.617 mm/ns
   Worst transition: 441 ps
@@ -209,7 +209,7 @@ deck includes it:
   takes 44 R and 23 C to 0 R and 10 C.
 
 The [netlist sensitivity study](docs/superpowers/reports/2026-12-05-netlist-sensitivity.md)
-found `lump` within about 1.5% of the unreduced extraction on worst delay, with
+found `lump` within about 1.5% of the unreduced extraction on delay, with
 the same stage count, and about 1.8× faster.
 
 ### Energy

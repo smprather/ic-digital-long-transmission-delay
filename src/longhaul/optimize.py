@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, fields, replace
 
 from longhaul import outputs
 from longhaul.errors import Cancelled, ConfigError, RouteError, SimulationFailed
+from longhaul.logging_setup import logger
 from longhaul.model import RouteInputs, validate_route
 from longhaul.ngspice import CancelToken
 from longhaul.optimize_spec import (
@@ -83,14 +84,19 @@ class Schedule:
     def submit(self, fn, *args, **kwargs):
         return self._pool.submit(fn, *args, **kwargs)
 
-    def shutdown(self) -> None:
-        self._pool.shutdown(wait=True)
+    def shutdown(self, wait: bool = True) -> None:
+        self._pool.shutdown(wait=wait)
+
+    def abort(self) -> None:
+        """Drop the pool without waiting: used when a run is interrupted, so Ctrl-C
+        returns at once instead of blocking on queued probes."""
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc) -> None:
-        self.shutdown()
+        self.shutdown(wait=not any(isinstance(e, KeyboardInterrupt) for e in exc if e))
 
 
 def _derive(result: SolveResult, name: str) -> float | None:
@@ -158,6 +164,10 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
         except RouteError as e:
             rows.append(_skipped(route, str(e), wave, limit))
             continue
+        logger("optimize").debug(
+            "submit %s/%s %s L=%g w=%g s=%g @ %g ns (wave %d)", route.vth, route.family,
+            route.layer, route.length_um, route.width_factor, route.spacing_factor,
+            limit, wave)
         pending.append((route, limit,
                         schedule.submit(solve_fn, tech, route, limit,
                                         cancel=cancel, batch=1)))
@@ -472,8 +482,10 @@ class _Run:
                           f"N={best.n_stages} {best.route.layer} "
                           f"{best.route.family}_{best.route.drive} "
                           f"w={best.route.width_factor:g}")
-            self.progress(f"wave {self.wave} ({label}): {len(rows)} candidates, "
-                          f"{simulated} new probes, {cached} cached{suffix}")
+            message = (f"wave {self.wave} ({label}): {len(rows)} candidates, "
+                       f"{simulated} new probes, {cached} cached{suffix}")
+            logger("optimize").info("%s", message)
+            self.progress(message)
         return rows
 
     def improves(self, candidate: CandidateRow, incumbent: CandidateRow | None) -> bool:
@@ -560,7 +572,11 @@ def search(schedule: Schedule, problem: Problem, *,
     # sees the normalisers appear as the reference is solved.
     run.refs.update(references(problem, base_row))
 
-    seeds = run.wave_run(seed_candidates(problem, tech, base), "seed")
+    seed = seed_candidates(problem, tech, base)
+    logger("optimize").info(
+        "search: %d free knob(s), %d seed candidates, budget %d new probes, %d in flight",
+        len(problem.free_knobs), len(seed), problem.budget_sims, schedule.jobs)
+    seeds = run.wave_run(seed, "seed")
     # A base that cannot meet (or lacks a weighted metric) leaves refs incomplete;
     # normalise on the best row that carries the missing ones.
     for metric in METRICS:

@@ -166,7 +166,7 @@ def _plot(path: Path, points: list[dict]) -> None:
     else:
         ax.text(0.5, 0.5, "no feasible pair of delay and energy",
                 ha="center", va="center", transform=ax.transAxes)
-    ax.set_xlabel("worst delay (ps)")
+    ax.set_xlabel("delay (ps)")
     ax.set_ylabel("energy per cycle (fJ)")
     ax.set_title("Optimizer candidates")
     ax.grid(alpha=0.25)
@@ -195,6 +195,6 @@ def write_html(path: Path, rows, problem: Problem, refs: dict[str, float],
                   f"N={p['n_stages']} obj={p['objective']:.4g}"
                   for p in subset],
             hoverinfo="text+x+y"))
-    fig.update_layout(title=title, xaxis_title="worst delay (ps)",
+    fig.update_layout(title=title, xaxis_title="delay (ps)",
                       yaxis_title="energy per cycle (fJ)", template="plotly_white")
     fig.write_html(path, include_plotlyjs="cdn")

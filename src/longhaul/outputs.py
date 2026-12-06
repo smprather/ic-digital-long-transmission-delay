@@ -143,10 +143,11 @@ def _probe_field(name: str) -> Callable[["SolveResult"], Any]:
 
 
 REGISTRY: tuple[Output, ...] = (
-    # Timing
+    # Timing. Delay leads: it is the number the tool exists to answer, and the panel
+    # and the CLI summary both follow this order.
+    Output("delay_worst_s", "Delay", "s", "timing", _delay_worst),
     Output("delay_rise_s", "Rise delay", "s", "timing", _probe_field("delay_rise_s")),
     Output("delay_fall_s", "Fall delay", "s", "timing", _probe_field("delay_fall_s")),
-    Output("delay_worst_s", "Worst delay", "s", "timing", _delay_worst),
     Output("delay_per_um_s", "Delay per length", "s/um", "timing",
            lambda r: None if _delay_worst(r) is None else _delay_worst(r) / r.route.length_um,
            display=("ps/um", 1e12)),

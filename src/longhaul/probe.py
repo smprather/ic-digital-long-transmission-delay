@@ -16,6 +16,7 @@ from pathlib import Path
 from longhaul.cache import append_jsonl, probe_key, publish_atomic, run_settings
 from longhaul.deck import QUIET_S, build_deck
 from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.logging_setup import logger
 from longhaul.model import EndSpec, RouteInputs, end_spec
 from longhaul.ngspice import CancelToken, run_with_retry
 from longhaul.tech import Tech
@@ -189,8 +190,14 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     probes = tech.cache_dir / "probes"
     final = probes / key
     cached = _read_cached(final)
+    log = logger("probe")
     if cached is not None:
+        log.debug("N=%d %s/%s %s L=%g: cache hit", n_stages, route.vth, route.family,
+                  route.layer, route.length_um)
         return cached
+    log.debug("N=%d %s/%s %s L=%g: simulating (key %s)", n_stages, route.vth,
+              route.family, route.layer, route.length_um, key[:12])
+    log.verbose("deck written to %s", final.name)
 
     probes.mkdir(parents=True, exist_ok=True)
     staging = probes / f".staging-{key}-{uuid.uuid4().hex}"
@@ -262,6 +269,10 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         return vdd * charge - vdd * (i_init + other) / 2.0 * (settle - QUIET_S)
 
     _decimate_waveforms(staging)
+    elapsed = time.monotonic() - start
+    log.debug("N=%d: %.2f s, %d ngspice run(s), rise %.4g ns fall %.4g ns", n_stages,
+              elapsed, rise.runs + fall.runs, rise.values["delay"] * 1e9,
+              fall.values["delay"] * 1e9)
     result = ProbeResult(
         key=key, n_stages=n_stages, stage_length_um=route.length_um / n_stages,
         delay_rise_s=rise.values["delay"], delay_fall_s=fall.values["delay"],

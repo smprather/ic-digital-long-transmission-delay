@@ -10,10 +10,24 @@ from longhaul.config import Range
 from longhaul.errors import PlanError
 from longhaul.model import RouteInputs, default_route, validate_route
 
-KNOBS = tuple(f.name for f in fields(RouteInputs)) + ("max_tran_ns",)
-NUMERIC = ("length_um", "width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms")
-CATEGORICAL = ("vth", "family", "drive", "layer", "ground_plane", "over_layer",
-               "via_cuts", "end_load")
+# The fields a search may *move*. The rest are anchored: they can be set in [lock]
+# but not freed, because their effect on delay is monotone or they are geometry the
+# route length already fixes:
+#   length_um        the route is the question, not a knob
+#   via_cuts         fewer cuts is always more resistance, so one more is always better
+#   supply_pin_ohms  more pin resistance is always more delay
+#   cap_multiplier   more capacitance is always more delay and more energy
+#   end_load         the endpoint is part of the problem statement
+#   ground_plane     process geometry, not a design choice: it is chosen once for the
+#   over_layer       stack, and may be relative to a live layer (see resolve_rules)
+FIXED_FIELDS = ("length_um", "via_cuts", "supply_pin_ohms", "cap_multiplier", "end_load",
+                "ground_plane", "over_layer")
+KNOBS = tuple(f.name for f in fields(RouteInputs) if f.name not in FIXED_FIELDS) \
+    + ("max_tran_ns",)
+# Every field a [lock] may name: the searched knobs plus the anchored geometry.
+LOCKABLE = KNOBS + FIXED_FIELDS
+NUMERIC = ("width_factor", "spacing_factor")
+CATEGORICAL = ("vth", "family", "drive", "layer")
 METRICS = ("delay", "energy", "area")
 _CAP_KEYS = ("max_energy_j", "max_area_um2")
 _SEARCH_KEYS = ("tol", "restarts", "seed_max")
@@ -79,6 +93,11 @@ class Problem:
                                   if k != "max_tran_ns"})
         return resolve_rules(route, stack)
 
+    @property
+    def fixed(self) -> dict:
+        """The anchored geometry, which a search never moves."""
+        return {k: v for k, v in self.locked.items() if k in FIXED_FIELDS}
+
     def grid(self, tech, knob: str) -> Grid:
         """`knob`'s ordered candidate values. Raises PlanError when the knob is
         not free or its grid is empty."""
@@ -91,18 +110,54 @@ class Problem:
         return grid
 
 
+PLANE_RULES = ("one_below", "two_below", "fox")
+
+
 def resolve_rules(route: RouteInputs, stack) -> RouteInputs:
-    """Resolve the plane/over rule values against the route's layer."""
+    """Resolve the plane/over rule values against the route's layer.
+
+    The rules are relative so that a *fixed* plane or over layer keeps its meaning
+    when the layer is the thing being varied: "one_below" is the adjacent lower
+    metal for every candidate, whereas a concrete layer name would be below some
+    candidates and above others. `N_below` / `N_above` generalise this to N steps,
+    and clamp at the bottom of the stack ("FOX") or the top ("none").
+
+      ground_plane  one_below (default), two_below, ... , fox, or a layer name
+      over_layer    one_above, two_above, ... , top, none, or a layer name
+    """
     names = stack.names()
     index = stack.index(route.layer)
     plane, over = route.ground_plane, route.over_layer
-    if plane == "one_below":
-        plane = names[index - 1] if index > 0 else "FOX"
+    below = _steps(plane, "below")
+    if below is not None:
+        plane = names[index - below] if index - below >= 0 else "FOX"
     elif plane == "fox":
         plane = "FOX"
-    if over in ("top", "one_above"):
-        over = names[index + 1] if index + 1 < len(names) else "none"
+    if over == "top":
+        # The topmost routing layer, not the next one up: Metal1 sees TopMetal1.
+        top = names[-1]
+        over = "none" if route.layer == top else top
+    else:
+        above = _steps(over, "above")
+        if above is not None:
+            over = names[index + above] if index + above < len(names) else "none"
     return replace(route, ground_plane=plane, over_layer=over)
+
+
+_STEP_WORDS = {1: "one", 2: "two", 3: "three", 4: "four"}
+
+
+def _steps(rule: str, direction: str) -> int | None:
+    """`two_below` -> 2, in `direction`; None when the rule is not a step rule."""
+    for n, word in _STEP_WORDS.items():
+        if rule == f"{word}_{direction}":
+            return n
+    return None
+
+
+def rule_names() -> tuple[str, ...]:
+    """Every relative rule the plane and the over layer accept, both directions."""
+    return tuple(f"{word}_{d}" for d in ("below", "above") for word in _STEP_WORDS.values())
 
 
 def _range_values(rng: Range) -> tuple[float, ...]:
@@ -277,7 +332,7 @@ def load_problem(path: Path) -> Problem:
         raise PlanError("constraints: caps must be at least 0 (0 means no cap)")
 
     lock = _table(doc, "lock")
-    _only(lock, KNOBS, "lock")
+    _only(lock, LOCKABLE, "lock")
     locked = {k: _typed(k, v, f"lock.{k}") for k, v in lock.items()}
 
     free = _table(doc, "free")

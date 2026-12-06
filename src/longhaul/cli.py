@@ -1,6 +1,7 @@
 """Command line: check, solve, sweep and gui."""
 
 import argparse
+import contextlib
 import dataclasses
 import json
 import math
@@ -15,6 +16,7 @@ from longhaul import outputs
 from longhaul.cache import run_settings
 from longhaul.errors import ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
+from longhaul.logging_setup import configure
 from longhaul.model import RouteInputs, default_route
 from longhaul.ngspice import CancelToken
 from longhaul.optimize import Schedule, objective, search
@@ -50,6 +52,21 @@ from longhaul.sweep_spec import load_sweep
 from longhaul.tech import Tech, load_tech
 
 _BOOLS = {"true": True, "false": False, "1": True, "0": False}
+
+
+@contextlib.contextmanager
+def cancel_on_signals(cancel: CancelToken, signums: tuple[int, ...]):
+    """Cancel `cancel` on any of `signums` instead of raising, then restore the old
+    handlers. Used so Ctrl-C stops a run cleanly and keeps what was finished."""
+    def handler(signum, frame) -> None:
+        cancel.cancel()
+
+    previous = [(n, signal.signal(n, handler)) for n in signums]
+    try:
+        yield
+    finally:
+        for n, old in previous:
+            signal.signal(n, old)
 
 
 def _fail(message: str) -> int:
@@ -172,7 +189,7 @@ def _point_line(k: int, total: int, pr: PointResult, x_param: str) -> str:
         outcome = f"failed: {pr.error}"
     elif res.status == "met":
         worst = outputs.by_name("delay_worst_s")
-        outcome = (f"met, N={res.n_stages}, worst delay "
+        outcome = (f"met, N={res.n_stages}, delay "
                    f"{outputs.format_output(worst, worst.derive(res))}")
         if res.simulated == 0:
             outcome += " (cached)"
@@ -306,18 +323,33 @@ def _optimize(args) -> int:
         directory.mkdir(parents=True, exist_ok=True)
     else:
         directory = new_optimization_dir(tech.cache_dir / "optimizations", problem.name)
+    # A verbose flag raises the level; the run's log always exists, so the run can be
+    # watched from another shell without the user arranging anything.
+    log_path = configure("verbose" if args.debug else "debug" if args.verbose else "info",
+                         log_dir=directory, name="optimize.log", debug=args.debug)
+    print(f"log: {log_path}")
     refs: dict[str, float] = {}
     cancel = CancelToken()
 
-    def on_wave(rows) -> None:
+    def on_wave(rows, writer) -> None:
         for row in rows:
-            csv_out.write(row)
+            writer.write(row)
 
-    with Schedule(tech, problem.jobs) as schedule:
-        with CandidatesCsv(directory / "candidates.csv", problem, refs,
-                           base=base) as csv_out:
-            result = search(schedule, problem, cancel=cancel, progress=print,
-                            on_wave=on_wave, refs=refs)
+    schedule = Schedule(tech, problem.jobs)
+    with cancel_on_signals(cancel, (signal.SIGINT,)):
+        try:
+            with CandidatesCsv(directory / "candidates.csv", problem, refs,
+                               base=base) as csv_out:
+                result = search(
+                    schedule, problem, cancel=cancel, progress=print, refs=refs,
+                    on_wave=lambda rows: on_wave(rows, csv_out))
+        except KeyboardInterrupt:
+            cancel.cancel()
+            schedule.abort()
+            print("cancelled", file=sys.stderr)
+            return 130
+        finally:
+            schedule.shutdown(wait=False)
     write_problem(directory, problem, tech, candidates=len(result.rows))
     if result.best is not None:
         write_best(directory, result.best, problem)
@@ -382,6 +414,10 @@ def _parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--config", type=Path, required=True, help="path to the TOML config")
+        p.add_argument("-v", "--verbose", action="store_true",
+                       help="log each wave and each stage-count probe")
+        p.add_argument("--debug", action="store_true",
+                       help="also log every ngspice run and cache hit")
         p.set_defaults(handler=handler)
         if name == "solve":
             p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -416,8 +452,13 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    configure("verbose" if getattr(args, "debug", False)
+              else "info" if getattr(args, "verbose", False) else None,
+              debug=getattr(args, "debug", False))
     try:
         return args.handler(args)
+    except KeyboardInterrupt:
+        return 130
     except (ConfigError, RouteError, PlanError) as e:
         return _fail(str(e))
 

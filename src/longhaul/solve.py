@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from longhaul import outputs
 from longhaul.cache import append_jsonl, run_settings
 from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.logging_setup import logger
 from longhaul.model import (
     RouteFacts, RouteInputs, end_spec, route_facts, validate_route,
 )
@@ -197,6 +198,9 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     max_stages = tech.cfg.max_stages
     batch = max(1, tech.workers // 2) if batch is None else max(1, batch)
     say = progress or (lambda _msg: None)
+    log = logger("solve")
+    log.debug("route %s/%s %s L=%g, limit %g ns, batch %d", route.vth, route.family,
+              route.layer, route.length_um, max_tran_ns, batch)
 
     done: dict[int, ProbeResult] = {}
     status = "cannot_meet"
@@ -211,6 +215,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             break
         counts = range(first, min(first + batch - 1, max_stages) + 1)
         say(f"probing N={counts[0]}..{counts[-1]}")
+        log.debug("probing N=%d..%d of at most %d", counts[0], counts[-1], max_stages)
         with ThreadPoolExecutor(len(counts)) as pool:
             futures = [(n, pool.submit(simulate_fn, tech, route, n, cancel)) for n in counts]
         failures: dict[int, SimulationFailed] = {}
@@ -226,6 +231,9 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                 continue
             done[n] = probe
             say(f"N={n}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
+            log.info("N=%d: worst %.3f ns (limit %.3f) %s", n,
+                     probe.worst_tran_s() * 1e9, max_tran_ns,
+                     "pass" if probe.worst_tran_s() <= max_tran_s else "over")
         if cancelled or (cancel is not None and cancel.cancelled):
             status = "cancelled"
             break
@@ -305,5 +313,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         facts=facts, polarity_fix=polarity_fix,
         polarity_delay_even_s=polarity_even, polarity_delay_restorer_s=polarity_restorer,
         warnings=tuple(warnings), sweep_id=sweep_id)
+    log.info("done: %s, N=%s, %.2f s, %d simulated, %d cached", status,
+             result.n_stages, result.seconds, result.simulated, result.cached)
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())
     return result

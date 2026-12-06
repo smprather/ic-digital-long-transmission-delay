@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from longhaul.deck import Deck
+from longhaul.logging_setup import logger
 from longhaul.errors import Cancelled, ConfigError, MeasurementMissing, SimulationFailed
 
 _MEASURE = re.compile(r"^\s*(\w+)\s*=\s*(\S+)", re.I | re.M)
@@ -101,6 +102,10 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
     if cancel is not None and cancel.cancelled:
         raise Cancelled("cancelled")
     start = time.monotonic()
+    log_it = logger("ngspice")
+    log_it.verbose("%s: ngspice start, tstop %.4g ns, step %s ps",
+                   deck.edge, deck.tstop_s * 1e9,
+                   "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}")
     with open(log, "w") as log_file:
         # Its own session, so a cancel can kill the whole process group.
         proc = subprocess.Popen(["ngspice", "-b", sp.name], cwd=workdir, stdin=subprocess.DEVNULL,
@@ -110,6 +115,7 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
             cancel.track(proc)
         code = proc.wait()
     seconds = time.monotonic() - start
+    log_it.verbose("%s: ngspice exit %d in %.2f s", deck.edge, code, seconds)
     if cancel is not None and cancel.cancelled:
         raise Cancelled("cancelled", [log])
     text = log.read_text(errors="replace")
@@ -131,6 +137,8 @@ def run_with_retry(make_deck: Callable[[float | None], Deck], workdir: Path,
         try:
             out = run_deck(deck, workdir, cancel)
         except MeasurementMissing as e:
+            logger("ngspice").info("%s: a measurement is missing; retry %d with tstop %.4g ns",
+                                   deck.edge, attempt + 1, deck.tstop_s * 2e9)
             if attempt == retries:
                 raise MeasurementMissing(
                     f"{e} after {attempt + 1} runs, last stop time {deck.tstop_s:.3g} s",

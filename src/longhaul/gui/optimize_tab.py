@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import mplcursors
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
@@ -39,6 +40,7 @@ from longhaul.optimize import (
 )
 from longhaul.optimize_spec import (
     CATEGORICAL,
+    FIXED_FIELDS,
     KNOBS,
     NUMERIC,
     KnobRange,
@@ -47,6 +49,7 @@ from longhaul.optimize_spec import (
     dump_problem,
     load_problem,
 )
+from longhaul.sweep_plot import PALETTE_LIGHT
 
 LEFT_WIDTH = 470
 PLOT_HEIGHT = 300
@@ -172,9 +175,9 @@ class OptimizeTab(QWidget):
         self.rows: list[CandidateRow] = []
         self.result: OptimizeResult | None = None
         self._problem: Problem | None = None
+        self._cursors = None  # the scatter hover cursor, replaced on each redraw
         self._worker: OptimizeWorker | None = None
         self._refs: dict[str, float] = {}
-        self._result_rows: dict[int, CandidateRow] = {}
 
         # -- objective -------------------------------------------------------------
         self.weight_delay = self._weight(1.0)
@@ -413,6 +416,7 @@ class OptimizeTab(QWidget):
 
     def set_problem(self, problem: Problem) -> None:
         base = problem.base_route(self.tech.cfg, self.tech.catalog, self.tech.stack)
+        self._fixed = {name: getattr(base, name) for name in FIXED_FIELDS}
         for knob in KNOBS:
             free = knob in problem.free
             self._set_free(knob, free)
@@ -450,6 +454,11 @@ class OptimizeTab(QWidget):
                 raise PlanError(f"{knob}: {exc}") from None
         # `max_tran_ns` is a knob in its own right: it appears in lock or in free.
         limit = locked.pop("max_tran_ns", None)
+        # The anchored geometry is not searchable; it comes from the Solve tab, so the
+        # optimizer always searches around the route the user is actually looking at.
+        route = self._route()
+        for name in FIXED_FIELDS:
+            locked[name] = getattr(route, name)
         return Problem(
             name=self.name_edit.text().strip() or "optimize",
             locked=locked, free=free,
@@ -482,7 +491,6 @@ class OptimizeTab(QWidget):
         self._refs = {}
         self._problem = problem
         self.results.setRowCount(0)
-        self._result_rows.clear()
         self.apply_button.setEnabled(False)
         self.summary_label.setText("running...")
         worker = OptimizeWorker(self.search_fn, self.tech, problem)
@@ -556,74 +564,125 @@ class OptimizeTab(QWidget):
     def _fill_table(self) -> None:
         rows = self._met_rows()
         flags = pareto(rows)
-        problem = self._problem
 
         def key(i):
-            score = objective(problem, rows[i], self._refs) if self._refs else None
+            score = objective(self._problem, rows[i], self._refs) if self._refs else None
             return (score is None, score if score is not None else 0.0,
                     rows[i].delay_worst_s or 0.0)
         order = sorted(range(len(rows)), key=key)
         self.results.setSortingEnabled(False)
         self.results.setRowCount(len(order))
-        self._result_rows.clear()
         bold = QFont()
         bold.setBold(True)
         for r, index in enumerate(order):
             row = rows[index]
-            values = (row.route.layer, row.route.drive, f"{row.route.width_factor:g}",
-                      f"{row.route.spacing_factor:g}", row.route.family, row.n_stages,
-                      _ps(row.delay_worst_s), _pj(row.energy_cycle_j),
-                      f"{row.area_um2:.4g}" if row.area_um2 is not None else "",
-                      _objective_text(problem, row, self._refs))
-            for c, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
+            cells = (
+                (row.route.layer, None),
+                (row.route.drive, None),
+                (f"{row.route.width_factor:g}", row.route.width_factor),
+                (f"{row.route.spacing_factor:g}", row.route.spacing_factor),
+                (row.route.family, None),
+                (row.n_stages, None),
+                (_ps(row.delay_worst_s), row.delay_worst_s),
+                (_pj(row.energy_cycle_j), row.energy_cycle_j),
+                (f"{row.area_um2:.4g}" if row.area_um2 is not None else "", row.area_um2),
+                (_objective_text(self._problem, row, self._refs),
+                 objective(self._problem, row, self._refs) if self._refs else None),
+            )
+            for c, (shown, sort_value) in enumerate(cells):
+                item = _ResultItem(shown, sort_value)
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 if flags[index]:
                     item.setFont(bold)
+                # Every cell remembers its row, so sorting cannot pair a row with
+                # another candidate's design when Apply or a double-click reads it.
+                item.setData(Qt.ItemDataRole.UserRole, row)
                 self.results.setItem(r, c, item)
-            self._result_rows[r] = row
         self.results.setSortingEnabled(True)
 
     def _draw(self) -> None:
         self.figure.clear()
+        self._cursors = None
         ax = self.figure.add_subplot()
         rows = self._met_rows()
         points = [r for r in rows
                   if r.delay_worst_s is not None and r.energy_cycle_j is not None]
         flags = pareto(rows)
-        keep = {(id(r)) for r, front in zip(rows, flags) if front}
+        keep = {id(r) for r, front in zip(rows, flags) if front}
+        hover: list[CandidateRow] = []
         if points:
-            other = [r for r in points if id(r) not in keep]
-            front = [r for r in points if id(r) in keep]
-            if other:
-                ax.scatter([r.delay_worst_s * 1e12 for r in other],
-                           [r.energy_cycle_j * 1e12 for r in other],
-                           s=14, c=GREY, label="evaluated", zorder=2)
-            if front:
-                ax.scatter([r.delay_worst_s * 1e12 for r in front],
-                           [r.energy_cycle_j * 1e12 for r in front],
-                           s=26, c=ACCENT, edgecolors="black", linewidths=0.4,
-                           label="Pareto", zorder=3)
-                ax.legend(loc="best", frameon=False, fontsize=8)
+            # Colour by the stage count the solver chose. A restorer is not a route
+            # stage, so n_stages is the whole story even when polarity_fix adds one.
+            counts = sorted({r.n_stages for r in points if r.n_stages})
+            colours = stage_colours(counts)
+            for n in counts:
+                group = [r for r in points if r.n_stages == n]
+                front = [r for r in group if id(r) in keep]
+                ax.scatter([r.delay_worst_s * 1e12 for r in group],
+                           [r.energy_cycle_j * 1e12 for r in group],
+                           s=30, c=colours[n], edgecolors="none", alpha=0.9,
+                           label=f"N = {n}", zorder=2)
+                hover.extend(group)
+                if front:  # Pareto designs keep their colour, ringed in black
+                    ax.scatter([r.delay_worst_s * 1e12 for r in front],
+                               [r.energy_cycle_j * 1e12 for r in front],
+                               s=72, facecolors="none", edgecolors="black",
+                               linewidths=0.9, zorder=3)
+            ax.legend(loc="best", frameon=False, fontsize=8, title="stages",
+                      title_fontsize=8)
         else:
             ax.text(0.5, 0.5, "no feasible candidate yet", ha="center", va="center",
                     transform=ax.transAxes, color="#666666")
-        ax.set_xlabel("worst delay (ps)", fontsize=9)
+        ax.set_xlabel("delay (ps)", fontsize=9)
         ax.set_ylabel("energy per cycle (fJ)", fontsize=9)
         ax.tick_params(labelsize=8)
-        # A tight cluster of near-optimal designs is the point; leave the axes
-        # to scale themselves, and mark the best design.
         best = self.result.best if self.result is not None else None
         if best is not None and best.delay_worst_s is not None \
                 and best.energy_cycle_j is not None:
             ax.scatter([best.delay_worst_s * 1e12], [best.energy_cycle_j * 1e12],
-                       s=90, facecolors="none", edgecolors=ACCENT, linewidths=1.6,
+                       s=170, facecolors="none", edgecolors=ACCENT, linewidths=1.8,
                        zorder=4, label="best")
         ax.grid(alpha=0.25)
+        self._attach_hover(ax, points, best)
         self.canvas.draw_idle()
 
-    def _apply_row(self, row: int, _column: int) -> None:
-        candidate = self._result_rows.get(row)
+    def _attach_hover(self, ax, points: list[CandidateRow], best) -> None:
+        """Hover a dot to see that design's live parameters.
+
+        Each scatter call holds a contiguous slice of `points` in draw order, so a
+        hovered (collection, index) maps back to a row by walking the collections.
+        """
+        if not points:
+            return
+        try:
+            self._cursors = mplcursors.cursor(
+                [c for c in ax.collections if len(c.get_offsets())], hover=1)
+        except Exception:  # noqa: BLE001  a headless backend must not break the tab
+            self._cursors = None
+            return
+        problem, refs = self._problem, self._refs
+        artist_points = {}
+        offset = 0
+        for artist in ax.collections:
+            n = len(artist.get_offsets())
+            if not n:
+                continue
+            artist_points[artist] = points[offset:offset + n]
+            offset += n
+
+        @self._cursors.connect("add")
+        def _(sel) -> None:
+            rows = artist_points.get(sel.artist)
+            if not rows or not 0 <= int(sel.index) < len(rows):
+                sel.annotation.set_text("")
+                return
+            row = rows[int(sel.index)]
+            sel.annotation.set_text(_hover_text(row, problem, refs, row is best))
+            sel.annotation.get_bbox_patch().set_alpha(0.92)
+
+    def _apply_row(self, row: int, column: int) -> None:
+        item = self.results.item(row, column) or self.results.item(row, 0)
+        candidate = None if item is None else item.data(Qt.ItemDataRole.UserRole)
         if candidate is not None:
             self._apply(candidate)
 
@@ -662,6 +721,78 @@ class OptimizeTab(QWidget):
             self.status_label.setText(f"error: {exc}")
             return
         self.set_problem(problem)
+
+
+class _ResultItem(QTableWidgetItem):
+    """A cell that sorts by the number behind its text, not the text itself.
+
+    A plain QTableWidgetItem on a Delay column compares "1174.1" and "687.8" as
+    strings, so 687.8 sorts after 1174.1. The sort key is the parsed value."""
+
+    def __init__(self, shown: str, sort_value):
+        super().__init__(shown)
+        self._sort_value = sort_value
+
+    def __lt__(self, other) -> bool:
+        a = self._sort_value
+        b = getattr(other, "_sort_value", None)
+        # A missing value sorts after every real one.
+        if a is None or b is None:
+            return a is not None and b is None
+        try:
+            return a < b
+        except TypeError:  # mixed types in one column: fall back to the text
+            return self.text() < other.text()
+
+
+def _hover_text(row: CandidateRow, problem, refs: dict, is_best: bool) -> str:
+    """Every live parameter of a design, for the scatter's hover label.
+
+    Values use the units the rest of the tool shows, and a locked knob is marked so
+    the reader knows why it never varies."""
+    def mark(knob: str) -> str:
+        return "" if knob in problem.free_knobs else "  (locked)"
+
+    r = row.route
+    delay_ns = "n/a" if row.delay_worst_s is None else f"{row.delay_worst_s * 1e9:.4g} ns"
+    energy_pj = ("n/a" if row.energy_cycle_j is None
+                 else f"{row.energy_cycle_j * 1e12:.3g} pJ")
+    area = "n/a" if row.area_um2 is None else f"{row.area_um2:.4g} um2"
+    polarity = "" if row.polarity_fix is None else f"  ({row.polarity_fix})"
+    lines = [
+        f"{r.layer} \u00b7 {r.family}_{r.drive}" + ("   \u2605 best" if is_best else ""),
+        f"delay {delay_ns}",
+        f"energy {energy_pj}",
+        f"area {area}",
+        f"N = {row.n_stages}{polarity}",
+        f"limit {row.max_tran_ns:g} ns{mark('max_tran_ns')}",
+        f"width {r.width_factor:g} x min{mark('width_factor')}",
+        f"spacing {r.spacing_factor:g} x min{mark('spacing_factor')}",
+        f"plane {r.ground_plane} / over {r.over_layer}",
+        f"vth {r.vth}, end load {r.end_load}",
+        f"cap mult {r.cap_multiplier:g}, via cuts {r.via_cuts}",
+        f"supply {r.supply_pin_ohms:g} ohm",
+        f"length {r.length_um:g} um",
+    ]
+    score = objective(problem, row, refs) if refs else None
+    if score is not None:
+        lines.append(f"objective {score:.4g}")
+    return "\n".join(lines)
+
+
+def stage_colours(counts: list[int]) -> dict[int, str]:
+    """One colour per stage count, from the sweep plots' palette so the two tools
+    agree. A count beyond the palette repeats it, darker, so neighbours differ."""
+    base = PALETTE_LIGHT
+    out = {}
+    for i, n in enumerate(counts):
+        colour = base[i % len(base)]
+        if i >= len(base):
+            shade = 0.75 ** (i // len(base))
+            rgb = tuple(round(int(colour[k:k + 2], 16) * shade) for k in (1, 3, 5))
+            colour = "#" + "".join(f"{c:02x}" for c in rgb)
+        out[n] = colour
+    return out
 
 
 def _ps(value: float | None) -> str:

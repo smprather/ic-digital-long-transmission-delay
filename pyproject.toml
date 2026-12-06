@@ -8,6 +8,7 @@ dependencies = [
     "PyQt6>=6.12,<7",
     "matplotlib>=3.10",
     "plotly>=7.2.0",
+    "mplcursors>=0.7.1",
 ]
 
 [project.scripts]

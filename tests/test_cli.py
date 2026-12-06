@@ -55,7 +55,7 @@ def test_solve_json(capsys):
 def test_summary_has_the_headline_metrics(capsys):
     assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000"]) == 0
     out = capsys.readouterr().out
-    for label in ("Rise delay", "Worst delay", "Worst transition", "Stages",
+    for label in ("Rise delay", "Delay", "Worst transition", "Stages",
                   "Energy per cycle", "Energy vs ideal"):
         assert label in out
 

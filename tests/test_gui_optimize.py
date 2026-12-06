@@ -44,10 +44,12 @@ def test_opening_the_optimize_tab_locks_the_main_controls(win):
     win.length_edit.setText("3000")
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
-    assert not tab._free("length_um")
-    assert tab.table.item(tab._rows["length_um"], 2).text() == "3000"
-    assert tab.table.item(tab._rows["ground_plane"], 2).text() == "one_below"
-    assert tab.table.item(tab._rows["over_layer"], 2).text() == "top"
+    # The anchored knobs are not in the table at all, so they cannot be freed.
+    assert "length_um" not in tab._rows and "via_cuts" not in tab._rows
+    assert "ground_plane" not in tab._rows and "end_load" not in tab._rows
+    # The searched knobs are all present.
+    for knob in ("layer", "drive", "width_factor", "spacing_factor", "max_tran_ns"):
+        assert knob in tab._rows
 
 
 def test_freeing_a_knob_fills_a_sensible_grid(win):
@@ -129,3 +131,68 @@ def test_cancel_stops_the_run(win, qtbot):
     tab.run_button.click()
     tab.cancel_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+
+def test_the_scatter_colours_by_stage_count_and_has_a_legend(win, qtbot):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    ax = tab.figure.axes[0]
+    labels = [t.get_text() for t in ax.get_legend().get_texts()]
+    stages = sorted({r.n_stages for r in tab.rows if r.feasible})
+    assert labels == [f"N = {n}" for n in stages]
+    # One distinct colour per stage count, among the filled (non-ring) scatters.
+    colours = set()
+    for collection in ax.collections:
+        faces = collection.get_facecolor()
+        if len(faces) and faces[0][3] > 0 and len(collection.get_offsets()):
+            colours.add(tuple(faces[0]))
+    assert len(colours) >= len(stages)
+
+
+def test_hover_text_lists_every_live_parameter(win):
+    from longhaul.gui.optimize_tab import _hover_text
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.copy_from_main()
+    tab._set_free("layer", True)
+    tab._set_cell("layer", "all")
+    problem = tab.problem()
+    row = a_row(tab._route())
+    text = _hover_text(row, problem, {"delay": 2e-9}, True)
+    for field in ("delay", "energy", "area", "N =", "limit", "width", "spacing",
+                  "plane", "vth", "cap mult", "supply", "length", "objective"):
+        assert field in text, f"{field} missing from hover text"
+    # A locked knob says so, a free one does not.
+    assert "limit" in text and "(locked)" in text
+    assert "width 1 x min" in text
+
+
+def test_sorting_by_delay_orders_numerically(win, qtbot):
+    from PyQt6.QtCore import Qt
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    header = tab.results.horizontalHeader()
+    delay_column = 6
+    tab.results.sortItems(delay_column, Qt.SortOrder.AscendingOrder)
+    values = [float(tab.results.item(r, delay_column).text())
+              for r in range(tab.results.rowCount())]
+    assert values == sorted(values), "Delay must sort by value, not by text"
+
+
+def test_apply_uses_the_row_after_sorting(win, qtbot):
+    from PyQt6.QtCore import Qt
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    tab.results.sortItems(6, Qt.SortOrder.DescendingOrder)
+    slowest = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
+    tab._apply_row(0, 0)
+    assert win.route().layer == slowest.route.layer

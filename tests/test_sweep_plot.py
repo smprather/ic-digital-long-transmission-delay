@@ -101,7 +101,7 @@ def test_write_pngs_writes_one_png_per_output(pdk, tmp_path):
 def test_write_html_has_every_plot_and_curve(pdk, tmp_path):
     plan, points = two_curve_plan(pdk)
     text = write_html(tmp_path / "index.html", plan, points, ["delay_worst_s", "n_stages"]).read_text()
-    for label in ("Worst delay", "Stages", "drive=1", "drive=4", "legendgroup"):
+    for label in ("Delay", "Stages", "drive=1", "drive=4", "legendgroup"):
         assert label in text
 
 
@@ -159,7 +159,7 @@ def test_a_curve_without_points_keeps_its_colour_slot(pdk):
 def test_html_with_no_data_still_writes(pdk, tmp_path):
     plan, points = line_plan(pdk, ["cannot_meet"] * 3)
     text = write_html(tmp_path / "x.html", plan, points, ["delay_worst_s"]).read_text()
-    assert "Worst delay" in text
+    assert "Delay" in text
 
 
 def test_dark_mode_uses_the_dark_palette_and_surface(pdk):

@@ -122,14 +122,38 @@ def test_round_trip_writes_a_runnable_file(pdk, tmp_path):
     check_problem(again, tech)
 
 
-def test_one_below_and_top_follow_the_layer(pdk):
+def test_the_plane_and_over_rules_follow_the_layer(pdk):
     stack = pdk.stack
     names = stack.names()
-    route = replace(default_route(pdk.cfg, pdk.catalog, stack), layer=names[1],
+    route = replace(default_route(pdk.cfg, pdk.catalog, stack), layer=names[2],
                     ground_plane="one_below", over_layer="top")
-    assert resolve_rules(route, stack).ground_plane == names[0]
-    assert resolve_rules(route, stack).over_layer == names[2]
-    first = replace(route, layer=names[0])
-    assert resolve_rules(first, stack).ground_plane == "FOX"
-    top = replace(route, layer=names[-1], over_layer="top")
-    assert resolve_rules(top, stack).over_layer == "none"
+    resolved = resolve_rules(route, stack)
+    assert resolved.ground_plane == names[1]
+    # "top" is the topmost routing layer, not the next one up.
+    assert resolved.over_layer == names[-1]
+    assert resolve_rules(replace(route, layer=names[0]), stack).ground_plane == "FOX"
+    assert resolve_rules(replace(route, layer=names[-1]), stack).over_layer == "none"
+    assert resolve_rules(replace(route, ground_plane="two_below"), stack).ground_plane \
+        == names[0]
+    assert resolve_rules(replace(route, over_layer="two_above"), stack).over_layer \
+        == names[4]
+
+
+def test_the_rules_clip_at_both_ends_of_the_stack(pdk):
+    stack = pdk.stack
+    names = stack.names()
+    base = replace(default_route(pdk.cfg, pdk.catalog, stack), layer=names[0])
+    # Anything below Metal1 is the substrate; anything above the top is open.
+    for rule in ("two_below", "three_below", "four_below"):
+        assert resolve_rules(replace(base, ground_plane=rule), stack).ground_plane == "FOX"
+    top = replace(base, layer=names[-1])
+    for rule in ("one_above", "two_above", "three_above", "four_above"):
+        assert resolve_rules(replace(top, over_layer=rule), stack).over_layer == "none"
+    # And every resolved value is a legal RouteInputs value for that layer.
+    from longhaul.model import validate_route
+    for layer in names:
+        for plane in ("one_below", "two_below", "three_below", "fox"):
+            for over in ("one_above", "two_above", "top", "none"):
+                route = resolve_rules(replace(base, layer=layer, ground_plane=plane,
+                                              over_layer=over), stack)
+                validate_route(pdk.cfg, pdk.catalog, stack, route)
