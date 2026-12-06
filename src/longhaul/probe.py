@@ -5,6 +5,7 @@ import json
 import math
 import os
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Mapping
@@ -24,6 +25,114 @@ from longhaul.tech import Tech
 
 # The GUI and any later consumer read at most this many waveform samples.
 MAX_WAVE_POINTS = 2000
+# How often a waiter on a shared probe looks at its own cancel token.
+WAIT_POLL_S = 0.02
+
+
+class BudgetExhausted(SimulationFailed):
+    """The run has no launch left for a new probe; it says nothing about the route."""
+
+
+class _Flight:
+    """One admitted probe. Whoever admitted it runs the decks and settles the outcome;
+    every other in-process request for the same key waits for it."""
+
+    __slots__ = ("done", "error", "result")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: "ProbeResult | None" = None
+        self.error: BaseException | None = None
+
+
+class ProbeLedger:
+    """The probes one logical run may start, charged when they are admitted.
+
+    A probe is admitted before its edge decks start: an uncached, unique key reserves
+    one launch against the cap, atomically, so concurrent candidates cannot overshoot
+    it. A launch that fails is still a launch. Concurrent in-process requests for the
+    same key share one launch and one outcome; publication between processes stays
+    atomic through the cache.
+
+    A scope shares the run's cap and its in-flight keys but counts on its own, so one
+    solve can report what it spent without the run losing the total.
+    """
+
+    def __init__(self, cap: int | None = None, *, charge: bool = True,
+                 _parent: "ProbeLedger | None" = None) -> None:
+        self._parent = _parent
+        self._root = _parent._root if _parent is not None else self
+        self._lock = self._root._lock if _parent is not None else threading.Lock()
+        self.cap = cap
+        self.charge = charge
+        self.launched = self.hits = self.shared = self.failed = self.runs = 0
+        self._charged = 0
+        self._flights: dict[str, _Flight] = {}
+
+    def scope(self, charge: bool | None = None) -> "ProbeLedger":
+        """A child that shares this run's cap and in-flight probes."""
+        return ProbeLedger(charge=self.charge if charge is None else charge, _parent=self)
+
+    @property
+    def exhausted(self) -> bool:
+        """Whether the cap has no launch left for a new, charged probe."""
+        root = self._root
+        return root.cap is not None and root._charged >= root.cap
+
+    def _bump(self, name: str, amount: int = 1) -> None:
+        node: "ProbeLedger | None" = self
+        while node is not None:
+            setattr(node, name, getattr(node, name) + amount)
+            node = node._parent
+
+    def hit(self) -> None:
+        """Record a probe the cache answered; it costs no launch."""
+        with self._lock:
+            self._bump("hits")
+
+    def admit(self, key: str) -> tuple[_Flight, bool]:
+        """Reserve `key`. Returns the flight and whether this caller owns the launch.
+
+        Raises BudgetExhausted when the cap has no launch left for a key nobody has
+        admitted yet; a key already admitted is always joinable.
+        """
+        root = self._root
+        with root._lock:
+            flight = root._flights.get(key)
+            if flight is not None:
+                self._bump("shared")
+                return flight, False
+            if self.charge and root.cap is not None and root._charged >= root.cap:
+                raise BudgetExhausted(
+                    f"the probe budget of {root.cap} new probe(s) is spent")
+            flight = _Flight()
+            root._flights[key] = flight
+            if self.charge:
+                root._charged += 1
+            self._bump("launched")
+            return flight, True
+
+    def settle(self, flight: _Flight, result: "ProbeResult | None" = None,
+               error: BaseException | None = None) -> None:
+        """Publish the outcome of an admitted probe to everyone waiting for it."""
+        with self._lock:
+            flight.result, flight.error = result, error
+            if error is not None:
+                self._bump("failed")
+            elif result is not None:
+                self._bump("runs", result.ngspice_runs)
+        flight.done.set()
+
+    def join(self, flight: _Flight, cancel: CancelToken | None = None) -> "ProbeResult":
+        """Wait for another request's probe and take its outcome, or give up on a cancel."""
+        if cancel is not None and cancel.cancelled:
+            raise Cancelled("cancelled")
+        while not flight.done.wait(WAIT_POLL_S):
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+        if flight.error is not None:
+            raise flight.error
+        return flight.result
 
 
 @dataclass(frozen=True)
@@ -196,8 +305,15 @@ def _decimate_waveforms(staging: Path) -> None:
 def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              cancel: CancelToken | None = None,
              end: EndSpec | None = None,
-             netlists: Mapping[str, Path] | None = None) -> ProbeResult:
-    """Simulate the route as `n_stages` stages, or return the cached probe."""
+             netlists: Mapping[str, Path] | None = None,
+             ledger: ProbeLedger | None = None) -> ProbeResult:
+    """Simulate the route as `n_stages` stages, or return the cached probe.
+
+    With a `ledger`, an uncached key is admitted before either edge deck starts:
+    admission reserves the launch against the run's cap, and a second in-process
+    request for the same key waits for the first one's outcome instead of launching
+    a duplicate probe.
+    """
     _refuse_stale_inputs(tech)
     resolved_end = end if end is not None else end_spec(tech.cfg, tech.catalog, route)
     if netlists is None:
@@ -210,9 +326,32 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     cached = _read_cached(final)
     log = logger("probe")
     if cached is not None:
+        if ledger is not None:
+            ledger.hit()
         log.debug("N=%d %s/%s %s L=%g: cache hit", n_stages, route.vth, route.family,
                   route.layer, route.length_um)
         return cached
+    flight = None
+    if ledger is not None:
+        flight, owner = ledger.admit(key)
+        if not owner:
+            return ledger.join(flight, cancel)
+    try:
+        result = _probe(tech, route, n_stages, resolved_end, wire, netlists, key, final,
+                        probes, cancel, log)
+    except BaseException as e:
+        if flight is not None:
+            ledger.settle(flight, error=e)
+        raise
+    if flight is not None:
+        ledger.settle(flight, result=result)
+    return result
+
+
+def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
+           wire, netlists: Mapping[str, Path], key: str, final: Path, probes: Path,
+           cancel: CancelToken | None, log) -> ProbeResult:
+    """Run both edge decks of an admitted probe and publish the measurements."""
     log.debug("N=%d %s/%s %s L=%g: simulating (key %s)", n_stages, route.vth,
               route.family, route.layer, route.length_um, key[:12])
     log.verbose("deck written to %s", final.name)

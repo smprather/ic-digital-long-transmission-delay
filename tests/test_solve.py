@@ -9,6 +9,7 @@ import pytest
 
 from helpers import fake_tech, route as make_route
 from longhaul import outputs
+from longhaul import probe as probe_module
 from longhaul.cache import run_settings
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.model import default_route
@@ -47,7 +48,7 @@ def fake(curve, seen=None, cached=False, fail=None, logs=None, on_call=None, def
     the test names."""
     lock = threading.Lock()
 
-    def sim(tech, route, n, cancel=None, end=None, netlists=None):
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None):
         if seen is not None:
             with lock:
                 seen.append(n)
@@ -102,7 +103,7 @@ def test_wire_warmed_once_before_any_probe(tmp_tech, route):
     tmp_tech.wire = wire
     inner = fake({n: 10 for n in range(1, 9)})
 
-    def sim(tech, r, n, cancel=None):
+    def sim(tech, r, n, cancel=None, ledger=None):
         with lock:
             calls.append("sim")
         return inner(tech, r, n, cancel)
@@ -125,7 +126,7 @@ def test_solve_extracts_the_cells_before_the_first_probe(tmp_tech, route):
     tmp_tech.cell_netlists = netlists
     inner = fake({n: 10 for n in range(1, 9)})
 
-    def sim(tech, r, n, cancel=None, end=None, netlists=None):
+    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None):
         with lock:
             events.append(("sim", n))
         return inner(tech, r, n, cancel)
@@ -147,10 +148,11 @@ def test_pass_hidden_behind_later_fail(tmp_tech, route):
     assert solve(tmp_tech, route, 0.020, simulate_fn=fake(curve)).n_stages == 5
 
 
-def test_whole_batch_evaluated(tmp_tech, route):
+def test_the_whole_batch_is_evaluated_when_nothing_in_it_passes(tmp_tech, route):
     seen = []
-    solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 30}, seen))
-    assert sorted(seen) == [1, 2]
+    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({n: 50 for n in range(1, 9)}, seen))
+    assert r.status == "cannot_meet"
+    assert sorted(seen) == list(range(1, 9))
 
 
 def test_cannot_meet_after_all_counts(tmp_tech, route):
@@ -162,9 +164,9 @@ def test_cannot_meet_after_all_counts(tmp_tech, route):
 
 
 def test_records_every_solve(tmp_tech, route):
-    solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 10}, cached=True))
+    solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 50, 2: 10}, cached=True), batch=1)
     rec = json.loads((tmp_tech.cache_dir / "solves.jsonl").read_text().splitlines()[-1])
-    assert rec["status"] == "met" and rec["n_stages"] == 1 and rec["probe_keys"]
+    assert rec["status"] == "met" and rec["n_stages"] == 2 and rec["probe_keys"]
     assert rec["cached"] == 2 and rec["simulated"] == 0 and rec["timestamp"]
     assert rec["ngspice_runs"] == 0
     assert rec["settings"] == run_settings(tmp_tech)
@@ -241,8 +243,16 @@ def test_failure_below_the_first_pass_fails(tmp_tech, route):
 
 
 def test_cancelled_beats_failed(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020,
-              simulate_fn=fake({1: 50, 2: 50}, fail={1: "boom", 2: Cancelled("cancelled")}))
+    # The scan stops dispatching as soon as an answer is decided, so a cancel that
+    # lands on a probe the answer no longer needs must still be the stop reason.
+    token = CancelToken()
+
+    def cancel_on_call(n):
+        token.cancel()
+
+    r = solve(tmp_tech, route, 0.020, cancel=token,
+              simulate_fn=fake({1: 50, 2: 50}, fail={1: "boom", 2: Cancelled("cancelled")},
+                               on_call=cancel_on_call))
     assert (r.status, r.error) == ("cancelled", None)
 
 
@@ -299,14 +309,17 @@ def inv_route(pdk):
     return make_route(pdk, family="inv", drive=4)
 
 
-def fake_polarity(curve, restorer=None, seen=None, wave=None):
+def fake_polarity(curve, restorer=None, seen=None, wave=None, fail=None, logs=None):
     """A simulate() stand-in that also answers the restorer end.
 
     `curve[n]` is the worst transition in ps for the base end; `restorer[n]` the
     same for the restorer end, with its delay. `wave[n]` overrides delays.
+    `fail[(n, kind)]` makes that probe raise, with `logs[(n, kind)]` as its logs.
     """
     restorer = restorer or {}
     seen = seen if seen is not None else []
+    fail = fail or {}
+    logs = logs or {}
     lock = threading.Lock()
 
     def delays(n, end_kind):
@@ -315,10 +328,12 @@ def fake_polarity(curve, restorer=None, seen=None, wave=None):
         base = 1e-9 + n * 1e-10
         return (base, base + 1e-11)
 
-    def sim(tech, route, n, cancel=None, end=None, netlists=None):
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None):
         kind = end.kind if end is not None else "base"
         with lock:
             seen.append((n, kind))
+        if (n, kind) in fail:
+            raise SimulationFailed(fail[(n, kind)], logs.get((n, kind)))
         table = restorer if kind == "restorer" else curve
         t = table.get(n, 30) * 1e-12
         d_rise, d_fall = delays(n, kind)
@@ -450,7 +465,7 @@ def test_a_cancel_during_the_polarity_phase_gives_cancelled(tmp_tech, inv_route,
     token = CancelToken()
     inner = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15})
 
-    def sim(tech, route, n, cancel=None, end=None, netlists=None):
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None):
         if n >= 4 or (end is not None and end.kind == "restorer"):
             token.cancel()
             raise Cancelled("cancelled")
@@ -468,7 +483,7 @@ def test_a_cancel_seen_only_after_a_cached_candidate_still_gives_cancelled(tmp_t
     token = CancelToken()
     inner = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15})
 
-    def sim(tech, route, n, cancel=None, end=None, netlists=None):
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None):
         if end is not None and end.kind == "restorer":
             token.cancel()
         return inner(tech, route, n, cancel, end=end)
@@ -546,7 +561,7 @@ def test_a_cancelled_preparation_never_reaches_the_first_probe(tmp_tech, route):
         token.cancel()
         return real_wire(r, end_cell)
 
-    def sim(tech, r, n, cancel=None, end=None, netlists=None):
+    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None):
         seen.append(n)
         return inner(tech, r, n, cancel)
 
@@ -564,3 +579,106 @@ def test_preparation_and_probing_are_distinct_progress_phases(tmp_tech, route):
     assert any(m.startswith("probing") for m in messages)
     assert messages.index(next(m for m in messages if m.startswith("preparing:"))) < (
         messages.index(next(m for m in messages if m.startswith("probing"))))
+
+
+# --- Task 8: the scan stops dispatching once a winner is certifiable ---------
+
+
+def a_probe(n, ps):
+    t = ps * 1e-12
+    return ProbeResult(
+        key=f"k{n}", n_stages=n, stage_length_um=1.0, delay_rise_s=1e-9,
+        delay_fall_s=1e-9, tran_rise_s=(t,) * n, tran_fall_s=(t,) * n,
+        run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False)
+
+
+def test_a_fast_n1_does_not_wait_for_the_held_larger_counts(tmp_tech, route):
+    gate = threading.Event()
+    seen, workers, lock = [], [], threading.Lock()
+
+    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None):
+        with lock:
+            seen.append(n)
+            workers.append(threading.current_thread())
+        if n == 1:
+            return a_probe(n, 10)  # passes the 20 ps limit at once
+        assert gate.wait(20), "the held counts were never released"
+        return a_probe(n, 50)
+
+    finished = threading.Event()
+    out = {}
+
+    def run():
+        out["result"] = solve(tmp_tech, route, 0.020, simulate_fn=sim, batch=4)
+        finished.set()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert finished.wait(20), "the solve waited for the held larger counts"
+    finally:
+        gate.set()
+        thread.join(20)
+        for worker in workers:
+            worker.join(20)
+    result = out["result"]
+    assert (result.status, result.n_stages) == ("met", 1)
+    assert 1 in seen and 5 not in seen  # nothing above the dispatched window
+
+
+def test_a_certified_winner_stops_the_scan(tmp_tech, route):
+    seen = []
+    r = solve(tmp_tech, route, 0.020,
+              simulate_fn=fake({1: 10, 2: 50, 3: 50, 4: 50}, seen), batch=2)
+    assert (r.status, r.n_stages) == ("met", 1)
+    assert 3 not in seen and 4 not in seen
+
+
+def test_the_even_scan_reports_an_unresolved_lower_even_count(tmp_tech, inv_route):
+    seen = []
+    sim = fake_polarity({1: 50, 2: 40, 3: 18, 5: 25, 6: 17},
+                        fail={(4, "base"): "deck blew up"},
+                        logs={(4, "base"): [Path("/tmp/even4.log")]}, seen=seen)
+    tech = replace_tech(tmp_tech, polarity_policy="even")
+    tech.workers = 2  # batches of one, so the base scan stops at N=3
+    r = solve(tech, inv_route, 0.020, simulate_fn=sim)
+    assert (r.status, r.n_stages, r.polarity_fix) == ("met", 6, "even")
+    base = [n for n, kind in seen if kind == "base"]
+    assert base == [1, 2, 3, 4, 6]  # N=4 is probed once and never again
+    unresolved = [f for f in r.failed if f["n"] == 4]
+    assert unresolved and unresolved[0]["logs"] == ["/tmp/even4.log"]
+    assert any("N=4" in w for w in r.warnings)
+
+
+def test_a_denied_probe_stops_the_solve_with_the_budget_reason(tmp_tech, route):
+    seen = []
+    inner = fake({1: 50, 2: 40}, seen)
+
+    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None):
+        if n > 2:
+            raise probe_module.BudgetExhausted("the probe budget ran out")
+        return inner(tech, r, n, cancel)
+
+    r = solve(tmp_tech, route, 0.020, simulate_fn=sim, batch=1)
+    assert r.status == "budget"
+    assert (r.n_stages, r.probe, r.error) == (None, None, None)
+    assert sorted(seen) == [1, 2] and r.best_n == 2
+
+
+def _boom_runner(make_deck, workdir, cancel, retries=3):
+    deck = make_deck(None)
+    (workdir / f"{deck.edge}.log").write_text("boom")
+    raise SimulationFailed("measurement missing", [workdir / f"{deck.edge}.log"])
+
+
+def test_a_failing_probe_is_charged_to_the_solve(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe_module, "run_with_retry", _boom_runner)
+    ledger = probe_module.ProbeLedger()
+    r = solve(tech, make_route(pdk), 0.5, ledger=ledger, batch=1)
+    assert r.status == "failed" and r.error.startswith("rise-input deck")
+    # The probe that failed still launched, so it is charged and its logs are kept.
+    assert (r.simulated, r.cached) == (ledger.launched, 0) == (1, 0)
+    assert [f["n"] for f in r.failed] == [1]
+    assert r.failed[0]["logs"] and r.failed[0]["phase"] == "scan"
+    assert ledger.failed == 1

@@ -1,20 +1,24 @@
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from helpers import canned_result, fake_tech
 from helpers import route as make_route
 
-from longhaul.ngspice import CancelToken
+from longhaul import probe
+from longhaul.errors import SimulationFailed
+from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.optimize import Schedule, run_wave
+from longhaul.probe import simulate
 from longhaul.solve import solve
 
 
 def a_fake_solve(state, delay=0.02):
     lock = threading.Lock()
 
-    def fake(tech, route, limit, cancel=None, batch=None):
+    def fake(tech, route, limit, cancel=None, batch=None, ledger=None):
         with lock:
             state["now"] += 1
             state["max"] = max(state["max"], state["now"])
@@ -41,7 +45,7 @@ def test_a_wave_runs_every_candidate_and_bounds_concurrency(pdk, tmp_path):
 def test_a_cached_candidate_costs_no_budget(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
 
-    def fake(tech_, route, limit, cancel=None, batch=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         return replace(canned_result(route, limit), simulated=0, cached=3)
 
     routes = [replace(make_route(pdk), length_um=100.0 * (i + 1)) for i in range(4)]
@@ -53,7 +57,7 @@ def test_a_cached_candidate_costs_no_budget(pdk, tmp_path):
 def test_a_failed_candidate_is_a_row_not_an_error(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
 
-    def fake(tech_, route, limit, cancel=None, batch=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         return canned_result(route, limit, status="failed")
 
     with Schedule(tech, jobs=1) as schedule:
@@ -81,43 +85,125 @@ def test_cancel_before_the_wave_runs_nothing(pdk, tmp_path):
     assert wave.rows == []
 
 
-def test_the_budget_stops_the_wave_within_one_chunk(pdk, tmp_path):
-    tech = fake_tech(pdk, tmp_path)
-    routes = [replace(make_route(pdk), length_um=100.0 * (i + 1)) for i in range(6)]
-    with Schedule(tech, jobs=2) as schedule:
-        wave = run_wave(schedule, [(r, 0.5) for r in routes],
-                        solve_fn=a_fake_solve({"now": 0, "max": 0}, delay=0.0),
-                        budget=1)
-    assert len(wave.rows) == 2 and wave.simulated == 2
-
-
 def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path):
-    from pathlib import Path
-
-    from longhaul.probe import ProbeResult
-
     tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, max_stages=4)
 
     def measured(batch):
         state = {"now": 0, "max": 0}
         lock = threading.Lock()
 
-        def fake(tech_, route, n, cancel=None, end=None, netlists=None):
+        def fake(tech_, route, n, cancel=None, end=None, netlists=None, ledger=None):
             with lock:
                 state["now"] += 1
                 state["max"] = max(state["max"], state["now"])
             time.sleep(0.03)
             with lock:
                 state["now"] -= 1
-            return ProbeResult(
+            return probe.ProbeResult(
                 key=f"k{n}", n_stages=n, stage_length_um=1.0,
                 delay_rise_s=1e-10, delay_fall_s=1e-10,
-                tran_rise_s=(1e-11,) * n, tran_fall_s=(1e-11,) * n,
+                tran_rise_s=(1e-6,) * n, tran_fall_s=(1e-6,) * n,
                 run_dir=Path("/nonexistent"), seconds=0.0, ngspice_runs=2, cached=False)
 
         result = solve(tech, make_route(pdk), 0.5, simulate_fn=fake, batch=batch)
-        assert result.status == "met"
+        assert result.status == "cannot_meet"
         return state["max"]
 
     assert measured(1) == 1
     assert measured(4) == 4
+
+
+# --- Task 8: a probe is charged when it is admitted, not when it finishes ----
+
+
+def _values(deck):
+    base = 1e-9 if deck.edge == "rise" else 2e-9
+    vals = {"delay": base}
+    first = 1e-10 if deck.edge == "rise" else 4e-10
+    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
+        vals[name] = first + (k - 1) * 1e-10
+    for k, name in enumerate((n for n in deck.names if n.startswith("tr_")), start=1):
+        vals[name] = base * k * deck.derate
+    vals["t_settle"] = 4e-10 if deck.edge == "rise" else 4.2e-10
+    vals["q_route"] = 2e-13 if deck.edge == "rise" else 1.8e-13
+    vals["i_init"] = 1e-6 if deck.edge == "rise" else 3e-6
+    return vals
+
+
+def counting_runner(calls, lock, fail=False):
+    """A real-deck runner that records every deck it starts."""
+    def run(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        with lock:
+            calls.append(deck.edge)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("boom" if fail else "ok")
+        if fail:
+            raise SimulationFailed("measurement missing", [workdir / f"{deck.edge}.log"])
+        return deck, RunOutput(_values(deck), "ok", 0.1, runs=1)
+    return run
+
+
+def four_routes(pdk):
+    return [replace(make_route(pdk), length_um=1000.0 * (i + 1)) for i in range(4)]
+
+
+@pytest.mark.parametrize("jobs", [1, 2, 4])
+def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jobs):
+    tech = fake_tech(pdk, tmp_path)
+    calls, lock = [], threading.Lock()
+    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock, fail=True))
+    with Schedule(tech, jobs=jobs) as schedule:
+        wave = run_wave(schedule, [(r, 0.5) for r in four_routes(pdk)], budget=1)
+    # One probe: a rise and a fall deck, and the three other candidates never launched.
+    assert sorted(calls) == ["fall", "rise"]
+    assert (wave.simulated, wave.cached) == (1, 0)
+    assert sorted(r.status for r in wave.rows) == ["budget"] * (jobs - 1) + ["failed"]
+    assert len(wave.rows) == jobs
+
+
+@pytest.mark.parametrize("jobs", [1, 3])
+def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, jobs):
+    tech = fake_tech(pdk, tmp_path)
+    calls, lock = [], threading.Lock()
+    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    ledger = probe.ProbeLedger()
+    with Schedule(tech, jobs=jobs) as schedule:
+        wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
+    # Every candidate passes at N=1, so one probe - two decks - apiece.
+    assert [r.status for r in wave.rows] == ["met"] * 4
+    assert (wave.simulated, wave.cached) == (ledger.launched, 0) == (4, 0)
+    assert len(calls) == 2 * wave.simulated
+
+
+def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    calls, lock = [], threading.Lock()
+    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    warm = four_routes(pdk)[0]
+    simulate(tech, warm, 1)  # published before the run starts
+    with lock:
+        calls.clear()
+    ledger = probe.ProbeLedger(cap=2)
+    with Schedule(tech, jobs=3) as schedule:
+        wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
+    assert [r.status for r in wave.rows] == ["met"] * 3
+    assert wave.rows[0].cached == 1 and wave.rows[0].simulated == 0
+    assert (ledger.launched, ledger.hits) == (2, 1)
+    assert (wave.simulated, wave.cached) == (2, 1)
+    assert len(calls) == 2 * ledger.launched
+
+
+def test_a_partial_wave_keeps_the_candidate_that_completed(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    calls, lock = [], threading.Lock()
+    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    ledger = probe.ProbeLedger(cap=1)
+    with Schedule(tech, jobs=4) as schedule:
+        wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
+    done = [r for r in wave.rows if r.status == "met"]
+    assert len(done) == 1 and done[0].n_stages == 1
+    assert done[0].delay_worst_s is not None and done[0].energy_cycle_j is not None
+    assert [r.status for r in wave.rows].count("budget") == 3
+    assert len(calls) == 2 * ledger.launched == 2

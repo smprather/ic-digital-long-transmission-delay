@@ -1,8 +1,11 @@
+import threading
 from pathlib import Path
 
+import pytest
 from helpers import fake_tech
 
-from longhaul.ngspice import CancelToken
+from longhaul import probe
+from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.optimize import (
     Grid,
     Schedule,
@@ -57,7 +60,7 @@ def landscape(tech):
     layers = list(tech.stack.names())
     drives = list(tech.catalog.drives(tech.catalog.vths()[0], tech.cfg.default_family))
 
-    def fake(tech_, route, limit, cancel=None, batch=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         li = layers.index(route.layer)
         di = drives.index(route.drive)
         wi = round((route.width_factor - 1.0) / 0.5)
@@ -148,7 +151,7 @@ def test_the_callers_refs_are_filled_so_observers_can_score(pdk, tmp_path):
 def a_u_shaped_landscape(tech):
     """Delay is U-shaped in the stage budget: too loose picks too-few stages, too
     tight picks too many. The optimum sits in the middle of the limit grid."""
-    def fake(tech_, route, limit, cancel=None, batch=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         # A looser limit selects fewer stages: N = 6 at 0.5 ns, 1 at 3 ns.
         n = max(1, min(12, round(3.0 / limit)))
         # Delay is U-shaped in N, so it is U-shaped in the limit: N = 5 is optimal,
@@ -202,7 +205,7 @@ def test_singleton_free_drive_never_returns_the_default(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     p = problem(free={"drive": [1]})
 
-    def fake(tech_, route, limit, cancel=None, batch=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         # A stronger driver is faster, so the config's default drive 4 beats the
         # only drive this study allows.
         return result(route, limit, 1e-9 / route.drive)
@@ -219,7 +222,7 @@ def test_search_probes_an_alternate_width_after_infeasible_reference(pdk, tmp_pa
     tech = fake_tech(pdk, tmp_path)
     p = problem(free={"width_factor": (1.0, 2.0)})
 
-    def fake(tech_, route, limit, cancel=None, batch=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         if route.width_factor == 1.0:
             return unmet(route, limit)
         return result(route, limit, 1e-9)
@@ -235,7 +238,7 @@ def test_reported_best_can_improve_by_less_than_move_tolerance(pdk, tmp_path):
     p = problem(free={"width_factor": KnobRange(1.0, 2.0, 0.5)}, tol=0.10)
     delays = {1.0: 1.0e-9, 1.5: 0.95e-9, 2.0: 0.94e-9}
 
-    def fake(tech_, route, limit, cancel=None, batch=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         return result(route, limit, delays[route.width_factor])
 
     with Schedule(tech, jobs=2) as schedule:
@@ -270,7 +273,7 @@ def test_restarts_that_differ_only_in_the_transition_limit(pdk, tmp_path):
                 max_tran_ns=0.8, seed_max=2, restarts=2)
     delays = {0.2: 1.0e-9, 0.4: 1.2e-9, 0.6: 0.9e-9, 0.8: 1.5e-9}
 
-    def fake(tech_, route, limit, cancel=None, batch=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         return result(route, limit, delays[limit])
 
     with Schedule(tech, jobs=2) as schedule:
@@ -284,7 +287,7 @@ def test_a_bounded_search_without_a_feasible_design_is_not_an_exhausted_domain(
         pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
 
-    def never(tech_, route, limit, cancel=None, batch=None):
+    def never(tech_, route, limit, cancel=None, batch=None, ledger=None):
         return unmet(route, limit)
 
     # The whole two-point domain is evaluated and nothing in it is feasible.
@@ -300,3 +303,64 @@ def test_a_bounded_search_without_a_feasible_design_is_not_an_exhausted_domain(
                                  budget_sims=4),
                          solve_fn=never)
     assert bounded.best is None and bounded.stopped == "no_feasible"
+
+
+# --- Task 8: the run's counts are the probes it admitted ----------------------
+
+
+def _deck_values(deck):
+    vals = {"delay": 1e-9 if deck.edge == "rise" else 1.2e-9}
+    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
+        vals[name] = 1e-10 * k
+    for name in (n for n in deck.names if n.startswith("tr_")):
+        vals[name] = 1e-11 * deck.derate  # every count meets the limit
+    vals["t_settle"] = 4e-10
+    vals["q_route"] = 2e-13
+    vals["i_init"] = 1e-6
+    return vals
+
+
+def counting_runner(calls, lock):
+    def run(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        with lock:
+            calls.append(deck.edge)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        return deck, RunOutput(_deck_values(deck), "ok", 0.1, runs=1)
+    return run
+
+
+@pytest.mark.parametrize("jobs", [1, 2, 4])
+def test_a_run_reports_the_probes_it_admitted(pdk, tmp_path, monkeypatch, jobs):
+    tech = fake_tech(pdk, tmp_path)
+    calls, lock = [], threading.Lock()
+    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    ledger = probe.ProbeLedger(cap=5)
+    p = problem(free={"width_factor": (1.0, 2.0)}, budget_sims=5)
+    with Schedule(tech, jobs=jobs) as schedule:
+        found = search(schedule, p, ledger=ledger)
+    # Every probe is one rise and one fall deck; the report is the launches, not the
+    # rows that happened to finish.
+    assert len(calls) == 2 * ledger.launched
+    assert found.simulated == ledger.launched
+    assert found.simulated + found.cached == ledger.launched + ledger.hits
+    assert found.simulated <= p.budget_sims
+    assert all(r.status == "met" for r in found.rows)
+    assert found.best is not None
+
+
+def test_a_budget_exhausted_run_keeps_the_candidates_it_finished(pdk, tmp_path,
+                                                                 monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    calls, lock = [], threading.Lock()
+    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    ledger = probe.ProbeLedger(cap=2)
+    p = problem(free={"width_factor": (1.0, 2.0, 3.0, 4.0)}, budget_sims=2)
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, ledger=ledger)
+    assert ledger.launched == 2 and len(calls) == 4
+    assert found.simulated == 2
+    finished = [r for r in found.rows if r.status == "met"]
+    assert finished and found.best is not None
+    assert found.stopped in ("budget", "converged")

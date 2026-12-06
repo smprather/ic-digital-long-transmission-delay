@@ -1,8 +1,8 @@
 """Stage-count solve: the smallest passing N, found by a batched upward scan."""
 
 import time
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
@@ -14,7 +14,7 @@ from longhaul.model import (
     RouteFacts, RouteInputs, end_spec, route_facts, validate_route,
 )
 from longhaul.ngspice import CancelToken, raise_if_cancelled
-from longhaul.probe import ProbeResult, simulate
+from longhaul.probe import BudgetExhausted, ProbeLedger, ProbeResult, simulate
 from longhaul.tech import Tech
 
 
@@ -22,7 +22,7 @@ from longhaul.tech import Tech
 class SolveResult:
     route: RouteInputs
     max_tran_s: float
-    status: str  # "met", "cannot_meet", "failed" or "cancelled"
+    status: str  # "met", "cannot_meet", "failed", "cancelled" or "budget"
     n_stages: int | None
     probe: ProbeResult | None
     best_n: int | None
@@ -43,6 +43,8 @@ class SolveResult:
     polarity_delay_restorer_s: float | None = None
     warnings: tuple[str, ...] = ()
     sweep_id: str | None = None
+    # Every count whose probe failed, in both scans: {"n", "phase", "error", "logs"}.
+    failed: tuple[dict, ...] = ()
 
     def to_json(self) -> dict:
         probe = None
@@ -73,6 +75,7 @@ class SolveResult:
             "polarity_delay_restorer_s": self.polarity_delay_restorer_s,
             "warnings": list(self.warnings),
             "sweep_id": self.sweep_id,
+            "failed": list(self.failed),
             "timestamp": datetime.now(UTC).isoformat(),
         }
         # The registry names are the JSON field names, so the panel, the CLI, the
@@ -85,52 +88,140 @@ def _worst_delay(probe: ProbeResult) -> float:
     return max(probe.delay_rise_s, probe.delay_fall_s)
 
 
-def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s: float,
-                    cancel: CancelToken | None, say, simulate_fn, done: dict[int, ProbeResult],
-                    batch: int) -> ProbeResult | None:
-    """The smallest passing even N above the odd one, reusing probes already made."""
-    if first_even in done and done[first_even].worst_tran_s() <= max_tran_s:
-        return done[first_even]
-    n = first_even
-    while n <= tech.cfg.max_stages:
-        # A window that always covers at least two even counts, so no even N is
-        # skipped between windows.
-        window = [k for k in range(n, min(n + 2 * batch, tech.cfg.max_stages + 1))
-                  if k % 2 == 0]
-        if not window:
-            break
-        if cancel is not None and cancel.cancelled:
-            raise Cancelled("cancelled")
-        # A count the base scan already probed (and failed) is reused, not re-run.
-        counts = [k for k in window if k not in done]
-        if counts:
-            say(f"probing even N={counts[0]}..{counts[-1]}")
-            with ThreadPoolExecutor(len(counts)) as pool:
-                futures = [(k, pool.submit(simulate_fn, tech, route, k, cancel))
-                           for k in counts]
-            for k, future in futures:
+def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
+              cancel: CancelToken | None, simulate_fn, ledger: ProbeLedger | None,
+              batch: int, done: dict[int, ProbeResult],
+              failures: dict[int, SimulationFailed], *, end=None, say=None,
+              on_probe=None, on_failure=None, stop=None,
+              inflight: dict[int, Future] | None = None):
+    """Probe `counts` in ascending order, at most `batch` at a time.
+
+    Returns (cancelled, spent, leftover). Nothing new is dispatched once `stop` says
+    the answer is decided, once the token is set or once the budget refuses a probe;
+    the probes already running are handed back as `leftover` so a later phase can
+    finish them instead of launching a duplicate.
+    """
+    queue = sorted(counts)
+    pending: dict[int, Future] = {}
+    for n, future in (inflight or {}).items():
+        # A speculative probe that never started is left in the queue to be probed again.
+        if n in queue and not future.cancelled():
+            queue.remove(n)
+            pending[n] = future
+    cancelled = spent = False
+    pool = ThreadPoolExecutor(max_workers=max(1, batch))
+    try:
+        while True:
+            if cancel is not None and cancel.cancelled:
+                cancelled = True
+                break
+            if stop is not None and stop():
+                break  # nothing new is dispatched once the answer is decided
+            if queue and not pending and not cancelled and not spent:
+                first = last = None
+                while queue and len(pending) < batch:
+                    n = queue.pop(0)
+                    extra = {"ledger": ledger}
+                    if end is not None:
+                        extra["end"] = end
+                    pending[n] = pool.submit(simulate_fn, tech, route, n, cancel, **extra)
+                    first = n if first is None else first
+                    last = n
+                if say is not None and first is not None:
+                    say(f"probing N={first}" if first == last
+                        else f"probing N={first}..{last}")
+            if not pending:
+                break
+            wait(pending.values(), return_when=FIRST_COMPLETED)
+            for n in sorted(k for k, f in pending.items() if f.done()):
+                future = pending.pop(n)
                 try:
                     probe = future.result()
                 except Cancelled:
-                    raise
-                except SimulationFailed:
-                    continue
-                done[k] = probe
-                say(f"N={k}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
-        for k in window:
-            if k in done and done[k].worst_tran_s() <= max_tran_s:
-                return done[k]
-        n = window[-1] + 2
+                    cancelled = True
+                except BudgetExhausted:
+                    spent = True
+                except SimulationFailed as e:
+                    failures[n] = e
+                    if on_failure is not None:
+                        on_failure(n, e)
+                else:
+                    done[n] = probe
+                    if on_probe is not None:
+                        on_probe(n, probe)
+            if cancel is not None and cancel.cancelled:
+                cancelled = True
+            if cancelled:
+                break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return cancelled, spent, pending
+
+
+def _decide(done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
+            max_tran_s: float, max_stages: int):
+    """The scan's verdict from the outcomes so far, or None while it is still open.
+
+    A count is certified only once every smaller count has an outcome of its own: a
+    count whose probe failed blocks the answer, and a count nobody has resolved yet
+    leaves it open.
+    """
+    for n in range(1, max_stages + 1):
+        if n in failures:
+            return "failed", n
+        probe = done.get(n)
+        if probe is None:
+            return None
+        if probe.worst_tran_s() <= max_tran_s:
+            return "met", n
     return None
+
+
+def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s: float,
+                    cancel: CancelToken | None, say, simulate_fn,
+                    done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
+                    ledger: ProbeLedger | None, batch: int, note,
+                    inflight: dict[int, Future]):
+    """The smallest passing even N above the odd one, reusing probes already made.
+
+    Returns the probe, the even counts below it whose probe failed - the fix is
+    best-effort and says so - and why the scan stopped early when it did.
+    """
+    counts = [k for k in range(first_even, tech.cfg.max_stages + 1) if k % 2 == 0]
+    missing = [k for k in counts if k not in done and k not in failures]
+
+    def decided() -> int | None:
+        for k in counts:
+            if k in failures:
+                continue  # unresolved, reported; the scan still looks above it
+            probe = done.get(k)
+            if probe is None:
+                return None
+            if probe.worst_tran_s() <= max_tran_s:
+                return k
+        return None
+
+    cancelled, spent, _left = _dispatch(
+        tech, route, missing, cancel, simulate_fn, ledger, batch, done, failures,
+        say=say, on_failure=lambda n, e: note(n, e, "even"),
+        stop=lambda: decided() is not None, inflight=inflight)
+    if cancelled:
+        return None, [], "cancelled"
+    chosen = decided()
+    if chosen is None:
+        return None, [], "budget" if spent else None
+    unresolved = [k for k in counts if k < chosen and k in failures]
+    return done[chosen], unresolved, None
 
 
 def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tran_s: float,
                   cancel: CancelToken | None, say, simulate_fn,
-                  done: dict[int, ProbeResult],
-                  batch: int) -> tuple[str, ProbeResult, float | None,
-                                      float | None, list[str], list[ProbeResult]]:
+                  done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
+                  ledger: ProbeLedger | None, batch: int, note,
+                  inflight: dict[int, Future]):
     """Choose between the restorer and the next even N. Returns the fix, the probe to report,
-    both candidate delays and any warnings."""
+    both candidate delays, any warnings, the extra probes and why the phase stopped
+    early ("cancelled" or "budget") when it did."""
     cfg = tech.cfg
     policy = cfg.polarity_policy
     n = odd_probe.n_stages
@@ -138,19 +229,28 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
     extras: list[ProbeResult] = []
     even_probe = restorer_probe = None
     even_delay = restorer_delay = None
+    interrupted = None
 
     if policy in ("auto", "even"):
-        even_probe = _even_candidate(tech, route, n + 1, max_tran_s, cancel, say, simulate_fn,
-                                     done, batch)
+        even_probe, unresolved, interrupted = _even_candidate(
+            tech, route, n + 1, max_tran_s, cancel, say, simulate_fn, done, failures,
+            ledger, batch, note, inflight)
         if even_probe is not None:
             even_delay = _worst_delay(even_probe)
-    if policy in ("auto", "restorer"):
+            for k in unresolved:
+                warnings.append(
+                    f"[polarity] N={k} could not be probed ({failures[k]}), so the even "
+                    f"fix at N={even_probe.n_stages} is best-effort")
+    if policy in ("auto", "restorer") and interrupted is None:
         end = end_spec(cfg, tech.catalog, route, "restorer")
         try:
-            restorer_probe = simulate_fn(tech, route, n, cancel, end=end)
+            restorer_probe = simulate_fn(tech, route, n, cancel, end=end, ledger=ledger)
         except Cancelled:
-            raise
+            interrupted = "cancelled"
+        except BudgetExhausted:
+            interrupted = "budget"
         except SimulationFailed as e:
+            note(n, e, "restorer")
             warnings.append(f"[polarity] the restorer probe at N={n} failed: {e}")
             restorer_probe = None
         if restorer_probe is not None:
@@ -168,25 +268,29 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
     if restorer_probe is not None:
         restorer_delay = _worst_delay(restorer_probe)
     if restorer_probe is not None and (even_probe is None or restorer_delay <= even_delay):
-        return "restorer", restorer_probe, even_delay, restorer_delay, warnings, extras
+        return "restorer", restorer_probe, even_delay, restorer_delay, warnings, extras, interrupted
     if even_probe is not None:
-        return "even", even_probe, even_delay, restorer_delay, warnings, extras
+        return "even", even_probe, even_delay, restorer_delay, warnings, extras, interrupted
     warnings.append(
         f"[polarity] N={n} inverts the polarity and no fix is available: the restorer "
         f"failed and no even count up to {cfg.max_stages} passes")
-    return "none", odd_probe, even_delay, restorer_delay, warnings, extras
+    return "none", odd_probe, even_delay, restorer_delay, warnings, extras, interrupted
+
 
 
 def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           cancel: CancelToken | None = None,
           progress: Callable[[str], None] | None = None,
           simulate_fn=simulate, sweep_id: str | None = None,
-          batch: int | None = None) -> SolveResult:
+          batch: int | None = None,
+          ledger: ProbeLedger | None = None) -> SolveResult:
     """Return the smallest N whose worst stage-end transition is within the limit.
 
     `batch` is how many N values are probed at once; the default is half the
     machine's workers. The optimizer runs many candidates at once and passes 1,
-    so its width goes to the candidate wave instead."""
+    so its width goes to the candidate wave instead. A `ledger` charges every new
+    probe when it is admitted and shares one launch between concurrent requests for
+    the same key."""
     validate_route(tech.cfg, tech.catalog, tech.stack, route)
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
@@ -198,8 +302,11 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
               route.layer, route.length_um, max_tran_ns, batch)
     # A Tech stand-in that predates the keyword still works when nothing can be cancelled.
     cancellable = {"cancel": cancel} if cancel is not None else {}
+    scope = ledger.scope() if ledger is not None else None
 
     done: dict[int, ProbeResult] = {}
+    failures: dict[int, SimulationFailed] = {}
+    failed: list[dict] = []
     status = "cannot_meet"
     error: str | None = None
     error_logs: tuple[str, ...] = ()
@@ -220,46 +327,35 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     except Cancelled:
         pass  # the token is set, so the scan below stops before its first probe
 
-    first = 1
-    while first <= max_stages:
-        if cancel is not None and cancel.cancelled:
-            status = "cancelled"
-            break
-        counts = range(first, min(first + batch - 1, max_stages) + 1)
-        say(f"probing N={counts[0]}..{counts[-1]}")
-        log.debug("probing N=%d..%d of at most %d", counts[0], counts[-1], max_stages)
-        with ThreadPoolExecutor(len(counts)) as pool:
-            futures = [(n, pool.submit(simulate_fn, tech, route, n, cancel)) for n in counts]
-        failures: dict[int, SimulationFailed] = {}
-        cancelled = False
-        for n, future in futures:
-            try:
-                probe = future.result()
-            except Cancelled:
-                cancelled = True
-                continue
-            except SimulationFailed as e:
-                failures[n] = e
-                continue
-            done[n] = probe
-            say(f"N={n}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
-            log.info("N=%d: worst %.3f ns (limit %.3f) %s", n,
-                     probe.worst_tran_s() * 1e9, max_tran_ns,
-                     "pass" if probe.worst_tran_s() <= max_tran_s else "over")
-        if cancelled or (cancel is not None and cancel.cancelled):
-            status = "cancelled"
-            break
-        passing = [n for n in counts if n in done and done[n].worst_tran_s() <= max_tran_s]
-        # A failure only matters below the first pass: the answer is the smallest passing N.
-        blocking = [n for n in counts if n in failures and (not passing or n < passing[0])]
-        if blocking:
-            status, error = "failed", str(failures[blocking[0]])
-            error_logs = tuple(str(x) for x in failures[blocking[0]].log_paths)
-            break
-        if passing:
-            status, chosen = "met", done[passing[0]]
-            break
-        first += batch
+    def note(n: int, failure: SimulationFailed, phase: str) -> None:
+        failed.append({"n": n, "phase": phase, "error": str(failure),
+                       "logs": [str(p) for p in failure.log_paths]})
+
+    def on_probe(n: int, probe: ProbeResult) -> None:
+        say(f"N={n}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
+        log.info("N=%d: worst %.3f ns (limit %.3f) %s", n,
+                 probe.worst_tran_s() * 1e9, max_tran_ns,
+                 "pass" if probe.worst_tran_s() <= max_tran_s else "over")
+
+    cancelled, spent, inflight = _dispatch(
+        tech, route, range(1, max_stages + 1), cancel, simulate_fn, scope, batch,
+        done, failures, say=say, on_probe=on_probe,
+        on_failure=lambda n, e: note(n, e, "scan"),
+        stop=lambda: _decide(done, failures, max_tran_s, max_stages) is not None)
+    verdict = _decide(done, failures, max_tran_s, max_stages)
+    if cancelled:
+        status = "cancelled"
+    elif verdict is not None:
+        kind, n = verdict
+        if kind == "failed":
+            status, error = "failed", str(failures[n])
+            error_logs = tuple(str(x) for x in failures[n].log_paths)
+        else:
+            status, chosen = "met", done[n]
+    elif spent:
+        status = "budget"
+    else:
+        status = "cannot_meet"
 
     ordered = sorted(done)
     best_n = best = None
@@ -277,19 +373,25 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     extra_probes: list[ProbeResult] = []
     polarity_fix = polarity_even = polarity_restorer = None
     if chosen is not None and cell.inverting and chosen.n_stages % 2 == 1:
-        interrupted = False
+        interrupted = None
         try:
             (polarity_fix, chosen, polarity_even, polarity_restorer, warnings,
-             extra_probes) = _fix_polarity(
-                tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done, batch)
+             extra_probes, interrupted) = _fix_polarity(
+                tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done,
+                failures, scope, batch, note, inflight)
         except Cancelled:
-            interrupted = True
+            interrupted = "cancelled"
         # A cancel can also land while a cached candidate returns normally, so
         # re-check the token: half a polarity phase is not a "met" result.
-        if interrupted or (cancel is not None and cancel.cancelled):
-            status, chosen = "cancelled", None
+        if interrupted is None and cancel is not None and cancel.cancelled:
+            interrupted = "cancelled"
+        if interrupted is not None:
+            status, chosen = interrupted, None
             polarity_fix = polarity_even = polarity_restorer = None
             warnings, extra_probes = [], []
+            if interrupted == "budget":
+                warnings = ["[polarity] the polarity fix was not evaluated: the probe "
+                            "budget ran out"]
 
     cell_count = cell_area = None
     if chosen is not None:
@@ -307,6 +409,16 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, wire, end,
                             chosen.n_stages)
 
+    probes = [*(done[n] for n in done), *extra_probes]
+    if scope is not None:
+        # What this solve spent, counted at admission: a probe that failed still launched.
+        simulated, cached, ngspice_runs = scope.launched, scope.hits, scope.runs
+    else:
+        simulated = sum(not p.cached for p in probes)
+        cached = sum(p.cached for p in probes)
+        # A cached probe reports the runs that produced it; count only this solve's.
+        ngspice_runs = sum(p.ngspice_runs for p in probes if not p.cached)
+
     result = SolveResult(
         route=route, max_tran_s=max_tran_s, status=status,
         n_stages=chosen.n_stages if chosen else None, probe=chosen,
@@ -314,17 +426,13 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         probe_keys=tuple(
             [{"n": n, "key": done[n].key, "cached": done[n].cached} for n in sorted(done)]
             + [{"n": p.n_stages, "key": p.key, "cached": p.cached} for p in extra_probes]),
-        simulated=sum(not p.cached for p in [*(done[n] for n in done), *extra_probes]),
-        cached=sum(p.cached for p in [*(done[n] for n in done), *extra_probes]),
-        # A cached probe reports the runs that produced it; count only this solve's.
-        ngspice_runs=sum(p.ngspice_runs for p in [*(done[n] for n in done), *extra_probes]
-                         if not p.cached),
+        simulated=simulated, cached=cached, ngspice_runs=ngspice_runs,
         seconds=time.monotonic() - start,
         cell_count=cell_count, cell_area_um2=cell_area, error=error,
         error_logs=error_logs, settings=run_settings(tech),
         facts=facts, polarity_fix=polarity_fix,
         polarity_delay_even_s=polarity_even, polarity_delay_restorer_s=polarity_restorer,
-        warnings=tuple(warnings), sweep_id=sweep_id)
+        warnings=tuple(warnings), sweep_id=sweep_id, failed=tuple(failed))
     log.info("done: %s, N=%s, %.2f s, %d simulated, %d cached", status,
              result.n_stages, result.seconds, result.simulated, result.cached)
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())

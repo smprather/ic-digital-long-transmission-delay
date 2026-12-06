@@ -2,6 +2,7 @@ import dataclasses
 import json
 import os
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.model import default_route, end_spec
 from longhaul.ngspice import CancelToken, RunOutput, parse_measurements
 from longhaul.probe import ProbeResult, simulate
+from longhaul.solve import solve
 
 
 def _values(deck):
@@ -439,3 +441,147 @@ def test_stage_delays_sum_to_the_route_delay(tech, family, n, restorer):
         # ngspice prints each measurement to 6 significant digits, so the sum of M
         # rounded values differs from the rounded total by a few 1e-6 relative.
         assert sum(delays) == pytest.approx(total, rel=1e-5, abs=0.0)
+
+
+# --- Task 8: a probe is admitted before its decks start, and shared in-process ---
+
+
+def wait_until(predicate, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.005)
+    raise AssertionError("timed out waiting for the probe")
+
+
+def held_runner(calls, lock, started, release, fail=False):
+    """A runner whose decks are held until `release` is set."""
+    def run(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        with lock:
+            calls.append(deck.edge)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("boom" if fail else "ok")
+        started.set()
+        assert release.wait(20), "the held probe was never released"
+        if fail:
+            raise SimulationFailed("measurement missing", [workdir / f"{deck.edge}.log"])
+        return deck, RunOutput(_values(deck), "ok", 0.1, runs=1)
+    return run
+
+
+def cancellable(tech):
+    """The stand-in's wire and cell extraction with the `cancel` keyword they predate."""
+    wire, netlists = tech.wire, tech.cell_netlists
+    tech.wire = lambda route, end_cell=None, cancel=None: wire(route, end_cell)
+    tech.cell_netlists = lambda cells, cancel=None: netlists(cells)
+    return tech
+
+
+def test_a_denied_probe_never_starts_its_decks(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    calls = []
+    monkeypatch.setattr(probe, "run_with_retry", good_runner(calls))
+    ledger = probe.ProbeLedger(cap=1)
+    r = route(pdk)
+    simulate(tech, r, 2, ledger=ledger)
+    assert sorted(calls) == ["fall", "rise"] and ledger.launched == 1
+    assert ledger.exhausted and not ledger.hits
+    with pytest.raises(probe.BudgetExhausted):
+        simulate(tech, replace(r, length_um=r.length_um + 100.0), 2, ledger=ledger)
+    # The refused probe wrote no deck and left no staging behind.
+    assert sorted(calls) == ["fall", "rise"] and ledger.launched == 1
+    assert not list((tmp_path / "probes").glob(".staging-*"))
+
+
+def test_a_cached_probe_is_served_at_a_spent_budget(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    r = route(pdk)
+    published = simulate(tech, r, 2)
+    ledger = probe.ProbeLedger(cap=1)
+    simulate(tech, replace(r, length_um=r.length_um + 100.0), 2, ledger=ledger)
+    assert ledger.launched == 1 and ledger.exhausted
+    monkeypatch.setattr(probe, "run_with_retry", lambda *a, **k: pytest.fail("ran"))
+    again = simulate(tech, r, 2, ledger=ledger)
+    assert again.cached and again.key == published.key
+    assert (ledger.launched, ledger.hits) == (1, 1)
+
+
+def test_a_failing_probe_is_still_charged_at_admission(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe, "run_with_retry", failing_runner)
+    ledger = probe.ProbeLedger()
+    with pytest.raises(SimulationFailed):
+        simulate(tech, route(pdk), 1, ledger=ledger)
+    assert ledger.launched == 1 and ledger.failed == 1
+    assert ledger.hits == 0
+
+
+@pytest.mark.parametrize("outcome", ["met", "failed"])
+def test_concurrent_limits_share_a_cold_probe(pdk, tmp_path, monkeypatch, outcome):
+    tech = fake_tech(pdk, tmp_path)
+    calls, lock = [], threading.Lock()
+    started, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(probe, "run_with_retry",
+                        held_runner(calls, lock, started, release, fail=outcome == "failed"))
+    ledger = probe.ProbeLedger()
+    r = route(pdk)
+    barrier = threading.Barrier(2, timeout=20)
+    out = {}
+
+    def consumer(index, limit):
+        barrier.wait()
+        out[index] = solve(tech, r, limit, ledger=ledger, batch=1)
+
+    threads = [threading.Thread(target=consumer, args=(i, limit))
+               for i, limit in enumerate((3.0, 2.5))]
+    for thread in threads:
+        thread.start()
+    assert started.wait(20)
+    wait_until(lambda: ledger.shared == 1)
+    release.set()
+    for thread in threads:
+        thread.join(20)
+        assert not thread.is_alive()
+    # One rise/fall pair for two limits at the same route and N.
+    assert sorted(calls) == ["fall", "rise"]
+    assert ledger.launched == 1 and ledger.shared == 1
+    first, second = out[0], out[1]
+    assert first.status == second.status == outcome
+    assert first.error == second.error
+    assert [k["key"] for k in first.probe_keys] == [k["key"] for k in second.probe_keys]
+
+
+def test_a_cancelled_waiter_leaves_the_shared_probe_alone(pdk, tmp_path, monkeypatch):
+    tech = cancellable(fake_tech(pdk, tmp_path))
+    calls, lock = [], threading.Lock()
+    started, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(probe, "run_with_retry", held_runner(calls, lock, started, release))
+    ledger = probe.ProbeLedger()
+    r = route(pdk)
+    token = CancelToken()
+    out = {}
+
+    def leader():
+        out["leader"] = solve(tech, r, 2.0, ledger=ledger, batch=1)
+
+    def waiter():
+        out["waiter"] = solve(tech, r, 2.0, cancel=token, ledger=ledger, batch=1)
+
+    first = threading.Thread(target=leader)
+    first.start()
+    assert started.wait(20)
+    second = threading.Thread(target=waiter)
+    second.start()
+    wait_until(lambda: ledger.shared == 1)
+    token.cancel()
+    second.join(20)
+    assert not second.is_alive()
+    assert out["waiter"].status == "cancelled"
+    release.set()
+    first.join(20)
+    assert not first.is_alive()
+    assert out["leader"].status == "met" and out["leader"].n_stages == 1
+    assert sorted(calls) == ["fall", "rise"] and ledger.launched == 1

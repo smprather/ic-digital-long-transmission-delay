@@ -22,6 +22,7 @@ from longhaul.optimize_spec import (
     Problem,
     resolve_rules,
 )
+from longhaul.probe import ProbeLedger
 from longhaul.solve import SolveResult, solve
 
 METRIC_OUTPUT = {"delay": "delay_worst_s", "energy": "energy_cycle_j", "area": "area_um2"}
@@ -160,19 +161,28 @@ def _skipped(route: RouteInputs, message: str, wave: int,
 def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]], *,
              cancel: CancelToken | None = None,
              solve_fn=solve, wave: int = 0,
-             budget: int | None = None) -> WaveResult:
+             budget: int | None = None,
+             ledger: ProbeLedger | None = None,
+             charge: bool = True) -> WaveResult:
     """Evaluate a wave of candidates concurrently, one chunk of `schedule.jobs` at a
-    time. A chunk is submitted together and read together, so a budget stops the wave
-    within one chunk and overshoot is bounded by the probes of one chunk. Cached
-    probes are free."""
+    time. A chunk is submitted together and read together; the budget is charged when a
+    probe is admitted, so the cap is never overshot and no further chunk starts once it
+    is spent. Cached probes are free."""
     tech = schedule.tech
     start = time.monotonic()
+    if ledger is None and budget is not None:
+        ledger = ProbeLedger(cap=budget)
+    scope = ledger.scope(charge=charge) if ledger is not None else None
     rows: list[CandidateRow] = []
     simulated = cached = 0
+    reported = reported_cached = 0
     pending: list[tuple[RouteInputs, float, object]] = []
 
+    def spent() -> bool:
+        return scope is not None and charge and scope.exhausted
+
     def flush() -> None:
-        nonlocal simulated, cached
+        nonlocal simulated, cached, reported, reported_cached
         for route, limit, future in pending:
             try:
                 result = future.result()
@@ -184,15 +194,15 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
                                          wave=wave, reason=str(e)))
             else:
                 rows.append(_row(route, result, wave, limit))
-                simulated += result.simulated
-                cached += result.cached
+                reported += result.simulated
+                reported_cached += result.cached
         pending.clear()
 
     for route, limit in candidates:
         if cancel is not None and cancel.cancelled:
             break
-        if budget is not None and simulated >= budget:
-            break  # spent: submit no further chunk
+        if not pending and spent():
+            break  # nothing in flight and the cap is spent: submit no further chunk
         try:
             validate_route(tech.cfg, tech.catalog, tech.stack, route)
         except RouteError as e:
@@ -204,12 +214,18 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
             limit, wave)
         pending.append((route, limit,
                         schedule.submit(solve_fn, tech, route, limit,
-                                        cancel=cancel, batch=1)))
+                                        cancel=cancel, batch=1, ledger=scope)))
         if len(pending) >= schedule.jobs:
             flush()
-            if budget is not None and simulated >= budget:
-                break
     flush()
+    if scope is not None:
+        # What the wave spent, counted at admission: a probe that failed still launched,
+        # and one that raised out of its solve is not lost. A solve_fn that never charges
+        # the ledger can only report what it spent itself.
+        simulated = max(scope.launched, reported)
+        cached = max(scope.hits, reported_cached)
+    else:
+        simulated, cached = reported, reported_cached
     return WaveResult(rows, simulated, cached, time.monotonic() - start)
 
 
@@ -716,6 +732,7 @@ class _Run:
     progress: Callable[[str], None] | None
     solve_fn: Callable
     on_wave: Callable[[list[CandidateRow]], None] | None
+    ledger: ProbeLedger
     refs: dict[str, float] = field(default_factory=dict)
     evaluated: dict[CandidateIdentity, CandidateRow] = field(default_factory=dict)
     rows: list[CandidateRow] = field(default_factory=list)
@@ -736,7 +753,9 @@ class _Run:
         return self.simulated - self.reference_simulated
 
     def exhausted(self) -> bool:
-        return self.selection_simulated >= self.problem.budget_sims
+        # The ledger is the gate; the tally keeps a solve_fn that reports its own
+        # probes, and never touches the ledger, inside the budget too.
+        return self.ledger.exhausted or self.selection_simulated >= self.problem.budget_sims
 
     def cancelled(self) -> bool:
         return self.cancel is not None and self.cancel.cancelled
@@ -771,9 +790,7 @@ class _Run:
                 started = True
             result = run_wave(
                 self.schedule, batch, cancel=self.cancel, solve_fn=self.solve_fn,
-                wave=self.wave,
-                budget=None if reference
-                else self.problem.budget_sims - self.selection_simulated)
+                wave=self.wave, ledger=self.ledger, charge=not reference)
             rows.extend(result.rows)
             simulated += result.simulated
             cached += result.cached
@@ -851,8 +868,9 @@ class _Run:
         size = 1
         for grid in self.grids.values():
             size *= len(grid.values)
-        seen = sum(1 for candidate in self.evaluated
-                   if in_domain(self.problem, candidate.route, candidate.max_tran_ns))
+        seen = sum(1 for candidate, row in self.evaluated.items()
+                   if row.status not in ("budget", "cancelled")
+                   and in_domain(self.problem, candidate.route, candidate.max_tran_ns))
         return seen >= size
 
 
@@ -918,10 +936,15 @@ def search(schedule: Schedule, problem: Problem, *,
            progress: Callable[[str], None] | None = None,
            solve_fn=solve,
            on_wave: Callable[[list[CandidateRow]], None] | None = None,
-           refs: dict[str, float] | None = None) -> OptimizeResult:
+           refs: dict[str, float] | None = None,
+           ledger: ProbeLedger | None = None) -> OptimizeResult:
     tech = schedule.tech
     grids = {knob: problem.grid(tech, knob) for knob in problem.free_knobs}
-    run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave,
+    # One run-scoped ledger charges every probe when it is admitted and shares a launch
+    # between concurrent requests for the same key. An external reference is paid for
+    # outside the selection budget, so its wave does not charge the cap.
+    ledger = ledger if ledger is not None else ProbeLedger(cap=problem.budget_sims)
+    run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave, ledger,
                refs if refs is not None else {})
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns)
