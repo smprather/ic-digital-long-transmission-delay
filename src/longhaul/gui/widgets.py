@@ -4,7 +4,7 @@ import itertools
 import math
 from collections.abc import Sequence
 
-from PyQt6.QtCore import QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QLocale, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QFontMetrics, QPainter, QPalette
 from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QLineEdit, QSizePolicy, QSlider, QStyle, QStyleOptionSlider,
@@ -26,6 +26,23 @@ MAX_BOX_WIDTH = 64
 # Grid columns shared by every slider row of a window.
 COL_NAME, COL_TRACK, COL_VALUE, COL_MAX_LABEL, COL_MAX_BOX = range(5)
 GRID_COLUMNS = 5
+
+
+def locale_number(text: str) -> float:
+    """One number from text, in the C form or in the current locale's own.
+
+    The C form is tried first, so a value written programmatically (always `repr`)
+    reads back exactly in any locale; a comma decimal point, which only a locale
+    produces, is read the way that locale means it."""
+    text = text.strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    value, ok = QLocale().toDouble(text)
+    if not ok:
+        raise ValueError(f"{text!r} is not a number")
+    return value
 
 
 def label_stride(n_steps: int, px_per_step: float, label_px: float) -> int:
@@ -289,7 +306,9 @@ class _Row:
 class FloatSlider(_Row, QWidget):
     """A quantized slider with a value read-out and a box that sets its maximum.
 
-    The grid is `anchor + k * step`, anchored at `rng.min`; values are exact grid values.
+    The grid is `anchor + k * step`, anchored at `rng.min`. Stepping the slider is
+    an editing convenience that lands on the grid; a value delivered from a file or
+    a candidate is kept exactly as delivered, on the grid or not.
     """
 
     valueChanged = pyqtSignal(float)
@@ -304,6 +323,7 @@ class FloatSlider(_Row, QWidget):
         self._d = decimals(rng.step)
         self._hi = self._index(rng.max)
         self._idx = min(max(self._index(rng.default), self._lo), self._hi)
+        self._exact: float | None = None  # a delivered value that is off the grid
 
         self.track = _Track()
         self._track = self.track  # kept for the tests that reach into it
@@ -332,10 +352,13 @@ class FloatSlider(_Row, QWidget):
     def _at(self, index: int) -> float:
         return value_at(self._anchor, self._step, index)
 
+    def _on_grid(self, value: float) -> bool:
+        return abs(self._at(self._index(value)) - value) <= 1e-9 * max(1.0, abs(value))
+
     # -- public -------------------------------------------------------------------
 
     def value(self) -> float:
-        return self._at(self._idx)
+        return self._at(self._idx) if self._exact is None else self._exact
 
     def minimum(self) -> float:
         return self._at(self._lo)
@@ -347,10 +370,19 @@ class FloatSlider(_Row, QWidget):
         return [self._at(self._lo + k) for k in self._track.strip.labelled()]
 
     def setValue(self, value: float) -> None:
-        index = min(max(self._index(float(value)), self._lo), self._hi)
-        if index == self._idx:
+        value = float(value)
+        if not math.isfinite(value):
+            return
+        # Outside the range the control cannot show the value, so it is clamped
+        # there; the caller that rejects such a value does so before it gets here.
+        low, high = self._at(self._lo), self._at(self._hi)
+        value = min(max(value, low), high)
+        index = min(max(self._index(value), self._lo), self._hi)
+        exact = None if self._on_grid(value) else value
+        if index == self._idx and exact == self._exact:
             return
         self._idx = index
+        self._exact = exact
         self._refresh()
         self.valueChanged.emit(self.value())
 
@@ -361,11 +393,14 @@ class FloatSlider(_Row, QWidget):
         lo, hi = self._index(low), self._index(high)
         if hi <= lo or hi - lo > MAX_STEPS:
             return
+        before = self.value()
         self._lo, self._hi = lo, hi
-        old = self._idx
-        self._idx = min(max(old, lo), hi)
+        self._idx = min(max(self._idx, lo), hi)
+        # A delivered value survives a range change while it is still inside it.
+        if self._exact is not None and not (self._at(lo) <= self._exact <= self._at(hi)):
+            self._exact = None
         self._refresh()
-        if self._idx != old:
+        if self.value() != before:
             self.valueChanged.emit(self.value())
 
     # -- internals ----------------------------------------------------------------
@@ -377,7 +412,9 @@ class FloatSlider(_Row, QWidget):
         self._slider.setValue(self._idx - self._lo)
         self._slider.blockSignals(False)
         unit = f" {self._unit}" if self._unit else ""
-        self._readout.setText(f"{self.value():.{self._d}f}{unit}")
+        shown = repr(self._exact) if self._exact is not None \
+            else f"{self.value():.{self._d}f}"
+        self._readout.setText(f"{shown}{unit}")
         self._max_box.setText(f"{self.maximum():.{self._d}f}")
         texts = [f"{self._at(self._lo + k):.{self._d}f}" for k in range(n + 1)]
         # Interior labels sit on absolute multiples of the label spacing (0.25,

@@ -2,6 +2,7 @@
 
 import html
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -42,7 +43,7 @@ from PyQt6.QtWidgets import (
 
 from longhaul import outputs
 from longhaul.config import Range
-from longhaul.errors import ConfigError, RouteError, SimulationFailed
+from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.gui.jobs import SOLVE, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.sweep_tab import SweepTab
@@ -52,6 +53,7 @@ from longhaul.gui.widgets import (
     GRID_COLUMNS,
     ChoiceSlider,
     FloatSlider,
+    locale_number,
 )
 from longhaul.liberty import find_libraries
 from longhaul.model import (
@@ -62,6 +64,7 @@ from longhaul.model import (
     validate_route,
 )
 from longhaul.optimize import search
+from longhaul.optimize_spec import format_value, parse_number
 from longhaul.solve import SolveResult, solve
 from longhaul.tech import Tech
 
@@ -247,7 +250,7 @@ class MainWindow(QMainWindow):
         self._section(grid, "Route")
         self.length_edit = QLineEdit(f"{start.length_um:g}")
         self.length_edit.setMaximumWidth(120)
-        validator = QDoubleValidator(1e-9, 1e12, 6)
+        validator = QDoubleValidator(1e-9, 1e12, 12)
         validator.setNotation(QDoubleValidator.Notation.StandardNotation)
         self.length_edit.setValidator(validator)
         length = QHBoxLayout()
@@ -457,9 +460,10 @@ class MainWindow(QMainWindow):
 
     def route(self) -> RouteInputs:
         try:
-            length = float(self.length_edit.text())
-        except ValueError:
-            raise RouteError(f"length_um: {self.length_edit.text()!r} is not a number") from None
+            length = parse_number(self.length_edit.text(), "length_um",
+                                  number=locale_number)
+        except PlanError as exc:
+            raise RouteError(str(exc)) from None
         cuts = next(c for c, b in self.cut_buttons.items() if b.isChecked())
         family = next(f for f, b in self.family_buttons.items() if b.isChecked())
         return RouteInputs(
@@ -478,8 +482,42 @@ class MainWindow(QMainWindow):
         """The transition slider's current bounds, for the optimizer's grid default."""
         return self.tran_slider.minimum(), self.tran_slider.maximum()
 
+    def _reject_unusable(self, route: RouteInputs, max_tran_ns: float) -> None:
+        """Refuse a route no control can show, before any control moves.
+
+        Every complaint names its field, so an applied candidate that cannot be
+        shown exactly is reported instead of being snapped into something else."""
+        stack = self.tech.stack
+        validate_route(self.tech.cfg, self.tech.catalog, stack, route)
+        if not (math.isfinite(max_tran_ns) and max_tran_ns > 0):
+            raise RouteError(f"max_tran_ns: must be finite and above 0, got {max_tran_ns}")
+        low, high = self._tran_bounds(route.vth, route.family, route.drive)
+        if not (low <= max_tran_ns <= high):
+            raise RouteError(
+                f"max_tran_ns: {max_tran_ns:g} ns lies outside the [{low:g}, {high:g}] ns "
+                f"range of {route.vth} {route.family}_{route.drive}")
+        for name, slider in (("width_factor", self.width_slider),
+                             ("spacing_factor", self.spacing_slider),
+                             ("cap_multiplier", self.cap_slider),
+                             ("supply_pin_ohms", self.supply_slider)):
+            value = getattr(route, name)
+            if not (slider.minimum() <= value <= slider.maximum()):
+                raise RouteError(
+                    f"{name}: {value} lies outside the slider range "
+                    f"[{slider.minimum()}, {slider.maximum()}]")
+        layer = stack.layer(route.layer)
+        width = route.width_factor * layer.min_width_um
+        needed = layer.min_cuts(width)
+        if route.via_cuts < needed:
+            raise RouteError(f"via_cuts: {route.via_cuts} is below the {needed} needed for a "
+                             f"{width:g} um wire on {route.layer}")
+
     def show_route(self, route: RouteInputs, max_tran_ns: float) -> None:
-        """Set every control from a route, then solve. Used by Apply best."""
+        """Set every control from a route, then solve. Used by Apply best.
+
+        The route and the limit come back from `route()` and `max_tran_ns()`
+        unchanged: nothing here rounds, snaps or re-picks a value."""
+        self._reject_unusable(route, max_tran_ns)
         self._building = True
         try:
             self.vth_combo.setCurrentText(route.vth)
@@ -487,7 +525,7 @@ class MainWindow(QMainWindow):
             self.family_buttons[route.family].setChecked(True)
             self._refresh_drives(route.drive)
             self.drive_slider.setValue(str(route.drive))
-            self.length_edit.setText(f"{route.length_um:g}")
+            self.length_edit.setText(format_value(route.length_um))
             self.layer_slider.setValue(route.layer)
             self._refresh_layer_choices(route.ground_plane, route.over_layer)
             self.plane_combo.setCurrentText(route.ground_plane)

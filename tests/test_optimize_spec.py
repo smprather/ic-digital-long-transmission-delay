@@ -6,9 +6,13 @@ from helpers import fake_tech
 from longhaul.errors import PlanError
 from longhaul.model import default_route
 from longhaul.optimize_spec import (
+    KnobRange,
     check_problem,
     dump_problem,
     load_problem,
+    parse_free_spec,
+    parse_value,
+    reference_limit,
     resolve_rules,
 )
 
@@ -157,3 +161,74 @@ def test_the_rules_clip_at_both_ends_of_the_stack(pdk):
                 route = resolve_rules(replace(base, layer=layer, ground_plane=plane,
                                               over_layer=over), stack)
                 validate_route(pdk.cfg, pdk.catalog, stack, route)
+
+
+# --- Task 3: one parser and one reference-limit rule ---------------------------
+
+
+def test_the_shared_parser_agrees_with_the_cli():
+    from longhaul import cli
+    from longhaul.errors import RouteError
+
+    for key, text in (("length_um", "3000"), ("length_um", "1e3"),
+                      ("width_factor", "1.5"), ("spacing_factor", "2"),
+                      ("drive", "4"), ("via_cuts", "2"), ("end_load", "true"),
+                      ("end_load", "0"), ("layer", "Metal4"), ("vth", "std")):
+        assert parse_value(key, text) == cli._parse_sets([f"{key}={text}"])[key], key
+    for key, text in (("drive", "x"), ("end_load", "maybe"), ("length_um", "abc")):
+        with pytest.raises(PlanError):
+            parse_value(key, text)
+        with pytest.raises(RouteError):
+            cli._parse_sets([f"{key}={text}"])
+
+
+def test_the_shared_parser_takes_a_locale_number_reader():
+    seen = []
+
+    def reader(text):
+        seen.append(text)
+        return float(text.replace(",", "."))
+
+    assert parse_value("length_um", "3000,5", number=reader) == 3000.5
+    assert seen == ["3000,5"]
+
+
+def test_a_parsed_value_names_its_field():
+    with pytest.raises(PlanError, match=r"^length_um: "):
+        parse_value("length_um", "")
+    with pytest.raises(PlanError, match=r"^max_tran_ns: .*above 0"):
+        parse_value("max_tran_ns", "0")
+    with pytest.raises(PlanError, match=r"^length_um: .*finite"):
+        parse_value("length_um", "inf")
+
+
+def test_free_specs_parse_to_the_same_shapes_as_a_file(tmp_path):
+    assert parse_free_spec("layer", "all") == "all"
+    assert parse_free_spec("drive", "1, 4, 16") == (1, 4, 16)
+    assert parse_free_spec("width_factor", "1:3:0.5") == KnobRange(1.0, 3.0, 0.5)
+    assert parse_free_spec("max_tran_ns", "0.3, 0.5") == (0.3, 0.5)
+    # Three values separated by commas stay a list: only colons mean a range.
+    assert parse_free_spec("max_tran_ns", "0.3, 0.5, 1.0") == (0.3, 0.5, 1.0)
+    with pytest.raises(PlanError, match="width_factor"):
+        parse_free_spec("width_factor", "1:3:0")
+    with pytest.raises(PlanError, match="width_factor"):
+        parse_free_spec("width_factor", "1:3")
+    with pytest.raises(PlanError, match="layer"):
+        parse_free_spec("layer", "Metal4,,Metal5")
+
+
+def test_the_reference_limit_is_the_locked_one_or_the_loosest_free_one(pdk, tmp_path):
+    problem = load_problem(write(tmp_path, BASE))
+    assert reference_limit(problem.locked, problem.free) == problem.max_tran_ns == 0.5
+    unlocked = {k: v for k, v in problem.locked.items() if k != "max_tran_ns"}
+    listed = replace(problem, locked=unlocked,
+                     free={**problem.free, "max_tran_ns": (0.3, 0.5, 1.0)})
+    assert reference_limit(listed.locked, listed.free) == 1.0
+    ranged = replace(listed, free={**listed.free,
+                                   "max_tran_ns": KnobRange(0.2, 0.8, 0.2)})
+    assert reference_limit(ranged.locked, ranged.free) == 0.8
+    # The file loader uses the same rule.
+    text = BASE.replace("max_tran_ns = 0.5\n", "").replace(
+        'layer = "all"', 'max_tran_ns = [0.3, 0.5, 1.0]\nlayer = "all"')
+    loaded = load_problem(write(tmp_path, text, "free-limit.toml"))
+    assert loaded.max_tran_ns == reference_limit(loaded.locked, loaded.free) == 1.0

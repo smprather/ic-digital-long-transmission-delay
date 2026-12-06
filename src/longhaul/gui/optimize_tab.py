@@ -1,5 +1,6 @@
 """The Optimize tab: knobs, objective, a batched simulation search, best design."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import mplcursors
@@ -8,7 +9,6 @@ from matplotlib.figure import Figure
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
-    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGroupBox,
@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 from longhaul.config import Range
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.gui.jobs import OPTIMIZE, Job
+from longhaul.gui.widgets import locale_number
 from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
     CandidateRow,
@@ -42,12 +43,17 @@ from longhaul.optimize_spec import (
     CATEGORICAL,
     FIXED_FIELDS,
     KNOBS,
-    NUMERIC,
-    KnobRange,
     Problem,
     check_problem,
     dump_problem,
+    format_spec,
+    format_value,
     load_problem,
+    parse_free_spec,
+    parse_number,
+    parse_value,
+    reference_limit,
+    resolve_rules,
 )
 from longhaul.sweep_plot import PALETTE_LIGHT
 
@@ -59,64 +65,6 @@ GREY = "#9aa4b2"
 KNOB_COLUMNS = ("Parameter", "Free", "Value / range")
 RESULT_COLUMNS = ("Layer", "Drive", "Width", "Spacing", "Family", "N",
                   "Delay ps", "Energy pJ", "Area um2", "Objective")
-
-
-def _text(value) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, float):
-        return f"{value:g}"
-    return str(value)
-
-
-def _spec_text(spec) -> str:
-    if spec == "all":
-        return "all"
-    if isinstance(spec, KnobRange):
-        return f"{spec.min:g}:{spec.max:g}:{spec.step:g}"
-    return ", ".join(_text(v) for v in spec)
-
-
-def _scalar(knob: str, text: str):
-    """One knob value from a cell, by the field's type."""
-    text = text.strip()
-    if knob == "max_tran_ns":
-        return float(text)
-    if knob == "end_load":
-        low = text.lower()
-        if low in ("true", "1", "yes"):
-            return True
-        if low in ("false", "0", "no"):
-            return False
-        raise ValueError(f"{knob}: {text!r} is not true or false")
-    if knob in ("drive", "via_cuts"):
-        return int(text)
-    if knob in NUMERIC:
-        return float(text)
-    if not text:
-        raise ValueError(f"{knob}: a value is required")
-    return text
-
-
-def _free_spec(knob: str, text: str):
-    text = text.strip()
-    if text.lower() == "all":
-        return "all"
-    if knob in CATEGORICAL:
-        pieces = [p.strip() for p in text.split(",")]
-        if not all(pieces):
-            raise ValueError(f"{knob}: empty entry in {text!r}")
-        return tuple(_scalar(knob, p) for p in pieces)
-    parts = text.replace(":", " ").replace(",", " ").split()
-    if len(parts) == 3:  # min max step
-        lo, hi, step = (float(p) for p in parts)
-        if not (lo < hi) or step <= 0:
-            raise ValueError(f"{knob}: need min < max and step > 0")
-        return KnobRange(lo, hi, step)
-    values = tuple(float(p) for p in parts)
-    if not values:
-        raise ValueError(f"{knob}: give a range, a list, or all")
-    return values
 
 
 def _grid_default(knob: str, route: RouteInputs, cfg, main=None) -> str:
@@ -179,11 +127,18 @@ class OptimizeTab(QWidget):
         self._cursors = None  # the scatter hover cursor, replaced on each redraw
         self._worker: OptimizeWorker | None = None
         self._refs: dict[str, float] = {}
+        # The typed problem a file supplied: its seed cap and provenance have no
+        # editor, and its geometry is the source of truth for the fixed fields.
+        self._study: Problem | None = None
+        self._fixed: dict | None = None
+        self._defaults: dict = {}
+        self._base_source = "the Solve tab"
+        self._jobs: int | None = None
 
         # -- objective -------------------------------------------------------------
-        self.weight_delay = self._weight(1.0)
-        self.weight_energy = self._weight(0.0)
-        self.weight_area = self._weight(0.0)
+        self.weight_delay = self._entry(1.0)
+        self.weight_energy = self._entry(0.0)
+        self.weight_area = self._entry(0.0)
         objective_box = QGroupBox("Objective")
         weights = QVBoxLayout(objective_box)
         for label, spin in (("delay", self.weight_delay),
@@ -199,8 +154,8 @@ class OptimizeTab(QWidget):
         weights.addWidget(note)
 
         # -- constraints -----------------------------------------------------------
-        self.cap_energy = self._cap()
-        self.cap_area = self._cap()
+        self.cap_energy = self._entry(0.0)
+        self.cap_area = self._entry(0.0)
         constraint_box = QGroupBox("Constraints (0 = no cap)")
         constraints = QVBoxLayout(constraint_box)
         for label, spin in (("energy (pJ)", self.cap_energy), ("area (um2)", self.cap_area)):
@@ -236,33 +191,36 @@ class OptimizeTab(QWidget):
         knob_box = QGroupBox("Knobs (free = search; value = lock)")
         knob_layout = QVBoxLayout(knob_box)
         knob_layout.addWidget(self.table)
-        tip = QLabel("Plane/over accept one_below, fox, top, one_above, none, a layer, or all.")
+        tip = QLabel("A range is min:max:step; anything else is a list. "
+                     "Plane/over accept one_below, fox, top, one_above, none, a layer, or all.")
         tip.setWordWrap(True)
         tip.setStyleSheet("color: palette(mid);")
         knob_layout.addWidget(tip)
+        self.base_label = QLabel("")
+        self.base_label.setWordWrap(True)
+        self.base_label.setStyleSheet("color: palette(mid);")
+        knob_layout.addWidget(self.base_label)
 
         # -- search ----------------------------------------------------------------
         self.name_edit = QLineEdit("optimize")
         self.budget = QSpinBox()
-        self.budget.setRange(1, 100000)
+        self.budget.setRange(1, 1_000_000)
         self.budget.setValue(400)
         self.jobs = QSpinBox()
-        self.jobs.setRange(1, max(1, tech.workers if hasattr(tech, "workers") else 1))
+        # Wide enough to hold whatever a file asks for: a loaded value is never
+        # clamped into the machine's worker count.
+        self.jobs.setRange(1, 1024)
         self.jobs.setValue(max(1, (getattr(tech, "workers", 1) or 1) // 2))
-        self.tol = QDoubleSpinBox()
-        self.tol.setRange(0.0, 10.0)
-        self.tol.setDecimals(2)
-        self.tol.setSingleStep(0.05)
-        self.tol.setSuffix(" %")
-        self.tol.setValue(0.1)
+        self.jobs.valueChanged.connect(self._on_jobs_edited)
+        self.tol = self._entry(0.1)
         self.restarts = QSpinBox()
-        self.restarts.setRange(1, 8)
+        self.restarts.setRange(1, 64)
         self.restarts.setValue(1)
         search_box = QGroupBox("Search")
         search_layout = QVBoxLayout(search_box)
         for label, widget in (("name", self.name_edit), ("budget (new probes)", self.budget),
                               ("candidates in flight", self.jobs),
-                              ("improvement", self.tol), ("restarts", self.restarts)):
+                              ("improvement (%)", self.tol), ("restarts", self.restarts)):
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             row.addWidget(widget, 1)
@@ -271,7 +229,7 @@ class OptimizeTab(QWidget):
         # -- buttons and status ----------------------------------------------------
         self.run_button = QPushButton("Run")
         self.cancel_button = QPushButton("Cancel")
-        self.copy_button = QPushButton("Copy from main tab")
+        self.copy_button = QPushButton("Use Solve route")
         self.apply_button = QPushButton("Apply best")
         self.save_button = QPushButton("Save...")
         self.load_button = QPushButton("Load...")
@@ -343,21 +301,11 @@ class OptimizeTab(QWidget):
     # -- construction helpers -------------------------------------------------------
 
     @staticmethod
-    def _weight(value: float) -> QDoubleSpinBox:
-        spin = QDoubleSpinBox()
-        spin.setRange(0.0, 1.0)
-        spin.setDecimals(2)
-        spin.setSingleStep(0.05)
-        spin.setValue(value)
-        return spin
-
-    @staticmethod
-    def _cap() -> QDoubleSpinBox:
-        spin = QDoubleSpinBox()
-        spin.setRange(0.0, 1e9)
-        spin.setDecimals(3)
-        spin.setValue(0.0)
-        return spin
+    def _entry(value: float) -> QLineEdit:
+        """An exact numeric entry: the text keeps every digit of the value."""
+        box = QLineEdit(format_value(value))
+        box.setMaximumWidth(140)
+        return box
 
     def _set_cell(self, knob: str, text: str) -> None:
         self.table.blockSignals(True)
@@ -374,17 +322,18 @@ class OptimizeTab(QWidget):
         item.setCheckState(Qt.CheckState.Checked if free else Qt.CheckState.Unchecked)
         self.table.blockSignals(False)
 
+    def _on_jobs_edited(self, value: int) -> None:
+        self._jobs = value
+
     def _on_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() != 1:
             return
         knob = KNOBS[item.row()]
         if item.checkState() == Qt.CheckState.Checked:
-            self._set_cell(knob, _grid_default(knob, self._route(), self.tech.cfg,
+            self._set_cell(knob, _grid_default(knob, self._base_route(), self.tech.cfg,
                                                self.main))
-        elif knob == "max_tran_ns":
-            self._set_cell(knob, _text(self.main.max_tran_ns()))
         else:
-            self._set_cell(knob, _text(getattr(self._route(), knob)))
+            self._set_cell(knob, format_value(self._default_for(knob)))
 
     def _route(self) -> RouteInputs:
         try:
@@ -392,85 +341,154 @@ class OptimizeTab(QWidget):
         except RouteError:
             return default_route(self.tech.cfg, self.tech.catalog, self.tech.stack)
 
+    # -- the stored base snapshot ---------------------------------------------------
+
+    def _base_route(self) -> RouteInputs:
+        """The route the study is anchored to: its own stored snapshot, never the
+        Solve tab's route once a file or an import has supplied one."""
+        if self._fixed is None:
+            return self._route()
+        values = {k: v for k, v in self._defaults.items() if k != "max_tran_ns"}
+        values.update(self._fixed)
+        cfg, catalog, stack = self.tech.cfg, self.tech.catalog, self.tech.stack
+        return resolve_rules(replace(default_route(cfg, catalog, stack), **values), stack)
+
+    def _default_for(self, knob: str):
+        if self._fixed is not None:
+            return self._defaults[knob]
+        if knob == "max_tran_ns":
+            return self.main.max_tran_ns()
+        return getattr(self._route(), knob)
+
+    def _fixed_fields(self) -> dict:
+        """The anchored geometry the study runs with."""
+        if self._fixed is not None:
+            return dict(self._fixed)
+        return {name: getattr(self._route(), name) for name in FIXED_FIELDS}
+
+    def _show_base(self) -> None:
+        fixed = self._fixed_fields()
+        parts = [f"length {format_value(fixed['length_um'])} um",
+                 f"plane {fixed['ground_plane']}", f"over {fixed['over_layer']}",
+                 f"{fixed['via_cuts']} cut(s)",
+                 f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
+                 f"cap x{format_value(fixed['cap_multiplier'])}",
+                 f"end load {'on' if fixed['end_load'] else 'off'}"]
+        self.base_label.setText(f"Base geometry from {self._base_source}: " + ", ".join(parts))
+
     # -- state ---------------------------------------------------------------------
 
     def copy_from_main(self) -> None:
-        """Locked knobs take the Solve tab's values; the plane/over rules stay
-        relative so a free layer keeps every candidate comparable."""
+        """Explicitly replace the optimizer's base snapshot with the Solve tab's
+        route. The plane/over rules stay relative so a free layer keeps every
+        candidate comparable."""
         try:
             route = self.main.route()
         except RouteError as exc:
             self.status_label.setText(str(exc))
             return
+        self._fixed = {name: getattr(route, name) for name in FIXED_FIELDS}
+        self._fixed["ground_plane"] = "one_below"
+        self._fixed["over_layer"] = "top"
+        self._defaults = {knob: getattr(route, knob) for knob in KNOBS
+                          if knob != "max_tran_ns"}
+        self._defaults["max_tran_ns"] = self.main.max_tran_ns()
+        self._base_source = "the Solve tab"
         for knob in KNOBS:
             if self._free(knob):
                 continue
-            if knob == "max_tran_ns":
-                value = self.main.max_tran_ns()
-            elif knob == "ground_plane":
-                value = "one_below"
-            elif knob == "over_layer":
-                value = "top"
-            else:
-                value = getattr(route, knob)
-            self._set_cell(knob, _text(value))
+            self._set_cell(knob, format_value(self._defaults[knob]))
+        self._show_base()
 
     def set_problem(self, problem: Problem) -> None:
+        """Load a typed problem. It is refused whole, before any control moves."""
+        check_problem(problem, self.tech)
         base = problem.base_route(self.tech.cfg, self.tech.catalog, self.tech.stack)
-        self._fixed = {name: getattr(base, name) for name in FIXED_FIELDS}
+        self._study = problem
+        self._fixed = {name: problem.locked.get(name, getattr(base, name))
+                       for name in FIXED_FIELDS}
+        self._defaults = {knob: problem.locked.get(knob, getattr(base, knob))
+                          for knob in KNOBS if knob != "max_tran_ns"}
+        self._defaults["max_tran_ns"] = problem.max_tran_ns
+        self._base_source = f"the file {problem.name!r}"
         for knob in KNOBS:
             free = knob in problem.free
             self._set_free(knob, free)
             if free:
-                self._set_cell(knob, _spec_text(problem.free[knob]))
+                self._set_cell(knob, format_spec(problem.free[knob]))
             elif knob in problem.locked:
-                self._set_cell(knob, _text(problem.locked[knob]))
+                self._set_cell(knob, format_value(problem.locked[knob]))
             elif knob == "max_tran_ns":
-                self._set_cell(knob, _text(problem.max_tran_ns))
+                self._set_cell(knob, format_value(problem.max_tran_ns))
             else:
-                self._set_cell(knob, _text(getattr(base, knob)))
+                self._set_cell(knob, format_value(getattr(base, knob)))
         self.name_edit.setText(problem.name)
-        self.weight_delay.setValue(problem.weights.get("delay", 0.0))
-        self.weight_energy.setValue(problem.weights.get("energy", 0.0))
-        self.weight_area.setValue(problem.weights.get("area", 0.0))
-        self.cap_energy.setValue(problem.caps.get("max_energy_j", 0.0) * 1e12)
-        self.cap_area.setValue(problem.caps.get("max_area_um2", 0.0))
+        for box, metric in ((self.weight_delay, "delay"), (self.weight_energy, "energy"),
+                            (self.weight_area, "area")):
+            box.setText(format_value(problem.weights.get(metric, 0.0)))
+        self.cap_energy.setText(format_value(problem.caps.get("max_energy_j", 0.0) * 1e12))
+        self.cap_area.setText(format_value(problem.caps.get("max_area_um2", 0.0)))
         self.budget.setValue(problem.budget_sims)
+        self._jobs = problem.jobs
         if problem.jobs is not None:
+            self.jobs.blockSignals(True)
             self.jobs.setValue(problem.jobs)
-        self.tol.setValue(problem.tol * 100)
+            self.jobs.blockSignals(False)
+        self.tol.setText(format_value(problem.tol * 100))
         self.restarts.setValue(problem.restarts)
+        self._show_base()
+
+    def _weights(self) -> dict[str, float]:
+        out = {}
+        for box, metric in ((self.weight_delay, "delay"), (self.weight_energy, "energy"),
+                            (self.weight_area, "area")):
+            value = parse_number(box.text(), f"weight.{metric}", number=locale_number)
+            if value < 0:
+                raise PlanError(f"weight.{metric}: must be at least 0, got {value}")
+            out[metric] = value
+        return out
+
+    def _caps(self) -> dict[str, float]:
+        out = {}
+        for box, key in ((self.cap_energy, "max_energy_j"), (self.cap_area, "max_area_um2")):
+            value = parse_number(box.text(), f"cap.{key}", number=locale_number)
+            if value < 0:
+                raise PlanError(f"cap.{key}: must be at least 0, got {value}")
+            out[key] = value
+        # The energy entry is in pJ; the problem carries joules.
+        out["max_energy_j"] *= 1e-12
+        return out
+
+    def _tol(self) -> float:
+        value = parse_number(self.tol.text(), "tol", number=locale_number) / 100.0
+        if not 0 < value < 1:
+            raise PlanError(f"tol: must lie between 0 and 1, got {value}")
+        return value
 
     def problem(self) -> Problem:
-        locked = {}
+        locked = self._fixed_fields()
         free = {}
         for knob in KNOBS:
             text = self.table.item(self._rows[knob], 2).text()
-            try:
-                if self._free(knob):
-                    free[knob] = _free_spec(knob, text)
-                else:
-                    locked[knob] = _scalar(knob, text)
-            except ValueError as exc:
-                raise PlanError(f"{knob}: {exc}") from None
-        # `max_tran_ns` is a knob in its own right: it appears in lock or in free.
-        limit = locked.pop("max_tran_ns", None)
-        # The anchored geometry is not searchable; it comes from the Solve tab, so the
-        # optimizer always searches around the route the user is actually looking at.
-        route = self._route()
-        for name in FIXED_FIELDS:
-            locked[name] = getattr(route, name)
+            if self._free(knob):
+                free[knob] = parse_free_spec(knob, text)
+            else:
+                locked[knob] = parse_value(knob, text, number=locale_number)
+        # `max_tran_ns` is a knob in its own right: it stays in lock when it is
+        # locked, so a saved file names it, and the reference limit follows the
+        # loader's rule.
+        limit = reference_limit(locked, free)
+        study = self._study
         return Problem(
             name=self.name_edit.text().strip() or "optimize",
             locked=locked, free=free,
-            weights={"delay": self.weight_delay.value(),
-                     "energy": self.weight_energy.value(),
-                     "area": self.weight_area.value()},
-            caps={"max_energy_j": self.cap_energy.value() * 1e-12,
-                  "max_area_um2": self.cap_area.value()},
-            max_tran_ns=limit if limit is not None else _smallest_limit(free),
-            jobs=self.jobs.value(), budget_sims=self.budget.value(),
-            tol=self.tol.value() / 100.0, restarts=self.restarts.value())
+            weights=self._weights(),
+            caps=self._caps(),
+            max_tran_ns=limit,
+            jobs=self._jobs, budget_sims=self.budget.value(),
+            tol=self._tol(), restarts=self.restarts.value(),
+            seed_max=study.seed_max if study is not None else 64,
+            provenance=study.provenance if study is not None else None)
 
     # -- the run -------------------------------------------------------------------
 
@@ -715,7 +733,11 @@ class OptimizeTab(QWidget):
         self._apply(best)
 
     def _apply(self, candidate: CandidateRow) -> None:
-        self.main.show_route(candidate.route, candidate.max_tran_ns)
+        try:
+            self.main.show_route(candidate.route, candidate.max_tran_ns)
+        except RouteError as exc:
+            self.status_label.setText(f"error: {exc}")
+            return
         self.main.main_tabs.setCurrentIndex(0)
 
     # -- files ---------------------------------------------------------------------
@@ -827,10 +849,3 @@ def _pj(value: float | None) -> str:
 def _objective_text(problem: Problem, row: CandidateRow, refs: dict[str, float]) -> str:
     score = objective(problem, row, refs) if refs else None
     return "" if score is None else f"{score:.4g}"
-
-
-def _smallest_limit(free: dict) -> float:
-    """The starting limit when max_tran_ns is free: the smallest in its grid."""
-    spec = free["max_tran_ns"]
-    values = spec.values() if isinstance(spec, KnobRange) else tuple(spec)
-    return min(values)

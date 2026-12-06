@@ -179,6 +179,18 @@ def _limit_values(spec) -> tuple[float, ...]:
     return tuple(spec)
 
 
+def reference_limit(locked: dict, free: dict) -> float:
+    """The single reference limit: a locked one, or the loosest in a free grid.
+
+    The loosest limit is the reference because it is the one most likely to be
+    feasible, and it costs the fewest stage-count probes. Every entry point that
+    builds a Problem uses this rule, so a file and the GUI agree on what the
+    reference row of a search is."""
+    if "max_tran_ns" in locked:
+        return locked["max_tran_ns"]
+    return max(_limit_values(free["max_tran_ns"]))
+
+
 def _grid(tech, knob: str, spec) -> Grid:
     cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
     if knob in CATEGORICAL:
@@ -224,6 +236,101 @@ def _grid(tech, knob: str, spec) -> Grid:
     if knob == "max_tran_ns" and any(v <= 0 for v in values):
         raise PlanError("free.max_tran_ns: every value must be above 0")
     return Grid(values, _values_quantum(values))
+
+
+# -- typed values from text ------------------------------------------------------
+
+_BOOL_WORDS = {"true": True, "false": False, "1": True, "0": False, "yes": True, "no": False}
+_FIELD_KINDS = {f.name: f.type for f in fields(RouteInputs)}
+
+
+def parse_number(text: str, where: str, number=float) -> float:
+    """One finite number from `text`, named by `where` in any complaint.
+
+    `number` is the caller's reader, so the GUI can pass a locale-aware one while
+    the command line keeps the built-in `float`."""
+    try:
+        value = float(number(text.strip()))
+    except (TypeError, ValueError):
+        raise PlanError(f"{where}: {text!r} is not a number") from None
+    if not math.isfinite(value):
+        raise PlanError(f"{where}: {text!r} is not a finite number")
+    return value
+
+
+def parse_value(name: str, text: str, *, where: str | None = None, number=float):
+    """One typed value for a knob or an anchored field, from the text a user typed."""
+    where = where or name
+    text = text.strip()
+    if not text:
+        raise PlanError(f"{where}: a value is required")
+    if name == "max_tran_ns":
+        value = parse_number(text, where, number)
+        if value <= 0:
+            raise PlanError(f"{where}: must be above 0, got {value}")
+        return value
+    kind = _FIELD_KINDS.get(name)
+    if kind is None:
+        raise PlanError(f"{where}: unknown field")
+    if kind in (bool, "bool"):
+        try:
+            return _BOOL_WORDS[text.lower()]
+        except KeyError:
+            raise PlanError(f"{where}: {text!r} is not true or false") from None
+    if kind in (int, "int"):
+        try:
+            return int(text)
+        except ValueError:
+            raise PlanError(f"{where}: {text!r} is not an integer") from None
+    if kind in (float, "float"):
+        return parse_number(text, where, number)
+    return text
+
+
+def parse_free_spec(name: str, text: str, *, where: str | None = None, number=float):
+    """A knob's free grid from text: "all", a comma list, or `min:max:step`.
+
+    A range is written with colons, so a list of exactly three values stays a
+    list instead of being read back as a range."""
+    where = where or name
+    text = text.strip()
+    if text.lower() == "all":
+        return "all"
+    if name in CATEGORICAL:
+        pieces = [p.strip() for p in text.split(",")]
+        if not all(pieces):
+            raise PlanError(f"{where}: empty entry in {text!r}")
+        return tuple(parse_value(name, p, where=where, number=number) for p in pieces)
+    if ":" in text:
+        pieces = [p.strip() for p in text.split(":")]
+        if len(pieces) != 3:
+            raise PlanError(f"{where}: a range is min:max:step, got {text!r}")
+        low, high, step = (parse_number(p, where, number) for p in pieces)
+        if not (low < high) or step <= 0:
+            raise PlanError(f"{where}: need min < max and step > 0")
+        return KnobRange(low, high, step)
+    parts = text.replace(",", " ").split()
+    if not parts:
+        raise PlanError(f"{where}: give a range, a list, or all")
+    return tuple(parse_number(p, where, number) for p in parts)
+
+
+def format_value(value) -> str:
+    """The text for a typed value, keeping every digit a float carries."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return repr(value)
+    return str(value)
+
+
+def format_spec(spec) -> str:
+    """The text for a free grid, in the shape `parse_free_spec` reads back."""
+    if spec == "all":
+        return "all"
+    if isinstance(spec, KnobRange):
+        return ":".join(format_value(v) for v in (spec.min, spec.max, spec.step))
+    return ", ".join(format_value(v) for v in spec)
 
 
 # -- reading and writing ----------------------------------------------------------
@@ -368,18 +475,12 @@ def load_problem(path: Path) -> Problem:
             settings={str(k): str(v) for k, v in settings.items()},
             candidates=int(prov.get("candidates", 0)))
 
-    # A locked limit is the single limit; a free one starts at the smallest in its
+    # A locked limit is the single limit; a free one starts at the loosest in its
     # grid, and every candidate carries its own.
-    if "max_tran_ns" in locked:
-        single_limit = locked["max_tran_ns"]
-    else:
-        # The loosest limit is the reference: it is the one most likely to be feasible,
-        # and it costs the fewest stage-count probes.
-        single_limit = max(_limit_values(free_specs["max_tran_ns"]))
-
     return Problem(name=name, locked=locked, free=free_specs, weights=weights, caps=caps,
-                   max_tran_ns=single_limit, jobs=jobs, budget_sims=budget,
-                   tol=tol, restarts=restarts, seed_max=seed_max, provenance=provenance)
+                   max_tran_ns=reference_limit(locked, free_specs), jobs=jobs,
+                   budget_sims=budget, tol=tol, restarts=restarts, seed_max=seed_max,
+                   provenance=provenance)
 
 
 def check_problem(problem: Problem, tech) -> None:

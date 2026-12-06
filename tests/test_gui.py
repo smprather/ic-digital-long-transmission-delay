@@ -119,15 +119,29 @@ def _enter(box, text):
     box.editingFinished.emit()
 
 
-def test_float_slider_snaps_to_grid(qtbot):
+def test_float_slider_keeps_a_delivered_off_grid_value(qtbot):
     s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
     qtbot.addWidget(s)
+    # A value from a file or a candidate is kept exactly, off the grid or not.
     s.setValue(3.3)
-    assert s.value() == 3.5
+    assert s.value() == 3.3
     s.setValue(99)
     assert s.value() == 10.0
     s.setValue(-4)
     assert s.value() == 1.0
+    # Stepping the slider is an editing operation: it lands on the grid again.
+    s._slider.setValue(s._slider.value() + 1)
+    assert s.value() == 1.5
+
+
+def test_a_delivered_value_shows_its_own_digits(qtbot):
+    s = FloatSlider("Max tran", "ns", Range(0.5, 0.05, 2.5, 0.05))
+    qtbot.addWidget(s)
+    s.setValue(0.47)
+    assert s.value() == 0.47
+    assert s._readout.text().startswith("0.47")
+    s._slider.setValue(s._slider.value() + 1)
+    assert s.value() in (0.5, 0.55) and s.value() != 0.47
 
 
 def test_float_slider_value_has_no_float_noise(qtbot):
@@ -363,6 +377,23 @@ def test_bad_length_starts_no_solve(qtbot, gui_tech):
     w.length_edit.setText("")
     qtbot.waitUntil(lambda: "length" in w.status_text(), timeout=3000)
     assert len(calls) == n
+
+
+def test_the_length_field_parses_a_german_locale_decimal_comma(qtbot, gui_tech):
+    from PyQt6.QtCore import QLocale
+
+    original = QLocale()
+    QLocale.setDefault(QLocale(QLocale.Language.German, QLocale.Country.Germany))
+    try:
+        w = window(qtbot, gui_tech)
+        w.length_edit.setText("3000,5")
+        assert w.route().length_um == 3000.5
+        # A value delivered programmatically keeps every digit in any locale.
+        w.show_route(dataclasses.replace(w.route(), length_um=3000.1234),
+                     w.max_tran_ns())
+        assert w.route().length_um == 3000.1234
+    finally:
+        QLocale.setDefault(original)
 
 
 def test_cannot_meet_and_failed_messages(qtbot, gui_tech):

@@ -4,13 +4,17 @@ import threading
 from dataclasses import replace
 
 import pytest
+from conftest import CONFIG
 from helpers import canned_result, fake_tech, keep_alive
 from test_gui import make_fake
 from test_gui_sweep import configure
 
 from longhaul.gui.main_window import MainWindow
 from longhaul.optimize import CandidateRow, OptimizeResult
+from longhaul.optimize import apply as apply_knob
 from longhaul.optimize_spec import KnobRange
+
+SHIPPED_PROBLEM = CONFIG.parent / "delay-example.optimize.toml"
 
 
 @pytest.fixture
@@ -21,15 +25,19 @@ def win(qtbot, pdk, tmp_path):
     return w
 
 
-def a_row(route, delay=2e-9, energy=2e-12, area=100.0):
+def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5):
     return CandidateRow(route=route, status="met", n_stages=3, delay_worst_s=delay,
-                        worst_tran_s=1e-10, energy_cycle_j=energy, area_um2=area, wave=1)
+                        worst_tran_s=1e-10, energy_cycle_j=energy, area_um2=area, wave=1,
+                        max_tran_ns=max_tran_ns)
 
 
 def fake_search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
                 on_wave=None, refs=None):
-    base = problem.base_route(schedule.tech.cfg, schedule.tech.catalog, schedule.tech.stack)
-    rows = [a_row(base), a_row(replace(base, layer="Metal3"), delay=1.5e-9)]
+    tech = schedule.tech
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    moved = apply_knob(problem, tech.stack, base, layer="Metal3")
+    rows = [a_row(base, max_tran_ns=problem.max_tran_ns),
+            a_row(moved, delay=1.5e-9, max_tran_ns=problem.max_tran_ns)]
     if refs is not None:
         refs.update({"delay": 2e-9})
     if on_wave is not None:
@@ -91,7 +99,8 @@ def test_max_tran_can_go_free_with_the_solve_tabs_range(win):
     assert tab.table.item(tab._rows["max_tran_ns"], 2).text() == (
         f"{low:g}:{high:g}:{tab.tech.cfg.max_tran_step_ns:g}")
     problem = tab.problem()
-    assert problem.limit_is_free and problem.max_tran_ns == low
+    # The reference limit follows the loader's rule: the loosest value in the grid.
+    assert problem.limit_is_free and problem.max_tran_ns == high
 
 
 def test_a_run_fills_the_table_and_marks_pareto_rows(win, qtbot):
@@ -258,7 +267,9 @@ def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path)
                on_wave=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-        rows = [a_row(base), a_row(replace(base, layer="Metal3"), delay=1.5e-9)]
+        moved = apply_knob(problem, tech.stack, base, layer="Metal3")
+        rows = [a_row(base, max_tran_ns=problem.max_tran_ns),
+                a_row(moved, delay=1.5e-9, max_tran_ns=problem.max_tran_ns)]
         if on_wave is not None:
             on_wave(rows)
         started.set()
@@ -283,3 +294,109 @@ def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path)
     assert tab.status_label.text().startswith("cancelled:")
     assert "2 candidates kept" in tab.status_label.text()
     assert len(tab.rows) == 2 and tab.results.rowCount() == 2
+
+
+# --- Task 3: load and apply complete routes without losing precision ----------
+
+
+def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_path):
+    from longhaul.optimize_spec import check_problem, dump_problem, load_problem
+
+    win.length_edit.setText("3000")
+    tab = win.optimize_tab
+    problem = load_problem(SHIPPED_PROBLEM)
+    tab.set_problem(problem)
+    out = tab.problem()
+    # The study keeps the geometry it was saved with, not the Solve tab's 3 mm.
+    assert out.locked["length_um"] == 5000.0
+    assert out.fixed == problem.fixed
+    assert out.locked["max_tran_ns"] == problem.max_tran_ns == 0.4
+    assert out.weights == problem.weights
+    assert out.caps == problem.caps
+    assert out.seed_max == problem.seed_max
+    assert out.jobs == problem.jobs == 12
+    assert out.budget_sims == problem.budget_sims
+    assert out.tol == problem.tol
+    assert out.restarts == problem.restarts
+    assert out.name == problem.name
+    assert out.free == problem.free
+    check_problem(out, win.tech)
+    # Saving the study and reading it back keeps every one of those values.
+    saved = tmp_path / "saved.toml"
+    saved.write_text(dump_problem(out))
+    again = load_problem(saved)
+    assert again.locked == out.locked and again.free == out.free
+    assert again.max_tran_ns == out.max_tran_ns and again.seed_max == out.seed_max
+
+    # A free limit list and a free limit range survive, and the reference limit
+    # follows the rule the file loader uses: the loosest value in the grid.
+    unlocked = {k: v for k, v in problem.locked.items() if k != "max_tran_ns"}
+    listed = replace(problem, locked=unlocked,
+                     free={**problem.free, "max_tran_ns": (0.3, 0.5, 1.0)})
+    tab.set_problem(listed)
+    out = tab.problem()
+    assert out.limit_is_free and out.free["max_tran_ns"] == (0.3, 0.5, 1.0)
+    assert out.max_tran_ns == 1.0
+    ranged = replace(listed, free={**listed.free,
+                                   "max_tran_ns": KnobRange(0.2, 0.8, 0.2)})
+    tab.set_problem(ranged)
+    out = tab.problem()
+    assert out.free["max_tran_ns"] == KnobRange(0.2, 0.8, 0.2)
+    assert out.max_tran_ns == 0.8
+    # A later Solve edit cannot reach the loaded snapshot.
+    win.length_edit.setText("1234")
+    assert tab.problem().locked["length_um"] == 5000.0
+
+
+def test_use_solve_route_replaces_the_base_snapshot(win):
+    from longhaul.optimize_spec import load_problem
+
+    tab = win.optimize_tab
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    assert tab.problem().locked["length_um"] == 5000.0
+    assert "Use Solve route" == tab.copy_button.text()
+    win.length_edit.setText("3000")
+    tab.copy_from_main()
+    out = tab.problem()
+    assert out.locked["length_um"] == 3000.0
+    # The replacement is visible: the base line says where the geometry came from.
+    assert "Solve" in tab.base_label.text() and "3000" in tab.base_label.text()
+
+
+def test_apply_preserves_the_candidate_route_and_limit(qtbot, pdk, tmp_path):
+    calls = []
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(calls), debounce_ms=0,
+                   optimize_search_fn=fake_search)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+    tab = w.optimize_tab
+    candidate = replace(w.route(), width_factor=1.25, length_um=3000.1234)
+    row = CandidateRow(route=candidate, status="met", max_tran_ns=0.47, n_stages=3,
+                       delay_worst_s=2e-9, energy_cycle_j=2e-12, area_um2=100.0, wave=1)
+    tab._apply(row)
+    assert w.main_tabs.currentIndex() == 0
+    # Nothing is snapped: an off-grid width, a long decimal length and an
+    # off-grid limit come back exactly as the candidate carried them.
+    assert w.route() == candidate
+    assert w.max_tran_ns() == 0.47
+    before = len(calls)
+    qtbot.waitUntil(lambda: len(calls) > before, timeout=5000)
+    assert calls[-1] == candidate
+    assert w.submitted_request.route == candidate
+    assert w.submitted_request.max_tran_ns == 0.47
+
+
+def test_an_unusable_candidate_is_refused_before_the_route_changes(qtbot, pdk, tmp_path):
+    from longhaul.errors import RouteError
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(), debounce_ms=0,
+                   optimize_search_fn=fake_search)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+    before = w.route()
+    with pytest.raises(RouteError, match="layer"):
+        w.show_route(replace(before, layer="NotALayer"), 0.5)
+    assert w.route() == before
+    with pytest.raises(RouteError, match="max_tran_ns"):
+        w.show_route(before, -1.0)
+    assert w.route() == before and w.max_tran_ns() == 0.5
