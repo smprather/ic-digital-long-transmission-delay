@@ -18,11 +18,20 @@ from longhaul.liberty import find_libraries
 from longhaul.logging_setup import configure
 from longhaul.model import RouteInputs, default_route
 from longhaul.ngspice import CancelToken
-from longhaul.optimize import Schedule, objective, search
+from longhaul.optimize import (
+    Schedule,
+    display,
+    display_text,
+    find_view,
+    score_text,
+    scored_view,
+    search,
+)
 from longhaul.optimize_io import (
     CandidatesCsv,
     best_document,
     new_optimization_dir,
+    publish_candidates,
     write_best,
     write_pareto,
     write_problem,
@@ -309,20 +318,28 @@ def _sweep(args) -> int:
     return 1 if count["failed"] else 0
 
 
-def _ns(value: float | None) -> str:
-    return "n/a" if value is None else f"{value * 1e9:.4g} ns"
+def _metric(value: float | None, metric: str) -> str:
+    """A metric in the one unit every view shows it in; an unavailable one stays n/a."""
+    shown, unit = display(metric, value)
+    return f"n/a {unit}" if shown is None else f"{display_text(metric, value)} {unit}"
 
 
-def _value(value: float | None, scale: float, unit: str) -> str:
-    return "n/a" if value is None else f"{value * scale:.4g} {unit}"
+# Why a run stopped, for the human output; the token itself stays in the JSON.
+STOP_REASONS = {
+    "converged": "the search converged",
+    "budget": "the probe budget ran out",
+    "cancelled": "the run was cancelled",
+    "no_feasible": "no feasible design was found before the search stopped",
+    "infeasible": "every candidate in the domain was evaluated and none is feasible",
+}
 
 
 def _summary_row(row) -> str:
     return (f"N={row.n_stages} {row.route.layer} {row.route.family}_{row.route.drive} "
             f"w={row.route.width_factor:g} s={row.route.spacing_factor:g} "
-            f"delay {_ns(row.delay_worst_s)} "
-            f"energy {_value(row.energy_cycle_j, 1e12, 'pJ')} "
-            f"area {_value(row.area_um2, 1.0, 'um2')}")
+            f"delay {_metric(row.delay_worst_s, 'delay')} "
+            f"energy {_metric(row.energy_cycle_j, 'energy')} "
+            f"area {_metric(row.area_um2, 'area')}")
 
 
 def _optimize(args) -> int:
@@ -339,7 +356,6 @@ def _optimize(args) -> int:
     if (code := _replay_guard(problem.provenance.settings if problem.provenance else None,
                               tech, args.strict)):
         return code
-    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     if args.out is not None:
         directory = args.out
         if (directory / "candidates.csv").exists():
@@ -360,49 +376,56 @@ def _optimize(args) -> int:
     say(f"log: {log_path}")
     refs: dict[str, float] = {}
     cancel = CancelToken()
-
-    def on_wave(rows, writer) -> None:
-        for row in rows:
-            writer.write(row)
-
     schedule = Schedule(tech, problem.jobs)
-    with cancel_on_signals(cancel, (signal.SIGINT,)):
-        try:
-            with CandidatesCsv(directory / "candidates.csv", problem, refs,
-                               base=base) as csv_out:
+    journal = CandidatesCsv(directory / "candidates.csv", problem)
+    result = None
+    interrupted = False
+    try:
+        with cancel_on_signals(cancel, (signal.SIGINT,)):
+            try:
                 result = search(
                     schedule, problem, cancel=cancel, progress=say, refs=refs,
-                    on_wave=lambda rows: on_wave(rows, csv_out))
-        except (KeyboardInterrupt, Cancelled):
-            cancel.cancel()
-            schedule.abort()
-            print("cancelled", file=sys.stderr)
-            return 130
-        finally:
-            schedule.shutdown(wait=False)
+                    on_wave=journal.write_rows)
+            except (KeyboardInterrupt, Cancelled):
+                cancel.cancel()
+                schedule.abort()
+                interrupted = True
+            finally:
+                schedule.shutdown(wait=False)
+    finally:
+        journal.close()
+    # The scored view is built once, from the references the run froze, and every
+    # export below reads it: an interrupted run still publishes what it finished.
+    views = scored_view(problem, result.rows if result is not None else journal.rows,
+                        result.refs if result is not None else refs)
+    publish_candidates(directory / "candidates.csv", views)
+    if interrupted:
+        print("cancelled", file=sys.stderr)
+        return 130
     write_problem(directory, problem, tech, candidates=len(result.rows))
-    if result.best is not None:
-        write_best(directory, result.best, problem)
-    front = write_pareto(directory, result.rows, problem, result.refs)
+    best = find_view(views, result.best) if result.best is not None else None
+    if best is not None:
+        write_best(directory, best, problem, stopped=result.stopped)
+    front = write_pareto(directory, views)
     if args.html:
-        write_optimize_html(directory / "optimize.html", result.rows, problem, result.refs)
+        write_optimize_html(directory / "optimize.html", views)
 
-    reference = result.rows[0] if result.rows else None
+    reference = views[0] if views else None
     if reference is not None:
         say(f"reference: {_summary_row(reference)}")
-    if result.best is not None:
-        score = objective(problem, result.best, result.refs)
-        best = result.best
+    if best is not None:
         say(f"best: N={best.n_stages} {best.route.layer} {best.route.family}_"
             f"{best.route.drive} w={best.route.width_factor:g} "
-            f"s={best.route.spacing_factor:g} | delay {_ns(best.delay_worst_s)}, "
-            f"energy {_value(best.energy_cycle_j, 1e12, 'pJ')}, "
-            f"area {_value(best.area_um2, 1.0, 'um2')}, "
-            f"objective {_value(score, 1.0, '')}")
+            f"s={best.route.spacing_factor:g} | "
+            f"delay {_metric(best.delay_worst_s, 'delay')}, "
+            f"energy {_metric(best.energy_cycle_j, 'energy')}, "
+            f"area {_metric(best.area_um2, 'area')}, "
+            f"objective {score_text(best.score)}")
     else:
         say("no feasible design")
     say(f"rows: {len(result.rows)}, new probes: {result.simulated}, "
         f"cached: {result.cached}, waves: {result.waves}, stopped: {result.stopped}")
+    say(f"stop reason: {STOP_REASONS.get(result.stopped, result.stopped)}")
     say(f"pareto: {front} designs")
     say(f"wrote {directory}")
     cancelled = result.stopped == "cancelled"
@@ -410,8 +433,8 @@ def _optimize(args) -> int:
         say("cancelled")
     # The document exists only when a winner does; a run cancelled before one has
     # nothing to hand a script and still exits 130.
-    if args.json and result.best is not None:
-        print(json.dumps(best_document(result.best, problem), indent=2))
+    if args.json and best is not None:
+        print(json.dumps(best_document(best, problem, stopped=result.stopped), indent=2))
     if cancelled:
         return 130
     return 0 if result.best is not None else 1

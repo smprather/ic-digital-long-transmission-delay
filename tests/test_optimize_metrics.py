@@ -6,13 +6,20 @@ from helpers import route as make_route
 from longhaul.optimize import (
     CandidateIdentity,
     CandidateRow,
+    best_of,
     best_row,
+    cap_rejections,
+    display,
+    display_text,
     eligible,
     feasible,
     in_domain,
+    limits_vary,
     objective,
     pareto,
     references,
+    score_text,
+    scored_view,
 )
 from longhaul.optimize_spec import Problem
 
@@ -108,6 +115,91 @@ def test_ties_break_on_the_full_identity(pdk):
     loose = CandidateRow(route=r, status="met", max_tran_ns=0.5, delay_worst_s=1e-9,
                          energy_cycle_j=1e-12, area_um2=50.0)
     tight = CandidateRow(route=r, status="met", max_tran_ns=0.3, delay_worst_s=1e-9,
-                         energy_cycle_j=1e-12, area_um2=50.0)
+                          energy_cycle_j=1e-12, area_um2=50.0)
     # Same route, same score: the limit is the only thing left to decide on.
     assert best_row(problem(), [loose, tight], {"delay": 1e-9}).max_tran_ns == 0.3
+
+
+# --- Task 7: one scored view behind every presentation -----------------------
+
+
+def weighted_problem(**kw):
+    """Delay weighted 1.0 and energy 0.5, with an energy cap of 3 pJ."""
+    return problem(weights={"delay": 1.0, "energy": 0.5},
+                   caps={"max_energy_j": 3e-12}, **kw)
+
+
+def test_the_scored_view_keeps_a_cap_rejection_separate_from_a_met_transition(pdk):
+    r = make_route(pdk)
+    p = weighted_problem()
+    reference = row(r, delay=1e-9, energy=2e-12)
+    capped = row(replace(r, length_um=1000.0), delay=1e-10, energy=4e-12)
+    lean = row(replace(r, length_um=2000.0), delay=1e-9, energy=1e-12)
+    views = scored_view(p, [reference, capped, lean], references(p, reference))
+    # Every one of them met its transition limit; only the cap rejects the fast one.
+    assert [v.transition_met for v in views] == [True, True, True]
+    assert [v.feasible for v in views] == [True, False, True]
+    assert views[0].rejections == ()
+    assert "energy" in views[1].rejections[0]
+    # A rejected row keeps its exact metrics as a diagnostic, and carries no score.
+    assert views[1].energy_cycle_j == 4e-12 and views[1].score is None
+    assert cap_rejections(capped, p.caps) == views[1].rejections
+    assert cap_rejections(reference, p.caps) == ()
+
+
+def test_a_cap_rejected_candidate_is_off_the_feasible_pareto_front(pdk):
+    r = make_route(pdk)
+    p = weighted_problem()
+    reference = row(r, delay=1e-9, energy=2e-12)
+    capped = row(replace(r, length_um=1000.0), delay=1e-10, energy=4e-12)
+    lean = row(replace(r, length_um=2000.0), delay=1e-9, energy=1e-12)
+    views = scored_view(p, [reference, capped, lean], references(p, reference))
+    # The capped candidate has the best delay of all three and is still off the front.
+    assert [v.pareto for v in views] == [False, False, True]
+    assert pareto([reference, capped, lean], p.caps) == [False, False, True]
+
+
+def test_a_candidate_at_the_reference_scores_the_sum_of_the_weights(pdk):
+    p = weighted_problem()
+    reference = row(make_route(pdk), delay=1e-9, energy=2e-12)
+    view = scored_view(p, [reference], references(p, reference))[0]
+    assert view.score == pytest.approx(1.5)
+
+
+def test_an_unavailable_score_is_never_a_zero(pdk):
+    r = make_route(pdk)
+    p = problem(weights={"delay": 1.0})
+    unscored = scored_view(p, [row(r)], {})[0]
+    assert unscored.score is None and score_text(unscored.score) == "n/a"
+    zero = scored_view(p, [row(r, delay=0.0)], {"delay": 1e-9})[0]
+    assert zero.score == 0.0 and score_text(zero.score) == "0"
+
+
+def test_one_display_conversion_serves_every_view():
+    assert display("energy", 1e-12) == (1.0, "pJ")
+    assert display("delay", 1e-9)[1] == "ps"
+    assert display("delay", 1e-9)[0] == pytest.approx(1000.0)
+    assert display("area", 50.0) == (50.0, "um2")
+    assert display("energy", None) == (None, "pJ")
+    assert display_text("energy", 1e-12) == "1"
+    assert display_text("energy", None) == ""
+
+
+def test_the_winner_comes_from_the_scored_view(pdk):
+    r = make_route(pdk)
+    p = weighted_problem()
+    reference = row(r, delay=1e-9, energy=2e-12)
+    capped = row(replace(r, length_um=1000.0), delay=1e-10, energy=4e-12)
+    refs = references(p, reference)
+    views = scored_view(p, [reference, capped], refs)
+    winner = best_of(views)
+    assert winner is not None and winner.row is reference
+    assert best_row(p, [reference, capped], refs) is reference
+
+
+def test_a_varying_limit_is_reported_as_such(pdk):
+    r = make_route(pdk)
+    one = CandidateRow(route=r, status="met", max_tran_ns=0.5)
+    other = CandidateRow(route=r, status="met", max_tran_ns=0.3)
+    assert limits_vary([one, other])
+    assert not limits_vary([one])

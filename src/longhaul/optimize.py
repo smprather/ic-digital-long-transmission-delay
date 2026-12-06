@@ -25,6 +25,10 @@ from longhaul.optimize_spec import (
 from longhaul.solve import SolveResult, solve
 
 METRIC_OUTPUT = {"delay": "delay_worst_s", "energy": "energy_cycle_j", "area": "area_um2"}
+# The one unit every view, plot and export shows a metric in, and the scale that
+# takes an exact SI value to it.
+METRIC_UNITS = {"delay": ("ps", 1e12), "energy": ("pJ", 1e12), "area": ("um2", 1.0)}
+CAP_METRICS = {"max_energy_j": "energy", "max_area_um2": "area"}
 
 
 class CandidateIdentity(NamedTuple):
@@ -296,37 +300,196 @@ def eligible(problem: Problem, row: CandidateRow) -> bool:
     return in_domain(problem, row.route, row.max_tran_ns) and feasible(row, problem.caps)
 
 
+def _front(entries: Sequence[tuple | None]) -> list[bool]:
+    """The one non-dominance pass: `None` marks an entry that can never be on the
+    front."""
+    chosen = [i for i, entry in enumerate(entries) if entry is not None]
+    flags = [False] * len(entries)
+    for i in chosen:
+        v = entries[i]
+        flags[i] = not any(
+            j != i
+            and all(a <= b for a, b in zip(entries[j], v))
+            and any(a < b for a, b in zip(entries[j], v))
+            for j in chosen)
+    return flags
+
+
+def _triple(item) -> tuple | None:
+    """The exact metric triple the front is compared over, or None when a metric is
+    missing."""
+    values = tuple(item.metric(m) for m in METRICS)
+    return values if all(v is not None for v in values) else None
+
+
+def pareto(rows: Sequence[CandidateRow], caps: dict[str, float] | None = None) -> list[bool]:
+    """Mark the non-dominated rows over the three exact metrics. A row that is not
+    feasible under every cap is never on the front; a row missing a metric is left
+    off it."""
+    caps = caps or {}
+    return _front([_triple(r) if feasible(r, caps) else None for r in rows])
+
+
+# -- the scored view ------------------------------------------------------------
+
+
+def display(metric: str, value: float | None) -> tuple[float | None, str]:
+    """`value` in the one unit every view, plot and export shows it in, and that
+    unit. An unavailable metric stays unavailable."""
+    unit, scale = METRIC_UNITS[metric]
+    return (None if value is None else value * scale), unit
+
+
+def display_text(metric: str, value: float | None, spec: str = ".4g") -> str:
+    """The shown text of a metric; empty when the metric is unavailable."""
+    shown, _unit = display(metric, value)
+    return "" if shown is None else f"{shown:{spec}}"
+
+
+def score_text(score: float | None) -> str:
+    """A score as text: an unavailable score never reads as a zero."""
+    return "n/a" if score is None else f"{score:.4g}"
+
+
+def cap_rejections(row: CandidateRow, caps: dict[str, float]) -> tuple[str, ...]:
+    """Why `row` breaks a cap, one message per cap it breaks."""
+    out = []
+    for key, metric in CAP_METRICS.items():
+        cap = caps.get(key, 0.0)
+        if cap <= 0:
+            continue
+        value = row.metric(metric)
+        if value is None or value > cap:
+            unit = METRIC_UNITS[metric][0]
+            shown = "unavailable" if value is None else display_text(metric, value)
+            out.append(f"{metric} {shown} {unit} exceeds the "
+                       f"{display_text(metric, cap)} {unit} cap")
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class ScoredCandidate:
+    """One evaluated candidate with its outcomes, its score and its exact metrics.
+
+    The table, the scatter, the winner, the CSV, the PNG and the HTML all read this
+    one object, so no two of them can disagree about a candidate. A row that met its
+    transition limit and still broke a cap keeps both facts: `transition_met` says
+    the solve succeeded and `feasible` says it may be chosen."""
+
+    row: CandidateRow
+    transition_met: bool
+    feasible: bool
+    eligible: bool
+    rejections: tuple[str, ...]
+    score: float | None
+    pareto: bool = False
+
+    @property
+    def identity(self) -> CandidateIdentity:
+        return self.row.identity
+
+    @property
+    def route(self) -> RouteInputs:
+        return self.row.route
+
+    @property
+    def max_tran_ns(self) -> float:
+        return self.row.max_tran_ns
+
+    @property
+    def status(self) -> str:
+        return self.row.status
+
+    @property
+    def reason(self) -> str | None:
+        return self.row.reason
+
+    @property
+    def n_stages(self) -> int | None:
+        return self.row.n_stages
+
+    @property
+    def delay_worst_s(self) -> float | None:
+        return self.row.delay_worst_s
+
+    @property
+    def worst_tran_s(self) -> float | None:
+        return self.row.worst_tran_s
+
+    @property
+    def energy_cycle_j(self) -> float | None:
+        return self.row.energy_cycle_j
+
+    @property
+    def area_um2(self) -> float | None:
+        return self.row.area_um2
+
+    @property
+    def polarity_fix(self) -> str | None:
+        return self.row.polarity_fix
+
+    def metric(self, name: str) -> float | None:
+        return self.row.metric(name)
+
+    def plottable(self) -> bool:
+        """Whether the candidate has the delay and energy a scatter needs."""
+        return self.delay_worst_s is not None and self.energy_cycle_j is not None
+
+
+def _score_one(problem: Problem, row: CandidateRow,
+               refs: dict[str, float]) -> ScoredCandidate:
+    transition_met = row.feasible
+    rejections = ((row.reason or f"status {row.status}",) if not transition_met
+                  else cap_rejections(row, problem.caps))
+    return ScoredCandidate(
+        row=row, transition_met=transition_met,
+        feasible=transition_met and not rejections,
+        eligible=eligible(problem, row), rejections=rejections,
+        score=objective(problem, row, refs))
+
+
+def scored_view(problem: Problem, rows: Iterable[CandidateRow],
+                refs: dict[str, float]) -> list[ScoredCandidate]:
+    """The one scored view of `rows` under the frozen `refs`: every candidate, its
+    outcomes, its optional score, its exact metrics and its place on the front."""
+    views = [_score_one(problem, row, refs) for row in rows]
+    flags = _front([_triple(v) if v.feasible else None for v in views])
+    return [replace(view, pareto=flag) for view, flag in zip(views, flags, strict=True)]
+
+
+def best_of(views: Sequence[ScoredCandidate]) -> ScoredCandidate | None:
+    """The winner of a scored view: the best-scoring candidate eligible to win, with
+    the full identity as the stable tiebreaker."""
+    ranked = [(v.score, v.identity.key(), v) for v in views
+              if v.eligible and v.score is not None]
+    return min(ranked, key=lambda item: (item[0], item[1]))[2] if ranked else None
+
+
+def best_candidate(problem: Problem, rows: Iterable[CandidateRow],
+                   refs: dict[str, float]) -> ScoredCandidate | None:
+    return best_of(scored_view(problem, rows, refs))
+
+
 def best_row(problem: Problem, rows: Iterable[CandidateRow],
              refs: dict[str, float]) -> CandidateRow | None:
     """The winning row: the best-scoring candidate that is eligible to win, with
     the full candidate identity as the tiebreaker."""
-    scored = []
-    for row in rows:
-        if not eligible(problem, row):
-            continue
-        score = objective(problem, row, refs)
-        if score is not None:
-            scored.append((score, row.identity.key(), row))
-    if not scored:
-        return None
-    return min(scored, key=lambda item: (item[0], item[1]))[2]
+    winner = best_candidate(problem, rows, refs)
+    return None if winner is None else winner.row
 
 
-def pareto(rows: Sequence[CandidateRow]) -> list[bool]:
-    """Mark the non-dominated rows over the three exact metrics. Non-feasible rows are
-    never on the front; a row missing a metric is left off it."""
-    chosen = [i for i, r in enumerate(rows)
-              if r.feasible and all(r.metric(m) is not None for m in METRICS)]
-    values = {i: tuple(rows[i].metric(m) for m in METRICS) for i in chosen}
-    flags = [False] * len(rows)
-    for i in chosen:
-        v = values[i]
-        flags[i] = not any(
-            j != i
-            and all(a <= b for a, b in zip(values[j], v))
-            and any(a < b for a, b in zip(values[j], v))
-            for j in chosen)
-    return flags
+def find_view(views: Sequence[ScoredCandidate], row: CandidateRow) -> ScoredCandidate | None:
+    """The scored view of `row`, matched on the object first and then on identity."""
+    for view in views:
+        if view.row is row:
+            return view
+    identity = row.identity
+    return next((v for v in views if v.identity == identity), None)
+
+
+def limits_vary(rows: Iterable[CandidateRow]) -> bool:
+    """Whether the candidates were solved at more than one transition limit."""
+    return len({row.max_tran_ns for row in rows}) > 1
 
 
 # -- the search space ------------------------------------------------------------

@@ -2,22 +2,32 @@
 
 import csv
 import json
+import os
+import tempfile
+from collections.abc import Sequence
 from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 import longhaul
 from longhaul.model import RouteInputs
-from longhaul.optimize import CandidateRow, feasible, objective, pareto
+from longhaul.optimize import CandidateRow, ScoredCandidate, display, score_text
 from longhaul.optimize_spec import METRICS, Problem, Provenance, dump_problem
 from longhaul.sweep_io import new_sweep_dir, provenance_settings
 
 METRIC_OUTPUT = {"delay": "delay_worst_s", "energy": "energy_cycle_j", "area": "area_um2"}
+ACCENT = "#257de0"
+GREY = "#9aa4b2"
 
-CSV_COLUMNS = (
-    tuple(f.name for f in fields(RouteInputs))
-    + ("max_tran_ns", "status", "reason", "n_stages")
-    + tuple(METRIC_OUTPUT[m] for m in METRICS)
-    + ("objective", "feasible", "wave", "seconds", "simulated", "cached"))
+ROUTE_COLUMNS = tuple(f.name for f in fields(RouteInputs))
+RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "status", "reason", "n_stages")
+               + tuple(METRIC_OUTPUT[m] for m in METRICS)
+               + ("wave", "seconds", "simulated", "cached"))
+CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "status", "reason", "n_stages")
+               + tuple(METRIC_OUTPUT[m] for m in METRICS)
+               + ("objective", "transition_met", "feasible", "eligible", "pareto",
+                  "rejections", "wave", "seconds", "simulated", "cached"))
+PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "n_stages", "delay_worst_s",
+                                   "energy_cycle_j", "area_um2", "objective"))
 
 
 def new_optimization_dir(root: Path, name: str) -> Path:
@@ -41,36 +51,46 @@ def write_problem(directory: Path, problem: Problem, tech, candidates: int = 0) 
     return path
 
 
-class CandidatesCsv:
-    """candidates.csv, flushed row by row so a Ctrl-C keeps what was evaluated."""
+def _raw_document(row: CandidateRow) -> dict:
+    doc = {f.name: getattr(row.route, f.name) for f in fields(RouteInputs)}
+    doc.update(max_tran_ns=row.max_tran_ns, status=row.status, reason=row.reason,
+               n_stages=row.n_stages, delay_worst_s=row.delay_worst_s,
+               worst_tran_s=row.worst_tran_s, energy_cycle_j=row.energy_cycle_j,
+               area_um2=row.area_um2, wave=row.wave, seconds=row.seconds,
+               simulated=row.simulated, cached=row.cached)
+    return doc
 
-    def __init__(self, path: Path, problem: Problem, refs: dict[str, float],
-                 base: RouteInputs | None = None):
-        self._file = open(path, "w", newline="")  # noqa: SIM115  kept open between writes
-        self._writer = csv.writer(self._file)
-        self._writer.writerow(CSV_COLUMNS)
-        self._file.flush()
+
+def _scored_document(view: ScoredCandidate) -> dict:
+    doc = _raw_document(view.row)
+    doc.update(objective=view.score, transition_met=view.transition_met,
+               feasible=view.feasible, eligible=view.eligible, pareto=view.pareto,
+               rejections="; ".join(view.rejections))
+    return doc
+
+
+class CandidatesCsv:
+    """The raw journal: one row per evaluated candidate, flushed as it arrives so an
+    interrupted run keeps what it finished. The scored export replaces it."""
+
+    def __init__(self, path: Path, problem: Problem):
+        self.path = Path(path)
         self.problem = problem
-        self.refs = refs  # the same dict the search fills, so objective() follows it
-        self.base = base
+        self.rows: list[CandidateRow] = []
+        self._file = open(self.path, "w", newline="")  # noqa: SIM115  kept open between writes
+        self._writer = csv.writer(self._file)
+        self._writer.writerow(RAW_COLUMNS)
+        self._file.flush()
 
     def write(self, row: CandidateRow) -> None:
-        score = objective(self.problem, row, self.refs)
-        if score is None and self.base is not None and row.route == self.base:
-            weighted = [m for m in METRICS if self.problem.weights.get(m, 0) > 0]
-            if feasible(row, self.problem.caps) and all(
-                    row.metric(m) is not None for m in weighted):
-                score = 1.0
-        doc = {f.name: getattr(row.route, f.name) for f in fields(RouteInputs)}
-        doc.update(max_tran_ns=row.max_tran_ns, status=row.status,
-                   reason=row.reason, n_stages=row.n_stages,
-                   delay_worst_s=row.delay_worst_s, worst_tran_s=row.worst_tran_s,
-                   energy_cycle_j=row.energy_cycle_j, area_um2=row.area_um2,
-                   objective=score, feasible=feasible(row, self.problem.caps),
-                   wave=row.wave, seconds=row.seconds, simulated=row.simulated,
-                   cached=row.cached)
-        self._writer.writerow(_cell(doc.get(c)) for c in CSV_COLUMNS)
+        self.rows.append(row)
+        doc = _raw_document(row)
+        self._writer.writerow(_cell(doc[c]) for c in RAW_COLUMNS)
         self._file.flush()
+
+    def write_rows(self, rows: Sequence[CandidateRow]) -> None:
+        for row in rows:
+            self.write(row)
 
     def close(self) -> None:
         self._file.close()
@@ -82,118 +102,134 @@ class CandidatesCsv:
         self.close()
 
 
-def best_document(best: CandidateRow, problem: Problem) -> dict:
-    doc = {
-        "route": asdict(best.route),
-        "max_tran_ns": best.max_tran_ns,
-        "status": best.status,
-        "n_stages": best.n_stages,
-        "delay_worst_s": best.delay_worst_s,
-        "worst_tran_s": best.worst_tran_s,
-        "energy_cycle_j": best.energy_cycle_j,
-        "area_um2": best.area_um2,
-        "polarity_fix": best.polarity_fix,
-    }
-    return doc
-
-
-def write_best(directory: Path, best: CandidateRow, problem: Problem) -> Path:
-    path = Path(directory) / "best.json"
-    path.write_text(json.dumps(best_document(best, problem), indent=2) + "\n")
+def publish_candidates(path: Path, views: Sequence[ScoredCandidate]) -> Path:
+    """Replace `path` with the scored candidates, atomically: the staging file is
+    written beside it and renamed over it, so a reader never sees a partial export
+    and a crash never leaves one."""
+    path = Path(path)
+    handle = tempfile.NamedTemporaryFile("w", newline="", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp",
+                                         delete=False)
+    published = False
+    try:
+        with handle:
+            writer = csv.writer(handle)
+            writer.writerow(CSV_COLUMNS)
+            for view in views:
+                doc = _scored_document(view)
+                writer.writerow(_cell(doc[c]) for c in CSV_COLUMNS)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(handle.name, path)
+        published = True
+    finally:
+        if not published:
+            os.unlink(handle.name)
     return path
 
 
-def _points(rows, problem, refs, flags):
-    out = []
-    for row, front in zip(rows, flags):
-        if not row.feasible:
-            continue
-        out.append({
-            "route": asdict(row.route),
-            "n_stages": row.n_stages,
-            "delay_worst_s": row.delay_worst_s,
-            "energy_cycle_j": row.energy_cycle_j,
-            "area_um2": row.area_um2,
-            "objective": objective(problem, row, refs),
-            "pareto": front,
-        })
-    return out
+def best_document(candidate, problem: Problem, stopped: str | None = None) -> dict:
+    """The best design as JSON. Raw SI values only; the score is null when it could
+    not be computed, which a valid zero never is."""
+    doc = {
+        "route": asdict(candidate.route),
+        "max_tran_ns": candidate.max_tran_ns,
+        "status": candidate.status,
+        "n_stages": candidate.n_stages,
+        "delay_worst_s": candidate.delay_worst_s,
+        "worst_tran_s": candidate.worst_tran_s,
+        "energy_cycle_j": candidate.energy_cycle_j,
+        "area_um2": candidate.area_um2,
+        "polarity_fix": candidate.polarity_fix,
+        "objective": getattr(candidate, "score", None),
+    }
+    if stopped is not None:
+        doc["stopped"] = stopped
+    return doc
 
 
-def write_pareto(directory: Path, rows, problem: Problem,
-                 refs: dict[str, float]) -> int:
-    """Write pareto.csv and pareto.png. Returns the number of non-dominated rows."""
-    flags = pareto(rows)
-    points = _points(rows, problem, refs, flags)
-    front = [p for p in points if p["pareto"]]
+def write_best(directory: Path, best, problem: Problem,
+               stopped: str | None = None) -> Path:
+    path = Path(directory) / "best.json"
+    path.write_text(json.dumps(best_document(best, problem, stopped=stopped),
+                               indent=2) + "\n")
+    return path
+
+
+def write_pareto(directory: Path, views: Sequence[ScoredCandidate]) -> int:
+    """Write pareto.csv and pareto.png from the scored view. Returns the number of
+    non-dominated candidates."""
+    front = [v for v in views if v.pareto]
     path = Path(directory) / "pareto.csv"
     with path.open("w", newline="") as fh:
         writer = csv.writer(fh)
-        writer.writerow(tuple(f.name for f in fields(RouteInputs))
-                        + ("n_stages", "delay_worst_s", "energy_cycle_j", "area_um2",
-                           "objective"))
-        for p in front:
-            writer.writerow([_cell(p["route"][f.name]) for f in fields(RouteInputs)]
-                            + [_cell(p["n_stages"]), _cell(p["delay_worst_s"]),
-                               _cell(p["energy_cycle_j"]), _cell(p["area_um2"]),
-                               _cell(p["objective"])])
-    _plot(directory / "pareto.png", points)
+        writer.writerow(PARETO_COLUMNS)
+        for view in front:
+            doc = _raw_document(view.row)
+            doc["objective"] = view.score
+            writer.writerow(_cell(doc[c]) for c in PARETO_COLUMNS)
+    _plot(Path(directory) / "pareto.png", views)
     return len(front)
 
 
-def _plot(path: Path, points: list[dict]) -> None:
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
+def pareto_figure(views: Sequence[ScoredCandidate]):
+    """The delay/energy scatter of the scored view, in the units every export uses."""
     from matplotlib.figure import Figure
 
     fig = Figure(figsize=(6.4, 4.2), tight_layout=True)
     ax = fig.add_subplot()
-    plotted = [p for p in points
-               if p["delay_worst_s"] is not None and p["energy_cycle_j"] is not None]
+    plotted = [v for v in views if v.plottable()]
     if plotted:
-        other = [p for p in plotted if not p["pareto"]]
-        front = [p for p in plotted if p["pareto"]]
-        if other:
-            ax.scatter([p["delay_worst_s"] * 1e12 for p in other],
-                       [p["energy_cycle_j"] * 1e12 for p in other],
-                       s=18, c="#9aa4b2", label="evaluated", zorder=2)
-        if front:
-            ax.scatter([p["delay_worst_s"] * 1e12 for p in front],
-                       [p["energy_cycle_j"] * 1e12 for p in front],
-                       s=32, c="#257de0", edgecolors="black", linewidths=0.5,
-                       label="Pareto", zorder=3)
+        for name, subset, colour, size, ring in (
+                ("evaluated", [v for v in plotted if not v.pareto], GREY, 18, False),
+                ("Pareto", [v for v in plotted if v.pareto], ACCENT, 32, True)):
+            if not subset:
+                continue
+            ax.scatter([display("delay", v.delay_worst_s)[0] for v in subset],
+                       [display("energy", v.energy_cycle_j)[0] for v in subset],
+                       s=size, c=colour, label=name, zorder=3 if ring else 2,
+                       **({"edgecolors": "black", "linewidths": 0.5} if ring else {}))
         ax.legend(loc="best", frameon=False)
     else:
         ax.text(0.5, 0.5, "no feasible pair of delay and energy",
                 ha="center", va="center", transform=ax.transAxes)
-    ax.set_xlabel("delay (ps)")
-    ax.set_ylabel("energy per cycle (fJ)")
+    ax.set_xlabel(f"delay ({display('delay', None)[1]})")
+    ax.set_ylabel(f"energy per cycle ({display('energy', None)[1]})")
     ax.set_title("Optimizer candidates")
     ax.grid(alpha=0.25)
-    FigureCanvasAgg(fig).print_png(path)
+    return fig
 
 
-def write_html(path: Path, rows, problem: Problem, refs: dict[str, float],
+def _plot(path: Path, views: Sequence[ScoredCandidate]) -> None:
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    FigureCanvasAgg(pareto_figure(views)).print_png(path)
+
+
+def _hover_text(view: ScoredCandidate) -> str:
+    r = view.route
+    return (f"{r.layer} {r.family}_{r.drive} w={r.width_factor:g} "
+            f"s={r.spacing_factor:g} N={view.n_stages} "
+            f"limit={view.max_tran_ns:g} ns obj={score_text(view.score)}")
+
+
+def write_html(path: Path, views: Sequence[ScoredCandidate],
                title: str = "Optimizer candidates") -> None:
     import plotly.graph_objects as go
 
-    flags = pareto(rows)
-    points = _points(rows, problem, refs, flags)
-    plotted = [p for p in points
-               if p["delay_worst_s"] is not None and p["energy_cycle_j"] is not None]
+    plotted = [v for v in views if v.plottable()]
     fig = go.Figure()
     for name, subset, colour in (
-            ("evaluated", [p for p in plotted if not p["pareto"]], "#9aa4b2"),
-            ("Pareto", [p for p in plotted if p["pareto"]], "#257de0")):
+            ("evaluated", [v for v in plotted if not v.pareto], GREY),
+            ("Pareto", [v for v in plotted if v.pareto], ACCENT)):
         fig.add_trace(go.Scatter(
-            x=[p["delay_worst_s"] * 1e12 for p in subset],
-            y=[p["energy_cycle_j"] * 1e12 for p in subset],
+            x=[display("delay", v.delay_worst_s)[0] for v in subset],
+            y=[display("energy", v.energy_cycle_j)[0] for v in subset],
             mode="markers", name=name,
             marker={"size": 9 if name == "Pareto" else 6, "color": colour},
-            text=[f"{p['route']['layer']} {p['route']['family']}_{p['route']['drive']} "
-                  f"w={p['route']['width_factor']:g} s={p['route']['spacing_factor']:g} "
-                  f"N={p['n_stages']} obj={p['objective']:.4g}"
-                  for p in subset],
+            text=[_hover_text(v) for v in subset],
             hoverinfo="text+x+y"))
-    fig.update_layout(title=title, xaxis_title="delay (ps)",
-                      yaxis_title="energy per cycle (fJ)", template="plotly_white")
+    fig.update_layout(title=title, xaxis_title=f"delay ({display('delay', None)[1]})",
+                      yaxis_title=f"energy per cycle ({display('energy', None)[1]})",
+                      template="plotly_white")
     fig.write_html(path, include_plotlyjs="cdn")

@@ -8,6 +8,7 @@ from helpers import route as make_route
 
 from longhaul import cli
 from longhaul.cli import main
+from longhaul.errors import Cancelled
 from longhaul.optimize import CandidateRow, OptimizeResult
 
 PROBLEM = """
@@ -199,3 +200,83 @@ def test_a_study_without_a_fingerprint_gets_an_intelligible_diagnostic(
     assert main([*args, "--strict", "--opt", str(recorded),
                  "--out", str(tmp_path / "replay")]) == 2
     assert "fingerprint" in capsys.readouterr().err
+
+
+# --- Task 7: the published run describes the same scored candidates ------------
+
+
+WEIGHTED_PROBLEM = PROBLEM.replace("delay = 1.0\n", "delay = 1.0\nenergy = 0.5\n")
+
+
+def a_candidate(pdk, **kw):
+    return CandidateRow(route=make_route(pdk), status="met", n_stages=3,
+                        delay_worst_s=2e-9, worst_tran_s=1e-10, energy_cycle_j=2e-12,
+                        area_um2=100.0, max_tran_ns=0.5, **kw)
+
+
+def test_the_final_csv_is_scored_with_the_final_references(
+        pdk, tmp_path, run_under, monkeypatch):
+    def fake(schedule, problem, **kwargs):
+        row = a_candidate(pdk)
+        kwargs["on_wave"]([row])  # journaled while no normaliser exists yet
+        refs = kwargs["refs"]
+        refs.update({"delay": 2e-9, "energy": 2e-12})
+        return OptimizeResult(rows=[row], best=row, refs=refs, waves=1, simulated=1,
+                              cached=0, stopped="converged")
+
+    monkeypatch.setattr(cli, "search", fake)
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG),
+                 "--opt", str(write(tmp_path, WEIGHTED_PROBLEM)),
+                 "--out", str(out_dir)]) == 0
+    rows = list(csv.DictReader((out_dir / "candidates.csv").open()))
+    # 1.0 * delay/ref + 0.5 * energy/ref, both at the reference's own values.
+    assert float(rows[0]["objective"]) == 1.5
+
+
+def test_an_interrupted_run_still_publishes_the_rows_it_finished(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    def fake(schedule, problem, **kwargs):
+        kwargs["on_wave"]([a_candidate(pdk)])
+        raise Cancelled("stopped")
+
+    monkeypatch.setattr(cli, "search", fake)
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir)]) == 130
+    assert "cancelled" in capsys.readouterr().err
+    rows = list(csv.DictReader((out_dir / "candidates.csv").open()))
+    assert len(rows) == 1 and rows[0]["status"] == "met"
+    # No normaliser was ever frozen, so the score is unavailable, not zero.
+    assert rows[0]["objective"] == ""
+
+
+def test_a_bounded_search_without_a_feasible_design_says_so(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "search",
+                        lambda *a, **k: a_result(pdk, stopped="no_feasible", best=False))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run")]) == 1
+    out = capsys.readouterr().out
+    assert "no feasible design was found before the search stopped" in out
+
+
+def test_an_exhausted_domain_is_reported_differently(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "search",
+                        lambda *a, **k: a_result(pdk, stopped="infeasible", best=False))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run")]) == 1
+    out = capsys.readouterr().out
+    assert "every candidate in the domain was evaluated" in out
+    assert "before the search stopped" not in out
+
+
+def test_the_json_document_names_the_stop_reason(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "search", lambda *a, **k: a_result(pdk, stopped="budget"))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run"), "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["stopped"] == "budget"
+    assert doc["objective"] == 1.0

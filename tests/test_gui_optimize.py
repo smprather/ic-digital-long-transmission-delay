@@ -25,8 +25,8 @@ def win(qtbot, pdk, tmp_path):
     return w
 
 
-def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5):
-    return CandidateRow(route=route, status="met", n_stages=3, delay_worst_s=delay,
+def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages=3):
+    return CandidateRow(route=route, status="met", n_stages=n_stages, delay_worst_s=delay,
                         worst_tran_s=1e-10, energy_cycle_j=energy, area_um2=area, wave=1,
                         max_tran_ns=max_tran_ns)
 
@@ -164,6 +164,7 @@ def test_the_scatter_colours_by_stage_count_and_has_a_legend(win, qtbot):
 
 def test_hover_text_lists_every_live_parameter(win):
     from longhaul.gui.optimize_tab import _hover_text
+    from longhaul.optimize import scored_view
 
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
@@ -171,14 +172,26 @@ def test_hover_text_lists_every_live_parameter(win):
     tab._set_free("layer", True)
     tab._set_cell("layer", "all")
     problem = tab.problem()
-    row = a_row(tab._route())
-    text = _hover_text(row, problem, {"delay": 2e-9}, True)
+    view = scored_view(problem, [a_row(tab._route())], {"delay": 2e-9})[0]
+    text = _hover_text(view, problem, True)
     for field in ("delay", "energy", "area", "N =", "limit", "width", "spacing",
                   "plane", "vth", "cap mult", "supply", "length", "objective"):
         assert field in text, f"{field} missing from hover text"
     # A locked knob says so, a free one does not.
     assert "limit" in text and "(locked)" in text
     assert "width 1 x min" in text
+
+
+def test_hover_text_never_shows_an_unavailable_score_as_a_zero(win):
+    from longhaul.gui.optimize_tab import _hover_text
+    from longhaul.optimize import scored_view
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    problem = tab.problem()
+    view = scored_view(problem, [a_row(tab._route())], {})[0]
+    assert view.score is None
+    assert "objective n/a" in _hover_text(view, problem, False)
 
 
 def test_sorting_by_delay_orders_numerically(win, qtbot):
@@ -400,3 +413,134 @@ def test_an_unusable_candidate_is_refused_before_the_route_changes(qtbot, pdk, t
     with pytest.raises(RouteError, match="max_tran_ns"):
         w.show_route(before, -1.0)
     assert w.route() == before and w.max_tran_ns() == 0.5
+
+
+# --- Task 7: the table, the scatter and the exports describe the same view -----
+
+
+def a_window(qtbot, pdk, tmp_path, search):
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    return tab
+
+
+def interleaved_search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+                       on_wave=None, refs=None):
+    """Four candidates whose stage counts interleave, so a contiguous slice of the
+    plotted points would name the wrong candidate."""
+    tech = schedule.tech
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    rows = [
+        a_row(replace(base, length_um=1000.0), delay=1.0e-9, energy=1.0e-12, n_stages=3),
+        a_row(replace(base, length_um=2000.0), delay=2.0e-9, energy=2.0e-12, n_stages=12),
+        a_row(replace(base, length_um=3000.0), delay=1.5e-9, energy=1.5e-12, n_stages=3),
+        a_row(replace(base, length_um=4000.0), delay=2.5e-9, energy=3.0e-12, n_stages=12),
+    ]
+    if refs is not None:
+        refs.update({"delay": 2e-9})
+    if on_wave is not None:
+        on_wave(rows)
+    return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                          simulated=4, cached=0, stopped="converged")
+
+
+def test_the_result_cells_show_numbers_and_sort_numerically(qtbot, pdk, tmp_path):
+    from PyQt6.QtCore import Qt
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, drive=16, length_um=1000.0), delay=1e-9, energy=1e-12,
+                      n_stages=12),
+                a_row(replace(base, drive=2, length_um=2000.0), delay=2e-9, energy=2e-12,
+                      n_stages=3)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        if on_wave is not None:
+            on_wave(rows)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    assert tab.results.rowCount() == 2
+    drives = [tab.results.item(r, 1).text() for r in range(2)]
+    stages = [tab.results.item(r, 5).text() for r in range(2)]
+    assert all(d.strip().isdigit() for d in drives), f"Drive cells are {drives!r}"
+    assert all(s.strip().isdigit() for s in stages), f"Stage cells are {stages!r}"
+    tab.results.sortItems(1, Qt.SortOrder.AscendingOrder)
+    assert [int(tab.results.item(r, 1).text()) for r in range(2)] == [2, 16]
+    tab.results.sortItems(5, Qt.SortOrder.AscendingOrder)
+    assert [int(tab.results.item(r, 5).text()) for r in range(2)] == [3, 12]
+    # Every cell still carries the candidate it displays, whatever the sort.
+    for r in range(2):
+        shown = tab.results.item(r, 5)
+        assert shown.data(Qt.ItemDataRole.UserRole).n_stages == int(shown.text())
+
+
+def test_every_plot_artist_is_bound_to_its_own_candidates(qtbot, pdk, tmp_path):
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    bound = tab.artist_candidates()
+    assert bound, "no plot artist carries its candidates"
+    seen = set()
+    for artist, views in bound.items():
+        offsets = artist.get_offsets()
+        assert len(offsets) == len(views)
+        for index, ((x, y), view) in enumerate(zip(offsets, views, strict=True)):
+            # Hover and selection resolve to the exact candidate that was plotted.
+            assert tab.candidate_at(artist, index) is view
+            assert x == pytest.approx(view.delay_worst_s * 1e12)
+            assert y == pytest.approx(view.energy_cycle_j * 1e12)
+            seen.add(view.identity)
+    assert len(seen) == 4, "the grouped, ringed and best-point artists lost a candidate"
+    groups = [{v.n_stages for v in views} for views in bound.values()]
+    assert {3} in groups and {12} in groups
+    # The best point is an artist of its own, bound to exactly the winner.
+    best = tab.result.best
+    assert any(len(views) == 1 and views[0].identity == best.identity
+               for views in bound.values())
+
+
+def test_the_scatter_uses_pj_for_the_energy_axis(qtbot, pdk, tmp_path):
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    ax = tab.figure.axes[0]
+    assert "pJ" in ax.get_ylabel()
+    assert "ps" in ax.get_xlabel()
+    ys = [y for collection in ax.collections for _x, y in collection.get_offsets()]
+    assert 1.0 in [pytest.approx(y) for y in ys], "1e-12 J must plot at 1 pJ"
+
+
+def test_a_cap_rejected_candidate_is_kept_as_a_diagnostic(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, length_um=1000.0), delay=1e-10, energy=4e-12),
+                a_row(replace(base, length_um=2000.0), delay=2e-9, energy=2e-12)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        if on_wave is not None:
+            on_wave(rows)
+        return OptimizeResult(rows=rows, best=rows[1], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.cap_energy.setText("3")  # a 3 pJ cap, entered before the run
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    rejected = [v for v in tab.views if not v.feasible]
+    assert len(rejected) == 1
+    assert rejected[0].transition_met and "energy" in rejected[0].rejections[0]
+    # The rejected candidate is off the front and off the table, but still available.
+    assert not rejected[0].pareto and rejected[0].score is None
+    assert tab.results.rowCount() == 1
+    assert all(v.feasible for views in tab.artist_candidates().values() for v in views)

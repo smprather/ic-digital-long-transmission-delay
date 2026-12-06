@@ -34,9 +34,14 @@ from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
     CandidateRow,
     OptimizeResult,
+    ScoredCandidate,
     Schedule,
-    objective,
-    pareto,
+    display,
+    display_text,
+    find_view,
+    limits_vary,
+    score_text,
+    scored_view,
     search,
 )
 from longhaul.optimize_spec import (
@@ -122,9 +127,11 @@ class OptimizeTab(QWidget):
         self.main = main
         self.search_fn = search_fn
         self.rows: list[CandidateRow] = []
+        self.views: list[ScoredCandidate] = []  # the one scored view every widget reads
         self.result: OptimizeResult | None = None
         self._problem: Problem | None = None
         self._cursors = None  # the scatter hover cursor, replaced on each redraw
+        self._artists: dict[object, list[ScoredCandidate]] = {}  # artist -> its candidates
         self._worker: OptimizeWorker | None = None
         self._refs: dict[str, float] = {}
         # The typed problem a file supplied: its seed cap and provenance have no
@@ -296,7 +303,7 @@ class OptimizeTab(QWidget):
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(left_column)
         column.addWidget(right, 1)
-        self._draw()
+        self._refresh()
 
     # -- construction helpers -------------------------------------------------------
 
@@ -543,8 +550,7 @@ class OptimizeTab(QWidget):
             return  # a late wave from a finished run
         self.rows.extend(rows)
         self._refs = self._worker.refs if self._worker is not None else {}
-        self._fill_table()
-        self._draw()
+        self._refresh()
         wave = max((r.wave for r in self.rows), default=0)
         self.status_label.setText(
             f"running: wave {wave} · {len(self.rows)} candidates · "
@@ -564,8 +570,8 @@ class OptimizeTab(QWidget):
             self.result = worker.result
             self._refs = worker.result.refs if worker.result is not None else self._refs
             if self.result is not None:
+                self._refresh()
                 self._show_summary()
-                self._draw()
         self.run_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
 
@@ -582,141 +588,153 @@ class OptimizeTab(QWidget):
                 f"{result.stopped} · {len(result.rows)} candidates · "
                 f"{result.simulated} new probes · {result.cached} cached · "
                 f"{result.waves} waves")
-        best = result.best
+        best = find_view(self.views, result.best) if result.best is not None else None
         if best is None:
             self.summary_label.setText("no feasible design in the searched space")
             return
-        score = objective(self._problem, best, result.refs)
-        self.summary_label.setText(
-            f"best: {best.route.layer} {best.route.family}_{best.route.drive} "
-            f"w={best.route.width_factor:g} s={best.route.spacing_factor:g} "
-            f"N={best.n_stages} · delay {_ps(best.delay_worst_s)} · "
-            f"energy {_pj(best.energy_cycle_j)} · area {best.area_um2:.4g} um2 · "
-            f"objective {score:.4g}")
+        text = (f"best: {best.route.layer} {best.route.family}_{best.route.drive} "
+                f"w={best.route.width_factor:g} s={best.route.spacing_factor:g} "
+                f"N={best.n_stages} · delay {_shown(best.delay_worst_s, 'delay')} · "
+                f"energy {_shown(best.energy_cycle_j, 'energy')} · "
+                f"area {_shown(best.area_um2, 'area')} · "
+                f"objective {score_text(best.score)}")
+        if limits_vary(result.rows):
+            text += f" · limit {best.max_tran_ns:g} ns"
+        rejected = [v for v in self.views if not v.feasible]
+        if rejected:
+            text += f" · {len(rejected)} rejected"
+        self.summary_label.setText(text)
         self.apply_button.setEnabled(True)
 
     # -- the table and the plot ----------------------------------------------------
 
-    def _met_rows(self) -> list[CandidateRow]:
-        return [r for r in self.rows if r.feasible]
+    def _refresh(self) -> None:
+        """One scored view per displayed update: the table and the scatter both read
+        it, so they cannot disagree about a candidate."""
+        self.views = (scored_view(self._problem, self.rows, self._refs)
+                      if self._problem is not None else [])
+        self._fill_table(self.views)
+        self._draw(self.views)
 
-    def _fill_table(self) -> None:
-        rows = self._met_rows()
-        flags = pareto(rows)
+    def _fill_table(self, views: list[ScoredCandidate]) -> None:
+        shown = [v for v in views if v.feasible]
 
         def key(i):
-            score = objective(self._problem, rows[i], self._refs) if self._refs else None
+            score = shown[i].score
             return (score is None, score if score is not None else 0.0,
-                    rows[i].delay_worst_s or 0.0)
-        order = sorted(range(len(rows)), key=key)
+                    shown[i].delay_worst_s or 0.0)
+        order = sorted(range(len(shown)), key=key)
         self.results.setSortingEnabled(False)
         self.results.setRowCount(len(order))
         bold = QFont()
         bold.setBold(True)
         for r, index in enumerate(order):
-            row = rows[index]
+            view = shown[index]
+            row = view.row
             cells = (
                 (row.route.layer, None),
-                (row.route.drive, None),
+                (str(row.route.drive), row.route.drive),
                 (f"{row.route.width_factor:g}", row.route.width_factor),
                 (f"{row.route.spacing_factor:g}", row.route.spacing_factor),
                 (row.route.family, None),
-                (row.n_stages, None),
-                (_ps(row.delay_worst_s), row.delay_worst_s),
-                (_pj(row.energy_cycle_j), row.energy_cycle_j),
+                ("" if row.n_stages is None else str(row.n_stages), row.n_stages),
+                (display_text("delay", row.delay_worst_s, ".1f"), row.delay_worst_s),
+                (display_text("energy", row.energy_cycle_j, ".3g"), row.energy_cycle_j),
                 (f"{row.area_um2:.4g}" if row.area_um2 is not None else "", row.area_um2),
-                (_objective_text(self._problem, row, self._refs),
-                 objective(self._problem, row, self._refs) if self._refs else None),
+                ("" if view.score is None else score_text(view.score), view.score),
             )
-            for c, (shown, sort_value) in enumerate(cells):
-                item = _ResultItem(shown, sort_value)
+            for c, (text, sort_value) in enumerate(cells):
+                item = _ResultItem(text, sort_value)
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                if flags[index]:
+                if view.pareto:
                     item.setFont(bold)
-                # Every cell remembers its row, so sorting cannot pair a row with
-                # another candidate's design when Apply or a double-click reads it.
-                item.setData(Qt.ItemDataRole.UserRole, row)
+                # Every cell remembers its candidate, so sorting cannot pair a row
+                # with another candidate's design when Apply or a double-click reads it.
+                item.setData(Qt.ItemDataRole.UserRole, view)
                 self.results.setItem(r, c, item)
         self.results.setSortingEnabled(True)
 
-    def _draw(self) -> None:
+    def _draw(self, views: list[ScoredCandidate]) -> None:
         self.figure.clear()
         self._cursors = None
+        self._artists = {}
         ax = self.figure.add_subplot()
-        rows = self._met_rows()
-        points = [r for r in rows
-                  if r.delay_worst_s is not None and r.energy_cycle_j is not None]
-        flags = pareto(rows)
-        keep = {id(r) for r, front in zip(rows, flags) if front}
-        hover: list[CandidateRow] = []
+        points = [v for v in views if v.feasible and v.plottable()]
         if points:
             # Colour by the stage count the solver chose. A restorer is not a route
             # stage, so n_stages is the whole story even when polarity_fix adds one.
-            counts = sorted({r.n_stages for r in points if r.n_stages})
+            counts = sorted({v.n_stages for v in points if v.n_stages})
             colours = stage_colours(counts)
             for n in counts:
-                group = [r for r in points if r.n_stages == n]
-                front = [r for r in group if id(r) in keep]
-                ax.scatter([r.delay_worst_s * 1e12 for r in group],
-                           [r.energy_cycle_j * 1e12 for r in group],
-                           s=30, c=colours[n], edgecolors="none", alpha=0.9,
-                           label=f"N = {n}", zorder=2)
-                hover.extend(group)
+                group = [v for v in points if v.n_stages == n]
+                front = [v for v in group if v.pareto]
+                self._bind(ax.scatter([display("delay", v.delay_worst_s)[0] for v in group],
+                                      [display("energy", v.energy_cycle_j)[0] for v in group],
+                                      s=30, c=colours[n], edgecolors="none", alpha=0.9,
+                                      label=f"N = {n}", zorder=2), group)
                 if front:  # Pareto designs keep their colour, ringed in black
-                    ax.scatter([r.delay_worst_s * 1e12 for r in front],
-                               [r.energy_cycle_j * 1e12 for r in front],
-                               s=72, facecolors="none", edgecolors="black",
-                               linewidths=0.9, zorder=3)
+                    self._bind(ax.scatter(
+                        [display("delay", v.delay_worst_s)[0] for v in front],
+                        [display("energy", v.energy_cycle_j)[0] for v in front],
+                        s=72, facecolors="none", edgecolors="black",
+                        linewidths=0.9, zorder=3), front)
             ax.legend(loc="best", frameon=False, fontsize=8, title="stages",
                       title_fontsize=8)
         else:
             ax.text(0.5, 0.5, "no feasible candidate yet", ha="center", va="center",
                     transform=ax.transAxes, color="#666666")
-        ax.set_xlabel("delay (ps)", fontsize=9)
-        ax.set_ylabel("energy per cycle (fJ)", fontsize=9)
+        ax.set_xlabel(f"delay ({display('delay', None)[1]})", fontsize=9)
+        ax.set_ylabel(f"energy per cycle ({display('energy', None)[1]})", fontsize=9)
         ax.tick_params(labelsize=8)
-        best = self.result.best if self.result is not None else None
-        if best is not None and best.delay_worst_s is not None \
-                and best.energy_cycle_j is not None:
-            ax.scatter([best.delay_worst_s * 1e12], [best.energy_cycle_j * 1e12],
-                       s=170, facecolors="none", edgecolors=ACCENT, linewidths=1.8,
-                       zorder=4, label="best")
+        best = (find_view(views, self.result.best)
+                if self.result is not None and self.result.best is not None else None)
+        if best is not None and best.plottable():
+            self._bind(ax.scatter([display("delay", best.delay_worst_s)[0]],
+                                  [display("energy", best.energy_cycle_j)[0]],
+                                  s=170, facecolors="none", edgecolors=ACCENT,
+                                  linewidths=1.8, zorder=4, label="best"), [best])
         ax.grid(alpha=0.25)
-        self._attach_hover(ax, points, best)
+        self._attach_hover()
         self.canvas.draw_idle()
 
-    def _attach_hover(self, ax, points: list[CandidateRow], best) -> None:
+    def _bind(self, artist, views: list[ScoredCandidate]) -> None:
+        """Remember which candidates one artist drew, in its own point order."""
+        self._artists[artist] = list(views)
+
+    def artist_candidates(self) -> dict[object, list[ScoredCandidate]]:
+        """Every plot artist and the exact candidates its points stand for."""
+        return dict(self._artists)
+
+    def candidate_at(self, artist, index: int) -> ScoredCandidate | None:
+        """The candidate one point of one artist stands for."""
+        views = self._artists.get(artist)
+        if not views or not 0 <= index < len(views):
+            return None
+        return views[index]
+
+    def _attach_hover(self) -> None:
         """Hover a dot to see that design's live parameters.
 
-        Each scatter call holds a contiguous slice of `points` in draw order, so a
-        hovered (collection, index) maps back to a row by walking the collections.
-        """
-        if not points:
+        Each artist is bound to its own candidates, so a hovered (artist, index)
+        names exactly the design that was drawn there."""
+        if not self._artists:
             return
         try:
-            self._cursors = mplcursors.cursor(
-                [c for c in ax.collections if len(c.get_offsets())], hover=1)
+            self._cursors = mplcursors.cursor(list(self._artists), hover=1)
         except Exception:  # noqa: BLE001  a headless backend must not break the tab
             self._cursors = None
             return
-        problem, refs = self._problem, self._refs
-        artist_points = {}
-        offset = 0
-        for artist in ax.collections:
-            n = len(artist.get_offsets())
-            if not n:
-                continue
-            artist_points[artist] = points[offset:offset + n]
-            offset += n
+        problem = self._problem
 
         @self._cursors.connect("add")
         def _(sel) -> None:
-            rows = artist_points.get(sel.artist)
-            if not rows or not 0 <= int(sel.index) < len(rows):
+            view = self.candidate_at(sel.artist, int(sel.index))
+            if view is None:
                 sel.annotation.set_text("")
                 return
-            row = rows[int(sel.index)]
-            sel.annotation.set_text(_hover_text(row, problem, refs, row is best))
+            is_best = (self.result is not None and self.result.best is not None
+                       and view.identity == self.result.best.identity)
+            sel.annotation.set_text(_hover_text(view, problem, is_best))
             sel.annotation.get_bbox_patch().set_alpha(0.92)
 
     def _apply_row(self, row: int, column: int) -> None:
@@ -779,6 +797,8 @@ class _ResultItem(QTableWidgetItem):
     def __lt__(self, other) -> bool:
         a = self._sort_value
         b = getattr(other, "_sort_value", None)
+        if a is None and b is None:  # a text column: compare what is shown
+            return self.text() < other.text()
         # A missing value sorts after every real one.
         if a is None or b is None:
             return a is not None and b is None
@@ -788,27 +808,24 @@ class _ResultItem(QTableWidgetItem):
             return self.text() < other.text()
 
 
-def _hover_text(row: CandidateRow, problem, refs: dict, is_best: bool) -> str:
+def _hover_text(view: ScoredCandidate, problem, is_best: bool) -> str:
     """Every live parameter of a design, for the scatter's hover label.
 
     Values use the units the rest of the tool shows, and a locked knob is marked so
-    the reader knows why it never varies."""
+    the reader knows why it never varies. The tested transition limit is always
+    named, because the same route at another limit is another design."""
     def mark(knob: str) -> str:
         return "" if knob in problem.free_knobs else "  (locked)"
 
-    r = row.route
-    delay_ns = "n/a" if row.delay_worst_s is None else f"{row.delay_worst_s * 1e9:.4g} ns"
-    energy_pj = ("n/a" if row.energy_cycle_j is None
-                 else f"{row.energy_cycle_j * 1e12:.3g} pJ")
-    area = "n/a" if row.area_um2 is None else f"{row.area_um2:.4g} um2"
-    polarity = "" if row.polarity_fix is None else f"  ({row.polarity_fix})"
+    r = view.route
     lines = [
         f"{r.layer} \u00b7 {r.family}_{r.drive}" + ("   \u2605 best" if is_best else ""),
-        f"delay {delay_ns}",
-        f"energy {energy_pj}",
-        f"area {area}",
-        f"N = {row.n_stages}{polarity}",
-        f"limit {row.max_tran_ns:g} ns{mark('max_tran_ns')}",
+        f"delay {_shown(view.delay_worst_s, 'delay')}",
+        f"energy {_shown(view.energy_cycle_j, 'energy')}",
+        f"area {_shown(view.area_um2, 'area')}",
+        f"N = {view.n_stages}"
+        + ("" if view.polarity_fix is None else f"  ({view.polarity_fix})"),
+        f"limit {view.max_tran_ns:g} ns{mark('max_tran_ns')}",
         f"width {r.width_factor:g} x min{mark('width_factor')}",
         f"spacing {r.spacing_factor:g} x min{mark('spacing_factor')}",
         f"plane {r.ground_plane} / over {r.over_layer}",
@@ -816,10 +833,10 @@ def _hover_text(row: CandidateRow, problem, refs: dict, is_best: bool) -> str:
         f"cap mult {r.cap_multiplier:g}, via cuts {r.via_cuts}",
         f"supply {r.supply_pin_ohms:g} ohm",
         f"length {r.length_um:g} um",
+        f"objective {score_text(view.score)}",
     ]
-    score = objective(problem, row, refs) if refs else None
-    if score is not None:
-        lines.append(f"objective {score:.4g}")
+    if view.rejections:
+        lines.append("rejected: " + "; ".join(view.rejections))
     return "\n".join(lines)
 
 
@@ -838,14 +855,7 @@ def stage_colours(counts: list[int]) -> dict[int, str]:
     return out
 
 
-def _ps(value: float | None) -> str:
-    return "" if value is None else f"{value * 1e12:.1f}"
-
-
-def _pj(value: float | None) -> str:
-    return "" if value is None else f"{value * 1e12:.3g}"
-
-
-def _objective_text(problem: Problem, row: CandidateRow, refs: dict[str, float]) -> str:
-    score = objective(problem, row, refs) if refs else None
-    return "" if score is None else f"{score:.4g}"
+def _shown(value: float | None, metric: str) -> str:
+    """A metric with its unit, through the one display conversion; n/a stays n/a."""
+    shown, unit = display(metric, value)
+    return f"n/a {unit}" if shown is None else f"{display_text(metric, value)} {unit}"
