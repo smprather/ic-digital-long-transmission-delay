@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -14,6 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from longhaul.config import magic_path
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 
 if TYPE_CHECKING:  # the deck's model imports this module, so the import must be deferred
@@ -28,6 +30,7 @@ _CAP_LINE = re.compile(r"^C\d+\s+(\S+)\s+(\S+)\s+([-+0-9.eE]+)([fap]?)\s*(?:\*\*
 # In the cache key: a parser fix must re-extract what the old parser misread.
 # 2: "**FLOATING" capacitors are counted (version 1 read such a wire as 0 F/um).
 PARSER_VERSION = 2
+_RECORD_FIELDS = ("couple_af", "down_af", "up_af", "sub_af")
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,27 @@ def _tech_digest(magicrc: Path) -> str:
     for path in files:
         digest.update(path.name.encode() + b"\0" + _sha256_file(path).encode() + b"\0")
     return digest.hexdigest()
+
+
+def _read_cached(path: Path) -> CapPerUm | None:
+    """The published record, or None when it is missing, malformed, incomplete
+    or carries a value that is not a finite number. Such a record is a cache
+    miss, never a silent zero or a NaN reaching the wire model."""
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or set(record) != set(_RECORD_FIELDS):
+        return None
+    values = {}
+    for name in _RECORD_FIELDS:
+        value = record[name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(value):
+            return None
+        values[name] = float(value)
+    return CapPerUm(**values)
 
 
 def _rounded(geom: CapGeometry) -> CapGeometry:
@@ -148,7 +172,8 @@ def _run_magic(geom: CapGeometry, length_um: int, magicrc: Path, style: str,
     log = tmp / "magic.log"
     try:
         out = run_tool(
-            ["magic", "-dnull", "-noconsole", "-rcfile", str(magicrc), str(script)],
+            ["magic", "-dnull", "-noconsole", "-rcfile", str(magic_path(magicrc)),
+             str(script)],
             cwd=tmp, timeout_s=MAGIC_TIMEOUT_S, cancel=cancel, tool="magic",
             phase="capacitance extraction", log=log)
     except SimulationFailed as e:
@@ -176,8 +201,9 @@ def extract_cap_per_um(geom: CapGeometry, magicrc: Path, style: str, cache_dir: 
 
     geom = _rounded(geom)
     cache_file = cache_dir / "magic" / f"{_cache_key(geom, magicrc, style, magic_id)}.json"
-    if cache_file.exists():
-        return CapPerUm(**json.loads(cache_file.read_text()))
+    cached = _read_cached(cache_file)
+    if cached is not None:
+        return cached
     raise_if_cancelled(cancel)
     short = _run_magic(geom, LENGTHS_UM[0], magicrc, style, cancel)
     raise_if_cancelled(cancel)  # the second length is a separate Magic run
@@ -189,7 +215,11 @@ def extract_cap_per_um(geom: CapGeometry, magicrc: Path, style: str, cache_dir: 
                    sub_af=values["sub"])
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=cache_file.parent, suffix=".tmp")
-    with os.fdopen(fd, "w") as f:
-        json.dump(asdict(cap), f)
-    os.replace(tmp_name, cache_file)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(asdict(cap), f)
+        os.replace(tmp_name, cache_file)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     return cap

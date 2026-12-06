@@ -71,13 +71,13 @@ def test_key_follows_every_input(tmp_path):
     gds.write_bytes(b"gds")
     rc = tmp_path / "a.magicrc"
     rc.write_text("# rc\n")
-    base = lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3")
-    assert base != lpe_key("sg13cmos5l_inv_2", gds, rc, "magic 8.3")
-    assert base != lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3.710")
+    base = lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3", PORTS)
+    assert base != lpe_key("sg13cmos5l_inv_2", gds, rc, "magic 8.3", PORTS)
+    assert base != lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3.710", PORTS)
     gds.write_bytes(b"gds2")
-    assert base != lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3")
+    assert base != lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3", PORTS)
     # The script version invalidates too, so a changed flow cannot serve old netlists.
-    assert base != lpe_key("sg13cmos5l_buf_4", tmp_path / "cells.gds", rc, "magic 8.3")
+    assert base != lpe_key("sg13cmos5l_buf_4", tmp_path / "cells.gds", rc, "magic 8.3", PORTS)
 
 
 def test_script_version_changes_the_key(tmp_path, monkeypatch):
@@ -85,9 +85,9 @@ def test_script_version_changes_the_key(tmp_path, monkeypatch):
     gds.write_bytes(b"g")
     rc = tmp_path / "a.magicrc"
     rc.write_text("# rc\n")
-    base = lpe_key("c", gds, rc, "m")
+    base = lpe_key("c", gds, rc, "m", PORTS)
     monkeypatch.setattr(lpe, "LPE_SCRIPT_VERSION", "different")
-    assert lpe_key("c", gds, rc, "m") != base
+    assert lpe_key("c", gds, rc, "m", PORTS) != base
 
 
 def test_missing_gds_names_it(tmp_path):
@@ -207,3 +207,97 @@ def test_a_cancelled_extraction_keeps_its_netlist_out_of_the_cache(tmp_path, mon
         extract_cell_lpe("sg13cmos5l_buf_4", gds, rc, tmp_path / "cache", "magic-test",
                          PORTS, cancel=token)
     assert not list((tmp_path / "cache" / "lpe").glob("*.spice"))
+
+
+# --- Task 4: the extraction identity follows the requested port order ---------
+
+
+def test_key_follows_the_port_order(tmp_path):
+    gds = tmp_path / "cells.gds"
+    gds.write_bytes(b"gds")
+    rc = tmp_path / "a.magicrc"
+    rc.write_text("# rc\n")
+    base = lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3", PORTS)
+    assert base == lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3", PORTS)
+    assert base != lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3", ("A", "X", "VDD", "VSS"))
+    assert base != lpe_key("sg13cmos5l_buf_4", gds, rc, "magic 8.3", ("X", "A", "VSS", "VDD"))
+
+
+def _subckt(path):
+    """The cell's `.subckt` line; the reducer writes the keyword in upper case."""
+    for line in Path(path).read_text().splitlines():
+        tokens = line.split()
+        if tokens and tokens[0].lower() == ".subckt":
+            return ".subckt " + " ".join(tokens[1:])
+    raise AssertionError(f"no .subckt line in {path}")
+
+
+@pytest.mark.slow
+def test_extraction_key_changes_with_port_order(tmp_path):
+    first = extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
+                             PORTS)
+    second = extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
+                              ("A", "X", "VDD", "VSS"))
+    assert first != second
+    assert _subckt(first) == ".subckt sg13cmos5l_buf_4 X A VDD VSS"
+    assert _subckt(second) == ".subckt sg13cmos5l_buf_4 A X VDD VSS"
+    # Each order is cached under its own key, so both are served from the cache.
+    assert extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
+                            PORTS) == first
+    assert extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
+                            ("A", "X", "VDD", "VSS")) == second
+
+
+@pytest.mark.slow
+def test_a_reduced_netlist_is_not_reused_for_another_port_order(tmp_path):
+    from longhaul.reduce import reduced_cell_netlist
+
+    cfg = load_config(CONFIG)
+    first = extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
+                             PORTS)
+    second = extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
+                              ("A", "X", "VDD", "VSS"))
+    reduced_first = reduced_cell_netlist(cfg, tmp_path, first)
+    reduced_second = reduced_cell_netlist(cfg, tmp_path, second)
+    assert reduced_first != reduced_second
+    assert _subckt(reduced_first) == ".subckt sg13cmos5l_buf_4 X A VDD VSS"
+    assert _subckt(reduced_second) == ".subckt sg13cmos5l_buf_4 A X VDD VSS"
+
+
+@pytest.mark.slow
+def test_extraction_reads_a_gds_whose_path_has_a_space(tmp_path):
+    import shutil
+
+    spaced = tmp_path / "my assets"
+    spaced.mkdir()
+    gds = spaced / "std cells.gds"
+    shutil.copy2(GDS, gds)
+    path = extract_cell_lpe("sg13cmos5l_buf_4", gds, MAGICRC, tmp_path / "cache",
+                            magic_identity(), PORTS)
+    assert count_elements(path.read_text())[:2] == (44, 23)
+
+
+def test_magic_receives_an_unquoted_argv_and_a_braced_script(tmp_path, monkeypatch):
+    """No shell sees a path: the argv carries one, and the Tcl script braces it."""
+    from types import SimpleNamespace
+
+    gds = tmp_path / "my assets" / "cells.gds"
+    gds.parent.mkdir()
+    gds.write_bytes(b"gds")
+    rc = tmp_path / "my rc" / "a.magicrc"
+    rc.parent.mkdir()
+    rc.write_text("# rc\n")
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = list(argv)
+        seen["script"] = Path(argv[5]).read_text()
+        (Path(kwargs["cwd"]) / "sg13cmos5l_buf_4.spice").write_text(RAW)
+        return SimpleNamespace(code=0)
+
+    monkeypatch.setattr(lpe, "run_tool", fake_run)
+    extract_cell_lpe("sg13cmos5l_buf_4", gds, rc, tmp_path / "cache", "magic-test", PORTS)
+    rcfile = seen["argv"][4]
+    assert seen["argv"][:4] == ["magic", "-dnull", "-noconsole", "-rcfile"]
+    assert not rcfile.startswith(('"', "'", "{")) and Path(rcfile).resolve() == rc.resolve()
+    assert f"gds read {{{gds}}}" in seen["script"]

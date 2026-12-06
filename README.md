@@ -266,6 +266,42 @@ after the clamp; only the convergence tests change it.
 All commands take `--config`; the shipped config is
 `configs/sg13cmos5l_slow.toml`.
 
+### Config paths
+
+Every path a config names — Liberty search paths, LEF files, SPICE netlists,
+OSDI files, model libraries, the Magic tech file and `.magicrc`, the LPE GDS
+and the reducer binary — is normalized when the config is loaded:
+
+- `~` and `$VARS` are expanded;
+- a **relative** path resolves against the directory of the config file itself,
+  never against the directory the command was started from;
+- the result is absolute, so a run started from anywhere reads the same files.
+
+An error about a missing file still names the config key that asked for it
+(`spice.osdi`, `rc.magicrc`, `spice.lpe.reduce.binary`, …).
+
+**Migrating a config written against the launch directory.** Before this rule,
+a relative path was resolved against the current working directory, so a config
+that was run from the project root had to be launched from there. To migrate
+one, either make the path absolute or rewrite it relative to the config file:
+
+```toml
+# ran from the project root before; now resolves against configs/ wherever you start
+[lef]
+files = ["../pdk/lef/sg13cmos5l_tech.lef"]   # was "pdk/lef/sg13cmos5l_tech.lef"
+
+[spice.lpe.reduce]
+binary = "../vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+```
+
+Paths may contain spaces. They are quoted for the language that receives them:
+ngspice quotes `.include`, and `.lib`, `pre_osdi` and Magic's own argument
+parsing — which split on whitespace and keep quote characters — are reached
+through a space-free alias directory of symlinks under the system temp
+directory. The alias is named after the real directory, so a deck's text, and
+the probe key hashed from it, do not move between runs. A relative include that
+leaves an asset's own directory cannot resolve through such an alias.
+
 | Command | What it does |
 |---|---|
 | `longhaul check` | Validate the config, tools, PDK and catalog. |
@@ -597,7 +633,8 @@ Simulation results live in `$XDG_CACHE_HOME/longhaul/`, or
 - `lpe_reduced/<key>.spice`: the same netlists after RC reduction
 
 The settings recorded with each probe and solve are the config-only inputs,
-one digest of the input files, the tool identities and the config path.
+one digest of the input files, the tool identities, the config path and the
+technology revision.
 
 A probe's cache key hashes:
 
@@ -611,10 +648,43 @@ A probe's cache key hashes:
 - the content of the Liberty, LEF, netlist, OSDI and Magic tech files, and of
   the model libraries with everything they include;
 - the ngspice build with its spinit and `~/.spiceinit`, the Magic build, and
-  the longhaul version.
+  the longhaul version;
+- the technology revision of the run.
 
 The max-transition limit is never part of it, so changing the limit reuses
 earlier probes.
+
+### The technology revision
+
+`Tech.revision` identifies the technology one logical run reads: the content of
+every configured file with everything those files include, both tool builds, and
+the config-only settings that reach a simulation. It is a digest, taken when the
+`Tech` is loaded, and it is part of every probe key and of the settings recorded
+with a probe or a solve.
+
+- `Tech.begin_run()` opens the next logical run: it reads the file and tool
+  identities again, re-derives the revision and, when the revision moved, drops
+  the memoised cell netlists so the new run extracts and reduces them again
+  under its own identity. A Solve, Sweep or Optimize run should call it once, at
+  its boundary; every probe of that run then keys on one revision.
+- `Tech.changed_inputs()` lists the files whose content no longer matches the
+  snapshot the revision was taken from, transitive includes included.
+- A probe refuses to serve a cached result, and refuses to publish a new one,
+  when `changed_inputs()` is not empty: a mid-run change to a file or to
+  anything it includes stops the run with a `ConfigError` naming the files
+  rather than publishing a result under an identity its inputs no longer have.
+
+### Cache identity details
+
+- An LPE netlist's key includes the **requested port order**, because the
+  `.subckt` line is rewritten to it and the deck wires the cell by position.
+  Two orders for one cell are two cached netlists, and a reduced netlist derived
+  from one is never served for the other. `Tech.cell_netlists` also refuses a
+  netlist whose `.subckt` does not lead with the ports the catalog wires.
+- A capacitance record that is missing, malformed, incomplete, carries an
+  unexpected field or holds a value that is not a finite number is a cache
+  miss: Magic extracts again and the replacement is published atomically over
+  the bad file.
 
 ## Tests
 

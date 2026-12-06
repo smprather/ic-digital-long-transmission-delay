@@ -282,3 +282,66 @@ def test_default_cache_dir_uses_absolute_xdg_resolved(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "x" / ".." / "y"))
     got = default_cache_dir()
     assert got == (tmp_path / "y/longhaul").resolve() and got.is_absolute()
+
+
+# --- Task 4: one technology revision per logical run --------------------------
+
+
+def test_technology_revision_is_stable_and_tracks_every_input(pdk, tmp_path):
+    from longhaul.cache import technology_revision
+
+    tech = tech_with(pdk, tmp_path)
+    base = technology_revision(tech)
+    assert base == technology_revision(tech) and len(base) == 64
+    assert technology_revision(
+        types.SimpleNamespace(**{**vars(tech), "file_hashes": {"/a": "2"}})) != base
+    assert technology_revision(
+        types.SimpleNamespace(**{**vars(tech), "magic_id": "magic-2"})) != base
+    assert technology_revision(
+        types.SimpleNamespace(**{**vars(tech), "ngspice_id": "ng-2"})) != base
+    assert technology_revision(
+        tech_with(pdk, tmp_path, tran_step_scale=0.5)) != base
+
+
+def test_changed_inputs_names_a_transitive_include(pdk, tmp_path):
+    from longhaul.cache import changed_inputs, input_file_hashes
+
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "top.lib").write_text('.LIB mos_ss\n.include "inner.lib"\n.ENDL mos_ss\n')
+    inner = models / "inner.lib"
+    inner.write_text("* one\n")
+    cfg = replace(pdk.cfg, models=(replace(pdk.cfg.models[0], path=models / "top.lib"),))
+    tech = types.SimpleNamespace(cfg=cfg, file_hashes=input_file_hashes(cfg))
+    assert changed_inputs(tech) == ()
+    inner.write_text("* two\n")
+    assert changed_inputs(tech) == (str(inner.resolve()),)
+    # A file that appears inside the closure is a change as well.
+    inner.write_text("* one\n")
+    assert changed_inputs(tech) == ()
+    (models / "top.lib").write_text(
+        '.LIB mos_ss\n.include "inner.lib"\n.include "extra.lib"\n.ENDL mos_ss\n')
+    (models / "extra.lib").write_text("* extra\n")
+    assert changed_inputs(tech) == (str((models / "extra.lib").resolve()),
+                                    str((models / "top.lib").resolve()))
+
+
+def test_probe_key_and_run_settings_carry_the_technology_revision(pdk, fake_tech):
+    r = route(pdk)
+    base = probe_key(fake_tech, r, 3)
+    other = types.SimpleNamespace(**{**vars(fake_tech), "revision": "rev-2"})
+    assert probe_key(other, r, 3) != base
+    assert run_settings(other)["technology_revision"] == "rev-2"
+    # A stand-in that declares no revision is still usable.
+    assert run_settings(fake_tech)["technology_revision"] is None
+
+
+def test_a_missing_configured_file_names_its_config_key(pdk, tmp_path):
+    from longhaul.cache import check_configured_files
+
+    cfg = replace(pdk.cfg, osdi=(tmp_path / "no_such.osdi",))
+    with pytest.raises(ConfigError, match=r"spice\.osdi"):
+        check_configured_files(cfg)
+    cfg = replace(pdk.cfg, magicrc=tmp_path / "no_such.magicrc")
+    with pytest.raises(ConfigError, match=r"rc\.magicrc"):
+        check_configured_files(cfg)

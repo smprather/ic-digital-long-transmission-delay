@@ -1,7 +1,10 @@
 """Load and validate the TOML config into a frozen Config."""
 
+import hashlib
 import math
 import os
+import re
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -137,15 +140,87 @@ def _list(root: dict, dotted: str) -> list:
     return value
 
 
-def _path(text: str) -> Path:
-    return Path(os.path.expandvars(text)).expanduser()
-
-
-def _paths(root: dict, dotted: str) -> tuple[Path, ...]:
+def _paths(root: dict, dotted: str, base: Path) -> tuple[Path, ...]:
     items = _list(root, dotted)
     for item in items:
         _typed(item, "str", dotted)
-    return tuple(_path(item) for item in items)
+    return tuple(_asset(item, base) for item in items)
+
+
+def _asset(text: str, base: Path) -> Path:
+    """One configured path, absolute: `~` and $VARS expanded, and a relative
+    path resolved against the directory of the config file that names it."""
+    path = Path(os.path.expandvars(text)).expanduser()
+    return (path if path.is_absolute() else base / path).resolve()
+
+
+# The parsers that receive an asset path split their argument on whitespace and
+# keep quote characters: ngspice's `.lib` and `pre_osdi` cards, and the
+# technology-file includes Magic resolves from a `.magicrc`. A path with a space
+# cannot reach them at all, quoted or not.
+UNSAFE_IN_A_TOKEN = re.compile(r"""[\s"'$]""")
+# ngspice quotes `.include`, so only a quote character or a `$` (which starts an
+# inline comment in a SPICE deck) needs more than quotes there.
+UNSAFE_IN_QUOTES = re.compile(r"""["'$]""")
+# Magic reads a braced Tcl word literally; braces and substitutions break it.
+UNSAFE_IN_TCL_BRACES = re.compile(r"""[{}"\\$\[\]]""")
+
+
+def asset_alias(path: Path, unsafe: re.Pattern[str]) -> Path:
+    """`path` with none of the characters `unsafe` matches, or `path` itself.
+
+    The alias is a directory of symlinks onto the entries of the real directory,
+    under the system temp directory and named after that directory. It is
+    therefore the same from run to run, so the text of a deck or a Magic script
+    that names it - and the cache key hashed from that text - does not move.
+
+    The directory is real rather than a symlink to the real one: Magic resolves
+    a symlinked directory back to the path it points at, and its technology-file
+    includes cannot read a path with a space. A relative include that leaves the
+    asset's own directory cannot resolve through an alias.
+    """
+    if not unsafe.search(str(path)):
+        return path
+    directory = path.parent
+    if not directory.is_dir():
+        return path
+    alias = Path(tempfile.gettempdir()) / "longhaul-assets" / hashlib.sha256(
+        str(directory).encode()).hexdigest()[:16]
+    try:
+        if alias.is_symlink():
+            alias.unlink()  # a directory symlink would link entries into the real directory
+        alias.mkdir(parents=True, exist_ok=True)
+        for entry in directory.iterdir():
+            link = alias / entry.name
+            if link.is_symlink() or link.exists():
+                continue
+            try:
+                os.symlink(entry, link)
+            except FileExistsError:
+                pass  # another process linked it first
+    except OSError as e:
+        raise ConfigError(f"cannot reach {path} through a space-free alias: {e}") from None
+    return alias / path.name
+
+
+def spice_include(path: Path) -> str:
+    """`path` as the argument of an ngspice `.include` card, which accepts quotes."""
+    return '"' + str(asset_alias(path, UNSAFE_IN_QUOTES)) + '"'
+
+
+def spice_token(path: Path) -> str:
+    """`path` as an ngspice `.lib` or `pre_osdi` argument, which cannot be quoted."""
+    return str(asset_alias(path, UNSAFE_IN_A_TOKEN))
+
+
+def tcl_token(path: Path) -> str:
+    """`path` as a Magic script argument: braced, so Tcl substitutes nothing."""
+    return "{" + str(asset_alias(path, UNSAFE_IN_TCL_BRACES)) + "}"
+
+
+def magic_path(path: Path) -> Path:
+    """`path` for Magic's own argument parsing, which splits on whitespace."""
+    return asset_alias(path, UNSAFE_IN_A_TOKEN)
 
 
 def _positive(root: dict, dotted: str) -> float:
@@ -237,12 +312,6 @@ def _optional_positive(root: dict, dotted: str, default: float) -> float:
     return value
 
 
-def _path_under(root: dict, dotted: str, base: Path) -> Path:
-    """A path key that resolves against `base` when it is relative."""
-    path = _path(_scalar(root, dotted, "str"))
-    return (path if path.is_absolute() else base / path).resolve()
-
-
 def _check_values(cfg: Config) -> None:
     """Range checks on values the solve and the deck divide by or count with."""
     if cfg.max_stages < 1:
@@ -254,7 +323,7 @@ def _check_values(cfg: Config) -> None:
 
 
 def load_config(path: Path) -> Config:
-    path = Path(path)
+    path = Path(path).expanduser().resolve()
     try:
         with path.open("rb") as f:
             root = tomllib.load(f)
@@ -268,6 +337,7 @@ def load_config(path: Path) -> Config:
             "spice.netlist_source was removed in 0.4.0: every cell netlist is extracted from "
             '[spice.lpe] gds; vary [spice.lpe.reduce] algorithm instead ("lump" is the most '
             "reduced)")
+    base = path.parent
     sources = []
     for i, entry in enumerate(_list(root, "liberty.sources")):
         where = f"liberty.sources[{i}]"
@@ -279,18 +349,17 @@ def load_config(path: Path) -> Config:
     for i, entry in enumerate(_list(root, "spice.models")):
         where = f"spice.models[{i}]"
         models.append(ModelLib(
-            _path(_typed(_get(entry, "path", where), "str", f"{where}.path")),
+            _asset(_typed(_get(entry, "path", where), "str", f"{where}.path"), base),
             _typed(_get(entry, "section", where), "str", f"{where}.section"),
         ))
     cuts = _list(root, "wire.via_cuts.choices")
     for c in cuts:
         _typed(c, "int", "wire.via_cuts.choices")
     tran_step_ps, tran_step_auto = _step_policy(root, "solve.tran_step")
-    base = Path(path).expanduser().resolve().parent
 
     cfg = Config(
         path=path,
-        liberty_search_paths=_paths(root, "liberty.search_paths"),
+        liberty_search_paths=_paths(root, "liberty.search_paths", base),
         liberty_sources=tuple(sources),
         pvt_regex=_scalar(root, "liberty.pvt_regex", "str"),
         corner_names=_str_map(root, "liberty.corner_names", "str"),
@@ -309,8 +378,8 @@ def load_config(path: Path) -> Config:
         spacing_factor=_range(root, "wire.spacing_factor"),
         cap_multiplier=_range(root, "wire.cap_multiplier"),
         pull_ohms=_scalar(root, "experimental.pull_ohms", "float"),
-        magic_tech=_path(_scalar(root, "rc.magic_tech", "str")),
-        magicrc=_path(_scalar(root, "rc.magicrc", "str")),
+        magic_tech=_asset(_scalar(root, "rc.magic_tech", "str"), base),
+        magicrc=_asset(_scalar(root, "rc.magicrc", "str"), base),
         magic_style=_scalar(root, "rc.magic_style", "str"),
         rc_corner=_scalar(root, "rc.corner", "str"),
         tc_reference_c=_scalar(root, "rc.tc_reference_c", "float"),
@@ -333,9 +402,9 @@ def load_config(path: Path) -> Config:
         restore_family=_scalar(root, "polarity.restore_family", "str"),
         restore_drive=_at_least(root, "polarity.restore_drive", "int", 1),
         restore_fanout=_at_least(root, "polarity.restore_fanout", "int", 1),
-        lef_files=_paths(root, "lef.files"),
-        netlists=_paths(root, "spice.netlists"),
-        lpe_gds=_path(_scalar(root, "spice.lpe.gds", "str")),
+        lef_files=_paths(root, "lef.files", base),
+        netlists=_paths(root, "spice.netlists", base),
+        lpe_gds=_asset(_scalar(root, "spice.lpe.gds", "str"), base),
         reduce_algorithm=_enum(
             root, "spice.lpe.reduce.algorithm", ("none", "ticer", "merge", "lump")),
         reduce_tau=_positive(root, "spice.lpe.reduce.tau"),
@@ -343,8 +412,8 @@ def load_config(path: Path) -> Config:
         reduce_r_threshold=_at_least(root, "spice.lpe.reduce.r_threshold", "float", 0.0),
         reduce_short_body_to_rail=_scalar(
             root, "spice.lpe.reduce.short_body_to_rail", "bool"),
-        reduce_binary=_path_under(root, "spice.lpe.reduce.binary", base),
-        osdi=_paths(root, "spice.osdi"),
+        reduce_binary=_asset(_scalar(root, "spice.lpe.reduce.binary", "str"), base),
+        osdi=_paths(root, "spice.osdi", base),
         models=tuple(models),
     )
     _check_values(cfg)

@@ -135,3 +135,61 @@ def test_a_cancel_between_the_two_lengths_stops_the_second(tmp_path, monkeypatch
     assert lengths == [magic_cap.LENGTHS_UM[0]]
     # Nothing half-extracted is published.
     assert not (tmp_path / "cache" / "magic").exists()
+
+
+# --- Task 4: an unusable capacitance record is a cache miss -------------------
+
+INVALID_RECORDS = [
+    "{not json",
+    "[]",
+    "",
+    '{"couple_af": 1.0, "down_af": 2.0, "up_af": 3.0}',
+    '{"couple_af": 1.0, "down_af": 2.0, "up_af": 3.0, "sub_af": 0.0, "extra": 1}',
+    '{"couple_af": NaN, "down_af": 2.0, "up_af": 3.0, "sub_af": 0.0}',
+    '{"couple_af": 1.0, "down_af": Infinity, "up_af": 3.0, "sub_af": 0.0}',
+    '{"couple_af": 1.0, "down_af": 2.0, "up_af": 3.0, "sub_af": -Infinity}',
+    '{"couple_af": "1.0", "down_af": 2.0, "up_af": 3.0, "sub_af": 0.0}',
+    '{"couple_af": null, "down_af": 2.0, "up_af": 3.0, "sub_af": 0.0}',
+]
+
+
+@pytest.mark.parametrize("record", INVALID_RECORDS)
+def test_invalid_capacitance_cache_is_rebuilt(tmp_path, monkeypatch, record):
+    import json
+    from dataclasses import asdict
+
+    calls = []
+
+    def fake_run(geom, length_um, magicrc, style, cancel=None):
+        calls.append(length_um)
+        return {"couple": 1.0, "down": 0.5, "up": 0.25, "sub": 0.125}
+
+    monkeypatch.setattr(magic_cap, "_run_magic", fake_run)
+    cfg = load_config(CONFIG)
+    g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
+    first = extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp_path, "magic-test")
+    assert len(calls) == 2
+    cache_file = next((tmp_path / "magic").iterdir())
+    cache_file.write_text(record)
+
+    again = extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp_path, "magic-test")
+    assert again == first
+    # The unusable record was a miss: Magic ran again and the replacement is
+    # published over the bad file.
+    assert len(calls) == 4
+    assert json.loads(cache_file.read_text()) == asdict(first)
+    assert extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp_path, "magic-test") == first
+    assert len(calls) == 4
+
+
+def test_a_valid_capacitance_record_is_still_a_hit(tmp_path, monkeypatch):
+    monkeypatch.setattr(magic_cap, "_run_magic",
+                        lambda *a, **k: pytest.fail("Magic re-ran a valid record"))
+    cfg = load_config(CONFIG)
+    g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
+    cache_dir = tmp_path / "magic"
+    cache_dir.mkdir()
+    (cache_dir / f"{magic_cap._cache_key(g, cfg.magicrc, cfg.magic_style, 'magic-test')}.json"
+     ).write_text('{"couple_af": 1.0, "down_af": 2.0, "up_af": 3.0, "sub_af": 4.0}')
+    cap = extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp_path, "magic-test")
+    assert (cap.couple_af, cap.down_af, cap.up_af, cap.sub_af) == (1.0, 2.0, 3.0, 4.0)

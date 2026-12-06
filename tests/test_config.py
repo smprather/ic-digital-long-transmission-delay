@@ -1,5 +1,6 @@
 import re
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -161,3 +162,91 @@ def test_out_of_range_value_names_key(tmp_path, line, value, key):
     bad.write_text(text.replace(line, f"{line.split(' = ')[0]} = {value}"))
     with pytest.raises(ConfigError, match=key):
         load_config(bad)
+
+
+# --- Task 4: asset paths follow the config file, not the launch directory -----
+
+# Config key -> (pattern that matches its line, TOML key, regex flags).
+_ASSET_KEYS = {
+    "search_paths": (r"^search_paths = \[.*?\]$", "search_paths", re.M | re.S),
+    "magic_tech": (r"^magic_tech = .*$", "magic_tech", re.M),
+    "magicrc": (r"^magicrc = .*$", "magicrc", re.M),
+    "lef_files": (r"^files = \[.*?\]$", "files", re.M | re.S),
+    "netlists": (r"^netlists = \[.*?\]$", "netlists", re.M | re.S),
+    "osdi": (r"^osdi = \[.*?\]$", "osdi", re.M | re.S),
+    "gds": (r"^gds = .*$", "gds", re.M),
+    "model": (r'^path = "~/pdk[^"]*cornerMOSlv\.lib"$', "path", re.M),
+    "binary": (r"^binary = .*$", "binary", re.M),
+}
+
+
+def config_with_assets(directory: Path, **assets) -> Path:
+    """A copy of the reference config in `directory` with asset keys rewritten.
+
+    Each value is the TOML literal for that key, e.g. `'["rel/a.lef"]'`.
+    """
+    text = CONFIG.read_text()
+    for name, literal in assets.items():
+        pattern, key, flags = _ASSET_KEYS[name]
+        text, n = re.subn(pattern, lambda m, k=key, v=literal: f"{k} = {v}",
+                          text, count=1, flags=flags)
+        assert n == 1, name
+    directory.mkdir(parents=True, exist_ok=True)
+    copy = directory / "assets.toml"
+    copy.write_text(text)
+    return copy
+
+
+def _every_asset(cfg):
+    return (*cfg.liberty_search_paths, *cfg.lef_files, *cfg.netlists, *cfg.osdi,
+            cfg.magic_tech, cfg.magicrc, cfg.lpe_gds, cfg.reduce_binary,
+            *(m.path for m in cfg.models))
+
+
+def test_every_asset_path_is_absolute(tmp_path):
+    cfg = load_config(config_with_assets(
+        tmp_path, search_paths='["rel/lib"]', magic_tech='"rel/tech.tech"',
+        magicrc='"rel/rc"', lef_files='["rel/a.lef", "rel/b.lef"]',
+        netlists='["rel/n.spice"]', osdi='["rel/o.osdi"]', gds='"rel/c.gds"',
+        model='"rel/m.lib"', binary='"rel/reducer"'))
+    assert all(p.is_absolute() for p in _every_asset(cfg))
+
+
+def test_relative_assets_resolve_against_the_config_directory(tmp_path, monkeypatch):
+    conf = tmp_path / "conf dir"
+    config = config_with_assets(
+        conf, search_paths='["assets/lib"]', magic_tech='"assets/magic/t.tech"',
+        magicrc='"assets/magic/rc"', lef_files='["assets/lef/a.lef"]',
+        netlists='["assets/spice/n.spice"]', osdi='["assets/osdi/o.osdi"]',
+        gds='"assets/gds/c.gds"', model='"assets/models/m.lib"',
+        binary='"assets/bin/reducer"')
+    # A launch directory that holds a decoy with the same relative layout.
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "assets").mkdir(parents=True)
+    monkeypatch.chdir(elsewhere)
+    cfg = load_config(config)
+    assert cfg.liberty_search_paths == ((conf / "assets/lib").resolve(),)
+    assert cfg.lef_files == ((conf / "assets/lef/a.lef").resolve(),)
+    assert cfg.netlists == ((conf / "assets/spice/n.spice").resolve(),)
+    assert cfg.osdi == ((conf / "assets/osdi/o.osdi").resolve(),)
+    assert cfg.magic_tech == (conf / "assets/magic/t.tech").resolve()
+    assert cfg.magicrc == (conf / "assets/magic/rc").resolve()
+    assert cfg.lpe_gds == (conf / "assets/gds/c.gds").resolve()
+    assert cfg.models[0].path == (conf / "assets/models/m.lib").resolve()
+    assert cfg.reduce_binary == (conf / "assets/bin/reducer").resolve()
+
+
+def test_asset_paths_expand_environment_variables_and_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("LONGHAUL_TEST_ASSETS", str(tmp_path / "env assets"))
+    cfg = load_config(config_with_assets(
+        tmp_path, lef_files='["$LONGHAUL_TEST_ASSETS/a.lef"]',
+        osdi='["~/osdi/x.osdi"]', binary='"/bin/true"'))
+    assert cfg.lef_files == ((tmp_path / "env assets/a.lef").resolve(),)
+    assert cfg.osdi == ((Path.home() / "osdi/x.osdi").resolve(),)
+
+
+def test_the_config_path_is_absolute(tmp_path, monkeypatch):
+    config = config_with_assets(tmp_path, binary='"/bin/true"')
+    monkeypatch.chdir(tmp_path)
+    cfg = load_config(Path("assets.toml"))
+    assert cfg.path.is_absolute() and cfg.path == config.resolve()

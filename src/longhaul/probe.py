@@ -13,9 +13,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from longhaul.cache import append_jsonl, probe_key, publish_atomic, run_settings
+from longhaul.cache import (append_jsonl, changed_inputs, probe_key, publish_atomic,
+                            run_settings)
 from longhaul.deck import QUIET_S, build_deck
-from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.logging_setup import logger
 from longhaul.model import EndSpec, RouteInputs, end_spec
 from longhaul.ngspice import CancelToken, run_with_retry
@@ -83,6 +84,22 @@ class ProbeResult:
             tran_step_ps=d["tran_step_ps"],
             stage_delay_rise_s=tuple(d["stage_delay_rise_s"]),
             stage_delay_fall_s=tuple(d["stage_delay_fall_s"]))
+
+
+def _refuse_stale_inputs(tech: Tech) -> None:
+    """Refuse to serve or publish under an identity the inputs no longer have.
+
+    A Tech that declares a technology revision is checked against the files as
+    they are now, transitive includes included; a stand-in without one has
+    nothing to check.
+    """
+    if getattr(tech, "revision", None) is None:
+        return
+    stale = changed_inputs(tech)
+    if stale:
+        raise ConfigError(
+            "the technology inputs changed since this run's revision was taken: "
+            + ", ".join(stale) + "; start a new run with Tech.begin_run()")
 
 
 def stage_delays(deck, out) -> tuple[float, ...]:
@@ -181,6 +198,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              end: EndSpec | None = None,
              netlists: Mapping[str, Path] | None = None) -> ProbeResult:
     """Simulate the route as `n_stages` stages, or return the cached probe."""
+    _refuse_stale_inputs(tech)
     resolved_end = end if end is not None else end_spec(tech.cfg, tech.catalog, route)
     if netlists is None:
         # The deck includes each cell's extracted, reduced netlist.
@@ -268,6 +286,11 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         other = edge_energy["fall" if edge == "rise" else "rise"][2]
         return vdd * charge - vdd * (i_init + other) / 2.0 * (settle - QUIET_S)
 
+    try:
+        _refuse_stale_inputs(tech)  # nothing is published under a superseded identity
+    except ConfigError:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     _decimate_waveforms(staging)
     elapsed = time.monotonic() - start
     log.debug("N=%d: %.2f s, %d ngspice run(s), rise %.4g ns fall %.4g ns", n_stages,

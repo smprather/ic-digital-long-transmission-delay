@@ -17,13 +17,15 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from longhaul.config import magic_path, tcl_token
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.magic_cap import _tech_digest
 from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
 
-# Bumped whenever the generated Tcl changes, so cached netlists cannot outlive
-# the flow that made them.
-LPE_SCRIPT_VERSION = "1"
+# Bumped whenever the generated Tcl or the identity in the key changes, so a
+# cached netlist cannot outlive the flow that made it. 2: the requested port
+# order is part of the key.
+LPE_SCRIPT_VERSION = "2"
 LPE_TIMEOUT_S = 120.0
 
 _DEVICE = re.compile(r"^\s*X\S+\s+.*?\s+(sg13_\w+)\s", re.I)
@@ -34,13 +36,20 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def lpe_key(cell: str, gds: Path, magicrc: Path, magic_id: str) -> str:
-    """Cache key of one cell's LPE netlist: everything that can change it."""
+def lpe_key(cell: str, gds: Path, magicrc: Path, magic_id: str,
+            ports: Sequence[str]) -> str:
+    """Cache key of one cell's LPE netlist: everything that can change it.
+
+    The requested port order is part of it: the `.subckt` line the deck wires by
+    position is rewritten to that order, so one order must never be served for
+    another.
+    """
     payload = {
         "cell": cell,
         "gds": _sha256_file(gds) if gds.is_file() else "missing",
         "magicrc": _tech_digest(magicrc),
         "magic_id": magic_id,
+        "ports": list(ports),
         "script": LPE_SCRIPT_VERSION,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -94,7 +103,7 @@ def reorder_subckt_ports(text: str, cell: str, ports: Sequence[str]) -> str:
 def _script(gds: Path, cell: str, out: Path) -> str:
     """The Magic Tcl, with the paths inlined so no environment is needed."""
     return "\n".join([
-        f"gds read {gds}",
+        f"gds read {tcl_token(gds)}",
         f"load {cell}",
         "select top cell",
         "extresist threshold 0",
@@ -109,7 +118,7 @@ def _script(gds: Path, cell: str, out: Path) -> str:
         "ext2spice cthresh 0",
         "ext2spice subcircuit top on",
         "ext2spice format ngspice",
-        f"ext2spice -o {out}",
+        f"ext2spice -o {tcl_token(out)}",
         "quit -noprompt",
     ]) + "\n"
 
@@ -129,7 +138,8 @@ def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float, log: Path,
         script.write_text(_script(gds, cell, out))
         try:
             run = run_tool(
-                ["magic", "-dnull", "-noconsole", "-rcfile", str(magicrc), str(script)],
+                ["magic", "-dnull", "-noconsole", "-rcfile", str(magic_path(magicrc)),
+                 str(script)],
                 cwd=work, timeout_s=timeout_s, cancel=cancel, tool="magic",
                 phase=f"LPE extraction of {cell}", log=log)
         except SimulationFailed as e:
@@ -158,12 +168,18 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def _read_cached(netlist: Path, sidecar: Path) -> str | None:
-    """The cached netlist text, or None when either file is missing or unreadable."""
+def _read_cached(netlist: Path, sidecar: Path, identity: dict) -> str | None:
+    """The cached netlist text, or None when either file is missing, unreadable
+    or was written for another cell, port order, script or Magic build."""
     try:
-        json.loads(sidecar.read_text())
-        return netlist.read_text()
+        record = json.loads(sidecar.read_text())
     except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or any(record.get(k) != v for k, v in identity.items()):
+        return None
+    try:
+        return netlist.read_text()
+    except OSError:
         return None
 
 
@@ -179,10 +195,13 @@ def extract_cell_lpe(cell: str, gds: Path, magicrc: Path, cache_dir: Path, magic
     gds = Path(gds).expanduser()
     if not gds.is_file():
         raise ConfigError(f"LPE source GDS not found: {gds} (spice.lpe.gds)")
-    key = lpe_key(cell, gds, magicrc, magic_id)
+    ports = tuple(ports)
+    key = lpe_key(cell, gds, magicrc, magic_id, ports)
     netlist = cache_dir / "lpe" / f"{key}.spice"
     sidecar = cache_dir / "lpe" / f"{key}.json"
-    cached = _read_cached(netlist, sidecar)
+    identity = {"cell": cell, "ports": list(ports), "script": LPE_SCRIPT_VERSION,
+                "magic_id": magic_id}
+    cached = _read_cached(netlist, sidecar, identity)
     if cached is not None:
         return netlist
 
@@ -194,8 +213,9 @@ def extract_cell_lpe(cell: str, gds: Path, magicrc: Path, cache_dir: Path, magic
     resistors, capacitors, devices = count_elements(text)
     _atomic_write(netlist, text)
     _atomic_write(sidecar, json.dumps({
-        "cell": cell, "resistors": resistors, "capacitors": capacitors,
-        "devices": list(devices), "script": LPE_SCRIPT_VERSION,
-        "magic_id": magic_id, "timestamp": datetime.now(UTC).isoformat(),
+        "cell": cell, "ports": list(ports), "resistors": resistors,
+        "capacitors": capacitors, "devices": list(devices),
+        "script": LPE_SCRIPT_VERSION, "magic_id": magic_id,
+        "timestamp": datetime.now(UTC).isoformat(),
     }, indent=2, sort_keys=True))
     return netlist

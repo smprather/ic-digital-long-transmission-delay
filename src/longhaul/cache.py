@@ -65,16 +65,28 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def configured_file_keys(cfg: Config) -> list[tuple[Path, str]]:
+    """Every file the config names that a simulation or extraction reads, with
+    the config key that named it, so a missing file can say where it came from."""
+    return [
+        *((p, "lef.files") for p in cfg.lef_files),
+        *((p, "spice.netlists") for p in cfg.netlists),
+        *((m.path, f"spice.models[{i}].path") for i, m in enumerate(cfg.models)),
+        *((p, "spice.osdi") for p in cfg.osdi),
+        (cfg.magic_tech, "rc.magic_tech"),
+        (cfg.magicrc, "rc.magicrc"),
+    ]
+
+
 def configured_files(cfg: Config) -> list[Path]:
     """Every file the config names that a simulation or extraction reads."""
-    return [*cfg.lef_files, *cfg.netlists, *(m.path for m in cfg.models), *cfg.osdi,
-            cfg.magic_tech, cfg.magicrc]
+    return [path for path, _key in configured_file_keys(cfg)]
 
 
 def check_configured_files(cfg: Config) -> None:
-    for path in configured_files(cfg):
+    for path, key in configured_file_keys(cfg):
         if not path.is_file():
-            raise ConfigError(f"configured file does not exist: {path}")
+            raise ConfigError(f"configured file does not exist: {path} ({key})")
 
 
 def input_file_hashes(cfg: Config) -> dict[str, str]:
@@ -127,7 +139,41 @@ def run_settings(tech: "Tech") -> dict:
     """The probe key's inputs other than the route, N and the deck digests, with the file
     hashes reduced to one digest, plus the config path. Recorded with every probe and solve."""
     return {**_config_settings(tech), "files_sha256": _digest(tech.file_hashes),
-            "config": str(Path(tech.cfg.path).resolve())}
+            "config": str(Path(tech.cfg.path).resolve()),
+            "technology_revision": getattr(tech, "revision", None)}
+
+
+# Bumped when what a technology revision covers changes, so a revision taken by
+# an older longhaul can never be compared with one taken by a newer one.
+TECH_REVISION_VERSION = 1
+
+
+def technology_revision(tech: "Tech") -> str:
+    """The identity of the technology one logical run reads.
+
+    It covers the content of every configured file with everything those files
+    include, both tool builds, and the config-only settings that reach a
+    simulation. A run keys every probe on the revision it started with, so a
+    result is never published under an identity its inputs no longer have.
+    """
+    return _digest({
+        "version": TECH_REVISION_VERSION,
+        "files": tech.file_hashes,
+        "ngspice_id": tech.ngspice_id,
+        "magic_id": tech.magic_id,
+        "settings": _config_settings(tech),
+    })
+
+
+def changed_inputs(tech: "Tech") -> tuple[str, ...]:
+    """The files whose content no longer matches the snapshot the run's technology
+    revision was taken from, transitive includes included. A file that appeared
+    inside the closure counts as changed; so does one that left it."""
+    live = input_file_hashes(tech.cfg)
+    frozen = tech.file_hashes
+    changed = {path for path, digest in live.items() if frozen.get(path) != digest}
+    changed |= {path for path in frozen if path not in live}
+    return tuple(sorted(changed))
 
 
 # The decks are hashed with this stop time in place of the estimate, so a better estimate
@@ -166,6 +212,7 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
         "n_stages": n_stages,
         **_config_settings(tech),
         "file_hashes": tech.file_hashes,
+        "technology_revision": getattr(tech, "revision", None),
         "decks": decks,
         "includes": includes,
     })

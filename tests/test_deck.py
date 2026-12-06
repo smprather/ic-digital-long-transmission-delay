@@ -262,7 +262,7 @@ def test_includes_from_a_mapping(ctx, tmp_path):
     a.write_text("* a\n")
     # Two cell names, one file: the deck includes it once.
     d = ctx.deck(ctx.route(), 2, netlists={"sg13cmos5l_buf_4": a, "sg13cmos5l_buf_4 ": a})
-    assert d.includes == (a,) and f".include {a}" in d.text
+    assert d.includes == (a,) and f'.include "{a}"' in d.text
     assert not any(str(n) in d.text for n in ctx.cfg.netlists)
 
 
@@ -521,3 +521,66 @@ def test_hint_lines_precede_the_tran_line_and_follow_the_elements(ctx):
         last_element = max(i for i, line in enumerate(lines) if line[:1] in "XRCV")
         assert last_element < min(hints)
         assert "uic" not in lines[tran].lower()
+
+
+# --- Task 4: every path reaches the tool that reads it ------------------------
+
+
+def test_include_paths_are_quoted_for_ngspice(ctx, tmp_path):
+    net = tmp_path / "my assets" / "cell.spice"
+    net.parent.mkdir()
+    net.write_text("* a\n")
+    d = ctx.deck(ctx.route(end_load=False), 2, netlists={"sg13cmos5l_buf_4": net})
+    # ngspice quotes .include; an unquoted path with a space cannot be opened.
+    assert f'.include "{net}"' in d.text
+    # The Deck still carries the real path, which is what the cache key hashes.
+    assert d.includes == (net,)
+
+
+def test_a_spaced_model_and_osdi_path_is_written_as_one_token(ctx, tmp_path):
+    from longhaul.config import ModelLib
+
+    lib = tmp_path / "my models" / "cornerMOSlv.lib"
+    osdi = tmp_path / "my osdi" / "psp103.osdi"
+    for path in (lib, osdi):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("* asset\n")
+    cfg = replace(ctx.cfg, models=(ModelLib(lib, "mos_{corner}"),), osdi=(osdi,))
+    t = ctx.deck(ctx.route(), 2, cfg=cfg).text
+    lib_line = next(line for line in t.splitlines() if line.startswith(".lib "))
+    osdi_line = next(line for line in t.splitlines() if line.startswith("pre_osdi"))
+    # ngspice's .lib and pre_osdi parsers split on whitespace and keep quotes,
+    # so neither can carry a spaced path: the token must have none.
+    assert len(lib_line.split()) == 3 and len(osdi_line.split()) == 2
+    assert Path(lib_line.split()[1]).resolve() == lib.resolve()
+    assert Path(osdi_line.split()[1]).resolve() == osdi.resolve()
+
+
+@pytest.mark.slow
+def test_a_deck_with_spaced_asset_paths_runs(ctx, tmp_path):
+    import shutil
+
+    from longhaul.config import ModelLib
+    from longhaul.ngspice import run_with_retry
+
+    assets = tmp_path / "my assets"
+    shutil.copytree(ctx.cfg.models[0].path.parent, assets / "models", symlinks=False)
+    (assets / "osdi").mkdir(parents=True)
+    for path in ctx.cfg.osdi:
+        shutil.copy2(path, assets / "osdi" / path.name)
+    shutil.copy2(ctx.cfg.netlists[0], assets / "cells.spice")
+    cfg = replace(ctx.cfg,
+                  models=(ModelLib(assets / "models" / ctx.cfg.models[0].path.name,
+                                   ctx.cfg.models[0].section),),
+                  osdi=tuple(assets / "osdi" / p.name for p in ctx.cfg.osdi))
+    r = ctx.route(length_um=1000.0, supply_pin_ohms=10.0)
+    end = end_spec(cfg, ctx.catalog, r)
+    cells = [ctx.catalog.get(r.vth, r.family, r.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    deck = ctx.deck(r, 2, cfg=cfg,
+                    netlists={c.name: assets / "cells.spice" for c in cells})
+    work = tmp_path / "run dir"
+    work.mkdir()
+    _, out = run_with_retry(lambda t: replace(deck, tstop_s=t) if t else deck, work, None)
+    assert out.values["delay"] > 0 and out.values["q_route"] > 0

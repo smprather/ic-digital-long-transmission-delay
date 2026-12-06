@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from longhaul.catalog import Catalog, Cell
-from longhaul.config import Config
+from longhaul.config import Config, spice_include, spice_token
 from longhaul.liberty import Pvt, Thresholds
 from longhaul.model import EndSpec, RouteInputs, WireModel, end_spec
 
@@ -218,11 +218,13 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     L = [f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um {edge} input"]
     # Parallelism is across ngspice processes, but the installed spinit asks for 8 OpenMP
     # threads per process (OMP_NUM_THREADS is overridden), so concurrent runs thrash.
-    L += [".control", "set num_threads=1"] + [f"pre_osdi {p}" for p in cfg.osdi] + [".endc"]
+    L += [".control", "set num_threads=1"] + [f"pre_osdi {spice_token(p)}" for p in cfg.osdi] \
+        + [".endc"]
     L.append(f".option TEMP={pvt.temperature:g}")
     for lib in cfg.models:
-        L.append(f".lib {lib.path} {lib.section.format(corner=pvt.corner.lower())}")
-    L += [f".include {n}" for n in includes]
+        L.append(f".lib {spice_token(lib.path)} "
+                 f"{lib.section.format(corner=pvt.corner.lower())}")
+    L += [f".include {spice_include(n)}" for n in includes]
     # Two ideal supplies, each with a 0 V sense source: the route rail feeds the
     # drive cell, the repeaters and the restorer; the load rail feeds the end-load
     # cell or the restorer's fanout load, which belong to the receiver.

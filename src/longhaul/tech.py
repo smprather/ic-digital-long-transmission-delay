@@ -6,8 +6,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from longhaul.cache import (check_configured_files, default_cache_dir, input_file_hashes,
-                            remove_stale_staging)
+from longhaul.cache import (changed_inputs, check_configured_files, default_cache_dir,
+                            input_file_hashes, remove_stale_staging, technology_revision)
 from longhaul.catalog import Catalog, Cell, build_catalog
 from longhaul.config import Config, load_config
 from longhaul.errors import ConfigError, RouteError
@@ -25,6 +25,16 @@ from longhaul.techlef import LayerStack, read_tech_lef
 
 @dataclass(eq=False)
 class Tech:
+    """One loaded problem: the config, everything read from it, and the revision
+    that identifies it.
+
+    `revision` is the technology revision of the current logical run: the
+    identity of every file it reads (transitive includes included), of both tool
+    builds and of the config-only settings. A Solve, Sweep or Optimize run keys
+    every probe on the single revision it started with, and `begin_run` opens
+    the next one. Tasks 5 and 8 read `revision` for replay and probe admission.
+    """
+
     cfg: Config
     pvt: Pvt
     th: Thresholds
@@ -36,6 +46,38 @@ class Tech:
     magic_id: str
     cache_dir: Path
     workers: int
+
+    def __post_init__(self) -> None:
+        self.revision = technology_revision(self)
+
+    revision: str = field(init=False, repr=False, default="")
+
+    def begin_run(self, cancel: CancelToken | None = None) -> str:
+        """Open a logical run: read the file and tool identities again and re-derive
+        the technology revision.
+
+        Everything a run reads is then keyed on one revision. When the revision
+        moved, the metadata read from those files is rebuilt and the memoised
+        cell netlists are dropped, so the new run extracts and reduces them
+        again under its own identity. Returns the revision.
+        """
+        raise_if_cancelled(cancel)
+        previous = self.revision
+        self.file_hashes = input_file_hashes(self.cfg)
+        self.ngspice_id = ngspice_identity()
+        magic_identity.cache_clear()
+        self.magic_id = magic_identity()
+        revision = technology_revision(self)
+        if revision != previous:
+            self._netlists.clear()
+            self.pvt, self.th, self.catalog, self.stack, self.rules = _metadata(self.cfg)
+            revision = technology_revision(self)
+        self.revision = revision
+        return revision
+
+    def changed_inputs(self) -> tuple[str, ...]:
+        """The files whose content moved since this run's revision was taken."""
+        return changed_inputs(self)
 
     def cap(self, geom: CapGeometry, cancel: CancelToken | None = None) -> CapPerUm:
         return extract_cap_per_um(geom, self.cfg.magicrc, self.cfg.magic_style, self.cache_dir,
@@ -77,12 +119,38 @@ class Tech:
                     cell.subckt_ports, cancel=cancel)
                 # A cancelled extraction must not start the reduction.
                 raise_if_cancelled(cancel)
-                self._netlists[name] = reduced_cell_netlist(self.cfg, self.cache_dir,
-                                                            generated, cancel=cancel)
+                self._netlists[name] = _wired_netlist(
+                    reduced_cell_netlist(self.cfg, self.cache_dir, generated, cancel=cancel),
+                    cell)
             out[name] = self._netlists[name]
         return out
 
     _netlists: dict[str, Path] = field(default_factory=dict, init=False, repr=False)
+
+
+def _wired_netlist(path: Path, cell: Cell) -> Path:
+    """`path`, once its `.subckt` leads with the ports the deck wires by position.
+
+    A derived netlist left behind by an invalidated extraction is caught here
+    rather than in a simulation whose every pin is wired to the wrong net.
+    """
+    try:
+        text = path.read_text()
+    except OSError:
+        return path  # nothing to read; the deck reports the missing file
+    for line in text.splitlines():
+        if not line.lower().lstrip().startswith(".subckt"):
+            continue
+        tokens = line.split()
+        if len(tokens) < 2 or tokens[1].lower() != cell.name.lower():
+            continue
+        wired = tuple(tokens[2:2 + len(cell.subckt_ports)])
+        if wired != tuple(cell.subckt_ports):
+            raise ConfigError(
+                f"netlist {path} declares {cell.name} ports {wired}, but the catalog "
+                f"wires {cell.subckt_ports}; the cached netlist is stale")
+        return path
+    return path
 
 
 def _check_mappings(cfg: Config, stack: LayerStack) -> None:
@@ -148,10 +216,8 @@ def _check_lpe(cfg: Config) -> None:
             f"`cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml`")
 
 
-def load_tech(config_path: Path, cache_dir: Path | str | None = None,
-              workers: int | None = None) -> Tech:
-    cfg = load_config(config_path)
-    check_configured_files(cfg)
+def _metadata(cfg: Config) -> tuple[Pvt, Thresholds, Catalog, LayerStack, MagicRules]:
+    """Everything read from the config's files, checked against the config."""
     libs, pvt, th = load_libraries(cfg)
     catalog = build_catalog(cfg, libs)
     stack = read_tech_lef(cfg.lef_files[0])
@@ -161,6 +227,14 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
     _check_end_load(cfg, catalog)
     _check_restorer(cfg, catalog)
     _check_lpe(cfg)
+    return pvt, th, catalog, stack, rules
+
+
+def load_tech(config_path: Path, cache_dir: Path | str | None = None,
+              workers: int | None = None) -> Tech:
+    cfg = load_config(config_path)
+    check_configured_files(cfg)
+    pvt, th, catalog, stack, rules = _metadata(cfg)
     for tool in ("ngspice", "magic"):
         if shutil.which(tool) is None:
             raise ConfigError(f"{tool} is not on the PATH")
