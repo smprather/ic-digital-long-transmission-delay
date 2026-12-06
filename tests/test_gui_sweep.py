@@ -1,6 +1,8 @@
 """The Sweep tab: building, planning, saving and loading a sweep."""
 
+import json
 import threading
+from dataclasses import replace
 
 import pytest
 from helpers import canned_result, fake_solve, fake_sweep_solve, fake_tech, keep_alive
@@ -9,9 +11,11 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QDialog
 from test_gui import make_fake
 
+from longhaul import outputs
 from longhaul.gui import sweep_tab as sweep_tab_module
 from longhaul.gui.main_window import MainWindow
-from longhaul.sweep_spec import Axis
+from longhaul.sweep_plot import MIN_PLOT_WIDTH
+from longhaul.sweep_spec import Axis, dump_sweep, load_sweep
 
 
 @pytest.fixture
@@ -150,7 +154,7 @@ def test_round_trip_of_every_control_with_a_varying_layer(win, tmp_path):
     tab.max_points.setValue(77)
     tab.plane_combo.setCurrentText("fox")
     tab.over_combo.setCurrentText("none")
-    tab.outputs_list.item(0).setCheckState(Qt.CheckState.Unchecked)
+    tab.outputs_list.item(1).setCheckState(Qt.CheckState.Checked)
     tab.set_fixed({"drive": 2, "supply_pin_ohms": 123.5, "end_load": True})
     saved = tab.spec()
     assert saved.plane == "fox" and saved.over == "none" and saved.fixed["drive"] == 2
@@ -303,6 +307,7 @@ def test_closing_the_window_mid_sweep_cancels_it(qtbot, pdk, tmp_path):
 def test_clicking_a_plot_enlarges_it(win, qtbot):
     win.main_tabs.setCurrentIndex(1)
     configure(win.sweep_tab)
+    win.sweep_tab.add_metric("n_stages")
     win.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
     canvas = win.sweep_tab.plot_canvases["n_stages"]
@@ -450,3 +455,310 @@ def test_many_skips_do_not_squeeze_the_controls(win, qtbot):
     qtbot.wait(50)
     assert tab.controls_scroll.height() > 300
     assert tab.preview_label.text().count("\n") < 20
+
+
+# --- Task 11: plan, geometry, run and plots together ---------------------------
+
+
+def test_a_new_study_starts_with_delay_and_loaded_selections_survive(win, tmp_path):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    assert tab.chosen_metrics() == ("delay_worst_s",)
+    spec = replace(tab.spec(), outputs=("n_stages", "energy_cycle_j"))
+    path = tmp_path / "s.toml"
+    path.write_text(dump_sweep(spec))
+    tab.load_from(path)
+    assert tab.chosen_metrics() == ("n_stages", "energy_cycle_j")
+
+
+def test_metrics_are_added_one_at_a_time(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    tab.add_metric("n_stages")
+    tab.add_metric("n_stages")
+    assert tab.chosen_metrics() == ("delay_worst_s", "n_stages")
+    assert set(tab.plot_canvases) == {"delay_worst_s", "n_stages"}
+
+
+def test_grouping_sits_behind_the_first_axis(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    assert tab.group_rows[0].isHidden()
+    tab.add_group_button.click()
+    assert not tab.group_rows[0].isHidden()
+    tab.group_rows[0].param.setCurrentText("drive")
+    tab.group_rows[0].values.setText("1, 4")
+    assert [a.param for a in tab.spec().group_by] == ["drive"]
+
+
+def test_a_loaded_grouping_is_shown(win, tmp_path):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.save_to(tmp_path / "s.toml")
+    tab.group_rows[0].param.setCurrentText("(none)")
+    tab.group_rows[0].hide()
+    tab.load_from(tmp_path / "s.toml")
+    assert not tab.group_rows[0].isHidden()
+    assert tab.group_rows[0].chosen() == "drive"
+
+
+def test_numeric_axes_offer_explicit_range_and_list_modes(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    tab.x_combo.setCurrentText("length_um")
+    assert [tab._x.mode.itemText(i) for i in range(tab._x.mode.count())] == ["Range", "List"]
+    assert not tab._x.range_box.isHidden() and tab._x.values.isHidden()
+    tab._x.set_mode("List")
+    assert tab._x.values.isHidden() is False and tab._x.range_box.isHidden()
+    tab._x.values.setText("1000, 2000")
+    assert tab._x.axis("length_um", "sweep.x", with_count=False).values == (1000.0, 2000.0)
+
+
+def test_a_mode_change_clears_the_other_editor(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab._x.set_mode("List")
+    assert tab._x.start.text() == "" and tab._x.stop.text() == ""
+    assert tab._x.axis("length_um", "sweep.x", with_count=False) == Axis("length_um")
+
+
+def test_categorical_axes_offer_typed_choices(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    tab.group_rows[0].param.setCurrentText("layer")
+    row = tab.group_rows[0]
+    assert [row.choices.item(i).text() for i in range(row.choices.count())] == \
+        list(win.tech.stack.names())
+    assert not row.choices.isHidden() and row.values.isHidden()
+    row.choices.item(0).setCheckState(Qt.CheckState.Checked)
+    assert row.axis("sweep.group_by[0]").values == ("Metal1",)
+
+
+def test_the_fixed_values_have_a_compact_summary_and_a_solve_route_import(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    tab.set_fixed({"length_um": 4321.0})
+    assert "4321" in tab.fixed_summary.text()
+    assert tab.fixed_table.isHidden()
+    tab.edit_fixed_button.click()
+    assert not tab.fixed_table.isHidden()
+    assert tab.copy_button.text() == "Use Solve route"
+    win.length_edit.setText("5000")
+    tab.copy_button.click()
+    assert tab.fixed_values()["length_um"] == 5000.0
+
+
+def test_the_plan_shows_the_actual_plane_and_over_of_every_layer(win, qtbot):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    tab.x_combo.setCurrentText("layer")
+    tab._x.values.setText("Metal2, Metal1, Metal3")
+    tab.plane_combo.setCurrentText("Metal1")
+    tab.plan_button.click()
+    text = tab.geometry_label.text()
+    assert "Metal2: ground plane Metal1" in text
+    assert "Metal1: skipped" in text and "ground_plane" in text
+
+
+def test_a_fixed_layer_shows_its_actual_plane_and_over(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    tab.x_combo.setCurrentText("length_um")
+    tab.x_from.setText("1000")
+    tab.x_to.setText("3000")
+    tab.plan_button.click()
+    route = tab.plan.routes[0].route
+    assert route.ground_plane in tab.geometry_label.text()
+    assert route.over_layer in tab.geometry_label.text()
+
+
+def test_the_run_summary_sits_beside_run_sweep(win, qtbot):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    text = tab.summary_label.text()
+    for word in ("routes", "points", "cached", "skipped", "elapsed"):
+        assert word in text
+    assert tab.run_button.text() == "Run sweep"
+    host = tab.summary_label.parentWidget()
+    assert tab.run_button.parentWidget() is host
+    assert tab.cancel_button.parentWidget() is host
+
+
+def test_planning_and_running_keep_independent_spec_snapshots(win, qtbot):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.plan_button.click()
+    planned = tab.plan
+    tab.max_points.setValue(12)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.plan is planned and tab.plan.spec.max_points == 6
+    assert tab.last_run.plan.spec.max_points == 12
+    tab.max_points.setValue(30)
+    assert tab.plan.spec.max_points == 6 and tab.last_run.plan.spec.max_points == 12
+
+
+def test_editing_the_draft_cannot_relabel_or_export_the_run_as_current(win, qtbot, tmp_path):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.run_is_current and tab.draft_label.text() == ""
+    tab.max_points.setValue(9)
+    assert not tab.run_is_current
+    assert "draft" in tab.draft_label.text().lower()
+    assert tab.status_label.text().startswith("done: 6 points")
+    tab.export_to(tmp_path / "exp")
+    exported = load_sweep(tmp_path / "exp" / "sweep.toml")
+    assert exported.max_points == 6
+    assert exported.provenance is not None
+    assert (tmp_path / "exp" / "points.csv").exists()
+
+
+def test_a_later_failed_run_leaves_the_completed_export_coherent(win, qtbot, tmp_path,
+                                                                monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    good = tab.last_run
+
+    def boom(*a, **k):
+        raise OSError("no room left")
+    monkeypatch.setattr(sweep_tab_module, "new_sweep_dir", boom)
+    tab.max_points.setValue(8)
+    tab.run_button.click()
+    assert tab.status_label.text().startswith("error: ")
+    assert tab.last_run is good
+    tab.export_to(tmp_path / "exp")
+    assert load_sweep(tmp_path / "exp" / "sweep.toml").max_points == 6
+
+
+def test_a_cancelled_run_exports_its_partial_output(qtbot, pdk, tmp_path):
+    release = threading.Event()
+    fake, _ = blocking_solve(release, after=2)
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=fake)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: len(w.sweep_tab.points) == 2, timeout=5000)
+    w.sweep_tab.cancel_button.click()
+    release.set()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    w.sweep_tab.export_to(tmp_path / "exp")
+    rows = (tmp_path / "exp" / "points.csv").read_text().splitlines()
+    assert len(rows) - 1 == len(w.sweep_tab.points)
+    assert (tmp_path / "exp" / "index.html").exists()
+    assert load_sweep(tmp_path / "exp" / "sweep.toml").provenance is not None
+
+
+def test_the_plot_grid_fits_the_window_width_with_four_metrics(win, qtbot):
+    win.resize(1200, 760)
+    win.show()
+    qtbot.waitExposed(win)
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    for name in ("delay_worst_s", "n_stages", "energy_cycle_j", "area_um2"):
+        tab.add_metric(name)
+    tab.refresh_plots()
+    qtbot.wait(50)
+    assert len(tab.plot_canvases) == 4
+    assert tab.plot_columns() == 2
+    assert min(c.width() for c in tab.plot_canvases.values()) >= MIN_PLOT_WIDTH
+    assert tab.plot_grid_width() <= tab.plot_viewport_width() + 1
+
+
+def test_the_legend_takes_no_space_until_there_is_something_to_say(win, qtbot):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    assert tab.legend_canvas.isHidden()
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert not tab.legend_canvas.isHidden()
+
+
+def test_enlarge_is_an_explicit_action_that_keeps_the_output_name(win, qtbot):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.add_metric("n_stages")
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    tab.enlarge_combo.setCurrentText(outputs.by_name("n_stages").label)
+    tab.enlarge_button.click()
+    dialog = tab.findChild(QDialog)
+    assert dialog is not None and dialog.isVisible()
+    assert dialog.windowTitle() == outputs.by_name("n_stages").label
+
+
+def test_a_preview_for_an_older_revision_is_discarded(win, qtbot):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.plan_button.click()
+    qtbot.waitUntil(lambda: not tab.preview_busy, timeout=5000)
+    shown = tab.preview_label.text()
+    tab._on_preview(tab.revision - 1, ["a stale preview"])
+    assert tab.preview_label.text() == shown
+
+
+def _write_history(tech, records: int, route) -> None:
+    from dataclasses import asdict
+
+    from longhaul.cache import run_settings
+
+    doc = {"route": asdict(route), "settings": run_settings(tech), "status": "met",
+           "max_tran_s": 0.5e-9, "seconds": 2.0, "simulated": 1, "probe_keys": []}
+    line = json.dumps(doc) + "\n"
+    path = tech.cache_dir / "solves.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for _ in range(records):
+            f.write(line)
+
+
+def test_the_preview_runs_off_the_ui_thread_and_indexes_history_once(win, qtbot, monkeypatch):
+    import longhaul.sweep as sweep_module
+    from longhaul.model import default_route
+
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    tab.x_combo.setCurrentText("length_um")
+    tab.x_from.setText("1000")
+    tab.x_to.setText("60000")
+    tab.max_points.setValue(500)
+    route = default_route(win.tech.cfg, win.tech.catalog, win.tech.stack)
+    _write_history(win.tech, 10_000, route)
+
+    loads = []
+    real = sweep_module.load_history
+
+    def counting(tech_arg):
+        loads.append(tech_arg)
+        return real(tech_arg)
+
+    monkeypatch.setattr(sweep_module, "load_history", counting)
+    ticks = []
+    try:
+        tab.plan_button.click()
+        assert tab.plan is not None and len(tab.plan.routes) == 500
+        ticks.append(tab.preview_busy)
+        while tab.preview_busy:
+            qtbot.wait(1)
+            ticks.append(tab.preview_busy)
+        qtbot.waitUntil(lambda: not tab.preview_busy, timeout=60000)
+    finally:
+        pass
+    assert len(loads) == 1
+    assert any(ticks)

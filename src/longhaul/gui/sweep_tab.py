@@ -1,12 +1,12 @@
-"""The Sweep tab: build a sweep, plan it, run it with live plots, save, load, export."""
+"""The Sweep tab: plan, geometry, run and plots in one view."""
 
-import shutil
-from dataclasses import asdict
+import time
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -30,21 +30,30 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul import outputs
-from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
+from longhaul.errors import (
+    Cancelled, ConfigError, PlanError, RouteError, SimulationFailed,
+)
 from longhaul.gui.jobs import SWEEP, Job
+from longhaul.ngspice import CancelToken
 from longhaul.sweep import (
+    PlanPreview,
     PointResult,
     SweepPlan,
     describe,
     fixed_defaults,
+    format_duration,
+    full_values,
     plan_sweep,
+    pending_preview,
     preview,
     run_sweep,
 )
-from longhaul.sweep_io import PointsCsv, new_sweep_dir, write_sweep_toml
+from longhaul.sweep_io import PointsCsv, copy_run_files, new_sweep_dir, write_sweep_toml
 from longhaul.sweep_plot import (
+    MIN_PLOT_WIDTH,
     draw,
     legend_handles,
+    plot_columns,
     qt_style,
     write_html,
     write_pngs,
@@ -65,10 +74,14 @@ from longhaul.sweep_spec import (
 NONE_ITEM = "(none)"
 LEFT_WIDTH = 400
 REDRAW_MS = 200  # live plots redraw at most this often
-PLOT_COLUMNS = 3
+PLOT_MIN_HEIGHT = 240
 DIALOG_SIZE = (900, 600)
 PREVIEW_SKIPS = 8  # skip lines the preview shows before "... and N more"
 PREVIEW_HEIGHT = 170  # the preview scrolls past this, so the controls keep their space
+CHOICES_HEIGHT = 110
+RANGE_MODE, LIST_MODE = "Range", "List"
+# A new study starts with the number the tool exists to answer.
+DEFAULT_METRIC = "delay_worst_s"
 
 
 def _text(value) -> str:
@@ -106,13 +119,42 @@ class SweepWorker(QThread):
             self.error = str(e) if known else f"{type(e).__name__}: {e}"
 
 
+class PreviewWorker(QThread):
+    """Reads the solve history off the GUI thread. The tab discards an answer whose
+    revision the draft has already left behind."""
+
+    done = pyqtSignal(int, object)
+
+    def __init__(self, revision: int, tech, plan: SweepPlan, token: CancelToken) -> None:
+        super().__init__()
+        self.revision = revision
+        self.token = token
+        self._tech, self._plan = tech, plan
+
+    def run(self) -> None:
+        try:
+            payload = preview(self._tech, self._plan, cancel=self.token)
+        except Exception as e:  # noqa: BLE001 - an exception escaping QThread.run is fatal
+            known = isinstance(e, (Cancelled, PlanError, ConfigError))
+            payload = str(e) if known else f"{type(e).__name__}: {e}"
+        self.done.emit(self.revision, payload)
+
+
 class AxisEdit(QWidget):
-    """Values, or from/to (and a count for a group-by), for one parameter."""
+    """One parameter's values: a typed choice list, a list, or a from/to range."""
+
+    changed = pyqtSignal()
 
     def __init__(self, with_count: bool) -> None:
         super().__init__()
+        self._param: str | None = None
+        self._sync = False
+
+        self.mode = QComboBox()
+        self.mode.addItems([RANGE_MODE, LIST_MODE])
+        self.mode.setToolTip("Give a from/to range or an explicit list of values")
         self.values = QLineEdit()
-        self.values.setPlaceholderText("a, b, c (empty: all, or the range)")
+        self.values.setPlaceholderText("a, b, c")
         self.start = QLineEdit()
         self.stop = QLineEdit()
         self.count = QSpinBox()
@@ -129,28 +171,136 @@ class AxisEdit(QWidget):
         if with_count:
             row.addWidget(QLabel("n"))
             row.addWidget(self.count)
+        self.choices = QListWidget()
+        self.choices.setMaximumHeight(CHOICES_HEIGHT)
         self.column = QVBoxLayout(self)
         self.column.setContentsMargins(0, 0, 0, 0)
         self.column.setSpacing(4)
+        self.column.addWidget(self.mode)
         self.column.addWidget(self.values)
         self.column.addWidget(self.range_box)
+        self.column.addWidget(self.choices)
 
-    def set_param(self, param: str | None) -> None:
-        """Re-target the boxes at `param`: clear them and show the range for numbers."""
-        for edit in (self.values, self.start, self.stop):
-            edit.clear()
-        self.count.setValue(DEFAULT_COUNT)
-        self.range_box.setVisible(param in NUMERIC)
+        self.mode.currentTextChanged.connect(self._on_mode)
+        self.values.textChanged.connect(self._on_values)
+        self.start.textChanged.connect(lambda *_: self.changed.emit())
+        self.stop.textChanged.connect(lambda *_: self.changed.emit())
+        self.count.valueChanged.connect(lambda *_: self.changed.emit())
+        self.choices.itemChanged.connect(self._on_choice)
+        self.set_param(None)
+
+    # -- which editor is showing --------------------------------------------------
+
+    def _apply_mode(self) -> None:
+        param = self._param
+        if param is None:
+            self.values.setVisible(False)
+            self.range_box.setVisible(False)
+            self.choices.setVisible(False)
+            return
+        if param not in NUMERIC:
+            self.values.setVisible(False)
+            self.range_box.setVisible(False)
+            self.choices.setVisible(True)
+            return
+        listing = self.mode.currentText() == LIST_MODE
+        self.values.setVisible(listing)
+        self.range_box.setVisible(not listing)
+        self.choices.setVisible(False)
+
+    def set_param(self, param: str | None, choices: tuple = ()) -> None:
+        """Re-target the editors at `param`: clear them and show the right one."""
+        self._param = param
+        self._sync = True
+        try:
+            for edit in (self.values, self.start, self.stop):
+                edit.clear()
+            self.count.setValue(DEFAULT_COUNT)
+            self.mode.setCurrentText(RANGE_MODE)
+            self.choices.clear()
+            for value in choices:
+                item = QListWidgetItem(_text(value))
+                item.setData(Qt.ItemDataRole.UserRole, value)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Unchecked)
+                self.choices.addItem(item)
+        finally:
+            self._sync = False
+        self._apply_mode()
         self.setEnabled(param is not None)
 
+    def set_mode(self, name: str) -> None:
+        """Switch between the two numeric editors, clearing the one being left."""
+        if name == self.mode.currentText():
+            return
+        if name == LIST_MODE:
+            self.start.clear()
+            self.stop.clear()
+        else:
+            self.values.clear()
+        self.mode.setCurrentText(name)
+
+    def _on_mode(self, _name: str) -> None:
+        self._apply_mode()
+        self.changed.emit()
+
+    # -- the typed choices and the list text agree --------------------------------
+
+    def _on_values(self, _text: str) -> None:
+        self._sync_checks()
+        self.changed.emit()
+
+    def _sync_checks(self) -> None:
+        if self._sync:
+            return
+        self._sync = True
+        try:
+            wanted = {p.strip() for p in self.values.text().split(",") if p.strip()}
+            for i in range(self.choices.count()):
+                item = self.choices.item(i)
+                item.setCheckState(
+                    Qt.CheckState.Checked
+                    if _text(item.data(Qt.ItemDataRole.UserRole)) in wanted
+                    else Qt.CheckState.Unchecked)
+        finally:
+            self._sync = False
+
+    def _on_choice(self, _item) -> None:
+        if self._sync:
+            return
+        self._sync = True
+        try:
+            picked = [_text(self.choices.item(i).data(Qt.ItemDataRole.UserRole))
+                      for i in range(self.choices.count())
+                      if self.choices.item(i).checkState() == Qt.CheckState.Checked]
+            self.values.setText(", ".join(picked))
+        finally:
+            self._sync = False
+        self.changed.emit()
+
+    # -- the axis ----------------------------------------------------------------
+
     def fill(self, axis: Axis) -> None:
-        if axis.values is not None:
-            self.values.setText(", ".join(_text(v) for v in axis.values))
-        if axis.start is not None:
-            self.start.setText(_text(axis.start))
-            self.stop.setText(_text(axis.stop))
-        if axis.count is not None:
-            self.count.setValue(axis.count)
+        self._sync = True
+        try:
+            if axis.values is not None:
+                self.values.setText(", ".join(_text(v) for v in axis.values))
+                if axis.param in NUMERIC:
+                    self.mode.setCurrentText(LIST_MODE)
+                    self.start.clear()
+                    self.stop.clear()
+            if axis.start is not None:
+                if axis.param in NUMERIC:
+                    self.mode.setCurrentText(RANGE_MODE)
+                    self.values.clear()
+                self.start.setText(_text(axis.start))
+                self.stop.setText(_text(axis.stop))
+            if axis.count is not None:
+                self.count.setValue(axis.count)
+        finally:
+            self._sync = False
+        self._apply_mode()
+        self._sync_checks()
 
     def axis(self, param: str, key: str, *, with_count: bool) -> Axis:
         text = self.values.text().strip()
@@ -175,24 +325,39 @@ class AxisEdit(QWidget):
 
 
 class GroupRow(QGroupBox):
-    def __init__(self, number: int) -> None:
+    """One grouping axis, revealed by **Add grouping**."""
+
+    def __init__(self, number: int, choices_of) -> None:
         super().__init__(f"Group by {number}")
+        self._choices_of = choices_of
         self.param = QComboBox()
         self.param.addItems([NONE_ITEM, *PARAMS])
+        self.remove_button = QPushButton("Remove")
         self._axis = AxisEdit(with_count=True)
         self.values = self._axis.values
         self.start = self._axis.start
         self.stop = self._axis.stop
         self.count = self._axis.count
+        self.mode = self._axis.mode
+        self.choices = self._axis.choices
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.addWidget(self.param, 1)
+        head.addWidget(self.remove_button)
         column = QVBoxLayout(self)
         column.setSpacing(4)
-        column.addWidget(self.param)
+        column.addLayout(head)
         column.addWidget(self._axis)
         self.param.currentTextChanged.connect(self._retarget)
         self._retarget(self.param.currentText())
 
+    @property
+    def changed(self):
+        return self._axis.changed
+
     def _retarget(self, name: str) -> None:
-        self._axis.set_param(None if name == NONE_ITEM else name)
+        param = None if name == NONE_ITEM else name
+        self._axis.set_param(param, self._choices_of(param) if param else ())
 
     def chosen(self) -> str | None:
         name = self.param.currentText()
@@ -209,6 +374,29 @@ class GroupRow(QGroupBox):
             self._axis.fill(axis)
 
 
+@dataclass
+class RunSnapshot:
+    """One sweep run: the inputs it was planned from, its points and its directory.
+
+    The plan is the run's own snapshot, so a later edit of the draft can never
+    change what its plots and its export describe.
+    """
+
+    plan: SweepPlan
+    spec: SweepSpec
+    directory: Path
+    points: list[PointResult] = field(default_factory=list)
+    error: str | None = None
+    cancelled: bool = False
+    finished: bool = False
+    started: float = 0.0
+    elapsed: float = 0.0
+
+    @property
+    def sweep_id(self) -> str:
+        return self.directory.name
+
+
 class SweepTab(QWidget):
     def __init__(self, tech, main, solve_fn) -> None:
         super().__init__()
@@ -217,27 +405,43 @@ class SweepTab(QWidget):
         self.solve_fn = solve_fn
         self.plan: SweepPlan | None = None
         self._name = "sweep"
+        self._revision = 0
+        self._loading = True
+        self._run: RunSnapshot | None = None  # the newest attempt
+        self._shown: RunSnapshot | None = None  # the run the plots describe
+        self._export_run: RunSnapshot | None = None  # the run Export writes
+        self._preview: PlanPreview | None = None
+        self._preview_plan: SweepPlan | None = None
         names = tech.stack.names()
 
-        # x axis
+        def choices_of(param: str | None) -> tuple:
+            if param is None or param in NUMERIC:
+                return ()
+            return full_values(param, tech.cfg, tech.catalog, tech.stack)
+
+        # the primary axis
         self.x_combo = QComboBox()
         self.x_combo.addItems(PARAMS)
         self._x = AxisEdit(with_count=False)
         self.x_values, self.x_from, self.x_to = self._x.values, self._x.start, self._x.stop
-        self._x.set_param(self.x_combo.currentText())
-        x_box = QGroupBox("X axis")
+        self._x.set_param(self.x_combo.currentText(), choices_of(self.x_combo.currentText()))
+        x_box = QGroupBox("Primary axis")
         column = QVBoxLayout(x_box)
         column.setSpacing(4)
         column.addWidget(self.x_combo)
         column.addWidget(self._x)
 
-        self.group_rows = [GroupRow(i + 1) for i in range(MAX_GROUP_BY)]
+        # grouping sits behind the first axis until it is asked for
+        self.add_group_button = QPushButton("Add grouping")
+        self.group_rows = [GroupRow(i + 1, choices_of) for i in range(MAX_GROUP_BY)]
+        for row in self.group_rows:
+            row.hide()
 
         # layer rules
         self.plane_combo = QComboBox()
-        self.plane_combo.addItems(["one_below", "fox", *names])
+        self.plane_combo.addItems(["one_below", "fox", "nearest_below", *names])
         self.over_combo = QComboBox()
-        self.over_combo.addItems(["top", "none", "one_above", *names])
+        self.over_combo.addItems(["top", "none", "one_above", "nearest_above", *names])
         self.rules_row = QGroupBox("While layer varies")
         rules = QGridLayout(self.rules_row)
         rules.addWidget(QLabel("ground plane"), 0, 0)
@@ -245,6 +449,9 @@ class SweepTab(QWidget):
         rules.addWidget(QLabel("over layer"), 1, 0)
         rules.addWidget(self.over_combo, 1, 1)
         rules.setColumnStretch(1, 1)
+        self.geometry_label = QLabel()
+        self.geometry_label.setWordWrap(True)
+        self.geometry_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
         self.max_points = QSpinBox()
         self.max_points.setRange(1, 1_000_000)
@@ -260,9 +467,23 @@ class SweepTab(QWidget):
             item = QListWidgetItem(outputs.by_name(name).label)
             item.setData(Qt.ItemDataRole.UserRole, name)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked)
+            item.setCheckState(Qt.CheckState.Checked if name == DEFAULT_METRIC
+                               else Qt.CheckState.Unchecked)
             self.outputs_list.addItem(item)
+        self.metric_combo = QComboBox()
+        for name in outputs.plottable_names():
+            self.metric_combo.addItem(outputs.by_name(name).label, name)
+        self.add_metric_button = QPushButton("Add metric")
+        metric_row = QHBoxLayout()
+        metric_row.addWidget(self.metric_combo, 1)
+        metric_row.addWidget(self.add_metric_button)
 
+        self.fixed_summary = QLabel()
+        self.fixed_summary.setWordWrap(True)
+        self.fixed_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.edit_fixed_button = QPushButton("Edit fixed values")
+        self.edit_fixed_button.setCheckable(True)
+        self.copy_button = QPushButton("Use Solve route")
         self.fixed_table = QTableWidget(len(PARAMS), 2)
         self.fixed_table.setHorizontalHeaderLabels(["Parameter", "Fixed value"])
         self.fixed_table.verticalHeader().setVisible(False)
@@ -278,16 +499,18 @@ class SweepTab(QWidget):
         self.fixed_table.setFixedHeight(
             header.sizeHint().height() + sum(
                 self.fixed_table.rowHeight(r) for r in range(len(PARAMS))) + 6)
+        self.fixed_table.setVisible(False)
         self._fixed_row = {name: r for r, name in enumerate(PARAMS)}
 
-        self.copy_button = QPushButton("Copy from main tab")
         self.plan_button = QPushButton("Plan")
-        self.run_button = QPushButton("Run")
+        self.run_button = QPushButton("Run sweep")
         self.cancel_button = QPushButton("Cancel")
         self.save_button = QPushButton("Save...")
         self.load_button = QPushButton("Load...")
         self.export_button = QPushButton("Export...")
-        for b in (self.cancel_button, self.export_button):
+        self.enlarge_button = QPushButton("Enlarge")
+        self.enlarge_combo = QComboBox()
+        for b in (self.cancel_button, self.export_button, self.enlarge_button):
             b.setEnabled(False)
         self.preview_label = QLabel()
         self.preview_label.setWordWrap(True)
@@ -299,15 +522,22 @@ class SweepTab(QWidget):
         left = QVBoxLayout(controls)
         left.setSpacing(8)
         left.addWidget(x_box)
+        left.addWidget(self.add_group_button)
         for row in self.group_rows:
             left.addWidget(row)
         left.addWidget(self.rules_row)
+        left.addWidget(self.geometry_label)
         left.addLayout(budget)
-        left.addWidget(QLabel("Outputs to plot"))
+        left.addWidget(QLabel("Metrics to plot"))
         left.addWidget(self.outputs_list)
+        left.addLayout(metric_row)
         left.addWidget(QLabel("Fixed values"))
+        left.addWidget(self.fixed_summary)
+        fixed_row = QHBoxLayout()
+        fixed_row.addWidget(self.edit_fixed_button)
+        fixed_row.addWidget(self.copy_button)
+        left.addLayout(fixed_row)
         left.addWidget(self.fixed_table)
-        left.addWidget(self.copy_button)
         left.addStretch(1)
 
         scroll = self.controls_scroll = QScrollArea()
@@ -316,14 +546,24 @@ class SweepTab(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
-        # The buttons and the preview stay in view below the scrolling controls.
+        # The action row, the run summary and the preview stay in view below the
+        # scrolling controls, so Run sweep and Cancel are always reachable.
+        self.summary_label = QLabel("no run yet")
+        self.summary_label.setWordWrap(True)
+        self.draft_label = QLabel("")
+        self.draft_label.setWordWrap(True)
+        actions = QHBoxLayout()
+        for b in (self.plan_button, self.run_button, self.cancel_button):
+            actions.addWidget(b)
+        files = QHBoxLayout()
+        for b in (self.save_button, self.load_button, self.export_button,
+                  self.enlarge_combo, self.enlarge_button):
+            files.addWidget(b)
         bottom = QVBoxLayout()
-        for buttons in ((self.plan_button, self.run_button, self.cancel_button),
-                        (self.save_button, self.load_button, self.export_button)):
-            line = QHBoxLayout()
-            for b in buttons:
-                line.addWidget(b)
-            bottom.addLayout(line)
+        bottom.addLayout(actions)
+        bottom.addLayout(files)
+        bottom.addWidget(self.summary_label)
+        bottom.addWidget(self.draft_label)
         preview_scroll = QScrollArea()
         preview_scroll.setWidget(self.preview_label)
         preview_scroll.setWidgetResizable(True)
@@ -338,11 +578,11 @@ class SweepTab(QWidget):
         column.addWidget(scroll, 1)
         column.addLayout(bottom)
 
-        self.points: list[PointResult] = []
         self.plot_canvases: dict[str, FigureCanvasQTAgg] = {}
+        self._columns = 1
         self._worker: SweepWorker | None = None
-        self._last_directory: Path | None = None
-        self._run_plan: SweepPlan | None = None
+        self._preview_worker: PreviewWorker | None = None
+        self._preview_token: CancelToken | None = None
         self._total = 0
         self._dialogs: list[tuple[QDialog, Figure, str]] = []
         self._redraw_timer = QTimer(self)
@@ -353,13 +593,14 @@ class SweepTab(QWidget):
         self.legend_figure = Figure(figsize=(6, 0.8))
         self.legend_canvas = FigureCanvasQTAgg(self.legend_figure)
         self.legend_canvas.setFixedHeight(70)
+        self.legend_canvas.setVisible(False)
         self.status_label = QLabel("")
         self._grid = QGridLayout()
-        grid_host = QWidget()
-        grid_host.setLayout(self._grid)
+        self._grid_host = QWidget()
+        self._grid_host.setLayout(self._grid)
         self._plot_scroll = QScrollArea()
         self._plot_scroll.setWidgetResizable(True)
-        self._plot_scroll.setWidget(grid_host)
+        self._plot_scroll.setWidget(self._grid_host)
         self.plot_area = QWidget()
         plots = QVBoxLayout(self.plot_area)
         plots.setContentsMargins(0, 0, 0, 0)
@@ -371,9 +612,20 @@ class SweepTab(QWidget):
         outer.addWidget(self.plot_area, 1)
 
         self.x_combo.currentTextChanged.connect(self._on_x_changed)
+        self._x.changed.connect(self._mark_changed)
         for row in self.group_rows:
-            row.param.currentTextChanged.connect(self._refresh_rules)
-        self._refresh_rules()
+            row.param.currentTextChanged.connect(self._on_group_changed)
+            row.changed.connect(self._mark_changed)
+            row.remove_button.clicked.connect(lambda _=False, r=row: self._remove_group(r))
+        self.add_group_button.clicked.connect(self.add_grouping)
+        self.plane_combo.currentTextChanged.connect(self._mark_changed)
+        self.over_combo.currentTextChanged.connect(self._mark_changed)
+        self.max_points.valueChanged.connect(self._mark_changed)
+        self.outputs_list.itemChanged.connect(self._on_metric_changed)
+        self.add_metric_button.clicked.connect(
+            lambda: self.add_metric(self.metric_combo.currentData()))
+        self.fixed_table.itemChanged.connect(self._on_fixed_changed)
+        self.edit_fixed_button.toggled.connect(self.fixed_table.setVisible)
         self.plan_button.clicked.connect(self.make_plan)
         self.copy_button.clicked.connect(self.copy_from_main)
         self.save_button.clicked.connect(self._save_dialog)
@@ -381,12 +633,27 @@ class SweepTab(QWidget):
         self.run_button.clicked.connect(self.run)
         self.cancel_button.clicked.connect(self.cancel)
         self.export_button.clicked.connect(self._export_dialog)
+        self.enlarge_button.clicked.connect(self.enlarge_selected)
+
+        self._loading = False
+        self._refresh_rules()
+        self._refresh_fixed_summary()
 
     # -- layout state -------------------------------------------------------------
 
     def _on_x_changed(self, name: str) -> None:
-        self._x.set_param(name)
+        self._x.set_param(name, self._choices_of(name))
         self._refresh_rules()
+        self._mark_changed()
+
+    def _on_group_changed(self, *_args) -> None:
+        self._refresh_rules()
+        self._mark_changed()
+
+    def _choices_of(self, param: str | None) -> tuple:
+        if param is None or param in NUMERIC:
+            return ()
+        return full_values(param, self.tech.cfg, self.tech.catalog, self.tech.stack)
 
     def _group_count_max(self, i: int) -> int:
         return self.group_rows[i].count.maximum()
@@ -397,6 +664,31 @@ class SweepTab(QWidget):
 
     def _refresh_rules(self, *_) -> None:
         self.rules_row.setVisible("layer" in self._swept())
+
+    def add_grouping(self) -> None:
+        """Reveal the next grouping axis behind the primary one."""
+        for row in self.group_rows:
+            if row.isHidden():
+                row.show()
+                self._mark_changed()
+                return
+
+    def _remove_group(self, row: GroupRow) -> None:
+        row.set_axis(None)
+        row.hide()
+        self._refresh_rules()
+        self._mark_changed()
+
+    def _mark_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        self._revision += 1
+        self._refresh_draft()
+
+    @property
+    def revision(self) -> int:
+        """The draft's revision: every control edit starts the next one."""
+        return self._revision
 
     # -- fixed values -------------------------------------------------------------
 
@@ -416,6 +708,18 @@ class SweepTab(QWidget):
         for name, value in values.items():
             self.fixed_table.item(self._fixed_row[name], 1).setText(_text(value))
 
+    def _refresh_fixed_summary(self) -> None:
+        parts = []
+        for name in PARAMS:
+            text = self.fixed_table.item(self._fixed_row[name], 1).text().strip()
+            if text:
+                parts.append(f"{name} = {text}")
+        self.fixed_summary.setText(" · ".join(parts) if parts else "no fixed values set")
+
+    def _on_fixed_changed(self, *_args) -> None:
+        self._refresh_fixed_summary()
+        self._mark_changed()
+
     def copy_from_main(self) -> None:
         try:
             values = asdict(self.main.route())
@@ -424,6 +728,30 @@ class SweepTab(QWidget):
             return
         values["max_tran_ns"] = self.main.max_tran_ns()
         self.set_fixed(values)
+
+    # -- metrics ------------------------------------------------------------------
+
+    def chosen_metrics(self) -> tuple[str, ...]:
+        return tuple(
+            self.outputs_list.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(self.outputs_list.count())
+            if self.outputs_list.item(i).checkState() == Qt.CheckState.Checked)
+
+    def add_metric(self, name: str | None) -> None:
+        """Tick one more output to plot; the choice list follows."""
+        if name is None:
+            return
+        for i in range(self.outputs_list.count()):
+            item = self.outputs_list.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) == name:
+                item.setCheckState(Qt.CheckState.Checked)
+                self.outputs_list.scrollToItem(item)
+                return
+
+    def _on_metric_changed(self, *_args) -> None:
+        if not self.running:
+            self.refresh_plots()
+        self._mark_changed()
 
     # -- the spec -----------------------------------------------------------------
 
@@ -440,10 +768,7 @@ class SweepTab(QWidget):
         # Their rows are not read, so an empty or bad row there cannot block planning.
         drop = swept | ({"ground_plane", "over_layer"} if "layer" in swept else set())
         fixed = self._fixed([k for k in PARAMS if k not in drop])
-        chosen = tuple(
-            self.outputs_list.item(i).data(Qt.ItemDataRole.UserRole)
-            for i in range(self.outputs_list.count())
-            if self.outputs_list.item(i).checkState() == Qt.CheckState.Checked)
+        chosen = self.chosen_metrics()
         if not chosen:
             raise PlanError("outputs: tick at least one output to plot")
         return SweepSpec(
@@ -464,41 +789,108 @@ class SweepTab(QWidget):
             if axis.count is not None and axis.count > self._group_count_max(i):
                 raise PlanError(f"sweep.group_by[{i}].count: at most "
                                 f"{self._group_count_max(i)}")
-        self._name = spec.name
-        self.x_combo.setCurrentText(spec.x.param)
-        self._x.set_param(spec.x.param)
-        self._x.fill(spec.x)
-        for i, row in enumerate(self.group_rows):
-            row.set_axis(spec.group_by[i] if i < len(spec.group_by) else None)
-        self.max_points.setValue(spec.max_points)
-        self.plane_combo.setCurrentText(spec.plane)
-        self.over_combo.setCurrentText(spec.over)
-        wanted = set(spec.outputs)
-        for i in range(self.outputs_list.count()):
-            item = self.outputs_list.item(i)
-            item.setCheckState(Qt.CheckState.Checked
-                               if item.data(Qt.ItemDataRole.UserRole) in wanted
-                               else Qt.CheckState.Unchecked)
-        # A key the file leaves out takes the config default, as `longhaul sweep` fills it.
-        tech = self.tech
-        self.set_fixed({**fixed_defaults(tech.cfg, tech.catalog, tech.stack), **spec.fixed})
+        self._loading = True
+        try:
+            self._name = spec.name
+            self.x_combo.setCurrentText(spec.x.param)
+            self._x.set_param(spec.x.param, self._choices_of(spec.x.param))
+            self._x.fill(spec.x)
+            for i, row in enumerate(self.group_rows):
+                axis = spec.group_by[i] if i < len(spec.group_by) else None
+                row.set_axis(axis)
+                row.setVisible(axis is not None)
+            self.max_points.setValue(spec.max_points)
+            self.plane_combo.setCurrentText(spec.plane)
+            self.over_combo.setCurrentText(spec.over)
+            wanted = set(spec.outputs)
+            for i in range(self.outputs_list.count()):
+                item = self.outputs_list.item(i)
+                item.setCheckState(Qt.CheckState.Checked
+                                   if item.data(Qt.ItemDataRole.UserRole) in wanted
+                                   else Qt.CheckState.Unchecked)
+            # A key the file leaves out takes the config default, as `longhaul sweep` fills it.
+            tech = self.tech
+            self.set_fixed({**fixed_defaults(tech.cfg, tech.catalog, tech.stack), **spec.fixed})
+        finally:
+            self._loading = False
         self._refresh_rules()
+        self._refresh_fixed_summary()
+        self.refresh_plots()
+        self._mark_changed()
 
     # -- planning, saving, loading ------------------------------------------------
 
-    def make_plan(self) -> SweepPlan | None:
-        self.plan = None
+    def _build_plan(self) -> SweepPlan | None:
         try:
-            spec = self.spec()
-            plan = plan_sweep(spec, self.tech.cfg, self.tech.catalog, self.tech.stack,
-                              self.tech.th)
-            lines = describe(plan, preview(self.tech, plan), max_skip_lines=PREVIEW_SKIPS)
+            return plan_sweep(self.spec(), self.tech.cfg, self.tech.catalog,
+                              self.tech.stack, self.tech.th)
         except PlanError as exc:
             self.preview_label.setText(str(exc))
             return None
+
+    def make_plan(self) -> SweepPlan | None:
+        """Plan the draft. The plan itself is built here; the cache estimate needs
+        the solve history, so it is read on a worker thread."""
+        plan = self._build_plan()
+        if plan is None:
+            self.plan = None
+            self._preview = None
+            return None
         self.plan = plan
-        self.preview_label.setText("\n".join(lines))
+        self._preview = None
+        self._preview_plan = plan
+        self.preview_label.setText("\n".join(
+            describe(plan, pending_preview(plan), max_skip_lines=PREVIEW_SKIPS)))
+        self._show_geometry(plan)
+        self._refresh_summary()
+        self._start_preview(plan)
         return plan
+
+    def _show_geometry(self, plan: SweepPlan) -> None:
+        if plan.layer_rules:
+            self.geometry_label.setText("\n".join(r.text() for r in plan.layer_rules))
+        elif plan.routes:
+            route = plan.routes[0].route
+            self.geometry_label.setText(
+                f"{route.layer}: ground plane {route.ground_plane} (fixed) · "
+                f"over layer {route.over_layer} (fixed)")
+        else:
+            self.geometry_label.setText("")
+
+    @property
+    def preview_busy(self) -> bool:
+        worker = self._preview_worker
+        return worker is not None and worker.isRunning()
+
+    def _start_preview(self, plan: SweepPlan) -> None:
+        self._stop_preview()
+        token = CancelToken()
+        worker = PreviewWorker(self._revision, self.tech, plan, token)
+        worker.done.connect(self._on_preview)
+        self._preview_token, self._preview_worker = token, worker
+        worker.start()
+
+    def _stop_preview(self) -> None:
+        worker = self._preview_worker
+        if worker is None:
+            return
+        self._preview_token.cancel()
+        worker.done.disconnect(self._on_preview)
+        worker.wait()
+        self._preview_worker = None
+
+    def _on_preview(self, revision: int, payload) -> None:
+        """Apply a preview only while it still describes the draft that asked for it."""
+        if revision != self._revision or self.plan is None:
+            return
+        plan = self.plan
+        if isinstance(payload, str):
+            self.preview_label.setText(payload)
+            return
+        self._preview = payload
+        self.preview_label.setText("\n".join(
+            describe(plan, payload, max_skip_lines=PREVIEW_SKIPS)))
+        self._refresh_summary()
 
     def save_to(self, path) -> None:
         Path(path).write_text(dump_sweep(self.spec()))
@@ -535,10 +927,56 @@ class SweepTab(QWidget):
     def running(self) -> bool:
         return self._worker is not None
 
+    @property
+    def last_run(self) -> RunSnapshot | None:
+        """The run whose points the plots show and whose inputs Export writes."""
+        return self._shown
+
+    @property
+    def points(self) -> list[PointResult]:
+        return [] if self._shown is None else self._shown.points
+
+    @property
+    def run_is_current(self) -> bool:
+        """Whether the shown run still matches the controls. A draft that has moved
+        on never relabels that run as current."""
+        run = self._shown
+        if run is None:
+            return False
+        try:
+            return self.spec() == run.spec
+        except PlanError:
+            return False
+
+    def _refresh_draft(self) -> None:
+        run = self._shown
+        if run is None or not run.finished or self.run_is_current:
+            self.draft_label.setText("")
+            return
+        self.draft_label.setText(
+            f"Draft — the controls changed since run {run.sweep_id}; "
+            "the plots and Export describe that run.")
+
+    def _refresh_summary(self) -> None:
+        run = self._shown
+        if run is None:
+            self.summary_label.setText("no run yet")
+            return
+        plan = run.plan
+        plotted = sum(p.status != "cancelled" for p in run.points)
+        cached = sum(p.result.cached for p in run.points if p.result is not None)
+        pv = self._preview if self._preview_plan is plan else None
+        estimate = ("pending" if pv is None or not pv.known
+                    else f"about {format_duration(pv.seconds)}")
+        self.summary_label.setText(
+            f"{len(plan.routes)} routes · {plotted} of {plan.point_count} points plotted · "
+            f"cache estimate {estimate} · {cached} cached solves · "
+            f"{len(plan.skipped)} skipped · elapsed {run.elapsed:.1f} s")
+
     def run(self) -> None:
         if self.running:
             return
-        plan = self.make_plan()
+        plan = self._build_plan()
         if plan is None:
             return
         try:
@@ -552,7 +990,10 @@ class SweepTab(QWidget):
             self.status_label.setText(
                 f"busy: {active.mode} is running" if active is not None else "closing")
             return
-        self._run_plan, self._total, self.points = plan, plan.point_count, []
+        self._stop_preview()
+        snapshot = RunSnapshot(plan, plan.spec, directory, started=time.monotonic())
+        self._run = self._shown = snapshot
+        self._total = plan.point_count
         self._build_plots(plan.spec.outputs)
         self._redraw()
         worker = SweepWorker(self.solve_fn, self.tech, plan, directory, job)
@@ -563,7 +1004,9 @@ class SweepTab(QWidget):
         self.run_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         self.export_button.setEnabled(False)
+        self.enlarge_button.setEnabled(False)
         self._set_running_status()
+        self._refresh_draft()
         worker.start()
 
     def cancel(self) -> None:
@@ -577,6 +1020,10 @@ class SweepTab(QWidget):
     def _set_running_status(self) -> None:
         self.status_label.setText(
             f"running: {self._finished_count()} of {self._total} points")
+        run = self._run
+        if run is not None:
+            run.elapsed = time.monotonic() - run.started
+        self._refresh_summary()
         worker = self._worker
         if worker is not None:
             self.main.jobs.report(worker.job.id,
@@ -586,7 +1033,7 @@ class SweepTab(QWidget):
         worker = self.sender()
         if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
             return  # a late point from a finished run
-        self.points.append(result)
+        self._run.points.append(result)
         self._set_running_status()
         if not self._redraw_timer.isActive():
             self._redraw_timer.start()
@@ -602,6 +1049,7 @@ class SweepTab(QWidget):
     def _end_run(self, worker: SweepWorker) -> None:
         self._worker = None
         self._redraw_timer.stop()
+        run = self._run
         done = self._finished_count()
         if worker.error is not None:
             text = f"error: {worker.error}"
@@ -612,14 +1060,26 @@ class SweepTab(QWidget):
             text = (f"done: {self._total} points ({sum(r.simulated for r in results)} "
                     f"simulated, {sum(r.cached for r in results)} cached)")
         self.status_label.setText(text)
-        self._last_directory = worker.directory
+        if run is not None:
+            run.error = worker.error
+            run.cancelled = worker.token.cancelled
+            run.finished = True
+            run.elapsed = time.monotonic() - run.started
+            # A run that failed before it produced anything leaves the previous
+            # completed run's plots and export alone.
+            if run.points or worker.error is None:
+                self._shown = self._export_run = run
         self.run_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
-        self.export_button.setEnabled(True)
+        self.export_button.setEnabled(self._export_run is not None)
+        self.enlarge_button.setEnabled(bool(self.plot_canvases))
+        self._refresh_summary()
+        self._refresh_draft()
         self._redraw()
 
     def shutdown(self) -> None:
         """Cancel a running sweep and wait for its thread."""
+        self._stop_preview()
         worker = self._worker
         if worker is None:
             return
@@ -632,37 +1092,82 @@ class SweepTab(QWidget):
 
     # -- plots --------------------------------------------------------------------
 
+    def plot_viewport_width(self) -> int:
+        return self._plot_scroll.viewport().width()
+
+    def plot_grid_width(self) -> int:
+        return self._grid_host.width()
+
+    def plot_columns(self) -> int:
+        return self._columns
+
+    def refresh_plots(self) -> None:
+        """Rebuild one canvas per ticked metric, in the current width."""
+        self._build_plots(self.chosen_metrics())
+        self._redraw()
+
     def _build_plots(self, names) -> None:
         while self._grid.count():
             item = self._grid.takeAt(0)
             if item.widget() is not None:
                 item.widget().deleteLater()
         self.plot_canvases = {}
-        for k, name in enumerate(names):
+        for name in names:
             canvas = FigureCanvasQTAgg(Figure(figsize=(4, 3)))
-            canvas.setMinimumSize(300, 240)
+            canvas.setMinimumSize(MIN_PLOT_WIDTH, PLOT_MIN_HEIGHT)
             canvas.mpl_connect("button_press_event",
                                lambda event, n=name: self._on_click(event, n))
             self.plot_canvases[name] = canvas
-            self._grid.addWidget(canvas, k // PLOT_COLUMNS, k % PLOT_COLUMNS)
+        self._relayout_plots()
+        self._fill_enlarge_combo()
+
+    def _relayout_plots(self) -> None:
+        names = list(self.plot_canvases)
+        self._columns = plot_columns(self.plot_viewport_width(), len(names))
+        for canvas in self.plot_canvases.values():
+            self._grid.removeWidget(canvas)
+        for k, name in enumerate(names):
+            self._grid.addWidget(self.plot_canvases[name],
+                                 k // self._columns, k % self._columns)
+
+    def _fill_enlarge_combo(self) -> None:
+        self.enlarge_combo.clear()
+        for name in self.plot_canvases:
+            self.enlarge_combo.addItem(outputs.by_name(name).label, name)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if plot_columns(self.plot_viewport_width(), len(self.plot_canvases)) != self._columns:
+            self._relayout_plots()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        # A theme change repaints on the next redraw: the plots take the palette.
+        if event.type() == QEvent.Type.PaletteChange:
+            self._redraw()
 
     def _on_click(self, event, name: str) -> None:
         if event.button == 1:
             self.enlarge(name)
 
     def _paint(self, fig: Figure, name: str, legend: bool) -> None:
+        run = self._shown
+        if run is None:
+            return
         style = qt_style(self.palette())
         fig.clear()
-        draw(fig.add_subplot(), self._run_plan, self.points, name, style=style)
+        draw(fig.add_subplot(), run.plan, run.points, name, style=style)
         if legend:
-            handles, labels = legend_handles(self._run_plan, self.points, style=style)
-            fig.legend(handles, labels, loc="outside right upper", frameon=False,
-                       labelcolor=style.ink)
+            handles, labels = legend_handles(run.plan, run.points, style=style)
+            if handles:
+                fig.legend(handles, labels, loc="outside right upper", frameon=False,
+                           labelcolor=style.ink)
         fig.set_layout_engine("constrained")
 
     def _redraw(self) -> None:
-        plan = self._run_plan
-        if plan is None:
+        run = self._shown
+        if run is None:
+            self.legend_canvas.setVisible(False)
             return
         for name, canvas in self.plot_canvases.items():
             self._paint(canvas.figure, name, legend=False)
@@ -671,9 +1176,12 @@ class SweepTab(QWidget):
         fig = self.legend_figure
         fig.clear()
         fig.set_facecolor(style.figure)
-        handles, labels = legend_handles(plan, self.points, style=style)
-        fig.legend(handles, labels, loc="center", ncols=max(1, min(len(labels), 4)),
-                   frameon=False, labelcolor=style.ink)
+        handles, labels = legend_handles(run.plan, run.points, style=style)
+        # Nothing to say yet: the strip takes no space at all.
+        self.legend_canvas.setVisible(bool(labels) and bool(run.points))
+        if handles:
+            fig.legend(handles, labels, loc="center", ncols=max(1, min(len(labels), 4)),
+                       frameon=False, labelcolor=style.ink)
         self.legend_canvas.draw_idle()
         for _dialog, dfig, name in self._dialogs:
             self._paint(dfig, name, legend=True)
@@ -698,16 +1206,25 @@ class SweepTab(QWidget):
         dialog.show()
         return dialog
 
+    def enlarge_selected(self) -> QDialog | None:
+        """The explicit Enlarge action: the output named in the picker, kept by name."""
+        name = self.enlarge_combo.currentData()
+        return None if name is None else self.enlarge(name)
+
     # -- export -------------------------------------------------------------------
 
     def export_to(self, directory) -> None:
+        """Write the shown run's own snapshot: its recorded inputs and provenance,
+        its points (partial when the run was cancelled) and its plots."""
+        run = self._export_run
+        if run is None:
+            raise PlanError("no run has finished, so there is nothing to export")
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
-        for name in ("points.csv", "sweep.toml"):
-            shutil.copy(self._last_directory / name, directory / name)
-        names = self._run_plan.spec.outputs
-        write_pngs(directory, self._run_plan, self.points, names, dark=False)
-        write_html(directory / "index.html", self._run_plan, self.points, names)
+        copy_run_files(run.directory, directory)
+        names = run.plan.spec.outputs
+        write_pngs(directory, run.plan, run.points, names, dark=False)
+        write_html(directory / "index.html", run.plan, run.points, names)
 
     def _export_dialog(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "Export sweep")

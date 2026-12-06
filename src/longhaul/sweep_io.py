@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import re
+import shutil
 from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
@@ -88,6 +89,21 @@ def write_sweep_toml(directory: Path, plan: SweepPlan, tech, sweep_id: str) -> P
     path = Path(directory) / "sweep.toml"
     path.write_text(dump_sweep(replace(plan.spec, provenance=prov)))
     return path
+
+
+RUN_FILES = ("points.csv", "sweep.toml")
+
+
+def copy_run_files(run_directory: Path, destination: Path) -> list[Path]:
+    """Copy the files a run recorded, so an export carries that run's own inputs,
+    provenance and points. A file the run never wrote is left out, not invented."""
+    copied = []
+    for name in RUN_FILES:
+        source = Path(run_directory) / name
+        if source.is_file():
+            shutil.copy(source, Path(destination) / name)
+            copied.append(Path(destination) / name)
+    return copied
 
 
 CSV_COLUMNS = (

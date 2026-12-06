@@ -1,6 +1,7 @@
 # tests/test_sweep_run.py
 import json
 
+import pytest
 from helpers import canned_result, fake_tech, small_plan
 
 from longhaul.cache import run_settings
@@ -113,3 +114,80 @@ def test_describe_lists_the_values_and_elides_long_ones(pdk, tmp_path):
     lines = describe(long, preview(fake_tech(pdk, tmp_path), long))
     assert lines[1] == "x values: 0, 1, 2, 3, 4, …, 15, 16, 17, 18, 19"
     assert lines[2] == "c | skipped length_um 1, 2: why"
+
+
+# --- Task 11: one indexed history, read once for the whole plan ----------------
+
+
+def big_plan(pdk, routes: int = 500):
+    from longhaul.sweep import plan_sweep
+    from longhaul.sweep_spec import parse_sweep
+
+    return plan_sweep(parse_sweep({"sweep": {
+        "x": {"param": "length_um", "from": 1000.0, "to": 60000.0},
+        "max_points": routes}}), pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+
+def write_history(tech, records: int, route) -> None:
+    from helpers import canned_result
+    from longhaul.cache import run_settings
+
+    path = tech.cache_dir / "solves.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for i in range(records):
+            doc = canned_result(route, 0.5).to_json()
+            doc["settings"] = run_settings(tech)
+            doc["seconds"] = 1.0 + i % 3
+            f.write(json.dumps(doc) + "\n")
+
+
+def test_the_history_is_indexed_once_for_five_hundred_routes(pdk, tmp_path, monkeypatch):
+    import longhaul.sweep as sweep_module
+    from helpers import route as make_route
+
+    tech = fake_tech(pdk, tmp_path)
+    plan = big_plan(pdk)
+    assert len(plan.routes) == 500
+    write_history(tech, 10_000, make_route(pdk))
+    loads = []
+    real = sweep_module.load_history
+
+    def counting(tech_arg):
+        loads.append(tech_arg)
+        return real(tech_arg)
+
+    monkeypatch.setattr(sweep_module, "load_history", counting)
+    pv = preview(tech, plan)
+    assert len(loads) == 1
+    assert (pv.routes, pv.points, pv.cached) == (500, 500, 0)
+
+
+def test_an_indexed_history_answers_the_same_as_a_rescan(pdk, tmp_path):
+    from helpers import route as make_route
+
+    tech = fake_tech(pdk, tmp_path)
+    plan = small_plan(pdk)
+    record(tech, plan.routes[0].route, 0.3, probe_dir(tech))
+    record(tech, plan.routes[1].route, 0.3, seconds=5.0, simulated=1)
+    assert preview(tech, plan).cached == 1
+    assert preview(tech, plan).seconds == preview(tech, plan).seconds
+
+
+def test_a_cancelled_preview_stops_reading_the_history(pdk, tmp_path):
+    from longhaul.errors import Cancelled
+
+    tech = fake_tech(pdk, tmp_path)
+    token = CancelToken()
+    token.cancel()
+    with pytest.raises(Cancelled):
+        preview(tech, small_plan(pdk), cancel=token)
+
+
+def test_a_preview_without_history_says_the_estimate_is_pending(pdk):
+    from longhaul.sweep import pending_preview
+
+    plan = small_plan(pdk)
+    pv = pending_preview(plan)
+    assert not pv.known and (pv.routes, pv.points, pv.cached) == (6, 12, 0)
+    assert "pending" in describe(plan, pv)[0]

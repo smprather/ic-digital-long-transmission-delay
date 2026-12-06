@@ -12,7 +12,9 @@ from longhaul import grid
 from longhaul.cache import run_settings
 from longhaul.catalog import Catalog
 from longhaul.config import Config
-from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
+from longhaul.errors import (
+    Cancelled, ConfigError, PlanError, RouteError, SimulationFailed,
+)
 from longhaul.liberty import Thresholds
 from longhaul.model import (
     RouteInputs,
@@ -27,6 +29,13 @@ from longhaul.sweep_spec import DEFAULT_COUNT, NUMERIC, Axis, SweepSpec
 from longhaul.techlef import LayerStack
 
 MAX_CURVES = 32
+
+# The rules that name a concrete layer and cannot be resolved for every layer. The
+# explicit fallback keeps the nearest valid layer; anything else is skipped.
+PLANE_FALLBACK = "nearest_below"
+OVER_FALLBACK = "nearest_above"
+PLANE_RULES = ("one_below", "fox", PLANE_FALLBACK)
+OVER_RULES = ("top", "none", "one_above", OVER_FALLBACK)
 
 _RANGE_PARAMS = ("width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms")
 _CURVE = tuple[tuple[str, Any], ...]
@@ -46,6 +55,39 @@ class PlannedRoute:
 
 
 @dataclass(frozen=True)
+class LayerRules:
+    """How the ground-plane and over-layer rules resolved for one swept layer.
+
+    A rule that names a concrete layer either applies or does not: `plane` and
+    `over` are None when it cannot, and `reason` says why the combination is
+    skipped. A relative rule always resolves, and the resolved value is recorded
+    here so the plan can show what the routes actually use.
+    """
+
+    layer: str
+    plane_rule: str
+    plane: str | None
+    plane_reason: str | None
+    over_rule: str
+    over: str | None
+    over_reason: str | None
+
+    @property
+    def usable(self) -> bool:
+        return self.plane is not None and self.over is not None
+
+    @property
+    def reason(self) -> str | None:
+        return self.plane_reason or self.over_reason
+
+    def text(self) -> str:
+        if not self.usable:
+            return f"{self.layer}: skipped: {self.reason}"
+        return (f"{self.layer}: ground plane {self.plane} ({self.plane_rule}) · "
+                f"over layer {self.over} ({self.over_rule})")
+
+
+@dataclass(frozen=True)
 class SweepPlan:
     spec: SweepSpec
     x_param: str
@@ -55,6 +97,8 @@ class SweepPlan:
     skipped: tuple[str, ...]
     # (curve, reason, x values) per skipped group, for the human-readable summary
     skip_groups: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+    # One entry per swept layer, empty when the layer does not vary.
+    layer_rules: tuple[LayerRules, ...] = ()
 
     @property
     def point_count(self) -> int:
@@ -121,6 +165,11 @@ def _dedupe(values) -> list:
     return list(dict.fromkeys(values))
 
 
+def full_values(param: str, cfg: Config, catalog: Catalog, stack: LayerStack) -> tuple:
+    """Every value a categorical parameter may take, in the order the plan uses."""
+    return _full_list(param, cfg, catalog, stack)
+
+
 def _index_range(cfg: Config, axis: Axis, key: str) -> tuple[int, int]:
     """First and last grid index of a numeric axis given as a range or by default."""
     param = axis.param
@@ -162,35 +211,50 @@ def _group_values(cfg, catalog, stack, axis: Axis, key: str) -> list:
             for k in grid.spaced(i0, i1, axis.count or DEFAULT_COUNT)]
 
 
-def _plane(rule: str, layer: str, stack: LayerStack) -> str:
+def _plane(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
+    """(ground plane, why it cannot be used) for `layer` under `rule`."""
     names = stack.names()
     i = stack.index(layer)
     below = names[i - 1] if i > 0 else "FOX"
-    if rule == "one_below":
-        return below
+    if rule in ("one_below", PLANE_FALLBACK):
+        return below, None
     if rule == "fox":
-        return "FOX"
-    return rule if rule in names[:i] else below
+        return "FOX", None
+    if rule in names[:i]:
+        return rule, None
+    return None, f"ground_plane: {rule!r} must be FOX or a layer below {layer}"
 
 
-def _over(rule: str, layer: str, stack: LayerStack) -> str:
+def _over(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
+    """(over layer, why it cannot be used) for `layer` under `rule`."""
     names = stack.names()
     i = stack.index(layer)
-    if rule == "top":
-        return resolve_over(stack, layer, "top")
+    if rule in ("top", OVER_FALLBACK):
+        return resolve_over(stack, layer, "top"), None
     if rule == "none":
-        return "none"
+        return "none", None
     if rule == "one_above":
-        return names[i + 1] if i + 1 < len(names) else "none"
-    return rule if rule in names[i + 1:] else resolve_over(stack, layer, "top")
+        return (names[i + 1] if i + 1 < len(names) else "none"), None
+    if rule in names[i + 1:]:
+        return rule, None
+    return None, f"over_layer: {rule!r} must be none or a layer above {layer}"
+
+
+def layer_rules(spec: SweepSpec, layer: str, stack: LayerStack) -> LayerRules:
+    """How both rules resolve for one layer, whether or not they can apply."""
+    plane, plane_reason = _plane(spec.plane, layer, stack)
+    over, over_reason = _over(spec.over, layer, stack)
+    return LayerRules(layer, spec.plane, plane, plane_reason, spec.over, over, over_reason)
 
 
 def _check_rules(spec: SweepSpec, stack: LayerStack) -> None:
     names = stack.names()
-    if spec.plane not in ("one_below", "fox", *names):
-        raise PlanError(f"sweep.plane: {spec.plane!r} is not one_below, fox or a layer name")
-    if spec.over not in ("top", "none", "one_above", *names):
-        raise PlanError(f"sweep.over: {spec.over!r} is not top, none, one_above or a layer name")
+    if spec.plane not in (*PLANE_RULES, *names):
+        raise PlanError(f"sweep.plane: {spec.plane!r} is not "
+                        f"{', '.join(PLANE_RULES)} or a layer name")
+    if spec.over not in (*OVER_RULES, *names):
+        raise PlanError(f"sweep.over: {spec.over!r} is not "
+                        f"{', '.join(OVER_RULES)} or a layer name")
 
 
 def fixed_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> dict:
@@ -218,8 +282,8 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                                 "swept together with layer; its value follows the layer "
                                 "(see sweep.plane and sweep.over)")
         _check_rules(spec, stack)
-        for key, rule, kinds in (("ground_plane", "sweep.plane", "one_below, fox or a layer name"),
-                                 ("over_layer", "sweep.over", "top, none, one_above or a layer name")):
+        for key, rule, kinds in (("ground_plane", "sweep.plane", ", ".join(PLANE_RULES)),
+                                 ("over_layer", "sweep.over", ", ".join(OVER_RULES))):
             if key in spec.fixed:
                 raise PlanError(f"fixed.{key} cannot be used while layer varies: "
                                 f"set {rule} ({kinds}) instead")
@@ -278,6 +342,15 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
     curves = tuple(tuple(zip(names, combo))
                    for combo in itertools.product(*(v for _, v in group_vals)))
 
+    # What the plane and over rules resolve to for every swept layer, shown in the
+    # plan even for the layers whose combination is skipped.
+    swept_layers: list[str] = []
+    if "layer" in swept:
+        swept_layers = list(x_values if xp == "layer"
+                            else next(v for p, v in group_vals if p == "layer"))
+    rules = {layer: layer_rules(spec, layer, stack)
+             for layer in dict.fromkeys(swept_layers) if layer in stack.names()}
+
     skipped: list[str] = []
     skip_groups: dict[tuple[str, str], list[str]] = {}
     routes: list[PlannedRoute] = []
@@ -301,12 +374,6 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                 if k == "max_tran_ns":
                     continue
                 route = replace(route, **{k: v})
-            if "layer" in swept and route.layer in stack.names():
-                route = replace(route, **{
-                    **({} if "ground_plane" in swept else
-                       {"ground_plane": _plane(spec.plane, route.layer, stack)}),
-                    **({} if "over_layer" in swept else
-                       {"over_layer": _over(spec.over, route.layer, stack)})})
             if xp == "max_tran_ns":
                 limits = [(v, v) for v in x_values]
             else:
@@ -314,6 +381,15 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             shown_x = "any" if xp == "max_tran_ns" else _text(x)
 
             prefix_curve = tuple((p, assigned[p]) for p, _ in route_groups)
+
+            if "layer" in swept and route.layer in rules:
+                rule = rules[route.layer]
+                if not rule.usable:
+                    skip(prefix_curve, shown_x, rule.reason)
+                    continue
+                route = replace(route, **{
+                    **({} if "ground_plane" in swept else {"ground_plane": rule.plane}),
+                    **({} if "over_layer" in swept else {"over_layer": rule.over})})
 
             if (route.vth, route.family, route.drive) not in catalog.cells:
                 skip(prefix_curve, shown_x, "no such cell")
@@ -350,7 +426,8 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                 routes.append(PlannedRoute(route, tuple(points)))
 
     groups = tuple((c, why, tuple(xs)) for (c, why), xs in skip_groups.items())
-    plan = SweepPlan(spec, xp, tuple(x_values), curves, tuple(routes), tuple(skipped), groups)
+    plan = SweepPlan(spec, xp, tuple(x_values), curves, tuple(routes), tuple(skipped),
+                     groups, tuple(rules.values()))
     if plan.point_count == 0:
         raise PlanError(f"no valid points: {skipped[0]}")
     return plan
@@ -400,6 +477,14 @@ class PlanPreview:
     cached: int
     seconds: float
     skipped: tuple[str, ...]
+    # False while the history has not been read, so the cache estimate is unknown.
+    known: bool = True
+
+
+def pending_preview(plan: SweepPlan) -> PlanPreview:
+    """The plan's own shape, before any solve history has been read."""
+    return PlanPreview(len(plan.x_values), len(plan.curves), len(plan.routes),
+                       plan.point_count, 0, 0.0, plan.skipped, known=False)
 
 
 def _records(tech) -> list[dict]:
@@ -417,47 +502,81 @@ def _records(tech) -> list[dict]:
     return out
 
 
-def _is_cached(tech, records: list[dict], settings: dict, planned: PlannedRoute) -> bool:
-    """Decision 6: an equal-route, equal-settings record no looser than the tightest
-    limit, whose probe directories all still exist."""
-    route = json.loads(json.dumps(asdict(planned.route)))
-    limit_s = planned.points[0].max_tran_ns * 1e-9
-    for rec in records:
-        if rec.get("status") not in ("met", "cannot_meet") or rec.get("route") != route:
-            continue
-        if rec.get("settings") != settings:
-            continue
-        got = rec.get("max_tran_s")
-        if not isinstance(got, (int, float)) or got > limit_s * (1 + 1e-9):
-            continue
-        keys = rec.get("probe_keys") or []
-        if keys and all((tech.cache_dir / "probes" / k["key"]).is_dir() for k in keys):
-            return True
-    return False
+def _key(value: Any) -> str:
+    """A stable key for a settings or route record, so equal values compare equal."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
-def _median_seconds(records: list[dict], route: RouteInputs | None) -> float | None:
-    secs = []
-    for rec in records:
-        r = rec.get("route") or {}
-        if not (rec.get("simulated") or 0) > 0 or not isinstance(rec.get("seconds"), (int, float)):
-            continue
-        if route is None or (r.get("family"), r.get("drive"), r.get("layer")) == (
-                route.family, route.drive, route.layer):
-            secs.append(rec["seconds"])
-    return statistics.median(secs) if secs else None
+class SolveHistory:
+    """The cache's solve records, indexed by settings and route.
+
+    A preview asks the same two questions of every planned route - is it already
+    cached, and how long does one like it take - so the records are bucketed once
+    instead of rescanned per route.
+    """
+
+    def __init__(self, records: list[dict]) -> None:
+        self.size = len(records)
+        self._by_route: dict[tuple[str, str], list[dict]] = {}
+        self._by_cell: dict[tuple, list[float]] = {}
+        self._all: list[float] = []
+        for rec in records:
+            route = rec.get("route")
+            if not isinstance(route, dict):
+                continue
+            seconds = rec.get("seconds")
+            if (rec.get("simulated") or 0) > 0 and isinstance(seconds, (int, float)) \
+                    and not isinstance(seconds, bool):
+                self._all.append(float(seconds))
+                self._by_cell.setdefault(
+                    (route.get("family"), route.get("drive"), route.get("layer")),
+                    []).append(float(seconds))
+            if rec.get("status") not in ("met", "cannot_meet"):
+                continue
+            settings = rec.get("settings")
+            if not isinstance(settings, dict):
+                continue
+            self._by_route.setdefault((_key(settings), _key(route)), []).append(rec)
+
+    def cached(self, tech, settings: str, planned: PlannedRoute) -> bool:
+        """Decision 6: an equal-route, equal-settings record no looser than the tightest
+        limit, whose probe directories all still exist."""
+        limit_s = planned.points[0].max_tran_ns * 1e-9
+        for rec in self._by_route.get((settings, _key(asdict(planned.route))), ()):
+            got = rec.get("max_tran_s")
+            if not isinstance(got, (int, float)) or got > limit_s * (1 + 1e-9):
+                continue
+            keys = rec.get("probe_keys") or []
+            if keys and all((tech.cache_dir / "probes" / k["key"]).is_dir() for k in keys):
+                return True
+        return False
+
+    def median_seconds(self, route: RouteInputs | None) -> float | None:
+        if route is None:
+            secs = self._all
+        else:
+            secs = self._by_cell.get((route.family, route.drive, route.layer), ())
+        return statistics.median(secs) if secs else None
 
 
-def preview(tech, plan: SweepPlan) -> PlanPreview:
-    records = _records(tech)
-    settings = run_settings(tech)
-    overall = _median_seconds(records, None)
+def load_history(tech) -> SolveHistory:
+    """Read and index the cache's solve records, once."""
+    return SolveHistory(_records(tech))
+
+
+def preview(tech, plan: SweepPlan, history: SolveHistory | None = None,
+            cancel: CancelToken | None = None) -> PlanPreview:
+    history = load_history(tech) if history is None else history
+    settings = _key(run_settings(tech))
+    overall = history.median_seconds(None)
     cached, seconds = 0, 0.0
     for planned in plan.routes:
-        if _is_cached(tech, records, settings, planned):
+        if cancel is not None and cancel.cancelled:
+            raise Cancelled("the preview was cancelled")
+        if history.cached(tech, settings, planned):
             cached += 1
             continue
-        est = _median_seconds(records, planned.route)
+        est = history.median_seconds(planned.route)
         if est is None:
             est = overall if overall is not None else FALLBACK_SECONDS
         seconds += est
@@ -485,17 +604,25 @@ def skip_summary(plan: SweepPlan) -> list[str]:
             for curve, why, xs in plan.skip_groups]
 
 
+def geometry_summary(plan: SweepPlan) -> list[str]:
+    """The plane and over layer every swept layer actually uses, and the ones whose
+    combination cannot be used at all."""
+    return [rule.text() for rule in plan.layer_rules]
+
+
 def describe(plan: SweepPlan, pv: PlanPreview, max_skip_lines: int | None = None) -> list[str]:
     values = [f"{v:g}" if isinstance(v, float) else str(v) for v in plan.x_values]
     if len(values) > 12:
         values = [*values[:5], "…", *values[-5:]]
+    estimate = (f"{pv.cached} cached · about {format_duration(pv.seconds)}" if pv.known
+                else "cache estimate pending")
     head = [
         (f"x: {plan.x_param}, {pv.x_count} values · {pv.curves} curves · {pv.routes} routes "
-         f"({pv.points} points) · {pv.cached} cached · about {format_duration(pv.seconds)}"),
+         f"({pv.points} points) · {estimate}"),
         "x values: " + ", ".join(values),
     ]
     lines = skip_summary(plan)
     if max_skip_lines is not None and len(lines) > max_skip_lines:
         more = len(lines) - max_skip_lines
         lines = [*lines[:max_skip_lines], f"… and {more} more"]
-    return [*head, *lines]
+    return [*head, *geometry_summary(plan), *lines]

@@ -119,3 +119,28 @@ def test_a_study_without_a_fingerprint_is_reported_and_still_imports(pdk, tmp_pa
     changed, pre_fingerprint = replay_report(spec.provenance.settings, tech)
     assert changed == [] and pre_fingerprint
     assert replay_changes(spec, tech) == []
+
+
+# --- Task 11: an export carries the run's own recorded files --------------------
+
+
+def test_copy_run_files_takes_the_recorded_inputs_and_points(pdk, tmp_path):
+    from longhaul.sweep_io import copy_run_files
+
+    tech = fake_tech(pdk, tmp_path)
+    run = new_sweep_dir(tmp_path / "sweeps", "demo")
+    write_sweep_toml(run, small_plan(pdk), tech, run.name)
+    (run / "points.csv").write_text("sweep_id\n")
+    out = tmp_path / "export"
+    out.mkdir()
+    assert sorted(p.name for p in copy_run_files(run, out)) == ["points.csv", "sweep.toml"]
+    assert load_sweep(out / "sweep.toml").provenance.sweep_id == run.name
+
+
+def test_copy_run_files_leaves_out_what_the_run_never_wrote(pdk, tmp_path):
+    from longhaul.sweep_io import copy_run_files
+
+    run = new_sweep_dir(tmp_path / "sweeps", "demo")
+    out = tmp_path / "export"
+    out.mkdir()
+    assert copy_run_files(run, out) == []

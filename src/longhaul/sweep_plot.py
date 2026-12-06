@@ -38,6 +38,16 @@ _X_LABELS = {"length_um": "Length (mm)", "max_tran_ns": "Max transition (ns)",
              "supply_pin_ohms": "Supply R (ohm)"}
 _LINE_WIDTH = 1.5
 _MARKER_SIZE = 6
+# A plot narrower than this cannot show its axis labels and title, so the grid adds
+# another column only while every column keeps at least this width.
+MIN_PLOT_WIDTH = 300
+
+
+def plot_columns(width_px: int, count: int, min_width_px: int = MIN_PLOT_WIDTH) -> int:
+    """How many plot columns fit in `width_px`, never more than there are plots."""
+    if count <= 0:
+        return 1
+    return max(1, min(count, int(width_px) // max(1, int(min_width_px))))
 
 
 @dataclass(frozen=True)
@@ -239,9 +249,10 @@ def write_pngs(directory: Path, plan: SweepPlan, points: Sequence[PointResult],
         FigureCanvasAgg(fig)
         draw(fig.add_subplot(), plan, points, name, dark, style)
         handles, labels = legend_handles(plan, points, dark, style)
-        legend = fig.legend(handles, labels, loc="outside right upper", frameon=False)
-        for text in legend.get_texts():
-            text.set_color(style.ink)
+        if handles:  # nothing to say, so no legend space is taken
+            legend = fig.legend(handles, labels, loc="outside right upper", frameon=False)
+            for text in legend.get_texts():
+                text.set_color(style.ink)
         path = Path(directory) / f"{name}.png"
         fig.savefig(path, facecolor=style.figure)
         paths.append(path)

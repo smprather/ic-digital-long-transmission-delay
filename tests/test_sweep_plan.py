@@ -103,10 +103,72 @@ def test_plane_and_over_rules_follow_the_layer(pdk):
         ("Metal1", "FOX", "TopMetal1"), ("Metal2", "Metal1", "TopMetal1"),
         ("Metal3", "Metal2", "TopMetal1"), ("Metal4", "Metal3", "TopMetal1"),
         ("TopMetal1", "Metal4", "none")]
-    p = plan(pdk, x={"param": "layer"}, plane="Metal2", over="one_above")
+    p = plan(pdk, x={"param": "layer"}, plane="fox", over="one_above")
     assert [(r.route.ground_plane, r.route.over_layer) for r in p.routes] == [
-        ("FOX", "Metal2"), ("Metal1", "Metal3"), ("Metal2", "Metal4"),
-        ("Metal2", "TopMetal1"), ("Metal2", "none")]
+        ("FOX", "Metal2"), ("FOX", "Metal3"), ("FOX", "Metal4"),
+        ("FOX", "TopMetal1"), ("FOX", "none")]
+
+
+# --- Task 11: a concrete layer rule is skipped, never silently replaced --------
+
+LAYER_X = {"param": "layer", "values": ["Metal2", "Metal1", "Metal3"]}
+
+
+def test_a_concrete_ground_plane_that_cannot_apply_is_skipped_with_a_reason(pdk):
+    p = plan(pdk, x=LAYER_X, plane="Metal1")
+    assert [(r.route.layer, r.route.ground_plane) for r in p.routes] == [
+        ("Metal2", "Metal1"), ("Metal3", "Metal1")]
+    assert len(p.skipped) == 1
+    assert "ground_plane" in p.skipped[0] and "Metal1" in p.skipped[0]
+    by_layer = {rule.layer: rule for rule in p.layer_rules}
+    assert by_layer["Metal1"].plane is None and not by_layer["Metal1"].usable
+    assert "ground_plane" in by_layer["Metal1"].reason
+    assert by_layer["Metal2"].plane == "Metal1" and by_layer["Metal3"].plane == "Metal1"
+
+
+def test_a_concrete_over_layer_that_cannot_apply_is_skipped_with_a_reason(pdk):
+    p = plan(pdk, x=LAYER_X, over="Metal2")
+    assert [(r.route.layer, r.route.over_layer) for r in p.routes] == [("Metal1", "Metal2")]
+    assert len(p.skipped) == 2 and all("over_layer" in s for s in p.skipped)
+    by_layer = {rule.layer: rule for rule in p.layer_rules}
+    assert by_layer["Metal2"].over is None and by_layer["Metal3"].over is None
+    assert "over_layer" in by_layer["Metal3"].reason
+
+
+def test_the_plan_records_the_resolved_plane_and_over_of_every_layer(pdk):
+    p = plan(pdk, x={"param": "layer", "values": ["Metal2", "Metal3"]})
+    assert [(r.layer, r.plane_rule, r.plane, r.over_rule, r.over) for r in p.layer_rules] == [
+        ("Metal2", "one_below", "Metal1", "top", "TopMetal1"),
+        ("Metal3", "one_below", "Metal2", "top", "TopMetal1")]
+    assert p.skipped == ()
+
+
+def test_a_fixed_layer_has_no_layer_rules(pdk):
+    assert plan(pdk, x={"param": "drive", "values": [1, 4]}).layer_rules == ()
+
+
+def test_an_explicit_fallback_rule_is_offered_and_shown(pdk, tmp_path):
+    from helpers import fake_tech
+
+    from longhaul.sweep import describe, preview
+    p = plan(pdk, x=LAYER_X, plane="nearest_below", over="nearest_above")
+    assert [(r.route.layer, r.route.ground_plane, r.route.over_layer) for r in p.routes] == [
+        ("Metal2", "Metal1", "TopMetal1"), ("Metal1", "FOX", "TopMetal1"),
+        ("Metal3", "Metal2", "TopMetal1")]
+    assert p.skipped == ()
+    text = "\n".join(describe(p, preview(fake_tech(pdk, tmp_path), p)))
+    assert "nearest_below" in text and "nearest_above" in text
+
+
+def test_the_described_plan_names_the_actual_plane_and_over(pdk, tmp_path):
+    from helpers import fake_tech
+
+    from longhaul.sweep import describe, preview
+    p = plan(pdk, x=LAYER_X, plane="Metal1")
+    lines = describe(p, preview(fake_tech(pdk, tmp_path), p))
+    text = "\n".join(lines)
+    assert "Metal2: ground plane Metal1" in text
+    assert "Metal1: skipped" in text and "ground_plane" in text
 
 
 def test_wide_wires_take_the_smallest_feasible_via_cut_count(pdk):

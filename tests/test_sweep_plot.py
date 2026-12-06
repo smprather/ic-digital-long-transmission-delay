@@ -171,3 +171,31 @@ def test_dark_mode_uses_the_dark_palette_and_surface(pdk):
     assert ax.get_facecolor()[:3] == pytest.approx(
         tuple(int(SURFACE[True][i:i + 2], 16) / 255 for i in (1, 3, 5)), abs=1e-3)
     assert by_gid(ax, "failed")[0].get_color() == FAILED_COLOR
+
+
+# --- Task 11: the plot grid follows the available width ------------------------
+
+
+@pytest.mark.parametrize("width, count, expected", [
+    (1200, 4, 4), (780, 4, 2), (640, 4, 2), (600, 4, 2), (590, 4, 1),
+    (780, 1, 1), (780, 0, 1), (10, 4, 1),
+])
+def test_the_column_count_follows_the_width(width, count, expected):
+    from longhaul.sweep_plot import plot_columns
+
+    assert plot_columns(width, count) == expected
+
+
+def test_a_png_without_a_legend_leaves_no_legend_space(pdk, tmp_path, monkeypatch):
+    import longhaul.sweep_plot as plot_module
+
+    plan, points = line_plan(pdk, ["met"] * 3)
+    seen = []
+    real = Figure.legend
+    monkeypatch.setattr(Figure, "legend",
+                        lambda self, *a, **k: (seen.append(a), real(self, *a, **k))[1])
+    write_pngs(tmp_path, plan, points, ["delay_worst_s"])
+    assert seen and seen[0][0]  # a labelled plan still gets its legend
+    monkeypatch.setattr(plot_module, "legend_handles", lambda *a, **k: ([], []))
+    write_pngs(tmp_path, plan, points, ["n_stages"])
+    assert len(seen) == 1  # nothing to say, so no legend was drawn
