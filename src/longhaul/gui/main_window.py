@@ -9,13 +9,20 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import MaxNLocator
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QCloseEvent, QDoubleValidator, QFont, QGuiApplication
+from PyQt6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QDoubleValidator,
+    QFont,
+    QGuiApplication,
+)
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -23,6 +30,8 @@ from PyQt6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -52,6 +61,13 @@ from longhaul.ngspice import CancelToken
 from longhaul.optimize import search
 from longhaul.solve import SolveResult, solve
 from longhaul.tech import Tech
+
+# The Results panel: groups flow down one column then the next, so a label and
+# its number are always side by side inside their own column.
+PANEL_COLUMNS = 2
+PANEL_LABEL_COLOUR = "#55606e"
+PANEL_HEADING_FILL = "#eef1f5"
+PANEL_ROW_PAD = 0  # px above and below the text: a dense, spreadsheet-like row
 
 
 def _read_wave(path: Path) -> list[tuple[float, float, float]]:
@@ -241,11 +257,16 @@ class MainWindow(QMainWindow):
 
         panel = QWidget()
         self.panel = panel
-        self.panel_grid = QGridLayout(panel)
-        self.panel_grid.setContentsMargins(4, 4, 4, 4)
-        self.panel_grid.setHorizontalSpacing(18)
-        self.panel_grid.setVerticalSpacing(2)
+        self.panel_columns = QHBoxLayout(panel)
+        self.panel_columns.setContentsMargins(0, 0, 0, 0)
+        self.panel_columns.setSpacing(14)
+        self.panel_tables: list[QTableWidget] = []
+        for _ in range(PANEL_COLUMNS):
+            table = self._result_table()
+            self.panel_tables.append(table)
+            self.panel_columns.addWidget(table, 1)
         panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.panel_columns.setSizeConstraint(QHBoxLayout.SizeConstraint.SetMinimumSize)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
@@ -636,36 +657,112 @@ class MainWindow(QMainWindow):
         """The formatted label -> value pairs the panel shows."""
         return {label: shown for _group, label, shown in self._panel_pairs}
 
+    def _result_table(self) -> QTableWidget:
+        """One results column: a heading row per group, then label and value cells.
+
+        A table (not a grid of labels) gives the aligned columns, banding and
+        selection a spreadsheet has, and the value cell sits immediately right
+        of its label so the pairing is unambiguous."""
+        table = QTableWidget(0, 2)
+        table.setHorizontalHeaderLabels(["", ""])
+        table.horizontalHeader().setVisible(False)
+        table.verticalHeader().setVisible(False)
+        table.setShowGrid(False)
+        table.setAlternatingRowColors(True)
+        table.setWordWrap(False)
+        table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setFixedHeight(0)
+        table.verticalHeader().setMinimumSectionSize(0)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        def content_height() -> int:
+            """The height every row needs, so the table never scrolls itself."""
+            metrics = table.fontMetrics()
+            row = metrics.height() + PANEL_ROW_PAD
+            return row * max(1, table.rowCount()) + 2 * table.frameWidth() + 2
+
+        table._content_height = content_height
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        return table
+
     def _build_panel(self, result: SolveResult) -> None:
-        """Fill the Results grid from the registry, grouped, em dash for a missing value."""
-        while self.panel_grid.count():
-            item = self.panel_grid.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
-        pairs: list[tuple[str, str, str]] = []
-        row = 0
+        """Fill the two results columns from the registry, grouped, em dash for a
+        missing value. Groups go down the left column, then down the right, so the
+        reader never scans a wide gap to pair a label with its number."""
+        blocks: list[tuple[str, list[tuple[str, str]]]] = []
         for group in outputs.groups():
             entries = [o for o in outputs.in_group(group) if outputs.shown(o, result)]
             if not entries:
                 continue
-            heading = QLabel(group.capitalize())
-            font = heading.font()
+            rows = [(output.label, outputs.format_output(output, output.derive(result)))
+                    for output in entries]
+            blocks.append((group.capitalize(), rows))
+        # Balance by row count, not group count: one tall group must not push its
+        # column past the bottom while the other column has room to spare.
+        columns = self._balanced_columns(blocks)
+        for table, column in zip(self.panel_tables, columns + [[]] * PANEL_COLUMNS):
+            self._fill_table(table, column)
+        self._panel_pairs = [(group, label, shown)
+                             for group, rows in blocks for label, shown in rows]
+        self.panel.adjustSize()
+
+    @staticmethod
+    def _balanced_columns(blocks: list) -> list[list]:
+        """Split consecutive groups into PANEL_COLUMNS columns with similar row counts,
+        keeping each group whole and in registry order."""
+        def height(chunk) -> int:
+            return sum(1 + len(rows) for _heading, rows in chunk)
+
+        best, best_cost = [blocks] + [[]] * (PANEL_COLUMNS - 1), None
+        for cut in range(1, len(blocks)):
+            candidate = [blocks[:cut], blocks[cut:]]
+            candidate += [[]] * (PANEL_COLUMNS - len(candidate))
+            counts = [height(c) for c in candidate]
+            cost = max(counts) - min(counts)
+            if best_cost is None or cost < best_cost:
+                best, best_cost = candidate, cost
+        return best
+
+    def _fill_table(self, table: QTableWidget, blocks: list[tuple[str, list]]) -> None:
+        rows = sum(1 + len(entries) for _heading, entries in blocks)
+        table.setRowCount(max(rows, 1))
+        r = 0
+        for heading, entries in blocks:
+            head = QTableWidgetItem(heading)
+            font = head.font()
             font.setBold(True)
-            heading.setFont(font)
-            self.panel_grid.addWidget(heading, row, 0, 1, 2)
-            row += 1
-            for output in entries:
-                value = output.derive(result)
-                name = QLabel(output.label)
-                shown = outputs.format_output(output, value)
-                amount = QLabel(shown)
-                amount.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                self.panel_grid.addWidget(name, row, 0)
-                self.panel_grid.addWidget(amount, row, 1)
-                pairs.append((group, output.label, shown))
-                row += 1
-        self.panel_grid.setColumnStretch(1, 1)
-        self._panel_pairs = pairs
+            head.setFont(font)
+            head.setBackground(QColor(PANEL_HEADING_FILL))
+            head.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            table.setItem(r, 0, head)
+            table.setSpan(r, 0, 1, 2)
+            r += 1
+            for label, shown in entries:
+                name = QTableWidgetItem(label)
+                name.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                name.setForeground(QColor(PANEL_LABEL_COLOUR))
+                amount = QTableWidgetItem(shown)
+                amount.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                amount.setTextAlignment(Qt.AlignmentFlag.AlignLeft
+                                        | Qt.AlignmentFlag.AlignVCenter)
+                table.setItem(r, 0, name)
+                table.setItem(r, 1, amount)
+                r += 1
+        while r < table.rowCount():  # blank filler keeps both columns the same height
+            for c in (0, 1):
+                item = QTableWidgetItem("")
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+                table.setItem(r, c, item)
+            r += 1
+        row_height = table.fontMetrics().height() + PANEL_ROW_PAD
+        for i in range(table.rowCount()):
+            table.setRowHeight(i, row_height)
+        table.setFixedHeight(table._content_height())
 
     def _show_result(self, result: SolveResult, stale: bool = False) -> None:
         self._shown = result

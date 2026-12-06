@@ -747,3 +747,28 @@ def test_tran_bounds_match_the_model(qtbot, gui_tech):
     cell = gui_tech.catalog.get("std", "buf", 4)
     assert (w.tran_slider.minimum(), w.tran_slider.maximum()) == tran_bounds_ns(
         gui_tech.cfg, gui_tech.th, cell)
+
+
+def test_the_results_panel_has_two_balanced_columns(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    tables = w.panel_tables
+    assert len(tables) == 2
+    counts = [t.rowCount() for t in tables]
+    # Every group's rows are in one column or the other, and the two columns are
+    # within a few rows of each other.
+    assert all(c > 0 for c in counts)
+    assert abs(counts[0] - counts[1]) <= 4
+    # Each label's value sits in the cell to its right, never in a distant column.
+    total = sum(c for c in counts)
+    assert total >= len(w.panel_values())
+    first = tables[0]
+    assert first.item(1, 0) is not None and first.item(1, 1) is not None
+
+
+def test_a_results_column_fits_its_rows_without_scrolling(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    for table in w.panel_tables:
+        assert table.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        assert table.height() >= sum(table.rowHeight(i) for i in range(table.rowCount()))
