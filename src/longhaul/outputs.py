@@ -286,6 +286,25 @@ def format_si(value: float | None, unit: str) -> str:
     return f"{_render(mantissa)} {_PREFIXES[index + 8]}{symbol}{suffix}"
 
 
+def si_prefix(value: float, unit: str) -> tuple[float, str]:
+    """The factor that scales `value` (in `unit`) to its SI prefix, and the prefixed unit.
+
+    Uses format_si's prefix choice and its bump at 1000; an unknown unit, a zero or
+    a non-finite value gives (1.0, unit).
+    """
+    leading, _, suffix = unit.partition("/")
+    suffix = f"/{suffix}" if suffix else ""
+    canonical = _CANONICAL.get(leading)
+    if canonical is None or value == 0 or not math.isfinite(value):
+        return 1.0, unit
+    symbol, scale = canonical
+    base = value * scale
+    index = max(-8, min(8, math.floor(math.log10(abs(base)) / 3)))
+    if float(f"{base / 10.0 ** (3 * index):.{SIG_DIGITS}g}") >= 1000.0:
+        index += 1
+    return scale * 10.0 ** (-3 * index), f"{_PREFIXES[index + 8]}{symbol}{suffix}"
+
+
 def format_output(output: Output, value: Any) -> str:
     """The panel and CLI rendering of one registry value."""
     if value is None:

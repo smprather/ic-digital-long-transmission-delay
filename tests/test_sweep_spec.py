@@ -1,0 +1,134 @@
+# tests/test_sweep_spec.py
+import tomllib
+from dataclasses import replace
+
+import pytest
+
+from longhaul import outputs
+from longhaul.errors import PlanError
+from longhaul.sweep_spec import (
+    Axis,
+    Provenance,
+    dump_sweep,
+    load_sweep,
+    parse_sweep,
+    value_from_text,
+)
+
+EXAMPLE = '''
+[sweep]
+name = "drive-vs-length"
+max_points = 200
+x = { param = "length_um", from = 1000.0, to = 20000.0 }
+group_by = [
+  { param = "drive", values = [1, 4, 16] },
+  { param = "layer", values = ["Metal3", "TopMetal1"] },
+]
+plane = "one_below"
+over = "top"
+outputs = "all"
+
+[sweep.fixed]
+family = "buf"
+max_tran_ns = 0.5
+'''
+
+
+def test_parses_the_spec_example():
+    spec = parse_sweep(tomllib.loads(EXAMPLE))
+    assert (spec.name, spec.max_points) == ("drive-vs-length", 200)
+    assert spec.x == Axis("length_um", start=1000.0, stop=20000.0)
+    assert spec.group_by == (Axis("drive", values=(1, 4, 16)),
+                             Axis("layer", values=("Metal3", "TopMetal1")))
+    assert (spec.plane, spec.over) == ("one_below", "top")
+    assert spec.outputs == outputs.plottable_names()
+    assert spec.fixed == {"family": "buf", "max_tran_ns": 0.5}
+
+
+def test_defaults():
+    spec = parse_sweep({"sweep": {"x": {"param": "drive"}}})
+    assert (spec.name, spec.max_points, spec.plane, spec.over, spec.group_by, spec.fixed) == (
+        "sweep", 200, "one_below", "top", (), {})
+
+
+def test_a_numeric_group_by_range_takes_five_values_by_default():
+    spec = parse_sweep({"sweep": {"x": {"param": "drive"}, "group_by": [
+        {"param": "length_um", "from": 1000.0, "to": 5000.0}]}})
+    assert spec.group_by[0].count == 5
+
+
+def test_fixed_values_take_their_field_types():
+    spec = parse_sweep({"sweep": {"x": {"param": "drive"},
+                                  "fixed": {"length_um": 5000, "drive": 4, "end_load": False}}})
+    assert spec.fixed == {"length_um": 5000.0, "drive": 4, "end_load": False}
+    assert type(spec.fixed["length_um"]) is float
+
+
+def test_dump_round_trips():
+    spec = parse_sweep(tomllib.loads(EXAMPLE))
+    assert parse_sweep(tomllib.loads(dump_sweep(spec))) == spec
+    recorded = replace(spec, provenance=Provenance(
+        config="/c.toml", version="0.4.0", sweep_id="20261205-120000-x",
+        settings={"pvt": "ab12", "reduce": "cd34"}, x_values=(1000.0, 2000.0),
+        curves=("drive=1, layer=Metal3",), skipped=("drive=16: no such cell",)))
+    assert parse_sweep(tomllib.loads(dump_sweep(recorded))) == recorded
+
+
+@pytest.mark.parametrize("param, text, expected", [
+    ("drive", "4", 4), ("end_load", "false", False), ("length_um", "5e3", 5000.0),
+    ("layer", " Metal3 ", "Metal3"),
+])
+def test_value_from_text(param, text, expected):
+    assert value_from_text(param, text, "k") == expected
+
+
+def test_value_from_text_names_the_key():
+    with pytest.raises(PlanError, match=r"^fixed\.drive"):
+        value_from_text("drive", "four", "fixed.drive")
+
+
+X = {"param": "drive"}
+
+
+@pytest.mark.parametrize("doc, key", [
+    ({"sweep": {}}, r"sweep\.x"),
+    ({"sweep": {"x": {"param": "colour"}}}, r"sweep\.x\.param"),
+    ({"sweep": {"x": X, "group_by": [{"param": "drive", "values": [1]}]}}, r"sweep\.group_by\[0\]\.param"),
+    ({"sweep": {"x": X, "group_by": [{"param": "vth"}, {"param": "vth"}]}}, r"sweep\.group_by\[1\]\.param"),
+    ({"sweep": {"x": X, "group_by": [{"param": p} for p in ("vth", "family", "layer", "end_load")]}},
+     r"sweep\.group_by"),
+    ({"sweep": {"x": {"param": "length_um", "from": 1.0}}}, r"sweep\.x"),
+    ({"sweep": {"x": {"param": "length_um", "values": [1.0], "from": 1.0, "to": 2.0}}}, r"sweep\.x"),
+    ({"sweep": {"x": {"param": "layer", "from": 1.0, "to": 2.0}}}, r"sweep\.x"),
+    ({"sweep": {"x": {"param": "length_um", "from": 1.0, "to": 2.0, "count": 3}}}, r"sweep\.x\.count"),
+    ({"sweep": {"x": X, "group_by": [{"param": "length_um", "from": 1.0, "to": 2.0, "count": 1}]}},
+     r"sweep\.group_by\[0\]\.count"),
+    ({"sweep": {"x": {"param": "drive", "values": ["big"]}}}, r"sweep\.x\.values"),
+    ({"sweep": {"x": X, "max_points": 0}}, r"sweep\.max_points"),
+    ({"sweep": {"x": X, "outputs": ["delay_worst_s", "polarity_fix"]}}, r"sweep\.outputs"),
+    ({"sweep": {"x": X, "fixed": {"colour": "red"}}}, r"sweep\.fixed\.colour"),
+    ({"sweep": {"x": X, "fixed": {"drive": "four"}}}, r"sweep\.fixed\.drive"),
+    ({"sweep": {"x": X, "unknown": 1}}, r"sweep\.unknown"),
+])
+def test_bad_sweep_files_name_the_key(doc, key):
+    with pytest.raises(PlanError, match=key):
+        parse_sweep(doc)
+
+
+def test_load_sweep_names_a_file_that_is_not_toml(tmp_path):
+    bad = tmp_path / "s.toml"
+    bad.write_text("[sweep\n")
+    with pytest.raises(PlanError, match="s.toml"):
+        load_sweep(bad)
+
+
+def test_empty_outputs_are_refused():
+    with pytest.raises(PlanError, match="sweep.outputs.*at least one"):
+        parse_sweep({"sweep": {"x": {"param": "drive", "values": [1, 4]}, "outputs": []}})
+
+
+def test_load_sweep_turns_a_non_utf8_file_into_a_plan_error(tmp_path):
+    bad = tmp_path / "s.toml"
+    bad.write_bytes(b'[sweep]\nname = "\xff\xfe"\n')
+    with pytest.raises(PlanError, match="s.toml"):
+        load_sweep(bad)

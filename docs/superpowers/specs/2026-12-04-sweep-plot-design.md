@@ -5,6 +5,13 @@ and [addendum 1](2026-12-04-long-haul-delay-addendum-1.md). The user decided
 the items marked *(user)*. The items marked *(call)* are the builder's calls,
 stated so they can be corrected.
 
+**Status:** approved by the user on 2026-12-05 ("do the sweep and plot plan
+next, then implement it"), with one ruling that reaches this spec: each cell
+has a single netlist source, the layout extraction, and the only netlist
+setting that varies is the reduction (`lump` the most reduced). There is no
+schematic-vs-LPE choice left to sweep, and no check against silicon. The plan
+is `../plans/2026-12-05-sweep-plot.md`.
+
 ## 1. Intent
 
 The user wants to see how every result moves as one input sweeps across its
@@ -26,8 +33,8 @@ quantized gaps for a future optimizer.
 - **Non-goals for this version:**
   - 3D, surface and contour plots.
   - The optimizer and the RSM itself.
-  - Sweeping config-level settings (netlist source, reduction, `pull_ohms`,
-    swing %). Each sweep runs against one config. See §11 for the extension.
+  - Sweeping config-level settings (reduction, `pull_ohms`, swing %).
+    There is one netlist source per cell, so it is not a setting. Each sweep runs against one config. See §11 for the extension.
 - **Anti-goals:**
   - Running more solves than the budget allows.
   - A plotted point that can't be traced back to its exact inputs.
@@ -257,8 +264,7 @@ columns, the sweep file and the plots all use one vocabulary.
 
 - RSM overlay: dashed predicted curves between the simulated points, with an
   uncertainty band.
-- Config-variant group-by: curves for netlist source or reduction mode, for
-  the schematic-vs-LPE sensitivity study.
+- Config-variant group-by: curves for the reduction mode (none to lump).
 - 3D and contour views.
 
 ## 12. Testing

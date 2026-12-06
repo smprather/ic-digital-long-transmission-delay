@@ -109,6 +109,29 @@ def test_wire_warmed_once_before_any_probe(tmp_tech, route):
     assert "sim" in calls
 
 
+def test_solve_extracts_the_cells_before_the_first_probe(tmp_tech, route):
+    events = []
+    lock = threading.Lock()
+    real = tmp_tech.cell_netlists
+
+    def netlists(cells):
+        with lock:
+            events.append(("netlists", tuple(c.name for c in cells)))
+        return real(cells)
+
+    tmp_tech.cell_netlists = netlists
+    inner = fake({n: 10 for n in range(1, 9)})
+
+    def sim(tech, r, n, cancel=None, end=None, netlists=None):
+        with lock:
+            events.append(("sim", n))
+        return inner(tech, r, n, cancel)
+
+    solve(tmp_tech, route, 0.05, simulate_fn=sim)
+    assert events[0] == ("netlists", ("sg13cmos5l_buf_4",))
+    assert events[1][0] == "sim"
+
+
 def test_non_monotonic_returns_smallest_pass(tmp_tech, route):
     curve = {1: 50, 2: 30, 3: 18, 4: 22, 5: 19, 6: 17, 7: 16, 8: 15}
     r = solve(tmp_tech, route, 0.020, simulate_fn=fake(curve))
@@ -465,3 +488,14 @@ def test_the_restorer_is_billed_at_its_own_area(tmp_tech, inv_route):
     expected = (3 * route_cell.width_um * route_cell.height_um
                 + restorer.width_um * restorer.height_um)
     assert r.cell_area_um2 == pytest.approx(expected, rel=1e-9, abs=0.0)
+
+
+def test_a_sweep_solve_records_its_sweep_id(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    fake_sim = fake({n: 10 for n in range(1, 9)})
+    result = solve(tech, make_route(pdk), 0.5, simulate_fn=fake_sim, sweep_id="s1")
+    assert result.sweep_id == "s1"
+    last = json.loads((tmp_path / "solves.jsonl").read_text().splitlines()[-1])
+    assert last["sweep_id"] == "s1"
+    solve(tech, make_route(pdk), 0.5, simulate_fn=fake_sim)
+    assert json.loads((tmp_path / "solves.jsonl").read_text().splitlines()[-1])["sweep_id"] is None

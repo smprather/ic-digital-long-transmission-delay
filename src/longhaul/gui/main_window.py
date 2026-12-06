@@ -1,7 +1,6 @@
 """The main window: controls on the left, results below, debounced cancellable solves."""
 
 import html
-import math
 import re
 from pathlib import Path
 
@@ -21,11 +20,14 @@ from matplotlib.ticker import MaxNLocator
 from longhaul import outputs
 from longhaul.config import Range
 from longhaul.errors import ConfigError, RouteError, SimulationFailed
+from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.widgets import (
     COL_NAME, COL_TRACK, GRID_COLUMNS, ChoiceSlider, FloatSlider,
 )
 from longhaul.liberty import find_libraries
-from longhaul.model import RouteInputs, default_route, resolve_over, validate_route
+from longhaul.model import (
+    RouteInputs, default_route, resolve_over, tran_bounds_ns, validate_route,
+)
 from longhaul.ngspice import CancelToken
 from longhaul.solve import SolveResult, solve
 from longhaul.tech import Tech
@@ -93,7 +95,8 @@ def _title(tech) -> str:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300) -> None:
+    def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300,
+                 sweep_solve_fn=None) -> None:
         super().__init__()
         self.tech = tech
         self._solve_fn = solve_fn
@@ -106,6 +109,9 @@ class MainWindow(QMainWindow):
         self._result_base = ""
         self._cut_error: str | None = None
         self._stale = False
+        self._paused = False  # a sweep is running: no solves start
+        self._pending = False  # a solve was wanted while paused
+        self._status_before = ("", Qt.TextFormat.PlainText)
         self.setWindowTitle(_title(tech))
 
         cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
@@ -241,7 +247,13 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.copy_button)
         bottom.addWidget(self.status_label, 1)
         column.addLayout(bottom)
-        self.setCentralWidget(central)
+        self.main_tabs = QTabWidget()
+        self.main_tabs.addTab(central, "Solve")
+        self.sweep_tab = SweepTab(tech, self, sweep_solve_fn or solve_fn)
+        self.main_tabs.addTab(self.sweep_tab, "Sweep")
+        self._sweep_opened = False
+        self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
+        self.setCentralWidget(self.main_tabs)
 
         self._refresh_family_buttons()
         self._refresh_drives(start.drive)
@@ -266,6 +278,11 @@ class MainWindow(QMainWindow):
         self._panel_pairs: list[tuple[str, str, str]] = []
         self._building = False
         self._schedule()
+
+    def _on_main_tab_changed(self, index: int) -> None:
+        if index == 1 and not self._sweep_opened:
+            self._sweep_opened = True
+            self.sweep_tab.copy_from_main()
 
     # -- layout helpers -----------------------------------------------------------
 
@@ -346,12 +363,8 @@ class MainWindow(QMainWindow):
         self.drive_slider.setChoices([str(d) for d in drives], keep=str(keep))
 
     def _tran_bounds(self, vth: str, family: str, drive: int) -> tuple[float, float]:
-        cell = self.tech.catalog.get(vth, family, drive)
-        scale = self.tech.th.time_unit_s * 1e9
-        step = self.tech.cfg.max_tran_step_ns
-        low = min(cell.min_slew_rise_in, cell.min_slew_fall_in) * scale
-        high = cell.max_slew * scale
-        return (math.ceil(low / step - 1e-9) * step, math.floor(high / step + 1e-9) * step)
+        return tran_bounds_ns(self.tech.cfg, self.tech.th,
+                              self.tech.catalog.get(vth, family, drive))
 
     def _refresh_tran_bounds(self) -> None:
         self.tran_slider.setBounds(*self._tran_bounds(
@@ -428,7 +441,33 @@ class MainWindow(QMainWindow):
         if self._building:
             return
         self._mark_stale()
+        if self._paused:
+            self._pending = True
+            return
         self._timer.start()
+
+    def pause_auto_solve(self) -> None:
+        """Stop solving while a sweep runs; remember that an edit still wants a solve."""
+        self._paused = True
+        self._status_before = (self.status_label.text(), self.status_label.textFormat())
+        if self._timer.isActive():
+            self._timer.stop()
+            self._pending = True
+        if self._current is not None:
+            self._current.token.cancel()
+            self._current = None
+            self._pending = True
+        self._set_status("sweep running")
+
+    def resume_auto_solve(self) -> None:
+        self._paused = False
+        if self._pending:
+            self._pending = False
+            self._schedule()
+        elif self.status_label.text() == "sweep running":
+            text, fmt = self._status_before
+            self.status_label.setTextFormat(fmt)
+            self.status_label.setText(text)
 
     def _mark_stale(self) -> None:
         """Flag the displayed result, if any, as belonging to an older route."""
@@ -664,6 +703,7 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(payload)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.sweep_tab.shutdown()
         self._timer.stop()
         for worker in list(self._workers):
             worker.token.cancel()

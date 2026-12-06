@@ -17,7 +17,12 @@ from longhaul.errors import ConfigError
 LENGTHS_UM = (100, 200)
 MAGIC_TIMEOUT_S = 60.0  # bounds a hung extraction
 _SUFFIX_TO_FF = {"f": 1.0, "a": 1e-3, "p": 1e3, "": 1e15}
-_CAP_LINE = re.compile(r"^C\d+\s+(\S+)\s+(\S+)\s+([-+0-9.eE]+)([fap]?)\s*$")
+# ext2spice appends "**FLOATING" to the capacitors of a node that has only capacitive
+# connections, which is every node of a wire with no coupling partner.
+_CAP_LINE = re.compile(r"^C\d+\s+(\S+)\s+(\S+)\s+([-+0-9.eE]+)([fap]?)\s*(?:\*\*.*)?$")
+# In the cache key: a parser fix must re-extract what the old parser misread.
+# 2: "**FLOATING" capacitors are counted (version 1 read such a wire as 0 F/um).
+PARSER_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -74,7 +79,7 @@ def _rounded(geom: CapGeometry) -> CapGeometry:
 
 def _cache_key(geom: CapGeometry, magicrc: Path, style: str, magic_id: str) -> str:
     payload = {"geometry": asdict(geom), "style": style, "magic_id": magic_id,
-               "tech": _tech_digest(magicrc)}
+               "tech": _tech_digest(magicrc), "parser": PARSER_VERSION}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -102,8 +107,12 @@ def _script(geom: CapGeometry, length_um: int, style: str) -> str:
 
 
 def _parse_spice(text: str) -> dict[str, float]:
-    """Sum the capacitance in fF from `sig` to each other node."""
+    """Sum the capacitance in fF from `sig` to each other node.
+
+    A wire always has capacitance to something, so a netlist with no capacitor on
+    `sig` is an error (ValueError), never a zero."""
     buckets = {"couple": 0.0, "down": 0.0, "up": 0.0, "sub": 0.0}
+    found = False
     for line in text.splitlines():
         m = _CAP_LINE.match(line.strip())
         if m is None:
@@ -115,9 +124,12 @@ def _parse_spice(text: str) -> dict[str, float]:
             other = a
         else:
             continue
+        found = True
         value = float(number) * _SUFFIX_TO_FF[suffix]
         bucket = {"nl": "couple", "nr": "couple", "gp": "down", "op": "up"}.get(other, "sub")
         buckets[bucket] += value
+    if not found:
+        raise ValueError("no capacitor on sig in the extracted netlist")
     return buckets
 
 
@@ -147,7 +159,11 @@ def _run_magic(geom: CapGeometry, length_um: int, magicrc: Path, style: str) -> 
     if proc.returncode != 0 or not spice.exists():
         raise ConfigError(f"Magic capacitance extraction failed (exit {proc.returncode}); "
                           f"work directory kept at {tmp}, log {log}")
-    buckets = _parse_spice(spice.read_text())
+    try:
+        buckets = _parse_spice(spice.read_text())
+    except ValueError as e:
+        raise ConfigError(f"Magic capacitance extraction: {e}; work directory kept at {tmp}, "
+                          f"log {log}") from None
     shutil.rmtree(tmp)
     return buckets
 

@@ -1,0 +1,312 @@
+"""The sweep file: what to vary, what to hold fixed and what to plot."""
+
+import json
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from longhaul import outputs as outputs_mod
+from longhaul.errors import PlanError
+
+NUMERIC = ("length_um", "width_factor", "spacing_factor", "cap_multiplier",
+           "supply_pin_ohms", "max_tran_ns")
+CATEGORICAL = ("vth", "family", "drive", "layer", "ground_plane", "over_layer",
+               "via_cuts", "end_load")
+PARAMS = NUMERIC + CATEGORICAL
+
+MAX_GROUP_BY = 3
+DEFAULT_MAX_POINTS = 200
+DEFAULT_COUNT = 5
+
+_INT_PARAMS = ("drive", "via_cuts")
+_BOOL_PARAMS = ("end_load",)
+
+
+@dataclass(frozen=True)
+class Axis:
+    param: str
+    values: tuple | None = None
+    start: float | None = None
+    stop: float | None = None
+    count: int | None = None
+
+
+@dataclass(frozen=True)
+class Provenance:
+    config: str
+    version: str
+    sweep_id: str
+    settings: dict[str, str]
+    x_values: tuple
+    curves: tuple[str, ...]
+    skipped: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SweepSpec:
+    name: str
+    max_points: int
+    x: Axis
+    group_by: tuple[Axis, ...]
+    plane: str
+    over: str
+    outputs: tuple[str, ...]
+    fixed: dict[str, Any]
+    provenance: Provenance | None = None
+
+
+def _kind(param: str) -> str:
+    if param in _INT_PARAMS:
+        return "an integer"
+    if param in _BOOL_PARAMS:
+        return "true or false"
+    if param in NUMERIC:
+        return "a number"
+    return "text"
+
+
+def _coerce(param: str, value: Any, key: str) -> Any:
+    """A TOML value as the field type of `param`."""
+    if param in _BOOL_PARAMS:
+        ok = isinstance(value, bool)
+    elif param in _INT_PARAMS:
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif param in NUMERIC:
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        if ok:
+            value = float(value)
+    else:
+        ok = isinstance(value, str)
+    if not ok:
+        raise PlanError(f"{key}: {param} must be {_kind(param)}, not {value!r}")
+    return value
+
+
+def value_from_text(param: str, text: str, key: str) -> Any:
+    """GUI text as a typed value for `param`."""
+    if param not in PARAMS:
+        raise PlanError(f"{key}: unknown parameter {param!r}")
+    text = text.strip()
+    try:
+        if param in _BOOL_PARAMS:
+            if text.lower() not in ("true", "false"):
+                raise ValueError(text)
+            return text.lower() == "true"
+        if param in _INT_PARAMS:
+            return int(text)
+        if param in NUMERIC:
+            return float(text)
+    except ValueError:
+        raise PlanError(f"{key}: {text!r} is not {_kind(param)}") from None
+    return text
+
+
+def _table(value: Any, key: str, allowed: tuple[str, ...]) -> dict:
+    if not isinstance(value, dict):
+        raise PlanError(f"{key}: must be a table")
+    for name in value:
+        if name not in allowed:
+            raise PlanError(f"{key}.{name}: unknown key")
+    return value
+
+
+def _number(value: Any, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise PlanError(f"{key}: must be a number, not {value!r}")
+    return float(value)
+
+
+def _parse_axis(raw: Any, key: str, *, default_count: bool) -> Axis:
+    raw = _table(raw, key, ("param", "values", "from", "to", "count"))
+    param = raw.get("param")
+    if param not in PARAMS:
+        raise PlanError(f"{key}.param: {param!r} is not one of {', '.join(PARAMS)}")
+    has_range = "from" in raw or "to" in raw
+    if "values" in raw and (has_range or "count" in raw):
+        raise PlanError(f"{key}: give either values or from/to, not both")
+    if has_range:
+        if param not in NUMERIC:
+            raise PlanError(f"{key}: {param} takes values, not a from/to range")
+        if "from" not in raw or "to" not in raw:
+            raise PlanError(f"{key}: a range needs both from and to")
+    if "count" in raw and not has_range:
+        raise PlanError(f"{key}.count: count needs a from/to range")
+    if "values" in raw:
+        vals = raw["values"]
+        if not isinstance(vals, list) or not vals:
+            raise PlanError(f"{key}.values: must be a non-empty list")
+        return Axis(param, values=tuple(
+            _coerce(param, v, f"{key}.values") for v in vals))
+    if not has_range:
+        return Axis(param)
+    start = _number(raw["from"], f"{key}.from")
+    stop = _number(raw["to"], f"{key}.to")
+    count = None
+    if "count" in raw:
+        if not default_count:
+            raise PlanError(f"{key}.count: the x axis takes no count")
+        count = raw["count"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 2:
+            raise PlanError(f"{key}.count: must be an integer of at least 2")
+    elif default_count:
+        count = DEFAULT_COUNT
+    return Axis(param, start=start, stop=stop, count=count)
+
+
+def _parse_provenance(raw: Any) -> Provenance:
+    raw = _table(raw, "provenance", ("config", "version", "sweep_id", "settings",
+                                     "x_values", "curves", "skipped"))
+    for k in ("config", "version", "sweep_id"):
+        if not isinstance(raw.get(k), str):
+            raise PlanError(f"provenance.{k}: must be text")
+    settings = raw.get("settings", {})
+    if not isinstance(settings, dict) or not all(
+            isinstance(v, str) for v in settings.values()):
+        raise PlanError("provenance.settings: must be a table of text")
+    lists = {}
+    for k in ("x_values", "curves", "skipped"):
+        v = raw.get(k, [])
+        if not isinstance(v, list):
+            raise PlanError(f"provenance.{k}: must be a list")
+        lists[k] = tuple(v)
+    return Provenance(raw["config"], raw["version"], raw["sweep_id"],
+                      dict(settings), lists["x_values"], lists["curves"],
+                      lists["skipped"])
+
+
+def parse_sweep(doc: dict) -> SweepSpec:
+    doc = _table(doc, "<file>", ("sweep", "provenance"))
+    if "sweep" not in doc:
+        raise PlanError("sweep: the file needs a [sweep] table")
+    sw = _table(doc["sweep"], "sweep",
+                ("name", "max_points", "x", "group_by", "plane", "over",
+                 "outputs", "fixed"))
+    if "x" not in sw:
+        raise PlanError("sweep.x: the x axis is required")
+    x = _parse_axis(sw["x"], "sweep.x", default_count=False)
+
+    raw_groups = sw.get("group_by", [])
+    if not isinstance(raw_groups, list):
+        raise PlanError("sweep.group_by: must be a list of axes")
+    if len(raw_groups) > MAX_GROUP_BY:
+        raise PlanError(f"sweep.group_by: at most {MAX_GROUP_BY} parameters, "
+                        f"got {len(raw_groups)}")
+    groups = []
+    seen = {x.param}
+    for i, g in enumerate(raw_groups):
+        axis = _parse_axis(g, f"sweep.group_by[{i}]", default_count=True)
+        if axis.param in seen:
+            raise PlanError(f"sweep.group_by[{i}].param: {axis.param} is already "
+                            "the x axis or grouped")
+        seen.add(axis.param)
+        groups.append(axis)
+
+    name = sw.get("name", "sweep")
+    if not isinstance(name, str):
+        raise PlanError("sweep.name: must be text")
+    max_points = sw.get("max_points", DEFAULT_MAX_POINTS)
+    if isinstance(max_points, bool) or not isinstance(max_points, int) or max_points < 1:
+        raise PlanError("sweep.max_points: must be a positive integer")
+    plane = sw.get("plane", "one_below")
+    over = sw.get("over", "top")
+    for k, v in (("plane", plane), ("over", over)):
+        if not isinstance(v, str):
+            raise PlanError(f"sweep.{k}: must be text")
+
+    plottable = outputs_mod.plottable_names()
+    outs = sw.get("outputs", "all")
+    if outs == "all":
+        outs = plottable
+    elif isinstance(outs, list) and all(isinstance(o, str) for o in outs):
+        bad = [o for o in outs if o not in plottable]
+        if bad:
+            raise PlanError(f"sweep.outputs: not plottable: {', '.join(bad)}")
+        if not outs:
+            raise PlanError("sweep.outputs: list at least one output, or use \"all\"")
+        outs = tuple(outs)
+    else:
+        raise PlanError('sweep.outputs: must be "all" or a list of output names')
+
+    raw_fixed = sw.get("fixed", {})
+    if not isinstance(raw_fixed, dict):
+        raise PlanError("sweep.fixed: must be a table")
+    fixed = {}
+    for k, v in raw_fixed.items():
+        if k not in PARAMS:
+            raise PlanError(f"sweep.fixed.{k}: not one of {', '.join(PARAMS)}")
+        fixed[k] = _coerce(k, v, f"sweep.fixed.{k}")
+
+    prov = _parse_provenance(doc["provenance"]) if "provenance" in doc else None
+    return SweepSpec(name, max_points, x, tuple(groups), plane, over,
+                     tuple(outs), fixed, prov)
+
+
+def load_sweep(path: Path) -> SweepSpec:
+    path = Path(path)
+    try:
+        doc = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as exc:
+        raise PlanError(f"{path}: not valid TOML: {exc}") from None
+    except OSError as exc:
+        raise PlanError(f"{path}: cannot be read: {exc}") from None
+    except ValueError as exc:  # not UTF-8 text
+        raise PlanError(f"{path}: cannot be decoded: {exc}") from None
+    return parse_sweep(doc)
+
+
+def _scalar(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, str):
+        return json.dumps(v)
+    return repr(v)
+
+
+def _array(vs) -> str:
+    return "[" + ", ".join(_scalar(v) for v in vs) + "]"
+
+
+def _axis(a: Axis) -> str:
+    parts = [f"param = {_scalar(a.param)}"]
+    if a.values is not None:
+        parts.append(f"values = {_array(a.values)}")
+    if a.start is not None:
+        parts.append(f"from = {_scalar(a.start)}")
+    if a.stop is not None:
+        parts.append(f"to = {_scalar(a.stop)}")
+    if a.count is not None:
+        parts.append(f"count = {_scalar(a.count)}")
+    return "{ " + ", ".join(parts) + " }"
+
+
+def dump_sweep(spec: SweepSpec) -> str:
+    lines = ["[sweep]",
+             f"name = {_scalar(spec.name)}",
+             f"max_points = {_scalar(spec.max_points)}",
+             f"x = {_axis(spec.x)}"]
+    if spec.group_by:
+        lines.append("group_by = [")
+        lines += [f"  {_axis(a)}," for a in spec.group_by]
+        lines.append("]")
+    else:
+        lines.append("group_by = []")
+    lines += [f"plane = {_scalar(spec.plane)}",
+              f"over = {_scalar(spec.over)}",
+              f"outputs = {_array(spec.outputs)}",
+              "",
+              "[sweep.fixed]"]
+    lines += [f"{k} = {_scalar(v)}" for k, v in spec.fixed.items()]
+    p = spec.provenance
+    if p is not None:
+        lines += ["", "[provenance]",
+                  f"config = {_scalar(p.config)}",
+                  f"version = {_scalar(p.version)}",
+                  f"sweep_id = {_scalar(p.sweep_id)}",
+                  f"x_values = {_array(p.x_values)}",
+                  f"curves = {_array(p.curves)}",
+                  f"skipped = {_array(p.skipped)}",
+                  "",
+                  "[provenance.settings]"]
+        lines += [f"{json.dumps(k)} = {_scalar(v)}" for k, v in p.settings.items()]
+    return "\n".join(lines) + "\n"

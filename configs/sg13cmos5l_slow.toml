@@ -43,6 +43,9 @@ default_drive = 4
 # length entry starts at this value.
 default_length_um = 5000.0
 
+# Sweeps snap route lengths to multiples of this (um)
+length_step_um = 100.0
+
 # Longest pi segment in the wire model. Each wire run between cells is split
 # into the fewest equal pieces that keep every piece at or below this length.
 max_pi_segment_um = 50.0
@@ -232,11 +235,9 @@ files = [
 [spice]
 simulator = "ngspice"
 
-# Which cell netlists the decks include: the schematic library below, or
-# per-cell LPE netlists extracted at runtime and cached.
-netlist_source = "schematic"
-
-# Transistor netlists. Every selectable cell needs a .subckt here.
+# Transistor netlists: the catalog's cells and their `.subckt` port order; decks
+# include the extracted netlists, never these. Every selectable cell needs a
+# .subckt here.
 netlists = [
   "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/spice/sg13cmos5l_stdcell.spice",
 ]
@@ -249,8 +250,7 @@ osdi = [
 
 # The PDK ships no LPE netlists, so longhaul makes them at runtime with Magic
 # from this GDS, using [rc] magicrc, and caches one per cell. The .subckt
-# ports are reordered to the schematic order. Only read when
-# netlist_source = "lpe".
+# ports are reordered to the schematic order.
 [spice.lpe]
 gds = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/gds/sg13cmos5l_stdcell.gds"
 

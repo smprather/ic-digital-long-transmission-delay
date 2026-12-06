@@ -143,3 +143,11 @@ def test_a_zero_delay_gives_no_velocity_rather_than_raising(result):
     values = outputs.values(replace(result, probe=probe))
     assert values["velocity_m_per_s"] is None
     assert values["delay_per_um_s"] == 0.0
+
+
+@pytest.mark.parametrize("value, unit, expected", [
+    (7.31e-9, "s", (1e9, "ns")), (999.6e-12, "s", (1e9, "ns")),
+    (3e-12, "W/GHz", (1e12, "pW/GHz")), (5.0, "x", (1.0, "x")), (0.0, "J", (1.0, "J")),
+])
+def test_si_prefix(value, unit, expected):
+    assert outputs.si_prefix(value, unit) == expected

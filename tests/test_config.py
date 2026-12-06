@@ -1,4 +1,5 @@
 import re
+import tomllib
 
 import pytest
 
@@ -13,6 +14,7 @@ def test_loads_reference_config():
     cfg = load_config(CONFIG)
     assert cfg.default_length_um == 5000.0
     assert cfg.max_pi_segment_um == 50.0
+    assert cfg.length_step_um == 100.0
     assert cfg.via_cut_choices == (1, 2) and cfg.via_cuts_default == 1
     assert cfg.cap_multiplier == Range(1.1, 1.0, 2.0, 0.05)
     assert cfg.width_factor.step == 0.5 and cfg.spacing_factor.step == 0.5
@@ -31,7 +33,6 @@ def test_reference_config_addendum_values():
     cfg = load_config(CONFIG)
     assert (cfg.polarity_policy, cfg.restore_family, cfg.restore_drive, cfg.restore_fanout) == (
         "auto", "inv", 2, 3)
-    assert cfg.netlist_source == "schematic"
     assert cfg.lpe_gds.name == "sg13cmos5l_stdcell.gds" and cfg.lpe_gds.is_absolute()
     assert (cfg.reduce_algorithm, cfg.reduce_tau, cfg.reduce_max_fill) == ("lump", 1e-14, 6)
     assert cfg.reduce_r_threshold == 0.0 and cfg.reduce_short_body_to_rail is True
@@ -60,7 +61,6 @@ def test_bad_tran_step(value, tmp_path):
     ("polarity.policy", "sometimes"),
     ("polarity.restore_fanout", 0),
     ("polarity.restore_drive", 0),
-    ("spice.netlist_source", "cdl"),
     ("spice.lpe.reduce.algorithm", "gp"),
     ("spice.lpe.reduce.tau", 0.0),
     ("spice.lpe.reduce.max_fill", -1),
@@ -84,10 +84,20 @@ def test_old_tran_step_key_is_gone(tmp_path):
         load_config(bad)
 
 
-def test_version_is_0_3_1():
-    # 0.3.1: a restorer probe now carries the restorer's own output transition,
-    # so the version (part of every probe key) moves and older probes miss.
-    assert longhaul.__version__ == "0.3.1"
+def test_netlist_source_key_was_removed(tmp_path):
+    text = CONFIG.read_text().replace("[spice]\n", '[spice]\nnetlist_source = "schematic"\n', 1)
+    bad = tmp_path / "bad.toml"
+    bad.write_text(text)
+    with pytest.raises(ConfigError, match=r"spice\.netlist_source was removed in 0\.4\.0"):
+        load_config(bad)
+
+
+def test_version_is_0_5_0():
+    # 0.5.0: every probe carries per-stage delays, so the version (part of every probe
+    # key) moves and probes simulated on the schematic library miss.
+    assert longhaul.__version__ == "0.5.0"
+    pyproject = tomllib.loads((CONFIG.parents[1] / "pyproject.toml").read_text())
+    assert pyproject["project"]["version"] == longhaul.__version__
 
 
 def test_missing_key_names_it(tmp_path):
@@ -135,6 +145,7 @@ def test_missing_max_tran_step_raises(tmp_path):
 @pytest.mark.parametrize("line,value,key", [
     ("max_stages = 64", "0", r"solve\.max_stages"),
     ("max_pi_segment_um = 50.0", "0.0", r"path\.max_pi_segment_um"),
+    ("length_step_um = 100.0", "0.0", r"path\.length_step_um"),
     ("max_pi_segment_um = 50.0", "-5.0", r"path\.max_pi_segment_um"),
     ("max_pi_segment_um = 50.0", "nan", r"path\.max_pi_segment_um"),
     ("max_pi_segment_um = 50.0", "inf", r"path\.max_pi_segment_um"),

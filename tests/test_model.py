@@ -7,7 +7,7 @@ from longhaul.errors import RouteError
 from longhaul.magic_cap import CapPerUm
 from longhaul.model import (
     RouteInputs, WireModel, default_route, end_spec, resolve_over, route_facts,
-    validate_route, wire_model,
+    tran_bounds_ns, validate_route, wire_model,
 )
 
 
@@ -164,3 +164,8 @@ def test_validate_route_checks_end_load_cell(pdk):
 def test_validate_route_rejects_non_finite(pdk, field, value):
     with pytest.raises(RouteError, match=rf"^{field}: "):
         validate_route(pdk.cfg, pdk.catalog, pdk.stack, route(pdk, **{field: value}))
+
+
+def test_tran_bounds_of_buf_4(pdk):
+    cell = pdk.catalog.get("std", "buf", 4)
+    assert tran_bounds_ns(pdk.cfg, pdk.th, cell) == (0.05, 2.5)

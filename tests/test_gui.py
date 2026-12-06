@@ -3,7 +3,6 @@
 import dataclasses
 import math
 import threading
-from pathlib import Path
 from types import SimpleNamespace
 
 import json
@@ -13,34 +12,20 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QLineEdit
 
+from helpers import canned, fake_solve, keep_alive
 from longhaul.config import Range
 from longhaul.errors import ConfigError
+from longhaul.grid import value_at
 from longhaul.gui.main_window import MainWindow
 from longhaul.gui.widgets import MIN_DRAWN_TICK_PX, ChoiceSlider, FloatSlider, label_stride
-from longhaul.probe import ProbeResult
-from longhaul.solve import SolveResult, solve
+from longhaul.model import tran_bounds_ns
+from longhaul.solve import solve
 
 
 @pytest.fixture
 def gui_tech(pdk):
     return SimpleNamespace(cfg=pdk.cfg, catalog=pdk.catalog, stack=pdk.stack, pvt=pdk.pvt,
                            th=pdk.th)
-
-
-def canned(route, max_tran_ns, status="met"):
-    probe = ProbeResult(
-        key="k", n_stages=3, stage_length_um=route.length_um / 3, delay_rise_s=1.2e-9,
-        delay_fall_s=1.3e-9, tran_rise_s=(0.3e-9, 0.4e-9, 0.35e-9),
-        tran_fall_s=(0.25e-9, 0.45e-9, 0.3e-9), run_dir=Path("."), seconds=0.1,
-        ngspice_runs=2, cached=False)
-    met = status == "met"
-    return SolveResult(
-        route=route, max_tran_s=max_tran_ns * 1e-9, status=status,
-        n_stages=3 if met else None, probe=probe if met else None,
-        best_n=None if met else 8, best_worst_tran_s=None if met else 0.9e-9,
-        probe_keys=("k",), simulated=1, cached=0, ngspice_runs=2, seconds=0.1,
-        cell_count=3 if met else None, cell_area_um2=10.0 if met else None,
-        error="boom" if status == "failed" else None)
 
 
 def make_fake(calls=None, status="met"):
@@ -53,13 +38,9 @@ def make_fake(calls=None, status="met"):
     return fake
 
 
-def fake_solve(tech, route, max_tran_ns, cancel=None, progress=None):
-    return canned(route, max_tran_ns)
-
-
 def window(qtbot, tech, solve_fn=fake_solve, debounce_ms=0):
     w = MainWindow(tech, solve_fn=solve_fn, debounce_ms=debounce_ms)
-    qtbot.addWidget(w)
+    qtbot.addWidget(keep_alive(w))
     return w
 
 
@@ -474,7 +455,7 @@ def test_cancelled_worker_does_not_update_result(qtbot, gui_tech):
 @pytest.mark.slow
 def test_real_solve_in_gui(qtbot, tech):
     w = MainWindow(tech, debounce_ms=0)
-    qtbot.addWidget(w)
+    qtbot.addWidget(keep_alive(w))
     qtbot.waitUntil(lambda: w.last_result is not None and w.last_result.status == "met",
                     timeout=30000)
     assert int(w.panel_values()["Stages"]) >= 1
@@ -680,6 +661,9 @@ def test_the_legend_is_clear_of_the_bars_and_the_label_inside(qtbot, gui_tech, t
     qtbot.waitExposed(w)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     w.tabs.setCurrentIndex(1)
+    # The layout is applied at draw time: measure what a draw at this size renders,
+    # not whatever an earlier draw (before the resize took effect) left behind.
+    w.figure.canvas.draw()
     ax = w.figure.axes[0]
     legend = ax.get_legend().get_window_extent()
     last_bar = max((p.get_window_extent() for p in ax.patches), key=lambda b: b.y1)
@@ -748,3 +732,18 @@ def test_a_stale_result_is_marked_in_the_results_and_waveform_tabs(qtbot, gui_te
     assert not w.panel.isEnabled()  # the values grey out
     traces = [ln for ln in w.wave_axes.lines if ln.get_label().endswith("end of line")]
     assert len(traces) == 2 and all(ln.get_alpha() == 0.4 for ln in traces)
+
+
+def test_slider_values_are_the_sweep_grid(qtbot):
+    s = FloatSlider("Cap", "", Range(1.1, 1.0, 2.0, 0.05))
+    qtbot.addWidget(s)
+    for k in range(21):
+        s.setValue(value_at(1.0, 0.05, k))
+        assert s.value() == value_at(1.0, 0.05, k)
+
+
+def test_tran_bounds_match_the_model(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    cell = gui_tech.catalog.get("std", "buf", 4)
+    assert (w.tran_slider.minimum(), w.tran_slider.maximum()) == tran_bounds_ns(
+        gui_tech.cfg, gui_tech.th, cell)

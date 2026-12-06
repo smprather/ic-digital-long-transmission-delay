@@ -12,13 +12,17 @@ from longhaul import probe
 from longhaul.cache import probe_key, run_settings
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.model import default_route, end_spec
-from longhaul.ngspice import CancelToken, RunOutput
+from longhaul.ngspice import CancelToken, RunOutput, parse_measurements
 from longhaul.probe import ProbeResult, simulate
 
 
 def _values(deck):
     base = 1e-9 if deck.edge == "rise" else 2e-9
     vals = {"delay": base}
+    # Per-stage delays: 1e-10 * (1, 2, 3, ...) on the rise deck, 4e-10 * ... offsets on fall.
+    first = 1e-10 if deck.edge == "rise" else 4e-10
+    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
+        vals[name] = first + (k - 1) * 1e-10
     # Every transition the deck measures, including tr_{N+1} at a restorer.
     for k, name in enumerate((n for n in deck.names if n.startswith("tr_")), start=1):
         vals[name] = base * k * deck.derate
@@ -80,7 +84,7 @@ def test_a_0_2_0_probe_on_disk_is_a_miss_not_a_crash(tmp_path):
 @pytest.mark.parametrize("name", [
     "end_kind", "end_cell", "end_fanout", "energy_rise_j", "energy_fall_j",
     "i_init_rise_a", "i_init_fall_a", "t_settle_rise_s", "t_settle_fall_s",
-    "tran_step_ps",
+    "tran_step_ps", "stage_delay_rise_s", "stage_delay_fall_s",
 ])
 def test_from_json_requires_every_new_field(name):
     # A record written by an older version must be a miss, never a crash-free
@@ -119,6 +123,38 @@ def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
     assert again.cached and again.delay_rise_s == p.delay_rise_s
     assert again.tran_fall_s == p.tran_fall_s
     assert len((tmp_path / "probes.jsonl").read_text().splitlines()) == 1
+
+
+def test_the_probe_carries_its_stage_delays(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    p = simulate(tech, route(pdk, length_um=2000.0), 3)
+    assert p.stage_delay_rise_s == (1e-10, 2e-10, 3e-10)
+    assert p.stage_delay_fall_s == (4e-10, 5e-10, 6e-10)
+    rec = json.loads((p.run_dir / "result.json").read_text())
+    assert rec["stage_delay_rise_s"] == [1e-10, 2e-10, 3e-10]
+    line = json.loads((tmp_path / "probes.jsonl").read_text().splitlines()[0])
+    assert line["stage_delay_fall_s"] == [4e-10, 5e-10, 6e-10]
+    monkeypatch.setattr(probe, "run_with_retry", lambda *a, **k: pytest.fail("ran"))
+    again = simulate(tech, route(pdk, length_um=2000.0), 3)
+    assert again.cached and again.stage_delay_rise_s == (1e-10, 2e-10, 3e-10)
+    assert again.stage_delay_fall_s == (4e-10, 5e-10, 6e-10)
+
+
+def test_a_missing_stage_delay_fails_the_probe(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    base = good_runner()
+
+    def runner(make_deck, workdir, cancel, retries=3):
+        deck, out = base(make_deck, workdir, cancel, retries)
+        stdout = "\n".join(f"{k} = {v:e}" for k, v in out.values.items() if k != "d_2")
+        parse_measurements(stdout, deck.names)  # raises MeasurementMissing for d_2
+        return deck, out
+
+    monkeypatch.setattr(probe, "run_with_retry", runner)
+    with pytest.raises(SimulationFailed, match="d_2"):
+        simulate(tech, route(pdk), 3)
+    assert not (tmp_path / "probes.jsonl").exists()
 
 
 def test_failed_probe_not_published(pdk, tmp_path, monkeypatch):
@@ -386,3 +422,20 @@ def test_the_restorer_output_transition_reaches_the_probe(pdk, tmp_path, monkeyp
     p = simulate(tech, r, 3, end=end_spec(pdk.cfg, pdk.catalog, r, "restorer"))
     assert len(p.tran_rise_s) == len(p.tran_fall_s) == 4
     assert p.worst_tran_s() == pytest.approx(50e-9, rel=1e-9, abs=0.0)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("family, n, restorer", [("buf", 3, False), ("inv", 3, False),
+                                                   ("inv", 3, True)])
+def test_stage_delays_sum_to_the_route_delay(tech, family, n, restorer):
+    route = replace(default_route(tech.cfg, tech.catalog, tech.stack), family=family,
+                    length_um=3000.0)
+    end = end_spec(tech.cfg, tech.catalog, route, "restorer") if restorer else None
+    p = simulate(tech, route, n, end=end)
+    for delays, total in ((p.stage_delay_rise_s, p.delay_rise_s),
+                          (p.stage_delay_fall_s, p.delay_fall_s)):
+        assert len(delays) == n + (1 if restorer else 0)
+        assert all(d > 0 for d in delays)
+        # ngspice prints each measurement to 6 significant digits, so the sum of M
+        # rounded values differs from the rounded total by a few 1e-6 relative.
+        assert sum(delays) == pytest.approx(total, rel=1e-5, abs=0.0)
