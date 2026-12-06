@@ -42,7 +42,13 @@ from longhaul.sweep import (
     run_sweep,
 )
 from longhaul.sweep_io import PointsCsv, new_sweep_dir, write_sweep_toml
-from longhaul.sweep_plot import SURFACE, draw, legend_handles, write_html, write_pngs
+from longhaul.sweep_plot import (
+    draw,
+    legend_handles,
+    qt_style,
+    write_html,
+    write_pngs,
+)
 from longhaul.sweep_spec import (
     DEFAULT_COUNT,
     DEFAULT_MAX_POINTS,
@@ -529,9 +535,6 @@ class SweepTab(QWidget):
     def running(self) -> bool:
         return self._worker is not None
 
-    def _dark(self) -> bool:
-        return self.palette().window().color().lightness() < 128
-
     def run(self) -> None:
         if self.running:
             return
@@ -648,14 +651,13 @@ class SweepTab(QWidget):
             self.enlarge(name)
 
     def _paint(self, fig: Figure, name: str, legend: bool) -> None:
-        dark = self._dark()
+        style = qt_style(self.palette())
         fig.clear()
-        fig.set_facecolor(SURFACE[dark])
-        draw(fig.add_subplot(), self._run_plan, self.points, name, dark)
+        draw(fig.add_subplot(), self._run_plan, self.points, name, style=style)
         if legend:
-            handles, labels = legend_handles(self._run_plan, self.points, dark)
+            handles, labels = legend_handles(self._run_plan, self.points, style=style)
             fig.legend(handles, labels, loc="outside right upper", frameon=False,
-                       labelcolor="#9c9c9c" if dark else "#666666")
+                       labelcolor=style.ink)
         fig.set_layout_engine("constrained")
 
     def _redraw(self) -> None:
@@ -665,13 +667,13 @@ class SweepTab(QWidget):
         for name, canvas in self.plot_canvases.items():
             self._paint(canvas.figure, name, legend=False)
             canvas.draw_idle()
-        dark = self._dark()
+        style = qt_style(self.palette())
         fig = self.legend_figure
         fig.clear()
-        fig.set_facecolor(SURFACE[dark])
-        handles, labels = legend_handles(plan, self.points, dark)
+        fig.set_facecolor(style.figure)
+        handles, labels = legend_handles(plan, self.points, style=style)
         fig.legend(handles, labels, loc="center", ncols=max(1, min(len(labels), 4)),
-                   frameon=False, labelcolor="#9c9c9c" if dark else "#666666")
+                   frameon=False, labelcolor=style.ink)
         self.legend_canvas.draw_idle()
         for _dialog, dfig, name in self._dialogs:
             self._paint(dfig, name, legend=True)

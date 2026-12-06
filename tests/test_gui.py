@@ -719,8 +719,27 @@ def test_ticks_align_with_handle_centres(qtbot):
 # --- Task 13: the results panel, chart tabs and Copy results ------------------
 
 
-def canned_with(tmp_path, *, warn=None, wave=True, facts=True):
-    """A canned result whose probe points at `tmp_path`, optionally with waveforms."""
+def _arrival(tech, route, n_stages, edge, end_kind="end_load"):
+    """The edge that reaches node B for the deck driven by `edge`, as the deck derives it."""
+    from longhaul.deck import stage_edges
+
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
+    arrivals = list(stage_edges(cell, n_stages, edge))
+    if end_kind == "restorer":
+        arrivals.append("fall" if arrivals[-1] == "rise" else "rise")
+    return arrivals[-1]
+
+
+def _lines(ax, gid):
+    return [line for line in ax.lines if line.get_gid() == gid]
+
+
+def canned_with(tmp_path, *, warn=None, wave=True, facts=True, flat_input=False):
+    """A canned result whose probe points at `tmp_path`, optionally with waveforms.
+
+    Each deck ramps node A between 0.1 and 0.13 ns and node B across its own arrival
+    edge, so that B crosses the midpoint at the input crossing plus the canned delay.
+    `flat_input` leaves A at its starting level, so it never crosses its threshold."""
     from longhaul.model import RouteFacts
 
     def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
@@ -728,9 +747,18 @@ def canned_with(tmp_path, *, warn=None, wave=True, facts=True):
         wave_dir = tmp_path if wave else tmp_path / "missing"
         wave_dir.mkdir(parents=True, exist_ok=True)
         if wave:
+            vdd = 1.08
             for edge in ("rise", "fall"):
-                rows = ["time v(in) v(x)"] + [f"{i * 1e-10:.6e} 0.0 {i * 0.01:.6e}"
-                                             for i in range(20)]
+                delay_ns = (result.probe.delay_rise_s if edge == "rise"
+                            else result.probe.delay_fall_s) * 1e9
+                arrival = _arrival(tech, route, result.probe.n_stages, edge)
+                in_lo, in_hi = (0.0, vdd) if edge == "rise" else (vdd, 0.0)
+                lo, hi = (0.0, vdd) if arrival == "rise" else (vdd, 0.0)
+                a = [in_lo] * 4 if flat_input else [in_lo, in_lo, in_hi, in_hi]
+                start = 0.115 + delay_ns - 0.1  # ns: B crosses VDD/2 at 0.115 + delay
+                rows = ["time v(in) v(x)", f"0 {a[0]} {lo}", f"1e-10 {a[1]} {lo}",
+                        f"1.3e-10 {a[2]} {lo}", f"{start * 1e-9:.6e} {a[3]} {lo}",
+                        f"{(start + 0.2) * 1e-9:.6e} {a[3]} {hi}", f"4e-09 {a[3]} {hi}"]
                 (wave_dir / f"{edge}_wave.dat").write_text("\n".join(rows) + "\n")
         probe = dataclasses.replace(
             result.probe, run_dir=wave_dir, end_kind="end_load",
@@ -776,10 +804,15 @@ def test_a_missing_energy_value_is_an_em_dash(qtbot, gui_tech, tmp_path):
 def test_the_waveform_tab_plots_both_edges(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert len(w.wave_axes.lines) >= 2
-    assert w.wave_axes.get_xlabel() == "time (ns)"
+    ax = w.wave_axes
+    assert len(ax.lines) >= 2
+    assert ax.get_xlabel() == "time (ns)" and ax.get_ylabel() == "voltage (V)"
+    # Node A and node B are told apart by line style as well as by colour.
+    assert _lines(ax, "trace:rise:A")[0].get_linestyle() == "--"
+    assert _lines(ax, "trace:rise:B")[0].get_linestyle() == "-"
+    assert _lines(ax, "trace:fall:B")[0].get_color() != _lines(ax, "trace:rise:B")[0].get_color()
     # Each delay is marked with a line and annotated with its value.
-    labels = [t.get_text() for t in w.wave_axes.texts]
+    labels = [t.get_text() for t in ax.texts]
     assert any(t.startswith("rise delay") for t in labels)
     assert any(t.startswith("fall delay") for t in labels)
 
@@ -787,7 +820,12 @@ def test_the_waveform_tab_plots_both_edges(qtbot, gui_tech, tmp_path):
 def test_a_missing_waveform_does_not_raise(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, wave=False))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert "no waveform recorded" in w.wave_axes.texts[0].get_text()
+    ax = w.wave_axes
+    assert "no waveform recorded" in ax.texts[0].get_text()
+    # Missing samples are reported, never turned into a crossing at t = 0.
+    assert ax.get_xlabel() == "time (ns)" and ax.get_ylabel() == "voltage (V)"
+    assert not [line for line in ax.lines
+                if (line.get_gid() or "").startswith(("crossing", "bracket", "point"))]
 
 
 def test_the_legend_is_clear_of_the_bars_and_the_label_inside(qtbot, gui_tech, tmp_path):
@@ -845,14 +883,167 @@ def test_the_delay_markers_sit_at_the_input_crossing_plus_the_delay(qtbot, gui_t
     w = window(qtbot, gui_tech, solve_fn=solve_fn)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     th = gui_tech.th
-    expected = sorted([0.1 + 0.03 * th.input_rise / 100 + 1.2,          # canned rise delay 1.2 ns
-                       0.1 + 0.03 * (1 - th.input_fall / 100) + 1.3])   # canned fall delay 1.3 ns
-    markers = sorted(line.get_xdata()[0] for line in w.wave_axes.lines
-                     if list(line.get_ydata()) == [0, 1])
-    assert markers == pytest.approx(expected, rel=1e-9)
-    labels = [t.get_text() for t in w.wave_axes.texts]
+    ax = w.wave_axes
+    # (input crossing, arrival crossing): the canned delays are 1.2 ns and 1.3 ns.
+    expected = {"rise": (0.1 + 0.03 * th.input_rise / 100,
+                         0.1 + 0.03 * th.input_rise / 100 + 1.2),
+                "fall": (0.1 + 0.03 * (1 - th.input_fall / 100),
+                         0.1 + 0.03 * (1 - th.input_fall / 100) + 1.3)}
+    for edge, (t_in, t_out) in expected.items():
+        assert _lines(ax, f"crossing:{edge}:A")[0].get_xdata()[0] == pytest.approx(t_in)
+        assert _lines(ax, f"crossing:{edge}:B")[0].get_xdata()[0] == pytest.approx(t_out)
+        # The bracket spans exactly the delay, from the input crossing to the arrival.
+        bracket = _lines(ax, f"bracket:{edge}")[0]
+        assert bracket.get_xdata()[0] == pytest.approx(t_in)
+        assert bracket.get_xdata()[-1] == pytest.approx(t_out)
+    assert sorted(_lines(ax, f"crossing:{edge}:B")[0].get_xdata()[0]
+                  for edge in expected) == pytest.approx(
+        sorted(t_out for _t_in, t_out in expected.values()), rel=1e-9)
+    # The arrival sits on node B at the level its own edge is read at.
+    assert _lines(ax, "point:rise:B")[0].get_ydata()[0] == pytest.approx(vdd / 2)
+    assert _lines(ax, "point:rise:A")[0].get_ydata()[0] == pytest.approx(vdd / 2)
+    labels = [t.get_text() for t in ax.texts]
     assert "rise delay 1.20 ns" in labels
     assert "fall delay 1.30 ns" in labels
+    # Each crossing is tagged with the node and the edge that reaches it.
+    assert "A rises" in labels and "B rises" in labels
+    assert "A falls" in labels and "B falls" in labels
+
+
+def test_a_missing_waveform_crossing_is_reported_and_never_invented_at_zero(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, flat_input=True))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    ax = w.wave_axes
+    marked = [line for line in ax.lines
+              if (line.get_gid() or "").startswith(("crossing", "bracket", "point"))]
+    # Node A never reaches its threshold, so nothing is marked and no crossing at
+    # t = 0 is invented for the delay to hang off.
+    assert marked == []
+    assert not any(0.0 in list(line.get_xdata()) for line in ax.lines
+                   if (line.get_gid() or "").startswith("crossing"))
+    labels = [t.get_text() for t in ax.texts]
+    assert not any(label.startswith(("rise delay", "fall delay")) for label in labels)
+    assert any("never crosses" in label for label in labels)
+    # The traces and the axes still say what was measured.
+    assert _lines(ax, "trace:rise:B") and _lines(ax, "trace:fall:B")
+    assert ax.get_xlabel() == "time (ns)" and ax.get_ylabel() == "voltage (V)"
+
+
+def test_the_waveform_merges_coincident_thresholds_into_one_entry(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    ax = w.wave_axes
+    # At a 50% swing target the midpoint, both input thresholds and both delay
+    # targets are numerically the same level: one entry, not five.
+    thresholds = _lines(ax, "threshold")
+    assert len(thresholds) == 1
+    assert thresholds[0].get_ydata()[0] == pytest.approx(0.54)
+    entries = [t.get_text() for t in w.wave_figure.legends[0].get_texts()
+               if "of VDD" in t.get_text()]
+    assert len(entries) == 1
+    for role in ("midpoint", "A input", "B delay target"):
+        assert role in entries[0]
+
+    # A different swing target splits them again.
+    cfg = dataclasses.replace(gui_tech.cfg, delay_target_swing_pct=80.0)
+    w2 = window(qtbot, SimpleNamespace(**{**vars(gui_tech), "cfg": cfg}),
+                solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w2.last_result is not None, timeout=3000)
+    levels = sorted(line.get_ydata()[0] for line in _lines(w2.wave_axes, "threshold"))
+    assert levels == pytest.approx([0.2 * 1.08, 0.54, 0.8 * 1.08])
+
+
+def test_the_waveform_tags_node_b_on_an_inverted_arrival(qtbot, gui_tech, tmp_path):
+    cfg = dataclasses.replace(gui_tech.cfg, delay_target_swing_pct=80.0)
+    tech = SimpleNamespace(**{**vars(gui_tech), "cfg": cfg})
+    w = window(qtbot, tech, solve_fn=canned_with(tmp_path))
+    w.family_buttons["inv"].setChecked(True)  # three inverting stages invert the arrival
+    qtbot.waitUntil(lambda: w.accepted_result is not None
+                    and w.accepted_result.route.family == "inv", timeout=3000)
+    result = w.accepted_result
+    assert result.probe.n_stages == 3
+    ax = w.wave_axes
+    labels = [t.get_text() for t in ax.texts]
+    # The rise deck arrives as a fall at B, and the fall deck as a rise.
+    assert "A rises" in labels and "B falls" in labels
+    assert "A falls" in labels and "B rises" in labels
+    # Each arrival is read at the level of its own edge, not of the input edge.
+    assert _lines(ax, "point:rise:B")[0].get_ydata()[0] == pytest.approx(0.2 * 1.08)
+    assert _lines(ax, "point:fall:B")[0].get_ydata()[0] == pytest.approx(0.8 * 1.08)
+    assert _lines(ax, "point:rise:A")[0].get_ydata()[0] == pytest.approx(0.54)
+    # The delay still belongs to the deck that was driven.
+    assert any(label.startswith("rise delay") for label in labels)
+
+
+def _theme_palette(dark):
+    from PyQt6.QtGui import QColor, QPalette
+
+    palette = QPalette()
+    text = "#e6e6e6" if dark else "#000000"
+    for role, colour in (
+            (QPalette.ColorRole.Window, "#2b2b2b" if dark else "#efefef"),
+            (QPalette.ColorRole.WindowText, text),
+            (QPalette.ColorRole.Base, "#1e1e1e" if dark else "#ffffff"),
+            (QPalette.ColorRole.Text, text),
+            (QPalette.ColorRole.Button, "#383838" if dark else "#efefef"),
+            (QPalette.ColorRole.PlaceholderText, "#9aa4b2" if dark else "#55606e")):
+        palette.setColor(role, QColor(colour))
+    return palette
+
+
+def _rgb(colour):
+    return tuple(int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def test_the_waveform_uses_the_shared_style_in_both_themes(qtbot, gui_tech, tmp_path):
+    from PyQt6.QtWidgets import QApplication
+
+    from longhaul.sweep_plot import PALETTE_DARK, PALETTE_LIGHT, qt_style
+
+    app = QApplication.instance()
+    original = app.palette()
+    try:
+        for dark in (False, True):
+            app.setPalette(_theme_palette(dark))
+            w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+            qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+            ax = w.wave_axes
+            style = qt_style(w.palette())
+            assert style.dark is dark
+            assert style.series == (PALETTE_DARK if dark else PALETTE_LIGHT)
+            # The surfaces come from the palette, so the plot follows the theme.
+            assert ax.get_facecolor()[:3] == pytest.approx(_rgb(style.surface), abs=1e-3)
+            assert w.wave_figure.get_facecolor()[:3] == pytest.approx(
+                _rgb(style.figure), abs=1e-3)
+            assert _lines(ax, "trace:rise:B")[0].get_color() == style.series[0]
+            assert _lines(ax, "trace:fall:B")[0].get_color() == style.series[1]
+            assert _lines(ax, "threshold")[0].get_color() == style.muted
+            # The ink must contrast with the surface it is drawn on.
+            assert abs(_lightness(style.ink) - _lightness(style.surface)) > 60
+    finally:
+        app.setPalette(original)
+
+
+def _lightness(colour):
+    r, g, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return (max(r, g, b) + min(r, g, b)) / 2
+
+
+def test_the_empty_and_pending_waveform_states_stay_informative(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path), debounce_ms=5000)
+    # Nothing has arrived yet: the axes still say what they would show.
+    ax = w.wave_axes
+    assert ax.get_xlabel() == "time (ns)" and ax.get_ylabel() == "voltage (V)"
+    assert "no result yet" in " ".join(t.get_text() for t in ax.texts)
+    assert not _lines(ax, "trace:rise:B")
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
+    w._mark_stale()
+    # The inputs moved on: the previous waveform stays, labelled as previous.
+    assert w.solve_state == "pending" and w.accepted_result is None
+    assert _lines(w.wave_axes, "trace:rise:B")
+    assert "previous result" in w.wave_axes.get_title()
+    assert "5000 um" in w.wave_axes.get_title()
+    assert w.wave_axes.get_xlabel() == "time (ns)"
 
 
 def test_a_stale_result_is_marked_in_the_results_and_waveform_tabs(qtbot, gui_tech, tmp_path):

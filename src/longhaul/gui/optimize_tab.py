@@ -60,11 +60,10 @@ from longhaul.optimize_spec import (
     reference_limit,
     resolve_rules,
 )
-from longhaul.sweep_plot import PALETTE_LIGHT
+from longhaul.sweep_plot import PALETTE_LIGHT, apply_style, qt_style
 
 LEFT_WIDTH = 470
 PLOT_HEIGHT = 300
-ACCENT = "#257de0"
 GREY = "#9aa4b2"
 
 KNOB_COLUMNS = ("Parameter", "Free", "Value / range")
@@ -659,12 +658,14 @@ class OptimizeTab(QWidget):
         self._cursors = None
         self._artists = {}
         ax = self.figure.add_subplot()
+        style = qt_style(self.palette())
+        apply_style(self.figure, ax, style)
         points = [v for v in views if v.feasible and v.plottable()]
         if points:
             # Colour by the stage count the solver chose. A restorer is not a route
             # stage, so n_stages is the whole story even when polarity_fix adds one.
             counts = sorted({v.n_stages for v in points if v.n_stages})
-            colours = stage_colours(counts)
+            colours = stage_colours(counts, style.series)
             for n in counts:
                 group = [v for v in points if v.n_stages == n]
                 front = [v for v in group if v.pareto]
@@ -672,28 +673,28 @@ class OptimizeTab(QWidget):
                                       [display("energy", v.energy_cycle_j)[0] for v in group],
                                       s=30, c=colours[n], edgecolors="none", alpha=0.9,
                                       label=f"N = {n}", zorder=2), group)
-                if front:  # Pareto designs keep their colour, ringed in black
+                if front:  # Pareto designs keep their colour, ringed in the theme's ink
                     self._bind(ax.scatter(
                         [display("delay", v.delay_worst_s)[0] for v in front],
                         [display("energy", v.energy_cycle_j)[0] for v in front],
-                        s=72, facecolors="none", edgecolors="black",
+                        s=72, facecolors="none", edgecolors=style.ink,
                         linewidths=0.9, zorder=3), front)
             ax.legend(loc="best", frameon=False, fontsize=8, title="stages",
-                      title_fontsize=8)
+                      title_fontsize=8, labelcolor=style.ink)
         else:
             ax.text(0.5, 0.5, "no feasible candidate yet", ha="center", va="center",
-                    transform=ax.transAxes, color="#666666")
-        ax.set_xlabel(f"delay ({display('delay', None)[1]})", fontsize=9)
-        ax.set_ylabel(f"energy per cycle ({display('energy', None)[1]})", fontsize=9)
+                    transform=ax.transAxes, color=style.muted)
+        ax.set_xlabel(f"delay ({display('delay', None)[1]})", fontsize=9, color=style.ink)
+        ax.set_ylabel(f"energy per cycle ({display('energy', None)[1]})", fontsize=9,
+                      color=style.ink)
         ax.tick_params(labelsize=8)
         best = (find_view(views, self.result.best)
                 if self.result is not None and self.result.best is not None else None)
         if best is not None and best.plottable():
             self._bind(ax.scatter([display("delay", best.delay_worst_s)[0]],
                                   [display("energy", best.energy_cycle_j)[0]],
-                                  s=170, facecolors="none", edgecolors=ACCENT,
+                                  s=170, facecolors="none", edgecolors=style.accent,
                                   linewidths=1.8, zorder=4, label="best"), [best])
-        ax.grid(alpha=0.25)
         self._attach_hover()
         self.canvas.draw_idle()
 
@@ -840,10 +841,10 @@ def _hover_text(view: ScoredCandidate, problem, is_best: bool) -> str:
     return "\n".join(lines)
 
 
-def stage_colours(counts: list[int]) -> dict[int, str]:
-    """One colour per stage count, from the sweep plots' palette so the two tools
+def stage_colours(counts: list[int], series=PALETTE_LIGHT) -> dict[int, str]:
+    """One colour per stage count, from the shared plot style's palette so the tools
     agree. A count beyond the palette repeats it, darker, so neighbours differ."""
-    base = PALETTE_LIGHT
+    base = series
     out = {}
     for i, n in enumerate(counts):
         colour = base[i % len(base)]

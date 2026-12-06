@@ -2,10 +2,14 @@
 
 The PNGs use the object-oriented matplotlib API (a Figure with an Agg canvas),
 never pyplot, so importing this module leaves the global backend alone.
+
+The same module owns the one plot style the desktop application draws every plot
+with, so Solve, Sweep and Optimize cannot drift apart.
 """
 
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -34,6 +38,69 @@ _X_LABELS = {"length_um": "Length (mm)", "max_tran_ns": "Max transition (ns)",
              "supply_pin_ohms": "Supply R (ohm)"}
 _LINE_WIDTH = 1.5
 _MARKER_SIZE = 6
+
+
+@dataclass(frozen=True)
+class PlotStyle:
+    """The colours one plot is drawn with: the figure and axes surfaces, the text and
+    grid ink, and the series palette."""
+
+    dark: bool
+    figure: str
+    surface: str
+    ink: str
+    muted: str
+    grid: str
+    accent: str
+    series: tuple[str, ...]
+
+
+def _mix(first: str, second: str, amount: float) -> str:
+    """`first` moved `amount` of the way towards `second`, as a hex colour."""
+    a = [int(first[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(second[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * amount):02x}" for x, y in zip(a, b))
+
+
+def static_style(dark: bool = False) -> PlotStyle:
+    """The style of an exported PNG or HTML page, where no widget palette exists."""
+    return PlotStyle(dark=dark, figure=SURFACE[dark], surface=SURFACE[dark],
+                     ink=INK[dark], muted=INK[dark], grid=GRID[dark],
+                     accent=PALETTE_LIGHT[0],
+                     series=PALETTE_DARK if dark else PALETTE_LIGHT)
+
+
+def qt_style(palette) -> PlotStyle:
+    """The style derived from a Qt widget palette, so every plot follows the theme.
+
+    Only the palette's accessors are used, so this module never imports Qt and the
+    CLI keeps its plotting-free import path."""
+    def colour(brush):
+        return brush.color()
+
+    window, base = colour(palette.window()), colour(palette.base())
+    dark = window.lightness() < 128
+    muted = colour(palette.placeholderText())
+    if muted.alpha() == 0:  # some styles leave it unset
+        muted = colour(palette.mid())
+    ink = colour(palette.text())
+    return PlotStyle(dark=dark, figure=window.name(), surface=base.name(),
+                     ink=ink.name(), muted=muted.name(),
+                     grid=_mix(base.name(), ink.name(), 0.18),
+                     accent=colour(palette.highlight()).name(),
+                     series=PALETTE_DARK if dark else PALETTE_LIGHT)
+
+
+def apply_style(fig, ax, style: PlotStyle) -> None:
+    """The shared look of every plot: the theme's surfaces, ink, grid and spines."""
+    fig.set_facecolor(style.figure)
+    ax.set_facecolor(style.surface)
+    ax.tick_params(colors=style.ink)
+    ax.grid(True, color=style.grid, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for side, spine in ax.spines.items():
+        spine.set_color(style.grid)
+        spine.set_visible(side in ("left", "bottom"))
 
 
 def curve_style(index: int, dark: bool = False) -> tuple[str, str]:
@@ -84,14 +151,15 @@ def _all_values(plan: SweepPlan, points: Sequence[PointResult], name: str) -> li
 
 
 def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
-         dark: bool = False) -> None:
+         dark: bool = False, style: PlotStyle | None = None) -> None:
     output = outputs.by_name(name)
     factor, unit = _y_scale(output, _all_values(plan, points, name))
-    surface = SURFACE[dark]
+    style = style or static_style(dark)
+    surface = style.surface
     bottom = blended_transform_factory(ax.transData, ax.transAxes)
     drawn = False
     for i in range(len(plan.curves)):
-        color, dash = curve_style(i, dark)
+        color, dash = curve_style(i, style.dark)
         pts = _curve_points(plan, points, i)
         xs = [x_position(plan, p.point.x) for p in pts]
         vals = [_value(p, name) for p in pts]
@@ -118,7 +186,7 @@ def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
                         markersize=_MARKER_SIZE, gid=status, zorder=4, **kwargs)
     if not drawn:
         ax.text(0.5, 0.5, "no data", transform=ax.transAxes, ha="center", va="center",
-                color=INK[dark])
+                color=style.muted)
     if plan.x_param not in NUMERIC:
         ax.set_xticks(range(len(plan.x_values)), [str(v) for v in plan.x_values])
     if output.kind == "integer":
@@ -126,28 +194,22 @@ def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
         scaled = [v * factor for v in _all_values(plan, points, name)]
         if scaled:  # whole-number limits, so a flat or narrow plot still has whole ticks
             ax.set_ylim(math.floor(min(scaled)) - 1, math.ceil(max(scaled)) + 1)
-    ax.set_title(output.label, color=INK[dark])
-    ax.set_xlabel(x_axis_label(plan.x_param), color=INK[dark])
-    ax.set_ylabel(unit, color=INK[dark])
-    ax.set_facecolor(surface)
-    ax.grid(axis="y", color=GRID[dark])
-    ax.grid(axis="x", visible=False)
-    ax.set_axisbelow(True)
-    ax.tick_params(colors=INK[dark])
-    for side, spine in ax.spines.items():
-        spine.set_color(GRID[dark])
-        spine.set_visible(side in ("left", "bottom"))
+    ax.set_title(output.label, color=style.ink)
+    ax.set_xlabel(x_axis_label(plan.x_param), color=style.ink)
+    ax.set_ylabel(unit, color=style.ink)
+    apply_style(ax.figure, ax, style)
 
 
-def legend_handles(plan: SweepPlan, points: Sequence[PointResult],
-                   dark: bool = False) -> tuple[list, list[str]]:
+def legend_handles(plan: SweepPlan, points: Sequence[PointResult], dark: bool = False,
+                   style: PlotStyle | None = None) -> tuple[list, list[str]]:
+    style = style or static_style(dark)
     handles: list = []
     labels: list[str] = []
     for i, curve in enumerate(plan.curves):
-        color, dash = curve_style(i, dark)
+        color, dash = curve_style(i, style.dark)
         handles.append(Line2D([], [], color=color, linestyle=dash, linewidth=_LINE_WIDTH))
         labels.append(curve_label(curve))
-    ink = INK[dark]
+    ink = style.ink
     statuses = {p.status for p in points}
     fixes = {_fix_key(p) for p in points if p.status == "met"}
     keys = (
@@ -159,27 +221,29 @@ def legend_handles(plan: SweepPlan, points: Sequence[PointResult],
         ("restorer fix", "restorer" in fixes, {"marker": "^", "markerfacecolor": ink,
                                                    "markeredgecolor": ink}),
     )
-    for label, present, style in keys:
+    for label, present, style_kwargs in keys:
         if present:
-            handles.append(Line2D([], [], linestyle="none", markersize=_MARKER_SIZE, **style))
+            handles.append(Line2D([], [], linestyle="none", markersize=_MARKER_SIZE,
+                                  **style_kwargs))
             labels.append(label)
     return handles, labels
 
 
 def write_pngs(directory: Path, plan: SweepPlan, points: Sequence[PointResult],
-               names: Sequence[str], dark: bool = False) -> list[Path]:
+                names: Sequence[str], dark: bool = False) -> list[Path]:
     paths = []
+    style = static_style(dark)
     for name in names:
         fig = Figure(figsize=(6.4, 4.0), dpi=120, layout="constrained",
-                     facecolor=SURFACE[dark])
+                     facecolor=style.figure)
         FigureCanvasAgg(fig)
-        draw(fig.add_subplot(), plan, points, name, dark)
-        handles, labels = legend_handles(plan, points, dark)
+        draw(fig.add_subplot(), plan, points, name, dark, style)
+        handles, labels = legend_handles(plan, points, dark, style)
         legend = fig.legend(handles, labels, loc="outside right upper", frameon=False)
         for text in legend.get_texts():
-            text.set_color(INK[dark])
+            text.set_color(style.ink)
         path = Path(directory) / f"{name}.png"
-        fig.savefig(path, facecolor=SURFACE[dark])
+        fig.savefig(path, facecolor=style.figure)
         paths.append(path)
     return paths
 

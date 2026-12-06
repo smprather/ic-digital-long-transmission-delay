@@ -11,7 +11,15 @@ from pathlib import Path
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PyQt6.QtCore import QCoreApplication, QEventLoop, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QEventLoop,
+    Qt,
+    QThread,
+    QTimer,
+    pyqtSignal,
+)
 from PyQt6.QtGui import (
     QCloseEvent,
     QDoubleValidator,
@@ -45,6 +53,7 @@ from PyQt6.QtWidgets import (
 
 from longhaul import outputs
 from longhaul.config import Range
+from longhaul.deck import delay_target_level, stage_edges
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.gui.jobs import SOLVE, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
@@ -69,6 +78,7 @@ from longhaul.model import (
 from longhaul.optimize import search
 from longhaul.optimize_spec import format_value, parse_number
 from longhaul.solve import SolveResult, solve
+from longhaul.sweep_plot import apply_style, qt_style
 from longhaul.tech import Tech
 
 # The Results panel: groups flow down one column then the next, so a label and
@@ -94,6 +104,14 @@ SUMMARY_METRICS = (("Delay", "delay_worst_s"), ("Worst transition", "worst_tran_
 # Narrower than this the input rows cannot show a slider track wide enough to label
 # every choice, so the splitter never squeezes the input pane below it.
 INPUTS_MIN_WIDTH = 430
+# The delay brackets live in a band above the traces, as a fraction of the traces'
+# own span, so the delay text never sits on a curve.
+WAVE_BAND = 0.42
+WAVE_NOTE_BAND = 0.20  # the room below the traces that missing-data notes are written in
+# Levels this close are one threshold: at a 50% swing target the midpoint, both input
+# thresholds and both delay targets are numerically the same line.
+LEVEL_TOLERANCE = 1e-9
+THRESHOLD_ROLES = ("midpoint", "A input", "B delay target")
 
 
 @dataclass(frozen=True)
@@ -193,12 +211,36 @@ def _read_wave(path: Path) -> list[tuple[float, float, float]]:
     return rows
 
 
-def _first_crossing_s(times: list[float], values: list[float], level: float) -> float | None:
-    """The first time `values` crosses `level`, interpolated linearly, or None."""
+def _first_crossing(times: list[float], values: list[float], level: float,
+                    direction: str | None = None) -> float | None:
+    """The first time `values` crosses `level` in `direction`, interpolated linearly,
+    or None when it never does. Never guesses a crossing."""
     for t0, v0, t1, v1 in zip(times, values, times[1:], values[1:]):
-        if v0 != v1 and (v0 - level) * (v1 - level) <= 0:
+        if v0 == v1:
+            continue
+        if direction == "rise" and v1 < v0:
+            continue
+        if direction == "fall" and v1 > v0:
+            continue
+        if (v0 - level) * (v1 - level) <= 0:
             return t0 + (level - v0) * (t1 - t0) / (v1 - v0)
     return None
+
+
+@dataclass(frozen=True)
+class _EdgeTrace:
+    """One input edge's deck: both traces and the two crossings its delay spans."""
+
+    edge: str
+    times: list[float]  # ns
+    v_in: list[float]  # node A
+    v_end: list[float]  # node B
+    arrival: str  # the edge that reaches node B
+    level_in: float
+    level_out: float
+    t_in: float | None  # where node A crosses its threshold, if it ever does
+    t_out: float | None  # where node B crosses its delay target
+    delay_s: float
 
 
 class SolveWorker(QThread):
@@ -541,6 +583,14 @@ class MainWindow(QMainWindow):
         if index == 2 and not self._optimize_opened:
             self._optimize_opened = True
             self.optimize_tab.copy_from_main()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        # A theme change repaints the plots: they take their colours from the palette.
+        if (event.type() == QEvent.Type.PaletteChange
+                and not getattr(self, "_building", True)):
+            self._drawn = None
+            self._render()
 
     # -- layout helpers -----------------------------------------------------------
 
@@ -1005,7 +1055,9 @@ class MainWindow(QMainWindow):
 
     def _render(self) -> None:
         result, request, current = self._displayed()
-        key = (id(result), current) if result is not None else None
+        # The empty state is keyed by what it says, so a new reason redraws it.
+        key = ((id(result), current) if result is not None
+               else (None, self._empty_note()))
         if key != self._drawn:
             self._drawn = key
             if result is not None:
@@ -1013,7 +1065,7 @@ class MainWindow(QMainWindow):
                 self._draw_waveform(result, previous=not current,
                                     identity=_identity(request))
             else:
-                self._blank_results()
+                self._blank_results(self._empty_note())
         shown, state = self._diagram_view()
         self.diagram.set_data(RouteDiagramData.from_result(self.tech, shown)
                               if shown is not None else None, state)
@@ -1131,20 +1183,46 @@ class MainWindow(QMainWindow):
             lines.append("(previous result: the inputs changed since this result)")
         return "\n".join(lines)
 
-    def _blank_results(self) -> None:
+    def _blank_results(self, note: str = "no result yet") -> None:
         self._panel_pairs = []
         for table in self.panel_tables:
             self._fill_table(table, [])
         self.summary_metrics.set_rows([])
+        style = qt_style(self.palette())
         self.wave_figure.clear()
         ax = self.wave_figure.add_subplot()
         ax.set_xticks([])
         ax.set_yticks([])
-        ax.text(0.5, 0.5, "no result yet", ha="center", va="center",
-                transform=ax.transAxes)
+        # The axes keep saying what they would show, so an empty pane is still legible.
+        ax.set_xlabel("time (ns)")
+        ax.set_ylabel("voltage (V)")
+        ax.text(0.5, 0.5, note, ha="center", va="center", transform=ax.transAxes,
+                color=style.muted)
+        apply_style(self.wave_figure, ax, style)
         self.wave_axes = ax
         self.wave_figure.set_layout_engine("constrained")
         self.wave_canvas.draw_idle()
+
+    def _empty_note(self) -> str:
+        """What the empty waveform says: why it holds nothing, and which snapshot any
+        previous result belongs to."""
+        if self._accepted is not None:
+            text = "the current result has no selected probe, so no waveform"
+        elif self._state == "running" and self._submitted is not None:
+            text = f"solving {_identity(self._submitted)} …"
+        elif self._state == "pending" and self._submitted is not None:
+            text = "waiting for the inputs to settle …"
+        elif self._state == "failed":
+            text = "the solve failed: no waveform"
+        elif self._state == "cancelled":
+            text = "the solve was cancelled: no waveform"
+        elif self._state == "budget":
+            text = "the probe budget ran out: no waveform"
+        else:
+            text = "no result yet"
+        if self._previous is not None and self._previous_request is not None:
+            text += f"\nprevious result: {_identity(self._previous_request)}"
+        return text
 
     def panel_values(self) -> dict[str, str]:
         """The formatted label -> value pairs the panel shows."""
@@ -1277,58 +1355,158 @@ class MainWindow(QMainWindow):
         table.setFixedHeight(table._content_height())
 
     def _draw_waveform(self, result: SolveResult, previous: bool = False,
-                       identity: str = "") -> None:
-        """Both edges against time in ns, with the levels and the delays marked."""
+                        identity: str = "") -> None:
+        """Both decks against time in ns: node A's ramp, node B's arrival, the delay
+        bracket between the two threshold crossings, and the levels they are read at.
+
+        Every level and every crossing comes from the result's own data and from the
+        deck's own definitions, so this plot and the schematic describe one design."""
         probe = result.probe
+        style = qt_style(self.palette())
         self.wave_figure.clear()
         ax = self.wave_figure.add_subplot()
-        drew = False
-        vdd = result.facts.vdd if result.facts is not None else None
-        pct = self.tech.cfg.delay_target_swing_pct
-        for edge, colour in (("rise", "tab:blue"), ("fall", "tab:orange")):
+        self.wave_axes = ax
+        vdd = result.facts.vdd if result.facts is not None else self.tech.pvt.voltage
+        traces: list[_EdgeTrace] = []
+        notes: list[str] = []
+        for edge in ("rise", "fall"):
             rows = _read_wave(probe.run_dir / f"{edge}_wave.dat")
             if not rows:
                 continue
             times = [r[0] * 1e9 for r in rows]
-            end = [r[2] for r in rows]
-            ax.plot(times, end, color=colour, label=f"{edge} end of line",
-                    alpha=0.4 if previous else None)
-            drew = True
-            delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
-            # The deck measures the delay from the input's Liberty threshold
-            # crossing, so the marker goes there plus the delay: where the
-            # end-of-line trace crosses its swing level.
             v_in = [r[1] for r in rows]
-            in_pct = self.tech.th.input_rise if edge == "rise" else self.tech.th.input_fall
-            level = min(v_in) + (max(v_in) - min(v_in)) * in_pct / 100
-            start = _first_crossing_s(times, v_in, level) or 0.0
-            at = start + delay * 1e9
-            ax.axvline(at, color=colour, linestyle=":", alpha=0.7)
-            ax.annotate(f"{edge} delay {outputs.format_si(delay, 's')}", (at, end[-1]),
-                        xytext=(4, 0), textcoords="offset points", color=colour,
-                        fontsize="small", va="center")
-        if vdd is not None:
-            ax.axhline(vdd / 2, color="grey", linestyle="--", linewidth=0.8, label="VDD/2")
-            # The deck measures a rise at x% of VDD and a fall at (100 - x)%; at
-            # x = 50 the two levels coincide, so draw the line once.
-            levels = {vdd * pct / 100, vdd * (100 - pct) / 100}
-            for level in sorted(levels):
-                ax.axhline(level, color="grey", linestyle=":", linewidth=0.8,
-                           label=f"{level / vdd * 100:.4g}% swing")
-        if drew:
-            ax.set_xlabel("time (ns)")
-            ax.set_ylabel("voltage (V)")
-            ax.legend(loc="lower right", fontsize="small")
-        else:
+            v_end = [r[2] for r in rows]
+            arrival = self._arrival_edge(result, edge)
+            level_in = self._input_level(edge, vdd)
+            delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
+            t_in = _first_crossing(times, v_in, level_in, edge)
+            if t_in is None:
+                notes.append(f"{edge} input: node A never crosses {level_in:.3g} V, "
+                             f"so no {edge} delay is marked")
+            traces.append(_EdgeTrace(
+                edge=edge, times=times, v_in=v_in, v_end=v_end, arrival=arrival,
+                level_in=level_in, level_out=delay_target_level(self.tech.cfg, vdd, arrival),
+                t_in=t_in, t_out=None if t_in is None else t_in + delay * 1e9, delay_s=delay))
+        apply_style(self.wave_figure, ax, style)
+        alpha = 0.4 if previous else None
+        for index, trace in enumerate(traces):
+            colour = style.series[index % len(style.series)]
+            ax.plot(trace.times, trace.v_in, color=colour, linestyle="--", linewidth=1.0,
+                    alpha=alpha, label=f"{trace.edge} input", gid=f"trace:{trace.edge}:A",
+                    zorder=2)
+            ax.plot(trace.times, trace.v_end, color=colour, linestyle="-", linewidth=1.6,
+                    alpha=alpha, label=f"{trace.edge} end of line",
+                    gid=f"trace:{trace.edge}:B", zorder=3)
+        if not traces:
             ax.set_xticks([])
             ax.set_yticks([])
+            ax.set_xlabel("time (ns)")
+            ax.set_ylabel("voltage (V)")
             ax.text(0.5, 0.5, "no waveform recorded", ha="center", va="center",
-                    transform=ax.transAxes)
+                    transform=ax.transAxes, color=style.muted)
+        else:
+            # The levels are named in the legend, so nothing inside the axes can
+            # collide with them.
+            for level, roles in self._thresholds(result, vdd):
+                ax.axhline(level, color=style.muted, linestyle=":", linewidth=0.8,
+                           gid="threshold", zorder=1,
+                           label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
+            self._mark_crossings(ax, traces, style, bool(notes))
+            ax.set_xlabel("time (ns)")
+            ax.set_ylabel("voltage (V)")
+            # The legend sits outside the axes, so it can never cover a trace.
+            handles, labels = ax.get_legend_handles_labels()
+            self.wave_figure.legend(handles, labels, loc="outside lower center", ncols=2,
+                                    frameon=False, fontsize="small", labelcolor=style.ink)
+            if notes:
+                ax.text(0.01, 0.01, "\n".join(notes), transform=ax.transAxes, ha="left",
+                        va="bottom", color=style.muted, fontsize="small")
         if previous:
-            ax.set_title(f"previous result — {identity}", fontsize="small")
-        self.wave_axes = ax
+            ax.set_title(f"previous result — {identity}", fontsize="small", color=style.ink)
         self.wave_figure.set_layout_engine("constrained")
         self.wave_canvas.draw_idle()
+
+    def _mark_crossings(self, ax, traces: list[_EdgeTrace], style, noted: bool) -> None:
+        """The input and arrival crossings, the tags naming the node and the edge that
+        reaches it, and the bracket that spans the delay between them."""
+        values = [v for trace in traces for v in (*trace.v_in, *trace.v_end)]
+        lo, hi = min(values), max(values)
+        span = (hi - lo) or 1.0
+        bottom = lo - (WAVE_NOTE_BAND if noted else 0.04) * span
+        top = hi + WAVE_BAND * span
+        ax.set_ylim(bottom, top)
+        # The markers span the traces only, so they stop short of the bracket band.
+        ymin = (lo - bottom) / (top - bottom)
+        ymax = (hi + 0.04 * span - bottom) / (top - bottom)
+        for index, trace in enumerate(traces):
+            if trace.t_in is None or trace.t_out is None:
+                continue
+            colour = style.series[index % len(style.series)]
+            ax.axvline(trace.t_in, ymin=ymin, ymax=ymax, color=colour, linestyle=":",
+                       linewidth=1.0, gid=f"crossing:{trace.edge}:A", zorder=2)
+            ax.axvline(trace.t_out, ymin=ymin, ymax=ymax, color=colour, linestyle="--",
+                       linewidth=1.0, gid=f"crossing:{trace.edge}:B", zorder=2)
+            ax.plot([trace.t_in], [trace.level_in], marker="o", markersize=5, color=colour,
+                    linestyle="none", gid=f"point:{trace.edge}:A", zorder=4)
+            ax.plot([trace.t_out], [trace.level_out], marker="s", markersize=5, color=colour,
+                    linestyle="none", gid=f"point:{trace.edge}:B", zorder=4)
+            self._tag(ax, f"A {trace.edge}s", trace.t_in, trace.level_in, trace.edge, colour)
+            self._tag(ax, f"B {trace.arrival}s", trace.t_out, trace.level_out,
+                      trace.arrival, colour)
+            y = hi + (0.12 + 0.14 * index) * span
+            cap = 0.03 * span
+            ax.plot([trace.t_in, trace.t_in, trace.t_out, trace.t_out],
+                    [y - cap, y, y, y - cap], color=colour, linewidth=1.0,
+                    gid=f"bracket:{trace.edge}", zorder=3)
+            ax.annotate(f"{trace.edge} delay {outputs.format_si(trace.delay_s, 's')}",
+                        ((trace.t_in + trace.t_out) / 2, y), xytext=(0, 4),
+                        textcoords="offset points", ha="center", va="bottom", color=colour,
+                        fontsize="small")
+
+    @staticmethod
+    def _tag(ax, text: str, x: float, y: float, edge: str, colour: str) -> None:
+        """A crossing's tag, on the side of the crossing its trace has left."""
+        up = edge == "rise"
+        ax.annotate(text, (x, y), xytext=(6, -6 if up else 6), textcoords="offset points",
+                    ha="left", va="top" if up else "bottom", color=colour, fontsize="small")
+
+    def _input_level(self, edge: str, vdd: float) -> float:
+        """The level the deck triggers the input edge at: the Liberty input threshold
+        for that edge, as a fraction of VDD."""
+        pct = self.tech.th.input_rise if edge == "rise" else self.tech.th.input_fall
+        return pct / 100 * vdd
+
+    def _arrival_edge(self, result: SolveResult, edge: str) -> str:
+        """The edge that reaches node B for the deck driven by `edge`. Every inverting
+        stage flips it and a restorer end flips it once more, exactly as the deck does."""
+        probe = result.probe
+        cell = self.tech.catalog.get(result.route.vth, result.route.family,
+                                     result.route.drive)
+        arrivals = list(stage_edges(cell, probe.n_stages, edge))
+        if probe.end_kind == "restorer":
+            arrivals.append("fall" if arrivals[-1] == "rise" else "rise")
+        return arrivals[-1]
+
+    def _thresholds(self, result: SolveResult,
+                    vdd: float) -> list[tuple[float, tuple[str, ...]]]:
+        """The levels the plot marks, merged numerically: at a 50% swing target the
+        midpoint, both input thresholds and both delay targets are one entry."""
+        entries = [(vdd / 2, "midpoint")]
+        for edge in ("rise", "fall"):
+            entries.append((self._input_level(edge, vdd), "A input"))
+            entries.append((delay_target_level(self.tech.cfg, vdd,
+                                               self._arrival_edge(result, edge)),
+                            "B delay target"))
+        merged: list[list] = []
+        for level, role in entries:
+            for group in merged:
+                if abs(level - group[0]) <= LEVEL_TOLERANCE * max(1.0, abs(vdd)):
+                    group[1].add(role)
+                    break
+            else:
+                merged.append([level, {role}])
+        return [(level, tuple(r for r in THRESHOLD_ROLES if r in roles))
+                for level, roles in sorted(merged, key=lambda group: group[0])]
 
     def _copy_text(self) -> None:
         """The current result's text rendering, from the snapshot that produced it."""
