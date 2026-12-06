@@ -3,6 +3,7 @@
 import html
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -70,6 +71,40 @@ PANEL_COLUMNS = 2
 # and a shorter window scrolls the controls rather than the numbers.
 PANEL_MIN_HEIGHT = 360
 PANEL_ROW_PAD = 0  # px above and below the text: a dense, spreadsheet-like row
+# The states one render path draws: nothing submitted, a snapshot waiting for the
+# debounce, a worker running, and each outcome of a finished solve.
+SOLVE_STATES = ("idle", "pending", "running", "met", "cannot_meet", "failed", "cancelled")
+_STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
+                 "failed": "failed", "cancelled": "was cancelled"}
+
+
+@dataclass(frozen=True)
+class SolveRequest:
+    """One submitted input snapshot: the route and limit that were sent, and the
+    input revision they came from. A result is current only while it is bound to
+    the revision the inputs still hold."""
+
+    revision: int
+    route: RouteInputs
+    max_tran_ns: float
+
+
+def _identity(request: SolveRequest) -> str:
+    route = request.route
+    return (f"{route.vth} {route.family} drive {route.drive} on {route.layer}, "
+            f"{route.length_um:g} um, limit {request.max_tran_ns:g} ns")
+
+
+def _log_links(logs) -> str:
+    """The simulator log paths as links, or as plain text when they are relative."""
+    parts = []
+    for raw in logs:
+        path = Path(raw)
+        if path.is_absolute():
+            parts.append(f'<a href="{path.as_uri()}">log</a>')
+        else:
+            parts.append(f"log: {html.escape(str(path))}")
+    return ", ".join(parts)
 
 
 def _read_wave(path: Path) -> list[tuple[float, float, float]]:
@@ -103,13 +138,14 @@ class SolveWorker(QThread):
 
     progress = pyqtSignal(str)
 
-    def __init__(self, solve_fn, tech, route: RouteInputs, max_tran_ns: float) -> None:
+    def __init__(self, solve_fn, tech, request: SolveRequest) -> None:
         super().__init__()
         self.token = CancelToken()
+        self.request = request
         self.result: SolveResult | None = None
         self.error: str | None = None
         self._solve_fn = solve_fn
-        self._args = (tech, route, max_tran_ns)
+        self._args = (tech, request.route, request.max_tran_ns)
 
     def run(self) -> None:
         try:
@@ -138,18 +174,25 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.tech = tech
         self._solve_fn = solve_fn
-        # The newest non-cancelled result of any status (met, cannot_meet or failed).
-        self.last_result: SolveResult | None = None
-        self._shown: SolveResult | None = None  # the met result the label and chart show
+        # The submitted input snapshot, the result accepted for the revision the
+        # inputs still hold, and the result kept visible as previous.
+        self._revision = 0
+        self._submitted: SolveRequest | None = None
+        self._accepted: SolveResult | None = None
+        self._accepted_request: SolveRequest | None = None
+        self._previous: SolveResult | None = None
+        self._previous_request: SolveRequest | None = None
+        self._state = "idle"
+        self._notice: str | None = None  # why no snapshot could be submitted
+        self._progress: str | None = None
+        self._failure: tuple[str, tuple[str, ...]] | None = None  # message, simulator logs
+        self._drawn: tuple[int, bool] | None = None  # what the panel and plots show
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
         self._building = True
-        self._result_base = ""
         self._cut_error: str | None = None
-        self._stale = False
         self._paused = False  # a sweep is running: no solves start
         self._pending = False  # a solve was wanted while paused
-        self._status_before = ("", Qt.TextFormat.PlainText)
         self._pause_text = "sweep running"
         self.setWindowTitle(_title(tech))
 
@@ -253,16 +296,26 @@ class MainWindow(QMainWindow):
         self._labelled_row(grid, "", end_load)
 
         # Results: a grouped panel, the stage-transition chart and the waveform.
-        self.result_label = QLabel("")
+        self.result_label = QLabel("")  # the plain-text rendering the copy actions use
         self.result_label.setWordWrap(True)
+        self.summary_label = QLabel("")  # which snapshot the shown values belong to
+        self.summary_label.setWordWrap(True)
+        self.logs_label = QLabel("")  # the simulator logs of the last failure
+        self.logs_label.setOpenExternalLinks(True)
+        self.logs_label.setWordWrap(True)
+        self.logs_label.setVisible(False)
         self.figure = Figure(figsize=(6, 2.5), tight_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.wave_figure = Figure(figsize=(6, 2.5), tight_layout=True)
         self.wave_canvas = FigureCanvasQTAgg(self.wave_figure)
         self.status_label = QLabel("")
         self.status_label.setOpenExternalLinks(True)
-        self.copy_button = QPushButton("Copy results")
-        self.copy_button.clicked.connect(self._copy_results)
+        self.copy_text_button = QPushButton("Copy text")
+        self.copy_text_button.clicked.connect(self._copy_text)
+        self.copy_json_button = QPushButton("Copy JSON")
+        self.copy_json_button.clicked.connect(self._copy_json)
+        self.copy_previous_button = QPushButton("Copy previous result")
+        self.copy_previous_button.clicked.connect(self._copy_previous)
 
         panel = QWidget()
         self.panel = panel
@@ -279,13 +332,16 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
-        # Shown above the greyed values while they belong to an older route.
-        self.stale_label = QLabel("(stale: the inputs changed since this result)")
+        # Shown above the greyed values when they belong to an older snapshot.
+        self.stale_label = QLabel("")
+        self.stale_label.setWordWrap(True)
         self.stale_label.setVisible(False)
         results = QWidget()
         results_column = QVBoxLayout(results)
         results_column.setContentsMargins(0, 0, 0, 0)
+        results_column.addWidget(self.summary_label)
         results_column.addWidget(self.stale_label)
+        results_column.addWidget(self.logs_label)
         results_column.addWidget(scroll, 1)
 
         self.tabs = QTabWidget()
@@ -299,7 +355,9 @@ class MainWindow(QMainWindow):
 
         column.addWidget(self.tabs, 1)
         bottom = QHBoxLayout()
-        bottom.addWidget(self.copy_button)
+        bottom.addWidget(self.copy_text_button)
+        bottom.addWidget(self.copy_json_button)
+        bottom.addWidget(self.copy_previous_button)
         bottom.addWidget(self.status_label, 1)
         column.addLayout(bottom)
         self.main_tabs = QTabWidget()
@@ -435,6 +493,50 @@ class MainWindow(QMainWindow):
     def status_text(self) -> str:
         return self.status_label.text()
 
+    # -- submitted snapshot, accepted result, previous result ----------------------
+
+    @property
+    def solve_state(self) -> str:
+        """One of SOLVE_STATES: what the Solve tab is showing right now."""
+        return self._state
+
+    @property
+    def submitted_request(self) -> SolveRequest | None:
+        return self._submitted
+
+    @property
+    def accepted_result(self) -> SolveResult | None:
+        """The result bound to the revision the inputs still hold, if any."""
+        return self._accepted
+
+    @property
+    def accepted_request(self) -> SolveRequest | None:
+        return self._accepted_request
+
+    @property
+    def previous_result(self) -> SolveResult | None:
+        """The result of an older snapshot, kept visible and labelled as previous."""
+        return self._previous
+
+    @property
+    def previous_request(self) -> SolveRequest | None:
+        return self._previous_request
+
+    @property
+    def error_logs(self) -> tuple[str, ...]:
+        """The simulator logs of the last failure; they stay reachable after it."""
+        return self._failure[1] if self._failure is not None else ()
+
+    @property
+    def last_result(self) -> SolveResult | None:
+        return self._accepted
+
+    @last_result.setter
+    def last_result(self, result: SolveResult | None) -> None:
+        self._accepted = result
+        self._accepted_request = self._submitted if result is not None else None
+        self._render()
+
     # -- control coupling ---------------------------------------------------------
 
     def _selected_family(self) -> str:
@@ -544,7 +646,6 @@ class MainWindow(QMainWindow):
         still wants a solve."""
         self._paused = True
         self._pause_text = text
-        self._status_before = (self.status_label.text(), self.status_label.textFormat())
         if self._timer.isActive():
             self._timer.stop()
             self._pending = True
@@ -552,46 +653,53 @@ class MainWindow(QMainWindow):
             self._current.token.cancel()
             self._current = None
             self._pending = True
-        self._set_status(text)
+        self._render()
 
     def resume_auto_solve(self) -> None:
         self._paused = False
         if self._pending:
             self._pending = False
             self._schedule()
-        elif self.status_label.text() == "sweep running":
-            text, fmt = self._status_before
-            self.status_label.setTextFormat(fmt)
-            self.status_label.setText(text)
+        else:
+            self._render()
 
     def _mark_stale(self) -> None:
-        """Flag the displayed result, if any, as belonging to an older route."""
-        if self._shown is not None and not self._stale:
-            self._stale = True
-            self._refresh_result_text()
-            self._draw_chart(self._shown, stale=True)
-            self._draw_waveform(self._shown, stale=True)
+        """The inputs changed: a new revision starts and the accepted result, if any,
+        becomes the previous one. Nothing accepted for an older revision is current."""
+        self._revision += 1
+        if self._accepted is not None:
+            self._previous, self._previous_request = self._accepted, self._accepted_request
+            self._accepted = self._accepted_request = None
+        self._state = "pending"
+        self._notice = None
+        self._progress = None
+        self._render()
 
     def _start_solve(self) -> None:
-        self._mark_stale()
         if self._current is not None:
             self._current.token.cancel()
             self._current = None
+        self._progress = None
         if self._cut_error is not None:
-            self._set_status(self._cut_error)
+            self._state, self._notice = "idle", self._cut_error
+            self._render()
             return
         try:
             route = self.route()
             validate_route(self.tech.cfg, self.tech.catalog, self.tech.stack, route)
         except RouteError as e:
-            self._set_status(str(e))
+            self._state, self._notice = "idle", str(e)
+            self._render()
             return
-        worker = SolveWorker(self._solve_fn, self.tech, route, self.max_tran_ns())
+        request = SolveRequest(self._revision, route, self.max_tran_ns())
+        self._submitted = request
+        worker = SolveWorker(self._solve_fn, self.tech, request)
         worker.progress.connect(self._on_progress)
         worker.finished.connect(self._on_finished)
         self._workers.append(worker)
         self._current = worker
-        self._set_status("solving …")
+        self._state, self._notice = "running", None
+        self._render()
         worker.start()
 
     def _set_status(self, text: str, rich: bool = False) -> None:
@@ -601,73 +709,173 @@ class MainWindow(QMainWindow):
 
     def _on_progress(self, message: str) -> None:
         if self.sender() is self._current:
-            self._set_status(f"solving: {message}")
+            self._progress = message
+            self._render()
 
     def _on_finished(self) -> None:
         worker = self.sender()
         worker.wait()
         if worker in self._workers:
             self._workers.remove(worker)
-        if worker is self._current:
+        owned = worker is self._current  # the worker of the newest submission
+        if owned:
             self._current = None
+        self._progress = None
         if worker.token.cancelled:
+            # A cancelled solve has no answer to give, not even a previous one.
+            if owned:
+                self._state = "cancelled"
+                self._render()
             return
         if worker.error is not None:
-            self._set_status(f"error: {worker.error}")
+            if owned:
+                self._state = "failed"
+                self._failure = (f"error: {worker.error}", ())
+                self._render()
             return
         result = worker.result
         if result is None or result.status == "cancelled":
+            if owned:
+                self._state = "cancelled"
+                self._render()
             return
-        self.last_result = result
-        if result.status == "met":
-            # A pending debounce means the controls already moved past this result's route.
-            self._show_result(result, stale=self._timer.isActive())
+        request = worker.request
+        if request.revision != self._revision:
+            # The inputs moved on while this ran: it may be shown, never as current.
+            if self._previous is None or result.probe is not None:
+                self._previous, self._previous_request = result, request
+            self._render()
             return
-        self._clear_result()
-        if result.status == "cannot_meet":
-            if result.best_n is None:
-                self._set_status("cannot meet: no stage count was tried")
-            else:
-                self._set_status(
-                    f"cannot meet: best {result.best_n} stages, "
-                    f"worst {result.best_worst_tran_s * 1e9:.4g} ns")
-        else:
-            text = html.escape(f"error: {result.error}")
-            if result.error_logs:
-                path = Path(result.error_logs[0])
-                if path.is_absolute():
-                    text += f' (<a href="{path.as_uri()}">log</a>)'
-                else:
-                    text += f" (log: {html.escape(str(path))})"
-            self._set_status(text, rich=True)
+        self._accepted, self._accepted_request = result, request
+        self._notice = None
+        self._state = result.status if result.status in SOLVE_STATES else "failed"
+        self._failure = ((f"error: {result.error}", tuple(result.error_logs))
+                         if result.status == "failed" else None)
+        self._render()
 
-    def _refresh_result_text(self) -> None:
-        """The plain-text rendering of the panel; the stale marker lives here."""
-        lines, group = [], None
-        for name, label, shown in self._panel_pairs:
+    # -- one render path for every state -------------------------------------------
+
+    def _displayed(self) -> tuple[SolveResult | None, SolveRequest | None, bool]:
+        """The result the panel and the plots show, and whether it is the current one.
+
+        A current answer that carries no measured values shows nothing; until an
+        answer exists the previous result stays on screen, labelled as previous."""
+        if self._accepted is not None:
+            if self._accepted.probe is not None and self._accepted_request is not None:
+                return self._accepted, self._accepted_request, True
+            return None, None, False
+        if self._previous is not None and self._previous_request is not None:
+            return self._previous, self._previous_request, False
+        return None, None, False
+
+    def _render(self) -> None:
+        result, request, current = self._displayed()
+        key = (id(result), current) if result is not None else None
+        if key != self._drawn:
+            self._drawn = key
+            if result is not None:
+                self._build_panel(result)
+                self._draw_chart(result, previous=not current, identity=_identity(request))
+                self._draw_waveform(result, previous=not current,
+                                    identity=_identity(request))
+            else:
+                self._blank_results()
+        self.result_label.setText(self._text_for(request, result, previous=not current)
+                                  if result is not None else "")
+        self.summary_label.setText(self._summary_text())
+        show_previous = self._previous is not None and self._previous_request is not None
+        if show_previous:
+            self.stale_label.setText(
+                "Previous result (stale: the inputs changed since this result) — "
+                f"{_identity(self._previous_request)}")
+        self.stale_label.setVisible(show_previous)
+        logs = self.error_logs
+        self.logs_label.setText(f"simulator logs: {_log_links(logs)}" if logs else "")
+        self.logs_label.setVisible(bool(logs))
+        self.panel.setEnabled(result is None or current)
+        # Only a current result feeds the current-result copy actions.
+        has_current = self._accepted is not None and self._accepted_request is not None
+        self.copy_text_button.setEnabled(has_current)
+        self.copy_json_button.setEnabled(has_current)
+        self.copy_previous_button.setEnabled(show_previous)
+        text, rich = self._status()
+        self._set_status(text, rich)
+
+    def _summary_text(self) -> str:
+        if self._accepted is not None and self._accepted_request is not None:
+            word = _STATUS_WORDS.get(self._accepted.status, self._accepted.status)
+            return f"Current result — {_identity(self._accepted_request)}: {word}"
+        if self._state == "running" and self._submitted is not None:
+            return f"No current result yet — solving {_identity(self._submitted)}"
+        if self._state == "pending":
+            return "No current result — the inputs changed since the last result"
+        if self._state == "failed":
+            return "No current result — the solve failed"
+        if self._state == "cancelled":
+            return "No current result — the solve was cancelled"
+        return "No current result"
+
+    def _status(self) -> tuple[str, bool]:
+        if self._paused:
+            return self._pause_text, False
+        state, result = self._state, self._accepted
+        if state == "running":
+            return (f"solving: {self._progress}" if self._progress else "solving …"), False
+        if state == "pending":
+            return "waiting for the inputs to settle …", False
+        if state == "idle":
+            return self._notice or "", False
+        if state == "failed":
+            message, logs = self._failure or (f"error: {result.error}" if result else "", ())
+            links = _log_links(logs)
+            if links:
+                return f"{html.escape(message)} ({links})", True
+            return message, False
+        if result is None:
+            return "", False
+        if state == "met":
+            warning = next((w for w in result.warnings if "[polarity]" in w), None)
+            if warning is not None:
+                return warning, False
+            return (f"done: {result.simulated} simulated, {result.cached} cached, "
+                    f"{result.seconds:.1f} s"), False
+        if state == "cannot_meet":
+            if result.best_n is None:
+                return "cannot meet: no stage count was tried", False
+            return (f"cannot meet: best {result.best_n} stages, "
+                    f"worst {result.best_worst_tran_s * 1e9:.4g} ns"), False
+        if state == "cancelled":
+            return "cancelled: no result for this snapshot", False
+        return "", False
+
+    def _text_for(self, request: SolveRequest | None, result: SolveResult,
+                  previous: bool) -> str:
+        """The plain-text rendering of one result, from its own submitted snapshot."""
+        lines = [f"route: {_identity(request)}", f"status: {result.status}"]
+        group = None
+        for name, label, shown in self._pairs_for(result):
             if name != group:
                 group = name
-                lines.append(f"{name.capitalize()}:")
+                lines.append(f"{name}:")
             lines.append(f"  {label}: {shown}")
-        text = "\n".join(lines)
-        if self._stale:
-            text += "\n(stale)"
-        self._result_base = text
-        self.result_label.setText(text)
-        self.stale_label.setVisible(self._stale)
-        self.panel.setEnabled(not self._stale)
+        if previous:
+            lines.append("(previous result: the inputs changed since this result)")
+        return "\n".join(lines)
 
-    def _clear_result(self) -> None:
-        self._shown = None
-        self._stale = False
-        self._result_base = ""
+    def _blank_results(self) -> None:
         self._panel_pairs = []
-        self.result_label.setText("")
-        self.stale_label.setVisible(False)
-        self.panel.setEnabled(True)
+        for table in self.panel_tables:
+            self._fill_table(table, [])
         self.figure.clear()
         self.canvas.draw_idle()
         self.wave_figure.clear()
+        ax = self.wave_figure.add_subplot()
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.text(0.5, 0.5, "no result yet", ha="center", va="center",
+                transform=ax.transAxes)
+        self.wave_axes = ax
+        self.wave_figure.set_layout_engine("constrained")
         self.wave_canvas.draw_idle()
 
     def panel_values(self) -> dict[str, str]:
@@ -707,10 +915,8 @@ class MainWindow(QMainWindow):
         table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         return table
 
-    def _build_panel(self, result: SolveResult) -> None:
-        """Fill the two results columns from the registry, grouped, em dash for a
-        missing value. Groups go down the left column, then down the right, so the
-        reader never scans a wide gap to pair a label with its number."""
+    def _blocks(self, result: SolveResult) -> list[tuple[str, list[tuple[str, str]]]]:
+        """The registry groups a result has values for, each with its label and value."""
         blocks: list[tuple[str, list[tuple[str, str]]]] = []
         for group in outputs.groups():
             entries = [o for o in outputs.in_group(group) if outputs.shown(o, result)]
@@ -719,13 +925,23 @@ class MainWindow(QMainWindow):
             rows = [(output.label, outputs.format_output(output, output.derive(result)))
                     for output in entries]
             blocks.append((group.capitalize(), rows))
+        return blocks
+
+    def _pairs_for(self, result: SolveResult) -> list[tuple[str, str, str]]:
+        return [(group, label, shown)
+                for group, rows in self._blocks(result) for label, shown in rows]
+
+    def _build_panel(self, result: SolveResult) -> None:
+        """Fill the two results columns from the registry, grouped, em dash for a
+        missing value. Groups go down the left column, then down the right, so the
+        reader never scans a wide gap to pair a label with its number."""
+        blocks = self._blocks(result)
         # Balance by row count, not group count: one tall group must not push its
         # column past the bottom while the other column has room to spare.
         columns = self._balanced_columns(blocks)
         for table, column in zip(self.panel_tables, columns + [[]] * PANEL_COLUMNS):
             self._fill_table(table, column)
-        self._panel_pairs = [(group, label, shown)
-                             for group, rows in blocks for label, shown in rows]
+        self._panel_pairs = self._pairs_for(result)
         self.panel.adjustSize()
 
     @staticmethod
@@ -791,40 +1007,31 @@ class MainWindow(QMainWindow):
             table.setRowHeight(i, row_height)
         table.setFixedHeight(table._content_height())
 
-    def _show_result(self, result: SolveResult, stale: bool = False) -> None:
-        self._shown = result
-        self._stale = stale
-        self._build_panel(result)
-        self._draw_chart(result, stale)
-        self._draw_waveform(result, stale)
-        warning = next((w for w in result.warnings if "[polarity]" in w), None)
-        self._set_status(
-            warning or f"done: {result.simulated} simulated, {result.cached} cached, "
-                       f"{result.seconds:.1f} s")
-        # The text view is the panel's own rendering, so there is one format only.
-        self._refresh_result_text()
-
-    def _draw_chart(self, result: SolveResult, stale: bool = False) -> None:
+    def _draw_chart(self, result: SolveResult, previous: bool = False,
+                    identity: str = "") -> None:
         probe = result.probe
         worst = [max(r, f) * 1e9 for r, f in zip(probe.tran_rise_s, probe.tran_fall_s)]
         self.figure.clear()
         ax = self.figure.add_subplot()
-        if stale:
+        if previous:
             ax.bar(range(1, len(worst) + 1), worst, color="grey", alpha=0.4)
         else:
             ax.bar(range(1, len(worst) + 1), worst)
         ax.axhline(result.max_tran_s * 1e9, color="red", linestyle="--", label="limit",
-                   alpha=0.4 if stale else 1.0)
+                   alpha=0.4 if previous else 1.0)
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         ax.set_xlabel("stage")
         ax.set_ylabel("worst transition (ns)")
+        if previous:
+            ax.set_title(f"previous result — {identity}", fontsize="small")
         # Headroom keeps the legend clear of the tallest bar; the y label stays inside.
         ax.set_ylim(0, max(max(worst, default=0) * 1.25, result.max_tran_s * 1e9 * 1.25))
         ax.legend(loc="upper right")
         self.figure.set_layout_engine("constrained")
         self.canvas.draw_idle()
 
-    def _draw_waveform(self, result: SolveResult, stale: bool = False) -> None:
+    def _draw_waveform(self, result: SolveResult, previous: bool = False,
+                       identity: str = "") -> None:
         """Both edges against time in ns, with the levels and the delays marked."""
         probe = result.probe
         self.wave_figure.clear()
@@ -839,7 +1046,7 @@ class MainWindow(QMainWindow):
             times = [r[0] * 1e9 for r in rows]
             end = [r[2] for r in rows]
             ax.plot(times, end, color=colour, label=f"{edge} end of line",
-                    alpha=0.4 if stale else None)
+                    alpha=0.4 if previous else None)
             drew = True
             delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
             # The deck measures the delay from the input's Liberty threshold
@@ -871,16 +1078,33 @@ class MainWindow(QMainWindow):
             ax.set_yticks([])
             ax.text(0.5, 0.5, "no waveform recorded", ha="center", va="center",
                     transform=ax.transAxes)
+        if previous:
+            ax.set_title(f"previous result — {identity}", fontsize="small")
         self.wave_axes = ax
         self.wave_figure.set_layout_engine("constrained")
         self.wave_canvas.draw_idle()
 
-    def _copy_results(self) -> None:
-        """Put the text rendering and the JSON on the clipboard."""
-        if self._shown is None:
+    def _copy_text(self) -> None:
+        """The current result's text rendering, from the snapshot that produced it."""
+        if self._accepted is None or self._accepted_request is None:
             return
-        text = self._result_base.replace("\n(stale)", "")
-        payload = f"{text}\n\n{json.dumps(self._shown.to_json(), indent=2, sort_keys=True)}"
+        QGuiApplication.clipboard().setText(
+            self._text_for(self._accepted_request, self._accepted, previous=False))
+
+    def _copy_json(self) -> None:
+        """The current result's JSON. Only a current result is eligible."""
+        if self._accepted is None or self._accepted_request is None:
+            return
+        QGuiApplication.clipboard().setText(
+            json.dumps(self._accepted.to_json(), indent=2, sort_keys=True))
+
+    def _copy_previous(self) -> None:
+        """The previous result, labelled as such so it cannot pass for the current one."""
+        if self._previous is None or self._previous_request is None:
+            return
+        text = self._text_for(self._previous_request, self._previous, previous=False)
+        payload = (f"previous result — not the current inputs\n{text}\n\n"
+                   f"{json.dumps(self._previous.to_json(), indent=2, sort_keys=True)}")
         QGuiApplication.clipboard().setText(payload)
 
     def closeEvent(self, event: QCloseEvent) -> None:

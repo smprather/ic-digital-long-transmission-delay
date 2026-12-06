@@ -44,6 +44,31 @@ def window(qtbot, tech, solve_fn=fake_solve, debounce_ms=0):
     return w
 
 
+def visible_cells(w):
+    """Every text the results tables actually show on screen."""
+    cells = []
+    for table in w.panel_tables:
+        for row in range(table.rowCount()):
+            for column in range(table.columnCount()):
+                item = table.item(row, column)
+                if item is not None and item.text():
+                    cells.append(item.text())
+    return cells
+
+
+def scaled_solver(status_of):
+    """A fake solve whose delays follow the route length: 7.98 ns at 5 mm."""
+    def solver(tech, route, max_tran_ns, cancel=None, progress=None):
+        result = canned(route, max_tran_ns, status_of(route))
+        if result.probe is not None:
+            rise = route.length_um * 1.4e-12
+            result = dataclasses.replace(
+                result, probe=dataclasses.replace(result.probe, delay_rise_s=rise,
+                                                  delay_fall_s=rise * 1.14))
+        return result
+    return solver
+
+
 def test_builds_with_defaults(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     r = w.route()
@@ -369,25 +394,97 @@ def test_cannot_meet_with_no_best_does_not_raise(qtbot, gui_tech):
 
 
 def test_cannot_meet_clears_old_result(qtbot, gui_tech):
-    status = ["met"]
+    w = window(qtbot, gui_tech,
+               scaled_solver(lambda route: "met" if route.length_um == 5000.0
+                             else "cannot_meet"))
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    # The 5 mm run is current: its worst delay is on screen in the results table.
+    assert w.route().length_um == 5000.0
+    assert "7.98 ns" in visible_cells(w)
+    assert w.accepted_result.route.length_um == 5000.0
+    w.length_edit.setText("3000")
+    qtbot.waitUntil(lambda: w.solve_state == "cannot_meet", timeout=3000)
+    assert w.accepted_result.status == "cannot_meet"
+    # The visible table belongs to the 3 mm snapshot alone: the previous 7.98 ns is gone.
+    assert visible_cells(w) == []
+    assert "7.98 ns" not in visible_cells(w)
+    assert "3000 um" in w.summary_label.text()
+    assert "7.98 ns" not in w.summary_label.text()
+    # The previous result keeps its identity, labelled as previous.
+    assert w.previous_result.route.length_um == 5000.0
+    assert "previous" in w.stale_label.text().lower()
+    assert "5000 um" in w.stale_label.text() and "limit 0.5 ns" in w.stale_label.text()
+    # The current-result copy actions describe the 3 mm snapshot, never the 5 mm one.
+    w.copy_text_button.click()
+    clip = QGuiApplication.clipboard().text()
+    assert "3000 um" in clip and "7.98 ns" not in clip and "previous" not in clip.lower()
+    w.copy_json_button.click()
+    doc = json.loads(QGuiApplication.clipboard().text())
+    assert doc["status"] == "cannot_meet" and doc["route"]["length_um"] == 3000.0
+    # A copy taken from the previous result says where it came from.
+    w.copy_previous_button.click()
+    clip = QGuiApplication.clipboard().text()
+    assert clip.startswith("previous result") and "5000 um" in clip
 
-    def solver(tech, route, max_tran_ns, cancel=None, progress=None):
-        return canned(route, max_tran_ns, status[0])
 
-    w = window(qtbot, gui_tech, solver)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert w.result_text()
-    status[0] = "cannot_meet"
-    w.length_edit.setText("4000")
-    qtbot.waitUntil(lambda: "cannot meet" in w.status_text(), timeout=3000)
-    assert w.result_text() == "" and w.last_result.status == "cannot_meet"
+def test_copy_during_debounce_identifies_previous_route(qtbot, gui_tech):
+    # (a) a completion that arrives during the debounce
+    release, hold = threading.Event(), threading.Event()
+    calls = []
+
+    def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
+        calls.append(route)
+        (release if len(calls) == 1 else hold).wait(5)
+        return canned(route, max_tran_ns)
+
+    w = window(qtbot, gui_tech, solve_fn, debounce_ms=1000)
+    qtbot.waitUntil(lambda: len(calls) == 1, timeout=3000)
+    w.length_edit.setText("1234")  # a debounce is now pending
+    release.set()                  # the first solve finishes inside the debounce
+    qtbot.waitUntil(lambda: w.previous_result is not None, timeout=3000)
+    assert w.last_result is None and w.solve_state == "pending"
+    assert not w.copy_text_button.isEnabled() and not w.copy_json_button.isEnabled()
+    assert w.copy_previous_button.isEnabled()
+    assert "previous" in w.stale_label.text().lower() and "5000 um" in w.stale_label.text()
+    w.copy_previous_button.click()
+    clip = QGuiApplication.clipboard().text()
+    assert clip.startswith("previous result")
+    # The copy carries the submitted snapshot, not what the widgets hold now.
+    assert "5000 um" in clip and "1234" not in clip
+    hold.set()
+    w.close()
+
+    # (b) a late completion after cancellation
+    late = threading.Event()
+    seen = []
+
+    def slow(tech, route, max_tran_ns, cancel=None, progress=None):
+        seen.append(route)
+        if len(seen) == 1:
+            late.wait(5)
+        return canned(route, max_tran_ns)
+
+    w2 = window(qtbot, gui_tech, slow)
+    qtbot.waitUntil(lambda: len(seen) == 1, timeout=3000)
+    w2.length_edit.setText("1234")
+    qtbot.waitUntil(lambda: w2.solve_state == "met", timeout=3000)
+    assert w2.accepted_result.route.length_um == 1234.0
+    late.set()  # the cancelled first solve completes late
+    qtbot.waitUntil(lambda: not w2._workers, timeout=3000)
+    assert w2.solve_state == "met" and w2.previous_result is None
+    assert w2.accepted_result.route.length_um == 1234.0
+    w2.copy_text_button.click()
+    clip = QGuiApplication.clipboard().text()
+    assert "1234 um" in clip and "5000" not in clip and "previous" not in clip.lower()
 
 
 def test_stale_result_is_drawn_greyed(qtbot, gui_tech):
     w = window(qtbot, gui_tech, debounce_ms=5000)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=10000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
     w.length_edit.setText("4000")
-    assert w.result_text().endswith("(stale)")
+    assert w.solve_state == "pending" and w.accepted_result is None
+    assert w.previous_result.route.length_um == 5000.0
+    assert "previous" in w.stale_label.text().lower() and "5000 um" in w.stale_label.text()
     bars = w.figure.axes[0].patches
     assert bars and all(bar.get_alpha() == 0.4 for bar in bars)
 
@@ -404,14 +501,18 @@ def test_result_landing_during_debounce_is_shown_as_stale(qtbot, gui_tech):
             threading.Event().wait(5)  # the second runs "forever"
         return canned(route, max_tran_ns)
 
-    w = window(qtbot, gui_tech, solve_fn, debounce_ms=400)
+    w = window(qtbot, gui_tech, solve_fn, debounce_ms=1000)
     qtbot.waitUntil(lambda: len(calls) == 1, timeout=3000)
     w.length_edit.setText("1234")  # a debounce is now pending
     release.set()  # the first solve finishes inside the debounce
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert "stale" in w.result_text()
+    qtbot.waitUntil(lambda: w.previous_result is not None, timeout=3000)
+    # It belongs to an older snapshot: previous, never the current result.
+    assert w.last_result is None and w.solve_state == "pending"
+    assert "previous" in w.stale_label.text().lower() and "5000 um" in w.stale_label.text()
+    assert not w.copy_text_button.isEnabled() and not w.copy_json_button.isEnabled()
     qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)  # the second solve runs
-    assert "stale" in w.result_text()
+    assert w.solve_state == "running" and w.accepted_result is None
+    assert "5000 um" in w.stale_label.text()
     release.clear()
     w.close()
 
@@ -445,11 +546,14 @@ def test_cancelled_worker_does_not_update_result(qtbot, gui_tech):
     qtbot.waitUntil(lambda: len(seen) == 1, timeout=3000)
     w.length_edit.setText("1234")
     qtbot.waitUntil(lambda: len(seen) == 2, timeout=3000)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert w.last_result.route.length_um == 1234.0
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    assert w.accepted_result.route.length_um == 1234.0
     release.set()
     qtbot.waitUntil(lambda: not w._workers, timeout=3000)
-    assert w.last_result.route.length_um == 1234.0
+    # The cancelled completion is discarded: neither current nor previous.
+    assert w.solve_state == "met" and w.previous_result is None
+    assert w.accepted_result.route.length_um == 1234.0
+    assert "1234 um" in w.summary_label.text()
 
 
 @pytest.mark.slow
@@ -487,6 +591,8 @@ def test_failed_status_links_log(qtbot, gui_tech):
     w = window(qtbot, gui_tech, failing)
     qtbot.waitUntil(lambda: "file://" in w.status_text(), timeout=3000)
     assert "boom" in w.status_text()
+    # The simulator logs stay reachable after the failure.
+    assert w.error_logs == ("/tmp/a.log",) and "file://" in w.logs_label.text()
 
 
 def test_relative_log_path_is_plain_text(qtbot, gui_tech):
@@ -673,11 +779,11 @@ def test_the_legend_is_clear_of_the_bars_and_the_label_inside(qtbot, gui_tech, t
 
 def test_copy_results_puts_the_text_then_the_json(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    w.copy_button.click()
-    clip = QGuiApplication.clipboard().text()
-    assert clip.startswith(w.result_text())
-    doc = json.loads(clip[clip.index("{"):])
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    w.copy_text_button.click()
+    assert QGuiApplication.clipboard().text() == w.result_text()
+    w.copy_json_button.click()
+    doc = json.loads(QGuiApplication.clipboard().text())
     assert doc["status"] == "met" and "energy_cycle_j" in doc
 
 
@@ -690,9 +796,10 @@ def test_a_polarity_warning_reaches_the_status(qtbot, gui_tech, tmp_path):
 
 def test_stale_marking_survives_the_panel(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
     w._mark_stale()
-    assert w.result_text().endswith("(stale)")
+    assert w.accepted_result is None and w.previous_result is not None
+    assert "previous result" in w.result_text()
 
 
 def test_the_delay_markers_sit_at_the_input_crossing_plus_the_delay(qtbot, gui_tech, tmp_path):
