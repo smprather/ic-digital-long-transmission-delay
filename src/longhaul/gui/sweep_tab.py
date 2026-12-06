@@ -31,10 +31,14 @@ from PyQt6.QtWidgets import (
 
 from longhaul import outputs
 from longhaul.errors import (
-    Cancelled, ConfigError, PlanError, RouteError, SimulationFailed,
+    Cancelled,
+    ConfigError,
+    PlanError,
+    RouteError,
+    SimulationFailed,
 )
 from longhaul.gui.jobs import SWEEP, Job
-from longhaul.ngspice import CancelToken
+from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.sweep import (
     PlanPreview,
     PointResult,
@@ -43,8 +47,8 @@ from longhaul.sweep import (
     fixed_defaults,
     format_duration,
     full_values,
-    plan_sweep,
     pending_preview,
+    plan_sweep,
     preview,
     run_sweep,
 )
@@ -91,10 +95,21 @@ def _text(value) -> str:
     return repr(value) if isinstance(value, float) else str(value)
 
 
+def _estimate(tech, plan: SweepPlan, token: CancelToken) -> PlanPreview | str:
+    try:
+        return preview(tech, plan, cancel=token)
+    except Cancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a failed estimate must not end a sweep
+        known = isinstance(exc, (PlanError, ConfigError))
+        return str(exc) if known else f"{type(exc).__name__}: {exc}"
+
+
 class SweepWorker(QThread):
     """Runs a sweep into `directory`. Every exception is captured in `error`."""
 
     point = pyqtSignal(object)
+    estimated = pyqtSignal(object)
 
     def __init__(self, solve_fn, tech, plan: SweepPlan, directory: Path,
                  job: Job) -> None:
@@ -102,18 +117,34 @@ class SweepWorker(QThread):
         self.job = job
         self.token = job.token
         self.error: str | None = None
+        self.has_output = False
         self.directory = directory
         self._solve_fn, self._tech, self._plan = solve_fn, tech, plan
 
     def run(self) -> None:
         sweep_id = self.directory.name
         try:
-            write_sweep_toml(self.directory, self._plan, self._tech, sweep_id)
+            tech = self.job.technology(self._tech)
+            plan = self._plan
+            if tech is not self._tech:
+                try:
+                    verified = plan_sweep(plan.spec, tech.cfg, tech.catalog, tech.stack, tech.th)
+                except PlanError as exc:
+                    raise PlanError(f"technology changed the sweep plan: {exc}") from exc
+                if verified != plan:
+                    raise PlanError("technology changed the sweep plan. Reopen Longhaul "
+                                    "to plan with the current technology.")
+            self.estimated.emit(_estimate(tech, plan, self.token))
+            raise_if_cancelled(self.token)
+            write_sweep_toml(self.directory, plan, tech, sweep_id)
             with PointsCsv(self.directory / "points.csv") as csv_out:
-                for result in run_sweep(self._tech, self._plan, sweep_id,
+                self.has_output = True
+                for result in run_sweep(tech, plan, sweep_id,
                                         cancel=self.token, solve_fn=self._solve_fn):
                     csv_out.write(result, sweep_id)
                     self.point.emit(result)
+        except Cancelled:
+            self.token.cancel()
         except Exception as e:  # noqa: BLE001 - an exception escaping QThread.run is fatal
             known = isinstance(e, (ConfigError, RouteError, SimulationFailed, PlanError))
             self.error = str(e) if known else f"{type(e).__name__}: {e}"
@@ -133,10 +164,9 @@ class PreviewWorker(QThread):
 
     def run(self) -> None:
         try:
-            payload = preview(self._tech, self._plan, cancel=self.token)
-        except Exception as e:  # noqa: BLE001 - an exception escaping QThread.run is fatal
-            known = isinstance(e, (Cancelled, PlanError, ConfigError))
-            payload = str(e) if known else f"{type(e).__name__}: {e}"
+            payload = _estimate(self._tech, self._plan, self.token)
+        except Cancelled:
+            return
         self.done.emit(self.revision, payload)
 
 
@@ -385,6 +415,7 @@ class RunSnapshot:
     plan: SweepPlan
     spec: SweepSpec
     directory: Path
+    preview: PlanPreview | str | None = None
     points: list[PointResult] = field(default_factory=list)
     error: str | None = None
     cancelled: bool = False
@@ -410,8 +441,7 @@ class SweepTab(QWidget):
         self._run: RunSnapshot | None = None  # the newest attempt
         self._shown: RunSnapshot | None = None  # the run the plots describe
         self._export_run: RunSnapshot | None = None  # the run Export writes
-        self._preview: PlanPreview | None = None
-        self._preview_plan: SweepPlan | None = None
+        self._displayed_plan: SweepPlan | None = None
         names = tech.stack.names()
 
         def choices_of(param: str | None) -> tuple:
@@ -582,7 +612,7 @@ class SweepTab(QWidget):
         self._columns = 1
         self._worker: SweepWorker | None = None
         self._preview_worker: PreviewWorker | None = None
-        self._preview_token: CancelToken | None = None
+        self._preview_workers: set[PreviewWorker] = set()
         self._total = 0
         self._dialogs: list[tuple[QDialog, Figure, str]] = []
         self._redraw_timer = QTimer(self)
@@ -683,6 +713,7 @@ class SweepTab(QWidget):
         if self._loading:
             return
         self._revision += 1
+        self._stop_preview()
         self._refresh_draft()
 
     @property
@@ -825,26 +856,34 @@ class SweepTab(QWidget):
             return plan_sweep(self.spec(), self.tech.cfg, self.tech.catalog,
                               self.tech.stack, self.tech.th)
         except PlanError as exc:
+            self._displayed_plan = None
+            self.geometry_label.clear()
             self.preview_label.setText(str(exc))
             return None
 
     def make_plan(self) -> SweepPlan | None:
         """Plan the draft. The plan itself is built here; the cache estimate needs
         the solve history, so it is read on a worker thread."""
-        plan = self._build_plan()
-        if plan is None:
-            self.plan = None
-            self._preview = None
+        if self.main.jobs.closing:
             return None
-        self.plan = plan
-        self._preview = None
-        self._preview_plan = plan
-        self.preview_label.setText("\n".join(
-            describe(plan, pending_preview(plan), max_skip_lines=PREVIEW_SKIPS)))
+        self._stop_preview()
+        self.plan = self._build_plan()
+        if self.plan is not None:
+            self._display_plan(self.plan)
+            self._start_preview(self.plan)
+        return self.plan
+
+    def _display_plan(self, plan: SweepPlan) -> None:
+        self._displayed_plan = plan
+        self._show_preview(plan, pending_preview(plan))
         self._show_geometry(plan)
-        self._refresh_summary()
-        self._start_preview(plan)
-        return plan
+
+    def _show_preview(self, plan: SweepPlan, payload: PlanPreview | str) -> None:
+        estimate = pending_preview(plan) if isinstance(payload, str) else payload
+        lines = describe(plan, estimate, max_skip_lines=PREVIEW_SKIPS)
+        if isinstance(payload, str):
+            lines[0] = lines[0].removesuffix("pending") + f"unavailable ({payload})"
+        self.preview_label.setText("\n".join(lines))
 
     def _show_geometry(self, plan: SweepPlan) -> None:
         if plan.layer_rules:
@@ -859,38 +898,39 @@ class SweepTab(QWidget):
 
     @property
     def preview_busy(self) -> bool:
-        worker = self._preview_worker
-        return worker is not None and worker.isRunning()
+        return self._preview_worker is not None
 
     def _start_preview(self, plan: SweepPlan) -> None:
-        self._stop_preview()
-        token = CancelToken()
-        worker = PreviewWorker(self._revision, self.tech, plan, token)
+        worker = PreviewWorker(self._revision, self.tech, plan, CancelToken())
         worker.done.connect(self._on_preview)
-        self._preview_token, self._preview_worker = token, worker
+        worker.finished.connect(self._on_preview_finished)
+        self._preview_workers.add(worker)
+        self._preview_worker = worker
         worker.start()
 
     def _stop_preview(self) -> None:
-        worker = self._preview_worker
-        if worker is None:
-            return
-        self._preview_token.cancel()
-        worker.done.disconnect(self._on_preview)
-        worker.wait()
-        self._preview_worker = None
+        if self._preview_worker is not None:
+            self._preview_worker.token.cancel()
+            self._preview_worker = None
+
+    def stop_previews(self) -> list[QThread]:
+        """Cancel the draft preview and return the threads still being tracked."""
+        self._stop_preview()
+        return list(self._preview_workers)
+
+    def _on_preview_finished(self) -> None:
+        worker = self.sender()
+        self._preview_workers.discard(worker)
+        if worker is self._preview_worker:
+            self._preview_worker = None
 
     def _on_preview(self, revision: int, payload) -> None:
         """Apply a preview only while it still describes the draft that asked for it."""
-        if revision != self._revision or self.plan is None:
+        worker = self.sender()
+        if (worker is None or worker is not self._preview_worker
+                or revision != self._revision or self.plan is not self._displayed_plan):
             return
-        plan = self.plan
-        if isinstance(payload, str):
-            self.preview_label.setText(payload)
-            return
-        self._preview = payload
-        self.preview_label.setText("\n".join(
-            describe(plan, payload, max_skip_lines=PREVIEW_SKIPS)))
-        self._refresh_summary()
+        self._show_preview(self.plan, payload)
 
     def save_to(self, path) -> None:
         Path(path).write_text(dump_sweep(self.spec()))
@@ -965,9 +1005,10 @@ class SweepTab(QWidget):
         plan = run.plan
         plotted = sum(p.status != "cancelled" for p in run.points)
         cached = sum(p.result.cached for p in run.points if p.result is not None)
-        pv = self._preview if self._preview_plan is plan else None
-        estimate = ("pending" if pv is None or not pv.known
-                    else f"about {format_duration(pv.seconds)}")
+        if isinstance(run.preview, PlanPreview) and run.preview.known:
+            estimate = f"about {format_duration(run.preview.seconds)}"
+        else:
+            estimate = "pending" if run.preview is None and not run.finished else "unavailable"
         self.summary_label.setText(
             f"{len(plan.routes)} routes · {plotted} of {plan.point_count} points plotted · "
             f"cache estimate {estimate} · {cached} cached solves · "
@@ -993,11 +1034,13 @@ class SweepTab(QWidget):
         self._stop_preview()
         snapshot = RunSnapshot(plan, plan.spec, directory, started=time.monotonic())
         self._run = self._shown = snapshot
+        self._display_plan(plan)
         self._total = plan.point_count
         self._build_plots(plan.spec.outputs)
         self._redraw()
         worker = SweepWorker(self.solve_fn, self.tech, plan, directory, job)
         job.worker = worker
+        worker.estimated.connect(self._on_run_preview)
         worker.point.connect(self._on_point)
         worker.finished.connect(self._on_finished)
         self._worker = worker
@@ -1038,6 +1081,16 @@ class SweepTab(QWidget):
         if not self._redraw_timer.isActive():
             self._redraw_timer.start()
 
+    def _on_run_preview(self, payload: PlanPreview | str) -> None:
+        worker = self.sender()
+        if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
+            return
+        run = self._run
+        run.preview = payload
+        if run.plan is self._displayed_plan:
+            self._show_preview(run.plan, payload)
+        self._refresh_summary()
+
     def _on_finished(self) -> None:
         worker = self.sender()
         if worker is not self._worker:
@@ -1065,10 +1118,15 @@ class SweepTab(QWidget):
             run.cancelled = worker.token.cancelled
             run.finished = True
             run.elapsed = time.monotonic() - run.started
+            if run.plan is self._displayed_plan and run.preview is None:
+                self._show_preview(run.plan, worker.error or "cancelled")
             # A run that failed before it produced anything leaves the previous
             # completed run's plots and export alone.
-            if run.points or worker.error is None:
+            if run.points or (worker.error is None and worker.has_output):
                 self._shown = self._export_run = run
+            else:
+                self._shown = self._export_run
+                self.refresh_plots()
         self.run_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
         self.export_button.setEnabled(self._export_run is not None)
@@ -1079,12 +1137,14 @@ class SweepTab(QWidget):
 
     def shutdown(self) -> None:
         """Cancel a running sweep and wait for its thread."""
-        self._stop_preview()
+        for preview_worker in self.stop_previews():
+            preview_worker.wait()
         worker = self._worker
         if worker is None:
             return
         worker.finished.disconnect(self._on_finished)
         worker.point.disconnect(self._on_point)  # points still queued must not land
+        worker.estimated.disconnect(self._on_run_preview)
         self.main.jobs.cancel(worker.job.id)
         worker.wait()
         self.main.jobs.release(worker.job.id)
@@ -1102,8 +1162,10 @@ class SweepTab(QWidget):
         return self._columns
 
     def refresh_plots(self) -> None:
-        """Rebuild one canvas per ticked metric, in the current width."""
-        self._build_plots(self.chosen_metrics())
+        """Use the metrics of the displayed run, or the draft before the first run."""
+        names = self._shown.spec.outputs if self._shown is not None else self.chosen_metrics()
+        if tuple(self.plot_canvases) != tuple(names):
+            self._build_plots(names)
         self._redraw()
 
     def _build_plots(self, names) -> None:

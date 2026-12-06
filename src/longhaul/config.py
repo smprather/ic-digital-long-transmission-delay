@@ -188,6 +188,10 @@ def asset_alias(path: Path, unsafe: re.Pattern[str]) -> Path:
         return path
     alias = Path(tempfile.gettempdir()) / "longhaul-assets" / hashlib.sha256(
         str(directory).encode()).hexdigest()[:16]
+    name = path.name
+    if unsafe.search(name):
+        suffix = path.suffix if not unsafe.search(path.suffix) else ""
+        name = f"asset-{hashlib.sha256(os.fsencode(path.name)).hexdigest()}{suffix}"
     try:
         if alias.is_symlink():
             alias.unlink()  # a directory symlink would link entries into the real directory
@@ -200,9 +204,14 @@ def asset_alias(path: Path, unsafe: re.Pattern[str]) -> Path:
                 os.symlink(entry, link)
             except FileExistsError:
                 pass  # another process linked it first
+        if name != path.name:
+            try:
+                (alias / name).symlink_to(path)
+            except FileExistsError:
+                pass  # another process linked it first
     except OSError as e:
         raise ConfigError(f"cannot reach {path} through a space-free alias: {e}") from None
-    return alias / path.name
+    return alias / name
 
 
 def spice_include(path: Path) -> str:

@@ -567,12 +567,13 @@ def test_a_deck_with_spaced_asset_paths_runs(ctx, tmp_path):
     shutil.copytree(ctx.cfg.models[0].path.parent, assets / "models", symlinks=False)
     (assets / "osdi").mkdir(parents=True)
     for path in ctx.cfg.osdi:
-        shutil.copy2(path, assets / "osdi" / path.name)
+        shutil.copy2(path, assets / "osdi" / f"spaced {path.name}")
     shutil.copy2(ctx.cfg.netlists[0], assets / "cells.spice")
+    model = assets / "models" / f"spaced {ctx.cfg.models[0].path.name}"
+    shutil.copy2(assets / "models" / ctx.cfg.models[0].path.name, model)
     cfg = replace(ctx.cfg,
-                  models=(ModelLib(assets / "models" / ctx.cfg.models[0].path.name,
-                                   ctx.cfg.models[0].section),),
-                  osdi=tuple(assets / "osdi" / p.name for p in ctx.cfg.osdi))
+                  models=(ModelLib(model, ctx.cfg.models[0].section),),
+                  osdi=tuple(assets / "osdi" / f"spaced {p.name}" for p in ctx.cfg.osdi))
     r = ctx.route(length_um=1000.0, supply_pin_ohms=10.0)
     end = end_spec(cfg, ctx.catalog, r)
     cells = [ctx.catalog.get(r.vth, r.family, r.drive)]

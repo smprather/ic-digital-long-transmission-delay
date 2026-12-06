@@ -35,10 +35,18 @@ def test_a_short_grid_is_not_padded(pdk):
 
 
 def test_values_snap_to_the_grid_and_dedupe(pdk):
-    p = plan(pdk, x={"param": "cap_multiplier", "values": [1.10, 1.12, 1.3]},
-             fixed={"length_um": 1012.0})
+    p = plan(pdk, x={"param": "cap_multiplier", "values": [1.10, 1.12, 1.3]})
     assert p.x_values == (1.1, 1.3)
-    assert p.routes[0].route.length_um == 1000.0
+
+
+def test_fixed_route_values_keep_their_precision(pdk):
+    p = plan(pdk, x={"param": "cap_multiplier", "values": [1.10, 1.12, 1.3]},
+             fixed={"length_um": 3000.1234, "width_factor": 1.25, "max_tran_ns": 0.47})
+    assert p.x_values == (1.1, 1.3)
+    assert len(p.routes) == 2
+    assert all(item.route.length_um == 3000.1234 and item.route.width_factor == 1.25
+               for item in p.routes)
+    assert all(point.max_tran_ns == 0.47 for item in p.routes for point in item.points)
 
 
 def test_sweep_values_are_the_slider_grid(pdk):

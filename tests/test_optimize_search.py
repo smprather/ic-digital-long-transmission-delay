@@ -5,6 +5,7 @@ import pytest
 from helpers import fake_tech
 
 from longhaul import probe
+from longhaul.errors import SimulationFailed
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.optimize import (
     Grid,
@@ -303,6 +304,21 @@ def test_a_bounded_search_without_a_feasible_design_is_not_an_exhausted_domain(
                                  budget_sims=4),
                          solve_fn=never)
     assert bounded.best is None and bounded.stopped == "no_feasible"
+
+
+def test_a_simulator_failure_leaves_candidate_feasibility_unknown(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+
+    def evaluate(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        if route.width_factor == 2.0:
+            raise SimulationFailed("deck timed out")
+        return unmet(route, limit)
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, problem(free={"width_factor": (1.0, 2.0)}),
+                       solve_fn=evaluate)
+    assert {row.status for row in found.rows} == {"failed", "cannot_meet"}
+    assert found.best is None and found.stopped == "no_feasible"
 
 
 # --- Task 8: the run's counts are the probes it admitted ----------------------

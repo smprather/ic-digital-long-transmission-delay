@@ -30,14 +30,15 @@ STDERR_EXCERPT_CHARS = 2000
 class CancelToken:
     """Cancels the ngspice processes it tracks."""
 
-    def __init__(self) -> None:
+    def __init__(self, parent: "CancelToken | None" = None) -> None:
+        self._parent = parent
         self._lock = threading.Lock()
         self._cancelled = False
-        self._procs: list[subprocess.Popen] = []
+        self._procs: set[subprocess.Popen] = set()
 
     @property
     def cancelled(self) -> bool:
-        return self._cancelled
+        return self._cancelled or (self._parent is not None and self._parent.cancelled)
 
     def cancel(self) -> None:
         with self._lock:
@@ -48,11 +49,18 @@ class CancelToken:
 
     def track(self, proc: subprocess.Popen) -> None:
         with self._lock:
-            self._procs = [p for p in self._procs if p.poll() is None]
-            self._procs.append(proc)
+            self._procs.add(proc)
             cancelled = self._cancelled
+        if self._parent is not None:
+            self._parent.track(proc)
         if cancelled:
             _kill(proc)
+
+    def untrack(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+        if self._parent is not None:
+            self._parent.untrack(proc)
 
 
 def raise_if_cancelled(cancel: CancelToken | None) -> None:
@@ -67,7 +75,9 @@ def _kill(proc: subprocess.Popen) -> None:
     A process that has already been reaped is skipped: its PID may have been
     reused, and killpg would then take an unrelated process group with it.
     """
-    if proc.returncode is not None or proc.poll() is not None:
+    # Polling here reaps a wrapper that exited while its children still own
+    # the output pipes. Leave the leader unreaped until the group is killed.
+    if proc.returncode is not None:
         return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -138,7 +148,15 @@ def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
         stdout, stderr = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         _kill(proc)
-        stdout, stderr = proc.communicate()
+        try:
+            stdout, stderr = proc.communicate(timeout=0.5)
+        except subprocess.TimeoutExpired as e:
+            # A descendant that escaped the session can still own a pipe.
+            stdout = (e.stdout or b"").decode(errors="replace")
+            stderr = (e.stderr or b"").decode(errors="replace")
+            proc.stdout.close()
+            proc.stderr.close()
+            proc.wait()
         _write_log(log, stdout, stderr)
         raise SimulationFailed(
             f"{tool or argv[0]} timed out after {timeout_s:g} s during {phase}"
@@ -147,6 +165,9 @@ def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
         _kill(proc)
         proc.wait()
         raise
+    finally:
+        if cancel is not None:
+            cancel.untrack(proc)
     _write_log(log, stdout, stderr)
     if cancel is not None and cancel.cancelled:
         raise Cancelled("cancelled", [log] if log is not None else None)

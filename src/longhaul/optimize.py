@@ -165,9 +165,8 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
              ledger: ProbeLedger | None = None,
              charge: bool = True) -> WaveResult:
     """Evaluate a wave of candidates concurrently, one chunk of `schedule.jobs` at a
-    time. A chunk is submitted together and read together; the budget is charged when a
-    probe is admitted, so the cap is never overshot and no further chunk starts once it
-    is spent. Cached probes are free."""
+    time. Probe admission enforces the cap. After exhaustion, the built-in solver
+    can still complete candidates whose probes are already cached."""
     tech = schedule.tech
     start = time.monotonic()
     if ledger is None and budget is not None:
@@ -179,7 +178,8 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
     pending: list[tuple[RouteInputs, float, object]] = []
 
     def spent() -> bool:
-        return scope is not None and charge and scope.exhausted
+        # Injected solvers may ignore admission and launch their own probes.
+        return solve_fn is not solve and scope is not None and charge and scope.exhausted
 
     def flush() -> None:
         nonlocal simulated, cached, reported, reported_cached
@@ -273,9 +273,9 @@ def objective(problem: Problem, row: CandidateRow,
         value = row.metric(metric)
         if value is None:
             return None
-        total += weight * value / ref
+        total += weight * (value / ref)
         used = True
-    return total if used else None
+    return total if used and math.isfinite(total) else None
 
 
 def _route_key(route: RouteInputs) -> tuple:
@@ -469,7 +469,7 @@ def scored_view(problem: Problem, rows: Iterable[CandidateRow],
     """The one scored view of `rows` under the frozen `refs`: every candidate, its
     outcomes, its optional score, its exact metrics and its place on the front."""
     views = [_score_one(problem, row, refs) for row in rows]
-    flags = _front([_triple(v) if v.feasible else None for v in views])
+    flags = _front([_triple(v) if v.eligible else None for v in views])
     return [replace(view, pareto=flag) for view, flag in zip(views, flags, strict=True)]
 
 
@@ -764,9 +764,11 @@ class _Run:
                  until: Callable[["_Run"], bool] | None = None,
                  reference: bool = False) -> list[CandidateRow]:
         """Evaluate the candidates that have not been evaluated yet, one chunk of
-        `schedule.jobs` at a time, stopping when the budget is spent or `until`
-        says the wave has done its job."""
-        if self.exhausted() or self.cancelled():
+        `schedule.jobs` at a time. Finish checking the scheduled wave for cache hits
+        after admission closes. The open-ended feasibility fallback uses `until`
+        and ends at the budget."""
+        cache_only = self.solve_fn is solve and until is None
+        if self.cancelled() or (self.exhausted() and not cache_only):
             return []
         stream = iter(candidates)
         seen: set[Candidate] = set()
@@ -774,7 +776,7 @@ class _Run:
         simulated = cached = 0
         started = False
         chunk = max(1, self.schedule.jobs)
-        while not self.exhausted() and not self.cancelled():
+        while not self.cancelled() and (cache_only or not self.exhausted()):
             batch: list[Candidate] = []
             for candidate in stream:
                 if candidate in self.evaluated or candidate in seen:
@@ -864,12 +866,12 @@ class _Run:
         return current is None or score < current * (1.0 - self.problem.tol)
 
     def domain_exhausted(self) -> bool:
-        """Whether every candidate the domain allows has been evaluated."""
+        """Whether every candidate in the domain has a conclusive outcome."""
         size = 1
         for grid in self.grids.values():
             size *= len(grid.values)
         seen = sum(1 for candidate, row in self.evaluated.items()
-                   if row.status not in ("budget", "cancelled")
+                   if row.status in ("met", "cannot_meet", "skipped")
                    and in_domain(self.problem, candidate.route, candidate.max_tran_ns))
         return seen >= size
 

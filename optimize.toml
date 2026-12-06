@@ -1,0 +1,36 @@
+[optimize]
+name = "optimize"
+budget_sims = 400
+jobs = 12
+
+[objective]
+delay = 1.0
+energy = 0.0
+area = 0.0
+
+[constraints]
+max_energy_j = 0.0
+max_area_um2 = 0.0
+
+[lock]
+vth = "std"
+length_um = 5000.0
+ground_plane = "one_below"
+over_layer = "top"
+spacing_factor = 1.0
+cap_multiplier = 1.1
+via_cuts = 1
+supply_pin_ohms = 50.0
+end_load = true
+
+[free]
+family = "all"
+drive = "all"
+layer = "all"
+width_factor = { min = 1.0, max = 5.0, step = 0.25 }
+max_tran_ns = { min = 0.05, max = 3.0, step = 0.05 }
+
+[search]
+tol = 0.001
+restarts = 1
+seed_max = 64

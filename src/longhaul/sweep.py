@@ -142,6 +142,19 @@ def _snap(cfg: Config, param: str, value: float, key: str) -> float:
         raise PlanError(f"{key}: {exc}") from None
 
 
+def _check_fixed_number(cfg: Config, param: str, value: float) -> None:
+    key = f"sweep.fixed.{param}"
+    if not math.isfinite(value):
+        raise PlanError(f"{key}: must be finite, got {value}")
+    if param in ("length_um", "max_tran_ns"):
+        if value <= 0:
+            raise PlanError(f"{key}: must be above 0, got {value}")
+    else:
+        _, _, low, high = _grid(cfg, param)
+        if not low <= value <= high:
+            raise PlanError(f"{key}: {value} lies outside [{low}, {high}]")
+
+
 def _full_list(param: str, cfg: Config, catalog: Catalog, stack: LayerStack) -> tuple:
     vths = catalog.vths()
     if param == "vth":
@@ -322,19 +335,13 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
         raise PlanError(f"{n_plotted} curves exceed the plot limit of {MAX_CURVES}: "
                         "group by fewer values")
 
-    # the fixed route
-    defaults = fixed_defaults(cfg, catalog, stack)
-    base = default_route(cfg, catalog, stack)
-    fixed_tran = defaults["max_tran_ns"]
-    for k, v in spec.fixed.items():
-        if k == "max_tran_ns":
-            fixed_tran = v
-        elif k in NUMERIC:
-            base = replace(base, **{k: _snap(cfg, k, v, f"sweep.fixed.{k}")})
-        else:
-            base = replace(base, **{k: v})
-    if "max_tran_ns" not in swept:
-        fixed_tran = _snap(cfg, "max_tran_ns", fixed_tran, "sweep.fixed.max_tran_ns")
+    # Fixed inputs keep their precision. Only axes are sampled on the grid.
+    fixed = fixed_defaults(cfg, catalog, stack) | spec.fixed
+    for param in NUMERIC:
+        if param not in swept:
+            _check_fixed_number(cfg, param, fixed[param])
+    fixed_tran = fixed.pop("max_tran_ns")
+    base = RouteInputs(**fixed)
 
     tran_group = next((v for p, v in group_vals if p == "max_tran_ns"), None)
     route_groups = [(p, v) for p, v in group_vals if p != "max_tran_ns"]

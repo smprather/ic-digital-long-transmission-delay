@@ -6,6 +6,7 @@ import os
 import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict, fields, replace
+from importlib.util import find_spec
 from pathlib import Path
 
 import longhaul
@@ -157,8 +158,9 @@ def write_best(directory: Path, best, problem: Problem,
 
 
 def write_pareto(directory: Path, views: Sequence[ScoredCandidate]) -> int:
-    """Write pareto.csv and pareto.png from the scored view. Returns the number of
-    non-dominated candidates."""
+    """Write pareto.csv and, when Matplotlib is installed, pareto.png.
+
+    Return the number of non-dominated candidates."""
     front = [v for v in views if v.pareto]
     path = Path(directory) / "pareto.csv"
     with path.open("w", newline="") as fh:
@@ -168,7 +170,8 @@ def write_pareto(directory: Path, views: Sequence[ScoredCandidate]) -> int:
             doc = _raw_document(view.row)
             doc["objective"] = view.score
             writer.writerow(_cell(doc[c]) for c in PARETO_COLUMNS)
-    _plot(Path(directory) / "pareto.png", views)
+    if find_spec("matplotlib") is not None:
+        _plot(Path(directory) / "pareto.png", views)
     return len(front)
 
 

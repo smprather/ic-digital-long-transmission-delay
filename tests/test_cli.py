@@ -1,6 +1,7 @@
 import _thread
 import csv
 import json
+import sys
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -111,6 +112,29 @@ def test_a_bad_sweep_file_exits_2_without_loading_the_tech(monkeypatch, tmp_path
     bad.write_text('[sweep]\nx = { param = "colour" }\n')
     assert main(["sweep", "--config", str(CONFIG), "--sweep", str(bad)]) == 2
     assert "sweep.x.param" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("missing,flags", [("matplotlib", []), ("plotly", ["--html"])])
+def test_sweep_requires_the_plotting_packages_before_loading_tools(
+        monkeypatch, tmp_path, capsys, missing, flags):
+    monkeypatch.setitem(sys.modules, missing, None)
+    monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: pytest.fail("loaded tools"))
+    sweep = tmp_path / "sweep.toml"
+    sweep.write_text(SWEEP)
+    out = tmp_path / "out"
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(sweep),
+                 "--out", str(out), *flags]) == 2
+    err = capsys.readouterr().err
+    assert missing in err and "longhaul[plots]" in err
+    assert not out.exists()
+
+
+def test_gui_reports_the_missing_gui_extra(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "PyQt6", None)
+    monkeypatch.setitem(sys.modules, "PyQt6.QtWidgets", None)
+    assert main(["gui", "--config", str(CONFIG)]) == 2
+    err = capsys.readouterr().err
+    assert "PyQt6" in err and "longhaul[gui]" in err
 
 
 def test_a_sweep_writes_its_files(fake_cli, capsys):

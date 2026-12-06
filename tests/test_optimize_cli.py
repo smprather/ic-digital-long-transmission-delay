@@ -1,5 +1,6 @@
 import csv
 import json
+import sys
 
 import pytest
 from conftest import CONFIG
@@ -45,9 +46,10 @@ def write(tmp_path, text=PROBLEM):
 
 
 def a_result(pdk, stopped="converged", best=True):
-    route = make_route(pdk)
-    row = CandidateRow(route=route, status="met", n_stages=3, delay_worst_s=2e-9,
-                       worst_tran_s=1e-10, energy_cycle_j=2e-12, area_um2=100.0)
+    route = make_route(pdk, drive=2)
+    row = CandidateRow(route=route, status="met", max_tran_ns=0.5, n_stages=3,
+                       delay_worst_s=2e-9, worst_tran_s=1e-10, energy_cycle_j=2e-12,
+                       area_um2=100.0)
     return OptimizeResult(rows=[row], best=row if best else None,
                           refs={"delay": 2e-9}, waves=2, simulated=4, cached=1,
                           stopped=stopped)
@@ -77,6 +79,33 @@ def test_the_cli_writes_the_run_directory_and_prints_the_best(
     assert list(csv.DictReader((out_dir / "candidates.csv").open()))
     assert (out_dir / "best.json").exists() and (out_dir / "optimize.toml").exists()
     assert (out_dir / "pareto.csv").exists()
+
+
+def test_the_optimizer_writes_data_without_plotting_extras(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    monkeypatch.setitem(sys.modules, "matplotlib.backends.backend_agg", None)
+    monkeypatch.setitem(sys.modules, "plotly", None)
+    monkeypatch.setattr(cli, "search", lambda *a, **k: a_result(pdk))
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["n_stages"] == 3
+    assert {p.name for p in out_dir.iterdir()} >= {
+        "best.json", "optimize.toml", "candidates.csv", "pareto.csv"}
+    assert not (out_dir / "pareto.png").exists()
+
+
+def test_explicit_optimizer_html_requires_plotly_before_loading_tools(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "plotly", None)
+    monkeypatch.setattr(cli, "load_tech", lambda *a, **k: pytest.fail("loaded tools"))
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir), "--html"]) == 2
+    err = capsys.readouterr().err
+    assert "plotly" in err and "longhaul[plots]" in err
+    assert not out_dir.exists()
 
 
 def test_the_cli_exits_1_when_nothing_is_feasible(

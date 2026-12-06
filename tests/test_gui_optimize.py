@@ -11,6 +11,7 @@ from PyQt6.QtCore import QPoint, Qt, QTimer
 from test_gui import make_fake
 from test_gui_sweep import configure
 
+from longhaul.gui.jobs import Job
 from longhaul.gui.main_window import MainWindow
 from longhaul.optimize import CandidateRow, OptimizeResult
 from longhaul.optimize import apply as apply_knob
@@ -116,6 +117,7 @@ def test_a_run_fills_the_table_and_marks_pareto_rows(win, qtbot):
 
 def test_apply_best_sets_the_solve_tab(win, qtbot):
     tab = win.optimize_tab
+    win.plane_combo.setCurrentText("Metal2")
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
@@ -375,27 +377,114 @@ def test_use_solve_route_replaces_the_base_snapshot(win):
     assert "Solve" in tab.base_label.text() and "3000" in tab.base_label.text()
 
 
+def test_use_solve_route_preserves_concrete_reference_layers(win):
+    win.plane_combo.setCurrentText("Metal1")
+    win.over_combo.setCurrentText("none")
+    route = win.route()
+    tab = win.optimize_tab
+    tab.copy_button.click()
+    problem = tab.problem()
+    assert problem.locked["ground_plane"] == route.ground_plane == "Metal1"
+    assert problem.locked["over_layer"] == route.over_layer == "none"
+
+
+def test_loaded_energy_cap_and_tolerance_round_trip_exactly(win):
+    from longhaul.optimize_spec import load_problem
+
+    original = load_problem(SHIPPED_PROBLEM)
+    problem = replace(original, caps={**original.caps, "max_energy_j": 1.3e-12},
+                      tol=0.0007)
+    tab = win.optimize_tab
+    tab.set_problem(problem)
+    assert tab.problem().caps["max_energy_j"] == problem.caps["max_energy_j"]
+    assert tab.problem().tol == problem.tol
+    tab.cap_energy.setText("2")
+    tab.tol.setText("1")
+    assert tab.problem().caps["max_energy_j"] == 2e-12
+    assert tab.problem().tol == 0.01
+
+
+def test_loaded_positive_integers_are_not_clamped(win):
+    from longhaul.optimize_spec import load_problem
+
+    problem = replace(load_problem(SHIPPED_PROBLEM), budget_sims=10**10,
+                      jobs=1025, restarts=65)
+    tab = win.optimize_tab
+    tab.set_problem(problem)
+    out = tab.problem()
+    assert out.budget_sims == 10**10
+    assert out.jobs == 1025
+    assert out.restarts == 65
+
+
+def test_a_new_run_clears_the_previous_scatter_before_the_first_wave(win, qtbot,
+                                                                    monkeypatch):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running)
+    assert tab.artist_candidates()
+
+    release = threading.Event()
+
+    def search(schedule, problem, **kwargs):
+        release.wait(3)
+        return fake_search(schedule, problem, **kwargs)
+
+    monkeypatch.setattr(tab, "search_fn", search)
+    try:
+        tab.run_button.click()
+        assert tab.running
+        assert tab.results.rowCount() == 0
+        assert not tab.artist_candidates()
+        assert not tab.figure.axes[0].collections
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: not tab.running)
+
+
+def test_optimize_uses_the_fresh_job_technology(win, qtbot, monkeypatch):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    fresh = fake_tech(win.tech, win.tech.cache_dir)
+    monkeypatch.setattr(Job, "technology", lambda job, tech: fresh, raising=False)
+    seen = []
+
+    def search(schedule, problem, **kwargs):
+        seen.append(schedule.tech)
+        return fake_search(schedule, problem, **kwargs)
+
+    monkeypatch.setattr(tab, "search_fn", search)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running)
+    assert len(seen) == 1 and seen[0] is fresh
+
+
 def test_apply_preserves_the_candidate_route_and_limit(qtbot, pdk, tmp_path):
+    import math
+
     calls = []
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(calls), debounce_ms=0,
                    optimize_search_fn=fake_search)
     qtbot.addWidget(keep_alive(w))
     qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
     tab = w.optimize_tab
-    candidate = replace(w.route(), width_factor=1.25, length_um=3000.1234)
-    row = CandidateRow(route=candidate, status="met", max_tran_ns=0.47, n_stages=3,
+    candidate = replace(w.route(), width_factor=math.nextafter(1.0, 1.5), length_um=3000.1234)
+    limit = 10.0
+    w.auto_update_check.setChecked(False)
+    row = CandidateRow(route=candidate, status="met", max_tran_ns=limit, n_stages=3,
                        delay_worst_s=2e-9, energy_cycle_j=2e-12, area_um2=100.0, wave=1)
+    before = len(calls)
     tab._apply(row)
     assert w.main_tabs.currentIndex() == 0
     # Nothing is snapped: an off-grid width, a long decimal length and an
     # off-grid limit come back exactly as the candidate carried them.
     assert w.route() == candidate
-    assert w.max_tran_ns() == 0.47
-    before = len(calls)
+    assert w.max_tran_ns() == limit
     qtbot.waitUntil(lambda: len(calls) > before, timeout=5000)
     assert calls[-1] == candidate
     assert w.submitted_request.route == candidate
-    assert w.submitted_request.max_tran_ns == 0.47
+    assert w.submitted_request.max_tran_ns == limit
 
 
 def test_an_unusable_candidate_is_refused_before_the_route_changes(qtbot, pdk, tmp_path):

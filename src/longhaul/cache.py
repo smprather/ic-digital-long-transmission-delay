@@ -3,11 +3,13 @@
 import dataclasses
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -18,6 +20,7 @@ from longhaul.config import Config
 from longhaul.deck import build_deck
 from longhaul.errors import ConfigError
 from longhaul.liberty import find_libraries
+from longhaul.magic_cap import technology_files
 from longhaul.model import RouteInputs, WireModel, end_spec
 
 if TYPE_CHECKING:
@@ -60,8 +63,19 @@ def file_closure(paths: Iterable[Path]) -> list[Path]:
 
 
 def _sha256(path: Path) -> str:
-    if not path.is_file():
+    try:
+        info = path.stat()
+    except FileNotFoundError:
         return "missing"
+    if not stat.S_ISREG(info.st_mode):
+        return "missing"
+    stamp = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return _file_digest(path, stamp)
+
+
+@functools.lru_cache(maxsize=256)
+def _file_digest(path: Path, stamp: tuple[int, ...]) -> str:
+    """Memoize file content by identity so a run can recheck assets cheaply."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
@@ -93,7 +107,10 @@ def input_file_hashes(cfg: Config) -> dict[str, str]:
     """sha256 of every file a simulation reads, keyed by absolute path."""
     check_configured_files(cfg)
     files = [p for p, _vth in find_libraries(cfg)]
-    files += cfg.lef_files + cfg.osdi + (cfg.magic_tech, cfg.magicrc)
+    files += cfg.lef_files + cfg.osdi + (cfg.magic_tech, cfg.lpe_gds)
+    files += technology_files(cfg.magicrc)
+    if cfg.reduce_algorithm != "none":
+        files.append(cfg.reduce_binary)
     files += file_closure([*cfg.netlists, *(m.path for m in cfg.models)])
     return {str(p): _sha256(p) for p in sorted({Path(f).resolve() for f in files})}
 
@@ -145,7 +162,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 1
+TECH_REVISION_VERSION = 2
 
 
 def technology_revision(tech: "Tech") -> str:
@@ -178,7 +195,7 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
 
 # Bumped when what a run fingerprint covers changes, so a fingerprint taken by an
 # older longhaul is never compared with one taken by a newer one.
-RUN_FINGERPRINT_VERSION = 1
+RUN_FINGERPRINT_VERSION = 2
 
 
 def run_fingerprint(tech: "Tech") -> str:

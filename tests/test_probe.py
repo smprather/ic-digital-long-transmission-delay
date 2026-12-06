@@ -244,6 +244,24 @@ def test_cancel_removes_staging(pdk, tmp_path, monkeypatch):
         not list((tmp_path / "probes" / "failed").iterdir())
 
 
+def test_probe_preparation_receives_the_cancellation_token(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    token = CancelToken()
+
+    def extract(cells, cancel=None):
+        assert cancel is token
+        token.cancel()
+        return {}
+
+    def wire(*args, **kwargs):
+        pytest.fail("wire extraction started after cancellation")
+
+    tech.cell_netlists = extract
+    tech.wire = wire
+    with pytest.raises(Cancelled):
+        simulate(tech, route(pdk), 1, token)
+
+
 def test_losing_publish_race_appends_nothing(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     monkeypatch.setattr(probe, "run_with_retry", good_runner())

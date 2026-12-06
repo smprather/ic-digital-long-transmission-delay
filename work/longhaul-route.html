@@ -1,0 +1,288 @@
+<style>
+  #longhaul-route {
+    color: var(--foreground);
+  }
+  #longhaul-route figure {
+    margin: 0;
+  }
+  #longhaul-route figure + figure {
+    margin-top: 1.5em;
+    padding-top: 1.25em;
+    border-top: 1px solid var(--border);
+  }
+  #longhaul-route .route-title,
+  #longhaul-route .route-facts {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.3em 1em;
+  }
+  #longhaul-route .route-track {
+    display: flex;
+    align-items: stretch;
+    margin-block: 1em 0.65em;
+  }
+  #longhaul-route .route-part {
+    display: grid;
+    grid-template-rows: 2.5em 2.2em 2.5em;
+    justify-items: center;
+    align-items: center;
+    text-align: center;
+  }
+  #longhaul-route .cell-name {
+    font-family: ui-monospace, monospace;
+    width: 7.1em;
+    overflow-wrap: anywhere;
+  }
+  #longhaul-route .wire {
+    flex: 1 1 4em;
+    min-width: 0.7em;
+  }
+  #longhaul-route .first-wire {
+    flex-basis: 6em;
+    min-width: 4.3em;
+  }
+  #longhaul-route .terminal-wire {
+    flex: 1 1 1.9em;
+  }
+  #longhaul-route .wire-line {
+    width: 100%;
+    border-top: 1.5px solid currentColor;
+  }
+  #longhaul-route .continuation {
+    min-width: 3.5em;
+  }
+  #longhaul-route .continuation .wire-line {
+    border-top-style: dotted;
+  }
+  #longhaul-route .gate {
+    width: 2.5em;
+    height: 2em;
+    overflow: visible;
+    color: var(--foreground);
+  }
+  #longhaul-route .gate-symbol {
+    display: flex;
+    align-items: center;
+    width: 100%;
+  }
+  #longhaul-route .gate-symbol::before,
+  #longhaul-route .gate-symbol::after,
+  #longhaul-route .node-line::before,
+  #longhaul-route .node-line::after {
+    content: "";
+    flex: 1;
+    border-top: 1.5px solid currentColor;
+  }
+  #longhaul-route .node-line {
+    display: flex;
+    align-items: center;
+    width: 100%;
+  }
+  #longhaul-route .input-node .node-line::before,
+  #longhaul-route .load .gate-symbol::after {
+    border-color: transparent;
+  }
+  #longhaul-route .load {
+    color: var(--muted-foreground);
+  }
+  #longhaul-route .load .gate {
+    color: inherit;
+  }
+  #longhaul-route .dot {
+    width: 0.43em;
+    height: 0.43em;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  #longhaul-route .boundary {
+    position: relative;
+    min-width: 4.4em;
+  }
+  #longhaul-route .boundary::before {
+    content: "";
+    border-left: 1px dashed currentColor;
+    position: absolute;
+    inset-block: 1.8em 2.6em;
+    inset-inline-start: 50%;
+  }
+  #longhaul-route .boundary .dot {
+    position: relative;
+  }
+  #longhaul-route .boundary-caption {
+    align-self: end;
+  }
+  #longhaul-route .compact-only {
+    display: none;
+  }
+  @media (max-width: 590px) {
+    #longhaul-route .wide-only {
+      display: none;
+    }
+    #longhaul-route .compact-only {
+      display: initial;
+    }
+    #longhaul-route .route-part {
+      grid-template-rows: 3.65em 2.2em 2.7em;
+    }
+    #longhaul-route .boundary {
+      min-width: 2em;
+    }
+    #longhaul-route .continuation {
+      min-width: 1.1em;
+    }
+    #longhaul-route .input-node > :last-child {
+      display: none;
+    }
+    #longhaul-route .terminal-wire {
+      flex-basis: 0.25em;
+      min-width: 0.35em;
+    }
+    #longhaul-route .route-track .cell-name {
+      width: 4.9em;
+    }
+  }
+</style>
+
+<div id="longhaul-route">
+<figure aria-label="5 millimeter route with twelve buffer stages and a receiver load">
+  <figcaption class="route-title">
+    <h3>5.00 mm route</h3>
+    <span class="text-muted">12 stages · 11 repeaters</span>
+  </figcaption>
+  <div class="route-track" role="img" aria-label="Input A drives twelve sg13cmos5l_buf_4 buffers. Each buffer drives 416.7 micrometers of Metal4. Delay is measured from A to node B at the dashed boundary, before the sg13cmos5l_buf_4 end load. The end load is simulated and affects the delay to B.">
+    <div class="route-part input-node">
+      <span>A</span>
+      <span class="node-line"><span class="dot"></span></span>
+      <span class="text-small text-muted">Input</span>
+    </div>
+    <div class="route-part wire terminal-wire"><span></span><span class="wire-line"></span><span></span></div>
+    <div class="route-part">
+      <span class="cell-name text-small">sg13cmos5l_<wbr>buf_4</span>
+      <span class="gate-symbol"><svg class="gate" viewBox="0 0 36 30" aria-hidden="true">
+        <path d="M0 15h7m23 0h6M7 2v26l23-13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+      </svg></span>
+      <span class="text-small text-muted">Stage 1</span>
+    </div>
+    <div class="route-part wire first-wire wide-only">
+      <span class="text-small text-muted">Metal4<br>416.7 µm</span>
+      <span class="wire-line"></span>
+      <span></span>
+    </div>
+    <div class="route-part wide-only">
+      <span class="cell-name text-small">sg13cmos5l_<wbr>buf_4</span>
+      <span class="gate-symbol"><svg class="gate" viewBox="0 0 36 30" aria-hidden="true">
+        <path d="M0 15h7m23 0h6M7 2v26l23-13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+      </svg></span>
+      <span class="text-small text-muted">Stage 2</span>
+    </div>
+    <div class="route-part wire continuation">
+      <span></span>
+      <span class="wire-line"></span>
+      <span class="text-small text-muted">
+        <span class="wide-only">Stages 3–11</span>
+        <span class="compact-only">2–11</span>
+      </span>
+    </div>
+    <div class="route-part">
+      <span class="cell-name text-small">sg13cmos5l_<wbr>buf_4</span>
+      <span class="gate-symbol"><svg class="gate" viewBox="0 0 36 30" aria-hidden="true">
+        <path d="M0 15h7m23 0h6M7 2v26l23-13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+      </svg></span>
+      <span class="text-small text-muted">Stage 12</span>
+    </div>
+    <div class="route-part wire terminal-wire"><span></span><span class="wire-line"></span><span></span></div>
+    <div class="route-part boundary">
+      <span>B</span>
+      <span class="node-line"><span class="dot"></span></span>
+      <span class="text-small text-muted boundary-caption">Delay target</span>
+    </div>
+    <div class="route-part wire terminal-wire"><span></span><span class="wire-line"></span><span></span></div>
+    <div class="route-part load">
+      <span class="cell-name text-small">sg13cmos5l_<wbr>buf_4</span>
+      <span class="gate-symbol"><svg class="gate" viewBox="0 0 36 30" aria-hidden="true">
+        <path d="M0 15h7m23 0h6M7 2v26l23-13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+      </svg></span>
+      <span class="text-small">End load</span>
+    </div>
+  </div>
+  <div class="route-facts text-small text-muted">
+    <span>Metal4 · 416.7 µm per span</span>
+    <span>0.20 µm width · 0.21 µm spacing</span>
+    <span>Metal3 below · TopMetal1 above · 1 via cut</span>
+  </div>
+</figure>
+
+<figure aria-label="1.5 millimeter inverter route with polarity restoration">
+  <figcaption class="route-title">
+    <h3>1.50 mm route</h3>
+    <span class="text-muted">5 stages · polarity restored</span>
+  </figcaption>
+  <div class="route-track" role="img" aria-label="Input A drives five sg13cmos5l_inv_4 stages, each followed by 300 micrometers of Metal4. An sg13cmos5l_inv_2 restorer replaces the normal end load. Delay is measured to the restorer output, node B, at the dashed boundary. The restorer drives three sg13cmos5l_inv_2 fanout loads beyond B.">
+    <div class="route-part input-node">
+      <span>A</span>
+      <span class="node-line"><span class="dot"></span></span>
+      <span class="text-small text-muted">Input</span>
+    </div>
+    <div class="route-part wire terminal-wire"><span></span><span class="wire-line"></span><span></span></div>
+    <div class="route-part">
+      <span class="cell-name text-small">sg13cmos5l_<wbr>inv_4</span>
+      <span class="gate-symbol"><svg class="gate" viewBox="0 0 36 30" aria-hidden="true">
+        <path d="M0 15h5m28 0h3M5 2v26l22-13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+        <circle cx="30" cy="15" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      </svg></span>
+      <span class="text-small text-muted">Stage 1</span>
+    </div>
+    <div class="route-part wire continuation">
+      <span></span>
+      <span class="wire-line"></span>
+      <span class="text-small text-muted">
+        <span class="wide-only">Stages 2–4</span>
+        <span class="compact-only">2–5</span>
+      </span>
+    </div>
+    <div class="route-part wide-only">
+      <span class="cell-name text-small">sg13cmos5l_<wbr>inv_4</span>
+      <span class="gate-symbol"><svg class="gate" viewBox="0 0 36 30" aria-hidden="true">
+        <path d="M0 15h5m28 0h3M5 2v26l22-13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+        <circle cx="30" cy="15" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      </svg></span>
+      <span class="text-small text-muted">Stage 5</span>
+    </div>
+    <div class="route-part wire first-wire wide-only">
+      <span class="text-small text-muted">Metal4<br>300 µm</span>
+      <span class="wire-line"></span>
+      <span></span>
+    </div>
+    <div class="route-part">
+      <span class="cell-name text-small">sg13cmos5l_<wbr>inv_2</span>
+      <span class="gate-symbol"><svg class="gate" viewBox="0 0 36 30" aria-hidden="true">
+        <path d="M0 15h5m28 0h3M5 2v26l22-13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+        <circle cx="30" cy="15" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      </svg></span>
+      <span class="text-small">Restorer</span>
+    </div>
+    <div class="route-part wire terminal-wire"><span></span><span class="wire-line"></span><span></span></div>
+    <div class="route-part boundary">
+      <span>B</span>
+      <span class="node-line"><span class="dot"></span></span>
+      <span class="text-small text-muted boundary-caption">Delay target</span>
+    </div>
+    <div class="route-part wire terminal-wire"><span></span><span class="wire-line"></span><span></span></div>
+    <div class="route-part load">
+      <span class="cell-name text-small">sg13cmos5l_<wbr>inv_2</span>
+      <span class="gate-symbol"><svg class="gate" viewBox="0 0 36 30" aria-hidden="true">
+        <path d="M0 15h5m28 0h3M5 2v26l22-13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+        <circle cx="30" cy="15" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      </svg></span>
+      <span class="text-small">Fanout × 3</span>
+    </div>
+  </div>
+  <div class="route-facts text-small text-muted">
+    <span>End load replaced by restorer</span>
+    <span>Metal4 · 300 µm per span</span>
+    <span>0.20 µm width · 0.21 µm spacing</span>
+    <span>Metal3 below · TopMetal1 above · 1 via cut</span>
+  </div>
+</figure>
+</div>

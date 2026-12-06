@@ -260,8 +260,10 @@ class SolveWorker(QThread):
 
     def run(self) -> None:
         try:
+            tech, route, limit = self._args
+            tech = self.job.technology(tech)
             # progress runs on pool threads; emitting a signal is the only thing it does.
-            self.result = self._solve_fn(*self._args, cancel=self.token,
+            self.result = self._solve_fn(tech, route, limit, cancel=self.token,
                                          progress=self.progress.emit)
         except Exception as e:
             known = isinstance(e, (ConfigError, RouteError, SimulationFailed))
@@ -285,6 +287,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.tech = tech
         self._solve_fn = solve_fn
+        self._debounce_ms = debounce_ms
         # The submitted input snapshot, the result accepted for the revision the
         # inputs still hold, and the result kept visible as previous.
         self._revision = 0
@@ -298,6 +301,7 @@ class MainWindow(QMainWindow):
         self._progress: str | None = None
         self._failure: tuple[str, tuple[str, ...]] | None = None  # message, simulator logs
         self._drawn: tuple[int, bool] | None = None  # what the panel and plots show
+        self._drawn_diagram: SolveResult | None = None
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
         self._solve_job = None  # the job of the solve worker that is running
@@ -305,6 +309,7 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._cut_error: str | None = None
         self._pending = False  # a solve was wanted while a study owned the slot
+        self._pending_manual = False
         self.jobs = JobCoordinator(self)
         self.setWindowTitle(_title(tech))
 
@@ -370,7 +375,12 @@ class MainWindow(QMainWindow):
         self.advanced_group = QGroupBox("Advanced")
         self.advanced_group.setCheckable(True)
         self.advanced_group.setChecked(False)
-        adv_grid = QGridLayout(self.advanced_group)
+        advanced_body = QWidget()
+        advanced_body.hide()
+        self.advanced_group.toggled.connect(advanced_body.setVisible)
+        QVBoxLayout(self.advanced_group).addWidget(advanced_body)
+        adv_grid = QGridLayout(advanced_body)
+        adv_grid.setContentsMargins(0, 0, 0, 0)
         adv_grid.setColumnStretch(COL_TRACK, 1)
         adv_grid.setVerticalSpacing(6)
         advanced = _Rows(adv_grid)
@@ -414,6 +424,7 @@ class MainWindow(QMainWindow):
         self.supply_slider = FloatSlider("Supply R", "ohm", cfg.supply_pin_ohms,
                                          adv_grid, advanced.take())
         grid.addWidget(self.advanced_group, primary.take(), 0, 1, GRID_COLUMNS)
+        grid.setRowStretch(primary.take(), 1)
 
         control_scroll = QScrollArea()
         control_scroll.setWidget(controls)
@@ -456,6 +467,16 @@ class MainWindow(QMainWindow):
         self.logs_label.setVisible(False)
         self.summary_metrics = _SummaryMetrics()
         self.diagram = RouteDiagramWidget()
+        self.diagram_heading = QLabel()
+        self.diagram_facts = QLabel()
+        self.diagram_note = QLabel()
+        for label in (self.diagram_heading, self.diagram_facts, self.diagram_note):
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.hide()
+        font = self.diagram_heading.font()
+        font.setBold(True)
+        self.diagram_heading.setFont(font)
         self.wave_figure = Figure(figsize=(6, 2.5), tight_layout=True)
         self.wave_canvas = FigureCanvasQTAgg(self.wave_figure)
         self.status_label = QLabel("")
@@ -492,6 +513,7 @@ class MainWindow(QMainWindow):
         details_column = QVBoxLayout(self.details_group)
         details_column.setContentsMargins(0, 0, 0, 0)
         details_column.addWidget(scroll)
+        self.details_group.toggled.connect(scroll.setVisible)
         results = QWidget()
         results_column = QVBoxLayout(results)
         results_column.setContentsMargins(0, 0, 0, 0)
@@ -513,7 +535,10 @@ class MainWindow(QMainWindow):
         right = QWidget()
         right_column = QVBoxLayout(right)
         right_column.setContentsMargins(0, 0, 0, 0)
+        right_column.addWidget(self.diagram_heading)
         right_column.addWidget(self.diagram)
+        right_column.addWidget(self.diagram_facts)
+        right_column.addWidget(self.diagram_note)
         right_column.addWidget(self.tabs, 1)
         self.splitter.addWidget(right)
         self.splitter.setStretchFactor(0, 0)
@@ -654,20 +679,6 @@ class MainWindow(QMainWindow):
         validate_route(self.tech.cfg, self.tech.catalog, stack, route)
         if not (math.isfinite(max_tran_ns) and max_tran_ns > 0):
             raise RouteError(f"max_tran_ns: must be finite and above 0, got {max_tran_ns}")
-        low, high = self._tran_bounds(route.vth, route.family, route.drive)
-        if not (low <= max_tran_ns <= high):
-            raise RouteError(
-                f"max_tran_ns: {max_tran_ns:g} ns lies outside the [{low:g}, {high:g}] ns "
-                f"range of {route.vth} {route.family}_{route.drive}")
-        for name, slider in (("width_factor", self.width_slider),
-                             ("spacing_factor", self.spacing_slider),
-                             ("cap_multiplier", self.cap_slider),
-                             ("supply_pin_ohms", self.supply_slider)):
-            value = getattr(route, name)
-            if not (slider.minimum() <= value <= slider.maximum()):
-                raise RouteError(
-                    f"{name}: {value} lies outside the slider range "
-                    f"[{slider.minimum()}, {slider.maximum()}]")
         layer = stack.layer(route.layer)
         width = route.width_factor * layer.min_width_um
         needed = layer.min_cuts(width)
@@ -693,19 +704,21 @@ class MainWindow(QMainWindow):
             self._refresh_layer_choices(route.ground_plane, route.over_layer)
             self.plane_combo.setCurrentText(route.ground_plane)
             self.over_combo.setCurrentText(route.over_layer)
-            self.width_slider.setValue(route.width_factor)
-            self.spacing_slider.setValue(route.spacing_factor)
-            self.cap_slider.setValue(route.cap_multiplier)
+            self.width_slider.setValue(route.width_factor, preserve_exact=True)
+            self.spacing_slider.setValue(route.spacing_factor, preserve_exact=True)
+            self.cap_slider.setValue(route.cap_multiplier, preserve_exact=True)
             self._refresh_cuts()
             if route.via_cuts in self.cut_buttons:
                 self.cut_buttons[route.via_cuts].setChecked(True)
-            self.supply_slider.setValue(route.supply_pin_ohms)
+            self.supply_slider.setValue(route.supply_pin_ohms, preserve_exact=True)
             self.end_load_check.setChecked(route.end_load)
             self._refresh_tran_bounds()
-            self.tran_slider.setValue(max_tran_ns)
+            self.tran_slider.setValue(max_tran_ns, preserve_exact=True)
         finally:
             self._building = False
-        self._schedule()
+        self._mark_stale()
+        self._pending_manual = True
+        self._timer.start(0)
 
     def result_text(self) -> str:
         return self.result_label.text()
@@ -885,7 +898,10 @@ class MainWindow(QMainWindow):
             self._solve_job = None
         if active is None and self._pending and not self._closing:
             self._pending = False
-            self._schedule()
+            if self._pending_manual:
+                self._timer.start(0)
+            elif self.auto_update_check.isChecked():
+                self._timer.start(self._debounce_ms)
         self._render()
 
     def _schedule(self, *_) -> None:
@@ -897,13 +913,14 @@ class MainWindow(QMainWindow):
             return
         if not self.auto_update_check.isChecked():
             return  # the snapshot waits for Run solve
-        self._timer.start()
+        self._timer.start(self._debounce_ms)
 
     def _run_now(self) -> None:
         """The primary action: submit the snapshot the controls hold right now."""
         if self._building or self._closing:
             return
         self._timer.stop()
+        self._pending_manual = True
         self._start_solve()
 
     def _on_auto_update_changed(self, enabled: bool) -> None:
@@ -919,26 +936,22 @@ class MainWindow(QMainWindow):
         """The inputs changed: a new revision starts and the accepted result, if any,
         becomes the previous one. Nothing accepted for an older revision is current."""
         self._revision += 1
-        if self._accepted is not None:
-            self._previous, self._previous_request = self._accepted, self._accepted_request
-            self._accepted = self._accepted_request = None
+        self._retire_result()
         self._state = "pending"
         self._notice = None
         self._progress = None
         self._render()
 
+    def _retire_result(self) -> None:
+        if self._accepted is not None:
+            if self._accepted.probe is not None or self._previous is None:
+                self._previous, self._previous_request = self._accepted, self._accepted_request
+            self._accepted = self._accepted_request = None
+
     def _start_solve(self) -> None:
         if self._closing:
             return
-        job = self.jobs.acquire(SOLVE)
-        if job is None:
-            # A study owns the slot: only the newest snapshot is kept, and it runs
-            # when that job finishes.
-            self._pending = True
-            return
-        self._progress = None
         if self._cut_error is not None:
-            self.jobs.release(job.id)
             self._state, self._notice = "idle", self._cut_error
             self._render()
             return
@@ -946,11 +959,19 @@ class MainWindow(QMainWindow):
             route = self.route()
             validate_route(self.tech.cfg, self.tech.catalog, self.tech.stack, route)
         except RouteError as e:
-            self.jobs.release(job.id)
             self._state, self._notice = "idle", str(e)
             self._render()
             return
+        job = self.jobs.acquire(SOLVE)
+        if job is None:
+            # Keep the latest request while a study owns the slot.
+            self._pending = True
+            return
+        self._pending_manual = False
+        self._pending = False
+        self._progress = None
         request = SolveRequest(self._revision, route, self.max_tran_ns())
+        self._retire_result()
         self._submitted = request
         worker = SolveWorker(self._solve_fn, self.tech, request, job)
         job.worker = worker
@@ -1066,9 +1087,7 @@ class MainWindow(QMainWindow):
                                     identity=_identity(request))
             else:
                 self._blank_results(self._empty_note())
-        shown, state = self._diagram_view()
-        self.diagram.set_data(RouteDiagramData.from_result(self.tech, shown)
-                              if shown is not None else None, state)
+        self._render_diagram()
         self.result_label.setText(self._text_for(request, result, previous=not current)
                                   if result is not None else "")
         self.summary_label.setText(self._summary_text())
@@ -1077,7 +1096,7 @@ class MainWindow(QMainWindow):
             self.stale_label.setText(
                 "Previous result (stale: the inputs changed since this result) — "
                 f"{_identity(self._previous_request)}")
-        self.stale_label.setVisible(show_previous)
+        self.stale_label.setVisible(show_previous and not current)
         logs = self.error_logs
         self.logs_label.setText(f"simulator logs: {_log_links(logs)}" if logs else "")
         self.logs_label.setVisible(bool(logs))
@@ -1091,6 +1110,26 @@ class MainWindow(QMainWindow):
         self.cancel_button.setEnabled(self.jobs.busy)
         text, rich = self._status()
         self._set_status(text, rich)
+
+    def _render_diagram(self) -> None:
+        shown, state = self._diagram_view()
+        if shown is self._drawn_diagram and state == self.diagram.state:
+            return
+        self._drawn_diagram = shown
+        diagram = RouteDiagramData.from_result(self.tech, shown) if shown is not None else None
+        self.diagram.set_data(diagram, state)
+        if diagram is None:
+            self.diagram_heading.hide()
+            self.diagram_facts.hide()
+            self.diagram_note.hide()
+            return
+        prefix = "Previous result · " if state == "previous" else ""
+        self.diagram_heading.setText(f"{prefix}{diagram.title} · {diagram.subtitle}")
+        self.diagram_facts.setText(" · ".join(diagram.facts))
+        self.diagram_note.setText(" · ".join(diagram.notes))
+        self.diagram_heading.show()
+        self.diagram_facts.show()
+        self.diagram_note.setVisible(bool(diagram.notes))
 
     def summary_metrics_text(self) -> str:
         """The grouped summary the Solve pane leads with."""
@@ -1149,6 +1188,8 @@ class MainWindow(QMainWindow):
             if links:
                 return f"{html.escape(message)} ({links})", True
             return message, False
+        if state == "cancelled":
+            return "cancelled: no result for this snapshot", False
         if result is None:
             return "", False
         warnings = "; ".join(w for w in result.warnings if "[polarity]" in w)
@@ -1165,8 +1206,6 @@ class MainWindow(QMainWindow):
                 return "cannot meet: no stage count was tried", False
             return (f"cannot meet: best {result.best_n} stages, "
                     f"worst {result.best_worst_tran_s * 1e9:.4g} ns"), False
-        if state == "cancelled":
-            return "cancelled: no result for this snapshot", False
         return "", False
 
     def _text_for(self, request: SolveRequest | None, result: SolveResult,
@@ -1316,9 +1355,10 @@ class MainWindow(QMainWindow):
         palette = table.palette()
         heading_fill = palette.color(QPalette.ColorRole.Button)
         label_colour = palette.color(QPalette.ColorRole.PlaceholderText)
-        if label_colour.alpha() == 0:  # some styles leave it unset
-            label_colour = palette.color(QPalette.ColorRole.WindowText)
         text = palette.color(QPalette.ColorRole.Text)
+        surface = palette.color(QPalette.ColorRole.Base)
+        if label_colour.alpha() == 0 or abs(label_colour.lightness() - surface.lightness()) < 85:
+            label_colour = text
         r = 0
         for heading, entries in blocks:
             head = QTableWidgetItem(heading)
@@ -1538,13 +1578,17 @@ class MainWindow(QMainWindow):
         for worker in list(self._workers):
             worker.token.cancel()
         pending = list(self._workers)
+        pending.extend(self.sweep_tab.stop_previews())
         active = self.jobs.active
         if active is not None and active.worker is not None:
             pending.append(active.worker)
-        self._drain(pending)
+        if not self._drain(pending):
+            event.ignore()
+            QTimer.singleShot(100, self.close)
+            return
         super().closeEvent(event)
 
-    def _drain(self, workers: list[QThread]) -> None:
+    def _drain(self, workers: list[QThread]) -> bool:
         """Keep the event loop turning until every cancelled worker has exited.
 
         A deck or an extraction can take seconds to die, so blocking here would freeze
@@ -1553,6 +1597,7 @@ class MainWindow(QMainWindow):
         deadline = time.monotonic() + SHUTDOWN_TIMEOUT_S
         while time.monotonic() < deadline:
             if not self.jobs.busy and not any(w.isRunning() for w in workers):
-                return
+                return True
             QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 10)
             time.sleep(0.005)
+        return False

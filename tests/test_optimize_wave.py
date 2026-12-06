@@ -159,8 +159,7 @@ def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jo
     # One probe: a rise and a fall deck, and the three other candidates never launched.
     assert sorted(calls) == ["fall", "rise"]
     assert (wave.simulated, wave.cached) == (1, 0)
-    assert sorted(r.status for r in wave.rows) == ["budget"] * (jobs - 1) + ["failed"]
-    assert len(wave.rows) == jobs
+    assert sorted(r.status for r in wave.rows) == ["budget"] * 3 + ["failed"]
 
 
 @pytest.mark.parametrize("jobs", [1, 3])
@@ -181,17 +180,18 @@ def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypat
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
     monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
-    warm = four_routes(pdk)[0]
+    routes = four_routes(pdk)
+    warm = routes[-1]
     simulate(tech, warm, 1)  # published before the run starts
     with lock:
         calls.clear()
-    ledger = probe.ProbeLedger(cap=2)
-    with Schedule(tech, jobs=3) as schedule:
-        wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
-    assert [r.status for r in wave.rows] == ["met"] * 3
-    assert wave.rows[0].cached == 1 and wave.rows[0].simulated == 0
-    assert (ledger.launched, ledger.hits) == (2, 1)
-    assert (wave.simulated, wave.cached) == (2, 1)
+    ledger = probe.ProbeLedger(cap=1)
+    with Schedule(tech, jobs=1) as schedule:
+        wave = run_wave(schedule, [(r, 2.0) for r in routes], ledger=ledger)
+    assert [r.status for r in wave.rows] == ["met", "budget", "budget", "met"]
+    assert wave.rows[-1].cached == 1 and wave.rows[-1].simulated == 0
+    assert (ledger.launched, ledger.hits) == (1, 1)
+    assert (wave.simulated, wave.cached) == (1, 1)
     assert len(calls) == 2 * ledger.launched
 
 

@@ -10,6 +10,7 @@ import signal
 import sys
 import threading
 from dataclasses import replace
+from importlib.util import find_spec
 from pathlib import Path
 
 from longhaul import outputs
@@ -75,6 +76,13 @@ def cancel_on_signals(cancel: CancelToken, signums: tuple[int, ...]):
 def _fail(message: str) -> int:
     print(f"error: {message}", file=sys.stderr)
     return 2
+
+
+def _require_extra(feature: str, extra: str, *modules: str) -> None:
+    missing = [module for module in modules if find_spec(module) is None]
+    if missing:
+        raise ConfigError(f"{feature} requires {', '.join(missing)}. "
+                          f"Install 'longhaul[{extra}]'.")
 
 
 def _check_overrides(args) -> int:
@@ -282,6 +290,9 @@ def _sweep(args) -> int:
     if (code := _check_overrides(args)):
         return code
     spec = load_sweep(args.sweep)  # before load_tech: a bad sweep file needs no tools
+    _require_extra("sweep PNG export", "plots", "matplotlib")
+    if args.html:
+        _require_extra("sweep --html", "plots", "plotly")
     tech = load_tech(args.config)
     _begin_run(tech)
     if (code := _replay_guard(spec.provenance.settings if spec.provenance else None,
@@ -348,6 +359,8 @@ def _optimize(args) -> int:
     if (code := _check_overrides(args)):
         return code
     problem = load_problem(args.opt)
+    if args.html:
+        _require_extra("optimize --html", "plots", "plotly")
     tech = load_tech(args.config)
     _begin_run(tech)
     check_problem(problem, tech)
@@ -444,6 +457,7 @@ def _optimize(args) -> int:
 
 def _gui(args) -> int:
     # Qt is imported here so check and solve never load it.
+    _require_extra("gui", "gui", "PyQt6", "matplotlib", "mplcursors")
     from PyQt6.QtWidgets import QApplication
 
     import longhaul.gui as gui

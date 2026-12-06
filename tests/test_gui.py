@@ -158,6 +158,18 @@ def test_float_slider_value_has_no_float_noise(qtbot):
         assert s.value() == round(1.0 + k * 0.05, 2)
 
 
+def test_slider_readout_accepts_an_exact_typed_value(qtbot):
+    slider = FloatSlider("Transition limit", "ns", Range(0.5, 0.05, 2.5, 0.05))
+    qtbot.addWidget(slider)
+    slider._readout.setText("0.47")
+    slider._readout.editingFinished.emit()
+    assert slider.value() == 0.47
+    assert slider._readout.text() == "0.47 ns"
+    slider._readout.setText("-1")
+    slider._readout.editingFinished.emit()
+    assert slider.value() == 0.47
+
+
 def test_max_box_snaps_reverts_and_clamps(qtbot):
     s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
     qtbot.addWidget(s)
@@ -505,9 +517,11 @@ def test_copy_during_debounce_identifies_previous_route(qtbot, gui_tech):
     w2 = window(qtbot, gui_tech, slow)
     qtbot.waitUntil(lambda: len(seen) == 1, timeout=3000)
     w2.length_edit.setText("1234")
+    qtbot.waitUntil(lambda: "waiting for the previous solve" in w2.activity_text)
+    assert len(seen) == 1
+    late.set()  # the cancelled first solve completes late, before new work may run
     qtbot.waitUntil(lambda: w2.solve_state == "met", timeout=3000)
     assert w2.accepted_result.route.length_um == 1234.0
-    late.set()  # the cancelled first solve completes late
     qtbot.waitUntil(lambda: not w2._workers, timeout=3000)
     assert w2.solve_state == "met" and w2.previous_result is None
     assert w2.accepted_result.route.length_um == 1234.0
@@ -584,10 +598,12 @@ def test_cancelled_worker_does_not_update_result(qtbot, gui_tech):
     w = window(qtbot, gui_tech, slow)
     qtbot.waitUntil(lambda: len(seen) == 1, timeout=3000)
     w.length_edit.setText("1234")
+    qtbot.waitUntil(lambda: "waiting for the previous solve" in w.activity_text)
+    assert len(seen) == 1
+    release.set()
     qtbot.waitUntil(lambda: len(seen) == 2, timeout=3000)
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
     assert w.accepted_result.route.length_um == 1234.0
-    release.set()
     qtbot.waitUntil(lambda: not w._workers, timeout=3000)
     # The cancelled completion is discarded: neither current nor previous.
     assert w.solve_state == "met" and w.previous_result is None
@@ -1218,6 +1234,33 @@ def test_the_activity_and_cancel_live_outside_the_tabs(qtbot, pdk, tmp_path):
     assert not w.cancel_button.isEnabled()
 
 
+def test_cancelled_rerun_labels_the_previous_snapshot(qtbot, gui_tech):
+    started = threading.Event()
+    calls = 0
+
+    def solve_fn(tech, route, limit, cancel=None, progress=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            started.set()
+            for _ in range(500):
+                if cancel.cancelled:
+                    break
+                time.sleep(0.01)
+        return canned(route, limit)
+
+    w = window(qtbot, gui_tech, solve_fn)
+    qtbot.waitUntil(lambda: w.solve_state == "met")
+    w.run_button.click()
+    qtbot.waitUntil(started.is_set)
+    w.cancel_button.click()
+    qtbot.waitUntil(lambda: w.solve_state == "cancelled")
+    assert "cancelled" in w.status_text()
+    assert "No current result" in w.summary_label.text()
+    assert not w.copy_json_button.isEnabled() and w.copy_previous_button.isEnabled()
+    assert "Previous result" in w.diagram_heading.text()
+
+
 # --- Task 9: the route schematic and the focused Solve pane -------------------
 
 
@@ -1379,6 +1422,33 @@ def test_route_diagram_tracks_result_revision(qtbot, gui_tech, tmp_path):
     assert "awaiting" in w2.diagram.accessibleName().lower()
 
 
+def test_route_context_is_visible_in_results_and_waveform(qtbot, gui_tech):
+    w = window(qtbot, gui_tech, diagram_solver(
+        5, end_kind="restorer", end_cell="sg13cmos5l_inv_2", end_fanout=3,
+        polarity_fix="restorer"))
+    w.resize(1000, 650)
+    w.show()
+    route = make_route(gui_tech, length_um=1500.0, family="inv", drive=4, end_load=True)
+    w.show_route(route, 0.4)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    for index in range(w.tabs.count()):
+        w.tabs.setCurrentIndex(index)
+        assert w.diagram_heading.isVisible()
+        assert "polarity restored" in w.diagram_heading.text()
+        assert w.diagram_facts.isVisible()
+        assert "300 µm per span" in w.diagram_facts.text()
+        assert "0.20 µm width · 0.21 µm spacing" in w.diagram_facts.text()
+        assert w.diagram_note.isVisible()
+        assert w.diagram_note.text() == "End load replaced by restorer"
+    w.splitter.setSizes([600, 392])
+    qtbot.wait(10)
+    assert w.diagram._needed(w.diagram._shown) <= w.diagram.width()
+    w._mark_stale()
+    assert w.diagram_heading.isVisible()
+    assert "Previous result" in w.diagram_heading.text()
+    assert "1.50 mm route" in w.diagram_heading.text()
+
+
 def test_a_narrow_schematic_elides_the_middle_stages(qtbot, pdk):
     data = RouteDiagramData.from_result(
         pdk, diagram_result(make_route(pdk, length_um=5000.0), 12))
@@ -1463,6 +1533,11 @@ def test_the_primary_inputs_lead_and_advanced_holds_the_rest(qtbot, gui_tech):
     assert w.run_button.text() == "Run solve"
     assert w.auto_update_check.text() == "Auto update"
     assert w.auto_update_check.isChecked()
+    assert not w.plane_combo.isVisibleTo(w)
+    w.advanced_group.setChecked(True)
+    assert w.plane_combo.isVisibleTo(w)
+    w.details_group.setChecked(False)
+    assert not w.panel.isVisibleTo(w)
 
 
 def test_auto_update_holds_the_snapshot_until_run_solve(qtbot, gui_tech):

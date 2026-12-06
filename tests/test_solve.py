@@ -2,6 +2,7 @@ import dataclasses
 import json
 import math
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -267,7 +268,7 @@ def test_token_cancelled_during_first_batch_stops_before_the_second(tmp_tech, ro
     r = solve(tmp_tech, route, 0.010, cancel=tok,
               simulate_fn=fake({n: 50 for n in range(1, 9)}, seen, on_call=cancel_on_first))
     assert r.status == "cancelled"
-    assert sorted(seen) == [1, 2]
+    assert sorted(seen) in ([1], [1, 2])  # an unstarted probe may be cancelled
 
 
 def test_progress(tmp_tech, route):
@@ -592,38 +593,32 @@ def a_probe(n, ps):
         run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False)
 
 
-def test_a_fast_n1_does_not_wait_for_the_held_larger_counts(tmp_tech, route):
-    gate = threading.Event()
-    seen, workers, lock = [], [], threading.Lock()
+def test_a_fast_n1_cancels_and_drains_speculative_probes(tmp_tech, route):
+    speculative = threading.Event()
+    cancelled_counts = []
+    seen, lock = [], threading.Lock()
 
     def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None):
         with lock:
             seen.append(n)
-            workers.append(threading.current_thread())
         if n == 1:
+            assert speculative.wait(2), "expected a speculative probe"
             return a_probe(n, 10)  # passes the 20 ps limit at once
-        assert gate.wait(20), "the held counts were never released"
-        return a_probe(n, 50)
+        speculative.set()
+        deadline = time.monotonic() + 2
+        while not cancel.cancelled and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        if cancel.cancelled:
+            cancelled_counts.append(n)
+            raise Cancelled("cancelled")
+        pytest.fail("speculative probe was abandoned without cancellation")
 
-    finished = threading.Event()
-    out = {}
-
-    def run():
-        out["result"] = solve(tmp_tech, route, 0.020, simulate_fn=sim, batch=4)
-        finished.set()
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    try:
-        assert finished.wait(20), "the solve waited for the held larger counts"
-    finally:
-        gate.set()
-        thread.join(20)
-        for worker in workers:
-            worker.join(20)
-    result = out["result"]
+    token = CancelToken()
+    result = solve(tmp_tech, route, 0.020, cancel=token, simulate_fn=sim, batch=4)
     assert (result.status, result.n_stages) == ("met", 1)
-    assert 1 in seen and 5 not in seen  # nothing above the dispatched window
+    assert cancelled_counts and set(cancelled_counts) == set(seen) - {1}
+    assert not token.cancelled
+    assert 5 not in seen  # nothing above the dispatched window
 
 
 def test_a_certified_winner_stops_the_scan(tmp_tech, route):

@@ -52,6 +52,13 @@ class Tech:
 
     revision: str = field(init=False, repr=False, default="")
 
+    def for_run(self, cancel: CancelToken | None = None) -> "Tech":
+        """Refresh a worker's technology without changing the open window's metadata."""
+        revision = replace(self)
+        revision._netlists.update(self._netlists)
+        revision.begin_run(cancel)
+        return revision
+
     def begin_run(self, cancel: CancelToken | None = None) -> str:
         """Open a logical run: read the file and tool identities again and re-derive
         the technology revision.

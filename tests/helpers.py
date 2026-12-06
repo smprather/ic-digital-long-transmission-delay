@@ -216,14 +216,14 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
         cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog, stack=pdk.stack,
         rules=pdk.rules, file_hashes={}, ngspice_id="ngspice-test", magic_id="magic-test",
         cache_dir=cache_dir, workers=2)
-    def wire(route, end_cell=None):
+    def wire(route, end_cell=None, cancel=None):
         return wire_model(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules, route,
                           cap_fn, end_cell=end_cell)
 
     tech.wire = wire
     # Stands in for the extraction, which needs Magic: every cell maps to the first
     # PDK netlist, so a fake deck includes a real file with the cells' subckts.
-    tech.cell_netlists = lambda cells: {c.name: pdk.cfg.netlists[0] for c in cells}
+    tech.cell_netlists = lambda cells, cancel=None: {c.name: pdk.cfg.netlists[0] for c in cells}
     tech.cells_for = lambda route, end: tuple(dict.fromkeys(
         c for c in (tech.catalog.get(route.vth, route.family, route.drive), end.cell)
         if c is not None))

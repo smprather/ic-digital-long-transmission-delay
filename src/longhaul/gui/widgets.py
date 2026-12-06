@@ -174,7 +174,7 @@ class _TickStrip(QWidget):
         tick_stride = self._tick_stride()
         if tick_stride == 0:
             return []
-        labelled = set(self._label_indices(self._stride))
+        labelled = set(self._labels)
         return [k for k in range(0, len(self._texts), tick_stride) if k not in labelled]
 
     def _tick_stride(self) -> int:
@@ -184,11 +184,11 @@ class _TickStrip(QWidget):
             return 0
         return max(1, math.ceil(MIN_DRAWN_TICK_PX / px))
 
-    def _rects(self, stride: int) -> list[tuple[int, float, float]]:
+    def _rects(self, stride: int | None = None) -> list[tuple[int, float, float]]:
         """(k, left, right) of each label as painted, after clamping into the strip."""
         metrics = QFontMetrics(self.font())
         out = []
-        for k in self._label_indices(stride):
+        for k in self._labels if stride is None else self._label_indices(stride):
             text = self._texts[k]
             width = metrics.horizontalAdvance(text)
             x = self._slider.tick_x(k)
@@ -199,8 +199,9 @@ class _TickStrip(QWidget):
     def label_rects(self) -> list[QRectF]:
         """The painted label rectangles, in strip coordinates."""
         height = QFontMetrics(self.font()).height()
+        self._update_stride()
         return [QRectF(left, MAJOR_TICK_PX, right - left, height)
-                for _k, left, right in self._rects(self.stride())]
+                for _k, left, right in self._rects()]
 
     def _overlaps(self, stride: int) -> bool:
         rects = self._rects(stride)
@@ -223,7 +224,7 @@ class _TickStrip(QWidget):
         # Walk the candidate strides upwards until the labels would not overlap.
         # Clamping an end label into the strip shifts it off its tick, so the
         # first stride that fits is the one to use.
-        stride, labels = n, even_labels(n, n, self._phase)
+        stride, labels = n, [0, n]
         for candidate in _label_strides(n):
             if candidate < start:
                 continue
@@ -247,7 +248,7 @@ class _TickStrip(QWidget):
         minor_pen = palette.color(QPalette.ColorRole.Mid)
         metrics = painter.fontMetrics()
         # Labelled ticks and their text: one pass over the labelled indices only.
-        for k in self._label_indices(self._stride):
+        for k in self._labels:
             text = self._texts[k]
             x = self._slider.tick_x(k)
             painter.setPen(major_pen)
@@ -283,7 +284,7 @@ class _Row:
     """Mixin: place the name, track and read-out widgets in a (possibly shared) grid."""
 
     def _build_row(self, grid: QGridLayout | None, row: int, label: str,
-                   track: _Track, readout: QLabel) -> QGridLayout:
+                   track: _Track, readout: QLabel | QLineEdit) -> QGridLayout:
         if grid is None:
             grid = QGridLayout(self)
             grid.setContentsMargins(0, 0, 0, 0)
@@ -291,11 +292,10 @@ class _Row:
         name = QLabel(label)
         name.setMinimumWidth(NAME_WIDTH)
         readout.setFixedWidth(VALUE_WIDTH)
-        readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+        readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         height = track.slider.sizeHint().height()
-        for label_widget in (name, readout):
-            label_widget.setFixedHeight(height)
+        name.setFixedHeight(height)
         top = Qt.AlignmentFlag.AlignTop
         grid.addWidget(name, row, COL_NAME, alignment=top)
         grid.addWidget(track, row, COL_TRACK)
@@ -329,7 +329,9 @@ class FloatSlider(_Row, QWidget):
         self._track = self.track  # kept for the tests that reach into it
         self._slider = self.track.slider
         self._slider.setSingleStep(1)
-        self._readout = QLabel()
+        self._readout = QLineEdit()
+        self._readout.setAccessibleName(label)
+        self._readout.editingFinished.connect(self._on_value_edited)
         self._max_box = QLineEdit()
         self._max_box.setObjectName("max")
         self._max_box.setFixedWidth(MAX_BOX_WIDTH)
@@ -352,9 +354,6 @@ class FloatSlider(_Row, QWidget):
     def _at(self, index: int) -> float:
         return value_at(self._anchor, self._step, index)
 
-    def _on_grid(self, value: float) -> bool:
-        return abs(self._at(self._index(value)) - value) <= 1e-9 * max(1.0, abs(value))
-
     # -- public -------------------------------------------------------------------
 
     def value(self) -> float:
@@ -369,16 +368,18 @@ class FloatSlider(_Row, QWidget):
     def labelled_values(self) -> list[float]:
         return [self._at(self._lo + k) for k in self._track.strip.labelled()]
 
-    def setValue(self, value: float) -> None:
+    def setValue(self, value: float, *, preserve_exact: bool = False) -> None:
         value = float(value)
         if not math.isfinite(value):
             return
-        # Outside the range the control cannot show the value, so it is clamped
-        # there; the caller that rejects such a value does so before it gets here.
         low, high = self._at(self._lo), self._at(self._hi)
-        value = min(max(value, low), high)
-        index = min(max(self._index(value), self._lo), self._hi)
-        exact = None if self._on_grid(value) else value
+        stepped = min(max(value, low), high)
+        index = min(max(self._index(stepped), self._lo), self._hi)
+        value = value if preserve_exact else stepped
+        snapped = self._at(index)
+        on_grid = (snapped == value if preserve_exact else
+                   math.isclose(snapped, value, rel_tol=1e-9, abs_tol=1e-9))
+        exact = None if on_grid else value
         if index == self._idx and exact == self._exact:
             return
         self._idx = index
@@ -415,6 +416,7 @@ class FloatSlider(_Row, QWidget):
         shown = repr(self._exact) if self._exact is not None \
             else f"{self.value():.{self._d}f}"
         self._readout.setText(f"{shown}{unit}")
+        self._readout.setToolTip(f"{shown}{unit}")
         self._max_box.setText(f"{self.maximum():.{self._d}f}")
         texts = [f"{self._at(self._lo + k):.{self._d}f}" for k in range(n + 1)]
         # Interior labels sit on absolute multiples of the label spacing (0.25,
@@ -429,6 +431,22 @@ class FloatSlider(_Row, QWidget):
 
     def _on_slider(self, pos: int) -> None:
         self.setValue(self._at(self._lo + pos))
+
+    def _on_value_edited(self) -> None:
+        text = self._readout.text().strip()
+        if self._unit:
+            text = text.removesuffix(self._unit).strip()
+        try:
+            value = locale_number(text)
+        except ValueError:
+            value = math.nan
+        if self.minimum() <= value <= self.maximum():
+            self.setValue(value, preserve_exact=True)
+            self._refresh()
+            return
+        if value != self.value():
+            self._refresh()
+            self._readout.setToolTip(f"Enter a value from {self.minimum():g} to {self.maximum():g}")
 
     def _on_max_edited(self) -> None:
         try:

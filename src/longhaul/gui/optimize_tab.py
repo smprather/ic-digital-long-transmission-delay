@@ -1,6 +1,7 @@
 """The Optimize tab: knobs, objective, a batched simulation search, best design."""
 
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 
 import mplcursors
@@ -20,7 +21,6 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -29,15 +29,21 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul.config import Range
-from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
+from longhaul.errors import (
+    Cancelled,
+    ConfigError,
+    PlanError,
+    RouteError,
+    SimulationFailed,
+)
 from longhaul.gui.jobs import OPTIMIZE, Job
 from longhaul.gui.widgets import locale_number
 from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
     CandidateRow,
     OptimizeResult,
-    ScoredCandidate,
     Schedule,
+    ScoredCandidate,
     display,
     display_text,
     find_view,
@@ -74,6 +80,29 @@ FILTERS = ("Feasible", "Rejected", "Failed", "All")
 RESULT_COLUMNS = ("Layer", "Drive", "Width", "Spacing", "Family", "N",
                   "Delay ps", "Energy pJ", "Area um2", "Objective", "Reason")
 REASON_COLUMN = len(RESULT_COLUMNS) - 1
+
+
+def _positive_integer(text: str, field: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise PlanError(f"{field}: enter a positive integer") from None
+    if value < 1:
+        raise PlanError(f"{field}: enter a positive integer")
+    return value
+
+
+def _scaled_text(value: float, power: int) -> str:
+    if value == 0:
+        return "0"
+    return str(Decimal(format_value(value)).scaleb(power))
+
+
+def _read_scaled(text: str, field: str, power: int, original: float | None) -> float:
+    # Preserve a loaded value before converting it to and from the display unit.
+    if original is not None and text.strip() == _scaled_text(original, power):
+        return original
+    return parse_number(text, field, number=locale_number) / 10**power
 
 
 def _grid_default(knob: str, route: RouteInputs, cfg, main=None) -> str:
@@ -293,10 +322,15 @@ class OptimizeWorker(QThread):
 
     def run(self) -> None:
         try:
-            with Schedule(self.tech, self.problem.jobs) as schedule:
+            tech = self.job.technology(self.tech)
+            if tech is not self.tech:
+                check_problem(self.problem, tech)
+            with Schedule(tech, self.problem.jobs) as schedule:
                 self.result = self.search_fn(
                     schedule, self.problem, cancel=self.token,
                     on_wave=self.wave.emit, refs=self.refs)
+        except Cancelled:
+            self.token.cancel()
         except Exception as e:  # noqa: BLE001 - a QThread.run exception is fatal
             known = isinstance(e, (ConfigError, RouteError, PlanError, SimulationFailed))
             self.error = str(e) if known else f"{type(e).__name__}: {e}"
@@ -322,7 +356,6 @@ class OptimizeTab(QWidget):
         self._fixed: dict | None = None
         self._defaults: dict = {}
         self._base_source = "the Solve tab"
-        self._jobs: int | None = None
         self.selection_mark = None  # the ring around the selected candidate
         self._filling = False
         self._user_sorted = False
@@ -348,7 +381,6 @@ class OptimizeTab(QWidget):
             weights.addLayout(row)
         note = QLabel("Each term is divided by the locked base design's value.")
         note.setWordWrap(True)
-        note.setStyleSheet("color: palette(mid);")
         weights.addWidget(note)
         self.weighted_box.setVisible(False)
         objective_box = QGroupBox("Objective")
@@ -381,24 +413,15 @@ class OptimizeTab(QWidget):
         tip = QLabel("Search accepts all, a comma list, or min:max:step. "
                      "Plane/over accept one_below, fox, top, one_above, none, a layer, or all.")
         tip.setWordWrap(True)
-        tip.setStyleSheet("color: palette(mid);")
         knob_layout.addWidget(tip)
 
         # -- search ----------------------------------------------------------------
         self.name_edit = QLineEdit("optimize")
-        self.budget = QSpinBox()
-        self.budget.setRange(1, 1_000_000)
-        self.budget.setValue(400)
-        self.jobs = QSpinBox()
-        # Wide enough to hold whatever a file asks for: a loaded value is never
-        # clamped into the machine's worker count.
-        self.jobs.setRange(1, 1024)
-        self.jobs.setValue(max(1, (getattr(tech, "workers", 1) or 1) // 2))
-        self.jobs.valueChanged.connect(self._on_jobs_edited)
+        self.budget = self._entry(400)
+        self.jobs = self._entry("")
+        self.jobs.setPlaceholderText(f"Auto ({max(1, getattr(tech, 'workers', 1) // 2)})")
         self.tol = self._entry(0.1)
-        self.restarts = QSpinBox()
-        self.restarts.setRange(1, 64)
-        self.restarts.setValue(1)
+        self.restarts = self._entry(1)
         self.tuning_button = QToolButton()
         self.tuning_button.setText("Search tuning")
         self.tuning_button.setCheckable(True)
@@ -450,7 +473,6 @@ class OptimizeTab(QWidget):
 
         self.base_label = QLabel("")
         self.base_label.setWordWrap(True)
-        self.base_label.setStyleSheet("color: palette(mid);")
 
         controls = QWidget()
         left = QVBoxLayout(controls)
@@ -488,7 +510,6 @@ class OptimizeTab(QWidget):
         self.summary_label.setWordWrap(True)
         self.run_label = QLabel("")
         self.run_label.setWordWrap(True)
-        self.run_label.setStyleSheet("color: palette(mid);")
         self.filter_combo = QComboBox()
         self.filter_combo.addItems(FILTERS)
         self.filter_combo.currentTextChanged.connect(self._refresh)
@@ -534,7 +555,7 @@ class OptimizeTab(QWidget):
     # -- construction helpers -------------------------------------------------------
 
     @staticmethod
-    def _entry(value: float) -> QLineEdit:
+    def _entry(value: float | str) -> QLineEdit:
         """An exact numeric entry: the text keeps every digit of the value."""
         box = QLineEdit(format_value(value))
         box.setMaximumWidth(140)
@@ -557,9 +578,6 @@ class OptimizeTab(QWidget):
 
     def _set_free(self, knob: str, free: bool) -> None:
         self.knobs[knob].set_mode("Search" if free else "Locked")
-
-    def _on_jobs_edited(self, value: int) -> None:
-        self._jobs = value
 
     def _on_objective_changed(self, text: str) -> None:
         self.weighted_box.setVisible(text == "Weighted objective")
@@ -621,16 +639,13 @@ class OptimizeTab(QWidget):
 
     def copy_from_main(self) -> None:
         """Explicitly replace the optimizer's base snapshot with the Solve tab's
-        route. The plane/over rules stay relative so a free layer keeps every
-        candidate comparable."""
+        route and its concrete reference layers."""
         try:
             route = self.main.route()
         except RouteError as exc:
             self.status_label.setText(str(exc))
             return
         self._fixed = {name: getattr(route, name) for name in FIXED_FIELDS}
-        self._fixed["ground_plane"] = "one_below"
-        self._fixed["over_layer"] = "top"
         self._defaults = {knob: getattr(route, knob) for knob in KNOBS
                           if knob != "max_tran_ns"}
         self._defaults["max_tran_ns"] = self.main.max_tran_ns()
@@ -671,16 +686,12 @@ class OptimizeTab(QWidget):
         for box, metric in ((self.weight_delay, "delay"), (self.weight_energy, "energy"),
                             (self.weight_area, "area")):
             box.setText(format_value(problem.weights.get(metric, 0.0)))
-        self.cap_energy.setText(format_value(problem.caps.get("max_energy_j", 0.0) * 1e12))
+        self.cap_energy.setText(_scaled_text(problem.caps.get("max_energy_j", 0.0), 12))
         self.cap_area.setText(format_value(problem.caps.get("max_area_um2", 0.0)))
-        self.budget.setValue(problem.budget_sims)
-        self._jobs = problem.jobs
-        if problem.jobs is not None:
-            self.jobs.blockSignals(True)
-            self.jobs.setValue(problem.jobs)
-            self.jobs.blockSignals(False)
-        self.tol.setText(format_value(problem.tol * 100))
-        self.restarts.setValue(problem.restarts)
+        self.budget.setText(str(problem.budget_sims))
+        self.jobs.setText("" if problem.jobs is None else str(problem.jobs))
+        self.tol.setText(_scaled_text(problem.tol, 2))
+        self.restarts.setText(str(problem.restarts))
         self._show_base()
 
     def _weights(self) -> dict[str, float]:
@@ -696,18 +707,22 @@ class OptimizeTab(QWidget):
         return out
 
     def _caps(self) -> dict[str, float]:
-        out = {}
-        for box, key in ((self.cap_energy, "max_energy_j"), (self.cap_area, "max_area_um2")):
-            value = parse_number(box.text(), f"cap.{key}", number=locale_number)
+        loaded_energy = (None if self._study is None
+                         else self._study.caps.get("max_energy_j", 0.0))
+        out = {
+            "max_energy_j": _read_scaled(self.cap_energy.text(), "cap.max_energy_j", 12,
+                                         loaded_energy),
+            "max_area_um2": parse_number(self.cap_area.text(), "cap.max_area_um2",
+                                         number=locale_number),
+        }
+        for key, value in out.items():
             if value < 0:
                 raise PlanError(f"cap.{key}: must be at least 0, got {value}")
-            out[key] = value
-        # The energy entry is in pJ; the problem carries joules.
-        out["max_energy_j"] *= 1e-12
         return out
 
     def _tol(self) -> float:
-        value = parse_number(self.tol.text(), "tol", number=locale_number) / 100.0
+        original = None if self._study is None else self._study.tol
+        value = _read_scaled(self.tol.text(), "tol", 2, original)
         if not 0 < value < 1:
             raise PlanError(f"tol: must lie between 0 and 1, got {value}")
         return value
@@ -737,14 +752,16 @@ class OptimizeTab(QWidget):
         # loader's rule.
         limit = reference_limit(locked, free)
         study = self._study
+        jobs = self.jobs.text().strip()
         return Problem(
             name=self.name_edit.text().strip() or "optimize",
             locked=locked, free=free,
             weights=self._weights(),
             caps=self._caps(),
             max_tran_ns=limit,
-            jobs=self._jobs, budget_sims=self.budget.value(),
-            tol=self._tol(), restarts=self.restarts.value(),
+            jobs=_positive_integer(jobs, "optimize.jobs") if jobs else None,
+            budget_sims=_positive_integer(self.budget.text(), "optimize.budget_sims"),
+            tol=self._tol(), restarts=_positive_integer(self.restarts.text(), "search.restarts"),
             seed_max=study.seed_max if study is not None else 64,
             provenance=study.provenance if study is not None else None)
 
@@ -784,8 +801,8 @@ class OptimizeTab(QWidget):
         self.result = None
         self._refs = {}
         self._problem = problem
-        self._clear_selection_mark()
         self.results.setRowCount(0)
+        self._draw([])
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
         self.summary_label.setText("running...")
@@ -833,6 +850,13 @@ class OptimizeTab(QWidget):
             self.status_label.setText(f"error: {worker.error}")
             self.summary_label.setText(f"error: {worker.error}")
             self.run_label.setText("run failed")
+            self._refresh()
+        elif worker.token.cancelled and worker.result is None:
+            self.status_label.setText(
+                f"cancelled: {len(self.rows)} candidates kept" if self.rows
+                else "cancelled before the first wave")
+            self.summary_label.setText("cancelled")
+            self.run_label.setText("run cancelled")
             self._refresh()
         else:
             self.result = worker.result

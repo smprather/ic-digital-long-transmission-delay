@@ -8,6 +8,7 @@ configuration: a result with no selected probe yields no model at all.
 """
 
 from dataclasses import dataclass, replace
+from math import ceil
 
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
 from PyQt6.QtGui import QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen
@@ -263,6 +264,9 @@ class RouteDiagramWidget(QWidget):
         """Show `data` as the current result or as the previous one, or nothing."""
         self._data = data
         self._state = "awaiting" if data is None else state
+        self._name_scale = NAME_SCALES[-1]
+        minimum = 120 if data is None else ceil(self._needed(data.elided(2)))
+        self.setMinimumWidth(minimum)
         self._relayout()
         self._sync()
 
@@ -409,8 +413,9 @@ class RouteDiagramWidget(QWidget):
         palette = self.palette()
         ink = palette.color(QPalette.ColorRole.WindowText)
         muted = palette.color(QPalette.ColorRole.PlaceholderText)
-        if muted.alpha() == 0:  # some styles leave it unset
-            muted = palette.color(QPalette.ColorRole.Mid)
+        surface = palette.color(QPalette.ColorRole.Window)
+        if muted.alpha() == 0 or abs(muted.lightness() - surface.lightness()) < 85:
+            muted = ink
         name_h, symbol_h, caption_h = self._rows()
         top = float(VERTICAL_PAD)
         mid = top + name_h + symbol_h / 2
@@ -424,7 +429,8 @@ class RouteDiagramWidget(QWidget):
             if isinstance(part, DiagramCell):
                 self._paint_cell(painter, part, x, w, top, name_h, mid, caption_h, ink, muted)
             elif isinstance(part, DiagramNode):
-                self._paint_node(painter, part, x, w, top, name_h, mid, caption_h, ink, muted)
+                self._paint_node(painter, part, x, w, top, name_h, mid, caption_h, ink, muted,
+                                 at_end=part is self._shown.parts[-1])
             elif isinstance(part, DiagramOmission):
                 self._paint_omission(painter, part, x, w, mid, caption_h, ink, muted)
             else:
@@ -454,12 +460,14 @@ class RouteDiagramWidget(QWidget):
                          Qt.AlignmentFlag.AlignCenter, part.label)
 
     def _paint_node(self, painter, part, x, w, top, name_h, mid, caption_h, ink,
-                    muted) -> None:
+                    muted, *, at_end: bool) -> None:
         centre = x + w / 2
         pen = QPen(ink)
         pen.setWidthF(1.5)
         painter.setPen(pen)
-        painter.drawLine(QPointF(x, mid), QPointF(x + w, mid))
+        start = centre if part.name == "A" else x
+        end = centre if at_end else x + w
+        painter.drawLine(QPointF(start, mid), QPointF(end, mid))
         painter.setBrush(ink)
         painter.drawEllipse(QRectF(centre - 3, mid - 3, 6, 6))
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -468,8 +476,8 @@ class RouteDiagramWidget(QWidget):
             dashed.setWidthF(1.0)
             dashed.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(dashed)
-            painter.drawLine(QPointF(centre, top),
-                             QPointF(centre, top + name_h + GATE_HEIGHT + SYMBOL_GAP + caption_h))
+            painter.drawLine(QPointF(centre, top + name_h + 1),
+                             QPointF(centre, top + name_h + GATE_HEIGHT + SYMBOL_GAP))
         painter.setPen(ink)
         painter.setFont(self._caption_font())
         painter.drawText(QRectF(x, top, w, name_h),

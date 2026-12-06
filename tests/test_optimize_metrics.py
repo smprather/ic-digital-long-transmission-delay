@@ -49,6 +49,14 @@ def test_the_objective_blends_exact_metrics_against_the_reference(pdk):
     assert objective(p, candidate, refs_of(p, reference)) == pytest.approx(2.0)
 
 
+def test_the_objective_normalizes_a_metric_before_applying_its_weight(pdk):
+    p = problem(weights={"area": 1e308})
+    reference = row(make_route(pdk), area=100.0)
+    assert objective(p, reference, references(p, reference)) == 1e308
+    candidate = replace(reference, area_um2=200.0)
+    assert objective(p, candidate, references(p, reference)) is None
+
+
 def test_a_cap_makes_a_candidate_infeasible_but_keeps_its_row(pdk):
     r = make_route(pdk)
     p = problem(caps={"max_energy_j": 3e-12})
@@ -157,6 +165,16 @@ def test_a_cap_rejected_candidate_is_off_the_feasible_pareto_front(pdk):
     # The capped candidate has the best delay of all three and is still off the front.
     assert [v.pareto for v in views] == [False, False, True]
     assert pareto([reference, capped, lean], p.caps) == [False, False, True]
+
+
+def test_an_out_of_domain_reference_cannot_dominate_the_pareto_front(pdk):
+    r = make_route(pdk)
+    p = problem(free={"drive": (1,)})
+    reference = row(replace(r, drive=4), delay=1e-10)
+    allowed = row(replace(r, drive=1), delay=1e-9)
+    views = scored_view(p, [reference, allowed], references(p, reference))
+    assert views[0].score == 1.0 and views[0].feasible
+    assert [v.pareto for v in views] == [False, True]
 
 
 def test_a_candidate_at_the_reference_scores_the_sum_of_the_weights(pdk):

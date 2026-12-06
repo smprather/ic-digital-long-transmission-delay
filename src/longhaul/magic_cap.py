@@ -70,13 +70,16 @@ def magic_identity() -> str:
     return f"{tool_version(exe, 'magic')} sha256={_sha256_file(Path(exe))}"
 
 
-def _tech_digest(magicrc: Path) -> str:
-    files = [magicrc] + sorted(
+def technology_files(magicrc: Path) -> list[Path]:
+    return [magicrc] + sorted(
         (p for p in magicrc.parent.iterdir() if p.suffix in (".tech", ".tcl")),
         key=lambda p: p.name,
     )
+
+
+def _tech_digest(magicrc: Path) -> str:
     digest = hashlib.sha256()
-    for path in files:
+    for path in technology_files(magicrc):
         digest.update(path.name.encode() + b"\0" + _sha256_file(path).encode() + b"\0")
     return digest.hexdigest()
 

@@ -198,6 +198,14 @@ def test_cancel_still_kills_a_live_process(monkeypatch):
         proc.wait()
 
 
+def test_deadline_kills_child_after_the_wrapper_exits(tmp_path):
+    start = time.monotonic()
+    with pytest.raises(SimulationFailed, match="timed out"):
+        ngspice.run_tool(["/bin/sh", "-c", "sleep 2 & exit 0"], cwd=tmp_path,
+                         timeout_s=0.1, tool="test wrapper", phase="test")
+    assert time.monotonic() - start < 1.0
+
+
 def _alive(pid: int) -> bool:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()

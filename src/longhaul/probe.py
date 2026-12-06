@@ -20,7 +20,7 @@ from longhaul.deck import QUIET_S, build_deck
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.logging_setup import logger
 from longhaul.model import EndSpec, RouteInputs, end_spec
-from longhaul.ngspice import CancelToken, run_with_retry
+from longhaul.ngspice import CancelToken, raise_if_cancelled, run_with_retry
 from longhaul.tech import Tech
 
 # The GUI and any later consumer read at most this many waveform samples.
@@ -314,12 +314,16 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     request for the same key waits for the first one's outcome instead of launching
     a duplicate probe.
     """
+    raise_if_cancelled(cancel)
     _refuse_stale_inputs(tech)
     resolved_end = end if end is not None else end_spec(tech.cfg, tech.catalog, route)
+    cancellable = {"cancel": cancel} if cancel is not None else {}
     if netlists is None:
         # The deck includes each cell's extracted, reduced netlist.
-        netlists = tech.cell_netlists(tech.cells_for(route, resolved_end))
-    wire = tech.wire(route, end_cell=resolved_end.cell)
+        netlists = tech.cell_netlists(tech.cells_for(route, resolved_end), **cancellable)
+    raise_if_cancelled(cancel)
+    wire = tech.wire(route, end_cell=resolved_end.cell, **cancellable)
+    raise_if_cancelled(cancel)
     key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists)
     probes = tech.cache_dir / "probes"
     final = probes / key

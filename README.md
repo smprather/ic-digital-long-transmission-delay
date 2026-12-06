@@ -14,7 +14,7 @@ waveform. Wire R and C come from Magic extraction of the real stack, and every
 result is cached, so asking again is instant.
 
 ```
-A ──▶ [buf 1] ──wire L/N── [buf 2] ──wire L/N── … ── [buf N] ──wire L/N── [load] ──▶ B
+A ──▶ [buf 1] ──wire L/N── [buf 2] ──wire L/N── … ── [buf N] ──wire L/N── B ──▶ [load]
 ```
 
 The stage count `N`, the cell, the metal layer, the wire width and spacing, the
@@ -96,7 +96,7 @@ or mplcursors. Install the optional extras when you need the rest:
 | Install | Adds |
 |---|---|
 | `longhaul` | `check`, `solve`, the optimizer search, and JSON/text output |
-| `longhaul[plots]` | Sweep PNGs, `--html` exports, `pareto.png`/`optimize.html` |
+| `longhaul[plots]` | Sweep plots, the optional optimizer `pareto.png`, and `--html` exports |
 | `longhaul[gui]` | the PyQt6 desktop interface |
 | `longhaul[all]` | every optional package |
 
@@ -110,10 +110,11 @@ checkout or from the sdist (`uv build --sdist`).
 
 `scripts/smoke_install.sh` builds a wheel and sdist, builds
 `open-eda-file-tools` from the pinned sibling commit, installs both into a
-fresh virtual environment with the `gui` and `plots` extras, then runs
-`longhaul check` from outside the checkout. It also verifies that a plain CLI
-import loads no Qt or plotting module, that the sdist carries the sample
-config, and that the reducer is built or can be built. Override `OPEN_EDA_DIR`,
+fresh virtual environment, then runs the bare CLI `check`, `solve`, and
+`optimize --json` from outside the checkout before installing the `gui` and
+`plots` extras. It also verifies that a plain CLI import loads no Qt or plotting
+module, that the sdist carries the sample config, and that the reducer is built
+or can be built. Override `OPEN_EDA_DIR`,
 `OPEN_EDA_COMMIT`, `PYTHON` or `SMOKE_DIR` if the sibling or scratch location
 differs; the artifacts are kept for inspection.
 
@@ -437,8 +438,8 @@ The results area has two tabs:
   **Details**, formatted through the output registry; a value the result does not
   carry is left out, and the polarity group appears only when the solve applied,
   or tried to apply, a polarity fix. A result belonging to an older route is
-  marked stale: a line above the greyed values, a greyed schematic and greyed
-  traces.
+  marked **Previous result** in the results and schematic headings. The
+  waveform also labels the older snapshot.
 - **End-of-line waveform**: both edges against time in ns, with the VDD/2 and
   `[measure] delay_target_swing_pct` levels marked and each delay annotated at
   the input's threshold crossing plus the delay, where its trace crosses the
@@ -456,7 +457,7 @@ on the clipboard.
 
 The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 
-![A finished sweep: length against delay, one curve per drive](docs/images/sweep-tab.png)
+![A layer sweep with four metrics and an incompatible reference-plane case](docs/images/sweep-tab.png)
 
 - Pick the x axis and up to three group-by parameters, each with values or a
   range. The fixed-values table holds every parameter the sweep does not vary;
@@ -630,15 +631,16 @@ reports the combinations it skipped.
 
 ### How the search spends its budget
 
-- **The budget is in new probes, not candidates.** `SolveResult.simulated`
-  counts what a candidate actually simulated; probes already in the cache are
-  free. A re-run of the same problem is nearly instant, and the number in
-  `budget_sims` is a real ceiling on ngspice work.
+- **New-probe budget.** A candidate reserves a probe before either edge deck
+  launches. Failed attempts count and cache hits are free. The budget caps
+  launches for candidate selection. An out-of-domain normalization reference
+  has separately reported probe costs.
 - **Candidates run in waves.** One pool holds `jobs` candidates (default: half
   the machine's workers) and each candidate's stage-count scan runs with
   `batch = 1`, so a probe is the unit of parallelism and the machine is never
-  oversubscribed. A wave is submitted in chunks, and the budget is checked
-  between chunks, so stopping costs at most one chunk of overshoot.
+  oversubscribed. Candidates still in the current wave can finish entirely from
+  cache after the budget is spent. Candidates that need another launch report
+  a budget stop.
 - **The seed wave is a factorial.** With `layer` and `drive` free it evaluates
   every combination at the current width and spacing, which is where these
   knobs interact: a narrow wire on TopMetal1 and a wide one on Metal1 are not
@@ -654,14 +656,15 @@ reports the combinations it skipped.
 ### The objective, constraints and the Pareto front
 
 The objective is `Σ weight · metric / reference`, where the reference is the
-locked base design's value for that metric. That makes the weights comparable:
-`delay = 1, energy = 0.5` means half a picosecond is worth one doubling of the
-energy ratio. Constraints (`max_energy_j`, `max_area_um2`) mark a candidate
+locked base design's value for that metric. With `delay = 1, energy = 0.5`,
+a one percentage point decrease in the delay ratio offsets a two percentage
+point increase in the energy ratio. Constraints (`max_energy_j`, `max_area_um2`) mark a candidate
 infeasible without dropping its row.
 
 The delay-optimal design is rarely the energy-optimal one, so every run also
-writes the non-dominated designs over delay, energy and area as `pareto.csv`
-and `pareto.png`, and the GUI marks those rows in bold.
+writes the non-dominated eligible designs over delay, energy and area as
+`pareto.csv`. With Matplotlib installed it also writes `pareto.png`. The GUI
+marks those rows in bold.
 
 ### The run directory
 
@@ -670,7 +673,8 @@ Without `--out` a run goes to `<cache>/optimizations/<timestamp>-<name>/`:
 - `optimize.toml`: the problem as run, with provenance (config, version,
   setting digests and the run fingerprint, candidate count)
 - `candidates.csv`: one row per evaluated candidate, written as it finishes
-- `pareto.csv`, `pareto.png`, and `optimize.html` with `--html`
+- `pareto.csv`, `pareto.png` if Matplotlib is installed, and `optimize.html`
+  when requested with `--html`
 - `best.json`: the winning route, ready to paste into `longhaul solve` or the
   Solve tab
 
@@ -686,7 +690,7 @@ cancelled search, winner or not.
 
 The GUI's third tab does the same search:
 
-![The Optimize tab after a search: Pareto rows in bold, the selected candidate ringed in the plot](docs/images/optimize-tab.png)
+![The Optimize tab after a search, with the Pareto result highlighted in the table and plot](docs/images/optimize-tab.png)
 
 - The base geometry is shown above the settings, with **Use Solve route** to
   replace the snapshot explicitly. The settings scroll; **Run**, **Cancel**,

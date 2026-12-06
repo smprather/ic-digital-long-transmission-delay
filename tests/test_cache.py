@@ -345,3 +345,19 @@ def test_a_missing_configured_file_names_its_config_key(pdk, tmp_path):
     cfg = replace(pdk.cfg, magicrc=tmp_path / "no_such.magicrc")
     with pytest.raises(ConfigError, match=r"rc\.magicrc"):
         check_configured_files(cfg)
+def test_extraction_assets_are_part_of_the_input_revision(pdk, tmp_path):
+    from dataclasses import replace
+
+    from longhaul.cache import input_file_hashes
+
+    gds = tmp_path / "layout.gds"
+    reducer = tmp_path / "reduce"
+    magicrc = tmp_path / "magicrc"
+    supporting_rules = tmp_path / "support.tcl"
+    for asset in (gds, reducer, magicrc, supporting_rules):
+        asset.write_bytes(b"original")
+    cfg = replace(pdk.cfg, lpe_gds=gds, reduce_binary=reducer, magicrc=magicrc)
+    frozen = input_file_hashes(cfg)
+    for asset in (gds, reducer, supporting_rules):
+        asset.write_bytes(b"replacement")
+        assert input_file_hashes(cfg)[str(asset)] != frozen[str(asset)]

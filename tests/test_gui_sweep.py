@@ -12,8 +12,11 @@ from PyQt6.QtWidgets import QDialog
 from test_gui import make_fake
 
 from longhaul import outputs
+from longhaul.errors import Cancelled
 from longhaul.gui import sweep_tab as sweep_tab_module
+from longhaul.gui.jobs import Job
 from longhaul.gui.main_window import MainWindow
+from longhaul.sweep import pending_preview
 from longhaul.sweep_plot import MIN_PLOT_WIDTH
 from longhaul.sweep_spec import Axis, dump_sweep, load_sweep
 
@@ -642,6 +645,29 @@ def test_a_later_failed_run_leaves_the_completed_export_coherent(win, qtbot, tmp
     assert load_sweep(tmp_path / "exp" / "sweep.toml").max_points == 6
 
 
+def test_failed_sweep_worker_restores_the_previous_plots(win, qtbot, tmp_path, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    good = tab.last_run
+    assert good.points
+
+    def fail_manifest(*args, **kwargs):
+        raise OSError("cannot write manifest")
+
+    monkeypatch.setattr(sweep_tab_module, "write_sweep_toml", fail_manifest)
+    tab.set_spec(replace(good.spec, outputs=("n_stages",)))
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert "cannot write manifest" in tab.status_label.text()
+    assert tab.last_run is good
+    assert tuple(tab.plot_canvases) == good.spec.outputs
+    tab.export_to(tmp_path / "export")
+    assert load_sweep(tmp_path / "export" / "sweep.toml").outputs == good.spec.outputs
+
+
 def test_a_cancelled_run_exports_its_partial_output(qtbot, pdk, tmp_path):
     release = threading.Event()
     fake, _ = blocking_solve(release, after=2)
@@ -711,6 +737,123 @@ def test_a_preview_for_an_older_revision_is_discarded(win, qtbot):
     shown = tab.preview_label.text()
     tab._on_preview(tab.revision - 1, ["a stale preview"])
     assert tab.preview_label.text() == shown
+
+
+@pytest.mark.parametrize("action", ["plan_button", "run_button"])
+def test_replacing_a_slow_preview_returns_without_waiting(win, qtbot, monkeypatch, action):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def preview(tech, plan, cancel=None):
+        if not entered.is_set():
+            entered.set()
+            release.wait(2)
+            seconds = 91
+        else:
+            seconds = 13
+        return replace(pending_preview(plan), seconds=seconds, known=True)
+
+    monkeypatch.setattr(sweep_tab_module, "preview", preview)
+    tab.plan_button.click()
+    retired = tab._preview_worker
+    try:
+        qtbot.waitUntil(entered.is_set)
+        getattr(tab, action).click()
+        assert retired.token.cancelled
+        assert retired.isRunning(), "replacing the preview blocked until it finished"
+        qtbot.waitUntil(lambda: "about 13 s" in tab.preview_label.text())
+        if action == "run_button":
+            qtbot.waitUntil(lambda: not tab.running)
+            assert "about 13 s" in tab.summary_label.text()
+        assert retired in tab.stop_previews()
+    finally:
+        release.set()
+        retired.wait(5000)
+    qtbot.waitUntil(lambda: retired not in tab.stop_previews())
+    assert "about 13 s" in tab.preview_label.text()
+
+
+def test_run_shows_the_geometry_and_estimate_of_its_plan(win, qtbot):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    route = tab.last_run.plan.routes[0].route
+    assert route.ground_plane in tab.geometry_label.text()
+    assert route.over_layer in tab.geometry_label.text()
+    assert "6 points" in tab.preview_label.text()
+    assert "about 12 s" in tab.preview_label.text()
+    assert "about 12 s" in tab.summary_label.text()
+
+
+def test_sweep_rejects_a_plan_changed_by_fresh_technology(win, qtbot, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    fresh = fake_tech(win.tech, win.tech.cache_dir)
+    fresh.cfg = replace(fresh.cfg, length_step_um=1250)
+    monkeypatch.setattr(Job, "technology", lambda job, tech: fresh, raising=False)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert "technology changed" in tab.status_label.text()
+    assert not tab.points
+
+
+def test_sweep_solve_and_estimate_use_the_same_fresh_technology(win, qtbot, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    fresh = fake_tech(win.tech, win.tech.cache_dir)
+    seen = []
+    monkeypatch.setattr(Job, "technology", lambda job, tech: fresh, raising=False)
+
+    def solve(tech, route, limit, **kwargs):
+        seen.append(tech)
+        return fake_sweep_solve(tech, route, limit, **kwargs)
+
+    def preview(tech, plan, cancel=None):
+        seconds = 19 if tech is fresh else 31
+        return replace(pending_preview(plan), seconds=seconds, known=True)
+
+    monkeypatch.setattr(tab, "solve_fn", solve)
+    monkeypatch.setattr(sweep_tab_module, "preview", preview)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert seen and all(tech is fresh for tech in seen)
+    assert "about 19 s" in tab.summary_label.text()
+
+
+def test_cancelling_a_run_during_estimation_keeps_the_previous_run(win, qtbot, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    previous = tab.last_run
+    entered = threading.Event()
+    finished = threading.Event()
+
+    def preview(tech, plan, cancel=None):
+        entered.set()
+        finished.wait(3)
+        if cancel.cancelled:
+            raise Cancelled("the preview was cancelled")
+        return pending_preview(plan)
+
+    monkeypatch.setattr(sweep_tab_module, "preview", preview)
+    try:
+        tab.run_button.click()
+        qtbot.waitUntil(entered.is_set)
+        tab.cancel_button.click()
+    finally:
+        finished.set()
+        qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.status_label.text().startswith("cancelled after 0")
+    assert tab.last_run is previous
 
 
 def _write_history(tech, records: int, route) -> None:

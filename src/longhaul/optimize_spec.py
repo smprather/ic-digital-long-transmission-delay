@@ -31,6 +31,16 @@ CATEGORICAL = ("vth", "family", "drive", "layer")
 METRICS = ("delay", "energy", "area")
 _CAP_KEYS = ("max_energy_j", "max_area_um2")
 _SEARCH_KEYS = ("tol", "restarts", "seed_max")
+# Range grids are materialized and sorted repeatedly during search.
+_MAX_RANGE_POINTS = 1_000_000
+
+
+def _range_steps(low: float, high: float, step: float, where: str) -> int:
+    steps = (high - low) / step + 1e-9
+    if not math.isfinite(steps) or steps >= _MAX_RANGE_POINTS:
+        raise PlanError(f"{where}: step {step:g} produces more than "
+                        f"{_MAX_RANGE_POINTS:,} grid values; increase the step")
+    return math.floor(steps)
 
 
 @dataclass(frozen=True)
@@ -39,10 +49,10 @@ class KnobRange:
     max: float
     step: float
 
-    def values(self) -> tuple[float, ...]:
+    def values(self, where: str = "range") -> tuple[float, ...]:
         if self.step <= 0 or self.max < self.min:
             return ()
-        n = math.floor((self.max - self.min) / self.step + 1e-9)
+        n = _range_steps(self.min, self.max, self.step, where)
         return tuple(round(self.min + i * self.step, 10) for i in range(n + 1))
 
 
@@ -164,10 +174,6 @@ def rule_names() -> tuple[str, ...]:
     return tuple(f"{word}_{d}" for d in ("below", "above") for word in _STEP_WORDS.values())
 
 
-def _range_values(rng: Range) -> tuple[float, ...]:
-    return KnobRange(rng.min, rng.max, rng.step).values()
-
-
 def _values_quantum(values: tuple) -> float:
     nums = sorted(set(values))
     gaps = [b - a for a, b in itertools.pairwise(nums) if b > a]
@@ -177,7 +183,7 @@ def _values_quantum(values: tuple) -> float:
 def _limit_values(spec) -> tuple[float, ...]:
     """The limit grid's values. Its spec needs no Tech, so this works before a load."""
     if isinstance(spec, KnobRange):
-        return spec.values()
+        return spec.values("free.max_tran_ns")
     if spec == "all":
         raise PlanError('free.max_tran_ns: give a range or a list, not "all"')
     return tuple(spec)
@@ -192,7 +198,10 @@ def reference_limit(locked: dict, free: dict) -> float:
     reference row of a search is."""
     if "max_tran_ns" in locked:
         return locked["max_tran_ns"]
-    return max(_limit_values(free["max_tran_ns"]))
+    values = _limit_values(free["max_tran_ns"])
+    if not values:
+        raise PlanError("free.max_tran_ns: the grid is empty")
+    return max(values)
 
 
 def _domain_check(tech, knob: str, value, where: str) -> None:
@@ -289,9 +298,9 @@ def _grid(tech, knob: str, spec, where: str) -> Grid:
             # The transition limit has no config range: it is derived from the cell.
             raise PlanError(f"{where}: give a range or a list, not \"all\"")
         rng = getattr(cfg, knob)
-        return Grid(_range_values(rng), rng.step)
+        return Grid(KnobRange(rng.min, rng.max, rng.step).values(where), rng.step)
     if isinstance(spec, KnobRange):
-        values = spec.values()
+        values = spec.values(where)
     else:
         # A list is a set of candidates, so it is ordered and deduplicated here:
         # every step and quantum below assumes an ascending grid.
@@ -408,6 +417,7 @@ def _check_range(low: float, high: float, step: float, where: str) -> None:
         # list written with colons silently becomes. Refuse it instead.
         raise PlanError(f"{where}: {low}:{high}:{step} has a step wider than its span, "
                         f"so it is not a range; separate the values of a list with commas")
+    _range_steps(low, high, step, where)
 
 
 def parse_free_spec(name: str, text: str, *, where: str | None = None, number=float):
@@ -496,9 +506,21 @@ def _only(table: dict, allowed: tuple[str, ...], prefix: str) -> None:
 def _number(value, where: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise PlanError(f"{where} must be a number")
+    try:
+        value = float(value)
+    except OverflowError:
+        raise PlanError(f"{where} must be finite") from None
     if not math.isfinite(value):
         raise PlanError(f"{where} must be finite")
-    return float(value)
+    return value
+
+
+def _check_weights(weights: dict[str, float]) -> None:
+    values = [_number(w, f"objective.{metric}") for metric, w in weights.items()]
+    if any(w < 0 for w in values) or not any(values):
+        raise PlanError("objective: weights must be at least 0 and not all 0")
+    if not math.isfinite(sum(values)):
+        raise PlanError("objective: the sum of the weights must be finite")
 
 
 def _typed(name: str, value, where: str):
@@ -550,10 +572,10 @@ def _free_spec(name: str, value, where: str):
 def load_problem(path: Path) -> Problem:
     """Parse and validate the file's shape. `check_problem` validates it against a Tech."""
     try:
-        doc = tomllib.loads(Path(path).read_text())
-    except OSError as e:
-        raise PlanError(f"{path}: {e}") from None
-    except tomllib.TOMLDecodeError as e:
+        doc = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        raise PlanError(f"{path}: optimizer problem must be UTF-8") from None
+    except (OSError, tomllib.TOMLDecodeError) as e:
         raise PlanError(f"{path}: {e}") from None
     for key in doc:
         if key not in ("optimize", "objective", "constraints", "lock", "free", "search",
@@ -575,8 +597,7 @@ def load_problem(path: Path) -> Problem:
     obj = _table(doc, "objective")
     _only(obj, METRICS, "objective")
     weights = {m: _number(obj.get(m, 0.0), f"objective.{m}") for m in METRICS}
-    if any(w < 0 for w in weights.values()) or sum(weights.values()) <= 0:
-        raise PlanError("objective: weights must be at least 0 and not all 0")
+    _check_weights(weights)
 
     con = _table(doc, "constraints")
     _only(con, _CAP_KEYS, "constraints")
@@ -644,7 +665,8 @@ def load_problem(path: Path) -> Problem:
 
 # Which free knob can change the outcome of a route error, by the field the error
 # names. A combination a free knob could avoid is a candidate-level skip.
-_ROUTE_FIELD_KNOBS = {"ground_plane": ("layer",), "over_layer": ("layer",),
+_ROUTE_FIELD_KNOBS = {"family": ("vth",), "drive": ("vth", "family"),
+                      "ground_plane": ("layer",), "over_layer": ("layer",),
                       "end_load": ("vth",)}
 
 
@@ -654,26 +676,9 @@ def check_problem(problem: Problem, tech) -> None:
 
     A combination of individually valid values that only some free values can
     serve is not a bad study: the search skips those candidates."""
+    _check_weights(problem.weights)
     for name, value in problem.locked.items():
         _domain_check(tech, name, value, f"lock.{name}")
-    for name in ("width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms"):
-        if name not in problem.locked:
-            continue
-        value = problem.locked[name]
-        rng = getattr(tech.cfg, name)
-        if not (rng.min <= value <= rng.max):
-            raise PlanError(f"lock.{name}: {value} lies outside [{rng.min}, {rng.max}]")
-        index = round((value - rng.min) / rng.step)
-        if abs(rng.min + index * rng.step - value) > 1e-9 * max(1.0, abs(value)):
-            raise PlanError(f"lock.{name}: {value} is not on the step-{rng.step} grid")
-    if "length_um" in problem.locked:
-        step = tech.cfg.length_step_um
-        value = problem.locked["length_um"]
-        if abs(round(value / step) * step - value) > 1e-9 * max(1.0, abs(value)):
-            raise PlanError(f"lock.length_um: {value} is not on the step-{step} grid")
-    if "via_cuts" in problem.locked and problem.locked["via_cuts"] not in tech.cfg.via_cut_choices:
-        raise PlanError(f"lock.via_cuts: {problem.locked['via_cuts']} is not one of "
-                        f"{list(tech.cfg.via_cut_choices)}")
     for knob in problem.free:
         problem.grid(tech, knob)
     try:

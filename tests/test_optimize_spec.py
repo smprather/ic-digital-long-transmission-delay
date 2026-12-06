@@ -3,6 +3,7 @@ from dataclasses import replace
 import pytest
 from helpers import fake_tech
 
+from longhaul.catalog import Catalog
 from longhaul.errors import PlanError, RouteError
 from longhaul.model import default_route
 from longhaul.optimize_spec import (
@@ -60,12 +61,15 @@ def test_every_free_knob_expands_to_its_grid(pdk, tmp_path):
     assert problem.grid(tech, "width_factor").quantum == 0.5
 
 
-def test_an_off_grid_lock_is_refused_with_its_key(pdk, tmp_path):
+def test_off_grid_locks_keep_the_exact_solve_route(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     problem = load_problem(write(tmp_path, BASE))
-    broken = replace(problem, locked={**problem.locked, "width_factor": 1.3})
-    with pytest.raises(PlanError, match=r"lock\.width_factor"):
-        check_problem(broken, tech)
+    problem = replace(problem, locked={**problem.locked, "width_factor": 1.3,
+                                       "length_um": 3000.1234},
+                      free={k: v for k, v in problem.free.items() if k != "width_factor"})
+    check_problem(problem, tech)
+    route = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    assert route.width_factor == 1.3 and route.length_um == 3000.1234
 
 
 def test_a_knob_in_both_lock_and_free_is_refused(tmp_path):
@@ -78,6 +82,42 @@ def test_all_zero_weights_are_refused(tmp_path):
     text = BASE.replace("delay = 1.0", "delay = 0.0")
     with pytest.raises(PlanError, match="not all 0"):
         load_problem(write(tmp_path, text))
+
+
+def test_the_sum_of_objective_weights_must_be_finite(pdk, tmp_path):
+    text = BASE.replace("delay = 1.0", "delay = 1e308\nenergy = 1e308")
+    with pytest.raises(PlanError, match=r"objective.*finite"):
+        load_problem(write(tmp_path, text))
+
+    problem = load_problem(write(tmp_path, BASE))
+    problem = replace(problem, weights={"delay": 1e308, "energy": 1e308})
+    with pytest.raises(PlanError, match=r"objective.*finite"):
+        check_problem(problem, fake_tech(pdk, tmp_path))
+
+
+def test_an_invalid_utf8_problem_names_the_file(tmp_path):
+    path = tmp_path / "invalid.toml"
+    path.write_bytes(b"\xff")
+    with pytest.raises(PlanError, match=r"invalid\.toml.*UTF-8"):
+        load_problem(path)
+
+
+def test_an_objective_number_outside_the_float_range_gets_a_typed_error(tmp_path):
+    text = BASE.replace("delay = 1.0", "delay = " + "9" * 400)
+    with pytest.raises(PlanError, match=r"objective\.delay.*finite"):
+        load_problem(write(tmp_path, text))
+
+
+@pytest.mark.parametrize("knob,low,high", [("width_factor", 1.0, 4.0),
+                                          ("max_tran_ns", 0.1, 2.0)])
+def test_a_tiny_positive_range_step_gets_a_typed_error(tmp_path, knob, low, high):
+    text = BASE.replace("max_tran_ns = 0.5\n", "") if knob == "max_tran_ns" else BASE
+    text = text.rsplit("width_factor = ", 1)[0]
+    text += f"{knob} = {{ min = {low}, max = {high}, step = 1e-320 }}\n"
+    with pytest.raises(PlanError, match=rf"free\.{knob}.*step"):
+        load_problem(write(tmp_path, text))
+    with pytest.raises(PlanError, match=rf"{knob}.*step"):
+        parse_free_spec(knob, f"{low}:{high}:1e-320")
 
 
 def test_an_unknown_key_is_refused_with_the_dotted_key(tmp_path):
@@ -329,3 +369,19 @@ def test_a_plane_only_some_free_layers_can_serve_is_not_a_problem_error(pdk, tmp
         "max_tran_ns = 0.5\n", 'max_tran_ns = 0.5\nlayer = "Metal4"\n')
     with pytest.raises(RouteError, match="over_layer"):
         check_problem(load_problem(write(tmp_path, locked, "locked.toml")), tech)
+
+
+@pytest.mark.parametrize("free", ['family = ["buf"]', 'vth = ["ztest"]'])
+def test_a_free_cell_knob_can_make_a_locked_drive_available(pdk, tmp_path, free):
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, default_family="inv")
+    cells = dict(tech.catalog.cells)
+    del cells["std", "inv", 16]
+    cells["ztest", "inv", 16] = replace(cells["std", "buf", 16], vth="ztest", family="inv")
+    tech.catalog = Catalog(cells)
+    text = BASE.replace('family = "buf"', "drive = 16\nend_load = false").replace(
+        "end_load = true\n", "").replace("drive = [1, 2, 4]", free)
+    check_problem(load_problem(write(tmp_path, text)), tech)
+
+    with pytest.raises(RouteError, match="drive"):
+        check_problem(load_problem(write(tmp_path, text.replace(free, ""))), tech)

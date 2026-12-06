@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(command:*)",
+      "Shell(ls:*)",
+      "Shell(uv:*)",
+      "Shell(git:*)",
+      "Shell(S=/tmp/commandcode-1000/-home-mylesp-ic-digital-long-transmission-delay/d537379a-6d72-4a3a-9272-0b9467dbcac0/scratchpad;:*)",
+      "Shell(grep:*)",
+      "Shell(timeout 120 uv run python -c \" from longhaul import outputs import longhaul.outputs as m print('2.0 in consts:', 2.0 in m._energy_cycle.__code__.co_consts) print('co_consts:', m._energy_cycle.__code__.co_consts) \" 2>&1 | tail -5; echo \"--- pycache ---\"; ls -l src/longhaul/__pycache__/outputs* 2>&1; ls -l src/longhaul/outputs.py)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}

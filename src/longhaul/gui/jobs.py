@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
-from longhaul.ngspice import CancelToken
+from longhaul.ngspice import CancelToken, raise_if_cancelled
 
 SOLVE, SWEEP, OPTIMIZE = "solve", "sweep", "optimize"
 # An interactive solve is a preview: it yields the slot to whatever asks next.
@@ -23,6 +23,15 @@ class Job:
     token: CancelToken = field(default_factory=CancelToken)
     worker: QThread | None = None
     progress: str = ""
+    predecessor: QThread | None = None
+
+    def technology(self, tech):
+        """Wait for superseded work off the UI thread, then open this run's revision."""
+        if self.predecessor is not None:
+            self.predecessor.wait()
+        raise_if_cancelled(self.token)
+        refresh = getattr(tech, "for_run", None)
+        return tech if refresh is None else refresh(self.token)
 
 
 class JobCoordinator(QObject):
@@ -62,7 +71,10 @@ class JobCoordinator(QObject):
             if active.mode not in INTERRUPTIBLE:
                 return None
             active.token.cancel()
-        self._active = Job(next(self._ids), mode)
+        predecessor = active.worker if active is not None else None
+        self._active = Job(next(self._ids), mode, predecessor=predecessor)
+        if predecessor is not None and predecessor.isRunning():
+            self._active.progress = "waiting for the previous solve to stop"
         self.changed.emit()
         return self._active
 

@@ -92,23 +92,24 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
               cancel: CancelToken | None, simulate_fn, ledger: ProbeLedger | None,
               batch: int, done: dict[int, ProbeResult],
               failures: dict[int, SimulationFailed], *, end=None, say=None,
-              on_probe=None, on_failure=None, stop=None,
-              inflight: dict[int, Future] | None = None):
+              on_probe=None, on_failure=None, stop=None, reuse=None,
+              inflight: dict[int, tuple[Future, CancelToken]] | None = None):
     """Probe `counts` in ascending order, at most `batch` at a time.
 
     Returns (cancelled, spent, leftover). Nothing new is dispatched once `stop` says
     the answer is decided, once the token is set or once the budget refuses a probe;
-    the probes already running are handed back as `leftover` so a later phase can
-    finish them instead of launching a duplicate.
+    unused probes are cancelled and drained. Only probes a later phase may need
+    are handed back, with their cancellation tokens.
     """
     queue = sorted(counts)
-    pending: dict[int, Future] = {}
-    for n, future in (inflight or {}).items():
+    pending: dict[int, tuple[Future, CancelToken]] = {}
+    for n, work in (inflight or {}).items():
         # A speculative probe that never started is left in the queue to be probed again.
-        if n in queue and not future.cancelled():
+        if n in queue:
             queue.remove(n)
-            pending[n] = future
+            pending[n] = work
     cancelled = spent = False
+    kept = {}
     pool = ThreadPoolExecutor(max_workers=max(1, batch))
     try:
         while True:
@@ -116,15 +117,19 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                 cancelled = True
                 break
             if stop is not None and stop():
+                if reuse is not None:
+                    kept = {n: work for n, work in pending.items() if reuse(n)}
                 break  # nothing new is dispatched once the answer is decided
             if queue and not pending and not cancelled and not spent:
                 first = last = None
                 while queue and len(pending) < batch:
                     n = queue.pop(0)
-                    extra = {"ledger": ledger}
+                    extra = {"ledger": ledger} if ledger is not None else {}
                     if end is not None:
                         extra["end"] = end
-                    pending[n] = pool.submit(simulate_fn, tech, route, n, cancel, **extra)
+                    token = CancelToken(cancel)
+                    future = pool.submit(simulate_fn, tech, route, n, token, **extra)
+                    pending[n] = future, token
                     first = n if first is None else first
                     last = n
                 if say is not None and first is not None:
@@ -132,9 +137,9 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                         else f"probing N={first}..{last}")
             if not pending:
                 break
-            wait(pending.values(), return_when=FIRST_COMPLETED)
-            for n in sorted(k for k, f in pending.items() if f.done()):
-                future = pending.pop(n)
+            wait([future for future, _ in pending.values()], return_when=FIRST_COMPLETED)
+            for n in sorted(k for k, (f, _) in pending.items() if f.done()):
+                future, _ = pending.pop(n)
                 try:
                     probe = future.result()
                 except Cancelled:
@@ -154,8 +159,15 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
             if cancelled:
                 break
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-    return cancelled, spent, pending
+        stopped = [work for n, work in pending.items() if n not in kept]
+        for future, token in stopped:
+            token.cancel()
+            future.cancel()
+        for future, _ in stopped:
+            if not future.cancelled():
+                future.exception()  # reap work before releasing this solve's job
+        pool.shutdown(wait=not kept)
+    return cancelled, spent, kept
 
 
 def _decide(done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
@@ -244,7 +256,8 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
     if policy in ("auto", "restorer") and interrupted is None:
         end = end_spec(cfg, tech.catalog, route, "restorer")
         try:
-            restorer_probe = simulate_fn(tech, route, n, cancel, end=end, ledger=ledger)
+            accounting = {"ledger": ledger} if ledger is not None else {}
+            restorer_probe = simulate_fn(tech, route, n, cancel, end=end, **accounting)
         except Cancelled:
             interrupted = "cancelled"
         except BudgetExhausted:
@@ -303,6 +316,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     # A Tech stand-in that predates the keyword still works when nothing can be cancelled.
     cancellable = {"cancel": cancel} if cancel is not None else {}
     scope = ledger.scope() if ledger is not None else None
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
 
     done: dict[int, ProbeResult] = {}
     failures: dict[int, SimulationFailed] = {}
@@ -337,12 +351,21 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                  probe.worst_tran_s() * 1e9, max_tran_ns,
                  "pass" if probe.worst_tran_s() <= max_tran_s else "over")
 
+    def verdict_now():
+        return _decide(done, failures, max_tran_s, max_stages)
+
+    def reuse_for_even(n: int) -> bool:
+        if not cell.inverting or tech.cfg.polarity_policy not in ("auto", "even"):
+            return False
+        kind, chosen_n = verdict_now()
+        return kind == "met" and chosen_n % 2 == 1 and n > chosen_n and n % 2 == 0
+
     cancelled, spent, inflight = _dispatch(
         tech, route, range(1, max_stages + 1), cancel, simulate_fn, scope, batch,
         done, failures, say=say, on_probe=on_probe,
         on_failure=lambda n, e: note(n, e, "scan"),
-        stop=lambda: _decide(done, failures, max_tran_s, max_stages) is not None)
-    verdict = _decide(done, failures, max_tran_s, max_stages)
+        stop=lambda: verdict_now() is not None, reuse=reuse_for_even)
+    verdict = verdict_now()
     if cancelled:
         status = "cancelled"
     elif verdict is not None:
@@ -368,7 +391,6 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     # Polarity. An inverting cell flips the edge once per stage, so an odd N
     # arrives inverted. The fix is either a restorer cell at B or the smallest
     # passing even N above it, whichever has the lower delay.
-    cell = tech.catalog.get(route.vth, route.family, route.drive)
     warnings: list[str] = []
     extra_probes: list[ProbeResult] = []
     polarity_fix = polarity_even = polarity_restorer = None
