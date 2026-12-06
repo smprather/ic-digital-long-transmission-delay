@@ -6,11 +6,10 @@ from dataclasses import asdict, fields, replace
 from pathlib import Path
 
 import longhaul
-from longhaul.cache import run_settings
 from longhaul.model import RouteInputs
 from longhaul.optimize import CandidateRow, feasible, objective, pareto
 from longhaul.optimize_spec import METRICS, Problem, Provenance, dump_problem
-from longhaul.sweep_io import new_sweep_dir, settings_digests
+from longhaul.sweep_io import new_sweep_dir, provenance_settings
 
 METRIC_OUTPUT = {"delay": "delay_worst_s", "energy": "energy_cycle_j", "area": "area_um2"}
 
@@ -36,7 +35,7 @@ def _cell(value) -> str:
 def write_problem(directory: Path, problem: Problem, tech, candidates: int = 0) -> Path:
     prov = Provenance(
         config=str(Path(tech.cfg.path).resolve()), version=longhaul.__version__,
-        settings=settings_digests(run_settings(tech)), candidates=candidates)
+        settings=provenance_settings(tech), candidates=candidates)
     path = Path(directory) / "optimize.toml"
     path.write_text(dump_problem(replace(problem, provenance=prov)))
     return path

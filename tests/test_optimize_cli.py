@@ -132,3 +132,70 @@ def test_overrides_replace_the_file_budget_and_jobs(
                  "--out", str(tmp_path / "run"), "--budget-sims", "7",
                  "--jobs", "3"]) == 0
     assert (seen["budget"], seen["jobs"]) == (7, 3)
+
+
+# --- Task 5: one JSON document, dependable cancellation and typed overrides ---
+
+
+def test_optimize_json_stdout_parses_as_one_document(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    def fake(schedule, problem, **kwargs):
+        kwargs["progress"]("wave 1 (reference): 1 candidates, 0 new probes")
+        kwargs["on_wave"](a_result(pdk).rows)
+        return a_result(pdk)
+
+    monkeypatch.setattr(cli, "search", fake)
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run"), "--json"]) == 0
+    captured = capsys.readouterr()
+    doc = json.loads(captured.out)
+    assert doc["n_stages"] == 3 and doc["route"]["layer"]
+    assert "wave 1 (reference)" in captured.err and "best: N=3" in captured.err
+
+
+def test_cancelled_json_run_without_a_winner_exits_130(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "search",
+                        lambda *a, **k: a_result(pdk, stopped="cancelled", best=False))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run"), "--json"]) == 130
+    captured = capsys.readouterr()
+    assert captured.out.strip() == ""
+    assert "cancelled" in captured.err
+
+
+@pytest.mark.parametrize("flag,value", [("--jobs", "0"), ("--jobs", "-2"),
+                                        ("--budget-sims", "0"), ("--budget-sims", "-1")])
+def test_optimize_rejects_nonpositive_cli_overrides(
+        pdk, tmp_path, run_under, monkeypatch, capsys, flag, value):
+    monkeypatch.setattr(cli, "search", lambda *a, **k: pytest.fail("should not run"))
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 flag, value, "--out", str(out_dir)]) == 2
+    assert flag in capsys.readouterr().err
+    assert not out_dir.exists()
+
+
+def test_an_optimize_run_opens_one_technology_revision(pdk, tmp_path, run_under,
+                                                       monkeypatch):
+    calls = []
+    run_under.begin_run = lambda *a, **k: calls.append((a, k))
+    monkeypatch.setattr(cli, "search", lambda *a, **k: a_result(pdk))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run")]) == 0
+    assert calls == [((), {})]
+
+
+def test_a_study_without_a_fingerprint_gets_an_intelligible_diagnostic(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "search", lambda *a, **k: a_result(pdk))
+    out_dir = tmp_path / "run"
+    args = ["optimize", "--config", str(CONFIG)]
+    assert main([*args, "--opt", str(write(tmp_path)), "--out", str(out_dir)]) == 0
+    recorded = out_dir / "optimize.toml"
+    kept = [line for line in recorded.read_text().splitlines()
+            if not line.lstrip('"').startswith("run_fingerprint")]
+    recorded.write_text("\n".join(kept) + "\n")
+    assert main([*args, "--strict", "--opt", str(recorded),
+                 "--out", str(tmp_path / "replay")]) == 2
+    assert "fingerprint" in capsys.readouterr().err

@@ -21,6 +21,10 @@ from longhaul.errors import Cancelled, ConfigError, MeasurementMissing, Simulati
 _MEASURE = re.compile(r"^\s*(\w+)\s*=\s*(\S+)", re.I | re.M)
 # A hung deck must not hold a probe open forever; the stop-time retries get one each.
 DECK_TIMEOUT_S = 600.0
+# A tool that never answers `--version` must not hold startup open forever.
+IDENTITY_TIMEOUT_S = 60.0
+# How much of a tool's own complaint an error message carries.
+STDERR_EXCERPT_CHARS = 2000
 
 
 class CancelToken:
@@ -88,6 +92,28 @@ def _write_log(log: Path | None, stdout: str, stderr: str) -> None:
     log.write_text(f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
 
 
+def stderr_excerpt(text: str, limit: int = STDERR_EXCERPT_CHARS) -> str:
+    """The tail of `text`, trimmed to `limit` characters: enough of a tool's own
+    complaint to act on, never a whole log inside an error message."""
+    text = text.strip()
+    return text if len(text) <= limit else "..." + text[-limit:]
+
+
+def tool_version(exe: str, tool: str) -> str:
+    """`exe --version`, as a typed failure when the tool cannot be started, exits
+    non-zero or does not answer in time."""
+    try:
+        out = run_tool([exe, "--version"], timeout_s=IDENTITY_TIMEOUT_S, tool=tool,
+                       phase="startup (--version)")
+    except SimulationFailed as e:
+        raise ConfigError(str(e)) from None
+    if out.code != 0:
+        raise ConfigError(f"{tool} --version exited with status {out.code}: "
+                          f"{stderr_excerpt(out.stderr or out.stdout)}; "
+                          f"check the {tool} installation on PATH")
+    return out.stdout.strip()
+
+
 def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
              timeout_s: float | None = None, cancel: CancelToken | None = None,
              tool: str = "", phase: str = "", log: Path | None = None) -> ToolOutput:
@@ -100,9 +126,12 @@ def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
     raise_if_cancelled(cancel)
     start = time.monotonic()
     # Its own session, so a deadline or a cancel can kill whatever the tool started.
-    proc = subprocess.Popen(list(argv), cwd=cwd, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            start_new_session=True)
+    try:
+        proc = subprocess.Popen(list(argv), cwd=cwd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+    except OSError as e:
+        raise ConfigError(f"cannot start {tool or argv[0]}: {e}") from None
     if cancel is not None:
         cancel.track(proc)
     try:
@@ -176,8 +205,10 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
     log_it.verbose("%s: ngspice exit %d in %.2f s", deck.edge, out.code, out.seconds)
     text = out.stdout + out.stderr
     if out.code != 0:
+        excerpt = stderr_excerpt(out.stderr or out.stdout)
         raise SimulationFailed(f"ngspice exited with status {out.code} in {phase}; "
-                               f"log {log}", [log])
+                               f"log {log}" + (f"; stderr: {excerpt}" if excerpt else ""),
+                               [log])
     try:
         values = parse_measurements(text, deck.names)
     except SimulationFailed as e:
@@ -227,10 +258,9 @@ def ngspice_identity() -> str:
     they exist (both run before every deck)."""
     exe = shutil.which("ngspice")
     if exe is None:
-        raise ConfigError("ngspice is not on the PATH")
+        raise ConfigError("ngspice is not on the PATH; install ngspice or add it to PATH")
     exe_path = Path(exe)
-    version = subprocess.run([exe, "--version"], capture_output=True, text=True, check=True)
-    parts = [version.stdout.strip(), f"sha256={_sha256(exe_path)}"]
+    parts = [tool_version(exe, "ngspice"), f"sha256={_sha256(exe_path)}"]
     with open(exe_path, "rb") as f:
         wrapper = f.read(2) == b"#!"
     binary = exe_path.parent / "ngspice.bin"

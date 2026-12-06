@@ -11,10 +11,13 @@ from typing import Self
 
 import longhaul
 from longhaul import outputs
-from longhaul.cache import run_settings
+from longhaul.cache import run_fingerprint, run_settings
 from longhaul.model import RouteInputs
 from longhaul.sweep import PointResult, SweepPlan, curve_label
 from longhaul.sweep_spec import Provenance, SweepSpec, dump_sweep
+
+# The provenance setting that holds the fingerprint of the resolved run inputs.
+FINGERPRINT_KEY = "run_fingerprint"
 
 
 def safe_name(name: str) -> str:
@@ -42,22 +45,44 @@ def settings_digests(settings: dict) -> dict[str, str]:
             for k, v in settings.items() if k != "config"}
 
 
+def provenance_settings(tech) -> dict[str, str]:
+    """What a study records: the digests of the probe-identity settings and, beside
+    them, the fingerprint of the resolved run inputs."""
+    return {**settings_digests(run_settings(tech)), FINGERPRINT_KEY: run_fingerprint(tech)}
+
+
 def changed_settings(recorded: dict, current: dict) -> list[str]:
     return sorted(k for k in recorded.keys() | current.keys()
                   if recorded.get(k) != current.get(k) or (k in recorded) != (k in current))
+
+
+def lacks_fingerprint(recorded: dict) -> bool:
+    """True for a study recorded before run fingerprints existed."""
+    return FINGERPRINT_KEY not in recorded
+
+
+def replay_report(recorded: dict, tech) -> tuple[list[str], bool]:
+    """The recorded settings that no longer match, and whether the record predates
+    run fingerprints. A missing fingerprint is not a changed setting - it cannot be
+    compared - so the caller reports it as its own diagnostic."""
+    changed = changed_settings(recorded, provenance_settings(tech))
+    pre_fingerprint = lacks_fingerprint(recorded)
+    if pre_fingerprint:
+        changed = [k for k in changed if k != FINGERPRINT_KEY]
+    return changed, pre_fingerprint
 
 
 def replay_changes(spec: SweepSpec, tech) -> list[str]:
     """The settings that differ from the ones this sweep was recorded with."""
     if spec.provenance is None:
         return []
-    return changed_settings(spec.provenance.settings, settings_digests(run_settings(tech)))
+    return replay_report(spec.provenance.settings, tech)[0]
 
 
 def write_sweep_toml(directory: Path, plan: SweepPlan, tech, sweep_id: str) -> Path:
     prov = Provenance(
         config=str(Path(tech.cfg.path).resolve()), version=longhaul.__version__,
-        sweep_id=sweep_id, settings=settings_digests(run_settings(tech)),
+        sweep_id=sweep_id, settings=provenance_settings(tech),
         x_values=plan.x_values, curves=tuple(map(curve_label, plan.curves)),
         skipped=plan.skipped)
     path = Path(directory) / "sweep.toml"

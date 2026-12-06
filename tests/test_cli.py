@@ -11,6 +11,9 @@ from conftest import CONFIG
 from helpers import canned_result, fake_tech
 from longhaul import outputs
 from longhaul.cli import _print_summary, main
+from longhaul.deck import Deck
+from longhaul.errors import ConfigError, SimulationFailed
+from longhaul.ngspice import ngspice_identity, run_deck
 from longhaul.sweep_spec import load_sweep
 
 
@@ -206,3 +209,87 @@ def test_out_dot_names_the_sweep_after_the_directory(fake_cli, monkeypatch):
     assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
                  "--out", "."]) == 0
     assert load_sweep(run / "sweep.toml").provenance.sweep_id == "out"
+
+
+# --- Task 5: dependable output, setup errors and strict replay ----------------
+
+
+def _fake_tool(tmp_path, monkeypatch, name: str, body: str) -> None:
+    """Put an executable named `name` alone on the PATH."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    script = bin_dir / name
+    script.write_text("#!/bin/sh\n" + body)
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+
+def test_a_tool_that_fails_at_startup_names_it_and_its_stderr(tmp_path, monkeypatch):
+    _fake_tool(tmp_path, monkeypatch, "ngspice",
+               "echo 'ngspice: cannot find the model library' >&2\nexit 42\n")
+    with pytest.raises(ConfigError) as e:
+        ngspice_identity()
+    message = str(e.value)
+    assert "ngspice" in message and "42" in message
+    assert "cannot find the model library" in message
+
+
+def test_the_startup_stderr_excerpt_is_bounded(tmp_path, monkeypatch):
+    _fake_tool(tmp_path, monkeypatch, "ngspice",
+               "yes 'a line of noise that says nothing' | head -n 20000 >&2\nexit 42\n")
+    with pytest.raises(ConfigError) as e:
+        ngspice_identity()
+    assert len(str(e.value)) < 4000
+
+
+def test_a_failed_deck_names_the_exit_status_and_a_bounded_stderr_excerpt(tmp_path,
+                                                                          monkeypatch):
+    _fake_tool(tmp_path, monkeypatch, "ngspice",
+               "echo 'ngspice: model library not found' >&2\nexit 42\n")
+    work = tmp_path / "w"
+    work.mkdir()
+    with pytest.raises(SimulationFailed) as e:
+        run_deck(Deck("* x\n", "rise", 1, 1e-9, ("delay",), 1.0), work, None)
+    message = str(e.value)
+    assert "status 42" in message and "model library not found" in message
+    assert work / "rise.log" in e.value.log_paths
+
+
+def test_a_nonpositive_max_points_override_is_refused_before_any_output(fake_cli, capsys):
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--max-points", "0", "--out", str(fake_cli.out)]) == 2
+    assert "--max-points" in capsys.readouterr().err
+    assert not fake_cli.out.exists() and fake_cli.calls == []
+
+
+def test_a_run_opens_one_technology_revision(fake_cli):
+    calls = []
+    fake_cli.tech.begin_run = lambda *a, **k: calls.append((a, k))
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--out", str(fake_cli.out)]) == 0
+    assert calls == [((), {})]
+
+
+def test_strict_refuses_a_replay_whose_stage_scan_changed(fake_cli, capsys):
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--out", str(fake_cli.out)]) == 0
+    fake_cli.tech.cfg = replace(fake_cli.tech.cfg, max_stages=8)
+    replay = fake_cli.out / "sweep.toml"
+    args = ["sweep", "--config", str(CONFIG), "--sweep", str(replay)]
+    assert main([*args, "--strict", "--out", str(fake_cli.out.parent / "o2")]) == 2
+    assert "run_fingerprint" in capsys.readouterr().err
+    assert main([*args, "--out", str(fake_cli.out.parent / "o3")]) == 0
+
+
+def test_a_study_without_a_fingerprint_gets_an_intelligible_diagnostic(fake_cli, capsys):
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--out", str(fake_cli.out)]) == 0
+    replay = fake_cli.out / "sweep.toml"
+    kept = [line for line in replay.read_text().splitlines()
+            if not line.startswith('"run_fingerprint"')]
+    replay.write_text("\n".join(kept) + "\n")
+    args = ["sweep", "--config", str(CONFIG), "--sweep", str(replay)]
+    assert main([*args, "--strict", "--out", str(fake_cli.out.parent / "o2")]) == 2
+    assert "fingerprint" in capsys.readouterr().err
+    # A study written before fingerprints still imports and runs.
+    assert main([*args, "--out", str(fake_cli.out.parent / "o3")]) == 0

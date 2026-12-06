@@ -62,11 +62,12 @@ def _sha256_file(path: Path) -> str:
 @functools.cache
 def magic_identity() -> str:
     """The `magic --version` text plus the sha256 of the resolved executable."""
+    from longhaul.ngspice import tool_version
+
     exe = shutil.which("magic")
     if exe is None:
-        raise ConfigError("magic is not on the PATH")
-    version = subprocess.run([exe, "--version"], capture_output=True, text=True, check=True)
-    return f"{version.stdout.strip()} sha256={_sha256_file(Path(exe))}"
+        raise ConfigError("magic is not on the PATH; install Magic or add it to PATH")
+    return f"{tool_version(exe, 'magic')} sha256={_sha256_file(Path(exe))}"
 
 
 def _tech_digest(magicrc: Path) -> str:
@@ -164,7 +165,7 @@ def _parse_spice(text: str) -> dict[str, float]:
 
 def _run_magic(geom: CapGeometry, length_um: int, magicrc: Path, style: str,
                cancel: CancelToken | None = None) -> dict[str, float]:
-    from longhaul.ngspice import run_tool
+    from longhaul.ngspice import run_tool, stderr_excerpt
 
     tmp = Path(tempfile.mkdtemp(prefix="longhaul-magic-"))
     script = tmp / "ext.tcl"
@@ -184,8 +185,10 @@ def _run_magic(geom: CapGeometry, length_um: int, magicrc: Path, style: str,
                           f"work directory kept at {tmp}, log {log}") from None
     spice = tmp / "capt.spice"
     if out.code != 0 or not spice.exists():
+        excerpt = stderr_excerpt(out.stderr or out.stdout)
         raise ConfigError(f"Magic capacitance extraction failed (exit {out.code}); "
-                          f"work directory kept at {tmp}, log {log}")
+                          f"work directory kept at {tmp}, log {log}"
+                          + (f"; stderr: {excerpt}" if excerpt else ""))
     try:
         buckets = _parse_spice(spice.read_text())
     except ValueError as e:

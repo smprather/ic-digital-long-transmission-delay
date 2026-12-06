@@ -250,3 +250,38 @@ def test_the_config_path_is_absolute(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cfg = load_config(Path("assets.toml"))
     assert cfg.path.is_absolute() and cfg.path == config.resolve()
+
+
+# --- Task 5: table types and numeric domains before anything runs -------------
+
+
+def _spice_as_a_number(tmp_path):
+    """The reference config with `spice = 3` at the top level and no [spice] tables."""
+    text = re.sub(r"^\[+spice[^\]]*\]+\n", "", CONFIG.read_text(), flags=re.M)
+    bad = tmp_path / "bad.toml"
+    bad.write_text("spice = 3\n" + text)
+    return bad
+
+
+def test_a_table_that_is_not_a_table_names_it(tmp_path):
+    with pytest.raises(ConfigError, match=r"spice must be a table"):
+        load_config(_spice_as_a_number(tmp_path))
+
+
+@pytest.mark.parametrize("value", [200.0, 100.0, 0.0, -5.0, float("inf"), float("nan")])
+def test_swing_threshold_must_lie_strictly_between_0_and_100(value, tmp_path):
+    with pytest.raises(ConfigError, match=r"measure\.delay_target_swing_pct"):
+        load_config(config_with_key(tmp_path, "measure.delay_target_swing_pct", value))
+
+
+@pytest.mark.parametrize("key,value", [
+    ("path.default_length_um", 0.0),
+    ("path.default_length_um", float("nan")),
+    ("cells.default_drive", 0),
+    ("wire.via_cuts.default", 3),
+    ("experimental.pull_ohms", -1.0),
+    ("rc.tc_reference_c", float("inf")),
+])
+def test_an_out_of_domain_value_names_its_key(key, value, tmp_path):
+    with pytest.raises(ConfigError, match=re.escape(key)):
+        load_config(config_with_key(tmp_path, key, value))

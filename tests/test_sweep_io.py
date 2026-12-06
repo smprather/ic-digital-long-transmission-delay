@@ -9,8 +9,11 @@ from longhaul.sweep_io import (
     CSV_COLUMNS,
     PointsCsv,
     changed_settings,
+    lacks_fingerprint,
     new_sweep_dir,
+    provenance_settings,
     replay_changes,
+    replay_report,
     safe_name,
     write_sweep_toml,
 )
@@ -73,3 +76,46 @@ def test_sweep_toml_records_provenance_and_round_trips(pdk, tmp_path):
 def test_changed_settings_names_added_and_removed_keys():
     assert changed_settings({"a": "1", "b": "2"}, {"a": "1", "b": "3", "c": "4"}) == ["b", "c"]
     assert changed_settings({"a": "1"}, {}) == ["a"]
+
+
+# --- Task 5: a versioned run fingerprint beside the probe identity ------------
+
+
+def test_provenance_records_a_run_fingerprint(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    recorded = provenance_settings(tech)
+    assert recorded["run_fingerprint"] and len(recorded["run_fingerprint"]) == 64
+    assert "files_sha256" in recorded and "ngspice_id" in recorded
+    plan = small_plan(pdk)
+    spec = load_sweep(write_sweep_toml(tmp_path, plan, tech, "s1"))
+    assert spec.provenance.settings["run_fingerprint"] == recorded["run_fingerprint"]
+
+
+def test_a_stage_scan_change_breaks_replay_and_keeps_the_probe_key(pdk, tmp_path):
+    from dataclasses import replace
+
+    from helpers import route as make_route
+    from longhaul.cache import probe_key
+
+    tech = fake_tech(pdk, tmp_path)
+    spec = load_sweep(write_sweep_toml(tmp_path, small_plan(pdk), tech, "s1"))
+    assert replay_changes(spec, tech) == []
+    r = make_route(pdk)
+    key = probe_key(tech, r, 3)
+    tech.cfg = replace(pdk.cfg, max_stages=32)
+    assert replay_changes(spec, tech) == ["run_fingerprint"]
+    # The probe identity follows the decks, which never named the scan bound.
+    assert probe_key(tech, r, 3) == key
+
+
+def test_a_study_without_a_fingerprint_is_reported_and_still_imports(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    path = write_sweep_toml(tmp_path, small_plan(pdk), tech, "s1")
+    kept = [line for line in path.read_text().splitlines()
+            if not line.startswith('"run_fingerprint"')]
+    path.write_text("\n".join(kept) + "\n")
+    spec = load_sweep(path)
+    assert lacks_fingerprint(spec.provenance.settings)
+    changed, pre_fingerprint = replay_report(spec.provenance.settings, tech)
+    assert changed == [] and pre_fingerprint
+    assert replay_changes(spec, tech) == []

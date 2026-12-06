@@ -302,6 +302,27 @@ directory. The alias is named after the real directory, so a deck's text, and
 the probe key hashed from it, do not move between runs. A relative include that
 leaves an asset's own directory cannot resolve through such an alias.
 
+### Config validation
+
+A config is validated as a whole before anything runs: a key that must be a
+table has to be a table (`spice = 3` is refused naming `spice`), a value has to
+have its declared type, and every number that a solve divides by, counts with
+or measures against is range-checked and named in the error
+(`solve.max_stages`, `path.max_pi_segment_um`, `path.default_length_um`,
+`cells.default_drive`, `wire.via_cuts.default`, `experimental.pull_ohms`,
+`rc.tc_reference_c`, `measure.delay_target_swing_pct`). The delay swing target
+must be finite and strictly between 0 and 100.
+
+Command-line overrides are checked the same way, before any tool starts, any
+candidate is scheduled and any run directory is written: `--max-tran-ns` must be
+finite and above 0, and `--jobs`, `--budget-sims` and `--max-points` must be
+integers of at least 1.
+
+A tool that cannot be started, exits non-zero or does not answer `--version` in
+time is a typed startup error naming the executable, the exit status or the
+timeout, and a bounded excerpt of its own stderr. A deck that exits non-zero
+carries the same excerpt beside its log path.
+
 | Command | What it does |
 |---|---|
 | `longhaul check` | Validate the config, tools, PDK and catalog. |
@@ -319,9 +340,11 @@ uv run longhaul solve --config X [--set KEY=VALUE ...] [--max-tran-ns T] [--json
 `--set` overrides any `RouteInputs` field: `vth`, `family`, `drive`,
 `length_um`, `layer`, `ground_plane`, `over_layer`, `width_factor`,
 `spacing_factor`, `cap_multiplier`, `via_cuts`, `supply_pin_ohms`, `end_load`.
-`--json` prints the full result, a flat document whose keys are the output
-registry names below. Exit code 0 for `met` or `cannot_meet`, 1 for a failed
-simulation, 2 for a bad input.
+Values are read with the same typed parsers the GUI uses, so a non-finite number
+is refused here too. `--json` prints the full result, a flat document whose keys
+are the output registry names below; the human summary then goes to stderr, so
+`json.loads(stdout)` always works. Exit code 0 for `met` or `cannot_meet`, 1 for
+a failed simulation, 2 for a bad input, 130 on Ctrl-C.
 
 ### `longhaul sweep`
 
@@ -447,15 +470,26 @@ directory name is the run's `sweep_id`, which every solve record carries.
 
 A `sweep.toml` from a run directory is itself a sweep file. On a replay the
 recorded setting digests are compared with the current ones; a difference
-prints `warning: settings changed since this sweep was recorded: ...`, and
+prints `warning: settings changed since this run was recorded: ...`, and
 `--strict` turns that warning into exit 2. A plot draws at most 32 curves.
+
+The recorded settings hold the probe identity **and**, beside it, a versioned
+`run_fingerprint`: the stage-scan settings, the inherited defaults, the grids a
+run samples from, and the technology revision. A change that no deck reflects —
+`solve.max_stages`, for instance — still moves the fingerprint, so strict replay
+refuses the study while every probe it used stays valid and reusable.
+
+A study written before fingerprints existed still imports and runs; the replay
+says its stage scan and inherited defaults cannot be checked, and `--strict`
+refuses it.
 
 ### Exit codes
 
 - 0: every point finished as `met` or `cannot_meet`
 - 1: at least one point failed
-- 2: a sweep file, config or plan error, an `--out` directory that already
-  holds a `points.csv`, or `--strict` refusing a changed replay
+- 2: a sweep file, config or plan error, an out-of-domain override, an `--out`
+  directory that already holds a `points.csv`, or `--strict` refusing a changed
+  or unverifiable replay
 - 130: Ctrl-C; the run is cancelled and the partial results are written
 
 ## Optimizing a route
@@ -565,14 +599,19 @@ and `pareto.png`, and the GUI marks those rows in bold.
 Without `--out` a run goes to `<cache>/optimizations/<timestamp>-<name>/`:
 
 - `optimize.toml`: the problem as run, with provenance (config, version,
-  setting digests, candidate count)
+  setting digests and the run fingerprint, candidate count)
 - `candidates.csv`: one row per evaluated candidate, written as it finishes
 - `pareto.csv`, `pareto.png`, and `optimize.html` with `--html`
 - `best.json`: the winning route, ready to paste into `longhaul solve` or the
   Solve tab
 
+`--json` writes only the best design to stdout, as one document; every progress
+line, wave summary and run path goes to stderr. A run cancelled before a winner
+exists writes no document at all and still exits 130.
+
 Exit codes: 0 when a feasible design was found, 1 when none was, 2 for a bad
-problem file or a refused replay, 130 on Ctrl-C.
+problem file, an out-of-domain override or a refused replay, 130 on Ctrl-C or a
+cancelled search, winner or not.
 
 ### The Optimize tab
 
@@ -604,6 +643,10 @@ solve --json`, so a script never parses the summary text. The panel-only
 entries (Elmore estimate, wire R/C, worst-transition stage and edge, polarity)
 are marked `plottable = False`.
 
+In JSON mode stdout carries one document and nothing else: progress, warnings,
+the human summary and the log path all go to stderr, for `solve` and for
+`optimize` alike. A command that has no result to report writes no document.
+
 The names are:
 
 | Group | Names |
@@ -634,7 +677,11 @@ Simulation results live in `$XDG_CACHE_HOME/longhaul/`, or
 
 The settings recorded with each probe and solve are the config-only inputs,
 one digest of the input files, the tool identities, the config path and the
-technology revision.
+technology revision. A study records those digests too, and beside them a
+versioned **run fingerprint** of the resolved run inputs: how far the stage scan
+may go, the defaults and grids every route inherits, and the technology
+revision. The fingerprint decides whether a recorded study is still the same
+experiment; the probe key decides whether a probe is still valid.
 
 A probe's cache key hashes:
 
@@ -666,7 +713,9 @@ with a probe or a solve.
   identities again, re-derives the revision and, when the revision moved, drops
   the memoised cell netlists so the new run extracts and reduces them again
   under its own identity. A Solve, Sweep or Optimize run should call it once, at
-  its boundary; every probe of that run then keys on one revision.
+  its boundary; every probe of that run then keys on one revision. Each
+  `longhaul solve`, `longhaul sweep` and `longhaul optimize` calls it before it
+  plans or probes anything.
 - `Tech.changed_inputs()` lists the files whose content no longer matches the
   snapshot the revision was taken from, transitive includes included.
 - A probe refuses to serve a cached result, and refuses to publish a new one,

@@ -13,8 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from longhaul import outputs
-from longhaul.cache import run_settings
-from longhaul.errors import ConfigError, PlanError, RouteError
+from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import configure
 from longhaul.model import RouteInputs, default_route
@@ -29,7 +28,7 @@ from longhaul.optimize_io import (
     write_problem,
 )
 from longhaul.optimize_io import write_html as write_optimize_html
-from longhaul.optimize_spec import check_problem, load_problem
+from longhaul.optimize_spec import check_problem, load_problem, parse_value
 from longhaul.solve import SolveResult, solve
 from longhaul.sweep import (
     PointResult,
@@ -41,17 +40,13 @@ from longhaul.sweep import (
 )
 from longhaul.sweep_io import (
     PointsCsv,
-    changed_settings,
     new_sweep_dir,
-    replay_changes,
-    settings_digests,
+    replay_report,
     write_sweep_toml,
 )
 from longhaul.sweep_plot import write_html, write_pngs
 from longhaul.sweep_spec import load_sweep
 from longhaul.tech import Tech, load_tech
-
-_BOOLS = {"true": True, "false": False, "1": True, "0": False}
 
 
 @contextlib.contextmanager
@@ -74,9 +69,43 @@ def _fail(message: str) -> int:
     return 2
 
 
+def _check_overrides(args) -> int:
+    """Refuse out-of-domain numeric overrides before any tool, schedule or run output."""
+    for name, value in (("--jobs", getattr(args, "jobs", None)),
+                        ("--budget-sims", getattr(args, "budget_sims", None)),
+                        ("--max-points", getattr(args, "max_points", None))):
+        if value is not None and value < 1:
+            return _fail(f"{name} must be an integer of at least 1, got {value}")
+    return 0
+
+
+def _begin_run(tech) -> None:
+    """Open the logical run, so every probe it keys shares one technology revision.
+    A Tech stand-in without the method is left alone."""
+    begin = getattr(tech, "begin_run", None)
+    if begin is not None:
+        begin()
+
+
+def _replay_guard(recorded: dict | None, tech, strict: bool) -> int:
+    """Report a replay whose recorded inputs no longer match; refuse it under --strict."""
+    if recorded is None:
+        return 0
+    changed, pre_fingerprint = replay_report(recorded, tech)
+    if pre_fingerprint:
+        print("warning: this study records no run fingerprint (it was written before "
+              "longhaul fingerprinted its run inputs), so the stage scan and the "
+              "inherited defaults it ran with cannot be checked", file=sys.stderr)
+    if changed:
+        print(f"warning: settings changed since this run was recorded: {', '.join(changed)}",
+              file=sys.stderr)
+    return 2 if strict and (changed or pre_fingerprint) else 0
+
+
 def _parse_sets(pairs: list[str]) -> dict:
-    """Convert key=value pairs by RouteInputs field type; raise RouteError on any problem."""
-    fields = {f.name: f.type for f in dataclasses.fields(RouteInputs)}
+    """Convert key=value pairs with the shared typed parsers, so the command line and
+    the GUI read the same text the same way; raise RouteError on any problem."""
+    fields = tuple(f.name for f in dataclasses.fields(RouteInputs))
     out: dict = {}
     for pair in pairs:
         key, sep, value = pair.partition("=")
@@ -84,18 +113,10 @@ def _parse_sets(pairs: list[str]) -> dict:
             raise RouteError(f"--set expects key=value, got {pair!r}")
         if key not in fields:
             raise RouteError(f"unknown --set key {key!r}; valid keys: {', '.join(fields)}")
-        kind = fields[key]
         try:
-            if kind in (int, "int"):
-                out[key] = int(value)
-            elif kind in (float, "float"):
-                out[key] = float(value)
-            elif kind in (bool, "bool"):
-                out[key] = _BOOLS[value.lower()]
-            else:
-                out[key] = value
-        except (ValueError, KeyError):
-            raise RouteError(f"{key}: cannot convert {value!r} to {getattr(kind, '__name__', kind)}") from None
+            out[key] = parse_value(key, value, where=f"--set {key}")
+        except PlanError as e:
+            raise RouteError(str(e)) from None
     return out
 
 
@@ -145,23 +166,26 @@ def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float) -> tuple[Solv
     return box.get("result"), interrupted
 
 
-def _print_summary(result: SolveResult) -> None:
-    print(f"status: {result.status}")
+def _print_summary(result: SolveResult, stream=None) -> None:
+    def say(text: str) -> None:
+        print(text, file=stream)
+
+    say(f"status: {result.status}")
     if result.status == "met":
         for group in ("timing", "repeaters", "energy", "polarity"):
             shown = [o for o in outputs.in_group(group) if outputs.shown(o, result)]
             if not shown:
                 continue
-            print(f"{group}:")
+            say(f"{group}:")
             for output in shown:
-                print(f"  {output.label}: {outputs.format_output(output, output.derive(result))}")
-        print(f"simulated: {result.simulated}, cached: {result.cached}, seconds: {result.seconds:.4g}")
+                say(f"  {output.label}: {outputs.format_output(output, output.derive(result))}")
+        say(f"simulated: {result.simulated}, cached: {result.cached}, seconds: {result.seconds:.4g}")
     elif result.status == "cannot_meet":
-        print(f"best: {result.best_n} stages, worst transition {result.best_worst_tran_s * 1e9:.4g} ns")
+        say(f"best: {result.best_n} stages, worst transition {result.best_worst_tran_s * 1e9:.4g} ns")
     elif result.status == "failed":
-        print(f"error: {result.error}")
+        say(f"error: {result.error}")
     for warning in result.warnings:
-        print(f"warning: {warning}")
+        say(f"warning: {warning}")
 
 
 def _solve(args) -> int:
@@ -171,15 +195,17 @@ def _solve(args) -> int:
                                              and args.max_tran_ns > 0):
         return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
     tech = load_tech(args.config)
+    _begin_run(tech)
     route = replace(default_route(tech.cfg, tech.catalog, tech.stack), **overrides)
     max_tran_ns = args.max_tran_ns if args.max_tran_ns is not None else tech.cfg.default_max_tran_ns
     result, interrupted = _run_solve(tech, route, max_tran_ns)
+    # JSON mode keeps stdout to one document; the human rendering goes to stderr.
+    if args.json and result is not None:
+        print(json.dumps(result.to_json(), indent=2))
+    if result is not None:
+        _print_summary(result, stream=sys.stderr if args.json else None)
     if interrupted:
         return 130
-    if args.json:
-        print(json.dumps(result.to_json(), indent=2))
-    else:
-        _print_summary(result)
     return 0 if result.status in ("met", "cannot_meet") else 1
 
 
@@ -245,14 +271,14 @@ def _run_points(tech: Tech, plan, sweep_id: str, csv_out: PointsCsv) -> tuple[li
 
 
 def _sweep(args) -> int:
+    if (code := _check_overrides(args)):
+        return code
     spec = load_sweep(args.sweep)  # before load_tech: a bad sweep file needs no tools
     tech = load_tech(args.config)
-    changed = replay_changes(spec, tech)
-    if changed:
-        print(f"warning: settings changed since this sweep was recorded: {', '.join(changed)}",
-              file=sys.stderr)
-        if args.strict:
-            return 2
+    _begin_run(tech)
+    if (code := _replay_guard(spec.provenance.settings if spec.provenance else None,
+                              tech, args.strict)):
+        return code
     if args.max_points is not None:
         spec = replace(spec, max_points=args.max_points)
     plan = plan_sweep(spec, tech.cfg, tech.catalog, tech.stack, tech.th)
@@ -300,21 +326,19 @@ def _summary_row(row) -> str:
 
 
 def _optimize(args) -> int:
+    if (code := _check_overrides(args)):
+        return code
     problem = load_problem(args.opt)
     tech = load_tech(args.config)
+    _begin_run(tech)
     check_problem(problem, tech)
     if args.jobs is not None:
         problem = replace(problem, jobs=args.jobs)
     if args.budget_sims is not None:
         problem = replace(problem, budget_sims=args.budget_sims)
-    if problem.provenance is not None:
-        changed = changed_settings(problem.provenance.settings,
-                                   settings_digests(run_settings(tech)))
-        if changed:
-            print(f"warning: settings changed since this run was recorded: "
-                  f"{', '.join(changed)}", file=sys.stderr)
-            if args.strict:
-                return 2
+    if (code := _replay_guard(problem.provenance.settings if problem.provenance else None,
+                              tech, args.strict)):
+        return code
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     if args.out is not None:
         directory = args.out
@@ -327,7 +351,13 @@ def _optimize(args) -> int:
     # watched from another shell without the user arranging anything.
     log_path = configure("verbose" if args.debug else "debug" if args.verbose else "info",
                          log_dir=directory, name="optimize.log", debug=args.debug)
-    print(f"log: {log_path}")
+    # JSON mode keeps stdout to one document; everything a person reads goes to stderr.
+    human = sys.stderr if args.json else sys.stdout
+
+    def say(message: str) -> None:
+        print(message, file=human, flush=True)
+
+    say(f"log: {log_path}")
     refs: dict[str, float] = {}
     cancel = CancelToken()
 
@@ -341,9 +371,9 @@ def _optimize(args) -> int:
             with CandidatesCsv(directory / "candidates.csv", problem, refs,
                                base=base) as csv_out:
                 result = search(
-                    schedule, problem, cancel=cancel, progress=print, refs=refs,
+                    schedule, problem, cancel=cancel, progress=say, refs=refs,
                     on_wave=lambda rows: on_wave(rows, csv_out))
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, Cancelled):
             cancel.cancel()
             schedule.abort()
             print("cancelled", file=sys.stderr)
@@ -359,27 +389,30 @@ def _optimize(args) -> int:
 
     reference = result.rows[0] if result.rows else None
     if reference is not None:
-        print(f"reference: {_summary_row(reference)}")
+        say(f"reference: {_summary_row(reference)}")
     if result.best is not None:
         score = objective(problem, result.best, result.refs)
         best = result.best
-        print(f"best: N={best.n_stages} {best.route.layer} {best.route.family}_"
-              f"{best.route.drive} w={best.route.width_factor:g} "
-              f"s={best.route.spacing_factor:g} | delay {_ns(best.delay_worst_s)}, "
-              f"energy {_value(best.energy_cycle_j, 1e12, 'pJ')}, "
-              f"area {_value(best.area_um2, 1.0, 'um2')}, "
-              f"objective {_value(score, 1.0, '')}")
+        say(f"best: N={best.n_stages} {best.route.layer} {best.route.family}_"
+            f"{best.route.drive} w={best.route.width_factor:g} "
+            f"s={best.route.spacing_factor:g} | delay {_ns(best.delay_worst_s)}, "
+            f"energy {_value(best.energy_cycle_j, 1e12, 'pJ')}, "
+            f"area {_value(best.area_um2, 1.0, 'um2')}, "
+            f"objective {_value(score, 1.0, '')}")
     else:
-        print("no feasible design")
-    print(f"rows: {len(result.rows)}, new probes: {result.simulated}, "
-          f"cached: {result.cached}, waves: {result.waves}, stopped: {result.stopped}")
-    print(f"pareto: {front} designs")
-    print(f"wrote {directory}")
-    if args.json:
-        if result.best is None:
-            return 1
+        say("no feasible design")
+    say(f"rows: {len(result.rows)}, new probes: {result.simulated}, "
+        f"cached: {result.cached}, waves: {result.waves}, stopped: {result.stopped}")
+    say(f"pareto: {front} designs")
+    say(f"wrote {directory}")
+    cancelled = result.stopped == "cancelled"
+    if cancelled:
+        say("cancelled")
+    # The document exists only when a winner does; a run cancelled before one has
+    # nothing to hand a script and still exits 130.
+    if args.json and result.best is not None:
         print(json.dumps(best_document(result.best, problem), indent=2))
-    if result.stopped == "cancelled":
+    if cancelled:
         return 130
     return 0 if result.best is not None else 1
 
@@ -459,8 +492,12 @@ def main(argv: list[str] | None = None) -> int:
         return args.handler(args)
     except KeyboardInterrupt:
         return 130
+    except Cancelled:
+        return 130
     except (ConfigError, RouteError, PlanError) as e:
         return _fail(str(e))
+    except OSError as e:
+        return _fail(f"cannot read or write {e.filename or 'a file'}: {e.strerror or e}")
 
 
 if __name__ == "__main__":

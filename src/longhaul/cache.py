@@ -176,6 +176,50 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
     return tuple(sorted(changed))
 
 
+# Bumped when what a run fingerprint covers changes, so a fingerprint taken by an
+# older longhaul is never compared with one taken by a newer one.
+RUN_FINGERPRINT_VERSION = 1
+
+
+def run_fingerprint(tech: "Tech") -> str:
+    """The identity of the resolved run inputs, recorded beside the probe identity.
+
+    A probe key follows the decks a probe actually simulates. This covers what a
+    run resolves its work from instead: how far the stage scan may go, the
+    defaults and grids every route inherits, and the technology revision. A change
+    here makes a recorded study a different experiment even when every probe it
+    used is still valid and reusable.
+    """
+    cfg = tech.cfg
+    return _digest({
+        "version": RUN_FINGERPRINT_VERSION,
+        "technology_revision": getattr(tech, "revision", None),
+        "stage_scan": {
+            "max_stages": cfg.max_stages,
+            "default_max_tran_ns": cfg.default_max_tran_ns,
+            "max_tran_step_ns": cfg.max_tran_step_ns,
+        },
+        "defaults": {
+            "default_length_um": cfg.default_length_um,
+            "default_family": cfg.default_family,
+            "default_drive": cfg.default_drive,
+            "layer": cfg.layer,
+            "ground_plane": cfg.ground_plane,
+            "over_layer": cfg.over_layer,
+            "via_cuts_default": cfg.via_cuts_default,
+            "end_load_enabled": cfg.end_load_enabled,
+        },
+        "grid": {
+            "length_step_um": cfg.length_step_um,
+            "via_cut_choices": list(cfg.via_cut_choices),
+            "width_factor": dataclasses.asdict(cfg.width_factor),
+            "spacing_factor": dataclasses.asdict(cfg.spacing_factor),
+            "cap_multiplier": dataclasses.asdict(cfg.cap_multiplier),
+            "supply_pin_ohms": dataclasses.asdict(cfg.supply_pin_ohms),
+        },
+    })
+
+
 # The decks are hashed with this stop time in place of the estimate, so a better estimate
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0

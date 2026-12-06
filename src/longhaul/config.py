@@ -93,7 +93,9 @@ class Config:
 
 def _get(table: dict[str, Any], key: str, prefix: str) -> Any:
     dotted = f"{prefix}.{key}" if prefix else key
-    if not isinstance(table, dict) or key not in table:
+    if not isinstance(table, dict):
+        raise ConfigError(f"config key {prefix or key} must be a table, got {table!r}")
+    if key not in table:
         raise ConfigError(f"missing config key {dotted}")
     return table[key]
 
@@ -320,6 +322,28 @@ def _check_values(cfg: Config) -> None:
         raise ConfigError(
             f"config key path.max_pi_segment_um must be finite and above 0, "
             f"got {cfg.max_pi_segment_um}")
+    if not (math.isfinite(cfg.default_length_um) and cfg.default_length_um > 0):
+        raise ConfigError(
+            f"config key path.default_length_um must be finite and above 0, "
+            f"got {cfg.default_length_um}")
+    if cfg.default_drive < 1:
+        raise ConfigError(f"config key cells.default_drive must be at least 1, "
+                          f"got {cfg.default_drive}")
+    if cfg.via_cuts_default not in cfg.via_cut_choices:
+        raise ConfigError(f"config key wire.via_cuts.default must be one of "
+                          f"{list(cfg.via_cut_choices)}, got {cfg.via_cuts_default}")
+    if not (math.isfinite(cfg.pull_ohms) and cfg.pull_ohms >= 0):
+        raise ConfigError(f"config key experimental.pull_ohms must be finite and at least 0, "
+                          f"got {cfg.pull_ohms}")
+    if not math.isfinite(cfg.tc_reference_c):
+        raise ConfigError(f"config key rc.tc_reference_c must be finite, "
+                          f"got {cfg.tc_reference_c}")
+    # A percentage of the supply: 0 never crosses and 100 is the rail, so neither
+    # can be the delay target.
+    if not (math.isfinite(cfg.delay_target_swing_pct) and 0 < cfg.delay_target_swing_pct < 100):
+        raise ConfigError(
+            f"config key measure.delay_target_swing_pct must be finite and strictly between "
+            f"0 and 100, got {cfg.delay_target_swing_pct}")
 
 
 def load_config(path: Path) -> Config:
@@ -332,6 +356,8 @@ def load_config(path: Path) -> Config:
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
 
+    if not isinstance(root.get("spice", {}), dict):
+        raise ConfigError(f"config key spice must be a table, got {root['spice']!r}")
     if "netlist_source" in root.get("spice", {}):
         raise ConfigError(
             "spice.netlist_source was removed in 0.4.0: every cell netlist is extracted from "
