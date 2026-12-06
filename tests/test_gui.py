@@ -772,3 +772,45 @@ def test_a_results_column_fits_its_rows_without_scrolling(qtbot, gui_tech):
     for table in w.panel_tables:
         assert table.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         assert table.height() >= sum(table.rowHeight(i) for i in range(table.rowCount()))
+
+
+
+def test_the_result_headings_follow_the_palette(qtbot, gui_tech):
+    """A dark theme must not put a light band behind dark text: the heading fill and
+    its text both come from the palette, so they contrast in either theme."""
+    from PyQt6.QtGui import QColor, QPalette
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    original = app.palette()
+    try:
+        for dark in (False, True):
+            palette = QPalette()
+            text = "#e6e6e6" if dark else "#000000"
+            for role, colour in (
+                    (QPalette.ColorRole.Window, "#2b2b2b" if dark else "#efefef"),
+                    (QPalette.ColorRole.WindowText, text),
+                    (QPalette.ColorRole.Base, "#1e1e1e" if dark else "#ffffff"),
+                    (QPalette.ColorRole.Text, text),
+                    (QPalette.ColorRole.Button, "#383838" if dark else "#efefef"),
+                    (QPalette.ColorRole.PlaceholderText,
+                     "#9aa4b2" if dark else "#55606e")):
+                palette.setColor(role, QColor(colour))
+            app.setPalette(palette)
+            w = window(qtbot, gui_tech)
+            qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+            head = w.panel_tables[0].item(0, 0)
+            fg = head.foreground().color().lightness()
+            bg = head.background().color().lightness()
+            assert abs(fg - bg) > 60, f"{'dark' if dark else 'light'}: fg {fg} vs bg {bg}"
+    finally:
+        app.setPalette(original)
+
+
+def test_a_short_window_keeps_the_results_readable(qtbot, gui_tech):
+    """The results keep their minimum height and the controls scroll instead."""
+    from longhaul.gui.main_window import PANEL_MIN_HEIGHT
+
+    w = window(qtbot, gui_tech)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert w.tabs.minimumHeight() == PANEL_MIN_HEIGHT

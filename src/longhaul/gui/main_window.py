@@ -11,15 +11,16 @@ from matplotlib.ticker import MaxNLocator
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QCloseEvent,
-    QColor,
     QDoubleValidator,
     QFont,
     QGuiApplication,
+    QPalette,
 )
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -65,8 +66,9 @@ from longhaul.tech import Tech
 # The Results panel: groups flow down one column then the next, so a label and
 # its number are always side by side inside their own column.
 PANEL_COLUMNS = 2
-PANEL_LABEL_COLOUR = "#55606e"
-PANEL_HEADING_FILL = "#eef1f5"
+# The Results tab's minimum height: two columns of a full result need about this,
+# and a shorter window scrolls the controls rather than the numbers.
+PANEL_MIN_HEIGHT = 360
 PANEL_ROW_PAD = 0  # px above and below the text: a dense, spreadsheet-like row
 
 
@@ -162,7 +164,14 @@ class MainWindow(QMainWindow):
         central = QWidget()
         column = QVBoxLayout(central)
         grid = QGridLayout()
-        column.addLayout(grid)
+        controls = QWidget()
+        controls.setLayout(grid)
+        control_scroll = QScrollArea()
+        control_scroll.setWidget(controls)
+        control_scroll.setWidgetResizable(True)
+        control_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        control_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        column.addWidget(control_scroll, 1)
         self._grid = grid
         self._next_row = 0
         grid.setColumnStretch(COL_TRACK, 1)
@@ -283,6 +292,10 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(results, "Results")
         self.tabs.addTab(self.canvas, "Stage transitions")
         self.tabs.addTab(self.wave_canvas, "End-of-line waveform")
+        # The results are the point of the tab: keep them a readable height even when
+        # the window is short, and let the control block scroll instead of squeezing
+        # the results into a few rows.
+        self.tabs.setMinimumHeight(PANEL_MIN_HEIGHT)
 
         column.addWidget(self.tabs, 1)
         bottom = QHBoxLayout()
@@ -731,13 +744,22 @@ class MainWindow(QMainWindow):
     def _fill_table(self, table: QTableWidget, blocks: list[tuple[str, list]]) -> None:
         rows = sum(1 + len(entries) for _heading, entries in blocks)
         table.setRowCount(max(rows, 1))
+        # Both colours come from the palette, so they follow a dark theme instead of
+        # putting a light band on a dark surface.
+        palette = table.palette()
+        heading_fill = palette.color(QPalette.ColorRole.Button)
+        label_colour = palette.color(QPalette.ColorRole.PlaceholderText)
+        if label_colour.alpha() == 0:  # some styles leave it unset
+            label_colour = palette.color(QPalette.ColorRole.WindowText)
+        text = palette.color(QPalette.ColorRole.Text)
         r = 0
         for heading, entries in blocks:
             head = QTableWidgetItem(heading)
             font = head.font()
             font.setBold(True)
             head.setFont(font)
-            head.setBackground(QColor(PANEL_HEADING_FILL))
+            head.setBackground(heading_fill)
+            head.setForeground(text)
             head.setFlags(Qt.ItemFlag.ItemIsEnabled)
             table.setItem(r, 0, head)
             table.setSpan(r, 0, 1, 2)
@@ -745,9 +767,10 @@ class MainWindow(QMainWindow):
             for label, shown in entries:
                 name = QTableWidgetItem(label)
                 name.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                name.setForeground(QColor(PANEL_LABEL_COLOUR))
+                name.setForeground(label_colour)
                 amount = QTableWidgetItem(shown)
                 amount.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                amount.setForeground(text)
                 amount.setTextAlignment(Qt.AlignmentFlag.AlignLeft
                                         | Qt.AlignmentFlag.AlignVCenter)
                 table.setItem(r, 0, name)
