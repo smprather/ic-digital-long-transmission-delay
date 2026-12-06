@@ -7,7 +7,7 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 from longhaul.config import Range
-from longhaul.errors import PlanError
+from longhaul.errors import PlanError, RouteError
 from longhaul.model import RouteInputs, default_route, validate_route
 
 # The fields a search may *move*. The rest are anchored: they can be set in [lock]
@@ -100,11 +100,13 @@ class Problem:
 
     def grid(self, tech, knob: str) -> Grid:
         """`knob`'s ordered candidate values. Raises PlanError when the knob is
-        not free or its grid is empty."""
+        not a knob, is not free, has an empty grid, or names a value the
+        technology does not offer."""
+        if knob not in KNOBS:
+            raise PlanError(f"free.{knob}: unknown knob")
         if knob not in self.free:
             raise PlanError(f"{knob} is not free")
-        spec = self.free[knob]
-        grid = _grid(tech, knob, spec)
+        grid = _grid(tech, knob, self.free[knob], f"free.{knob}")
         if not grid.values:
             raise PlanError(f"free.{knob}: the grid is empty")
         return grid
@@ -126,6 +128,8 @@ def resolve_rules(route: RouteInputs, stack) -> RouteInputs:
       over_layer    one_above, two_above, ... , top, none, or a layer name
     """
     names = stack.names()
+    if route.layer not in names:
+        raise RouteError(f"layer: unknown routing layer {route.layer!r}")
     index = stack.index(route.layer)
     plane, over = route.ground_plane, route.over_layer
     below = _steps(plane, "below")
@@ -191,51 +195,111 @@ def reference_limit(locked: dict, free: dict) -> float:
     return max(_limit_values(free["max_tran_ns"]))
 
 
-def _grid(tech, knob: str, spec) -> Grid:
+def _domain_check(tech, knob: str, value, where: str) -> None:
+    """Refuse one explicitly named value the technology does not offer, naming
+    the field and the offending value. Every value of a study passes through
+    here before any layer rule is resolved against it."""
+    cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
+    if knob == "layer":
+        if value not in stack.names():
+            raise PlanError(f"{where}: unknown routing layer {value!r}")
+        return
+    if knob == "vth":
+        if value not in catalog.vths():
+            raise PlanError(f"{where}: unknown vth {value!r}, "
+                            f"expected one of {catalog.vths()}")
+        return
+    if knob == "family":
+        known = sorted({f for v in catalog.vths() for f in catalog.families(v)})
+        if value not in known:
+            raise PlanError(f"{where}: unknown family {value!r}, expected one of {known}")
+        return
+    if knob == "drive":
+        known = sorted({d for v in catalog.vths() for f in catalog.families(v)
+                        for d in catalog.drives(v, f)})
+        if value not in known:
+            raise PlanError(f"{where}: unknown drive {value!r}, expected one of {known}")
+        return
+    if knob in ("ground_plane", "over_layer"):
+        allowed = (*stack.names(), *rule_names(), "FOX", "fox", "none", "top")
+        if value not in allowed:
+            raise PlanError(f"{where}: {value!r} is not a layer, a rule, FOX or none")
+        return
+    if knob == "via_cuts":
+        if value not in cfg.via_cut_choices:
+            raise PlanError(f"{where}: {value} is not one of {list(cfg.via_cut_choices)}")
+        return
+    if knob == "max_tran_ns":
+        if value <= 0:
+            raise PlanError(f"{where}: must be above 0, got {value}")
+        return
+    rng = getattr(cfg, knob, None)
+    if isinstance(rng, Range) and not (rng.min <= value <= rng.max):
+        raise PlanError(f"{where}: {value} lies outside [{rng.min}, {rng.max}]")
+
+
+def _explicit(tech, knob: str, spec, where: str) -> tuple:
+    """The values a free categorical knob names, each one checked against the
+    technology. A range is refused: a categorical knob takes a list."""
+    if isinstance(spec, KnobRange):
+        raise PlanError(f"{where}: {knob} takes a list of values, not a range")
+    values = tuple(spec)
+    for value in values:
+        _domain_check(tech, knob, value, where)
+    return values
+
+
+def _grid(tech, knob: str, spec, where: str) -> Grid:
     cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
     if knob in CATEGORICAL:
         if knob == "layer":
-            return Grid(tuple(stack.names())) if spec == "all" else Grid(tuple(spec))
+            return Grid(tuple(stack.names())) if spec == "all" \
+                else Grid(_explicit(tech, knob, spec, where))
         if knob == "ground_plane":
             return Grid(("FOX", "one_below"), rule=True) if spec == "all" \
-                else Grid(tuple(spec), rule=True)
+                else Grid(_explicit(tech, knob, spec, where), rule=True)
         if knob == "over_layer":
             return Grid(("none", "top", "one_above"), rule=True) if spec == "all" \
-                else Grid(tuple(spec), rule=True)
+                else Grid(_explicit(tech, knob, spec, where), rule=True)
         if knob == "vth":
-            return Grid(tuple(catalog.vths())) if spec == "all" else Grid(tuple(spec))
+            return Grid(tuple(catalog.vths())) if spec == "all" \
+                else Grid(_explicit(tech, knob, spec, where))
         if knob == "family":
             return Grid(tuple(sorted({f for v in catalog.vths()
                                       for f in catalog.families(v)}))) if spec == "all" \
-                else Grid(tuple(spec))
+                else Grid(_explicit(tech, knob, spec, where))
         if knob == "drive":
             if spec == "all":
                 return Grid(tuple(sorted({d for v in catalog.vths()
                                           for f in catalog.families(v)
                                           for d in catalog.drives(v, f)})))
-            return Grid(tuple(spec))
+            return Grid(_explicit(tech, knob, spec, where))
         if knob == "via_cuts":
-            return Grid(tuple(cfg.via_cut_choices)) if spec == "all" else Grid(tuple(spec))
+            return Grid(tuple(cfg.via_cut_choices)) if spec == "all" \
+                else Grid(_explicit(tech, knob, spec, where))
         if knob == "end_load":
-            return Grid((False, True)) if spec == "all" else Grid(tuple(spec))
-        raise PlanError(f"{knob} is not a knob")
+            return Grid((False, True)) if spec == "all" \
+                else Grid(_explicit(tech, knob, spec, where))
+        raise PlanError(f"{where}: {knob} is not a knob")
     # numeric
     if spec == "all":
         if knob == "length_um":
-            raise PlanError("free.length_um: give a range or a list, not \"all\"")
+            raise PlanError(f"{where}: give a range or a list, not \"all\"")
         if knob == "max_tran_ns":
             # The transition limit has no config range: it is derived from the cell.
-            raise PlanError("free.max_tran_ns: give a range or a list, not \"all\"")
+            raise PlanError(f"{where}: give a range or a list, not \"all\"")
         rng = getattr(cfg, knob)
         return Grid(_range_values(rng), rng.step)
     if isinstance(spec, KnobRange):
-        if knob == "max_tran_ns" and spec.min <= 0:
-            raise PlanError("free.max_tran_ns: the range must start above 0")
-        return Grid(spec.values(), spec.step)
-    values = tuple(spec)
-    if knob == "max_tran_ns" and any(v <= 0 for v in values):
-        raise PlanError("free.max_tran_ns: every value must be above 0")
-    return Grid(values, _values_quantum(values))
+        values = spec.values()
+    else:
+        # A list is a set of candidates, so it is ordered and deduplicated here:
+        # every step and quantum below assumes an ascending grid.
+        values = tuple(sorted(set(spec)))
+    for value in values:
+        _domain_check(tech, knob, value, where)
+    return Grid(values, spec.step if isinstance(spec, KnobRange)
+                else _values_quantum(values))
 
 
 # -- typed values from text ------------------------------------------------------
@@ -287,32 +351,104 @@ def parse_value(name: str, text: str, *, where: str | None = None, number=float)
     return text
 
 
+def _entries(text: str, where: str) -> list[tuple[str, bool]]:
+    """The entries of a cell, each with whether it was written in double quotes.
+
+    A comma always ends an entry, so a stray comma leaves an empty slot to
+    report; blanks only end an entry that has something in it. A quoted entry is
+    one literal value whatever it contains, which is what lets a value that
+    holds a comma or a colon survive the cell."""
+    out: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    quoted = in_quotes = escaped = after_comma = False
+
+    def push() -> None:
+        nonlocal buf, quoted
+        out.append(("".join(buf), quoted))
+        buf, quoted = [], False
+
+    for ch in text:
+        if in_quotes:
+            if escaped:
+                buf.append(ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+            else:
+                buf.append(ch)
+            continue
+        if ch == '"':
+            in_quotes, quoted, after_comma = True, True, False
+            continue
+        if ch == ",":
+            if buf or quoted or after_comma or not out:
+                push()
+            after_comma = True
+            continue
+        if ch in " \t":
+            if buf or quoted:
+                push()
+            continue
+        buf.append(ch)
+        after_comma = False
+    if in_quotes:
+        raise PlanError(f"{where}: unbalanced quote in {text!r}")
+    if buf or quoted or after_comma:
+        push()
+    return out
+
+
+def _check_range(low: float, high: float, step: float, where: str) -> None:
+    if not (low < high) or step <= 0:
+        raise PlanError(f"{where}: need min < max and step > 0")
+    if step > high - low:
+        # A step wider than the span keeps one value, which is what a three-value
+        # list written with colons silently becomes. Refuse it instead.
+        raise PlanError(f"{where}: {low}:{high}:{step} has a step wider than its span, "
+                        f"so it is not a range; separate the values of a list with commas")
+
+
 def parse_free_spec(name: str, text: str, *, where: str | None = None, number=float):
     """A knob's free grid from text: "all", a comma list, or `min:max:step`.
 
     A range is written with colons, so a list of exactly three values stays a
-    list instead of being read back as a range."""
+    list instead of being read back as a range; a colon form that could only be
+    a list is refused rather than read as a degenerate range. A value that holds
+    a comma or a colon is written in double quotes."""
     where = where or name
     text = text.strip()
     if text.lower() == "all":
         return "all"
+    entries = _entries(text, where)
+    for piece, was_quoted in entries:
+        if not was_quoted and ":" in piece:
+            if name in CATEGORICAL:
+                raise PlanError(f"{where}: {piece!r} looks like a range; "
+                                f"{name} takes a list of values")
+            if len(entries) > 1:
+                raise PlanError(f"{where}: {piece!r} mixes a range into a list; "
+                                f"separate list values with commas")
     if name in CATEGORICAL:
-        pieces = [p.strip() for p in text.split(",")]
-        if not all(pieces):
+        if not entries:
+            raise PlanError(f"{where}: give a list of values or all")
+        if not all(piece for piece, _ in entries):
             raise PlanError(f"{where}: empty entry in {text!r}")
-        return tuple(parse_value(name, p, where=where, number=number) for p in pieces)
-    if ":" in text:
-        pieces = [p.strip() for p in text.split(":")]
+        return tuple(parse_value(name, piece, where=where, number=number)
+                     for piece, _ in entries)
+    if len(entries) == 1 and not entries[0][1] and ":" in entries[0][0]:
+        pieces = [p.strip() for p in entries[0][0].split(":")]
         if len(pieces) != 3:
             raise PlanError(f"{where}: a range is min:max:step, got {text!r}")
         low, high, step = (parse_number(p, where, number) for p in pieces)
-        if not (low < high) or step <= 0:
-            raise PlanError(f"{where}: need min < max and step > 0")
+        _check_range(low, high, step, where)
         return KnobRange(low, high, step)
-    parts = text.replace(",", " ").split()
-    if not parts:
+    if not entries:
         raise PlanError(f"{where}: give a range, a list, or all")
-    return tuple(parse_number(p, where, number) for p in parts)
+    if not all(piece for piece, _ in entries):
+        raise PlanError(f"{where}: empty entry in {text!r}")
+    return tuple(parse_number(piece, where, number) for piece, _ in entries)
 
 
 def format_value(value) -> str:
@@ -324,13 +460,22 @@ def format_value(value) -> str:
     return str(value)
 
 
+def _entry_text(value) -> str:
+    """One list entry, quoted when the cell would otherwise split or re-read it."""
+    text = format_value(value)
+    if isinstance(value, str) and (not text or text != text.strip()
+                                   or any(c in text for c in ',":\\ \t')):
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return text
+
+
 def format_spec(spec) -> str:
     """The text for a free grid, in the shape `parse_free_spec` reads back."""
     if spec == "all":
         return "all"
     if isinstance(spec, KnobRange):
         return ":".join(format_value(v) for v in (spec.min, spec.max, spec.step))
-    return ", ".join(format_value(v) for v in spec)
+    return ", ".join(_entry_text(v) for v in spec)
 
 
 # -- reading and writing ----------------------------------------------------------
@@ -388,6 +533,8 @@ def _free_spec(name: str, value, where: str):
             raise PlanError(f"{where} must not be empty")
         return tuple(_typed(name, v, where) for v in value)
     if isinstance(value, dict):
+        if name in CATEGORICAL:
+            raise PlanError(f"{where}: {name} takes a list of values, not a range")
         _only(value, ("min", "max", "step"), where)
         for key in ("min", "max", "step"):
             if key not in value:
@@ -395,8 +542,7 @@ def _free_spec(name: str, value, where: str):
         rng = KnobRange(_number(value["min"], f"{where}.min"),
                         _number(value["max"], f"{where}.max"),
                         _number(value["step"], f"{where}.step"))
-        if not (rng.min < rng.max) or rng.step <= 0:
-            raise PlanError(f"{where}: need min < max and step > 0")
+        _check_range(rng.min, rng.max, rng.step, where)
         return rng
     raise PlanError(f"{where} must be \"all\", a list, or a {{min, max, step}} table")
 
@@ -466,14 +612,27 @@ def load_problem(path: Path) -> Problem:
 
     prov = doc.get("provenance")
     provenance = None
-    if isinstance(prov, dict):
+    if prov is not None:
+        if not isinstance(prov, dict):
+            raise PlanError("provenance must be a table")
+        _only(prov, ("config", "version", "settings", "candidates"), "provenance")
+        for key in ("config", "version"):
+            if key in prov and not isinstance(prov[key], str):
+                raise PlanError(f"provenance.{key} must be a string")
+        candidates = prov.get("candidates", 0)
+        if isinstance(candidates, bool) or not isinstance(candidates, int) or candidates < 0:
+            raise PlanError("provenance.candidates must be an integer of at least 0")
         settings = prov.get("settings", {})
         if not isinstance(settings, dict):
             raise PlanError("provenance.settings must be a table")
+        for key, value in settings.items():
+            if isinstance(value, (dict, list)):
+                raise PlanError(f"provenance.settings.{key} must be a string, "
+                                f"a number or a boolean")
         provenance = Provenance(
-            config=str(prov.get("config", "")), version=str(prov.get("version", "")),
+            config=prov.get("config", ""), version=prov.get("version", ""),
             settings={str(k): str(v) for k, v in settings.items()},
-            candidates=int(prov.get("candidates", 0)))
+            candidates=candidates)
 
     # A locked limit is the single limit; a free one starts at the loosest in its
     # grid, and every candidate carries its own.
@@ -483,8 +642,20 @@ def load_problem(path: Path) -> Problem:
                    provenance=provenance)
 
 
+# Which free knob can change the outcome of a route error, by the field the error
+# names. A combination a free knob could avoid is a candidate-level skip.
+_ROUTE_FIELD_KNOBS = {"ground_plane": ("layer",), "over_layer": ("layer",),
+                      "end_load": ("vth",)}
+
+
 def check_problem(problem: Problem, tech) -> None:
-    """Validate the locks against the config grid and the base route against the stack."""
+    """Validate every value the study names against the technology, and the base
+    route against the stack.
+
+    A combination of individually valid values that only some free values can
+    serve is not a bad study: the search skips those candidates."""
+    for name, value in problem.locked.items():
+        _domain_check(tech, name, value, f"lock.{name}")
     for name in ("width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms"):
         if name not in problem.locked:
             continue
@@ -503,19 +674,40 @@ def check_problem(problem: Problem, tech) -> None:
     if "via_cuts" in problem.locked and problem.locked["via_cuts"] not in tech.cfg.via_cut_choices:
         raise PlanError(f"lock.via_cuts: {problem.locked['via_cuts']} is not one of "
                         f"{list(tech.cfg.via_cut_choices)}")
-    validate_route(tech.cfg, tech.catalog, tech.stack,
-                   problem.base_route(tech.cfg, tech.catalog, tech.stack))
     for knob in problem.free:
         problem.grid(tech, knob)
+    try:
+        validate_route(tech.cfg, tech.catalog, tech.stack,
+                       problem.base_route(tech.cfg, tech.catalog, tech.stack))
+    except RouteError as e:
+        field = str(e).split(":", 1)[0].strip()
+        if field not in problem.free and not any(
+                knob in problem.free for knob in _ROUTE_FIELD_KNOBS.get(field, ())):
+            raise
 
 
 # -- writing ---------------------------------------------------------------------
+
+def _toml_string(value: str) -> str:
+    """A TOML basic string, escaped so any text survives the file unchanged."""
+    out = []
+    for ch in value:
+        if ch in '\\"':
+            out.append("\\" + ch)
+        elif ch in "\n\r\t":
+            out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
 
 def _toml_value(value) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
-        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        return _toml_string(value)
     if isinstance(value, float):
         return repr(value)
     if isinstance(value, int):

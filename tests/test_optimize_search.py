@@ -44,6 +44,15 @@ def result(route, limit, delay):
         ngspice_runs=2, seconds=0.0, cell_count=3, cell_area_um2=100.0, error=None)
 
 
+def unmet(route, limit):
+    """A solve that scanned every stage count and still missed the limit."""
+    return SolveResult(
+        route=route, max_tran_s=limit * 1e-9, status="cannot_meet", n_stages=None,
+        probe=None, best_n=8, best_worst_tran_s=9e-10, probe_keys=(), simulated=1,
+        cached=0, ngspice_runs=2, seconds=0.0, cell_count=None, cell_area_um2=None,
+        error=None)
+
+
 def landscape(tech):
     layers = list(tech.stack.names())
     drives = list(tech.catalog.drives(tech.catalog.vths()[0], tech.cfg.default_family))
@@ -184,3 +193,110 @@ def test_the_seed_wave_stays_within_seed_max_with_a_free_limit(pdk, tmp_path):
     kept = sorted({limit for _route, limit in seeds})
     assert kept[0] == limits[0] and kept[-1] == limits[-1]
     assert len(kept) > 1
+
+
+# --- Task 6: the reference normalises, it never decides who may win -----------
+
+
+def test_singleton_free_drive_never_returns_the_default(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"drive": [1]})
+
+    def fake(tech_, route, limit, cancel=None, batch=None):
+        # A stronger driver is faster, so the config's default drive 4 beats the
+        # only drive this study allows.
+        return result(route, limit, 1e-9 / route.drive)
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake)
+    assert found.best is not None and found.best.route.drive == 1
+    # The excluded default is still solved, as the normaliser, but cannot win.
+    assert any(r.route.drive == 4 for r in found.rows)
+    assert found.refs["delay"] > 0
+
+
+def test_search_probes_an_alternate_width_after_infeasible_reference(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"width_factor": (1.0, 2.0)})
+
+    def fake(tech_, route, limit, cancel=None, batch=None):
+        if route.width_factor == 1.0:
+            return unmet(route, limit)
+        return result(route, limit, 1e-9)
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake)
+    assert found.best is not None and found.best.route.width_factor == 2.0
+    assert {r.route.width_factor for r in found.rows} == {1.0, 2.0}
+
+
+def test_reported_best_can_improve_by_less_than_move_tolerance(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"width_factor": KnobRange(1.0, 2.0, 0.5)}, tol=0.10)
+    delays = {1.0: 1.0e-9, 1.5: 0.95e-9, 2.0: 0.94e-9}
+
+    def fake(tech_, route, limit, cancel=None, batch=None):
+        return result(route, limit, delays[route.width_factor])
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake)
+    # 5% better than the incumbent: too little to be a move at tol=0.10, but it is
+    # still the best design that was evaluated, so it is the one reported.
+    assert found.best.route.width_factor == 1.5
+
+
+def test_a_concrete_plane_skips_only_the_layers_it_cannot_serve(pdk, tmp_path):
+    from longhaul.optimize_spec import check_problem
+
+    tech = fake_tech(pdk, tmp_path)
+    # A concrete over layer must sit above the route's own layer, so the default
+    # Metal4 route cannot use Metal2 while a Metal1 route can.
+    p = problem(locked={**problem().locked, "over_layer": "Metal2"},
+                free={"layer": "all"})
+    check_problem(p, tech)  # an incompatible combination is a skip, not a bad study
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=landscape(tech))
+    skipped = {r.route.layer for r in found.rows if r.status == "skipped"}
+    assert skipped == {"Metal2", "Metal3", "Metal4", "TopMetal1"}
+    assert all("over_layer" in r.reason for r in found.rows if r.status == "skipped")
+    assert found.best is not None and found.best.route.layer == "Metal1"
+    assert found.best.route.over_layer == "Metal2"
+
+
+def test_restarts_that_differ_only_in_the_transition_limit(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    locked = {k: v for k, v in problem().locked.items() if k != "max_tran_ns"}
+    p = problem(locked=locked, free={"max_tran_ns": (0.2, 0.4, 0.6, 0.8)},
+                max_tran_ns=0.8, seed_max=2, restarts=2)
+    delays = {0.2: 1.0e-9, 0.4: 1.2e-9, 0.6: 0.9e-9, 0.8: 1.5e-9}
+
+    def fake(tech_, route, limit, cancel=None, batch=None):
+        return result(route, limit, delays[limit])
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake)
+    # The second restart starts from the same route at another limit, and only its
+    # neighbourhood reaches the best design.
+    assert found.best.max_tran_ns == 0.6
+
+
+def test_a_bounded_search_without_a_feasible_design_is_not_an_exhausted_domain(
+        pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+
+    def never(tech_, route, limit, cancel=None, batch=None):
+        return unmet(route, limit)
+
+    # The whole two-point domain is evaluated and nothing in it is feasible.
+    with Schedule(tech, jobs=2) as schedule:
+        exhausted = search(schedule, problem(free={"width_factor": (1.0, 2.0)}),
+                           solve_fn=never)
+    assert exhausted.best is None and exhausted.stopped == "infeasible"
+
+    # A wider domain cut short by the budget is not an exhausted domain.
+    with Schedule(tech, jobs=2) as schedule:
+        bounded = search(schedule,
+                         problem(free={"layer": "all", "drive": [1, 2, 4, 8, 16]},
+                                 budget_sims=4),
+                         solve_fn=never)
+    assert bounded.best is None and bounded.stopped == "no_feasible"

@@ -3,9 +3,10 @@
 import itertools
 import math
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields, replace
+from typing import NamedTuple
 
 from longhaul import outputs
 from longhaul.errors import Cancelled, ConfigError, RouteError, SimulationFailed
@@ -17,12 +18,34 @@ from longhaul.optimize_spec import (
     METRICS,
     NUMERIC,
     Grid,
+    KnobRange,
     Problem,
     resolve_rules,
 )
 from longhaul.solve import SolveResult, solve
 
 METRIC_OUTPUT = {"delay": "delay_worst_s", "energy": "energy_cycle_j", "area": "area_um2"}
+
+
+class CandidateIdentity(NamedTuple):
+    """What makes one candidate distinct from another: its complete route and the
+    exact transition limit it was solved at.
+
+    The limit is part of the identity because the same route at another limit is
+    another design with its own stage count and its own score. A table row, a
+    plot artist and an export key on this (Task 7), and it is the tiebreaker of
+    last resort when two scored candidates are otherwise equal."""
+
+    route: RouteInputs
+    max_tran_ns: float
+
+    def key(self) -> tuple:
+        """A stable, orderable key: the route fields in declaration order, then
+        the limit."""
+        return (_route_key(self.route), self.max_tran_ns)
+
+
+Candidate = CandidateIdentity
 
 
 @dataclass(frozen=True)
@@ -49,6 +72,11 @@ class CandidateRow:
     def feasible(self) -> bool:
         return self.status == "met"
 
+    @property
+    def identity(self) -> CandidateIdentity:
+        """This row's candidate identity: its complete route and its exact limit."""
+        return CandidateIdentity(self.route, self.max_tran_ns)
+
     def metric(self, name: str) -> float | None:
         return getattr(self, METRIC_OUTPUT[name])
 
@@ -67,9 +95,11 @@ class OptimizeResult:
     best: CandidateRow | None
     refs: dict[str, float]
     waves: int
-    simulated: int
+    simulated: int  # every new probe of the run, the external reference included
     cached: int
-    stopped: str  # "converged", "budget", "cancelled" or "infeasible"
+    stopped: str  # "converged", "budget", "cancelled", "no_feasible" or "infeasible"
+    reference_simulated: int = 0  # the external reference's share of `simulated`
+    reference_cached: int = 0
 
 
 class Schedule:
@@ -232,13 +262,51 @@ def _route_key(route: RouteInputs) -> tuple:
     return tuple(getattr(route, f.name) for f in fields(RouteInputs))
 
 
+def domain_values(problem: Problem, knob: str) -> tuple | None:
+    """The values a free knob may take, or None when the study allows the whole
+    technology and named no explicit domain."""
+    spec = problem.free[knob]
+    if spec == "all":
+        return None
+    if isinstance(spec, KnobRange):
+        return spec.values()
+    return tuple(spec)
+
+
+def in_domain(problem: Problem, route: RouteInputs, limit: float) -> bool:
+    """Whether a candidate lies inside the problem's search domain: every free
+    knob holds a value the study named.
+
+    This is what keeps a design the user excluded - the config default of a knob
+    they listed otherwise - out of the running. Such a design may still be solved
+    to normalise the scores; it can never be the answer."""
+    for knob in problem.free_knobs:
+        values = domain_values(problem, knob)
+        if values is None:
+            continue
+        current = limit if knob == "max_tran_ns" else getattr(route, knob)
+        if current not in values:
+            return False
+    return True
+
+
+def eligible(problem: Problem, row: CandidateRow) -> bool:
+    """Whether `row` may be reported as the winner: it lies inside the domain and
+    meets the transition limit and every cap."""
+    return in_domain(problem, row.route, row.max_tran_ns) and feasible(row, problem.caps)
+
+
 def best_row(problem: Problem, rows: Iterable[CandidateRow],
              refs: dict[str, float]) -> CandidateRow | None:
+    """The winning row: the best-scoring candidate that is eligible to win, with
+    the full candidate identity as the tiebreaker."""
     scored = []
     for row in rows:
+        if not eligible(problem, row):
+            continue
         score = objective(problem, row, refs)
         if score is not None:
-            scored.append((score, _route_key(row.route), row))
+            scored.append((score, row.identity.key(), row))
     if not scored:
         return None
     return min(scored, key=lambda item: (item[0], item[1]))[2]
@@ -274,9 +342,6 @@ def apply(problem: Problem, stack, route: RouteInputs, **changes) -> RouteInputs
     return resolve_rules(out, stack)
 
 
-Candidate = tuple[RouteInputs, float]  # a route and the transition limit it is solved at
-
-
 def _limits(problem: Problem, tech) -> tuple[float, ...]:
     """The limits to try: one when locked, the grid when free, loosest first.
 
@@ -288,18 +353,85 @@ def _limits(problem: Problem, tech) -> tuple[float, ...]:
     return (problem.max_tran_ns,)
 
 
+def _nearest_value(values: Sequence, current):
+    """The grid value nearest `current`, or `current` itself when it is one.
+    Numbers are compared numerically; anything else takes the first value, so
+    the choice is deterministic whatever the grid holds."""
+    if current in values:
+        return current
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+        return min(values, key=lambda v: (abs(v - current), v))
+    return values[0]
+
+
+def start_candidate(problem: Problem, grids: dict[str, Grid], stack, base: RouteInputs,
+                    limit: float) -> CandidateIdentity:
+    """The deterministic in-domain starting candidate: the base moved onto the
+    nearest value of every free knob.
+
+    A search never starts from a design the user's domain excludes, so a knob
+    listed as `[1]` is searched at 1 even when the config's default is faster."""
+    changes = {}
+    for knob, grid in grids.items():
+        if knob == "max_tran_ns":
+            limit = _nearest_value(grid.values, limit)
+            continue
+        current = getattr(base, knob)
+        moved = _nearest_value(grid.values, current)
+        if moved != current:
+            changes[knob] = moved
+    route = apply(problem, stack, base, **changes) if changes else base
+    return CandidateIdentity(route, limit)
+
+
+def _candidate(problem: Problem, stack, route: RouteInputs, limit: float,
+               changes: dict) -> CandidateIdentity:
+    """One in-domain candidate: `changes` applied to an already resolved route."""
+    limit = changes.pop("max_tran_ns", limit)
+    return CandidateIdentity(apply(problem, stack, route, **changes) if changes else route,
+                             limit)
+
+
+def alternatives(problem: Problem, grids: dict[str, Grid], stack,
+                 start: CandidateIdentity) -> Iterator[CandidateIdentity]:
+    """In-domain candidates to try when the reference and the seed wave produced
+    nothing feasible.
+
+    The numeric alternatives nearest the start come first, because a reference
+    that missed its limit is usually fixed by a wider wire or a looser limit;
+    the rest of the domain follows, so a small domain is exhausted rather than
+    abandoned."""
+    knobs = [k for k in problem.free_knobs if k in grids]
+    numeric = [k for k in knobs if k not in CATEGORICAL]
+
+    def current(knob: str):
+        return start.max_tran_ns if knob == "max_tran_ns" else getattr(start.route, knob)
+
+    if numeric:
+        ordered = {k: sorted(grids[k].values, key=lambda v: (abs(v - current(k)), v))
+                   for k in numeric}
+        for combo in itertools.product(*(ordered[k] for k in numeric)):
+            yield _candidate(problem, stack, start.route, start.max_tran_ns,
+                             dict(zip(numeric, combo, strict=True)))
+    for combo in itertools.product(*(grids[k].values for k in knobs)):
+        yield _candidate(problem, stack, start.route, start.max_tran_ns,
+                         dict(zip(knobs, combo, strict=True)))
+
+
 def seed_candidates(problem: Problem, tech, base: RouteInputs) -> list[Candidate]:
-    """The base plus a factorial of the free categorical knobs (all of them when the
-    product fits `seed_max`, else layer x drive when both are free), crossed with the
-    limits to try.
+    """The in-domain start plus a factorial of the free categorical knobs (all of
+    them when the product fits `seed_max`, else layer x drive when both are
+    free), crossed with the limits to try.
 
     `seed_max` bounds the whole seed wave, limits included: the limit grid can be long,
     and they multiply. When the cross is too big, the limits are thinned to evenly
     spaced values (endpoints kept) so every route still sees the spread of limits."""
-    grids = {k: problem.grid(tech, k) for k in problem.free_knobs if k in CATEGORICAL}
+    all_grids = {k: problem.grid(tech, k) for k in problem.free_knobs}
+    start = start_candidate(problem, all_grids, tech.stack, base, problem.max_tran_ns)
+    grids = {k: g for k, g in all_grids.items() if k in CATEGORICAL}
     limits = list(_limits(problem, tech))
     if not grids:
-        routes = [base]
+        routes = [start.route]
     else:
         product = 1
         for grid in grids.values():
@@ -307,15 +439,15 @@ def seed_candidates(problem: Problem, tech, base: RouteInputs) -> list[Candidate
         keys = list(grids)
         if product <= problem.seed_max:
             combos = itertools.product(*(grids[k].values for k in keys))
-            routes = [apply(problem, tech.stack, base,
+            routes = [apply(problem, tech.stack, start.route,
                             **dict(zip(keys, combo, strict=True)))
                       for combo in combos]
         elif "layer" in grids and "drive" in grids:
-            routes = [apply(problem, tech.stack, base, layer=layer, drive=drive)
+            routes = [apply(problem, tech.stack, start.route, layer=layer, drive=drive)
                       for layer in grids["layer"].values for drive in grids["drive"].values]
         else:
-            routes = [base]
-    routes = [base, *routes]
+            routes = [start.route]
+    routes = [start.route, *routes]
     # Keep the wave within seed_max. The limit grid is the cheap dimension to thin:
     # evenly spaced limits (both ends kept) still show the whole spread, while a
     # route the seed drops is a design it never sees.
@@ -329,7 +461,7 @@ def seed_candidates(problem: Problem, tech, base: RouteInputs) -> list[Candidate
         picks = [round(i * (len(routes) - 1) / (keep - 1)) for i in range(keep)] \
             if keep > 1 else [0]
         routes = [routes[i] for i in sorted(set(picks))]
-    return [(route, limit) for limit in limits for route in routes]
+    return [CandidateIdentity(route, limit) for limit in limits for route in routes]
 
 
 def _near_index(values: Sequence[float], value: float) -> int:
@@ -422,56 +554,78 @@ class _Run:
     solve_fn: Callable
     on_wave: Callable[[list[CandidateRow]], None] | None
     refs: dict[str, float] = field(default_factory=dict)
-    evaluated: dict[Candidate, CandidateRow] = field(default_factory=dict)
+    evaluated: dict[CandidateIdentity, CandidateRow] = field(default_factory=dict)
     rows: list[CandidateRow] = field(default_factory=list)
     wave: int = 0
     simulated: int = 0
     cached: int = 0
+    reference_simulated: int = 0
+    reference_cached: int = 0
 
     @property
     def tech(self):
         return self.schedule.tech
 
+    @property
+    def selection_simulated(self) -> int:
+        """New probes spent choosing a design, which is what the budget governs;
+        an external reference is paid for outside it."""
+        return self.simulated - self.reference_simulated
+
     def exhausted(self) -> bool:
-        return self.simulated >= self.problem.budget_sims
+        return self.selection_simulated >= self.problem.budget_sims
 
     def cancelled(self) -> bool:
         return self.cancel is not None and self.cancel.cancelled
 
-    def wave_run(self, candidates: Iterable[Candidate], label: str) -> list[CandidateRow]:
+    def wave_run(self, candidates: Iterable[Candidate], label: str, *,
+                 until: Callable[["_Run"], bool] | None = None,
+                 reference: bool = False) -> list[CandidateRow]:
+        """Evaluate the candidates that have not been evaluated yet, one chunk of
+        `schedule.jobs` at a time, stopping when the budget is spent or `until`
+        says the wave has done its job."""
         if self.exhausted() or self.cancelled():
             return []
-        new: list[Candidate] = []
+        stream = iter(candidates)
         seen: set[Candidate] = set()
-        for candidate in candidates:
-            if candidate not in self.evaluated and candidate not in seen:
-                seen.add(candidate)
-                new.append(candidate)
-        if not new:
-            return []
-        self.wave += 1
         rows: list[CandidateRow] = []
         simulated = cached = 0
-        # Evaluate the wave in chunks, stopping once the budget is spent. One
-        # candidate can cost many probes, so the check is per chunk, not per wave.
+        started = False
         chunk = max(1, self.schedule.jobs)
-        for start in range(0, len(new), chunk):
-            if self.exhausted() or self.cancelled():
+        while not self.exhausted() and not self.cancelled():
+            batch: list[Candidate] = []
+            for candidate in stream:
+                if candidate in self.evaluated or candidate in seen:
+                    continue
+                seen.add(candidate)
+                batch.append(candidate)
+                if len(batch) >= chunk:
+                    break
+            if not batch:
                 break
+            if not started:
+                self.wave += 1
+                started = True
             result = run_wave(
-                self.schedule, new[start:start + chunk], cancel=self.cancel,
-                solve_fn=self.solve_fn, wave=self.wave,
-                budget=self.problem.budget_sims - self.simulated)
+                self.schedule, batch, cancel=self.cancel, solve_fn=self.solve_fn,
+                wave=self.wave,
+                budget=None if reference
+                else self.problem.budget_sims - self.selection_simulated)
             rows.extend(result.rows)
             simulated += result.simulated
             cached += result.cached
             self.simulated += result.simulated
             self.cached += result.cached
+            if reference:
+                self.reference_simulated += result.simulated
+                self.reference_cached += result.cached
             for row in result.rows:
-                self.evaluated[(row.route, row.max_tran_ns)] = row
+                self.evaluated[row.identity] = row
                 self.rows.append(row)
             if self.on_wave is not None:
                 self.on_wave(result.rows)
+            if until is not None and until(self):
+                break
         if not rows:
             return []
         if self.progress is not None:
@@ -488,7 +642,39 @@ class _Run:
             self.progress(message)
         return rows
 
+    def fill_refs(self) -> None:
+        """Give every weighted metric a normaliser, from the reference row first
+        and then from any evaluated row that carries the missing ones."""
+        for metric in METRICS:
+            if self.problem.weights.get(metric, 0.0) <= 0 or metric in self.refs:
+                continue
+            for row in self.rows:
+                value = row.metric(metric)
+                if value is not None and value > 0:
+                    self.refs[metric] = value
+                    break
+
+    def scored(self) -> list[tuple[float, CandidateRow]]:
+        """Every eligible, scored row, best first, with the full identity as the
+        stable tiebreaker."""
+        out = []
+        for row in self.rows:
+            if not eligible(self.problem, row):
+                continue
+            score = objective(self.problem, row, self.refs)
+            if score is not None:
+                out.append((score, row))
+        return sorted(out, key=lambda item: (item[0], item[1].identity.key()))
+
+    def rescored(self) -> bool:
+        self.fill_refs()
+        return bool(self.scored())
+
     def improves(self, candidate: CandidateRow, incumbent: CandidateRow | None) -> bool:
+        """Whether `candidate` is a move worth taking: eligible, scored, and better
+        than the incumbent by more than the search tolerance."""
+        if not eligible(self.problem, candidate):
+            return False
         score = objective(self.problem, candidate, self.refs)
         if score is None:
             return False
@@ -496,6 +682,15 @@ class _Run:
             return True
         current = objective(self.problem, incumbent, self.refs)
         return current is None or score < current * (1.0 - self.problem.tol)
+
+    def domain_exhausted(self) -> bool:
+        """Whether every candidate the domain allows has been evaluated."""
+        size = 1
+        for grid in self.grids.values():
+            size *= len(grid.values)
+        seen = sum(1 for candidate in self.evaluated
+                   if in_domain(self.problem, candidate.route, candidate.max_tran_ns))
+        return seen >= size
 
 
 def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
@@ -566,7 +761,13 @@ def search(schedule: Schedule, problem: Problem, *,
     run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave,
                refs if refs is not None else {})
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-    base_rows = run.wave_run([(base, problem.max_tran_ns)], "reference")
+    start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns)
+    reference = CandidateIdentity(base, problem.max_tran_ns)
+    # A design the user's domain excludes is an external reference: it is solved
+    # to normalise the scores, it is paid for outside the selection budget, and it
+    # is never eligible to win.
+    external = not in_domain(problem, reference.route, reference.max_tran_ns)
+    base_rows = run.wave_run([reference], "reference", reference=external)
     base_row = base_rows[0] if base_rows else None
     # `run.refs` is the caller's dict when one is given, so an observer holding it
     # sees the normalisers appear as the reference is solved.
@@ -576,43 +777,40 @@ def search(schedule: Schedule, problem: Problem, *,
     logger("optimize").info(
         "search: %d free knob(s), %d seed candidates, budget %d new probes, %d in flight",
         len(problem.free_knobs), len(seed), problem.budget_sims, schedule.jobs)
-    seeds = run.wave_run(seed, "seed")
-    # A base that cannot meet (or lacks a weighted metric) leaves refs incomplete;
-    # normalise on the best row that carries the missing ones.
-    for metric in METRICS:
-        if problem.weights.get(metric, 0) <= 0 or metric in run.refs:
-            continue
-        for row in [base_row, *seeds, *run.rows]:
-            value = None if row is None else row.metric(metric)
-            if value is not None and value > 0:
-                run.refs[metric] = value
-                break
-    if not any(objective(problem, r, run.refs) is not None for r in run.rows):
-        stopped = "cancelled" if run.cancelled() else "budget" if run.exhausted() \
-            else "infeasible"
-        return OptimizeResult(run.rows, None, run.refs, run.wave, run.simulated,
-                              run.cached, stopped)
+    run.wave_run(seed, "seed")
+    run.fill_refs()
+    if not run.scored():
+        # Nothing feasible yet, which is what an infeasible reference leaves
+        # behind: sample the numeric alternatives before abandoning the domain.
+        run.wave_run(alternatives(problem, grids, tech.stack, start), "alternative",
+                     until=_Run.rescored)
+        run.fill_refs()
 
-    # Rank every feasible row, the reference included, so the search starts from the
-    # best design the seed wave found.
-    pool = [r for r in run.rows if objective(problem, r, run.refs) is not None]
-    candidates = sorted(pool,
-                        key=lambda r: (objective(problem, r, run.refs) or math.inf,
-                                       _route_key(r.route), r.max_tran_ns))
+    # Rank every eligible scored row, so the search starts from the best design
+    # the waves so far found, and restart from a distinct candidate identity.
     steps = initial_steps(problem, tech)
-    best: CandidateRow | None = None
-    tried: set[RouteInputs] = set()
-    for start in candidates:
+    tried: set[CandidateIdentity] = set()
+    for _score, first in run.scored():
         if len(tried) >= problem.restarts:
             break
-        if start.route in tried:
+        if first.identity in tried:
             continue
-        tried.add(start.route)
-        found = _descend(run, start, dict(steps))
-        if best is None or run.improves(found, best):
-            best = found
+        tried.add(first.identity)
+        _descend(run, first, dict(steps))
         if run.exhausted() or run.cancelled():
             break
-    stopped = "cancelled" if run.cancelled() else "budget" if run.exhausted() else "converged"
+
+    # The winner is the best eligible row that was actually evaluated, whether or
+    # not the tolerance was large enough to call it a move.
+    best = best_row(problem, run.rows, run.refs)
+    if run.cancelled():
+        stopped = "cancelled"
+    elif best is None:
+        stopped = "infeasible" if run.domain_exhausted() else "no_feasible"
+    elif run.exhausted():
+        stopped = "budget"
+    else:
+        stopped = "converged"
     return OptimizeResult(run.rows, best, run.refs, run.wave, run.simulated, run.cached,
-                          stopped)
+                          stopped, reference_simulated=run.reference_simulated,
+                          reference_cached=run.reference_cached)

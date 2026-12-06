@@ -3,12 +3,13 @@ from dataclasses import replace
 import pytest
 from helpers import fake_tech
 
-from longhaul.errors import PlanError
+from longhaul.errors import PlanError, RouteError
 from longhaul.model import default_route
 from longhaul.optimize_spec import (
     KnobRange,
     check_problem,
     dump_problem,
+    format_spec,
     load_problem,
     parse_free_spec,
     parse_value,
@@ -232,3 +233,99 @@ def test_the_reference_limit_is_the_locked_one_or_the_loosest_free_one(pdk, tmp_
         'layer = "all"', 'max_tran_ns = [0.3, 0.5, 1.0]\nlayer = "all"')
     loaded = load_problem(write(tmp_path, text, "free-limit.toml"))
     assert loaded.max_tran_ns == reference_limit(loaded.locked, loaded.free) == 1.0
+
+
+# --- Task 6: unambiguous round trips and typed domain diagnostics ------------
+
+
+def test_a_three_value_numeric_list_round_trips_through_the_cell_and_the_file(
+        pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    spec = (1.0, 1.5, 2.0)
+    # Only colons mean a range, so three comma-separated values stay a list.
+    assert parse_free_spec("width_factor", format_spec(spec)) == spec
+    text = BASE.replace("width_factor = { min = 1.0, max = 2.0, step = 0.5 }",
+                        "width_factor = [1.0, 1.5, 2.0]")
+    problem = load_problem(write(tmp_path, text, "three.toml"))
+    check_problem(problem, tech)
+    assert problem.grid(tech, "width_factor").values == spec
+    again = load_problem(write(tmp_path, dump_problem(problem), "three-again.toml"))
+    assert again.free["width_factor"] == spec
+    # And a range stays a range.
+    ranged = replace(problem, free={**problem.free,
+                                    "width_factor": KnobRange(1.0, 3.0, 0.5)})
+    assert parse_free_spec("width_factor", format_spec(ranged.free["width_factor"])) \
+        == KnobRange(1.0, 3.0, 0.5)
+
+
+def test_a_three_value_colon_list_is_refused_instead_of_read_as_a_range(tmp_path):
+    # "1:2:4" is a three-value list written with colons, which a range cannot be:
+    # its step is larger than its span, so reading it as a range silently keeps
+    # one value. Refuse it, and name the field.
+    with pytest.raises(PlanError, match="width_factor"):
+        parse_free_spec("width_factor", "1:2:4")
+    text = BASE.replace("width_factor = { min = 1.0, max = 2.0, step = 0.5 }",
+                        "width_factor = { min = 1.0, max = 2.0, step = 4.0 }")
+    with pytest.raises(PlanError, match=r"free\.width_factor"):
+        load_problem(write(tmp_path, text))
+
+
+def test_a_categorical_range_is_refused(tmp_path):
+    with pytest.raises(PlanError, match="drive"):
+        parse_free_spec("drive", "1:4:1")
+    with pytest.raises(PlanError, match="layer"):
+        parse_free_spec("layer", "Metal2:Metal4")
+    text = BASE.replace("drive = [1, 2, 4]", "drive = { min = 1, max = 4, step = 1 }")
+    with pytest.raises(PlanError, match=r"free\.drive"):
+        load_problem(write(tmp_path, text))
+
+
+def test_a_quoted_entry_round_trips_through_the_cell_and_the_file(tmp_path):
+    spec = ("a, b", 'c"d', "e:f")
+    text = format_spec(spec)
+    assert parse_free_spec("layer", text) == spec
+    problem = load_problem(write(tmp_path, BASE))
+    odd = replace(problem, free={**problem.free, "layer": ("Metal2", 'a"b\\c\ne')})
+    again = load_problem(write(tmp_path, dump_problem(odd), "odd.toml"))
+    assert again.free["layer"] == ("Metal2", 'a"b\\c\ne')
+
+
+def test_malformed_provenance_is_refused_with_a_typed_error(tmp_path):
+    for text, match in (
+            ("provenance = 5\n" + BASE, "provenance"),
+            (BASE + '\n[provenance]\ncandidates = "many"\n', "provenance.candidates"),
+            (BASE + "\n[provenance]\nconfig = 5\n", "provenance.config"),
+            (BASE + "\n[provenance]\nunknown = 1\n", "provenance.unknown"),
+            (BASE + "\n[provenance]\nsettings = 5\n", "provenance.settings"),
+            (BASE + "\n[provenance.settings]\nx = [1, 2]\n", r"provenance\.settings\.x")):
+        with pytest.raises(PlanError, match=match):
+            load_problem(write(tmp_path, text, "prov.toml"))
+
+
+def test_an_invalid_domain_value_names_its_field_and_value(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    text = BASE.replace('layer = "all"', 'layer = ["Metal2", "Metal9"]')
+    problem = load_problem(write(tmp_path, text, "layer.toml"))
+    with pytest.raises(PlanError, match=r"free\.layer: .*Metal9"):
+        check_problem(problem, tech)
+    drive = BASE.replace("drive = [1, 2, 4]", "drive = [1, 3]")
+    with pytest.raises(PlanError, match=r"free\.drive: .*3"):
+        check_problem(load_problem(write(tmp_path, drive, "drive.toml")), tech)
+    unknown = replace(load_problem(write(tmp_path, BASE, "knob.toml")),
+                      free={**load_problem(write(tmp_path, BASE, "knob2.toml")).free,
+                            "bogus": (1,)})
+    with pytest.raises(PlanError, match=r"free\.bogus"):
+        check_problem(unknown, tech)
+
+
+def test_a_plane_only_some_free_layers_can_serve_is_not_a_problem_error(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    # Metal2 is a real layer, so it is a valid lock; it is only unusable as an
+    # over layer for the default Metal4 route, which the free layer can avoid.
+    text = BASE.replace('over_layer = "top"', 'over_layer = "Metal2"')
+    check_problem(load_problem(write(tmp_path, text, "plane.toml")), tech)
+    # With the layer locked too, nothing can avoid it: that is a real problem.
+    locked = text.replace('layer = "all"\n', "").replace(
+        "max_tran_ns = 0.5\n", 'max_tran_ns = 0.5\nlayer = "Metal4"\n')
+    with pytest.raises(RouteError, match="over_layer"):
+        check_problem(load_problem(write(tmp_path, locked, "locked.toml")), tech)
