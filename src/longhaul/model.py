@@ -98,9 +98,6 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
                 wire: WireModel, end: EndSpec, n_stages: int) -> RouteFacts:
     """Wire totals, the switched capacitance and the cell facts for `n_stages` stages."""
     cell = catalog.get(route.vth, route.family, route.drive)
-    # wire.c_ground_f_per_um and wire.c_couple_f_per_um are already in SI units (F/um)
-    c_ground = wire.c_ground_f_per_um * route.length_um
-    c_couple = wire.c_couple_f_per_um * route.length_um
     r_total = wire.r_ohm_per_um * route.length_um
     c_total = wire.c_f_per_um * route.length_um
     restorer_cell = None
@@ -171,8 +168,12 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
     )
 
 
-def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: RouteInputs) -> None:
-    """Raise RouteError, starting with the field name, for an unusable route."""
+def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: RouteInputs,
+                   wire_rc_backend=None) -> None:
+    """Raise RouteError, starting with the field name, for an unusable route.
+
+    `wire_rc_backend`, when given, also refuses a plane the backend cannot model.
+    """
     try:
         catalog.get(route.vth, route.family, route.drive)
     except ConfigError as e:
@@ -207,6 +208,16 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
             route.over_layer not in stack.names() or stack.index(route.over_layer) <= index):
         raise RouteError(
             f"over_layer: {route.over_layer!r} must be none or a layer above {route.layer}")
+    if (wire_rc_backend is not None
+            and not wire_rc_backend.supports_over_under_planes()):
+        if route.ground_plane != "FOX":
+            raise RouteError(
+                f"ground_plane: the {wire_rc_backend.name} backend models no ground "
+                f"plane; select FOX")
+        if route.over_layer != "none":
+            raise RouteError(
+                f"over_layer: the {wire_rc_backend.name} backend models no over layer; "
+                f"select none")
 
 
 def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, int]:
@@ -221,8 +232,9 @@ def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, 
     return width, spacing, max(route.via_cuts, layer.min_cuts(width))
 
 
-def _via_stack_ohm(cfg: Config, rules: MagicRules, stack: LayerStack,
-                   pin_layer: str, layer: str, cuts: int) -> float:
+def via_stack_ohm(cfg: Config, rules: MagicRules, stack: LayerStack,
+                  pin_layer: str, layer: str, cuts: int) -> float:
+    """The resistance of the vias between a cell's pin layer and `layer`, per cut."""
     total_mohm = sum(rules.contact(cfg.rc_corner, cfg.magic_vias[via])
                      for via in stack.vias_between(pin_layer, layer))
     return total_mohm / 1000.0 / cuts
@@ -250,7 +262,7 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
     cap = cap_fn(geometry)
 
     def via(pin_layer: str) -> float:
-        return _via_stack_ohm(cfg, rules, stack, pin_layer, route.layer, cuts)
+        return via_stack_ohm(cfg, rules, stack, pin_layer, route.layer, cuts)
 
     return WireModel(
         width_um=width, spacing_um=spacing, cuts=cuts,
@@ -259,3 +271,35 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
         c_couple_f_per_um=cap.couple_af * 1e-18 * route.cap_multiplier,
         cap=cap, via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))
+
+
+def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack,
+                      rules: MagicRules, wire_rc_backend, route: RouteInputs,
+                      end_cell: Cell | None = None,
+                      cancel=None) -> WireModel:
+    """Electrical model of one route through a wire-RC backend.
+
+    The geometry and the via resistances are shared with `wire_model`; only the
+    per-micron RC comes from the backend, in the SI units `RCPerUm` declares.
+    """
+    from longhaul.ngspice import raise_if_cancelled
+
+    raise_if_cancelled(cancel)
+    cell = catalog.get(route.vth, route.family, route.drive)
+    end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
+    width, spacing, cuts = wire_geometry(stack, route)
+    rc = wire_rc_backend.rc_per_um(
+        cfg=cfg, pvt=pvt, layer=route.layer, width_um=width, spacing_um=spacing,
+        ground_plane=None if route.ground_plane in ("FOX", "none") else route.ground_plane,
+        over_plane=None if route.over_layer == "none" else route.over_layer,
+        cap_multiplier=route.cap_multiplier, rules=rules, stack=stack, cancel=cancel)
+    raise_if_cancelled(cancel)
+    return WireModel(
+        width_um=width, spacing_um=spacing, cuts=cuts,
+        r_ohm_per_um=rc.r_ohm_per_um, c_f_per_um=rc.c_f_per_um,
+        c_ground_f_per_um=rc.c_ground_f_per_um,
+        c_couple_f_per_um=rc.c_couple_f_per_um, cap=None,
+        via_up_ohm=via_stack_ohm(cfg, rules, stack, cell.pin_layer, route.layer, cuts),
+        via_down_ohm=via_stack_ohm(cfg, rules, stack, cell.pin_layer, route.layer, cuts),
+        via_down_end_ohm=via_stack_ohm(cfg, rules, stack, end_cell.pin_layer, route.layer,
+                                       cuts))

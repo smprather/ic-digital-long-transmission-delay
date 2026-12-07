@@ -1,12 +1,18 @@
 import re
-
-import pytest
-
-from conftest import CONFIG
 from dataclasses import replace
 
-from helpers import (config_with_end_load_drive, config_with_key,
-                     config_with_osdi, config_without_magic_layer)
+import pytest
+from conftest import CONFIG
+from helpers import (
+    FakeWireRCBackend,
+    FixedTransientBackend,
+    config_with_end_load_drive,
+    config_with_key,
+    config_with_osdi,
+    config_without_magic_layer,
+    patch_runner,
+)
+
 from longhaul.deck import build_deck
 from longhaul.errors import ConfigError
 from longhaul.model import default_route
@@ -181,43 +187,16 @@ def _models_with_an_include(tmp_path):
 def _tech_on_models(pdk, tmp_path, models):
     from longhaul.cache import input_file_hashes
     from longhaul.tech import Tech
-    from longhaul.wire_rc import AnalyticalWireRCBackend
-    from longhaul.transient import _ngspice_build_deck, _ngspice_run_deck
 
     cfg = replace(pdk.cfg, models=(replace(pdk.cfg.models[0], path=models / "top.lib"),))
-    
-    # Create simple backends for testing
-    wire_rc_backend = AnalyticalWireRCBackend()
-    
-    class NgspiceBackend:
-        name = "ngspice"
-        @property
-        def identity(self):
-            return "ngspice:test"
-        def build_deck(self, *args, **kwargs):
-            return _ngspice_build_deck(*args, **kwargs)
-        def run_deck(self, *args, **kwargs):
-            return _ngspice_run_deck(*args, **kwargs)
-        def parse_output(self, *args, **kwargs):
-            from longhaul.transient import _ngspice_parse_output
-            return _ngspice_parse_output(*args, **kwargs)
-    
     return Tech(cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules,
                 input_file_hashes(cfg), "ngspice-test", "magic-test",
                 tmp_path / "cache", 2,
-                wire_rc_backend, NgspiceBackend())
+                FakeWireRCBackend(), FixedTransientBackend())
 
 
 def _stub_preparation(tech, pdk, netlist):
-    """No Magic and no reducer: the wire and the cell netlists are given."""
-    from helpers import fake_cap
-    from longhaul.model import wire_model
-
-    def wire(route, end_cell=None, cancel=None):
-        return wire_model(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules, route,
-                          fake_cap, end_cell=end_cell)
-
-    tech.wire = wire
+    """No Magic and no reducer: the cell netlists are given; the wire stays on the backend."""
     tech.cell_netlists = lambda cells, cancel=None: {c.name: netlist for c in cells}
 
 
@@ -238,8 +217,6 @@ def _runner(make_deck, workdir, cancel, retries=3):
 def test_begin_run_refreshes_the_technology_revision(pdk, tmp_path):
     models, inner = _models_with_an_include(tmp_path)
     tech = _tech_on_models(pdk, tmp_path, models)
-    # The first boundary also reads the real tool identities, so the revision
-    # moves once; from then on it only moves when an input does.
     first = tech.begin_run()
     assert len(first) == 64 and tech.revision == first and tech.begin_run() == first
     inner.write_text("* two\n")
@@ -250,16 +227,16 @@ def test_begin_run_refreshes_the_technology_revision(pdk, tmp_path):
 
 
 def test_changed_transitive_model_invalidates_persistent_session(pdk, tmp_path, monkeypatch):
-    from longhaul import probe
-    from longhaul.probe import simulate
     from helpers import route
+
+    from longhaul.probe import simulate
 
     models, inner = _models_with_an_include(tmp_path)
     tech = _tech_on_models(pdk, tmp_path, models)
     netlist = tmp_path / "cell.spice"
     netlist.write_text("* cell\n")
     _stub_preparation(tech, pdk, netlist)
-    monkeypatch.setattr(probe, "run_with_retry", _runner)
+    patch_runner(monkeypatch, tech, _runner)
     r = route(pdk, length_um=2000.0)
 
     first = simulate(tech, r, 2)
@@ -276,9 +253,9 @@ def test_changed_transitive_model_invalidates_persistent_session(pdk, tmp_path, 
 
 
 def test_a_mid_run_input_change_prevents_publication(pdk, tmp_path, monkeypatch):
-    from longhaul import probe
-    from longhaul.probe import simulate
     from helpers import route
+
+    from longhaul.probe import simulate
 
     models, inner = _models_with_an_include(tmp_path)
     tech = _tech_on_models(pdk, tmp_path, models)
@@ -291,7 +268,7 @@ def test_a_mid_run_input_change_prevents_publication(pdk, tmp_path, monkeypatch)
         inner.write_text("* changed mid run\n")
         return deck, out
 
-    monkeypatch.setattr(probe, "run_with_retry", changing)
+    patch_runner(monkeypatch, tech, changing)
     with pytest.raises(ConfigError, match="inner.lib"):
         simulate(tech, route(pdk, length_um=2000.0), 2)
     probes = tech.cache_dir / "probes"
@@ -301,16 +278,16 @@ def test_a_mid_run_input_change_prevents_publication(pdk, tmp_path, monkeypatch)
 
 
 def test_a_changed_input_is_not_served_from_the_cache(pdk, tmp_path, monkeypatch):
-    from longhaul import probe
-    from longhaul.probe import simulate
     from helpers import route
+
+    from longhaul.probe import simulate
 
     models, inner = _models_with_an_include(tmp_path)
     tech = _tech_on_models(pdk, tmp_path, models)
     netlist = tmp_path / "cell.spice"
     netlist.write_text("* cell\n")
     _stub_preparation(tech, pdk, netlist)
-    monkeypatch.setattr(probe, "run_with_retry", _runner)
+    patch_runner(monkeypatch, tech, _runner)
     r = route(pdk, length_um=2000.0)
     assert not simulate(tech, r, 2).cached
     inner.write_text("* changed\n")
@@ -322,11 +299,12 @@ def test_a_changed_input_is_not_served_from_the_cache(pdk, tmp_path, monkeypatch
 def test_solve_accepts_spaced_paths_from_another_cwd(tmp_path, monkeypatch):
     import shutil
 
+    from test_config import config_with_assets
+
     from longhaul.config import load_config
     from longhaul.liberty import find_libraries
     from longhaul.model import default_route
     from longhaul.solve import solve
-    from test_config import config_with_assets
 
     cfg = load_config(CONFIG)
     assets = tmp_path / "my assets"

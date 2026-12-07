@@ -70,5 +70,5 @@ exclude = [
 open-eda-file-tools = { path = "../open-eda-file-tools", editable = true }
 
 [tool.pytest.ini_options]
-markers = ["slow: needs ngspice, Magic and the PDK"]
+markers = ["slow: needs ngspice, Magic, cargo or real PDK cell netlists"]
 testpaths = ["tests"]

@@ -128,7 +128,8 @@ class SweepWorker(QThread):
             plan = self._plan
             if tech is not self._tech:
                 try:
-                    verified = plan_sweep(plan.spec, tech.cfg, tech.catalog, tech.stack, tech.th)
+                    verified = plan_sweep(plan.spec, tech.cfg, tech.catalog, tech.stack, tech.th,
+                                          wire_rc_backend=tech.wire_rc_backend)
                 except PlanError as exc:
                     raise PlanError(f"technology changed the sweep plan: {exc}") from exc
                 if verified != plan:
@@ -447,7 +448,8 @@ class SweepTab(QWidget):
         def choices_of(param: str | None) -> tuple:
             if param is None or param in NUMERIC:
                 return ()
-            return full_values(param, tech.cfg, tech.catalog, tech.stack)
+            return full_values(param, tech.cfg, tech.catalog, tech.stack,
+                               tech.wire_rc_backend)
 
         # the primary axis
         self.x_combo = QComboBox()
@@ -683,7 +685,8 @@ class SweepTab(QWidget):
     def _choices_of(self, param: str | None) -> tuple:
         if param is None or param in NUMERIC:
             return ()
-        return full_values(param, self.tech.cfg, self.tech.catalog, self.tech.stack)
+        return full_values(param, self.tech.cfg, self.tech.catalog, self.tech.stack,
+                           self.tech.wire_rc_backend)
 
     def _group_count_max(self, i: int) -> int:
         return self.group_rows[i].count.maximum()
@@ -854,7 +857,8 @@ class SweepTab(QWidget):
     def _build_plan(self) -> SweepPlan | None:
         try:
             return plan_sweep(self.spec(), self.tech.cfg, self.tech.catalog,
-                              self.tech.stack, self.tech.th)
+                              self.tech.stack, self.tech.th,
+                              wire_rc_backend=self.tech.wire_rc_backend)
         except PlanError as exc:
             self._displayed_plan = None
             self.geometry_label.clear()

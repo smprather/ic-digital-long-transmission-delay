@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING
 
 import longhaul
 from longhaul.config import Config
-from longhaul.deck import build_deck
 from longhaul.errors import ConfigError
 from longhaul.liberty import find_libraries
 from longhaul.magic_cap import technology_files
@@ -265,8 +264,9 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
     decks = {}
     includes: dict[str, str] = {}
     for edge in ("rise", "fall"):
-        deck = build_deck(tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages,
-                          edge, _KEY_TSTOP_S, end=end, netlists=netlists)
+        deck = tech.transient_backend.build_deck(
+            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+            _KEY_TSTOP_S, end=end, netlists=netlists)
         decks[edge] = hashlib.sha256(deck.text.encode()).hexdigest()
         for path in deck.includes:
             includes[str(path)] = _sha256(path)
@@ -276,6 +276,10 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
         **_config_settings(tech),
         "file_hashes": tech.file_hashes,
         "technology_revision": getattr(tech, "revision", None),
+        "backends": {
+            "wire_rc": tech.wire_rc_backend.identity,
+            "transient": tech.transient_backend.identity,
+        },
         "decks": decks,
         "includes": includes,
     })

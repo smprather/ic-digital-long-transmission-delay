@@ -14,13 +14,18 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from longhaul.cache import (append_jsonl, changed_inputs, probe_key, publish_atomic,
-                            run_settings)
-from longhaul.deck import QUIET_S, build_deck
+from longhaul.cache import (
+    append_jsonl,
+    changed_inputs,
+    probe_key,
+    publish_atomic,
+    run_settings,
+)
+from longhaul.deck import QUIET_S
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.logging_setup import logger
 from longhaul.model import EndSpec, RouteInputs, end_spec
-from longhaul.ngspice import CancelToken, raise_if_cancelled, run_with_retry
+from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.tech import Tech
 
 # The GUI and any later consumer read at most this many waveform samples.
@@ -367,10 +372,10 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
 
     def run(edge: str):
         def make_deck(tstop_s):
-            return build_deck(tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire,
-                              n_stages, edge, tstop_s, end=resolved_end,
-                              netlists=netlists)
-        return run_with_retry(make_deck, staging, cancel)
+            return tech.transient_backend.build_deck(
+                tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+                tstop_s, end=resolved_end, netlists=netlists)
+        return tech.transient_backend.run_with_retry(make_deck, staging, cancel)
 
     outcomes, errors = {}, {}
     try:

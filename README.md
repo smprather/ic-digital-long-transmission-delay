@@ -824,15 +824,27 @@ with a probe or a solve.
 ## Tests
 
 ```sh
-uv run pytest -m "not slow"   # fast; needs no ngspice or Magic
-uv run pytest                 # includes slow tests (ngspice, Magic, the PDK)
+uv run pytest -m "not slow"   # needs no ngspice, Magic or cargo
+uv run pytest                 # includes slow tests (ngspice, Magic, cargo)
 ```
 
 `tests/test_packaging.py` checks that importing the CLI pulls in no Qt or
 plotting module and that those packages stay optional. The separate
 clean-install check is `scripts/smoke_install.sh`, described under
-[Quick start](#quick-start). Tests that need ngspice, Magic, the PDK or cargo
-carry the `slow` marker, so `-m "not slow"` exercises the fast paths.
+[Quick start](#quick-start). Tests that need a simulator, Magic, cargo or real
+PDK cell netlists carry the `slow` marker, so `-m "not slow"` exercises the
+fast paths.
+
+Most fast tests still read the IHP PDK's Liberty, LEF and netlist files. The
+optimizer's metric and wave-scheduling tests do not: they use synthetic routes
+and technology stand-ins, so this command also runs on a machine without the
+PDK:
+
+```sh
+uv run pytest -m "not slow" tests/test_optimize_metrics.py tests/test_optimize_wave.py
+```
+
+The slow optimizer tests build real decks from PDK cell netlists.
 
 The slow convergence tests check that results do not change by more than 0.5%
 when the π-segment length or the transient time step is refined, at a long

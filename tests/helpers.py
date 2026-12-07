@@ -5,9 +5,13 @@ from dataclasses import replace
 from pathlib import Path
 
 from conftest import CONFIG
+
+from longhaul.catalog import Catalog
 from longhaul.config import Config, load_config
-from longhaul.magic_cap import CapPerUm
-from longhaul.model import default_route
+from longhaul.magic_cap import CapGeometry, CapPerUm
+from longhaul.model import RouteInputs, default_route, wire_from_backend
+from longhaul.transient import NgspiceTransientBackend
+from longhaul.wire_rc import MagicWireRCBackend
 
 
 def config_with(tmp_path: Path, search_paths=None, source_regex=None) -> Config:
@@ -112,9 +116,95 @@ def fake_cap(geometry) -> CapPerUm:
     return CapPerUm(500.0, 40.0, 0.0, 0.0)
 
 
+class FakeWireRCBackend(MagicWireRCBackend):
+    """The production Magic backend with a fixed extraction, for tool-free tests."""
+
+    requires_tools = False
+
+    def __init__(self, cap_fn=fake_cap):
+        super().__init__(Path("/nonexistent/magicrc"), "style", "magic-test",
+                         Path("/nonexistent/cache"))
+        self.cap_fn = cap_fn
+
+    @property
+    def identity(self) -> str:
+        return getattr(self, "identity_value", "magic:test")
+
+    def _cap_per_um(self, cfg, layer, width_um, spacing_um, ground_plane, over_plane,
+                    cancel=None):
+        return self.cap_fn(CapGeometry(layer, width_um, spacing_um, ground_plane,
+                                       over_plane, cfg.rc_corner))
+
+
+class FixedTransientBackend(NgspiceTransientBackend):
+    """The real ngspice deck/run path with a fixed identity and no tool requirement."""
+
+    requires_tools = False
+
+    def __init__(self):
+        super().__init__("ngspice-test")
+
+    @property
+    def identity(self) -> str:
+        return getattr(self, "identity_value", "ngspice:test")
+
+
+def patch_runner(monkeypatch, tech, runner):
+    """Run a probe's decks through `runner` instead of the backend's own runner."""
+    monkeypatch.setattr(tech.transient_backend, "run_with_retry", runner)
+
+
 def route(pdk, **changes):
     """The default route with fields replaced."""
     return replace(default_route(pdk.cfg, pdk.catalog, pdk.stack), **changes)
+
+
+def synthetic_route(**changes):
+    """A complete route with no config or PDK behind it.
+
+    Unit tests of scoring and scheduling only need the route's fields; a route
+    built from the reference config would make them depend on the IHP PDK.
+    """
+    base = RouteInputs(
+        vth="std", family="buf", drive=1, length_um=1000.0,
+        layer="Metal3", ground_plane="Metal2", over_layer="Metal4",
+        width_factor=1.0, spacing_factor=1.0, cap_multiplier=1.0,
+        via_cuts=1, supply_pin_ohms=0.0, end_load=False)
+    return replace(base, **changes)
+
+
+class _SyntheticStack:
+    """The layer order validate_route() checks, without a tech LEF."""
+
+    _names = ("Metal1", "Metal2", "Metal3", "Metal4")
+
+    def names(self):
+        return self._names
+
+    def index(self, name):
+        return self._names.index(name)
+
+
+def synthetic_tech(workers=2):
+    """The smallest technology stand-in that can validate a synthetic route.
+
+    A wave driven by an injected solver never builds a deck or reads a file, so
+    it needs only the catalog entry, the layer order and the bounds that
+    validate_route() checks. This keeps optimizer scheduling tests PDK-free.
+    """
+    from types import SimpleNamespace
+
+    cfg = SimpleNamespace(
+        end_load_family="buf", end_load_drive=1,
+        width_factor=SimpleNamespace(min=0.1),
+        spacing_factor=SimpleNamespace(min=0.1),
+        cap_multiplier=SimpleNamespace(min=0.1),
+        supply_pin_ohms=SimpleNamespace(min=0.0),
+        via_cut_choices=(1, 2))
+    cell = SimpleNamespace(name="synthetic_buf_1", inverting=False)
+    return SimpleNamespace(
+        cfg=cfg, catalog=Catalog({("std", "buf", 1): cell}),
+        stack=_SyntheticStack(), workers=workers)
 
 
 _SHIPPED_BINARY = 'binary = "../vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"'
@@ -205,40 +295,24 @@ def config_with_reduce(tmp_path: Path, algorithm: str) -> Path:
 def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
     """A Tech stand-in built from the PDK fixture, with a fake wire extraction.
 
-    `wire` reads the namespace's `cfg` at call time, so replacing `tech.cfg` reaches the
-    wire model too.
+    `wire` goes through the same `wire_from_backend` path as `Tech.wire`, so a
+    test exercises the production backend seam rather than a parallel model.
     """
     from types import SimpleNamespace
-    from longhaul.wire_rc import AnalyticalWireRCBackend
 
-    from longhaul.model import wire_model
-    from longhaul.transient import _ngspice_build_deck, _ngspice_run_deck
-
-    # Simple backends for testing
-    wire_rc_backend = AnalyticalWireRCBackend()
-    
-    class NgspiceBackend:
-        name = "ngspice"
-        @property
-        def identity(self):
-            return "ngspice:test"
-        def build_deck(self, *args, **kwargs):
-            return _ngspice_build_deck(*args, **kwargs)
-        def run_deck(self, *args, **kwargs):
-            return _ngspice_run_deck(*args, **kwargs)
-        def parse_output(self, *args, **kwargs):
-            from longhaul.transient import _ngspice_parse_output
-            return _ngspice_parse_output(*args, **kwargs)
+    wire_rc_backend = FakeWireRCBackend(cap_fn)
+    transient_backend = FixedTransientBackend()
 
     tech = SimpleNamespace(
         cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog, stack=pdk.stack,
         rules=pdk.rules, file_hashes={}, ngspice_id="ngspice-test", magic_id="magic-test",
         cache_dir=cache_dir, workers=2,
         wire_rc_backend=wire_rc_backend,
-        transient_backend=NgspiceBackend())
+        transient_backend=transient_backend)
+
     def wire(route, end_cell=None, cancel=None):
-        return wire_model(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules, route,
-                          cap_fn, end_cell=end_cell)
+        return wire_from_backend(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules,
+                                 wire_rc_backend, route, end_cell=end_cell, cancel=cancel)
 
     tech.wire = wire
     # Stands in for the extraction, which needs Magic: every cell maps to the first

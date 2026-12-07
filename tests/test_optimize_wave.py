@@ -4,7 +4,13 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from helpers import canned_result, fake_tech
+from helpers import (
+    canned_result,
+    fake_tech,
+    patch_runner,
+    synthetic_route,
+    synthetic_tech,
+)
 from helpers import route as make_route
 
 from longhaul import probe
@@ -30,11 +36,10 @@ def a_fake_solve(state, delay=0.02):
     return fake
 
 
-@pytest.mark.slow
-def test_a_wave_runs_every_candidate_and_bounds_concurrency(pdk, tmp_path):
-    tech = fake_tech(pdk, tmp_path)
+def test_a_wave_runs_every_candidate_and_bounds_concurrency():
+    tech = synthetic_tech()
     state = {"now": 0, "max": 0}
-    routes = [replace(make_route(pdk), length_um=100.0 * (i + 1)) for i in range(6)]
+    routes = [replace(synthetic_route(), length_um=100.0 * (i + 1)) for i in range(6)]
     with Schedule(tech, jobs=2) as schedule:
         wave = run_wave(schedule, [(r, 0.5) for r in routes],
                         solve_fn=a_fake_solve(state))
@@ -43,35 +48,32 @@ def test_a_wave_runs_every_candidate_and_bounds_concurrency(pdk, tmp_path):
     assert (wave.simulated, wave.cached) == (6, 0)
 
 
-@pytest.mark.slow
-def test_a_cached_candidate_costs_no_budget(pdk, tmp_path):
-    tech = fake_tech(pdk, tmp_path)
+def test_a_cached_candidate_costs_no_budget():
+    tech = synthetic_tech()
 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         return replace(canned_result(route, limit), simulated=0, cached=3)
 
-    routes = [replace(make_route(pdk), length_um=100.0 * (i + 1)) for i in range(4)]
+    routes = [replace(synthetic_route(), length_um=100.0 * (i + 1)) for i in range(4)]
     with Schedule(tech, jobs=2) as schedule:
         wave = run_wave(schedule, [(r, 0.5) for r in routes], solve_fn=fake)
     assert (wave.simulated, wave.cached) == (0, 12)
 
 
-@pytest.mark.slow
-def test_a_failed_candidate_is_a_row_not_an_error(pdk, tmp_path):
-    tech = fake_tech(pdk, tmp_path)
+def test_a_failed_candidate_is_a_row_not_an_error():
+    tech = synthetic_tech()
 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         return canned_result(route, limit, status="failed")
 
     with Schedule(tech, jobs=1) as schedule:
-        wave = run_wave(schedule, [(make_route(pdk), 0.5)], solve_fn=fake)
+        wave = run_wave(schedule, [(synthetic_route(), 0.5)], solve_fn=fake)
     assert wave.rows[0].status == "failed" and wave.rows[0].reason == "boom"
 
 
-@pytest.mark.slow
-def test_a_route_rejected_before_the_solve_is_skipped(pdk, tmp_path):
-    tech = fake_tech(pdk, tmp_path)
-    bad = replace(make_route(pdk), layer="Metal2", ground_plane="Metal4")
+def test_a_route_rejected_before_the_solve_is_skipped():
+    tech = synthetic_tech()
+    bad = replace(synthetic_route(), layer="Metal2", ground_plane="Metal4")
     with Schedule(tech, jobs=1) as schedule:
         wave = run_wave(schedule, [(bad, 0.5)],
                         solve_fn=lambda *a, **k: pytest.fail("should not solve"))
@@ -79,13 +81,12 @@ def test_a_route_rejected_before_the_solve_is_skipped(pdk, tmp_path):
     assert "ground_plane" in wave.rows[0].reason
 
 
-@pytest.mark.slow
-def test_cancel_before_the_wave_runs_nothing(pdk, tmp_path):
-    tech = fake_tech(pdk, tmp_path)
+def test_cancel_before_the_wave_runs_nothing():
+    tech = synthetic_tech()
     token = CancelToken()
     token.cancel()
     with Schedule(tech, jobs=2) as schedule:
-        wave = run_wave(schedule, [(make_route(pdk), 0.5)], cancel=token,
+        wave = run_wave(schedule, [(synthetic_route(), 0.5)], cancel=token,
                         solve_fn=lambda *a, **k: pytest.fail("should not solve"))
     assert wave.rows == []
 
@@ -160,7 +161,7 @@ def four_routes(pdk):
 def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jobs):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
-    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock, fail=True))
+    patch_runner(monkeypatch, tech, counting_runner(calls, lock, fail=True))
     with Schedule(tech, jobs=jobs) as schedule:
         wave = run_wave(schedule, [(r, 0.5) for r in four_routes(pdk)], budget=1)
     # One probe: a rise and a fall deck, and the three other candidates never launched.
@@ -174,7 +175,7 @@ def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jo
 def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, jobs):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
-    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger()
     with Schedule(tech, jobs=jobs) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
@@ -188,7 +189,7 @@ def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, job
 def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
-    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     routes = four_routes(pdk)
     warm = routes[-1]
     simulate(tech, warm, 1)  # published before the run starts
@@ -208,7 +209,7 @@ def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypat
 def test_a_partial_wave_keeps_the_candidate_that_completed(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
-    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger(cap=1)
     with Schedule(tech, jobs=4) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)

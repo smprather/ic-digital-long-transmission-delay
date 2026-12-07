@@ -13,7 +13,11 @@ from longhaul.cache import run_settings
 from longhaul.catalog import Catalog
 from longhaul.config import Config
 from longhaul.errors import (
-    Cancelled, ConfigError, PlanError, RouteError, SimulationFailed,
+    Cancelled,
+    ConfigError,
+    PlanError,
+    RouteError,
+    SimulationFailed,
 )
 from longhaul.liberty import Thresholds
 from longhaul.model import (
@@ -155,7 +159,8 @@ def _check_fixed_number(cfg: Config, param: str, value: float) -> None:
             raise PlanError(f"{key}: {value} lies outside [{low}, {high}]")
 
 
-def _full_list(param: str, cfg: Config, catalog: Catalog, stack: LayerStack) -> tuple:
+def _full_list(param: str, cfg: Config, catalog: Catalog, stack: LayerStack,
+               supports_planes: bool = True) -> tuple:
     vths = catalog.vths()
     if param == "vth":
         return tuple(vths)
@@ -166,9 +171,9 @@ def _full_list(param: str, cfg: Config, catalog: Catalog, stack: LayerStack) -> 
     if param == "layer":
         return stack.names()
     if param == "ground_plane":
-        return ("FOX", *stack.names())
+        return ("FOX", *stack.names()) if supports_planes else ("FOX",)
     if param == "over_layer":
-        return (*stack.names(), "none")
+        return (*stack.names(), "none") if supports_planes else ("none",)
     if param == "via_cuts":
         return tuple(cfg.via_cut_choices)
     return (False, True)  # end_load
@@ -178,9 +183,12 @@ def _dedupe(values) -> list:
     return list(dict.fromkeys(values))
 
 
-def full_values(param: str, cfg: Config, catalog: Catalog, stack: LayerStack) -> tuple:
+def full_values(param: str, cfg: Config, catalog: Catalog, stack: LayerStack,
+                wire_rc_backend=None) -> tuple:
     """Every value a categorical parameter may take, in the order the plan uses."""
-    return _full_list(param, cfg, catalog, stack)
+    supports = (wire_rc_backend is None
+                or wire_rc_backend.supports_over_under_planes())
+    return _full_list(param, cfg, catalog, stack, supports)
 
 
 def _index_range(cfg: Config, axis: Axis, key: str) -> tuple[int, int]:
@@ -202,22 +210,24 @@ def _index_range(cfg: Config, axis: Axis, key: str) -> tuple[int, int]:
     return i0, i1
 
 
-def _explicit(cfg: Config, catalog: Catalog, stack: LayerStack, axis: Axis, key: str) -> list:
+def _explicit(cfg: Config, catalog: Catalog, stack: LayerStack, axis: Axis, key: str,
+              supports_planes: bool = True) -> list:
     """The listed values of an axis, checked, snapped and de-duplicated."""
     if axis.param in NUMERIC:
         return sorted({_snap(cfg, axis.param, v, f"{key}.values") for v in axis.values})
-    full = _full_list(axis.param, cfg, catalog, stack)
+    full = _full_list(axis.param, cfg, catalog, stack, supports_planes)
     for v in axis.values:
         if v not in full:
             raise PlanError(f"{key}.values: {v!r} is not one of {', '.join(map(str, full))}")
     return _dedupe(axis.values)
 
 
-def _group_values(cfg, catalog, stack, axis: Axis, key: str) -> list:
+def _group_values(cfg, catalog, stack, axis: Axis, key: str,
+                  supports_planes: bool = True) -> list:
     if axis.values is not None:
-        return _explicit(cfg, catalog, stack, axis, key)
+        return _explicit(cfg, catalog, stack, axis, key, supports_planes)
     if axis.param not in NUMERIC:
-        return list(_full_list(axis.param, cfg, catalog, stack))
+        return list(_full_list(axis.param, cfg, catalog, stack, supports_planes))
     i0, i1 = _index_range(cfg, axis, key)
     anchor, step, _, _ = _grid(cfg, axis.param)
     return [grid.value_at(anchor, step, k)
@@ -253,14 +263,18 @@ def _over(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | N
     return None, f"over_layer: {rule!r} must be none or a layer above {layer}"
 
 
-def layer_rules(spec: SweepSpec, layer: str, stack: LayerStack) -> LayerRules:
+def layer_rules(spec: SweepSpec, layer: str, stack: LayerStack,
+                supports_planes: bool = True) -> LayerRules:
     """How both rules resolve for one layer, whether or not they can apply."""
+    if not supports_planes:
+        return LayerRules(layer, spec.plane, "FOX", None, spec.over, "none", None)
     plane, plane_reason = _plane(spec.plane, layer, stack)
     over, over_reason = _over(spec.over, layer, stack)
     return LayerRules(layer, spec.plane, plane, plane_reason, spec.over, over, over_reason)
 
 
-def _check_rules(spec: SweepSpec, stack: LayerStack) -> None:
+def _check_rules(spec: SweepSpec, stack: LayerStack,
+                 supports_planes: bool = True) -> None:
     names = stack.names()
     if spec.plane not in (*PLANE_RULES, *names):
         raise PlanError(f"sweep.plane: {spec.plane!r} is not "
@@ -268,6 +282,13 @@ def _check_rules(spec: SweepSpec, stack: LayerStack) -> None:
     if spec.over not in (*OVER_RULES, *names):
         raise PlanError(f"sweep.over: {spec.over!r} is not "
                         f"{', '.join(OVER_RULES)} or a layer name")
+    if not supports_planes:
+        if spec.plane not in ("fox", "FOX"):
+            raise PlanError("sweep.plane: the backend models no ground plane; "
+                            "use plane = \"fox\"")
+        if spec.over != "none":
+            raise PlanError("sweep.over: the backend models no over layer; "
+                            "use over = \"none\"")
 
 
 def fixed_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> dict:
@@ -277,7 +298,21 @@ def fixed_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> dict:
 
 
 def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack,
-               th: Thresholds) -> SweepPlan:
+               th: Thresholds, wire_rc_backend=None) -> SweepPlan:
+    supports_planes = (wire_rc_backend is None
+                       or wire_rc_backend.supports_over_under_planes())
+    if not supports_planes:
+        if spec.plane not in (*PLANE_RULES, "fox", "FOX"):
+            raise PlanError(f"sweep.plane: the {wire_rc_backend.name} backend models "
+                            f"no ground plane; use plane = \"fox\"")
+        if spec.over not in (*OVER_RULES, "none"):
+            raise PlanError(f"sweep.over: the {wire_rc_backend.name} backend models "
+                            f"no over layer; use over = \"none\"")
+        for key, allowed in (("ground_plane", ("FOX",)), ("over_layer", ("none",))):
+            if key in spec.fixed and spec.fixed[key] not in allowed:
+                raise PlanError(f"fixed.{key}: the {wire_rc_backend.name} backend "
+                                f"models no {key.split('_')[0]} plane; use {allowed[0]}")
+        spec = replace(spec, plane="fox", over="none")
     x_axis = spec.x
     xp = x_axis.param
     axes = [(a, f"sweep.group_by[{i}]") for i, a in enumerate(spec.group_by)]
@@ -294,14 +329,15 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                 raise PlanError(f"sweep.{'x' if xp == p else 'group_by'}: {p} cannot be "
                                 "swept together with layer; its value follows the layer "
                                 "(see sweep.plane and sweep.over)")
-        _check_rules(spec, stack)
+        _check_rules(spec, stack, supports_planes)
         for key, rule, kinds in (("ground_plane", "sweep.plane", ", ".join(PLANE_RULES)),
                                  ("over_layer", "sweep.over", ", ".join(OVER_RULES))):
             if key in spec.fixed:
                 raise PlanError(f"fixed.{key} cannot be used while layer varies: "
                                 f"set {rule} ({kinds}) instead")
 
-    group_vals = [(a.param, _group_values(cfg, catalog, stack, a, key)) for a, key in axes]
+    group_vals = [(a.param, _group_values(cfg, catalog, stack, a, key, supports_planes))
+                  for a, key in axes]
     curves_budget = math.prod(len(v) for p, v in group_vals if p != "max_tran_ns")
     max_points = spec.max_points
     n_plotted = math.prod(len(v) for _, v in group_vals)
@@ -311,9 +347,9 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
 
     # the x values
     if x_axis.values is not None:
-        x_values = _explicit(cfg, catalog, stack, x_axis, "sweep.x")
+        x_values = _explicit(cfg, catalog, stack, x_axis, "sweep.x", supports_planes)
     elif xp not in NUMERIC:
-        x_values = list(_full_list(xp, cfg, catalog, stack))
+        x_values = list(_full_list(xp, cfg, catalog, stack, supports_planes))
     else:
         i0, i1 = _index_range(cfg, x_axis, "sweep.x")
         anchor, step, _, _ = _grid(cfg, xp)
@@ -337,6 +373,8 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
 
     # Fixed inputs keep their precision. Only axes are sampled on the grid.
     fixed = fixed_defaults(cfg, catalog, stack) | spec.fixed
+    if not supports_planes:
+        fixed["ground_plane"], fixed["over_layer"] = "FOX", "none"
     for param in NUMERIC:
         if param not in swept:
             _check_fixed_number(cfg, param, fixed[param])
@@ -355,7 +393,7 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
     if "layer" in swept:
         swept_layers = list(x_values if xp == "layer"
                             else next(v for p, v in group_vals if p == "layer"))
-    rules = {layer: layer_rules(spec, layer, stack)
+    rules = {layer: layer_rules(spec, layer, stack, supports_planes)
              for layer in dict.fromkeys(swept_layers) if layer in stack.names()}
 
     skipped: list[str] = []
@@ -402,7 +440,8 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                 skip(prefix_curve, shown_x, "no such cell")
                 continue
             try:
-                validate_route(cfg, catalog, stack, route)
+                validate_route(cfg, catalog, stack, route,
+                               wire_rc_backend=wire_rc_backend)
             except RouteError as exc:
                 skip(prefix_curve, shown_x, str(exc))
                 continue
