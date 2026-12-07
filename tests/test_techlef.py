@@ -4,9 +4,8 @@ import pytest
 
 from longhaul.techlef import read_tech_lef
 
-TECH_LEF = Path(
-    "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lef/sg13cmos5l_tech.lef"
-).expanduser()
+TECH_LEF = (Path(__file__).parents[1] / "src/longhaul/demo/ihp-sg13cmos5l/lef" /
+            "sg13cmos5l_tech.lef")
 STACK = read_tech_lef(TECH_LEF)
 
 

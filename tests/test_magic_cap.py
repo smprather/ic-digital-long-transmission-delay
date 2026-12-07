@@ -102,7 +102,7 @@ def test_a_cancelled_extraction_starts_no_magic(tmp_path, monkeypatch):
     from longhaul.errors import Cancelled
     from longhaul.ngspice import CancelToken
 
-    monkeypatch.setattr(magic_cap.subprocess, "Popen",
+    monkeypatch.setattr("longhaul.ngspice.subprocess.Popen",
                         lambda *a, **k: pytest.fail("Magic ran a cancelled extraction"))
     token = CancelToken()
     token.cancel()

@@ -8,6 +8,7 @@ import mplcursors
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
+from matplotlib.patches import Rectangle
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
@@ -356,6 +357,9 @@ class OptimizeTab(QWidget):
         self._leave_cid = None  # the canvas-leave handler, connected once
         self._zoom = None  # the user's wheel zoom, ((x0, x1), (y0, y1)); None fits
         self._fit_limits = None  # the zero-based view of every point, last drawn
+        self._pan = None  # (x, y, xlim, ylim) while the middle button is held
+        self._zoom_box = None  # the (x, y) pixel anchor of a right-button drag
+        self._box_patch = None  # the rubber band that drag draws
         self._artists: dict[object, list[ScoredCandidate]] = {}  # artist -> its candidates
         self._worker: OptimizeWorker | None = None
         self._refs: dict[str, float] = {}
@@ -561,9 +565,16 @@ class OptimizeTab(QWidget):
         self.canvas.setMinimumHeight(PLOT_HEIGHT)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding,
                                   QSizePolicy.Policy.Expanding)
-        self.canvas.setToolTip("Scroll to zoom about the pointer; double-click to fit")
-        self.canvas.mpl_connect("scroll_event", self._on_scroll)
-        self.canvas.mpl_connect("button_press_event", self._on_plot_press)
+        self.canvas.setToolTip("Scroll to zoom; middle-drag to pan; right-drag for a "
+                               "zoom box; f or double-click to fit")
+        self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        for signal, handler in (
+                ("scroll_event", self._on_scroll),
+                ("button_press_event", self._on_plot_press),
+                ("motion_notify_event", self._on_plot_motion),
+                ("button_release_event", self._on_plot_release),
+                ("key_press_event", self._on_plot_key)):
+            self.canvas.mpl_connect(signal, handler)
         result_actions = QHBoxLayout()
         result_actions.addWidget(QLabel("Show:"))
         result_actions.addWidget(self.filter_combo)
@@ -1110,6 +1121,7 @@ class OptimizeTab(QWidget):
     def _draw(self, views: list[ScoredCandidate]) -> None:
         self.figure.clear()
         self.selection_mark = None
+        self._box_patch = None  # the rubber band died with the axes
         if self._cursors is not None:
             self._cursors.remove()  # disconnect the old artists' hover callbacks
         self._cursors = None
@@ -1187,23 +1199,87 @@ class OptimizeTab(QWidget):
             factor = ZOOM_STEP
         else:
             return
-        ax = event.inaxes
-        x0, x1 = ax.get_xlim()
-        y0, y1 = ax.get_ylim()
+        x0, x1 = event.inaxes.get_xlim()
+        y0, y1 = event.inaxes.get_ylim()
         fx = (event.xdata - x0) / (x1 - x0)
         fy = (event.ydata - y0) / (y1 - y0)
         width, height = (x1 - x0) * factor, (y1 - y0) * factor
-        (floor_x, _), (floor_y, _) = self._fit_limits or ((0.0, 0.0), (0.0, 0.0))
-        self._zoom = (
-            (max(floor_x, event.xdata - fx * width), event.xdata + (1 - fx) * width),
-            (max(floor_y, event.ydata - fy * height), event.ydata + (1 - fy) * height))
-        self._show_view(ax)
-        self.canvas.draw_idle()
+        self._set_zoom((event.xdata - fx * width, event.xdata + (1 - fx) * width),
+                       (event.ydata - fy * height, event.ydata + (1 - fy) * height))
 
     def _on_plot_press(self, event) -> None:
-        """Double-click the plot to fit every point again."""
-        if event.dblclick and event.inaxes is not None:
+        """Middle-drag pans, right-drag draws a zoom box, double-click fits."""
+        if event.inaxes is None or event.xdata is None or event.ydata is None:
+            return
+        if event.button == 2:
+            self._pan = (event.xdata, event.ydata,
+                         event.inaxes.get_xlim(), event.inaxes.get_ylim())
+            self.canvas.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif event.button == 3:
+            self._zoom_box = (event.x, event.y)
+            self.canvas.setCursor(Qt.CursorShape.CrossCursor)
+        elif event.dblclick:
             self.fit_view()
+
+    def _on_plot_motion(self, event) -> None:
+        """Drag what a press started: pan the view, or stretch the zoom box."""
+        if not self.figure.axes:
+            return
+        ax = self.figure.axes[0]
+        if self._pan is not None:
+            if event.xdata is None or event.ydata is None:
+                return
+            x, y, (x0, x1), (y0, y1) = self._pan
+            self._set_zoom((x0 - (event.xdata - x), x1 - (event.xdata - x)),
+                           (y0 - (event.ydata - y), y1 - (event.ydata - y)))
+        elif self._zoom_box is not None and event.x is not None and event.y is not None:
+            from_axes = ax.transAxes.inverted()
+            start = from_axes.transform(self._zoom_box)
+            now = from_axes.transform((event.x, event.y))
+            bounds = (min(start[0], now[0]), min(start[1], now[1]),
+                      abs(now[0] - start[0]), abs(now[1] - start[1]))
+            if self._box_patch is None:
+                self._box_patch = Rectangle(
+                    bounds[:2], bounds[2], bounds[3], transform=ax.transAxes, fill=False,
+                    edgecolor=qt_style(self.palette()).accent, linewidth=1.0)
+                ax.add_patch(self._box_patch)
+            else:
+                self._box_patch.set_bounds(*bounds)
+            self.canvas.draw_idle()
+
+    def _on_plot_release(self, event) -> None:
+        """End a pan, or apply the box a right-drag drew."""
+        self.canvas.unsetCursor()
+        self._pan = None
+        if self._zoom_box is None:
+            return
+        start, self._zoom_box = self._zoom_box, None
+        if self._box_patch is not None:
+            self._box_patch.remove()
+            self._box_patch = None
+        if event.x is None or event.y is None or event.inaxes is None:
+            self.canvas.draw_idle()
+            return
+        to_data = event.inaxes.transData.inverted()
+        x0, y0 = to_data.transform(start)
+        x1, y1 = to_data.transform((event.x, event.y))
+        if x0 != x1 and y0 != y1:
+            self._set_zoom((x0, x1), (y0, y1))
+        else:
+            self.canvas.draw_idle()
+
+    def _on_plot_key(self, event) -> None:
+        """`f` returns to the fitted view, like double-clicking."""
+        if event.key in ("f", "F"):
+            self.fit_view()
+
+    def _set_zoom(self, xs, ys) -> None:
+        """Remember and show a view, never starting below the fitted floor."""
+        (floor_x, _), (floor_y, _) = self._fit_limits or ((0.0, 0.0), (0.0, 0.0))
+        self._zoom = (_clamped(xs, floor_x), _clamped(ys, floor_y))
+        if self.figure.axes:
+            self._show_view(self.figure.axes[0])
+        self.canvas.draw_idle()
 
     def fit_view(self) -> None:
         """Drop any zoom and show every point again."""
@@ -1403,6 +1479,15 @@ def dot_area_pt2(area_um2: float, largest_um2: float) -> float:
     if largest_um2 <= 0:
         return DOT_MIN_PT2
     return max(DOT_MIN_PT2, DOT_MAX_PT2 * area_um2 / largest_um2)
+
+
+def _clamped(limits: tuple[float, float], floor: float) -> tuple[float, float]:
+    """`limits` in order, never starting below `floor`: a view pushed past it
+    keeps its width."""
+    low, high = sorted(limits)
+    if high <= floor:
+        return floor, floor + (high - low)
+    return max(low, floor), high
 
 
 def _shown(value: float | None, metric: str) -> str:

@@ -7,16 +7,17 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from helpers import fake_tech as make_fake_tech
+from helpers import route
 
 import longhaul
-from helpers import fake_tech as make_fake_tech, route
 from longhaul import deck
 from longhaul.cache import (
     append_jsonl,
+    default_cache_dir,
     file_closure,
     input_file_hashes,
     probe_key,
-    default_cache_dir,
     publish_atomic,
     remove_stale_staging,
     run_settings,
@@ -25,7 +26,7 @@ from longhaul.errors import ConfigError
 from longhaul.magic_cap import CapPerUm
 from longhaul.model import wire_model
 
-MODELS = Path("~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.tech/ngspice/models").expanduser()
+MODELS = Path(__file__).parents[1] / "src/longhaul/demo/ihp-sg13cmos5l/ngspice/models"
 
 
 def hashes_of(paths):

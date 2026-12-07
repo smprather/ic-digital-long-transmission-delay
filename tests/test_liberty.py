@@ -1,8 +1,8 @@
 import liberty_tools
 import pytest
-
 from conftest import CONFIG
 from helpers import config_with, config_with_source_regex, write_synthetic_lib
+
 from longhaul.config import load_config
 from longhaul.errors import ConfigError
 from longhaul.liberty import LoadedLibrary, Pvt, library_units, load_libraries
@@ -25,7 +25,13 @@ def test_reference_config_finds_one_ss_library():
 
 
 def test_mixed_voltage_rejected_naming_both(tmp_path):
-    cfg = config_with_source_regex(tmp_path, r"_slow_.*\.lib$")
+    from helpers import config_with, write_synthetic_lib
+
+    libs = tmp_path / "libs"
+    libs.mkdir()
+    write_synthetic_lib(libs, "cell_slow_1p08V_125C")
+    write_synthetic_lib(libs, "cell_slow_1p35V_125C", nom_voltage=1.35)
+    cfg = config_with(tmp_path, search_paths=[libs], source_regex=r"_slow_.*\.lib$")
     with pytest.raises(ConfigError) as e:
         load_libraries(cfg)
     assert "slow_1p08V_125C" in str(e.value) and "slow_1p35V_125C" in str(e.value)

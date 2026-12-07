@@ -8,8 +8,6 @@ cache key, so a new build invalidates cached reductions on its own.
 import hashlib
 import json
 import os
-import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,6 +105,10 @@ def reduced_cell_netlist(cfg, cache_dir: Path, src: Path,
     algorithm = cfg.reduce_algorithm
     if algorithm == "none":
         return Path(src)
+    if cfg.reduce_binary is None:
+        raise ConfigError(
+            "reduction needs a reducer binary: set spice.lpe.reduce.binary or "
+            "$LONGHAUL_REDUCER, or algorithm = \"none\"")
     binary = Path(cfg.reduce_binary)
     identity = reducer_id(binary) if binary.is_file() else "missing"
     settings = ReduceSettings(algorithm, cfg.reduce_tau, cfg.reduce_max_fill,

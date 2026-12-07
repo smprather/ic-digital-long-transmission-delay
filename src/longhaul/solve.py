@@ -11,7 +11,11 @@ from longhaul.cache import append_jsonl, run_settings
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.logging_setup import logger
 from longhaul.model import (
-    RouteFacts, RouteInputs, end_spec, route_facts, validate_route,
+    RouteFacts,
+    RouteInputs,
+    end_spec,
+    route_facts,
+    validate_route,
 )
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.probe import BudgetExhausted, ProbeLedger, ProbeResult, simulate

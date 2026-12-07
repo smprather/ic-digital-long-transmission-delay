@@ -5,7 +5,7 @@ import time
 from dataclasses import replace
 
 import pytest
-from conftest import CONFIG
+from conftest import REFERENCE_CONFIG
 from helpers import canned_result, fake_tech, keep_alive
 from PyQt6.QtCore import QPoint, Qt, QTimer
 from test_gui import make_fake
@@ -17,7 +17,7 @@ from longhaul.optimize import CandidateRow, OptimizeResult
 from longhaul.optimize import apply as apply_knob
 from longhaul.optimize_spec import KnobRange
 
-SHIPPED_PROBLEM = CONFIG.parent / "delay-example.optimize.toml"
+SHIPPED_PROBLEM = REFERENCE_CONFIG.parent / "delay-example.optimize.toml"
 
 
 @pytest.fixture
@@ -277,6 +277,55 @@ def test_the_scatter_zooms_about_the_pointer_and_fits_back(qtbot, pdk, tmp_path)
                    button=1, dblclick=True))
     assert ax.get_xlim() == pytest.approx(fitted[0])
     assert ax.get_ylim() == pytest.approx(fitted[1])
+
+
+def test_the_scatter_pans_with_the_middle_button_and_f_fits(qtbot, pdk, tmp_path):
+    from matplotlib.backend_bases import KeyEvent, MouseEvent
+
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    tab.canvas.draw()
+    ax = tab.figure.axes[0]
+    fitted = (ax.get_xlim(), ax.get_ylim())
+    box = ax.get_window_extent()
+    start = (box.x0 + box.width * 0.5, box.y0 + box.height * 0.5)
+    end = (start[0] + 40, start[1] + 20)
+    for name, point in (("button_press_event", start),
+                        ("motion_notify_event", end),
+                        ("button_release_event", end)):
+        tab.canvas.callbacks.process(
+            name, MouseEvent(name, tab.canvas, *point, button=2))
+    # Dragging right and up moves the view left and down, floored at zero.
+    assert ax.get_xlim()[0] == 0 and ax.get_xlim()[1] < fitted[0][1]
+    assert ax.get_ylim()[0] == 0 and ax.get_ylim()[1] < fitted[1][1]
+    tab.canvas.callbacks.process(
+        "key_press_event", KeyEvent("key_press_event", tab.canvas, "f"))
+    assert ax.get_xlim() == pytest.approx(fitted[0])
+    assert ax.get_ylim() == pytest.approx(fitted[1])
+
+
+def test_a_right_drag_draws_a_zoom_box(qtbot, pdk, tmp_path):
+    from matplotlib.backend_bases import MouseEvent
+
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    tab.canvas.draw()
+    ax = tab.figure.axes[0]
+    fitted = (ax.get_xlim(), ax.get_ylim())
+    box = ax.get_window_extent()
+    start = (box.x0 + box.width * 0.2, box.y0 + box.height * 0.2)
+    end = (box.x0 + box.width * 0.8, box.y0 + box.height * 0.7)
+    tab.canvas.callbacks.process(
+        "button_press_event", MouseEvent("button_press_event", tab.canvas, *start, button=3))
+    tab.canvas.callbacks.process(
+        "motion_notify_event", MouseEvent("motion_notify_event", tab.canvas, *end))
+    assert tab._box_patch is not None
+    tab.canvas.callbacks.process(
+        "button_release_event", MouseEvent("button_release_event", tab.canvas, *end, button=3))
+    assert tab._box_patch is None
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    assert (x1 - x0) == pytest.approx(0.6 * (fitted[0][1] - fitted[0][0]), rel=0.05)
+    assert (y1 - y0) == pytest.approx(0.5 * (fitted[1][1] - fitted[1][0]), rel=0.05)
+    assert x0 >= 0 and y0 >= 0
 
 
 def test_hover_text_goes_away_when_the_mouse_leaves_the_dot(qtbot, pdk, tmp_path):

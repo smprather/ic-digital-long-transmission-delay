@@ -1,0 +1,27 @@
+* NGSPICE file created from sg13cmos5l_inv_1.ext - technology: ihp-sg13cmos5l
+
+.subckt sg13cmos5l_inv_1 Y A VDD VSS
+X0 Y.t1 A.t0 VSS.t1 VSS.t0 sg13_lv_nmos ad=0.2516p pd=2.16u as=0.2516p ps=2.16u w=0.74u l=0.13u
+X1 Y.t0 A.t0 VDD.t1 VDD.t0 sg13_lv_pmos ad=0.3808p pd=2.92u as=0.3808p ps=2.92u w=1.12u l=0.13u
+C0 VDD A 0.11742f
+C1 VDD Y 0.20755f
+C2 A Y 0.08095f
+R0 Y Y.t0 6.70725
+R1 Y Y.t1 8.79237
+R2 Y.t0 Y.t1 395.146
+R3 VSS.t1 VSS 8.87375
+R4 VSS.t1 VSS.t0 138323
+R5 VSS VSS.t0 1528.16
+R6 VDD VDD.t1 6.13271
+R7 VDD VDD.t0 11.646
+R8 VDD.t1 VDD.t0 718.798
+R9 A A.t0 15.0555
+C3 Y VSS 0.10384f
+C4 A VSS 0.03202f
+C5 VDD VSS 0.0256f
+C6 A.t0 VSS 0.15379f ; **FLOATING
+C7 VDD.t1 VSS 0.00922f ; **FLOATING
+C8 VDD.t0 VSS 0.10858f ; **FLOATING
+C9 Y.t0 VSS 0.08491f ; **FLOATING
+C10 Y.t1 VSS 0.05095f ; **FLOATING
+.ends

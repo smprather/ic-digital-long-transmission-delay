@@ -106,9 +106,10 @@ def input_file_hashes(cfg: Config) -> dict[str, str]:
     """sha256 of every file a simulation reads, keyed by absolute path."""
     check_configured_files(cfg)
     files = [p for p, _vth in find_libraries(cfg)]
-    files += cfg.lef_files + cfg.osdi + (cfg.magic_tech, cfg.lpe_gds)
+    files += cfg.lef_files + cfg.osdi + (cfg.magic_tech,)
+    files += [p for p in (cfg.lpe_gds,) if p is not None]
     files += technology_files(cfg.magicrc)
-    if cfg.reduce_algorithm != "none":
+    if cfg.reduce_algorithm != "none" and cfg.reduce_binary is not None:
         files.append(cfg.reduce_binary)
     files += file_closure([*cfg.netlists, *(m.path for m in cfg.models)])
     return {str(p): _sha256(p) for p in sorted({Path(f).resolve() for f in files})}

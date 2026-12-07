@@ -1,28 +1,26 @@
 """Reducing LPE netlists with the vendored spice-subckt-rc-reduce."""
 
-import os
 import stat
 import threading
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
-from longhaul.errors import ConfigError, SimulationFailed
-from longhaul.lpe import count_elements, extract_cell_lpe
-from longhaul.magic_cap import magic_identity
-from longhaul.reduce import (
-    ReduceSettings, reduce_key, reduce_netlist, reduced_cell_netlist, reducer_id,
-)
-
-from longhaul.config import load_config
 from conftest import CONFIG
 
-GDS = Path("~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/gds/"
-           "sg13cmos5l_stdcell.gds").expanduser()
-MAGICRC = Path("~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.tech/magic/"
-               "ihp-sg13cmos5l.magicrc").expanduser()
-PORTS = ("X", "A", "VDD", "VSS")
+from longhaul.config import load_config
+from longhaul.errors import ConfigError, SimulationFailed
+from longhaul.lpe import count_elements
+from longhaul.reduce import (
+    ReduceSettings,
+    reduce_key,
+    reduce_netlist,
+    reduced_cell_netlist,
+    reducer_id,
+)
+
+VENDORED = (Path(__file__).parents[1] / "src/longhaul/demo/ihp-sg13cmos5l/lpe" /
+            "sg13cmos5l_buf_4.spice")
 LUMP = ReduceSettings("lump", 1e-14, 6, 0.0, False)
 
 
@@ -125,12 +123,9 @@ def test_a_cancelled_reduction_leaves_no_staging_behind(tmp_path):
     assert list((tmp_path / "lpe_reduced").glob("*")) == []
 
 
-@pytest.mark.slow
-def test_lump_on_buf4_leaves_no_resistors(tmp_path):
-    src = extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
-                           PORTS)
+def test_lump_on_a_vendored_netlist_leaves_no_resistors(tmp_path):
     cfg = load_config(CONFIG)
-    out = reduced_cell_netlist(cfg, tmp_path, src)
+    out = reduced_cell_netlist(cfg, tmp_path, VENDORED)
     resistors, capacitors, devices = count_elements(out.read_text())
     # The addendum's lump result for buf_4: 27 nodes to 5, 0 R, 10 C.
     assert resistors == 0 and capacitors == 10
@@ -140,27 +135,21 @@ def test_lump_on_buf4_leaves_no_resistors(tmp_path):
     assert subckt.split()[:5] == [".SUBCKT", "sg13cmos5l_buf_4", "X", "A", "VDD"]
 
 
-@pytest.mark.slow
 def test_lump_is_cached(tmp_path, monkeypatch):
-    src = extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
-                           PORTS)
     cfg = load_config(CONFIG)
-    first = reduced_cell_netlist(cfg, tmp_path, src)
+    first = reduced_cell_netlist(cfg, tmp_path, VENDORED)
     before = first.stat().st_mtime_ns
 
     def no_run(*a, **k):
         pytest.fail("reduced a cached netlist")
 
-    monkeypatch.setattr("longhaul.reduce.subprocess.run", no_run)
-    assert reduced_cell_netlist(cfg, tmp_path, src) == first
+    monkeypatch.setattr("longhaul.ngspice.subprocess.Popen", no_run)
+    assert reduced_cell_netlist(cfg, tmp_path, VENDORED) == first
     assert first.stat().st_mtime_ns == before
 
 
-@pytest.mark.slow
 def test_ticer_keeps_the_cell_working(tmp_path):
-    src = extract_cell_lpe("sg13cmos5l_buf_4", GDS, MAGICRC, tmp_path, magic_identity(),
-                           PORTS)
     cfg = load_config(CONFIG)
-    out = reduced_cell_netlist(replace(cfg, reduce_algorithm="ticer"), tmp_path, src)
+    out = reduced_cell_netlist(replace(cfg, reduce_algorithm="ticer"), tmp_path, VENDORED)
     resistors, capacitors, devices = count_elements(out.read_text())
     assert resistors > 0 and set(devices) == {"sg13_lv_nmos", "sg13_lv_pmos"}

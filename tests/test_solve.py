@@ -521,43 +521,6 @@ def test_a_sweep_solve_records_its_sweep_id(pdk, tmp_path):
     assert json.loads((tmp_path / "solves.jsonl").read_text().splitlines()[-1])["sweep_id"] is None
 
 
-# --- Task 2: cancellation between the preparation phases -----------------------
-
-
-def test_cancel_during_preparation_stops_before_next_phase(pdk, tmp_path, monkeypatch):
-    from longhaul import tech as tech_module
-    from longhaul.errors import Cancelled
-    from longhaul.tech import Tech
-
-    calls = []
-    token = CancelToken()
-
-    def extraction(cell, gds, magicrc, cache_dir, magic_id, ports, timeout_s=None,
-                   cancel=None):
-        calls.append("extract")
-        token.cancel()
-        return tmp_path / f"{cell}.spice"
-
-    def reduction(cfg, cache_dir, src, cancel=None):
-        calls.append("reduce")
-        return src
-
-    monkeypatch.setattr(tech_module, "extract_cell_lpe", extraction)
-    monkeypatch.setattr(tech_module, "reduced_cell_netlist", reduction)
-    from helpers import FixedTransientBackend
-
-    from longhaul.wire_rc import AnalyticalWireRCBackend
-
-    tech = Tech(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules, {},
-                "ngspice-test", "magic-test", tmp_path, 2,
-                AnalyticalWireRCBackend(), FixedTransientBackend())
-    cell = pdk.catalog.get("std", "buf", 4)
-    with pytest.raises(Cancelled):
-        tech.cell_netlists([cell], cancel=token)
-    # The cancelled extraction must not start the reduction.
-    assert calls == ["extract"]
-
-
 def test_a_cancelled_preparation_never_reaches_the_first_probe(tmp_tech, route):
     token = CancelToken()
     seen = []

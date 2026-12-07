@@ -133,8 +133,10 @@ class Tech:
                       cancel: CancelToken | None = None) -> dict[str, Path]:
         """The extracted, reduced netlist file each cell's `.subckt` comes from, for the deck.
 
-        Each cell is extracted (and reduced) on demand and cached; the work is
-        memoised per cell name, so a solve touches Magic once per cell.
+        A cell found in one of the configured prebuilt directories skips
+        extraction and reduction entirely; otherwise it is extracted (and
+        reduced) on demand and cached. The work is memoised per cell name, so a
+        solve touches Magic once per cell.
         """
         names = list(dict.fromkeys(cell.name for cell in cells))
         out = {}
@@ -142,14 +144,28 @@ class Tech:
             if name not in self._netlists:
                 cell = next(c for c in cells if c.name == name)
                 raise_if_cancelled(cancel)
-                generated = extract_cell_lpe(
-                    name, self.cfg.lpe_gds, self.cfg.magicrc, self.cache_dir, self.magic_id,
-                    cell.subckt_ports, cancel=cancel)
-                # A cancelled extraction must not start the reduction.
-                raise_if_cancelled(cancel)
-                self._netlists[name] = _wired_netlist(
-                    reduced_cell_netlist(self.cfg, self.cache_dir, generated, cancel=cancel),
-                    cell)
+                prebuilt = next((d / f"{name}.spice" for d in self.cfg.lpe_prebuilt
+                                 if (d / f"{name}.spice").is_file()), None)
+                if prebuilt is not None:
+                    # Vendored netlists are full-accuracy extractions; reduction
+                    # (when configured) still runs, and is cached like any other.
+                    self._netlists[name] = _wired_netlist(
+                        reduced_cell_netlist(self.cfg, self.cache_dir, prebuilt,
+                                             cancel=cancel),
+                        cell)
+                else:
+                    if self.cfg.lpe_gds is None:
+                        raise ConfigError(
+                            f"{name}: no prebuilt netlist and no spice.lpe.gds to extract it")
+                    generated = extract_cell_lpe(
+                        name, self.cfg.lpe_gds, self.cfg.magicrc, self.cache_dir,
+                        self.magic_id, cell.subckt_ports, cancel=cancel)
+                    # A cancelled extraction must not start the reduction.
+                    raise_if_cancelled(cancel)
+                    self._netlists[name] = _wired_netlist(
+                        reduced_cell_netlist(self.cfg, self.cache_dir, generated,
+                                             cancel=cancel),
+                        cell)
             out[name] = self._netlists[name]
         return out
 
@@ -230,13 +246,22 @@ def _check_restorer(cfg: Config, catalog: Catalog) -> None:
                 f"({restorer.name}); the restorer must be an inverting cell")
 
 
-def _check_lpe(cfg: Config) -> None:
-    """Every cell is extracted, so the GDS is always needed; the reducer unless `none`."""
-    if not cfg.lpe_gds.is_file():
-        raise ConfigError(f"LPE source GDS not found: {cfg.lpe_gds} (spice.lpe.gds)")
+def _check_lpe(cfg: Config, catalog: Catalog) -> None:
+    """The GDS is needed only for a cell with no prebuilt netlist; the reducer
+    whenever the configured reduction is not "none"."""
+    covered = bool(cfg.lpe_prebuilt) and all(
+        any((d / f"{c.name}.spice").is_file() for d in cfg.lpe_prebuilt)
+        for c in catalog.cells.values())
+    if not covered:
+        if cfg.lpe_gds is None or not cfg.lpe_gds.is_file():
+            raise ConfigError(f"LPE source GDS not found: {cfg.lpe_gds} (spice.lpe.gds)")
     if cfg.reduce_algorithm == "none":
         return
-    binary = Path(cfg.reduce_binary)
+    binary = cfg.reduce_binary
+    if binary is None:
+        raise ConfigError(
+            "no RC reducer binary: set spice.lpe.reduce.binary, $LONGHAUL_REDUCER, "
+            "or algorithm = \"none\"")
     if not (binary.is_file() and os.access(binary, os.X_OK)):
         raise ConfigError(
             f"the RC reducer is missing or not executable: {binary} "
@@ -254,7 +279,7 @@ def _metadata(cfg: Config) -> tuple[Pvt, Thresholds, Catalog, LayerStack, MagicR
     _check_defaults(cfg, catalog, stack)
     _check_end_load(cfg, catalog)
     _check_restorer(cfg, catalog)
-    _check_lpe(cfg)
+    _check_lpe(cfg, catalog)
     return pvt, th, catalog, stack, rules
 
 

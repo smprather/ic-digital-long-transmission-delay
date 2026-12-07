@@ -475,6 +475,16 @@ def _gui(args) -> int:
     return app.exec()
 
 
+DEMO_CONFIG = Path(__file__).parent / "demo" / "demo.toml"
+
+
+def _demo(args) -> int:
+    """The packaged demo: the shipped config, no arguments needed."""
+    if args.gui:
+        return _gui(args)
+    return _solve(args)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="longhaul")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -520,6 +530,20 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--strict", action="store_true",
                            help="refuse a replay whose settings changed")
             p.add_argument("--json", action="store_true", help="print the best design as JSON")
+    p = sub.add_parser("demo", help="solve the packaged demo route, offline")
+    p.add_argument("--config", type=Path, default=DEMO_CONFIG,
+                   help="path to the TOML config (default: the packaged demo)")
+    p.add_argument("--gui", action="store_true", help="open the GUI on the demo config")
+    p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+                   help="override a RouteInputs field (repeatable)")
+    p.add_argument("--max-tran-ns", type=float, default=None,
+                   help="maximum stage transition in ns (default: from config)")
+    p.add_argument("--json", action="store_true", help="print the full result as JSON")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="log each wave and each stage-count probe")
+    p.add_argument("--debug", action="store_true",
+                   help="also log every ngspice run and cache hit")
+    p.set_defaults(handler=_demo)
     return parser
 
 

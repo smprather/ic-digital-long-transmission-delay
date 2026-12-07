@@ -3,6 +3,10 @@ name = "longhaul"
 version = "0.5.0"
 description = "Repeater count and delay for long ASIC routes, simulated with ngspice"
 requires-python = ">=3.14"
+classifiers = [
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+]
 dependencies = [
     "open-eda-file-tools",
 ]
@@ -11,7 +15,7 @@ dependencies = [
 # The CLI, check and solve need neither Qt nor a plotting stack. Install the
 # extras for the GUI and for the PNG/HTML exports.
 gui = [
-    "PyQt6>=6.12,<7",
+    "PyQt6>=6.9,<6.10",
     "matplotlib>=3.10",
     "mplcursors>=0.7.1",
 ]
@@ -20,7 +24,7 @@ plots = [
     "plotly>=7.2.0",
 ]
 all = [
-    "PyQt6>=6.12,<7",
+    "PyQt6>=6.9,<6.10",
     "matplotlib>=3.10",
     "plotly>=7.2.0",
     "mplcursors>=0.7.1",
@@ -33,7 +37,7 @@ longhaul = "longhaul.cli:main"
 dev = [
     "pytest",
     "pytest-qt",
-    "PyQt6>=6.12,<7",
+    "PyQt6>=6.9,<6.10",
     "matplotlib>=3.10",
     "plotly>=7.2.0",
     "mplcursors>=0.7.1",
@@ -70,5 +74,5 @@ exclude = [
 open-eda-file-tools = { path = "../open-eda-file-tools", editable = true }
 
 [tool.pytest.ini_options]
-markers = ["slow: needs ngspice, Magic, cargo or real PDK cell netlists"]
+markers = ["slow: needs ngspice or Magic"]
 testpaths = ["tests"]

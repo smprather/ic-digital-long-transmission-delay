@@ -8,8 +8,7 @@ import csv
 from pathlib import Path
 
 import pytest
-
-from conftest import CONFIG
+from helpers import _demo_text
 
 pytestmark = pytest.mark.slow
 
@@ -21,8 +20,10 @@ def test_two_point_matrix_writes_a_csv_and_a_report(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     import netlist_study
 
+    cfg = tmp_path / "demo.toml"
+    cfg.write_text(_demo_text())
     assert netlist_study.main([
-        "--config", str(CONFIG), "--out", str(tmp_path), "--points", "2",
+        "--config", str(cfg), "--out", str(tmp_path), "--points", "2",
         "--jobs", "1"]) == 0
     rows = list(csv.DictReader((tmp_path / "study.csv").open()))
     assert len(rows) == 2

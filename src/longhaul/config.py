@@ -80,13 +80,14 @@ class Config:
     restore_fanout: int
     lef_files: tuple[Path, ...]
     netlists: tuple[Path, ...]
-    lpe_gds: Path
+    lpe_gds: Path | None
+    lpe_prebuilt: tuple[Path, ...]
     reduce_algorithm: str
     reduce_tau: float
     reduce_max_fill: int
     reduce_r_threshold: float
     reduce_short_body_to_rail: bool
-    reduce_binary: Path
+    reduce_binary: Path | None
     osdi: tuple[Path, ...]
     models: tuple[ModelLib, ...]
 
@@ -149,11 +150,49 @@ def _paths(root: dict, dotted: str, base: Path) -> tuple[Path, ...]:
     return tuple(_asset(item, base) for item in items)
 
 
+def _optional_paths(root: dict, dotted: str, base: Path) -> tuple[Path, ...]:
+    """Paths of a key that may be omitted: an absent table or key means none."""
+    table = root
+    *parents, key = dotted.split(".")
+    for part in parents:
+        table = table.get(part)
+        if not isinstance(table, dict):
+            return ()
+    if key not in table:
+        return ()
+    return _paths(root, dotted, base)
+
+
 def _asset(text: str, base: Path) -> Path:
     """One configured path, absolute: `~` and $VARS expanded, and a relative
     path resolved against the directory of the config file that names it."""
     path = Path(os.path.expandvars(text)).expanduser()
     return (path if path.is_absolute() else base / path).resolve()
+
+
+def _reducer(root: dict, base: Path) -> Path | None:
+    """The RC reducer: $LONGHAUL_REDUCER when set, else the configured binary.
+
+    The override lets a machine pick its own build (a local cargo target, or a
+    distro package) without editing a shipped config. None when the config names
+    none, which only works without reduction."""
+    override = os.environ.get("LONGHAUL_REDUCER", "").strip()
+    if override:
+        return _asset(override, base)
+    return _optional_asset(root, "spice.lpe.reduce.binary", base)
+
+
+def _optional_asset(root: dict, dotted: str, base: Path) -> Path | None:
+    """An asset path for a key that may be omitted: absent means None."""
+    table = root
+    *parents, key = dotted.split(".")
+    for part in parents:
+        table = table.get(part)
+        if not isinstance(table, dict):
+            return None
+    if key not in table:
+        return None
+    return _asset(_scalar(root, dotted, "str"), base)
 
 
 # The parsers that receive an asset path split their argument on whitespace and
@@ -439,7 +478,8 @@ def load_config(path: Path) -> Config:
         restore_fanout=_at_least(root, "polarity.restore_fanout", "int", 1),
         lef_files=_paths(root, "lef.files", base),
         netlists=_paths(root, "spice.netlists", base),
-        lpe_gds=_asset(_scalar(root, "spice.lpe.gds", "str"), base),
+        lpe_gds=_optional_asset(root, "spice.lpe.gds", base),
+        lpe_prebuilt=_optional_paths(root, "spice.lpe.prebuilt", base),
         reduce_algorithm=_enum(
             root, "spice.lpe.reduce.algorithm", ("none", "ticer", "merge", "lump")),
         reduce_tau=_positive(root, "spice.lpe.reduce.tau"),
@@ -447,7 +487,7 @@ def load_config(path: Path) -> Config:
         reduce_r_threshold=_at_least(root, "spice.lpe.reduce.r_threshold", "float", 0.0),
         reduce_short_body_to_rail=_scalar(
             root, "spice.lpe.reduce.short_body_to_rail", "bool"),
-        reduce_binary=_asset(_scalar(root, "spice.lpe.reduce.binary", "str"), base),
+        reduce_binary=_reducer(root, base),
         osdi=_paths(root, "spice.osdi", base),
         models=tuple(models),
     )

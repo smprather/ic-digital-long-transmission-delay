@@ -3,16 +3,16 @@ import tomllib
 from pathlib import Path
 
 import pytest
+from conftest import CONFIG, REFERENCE_CONFIG
+from helpers import config_with_key, config_with_tran_step
 
 import longhaul
-from conftest import CONFIG
-from helpers import config_with_key, config_with_tran_step
 from longhaul.config import Range, load_config
 from longhaul.errors import ConfigError
 
 
 def test_loads_reference_config():
-    cfg = load_config(CONFIG)
+    cfg = load_config(REFERENCE_CONFIG)
     assert cfg.default_length_um == 5000.0
     assert cfg.max_pi_segment_um == 50.0
     assert cfg.length_step_um == 100.0
@@ -31,7 +31,7 @@ def test_loads_reference_config():
 
 
 def test_reference_config_addendum_values():
-    cfg = load_config(CONFIG)
+    cfg = load_config(REFERENCE_CONFIG)
     assert (cfg.polarity_policy, cfg.restore_family, cfg.restore_drive, cfg.restore_fanout) == (
         "auto", "inv", 2, 3)
     assert cfg.lpe_gds.name == "sg13cmos5l_stdcell.gds" and cfg.lpe_gds.is_absolute()
@@ -41,10 +41,30 @@ def test_reference_config_addendum_values():
     assert cfg.reduce_binary.name == "spice-subckt-rc-reduce"
     assert cfg.reduce_binary.is_absolute()
     assert cfg.reduce_binary == (
-        CONFIG.parent.parent / "vendor/spice-subckt-rc-reduce/target/release/"
-                               "spice-subckt-rc-reduce").resolve()
+        REFERENCE_CONFIG.parent.parent / "vendor/spice-subckt-rc-reduce/bin/"
+                                       "spice-subckt-rc-reduce").resolve()
     assert cfg.tran_step_auto is True and cfg.tran_step_ps is None
     assert cfg.tran_step_scale == 1.0
+
+
+def test_the_reducer_binary_can_be_overridden_by_environment(monkeypatch, tmp_path):
+    monkeypatch.setenv("LONGHAUL_REDUCER", str(tmp_path / "my-reducer"))
+    assert load_config(CONFIG).reduce_binary == (tmp_path / "my-reducer").resolve()
+    # An empty value means unset: the shipped default stays.
+    monkeypatch.setenv("LONGHAUL_REDUCER", "  ")
+    assert load_config(CONFIG).reduce_binary.name == "spice-subckt-rc-reduce"
+
+
+def test_prebuilt_netlist_directories_are_optional(tmp_path):
+    assert load_config(REFERENCE_CONFIG).lpe_prebuilt == ()
+    text = REFERENCE_CONFIG.read_text().replace(
+        "[spice.lpe]\n",
+        '[spice.lpe]\nprebuilt = ["../lpe"]\n', 1)
+    path = tmp_path / "config.toml"
+    path.write_text(text)
+    # A relative path resolves against the config file's directory.
+    assert load_config(path).lpe_prebuilt == (
+        (tmp_path.parent / "lpe").resolve(),)
 
 
 def test_numeric_tran_step(tmp_path):
@@ -97,7 +117,7 @@ def test_version_is_0_5_0():
     # 0.5.0: every probe carries per-stage delays, so the version (part of every probe
     # key) moves and probes simulated on the schematic library miss.
     assert longhaul.__version__ == "0.5.0"
-    pyproject = tomllib.loads((CONFIG.parents[1] / "pyproject.toml").read_text())
+    pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     assert pyproject["project"]["version"] == longhaul.__version__
 
 
@@ -185,7 +205,7 @@ def config_with_assets(directory: Path, **assets) -> Path:
 
     Each value is the TOML literal for that key, e.g. `'["rel/a.lef"]'`.
     """
-    text = CONFIG.read_text()
+    text = REFERENCE_CONFIG.read_text()
     for name, literal in assets.items():
         pattern, key, flags = _ASSET_KEYS[name]
         text, n = re.subn(pattern, lambda m, k=key, v=literal: f"{k} = {v}",

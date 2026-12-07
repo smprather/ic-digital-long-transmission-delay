@@ -5,7 +5,8 @@ import pytest
 from longhaul.errors import ConfigError
 from longhaul.magic_rules import read_magic_rules
 
-TECH = Path("~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.tech/magic/ihp-sg13cmos5l-extract.tech").expanduser()
+TECH = (Path(__file__).parents[1] / "src/longhaul/demo/ihp-sg13cmos5l/magic" /
+        "ihp-sg13cmos5l-extract.tech")
 R = read_magic_rules(TECH, "ngspice")
 
 

@@ -5,7 +5,9 @@
 #   scripts/smoke_install.sh
 #
 # Override OPEN_EDA_DIR, OPEN_EDA_COMMIT, PYTHON or SMOKE_DIR when the pinned
-# sibling lives elsewhere. The scratch directory is kept for inspection.
+# sibling lives elsewhere. PYTHON picks the interpreter to install into; 3.14
+# is the floor and 3.15 is supported too. The scratch directory is kept for
+# inspection.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -13,14 +15,14 @@ OPEN_EDA_DIR=${OPEN_EDA_DIR:-"$ROOT/../open-eda-file-tools"}
 OPEN_EDA_COMMIT=${OPEN_EDA_COMMIT:-400af718be47c25345f62543c27688d63569838d}
 PYTHON=${PYTHON:-3.14}
 SCRATCH=${SMOKE_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/longhaul-smoke.XXXXXX")}
-RECIPE="$ROOT/vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+RECIPE="$ROOT/vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
 
 fail() {
     echo "smoke: $*" >&2
     exit 1
 }
 
-for tool in uv git cargo tar; do
+for tool in uv git tar; do
     command -v "$tool" >/dev/null || fail "$tool is required"
 done
 [ -d "$OPEN_EDA_DIR" ] || fail "missing open-eda-file-tools at $OPEN_EDA_DIR"
@@ -66,9 +68,12 @@ grep -q 'configs/sg13cmos5l_slow.toml' "$SCRATCH/sdist-files.txt" \
 echo "smoke: sdist carries configs/sg13cmos5l_slow.toml"
 
 if [ ! -x "$RECIPE" ]; then
+    # The prebuilt binary is committed; this is the fallback for another
+    # architecture or a tree that stripped it.
     echo "smoke: building the vendored RC reducer"
     cargo build --release --manifest-path \
         "$ROOT/vendor/spice-subckt-rc-reduce/Cargo.toml" >/dev/null
+    RECIPE="$ROOT/vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
 fi
 [ -x "$RECIPE" ] || fail "the RC reducer was not built at $RECIPE"
 echo "smoke: RC reducer located at $RECIPE"
@@ -105,19 +110,48 @@ print("smoke: bare solve and optimizer produced JSON and Pareto CSV")
 PY
 
 uv pip install --python "$SCRATCH/venv/bin/python" "${longhaul_wheel}[gui,plots]" >/dev/null
-QT_QPA_PLATFORM=offscreen MPLCONFIGDIR="$SCRATCH/matplotlib" ./venv/bin/python - "$config" <<'PY'
+MPLCONFIGDIR="$SCRATCH/matplotlib" ./venv/bin/python - "$config" <<'PY'
 import sys
-
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
-
 from longhaul.cli import main
 
 app = QApplication([])
 QTimer.singleShot(100, app.closeAllWindows)
 assert main(["gui", "--config", sys.argv[1]]) == 0
-print("smoke: the installed GUI starts with its extra")
+print("smoke: the installed GUI starts with its extra (offscreen)")
 PY
+
+# The offscreen plugin never loads xcb, so it cannot catch a missing
+# libxcb-cursor. Where a virtual X server exists, prove the real Qt platform
+# plugin starts, shows a window and closes.
+if command -v xvfb-run >/dev/null; then
+    env -u QT_QPA_PLATFORM_PLUGIN_PATH QT_QPA_PLATFORM=xcb \
+        MPLCONFIGDIR="$SCRATCH/matplotlib" xvfb-run -a \
+        ./venv/bin/python - <<'PY'
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication
+
+from longhaul.cli import DEMO_CONFIG
+from longhaul.gui.main_window import MainWindow
+from longhaul.tech import load_tech
+
+app = QApplication([])
+assert app.platformName() == "xcb", app.platformName()
+# The packaged demo is self-contained; the solve is stubbed, so this check
+# needs no PDK and no simulator run.
+tech = load_tech(DEMO_CONFIG)
+window = MainWindow(tech, solve_fn=lambda *a, **k: None)
+window.show()
+QTest.qWait(300)
+assert window.isVisible(), "the main window did not show"
+window.close()
+QTest.qWait(100)
+print("smoke: Qt used the xcb platform and showed the main window")
+PY
+else
+    echo "smoke: xvfb-run not found; skipped the xcb window check"
+fi
 
 echo "smoke: clean install OK"
 echo "smoke: artifacts: $SCRATCH"

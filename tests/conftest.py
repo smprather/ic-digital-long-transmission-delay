@@ -8,7 +8,13 @@ import pytest
 # Must be set before Qt is imported.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-CONFIG = Path(__file__).parents[1] / "configs/sg13cmos5l_slow.toml"
+ROOT = Path(__file__).parents[1]
+# The tests run on the self-contained config: every PDK file it reads is
+# vendored beside it, so no installed IHP PDK is needed.
+DEMO_CONFIG = ROOT / "src/longhaul/demo/demo.toml"
+CONFIG = DEMO_CONFIG
+# The shipped config for a real PDK install, for the parsing tests only.
+REFERENCE_CONFIG = ROOT / "configs/sg13cmos5l_slow.toml"
 
 
 @pytest.fixture(autouse=True)
@@ -49,7 +55,7 @@ def pdk():
     from longhaul.magic_rules import read_magic_rules
     from longhaul.techlef import read_tech_lef
 
-    cfg = load_config(CONFIG)
+    cfg = load_config(DEMO_CONFIG)
     libs, pvt, th = load_libraries(cfg)
     return Pdk(cfg, pvt, th, build_catalog(cfg, libs), read_tech_lef(cfg.lef_files[0]),
                read_magic_rules(cfg.magic_tech, cfg.magic_style))
@@ -59,7 +65,7 @@ def pdk():
 def tech(tmp_path_factory):
     from longhaul.tech import load_tech
 
-    return load_tech(CONFIG, cache_dir=tmp_path_factory.mktemp("cache"))
+    return load_tech(DEMO_CONFIG, cache_dir=tmp_path_factory.mktemp("cache"))
 
 
 @pytest.fixture

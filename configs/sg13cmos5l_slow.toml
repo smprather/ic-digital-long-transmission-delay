@@ -253,13 +253,20 @@ osdi = [
 # ports are reordered to the schematic order.
 [spice.lpe]
 gds = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/gds/sg13cmos5l_stdcell.gds"
+# Optional: directories of extracted `<cell>.spice` netlists. A cell found
+# there skips extraction; reduction (if configured) still runs. The packaged
+# demo vendors them under src/longhaul/demo/ihp-sg13cmos5l/lpe.
+# prebuilt = ["../somewhere/lpe"]
 
 # Reduction of the extracted netlists with the vendored reducer
-# (vendor/spice-subckt-rc-reduce, built with cargo). `tau` and `max_fill` apply
-# to "ticer", `r_threshold` to "merge"; "lump" ignores all three. "none" skips
-# reduction and never needs the binary. On standard cells only "lump" changes
-# the netlist at these settings: every node of a cell extraction is a port or a
-# device terminal, which TICER keeps, and merge is off at r_threshold = 0.
+# (vendor/spice-subckt-rc-reduce/bin, prebuilt against glibc 2.28 so it runs on
+# EL8 and newer; the MIT-licensed source is beside it and rebuilds with cargo).
+# $LONGHAUL_REDUCER overrides the binary without editing this file. `tau` and
+# `max_fill` apply to "ticer", `r_threshold` to "merge"; "lump" ignores all
+# three. "none" skips reduction and never needs the binary. On standard cells
+# only "lump" changes the netlist at these settings: every node of a cell
+# extraction is a port or a device terminal, which TICER keeps, and merge is
+# off at r_threshold = 0.
 [spice.lpe.reduce]
 algorithm = "lump"
 tau = 1e-14
@@ -268,7 +275,7 @@ r_threshold = 0.0
 short_body_to_rail = true
 # Relative paths resolve against this config file's directory, so a config kept
 # in configs/ reaches the project root with ../.
-binary = "../vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+binary = "../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
 
 # Loaded as `.lib <path> <section>`. {corner} is the libraries' corner in
 # lower case: SS -> mos_ss.

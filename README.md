@@ -2,7 +2,7 @@
 
 [![release](https://img.shields.io/github/v/release/smprather/ic-digital-long-transmission-delay)](https://github.com/smprather/ic-digital-long-transmission-delay/releases)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![python 3.14](https://img.shields.io/badge/python-3.14-blue.svg)](pyproject.toml)
+[![python 3.14+](https://img.shields.io/badge/python-3.14%2B-blue.svg)](pyproject.toml)
 
 **How many repeaters does a long on-chip route need — and how fast is it?**
 
@@ -60,23 +60,49 @@ designs in batches to find the best layer, width and driver for a route.
 
 ### Prerequisites
 
-- Python 3.14 and [uv](https://docs.astral.sh/uv/)
+- Python 3.14 or newer (3.14 and 3.15 are supported) and
+  [uv](https://docs.astral.sh/uv/)
+- A Linux with glibc 2.28 or newer (Red Hat Enterprise Linux 8.10+, Rocky/Alma
+  8.10+). PyQt6 is capped below 6.10 because Qt 6.10 needs glibc 2.34; every
+  other dependency already runs on 2.28.
 - A sibling checkout of
   [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools) at
   commit `400af718be47c25345f62543c27688d63569838d`. It is not published on
   PyPI, so both the editable development install and the clean wheel install
   take it from that pinned source.
 - ngspice 46 and Magic 8.3
-- The IHP Open PDK at `~/pdk`
-- The OSDI files in `~/SG13CMOS5L-custom-cells/tech/osdi`
-- Rust and cargo, unless `[spice.lpe.reduce] algorithm = "none"`
+- The IHP Open PDK at `~/pdk` (not needed for the packaged demo, which vendors
+  the subset it reads)
+- The OSDI files in `~/SG13CMOS5L-custom-cells/tech/osdi` (the demo vendors its
+  own)
+- Rust and cargo only to rebuild the RC reducer (a prebuilt binary ships)
+
+**GUI on RHEL 8.10.** Qt's X11 plugin needs `libxcb-cursor.so.0`, which ships in
+the `xcb-util-cursor` package:
+
+```sh
+sudo dnf install xcb-util-cursor
+```
+
+That is enough for a desktop session (X11 or XWayland). Headless CI should set
+`QT_QPA_PLATFORM=offscreen`, which never loads the xcb plugin and therefore does
+not need the library. If a window fails to start with a plugin error, unset any
+inherited `QT_QPA_PLATFORM_PLUGIN_PATH` first: it can point Qt at another
+install's plugins. `scripts/smoke_install.sh` checks both modes and asserts that
+Qt really selected `xcb` under `xvfb-run`.
+
+The checkout pins Python 3.14 in `.python-version`. To use an already-installed
+3.15, override it per command:
+
+```sh
+uv run --python 3.15 pytest
+```
 
 ### Install for development
 
 ```sh
 uv sync
 uv sync --reinstall-package open-eda-file-tools   # after pulling the sibling repo
-cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 ```
 
 `uv sync` installs the dev group, so the GUI and plotting stack are present and
@@ -86,9 +112,16 @@ the whole test suite runs. For the bare CLI without Qt or plotting packages:
 uv sync --no-dev
 ```
 
-The cargo line builds the RC reducer that every LPE cell netlist uses. It is a
-git subtree in `vendor/`, not a package dependency; `[spice.lpe.reduce].binary`
-may instead point at a reducer built or installed elsewhere.
+The RC reducer every LPE cell netlist uses ships prebuilt at
+`vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce` (glibc 2.28, so it
+runs on EL8 and newer). It is a git subtree in `vendor/`, not a package
+dependency. `$LONGHAUL_REDUCER` overrides the binary, and
+`[spice.lpe.reduce].binary` may point at a reducer built or installed
+elsewhere. Rebuild it with:
+
+```sh
+cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
+```
 
 The command-line core, `check` and `solve` never import Qt, matplotlib, plotly
 or mplcursors. Install the optional extras when you need the rest:
@@ -330,7 +363,7 @@ one, either make the path absolute or rewrite it relative to the config file:
 files = ["../pdk/lef/sg13cmos5l_tech.lef"]   # was "pdk/lef/sg13cmos5l_tech.lef"
 
 [spice.lpe.reduce]
-binary = "../vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+binary = "../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
 ```
 
 Paths may contain spaces. They are quoted for the language that receives them:
@@ -364,11 +397,18 @@ carries the same excerpt beside its log path.
 
 | Command | What it does |
 |---|---|
+| `longhaul demo` | Solve the packaged demo route; needs no PDK install. |
 | `longhaul check` | Validate the config, tools, PDK and catalog. |
 | `longhaul solve` | Find the repeater count and the delay for one route. |
 | `longhaul sweep` | Solve a grid of routes and plot the outputs. |
 | `longhaul optimize` | Search designs by simulation: layer, width, driver, N. |
 | `longhaul gui` | Open the PyQt6 interface. |
+
+`longhaul demo` reads the config and PDK subset inside the installed package
+(Liberty, LEF, Magic tech files, ngspice models, OSDI and full-accuracy
+extracted cell netlists), reduces the netlists to one lump at runtime and
+solves. It needs ngspice and Magic but no PDK checkout; `longhaul demo --gui`
+opens the GUI on the same config.
 
 ### `longhaul solve`
 
@@ -824,27 +864,20 @@ with a probe or a solve.
 ## Tests
 
 ```sh
-uv run pytest -m "not slow"   # needs no ngspice, Magic or cargo
-uv run pytest                 # includes slow tests (ngspice, Magic, cargo)
+uv run pytest -m "not slow"   # needs no ngspice, Magic, cargo or PDK
+uv run pytest                 # adds the tests that run ngspice and Magic
 ```
+
+Every fixture reads the vendored demo subset under `src/longhaul/demo/`, not
+`~/pdk`, so the fast suite runs on a machine with no IHP PDK installed. Slow
+tests still shell out to ngspice and Magic.
 
 `tests/test_packaging.py` checks that importing the CLI pulls in no Qt or
-plotting module and that those packages stay optional. The separate
-clean-install check is `scripts/smoke_install.sh`, described under
-[Quick start](#quick-start). Tests that need a simulator, Magic, cargo or real
-PDK cell netlists carry the `slow` marker, so `-m "not slow"` exercises the
-fast paths.
-
-Most fast tests still read the IHP PDK's Liberty, LEF and netlist files. The
-optimizer's metric and wave-scheduling tests do not: they use synthetic routes
-and technology stand-ins, so this command also runs on a machine without the
-PDK:
-
-```sh
-uv run pytest -m "not slow" tests/test_optimize_metrics.py tests/test_optimize_wave.py
-```
-
-The slow optimizer tests build real decks from PDK cell netlists.
+plotting module, that those packages stay optional, that the locked PyQt6
+wheels are tagged for glibc 2.28, and that every vendored binary stays within
+that floor. The separate clean-install check, including the `xvfb-run` xcb
+window check, is `scripts/smoke_install.sh`, described under
+[Quick start](#quick-start).
 
 The slow convergence tests check that results do not change by more than 0.5%
 when the π-segment length or the transient time step is refined, at a long
@@ -894,9 +927,10 @@ docs/               design, plans and studies
   transitions are finite and the transitions positive.
 - Wire capacitance comes from Magic extraction of a three-wire test structure,
   so it models a wire with neighbours on both sides, not an isolated one.
-- Every solve needs a built reducer binary (`[spice.lpe.reduce] algorithm`
-  other than `none`). A fresh clone has no `target/`; build the subtree once,
-  as shown above, before it will solve.
+- Every solve needs a reducer binary (`[spice.lpe.reduce] algorithm` other
+  than `none`). One ships prebuilt in `vendor/`; `$LONGHAUL_REDUCER` or the
+  config's `binary` can point at another, and the subtree rebuilds as shown
+  above.
 - The stage count is the first that meets the transition limit, not the
   delay-optimal one. If the limit is loose, a longer route may be able to use
   fewer, slower stages; lower the limit to explore that trade.

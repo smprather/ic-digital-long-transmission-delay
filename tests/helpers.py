@@ -6,6 +6,15 @@ from pathlib import Path
 
 from conftest import CONFIG
 
+
+def _demo_text() -> str:
+    """The test config, with every relative asset path absolute, so a
+    copy written under tmp_path still resolves the vendored files."""
+    text = CONFIG.read_text()
+    for prefix in ('"ihp-sg13cmos5l/', '"bin/'):
+        text = text.replace(prefix, f'"{CONFIG.parent}/{prefix[1:]}')
+    return text
+
 from longhaul.catalog import Catalog
 from longhaul.config import Config, load_config
 from longhaul.magic_cap import CapGeometry, CapPerUm
@@ -16,7 +25,7 @@ from longhaul.wire_rc import MagicWireRCBackend
 
 def config_with(tmp_path: Path, search_paths=None, source_regex=None) -> Config:
     """Load a copy of the reference config with Liberty settings replaced."""
-    text = CONFIG.read_text()
+    text = _demo_text()
     if search_paths is not None:
         arr = ", ".join(f'"{p}"' for p in search_paths)
         text, n = re.subn(
@@ -89,7 +98,7 @@ def write_synthetic_lib(
 
 def config_with_cell_regex(tmp_path: Path, regex: str) -> Config:
     """Load a copy of the reference config with cells.regex replaced."""
-    text = CONFIG.read_text()
+    text = _demo_text()
     text, n = re.subn(
         r"^(\[cells\].*?^regex = )[^\n]*$", lambda m: f"{m.group(1)}'{regex}'",
         text, count=1, flags=re.M | re.S)
@@ -101,7 +110,7 @@ def config_with_cell_regex(tmp_path: Path, regex: str) -> Config:
 
 def config_with_netlists(tmp_path: Path, netlists) -> Config:
     """Load a copy of the reference config with spice.netlists replaced."""
-    text = CONFIG.read_text()
+    text = _demo_text()
     arr = ", ".join(f'"{p}"' for p in netlists)
     text, n = re.subn(
         r"^netlists = \[.*?\]$", lambda m: f"netlists = [{arr}]",
@@ -207,26 +216,11 @@ def synthetic_tech(workers=2):
         stack=_SyntheticStack(), workers=workers)
 
 
-_SHIPPED_BINARY = 'binary = "../vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"'
-
-
-def _absolute_reducer(text: str) -> str:
-    """Point the reducer at this tree's vendor build.
-
-    The copy lives outside configs/, so the shipped relative `binary` would not
-    resolve; an absolute path finds the reducer the way the shipped config does.
-    """
-    assert text.count(_SHIPPED_BINARY) == 1
-    binary = CONFIG.parents[1] / "vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
-    return text.replace(_SHIPPED_BINARY, f'binary = "{binary}"')
-
-
 def _config_copy(tmp_path: Path, pattern: str, repl: str, flags: int = re.M) -> Path:
     """Write a copy of the reference config with one regex substitution; return its path."""
     text, n = re.subn(pattern, lambda m: m.group(1) + repl if m.groups() else repl,
-                      CONFIG.read_text(), count=1, flags=flags)
+                      _demo_text(), count=1, flags=flags)
     assert n == 1, pattern
-    text = _absolute_reducer(text)
     copy = tmp_path / "config_copy.toml"
     copy.write_text(text)
     return copy
@@ -267,7 +261,7 @@ def config_with_key(tmp_path: Path, dotted: str, value) -> Path:
     out = []
     in_section = not section
     replaced = False
-    for line in CONFIG.read_text().splitlines():
+    for line in _demo_text().splitlines():
         stripped = line.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
             in_section = stripped.strip("[]") == section
@@ -278,7 +272,7 @@ def config_with_key(tmp_path: Path, dotted: str, value) -> Path:
         out.append(line)
     assert replaced, dotted
     copy = tmp_path / "config_copy.toml"
-    copy.write_text(_absolute_reducer("\n".join(out) + "\n"))
+    copy.write_text("\n".join(out) + "\n")
     return copy
 
 

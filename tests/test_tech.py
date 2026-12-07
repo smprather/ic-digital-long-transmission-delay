@@ -80,7 +80,9 @@ def test_one_stage_deck_runs(tech, tmp_path):
 @pytest.mark.parametrize("field,value", [("layer", "Metal9"), ("ground_plane", "Metal4")])
 def test_bad_default_wire_named(tmp_path, field, value):
     import re
-    text = re.sub(rf"^{field} = .*$", f'{field} = "{value}"', CONFIG.read_text(), flags=re.M)
+
+    from helpers import _demo_text
+    text = re.sub(rf"^{field} = .*$", f'{field} = "{value}"', _demo_text(), flags=re.M)
     copy = tmp_path / "c.toml"
     copy.write_text(text)
     with pytest.raises(ConfigError, match=field):
@@ -96,7 +98,9 @@ def test_load_tech_resolves_cache_dir_and_clears_stale_staging(tmp_path, monkeyp
     stale.mkdir(parents=True)
     os.utime(stale, (time.time() - 7200,) * 2)
     monkeypatch.chdir(tmp_path)
-    tech = load_tech(CONFIG, cache_dir="c")
+    from conftest import DEMO_CONFIG
+
+    tech = load_tech(DEMO_CONFIG, cache_dir="c")
     assert tech.cache_dir == (tmp_path / "c").resolve()
     assert not stale.exists()
 
@@ -109,21 +113,23 @@ def test_a_missing_restorer_cell_is_named(tmp_path):
         load_tech(config_with_key(tmp_path, "polarity.restore_drive", 3))
 
 
-def test_a_missing_lpe_gds_is_named(tmp_path):
-    cfg = config_with_key(tmp_path, "solve.max_stages", 64)
-    text = cfg.read_text().replace(
-        'gds = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/gds/sg13cmos5l_stdcell.gds"',
-        'gds = "/tmp/no_such_stdcell.gds"')
-    cfg.write_text(text)
-    with pytest.raises(ConfigError, match=r"no_such_stdcell\.gds.*spice\.lpe\.gds"):
-        load_tech(cfg)
+def _demo_copy(tmp_path):
+    """The demo config, moved to tmp_path with every relative asset absolute."""
+    from conftest import DEMO_CONFIG
+
+    text = DEMO_CONFIG.read_text()
+    for prefix in ('"ihp-sg13cmos5l/', '"bin/'):
+        text = text.replace(prefix, f'"{DEMO_CONFIG.parent}/{prefix[1:]}')
+    path = tmp_path / "demo.toml"
+    path.write_text(text)
+    return path
 
 
 def test_a_missing_reducer_binary_names_the_key_and_the_build_command(tmp_path):
-    cfg = config_with_key(tmp_path, "solve.max_stages", 64)
-    text = cfg.read_text()
-    broken = re.sub(r'binary = "[^"]*"', 'binary = "/tmp/no_such_reducer"', text)
-    assert broken != text
+    cfg = _demo_copy(tmp_path)
+    broken = re.sub(r'binary = "[^"]*"', 'binary = "/tmp/no_such_reducer"',
+                    cfg.read_text())
+    assert broken != cfg.read_text()
     cfg.write_text(broken)
     with pytest.raises(ConfigError, match=r"spice\.lpe\.reduce\.binary"):
         load_tech(cfg)
@@ -149,21 +155,72 @@ def test_end_spec_on_tech_matches_the_model(tech):
     assert tech.end_spec(route, "restorer").kind == "restorer"
 
 
-@pytest.mark.slow
-def test_cell_netlists_returns_one_extracted_file_per_cell(tmp_path):
-    tech = load_tech(CONFIG, cache_dir=tmp_path / "cache", workers=2)
+def test_cell_netlists_returns_one_vendored_file_per_cell(tmp_path):
+    from conftest import DEMO_CONFIG
+
+    tech = load_tech(DEMO_CONFIG, cache_dir=tmp_path / "cache", workers=2)
     cell = tech.catalog.get("std", "buf", 4)
     nets = tech.cell_netlists([cell, cell])
     assert list(nets) == ["sg13cmos5l_buf_4"]
     path = nets["sg13cmos5l_buf_4"]
-    # The shipped reduction is lump, so the file is the reduced netlist in the
-    # cache: no resistors left.
+    # The full-accuracy extraction ships with the demo; no Magic ran, and the
+    # configured lump reduction left the cached netlist resistor-free.
     assert path.parent == tmp_path / "cache" / "lpe_reduced"
     text = path.read_text()
     assert ".subckt sg13cmos5l_buf_4" in text.lower()
     assert not [ln for ln in text.splitlines() if ln[:1] in ("R", "r")]
-    # It is memoised, so a second call does not run Magic again.
+    # It is memoised.
     assert tech.cell_netlists([cell]) == nets
+
+
+def _bare_tech(pdk, tmp_path, prebuilt):
+    from longhaul.tech import Tech
+
+    cfg = replace(pdk.cfg, lpe_prebuilt=tuple(prebuilt))
+    return Tech(cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules, {},
+                "ngspice-test", "magic-test", tmp_path / "cache", 1,
+                FakeWireRCBackend(), FixedTransientBackend())
+
+
+def _shipped_netlist(cell):
+    from conftest import CONFIG
+
+    return CONFIG.parent / "ihp-sg13cmos5l/lpe" / f"{cell.name}.spice"
+
+
+def test_a_prebuilt_cell_netlist_skips_extraction(pdk, tmp_path, monkeypatch):
+    import shutil
+
+    from longhaul import tech as tech_module
+
+    cell = pdk.catalog.get("std", "buf", 4)
+    prebuilt = tmp_path / "prebuilt"
+    prebuilt.mkdir()
+    shutil.copy2(_shipped_netlist(cell), prebuilt / f"{cell.name}.spice")
+    tech = _bare_tech(pdk, tmp_path, [prebuilt])
+    monkeypatch.setattr(tech_module, "extract_cell_lpe",
+                        lambda *a, **k: pytest.fail("extracted a prebuilt cell"))
+    calls = []
+    monkeypatch.setattr(tech_module, "reduced_cell_netlist",
+                        lambda cfg, cache, src, cancel=None: calls.append(src) or src)
+    assert tech.cell_netlists([cell]) == {cell.name: prebuilt / f"{cell.name}.spice"}
+    # Prebuilt skips extraction, but the configured reduction still runs.
+    assert calls == [prebuilt / f"{cell.name}.spice"]
+
+
+def test_the_packaged_demo_needs_only_the_vendored_subset(tmp_path):
+    """The demo config must not reach the IHP PDK, and its prebuilt netlists
+    must cover the catalog so no GDS is needed."""
+    from longhaul.cli import DEMO_CONFIG
+    from longhaul.tech import load_tech
+
+    tech = load_tech(DEMO_CONFIG, cache_dir=tmp_path,
+                     wire_rc_backend=FakeWireRCBackend(),
+                     transient_backend=FixedTransientBackend())
+    assert tech.cfg.lpe_gds is None
+    assert "/pdk/" not in str(tech.cfg.path)
+    cell = tech.catalog.get("std", "buf", 4)
+    assert tech.cell_netlists([cell])[cell.name].is_file()
 
 
 def test_a_non_inverting_restorer_family_is_refused(tmp_path):
@@ -299,49 +356,16 @@ def test_a_changed_input_is_not_served_from_the_cache(pdk, tmp_path, monkeypatch
 def test_solve_accepts_spaced_paths_from_another_cwd(tmp_path, monkeypatch):
     import shutil
 
-    from test_config import config_with_assets
+    from conftest import DEMO_CONFIG
 
-    from longhaul.config import load_config
-    from longhaul.liberty import find_libraries
     from longhaul.model import default_route
     from longhaul.solve import solve
 
-    cfg = load_config(CONFIG)
+    # Move the whole self-contained demo under a directory with a space, then run
+    # it from an unrelated cwd: every asset path has to survive both.
     assets = tmp_path / "my assets"
-    (assets / "lib").mkdir(parents=True)
-    (assets / "lef").mkdir()
-    (assets / "spice").mkdir()
-    (assets / "gds").mkdir()
-    (assets / "osdi").mkdir()
-    (assets / "bin").mkdir()
-    shutil.copytree(cfg.magicrc.parent, assets / "magic", symlinks=False)
-    shutil.copytree(cfg.models[0].path.parent, assets / "models", symlinks=False)
-    for path, _vth in find_libraries(cfg):
-        shutil.copy2(path, assets / "lib" / path.name)
-    for path in cfg.lef_files:
-        shutil.copy2(path, assets / "lef" / path.name)
-    for path in cfg.netlists:
-        shutil.copy2(path, assets / "spice" / path.name)
-    for path in cfg.osdi:
-        shutil.copy2(path, assets / "osdi" / path.name)
-    shutil.copy2(cfg.lpe_gds, assets / "gds" / cfg.lpe_gds.name)
-    shutil.copy2(cfg.reduce_binary, assets / "bin" / cfg.reduce_binary.name)
-
-    def listed(paths):
-        return "[" + ", ".join(f'"{p}"' for p in paths) + "]"
-
-    config = config_with_assets(
-        assets,
-        search_paths=listed([assets / "lib"]),
-        magic_tech=f'"{assets}/magic/{cfg.magic_tech.name}"',
-        magicrc=f'"{assets}/magic/{cfg.magicrc.name}"',
-        lef_files=listed(assets / "lef" / p.name for p in cfg.lef_files),
-        netlists=listed(assets / "spice" / p.name for p in cfg.netlists),
-        osdi=listed(assets / "osdi" / p.name for p in cfg.osdi),
-        gds=f'"{assets}/gds/{cfg.lpe_gds.name}"',
-        model=f'"{assets}/models/{cfg.models[0].path.name}"',
-        binary=f'"{assets}/bin/{cfg.reduce_binary.name}"')
-
+    shutil.copytree(DEMO_CONFIG.parent, assets)
+    config = assets / "demo.toml"
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
