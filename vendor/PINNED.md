@@ -4,14 +4,14 @@ The RC reducer longhaul uses for LPE cell netlists. It is a git subtree, not a
 copy, so it can be updated with `git subtree pull`.
 
 - **Upstream:** https://github.com/smprather/spice-subckt-rc-reduce
-- **Commit vendored:** `8b80671c81c852f767c33da545232a6e350ff1af`
-  ("Add LPE lump reduction and validate RC fidelity") — the commit the design
-  addendum pins, and the one that adds `-a lump`.
-- **Vendored on:** 2026-12-05, with `git subtree add --squash`, so the subtree
-  carries one squashed commit rather than upstream history.
-- **Branch used for the add:** a temporary `longhaul-pin` branch in a local
-  clone at that commit, because `git subtree add` needs a ref rather than a
-  bare SHA.
+- **Commit vendored:** `48c8c05c5b5b8e229a0da9e7157978b9da1ebe76`, tag
+  `v0.1.2` ("Release 0.1.2"). It is the newest tagged release, and the one the
+  Engineering Loadout prebuilt binary is built from; upstream `main` carries
+  unreleased lump-star work, which is deliberately not vendored.
+- **First vendored:** 2026-12-05 at `8b80671` ("Add LPE lump reduction and
+  validate RC fidelity"), the commit that added `-a lump`.
+- **Synced:** 2026-12-07 to `v0.1.2` with `git subtree pull --squash`, so the
+  subtree carries one squashed commit per update rather than upstream history.
 - **Not vendored:** `target/` (build output, git-ignored). The prebuilt binary
   is committed at `bin/spice-subckt-rc-reduce` (glibc 2.28, so it runs on EL8
   and newer); it is the default `[spice.lpe.reduce] binary`, and
@@ -24,6 +24,9 @@ longhaul keys the reduction cache on the sha256 of the binary, so a new build
 invalidates cached reductions on its own.
 
 ## The prebuilt binary
+
+The binary is the Engineering Loadout `el8.x86_64.glibc2p28` build of
+tag `v0.1.2`, so source and binary are the same release.
 
 `bin/spice-subckt-rc-reduce` was taken from the Engineering Loadout payload
 `el8.x86_64.glibc2p28/bin/spice-subckt-rc-reduce.bz2`, the EL8 build that needs
