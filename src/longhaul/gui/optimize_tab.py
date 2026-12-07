@@ -7,6 +7,7 @@ from pathlib import Path
 import mplcursors
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
@@ -76,6 +77,11 @@ PLOT_HEIGHT = 300
 GREY = "#9aa4b2"
 REFRESH_MS = 80  # the most often a burst of waves may rebuild the table and plot
 FILTERS = ("Feasible", "Rejected", "Failed", "All")
+DOT_MIN_PT2 = 12.0  # the smallest scatter dot, so a tiny design stays visible
+DOT_MAX_PT2 = 160.0  # the largest, for the biggest design drawn
+RING_EXTRA_PT2 = 42.0  # a Pareto ring encloses its dot
+LEGEND_DOT_PT = 5.0  # the legend's dots, one size whatever the dots' areas are
+ZOOM_STEP = 1.25  # one wheel notch widens or narrows the view by this factor
 
 RESULT_COLUMNS = ("Layer", "Drive", "Width", "Spacing", "Family", "N",
                   "Delay ps", "Energy pJ", "Area um2", "Objective", "Reason")
@@ -347,6 +353,9 @@ class OptimizeTab(QWidget):
         self.result: OptimizeResult | None = None
         self._problem: Problem | None = None
         self._cursors = None  # the scatter hover cursor, replaced on each redraw
+        self._leave_cid = None  # the canvas-leave handler, connected once
+        self._zoom = None  # the user's wheel zoom, ((x0, x1), (y0, y1)); None fits
+        self._fit_limits = None  # the zero-based view of every point, last drawn
         self._artists: dict[object, list[ScoredCandidate]] = {}  # artist -> its candidates
         self._worker: OptimizeWorker | None = None
         self._refs: dict[str, float] = {}
@@ -410,10 +419,33 @@ class OptimizeTab(QWidget):
             row = KnobEdit(name, self._default_spec)
             self.knobs[name] = row
             knob_layout.addWidget(row)
-        tip = QLabel("Search accepts all, a comma list, or min:max:step. "
-                     "Plane/over accept one_below, fox, top, one_above, none, a layer, or all.")
+        tip = QLabel("Search accepts all, a comma list, or min:max:step.")
         tip.setWordWrap(True)
         knob_layout.addWidget(tip)
+
+        # -- fixed geometry --------------------------------------------------------
+        # Anchored fields can be set but never searched. The plane rules follow
+        # the candidate layer (FOX/none at the stack's ends); a concrete layer
+        # bounds the layer grid.
+        self.length_edit = self._entry(5000.0)
+        self.plane_combo = QComboBox()
+        self.plane_combo.addItems(("FOX", "one_below", *tech.stack.names()))
+        self.over_combo = QComboBox()
+        self.over_combo.addItems(("none", "one_above", *tech.stack.names()))
+        fixed_box = QGroupBox("Fixed geometry (set once, never searched)")
+        fixed_layout = QVBoxLayout(fixed_box)
+        for label, widget in (("length (um)", self.length_edit),
+                              ("ground plane", self.plane_combo),
+                              ("over layer", self.over_combo)):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(label))
+            row.addWidget(widget, 1)
+            fixed_layout.addLayout(row)
+        self.length_edit.editingFinished.connect(self._on_length_edited)
+        self.plane_combo.currentTextChanged.connect(
+            lambda text: self._set_fixed("ground_plane", text))
+        self.over_combo.currentTextChanged.connect(
+            lambda text: self._set_fixed("over_layer", text))
 
         # -- search ----------------------------------------------------------------
         self.name_edit = QLineEdit("optimize")
@@ -480,6 +512,7 @@ class OptimizeTab(QWidget):
         left.addWidget(objective_box)
         left.addWidget(constraint_box)
         left.addWidget(knob_box)
+        left.addWidget(fixed_box)
         left.addWidget(search_box)
         files = QHBoxLayout()
         files.addWidget(self.save_button)
@@ -528,6 +561,9 @@ class OptimizeTab(QWidget):
         self.canvas.setMinimumHeight(PLOT_HEIGHT)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding,
                                   QSizePolicy.Policy.Expanding)
+        self.canvas.setToolTip("Scroll to zoom about the pointer; double-click to fit")
+        self.canvas.mpl_connect("scroll_event", self._on_scroll)
+        self.canvas.mpl_connect("button_press_event", self._on_plot_press)
         result_actions = QHBoxLayout()
         result_actions.addWidget(QLabel("Show:"))
         result_actions.addWidget(self.filter_combo)
@@ -625,6 +661,35 @@ class OptimizeTab(QWidget):
             return dict(self._fixed)
         return {name: getattr(self._route(), name) for name in FIXED_FIELDS}
 
+    def _set_fixed(self, name: str, value) -> None:
+        """One anchored field edited in place: it stays locked."""
+        if self._fixed is None:
+            self._fixed = {n: getattr(self._route(), n) for n in FIXED_FIELDS}
+        self._fixed[name] = value
+        self._show_base()
+
+    def _on_length_edited(self) -> None:
+        try:
+            value = parse_number(self.length_edit.text(), "length_um",
+                                 number=locale_number)
+        except PlanError as exc:
+            self.status_label.setText(str(exc))
+            return
+        self._set_fixed("length_um", value)
+
+    def _sync_fixed_editors(self) -> None:
+        """Show the stored fixed geometry; writing it must not look like an edit."""
+        fixed = self._fixed_fields()
+        widgets = (self.length_edit, self.plane_combo, self.over_combo)
+        for widget in widgets:
+            widget.blockSignals(True)
+        self.length_edit.setText(format_value(fixed["length_um"]))
+        self.plane_combo.setCurrentText(
+            "FOX" if fixed["ground_plane"] == "fox" else fixed["ground_plane"])
+        self.over_combo.setCurrentText(fixed["over_layer"])
+        for widget in widgets:
+            widget.blockSignals(False)
+
     def _show_base(self) -> None:
         fixed = self._fixed_fields()
         parts = [f"length {format_value(fixed['length_um'])} um",
@@ -655,6 +720,7 @@ class OptimizeTab(QWidget):
                 continue
             self.knobs[knob].set_locked(self._defaults[knob])
         self._show_base()
+        self._sync_fixed_editors()
 
     def set_problem(self, problem: Problem) -> None:
         """Load a typed problem. It is refused whole, before any control moves."""
@@ -693,6 +759,7 @@ class OptimizeTab(QWidget):
         self.tol.setText(_scaled_text(problem.tol, 2))
         self.restarts.setText(str(problem.restarts))
         self._show_base()
+        self._sync_fixed_editors()
 
     def _weights(self) -> dict[str, float]:
         if self.objective_combo.currentText() == "Minimize delay":
@@ -1043,6 +1110,8 @@ class OptimizeTab(QWidget):
     def _draw(self, views: list[ScoredCandidate]) -> None:
         self.figure.clear()
         self.selection_mark = None
+        if self._cursors is not None:
+            self._cursors.remove()  # disconnect the old artists' hover callbacks
         self._cursors = None
         self._artists = {}
         ax = self.figure.add_subplot()
@@ -1054,21 +1123,31 @@ class OptimizeTab(QWidget):
             # stage, so n_stages is the whole story even when polarity_fix adds one.
             counts = sorted({v.n_stages for v in points if v.n_stages})
             colours = stage_colours(counts, style.series)
+            largest = max(v.area_um2 or 0.0 for v in points)
             for n in counts:
                 group = [v for v in points if v.n_stages == n]
                 front = [v for v in group if v.pareto]
                 self._bind(ax.scatter([display("delay", v.delay_worst_s)[0] for v in group],
                                       [display("energy", v.energy_cycle_j)[0] for v in group],
-                                      s=30, c=colours[n], edgecolors="none", alpha=0.9,
+                                      s=[dot_area_pt2(v.area_um2 or 0.0, largest) for v in group],
+                                      c=colours[n], edgecolors="none", alpha=0.9,
                                       label=f"N = {n}", zorder=2), group)
                 if front:  # Pareto designs keep their colour, ringed in the theme's ink
                     self._bind(ax.scatter(
                         [display("delay", v.delay_worst_s)[0] for v in front],
                         [display("energy", v.energy_cycle_j)[0] for v in front],
-                        s=72, facecolors="none", edgecolors=style.ink,
+                        s=[dot_area_pt2(v.area_um2 or 0.0, largest) + RING_EXTRA_PT2
+                           for v in front],
+                        facecolors="none", edgecolors=style.ink,
                         linewidths=0.9, zorder=3), front)
-            ax.legend(loc="best", frameon=False, fontsize=8, title="stages",
-                      title_fontsize=8, labelcolor=style.ink)
+            # A fixed handle size: the dots themselves vary with the area metric.
+            handles = [Line2D([], [], linestyle="none", marker="o",
+                              markersize=LEGEND_DOT_PT, markerfacecolor=colours[n],
+                              markeredgecolor="none", label=f"N = {n}")
+                       for n in counts]
+            # A fixed corner: "best" moved the legend into the plot as points arrived.
+            ax.legend(handles=handles, loc="upper right", frameon=False, fontsize=8,
+                      title="stages", title_fontsize=8, labelcolor=style.ink)
         else:
             ax.text(0.5, 0.5, "no feasible candidate yet", ha="center", va="center",
                     transform=ax.transAxes, color=style.muted)
@@ -1083,12 +1162,63 @@ class OptimizeTab(QWidget):
                                   [display("energy", best.energy_cycle_j)[0]],
                                   s=170, facecolors="none", edgecolors=style.accent,
                                   linewidths=1.8, zorder=4, label="best"), [best])
+        # Zero-based axes: a margin below the data hides how much of each metric a
+        # design spends. A negative datum still shows rather than being clipped.
+        ax.autoscale_view()
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        self._fit_limits = ((min(0.0, x0), x1), (min(0.0, y0), y1))
+        # A wheel zoom survives a wave's redraw; Fit drops it.
+        self._show_view(ax)
         self._attach_hover()
         self.canvas.draw_idle()
 
     def _bind(self, artist, views: list[ScoredCandidate]) -> None:
         """Remember which candidates one artist drew, in its own point order."""
         self._artists[artist] = list(views)
+
+    def _on_scroll(self, event) -> None:
+        """Zoom about the pointer: the data under the cursor stays under it."""
+        if event.inaxes is None or event.xdata is None or event.ydata is None:
+            return
+        if event.button == "up":
+            factor = 1 / ZOOM_STEP
+        elif event.button == "down":
+            factor = ZOOM_STEP
+        else:
+            return
+        ax = event.inaxes
+        x0, x1 = ax.get_xlim()
+        y0, y1 = ax.get_ylim()
+        fx = (event.xdata - x0) / (x1 - x0)
+        fy = (event.ydata - y0) / (y1 - y0)
+        width, height = (x1 - x0) * factor, (y1 - y0) * factor
+        (floor_x, _), (floor_y, _) = self._fit_limits or ((0.0, 0.0), (0.0, 0.0))
+        self._zoom = (
+            (max(floor_x, event.xdata - fx * width), event.xdata + (1 - fx) * width),
+            (max(floor_y, event.ydata - fy * height), event.ydata + (1 - fy) * height))
+        self._show_view(ax)
+        self.canvas.draw_idle()
+
+    def _on_plot_press(self, event) -> None:
+        """Double-click the plot to fit every point again."""
+        if event.dblclick and event.inaxes is not None:
+            self.fit_view()
+
+    def fit_view(self) -> None:
+        """Drop any zoom and show every point again."""
+        self._zoom = None
+        if self.figure.axes:
+            self._show_view(self.figure.axes[0])
+            self.canvas.draw_idle()
+
+    def _show_view(self, ax) -> None:
+        """The zoomed view when there is one, else the fitted zero-based view."""
+        if self._fit_limits is None:
+            return
+        (x0, x1), (y0, y1) = self._zoom if self._zoom is not None else self._fit_limits
+        ax.set_xlim(x0, x1)
+        ax.set_ylim(y0, y1)
 
     def artist_candidates(self) -> dict[object, list[ScoredCandidate]]:
         """Every plot artist and the exact candidates its points stand for."""
@@ -1109,10 +1239,18 @@ class OptimizeTab(QWidget):
         if not self._artists:
             return
         try:
-            self._cursors = mplcursors.cursor(list(self._artists), hover=1)
+            # Transient: the text goes away when the mouse leaves the dot. The
+            # default (hover=1, Persistent) leaves it on screen.
+            self._cursors = mplcursors.cursor(list(self._artists),
+                                              hover=mplcursors.HoverMode.Transient)
         except Exception:  # noqa: BLE001  a headless backend must not break the tab
             self._cursors = None
             return
+        if self._leave_cid is None:
+            # The pointer leaving the canvas sends no motion event, so mplcursors
+            # cannot clear the hover text itself.
+            self._leave_cid = self.canvas.mpl_connect("figure_leave_event",
+                                                     self._hide_hover)
         problem = self._problem
 
         @self._cursors.connect("add")
@@ -1125,6 +1263,13 @@ class OptimizeTab(QWidget):
                        and view.identity == self.result.best.identity)
             sel.annotation.set_text(_hover_text(view, problem, is_best))
             sel.annotation.get_bbox_patch().set_alpha(0.92)
+
+    def _hide_hover(self, _event=None) -> None:
+        """Drop the hover text when the pointer leaves the canvas."""
+        if self._cursors is None:
+            return
+        for sel in list(self._cursors.selections):
+            self._cursors.remove_selection(sel)
 
     def _apply_row(self, row: int, column: int) -> None:
         item = self.results.item(row, column) or self.results.item(row, 0)
@@ -1249,6 +1394,15 @@ def stage_colours(counts: list[int], series=PALETTE_LIGHT) -> dict[int, str]:
             colour = "#" + "".join(f"{c:02x}" for c in rgb)
         out[n] = colour
     return out
+
+
+def dot_area_pt2(area_um2: float, largest_um2: float) -> float:
+    """One scatter dot's marker area (pt^2): proportional to the design's total
+    area, scaled so the largest design drawn is DOT_MAX_PT2 and every dot stays
+    at least DOT_MIN_PT2."""
+    if largest_um2 <= 0:
+        return DOT_MIN_PT2
+    return max(DOT_MIN_PT2, DOT_MAX_PT2 * area_um2 / largest_um2)
 
 
 def _shown(value: float | None, metric: str) -> str:

@@ -28,10 +28,11 @@ max_area_um2 = 0.0
 length_um = 5000.0
 max_tran_ns = 0.4
 spacing_factor = 1.0
-# Relative rules: the plane follows one layer below, the over layer is the top
-# one, so every candidate layer is compared like for like.
+# Relative rules: the plane follows one layer below and the over layer one
+# above, so every candidate layer is compared like for like (FOX / none at the
+# stack's ends).
 ground_plane = "one_below"
-over_layer = "top"
+over_layer = "one_above"
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0

@@ -31,7 +31,7 @@ length_um = 5000.0
 max_tran_ns = 0.5
 spacing_factor = 1.0
 ground_plane = "one_below"
-over_layer = "top"
+over_layer = "one_above"
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
@@ -362,7 +362,7 @@ def test_a_plane_only_some_free_layers_can_serve_is_not_a_problem_error(pdk, tmp
     tech = fake_tech(pdk, tmp_path)
     # Metal2 is a real layer, so it is a valid lock; it is only unusable as an
     # over layer for the default Metal4 route, which the free layer can avoid.
-    text = BASE.replace('over_layer = "top"', 'over_layer = "Metal2"')
+    text = BASE.replace('over_layer = "one_above"', 'over_layer = "Metal2"')
     check_problem(load_problem(write(tmp_path, text, "plane.toml")), tech)
     # With the layer locked too, nothing can avoid it: that is a real problem.
     locked = text.replace('layer = "all"\n', "").replace(
@@ -385,3 +385,34 @@ def test_a_free_cell_knob_can_make_a_locked_drive_available(pdk, tmp_path, free)
 
     with pytest.raises(RouteError, match="drive"):
         check_problem(load_problem(write(tmp_path, text.replace(free, ""))), tech)
+
+
+def test_only_one_step_relative_planes_are_offered(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    check_problem(load_problem(write(tmp_path, BASE)), tech)  # one_below / one_above
+    for old, new in (('ground_plane = "one_below"', 'ground_plane = "two_below"'),
+                     ('over_layer = "one_above"', 'over_layer = "top"')):
+        with pytest.raises(PlanError, match="ground_plane|over_layer"):
+            check_problem(load_problem(write(tmp_path, BASE.replace(old, new))), tech)
+
+
+def test_a_concrete_plane_bounds_the_layer_grid(pdk, tmp_path):
+    from longhaul.optimize_spec import Problem
+
+    tech = fake_tech(pdk, tmp_path)
+    names = tech.stack.names()
+    base = dict(name="t", free={"layer": "all"}, weights={"delay": 1.0}, caps={},
+                max_tran_ns=0.5)
+    concrete = Problem(locked={"ground_plane": names[1], "over_layer": names[3]},
+                       **base)
+    assert concrete.grid(tech, "layer").values == names[2:3]
+    # A relative plane follows the layer, so it bounds nothing; nor do FOX/none.
+    relative = Problem(locked={"ground_plane": "one_below", "over_layer": "one_above"},
+                       **base)
+    assert relative.grid(tech, "layer").values == names
+    unbounded = Problem(locked={"ground_plane": "FOX", "over_layer": "none"}, **base)
+    assert unbounded.grid(tech, "layer").values == names
+    # A plane above every layer leaves nothing to search.
+    empty = Problem(locked={"ground_plane": names[-1], "over_layer": "none"}, **base)
+    with pytest.raises(PlanError, match="no layer between"):
+        empty.grid(tech, "layer")

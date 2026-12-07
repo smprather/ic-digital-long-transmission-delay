@@ -163,6 +163,150 @@ def test_the_scatter_colours_by_stage_count_and_has_a_legend(win, qtbot):
     assert len(colours) >= len(stages)
 
 
+def test_the_scatter_axes_start_at_zero(qtbot, pdk, tmp_path):
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    ax = tab.figure.axes[0]
+    # Every point is positive, so autoscaling alone would leave a margin below it.
+    assert ax.get_xlim()[0] == 0
+    assert ax.get_ylim()[0] == 0
+
+
+def test_a_scatter_dot_area_follows_the_total_area_metric(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, length_um=1000.0), area=100.0),
+                a_row(replace(base, length_um=2000.0), area=400.0)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        if on_wave is not None:
+            on_wave(rows)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    groups = [(artist, views) for artist, views in tab.artist_candidates().items()
+              if len(artist.get_facecolor()) and artist.get_facecolor()[0][3] > 0
+              and len(views) == 2]
+    assert groups, "no filled artist draws both candidates"
+    artist, views = groups[0]
+    by_area = sorted(zip((v.area_um2 for v in views), artist.get_sizes(), strict=True))
+    # Four times the area metric, four times the marker area.
+    assert by_area[1][1] / by_area[0][1] == pytest.approx(4.0)
+
+
+def test_the_stages_legend_stays_in_the_upper_right_corner(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, length_um=1000.0), delay=1e-9, energy=1e-12),
+                a_row(replace(base, length_um=2000.0), delay=10e-9, energy=10e-12)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        if on_wave is not None:
+            on_wave(rows)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    ax = tab.figure.axes[0]
+    tab.canvas.draw()
+    # The legend must stay put as points arrive, so it is anchored, not "best":
+    # a point in the upper right used to push it into the middle of the plot.
+    box = ax.get_legend().get_window_extent().transformed(ax.transAxes.inverted())
+    assert box.x1 == pytest.approx(1.0, abs=0.05)
+    assert box.y1 == pytest.approx(1.0, abs=0.05)
+
+
+def test_the_stages_legend_dots_are_all_one_size(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, length_um=1000.0), area=50.0, n_stages=3),
+                a_row(replace(base, length_um=2000.0), area=400.0, n_stages=3),
+                a_row(replace(base, length_um=3000.0), area=100.0, n_stages=12)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        if on_wave is not None:
+            on_wave(rows)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=3, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    sizes = set()
+    for handle in tab.figure.axes[0].get_legend().legend_handles:
+        # A PathCollection handle carries marker areas; a Line2D proxy a markersize.
+        if hasattr(handle, "get_sizes"):
+            sizes.update(handle.get_sizes())
+        else:
+            sizes.add(handle.get_markersize())
+    assert len(sizes) == 1, f"legend dots differ in size: {sorted(sizes)}"
+
+
+def test_the_scatter_zooms_about_the_pointer_and_fits_back(qtbot, pdk, tmp_path):
+    from matplotlib.backend_bases import MouseEvent
+
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    tab.canvas.draw()
+    ax = tab.figure.axes[0]
+    fitted = (ax.get_xlim(), ax.get_ylim())
+    box = ax.get_window_extent()
+    px, py = box.x0 + box.width * 0.7, box.y0 + box.height * 0.3
+    anchor = ax.transData.inverted().transform((px, py))
+    tab.canvas.callbacks.process(
+        "scroll_event", MouseEvent("scroll_event", tab.canvas, px, py, button="up"))
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    assert (x1 - x0) < 0.95 * (fitted[0][1] - fitted[0][0])
+    # The data under the pointer keeps its place in the view.
+    assert (anchor[0] - x0) / (x1 - x0) == pytest.approx(0.7, abs=0.02)
+    assert (anchor[1] - y0) / (y1 - y0) == pytest.approx(0.3, abs=0.02)
+    # A wave's redraw keeps the zoom...
+    tab._refresh()
+    ax = tab.figure.axes[0]
+    assert ax.get_xlim() == pytest.approx((x0, x1))
+    assert ax.get_ylim() == pytest.approx((y0, y1))
+    # ...and a double-click fits it back.
+    box = ax.get_window_extent()
+    tab.canvas.callbacks.process(
+        "button_press_event",
+        MouseEvent("button_press_event", tab.canvas, box.x0 + 5, box.y0 + 5,
+                   button=1, dblclick=True))
+    assert ax.get_xlim() == pytest.approx(fitted[0])
+    assert ax.get_ylim() == pytest.approx(fitted[1])
+
+
+def test_hover_text_goes_away_when_the_mouse_leaves_the_dot(qtbot, pdk, tmp_path):
+    from matplotlib.backend_bases import MouseEvent
+
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    tab.canvas.draw()
+    ax = tab.figure.axes[0]
+    artist = next(a for a in tab.artist_candidates() if len(a.get_offsets()))
+    x, y = artist.get_offsets()[0]
+    px, py = ax.transData.transform((x, y))
+
+    def move(x, y):
+        event = MouseEvent("motion_notify_event", tab.canvas, x, y, button=None)
+        tab.canvas.callbacks.process("motion_notify_event", event)
+        tab.canvas.draw()
+
+    move(px, py)
+    assert tab._cursors.selections, "hovering a dot must select it"
+    move(tab.canvas.width() - 5, tab.canvas.height() - 5)
+    assert not tab._cursors.selections, "the hover text must go when the mouse leaves"
+    # Leaving the canvas entirely sends no motion event, only a Qt Leave.
+    from PyQt6.QtCore import QEvent
+
+    move(px, py)
+    assert tab._cursors.selections
+    tab.canvas.leaveEvent(QEvent(QEvent.Type.Leave))
+    assert not tab._cursors.selections, "leaving the canvas must hide the hover text"
+
+
 def test_hover_text_lists_every_live_parameter(win):
     from longhaul.gui.optimize_tab import _hover_text
     from longhaul.optimize import scored_view
@@ -386,6 +530,26 @@ def test_use_solve_route_preserves_concrete_reference_layers(win):
     problem = tab.problem()
     assert problem.locked["ground_plane"] == route.ground_plane == "Metal1"
     assert problem.locked["over_layer"] == route.over_layer == "none"
+
+
+def test_fixed_geometry_is_settable_but_not_searchable(win):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    # Anchored fields have no Locked/Search knob: they are always locked.
+    assert "length_um" not in tab.knobs and "ground_plane" not in tab.knobs
+    tab.length_edit.setText("4200")
+    tab.length_edit.editingFinished.emit()
+    tab.plane_combo.setCurrentText("one_below")
+    tab.over_combo.setCurrentText("one_above")
+    problem = tab.problem()
+    assert problem.locked["length_um"] == 4200.0
+    assert problem.locked["ground_plane"] == "one_below"
+    assert problem.locked["over_layer"] == "one_above"
+    assert not {"length_um", "ground_plane", "over_layer"} & set(problem.free)
+    # A length that does not parse changes nothing.
+    tab.length_edit.setText("nonsense")
+    tab.length_edit.editingFinished.emit()
+    assert tab.problem().locked["length_um"] == 4200.0
 
 
 def test_loaded_energy_cap_and_tolerance_round_trip_exactly(win):

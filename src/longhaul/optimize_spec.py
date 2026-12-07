@@ -117,12 +117,31 @@ class Problem:
         if knob not in self.free:
             raise PlanError(f"{knob} is not free")
         grid = _grid(tech, knob, self.free[knob], f"free.{knob}")
+        if knob == "layer":
+            grid = self._layers_clear_of_planes(tech, grid)
         if not grid.values:
             raise PlanError(f"free.{knob}: the grid is empty")
         return grid
 
+    def _layers_clear_of_planes(self, tech, grid: Grid) -> Grid:
+        """Drop layers at or below a concrete ground plane, or at or above a
+        concrete over layer.
 
-PLANE_RULES = ("one_below", "two_below", "fox")
+        A relative plane follows the candidate layer, so it bounds nothing; nor
+        do FOX and none. This keeps the search from generating candidates the
+        route validation would only skip."""
+        stack = tech.stack
+        names = stack.names()
+        ground = self.locked.get("ground_plane", tech.cfg.ground_plane)
+        over = self.locked.get("over_layer", tech.cfg.over_layer)
+        low = stack.index(ground) + 1 if ground in names else 0
+        high = stack.index(over) if over in names else len(names)
+        values = tuple(n for n in grid.values if low <= stack.index(n) < high)
+        if not values:
+            raise PlanError(
+                f"free.layer: no layer between ground plane {ground!r} and over "
+                f"layer {over!r}")
+        return Grid(values, grid.quantum, grid.rule)
 
 
 def resolve_rules(route: RouteInputs, stack) -> RouteInputs:
@@ -167,11 +186,6 @@ def _steps(rule: str, direction: str) -> int | None:
         if rule == f"{word}_{direction}":
             return n
     return None
-
-
-def rule_names() -> tuple[str, ...]:
-    """Every relative rule the plane and the over layer accept, both directions."""
-    return tuple(f"{word}_{d}" for d in ("below", "above") for word in _STEP_WORDS.values())
 
 
 def _values_quantum(values: tuple) -> float:
@@ -230,9 +244,14 @@ def _domain_check(tech, knob: str, value, where: str) -> None:
             raise PlanError(f"{where}: unknown drive {value!r}, expected one of {known}")
         return
     if knob in ("ground_plane", "over_layer"):
-        allowed = (*stack.names(), *rule_names(), "FOX", "fox", "none", "top")
+        if knob == "ground_plane":
+            allowed = (*stack.names(), "FOX", "fox", "one_below")
+            hint = "a layer, FOX or one_below"
+        else:
+            allowed = (*stack.names(), "none", "one_above")
+            hint = "a layer, none or one_above"
         if value not in allowed:
-            raise PlanError(f"{where}: {value!r} is not a layer, a rule, FOX or none")
+            raise PlanError(f"{where}: {value!r} is not {hint}")
         backend = getattr(tech, "wire_rc_backend", None)
         if backend is not None and not backend.supports_over_under_planes():
             no_plane = ("FOX", "fox") if knob == "ground_plane" else ("none",)
@@ -281,7 +300,7 @@ def _grid(tech, knob: str, spec, where: str) -> Grid:
             supports = (getattr(tech, "wire_rc_backend", None) is None
                         or tech.wire_rc_backend.supports_over_under_planes())
             if spec == "all":
-                return (Grid(("none", "top", "one_above"), rule=True) if supports
+                return (Grid(("none", "one_above"), rule=True) if supports
                         else Grid(("none",), rule=True))
             return Grid(_explicit(tech, knob, spec, where), rule=True)
         if knob == "vth":

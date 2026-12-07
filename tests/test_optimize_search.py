@@ -25,7 +25,7 @@ def problem(**kw):
     base = dict(  # noqa: C408  keyword form keeps the long literal readable
         name="t",
         locked={"length_um": 5000.0, "max_tran_ns": 0.5, "spacing_factor": 1.0,
-                "ground_plane": "one_below", "over_layer": "top", "family": "buf",
+                "ground_plane": "one_below", "over_layer": "one_above", "family": "buf",
                 "end_load": True, "supply_pin_ohms": 50.0, "cap_multiplier": 1.1,
                 "via_cuts": 1},
         free={"layer": "all", "drive": [1, 2, 4, 8, 16], "width_factor": WIDTH},
@@ -249,20 +249,22 @@ def test_reported_best_can_improve_by_less_than_move_tolerance(pdk, tmp_path):
     assert found.best.route.width_factor == 1.5
 
 
-def test_a_concrete_plane_skips_only_the_layers_it_cannot_serve(pdk, tmp_path):
+def test_a_concrete_plane_keeps_only_the_layers_it_can_serve(pdk, tmp_path):
     from longhaul.optimize_spec import check_problem
 
     tech = fake_tech(pdk, tmp_path)
-    # A concrete over layer must sit above the route's own layer, so the default
-    # Metal4 route cannot use Metal2 while a Metal1 route can.
+    # A concrete over layer must sit above the route's own layer, so the layer
+    # grid holds only the layers below it: never a candidate that is skipped.
     p = problem(locked={**problem().locked, "over_layer": "Metal2"},
                 free={"layer": "all"})
-    check_problem(p, tech)  # an incompatible combination is a skip, not a bad study
+    check_problem(p, tech)
+    assert p.grid(tech, "layer").values == ("Metal1",)
     with Schedule(tech, jobs=2) as schedule:
         found = search(schedule, p, solve_fn=landscape(tech))
-    skipped = {r.route.layer for r in found.rows if r.status == "skipped"}
-    assert skipped == {"Metal2", "Metal3", "Metal4", "TopMetal1"}
-    assert all("over_layer" in r.reason for r in found.rows if r.status == "skipped")
+    usable = set(p.grid(tech, "layer").values)
+    # Every searched layer is one the plane serves; only the raw reference route
+    # (the default Metal4, outside the domain) may be skipped.
+    assert all(r.status != "skipped" for r in found.rows if r.route.layer in usable)
     assert found.best is not None and found.best.route.layer == "Metal1"
     assert found.best.route.over_layer == "Metal2"
 
