@@ -2,7 +2,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from helpers import fake_tech
+from helpers import fake_tech, patch_runner
 
 from longhaul import probe
 from longhaul.errors import SimulationFailed
@@ -351,7 +351,7 @@ def counting_runner(calls, lock):
 def test_a_run_reports_the_probes_it_admitted(pdk, tmp_path, monkeypatch, jobs):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
-    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger(cap=5)
     p = problem(free={"width_factor": (1.0, 2.0)}, budget_sims=5)
     with Schedule(tech, jobs=jobs) as schedule:
@@ -370,7 +370,7 @@ def test_a_budget_exhausted_run_keeps_the_candidates_it_finished(pdk, tmp_path,
                                                                  monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
-    monkeypatch.setattr(probe, "run_with_retry", counting_runner(calls, lock))
+    patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger(cap=2)
     p = problem(free={"width_factor": (1.0, 2.0, 3.0, 4.0)}, budget_sims=2)
     with Schedule(tech, jobs=2) as schedule:

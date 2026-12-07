@@ -1,49 +1,52 @@
 """Transient simulation backend interface for pluggable simulators.
 
-A backend handles deck generation, execution, and output parsing.
-The default backend uses ngspice; alternate backends can use other simulators.
+A backend handles deck generation, execution, and output parsing. The default
+backend uses ngspice; alternate backends can use other simulators.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING
+
+from longhaul.deck import Deck
 
 if TYPE_CHECKING:
-    from longhaul.config import Config
     from longhaul.catalog import Catalog
-    from longhaul.liberty import Thresholds
+    from longhaul.config import Config
+    from longhaul.liberty import Pvt, Thresholds
     from longhaul.model import EndSpec, RouteInputs, WireModel
     from longhaul.ngspice import CancelToken
 
 
 @dataclass(frozen=True)
-class Deck:
-    """A generated simulation deck."""
-    text: str
-    names: tuple[str, ...]  # Measurement names the deck produces
-    tran_step_ps: float | None  # The transient step written, in picoseconds
-    includes: tuple[Path, ...]  # Files included by the deck
-    end: EndSpec | None  # The end structure used
-
-
-@dataclass(frozen=True)
 class SimulationOutput:
-    """Parsed output from a transient simulation."""
-    values: dict[str, float]  # Measurement name -> value
-    log: str  # Simulator log text
-    waveforms: dict[str, list[tuple[float, float]]]  # edge -> list of (time, voltage)
+    """Parsed output from a transient simulation, for one input edge."""
+
+    values: dict[str, float]  # measurement name -> value
+    log: str = ""  # simulator log text
+    seconds: float = 0.0
+    runs: int = 1  # decks actually run, including stop-time retries
 
 
 class TransientSimBackend(ABC):
     """Abstract base for transient simulation backends.
 
-    A backend generates decks, runs simulations, and parses outputs.
-    The route topology and measurement definitions are shared; the backend
-    handles simulator-specific syntax, execution, and parsing.
+    A backend generates decks, runs simulations, and parses outputs. The route
+    topology and measurement definitions are shared; the backend handles
+    simulator-specific syntax, execution, and parsing.
+
+    `run_deck` must write the deck to `<edge>.sp`, keep a simulator log in
+    `<edge>.log`, and write the end-of-line waveform to `<edge>_wave_full.dat`
+    (the `wrdata` column layout used by the ngspice deck) when its simulator
+    supports waveforms. The probe decimates that file and publishes the copy.
     """
+
+    requires_tools = False
 
     @property
     @abstractmethod
@@ -54,7 +57,7 @@ class TransientSimBackend(ABC):
     @abstractmethod
     def identity(self) -> str:
         """A string that uniquely identifies this backend version/configuration.
-        
+
         Used in the technology revision and probe key so that changing the
         backend invalidates cached results.
         """
@@ -92,67 +95,93 @@ class TransientSimBackend(ABC):
         Separate from run_deck to allow re-parsing cached results.
         """
 
+    def run_with_retry(
+        self,
+        make_deck: Callable[[float | None], Deck],
+        work_dir: Path,
+        cancel: CancelToken | None,
+        retries: int = 6,
+    ) -> tuple[Deck, SimulationOutput]:
+        """Run the deck, rebuilding with twice the stop time while a measurement is
+        missing (up to `retries` times). Any other failure is raised at once."""
+        from longhaul.errors import MeasurementMissing
+        from longhaul.logging_setup import logger
+        from longhaul.ngspice import raise_if_cancelled
 
-# The default ngspice backend (current implementation)
-# This will be implemented by refactoring the existing probe.py functions
-# For now, we define the interface; the actual implementation stays in probe.py
-# and uses the ngspice module directly.
-
-def _ngspice_build_deck(
-    cfg: Config,
-    pvt: Pvt,
-    th: Thresholds,
-    catalog: Catalog,
-    route: RouteInputs,
-    wire: WireModel,
-    n_stages: int,
-    edge: str,
-    tstop_s: float | None,
-    end: EndSpec | None,
-    netlists: Mapping[str, Path] | None,
-) -> Deck:
-    """Build an ngspice deck (forward to deck.py)."""
-    from longhaul.deck import build_deck as _build_deck
-    return _build_deck(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s, end=end, netlists=netlists)
-
-
-def _ngspice_run_deck(
-    deck: Deck,
-    work_dir: Path,
-    cancel: CancelToken | None,
-) -> SimulationOutput:
-    """Run an ngspice deck (forward to probe.py internals)."""
-    from longhaul.probe import run_with_retry
-    
-    def make_deck(_tstop):
-        return deck
-    
-    result = run_with_retry(make_deck, work_dir, cancel)
-    deck_obj, output = result
-    
-    # Parse waveforms
-    waveforms = {}
-    for edge_name in ("rise", "fall"):
-        wave_file = work_dir / f"{edge_name}_wave.dat"
-        if wave_file.exists():
-            rows = []
-            for line in wave_file.read_text().splitlines():
-                parts = line.split()
-                if len(parts) >= 3:
-                    rows.append((float(parts[0]), float(parts[2])))  # time, v(out)
-            waveforms[edge_name] = rows
-    
-    return SimulationOutput(
-        values=output.values,
-        log=output.log,
-        waveforms=waveforms,
-    )
+        deck = make_deck(None)
+        for attempt in range(retries + 1):
+            raise_if_cancelled(cancel)
+            try:
+                out = self.run_deck(deck, work_dir, cancel)
+            except MeasurementMissing as e:
+                logger("transient").info(
+                    "%s: a measurement is missing; retry %d with tstop %.4g ns",
+                    deck.edge, attempt + 1, deck.tstop_s * 2e9)
+                if attempt == retries:
+                    raise MeasurementMissing(
+                        f"{e} after {attempt + 1} runs, last stop time {deck.tstop_s:.3g} s",
+                        e.log_paths) from None
+                deck = make_deck(deck.tstop_s * 2)
+            else:
+                # Each earlier attempt ran at least one deck; a backend that
+                # retried internally reports its own count.
+                return deck, dataclasses.replace(out, runs=out.runs + attempt)
+        raise AssertionError("unreachable")
 
 
-def _ngspice_parse_output(
-    work_dir: Path,
-    deck: Deck,
-) -> SimulationOutput:
-    """Parse ngspice output from a completed run."""
-    from longhaul.probe import _parse_output
-    return _parse_output(work_dir, deck)
+class NgspiceTransientBackend(TransientSimBackend):
+    """The default transient backend: build and run ngspice decks."""
+
+    requires_tools = True
+
+    def __init__(self, ngspice_id: str) -> None:
+        self.ngspice_id = ngspice_id
+
+    @property
+    def name(self) -> str:
+        return "ngspice"
+
+    @property
+    def identity(self) -> str:
+        return f"ngspice:{self.ngspice_id}"
+
+    def build_deck(
+        self,
+        cfg: Config,
+        pvt: Pvt,
+        th: Thresholds,
+        catalog: Catalog,
+        route: RouteInputs,
+        wire: WireModel,
+        n_stages: int,
+        edge: str,
+        tstop_s: float | None,
+        end: EndSpec | None,
+        netlists: Mapping[str, Path] | None,
+    ) -> Deck:
+        from longhaul.deck import build_deck
+
+        return build_deck(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
+                          end=end, netlists=netlists or {})
+
+    def run_deck(
+        self,
+        deck: Deck,
+        work_dir: Path,
+        cancel: CancelToken | None,
+    ) -> SimulationOutput:
+        from longhaul.ngspice import run_deck
+
+        out = run_deck(deck, work_dir, cancel)
+        return SimulationOutput(out.values, out.stdout, out.seconds, out.runs)
+
+    def parse_output(self, work_dir: Path, deck: Deck) -> SimulationOutput:
+        from longhaul.errors import SimulationFailed
+        from longhaul.ngspice import parse_measurements
+
+        log = work_dir / f"{deck.edge}.log"
+        try:
+            text = log.read_text()
+        except OSError as e:
+            raise SimulationFailed(f"cannot read {log}: {e}", [log]) from None
+        return SimulationOutput(parse_measurements(text, deck.names), text)

@@ -7,8 +7,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from helpers import fake_tech
+from helpers import route as make_route
 
-from helpers import fake_tech, route as make_route
 from longhaul import outputs
 from longhaul import probe as probe_module
 from longhaul.cache import run_settings
@@ -543,25 +544,13 @@ def test_cancel_during_preparation_stops_before_next_phase(pdk, tmp_path, monkey
 
     monkeypatch.setattr(tech_module, "extract_cell_lpe", extraction)
     monkeypatch.setattr(tech_module, "reduced_cell_netlist", reduction)
-    from longhaul.wire_rc import AnalyticalWireRCBackend
-    from longhaul.transient import _ngspice_build_deck, _ngspice_run_deck
+    from helpers import FixedTransientBackend
 
-    class NgspiceBackend:
-        name = "ngspice"
-        @property
-        def identity(self):
-            return "ngspice:test"
-        def build_deck(self, *args, **kwargs):
-            return _ngspice_build_deck(*args, **kwargs)
-        def run_deck(self, *args, **kwargs):
-            return _ngspice_run_deck(*args, **kwargs)
-        def parse_output(self, *args, **kwargs):
-            from longhaul.transient import _ngspice_parse_output
-            return _ngspice_parse_output(*args, **kwargs)
+    from longhaul.wire_rc import AnalyticalWireRCBackend
 
     tech = Tech(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules, {},
                 "ngspice-test", "magic-test", tmp_path, 2,
-                AnalyticalWireRCBackend(), NgspiceBackend())
+                AnalyticalWireRCBackend(), FixedTransientBackend())
     cell = pdk.catalog.get("std", "buf", 4)
     with pytest.raises(Cancelled):
         tech.cell_netlists([cell], cancel=token)
@@ -685,7 +674,8 @@ def _boom_runner(make_deck, workdir, cancel, retries=3):
 
 def test_a_failing_probe_is_charged_to_the_solve(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe_module, "run_with_retry", _boom_runner)
+    from helpers import patch_runner
+    patch_runner(monkeypatch, tech, _boom_runner)
     ledger = probe_module.ProbeLedger()
     r = solve(tech, make_route(pdk), 0.5, ledger=ledger, batch=1)
     assert r.status == "failed" and r.error.startswith("rise-input deck")

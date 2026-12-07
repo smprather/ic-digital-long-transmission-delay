@@ -233,6 +233,13 @@ def _domain_check(tech, knob: str, value, where: str) -> None:
         allowed = (*stack.names(), *rule_names(), "FOX", "fox", "none", "top")
         if value not in allowed:
             raise PlanError(f"{where}: {value!r} is not a layer, a rule, FOX or none")
+        backend = getattr(tech, "wire_rc_backend", None)
+        if backend is not None and not backend.supports_over_under_planes():
+            no_plane = ("FOX", "fox") if knob == "ground_plane" else ("none",)
+            if value not in no_plane:
+                raise PlanError(
+                    f"{where}: the {backend.name} backend models no planes; "
+                    f"use {no_plane[0]}")
         return
     if knob == "via_cuts":
         if value not in cfg.via_cut_choices:
@@ -265,11 +272,18 @@ def _grid(tech, knob: str, spec, where: str) -> Grid:
             return Grid(tuple(stack.names())) if spec == "all" \
                 else Grid(_explicit(tech, knob, spec, where))
         if knob == "ground_plane":
-            return Grid(("FOX", "one_below"), rule=True) if spec == "all" \
-                else Grid(_explicit(tech, knob, spec, where), rule=True)
+            supports = (getattr(tech, "wire_rc_backend", None) is None
+                        or tech.wire_rc_backend.supports_over_under_planes())
+            if spec == "all":
+                return Grid(("FOX", "one_below") if supports else ("FOX",), rule=True)
+            return Grid(_explicit(tech, knob, spec, where), rule=True)
         if knob == "over_layer":
-            return Grid(("none", "top", "one_above"), rule=True) if spec == "all" \
-                else Grid(_explicit(tech, knob, spec, where), rule=True)
+            supports = (getattr(tech, "wire_rc_backend", None) is None
+                        or tech.wire_rc_backend.supports_over_under_planes())
+            if spec == "all":
+                return (Grid(("none", "top", "one_above"), rule=True) if supports
+                        else Grid(("none",), rule=True))
+            return Grid(_explicit(tech, knob, spec, where), rule=True)
         if knob == "vth":
             return Grid(tuple(catalog.vths())) if spec == "all" \
                 else Grid(_explicit(tech, knob, spec, where))
@@ -683,7 +697,8 @@ def check_problem(problem: Problem, tech) -> None:
         problem.grid(tech, knob)
     try:
         validate_route(tech.cfg, tech.catalog, tech.stack,
-                       problem.base_route(tech.cfg, tech.catalog, tech.stack))
+                       problem.base_route(tech.cfg, tech.catalog, tech.stack),
+                       wire_rc_backend=getattr(tech, "wire_rc_backend", None))
     except RouteError as e:
         field = str(e).split(":", 1)[0].strip()
         if field not in problem.free and not any(

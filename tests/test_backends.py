@@ -1,0 +1,429 @@
+"""The wire-RC and transient backend contracts, and the paths that use them."""
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from helpers import FixedTransientBackend, fake_tech
+from helpers import route as make_route
+
+from longhaul.cache import probe_key, technology_revision
+from longhaul.deck import Deck
+from longhaul.errors import (
+    Cancelled,
+    ConfigError,
+    MeasurementMissing,
+    RouteError,
+    SimulationFailed,
+)
+from longhaul.magic_cap import CapGeometry, CapPerUm
+from longhaul.model import validate_route, wire_from_backend, wire_geometry, wire_model
+from longhaul.ngspice import CancelToken, RunOutput
+from longhaul.transient import NgspiceTransientBackend, SimulationOutput
+from longhaul.wire_rc import AnalyticalWireRCBackend, MagicWireRCBackend
+
+
+class FakeMagicBackend(MagicWireRCBackend):
+    """A Magic backend whose extraction is a fixed table."""
+
+    requires_tools = False
+
+    def __init__(self, cap_fn=lambda geom: CapPerUm(500.0, 40.0, 0.0, 0.0)):
+        super().__init__(Path("/nonexistent/magicrc"), "style", "magic-test",
+                         Path("/nonexistent/cache"))
+        self._fake_cap_fn = cap_fn
+
+    @property
+    def identity(self) -> str:
+        sample = self._fake_cap_fn(CapGeometry("sample", 0.2, 0.2, None, None, "slow"))
+        return f"fake-magic:{sample}"
+
+    def _cap_per_um(self, cfg, layer, width_um, spacing_um, ground_plane, over_plane,
+                    cancel=None):
+        return self._fake_cap_fn(CapGeometry(
+            layer=cfg.magic_layers[layer], width_um=width_um, spacing_um=spacing_um,
+            below=None if ground_plane in (None, "FOX", "none") else cfg.magic_layers[ground_plane],
+            above=None if over_plane in (None, "none") else cfg.magic_layers[over_plane],
+            variant=cfg.rc_corner))
+
+
+def test_magic_backend_matches_the_temperature_aware_wire_model(pdk):
+    backend = FakeMagicBackend()
+    r = make_route(pdk)
+    expected = wire_model(*pdk.model_args, r, lambda g: CapPerUm(500.0, 40.0, 0.0, 0.0))
+    got = backend.rc_per_um(
+        cfg=pdk.cfg, pvt=pdk.pvt, layer=r.layer, width_um=expected.width_um,
+        spacing_um=expected.spacing_um, ground_plane=r.ground_plane,
+        over_plane=r.over_layer, cap_multiplier=r.cap_multiplier,
+        rules=pdk.rules, stack=pdk.stack)
+    assert got.r_ohm_per_um == pytest.approx(expected.r_ohm_per_um, rel=1e-12, abs=0.0)
+    assert got.c_f_per_um == pytest.approx(expected.c_f_per_um, rel=1e-12, abs=0.0)
+
+
+def test_magic_backend_scales_resistance_with_temperature(pdk):
+    backend = FakeMagicBackend()
+    r = make_route(pdk)
+    hot = backend.rc_per_um(
+        cfg=pdk.cfg, pvt=replace(pdk.pvt, temperature=125.0), layer=r.layer,
+        width_um=0.2, spacing_um=0.2, ground_plane="FOX", over_plane="none",
+        cap_multiplier=1.0, rules=pdk.rules, stack=pdk.stack)
+    cold = backend.rc_per_um(
+        cfg=pdk.cfg, pvt=replace(pdk.pvt, temperature=25.0), layer=r.layer,
+        width_um=0.2, spacing_um=0.2, ground_plane="FOX", over_plane="none",
+        cap_multiplier=1.0, rules=pdk.rules, stack=pdk.stack)
+    tc = pdk.cfg.tc1_ppm_per_k[r.layer] * 1e-6
+    assert hot.r_ohm_per_um / cold.r_ohm_per_um == pytest.approx(
+        (1 + tc * (125.0 - pdk.cfg.tc_reference_c))
+        / (1 + tc * (25.0 - pdk.cfg.tc_reference_c)), rel=1e-12)
+
+
+def test_analytical_backend_returns_per_micron_capacitance(pdk):
+    backend = AnalyticalWireRCBackend(eps_ox=3.9, eps_air=1.0, thickness_um=0.5)
+    rc = backend.rc_per_um(
+        cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.2, spacing_um=0.5,
+        ground_plane=None, over_plane=None, cap_multiplier=1.0)
+    # 3.9 * eps0 * 0.2 / 0.5 F/m = 13.8 aF/um; the fringe term is tens of aF/um.
+    expected_ground = 3.9 * 8.854e-12 * 0.2 / 0.5 * 1e-6
+    assert rc.c_ground_f_per_um == pytest.approx(expected_ground, rel=1e-12)
+    assert 1e-17 < rc.c_couple_f_per_um < 1e-16
+    assert 1e-17 < rc.c_f_per_um < 1e-15
+
+
+def test_analytical_backend_identity_covers_every_output_input():
+    base = AnalyticalWireRCBackend()
+    variants = (
+        AnalyticalWireRCBackend(sheet_ohm_per_sq=1.0),
+        AnalyticalWireRCBackend(eps_ox=2.0),
+        AnalyticalWireRCBackend(eps_air=2.0),
+        AnalyticalWireRCBackend(thickness_um=1.0),
+    )
+    assert all(v.identity != base.identity for v in variants)
+
+
+def test_analytical_backend_refuses_planes_it_does_not_model(pdk):
+    backend = AnalyticalWireRCBackend()
+    with pytest.raises(ValueError, match="plane"):
+        backend.rc_per_um(
+            cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.2, spacing_um=0.5,
+            ground_plane="Metal3", over_plane=None, cap_multiplier=1.0)
+
+
+def test_validate_route_rejects_planes_a_backend_cannot_model(pdk):
+    with pytest.raises(RouteError, match="ground_plane"):
+        validate_route(pdk.cfg, pdk.catalog, pdk.stack, make_route(pdk),
+                       wire_rc_backend=AnalyticalWireRCBackend())
+
+
+class RecordingWireRCBackend(AnalyticalWireRCBackend):
+    """The analytical backend, keeping the arguments wire_from_backend passes."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = {}
+
+    def rc_per_um(self, **kwargs):
+        self.seen = kwargs
+        return super().rc_per_um(**kwargs)
+
+
+def test_wire_from_backend_forwards_geometry_pvt_and_cancel(pdk):
+    backend = RecordingWireRCBackend()
+    route = replace(make_route(pdk), ground_plane="FOX", over_layer="none")
+    token = CancelToken()
+    model = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
+                              backend, route, cancel=token)
+    width, spacing, cuts = wire_geometry(pdk.stack, route)
+    assert backend.seen["width_um"] == pytest.approx(width)
+    assert backend.seen["spacing_um"] == pytest.approx(spacing)
+    assert backend.seen["pvt"] is pdk.pvt
+    assert backend.seen["cancel"] is token
+    assert backend.seen["cap_multiplier"] == route.cap_multiplier
+    assert backend.seen["ground_plane"] is None and backend.seen["over_plane"] is None
+    assert (model.width_um, model.spacing_um, model.cuts) == (width, spacing, cuts)
+
+
+def _values(deck):
+    base = 1e-9 if deck.edge == "rise" else 2e-9
+    values = {"delay": base}
+    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
+        values[name] = 1e-10 * k
+    for k, name in enumerate((n for n in deck.names if n.startswith("tr_")), start=1):
+        values[name] = base * k * deck.derate
+    values["t_settle"] = 4e-10
+    values["q_route"] = 2e-13
+    values["i_init"] = 1e-6
+    return values
+
+
+def test_probe_builds_and_runs_through_the_backend(pdk, tmp_path, monkeypatch):
+    from longhaul.probe import simulate
+
+    tech = fake_tech(pdk, tmp_path)
+    calls = []
+    backend = tech.transient_backend
+    real_build = backend.build_deck
+
+    def build_deck(*args, **kwargs):
+        calls.append("build")
+        return real_build(*args, **kwargs)
+
+    def run_with_retry(make_deck, workdir, cancel, retries=6):
+        calls.append("run")
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        return deck, SimulationOutput(_values(deck), "ok", 0.1, 1)
+
+    monkeypatch.setattr(backend, "build_deck", build_deck)
+    monkeypatch.setattr(backend, "run_with_retry", run_with_retry)
+    p = simulate(tech, make_route(pdk), 1)
+    assert not p.cached and p.ngspice_runs == 2
+    # Both the key's two decks and the probe's two decks go through the backend.
+    assert calls.count("build") == 4 and calls.count("run") == 2
+
+
+def test_solve_rejects_a_plane_the_backend_cannot_model(pdk, tmp_path):
+    from longhaul.solve import solve
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.wire_rc_backend = AnalyticalWireRCBackend()
+    with pytest.raises(RouteError, match="ground_plane"):
+        solve(tech, make_route(pdk), 0.5)
+
+
+def test_backend_identity_changes_probe_key_and_revision(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    r = make_route(pdk)
+    base_key, base_rev = probe_key(tech, r, 1), technology_revision(tech)
+    tech.transient_backend.identity_value = "other"
+    assert probe_key(tech, r, 1) != base_key
+    assert technology_revision(tech) != base_rev
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.wire_rc_backend.identity_value = "other"
+    assert probe_key(tech, r, 1) != base_key
+    assert technology_revision(tech) != base_rev
+
+
+def test_default_ngspice_backend_parses_a_written_log(tmp_path):
+    backend = NgspiceTransientBackend("ngspice-test")
+    deck = Deck("* x\n", "rise", 1, 1e-9, ("delay", "t_settle"), 1.0)
+    (tmp_path / "rise.log").write_text("delay = 1e-9\nt_settle = 4e-10\n")
+    out = backend.parse_output(tmp_path, deck)
+    assert out.values == {"delay": 1e-9, "t_settle": 4e-10}
+    assert out.runs == 1
+
+
+def test_default_ngspice_backend_reports_a_missing_log(tmp_path):
+    backend = NgspiceTransientBackend("ngspice-test")
+    deck = Deck("* x\n", "rise", 1, 1e-9, ("delay",), 1.0)
+    with pytest.raises(SimulationFailed, match="rise.log"):
+        backend.parse_output(tmp_path, deck)
+
+
+def test_default_ngspice_backend_runs_through_the_ngspice_module(tmp_path, monkeypatch):
+    from longhaul import ngspice
+
+    backend = NgspiceTransientBackend("ngspice-test")
+    deck = Deck("* x\n", "rise", 1, 1e-9, ("delay",), 1.0)
+    seen = []
+
+    def run_deck(d, workdir, cancel):
+        seen.append((d, workdir, cancel))
+        return RunOutput({"delay": 1e-9}, "stdout", 0.25, runs=2)
+
+    monkeypatch.setattr(ngspice, "run_deck", run_deck)
+    token = CancelToken()
+    out = backend.run_deck(deck, tmp_path, token)
+    assert seen == [(deck, tmp_path, token)]
+    assert (out.values, out.log, out.seconds, out.runs) == (
+        {"delay": 1e-9}, "stdout", 0.25, 2)
+
+
+def test_backend_retry_doubles_the_stop_time(tmp_path):
+    backend = NgspiceTransientBackend("ngspice-test")
+    deck = Deck("* x\n", "rise", 1, 1e-9, ("delay",), 1.0)
+    calls = []
+
+    def run_deck(d, workdir, cancel):
+        calls.append(d.tstop_s)
+        if len(calls) < 3:
+            raise MeasurementMissing("short")
+        return SimulationOutput({"delay": 1e-9}, "ok", 0.1, 1)
+
+    backend.run_deck = run_deck
+    got, out = backend.run_with_retry(
+        lambda tstop: replace(deck, tstop_s=tstop or deck.tstop_s), tmp_path, None)
+    assert calls == [1e-9, 2e-9, 4e-9]
+    assert got.tstop_s == 4e-9 and out.runs == 3
+
+
+def test_backend_retry_counts_decks_a_backend_ran_internally(tmp_path):
+    backend = NgspiceTransientBackend("ngspice-test")
+    deck = Deck("* x\n", "rise", 1, 1e-9, ("delay",), 1.0)
+    calls = []
+
+    def run_deck(d, workdir, cancel):
+        calls.append(d.tstop_s)
+        if len(calls) == 1:
+            raise MeasurementMissing("short")
+        return SimulationOutput({"delay": 1e-9}, "ok", 0.1, runs=2)
+
+    backend.run_deck = run_deck
+    got, out = backend.run_with_retry(
+        lambda tstop: replace(deck, tstop_s=tstop or deck.tstop_s), tmp_path, None)
+    assert got.tstop_s == 2e-9
+    # One failed attempt plus the two decks the successful call reports.
+    assert out.runs == 3
+
+
+def test_backend_retry_stops_between_attempts_on_cancel(tmp_path):
+    backend = NgspiceTransientBackend("ngspice-test")
+    deck = Deck("* x\n", "rise", 1, 1e-9, ("delay",), 1.0)
+    token = CancelToken()
+    calls = []
+
+    def run_deck(d, workdir, cancel):
+        calls.append(d.tstop_s)
+        token.cancel()
+        raise MeasurementMissing("short")
+
+    backend.run_deck = run_deck
+    with pytest.raises(Cancelled):
+        backend.run_with_retry(
+            lambda tstop: replace(deck, tstop_s=tstop or deck.tstop_s), tmp_path, token)
+    assert calls == [1e-9]
+
+
+def test_load_tech_runs_tool_free_backends_without_the_tools(tmp_path, monkeypatch):
+    import shutil
+
+    from conftest import CONFIG
+    from helpers import FakeWireRCBackend, FixedTransientBackend
+
+    from longhaul.tech import load_tech
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    tech = load_tech(CONFIG, cache_dir=tmp_path, wire_rc_backend=FakeWireRCBackend(),
+                     transient_backend=FixedTransientBackend())
+    assert tech.ngspice_id == "" and tech.magic_id == ""
+    assert tech.transient_backend.requires_tools is False
+
+
+def test_load_tech_still_requires_the_tools_for_default_backends(tmp_path, monkeypatch):
+    import shutil
+
+    from conftest import CONFIG
+
+    from longhaul.tech import load_tech
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(ConfigError, match="ngspice"):
+        load_tech(CONFIG, cache_dir=tmp_path)
+
+
+def test_begin_run_refreshes_tool_backend_identities(pdk, tmp_path, monkeypatch):
+    from functools import lru_cache
+
+    from longhaul import tech as tech_module
+    from longhaul.tech import Tech
+
+    calls = {"ngspice": 0, "magic": 0}
+
+    @lru_cache(maxsize=1)
+    def fake_ngspice():
+        calls["ngspice"] += 1
+        return f"ng-{calls['ngspice']}"
+
+    @lru_cache(maxsize=1)
+    def fake_magic():
+        calls["magic"] += 1
+        return f"magic-{calls['magic']}"
+
+    monkeypatch.setattr(tech_module, "ngspice_identity", fake_ngspice)
+    monkeypatch.setattr(tech_module, "magic_identity", fake_magic)
+
+    class ToolWireBackend(FakeMagicBackend):
+        requires_tools = True
+
+    class ToolTransientBackend(FixedTransientBackend):
+        requires_tools = True
+
+    tech = Tech(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules, {},
+                "ng-0", "magic-0", tmp_path, 1,
+                ToolWireBackend(), ToolTransientBackend())
+    before = tech.revision
+    tech.begin_run()
+    assert (tech.ngspice_id, tech.magic_id) == ("ng-1", "magic-1")
+    assert tech.wire_rc_backend.magic_id == "magic-1"
+    assert tech.transient_backend.ngspice_id == "ng-1"
+    assert tech.revision != before
+
+
+def test_the_magic_backend_receives_the_cancel_token(pdk):
+    backend = FakeMagicBackend()
+    seen = []
+    real = backend._cap_per_um
+
+    def cap(*args, cancel=None):
+        seen.append(cancel)
+        return real(*args, cancel=cancel)
+
+    backend._cap_per_um = cap
+    token = CancelToken()
+    backend.rc_per_um(
+        cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.2, spacing_um=0.2,
+        ground_plane="FOX", over_plane=None, cap_multiplier=1.0,
+        rules=pdk.rules, stack=pdk.stack, cancel=token)
+    assert seen == [token]
+
+
+def test_tech_wire_honours_a_cancelled_token_before_the_backend(pdk, tmp_path):
+    from longhaul.errors import Cancelled
+
+    tech = fake_tech(pdk, tmp_path)
+    token = CancelToken()
+    token.cancel()
+    with pytest.raises(Cancelled):
+        tech.wire(make_route(pdk), cancel=token)
+
+
+def test_sweep_omits_planes_the_backend_cannot_model(pdk):
+    from longhaul.errors import PlanError
+    from longhaul.sweep import full_values, plan_sweep
+    from longhaul.sweep_spec import parse_sweep
+
+    backend = AnalyticalWireRCBackend()
+    assert full_values("ground_plane", pdk.cfg, pdk.catalog, pdk.stack, backend) == ("FOX",)
+    assert full_values("over_layer", pdk.cfg, pdk.catalog, pdk.stack, backend) == ("none",)
+
+    spec = parse_sweep({"sweep": {
+        "x": {"param": "length_um", "from": 1000.0, "to": 2000.0}, "max_points": 4}})
+    plan = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th,
+                      wire_rc_backend=backend)
+    assert plan.routes
+    assert all(r.route.ground_plane == "FOX" and r.route.over_layer == "none"
+               for r in plan.routes)
+
+    explicit = parse_sweep({"sweep": {
+        "x": {"param": "length_um", "from": 1000.0, "to": 2000.0}, "max_points": 4,
+        "plane": "Metal3"}})
+    with pytest.raises(PlanError, match="models no ground plane"):
+        plan_sweep(explicit, pdk.cfg, pdk.catalog, pdk.stack, pdk.th,
+                   wire_rc_backend=backend)
+
+
+def test_optimizer_refuses_planes_the_backend_cannot_model(pdk, tmp_path):
+    from longhaul.errors import PlanError
+    from longhaul.optimize_spec import Problem, check_problem
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.wire_rc_backend = AnalyticalWireRCBackend()
+    base = {"name": "t", "free": {},
+            "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
+            "caps": {}, "max_tran_ns": 0.5}
+    bad = Problem(locked={"ground_plane": "Metal3", "over_layer": "none"}, **base)
+    with pytest.raises(PlanError, match="ground_plane"):
+        check_problem(bad, tech)
+    ok = Problem(locked={"ground_plane": "FOX", "over_layer": "none"}, **base)
+    check_problem(ok, tech)

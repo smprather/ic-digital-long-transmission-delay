@@ -300,7 +300,8 @@ def _sweep(args) -> int:
         return code
     if args.max_points is not None:
         spec = replace(spec, max_points=args.max_points)
-    plan = plan_sweep(spec, tech.cfg, tech.catalog, tech.stack, tech.th)
+    plan = plan_sweep(spec, tech.cfg, tech.catalog, tech.stack, tech.th,
+                      wire_rc_backend=tech.wire_rc_backend)
     print("\n".join(describe(plan, preview(tech, plan))))
     if args.out is not None:
         directory = args.out

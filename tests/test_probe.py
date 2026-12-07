@@ -7,8 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from helpers import fake_tech, patch_runner, route
 
-from helpers import fake_tech, route
 from longhaul import probe
 from longhaul.cache import probe_key, run_settings
 from longhaul.errors import Cancelled, SimulationFailed
@@ -102,7 +102,7 @@ def test_from_json_requires_every_new_field(name):
 def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls = []
-    monkeypatch.setattr(probe, "run_with_retry", good_runner(calls))
+    patch_runner(monkeypatch, tech, good_runner(calls))
     r = route(pdk, length_um=2000.0)
     p = simulate(tech, r, 2)
     key = probe_key(tech, r, 2)
@@ -120,7 +120,7 @@ def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
     assert json.loads(lines[0])["settings"] == run_settings(tech)
     assert not list((tmp_path / "probes").glob(".staging-*"))
 
-    monkeypatch.setattr(probe, "run_with_retry", lambda *a, **k: pytest.fail("ran"))
+    patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))
     again = simulate(tech, r, 2)
     assert again.cached and again.delay_rise_s == p.delay_rise_s
     assert again.tran_fall_s == p.tran_fall_s
@@ -129,7 +129,7 @@ def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
 
 def test_the_probe_carries_its_stage_delays(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    patch_runner(monkeypatch, tech, good_runner())
     p = simulate(tech, route(pdk, length_um=2000.0), 3)
     assert p.stage_delay_rise_s == (1e-10, 2e-10, 3e-10)
     assert p.stage_delay_fall_s == (4e-10, 5e-10, 6e-10)
@@ -137,7 +137,7 @@ def test_the_probe_carries_its_stage_delays(pdk, tmp_path, monkeypatch):
     assert rec["stage_delay_rise_s"] == [1e-10, 2e-10, 3e-10]
     line = json.loads((tmp_path / "probes.jsonl").read_text().splitlines()[0])
     assert line["stage_delay_fall_s"] == [4e-10, 5e-10, 6e-10]
-    monkeypatch.setattr(probe, "run_with_retry", lambda *a, **k: pytest.fail("ran"))
+    patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))
     again = simulate(tech, route(pdk, length_um=2000.0), 3)
     assert again.cached and again.stage_delay_rise_s == (1e-10, 2e-10, 3e-10)
     assert again.stage_delay_fall_s == (4e-10, 5e-10, 6e-10)
@@ -153,7 +153,7 @@ def test_a_missing_stage_delay_fails_the_probe(pdk, tmp_path, monkeypatch):
         parse_measurements(stdout, deck.names)  # raises MeasurementMissing for d_2
         return deck, out
 
-    monkeypatch.setattr(probe, "run_with_retry", runner)
+    patch_runner(monkeypatch, tech, runner)
     with pytest.raises(SimulationFailed, match="d_2"):
         simulate(tech, route(pdk), 3)
     assert not (tmp_path / "probes.jsonl").exists()
@@ -161,7 +161,7 @@ def test_a_missing_stage_delay_fails_the_probe(pdk, tmp_path, monkeypatch):
 
 def test_failed_probe_not_published(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", failing_runner)
+    patch_runner(monkeypatch, tech, failing_runner)
     with pytest.raises(SimulationFailed, match="fall-input deck: measurement missing") as exc:
         simulate(tech, route(pdk), 1)
     probes = tmp_path / "probes"
@@ -174,21 +174,23 @@ def test_failed_probe_not_published(pdk, tmp_path, monkeypatch):
 
 
 def test_both_edges_failing_reports_rise_first(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+
     def both_fail(make_deck, workdir, cancel, retries=3):
         deck = make_deck(None)
         (workdir / f"{deck.edge}.log").write_text("boom")
         raise SimulationFailed(f"{deck.edge} broke", [workdir / f"{deck.edge}.log"])
 
-    monkeypatch.setattr(probe, "run_with_retry", both_fail)
+    patch_runner(monkeypatch, tech, both_fail)
     with pytest.raises(SimulationFailed, match="rise-input deck: rise broke") as exc:
-        simulate(fake_tech(pdk, tmp_path), route(pdk), 1)
+        simulate(tech, route(pdk), 1)
     assert [p.name for p in exc.value.log_paths] == ["rise.log", "fall.log"]
 
 
 @pytest.mark.parametrize("content", ["{not json", "{}", None])
 def test_unreadable_result_is_a_cache_miss(pdk, tmp_path, monkeypatch, content):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    patch_runner(monkeypatch, tech, good_runner())
     r = route(pdk)
     first = simulate(tech, r, 1)
     result = first.run_dir / "result.json"
@@ -206,7 +208,7 @@ def test_unreadable_result_is_a_cache_miss(pdk, tmp_path, monkeypatch, content):
 
 def test_result_json_is_fsynced_before_publish(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    patch_runner(monkeypatch, tech, good_runner())
     events = []
     real_fsync, real_publish = os.fsync, probe.publish_atomic
 
@@ -235,7 +237,7 @@ def test_cancel_removes_staging(pdk, tmp_path, monkeypatch):
             threading.Event().wait(0.01)
         raise Cancelled("cancelled")
 
-    monkeypatch.setattr(probe, "run_with_retry", blocking)
+    patch_runner(monkeypatch, tech, blocking)
     threading.Timer(0.1, token.cancel).start()
     with pytest.raises(Cancelled):
         simulate(tech, route(pdk), 1, token)
@@ -264,7 +266,7 @@ def test_probe_preparation_receives_the_cancellation_token(pdk, tmp_path):
 
 def test_losing_publish_race_appends_nothing(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    patch_runner(monkeypatch, tech, good_runner())
     monkeypatch.setattr(probe, "publish_atomic", lambda staging, final: (
         __import__("shutil").rmtree(staging), False)[1])
     p = simulate(tech, route(pdk), 1)
@@ -295,7 +297,7 @@ def exact(value):
 
 def test_energy_uses_this_decks_charge_and_the_mean_leakage(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    patch_runner(monkeypatch, tech, good_runner())
     p = simulate(tech, route(pdk), 1)
     vdd = pdk.pvt.voltage
     # rise: q=2e-13, t_settle=4e-10, i_init=1e-6; fall: 1.8e-13, 4.2e-10, 3e-6.
@@ -319,7 +321,7 @@ def test_a_settle_time_before_the_edge_fails_the_probe(pdk, tmp_path, monkeypatc
         values["t_settle"] = 5e-11  # before the 100 ps edge
         return deck, RunOutput(values, "ok", 0.1, runs=1)
 
-    monkeypatch.setattr(probe, "run_with_retry", bad)
+    patch_runner(monkeypatch, tech, bad)
     with pytest.raises(SimulationFailed, match="t_settle"):
         simulate(tech, route(pdk), 1)
     assert list((tmp_path / "probes" / "failed").iterdir())
@@ -337,7 +339,7 @@ def test_a_charge_near_zero_is_accepted(pdk, tmp_path, monkeypatch):
         values["q_route"] = -2.21e-15
         return deck, RunOutput(values, "ok", 0.1, runs=1)
 
-    monkeypatch.setattr(probe, "run_with_retry", near_zero)
+    patch_runner(monkeypatch, tech, near_zero)
     p = simulate(tech, route(pdk), 1)
     assert p.energy_rise_j is not None
 
@@ -352,14 +354,14 @@ def test_an_implausibly_negative_charge_fails_the_probe(pdk, tmp_path, monkeypat
         values["q_route"] = -1e-12
         return deck, RunOutput(values, "ok", 0.1, runs=1)
 
-    monkeypatch.setattr(probe, "run_with_retry", bad)
+    patch_runner(monkeypatch, tech, bad)
     with pytest.raises(SimulationFailed, match="q_route"):
         simulate(tech, route(pdk), 1)
 
 
 def test_waveforms_are_decimated_and_the_full_file_removed(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    patch_runner(monkeypatch, tech, good_runner())
     p = simulate(tech, route(pdk), 1)
     for edge in ("rise", "fall"):
         lines = (p.run_dir / f"{edge}_wave.dat").read_text().splitlines()
@@ -383,7 +385,7 @@ def test_short_waveforms_are_kept_whole(pdk, tmp_path, monkeypatch):
         (workdir / f"{deck.edge}_wave_full.dat").write_text("\n".join(rows) + "\n")
         return deck, RunOutput(_values(deck), "ok", 0.1, runs=1)
 
-    monkeypatch.setattr(probe, "run_with_retry", short)
+    patch_runner(monkeypatch, tech, short)
     p = simulate(tech, route(pdk), 1)
     lines = (p.run_dir / "rise_wave.dat").read_text().splitlines()
     assert lines == ["time v(in) v(x)"] + [f"{i:.6e} 0.0 0.0" for i in range(3)]
@@ -391,7 +393,7 @@ def test_short_waveforms_are_kept_whole(pdk, tmp_path, monkeypatch):
 
 def test_a_missing_waveform_is_not_a_failure(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", good_runner(waves=False))
+    patch_runner(monkeypatch, tech, good_runner(waves=False))
     p = simulate(tech, route(pdk), 1)
     assert not p.cached
     assert not (p.run_dir / "rise_wave.dat").exists()
@@ -400,7 +402,7 @@ def test_a_missing_waveform_is_not_a_failure(pdk, tmp_path, monkeypatch):
 
 def test_restorer_probe_keeps_its_end_structure(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    patch_runner(monkeypatch, tech, good_runner())
     r = route(pdk, family="inv")
     end = end_spec(pdk.cfg, pdk.catalog, r, "restorer")
     p = simulate(tech, r, 3, end=end)
@@ -437,7 +439,7 @@ def test_the_restorer_output_transition_reaches_the_probe(pdk, tmp_path, monkeyp
         values = dict(out.values, **{f"tr_{deck.n_stages + 1}": 50e-9 * deck.derate})
         return deck, replace(out, values=values)
 
-    monkeypatch.setattr(probe, "run_with_retry", slow_restorer)
+    patch_runner(monkeypatch, tech, slow_restorer)
     r = route(pdk, family="inv")
     p = simulate(tech, r, 3, end=end_spec(pdk.cfg, pdk.catalog, r, "restorer"))
     assert len(p.tran_rise_s) == len(p.tran_fall_s) == 4
@@ -500,7 +502,7 @@ def cancellable(tech):
 def test_a_denied_probe_never_starts_its_decks(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls = []
-    monkeypatch.setattr(probe, "run_with_retry", good_runner(calls))
+    patch_runner(monkeypatch, tech, good_runner(calls))
     ledger = probe.ProbeLedger(cap=1)
     r = route(pdk)
     simulate(tech, r, 2, ledger=ledger)
@@ -515,13 +517,13 @@ def test_a_denied_probe_never_starts_its_decks(pdk, tmp_path, monkeypatch):
 
 def test_a_cached_probe_is_served_at_a_spent_budget(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", good_runner())
+    patch_runner(monkeypatch, tech, good_runner())
     r = route(pdk)
     published = simulate(tech, r, 2)
     ledger = probe.ProbeLedger(cap=1)
     simulate(tech, replace(r, length_um=r.length_um + 100.0), 2, ledger=ledger)
     assert ledger.launched == 1 and ledger.exhausted
-    monkeypatch.setattr(probe, "run_with_retry", lambda *a, **k: pytest.fail("ran"))
+    patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))
     again = simulate(tech, r, 2, ledger=ledger)
     assert again.cached and again.key == published.key
     assert (ledger.launched, ledger.hits) == (1, 1)
@@ -529,7 +531,7 @@ def test_a_cached_probe_is_served_at_a_spent_budget(pdk, tmp_path, monkeypatch):
 
 def test_a_failing_probe_is_still_charged_at_admission(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    monkeypatch.setattr(probe, "run_with_retry", failing_runner)
+    patch_runner(monkeypatch, tech, failing_runner)
     ledger = probe.ProbeLedger()
     with pytest.raises(SimulationFailed):
         simulate(tech, route(pdk), 1, ledger=ledger)
@@ -542,7 +544,7 @@ def test_concurrent_limits_share_a_cold_probe(pdk, tmp_path, monkeypatch, outcom
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
     started, release = threading.Event(), threading.Event()
-    monkeypatch.setattr(probe, "run_with_retry",
+    patch_runner(monkeypatch, tech,
                         held_runner(calls, lock, started, release, fail=outcome == "failed"))
     ledger = probe.ProbeLedger()
     r = route(pdk)
@@ -576,7 +578,7 @@ def test_a_cancelled_waiter_leaves_the_shared_probe_alone(pdk, tmp_path, monkeyp
     tech = cancellable(fake_tech(pdk, tmp_path))
     calls, lock = [], threading.Lock()
     started, release = threading.Event(), threading.Event()
-    monkeypatch.setattr(probe, "run_with_retry", held_runner(calls, lock, started, release))
+    patch_runner(monkeypatch, tech, held_runner(calls, lock, started, release))
     ledger = probe.ProbeLedger()
     r = route(pdk)
     token = CancelToken()

@@ -7,6 +7,7 @@ can provide fixed reference geometry or analytical models.
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,22 +15,23 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from longhaul.config import Config
+    from longhaul.liberty import Pvt
+    from longhaul.magic_cap import CapPerUm
     from longhaul.magic_rules import MagicRules
+    from longhaul.ngspice import CancelToken
     from longhaul.techlef import LayerStack
+
+EPS0_F_PER_M = 8.854e-12
 
 
 @dataclass(frozen=True)
 class RCPerUm:
-    """Per-unit-length RC values in SI units."""
+    """Per-unit-length RC values in SI units (ohm/um and F/um)."""
+
     r_ohm_per_um: float
     c_f_per_um: float
     c_ground_f_per_um: float
     c_couple_f_per_um: float
-    # Individual ground capacitance components (in aF/um, before cap_multiplier)
-    # These are needed for route_facts which computes c_sw
-    down_af_per_um: float = 0.0
-    up_af_per_um: float = 0.0
-    sub_af_per_um: float = 0.0
 
     @property
     def c_total_f_per_um(self) -> float:
@@ -43,6 +45,10 @@ class WireRCBackend(ABC):
     width and spacing, with optional ground and coupling planes.
     """
 
+    # True for backends whose identity and extracted values depend on an external
+    # tool that Tech.begin_run() must re-identify.
+    requires_tools = False
+
     @property
     @abstractmethod
     def name(self) -> str:
@@ -52,7 +58,7 @@ class WireRCBackend(ABC):
     @abstractmethod
     def identity(self) -> str:
         """A string that uniquely identifies this backend version/configuration.
-        
+
         Used in the technology revision and probe key so that changing the
         backend invalidates cached results.
         """
@@ -60,28 +66,31 @@ class WireRCBackend(ABC):
     @abstractmethod
     def supports_over_under_planes(self) -> bool:
         """Whether the backend supports selecting ground/coupling planes.
-        
-        If False, the sweep/optimizer should not offer over/under plane choices
-        for this backend.
+
+        If False, the sweep/optimizer must not offer over/under plane choices
+        for this backend, and route validation refuses a non-default plane.
         """
 
     @abstractmethod
     def rc_per_um(
         self,
         cfg: Config,
+        pvt: Pvt,
         layer: str,
         width_um: float,
         spacing_um: float,
         ground_plane: str | None,
         over_plane: str | None,
         cap_multiplier: float,
-        rules: MagicRules | None,
-        stack: LayerStack | None,
+        rules: MagicRules | None = None,
+        stack: LayerStack | None = None,
+        cancel: CancelToken | None = None,
     ) -> RCPerUm:
         """Compute RC per micron for the given geometry.
 
         Args:
             cfg: The configuration (for rc_corner, tc_reference_c, etc.)
+            pvt: The process corner, voltage and temperature the run uses.
             layer: Routing layer name (e.g., "Metal4")
             width_um: Wire width in microns
             spacing_um: Wire spacing in microns
@@ -90,23 +99,23 @@ class WireRCBackend(ABC):
             cap_multiplier: Capacitance multiplier from config
             rules: MagicRules for sheet/contact resistance (may be None)
             stack: LayerStack for via stack computation (may be None)
+            cancel: Cancellation token checked before starting a tool
 
         Returns:
-            RCPerUm with resistance and capacitance in SI units.
+            RCPerUm with resistance in ohm/um and capacitance in F/um.
         """
 
 
-# Default backend using Magic extraction (current implementation)
 class MagicWireRCBackend(WireRCBackend):
-    """Wire RC backend using Magic extraction (the current implementation)."""
+    """Wire RC backend using Magic extraction."""
+
+    requires_tools = True
 
     def __init__(self, magicrc: Path, magic_style: str, magic_id: str, cache_dir: Path) -> None:
-        self._magicrc = magicrc
-        self._magic_style = magic_style
-        self._magic_id = magic_id
-        self._cache_dir = cache_dir
-        # The cap_fn is created lazily on first use
-        self._cap_fn = None
+        self.magicrc = magicrc
+        self.magic_style = magic_style
+        self.magic_id = magic_id
+        self.cache_dir = cache_dir
 
     @property
     def name(self) -> str:
@@ -114,37 +123,17 @@ class MagicWireRCBackend(WireRCBackend):
 
     @property
     def identity(self) -> str:
-        # Include Magic identity and the tech/style paths
-        from longhaul.magic_cap import magic_identity
-        return f"magic:{magic_identity()}:magicrc={self._magicrc}:style={self._magic_style}"
+        return (f"magic:{self.magic_id}:magicrc={self.magicrc}:"
+                f"style={self.magic_style}")
 
     def supports_over_under_planes(self) -> bool:
         return True
 
-    def rc_per_um(
-        self,
-        cfg: Config,
-        layer: str,
-        width_um: float,
-        spacing_um: float,
-        ground_plane: str | None,
-        over_plane: str | None,
-        cap_multiplier: float,
-        rules: MagicRules | None,
-        stack: LayerStack | None,
-    ) -> RCPerUm:
+    def _cap_per_um(self, cfg: Config, layer: str, width_um: float, spacing_um: float,
+                    ground_plane: str | None, over_plane: str | None,
+                    cancel: CancelToken | None) -> CapPerUm:
         from longhaul.magic_cap import CapGeometry, extract_cap_per_um
 
-        if rules is None:
-            from longhaul.magic_rules import read_magic_rules
-            rules = read_magic_rules(cfg.magic_tech, self._magic_style)
-
-        # Sheet resistance
-        sheet_ohm = rules.sheet(cfg.rc_corner, cfg.magic_layers[layer]) / 1000.0
-        tc = cfg.tc1_ppm_per_k[layer] * 1e-6 * (cfg.tc_reference_c - cfg.tc_reference_c)  # zero for now
-        r_per_um = sheet_ohm * (1.0 + tc) / width_um
-
-        # Capacitance via Magic extraction
         geometry = CapGeometry(
             layer=cfg.magic_layers[layer],
             width_um=width_um,
@@ -153,25 +142,52 @@ class MagicWireRCBackend(WireRCBackend):
             above=None if over_plane in (None, "none") else cfg.magic_layers[over_plane],
             variant=cfg.rc_corner,
         )
-        cap = extract_cap_per_um(geometry, self._magicrc, self._magic_style, self._cache_dir,
-                                 self._magic_id)
+        return extract_cap_per_um(geometry, self.magicrc, self.magic_style, self.cache_dir,
+                                  self.magic_id, cancel=cancel)
 
+    def rc_per_um(
+        self,
+        cfg: Config,
+        pvt: Pvt,
+        layer: str,
+        width_um: float,
+        spacing_um: float,
+        ground_plane: str | None,
+        over_plane: str | None,
+        cap_multiplier: float,
+        rules: MagicRules | None = None,
+        stack: LayerStack | None = None,
+        cancel: CancelToken | None = None,
+    ) -> RCPerUm:
+        from longhaul.ngspice import raise_if_cancelled
+
+        raise_if_cancelled(cancel)
+        if rules is None:
+            from longhaul.magic_rules import read_magic_rules
+            rules = read_magic_rules(cfg.magic_tech, self.magic_style)
+
+        sheet_ohm = rules.sheet(cfg.rc_corner, cfg.magic_layers[layer]) / 1000.0
+        tc = cfg.tc1_ppm_per_k[layer] * 1e-6 * (pvt.temperature - cfg.tc_reference_c)
+        r_per_um = sheet_ohm * (1.0 + tc) / width_um
+
+        cap = self._cap_per_um(cfg, layer, width_um, spacing_um, ground_plane,
+                               over_plane, cancel=cancel)
+        scale = 1e-18 * cap_multiplier
+        ground = (cap.down_af + cap.up_af + cap.sub_af) * scale
+        couple = cap.couple_af * scale
         return RCPerUm(
             r_ohm_per_um=r_per_um,
-            c_f_per_um=cap.total_af * 1e-18 * cap_multiplier,
-            c_ground_f_per_um=(cap.down_af + cap.up_af + cap.sub_af) * 1e-18 * cap_multiplier,
-            c_couple_f_per_um=cap.couple_af * 1e-18 * cap_multiplier,
-            down_af_per_um=cap.down_af * 1e-18 * cap_multiplier,
-            up_af_per_um=cap.up_af * 1e-18 * cap_multiplier,
-            sub_af_per_um=cap.sub_af * 1e-18 * cap_multiplier,
+            c_f_per_um=cap.total_af * scale,
+            c_ground_f_per_um=ground,
+            c_couple_f_per_um=couple,
         )
 
 
-# Analytical backend for testing without Magic
 class AnalyticalWireRCBackend(WireRCBackend):
-    """Simple analytical wire RC backend for testing without Magic.
+    """Analytical wire RC backend for tests and tool-free runs.
 
-    Uses parallel-plate and fringe-field approximations.
+    Uses a parallel-plate ground term and a coplanar fringe term. It models no
+    ground or over plane; selecting one is an error, never a silent no-op.
     """
 
     def __init__(
@@ -180,13 +196,11 @@ class AnalyticalWireRCBackend(WireRCBackend):
         eps_ox: float = 3.9,
         eps_air: float = 1.0,
         thickness_um: float = 0.5,
-        spacing_um_default: float = 0.5,
     ) -> None:
         self._sheet_ohm_per_sq = sheet_ohm_per_sq
         self._eps_ox = eps_ox
         self._eps_air = eps_air
         self._thickness_um = thickness_um
-        self._spacing_um_default = spacing_um_default
 
     @property
     def name(self) -> str:
@@ -194,7 +208,8 @@ class AnalyticalWireRCBackend(WireRCBackend):
 
     @property
     def identity(self) -> str:
-        return f"analytical:sheet={self._sheet_ohm_per_sq}:eps_ox={self._eps_ox}:thickness={self._thickness_um}"
+        return (f"analytical:sheet={self._sheet_ohm_per_sq}:eps_ox={self._eps_ox}:"
+                f"eps_air={self._eps_air}:thickness={self._thickness_um}")
 
     def supports_over_under_planes(self) -> bool:
         return False
@@ -202,35 +217,36 @@ class AnalyticalWireRCBackend(WireRCBackend):
     def rc_per_um(
         self,
         cfg: Config,
+        pvt: Pvt,
         layer: str,
         width_um: float,
         spacing_um: float,
         ground_plane: str | None,
         over_plane: str | None,
         cap_multiplier: float,
-        rules: MagicRules | None,
-        stack: LayerStack | None,
+        rules: MagicRules | None = None,
+        stack: LayerStack | None = None,
+        cancel: CancelToken | None = None,
     ) -> RCPerUm:
-        import math
+        from longhaul.ngspice import raise_if_cancelled
 
-        # Resistance: sheet resistance / width
+        raise_if_cancelled(cancel)
+        if ground_plane not in (None, "FOX", "none") or over_plane not in (None, "none"):
+            raise ValueError(
+                f"the {self.name} backend does not model ground or over planes; "
+                f"select ground_plane = FOX and over_layer = none")
+
         r_per_um = self._sheet_ohm_per_sq / width_um
-
-        # Capacitance: parallel plate to ground + fringe fields
-        # C = eps * area / distance
-        # Ground capacitance (parallel plate)
-        c_ground = self._eps_ox * 8.854e-12 * width_um * 1e-6 / (self._thickness_um * 1e-6)  # F/um
-        # Fringe/coupling capacitance (simplified)
-        c_couple = self._eps_air * 8.854e-12 * 2 * math.pi * self._thickness_um * 1e-6 / math.log(1 + 2 * spacing_um / self._thickness_um)  # F/um
-
-        total = (c_ground + c_couple) * cap_multiplier
-
+        # Parallel plate: eps0 * eps_ox * w / t (F/m), converted to F/um.
+        c_ground = (EPS0_F_PER_M * self._eps_ox * width_um / self._thickness_um) * 1e-6
+        # Coplanar fringe field between two wires, per unit length (F/m).
+        c_couple = (EPS0_F_PER_M * self._eps_air * math.pi
+                    / math.log1p(2 * spacing_um / self._thickness_um)) * 1e-6
+        ground = c_ground * cap_multiplier
+        couple = c_couple * cap_multiplier
         return RCPerUm(
             r_ohm_per_um=r_per_um,
-            c_f_per_um=total,
-            c_ground_f_per_um=c_ground * cap_multiplier,
-            c_couple_f_per_um=c_couple * cap_multiplier,
-            down_af_per_um=c_ground * cap_multiplier * 0.5,  # approximate split
-            up_af_per_um=c_ground * cap_multiplier * 0.3,
-            sub_af_per_um=c_ground * cap_multiplier * 0.2,
+            c_f_per_um=ground + couple,
+            c_ground_f_per_um=ground,
+            c_couple_f_per_um=couple,
         )

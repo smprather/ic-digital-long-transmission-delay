@@ -676,7 +676,8 @@ class MainWindow(QMainWindow):
         Every complaint names its field, so an applied candidate that cannot be
         shown exactly is reported instead of being snapped into something else."""
         stack = self.tech.stack
-        validate_route(self.tech.cfg, self.tech.catalog, stack, route)
+        validate_route(self.tech.cfg, self.tech.catalog, stack, route,
+                       wire_rc_backend=getattr(self.tech, "wire_rc_backend", None))
         if not (math.isfinite(max_tran_ns) and max_tran_ns > 0):
             raise RouteError(f"max_tran_ns: must be finite and above 0, got {max_tran_ns}")
         layer = stack.layer(route.layer)
@@ -957,7 +958,8 @@ class MainWindow(QMainWindow):
             return
         try:
             route = self.route()
-            validate_route(self.tech.cfg, self.tech.catalog, self.tech.stack, route)
+            validate_route(self.tech.cfg, self.tech.catalog, self.tech.stack, route,
+                           wire_rc_backend=getattr(self.tech, "wire_rc_backend", None))
         except RouteError as e:
             self._state, self._notice = "idle", str(e)
             self._render()
