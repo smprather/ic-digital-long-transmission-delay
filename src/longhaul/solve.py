@@ -304,7 +304,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     so its width goes to the candidate wave instead. A `ledger` charges every new
     probe when it is admitted and shares one launch between concurrent requests for
     the same key."""
-    validate_route(tech.cfg, tech.catalog, tech.stack, route)
+    validate_route(tech.cfg, tech.catalog, tech.stack, route,
+                   wire_rc_backend=getattr(tech, "wire_rc_backend", None))
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
     max_stages = tech.cfg.max_stages

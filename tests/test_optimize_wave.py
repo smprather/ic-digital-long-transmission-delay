@@ -19,6 +19,7 @@ from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.optimize import Schedule, run_wave
 from longhaul.probe import simulate
 from longhaul.solve import solve
+from longhaul.wire_rc import AnalyticalWireRCBackend
 
 
 def a_fake_solve(state, delay=0.02):
@@ -76,6 +77,16 @@ def test_a_route_rejected_before_the_solve_is_skipped():
     bad = replace(synthetic_route(), layer="Metal2", ground_plane="Metal4")
     with Schedule(tech, jobs=1) as schedule:
         wave = run_wave(schedule, [(bad, 0.5)],
+                        solve_fn=lambda *a, **k: pytest.fail("should not solve"))
+    assert wave.rows[0].status == "skipped"
+    assert "ground_plane" in wave.rows[0].reason
+
+
+def test_a_route_the_wire_backend_refuses_is_skipped():
+    tech = synthetic_tech()
+    tech.wire_rc_backend = AnalyticalWireRCBackend()
+    with Schedule(tech, jobs=1) as schedule:
+        wave = run_wave(schedule, [(synthetic_route(), 0.5)],
                         solve_fn=lambda *a, **k: pytest.fail("should not solve"))
     assert wave.rows[0].status == "skipped"
     assert "ground_plane" in wave.rows[0].reason

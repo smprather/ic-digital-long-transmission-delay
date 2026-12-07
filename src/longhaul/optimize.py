@@ -204,7 +204,8 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
         if not pending and spent():
             break  # nothing in flight and the cap is spent: submit no further chunk
         try:
-            validate_route(tech.cfg, tech.catalog, tech.stack, route)
+            validate_route(tech.cfg, tech.catalog, tech.stack, route,
+                           wire_rc_backend=getattr(tech, "wire_rc_backend", None))
         except RouteError as e:
             rows.append(_skipped(route, str(e), wave, limit))
             continue

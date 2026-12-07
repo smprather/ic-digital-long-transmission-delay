@@ -106,9 +106,11 @@ class TransientSimBackend(ABC):
         missing (up to `retries` times). Any other failure is raised at once."""
         from longhaul.errors import MeasurementMissing
         from longhaul.logging_setup import logger
+        from longhaul.ngspice import raise_if_cancelled
 
         deck = make_deck(None)
         for attempt in range(retries + 1):
+            raise_if_cancelled(cancel)
             try:
                 out = self.run_deck(deck, work_dir, cancel)
             except MeasurementMissing as e:
@@ -121,7 +123,9 @@ class TransientSimBackend(ABC):
                         e.log_paths) from None
                 deck = make_deck(deck.tstop_s * 2)
             else:
-                return deck, dataclasses.replace(out, runs=attempt + 1)
+                # Each earlier attempt ran at least one deck; a backend that
+                # retried internally reports its own count.
+                return deck, dataclasses.replace(out, runs=out.runs + attempt)
         raise AssertionError("unreachable")
 
 

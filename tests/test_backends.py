@@ -9,9 +9,15 @@ from helpers import route as make_route
 
 from longhaul.cache import probe_key, technology_revision
 from longhaul.deck import Deck
-from longhaul.errors import ConfigError, MeasurementMissing, RouteError
+from longhaul.errors import (
+    Cancelled,
+    ConfigError,
+    MeasurementMissing,
+    RouteError,
+    SimulationFailed,
+)
 from longhaul.magic_cap import CapGeometry, CapPerUm
-from longhaul.model import validate_route, wire_model
+from longhaul.model import validate_route, wire_from_backend, wire_geometry, wire_model
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.transient import NgspiceTransientBackend, SimulationOutput
 from longhaul.wire_rc import AnalyticalWireRCBackend, MagicWireRCBackend
@@ -84,8 +90,14 @@ def test_analytical_backend_returns_per_micron_capacitance(pdk):
 
 
 def test_analytical_backend_identity_covers_every_output_input():
-    base = AnalyticalWireRCBackend(eps_air=1.0)
-    assert base.identity != AnalyticalWireRCBackend(eps_air=2.0).identity
+    base = AnalyticalWireRCBackend()
+    variants = (
+        AnalyticalWireRCBackend(sheet_ohm_per_sq=1.0),
+        AnalyticalWireRCBackend(eps_ox=2.0),
+        AnalyticalWireRCBackend(eps_air=2.0),
+        AnalyticalWireRCBackend(thickness_um=1.0),
+    )
+    assert all(v.identity != base.identity for v in variants)
 
 
 def test_analytical_backend_refuses_planes_it_does_not_model(pdk):
@@ -102,6 +114,34 @@ def test_validate_route_rejects_planes_a_backend_cannot_model(pdk):
                        wire_rc_backend=AnalyticalWireRCBackend())
 
 
+class RecordingWireRCBackend(AnalyticalWireRCBackend):
+    """The analytical backend, keeping the arguments wire_from_backend passes."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = {}
+
+    def rc_per_um(self, **kwargs):
+        self.seen = kwargs
+        return super().rc_per_um(**kwargs)
+
+
+def test_wire_from_backend_forwards_geometry_pvt_and_cancel(pdk):
+    backend = RecordingWireRCBackend()
+    route = replace(make_route(pdk), ground_plane="FOX", over_layer="none")
+    token = CancelToken()
+    model = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
+                              backend, route, cancel=token)
+    width, spacing, cuts = wire_geometry(pdk.stack, route)
+    assert backend.seen["width_um"] == pytest.approx(width)
+    assert backend.seen["spacing_um"] == pytest.approx(spacing)
+    assert backend.seen["pvt"] is pdk.pvt
+    assert backend.seen["cancel"] is token
+    assert backend.seen["cap_multiplier"] == route.cap_multiplier
+    assert backend.seen["ground_plane"] is None and backend.seen["over_plane"] is None
+    assert (model.width_um, model.spacing_um, model.cuts) == (width, spacing, cuts)
+
+
 def _values(deck):
     base = 1e-9 if deck.edge == "rise" else 2e-9
     values = {"delay": base}
@@ -115,7 +155,7 @@ def _values(deck):
     return values
 
 
-def test_probe_builds_runs_and_parses_through_the_backend(pdk, tmp_path, monkeypatch):
+def test_probe_builds_and_runs_through_the_backend(pdk, tmp_path, monkeypatch):
     from longhaul.probe import simulate
 
     tech = fake_tech(pdk, tmp_path)
@@ -142,6 +182,15 @@ def test_probe_builds_runs_and_parses_through_the_backend(pdk, tmp_path, monkeyp
     assert calls.count("build") == 4 and calls.count("run") == 2
 
 
+def test_solve_rejects_a_plane_the_backend_cannot_model(pdk, tmp_path):
+    from longhaul.solve import solve
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.wire_rc_backend = AnalyticalWireRCBackend()
+    with pytest.raises(RouteError, match="ground_plane"):
+        solve(tech, make_route(pdk), 0.5)
+
+
 def test_backend_identity_changes_probe_key_and_revision(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     r = make_route(pdk)
@@ -163,6 +212,13 @@ def test_default_ngspice_backend_parses_a_written_log(tmp_path):
     out = backend.parse_output(tmp_path, deck)
     assert out.values == {"delay": 1e-9, "t_settle": 4e-10}
     assert out.runs == 1
+
+
+def test_default_ngspice_backend_reports_a_missing_log(tmp_path):
+    backend = NgspiceTransientBackend("ngspice-test")
+    deck = Deck("* x\n", "rise", 1, 1e-9, ("delay",), 1.0)
+    with pytest.raises(SimulationFailed, match="rise.log"):
+        backend.parse_output(tmp_path, deck)
 
 
 def test_default_ngspice_backend_runs_through_the_ngspice_module(tmp_path, monkeypatch):
@@ -200,6 +256,43 @@ def test_backend_retry_doubles_the_stop_time(tmp_path):
         lambda tstop: replace(deck, tstop_s=tstop or deck.tstop_s), tmp_path, None)
     assert calls == [1e-9, 2e-9, 4e-9]
     assert got.tstop_s == 4e-9 and out.runs == 3
+
+
+def test_backend_retry_counts_decks_a_backend_ran_internally(tmp_path):
+    backend = NgspiceTransientBackend("ngspice-test")
+    deck = Deck("* x\n", "rise", 1, 1e-9, ("delay",), 1.0)
+    calls = []
+
+    def run_deck(d, workdir, cancel):
+        calls.append(d.tstop_s)
+        if len(calls) == 1:
+            raise MeasurementMissing("short")
+        return SimulationOutput({"delay": 1e-9}, "ok", 0.1, runs=2)
+
+    backend.run_deck = run_deck
+    got, out = backend.run_with_retry(
+        lambda tstop: replace(deck, tstop_s=tstop or deck.tstop_s), tmp_path, None)
+    assert got.tstop_s == 2e-9
+    # One failed attempt plus the two decks the successful call reports.
+    assert out.runs == 3
+
+
+def test_backend_retry_stops_between_attempts_on_cancel(tmp_path):
+    backend = NgspiceTransientBackend("ngspice-test")
+    deck = Deck("* x\n", "rise", 1, 1e-9, ("delay",), 1.0)
+    token = CancelToken()
+    calls = []
+
+    def run_deck(d, workdir, cancel):
+        calls.append(d.tstop_s)
+        token.cancel()
+        raise MeasurementMissing("short")
+
+    backend.run_deck = run_deck
+    with pytest.raises(Cancelled):
+        backend.run_with_retry(
+            lambda tstop: replace(deck, tstop_s=tstop or deck.tstop_s), tmp_path, token)
+    assert calls == [1e-9]
 
 
 def test_load_tech_runs_tool_free_backends_without_the_tools(tmp_path, monkeypatch):
