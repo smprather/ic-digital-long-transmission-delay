@@ -847,3 +847,77 @@ fn atomic_output_preserves_existing_permissions_and_refuses_symlink_destinations
     assert!(!result.status.success());
     assert!(fs::symlink_metadata(link).unwrap().is_symlink());
 }
+
+#[test]
+fn threshold_shorting_of_device_taps_is_opt_in_and_reports_the_survivor() {
+    let input = temp_file("threshold-device-input.sp");
+    fs::write(
+        &input,
+        ".subckt cell A Y VSS\n\
+         X1 Y A.t0 VSS VSS nfet\nX2 Y remote VSS VSS nfet\n\
+         Rfast a A.t0 20\nRslow A.t0 remote 100\n\
+         C1 A.t0 VSS 1f\nC2 A VSS 2f\n.ends\n",
+    )
+    .unwrap();
+    let run = |name: &str, extra: &[&str]| {
+        let output = temp_file(name);
+        let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .args(["-a", "merge", "--r-threshold", "50"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        (
+            fs::read_to_string(output).unwrap(),
+            String::from_utf8(result.stdout).unwrap(),
+        )
+    };
+    let (safe, _) = run("threshold-device-safe.sp", &[]);
+    assert!(safe.contains("Rfast "), "{safe}");
+
+    let (shorted, verbose) = run(
+        "threshold-device-verbose.sp",
+        &["--short-device-resistors", "-v"],
+    );
+    assert!(!shorted.contains("Rfast "), "{shorted}");
+    assert!(shorted.contains("Rslow A remote 100"), "{shorted}");
+    assert!(shorted.contains("X1 Y A VSS VSS nfet"), "{shorted}");
+    assert!(verbose.contains("Merged group: A <- A, A.t0"), "{verbose}");
+
+    let (_, json) = run(
+        "threshold-device-explain.sp",
+        &["--short-device-resistors", "--explain"],
+    );
+    assert!(
+        json.contains("\"merged_groups\":[{\"survivor\":\"A\",\"members\":[\"A\",\"A.t0\"]}]"),
+        "{json}"
+    );
+}
+
+#[test]
+fn lump_verbose_reports_the_members_and_survivor() {
+    let input = temp_file("lump-group-input.sp");
+    let output = temp_file("lump-group-output.sp");
+    fs::write(
+        &input,
+        ".subckt cell IN OUT\nR1 in t 5\nC1 t OUT 1p\n.ends\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+        .arg(input)
+        .arg("-o")
+        .arg(output)
+        .args(["-a", "lump", "-v"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(stdout.contains("Merged group: IN <- IN, t"), "{stdout}");
+}

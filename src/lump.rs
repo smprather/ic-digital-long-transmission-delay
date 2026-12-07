@@ -1,3 +1,5 @@
+use crate::graph::RcElement;
+use crate::merge::linear_resistance;
 use crate::parser::{
     Element, Subcircuit, instance_pin_count, passive_probe_names, probe_arguments,
     text_only_element,
@@ -5,6 +7,18 @@ use crate::parser::{
 use crate::value::{format_netlist_value, parse_value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LumpedGroup {
+    pub survivor: String,
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct LumpReduction {
+    pub subcircuit: Subcircuit,
+    pub groups: Vec<LumpedGroup>,
+}
 
 /// Collapses resistor-connected LPE nodes. Islands with two external terminals
 /// retain DC-equivalent resistance and distribute their capacitance using the
@@ -14,6 +28,21 @@ pub fn reduce_lump(
     subckt: &Subcircuit,
     protected: &BTreeSet<String>,
 ) -> Result<Subcircuit, String> {
+    reduce_lump_with_report(subckt, protected, None, false).map(|result| result.subcircuit)
+}
+
+/// With a threshold, contracts only eligible linear resistors below it and keeps
+/// resistance between distinct boundary nodes. Reports whole-node contractions
+/// when requested, including the survivor itself in each group's members.
+pub fn reduce_lump_with_report(
+    subckt: &Subcircuit,
+    protected: &BTreeSet<String>,
+    threshold: Option<f64>,
+    report: bool,
+) -> Result<LumpReduction, String> {
+    if threshold.is_some_and(|limit| !limit.is_finite() || limit < 0.0) {
+        return Err("lump resistor threshold must be finite and nonnegative".to_string());
+    }
     let mut nodes = Nodes::default();
     for node in subckt
         .ports
@@ -23,7 +52,12 @@ pub fn reduce_lump(
         nodes.add(node);
     }
 
-    let mut resistor_names = BTreeMap::new();
+    let probed = observed_passives(subckt);
+    let mut boundary: BTreeSet<_> = subckt.ports.iter().map(|port| nodes.id(port)).collect();
+    boundary.extend(protected.iter().filter_map(|name| nodes.get(name)));
+    boundary.extend(nodes.get("0"));
+    let mut selected = BTreeSet::new();
+    let mut linear = BTreeSet::new();
     for elem in subckt
         .elements
         .iter()
@@ -35,12 +69,31 @@ pub fn reduce_lump(
                 elem.name
             ));
         };
+        if let Some(observer) = probed.get(&elem.name.to_ascii_lowercase()) {
+            if threshold.is_none() {
+                return Err(format!(
+                    "{observer} observes the current through {}; lump mode cannot preserve that measurement",
+                    elem.name
+                ));
+            }
+            boundary.extend([nodes.id(left), nodes.id(right)]);
+            continue;
+        }
+        if let Some(limit) = threshold {
+            let Some(resistance) = nominal_resistance(elem, left, right) else {
+                continue;
+            };
+            linear.insert(elem.name.as_str());
+            if resistance >= limit {
+                continue;
+            }
+            selected.insert(elem.name.as_str());
+        }
         nodes.union(left, right);
-        resistor_names.insert(elem.name.to_ascii_lowercase(), &elem.name);
     }
-    let probed = observed_passives(subckt, &resistor_names)?;
     let numeric_cap = |element: &Element| {
-        lumped_capacitance(element).filter(|_| !probed.contains(&element.name.to_ascii_lowercase()))
+        lumped_capacitance(element)
+            .filter(|_| !probed.contains_key(&element.name.to_ascii_lowercase()))
     };
 
     let roots: Vec<_> = (0..nodes.names.len())
@@ -50,11 +103,9 @@ pub fn reduce_lump(
     for (node, &root) in roots.iter().enumerate() {
         islands.entry(root).or_default().nodes.push(node);
     }
-    for elem in subckt
-        .elements
-        .iter()
-        .filter(|elem| elem.element_type == "R")
-    {
+    for elem in subckt.elements.iter().filter(|elem| {
+        elem.element_type == "R" && (threshold.is_none() || selected.contains(elem.name.as_str()))
+    }) {
         let (left, right) = (nodes.id(&elem.nodes[0]), nodes.id(&elem.nodes[1]));
         islands
             .get_mut(&roots[left])
@@ -63,9 +114,6 @@ pub fn reduce_lump(
             .push((left, right, elem));
     }
 
-    let mut boundary: BTreeSet<_> = subckt.ports.iter().map(|port| nodes.id(port)).collect();
-    boundary.extend(protected.iter().filter_map(|name| nodes.get(name)));
-    boundary.extend(nodes.get("0"));
     let mut observed = BTreeSet::new();
     let mut active = BTreeSet::new();
     let mut voltage_conflicts = BTreeSet::new();
@@ -109,12 +157,21 @@ pub fn reduce_lump(
             .copied()
             .filter(|node| boundary.contains(node))
             .collect();
-        let reason = if voltage_conflicts.contains(root) {
+        let reason = if threshold.is_some() && external.len() > 1 {
+            "threshold-selected resistor cluster touches more than one boundary"
+        } else if voltage_conflicts.contains(root) {
             "voltage source across a resistor path"
         } else {
             match external.as_slice() {
                 [] | [_] => {
-                    let representative = external.first().copied().unwrap_or(island.nodes[0]);
+                    let representative = external.first().copied().unwrap_or_else(|| {
+                        island
+                            .nodes
+                            .iter()
+                            .copied()
+                            .find(|&node| conventional_rail(&nodes.names[node]))
+                            .unwrap_or(island.nodes[0])
+                    });
                     for &node in &island.nodes {
                         placements[node] = Placement::Fixed(representative);
                     }
@@ -170,7 +227,35 @@ pub fn reduce_lump(
     let mut projection_remainder = (0.0, 0);
     for elem in &subckt.elements {
         if elem.element_type == "R" {
-            if retained.contains(&roots[nodes.id(&elem.nodes[0])]) {
+            if threshold.is_some() {
+                let left = nodes.id(&elem.nodes[0]);
+                let right = nodes.id(&elem.nodes[1]);
+                let contracted = placements[left].fixed_node() == placements[right].fixed_node();
+                if contracted
+                    && (left != right || selected.contains(elem.name.as_str()))
+                    && linear.contains(elem.name.as_str())
+                {
+                    continue;
+                }
+                if placements[left].fixed_node() == Some(left)
+                    && placements[right].fixed_node() == Some(right)
+                {
+                    out.elements.push(elem.clone());
+                } else if !contracted
+                    && let Some(retargeted) = retarget_terminals(elem, 2, &nodes, &placements)
+                {
+                    out.elements.push(retargeted);
+                } else {
+                    observed.extend(elem.nodes.iter().map(|node| nodes.id(node)));
+                    out.elements.push(elem.clone());
+                }
+                observed.extend(elem.nodes[2..].iter().map(|node| nodes.id(node)));
+                observed.extend(
+                    probe_arguments(&elem.raw_line, b'v')
+                        .flat_map(|arguments| arguments.split(','))
+                        .filter_map(|node| nodes.get(node.trim())),
+                );
+            } else if retained.contains(&roots[nodes.id(&elem.nodes[0])]) {
                 out.elements.push(elem.clone());
             }
         } else if let Some(value) = numeric_cap(elem) {
@@ -251,7 +336,15 @@ pub fn reduce_lump(
         }
     }
     out.elements.extend(diagnostics);
-    Ok(out)
+    let groups = if report {
+        contracted_groups(&nodes, &placements)
+    } else {
+        Vec::new()
+    };
+    Ok(LumpReduction {
+        subcircuit: out,
+        groups,
+    })
 }
 
 #[derive(Default)]
@@ -310,6 +403,37 @@ impl Nodes {
 struct Island<'a> {
     nodes: Vec<usize>,
     resistors: Vec<(usize, usize, &'a Element)>,
+}
+
+fn conventional_rail(node: &str) -> bool {
+    ["VDD", "VPWR", "VCC", "VEE", "VSS", "VGND", "GND"]
+        .iter()
+        .any(|rail| node.eq_ignore_ascii_case(rail))
+}
+
+fn contracted_groups(nodes: &Nodes, placements: &[Placement]) -> Vec<LumpedGroup> {
+    let mut members = BTreeMap::<&String, Vec<String>>::new();
+    for (node, placement) in placements.iter().enumerate() {
+        if let Some(survivor) = placement.fixed_node()
+            && survivor != node
+        {
+            members
+                .entry(&nodes.names[survivor])
+                .or_default()
+                .push(nodes.names[node].clone());
+        }
+    }
+    members
+        .into_iter()
+        .map(|(survivor, mut members)| {
+            members.sort();
+            members.insert(0, survivor.clone());
+            LumpedGroup {
+                survivor: survivor.clone(),
+                members,
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -417,6 +541,25 @@ fn multiplier(elem: &Element) -> Option<f64> {
     (multiplier.is_finite() && multiplier > 0.0).then_some(multiplier)
 }
 
+fn nominal_resistance(elem: &Element, left: &str, right: &str) -> Option<f64> {
+    let value = elem.value?;
+    if !elem.model.is_empty() {
+        return None;
+    }
+    if elem.params.is_empty() {
+        return (value.is_finite() && value >= 0.0).then_some(value);
+    }
+    linear_resistance(&RcElement::with_model_params(
+        &elem.name,
+        "R",
+        value,
+        left,
+        right,
+        &elem.model,
+        elem.params.clone(),
+    ))
+}
+
 fn is_voltage_source(elem: &Element) -> bool {
     match elem.element_type.as_str() {
         "V" | "E" | "H" => true,
@@ -454,10 +597,25 @@ fn device_terminal_count(elem: &Element) -> usize {
 
 fn retarget_device(elem: &Element, nodes: &Nodes, placements: &[Placement]) -> Element {
     let count = device_terminal_count(elem);
+    retarget_terminals(elem, count, nodes, placements).unwrap_or_else(|| elem.clone())
+}
+
+fn retarget_terminals(
+    elem: &Element,
+    count: usize,
+    nodes: &Nodes,
+    placements: &[Placement],
+) -> Option<Element> {
     if count == 0 {
-        return elem.clone();
+        return Some(elem.clone());
     }
     let mut out = elem.clone();
+    if elem.raw_line.is_empty() && elem.value.is_some() {
+        for node in &mut out.nodes[..count] {
+            *node = nodes.names[placements[nodes.id(node)].fixed_node()?].clone();
+        }
+        return Some(out);
+    }
     let (name, mut tail) = elem.raw_line.split_at(
         elem.raw_line
             .find(char::is_whitespace)
@@ -470,38 +628,28 @@ fn retarget_device(elem: &Element, nodes: &Nodes, placements: &[Placement]) -> E
         let (token, rest) =
             trimmed.split_at(trimmed.find(char::is_whitespace).unwrap_or(trimmed.len()));
         if !token.eq_ignore_ascii_case(node) {
-            return elem.clone();
+            return None;
         }
-        let representative = placements[nodes.id(node)]
-            .fixed_node()
-            .expect("active terminal has one placement");
+        let representative = placements[nodes.id(node)].fixed_node()?;
         *node = nodes.names[representative].clone();
         line.push_str(node);
         tail = rest;
     }
     line.push_str(tail);
     out.raw_line = line;
-    out
+    Some(out)
 }
 
-fn observed_passives(
-    subckt: &Subcircuit,
-    resistors: &BTreeMap<String, &String>,
-) -> Result<BTreeSet<String>, String> {
-    let mut probed = BTreeSet::new();
+fn observed_passives(subckt: &Subcircuit) -> BTreeMap<String, &str> {
+    let mut probed = BTreeMap::new();
     for elem in subckt.elements.iter().filter(|elem| !elem.is_text_only()) {
         for argument in passive_probe_names(&elem.raw_line) {
-            let argument = argument.to_ascii_lowercase();
-            if let Some(name) = resistors.get(&argument) {
-                return Err(format!(
-                    "{} observes the current through {name}; lump mode cannot preserve that measurement",
-                    elem.name
-                ));
-            }
-            probed.insert(argument);
+            probed
+                .entry(argument.to_ascii_lowercase())
+                .or_insert(elem.name.as_str());
         }
     }
-    Ok(probed)
+    probed
 }
 
 fn new_name(prefix: char, names: &mut BTreeSet<String>, counter: &mut usize) -> String {

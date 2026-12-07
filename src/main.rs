@@ -1,6 +1,7 @@
 mod explain;
 
 use rcreduce::graph::{default_ground_set, from_subcircuit, to_subcircuit};
+use rcreduce::lump::{LumpedGroup, reduce_lump_with_report};
 use rcreduce::merge::reduce_merge;
 use rcreduce::parser::{Element, SpiceFile, Subcircuit, parse_file, write_to};
 use rcreduce::ports::{
@@ -25,6 +26,7 @@ struct Args {
     tau: f64,
     max_fill: usize,
     r_threshold: f64,
+    short_device_resistors: bool,
     subckt: Option<String>,
     power_ports: PortList,
     ground_ports: PortList,
@@ -243,6 +245,13 @@ fn run_one(input: &str, output: &Path, args: &Args) -> Result<(), String> {
                 "  Elements: {} -> {}",
                 reduction.elements_before, reduction.elements_after
             );
+            for group in &reduction.merged_groups {
+                println!(
+                    "  Merged group: {} <- {}",
+                    group.survivor,
+                    group.members.join(", ")
+                );
+            }
         }
     }
     let reports = args.explain.then(|| {
@@ -314,6 +323,7 @@ struct Reduction {
     elements_after: usize,
     retained: BTreeMap<String, &'static str>,
     body_ties: Vec<BodyTie>,
+    merged_groups: Vec<LumpedGroup>,
 }
 
 /// Reduces every selected subcircuit, in parallel when there is more than one.
@@ -438,13 +448,18 @@ fn reduce_one(
     supplies.extend(globals.iter().cloned());
 
     let subckt = shorted.as_ref().unwrap_or(original);
-    let lumped = (args.algorithm == "lump")
-        .then(|| {
-            rcreduce::lump::reduce_lump(subckt, &supplies)
-                .map_err(|error| format!("{}: {error}", subckt.name))
-        })
-        .transpose()?;
-    if !report && let Some(lumped) = lumped {
+    let (transformed, merged_groups) = if args.algorithm == "lump" || args.short_device_resistors {
+        let threshold = args.short_device_resistors.then_some(args.r_threshold);
+        let shorted = reduce_lump_with_report(subckt, &supplies, threshold, report)
+            .map_err(|error| format!("{}: {error}", subckt.name))?;
+        (Some(shorted.subcircuit), shorted.groups)
+    } else {
+        (None, Vec::new())
+    };
+    if !report
+        && args.algorithm == "lump"
+        && let Some(lumped) = transformed
+    {
         // Lump already builds indexed connectivity. The general RC graph is
         // only needed for the optional before and after statistics.
         return Ok(Reduction {
@@ -477,11 +492,19 @@ fn reduce_one(
             to_subcircuit(&graph, subckt)
         }
         "merge" => {
-            reduce_merge(&mut graph, args.r_threshold);
-            to_subcircuit(&graph, subckt)
+            if let Some(shorted) = &transformed {
+                graph = from_subcircuit(shorted, Some(supplies));
+                // The opt-in pass applies the threshold to the input resistors.
+                // Finish with equivalent series and parallel combinations.
+                reduce_merge(&mut graph, 0.0);
+                to_subcircuit(&graph, shorted)
+            } else {
+                reduce_merge(&mut graph, args.r_threshold);
+                to_subcircuit(&graph, subckt)
+            }
         }
         "lump" => {
-            let lumped = lumped.expect("lump mode produced a subcircuit");
+            let lumped = transformed.expect("lump mode produced a subcircuit");
             graph = from_subcircuit(&lumped, Some(supplies));
             lumped
         }
@@ -525,6 +548,7 @@ fn reduce_one(
         elements_after: graph.elements.len(),
         retained,
         body_ties,
+        merged_groups,
     })
 }
 
@@ -536,6 +560,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut tau = 1e-14;
     let mut max_fill = 6usize;
     let mut r_threshold = 0.0;
+    let mut short_device_resistors = false;
     let mut subckt = None;
     let mut power_ports = PortList::Auto;
     let mut ground_ports = PortList::Auto;
@@ -651,6 +676,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 fet_models = parse_names(&take_value(&args, i, "--fet-models")?)?;
             }
             "--short-body-to-rail" => short_body_to_rail = true,
+            "--short-device-resistors" => short_device_resistors = true,
             "--approximate" => approximate = true,
             "--explain" => explain = true,
             "-v" | "--verbose" => verbose = true,
@@ -662,6 +688,14 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
 
     check_threshold("--tau", tau)?;
     check_threshold("--r-threshold", r_threshold)?;
+    if short_device_resistors
+        && (algorithm != "merge" || !r_threshold.is_finite() || r_threshold <= 0.0)
+    {
+        return Err(
+            "--short-device-resistors requires merge and a finite positive --r-threshold"
+                .to_string(),
+        );
+    }
     if approximate && algorithm != "ticer" {
         return Err("--approximate requires the ticer algorithm".to_string());
     }
@@ -691,6 +725,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         tau,
         max_fill,
         r_threshold,
+        short_device_resistors,
         subckt,
         power_ports,
         ground_ports,
@@ -740,6 +775,7 @@ Options:
       --tau <VALUE>         TICER elimination threshold in seconds (default: 1e-14)
       --max-fill <N>        TICER max fill-in edges per elimination (default: 6)
       --r-threshold <R>     Merge: collapse resistors below this (default: 0, off)
+      --short-device-resistors  Apply the merge threshold to device terminals too
       --power-ports <LIST>  auto or comma-separated port names (default: auto)
       --ground-ports <LIST> auto or comma-separated port names (default: auto)
       --subckt <NAME>       Reduce only the named subcircuit
