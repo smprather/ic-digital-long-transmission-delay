@@ -181,11 +181,31 @@ def _models_with_an_include(tmp_path):
 def _tech_on_models(pdk, tmp_path, models):
     from longhaul.cache import input_file_hashes
     from longhaul.tech import Tech
+    from longhaul.wire_rc import AnalyticalWireRCBackend
+    from longhaul.transient import _ngspice_build_deck, _ngspice_run_deck
 
     cfg = replace(pdk.cfg, models=(replace(pdk.cfg.models[0], path=models / "top.lib"),))
+    
+    # Create simple backends for testing
+    wire_rc_backend = AnalyticalWireRCBackend()
+    
+    class NgspiceBackend:
+        name = "ngspice"
+        @property
+        def identity(self):
+            return "ngspice:test"
+        def build_deck(self, *args, **kwargs):
+            return _ngspice_build_deck(*args, **kwargs)
+        def run_deck(self, *args, **kwargs):
+            return _ngspice_run_deck(*args, **kwargs)
+        def parse_output(self, *args, **kwargs):
+            from longhaul.transient import _ngspice_parse_output
+            return _ngspice_parse_output(*args, **kwargs)
+    
     return Tech(cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules,
                 input_file_hashes(cfg), "ngspice-test", "magic-test",
-                tmp_path / "cache", 2)
+                tmp_path / "cache", 2,
+                wire_rc_backend, NgspiceBackend())
 
 
 def _stub_preparation(tech, pdk, netlist):

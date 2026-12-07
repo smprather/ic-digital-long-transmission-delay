@@ -543,8 +543,25 @@ def test_cancel_during_preparation_stops_before_next_phase(pdk, tmp_path, monkey
 
     monkeypatch.setattr(tech_module, "extract_cell_lpe", extraction)
     monkeypatch.setattr(tech_module, "reduced_cell_netlist", reduction)
+    from longhaul.wire_rc import AnalyticalWireRCBackend
+    from longhaul.transient import _ngspice_build_deck, _ngspice_run_deck
+
+    class NgspiceBackend:
+        name = "ngspice"
+        @property
+        def identity(self):
+            return "ngspice:test"
+        def build_deck(self, *args, **kwargs):
+            return _ngspice_build_deck(*args, **kwargs)
+        def run_deck(self, *args, **kwargs):
+            return _ngspice_run_deck(*args, **kwargs)
+        def parse_output(self, *args, **kwargs):
+            from longhaul.transient import _ngspice_parse_output
+            return _ngspice_parse_output(*args, **kwargs)
+
     tech = Tech(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules, {},
-                "ngspice-test", "magic-test", tmp_path, 2)
+                "ngspice-test", "magic-test", tmp_path, 2,
+                AnalyticalWireRCBackend(), NgspiceBackend())
     cell = pdk.catalog.get("std", "buf", 4)
     with pytest.raises(Cancelled):
         tech.cell_netlists([cell], cancel=token)

@@ -21,6 +21,8 @@ from longhaul.model import (
 from longhaul.ngspice import CancelToken, ngspice_identity, raise_if_cancelled
 from longhaul.reduce import reduced_cell_netlist
 from longhaul.techlef import LayerStack, read_tech_lef
+from longhaul.transient import TransientSimBackend, _ngspice_build_deck, _ngspice_run_deck
+from longhaul.wire_rc import WireRCBackend, MagicWireRCBackend, AnalyticalWireRCBackend
 
 
 @dataclass(eq=False)
@@ -46,6 +48,8 @@ class Tech:
     magic_id: str
     cache_dir: Path
     workers: int
+    wire_rc_backend: WireRCBackend
+    transient_backend: TransientSimBackend
 
     def __post_init__(self) -> None:
         self.revision = technology_revision(self)
@@ -90,13 +94,51 @@ class Tech:
         return extract_cap_per_um(geom, self.cfg.magicrc, self.cfg.magic_style, self.cache_dir,
                                   self.magic_id, cancel=cancel)
 
+    def _wire_geometry(self, route: RouteInputs) -> tuple[float, float, int]:
+        """The wire's width, spacing and via cuts, from the LEF rules alone."""
+        layer = self.stack.layer(route.layer)
+        width = route.width_factor * layer.min_width_um
+        spacing = route.spacing_factor * layer.min_spacing(width)
+        return width, spacing, max(route.via_cuts, layer.min_cuts(width))
+
+    def _via_stack_ohm(self, pin_layer: str, layer: str, cuts: int) -> float:
+        total_mohm = sum(self.rules.contact(self.cfg.rc_corner, self.cfg.magic_vias[via])
+                         for via in self.stack.vias_between(pin_layer, layer))
+        return total_mohm / 1000.0 / cuts
+
     def wire(self, route: RouteInputs, end_cell: Cell | None = None,
              cancel: CancelToken | None = None) -> WireModel:
-        def cap(geom: CapGeometry) -> CapPerUm:
-            return self.cap(geom, cancel=cancel)
-
-        return wire_model(self.cfg, self.pvt, self.catalog, self.stack, self.rules, route,
-                          cap, end_cell=end_cell)
+        """Compute the wire model using the configured wire RC backend."""
+        # Use the wire RC backend to get RC per micron
+        cell = self.catalog.get(route.vth, route.family, route.drive)
+        end_cell = end_cell or self.catalog.get(route.vth, self.cfg.end_load_family, self.cfg.end_load_drive)
+        width, spacing, cuts = self._wire_geometry(route)
+        
+        ground_plane = None if route.ground_plane in ("FOX", "none") else route.ground_plane
+        over_plane = None if route.over_layer == "none" else route.over_layer
+        
+        rc = self.wire_rc_backend.rc_per_um(
+            cfg=self.cfg,
+            layer=route.layer,
+            width_um=width,
+            spacing_um=spacing,
+            ground_plane=ground_plane,
+            over_plane=over_plane,
+            cap_multiplier=route.cap_multiplier,
+            rules=self.rules,
+            stack=self.stack,
+        )
+        
+        return WireModel(
+            width_um=width, spacing_um=spacing, cuts=cuts,
+            r_ohm_per_um=rc.r_ohm_per_um, c_f_per_um=rc.c_f_per_um,
+            c_ground_f_per_um=rc.c_ground_f_per_um,
+            c_couple_f_per_um=rc.c_couple_f_per_um,
+            cap=None,  # CapGeometry not needed when using backend
+            via_up_ohm=self._via_stack_ohm(cell.pin_layer, route.layer, cuts),
+            via_down_ohm=self._via_stack_ohm(cell.pin_layer, route.layer, cuts),
+            via_down_end_ohm=self._via_stack_ohm(end_cell.pin_layer, route.layer, cuts),
+        )
 
     def end_spec(self, route: RouteInputs, kind: str | None = None) -> EndSpec:
         return end_spec(self.cfg, self.catalog, route, kind)
@@ -238,7 +280,9 @@ def _metadata(cfg: Config) -> tuple[Pvt, Thresholds, Catalog, LayerStack, MagicR
 
 
 def load_tech(config_path: Path, cache_dir: Path | str | None = None,
-              workers: int | None = None) -> Tech:
+              workers: int | None = None,
+              wire_rc_backend: WireRCBackend | None = None,
+              transient_backend: TransientSimBackend | None = None) -> Tech:
     cfg = load_config(config_path)
     check_configured_files(cfg)
     pvt, th, catalog, stack, rules = _metadata(cfg)
@@ -250,5 +294,28 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
     file_hashes = input_file_hashes(cfg)
     cache_dir = default_cache_dir() if cache_dir is None else Path(cache_dir).resolve()
     remove_stale_staging(cache_dir / "probes")
+    
+    # Create default backends if not provided
+    if wire_rc_backend is None:
+        wire_rc_backend = MagicWireRCBackend(cfg.magicrc, cfg.magic_style, magic_id, cache_dir)
+    if transient_backend is None:
+        # The default ngspice backend is used implicitly via probe.py functions
+        # We'll create a simple wrapper
+        from longhaul.transient import _ngspice_build_deck, _ngspice_run_deck
+        class NgspiceBackend:
+            name = "ngspice"
+            @property
+            def identity(self):
+                return f"ngspice:{ngspice_id}"
+            def build_deck(self, *args, **kwargs):
+                return _ngspice_build_deck(*args, **kwargs)
+            def run_deck(self, *args, **kwargs):
+                return _ngspice_run_deck(*args, **kwargs)
+            def parse_output(self, *args, **kwargs):
+                from longhaul.transient import _ngspice_parse_output
+                return _ngspice_parse_output(*args, **kwargs)
+        transient_backend = NgspiceBackend()
+    
     return Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,
-                cache_dir, workers or os.cpu_count() or 1)
+                cache_dir, workers or os.cpu_count() or 1,
+                wire_rc_backend, transient_backend)

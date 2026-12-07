@@ -30,6 +30,7 @@ def a_fake_solve(state, delay=0.02):
     return fake
 
 
+@pytest.mark.slow
 def test_a_wave_runs_every_candidate_and_bounds_concurrency(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     state = {"now": 0, "max": 0}
@@ -42,6 +43,7 @@ def test_a_wave_runs_every_candidate_and_bounds_concurrency(pdk, tmp_path):
     assert (wave.simulated, wave.cached) == (6, 0)
 
 
+@pytest.mark.slow
 def test_a_cached_candidate_costs_no_budget(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
 
@@ -54,6 +56,7 @@ def test_a_cached_candidate_costs_no_budget(pdk, tmp_path):
     assert (wave.simulated, wave.cached) == (0, 12)
 
 
+@pytest.mark.slow
 def test_a_failed_candidate_is_a_row_not_an_error(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
 
@@ -65,6 +68,7 @@ def test_a_failed_candidate_is_a_row_not_an_error(pdk, tmp_path):
     assert wave.rows[0].status == "failed" and wave.rows[0].reason == "boom"
 
 
+@pytest.mark.slow
 def test_a_route_rejected_before_the_solve_is_skipped(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     bad = replace(make_route(pdk), layer="Metal2", ground_plane="Metal4")
@@ -75,6 +79,7 @@ def test_a_route_rejected_before_the_solve_is_skipped(pdk, tmp_path):
     assert "ground_plane" in wave.rows[0].reason
 
 
+@pytest.mark.slow
 def test_cancel_before_the_wave_runs_nothing(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     token = CancelToken()
@@ -85,6 +90,7 @@ def test_cancel_before_the_wave_runs_nothing(pdk, tmp_path):
     assert wave.rows == []
 
 
+@pytest.mark.slow
 def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     tech.cfg = replace(tech.cfg, max_stages=4)
@@ -150,6 +156,7 @@ def four_routes(pdk):
 
 
 @pytest.mark.parametrize("jobs", [1, 2, 4])
+@pytest.mark.slow
 def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jobs):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
@@ -163,6 +170,7 @@ def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jo
 
 
 @pytest.mark.parametrize("jobs", [1, 3])
+@pytest.mark.slow
 def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, jobs):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
@@ -176,6 +184,7 @@ def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, job
     assert len(calls) == 2 * wave.simulated
 
 
+@pytest.mark.slow
 def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
@@ -195,6 +204,7 @@ def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypat
     assert len(calls) == 2 * ledger.launched
 
 
+@pytest.mark.slow
 def test_a_partial_wave_keeps_the_candidate_that_completed(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()

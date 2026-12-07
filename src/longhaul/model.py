@@ -38,7 +38,9 @@ class WireModel:
     cuts: int
     r_ohm_per_um: float
     c_f_per_um: float
-    cap: CapPerUm
+    c_ground_f_per_um: float
+    c_couple_f_per_um: float
+    cap: CapPerUm | None  # None when using wire RC backend
     via_up_ohm: float
     via_down_ohm: float
     via_down_end_ohm: float
@@ -96,9 +98,9 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
                 wire: WireModel, end: EndSpec, n_stages: int) -> RouteFacts:
     """Wire totals, the switched capacitance and the cell facts for `n_stages` stages."""
     cell = catalog.get(route.vth, route.family, route.drive)
-    scale = 1e-18 * route.cap_multiplier
-    c_ground = (wire.cap.down_af + wire.cap.up_af + wire.cap.sub_af) * scale
-    c_couple = wire.cap.couple_af * scale
+    # wire.c_ground_f_per_um and wire.c_couple_f_per_um are already in SI units (F/um)
+    c_ground = wire.c_ground_f_per_um * route.length_um
+    c_couple = wire.c_couple_f_per_um * route.length_um
     r_total = wire.r_ohm_per_um * route.length_um
     c_total = wire.c_f_per_um * route.length_um
     restorer_cell = None
@@ -116,8 +118,8 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
         vdd=pvt.voltage,
         r_ohm_per_um=wire.r_ohm_per_um,
         c_f_per_um=wire.c_f_per_um,
-        c_ground_f_per_um=c_ground,
-        c_couple_f_per_um=c_couple,
+        c_ground_f_per_um=wire.c_ground_f_per_um,
+        c_couple_f_per_um=wire.c_couple_f_per_um,
         r_total_ohm=r_total,
         c_total_f=c_total,
         c_sw_f=c_sw,
@@ -253,5 +255,7 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
     return WireModel(
         width_um=width, spacing_um=spacing, cuts=cuts,
         r_ohm_per_um=r_per_um, c_f_per_um=cap.total_af * 1e-18 * route.cap_multiplier,
+        c_ground_f_per_um=(cap.down_af + cap.up_af + cap.sub_af) * 1e-18 * route.cap_multiplier,
+        c_couple_f_per_um=cap.couple_af * 1e-18 * route.cap_multiplier,
         cap=cap, via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))

@@ -209,13 +209,33 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
     wire model too.
     """
     from types import SimpleNamespace
+    from longhaul.wire_rc import AnalyticalWireRCBackend
 
     from longhaul.model import wire_model
+    from longhaul.transient import _ngspice_build_deck, _ngspice_run_deck
+
+    # Simple backends for testing
+    wire_rc_backend = AnalyticalWireRCBackend()
+    
+    class NgspiceBackend:
+        name = "ngspice"
+        @property
+        def identity(self):
+            return "ngspice:test"
+        def build_deck(self, *args, **kwargs):
+            return _ngspice_build_deck(*args, **kwargs)
+        def run_deck(self, *args, **kwargs):
+            return _ngspice_run_deck(*args, **kwargs)
+        def parse_output(self, *args, **kwargs):
+            from longhaul.transient import _ngspice_parse_output
+            return _ngspice_parse_output(*args, **kwargs)
 
     tech = SimpleNamespace(
         cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog, stack=pdk.stack,
         rules=pdk.rules, file_hashes={}, ngspice_id="ngspice-test", magic_id="magic-test",
-        cache_dir=cache_dir, workers=2)
+        cache_dir=cache_dir, workers=2,
+        wire_rc_backend=wire_rc_backend,
+        transient_backend=NgspiceBackend())
     def wire(route, end_cell=None, cancel=None):
         return wire_model(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules, route,
                           cap_fn, end_cell=end_cell)

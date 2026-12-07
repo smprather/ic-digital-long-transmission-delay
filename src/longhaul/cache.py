@@ -162,7 +162,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 2
+TECH_REVISION_VERSION = 3  # bumped for backend identities
 
 
 def technology_revision(tech: "Tech") -> str:
@@ -178,6 +178,8 @@ def technology_revision(tech: "Tech") -> str:
         "files": tech.file_hashes,
         "ngspice_id": tech.ngspice_id,
         "magic_id": tech.magic_id,
+        "wire_rc_backend": tech.wire_rc_backend.identity,
+        "transient_backend": tech.transient_backend.identity,
         "settings": _config_settings(tech),
     })
 

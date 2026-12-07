@@ -41,6 +41,7 @@ def refs_of(p, r):
     return references(p, r)
 
 
+@pytest.mark.slow
 def test_the_objective_blends_exact_metrics_against_the_reference(pdk):
     r = make_route(pdk)
     p = problem(weights={"delay": 0.5, "energy": 0.25, "area": 0.25})
@@ -49,6 +50,7 @@ def test_the_objective_blends_exact_metrics_against_the_reference(pdk):
     assert objective(p, candidate, refs_of(p, reference)) == pytest.approx(2.0)
 
 
+@pytest.mark.slow
 def test_the_objective_normalizes_a_metric_before_applying_its_weight(pdk):
     p = problem(weights={"area": 1e308})
     reference = row(make_route(pdk), area=100.0)
@@ -57,6 +59,7 @@ def test_the_objective_normalizes_a_metric_before_applying_its_weight(pdk):
     assert objective(p, candidate, references(p, reference)) is None
 
 
+@pytest.mark.slow
 def test_a_cap_makes_a_candidate_infeasible_but_keeps_its_row(pdk):
     r = make_route(pdk)
     p = problem(caps={"max_energy_j": 3e-12})
@@ -65,6 +68,7 @@ def test_a_cap_makes_a_candidate_infeasible_but_keeps_its_row(pdk):
     assert objective(p, candidate, refs_of(p, row(r, energy=2e-12))) is None
 
 
+@pytest.mark.slow
 def test_a_zero_reference_metric_is_dropped_from_the_blend(pdk):
     r = make_route(pdk)
     p = problem(weights={"delay": 1.0, "energy": 1.0})
@@ -74,6 +78,7 @@ def test_a_zero_reference_metric_is_dropped_from_the_blend(pdk):
     assert objective(p, row(r, delay=2e-9, energy=9.0), refs) == pytest.approx(2.0)
 
 
+@pytest.mark.slow
 def test_pareto_on_a_hand_built_table(pdk):
     r = make_route(pdk)
     rows = [row(r, delay=1e-9, energy=3e-12), row(r, delay=2e-9, energy=2e-12),
@@ -81,6 +86,7 @@ def test_pareto_on_a_hand_built_table(pdk):
     assert pareto(rows) == [True, True, False, True]
 
 
+@pytest.mark.slow
 def test_pareto_ignores_infeasible_rows(pdk):
     r = make_route(pdk)
     rows = [row(r, delay=1e-9, energy=3e-12),
@@ -88,6 +94,7 @@ def test_pareto_ignores_infeasible_rows(pdk):
     assert pareto(rows) == [True, False]
 
 
+@pytest.mark.slow
 def test_ties_break_on_the_route_tuple(pdk):
     a = row(replace(make_route(pdk), length_um=2000.0))
     b = row(replace(make_route(pdk), length_um=1000.0))
@@ -97,6 +104,7 @@ def test_ties_break_on_the_route_tuple(pdk):
 # --- Task 6: candidate identity and eligibility ------------------------------
 
 
+@pytest.mark.slow
 def test_a_candidate_identity_is_its_route_and_its_exact_limit(pdk):
     r = make_route(pdk)
     loose = CandidateRow(route=r, status="met", max_tran_ns=0.5)
@@ -107,6 +115,7 @@ def test_a_candidate_identity_is_its_route_and_its_exact_limit(pdk):
     assert tight.identity.key() < loose.identity.key()
 
 
+@pytest.mark.slow
 def test_best_row_ranks_only_candidates_eligible_to_win(pdk):
     r = make_route(pdk)
     p = problem(free={"drive": (1, 2)})
@@ -118,6 +127,7 @@ def test_best_row_ranks_only_candidates_eligible_to_win(pdk):
     assert best_row(p, [excluded, allowed], {"delay": 1e-9}).route.drive == 1
 
 
+@pytest.mark.slow
 def test_ties_break_on_the_full_identity(pdk):
     r = make_route(pdk)
     loose = CandidateRow(route=r, status="met", max_tran_ns=0.5, delay_worst_s=1e-9,
@@ -137,6 +147,7 @@ def weighted_problem(**kw):
                    caps={"max_energy_j": 3e-12}, **kw)
 
 
+@pytest.mark.slow
 def test_the_scored_view_keeps_a_cap_rejection_separate_from_a_met_transition(pdk):
     r = make_route(pdk)
     p = weighted_problem()
@@ -155,6 +166,7 @@ def test_the_scored_view_keeps_a_cap_rejection_separate_from_a_met_transition(pd
     assert cap_rejections(reference, p.caps) == ()
 
 
+@pytest.mark.slow
 def test_a_cap_rejected_candidate_is_off_the_feasible_pareto_front(pdk):
     r = make_route(pdk)
     p = weighted_problem()
@@ -167,6 +179,7 @@ def test_a_cap_rejected_candidate_is_off_the_feasible_pareto_front(pdk):
     assert pareto([reference, capped, lean], p.caps) == [False, False, True]
 
 
+@pytest.mark.slow
 def test_an_out_of_domain_reference_cannot_dominate_the_pareto_front(pdk):
     r = make_route(pdk)
     p = problem(free={"drive": (1,)})
@@ -177,6 +190,7 @@ def test_an_out_of_domain_reference_cannot_dominate_the_pareto_front(pdk):
     assert [v.pareto for v in views] == [False, True]
 
 
+@pytest.mark.slow
 def test_a_candidate_at_the_reference_scores_the_sum_of_the_weights(pdk):
     p = weighted_problem()
     reference = row(make_route(pdk), delay=1e-9, energy=2e-12)
@@ -184,6 +198,7 @@ def test_a_candidate_at_the_reference_scores_the_sum_of_the_weights(pdk):
     assert view.score == pytest.approx(1.5)
 
 
+@pytest.mark.slow
 def test_an_unavailable_score_is_never_a_zero(pdk):
     r = make_route(pdk)
     p = problem(weights={"delay": 1.0})
@@ -193,6 +208,7 @@ def test_an_unavailable_score_is_never_a_zero(pdk):
     assert zero.score == 0.0 and score_text(zero.score) == "0"
 
 
+@pytest.mark.slow
 def test_one_display_conversion_serves_every_view():
     assert display("energy", 1e-12) == (1.0, "pJ")
     assert display("delay", 1e-9)[1] == "ps"
@@ -203,6 +219,7 @@ def test_one_display_conversion_serves_every_view():
     assert display_text("energy", None) == ""
 
 
+@pytest.mark.slow
 def test_the_winner_comes_from_the_scored_view(pdk):
     r = make_route(pdk)
     p = weighted_problem()
@@ -215,6 +232,7 @@ def test_the_winner_comes_from_the_scored_view(pdk):
     assert best_row(p, [reference, capped], refs) is reference
 
 
+@pytest.mark.slow
 def test_a_varying_limit_is_reported_as_such(pdk):
     r = make_route(pdk)
     one = CandidateRow(route=r, status="met", max_tran_ns=0.5)
