@@ -1,4 +1,4 @@
-use rcreduce::lump::reduce_lump;
+use rcreduce::lump::{reduce_lump, reduce_lump_with_report};
 use rcreduce::parser::{Subcircuit, parse_file};
 use std::collections::BTreeSet;
 use std::fs;
@@ -254,4 +254,129 @@ fn retains_feedthrough_when_a_bypass_would_make_the_t_model_inexact() {
             .count(),
         3
     );
+}
+
+#[test]
+fn partial_lump_contracts_only_below_threshold_and_keeps_other_resistor_paths() {
+    let original = cell(
+        "partial-lump",
+        "Rsmall A a.t0 0.9\nRlarge a.t0 Z 5\nRexact A.t0 y 1\n\
+         Rbypassed A a.t0 100\nC1 a.t0 0 2p",
+        "A Z",
+    );
+    let result = reduce_lump_with_report(&original, &BTreeSet::new(), Some(1.0), true).unwrap();
+    let parts = &result.subcircuit.elements;
+
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| part.element_type == "R")
+            .map(|part| part.raw_line.as_str())
+            .collect::<Vec<_>>(),
+        ["Rlarge A Z 5", "Rexact A y 1"],
+    );
+    assert_eq!(value_between(&result.subcircuit, "C", "A", "0"), 2e-12);
+    assert_eq!(result.groups.len(), 1);
+    assert_eq!(result.groups[0].survivor, "A");
+    assert_eq!(result.groups[0].members, ["A", "a.t0"]);
+}
+
+#[test]
+fn partial_lump_protects_distinct_pins_without_replacing_the_path_by_a_pi() {
+    let original = cell(
+        "partial-protected",
+        "R1 A x 0.2\nR2 x Z 0.3\nC1 x 0 3p",
+        "A Z",
+    );
+    let result = reduce_lump_with_report(&original, &BTreeSet::new(), Some(1.0), true).unwrap();
+    let parts = &result.subcircuit.elements;
+
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| part.element_type == "R")
+            .map(|part| part.raw_line.as_str())
+            .collect::<Vec<_>>(),
+        ["R1 A x 0.2", "R2 x Z 0.3"],
+    );
+    assert!(result.groups.is_empty());
+    assert_eq!(value_between(&result.subcircuit, "C", "x", "0"), 3e-12);
+}
+
+#[test]
+fn partial_lump_uses_effective_resistance_and_preserves_opaque_and_sensed_branches() {
+    let original = cell(
+        "partial-passives",
+        "Rmult A x 3 m=4\nRopaque x y R={opaque} $ comment\n\
+         Rprobe S z 0.5\nRparallel S z 0.2\nB1 OUT 0 V=I(Rprobe)",
+        "A OUT S",
+    );
+    let result = reduce_lump_with_report(&original, &BTreeSet::new(), Some(1.0), true).unwrap();
+    let parts = &result.subcircuit.elements;
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| part.element_type == "R")
+            .map(|part| part.raw_line.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Ropaque A y R={opaque} $ comment",
+            "Rprobe S z 0.5",
+            "Rparallel S z 0.2"
+        ],
+    );
+    assert_eq!(result.groups.len(), 1);
+    assert_eq!(result.groups[0].members, ["A", "x"]);
+}
+
+#[test]
+fn lump_prefers_an_internal_rail_without_a_boundary_pin() {
+    let original = cell("partial-rail", "R1 x VDD 0.1\nC1 x 0 2p", "A");
+    for threshold in [None, Some(1.0)] {
+        let result = reduce_lump_with_report(&original, &BTreeSet::new(), threshold, true).unwrap();
+        assert_eq!(value_between(&result.subcircuit, "C", "VDD", "0"), 2e-12);
+        assert_eq!(result.groups[0].survivor, "VDD");
+        assert_eq!(result.groups[0].members, ["VDD", "x"]);
+    }
+}
+
+#[test]
+fn partial_lump_keeps_node_names_used_in_opaque_resistor_expressions() {
+    let original = cell(
+        "partial-resistor-expression",
+        "R1 A x 0.1\nR2 x y R={1+V(x)}\nR3 B z 5 ac={1+V(x)}",
+        "A B",
+    );
+    let result = reduce_lump_with_report(&original, &BTreeSet::new(), Some(1.0), true).unwrap();
+    let parts = &result.subcircuit.elements;
+    assert!(
+        parts
+            .iter()
+            .any(|part| part.raw_line == "R2 A y R={1+V(x)}")
+    );
+    assert!(
+        parts
+            .iter()
+            .any(|part| part.raw_line == "R3 B z 5 ac={1+V(x)}")
+    );
+    assert!(parts.iter().any(|part| part.raw_line.ends_with(" A x 0")));
+}
+
+#[test]
+fn full_lump_reports_only_clusters_with_a_unique_survivor_when_requested() {
+    let original = cell(
+        "full-lump-report",
+        "R1 Z z0 10\nR2 B b0 10\nR3 P x 5\nR4 x Q 10\nC1 x 0 2p",
+        "Z B P Q",
+    );
+    let protected = BTreeSet::new();
+    let quiet = reduce_lump_with_report(&original, &protected, None, false).unwrap();
+    let report = reduce_lump_with_report(&original, &protected, None, true).unwrap();
+    assert_eq!(quiet.subcircuit, report.subcircuit);
+    assert!(quiet.groups.is_empty());
+    assert_eq!(report.groups.len(), 2);
+    assert_eq!(report.groups[0].survivor, "B");
+    assert_eq!(report.groups[0].members, ["B", "b0"]);
+    assert_eq!(report.groups[1].survivor, "Z");
+    assert_eq!(report.groups[1].members, ["Z", "z0"]);
 }

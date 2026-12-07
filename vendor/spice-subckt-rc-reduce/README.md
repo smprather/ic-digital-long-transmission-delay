@@ -52,6 +52,7 @@ spice-subckt-rc-reduce cells/*.subckt --output-dir reduced/
 | `--tau <VALUE>` | TICER elimination threshold, seconds | `1e-14` |
 | `--max-fill <N>` | TICER max fill-in edges per elimination | `6` |
 | `--r-threshold <R>` | Merge: collapse resistors below this value | `0` (off) |
+| `--short-device-resistors` | Apply the merge threshold across device terminals | off |
 | `--power-ports <LIST>` | `auto` or comma-separated port names | `auto` |
 | `--ground-ports <LIST>` | `auto` or comma-separated port names | `auto` |
 | `--subckt <NAME>` | Reduce only the named subcircuit | all |
@@ -78,8 +79,9 @@ spice-subckt-rc-reduce cell.pex_rc.spice -o cell_reduced.spice --explain
 # Algebraic series and parallel reduction
 spice-subckt-rc-reduce block.subckt -o block_reduced.subckt -a merge
 
-# Also short out sub-milliohm resistors
-spice-subckt-rc-reduce block.subckt -o block_reduced.subckt -a merge --r-threshold 1e-3
+# Short extracted resistors below 50 ohms, including device taps
+spice-subckt-rc-reduce cell.pex_rc.spice -o cell_partial.spice \
+    -a merge --r-threshold 50 --short-device-resistors -v
 
 # Standard-cell flow: release body nodes for elimination
 spice-subckt-rc-reduce cell.pex_rc.spice -o cell_r.spice --short-body-to-rail
@@ -118,6 +120,11 @@ Merge combines compatible series and parallel passives. Resistor multiplicity
 is included in the effective value. Modeled passives and unsupported instance
 parameters are kept. Simple numerical temperature coefficients are propagated
 where supported. `--r-threshold` optionally shorts small compatible resistors.
+Add `--short-device-resistors` to apply that threshold to extracted device taps
+as well. The opt-in pass checks effective input resistance and retargets
+terminals on contracted groups. A group that would short distinct boundary
+pins stays intact. The usual equivalent series and parallel merges run
+afterward.
 
 ### Lump for LPE standard cells
 
@@ -271,8 +278,9 @@ colliding destinations are rejected. The reducer atomically replaces regular
 files and preserves their permissions.
 
 `--explain` writes JSON Lines with before/after counts, detected rails, retained
-nodes and their reasons, and body-tie outcomes. Batch records follow input
-order.
+nodes and their reasons, merged groups with their survivor names, and body-tie
+outcomes. The `-v` text report also lists each merged group and its survivor.
+Batch records follow input order.
 
 ## Performance
 
