@@ -554,13 +554,37 @@ def test_a_supplied_reference_normalizer_is_preserved(pdk, tmp_path):
     assert found.refs["energy"] == 4e-12
 
 
+def test_a_later_neighbour_wave_completes_the_weighted_objective(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"width_factor": (1.0, 2.0)},
+                weights={"delay": 1.0, "energy": 1.0})
+    refs = {}
+    waves = []
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        if route.width_factor == 1.0:
+            return measured(route, limit, 2e-9, 0.0)
+        return measured(route, limit, 1e-9, 1e-12)
+
+    def capture_wave(rows):
+        waves.append(([row.route.width_factor for row in rows], dict(refs)))
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake, on_wave=capture_wave, refs=refs)
+
+    assert waves == [([1.0], {"delay": 2e-9}),
+                     ([2.0], {"delay": 2e-9, "energy": 1e-12})]
+    assert found.refs == {"delay": 2e-9, "energy": 1e-12}
+    # The narrower wire wins once its energy advantage is included.
+    assert found.best.route.width_factor == 1.0
+
+
 def test_spent_budget_can_find_a_cached_alternative(pdk, tmp_path, monkeypatch):
     import re
 
     from longhaul.magic_cap import CapPerUm
     from longhaul.ngspice import RunOutput
     from longhaul.probe import simulate
-    from longhaul.solve import solve
 
     tech = fake_tech(
         pdk, tmp_path,

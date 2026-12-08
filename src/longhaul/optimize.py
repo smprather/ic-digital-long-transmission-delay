@@ -300,7 +300,7 @@ def objective(problem: Problem, row: CandidateRow,
             continue
         ref = refs.get(metric)
         if ref is None:
-            continue  # the reference carries no value for this metric: drop it
+            continue  # no usable normaliser has been measured yet
         value = row.metric(metric)
         if value is None:
             return None
@@ -874,6 +874,7 @@ class _Run:
         rows = result.rows
         if not rows:
             return []
+        self.fill_refs(rows)
         if self.progress is not None:
             best = best_row(self.problem, rows, self.refs)
             suffix = ""
@@ -890,13 +891,12 @@ class _Run:
             self.on_wave(rows)
         return rows
 
-    def fill_refs(self) -> None:
-        """Give every weighted metric a normaliser, from the reference row first
-        and then from any evaluated row that carries the missing ones."""
+    def fill_refs(self, rows: list[CandidateRow]) -> None:
+        """Fill missing normalisers from completed rows in submission order."""
         for metric in METRICS:
             if self.problem.weights.get(metric, 0.0) <= 0 or metric in self.refs:
                 continue
-            for row in self.rows:
+            for row in rows:
                 value = row.metric(metric)
                 if value is not None and value > 0:
                     self.refs[metric] = value
@@ -1021,27 +1021,18 @@ def search(schedule: Schedule, problem: Problem, *,
     # to normalise the scores, it is paid for outside the selection budget, and it
     # is never eligible to win.
     external = not in_domain(problem, reference.route, reference.max_tran_ns)
-    base_rows = run.wave_run([reference], "reference", reference=external)
-    base_row = base_rows[0] if base_rows else None
-    # `run.refs` is the caller's dict when one is given, so an observer holding it
-    # sees the normalisers appear as the reference is solved.
-    run.refs.update(references(problem, base_row))
+    run.wave_run([reference], "reference", reference=external)
 
     seed = seed_candidates(problem, tech, base, rules=rules)
     logger("optimize").info(
         "search: %d free knob(s), %d seed candidates, budget %d new probes, %d in flight",
         len(problem.free_knobs), len(seed), problem.budget_sims, schedule.jobs)
     run.wave_run(seed, "seed")
-    run.fill_refs()
     if not run.scored():
         # Nothing feasible yet, which is what an infeasible reference leaves
-        # behind: sample the bounded alternative wave, then freeze the missing
-        # normalisers from the rows in submission order. Deciding the references
-        # from whichever alternative finished first would make the winner depend
-        # on worker timing.
+        # behind: sample a bounded wave of alternatives.
         run.wave_run(alternatives(problem, grids, tech.stack, start, rules=rules),
                      "alternative", candidate_limit=max(problem.seed_max, problem.budget_sims))
-        run.fill_refs()
 
     # Rank every eligible scored row, so the search starts from the best design
     # the waves so far found, and restart from a distinct candidate identity.

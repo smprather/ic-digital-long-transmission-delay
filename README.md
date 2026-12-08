@@ -719,8 +719,12 @@ saved problem file, and in a Run.
 
 ### The objective, constraints and the Pareto front
 
-The objective is `Σ weight · metric / reference`, where the reference is the
-locked base design's value for that metric. With `delay = 1, energy = 0.5`,
+The objective is `Σ weight · metric / reference`. Each metric uses the locked
+base design's positive value when available. If that value is missing or nonpositive,
+the first positive value in a completed search wave supplies the reference
+in candidate submission order. The reference then stays fixed for the run.
+A metric contributes once it has a positive reference. With
+`delay = 1, energy = 0.5`,
 a one percentage point decrease in the delay ratio offsets a two percentage
 point increase in the energy ratio. Constraints (`max_energy_j`, `max_area_um2`) mark a candidate
 infeasible without dropping its row.
