@@ -208,6 +208,16 @@ def test_a_prebuilt_cell_netlist_skips_extraction(pdk, tmp_path, monkeypatch):
     assert calls == [prebuilt / f"{cell.name}.spice"]
 
 
+def test_a_default_width_promotes_the_config_default_via_cuts(pdk, tmp_path):
+    tech = load_tech(config_with_key(tmp_path, "wire.width_factor.default", 10.0),
+                     cache_dir=tmp_path / "cache",
+                     wire_rc_backend=FakeWireRCBackend(),
+                     transient_backend=FixedTransientBackend())
+    route = default_route(tech.cfg, tech.catalog, tech.stack)
+    assert route.width_factor == 10.0
+    assert route.via_cuts == 2
+
+
 def test_the_packaged_demo_needs_only_the_vendored_subset(tmp_path):
     """The demo config must not reach the IHP PDK, and its prebuilt netlists
     must cover the catalog so no GDS is needed."""

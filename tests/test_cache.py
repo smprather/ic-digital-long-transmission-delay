@@ -346,6 +346,8 @@ def test_a_missing_configured_file_names_its_config_key(pdk, tmp_path):
     cfg = replace(pdk.cfg, magicrc=tmp_path / "no_such.magicrc")
     with pytest.raises(ConfigError, match=r"rc\.magicrc"):
         check_configured_files(cfg)
+
+
 def test_prebuilt_sources_and_their_includes_are_input_files(pdk, tmp_path):
     prebuilt = tmp_path / "prebuilt"
     prebuilt.mkdir()
@@ -368,6 +370,24 @@ def test_prebuilt_sources_and_their_includes_are_input_files(pdk, tmp_path):
     assert input_file_hashes(cfg)[str(shared.resolve())] != frozen[str(shared.resolve())]
     src.write_text(src.read_text() + "* changed\n")
     assert input_file_hashes(cfg)[str(src.resolve())] != frozen[str(src.resolve())]
+
+
+def test_prebuilt_symlink_follows_relative_includes_beside_the_link(pdk, tmp_path):
+    prebuilt = tmp_path / "prebuilt"
+    prebuilt.mkdir()
+    source = tmp_path / "cell.spice"
+    source.write_text(".include child.inc\n")
+    link = prebuilt / "cell.spice"
+    link.symlink_to(source)
+    child = prebuilt / "child.inc"
+    child.write_text("* included beside the link\n")
+    cfg = replace(pdk.cfg, lpe_prebuilt=(prebuilt,))
+
+    frozen = input_file_hashes(cfg)
+    assert str(child) in frozen
+    assert str(tmp_path / "child.inc") not in frozen
+    child.write_text("* dependency changed\n")
+    assert input_file_hashes(cfg)[str(child)] != frozen[str(child)]
 
 
 def test_prebuilt_directory_order_moves_the_revision_and_fingerprint(pdk, tmp_path):

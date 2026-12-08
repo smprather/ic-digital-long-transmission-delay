@@ -278,7 +278,7 @@ def _scalar(v: Any) -> str:
     if isinstance(v, str):
         # Literal Unicode scalar values, not JSON's ASCII surrogate escapes:
         # TOML has no surrogate code points.
-        return json.dumps(v, ensure_ascii=False)
+        return json.dumps(v, ensure_ascii=False).replace("\x7f", "\\u007F")
     return repr(v)
 
 

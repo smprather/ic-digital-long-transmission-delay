@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 from conftest import REFERENCE_CONFIG
 from helpers import canned_result, fake_tech, keep_alive
-from PyQt6.QtCore import QPoint, Qt, QTimer
+from PyQt6.QtCore import QItemSelectionModel, QPoint, Qt, QTimer
 from test_gui import make_fake
 from test_gui_sweep import configure
 
@@ -754,7 +754,9 @@ def test_explicit_top_over_lock_round_trips_through_the_gui(win, tmp_path):
     assert load_problem(saved).locked["over_layer"] == "top"
 
 
-def test_invalid_optimizer_length_blocks_run_and_save(qtbot, pdk, tmp_path, monkeypatch):
+@pytest.mark.parametrize("bad_length", ["oops", "0", "-1"])
+def test_invalid_optimizer_length_blocks_run_and_save(
+        qtbot, pdk, tmp_path, monkeypatch, bad_length):
     from longhaul.gui import optimize_tab as optimize_tab_module
     from longhaul.optimize_spec import load_problem
 
@@ -772,9 +774,10 @@ def test_invalid_optimizer_length_blocks_run_and_save(qtbot, pdk, tmp_path, monk
     qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
     tab = w.optimize_tab
     tab.set_problem(load_problem(SHIPPED_PROBLEM))
-    tab.length_edit.setText("oops")
+    tab.length_edit.setText(bad_length)
     tab.length_edit.editingFinished.emit()
     assert "length_um" in tab.status_label.text()
+    assert tab.problem().locked["length_um"] == 5000.0
 
     tab.run_button.click()
     assert starts == [] and "length_um" in tab.status_label.text()
@@ -1145,6 +1148,69 @@ def test_apply_selected_uses_the_sorted_selected_row(win, qtbot):
     assert win.main_tabs.currentIndex() == 0
     assert win.route() == chosen.route
     assert win.max_tran_ns() == chosen.max_tran_ns
+
+
+def test_apply_selected_uses_the_current_selected_row(win, qtbot):
+    tab = win.optimize_tab
+    win.plane_combo.setCurrentText("Metal2")
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    tab.results.setCurrentCell(0, 0)
+    tab.results.setCurrentCell(1, 0, QItemSelectionModel.SelectionFlag.Select)
+    chosen = tab.results.item(1, 0).data(Qt.ItemDataRole.UserRole)
+    assert tab.selected_candidate().identity == chosen.identity
+    tab.apply_selected_button.click()
+    assert win.route() == chosen.route
+    assert win.max_tran_ns() == chosen.max_tran_ns
+
+
+def test_plot_choices_keep_the_selected_candidate_ring(win, qtbot):
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    tab.results.setCurrentCell(0, 0)
+    chosen = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
+    tab.color_combo.setCurrentIndex(tab.color_combo.findData("Area (um2)"))
+    assert tab.selection_mark is not None
+    tab.x_combo.setCurrentIndex(tab.x_combo.findData("Area (um2)"))
+    assert tab.selection_mark is not None
+    (x, y), = tab.selection_mark.get_offsets()
+    assert x == chosen.area_um2
+    assert y == pytest.approx(chosen.energy_cycle_j * 1e12)
+
+
+def test_objective_plot_keeps_feasible_rows_while_scores_are_pending(qtbot, pdk, tmp_path):
+    release = threading.Event()
+
+    def delayed_reference(schedule, problem, *, on_row, refs, **kwargs):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        row = a_row(base)
+        on_row(row)
+        release.wait(5)
+        refs["delay"] = 2e-9
+        return OptimizeResult([row], row, refs, 1, 0, 0, "converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=delayed_reference)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.color_combo.setCurrentIndex(tab.color_combo.findData("Objective"))
+    tab.run_button.click()
+    try:
+        qtbot.waitUntil(lambda: tab.results.rowCount() == 1, timeout=5000)
+        assert tab.running and tab.views[0].score is None
+        assert any(tab.views[0] in group for group in tab.artist_candidates().values())
+        assert len(tab.figure.axes) == 1
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.views[0].score == 1.0
+    assert len(tab.figure.axes) == 2
 
 
 def test_capped_and_failed_rows_expose_their_reason_under_a_filter(qtbot, pdk, tmp_path):

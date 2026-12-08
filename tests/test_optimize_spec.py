@@ -454,6 +454,12 @@ def test_one_step_transition_range_round_trips(pdk, tmp_path):
         parse_free_spec("max_tran_ns", "0.4:0.5:0.2")
 
 
+@pytest.mark.parametrize("text", ["1e-12:2e-12:3e-12", "999999999:1000000000:1.1"])
+def test_a_step_wider_than_its_span_uses_the_same_tolerance_at_any_scale(text):
+    with pytest.raises(PlanError, match="wider than its span"):
+        parse_free_spec("max_tran_ns", text)
+
+
 def test_a_concrete_plane_bounds_the_layer_grid(pdk, tmp_path):
     from longhaul.optimize_spec import Problem
 

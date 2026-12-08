@@ -36,11 +36,6 @@ _SEARCH_KEYS = ("tol", "restarts", "seed_max")
 _MAX_RANGE_POINTS = 1_000_000
 
 
-def _step_tolerance(low: float, high: float) -> float:
-    """One relative tolerance for the span/step comparisons and step count."""
-    return 1e-9 * max(1.0, abs(low), abs(high))
-
-
 def _range_steps(low: float, high: float, step: float, where: str) -> int:
     steps = (high - low) / step
     if not math.isfinite(steps) or steps >= _MAX_RANGE_POINTS:
@@ -49,6 +44,9 @@ def _range_steps(low: float, high: float, step: float, where: str) -> int:
     nearest = round(steps)
     if abs(steps - nearest) <= 1e-9 * max(1.0, abs(steps)):
         steps = nearest  # 0.4:0.5:0.1 is one step, not 0.9999999999999998
+    if steps >= _MAX_RANGE_POINTS:
+        raise PlanError(f"{where}: step {step:g} produces more than "
+                        f"{_MAX_RANGE_POINTS:,} grid values; increase the step")
     return math.floor(steps)
 
 
@@ -467,13 +465,12 @@ def _entries(text: str, where: str) -> list[tuple[str, bool]]:
 def _check_range(low: float, high: float, step: float, where: str) -> None:
     if not (low < high) or step <= 0:
         raise PlanError(f"{where}: need min < max and step > 0")
-    if step > high - low + _step_tolerance(low, high):
+    if _range_steps(low, high, step, where) < 1:
         # A step wider than the span keeps one value, which is what a three-value
         # list written with colons silently becomes. Refuse it instead. A step
         # that equals the span is exactly one step, endpoints included.
         raise PlanError(f"{where}: {low}:{high}:{step} has a step wider than its span, "
                         f"so it is not a range; separate the values of a list with commas")
-    _range_steps(low, high, step, where)
 
 
 def parse_free_spec(name: str, text: str, *, where: str | None = None, number=float):

@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 from longhaul import outputs
 from longhaul.errors import Cancelled, ConfigError, RouteError, SimulationFailed
+from longhaul.grid import spaced
 from longhaul.logging_setup import logger
 from longhaul.model import RouteInputs, validate_route
 from longhaul.ngspice import CancelToken
@@ -643,43 +644,37 @@ def seed_candidates(problem: Problem, tech, base: RouteInputs,
     The cap counts unique identities, limit included. Duplicates are removed
     before slots are allocated; the start is kept when routes are thinned and
     both ends of a thinned limit grid are kept when slots permit."""
+    rules = problem.rules(tech.cfg) if rules is None else rules
     all_grids = {k: problem.grid(tech, k) for k in problem.free_knobs}
     start = start_candidate(problem, all_grids, tech.stack, base, problem.max_tran_ns,
                             rules=rules)
-    grids = {k: g for k, g in all_grids.items() if k in CATEGORICAL}
+    categorical = [(knob, g.values) for knob, g in all_grids.items()
+                   if knob in CATEGORICAL]
+    route_count = math.prod(len(values) for _, values in categorical)
     limits = list(_limits(problem, tech))
-    if not grids:
-        routes = [start.route]
-    else:
-        keys = list(grids)
-        combos = itertools.product(*(grids[k].values for k in keys))
-        routes = [apply(problem, tech.stack, start.route, rules=rules,
-                        **dict(zip(keys, combo, strict=True)))
-                  for combo in combos]
-    # Deduplicate before allocating slots: the start may also be a factorial
-    # value, and a cap must not spend two slots on one identity.
-    routes = list(dict.fromkeys([start.route, *routes]))
-    limits = list(dict.fromkeys(limits))
-    # Keep the wave within seed_max. The limit grid is the cheap dimension to thin:
-    # evenly spaced limits (both ends kept when slots permit) still show the whole
-    # spread, while a route the seed drops is a design it never sees.
-    if len(routes) * len(limits) > problem.seed_max:
+
+    if route_count * len(limits) > problem.seed_max:
         floor = 2 if problem.seed_max >= 2 else 1
-        keep = min(len(limits), max(floor, problem.seed_max // max(1, len(routes))))
-        if keep < len(limits):
-            picks = ([round(i * (len(limits) - 1) / (keep - 1)) for i in range(keep)]
-                     if keep > 1 else [0])
-            limits = [limits[i] for i in sorted(set(picks))]
-    if len(routes) * len(limits) > problem.seed_max:
-        keep = min(len(routes), max(1, problem.seed_max // max(1, len(limits))))
-        picks = ([round(i * (len(routes) - 1) / (keep - 1)) for i in range(keep)]
-                 if keep > 1 else [0])
-        routes = [routes[i] for i in sorted(set(picks))]
-    # Thinning keeps the start first and deduplicates the full identity, limit
-    # included; the slice is a hard cap for degenerate grids.
-    seeds = list(dict.fromkeys(
-        CandidateIdentity(route, limit) for limit in limits for route in routes))
-    return seeds[:problem.seed_max]
+        keep_limits = min(len(limits), max(floor, problem.seed_max // route_count))
+        limits = [limits[i] for i in spaced(0, len(limits) - 1, keep_limits)]
+    keep_routes = min(route_count, problem.seed_max // len(limits))
+
+    # The start already belongs to the factorial. Keep it first, then sample the
+    # remaining routes by their product indices so the cap also bounds construction.
+    start_index = 0
+    for knob, values in categorical:
+        start_index = start_index * len(values) + values.index(getattr(start.route, knob))
+    routes = [start.route]
+    for position in spaced(0, route_count - 1, keep_routes)[1:]:
+        index = position - 1
+        if index >= start_index:
+            index += 1
+        changes = {}
+        for knob, values in reversed(categorical):
+            index, digit = divmod(index, len(values))
+            changes[knob] = values[digit]
+        routes.append(apply(problem, tech.stack, start.route, rules=rules, **changes))
+    return [CandidateIdentity(route, limit) for limit in limits for route in routes]
 
 
 def _near_index(values: Sequence[float], value: float) -> int:
@@ -808,7 +803,8 @@ class _Run:
         return self.cancel is not None and self.cancel.cancelled
 
     def wave_run(self, candidates: Iterable[Candidate], label: str, *,
-                 reference: bool = False) -> list[CandidateRow]:
+                 reference: bool = False,
+                 candidate_limit: int | None = None) -> list[CandidateRow]:
         """Evaluate this wave with one full pool, streaming rows to the observer.
 
         Candidates start as slots free, so a slow candidate never holds back the
@@ -833,7 +829,7 @@ class _Run:
                 seen.add(candidate)
                 yield candidate
 
-        fresh = unseen()
+        fresh = itertools.islice(unseen(), candidate_limit)
         first = next(fresh, None)
         if first is None:
             return []
@@ -933,12 +929,13 @@ class _Run:
 
     def domain_exhausted(self) -> bool:
         """Whether every candidate in the domain has a conclusive outcome."""
-        size = 1
-        for grid in self.grids.values():
-            size *= len(grid.values)
+        values = {knob: frozenset(grid.values) for knob, grid in self.grids.items()}
+        size = math.prod(len(choices) for choices in values.values())
         seen = sum(1 for candidate, row in self.evaluated.items()
                    if row.status in ("met", "cannot_meet", "skipped")
-                   and in_domain(self.problem, candidate.route, candidate.max_tran_ns))
+                   and all((candidate.max_tran_ns if knob == "max_tran_ns"
+                            else getattr(candidate.route, knob)) in choices
+                           for knob, choices in values.items()))
         return seen >= size
 
 
@@ -1043,7 +1040,7 @@ def search(schedule: Schedule, problem: Problem, *,
         # from whichever alternative finished first would make the winner depend
         # on worker timing.
         run.wave_run(alternatives(problem, grids, tech.stack, start, rules=rules),
-                     "alternative")
+                     "alternative", candidate_limit=max(problem.seed_max, problem.budget_sims))
         run.fill_refs()
 
     # Rank every eligible scored row, so the search starts from the best design

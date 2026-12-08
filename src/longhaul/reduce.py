@@ -12,11 +12,14 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from longhaul.cache import file_closure
+from longhaul.cache import file_closure, spice_file_reference
+from longhaul.config import spice_include, spice_token
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
 
 REDUCE_TIMEOUT_S = 120.0
+# The reduced artifact now preserves access to the original relative includes.
+_REDUCTION_VERSION = 2
 _BUILD_COMMAND = ("cargo build --release --manifest-path "
                   "vendor/spice-subckt-rc-reduce/Cargo.toml")
 
@@ -47,12 +50,12 @@ def reduce_key(src: Path, settings: ReduceSettings, reducer: str) -> str:
     """Cache key of one reduced netlist: the source and every file it includes,
     the settings and the binary.
 
-    A prebuilt source may include other files; the reducer reads them through
-    the source, so their content belongs in the key. Includes resolve relative
-    to the file that names them, exactly as the reducer resolves them.
+    A prebuilt source may include other files, which ngspice reads through the
+    reduced artifact. Their content and source-relative paths belong in the key.
     """
     sources = {str(path): _sha256_file(path) for path in file_closure([Path(src)])}
-    payload = {"sources": sources, "settings": vars(settings), "reducer": reducer}
+    payload = {"sources": sources, "settings": vars(settings), "reducer": reducer,
+               "version": _REDUCTION_VERSION}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -71,6 +74,26 @@ def _argv(binary: Path, algorithm: str, settings: ReduceSettings, src: Path,
 def _describe(run) -> str:
     lines = (run.stderr or run.stdout or "").strip().splitlines()
     return f": {lines[-1]}" if lines else ""
+
+
+def _rebase_references(src: Path, dst: Path) -> None:
+    """Keep preserved include cards relative to their original source file."""
+    source_dir = src.parent.resolve()
+    if source_dir == dst.parent.resolve():
+        return
+    text = dst.read_text()
+    lines = []
+    for line in text.splitlines(keepends=True):
+        ref = spice_file_reference(line)
+        if ref is not None:
+            directive, path, (start, end) = ref
+            if not path.is_absolute():
+                formatter = spice_token if directive == "lib" else spice_include
+                line = line[:start] + formatter(source_dir / path) + line[end:]
+        lines.append(line)
+    rebased = "".join(lines)
+    if rebased != text:
+        dst.write_text(rebased)
 
 
 def reduce_netlist(binary: Path, algorithm: str, settings: ReduceSettings, src: Path,
@@ -97,6 +120,7 @@ def reduce_netlist(binary: Path, algorithm: str, settings: ReduceSettings, src: 
     if run.code != 0 or not dst.is_file():
         raise SimulationFailed(
             f"reducing {src.name} failed (exit {run.code}){_describe(run)}")
+    _rebase_references(src, dst)
     return dst
 
 

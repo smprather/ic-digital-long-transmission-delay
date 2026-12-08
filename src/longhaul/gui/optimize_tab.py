@@ -1,5 +1,6 @@
 """The Optimize tab: knobs, objective, a batched simulation search, best design."""
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -44,8 +45,8 @@ from longhaul.gui.theme import ACCENT_HOVER, BORDER, CONTROL, PLOT_STYLE
 from longhaul.gui.widgets import (
     LengthValidator,
     format_length,
-    locale_length_number,
     locale_number,
+    read_length,
 )
 from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
@@ -520,7 +521,7 @@ class OptimizeTab(QWidget):
         # bounds the layer grid.
         self.length_edit = self._entry(5000.0)
         self.length_edit.setText(format_length(5000.0))
-        self.length_edit.setValidator(LengthValidator(1e-9, 1e12))
+        self.length_edit.setValidator(LengthValidator(self.length_edit))
         self.plane_combo = QComboBox()
         self.plane_combo.addItems(("FOX", "one_below", *tech.stack.names()))
         self.over_combo = QComboBox()
@@ -643,6 +644,7 @@ class OptimizeTab(QWidget):
             self._on_sort_indicator)
         self.results.cellDoubleClicked.connect(self._apply_row)
         self.results.itemSelectionChanged.connect(self._on_selection_changed)
+        self.results.currentItemChanged.connect(self._on_selection_changed)
         self.figure = Figure(figsize=(8, 3.0), tight_layout=True)
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumHeight(PLOT_HEIGHT)
@@ -768,10 +770,9 @@ class OptimizeTab(QWidget):
     def _commit_length(self) -> bool:
         """Commit the length editor text, or show its field error and refuse."""
         try:
-            value = parse_number(self.length_edit.text(), "length_um",
-                                 number=locale_length_number)
-        except PlanError as exc:
-            self.status_label.setText(str(exc))
+            value = read_length(self.length_edit.text())
+        except ValueError as exc:
+            self.status_label.setText(f"length_um: {exc}")
             return False
         self._set_fixed("length_um", value)
         return True
@@ -1000,8 +1001,8 @@ class OptimizeTab(QWidget):
 
     def cancel(self) -> None:
         worker = self._worker
-        if worker is not None:
-            self.main.jobs.cancel(worker.job.id)
+        if worker is not None and self.main.jobs.owns(worker.job.id):
+            self.main.cancel_active_job()
 
     def _on_row(self, row: CandidateRow) -> None:
         worker = self.sender()
@@ -1191,15 +1192,11 @@ class OptimizeTab(QWidget):
         self._on_selection_changed()
 
     def selected_candidate(self) -> ScoredCandidate | None:
-        """The candidate the selection model actually holds, if any.
-
-        A current cell can survive clearSelection() and a rebuilt table, so the
-        selection model and the row item's identity are the authority."""
-        items = self.results.selectedItems()
-        if not items:
+        """The active candidate, provided its current cell is selected."""
+        item = self.results.currentItem()
+        if item is None or not item.isSelected():
             return None
-        item = self.results.item(items[0].row(), 0)
-        return None if item is None else item.data(Qt.ItemDataRole.UserRole)
+        return item.data(Qt.ItemDataRole.UserRole)
 
     def _sync_plot_choices(self) -> None:
         """Offer every table column; the numeric ones can be an axis, and any
@@ -1231,8 +1228,8 @@ class OptimizeTab(QWidget):
             # starts from its own fitted view. A colour-only change keeps them.
             self._zoom = None
         self._plot_axes = axes
-        self._update_selection_mark()
         self._draw(self.views)
+        self._update_selection_mark()
         # A combo change is a complete redraw, not a queued one: draw_idle can
         # wait for the next mouse event and make the choice look ignored.
         if self.figure.axes:
@@ -1307,19 +1304,25 @@ class OptimizeTab(QWidget):
             sizes = _dot_sizes(points, largest)
             front = [v for v in points if v.pareto]
             if colour.plot is not None and colour.heat:
-                values = [colour.plot(v) for v in points]
-                low, high = min(values), max(values)
-                if low == high:
-                    low, high = low - 1.0, high + 1.0
-                norm = Normalize(low, high)
-                scatter = ax.scatter(xs, ys, s=sizes, c=values,
-                                     cmap=_METRIC_COLORS, norm=norm,
-                                     edgecolors="none", alpha=0.9, zorder=2)
+                values = [math.nan if (value := colour.plot(v)) is None else value
+                          for v in points]
+                known = [value for value in values if math.isfinite(value)]
+                if known:
+                    low, high = min(known), max(known)
+                    if low == high:
+                        low, high = low - 1.0, high + 1.0
+                    cmap = _METRIC_COLORS.with_extremes(bad=style.muted)
+                    scatter = ax.scatter(xs, ys, s=sizes, c=values, cmap=cmap,
+                                         norm=Normalize(low, high), plotnonfinite=True,
+                                         edgecolors="none", alpha=0.9, zorder=2)
+                    bar = self.figure.colorbar(scatter, ax=ax, pad=0.02, fraction=0.05)
+                    bar.set_label(colour.header, color=style.ink, fontsize=9)
+                    bar.ax.tick_params(labelsize=8, colors=style.ink)
+                    bar.outline.set_edgecolor(style.ink)
+                else:
+                    scatter = ax.scatter(xs, ys, s=sizes, color=style.muted,
+                                         edgecolors="none", alpha=0.9, zorder=2)
                 self._bind(scatter, points)
-                bar = self.figure.colorbar(scatter, ax=ax, pad=0.02, fraction=0.05)
-                bar.set_label(colour.header, color=style.ink, fontsize=9)
-                bar.ax.tick_params(labelsize=8, colors=style.ink)
-                bar.outline.set_edgecolor(style.ink)
             else:
                 categories = sorted({colour.text(v) for v in points})
                 colours = stage_colours(categories, style.series)

@@ -82,6 +82,14 @@ def locale_length_number(text: str) -> float:
     return value
 
 
+def read_length(text: str) -> float:
+    """Read a finite positive route length from a single-value editor."""
+    value = locale_length_number(text)
+    if value <= 0:
+        raise ValueError(f"must be positive, got {value:g}")
+    return value
+
+
 def format_length(value: float) -> str:
     """`value` with the active decimal separator and no grouping."""
     text = repr(float(value))
@@ -91,10 +99,6 @@ def format_length(value: float) -> str:
 
 class LengthValidator(QValidator):
     """A length field: digits with the active decimal separator, no grouping."""
-
-    def __init__(self, low: float, high: float, parent=None) -> None:
-        super().__init__(parent)
-        self.low, self.high = low, high
 
     def validate(self, text: str, pos: int):
         text = text.strip()
@@ -107,8 +111,8 @@ class LengthValidator(QValidator):
             if text.endswith(separator) and text[:-1].replace(separator, "").isdigit():
                 return QValidator.State.Intermediate, text, pos
             return QValidator.State.Invalid, text, pos
-        state = (QValidator.State.Acceptable if self.low <= value <= self.high
-                 else QValidator.State.Intermediate)
+        # Leave zero editable so a user can type the leading digit of a fraction.
+        state = QValidator.State.Acceptable if value > 0 else QValidator.State.Intermediate
         return state, text, pos
 
 

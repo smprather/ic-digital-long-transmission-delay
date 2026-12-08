@@ -123,13 +123,12 @@ elsewhere. Rebuild it with:
 cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 ```
 
-The bundled reducer and demo OSDI modules are x86-64 Linux binaries, so a wheel
-built from this tree is tagged `py3-none-linux_x86_64`, not `py3-none-any`; it
-does not require the build interpreter's ABI. The build hook refuses to label
-those natives for another build host. On a machine with its own native assets
-(another architecture or OS), use the source checkout or sdist, build the
-reducer locally, and point `$LONGHAUL_REDUCER` at it; the OSDI modules in the
-chosen config must match that host too.
+The wheel is tagged `py3-none-linux_x86_64` for the bundled reducer and demo
+OSDI modules. To run from source on a different architecture, install the
+pinned `open-eda-file-tools` checkout into your Python environment, build the
+reducer locally, and set `$LONGHAUL_REDUCER` to its path. With a config that names
+native OSDI modules for your host, run
+`PYTHONPATH=src python -m longhaul.cli solve --config X` from the source tree.
 
 The command-line core, `check` and `solve` never import Qt, matplotlib, plotly
 or mplcursors. Install the optional extras when you need the rest:
@@ -143,9 +142,8 @@ or mplcursors. Install the optional extras when you need the rest:
 
 For a checkout used only through the GUI and exports, `uv sync --extra gui
 --extra plots` adds both extras; `uv sync` already includes them through the dev
-group. The shipped `configs/` and the reducer subtree are in the source archive
-and repository; a wheel carries the code only, so take a config from the
-checkout or from the sdist (`uv build --sdist`).
+group. The wheel carries the packaged demo. For other sample configs and the
+reducer source, use the checkout or the sdist (`uv build --sdist`).
 
 ### Clean install smoke check
 
@@ -159,7 +157,9 @@ runnable. It probes the committed reducer with `-h`; if that fails it rebuilds
 the vendored reducer and validates the fallback the same way, then exports the
 absolute path as `LONGHAUL_REDUCER` before any config is loaded. Override
 `OPEN_EDA_DIR`, `OPEN_EDA_COMMIT`, `PYTHON` or `SMOKE_DIR` if the sibling or
-scratch location differs; the artifacts are kept for inspection.
+scratch location differs. The script also runs the installed `demo --gui`
+entry point and checks its dark palette and completed solve under offscreen Qt
+and, when available, X11. The artifacts are kept for inspection.
 
 ### Check the setup
 
@@ -430,7 +430,10 @@ uv run longhaul solve --config X [--set KEY=VALUE ...] [--max-tran-ns T] [--json
 `length_um`, `layer`, `ground_plane`, `over_layer`, `width_factor`,
 `spacing_factor`, `cap_multiplier`, `via_cuts`, `supply_pin_ohms`, `end_load`.
 Values are read with the same typed parsers the GUI uses, so a non-finite number
-is refused here too. `--json` prints the full result, a flat document whose keys
+is refused here too. When you omit `via_cuts`, Solve can raise the configured
+default to the smallest available count allowed for the wire width. The result
+reports the count used. An explicit override below the minimum is rejected.
+`--json` prints the full result, a flat document whose keys
 are the output registry names below; the human summary then goes to stderr, so
 `json.loads(stdout)` always works. Exit code 0 for `met` or `cannot_meet`, 1 for
 a failed simulation, 2 for a bad input, 130 on Ctrl-C.
@@ -573,7 +576,9 @@ takes `count` values, default 5). If it exceeds the budget the plan is refused,
 and the message names the two fixes: raise the budget or group by fewer values.
 A numeric x axis given only `from` and `to` gets
 `min(grid size, max_points // curves)` values spread evenly over its range,
-endpoints included, snapped to the slider grid. An explicit `count` or `step`
+endpoints included, snapped to the slider grid. A `max_tran_ns` x axis is the
+exception: it uses every value in its grid, because limits share one physical
+route, up to a limit of 1,000,000 plotted points. An explicit `count` or `step`
 is never thinned: if its sampling would exceed `max_points`, the plan is
 refused with the requested sample count, the resulting route count and the
 budget, before any sample list is built. A categorical x axis is never thinned.

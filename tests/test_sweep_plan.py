@@ -205,6 +205,11 @@ def test_wide_wires_take_the_smallest_feasible_via_cut_count(pdk):
     assert any("via_cuts" in entry for entry in explicit.skipped)
 
 
+def test_invalid_fixed_via_cuts_are_not_promoted(pdk):
+    with pytest.raises(PlanError, match=r"via_cuts: 0 is not one of"):
+        plan(pdk, x=LENGTH, fixed={"via_cuts": 0})
+
+
 @pytest.mark.parametrize("axis", [
     {"param": "length_um", "from": float("nan"), "to": 2000.0},
     {"param": "length_um", "from": 1000.0, "to": float("inf")},
@@ -334,6 +339,32 @@ def test_a_nonfinite_step_is_refused(pdk, value):
     with pytest.raises(PlanError, match=r"sweep\.x\.step"):
         plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 2000.0,
                      "step": value})
+
+
+def test_a_huge_finite_step_keeps_the_endpoints(pdk):
+    axis = {"param": "max_tran_ns", "from": 0.4, "to": 0.5, "step": 1e308}
+    assert plan(pdk, x=axis, max_points=1).x_values == (0.4, 0.5)
+
+
+def test_a_finite_value_outside_the_grid_index_range_is_refused(pdk):
+    with pytest.raises(PlanError, match=r"sweep\.x\.values"):
+        plan(pdk, x={"param": "max_tran_ns", "values": [1e308]})
+
+
+@pytest.mark.parametrize("x,groups", [
+    ({"param": "max_tran_ns", "from": 0.05, "to": 1e9}, []),
+    ({"param": "max_tran_ns", "from": 0.05, "to": 20000.0},
+     [{"param": "drive", "values": [1, 2, 4]}]),
+    ({"param": "length_um", "from": 1000.0, "to": 40000000.0},
+     [{"param": "max_tran_ns", "values": [0.3, 0.4, 0.5]}]),
+])
+def test_transition_plot_budget_is_checked_before_sampling(pdk, monkeypatch, x, groups):
+    def no_sampling(*args):
+        pytest.fail("the oversized x axis was materialized")
+
+    monkeypatch.setattr("longhaul.sweep.grid.spaced", no_sampling)
+    with pytest.raises(PlanError, match=r"exceed the limit of 1,000,000 plotted points"):
+        plan(pdk, x=x, group_by=groups, max_points=500_000)
 
 
 def test_a_grouped_numeric_axis_accepts_a_step(pdk):

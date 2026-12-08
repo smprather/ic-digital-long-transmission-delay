@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 from longhaul import grid
 from longhaul.catalog import Catalog, Cell
@@ -152,7 +152,7 @@ def resolve_over(stack: LayerStack, layer: str, value: str) -> str:
 
 def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInputs:
     vth = catalog.vths()[0]
-    return RouteInputs(
+    route = RouteInputs(
         vth=vth,
         family=cfg.default_family,
         drive=catalog.nearest_drive(vth, cfg.default_family, cfg.default_drive),
@@ -167,6 +167,24 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
         supply_pin_ohms=cfg.supply_pin_ohms.default,
         end_load=cfg.end_load_enabled,
     )
+    # The config's default width is an automatic choice, so its LEF floor is
+    # promoted here; an explicit route value is still validated, not promoted.
+    return promote_via_cuts(cfg, stack, route)
+
+
+def promote_via_cuts(cfg: Config, stack: LayerStack,
+                     route: RouteInputs) -> RouteInputs:
+    """`route` with the smallest configured cut count its width and layer allow.
+
+    Use this only where the count is automatic (a config default or an unswept
+    sweep axis). An explicit route value that is too low stays invalid."""
+    if route.layer not in stack.names():
+        return route
+    needed = required_via_cuts(stack, route)
+    if route.via_cuts >= needed:
+        return route
+    fits = [count for count in cfg.via_cut_choices if count >= needed]
+    return route if not fits else replace(route, via_cuts=min(fits))
 
 
 def required_via_cuts(stack: LayerStack, route: RouteInputs) -> int:

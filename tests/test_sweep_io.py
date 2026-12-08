@@ -77,7 +77,7 @@ def test_sweep_unicode_name_round_trips(pdk, tmp_path):
     from longhaul.sweep import plan_sweep
     from longhaul.sweep_spec import dump_sweep, parse_sweep
 
-    name = 'Rocket 🚀 "quoted" \\path'
+    name = 'Rocket 🚀 "quoted" \\path\x7f'
     spec = parse_sweep({"sweep": {
         "name": name, "max_points": 3,
         "x": {"param": "length_um", "from": 1000.0, "to": 2000.0, "count": 3}}})

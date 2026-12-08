@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -149,7 +150,7 @@ def test_from_json_requires_every_new_field(name):
 
 @pytest.mark.parametrize("corruption", [
     "key", "stages", "end_kind", "empty_transitions", "negative_slew",
-    "nonfinite_delay", "short_stage_delays", "wrong_fanout",
+    "nonfinite_delay", "overflowing_transition", "short_stage_delays", "wrong_fanout",
 ])
 def test_inconsistent_result_json_is_a_cache_miss(pdk, tmp_path, monkeypatch,
                                                   corruption):
@@ -172,6 +173,8 @@ def test_inconsistent_result_json_is_a_cache_miss(pdk, tmp_path, monkeypatch,
         record["tran_rise_s"][0] = -1e-10
     elif corruption == "nonfinite_delay":
         record["delay_rise_s"] = float("nan")
+    elif corruption == "overflowing_transition":
+        record["tran_rise_s"][0] = 10 ** 500
     elif corruption == "short_stage_delays":
         record["stage_delay_rise_s"] = []
     else:
@@ -186,6 +189,55 @@ def test_inconsistent_result_json_is_a_cache_miss(pdk, tmp_path, monkeypatch,
     # The recomputed record replaced the corrupt one in place.
     assert json.loads(path.read_text())["delay_rise_s"] == first.delay_rise_s
     assert not list((tech.cache_dir / "probes").glob(".staging-*"))
+
+
+def test_concurrent_repairs_keep_the_first_valid_publication(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner(waves=False))
+    r = route(pdk)
+    first = simulate(tech, r, 1)
+    final = first.run_dir / "result.json"
+    final.write_text("{}")
+
+    both_staged = threading.Barrier(2)
+    choose_first = threading.Lock()
+    first_quarantine = threading.Event()
+    second_quarantine = threading.Event()
+    first_published = threading.Event()
+    real_write, real_move = probe._write_synced, probe._move_to_failed
+
+    def write(path, text):
+        real_write(path, text)
+        both_staged.wait(timeout=5)
+
+    def move(src, probes, name):
+        with choose_first:
+            first_attempt = not first_quarantine.is_set()
+            first_quarantine.set()
+        if first_attempt:
+            second_quarantine.wait(0.5)
+        else:
+            second_quarantine.set()
+            assert first_published.wait(5)
+        return real_move(src, probes, name)
+
+    def repair():
+        simulate(tech, r, 1)
+        first_published.set()
+
+    # Start publication with both repairs ready. If both classify the corrupt
+    # record at once, pause the second until the first publishes its replacement.
+    monkeypatch.setattr(probe, "_write_synced", write)
+    monkeypatch.setattr(probe, "_move_to_failed", move)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = [pool.submit(repair) for _ in range(2)]
+        for outcome in outcomes:
+            outcome.result(timeout=10)
+
+    quarantined = list((first.run_dir.parent / "failed").glob("*/result.json"))
+    assert [json.loads(path.read_text()) for path in quarantined] == [{}]
+    assert len((tmp_path / "probes.jsonl").read_text().splitlines()) == 2
+    assert simulate(tech, r, 1).cached
 
 
 @pytest.mark.parametrize("kind", ["open", "end_load", "restorer"])

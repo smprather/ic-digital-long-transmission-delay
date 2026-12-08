@@ -801,6 +801,9 @@ class SweepTab(QWidget):
             return
         self._revision += 1
         self._stop_preview()
+        self._displayed_plan = None
+        self.geometry_label.clear()
+        self.preview_label.clear()
         self._refresh_draft()
 
     @property
@@ -1217,8 +1220,8 @@ class SweepTab(QWidget):
 
     def cancel(self) -> None:
         worker = self._worker
-        if worker is not None:
-            self.main.jobs.cancel(worker.job.id)
+        if worker is not None and self.main.jobs.owns(worker.job.id):
+            self.main.cancel_active_job()
 
     def _finished_count(self) -> int:
         return sum(p.status != "cancelled" for p in self.points)

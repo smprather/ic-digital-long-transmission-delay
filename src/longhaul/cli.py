@@ -17,7 +17,7 @@ from longhaul import outputs
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import configure
-from longhaul.model import RouteInputs, default_route
+from longhaul.model import RouteInputs, default_route, promote_via_cuts
 from longhaul.ngspice import CancelToken
 from longhaul.optimize import (
     Schedule,
@@ -213,6 +213,8 @@ def _solve(args) -> int:
     tech = load_tech(args.config)
     _begin_run(tech)
     route = replace(default_route(tech.cfg, tech.catalog, tech.stack), **overrides)
+    if "via_cuts" not in overrides:
+        route = promote_via_cuts(tech.cfg, tech.stack, route)
     max_tran_ns = args.max_tran_ns if args.max_tran_ns is not None else tech.cfg.default_max_tran_ns
     result, interrupted = _run_solve(tech, route, max_tran_ns)
     # JSON mode keeps stdout to one document; the human rendering goes to stderr.

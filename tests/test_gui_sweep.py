@@ -336,7 +336,9 @@ def test_the_main_tab_pauses_during_a_sweep_and_solves_the_edits_after(qtbot, pd
     assert len(main_calls) == 2 and main_calls[-1].length_um == 4321.0
 
 
-def test_manual_solve_interrupted_by_study_restarts_with_auto_off(qtbot, pdk, tmp_path):
+@pytest.mark.parametrize("cancel_first", [False, True])
+def test_manual_solve_interrupted_by_study_restarts_with_auto_off(
+        qtbot, pdk, tmp_path, cancel_first):
     release_solve = threading.Event()
     release_study = threading.Event()
     solve_calls = []
@@ -364,6 +366,8 @@ def test_manual_solve_interrupted_by_study_restarts_with_auto_off(qtbot, pdk, tm
     w.length_edit.setText("4000")
     w.run_button.click()
     qtbot.waitUntil(lambda: len(solve_calls) == 2 and w.solve_state == "running", timeout=5000)
+    if cancel_first:
+        w.cancel_button.click()
 
     w.main_tabs.setCurrentIndex(1)
     configure(w.sweep_tab)
@@ -377,6 +381,11 @@ def test_manual_solve_interrupted_by_study_restarts_with_auto_off(qtbot, pdk, tm
     release_solve.set()
     release_study.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    if cancel_first:
+        qtbot.wait(150)
+        assert len(solve_calls) == 2
+        assert w.solve_state == "pending" and not w.jobs.busy
+        return
     qtbot.waitUntil(lambda: len(solve_calls) == 3, timeout=5000)
     qtbot.wait(150)
     assert len(solve_calls) == 3 and solve_calls[-1].length_um == 4321.0
@@ -938,6 +947,8 @@ def test_importing_solve_invalidates_sweep_preview_and_revision(win, qtbot, tmp_
     assert old_worker.token.cancelled
     assert tab.last_run is good
     assert not tab.run_is_current and "Draft" in tab.draft_label.text()
+    assert "Metal3" not in tab.geometry_label.text()
+    assert "6 routes" not in tab.preview_label.text()
     shown_preview = tab.preview_label.text()
 
     release.set()

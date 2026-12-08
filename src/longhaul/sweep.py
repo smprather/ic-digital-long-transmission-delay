@@ -23,6 +23,7 @@ from longhaul.liberty import Thresholds
 from longhaul.model import (
     RouteInputs,
     default_route,
+    promote_via_cuts,
     required_via_cuts,
     resolve_over,
     tran_bounds_ns,
@@ -34,6 +35,7 @@ from longhaul.sweep_spec import DEFAULT_COUNT, NUMERIC, Axis, SweepSpec
 from longhaul.techlef import LayerStack
 
 MAX_CURVES = 32
+MAX_TRANSITION_POINTS = 1_000_000
 
 # The rules that name a concrete layer and cannot be resolved for every layer. The
 # explicit fallback keeps the nearest valid layer; anything else is skipped.
@@ -146,7 +148,13 @@ def _snap(cfg: Config, param: str, value: float, key: str) -> float:
     if not math.isfinite(value):
         raise PlanError(f"{key}: must be finite, got {value}")
     anchor, step, _low, _high = _grid(cfg, param)
-    return grid.value_at(anchor, step, grid.index_of(value, anchor, step))
+    try:
+        snapped = grid.value_at(anchor, step, grid.index_of(value, anchor, step))
+    except OverflowError:
+        raise PlanError(f"{key}: {value:g} is outside the range of the sampling grid") from None
+    if not math.isfinite(snapped):
+        raise PlanError(f"{key}: {value:g} is outside the range of the sampling grid")
+    return snapped
 
 
 def _check_fixed_number(cfg: Config, param: str, value: float) -> None:
@@ -225,15 +233,22 @@ def _explicit(cfg: Config, catalog: Catalog, stack: LayerStack, axis: Axis, key:
     return _dedupe(axis.values)
 
 
+def _sample_stride(cfg: Config, param: str, step: float, span: int, key: str) -> int:
+    if not (math.isfinite(step) and step > 0):
+        raise PlanError(f"{key}.step: must be finite and above 0, got {step}")
+    _anchor, quantum, _low, _high = _grid(cfg, param)
+    quanta = step / quantum
+    # Any stride beyond the span gives only the two endpoints. Clamp it before
+    # rounding, since finite steps can still overflow when divided by the quantum.
+    return span + 1 if quanta > span else max(1, round(quanta))
+
+
 def _sample_size(cfg: Config, param: str, i0: int, i1: int, *,
                  count: int | None, step: float | None, key: str) -> int:
     """How many indices `_sample_indices` would return, without building them."""
     if step is not None:
-        if not (math.isfinite(step) and step > 0):
-            raise PlanError(f"{key}.step: must be finite and above 0, got {step}")
-        _anchor, quantum, _low, _high = _grid(cfg, param)
-        stride = max(1, round(step / quantum))
         span = i1 - i0
+        stride = _sample_stride(cfg, param, step, span, key)
         size = span // stride + 1
         if span % stride:
             size += 1  # the final endpoint `_sample_indices` appends
@@ -310,10 +325,7 @@ def _sample_indices(cfg: Config, param: str, i0: int, i1: int, *,
     and the final point is appended even when the step does not divide the range,
     so an integer range never silently loses its top value."""
     if step is not None:
-        if not (math.isfinite(step) and step > 0):
-            raise PlanError(f"{key}.step: must be finite and above 0, got {step}")
-        _anchor, quantum, _low, _high = _grid(cfg, param)
-        stride = max(1, round(step / quantum))
+        stride = _sample_stride(cfg, param, step, i1 - i0, key)
         indices = list(range(i0, i1 + 1, stride))
         if indices[-1] != i1:
             indices.append(i1)
@@ -425,13 +437,21 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
     group_vals = [(a.param, _group_values(cfg, catalog, stack, a, key, supports_planes))
                   for a, key in axes]
 
+    def check_sampling(size: int) -> None:
+        _check_route_budget(xp, x_axis, size, curves_budget, max_points)
+        points = n_plotted * size
+        if "max_tran_ns" in swept and points > MAX_TRANSITION_POINTS:
+            raise PlanError(
+                f"{points:,} transition sweep points exceed the limit of "
+                f"{MAX_TRANSITION_POINTS:,} plotted points: sample fewer x values or curves")
+
     # the x values
     if x_axis.values is not None:
         x_values = _explicit(cfg, catalog, stack, x_axis, "sweep.x", supports_planes)
-        _check_route_budget(xp, x_axis, len(x_values), curves_budget, max_points)
+        check_sampling(len(x_values))
     elif xp not in NUMERIC:
         x_values = list(_full_list(xp, cfg, catalog, stack, supports_planes))
-        _check_route_budget(xp, x_axis, len(x_values), curves_budget, max_points)
+        check_sampling(len(x_values))
     else:
         i0, i1 = _index_range(cfg, x_axis, "sweep.x")
         anchor, step, _, _ = _grid(cfg, xp)
@@ -440,7 +460,7 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             # must fit the budget, checked from its size before materializing.
             size = _sample_size(cfg, xp, i0, i1, count=x_axis.count,
                                 step=x_axis.step, key="sweep.x")
-            _check_route_budget(xp, x_axis, size, curves_budget, max_points)
+            check_sampling(size)
             indices = _sample_indices(cfg, xp, i0, i1, count=x_axis.count,
                                       step=x_axis.step, key="sweep.x")
         else:
@@ -451,6 +471,7 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                     f"max_points = {max_points} leaves {n_x} x value(s) for each of "
                     f"{curves_budget} curves; at least 2 are needed: raise the budget or "
                     "group by fewer values")
+            check_sampling(n_x)
             indices = grid.spaced(i0, i1, n_x)
         x_values = [grid.value_at(anchor, step, k) for k in indices]
 
@@ -522,19 +543,20 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             if (route.vth, route.family, route.drive) not in catalog.cells:
                 skip(prefix_curve, shown_x, "no such cell")
                 continue
-            if "via_cuts" not in swept and route.layer in stack.names():
+            if ("via_cuts" not in swept and route.via_cuts in cfg.via_cut_choices
+                    and route.layer in stack.names()):
                 # An unswept default is a floor, not a choice: take the smallest
                 # configured count the LEF allows, before the route is validated
                 # and before it becomes a PlannedRoute identity. An unknown layer
                 # is left to validate_route, which names the field.
                 needed = required_via_cuts(stack, route)
                 if route.via_cuts < needed:
-                    fits = [c for c in sorted(cfg.via_cut_choices) if c >= needed]
-                    if not fits:
+                    promoted = promote_via_cuts(cfg, stack, route)
+                    if promoted.via_cuts < needed:
                         skip(prefix_curve, shown_x,
                              f"no via cut choice reaches the {needed} cuts needed")
                         continue
-                    route = replace(route, via_cuts=fits[0])
+                    route = promoted
             try:
                 validate_route(cfg, catalog, stack, route,
                                wire_rc_backend=wire_rc_backend)

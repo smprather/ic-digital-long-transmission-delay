@@ -56,6 +56,16 @@ def test_solve_json(capsys):
 
 
 @pytest.mark.slow
+def test_solve_reports_the_cuts_chosen_for_an_implicit_default(capsys):
+    args = ["solve", "--config", str(CONFIG), "--set", "length_um=50",
+            "--set", "width_factor=10", "--json"]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["route"]["via_cuts"] == 2
+    assert main([*args, "--set", "via_cuts=1"]) == 2
+    assert "via_cuts: 1 is below the 2 needed" in capsys.readouterr().err
+
+
+@pytest.mark.slow
 def test_summary_has_the_headline_metrics(capsys):
     assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000"]) == 0
     out = capsys.readouterr().out

@@ -25,21 +25,29 @@ from longhaul.model import RouteInputs, WireModel, end_spec
 if TYPE_CHECKING:
     from longhaul.tech import Tech
 
-_PATH = r"""(?:"([^"]+)"|'([^']+)'|(\S+))"""
-_INCLUDE = re.compile(rf"^\s*\.(?:include|inc)\s+{_PATH}", re.I)
+_PATH = r"""(?P<path>"[^"]+"|'[^']+'|\S+)"""
+_INCLUDE = re.compile(rf"^\s*\.(?P<directive>include|inc)\s+{_PATH}", re.I)
 # `.lib <file> <section>` has two arguments; `.lib <name>` is a section header.
-_LIB = re.compile(rf"^\s*\.lib\s+{_PATH}\s+\S+", re.I)
+_LIB = re.compile(rf"^\s*\.(?P<directive>lib)\s+{_PATH}\s+[^$;*\s]\S*", re.I)
+
+
+def spice_file_reference(line: str) -> tuple[str, Path, tuple[int, int]] | None:
+    """The directive, filename and span of the filename on an include card."""
+    match = _INCLUDE.match(line) or _LIB.match(line)
+    if match is None:
+        return None
+    filename = match["path"]
+    if filename[0] in "\"'" and filename[-1] == filename[0]:
+        filename = filename[1:-1]
+    return match["directive"].lower(), Path(filename), match.span("path")
 
 
 def _includes(path: Path) -> list[Path]:
     found = []
     for line in path.read_text(errors="replace").splitlines():
-        if line.lstrip().startswith("*"):
-            continue
-        m = _INCLUDE.match(line) or _LIB.match(line)
-        if m:
-            name = next(g for g in m.groups() if g)
-            found.append((path.parent / name).resolve())
+        ref = spice_file_reference(line)
+        if ref is not None:
+            found.append(path.parent / ref[1])
     return found
 
 
@@ -50,9 +58,12 @@ def file_closure(paths: Iterable[Path]) -> list[Path]:
     exist is listed but not read.
     """
     seen: set[Path] = set()
-    todo = [Path(p).resolve() for p in paths]
+    todo = [Path(p) for p in paths]
     while todo:
-        path = todo.pop()
+        source = todo.pop()
+        # ngspice resolves a relative directive beside the path it opened, so
+        # keep a symlink's filename and directory while following its content.
+        path = source.parent.resolve() / source.name
         if path in seen:
             continue
         seen.add(path)
@@ -127,10 +138,9 @@ def input_file_hashes(cfg: Config) -> dict[str, str]:
     files += technology_files(cfg.magicrc)
     if cfg.reduce_algorithm != "none" and cfg.reduce_binary is not None:
         files.append(cfg.reduce_binary)
-    prebuilt = prebuilt_sources(cfg)
-    files += prebuilt
-    files += file_closure([*cfg.netlists, *(m.path for m in cfg.models), *prebuilt])
-    return {str(p): _sha256(p) for p in sorted({Path(f).resolve() for f in files})}
+    sources = file_closure([*cfg.netlists, *(m.path for m in cfg.models), *prebuilt_sources(cfg)])
+    inputs = {Path(file).resolve() for file in files} | set(sources)
+    return {str(p): _sha256(p) for p in sorted(inputs)}
 
 
 def _digest(value) -> str:

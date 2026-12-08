@@ -65,7 +65,7 @@ from longhaul.gui.widgets import (
     FloatSlider,
     LengthValidator,
     format_length,
-    locale_length_number,
+    read_length,
 )
 from longhaul.liberty import find_libraries
 from longhaul.model import (
@@ -76,7 +76,6 @@ from longhaul.model import (
     validate_route,
 )
 from longhaul.optimize import search
-from longhaul.optimize_spec import parse_number
 from longhaul.solve import SolveResult, solve
 from longhaul.sweep_plot import apply_style
 from longhaul.tech import Tech
@@ -349,7 +348,7 @@ class MainWindow(QMainWindow):
         self._section(primary, "Inputs")
         self.length_edit = QLineEdit(format_length(start.length_um))
         self.length_edit.setMaximumWidth(120)
-        self.length_edit.setValidator(LengthValidator(1e-9, 1e12))
+        self.length_edit.setValidator(LengthValidator(self.length_edit))
         length = QHBoxLayout()
         length.addWidget(self.length_edit)
         length.addWidget(QLabel("um"))
@@ -631,10 +630,9 @@ class MainWindow(QMainWindow):
 
     def route(self) -> RouteInputs:
         try:
-            length = parse_number(self.length_edit.text(), "length_um",
-                                  number=locale_length_number)
-        except PlanError as exc:
-            raise RouteError(str(exc)) from None
+            length = read_length(self.length_edit.text())
+        except ValueError as exc:
+            raise RouteError(f"length_um: {exc}") from None
         cuts = next(c for c, b in self.cut_buttons.items() if b.isChecked())
         family = next(f for f, b in self.family_buttons.items() if b.isChecked())
         return RouteInputs(
@@ -856,10 +854,19 @@ class MainWindow(QMainWindow):
         return f"{active.mode} running{detail}"
 
     def cancel_active_job(self) -> None:
-        # An explicit Cancel also drops a solve queued behind the active study.
-        if self.jobs.cancel(self.jobs.active_id):
-            self._pending = False
-            self._pending_manual = False
+        active = self.jobs.active
+        if active is None:
+            return
+        self._timer.stop()
+        self._pending = False
+        self._pending_manual = False
+        if self._solve_job is active:
+            # No study should resume a solve the user cancelled while its worker
+            # was still draining.
+            self._solve_job = None
+            if self._state == "running":
+                self._state = "cancelled"
+        self.jobs.cancel(active.id)
 
     def _on_jobs_changed(self) -> None:
         if self._building:

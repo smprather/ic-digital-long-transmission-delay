@@ -391,6 +391,26 @@ def test_seed_cap_counts_unique_candidate_identities(pdk, tmp_path):
     assert len({c for c in seeds}) == 2
 
 
+def test_seed_thins_the_factorial_before_constructing_routes(pdk, tmp_path, monkeypatch):
+    from longhaul import optimize
+
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"drive": "all", "layer": "all"}, seed_max=3)
+    base = p.base_route(tech.cfg, tech.catalog, tech.stack)
+    original_apply = optimize.apply
+    calls = []
+
+    def apply(*args, **kwargs):
+        calls.append(kwargs)
+        return original_apply(*args, **kwargs)
+
+    monkeypatch.setattr(optimize, "apply", apply)
+    seeds = seed_candidates(p, tech, base)
+    assert seeds[0].route == base
+    assert len(seeds) == len(set(seeds)) == p.seed_max
+    assert len(calls) == p.seed_max - 1
+
+
 def test_duplicate_values_do_not_hide_exhausted_domain(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     p = problem(free={"drive": [4, 4]})
@@ -401,6 +421,22 @@ def test_duplicate_values_do_not_hide_exhausted_domain(pdk, tmp_path):
     with Schedule(tech, jobs=1) as schedule:
         found = search(schedule, p, solve_fn=never)
     assert found.best is None and found.stopped == "infeasible"
+
+
+def test_a_reference_outside_the_filtered_grid_does_not_count_toward_exhaustion(
+        pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(locked={**problem().locked, "over_layer": "Metal2"}, free={"layer": "all"})
+    assert p.grid(tech, "layer").values == ("Metal1",)
+
+    def fail(*args, **kwargs):
+        raise SimulationFailed("test failure")
+
+    with Schedule(tech, jobs=1) as schedule:
+        found = search(schedule, p, solve_fn=fail)
+    assert [(r.route.layer, r.status) for r in found.rows] == [
+        ("Metal4", "skipped"), ("Metal1", "failed")]
+    assert found.stopped == "no_feasible"
 
 
 def test_expansion_can_continue_a_free_transition_limit_move(pdk, tmp_path):
@@ -557,6 +593,29 @@ def test_spent_budget_can_find_a_cached_alternative(pdk, tmp_path, monkeypatch):
     # Width 1 was the only launch, and it spent the whole budget.
     assert (found.rows[0].route.width_factor, found.rows[0].simulated) == (1.0, 1)
     assert found.stopped == "budget"
+
+
+def test_a_spent_budget_does_not_walk_the_entire_fallback_domain(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, max_stages=1)
+    calls = []
+
+    def runner(make_deck, workdir, cancel, retries=3):
+        deck, outcome = counting_runner(calls, threading.Lock())(
+            make_deck, workdir, cancel, retries)
+        for key in outcome.values:
+            if key.startswith("tr_"):
+                outcome.values[key] = 9e-10 * deck.derate
+        return deck, outcome
+
+    patch_runner(monkeypatch, tech, runner)
+    widths = tuple(1 + i / 10 for i in range(20))
+    p = problem(free={"width_factor": widths}, budget_sims=1, seed_max=2)
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p)
+    assert len(calls) == 2 and found.simulated == 1
+    assert [(r.route.width_factor, r.status) for r in found.rows] == [
+        (1.0, "cannot_meet"), (1.1, "budget"), (1.2, "budget")]
 
 
 # --- Task 8: the run's counts are the probes it admitted ----------------------

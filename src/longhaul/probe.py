@@ -1,6 +1,7 @@
 """One probe: both input edges simulated in parallel, cached by key."""
 
 import dataclasses
+import fcntl
 import json
 import math
 import os
@@ -215,7 +216,11 @@ class ProbeResult:
         def real(value, name: str, *, positive: bool = False):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"{name} is not a number")
-            if not math.isfinite(value):
+            try:
+                finite = math.isfinite(value)
+            except OverflowError:
+                finite = False
+            if not finite:
                 raise ValueError(f"{name} is not finite")
             if positive and value <= 0:
                 raise ValueError(f"{name} must be positive")
@@ -537,13 +542,22 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     record = {**result.to_json(), "route": dataclasses.asdict(route),
               "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
     _write_synced(staging / "result.json", json.dumps(record, indent=2, sort_keys=True))
-    if final.exists() and _read_cached(final, key=key, n_stages=n_stages,
-                                       end=resolved_end) is None:
-        # A published probe that cannot be read: set it aside so this one takes its place.
-        try:
+    # Serialize the final recheck, quarantine and publish across processes.
+    # The probes directory is stable and locking it needs no per-key lock files.
+    fd = os.open(probes, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if final.exists():
+            winner = _read_cached(final, key=key, n_stages=n_stages, end=resolved_end)
+            if winner is not None:
+                shutil.rmtree(staging)
+                # Keep the published measurements and account for the decks we ran.
+                return dataclasses.replace(winner, cached=False, seconds=result.seconds,
+                                           ngspice_runs=result.ngspice_runs)
             _move_to_failed(final, probes, f"{key}-unreadable")
-        except FileNotFoundError:
-            pass  # another process moved it first
-    if publish_atomic(staging, final):
+        published = publish_atomic(staging, final)
+    finally:
+        os.close(fd)
+    if published:
         append_jsonl(tech.cache_dir / "probes.jsonl", record)
     return result

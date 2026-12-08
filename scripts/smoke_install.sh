@@ -126,45 +126,50 @@ print("smoke: bare solve and optimizer produced JSON and Pareto CSV")
 PY
 
 uv pip install --python "$SCRATCH/venv/bin/python" "${longhaul_wheel}[gui,plots]" >/dev/null
-MPLCONFIGDIR="$SCRATCH/matplotlib" ./venv/bin/python - "$config" <<'PY'
-import sys
-from PyQt6.QtCore import QTimer
+export MPLCONFIGDIR="$SCRATCH/matplotlib"
+
+check_gui() {
+    "$@" ./venv/bin/python - <<'PY'
+import os
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import QApplication
+
 from longhaul.cli import main
-
-app = QApplication([])
-QTimer.singleShot(100, app.closeAllWindows)
-assert main(["gui", "--config", sys.argv[1]]) == 0
-print("smoke: the installed GUI starts with its extra (offscreen)")
-PY
-
-# The offscreen plugin never loads xcb, so it cannot catch a missing
-# libxcb-cursor. Where a virtual X server exists, prove the real Qt platform
-# plugin starts, shows a window and closes.
-if command -v xvfb-run >/dev/null; then
-    env -u QT_QPA_PLATFORM_PLUGIN_PATH QT_QPA_PLATFORM=xcb \
-        MPLCONFIGDIR="$SCRATCH/matplotlib" xvfb-run -a \
-        ./venv/bin/python - <<'PY'
-from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication
-
-from longhaul.cli import DEMO_CONFIG
 from longhaul.gui.main_window import MainWindow
-from longhaul.tech import load_tech
 
 app = QApplication([])
-assert app.platformName() == "xcb", app.platformName()
-# The packaged demo is self-contained; the solve is stubbed, so this check
-# needs no PDK and no simulator run.
-tech = load_tech(DEMO_CONFIG)
-window = MainWindow(tech, solve_fn=lambda *a, **k: None)
-window.show()
-QTest.qWait(300)
-assert window.isVisible(), "the main window did not show"
-window.close()
-QTest.qWait(100)
-print("smoke: Qt used the xcb platform and showed the main window")
+assert app.platformName() == os.environ["QT_QPA_PLATFORM"], app.platformName()
+app.styleHints().setColorScheme(Qt.ColorScheme.Light)
+completed = []
+
+def check_result():
+    for window in app.topLevelWidgets():
+        if isinstance(window, MainWindow) and window.isVisible() and window.last_result:
+            completed.append((window.last_result.status,
+                              window.palette().color(QPalette.ColorRole.Window).lightness()))
+            window.close()
+            poll.stop()
+            return
+
+poll = QTimer()
+poll.timeout.connect(check_result)
+poll.start(50)
+QTimer.singleShot(45_000, app.closeAllWindows)
+assert main(["demo", "--gui"]) == 0
+assert completed, "the packaged GUI did not finish its startup solve"
+status, lightness = completed[0]
+assert status == "met" and lightness < 80, (status, lightness)
+print(f"smoke: dark packaged GUI completed a real solve ({app.platformName()})")
 PY
+}
+
+check_gui env QT_QPA_PLATFORM=offscreen QT_STYLE_OVERRIDE=Windows
+
+# X11 also exercises the xcb plugin's native library dependencies.
+if command -v xvfb-run >/dev/null; then
+    check_gui env -u QT_QPA_PLATFORM_PLUGIN_PATH QT_QPA_PLATFORM=xcb xvfb-run -a
 else
     echo "smoke: xvfb-run not found; skipped the xcb window check"
 fi

@@ -11,6 +11,7 @@ from conftest import CONFIG
 from longhaul.config import load_config
 from longhaul.errors import ConfigError, SimulationFailed
 from longhaul.lpe import count_elements
+from longhaul.ngspice import run_tool
 from longhaul.reduce import (
     ReduceSettings,
     reduce_key,
@@ -186,7 +187,30 @@ def test_reduction_cache_rebuilds_when_an_include_changes(tmp_path):
     inner.write_text("* two\n")
     second = reduced_cell_netlist(cfg, tmp_path / "cache", src)
     assert second != first and second.is_file()
-    assert second.read_text() == src.read_text()
+    assert second.read_text() == f'.include "{inner}"\n* body\n'
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("directive", [".include child.inc", ".lib child.inc tt"])
+def test_relocated_reduction_resolves_the_original_relative_directives(tmp_path, directive):
+    cfg = load_config(CONFIG)
+    sources = tmp_path / "source netlists"
+    sources.mkdir()
+    src = sources / "cell.spice"
+    src.write_text(f"{directive}\n.subckt cell A B\nX1 A B child\n.ends cell\n")
+    child = ".subckt child A B\nR1 A B 20k\n.ends child\n"
+    if directive.startswith(".lib"):
+        child = ".lib tt\n" + child + ".endl tt\n"
+    (sources / "child.inc").write_text(child)
+    reduced = reduced_cell_netlist(cfg, tmp_path / "cache", src)
+    deck = tmp_path / "test.sp"
+    deck.write_text(f'* Include test\n.include "{reduced}"\nV1 in 0 1\n'
+                    "R0 in out 10k\nX1 out 0 cell\n.control\nop\nprint v(out)\n.endc\n.end\n")
+
+    out = run_tool(["ngspice", "-b", deck.name], cwd=tmp_path, timeout_s=15)
+
+    assert out.code == 0, out.stderr
+    assert "v(out) = 6.666667e-01" in out.stdout
 
 
 def test_ticer_keeps_the_cell_working(tmp_path):
