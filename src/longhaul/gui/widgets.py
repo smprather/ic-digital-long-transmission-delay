@@ -5,7 +5,7 @@ import math
 from collections.abc import Sequence
 
 from PyQt6.QtCore import QLocale, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QFontMetrics, QPainter, QPalette, QPen
+from PyQt6.QtGui import QFontMetrics, QPainter, QPalette, QPen, QValidator
 from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QLineEdit, QSizePolicy, QSlider, QStyle, QStyleOptionSlider,
     QVBoxLayout, QWidget,
@@ -43,6 +43,73 @@ def locale_number(text: str) -> float:
     if not ok:
         raise ValueError(f"{text!r} is not a number")
     return value
+
+
+def locale_length_number(text: str) -> float:
+    """One length from text: the active decimal separator, never grouping.
+
+    A single-value length field has one spelling, so the locale's grouping
+    separator is refused rather than guessed at. `1.234` under `de_DE` is
+    grouped text, not a decimal, and both the field validator and the route
+    parser reject it; a programmatic value is displayed with the active decimal
+    separator, so it round-trips exactly."""
+    text = text.strip()
+    if not text:
+        raise ValueError("a number is required")
+    locale = QLocale()
+    separator, grouping = locale.decimalPoint(), locale.groupSeparator()
+    if any(ch.isspace() for ch in text):
+        raise ValueError(f"{text!r} must not contain grouping spaces")
+    if grouping and grouping != separator and grouping in text:
+        raise ValueError(f"{text!r} must not contain grouping separators")
+    if separator == ",":
+        if "." in text:
+            raise ValueError(f"{text!r} must use the decimal comma, not a dot")
+        text = text.replace(",", ".")
+    elif separator == ".":
+        if "," in text:
+            raise ValueError(f"{text!r} must not contain grouping separators")
+    else:
+        if "." in text or "," in text:
+            raise ValueError(f"{text!r} must not contain grouping separators")
+        text = text.replace(separator, ".")
+    try:
+        value = float(text)
+    except ValueError:
+        raise ValueError(f"{text!r} is not a number") from None
+    if not math.isfinite(value):
+        raise ValueError(f"{text!r} is not a finite number")
+    return value
+
+
+def format_length(value: float) -> str:
+    """`value` with the active decimal separator and no grouping."""
+    text = repr(float(value))
+    separator = QLocale().decimalPoint()
+    return text.replace(".", separator) if separator != "." else text
+
+
+class LengthValidator(QValidator):
+    """A length field: digits with the active decimal separator, no grouping."""
+
+    def __init__(self, low: float, high: float, parent=None) -> None:
+        super().__init__(parent)
+        self.low, self.high = low, high
+
+    def validate(self, text: str, pos: int):
+        text = text.strip()
+        if not text or text in ("-", "+"):
+            return QValidator.State.Intermediate, text, pos
+        try:
+            value = locale_length_number(text)
+        except ValueError:
+            separator = QLocale().decimalPoint()
+            if text.endswith(separator) and text[:-1].replace(separator, "").isdigit():
+                return QValidator.State.Intermediate, text, pos
+            return QValidator.State.Invalid, text, pos
+        state = (QValidator.State.Acceptable if self.low <= value <= self.high
+                 else QValidator.State.Intermediate)
+        return state, text, pos
 
 
 def label_stride(n_steps: int, px_per_step: float, label_px: float) -> int:
@@ -488,20 +555,29 @@ class FloatSlider(_Row, QWidget):
 
     def _on_max_edited(self) -> None:
         try:
-            new_max = float(self._max_box.text())
+            new_max = locale_number(self._max_box.text())
         except ValueError:
             new_max = math.nan
         if math.isfinite(new_max):
-            high = self._index(new_max)
-            if 0 < high - self._lo <= MAX_STEPS:
-                self.setBounds(self.minimum(), self._at(high))
-                self._max_box.setToolTip("")
-                return
-            if high <= self._lo:
+            # Bound the text before turning it into a slider index: a finite
+            # 1e308 divided by a 0.05 step is an infinite float, and converting
+            # that to an int aborts the Qt slot.
+            if new_max <= self.minimum():
                 # A range that snaps to one value is not a range: say so.
                 self._max_box.setToolTip("range must span at least one step")
-            else:
+            elif new_max > self._at(self._lo + MAX_STEPS):
                 self._max_box.setToolTip(f"range must span at most {MAX_STEPS} steps")
+            else:
+                high = self._index(new_max)
+                if 0 < high - self._lo <= MAX_STEPS:
+                    self.setBounds(self.minimum(), self._at(high))
+                    self._max_box.setToolTip("")
+                    return
+                if high <= self._lo:
+                    self._max_box.setToolTip("range must span at least one step")
+                else:
+                    self._max_box.setToolTip(
+                        f"range must span at most {MAX_STEPS} steps")
         self._max_box.setText(f"{self.maximum():.{self._d}f}")
 
 

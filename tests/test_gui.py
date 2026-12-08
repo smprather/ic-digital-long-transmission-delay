@@ -179,6 +179,16 @@ def test_slider_readout_accepts_an_exact_typed_value(qtbot):
     assert slider.value() == 0.47
 
 
+def test_an_absurd_max_cannot_overflow_the_grid_index(qtbot):
+    s = FloatSlider("Max tran", "ns", Range(0.5, 0.05, 2.5, 0.05))
+    qtbot.addWidget(s)
+    box = s.findChild(QLineEdit, "max")
+    s.setValue(0.55)
+    _enter(box, "1e308")
+    assert (s.minimum(), s.maximum(), s.value()) == (0.05, 2.5, 0.55)
+    assert box.text() == "2.50"
+
+
 def test_max_box_snaps_reverts_and_clamps(qtbot):
     s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
     qtbot.addWidget(s)
@@ -405,8 +415,11 @@ def test_bad_length_starts_no_solve(qtbot, gui_tech):
     assert len(calls) == n
 
 
-def test_the_length_field_parses_a_german_locale_decimal_comma(qtbot, gui_tech):
+def test_german_length_validator_and_route_agree(qtbot, gui_tech):
     from PyQt6.QtCore import QLocale
+    from PyQt6.QtGui import QValidator
+
+    from longhaul.errors import RouteError
 
     original = QLocale()
     QLocale.setDefault(QLocale(QLocale.Language.German, QLocale.Country.Germany))
@@ -414,10 +427,21 @@ def test_the_length_field_parses_a_german_locale_decimal_comma(qtbot, gui_tech):
         w = window(qtbot, gui_tech)
         w.length_edit.setText("3000,5")
         assert w.route().length_um == 3000.5
-        # A value delivered programmatically keeps every digit in any locale.
+        assert w.length_edit.validator().validate("3000,5", 0)[0] == (
+            QValidator.State.Acceptable)
+        # A value delivered programmatically keeps every digit and shows the
+        # active decimal separator.
         w.show_route(dataclasses.replace(w.route(), length_um=3000.1234),
                      w.max_tran_ns())
+        assert w.length_edit.text() == "3000,1234"
         assert w.route().length_um == 3000.1234
+        # German grouping is neither a valid field nor a number to submit.
+        for grouped in ("1.234", "1.234,5"):
+            w.length_edit.setText(grouped)
+            assert w.length_edit.validator().validate(grouped, 0)[0] == (
+                QValidator.State.Invalid)
+            with pytest.raises(RouteError, match="length_um"):
+                w.route()
     finally:
         QLocale.setDefault(original)
 

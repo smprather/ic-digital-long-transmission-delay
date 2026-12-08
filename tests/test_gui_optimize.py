@@ -634,6 +634,48 @@ def test_explicit_top_over_lock_round_trips_through_the_gui(win, tmp_path):
     assert load_problem(saved).locked["over_layer"] == "top"
 
 
+def test_invalid_optimizer_length_blocks_run_and_save(qtbot, pdk, tmp_path, monkeypatch):
+    from longhaul.gui import optimize_tab as optimize_tab_module
+    from longhaul.optimize_spec import load_problem
+
+    starts = []
+
+    def counting_search(schedule, problem, *, cancel=None, progress=None,
+                        solve_fn=None, on_wave=None, on_row=None, refs=None):
+        starts.append(problem)
+        return fake_search(schedule, problem, cancel=cancel, progress=progress,
+                           solve_fn=solve_fn, on_wave=on_wave, on_row=on_row, refs=refs)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=counting_search)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+    tab = w.optimize_tab
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    tab.length_edit.setText("oops")
+    tab.length_edit.editingFinished.emit()
+    assert "length_um" in tab.status_label.text()
+
+    tab.run_button.click()
+    assert starts == [] and "length_um" in tab.status_label.text()
+
+    target = tmp_path / "saved.toml"
+    monkeypatch.setattr(optimize_tab_module.QFileDialog, "getSaveFileName",
+                        lambda *a, **k: (str(target), "Optimizer files (*.toml)"))
+    tab.save_button.click()
+    assert not target.exists() and "length_um" in tab.status_label.text()
+
+    # A valid edit is committed by Run, and the same exact value is saved.
+    tab.length_edit.setText("3001.25")
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: len(starts) == 1, timeout=5000)
+    assert starts[0].locked["length_um"] == 3001.25
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    tab.save_button.click()
+    assert target.exists()
+    assert load_problem(target).locked["length_um"] == 3001.25
+
+
 def test_loaded_energy_cap_and_tolerance_round_trip_exactly(win):
     from longhaul.optimize_spec import load_problem
 

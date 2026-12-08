@@ -41,7 +41,12 @@ from longhaul.errors import (
 )
 from longhaul.gui.jobs import OPTIMIZE, Job
 from longhaul.gui.theme import ACCENT_HOVER, BORDER, CONTROL, PLOT_STYLE
-from longhaul.gui.widgets import locale_number
+from longhaul.gui.widgets import (
+    LengthValidator,
+    format_length,
+    locale_length_number,
+    locale_number,
+)
 from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
     CandidateRow,
@@ -513,6 +518,8 @@ class OptimizeTab(QWidget):
         # the candidate layer (FOX/none at the stack's ends); a concrete layer
         # bounds the layer grid.
         self.length_edit = self._entry(5000.0)
+        self.length_edit.setText(format_length(5000.0))
+        self.length_edit.setValidator(LengthValidator(1e-9, 1e12))
         self.plane_combo = QComboBox()
         self.plane_combo.addItems(("FOX", "one_below", *tech.stack.names()))
         self.over_combo = QComboBox()
@@ -757,14 +764,19 @@ class OptimizeTab(QWidget):
         self._fixed[name] = value
         self._show_base()
 
-    def _on_length_edited(self) -> None:
+    def _commit_length(self) -> bool:
+        """Commit the length editor text, or show its field error and refuse."""
         try:
             value = parse_number(self.length_edit.text(), "length_um",
-                                 number=locale_number)
+                                 number=locale_length_number)
         except PlanError as exc:
             self.status_label.setText(str(exc))
-            return
+            return False
         self._set_fixed("length_um", value)
+        return True
+
+    def _on_length_edited(self) -> None:
+        self._commit_length()
 
     def _sync_fixed_editors(self) -> None:
         """Show the stored fixed geometry; writing it must not look like an edit."""
@@ -772,7 +784,7 @@ class OptimizeTab(QWidget):
         widgets = (self.length_edit, self.plane_combo, self.over_combo)
         for widget in widgets:
             widget.blockSignals(True)
-        self.length_edit.setText(format_value(fixed["length_um"]))
+        self.length_edit.setText(format_length(fixed["length_um"]))
         self.plane_combo.setCurrentText(
             "FOX" if fixed["ground_plane"] == "fox" else fixed["ground_plane"])
         self.over_combo.setCurrentText(fixed["over_layer"])
@@ -943,6 +955,8 @@ class OptimizeTab(QWidget):
 
     def run(self) -> None:
         if self.running:
+            return
+        if not self._commit_length():
             return
         try:
             problem = self.problem()
@@ -1540,7 +1554,7 @@ class OptimizeTab(QWidget):
     def _save_dialog(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Save problem", "optimize.toml",
                                               "Optimizer files (*.toml)")
-        if not path:
+        if not path or not self._commit_length():
             return
         try:
             Path(path).write_text(dump_problem(self.problem()))

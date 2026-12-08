@@ -21,7 +21,6 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QCloseEvent,
-    QDoubleValidator,
     QFont,
     QGuiApplication,
     QPalette,
@@ -64,7 +63,9 @@ from longhaul.gui.widgets import (
     GRID_COLUMNS,
     ChoiceSlider,
     FloatSlider,
-    locale_number,
+    LengthValidator,
+    format_length,
+    locale_length_number,
 )
 from longhaul.liberty import find_libraries
 from longhaul.model import (
@@ -75,7 +76,7 @@ from longhaul.model import (
     validate_route,
 )
 from longhaul.optimize import search
-from longhaul.optimize_spec import format_value, parse_number
+from longhaul.optimize_spec import parse_number
 from longhaul.solve import SolveResult, solve
 from longhaul.sweep_plot import apply_style
 from longhaul.tech import Tech
@@ -346,11 +347,9 @@ class MainWindow(QMainWindow):
 
         # The primary inputs lead: Length, Cell, Drive, Layer, Transition limit.
         self._section(primary, "Inputs")
-        self.length_edit = QLineEdit(f"{start.length_um:g}")
+        self.length_edit = QLineEdit(format_length(start.length_um))
         self.length_edit.setMaximumWidth(120)
-        validator = QDoubleValidator(1e-9, 1e12, 12)
-        validator.setNotation(QDoubleValidator.Notation.StandardNotation)
-        self.length_edit.setValidator(validator)
+        self.length_edit.setValidator(LengthValidator(1e-9, 1e12))
         length = QHBoxLayout()
         length.addWidget(self.length_edit)
         length.addWidget(QLabel("um"))
@@ -633,7 +632,7 @@ class MainWindow(QMainWindow):
     def route(self) -> RouteInputs:
         try:
             length = parse_number(self.length_edit.text(), "length_um",
-                                  number=locale_number)
+                                  number=locale_length_number)
         except PlanError as exc:
             raise RouteError(str(exc)) from None
         cuts = next(c for c, b in self.cut_buttons.items() if b.isChecked())
@@ -678,7 +677,7 @@ class MainWindow(QMainWindow):
             self.family_buttons[route.family].setChecked(True)
             self._refresh_drives(route.drive)
             self.drive_slider.setValue(str(route.drive))
-            self.length_edit.setText(format_value(route.length_um))
+            self.length_edit.setText(format_length(route.length_um))
             self.layer_slider.setValue(route.layer)
             self._refresh_layer_choices(route.ground_plane, route.over_layer)
             self.plane_combo.setCurrentText(route.ground_plane)
