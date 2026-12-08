@@ -12,7 +12,7 @@ from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.execution import ProbeJob
 from longhaul.lsf import JobSpec, LsfExecutor, LsfScheduler
-from longhaul.ngspice import CancelToken, ToolOutput
+from longhaul.ngspice import CancelToken, RunOutput, ToolOutput
 
 
 def spec(**changes) -> JobSpec:
@@ -329,3 +329,124 @@ def test_a_mismatched_response_is_rejected_and_nothing_is_copied(tmp_path, chang
     with pytest.raises(SimulationFailed, match=message):
         executor(tmp_path, sched).run_probe(probe_job(), work)
     assert not list(work.glob("*.sp"))
+
+
+# --- end to end: the real request, worker and response, no LSF -----------------
+
+
+def _values(deck: Deck) -> dict:
+    base = 1e-9 if deck.edge == "rise" else 2e-9
+    values = {"delay": base}
+    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
+        values[name] = 1e-10 * k
+    for k, name in enumerate((n for n in deck.names if n.startswith("tr_")), start=1):
+        values[name] = base * k * deck.derate
+    values["t_settle"] = 4e-10 if deck.edge == "rise" else 4.2e-10
+    values["q_route"] = 2e-13 if deck.edge == "rise" else 1.8e-13
+    values["i_init"] = 1e-6 if deck.edge == "rise" else 3e-6
+    return values
+
+
+def fake_run(deck, workdir, cancel):
+    (workdir / f"{deck.edge}.sp").write_text(deck.text)
+    (workdir / f"{deck.edge}.log").write_text("ok")
+    (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+    return RunOutput(_values(deck), "ok", 0.1, runs=1)
+
+
+class LocalFakeScheduler(FakeScheduler):
+    """Runs the real farm worker for each submitted job, in a thread."""
+
+    def __init__(self, run_deck_fn):
+        super().__init__()
+        self.run_deck_fn = run_deck_fn
+        self.requests = []
+
+    def submit(self, spec):
+        from longhaul.farm_worker import run_request
+
+        job_dir = Path(spec.cwd)
+        self.requests.append(job_dir)
+        job_id = super().submit(spec)
+
+        def work():
+            run_request(job_dir / "request.json", job_dir / "response.json",
+                        run_deck_fn=self.run_deck_fn)
+
+        threading.Thread(target=work, daemon=True).start()
+        return job_id
+
+
+def test_farm_and_local_execution_publish_the_same_probe(pdk, tmp_path, monkeypatch):
+    import dataclasses
+
+    from helpers import fake_tech, patch_runner, route
+
+    from longhaul.probe import simulate
+
+    r = route(pdk, length_um=2000.0)
+    local_tech = fake_tech(pdk, tmp_path / "local")
+
+    def local_runner(make_deck, workdir, cancel, retries=6):
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+        return deck, RunOutput(_values(deck), "ok", 0.1, runs=1)
+
+    patch_runner(monkeypatch, local_tech, local_runner)
+    local = simulate(local_tech, r, 2)
+
+    farm_tech = fake_tech(pdk, tmp_path / "farm")
+    sched = LocalFakeScheduler(fake_run)
+    farm_executor = LsfExecutor(settings(tmp_path), ngspice_id="ngspice-test",
+                                backend_identity="ngspice:test", scheduler=sched)
+    farm = simulate(farm_tech, r, 2, executor=farm_executor)
+
+    assert farm.key == local.key  # scheduler metadata is not in the key
+    assert not local.cached and not farm.cached
+    assert dataclasses.replace(local, run_dir=farm.run_dir, seconds=0.0) == \
+        dataclasses.replace(farm, seconds=0.0)
+    assert (farm_tech.cache_dir / "probes" / farm.key / "result.json").is_file()
+
+
+def test_concurrent_duplicate_probes_submit_one_farm_job(pdk, tmp_path):
+    from helpers import fake_tech, route
+
+    from longhaul.probe import ProbeLedger, simulate
+
+    tech = fake_tech(pdk, tmp_path)
+    sched = LocalFakeScheduler(fake_run)
+    farm_executor = LsfExecutor(settings(tmp_path), ngspice_id="ngspice-test",
+                                backend_identity="ngspice:test", scheduler=sched)
+    ledger = ProbeLedger()
+    r = route(pdk, length_um=2000.0)
+    barrier = threading.Barrier(2, timeout=10)
+
+    def one():
+        barrier.wait()
+        simulate(tech, r, 2, ledger=ledger, executor=farm_executor)
+
+    threads = [threading.Thread(target=one) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+        assert not thread.is_alive()
+    assert len(sched.requests) == 1
+    assert ledger.launched == 1 and ledger.shared == 1
+
+
+def test_a_failed_farm_probe_is_charged_once(pdk, tmp_path):
+    from helpers import fake_tech, route
+
+    from longhaul.probe import ProbeLedger, simulate
+
+    tech = fake_tech(pdk, tmp_path)
+    sched = FakeScheduler(["failed"])
+    farm_executor = LsfExecutor(settings(tmp_path), ngspice_id="ngspice-test",
+                                backend_identity="ngspice:test", scheduler=sched)
+    ledger = ProbeLedger(cap=1)
+    with pytest.raises(SimulationFailed):
+        simulate(tech, route(pdk), 1, ledger=ledger, executor=farm_executor)
+    assert ledger.launched == 1 and ledger.failed == 1 and ledger.exhausted
