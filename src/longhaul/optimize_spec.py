@@ -12,22 +12,23 @@ from longhaul.errors import PlanError, RouteError
 from longhaul.model import RouteInputs, default_route, validate_route
 
 # The fields a search may *move*. The rest are anchored: they can be set in [lock]
-# but not freed, because their effect on delay is monotone or they are geometry the
-# route length already fixes:
+# but not freed, because every weighted criterion is monotone in them (or they are
+# the problem statement), so the optimum is always at a bound:
 #   length_um        the route is the question, not a knob
-#   via_cuts         fewer cuts is always more resistance, so one more is always better
-#   supply_pin_ohms  more pin resistance is always more delay
-#   cap_multiplier   more capacitance is always more delay and more energy
-#   end_load         the endpoint is part of the problem statement
-#   ground_plane     process geometry, not a design choice: it is chosen once for the
-#   over_layer       stack, and may be relative to a live layer (see resolve_rules)
-FIXED_FIELDS = ("length_um", "via_cuts", "supply_pin_ohms", "cap_multiplier", "end_load",
-                "ground_plane", "over_layer")
+#   spacing_factor   more spacing lowers coupling, delay, energy and spread
+#   via_cuts         more cuts is less resistance, so always better
+#   supply_pin_ohms  more pin resistance is always more delay and energy
+#   cap_multiplier   more capacitance is always more delay, energy and spread
+#   end_load         the endpoint is part of the problem statement; a load is worse
+#   ground_plane     a farther plane only lowers total capacitance (measured)
+#   over_layer       a farther over layer only lowers total capacitance (measured)
+FIXED_FIELDS = ("length_um", "spacing_factor", "via_cuts", "supply_pin_ohms",
+                "cap_multiplier", "end_load", "ground_plane", "over_layer")
 KNOBS = tuple(f.name for f in fields(RouteInputs) if f.name not in FIXED_FIELDS) \
     + ("max_tran_ns",)
 # Every field a [lock] may name: the searched knobs plus the anchored geometry.
 LOCKABLE = KNOBS + FIXED_FIELDS
-NUMERIC = ("width_factor", "spacing_factor")
+NUMERIC = ("width_factor",)
 CATEGORICAL = ("vth", "family", "drive", "layer")
 METRICS = ("delay", "window", "energy", "area")
 _CAP_KEYS = ("max_energy_j", "max_area_um2")
@@ -663,6 +664,10 @@ def load_problem(path: Path) -> Problem:
     locked = {k: _typed(k, v, f"lock.{k}") for k, v in lock.items()}
 
     free = _table(doc, "free")
+    if "spacing_factor" in free:
+        raise PlanError(
+            "free.spacing_factor: spacing is always locked; more spacing lowers "
+            "delay, energy and spread")
     _only(free, KNOBS, "free")
     both = sorted(set(lock) & set(free))
     if both:

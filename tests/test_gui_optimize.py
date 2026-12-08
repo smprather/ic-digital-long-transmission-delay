@@ -73,11 +73,12 @@ def test_opening_the_optimize_tab_locks_the_main_controls(win):
     win.length_edit.setText("3000")
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
-    # The anchored knobs have no editor at all, so they cannot be freed.
+    # The anchored knobs have no Locked/Search row; spacing is always locked.
     assert "length_um" not in tab.knobs and "via_cuts" not in tab.knobs
     assert "ground_plane" not in tab.knobs and "end_load" not in tab.knobs
+    assert "spacing_factor" not in tab.knobs
     # The searched knobs are all present, each with a Locked/Search field.
-    for knob in ("layer", "drive", "width_factor", "spacing_factor", "max_tran_ns"):
+    for knob in ("layer", "drive", "width_factor", "max_tran_ns"):
         assert [tab.knobs[knob].mode.itemText(i)
                 for i in range(tab.knobs[knob].mode.count())] == ["Locked", "Search"]
 
@@ -1620,3 +1621,26 @@ def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
     assert "Late delay 1020 ps" in text
     assert _delay_per_um(view) == pytest.approx(1.0e-9 / 2000.0 * 1e12)
 
+
+
+def test_every_fixed_parameter_is_editable_in_one_place(win):
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    assert not tab.fixed_box.isChecked()
+    tab.fixed_box.setChecked(True)
+    assert tab.fixed_content.isVisibleTo(tab)
+    tab.spacing_slider.setValue(2.0)
+    tab.via_slider.setValue("2")
+    tab.supply_slider.setValue(10.0)
+    tab.cap_slider.setValue(1.5)
+    tab.end_load_check.setChecked(True)
+    problem = tab.problem()
+    assert problem.locked["spacing_factor"] == 2.0
+    assert problem.locked["via_cuts"] == 2
+    assert problem.locked["supply_pin_ohms"] == 10.0
+    assert problem.locked["cap_multiplier"] == 1.5
+    assert problem.locked["end_load"] is True
+    # Import remains the explicit way to replace the whole snapshot.
+    tab.spacing_slider.setValue(1.0)
+    tab.copy_from_main()
+    assert tab.problem().locked["spacing_factor"] == win.route().spacing_factor

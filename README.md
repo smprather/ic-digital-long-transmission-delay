@@ -817,11 +817,16 @@ The GUI's third tab does the same search:
 - The base geometry is shown above the settings, with **Import Solve tab parameters** to
   replace the snapshot explicitly. The settings scroll; **Run**, **Cancel**,
   progress and the activity line stay pinned.
+- **Fixed parameters** is a collapsible group with every anchored field:
+  length, spacing, ground plane, over layer, via cuts, supply-pin resistance,
+  cap multiplier and end load. They are editable but never searched; Import
+  replaces the whole snapshot, and the line above the settings confirms it.
 - **Goal** opens on **Minimize delay**. **Weighted objective** reveals the late
   delay, arrival window, energy and area weights; the optional energy and area
   caps sit beside them.
-- Each knob has a typed **Locked / Search** field, including the transition
-  limit. A numeric search knob has an explicit **Range** (`min`, `max`, `step`)
+- Each non-monotonic knob has a typed **Locked / Search** field, including the
+  transition limit; spacing is always locked because more spacing only helps.
+  A numeric search knob has an explicit **Range** (`min`, `max`, `step`)
   or **List** editor; categorical knobs take a comma list or `all`. Search
   tuning (candidates in flight, improvement threshold, restarts) is behind its
   own collapsible control, next to the search name and new-probe budget.

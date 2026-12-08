@@ -489,3 +489,9 @@ def test_the_window_weight_round_trips(pdk, tmp_path):
     assert problem.weights == {"delay": 1.0, "window": 0.5, "energy": 0.0, "area": 0.0}
     again = load_problem(write(tmp_path, dump_problem(problem), "window-again.toml"))
     assert again.weights == problem.weights
+
+
+def test_spacing_is_always_locked(tmp_path):
+    text = BASE.replace("[free]\n", "[free]\nspacing_factor = [1, 2]\n")
+    with pytest.raises(PlanError, match="spacing is always locked"):
+        load_problem(write(tmp_path, text))

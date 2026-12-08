@@ -15,6 +15,7 @@ from matplotlib.patches import Rectangle
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -45,6 +46,8 @@ from longhaul.gui.theme import ACCENT_HOVER, BORDER, CONTROL, PLOT_STYLE
 from longhaul.gui.widgets import (
     GROUND_PLANE_HELP,
     LAYER_ABOVE_HELP,
+    ChoiceSlider,
+    FloatSlider,
     LengthValidator,
     format_length,
     locale_number,
@@ -100,8 +103,7 @@ MEASUREMENT_COLUMNS = ("Stages", "Base delay (ps)", "Late delay (ps)",
                        "Window (ps)", "Sigma early (ps)", "Sigma late (ps)",
                        "Delay / length (ps/um)", "Energy (pJ)", "Area (um2)", "Objective")
 KNOB_LABELS = {"vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Layer",
-               "width_factor": "Width factor", "spacing_factor": "Spacing factor",
-               "max_tran_ns": "Max transition (ns)"}
+               "width_factor": "Width factor", "max_tran_ns": "Max transition (ns)"}
 
 
 def _delay_per_um(view: ScoredCandidate) -> float | None:
@@ -136,8 +138,6 @@ def _column_specs(problem: Problem | None) -> list[_Column]:
     summary. Stages counts route stages, not a restorer."""
     specs: list[_Column] = []
     for knob in (problem.free_knobs if problem is not None else ()):
-        if knob == "spacing_factor":
-            continue
         if knob == "vth":
             specs.append(_Column("Vth", lambda v: v.route.vth))
         elif knob == "family":
@@ -555,8 +555,19 @@ class OptimizeTab(QWidget):
         self.over_combo = QComboBox()
         self.over_combo.addItems(("none", "one_above", "top", *tech.stack.names()))
         self.over_combo.setToolTip(LAYER_ABOVE_HELP)
-        fixed_box = QGroupBox("Fixed geometry (set once, never searched)")
+        self.spacing_slider = FloatSlider("Spacing", "x min", tech.cfg.spacing_factor)
+        self.via_slider = ChoiceSlider(
+            "Via cuts", [str(cut) for cut in tech.cfg.via_cut_choices])
+        self.supply_slider = FloatSlider("Supply R", "ohm", tech.cfg.supply_pin_ohms)
+        self.cap_slider = FloatSlider("Cap multiplier", "x", tech.cfg.cap_multiplier)
+        self.end_load_check = QCheckBox("End load")
+        fixed_box = QGroupBox("Fixed parameters (set once, never searched)")
+        fixed_box.setCheckable(True)
+        fixed_box.setChecked(False)
         fixed_layout = QVBoxLayout(fixed_box)
+        fixed_content = QWidget()
+        content_layout = QVBoxLayout(fixed_content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
         for label, widget in (("Length (um)", self.length_edit),
                               ("Ground plane", self.plane_combo),
                               ("Layer above", self.over_combo)):
@@ -565,12 +576,32 @@ class OptimizeTab(QWidget):
             name.setBuddy(widget)
             row.addWidget(name)
             row.addWidget(widget, 1)
-            fixed_layout.addLayout(row)
+            content_layout.addLayout(row)
+        content_layout.addWidget(self.spacing_slider)
+        content_layout.addWidget(self.via_slider)
+        content_layout.addWidget(self.supply_slider)
+        content_layout.addWidget(self.cap_slider)
+        content_layout.addWidget(self.end_load_check)
+        fixed_layout.addWidget(fixed_content)
+        fixed_content.setVisible(False)
+        fixed_box.toggled.connect(fixed_content.setVisible)
+        self.fixed_box = fixed_box
+        self.fixed_content = fixed_content
         self.length_edit.editingFinished.connect(self._on_length_edited)
         self.plane_combo.currentTextChanged.connect(
             lambda text: self._set_fixed("ground_plane", text))
         self.over_combo.currentTextChanged.connect(
             lambda text: self._set_fixed("over_layer", text))
+        self.spacing_slider.valueChanged.connect(
+            lambda value: self._set_fixed("spacing_factor", value))
+        self.via_slider.changed.connect(
+            lambda text: self._set_fixed("via_cuts", int(text)))
+        self.supply_slider.valueChanged.connect(
+            lambda value: self._set_fixed("supply_pin_ohms", value))
+        self.cap_slider.valueChanged.connect(
+            lambda value: self._set_fixed("cap_multiplier", value))
+        self.end_load_check.toggled.connect(
+            lambda checked: self._set_fixed("end_load", bool(checked)))
 
         # -- search ----------------------------------------------------------------
         self.name_edit = QLineEdit("optimize")
@@ -814,19 +845,27 @@ class OptimizeTab(QWidget):
     def _sync_fixed_editors(self) -> None:
         """Show the stored fixed geometry; writing it must not look like an edit."""
         fixed = self._fixed_fields()
-        widgets = (self.length_edit, self.plane_combo, self.over_combo)
+        widgets = (self.length_edit, self.plane_combo, self.over_combo,
+                   self.spacing_slider, self.via_slider, self.supply_slider,
+                   self.cap_slider, self.end_load_check)
         for widget in widgets:
             widget.blockSignals(True)
         self.length_edit.setText(format_length(fixed["length_um"]))
         self.plane_combo.setCurrentText(
             "FOX" if fixed["ground_plane"] == "fox" else fixed["ground_plane"])
         self.over_combo.setCurrentText(fixed["over_layer"])
+        self.spacing_slider.setValue(fixed["spacing_factor"], preserve_exact=True)
+        self.via_slider.setValue(str(fixed["via_cuts"]))
+        self.supply_slider.setValue(fixed["supply_pin_ohms"], preserve_exact=True)
+        self.cap_slider.setValue(fixed["cap_multiplier"], preserve_exact=True)
+        self.end_load_check.setChecked(fixed["end_load"])
         for widget in widgets:
             widget.blockSignals(False)
 
     def _show_base(self) -> None:
         fixed = self._fixed_fields()
         parts = [f"length {format_value(fixed['length_um'])} um",
+                 f"spacing x{format_value(fixed['spacing_factor'])}",
                  f"plane {fixed['ground_plane']}", f"over {fixed['over_layer']}",
                  f"{fixed['via_cuts']} cut(s)",
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
