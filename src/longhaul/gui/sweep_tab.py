@@ -915,6 +915,10 @@ class SweepTab(QWidget):
         values["max_tran_ns"] = self.main.max_tran_ns()
         self.set_fixed(values)
         self._refresh_params_table()
+        # An import is a draft edit: start the next revision, stop any preview
+        # still reading the old draft, and leave the shown run and its export
+        # bound to the snapshot they were recorded with.
+        self._mark_changed()
 
     # -- metrics ------------------------------------------------------------------
 

@@ -906,6 +906,56 @@ def test_a_preview_for_an_older_revision_is_discarded(win, qtbot):
     assert tab.preview_label.text() == shown
 
 
+def test_importing_solve_invalidates_sweep_preview_and_revision(win, qtbot, tmp_path,
+                                                                monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.set_fixed({"layer": "Metal3", "ground_plane": "Metal2"})
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    good = tab.last_run
+    assert good is not None and all(r.route.layer == "Metal3" for r in good.plan.routes)
+
+    entered, release = threading.Event(), threading.Event()
+
+    def preview(tech, plan, cancel=None):
+        if not entered.is_set():
+            entered.set()
+            release.wait(5)
+        return replace(pending_preview(plan), seconds=91, known=True)
+
+    monkeypatch.setattr(sweep_tab_module, "preview", preview)
+    tab.plan_button.click()
+    qtbot.waitUntil(entered.is_set, timeout=5000)
+    old_worker, old_revision = tab._preview_worker, tab.revision
+    assert old_worker is not None
+
+    # Import Solve's Metal2 route while the Metal3 preview is still running.
+    win.layer_slider.setValue("Metal2")
+    tab.copy_from_main()
+    assert tab.revision != old_revision
+    assert old_worker.token.cancelled
+    assert tab.last_run is good
+    assert not tab.run_is_current and "Draft" in tab.draft_label.text()
+    shown_preview = tab.preview_label.text()
+
+    release.set()
+    qtbot.waitUntil(lambda: not old_worker.isRunning(), timeout=5000)
+    qtbot.wait(100)
+    # The old preview can never be accepted as the current draft's answer.
+    assert tab.preview_label.text() == shown_preview
+
+    tab.plan_button.click()
+    qtbot.waitUntil(lambda: not tab.preview_busy, timeout=5000)
+    assert tab.plan is not None and tab.plan.routes[0].route.layer == "Metal2"
+    assert "Metal2" in tab.geometry_label.text()
+
+    # The retained run's export still describes the Metal3 snapshot it ran.
+    tab.export_to(tmp_path / "export")
+    assert load_sweep(tmp_path / "export" / "sweep.toml").fixed["layer"] == "Metal3"
+
+
 @pytest.mark.parametrize("action", ["plan_button", "run_button"])
 def test_replacing_a_slow_preview_returns_without_waiting(win, qtbot, monkeypatch, action):
     tab = win.sweep_tab
