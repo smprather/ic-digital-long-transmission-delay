@@ -443,6 +443,7 @@ class OptimizeTab(QWidget):
         self._leave_cid = None  # the canvas-leave handler, connected once
         self._zoom = None  # the user's wheel zoom, ((x0, x1), (y0, y1)); None fits
         self._fit_limits = None  # the zero-based view of every point, last drawn
+        self._plot_axes = None  # the x/y metric pair the saved view belongs to
         self._pan = None  # (x, y, xlim, ylim) while the middle button is held
         self._zoom_box = None  # the (x, y) pixel anchor of a right-button drag
         self._box_patch = None  # the rubber band that drag draws
@@ -1168,8 +1169,7 @@ class OptimizeTab(QWidget):
 
     def _restore_selection(self, identity, column: int) -> None:
         if identity is None:
-            self.results.clearSelection()
-            self._on_selection_changed()
+            self._clear_current_index()
             return
         column = max(0, min(column, self.results.columnCount() - 1))
         for row in range(self.results.rowCount()):
@@ -1179,14 +1179,26 @@ class OptimizeTab(QWidget):
                 self.results.setCurrentCell(row, column)
                 break
         else:
-            self.results.clearSelection()
+            # The selected identity left the visible rows: currentRow alone can
+            # still point at whatever row now sits there, so clear it as well.
+            self._clear_current_index()
+            return
+        self._on_selection_changed()
+
+    def _clear_current_index(self) -> None:
+        self.results.clearSelection()
+        self.results.setCurrentCell(-1, -1)
         self._on_selection_changed()
 
     def selected_candidate(self) -> ScoredCandidate | None:
-        row = self.results.currentRow()
-        if row < 0:
+        """The candidate the selection model actually holds, if any.
+
+        A current cell can survive clearSelection() and a rebuilt table, so the
+        selection model and the row item's identity are the authority."""
+        items = self.results.selectedItems()
+        if not items:
             return None
-        item = self.results.item(row, 0)
+        item = self.results.item(items[0].row(), 0)
         return None if item is None else item.data(Qt.ItemDataRole.UserRole)
 
     def _sync_plot_choices(self) -> None:
@@ -1212,6 +1224,13 @@ class OptimizeTab(QWidget):
             combo.blockSignals(False)
 
     def _on_plot_choice(self, _text: str = "") -> None:
+        xcol, ycol, _ = self._plot_columns()
+        axes = (xcol.header, ycol.header)
+        if self._plot_axes is not None and axes != self._plot_axes:
+            # Saved limits were in the old metric's units; a new x or y metric
+            # starts from its own fitted view. A colour-only change keeps them.
+            self._zoom = None
+        self._plot_axes = axes
         self._update_selection_mark()
         self._draw(self.views)
         # A combo change is a complete redraw, not a queued one: draw_idle can
@@ -1276,12 +1295,16 @@ class OptimizeTab(QWidget):
         style = PLOT_STYLE
         apply_style(self.figure, ax, style)
         xcol, ycol, colour = self._plot_columns()
+        self._plot_axes = (xcol.header, ycol.header)
         points = [v for v in views if v.feasible and v.plottable()
                   and xcol.plot(v) is not None and ycol.plot(v) is not None]
         if points:
             xs = [xcol.plot(v) for v in points]
             ys = [ycol.plot(v) for v in points]
-            sizes = _dot_sizes(points)
+            # One scale over the whole plotted set, shared by every colour group
+            # and by the Pareto rings: size means the same in each group.
+            largest = max((v.area_um2 or 0.0) for v in points)
+            sizes = _dot_sizes(points, largest)
             front = [v for v in points if v.pareto]
             if colour.plot is not None and colour.heat:
                 values = [colour.plot(v) for v in points]
@@ -1304,7 +1327,7 @@ class OptimizeTab(QWidget):
                     group = [v for v in points if colour.text(v) == value]
                     self._bind(ax.scatter(
                         [xcol.plot(v) for v in group], [ycol.plot(v) for v in group],
-                        s=_dot_sizes(group), c=colours[value], edgecolors="none",
+                        s=_dot_sizes(group, largest), c=colours[value], edgecolors="none",
                         alpha=0.9, label=value, zorder=2), group)
                 handles = [Line2D([], [], linestyle="none", marker="o",
                                   markersize=LEGEND_DOT_PT,
@@ -1320,7 +1343,7 @@ class OptimizeTab(QWidget):
             if front:  # Pareto designs keep their colour, ringed in the theme's ink
                 self._bind(ax.scatter(
                     [xcol.plot(v) for v in front], [ycol.plot(v) for v in front],
-                    s=[_dot_size(v) + RING_EXTRA_PT2 for v in front],
+                    s=[_dot_size(v, largest) + RING_EXTRA_PT2 for v in front],
                     facecolors="none", edgecolors=style.ink, linewidths=0.9,
                     zorder=3), front)
         else:
@@ -1646,8 +1669,9 @@ def stage_colours(counts: list[int], series=PALETTE_LIGHT) -> dict[int, str]:
     return out
 
 
-def _dot_sizes(points: list[ScoredCandidate]) -> list[float]:
-    largest = max((v.area_um2 or 0.0) for v in points)
+def _dot_sizes(points: list[ScoredCandidate], largest: float | None = None) -> list[float]:
+    if largest is None:
+        largest = max((v.area_um2 or 0.0) for v in points)
     return [_dot_size(v, largest) for v in points]
 
 

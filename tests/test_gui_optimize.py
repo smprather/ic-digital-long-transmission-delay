@@ -210,6 +210,126 @@ def test_a_scatter_dot_area_follows_the_total_area_metric(qtbot, pdk, tmp_path):
     assert by_area[1][1] / by_area[0][1] == pytest.approx(4.0)
 
 
+def test_filtering_out_selection_disables_apply_selected(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        feasible = a_row(replace(base, length_um=1000.0), delay=2e-9)
+        failed = CandidateRow(route=replace(base, drive=1, length_um=2000.0),
+                              status="cannot_meet", max_tran_ns=problem.max_tran_ns,
+                              n_stages=None, reason="no stage count met the limit", wave=1)
+        rows = [feasible, failed]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=feasible, refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    tab.filter_combo.setCurrentText("All")
+    failed_row = next(row for row in range(tab.results.rowCount())
+                      if tab.results.item(row, 0).data(
+                          Qt.ItemDataRole.UserRole).row.status != "met")
+    tab.results.setCurrentCell(failed_row, 0)
+    assert tab.selected_candidate() is not None
+    assert tab.apply_selected_button.isEnabled()
+
+    tab.filter_combo.setCurrentText("Feasible")
+    assert tab.results.rowCount() == 1
+    assert tab.selected_candidate() is None
+    assert tab.selection_mark is None
+    assert not tab.apply_selected_button.isEnabled()
+
+    # A visible row still applies its own exact identity.
+    tab.results.setCurrentCell(0, 0)
+    chosen = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
+    tab.apply_selected_button.click()
+    assert w.route() == chosen.route
+    assert w.max_tran_ns() == chosen.max_tran_ns
+
+
+def test_categorical_plot_sizes_points_against_the_whole_plot(qtbot, pdk, tmp_path):
+    from longhaul.gui.optimize_tab import DOT_MAX_PT2, RING_EXTRA_PT2
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, length_um=1000.0), delay=1e-9, energy=2e-12,
+                      area=100.0, n_stages=3),
+                a_row(replace(base, length_um=2000.0), delay=4e-9, energy=1e-12,
+                      area=400.0, n_stages=6)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+
+    def filled_sizes():
+        return {views[0].area_um2: artist.get_sizes()[0]
+                for artist, views in tab.artist_candidates().items()
+                if len(views) == 1 and len(artist.get_facecolor())
+                and artist.get_facecolor()[0][3] > 0}
+
+    # Different stage groups share one size scale: 400 um2 is the largest dot.
+    assert filled_sizes()[100.0] == pytest.approx(40.0)
+    assert filled_sizes()[400.0] == pytest.approx(DOT_MAX_PT2)
+    ring_artist, ring_views = next(
+        (artist, views) for artist, views in tab.artist_candidates().items()
+        if len(views) == 2 and all(v.pareto for v in views)
+        and artist.get_label() != "best" and artist.get_facecolor().shape == (0, 4))
+    rings = dict(zip((v.area_um2 for v in ring_views),
+                     ring_artist.get_sizes().tolist(), strict=True))
+    assert rings[100.0] == pytest.approx(40.0 + RING_EXTRA_PT2)
+    assert rings[400.0] == pytest.approx(DOT_MAX_PT2 + RING_EXTRA_PT2)
+
+    # The numeric heat mode uses the same whole-plot scale.
+    tab.color_combo.setCurrentIndex(tab.color_combo.findData("Area (um2)"))
+    heat = [(artist, views) for artist, views in tab.artist_candidates().items()
+            if len(views) == 2]
+    assert heat
+    artist, views = heat[0]
+    sizes = sorted(zip((v.area_um2 for v in views), artist.get_sizes(), strict=True))
+    assert [size for _area, size in sizes] == pytest.approx([40.0, DOT_MAX_PT2])
+
+
+def test_changing_numeric_axis_refits_in_new_units(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, length_um=1000.0), delay=1e-9, area=100.0),
+                a_row(replace(base, length_um=2000.0), delay=4e-9, area=400.0)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    tab._set_zoom((1500.0, 3000.0), (0.0, 10.0))
+    tab.x_combo.setCurrentIndex(tab.x_combo.findData("Area (um2)"))
+    xlim = tab.figure.axes[0].get_xlim()
+    assert xlim[0] <= 100.0 <= xlim[1]
+    assert xlim[0] <= 400.0 <= xlim[1]
+
+    # A color-only change and a streaming redraw keep a valid zoom.
+    tab._set_zoom((0.0, 1000.0), (0.0, 10.0))
+    tab.color_combo.setCurrentText("Stages")
+    assert tab.figure.axes[0].get_xlim() == pytest.approx((0.0, 1000.0))
+    tab._draw(tab.views)
+    assert tab.figure.axes[0].get_xlim() == pytest.approx((0.0, 1000.0))
+
+
 def test_the_stages_legend_stays_in_the_upper_right_corner(qtbot, pdk, tmp_path):
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
                on_wave=None, on_row=None, refs=None):
