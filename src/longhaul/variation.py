@@ -88,8 +88,9 @@ def _check_axis(axis: tuple[float, ...], name: str, table_name: str, where: str)
 def _oriented(table, where: str):
     """(slew axis, load axis, values with slew slowest) of a 2D sigma table."""
     roles = table.axis_roles()
-    if len(roles) != 2 or sorted(roles) != [
-            "input_net_transition", "total_output_net_capacitance"]:
+    expected_roles = {"input_net_transition", "total_output_net_capacitance"}
+    # A template may leave a role unresolved (None); that is not a two-axis table.
+    if len(roles) != 2 or None in roles or set(roles) != expected_roles:
         raise ConfigError(
             f"{where}: {table.name} has axes {roles}, expected two-dimensional "
             f"input_net_transition x total_output_net_capacitance")

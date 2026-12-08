@@ -153,7 +153,7 @@ def test_with_no_history_each_route_limit_costs_two_seconds(pdk, tmp_path):
 def test_partial_limit_caching_reduces_the_time_estimate(pdk, tmp_path):
     tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
     tightest = min(p.max_tran_ns for p in plan.routes[0].points)
-    record(tech, plan.routes[0].route, tightest, probe_dir(tech))
+    record(tech, plan.routes[0].route, tightest, probe_dir(tech), seconds=2.0)
     pv = preview(tech, plan)
     assert pv.cached == 0  # route still has another uncached limit
     assert pv.seconds == 22.0  # 11 uncached route-limit solves x 2 s

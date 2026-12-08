@@ -1606,6 +1606,7 @@ def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
     from longhaul.gui.optimize_tab import _delay_per_um, _hover_text
     from longhaul.optimize import CandidateRow, scored_view
 
+    win.optimize_tab.copy_from_main()
     problem = win.optimize_tab.problem()
     # Fall has lower nominal (900 ps) than rise (1000 ps), but is late-critical (1020 ps).
     row = CandidateRow(
