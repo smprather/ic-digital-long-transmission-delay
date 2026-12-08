@@ -122,7 +122,7 @@ class _Slider(QSlider):
         palette = self.palette()
         enabled = self.isEnabled()
         groove = palette.color(QPalette.ColorRole.Mid)
-        handle = palette.color(QPalette.ColorRole.Highlight if enabled
+        handle = palette.color(QPalette.ColorRole.Accent if enabled
                                else QPalette.ColorRole.Mid)
         edge = palette.color(QPalette.ColorRole.Dark)
         opt = QStyleOptionSlider()
@@ -142,6 +142,10 @@ class _Slider(QSlider):
         painter.setBrush(handle)
         painter.setPen(QPen(edge, 1.0))
         painter.drawPolygon(*arrow)
+        if self.hasFocus():
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(handle))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 3, 3)
         painter.end()
 
     def tick_x(self, value: int) -> float:

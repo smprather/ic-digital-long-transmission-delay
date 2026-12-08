@@ -13,7 +13,6 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PyQt6.QtCore import (
     QCoreApplication,
-    QEvent,
     QEventLoop,
     Qt,
     QThread,
@@ -58,6 +57,7 @@ from longhaul.gui.jobs import SOLVE, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
 from longhaul.gui.sweep_tab import SweepTab
+from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
     COL_NAME,
     COL_TRACK,
@@ -77,7 +77,7 @@ from longhaul.model import (
 from longhaul.optimize import search
 from longhaul.optimize_spec import format_value, parse_number
 from longhaul.solve import SolveResult, solve
-from longhaul.sweep_plot import apply_style, qt_style
+from longhaul.sweep_plot import apply_style
 from longhaul.tech import Tech
 
 # The Results panel: groups flow down one column then the next, so a label and
@@ -163,6 +163,8 @@ class _SummaryMetrics(QWidget):
         for row, (label, shown) in enumerate(rows):
             name = QLabel(label)
             value = QLabel(shown)
+            name.setProperty("role", "muted")
+            value.setProperty("role", "heading")
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             font = QFont(value.font())
             font.setBold(True)
@@ -323,7 +325,7 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         central_column = QVBoxLayout(central)
-        central_column.setContentsMargins(0, 0, 0, 0)
+        central_column.setContentsMargins(8, 8, 8, 8)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
 
@@ -331,7 +333,7 @@ class MainWindow(QMainWindow):
         controls = QWidget()
         controls.setLayout(grid)
         grid.setColumnStretch(COL_TRACK, 1)
-        grid.setVerticalSpacing(6)
+        grid.setVerticalSpacing(4)
         primary = _Rows(grid)
 
         # The primary inputs lead: Length, Cell, Drive, Layer, Transition limit.
@@ -421,6 +423,7 @@ class MainWindow(QMainWindow):
 
         # One primary action, plus the option that submits as the inputs settle.
         self.run_button = QPushButton("Run solve")
+        self.run_button.setProperty("primary", True)
         self.run_button.setDefault(True)
         self.run_button.clicked.connect(self._run_now)
         self.auto_update_check = QCheckBox("Auto update")
@@ -457,13 +460,13 @@ class MainWindow(QMainWindow):
         self.diagram_heading = QLabel()
         self.diagram_facts = QLabel()
         self.diagram_note = QLabel()
+        self.diagram_heading.setProperty("role", "heading")
+        self.diagram_facts.setProperty("role", "muted")
+        self.diagram_note.setProperty("role", "warning")
         for label in (self.diagram_heading, self.diagram_facts, self.diagram_note):
             label.setWordWrap(True)
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.hide()
-        font = self.diagram_heading.font()
-        font.setBold(True)
-        self.diagram_heading.setFont(font)
         self.wave_figure = Figure(figsize=(6, 2.5), tight_layout=True)
         self.wave_canvas = FigureCanvasQTAgg(self.wave_figure)
         self.status_label = QLabel("")
@@ -490,7 +493,7 @@ class MainWindow(QMainWindow):
         scroll.setWidget(panel)
         results = QWidget()
         results_column = QVBoxLayout(results)
-        results_column.setContentsMargins(0, 0, 0, 0)
+        results_column.setContentsMargins(8, 8, 8, 8)
         results_column.addWidget(self.summary_label)
         results_column.addWidget(self.logs_label)
         results_column.addWidget(self.summary_metrics)
@@ -508,10 +511,16 @@ class MainWindow(QMainWindow):
         right = QWidget()
         right_column = QVBoxLayout(right)
         right_column.setContentsMargins(0, 0, 0, 0)
-        right_column.addWidget(self.diagram_heading)
-        right_column.addWidget(self.diagram)
-        right_column.addWidget(self.diagram_facts)
-        right_column.addWidget(self.diagram_note)
+        card = QFrame()
+        card.setObjectName("routeCard")
+        schematic = QVBoxLayout(card)
+        schematic.setContentsMargins(11, 8, 11, 8)
+        schematic.setSpacing(3)
+        schematic.addWidget(self.diagram_heading)
+        schematic.addWidget(self.diagram)
+        schematic.addWidget(self.diagram_facts)
+        schematic.addWidget(self.diagram_note)
+        right_column.addWidget(card)
         right_column.addWidget(self.tabs, 1)
         self.splitter.addWidget(right)
         self.splitter.setStretchFactor(0, 0)
@@ -525,6 +534,7 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.status_label, 1)
         central_column.addLayout(bottom)
         self.main_tabs = QTabWidget()
+        self.main_tabs.setObjectName("modeTabs")
         self.main_tabs.addTab(central, "Solve")
         self.sweep_tab = SweepTab(tech, self, sweep_solve_fn or solve_fn)
         self.main_tabs.addTab(self.sweep_tab, "Sweep")
@@ -541,7 +551,7 @@ class MainWindow(QMainWindow):
         self.cancel_button.clicked.connect(self.cancel_active_job)
         root = QWidget()
         root_column = QVBoxLayout(root)
-        root_column.setContentsMargins(0, 0, 0, 0)
+        root_column.setContentsMargins(10, 9, 10, 6)
         root_column.addWidget(self.main_tabs, 1)
         activity = QHBoxLayout()
         activity.addWidget(self.activity_label, 1)
@@ -582,25 +592,18 @@ class MainWindow(QMainWindow):
             self._optimize_opened = True
             self.optimize_tab.copy_from_main()
 
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        # A theme change repaints the plots: they take their colours from the palette.
-        if (event.type() == QEvent.Type.PaletteChange
-                and not getattr(self, "_building", True)):
-            self._drawn = None
-            self._render()
-
     # -- layout helpers -----------------------------------------------------------
 
     def _section(self, rows: _Rows, title: str) -> None:
         header = QLabel(title)
+        header.setProperty("role", "heading")
         font = QFont(header.font())
         font.setBold(True)
         header.setFont(font)
         row = rows.take()
         rows.grid.addWidget(header, row, 0, 1, GRID_COLUMNS)
         if row:
-            rows.grid.setRowMinimumHeight(row, header.sizeHint().height() + 10)
+            rows.grid.setRowMinimumHeight(row, header.sizeHint().height() + 8)
             header.setAlignment(Qt.AlignmentFlag.AlignBottom)
 
     def _labelled_row(self, rows: _Rows, label: str,
@@ -1155,7 +1158,7 @@ class MainWindow(QMainWindow):
         for table in self.panel_tables:
             self._fill_table(table, [])
         self.summary_metrics.set_rows([])
-        style = qt_style(self.palette())
+        style = PLOT_STYLE
         self.wave_figure.clear()
         ax = self.wave_figure.add_subplot()
         ax.set_xticks([])
@@ -1277,8 +1280,7 @@ class MainWindow(QMainWindow):
     def _fill_table(self, table: QTableWidget, blocks: list[tuple[str, list]]) -> None:
         rows = sum(1 + len(entries) for _heading, entries in blocks)
         table.setRowCount(max(rows, 1))
-        # Both colours come from the palette, so they follow a dark theme instead of
-        # putting a light band on a dark surface.
+        # Use the paired foreground and background roles for the table bands.
         palette = table.palette()
         heading_fill = palette.color(QPalette.ColorRole.Button)
         label_colour = palette.color(QPalette.ColorRole.PlaceholderText)
@@ -1328,7 +1330,7 @@ class MainWindow(QMainWindow):
         Every level and every crossing comes from the result's own data and from the
         deck's own definitions, so this plot and the schematic describe one design."""
         probe = result.probe
-        style = qt_style(self.palette())
+        style = PLOT_STYLE
         self.wave_figure.clear()
         ax = self.wave_figure.add_subplot()
         self.wave_axes = ax

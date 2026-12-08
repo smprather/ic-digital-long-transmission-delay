@@ -55,7 +55,6 @@ class PlotStyle:
     """The colours one plot is drawn with: the figure and axes surfaces, the text and
     grid ink, and the series palette."""
 
-    dark: bool
     figure: str
     surface: str
     ink: str
@@ -63,41 +62,14 @@ class PlotStyle:
     grid: str
     accent: str
     series: tuple[str, ...]
-
-
-def _mix(first: str, second: str, amount: float) -> str:
-    """`first` moved `amount` of the way towards `second`, as a hex colour."""
-    a = [int(first[i:i + 2], 16) for i in (1, 3, 5)]
-    b = [int(second[i:i + 2], 16) for i in (1, 3, 5)]
-    return "#" + "".join(f"{round(x + (y - x) * amount):02x}" for x, y in zip(a, b))
+    failed: str = FAILED_COLOR
 
 
 def static_style(dark: bool = False) -> PlotStyle:
     """The style of an exported PNG or HTML page, where no widget palette exists."""
-    return PlotStyle(dark=dark, figure=SURFACE[dark], surface=SURFACE[dark],
+    return PlotStyle(figure=SURFACE[dark], surface=SURFACE[dark],
                      ink=INK[dark], muted=INK[dark], grid=GRID[dark],
                      accent=PALETTE_LIGHT[0],
-                     series=PALETTE_DARK if dark else PALETTE_LIGHT)
-
-
-def qt_style(palette) -> PlotStyle:
-    """The style derived from a Qt widget palette, so every plot follows the theme.
-
-    Only the palette's accessors are used, so this module never imports Qt and the
-    CLI keeps its plotting-free import path."""
-    def colour(brush):
-        return brush.color()
-
-    window, base = colour(palette.window()), colour(palette.base())
-    dark = window.lightness() < 128
-    muted = colour(palette.placeholderText())
-    if muted.alpha() == 0:  # some styles leave it unset
-        muted = colour(palette.mid())
-    ink = colour(palette.text())
-    return PlotStyle(dark=dark, figure=window.name(), surface=base.name(),
-                     ink=ink.name(), muted=muted.name(),
-                     grid=_mix(base.name(), ink.name(), 0.18),
-                     accent=colour(palette.highlight()).name(),
                      series=PALETTE_DARK if dark else PALETTE_LIGHT)
 
 
@@ -105,6 +77,8 @@ def apply_style(fig, ax, style: PlotStyle) -> None:
     """The shared look of every plot: the theme's surfaces, ink, grid and spines."""
     fig.set_facecolor(style.figure)
     ax.set_facecolor(style.surface)
+    ax.xaxis.label.set_color(style.ink)
+    ax.yaxis.label.set_color(style.ink)
     ax.tick_params(colors=style.ink)
     ax.grid(True, color=style.grid, linewidth=0.8)
     ax.set_axisbelow(True)
@@ -113,9 +87,10 @@ def apply_style(fig, ax, style: PlotStyle) -> None:
         spine.set_visible(side in ("left", "bottom"))
 
 
-def curve_style(index: int, dark: bool = False) -> tuple[str, str]:
+def curve_style(index: int, dark: bool = False, *,
+                style: PlotStyle | None = None) -> tuple[str, str]:
     """(colour, dash) of the index-th curve: the palette round, then the next dash."""
-    palette = PALETTE_DARK if dark else PALETTE_LIGHT
+    palette = style.series if style is not None else (PALETTE_DARK if dark else PALETTE_LIGHT)
     return palette[index % len(palette)], DASHES[index // len(palette)]
 
 
@@ -169,7 +144,7 @@ def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
     bottom = blended_transform_factory(ax.transData, ax.transAxes)
     drawn = False
     for i in range(len(plan.curves)):
-        color, dash = curve_style(i, style.dark)
+        color, dash = curve_style(i, style=style)
         pts = _curve_points(plan, points, i)
         xs = [x_position(plan, p.point.x) for p in pts]
         vals = [_value(p, name) for p in pts]
@@ -189,7 +164,7 @@ def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
         for status, kwargs in (
                 ("cannot_meet", {"marker": "o", "markerfacecolor": "none", "markeredgecolor": color,
                                      "markeredgewidth": 1.5, "color": color}),
-                ("failed", {"marker": "x", "color": FAILED_COLOR, "markeredgewidth": 1.5})):
+                ("failed", {"marker": "x", "color": style.failed, "markeredgewidth": 1.5})):
             sx = [x for x, p in zip(xs, pts) if p.status == status]
             if sx:
                 ax.plot(sx, [0.0] * len(sx), transform=bottom, clip_on=False, linestyle="none",
@@ -217,7 +192,7 @@ def legend_handles(plan: SweepPlan, points: Sequence[PointResult], dark: bool = 
     handles: list = []
     labels: list[str] = []
     for i, curve in enumerate(plan.curves):
-        color, dash = curve_style(i, style.dark)
+        color, dash = curve_style(i, style=style)
         handles.append(Line2D([], [], color=color, linestyle=dash, linewidth=_LINE_WIDTH))
         labels.append(curve_label(curve))
     ink = style.ink
@@ -226,7 +201,7 @@ def legend_handles(plan: SweepPlan, points: Sequence[PointResult], dark: bool = 
     keys = (
         ("cannot meet", "cannot_meet" in statuses,
          {"marker": "o", "markerfacecolor": "none", "markeredgecolor": ink}),
-        ("failed", "failed" in statuses, {"marker": "x", "color": FAILED_COLOR}),
+        ("failed", "failed" in statuses, {"marker": "x", "color": style.failed}),
         ("even fix", "even" in fixes, {"marker": "s", "markerfacecolor": ink,
                                            "markeredgecolor": ink}),
         ("restorer fix", "restorer" in fixes, {"marker": "^", "markerfacecolor": ink,

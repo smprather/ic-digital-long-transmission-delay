@@ -223,8 +223,6 @@ def test_the_stages_legend_stays_in_the_upper_right_corner(qtbot, pdk, tmp_path)
         return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
                               simulated=2, cached=0, stopped="converged")
 
-    from PyQt6.QtGui import QPalette
-
     tab = a_window(qtbot, pdk, tmp_path, search)
     ax = tab.figure.axes[0]
     tab.canvas.draw()
@@ -233,8 +231,7 @@ def test_the_stages_legend_stays_in_the_upper_right_corner(qtbot, pdk, tmp_path)
     # Outside the axes on the right, so points never run under it.
     assert box.x0 >= 1.0 - 0.01
     # The title follows the theme's ink; legend titles ignore labelcolor.
-    assert legend.get_title().get_color() == tab.palette().color(
-        QPalette.ColorRole.Text).name()
+    assert legend.get_title().get_color() == ax.xaxis.label.get_color()
 
 
 def test_the_stages_legend_dots_are_all_one_size(qtbot, pdk, tmp_path):

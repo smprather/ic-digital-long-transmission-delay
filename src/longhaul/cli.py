@@ -463,8 +463,10 @@ def _gui(args) -> int:
 
     import longhaul.gui as gui
     from longhaul.gui.main_window import MainWindow
+    from longhaul.gui.theme import install_theme
 
     app = QApplication.instance() or QApplication([sys.argv[0]])
+    install_theme(app)
     try:
         tech = load_tech(args.config)
     except ConfigError as e:

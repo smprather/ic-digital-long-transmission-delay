@@ -6,7 +6,7 @@ from pathlib import Path
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PyQt6.QtCore import QEvent, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -41,6 +41,7 @@ from longhaul.errors import (
     SimulationFailed,
 )
 from longhaul.gui.jobs import SWEEP, Job
+from longhaul.gui.theme import PLOT_STYLE
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.sweep import (
     PlanPreview,
@@ -61,7 +62,6 @@ from longhaul.sweep_plot import (
     draw,
     legend_handles,
     plot_columns,
-    qt_style,
     write_html,
     write_pngs,
 )
@@ -616,6 +616,7 @@ class SweepTab(QWidget):
         self.plan_button.setToolTip(
             "Check the draft and list the routes it would solve; nothing runs.")
         self.run_button = QPushButton("Run sweep")
+        self.run_button.setProperty("primary", True)
         self.cancel_button = QPushButton("Cancel")
         self.save_button = QPushButton("Save...")
         self.load_button = QPushButton("Load...")
@@ -698,7 +699,7 @@ class SweepTab(QWidget):
         self._redraw_timer.setInterval(REDRAW_MS)
         self._redraw_timer.timeout.connect(self._redraw)
 
-        self.legend_figure = Figure(figsize=(6, 0.8))
+        self.legend_figure = Figure(figsize=(6, 0.8), facecolor=PLOT_STYLE.figure)
         self.legend_canvas = FigureCanvasQTAgg(self.legend_figure)
         self.legend_canvas.setFixedHeight(70)
         self.legend_canvas.setVisible(False)
@@ -1335,7 +1336,7 @@ class SweepTab(QWidget):
                 item.widget().deleteLater()
         self.plot_canvases = {}
         for name in names:
-            canvas = FigureCanvasQTAgg(Figure(figsize=(4, 3)))
+            canvas = FigureCanvasQTAgg(Figure(figsize=(4, 3), facecolor=PLOT_STYLE.figure))
             canvas.setMinimumSize(MIN_PLOT_WIDTH, PLOT_MIN_HEIGHT)
             canvas.mpl_connect("button_press_event",
                                lambda event, n=name: self._on_click(event, n))
@@ -1362,12 +1363,6 @@ class SweepTab(QWidget):
         if plot_columns(self.plot_viewport_width(), len(self.plot_canvases)) != self._columns:
             self._relayout_plots()
 
-    def changeEvent(self, event) -> None:
-        super().changeEvent(event)
-        # A theme change repaints on the next redraw: the plots take the palette.
-        if event.type() == QEvent.Type.PaletteChange:
-            self._redraw()
-
     def _on_click(self, event, name: str) -> None:
         if event.button == 1:
             self.enlarge(name)
@@ -1376,7 +1371,7 @@ class SweepTab(QWidget):
         run = self._shown
         if run is None:
             return
-        style = qt_style(self.palette())
+        style = PLOT_STYLE
         fig.clear()
         draw(fig.add_subplot(), run.plan, run.points, name, style=style)
         if legend:
@@ -1394,7 +1389,7 @@ class SweepTab(QWidget):
         for name, canvas in self.plot_canvases.items():
             self._paint(canvas.figure, name, legend=False)
             canvas.draw_idle()
-        style = qt_style(self.palette())
+        style = PLOT_STYLE
         fig = self.legend_figure
         fig.clear()
         fig.set_facecolor(style.figure)
@@ -1414,7 +1409,7 @@ class SweepTab(QWidget):
         dialog = QDialog(self)
         dialog.setWindowTitle(outputs.by_name(name).label)
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        fig = Figure(figsize=(9, 6))
+        fig = Figure(figsize=(9, 6), facecolor=PLOT_STYLE.figure)
         canvas = FigureCanvasQTAgg(fig)
         column = QVBoxLayout(dialog)
         column.setContentsMargins(0, 0, 0, 0)

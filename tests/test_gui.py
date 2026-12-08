@@ -612,14 +612,31 @@ def test_relative_log_path_is_plain_text(qtbot, gui_tech):
 
 def test_startup_error_dialog(tmp_path, monkeypatch, capsys, qapp):
     import longhaul.gui
+    from PyQt6.QtGui import QPalette
     from helpers import config_with_osdi
     from longhaul.cli import main
 
     shown = []
-    monkeypatch.setattr(longhaul.gui, "show_startup_error", shown.append)
+
+    def show_error(message):
+        shown.append((message, qapp.palette().color(QPalette.ColorRole.Window).lightness()))
+
+    monkeypatch.setattr(longhaul.gui, "show_startup_error", show_error)
     cfg = config_with_osdi(tmp_path, "/nonexistent/x.osdi")
-    assert main(["gui", "--config", str(cfg)]) == 2
-    assert len(shown) == 1 and "nonexistent" in shown[0]
+    original, stylesheet = qapp.palette(), qapp.styleSheet()
+    original_style = qapp.style().objectName()
+    native_dialogs = qapp.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
+    try:
+        qapp.setPalette(_theme_palette(False))
+        assert main(["gui", "--config", str(cfg)]) == 2
+    finally:
+        qapp.setStyleSheet(stylesheet)
+        qapp.styleHints().unsetColorScheme()
+        qapp.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, native_dialogs)
+        qapp.setStyle(original_style)
+        qapp.setPalette(original)
+    assert len(shown) == 1 and "nonexistent" in shown[0][0]
+    assert shown[0][1] < 80
     assert capsys.readouterr().err.startswith("error:")
 
 
@@ -968,37 +985,30 @@ def _theme_palette(dark):
     return palette
 
 
-def _rgb(colour):
-    return tuple(int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5))
-
-
-def test_the_waveform_uses_the_shared_style_in_both_themes(qtbot, gui_tech, tmp_path):
+def test_the_waveform_stays_dark_under_either_host_palette(qtbot, gui_tech, tmp_path):
     from PyQt6.QtWidgets import QApplication
-
-    from longhaul.sweep_plot import PALETTE_DARK, PALETTE_LIGHT, qt_style
 
     app = QApplication.instance()
     original = app.palette()
+    styles = []
     try:
         for dark in (False, True):
             app.setPalette(_theme_palette(dark))
             w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
             qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
             ax = w.wave_axes
-            style = qt_style(w.palette())
-            assert style.dark is dark
-            assert style.series == (PALETTE_DARK if dark else PALETTE_LIGHT)
-            # The surfaces come from the palette, so the plot follows the theme.
-            assert ax.get_facecolor()[:3] == pytest.approx(_rgb(style.surface), abs=1e-3)
-            assert w.wave_figure.get_facecolor()[:3] == pytest.approx(
-                _rgb(style.figure), abs=1e-3)
-            assert _lines(ax, "trace:rise:B")[0].get_color() == style.series[0]
-            assert _lines(ax, "trace:fall:B")[0].get_color() == style.series[1]
-            assert _lines(ax, "threshold")[0].get_color() == style.muted
-            # The ink must contrast with the surface it is drawn on.
-            assert abs(_lightness(style.ink) - _lightness(style.surface)) > 60
+            surface = ax.get_facecolor()[:3]
+            assert max(surface) < 0.25
+            assert _lightness(ax.xaxis.label.get_color()) > 150
+            assert _lightness(ax.yaxis.label.get_color()) > 150
+            rise = _lines(ax, "trace:rise:B")[0].get_color()
+            fall = _lines(ax, "trace:fall:B")[0].get_color()
+            threshold = _lines(ax, "threshold")[0].get_color()
+            assert rise != fall and _lightness(threshold) > 100
+            styles.append((surface, w.wave_figure.get_facecolor(), rise, fall, threshold))
     finally:
         app.setPalette(original)
+    assert styles[0] == styles[1]
 
 
 def _lightness(colour):

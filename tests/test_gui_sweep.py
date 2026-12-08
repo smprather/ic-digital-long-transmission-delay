@@ -33,6 +33,19 @@ def test_the_window_has_solve_and_sweep_tabs(win):
     assert [win.main_tabs.tabText(i) for i in range(2)] == ["Solve", "Sweep"]
 
 
+def test_sweep_plot_surfaces_are_dark_before_any_results(win):
+    tab = win.sweep_tab
+    tab.refresh_plots()
+    name, canvas = next(iter(tab.plot_canvases.items()))
+    dialog = tab.enlarge(name)
+    try:
+        assert max(canvas.figure.get_facecolor()[:3]) < 0.25
+        enlarged = dialog.layout().itemAt(0).widget()
+        assert enlarged.figure.get_facecolor() == canvas.figure.get_facecolor()
+    finally:
+        dialog.close()
+
+
 def test_opening_the_sweep_tab_copies_the_main_controls(win):
     win.length_edit.setText("3000")
     win.main_tabs.setCurrentIndex(1)

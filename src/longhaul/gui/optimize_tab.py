@@ -6,9 +6,8 @@ from decimal import Decimal
 from pathlib import Path
 
 import mplcursors
-from matplotlib import colormaps
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.colors import Normalize
+from matplotlib.colors import LinearSegmentedColormap, Normalize
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
@@ -41,6 +40,7 @@ from longhaul.errors import (
     SimulationFailed,
 )
 from longhaul.gui.jobs import OPTIMIZE, Job
+from longhaul.gui.theme import ACCENT_HOVER, BORDER, CONTROL, PLOT_STYLE
 from longhaul.gui.widgets import locale_number
 from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
@@ -73,11 +73,12 @@ from longhaul.optimize_spec import (
     reference_limit,
     resolve_rules,
 )
-from longhaul.sweep_plot import PALETTE_LIGHT, apply_style, qt_style
+from longhaul.sweep_plot import PALETTE_LIGHT, apply_style
 
 LEFT_WIDTH = 470
 PLOT_HEIGHT = 300
-GREY = "#9aa4b2"
+_METRIC_COLORS = LinearSegmentedColormap.from_list(
+    "longhaul_metric", ("#5263be", "#498dcb", "#55bfcf", ACCENT_HOVER))
 REFRESH_MS = 80  # the most often a burst of waves may rebuild the table and plot
 FILTERS = ("Feasible", "Rejected", "Failed", "All")
 DOT_MIN_PT2 = 12.0  # the smallest scatter dot, so a tiny design stays visible
@@ -554,6 +555,7 @@ class OptimizeTab(QWidget):
 
         # -- buttons and status ----------------------------------------------------
         self.run_button = QPushButton("Run")
+        self.run_button.setProperty("primary", True)
         self.cancel_button = QPushButton("Cancel")
         self.copy_button = QPushButton("Import Solve tab parameters")
         self.apply_button = QPushButton("Apply best")
@@ -624,6 +626,7 @@ class OptimizeTab(QWidget):
             combo.currentTextChanged.connect(self._on_plot_choice)
         self.results = QTableWidget(0, len(MEASUREMENT_COLUMNS))
         self.results.setHorizontalHeaderLabels(MEASUREMENT_COLUMNS)
+        self.results.setAlternatingRowColors(True)
         self.results.verticalHeader().setVisible(False)
         self.results.setSortingEnabled(True)
         self.results.horizontalHeader().setSectionResizeMode(
@@ -669,7 +672,7 @@ class OptimizeTab(QWidget):
         right_layout.addWidget(self.canvas, 2)
 
         column = QHBoxLayout(self)
-        column.setContentsMargins(0, 0, 0, 0)
+        column.setContentsMargins(8, 8, 8, 8)
         column.addWidget(left_column)
         column.addWidget(right, 1)
         self._refresh_timer = QTimer(self)
@@ -1232,14 +1235,13 @@ class OptimizeTab(QWidget):
         self.apply_selected_button.setEnabled(True)
         if not (view.feasible and view.plottable()) or not self.figure.axes:
             return
-        style = qt_style(self.palette())
         ax = self.figure.axes[0]
         xcol, ycol, _ = self._plot_columns()
         x, y = xcol.plot(view), ycol.plot(view)
         if x is None or y is None:
             return
         self.selection_mark = ax.scatter(
-            [x], [y], s=150, facecolors="none", edgecolors=style.accent,
+            [x], [y], s=150, facecolors="none", edgecolors=PLOT_STYLE.accent,
             linewidths=2.0, zorder=6)
         self.canvas.draw_idle()
 
@@ -1252,7 +1254,7 @@ class OptimizeTab(QWidget):
         self._cursors = None
         self._artists = {}
         ax = self.figure.add_subplot()
-        style = qt_style(self.palette())
+        style = PLOT_STYLE
         apply_style(self.figure, ax, style)
         xcol, ycol, colour = self._plot_columns()
         points = [v for v in views if v.feasible and v.plottable()
@@ -1269,7 +1271,7 @@ class OptimizeTab(QWidget):
                     low, high = low - 1.0, high + 1.0
                 norm = Normalize(low, high)
                 scatter = ax.scatter(xs, ys, s=sizes, c=values,
-                                     cmap=colormaps["viridis"], norm=norm,
+                                     cmap=_METRIC_COLORS, norm=norm,
                                      edgecolors="none", alpha=0.9, zorder=2)
                 self._bind(scatter, points)
                 bar = self.figure.colorbar(scatter, ax=ax, pad=0.02, fraction=0.05)
@@ -1387,7 +1389,7 @@ class OptimizeTab(QWidget):
             if self._box_patch is None:
                 self._box_patch = Rectangle(
                     bounds[:2], bounds[2], bounds[3], transform=ax.transAxes, fill=False,
-                    edgecolor=qt_style(self.palette()).accent, linewidth=1.0)
+                    edgecolor=PLOT_STYLE.accent, linewidth=1.0)
                 ax.add_patch(self._box_patch)
             else:
                 self._box_patch.set_bounds(*bounds)
@@ -1488,7 +1490,10 @@ class OptimizeTab(QWidget):
             is_best = (self.result is not None and self.result.best is not None
                        and view.identity == self.result.best.identity)
             sel.annotation.set_text(_hover_text(view, problem, is_best))
-            sel.annotation.get_bbox_patch().set_alpha(0.92)
+            sel.annotation.set_color(PLOT_STYLE.ink)
+            sel.annotation.get_bbox_patch().set(facecolor=CONTROL, edgecolor=BORDER)
+            if sel.annotation.arrow_patch is not None:
+                sel.annotation.arrow_patch.set_color(PLOT_STYLE.muted)
 
     def _hide_hover(self, _event=None) -> None:
         """Drop the hover text when the pointer leaves the canvas."""

@@ -468,17 +468,19 @@ class RouteDiagramWidget(QWidget):
         start = centre if part.name == "A" else x
         end = centre if at_end else x + w
         painter.drawLine(QPointF(start, mid), QPointF(end, mid))
-        painter.setBrush(ink)
+        node_color = self.palette().color(QPalette.ColorRole.Accent)
+        painter.setPen(node_color)
+        painter.setBrush(node_color)
         painter.drawEllipse(QRectF(centre - 3, mid - 3, 6, 6))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if part.name == "B":  # the dashed measurement boundary runs through the node
-            dashed = QPen(ink)
+            dashed = QPen(node_color)
             dashed.setWidthF(1.0)
             dashed.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(dashed)
             painter.drawLine(QPointF(centre, top + name_h + 1),
                              QPointF(centre, top + name_h + GATE_HEIGHT + SYMBOL_GAP))
-        painter.setPen(ink)
+        painter.setPen(node_color)
         painter.setFont(self._caption_font())
         painter.drawText(QRectF(x, top, w, name_h),
                          Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter,
