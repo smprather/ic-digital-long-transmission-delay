@@ -1,12 +1,18 @@
 """The LSF scheduler client and the LSF executor."""
 
+import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
-from longhaul.errors import SimulationFailed
-from longhaul.lsf import JobSpec, LsfScheduler
-from longhaul.ngspice import ToolOutput
+from longhaul.config import LsfSettings
+from longhaul.deck import Deck
+from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.execution import ProbeJob
+from longhaul.lsf import JobSpec, LsfExecutor, LsfScheduler
+from longhaul.ngspice import CancelToken, ToolOutput
 
 
 def spec(**changes) -> JobSpec:
@@ -93,3 +99,233 @@ def test_find_by_name():
 def test_find_returns_none_when_absent():
     runner = Runner(ToolOutput(255, "", "Job <1> is not found\n", 0.1))
     assert LsfScheduler(runner).find("longhaul-abc-1") is None
+
+
+# --- the LSF executor lifecycle ----------------------------------------------
+
+
+def settings(tmp_path, **changes) -> LsfSettings:
+    base = dict(enabled=True, queue="batch", project=None, work_dir=tmp_path / "shared",
+                max_jobs=2, memory_mb=512, timeout_s=1.0,
+                poll_interval_s=0.01, grace_s=0.2)
+    base.update(changes)
+    return LsfSettings(**base)
+
+
+def probe_job(key="k") -> ProbeJob:
+    def make_deck(edge, tstop_s):
+        return Deck(text=f"{edge} deck {tstop_s}", edge=edge, n_stages=1,
+                    tstop_s=tstop_s or 1e-9, names=("delay", "tr_1"), derate=1.0)
+    return ProbeJob(key=key, make_deck=make_deck, backend_identity="ngspice:test",
+                    ngspice_identity="ngspice-test")
+
+
+class FakeScheduler:
+    """A scripted scheduler: one status per poll, then done."""
+
+    def __init__(self, statuses=None):
+        self.statuses = list(statuses or [])
+        self.submitted = []
+        self.cancelled = []
+        self.names = {}
+        self.next_id = 100
+        self.on_submit = None
+        self.status_error = None
+        self.lock = threading.Lock()
+        self.active = 0
+        self.high_water = 0
+        self.release = threading.Event()
+        self.release.set()
+
+    def submit(self, spec):
+        with self.lock:
+            job_id = str(self.next_id)
+            self.next_id += 1
+            self.submitted.append(spec)
+            self.names[job_id] = spec.name
+            self.active += 1
+            self.high_water = max(self.high_water, self.active)
+        if self.on_submit is not None:
+            self.on_submit(spec, job_id)
+        return job_id
+
+    def status(self, job_id):
+        self.release.wait(5)
+        if self.status_error is not None:
+            error, self.status_error = self.status_error, None
+            raise error
+        with self.lock:
+            scripted = self.statuses.pop(0) if self.statuses else "done"
+            if scripted in ("done", "failed", "gone"):
+                self.active -= 1
+        return scripted, self.names[job_id]
+
+    def cancel(self, job_id):
+        self.cancelled.append(job_id)
+
+    def find(self, name):
+        return next((job_id for job_id, job_name in self.names.items()
+                     if job_name == name), None)
+
+
+def write_response(job_dir: Path, *, key=None, backend=None, ngspice=None) -> None:
+    """A valid worker response for the request in `job_dir`, plus its artifacts."""
+    request = json.loads((job_dir / "request.json").read_text())
+    (job_dir / "result").mkdir(exist_ok=True)
+    edges = {}
+    for item in request["edges"]:
+        attempt = item["attempts"][0]
+        edge = item["edge"]
+        edges[edge] = {
+            "attempt": 0, "tstop_s": attempt["tstop_s"],
+            "deck_sha256": attempt["sha256"],
+            "values": {name: 1.0 for name in attempt["names"]},
+            "runs": 1, "seconds": 0.1}
+        (job_dir / "result" / f"{edge}.sp").write_text(attempt["text"])
+        (job_dir / "result" / f"{edge}.log").write_text("ok")
+        (job_dir / "result" / f"{edge}_wave_full.dat").write_text("time v(x)\n")
+    response = {"version": 1, "key": key or request["key"],
+                "backend": backend or request["backend"],
+                "ngspice": ngspice or request["ngspice"], "edges": edges}
+    tmp = job_dir / "response.tmp"
+    tmp.write_text(json.dumps(response))
+    tmp.replace(job_dir / "response.json")
+
+
+def executor(tmp_path, scheduler, **changes) -> LsfExecutor:
+    return LsfExecutor(settings(tmp_path, **changes), ngspice_id="ngspice-test",
+                       backend_identity="ngspice:test", scheduler=scheduler,
+                       study_id="study1")
+
+
+def work_dir(tmp_path, name="work") -> Path:
+    path = tmp_path / name
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def test_lsf_executor_publishes_a_completed_job(tmp_path):
+    sched = FakeScheduler(["pending", "running", "done"])
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    out = executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+
+    assert set(out.edges) == {"rise", "fall"}
+    assert out.edges["rise"].output.values == {"delay": 1.0, "tr_1": 1.0}
+    assert out.farm.job_id == "100"
+    assert out.farm.submit_name == sched.submitted[0].name
+    assert out.farm.submit_name.startswith("longhaul-study1-")
+    assert out.farm.queue_wait_s >= 0 and out.farm.transfer_s >= 0
+    assert (work_dir(tmp_path) / "rise.sp").exists()
+    assert (work_dir(tmp_path) / "fall_wave_full.dat").exists()
+
+
+def test_max_jobs_caps_concurrent_farm_jobs(tmp_path):
+    sched = FakeScheduler()
+    sched.release.clear()
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    exec_ = executor(tmp_path, sched, max_jobs=2)
+    errors = []
+
+    def one(index):
+        try:
+            exec_.run_probe(probe_job(key=f"k{index}"), work_dir(tmp_path, f"w{index}"))
+        except BaseException as error:  # noqa: BLE001 - reported below
+            errors.append(error)
+
+    threads = [threading.Thread(target=one, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    time.sleep(0.15)
+    assert sched.high_water == 2 and len(sched.submitted) == 2
+    sched.release.set()
+    for thread in threads:
+        thread.join(5)
+        assert not thread.is_alive()
+    assert not errors and sched.high_water == 2
+    assert len(sched.submitted) == 4
+
+
+def test_cancel_kills_the_owned_job(tmp_path):
+    sched = FakeScheduler(["running"] * 1000)
+    token = CancelToken()
+
+    def cancel_soon():
+        while not sched.submitted:
+            time.sleep(0.005)
+        token.cancel()
+
+    threading.Thread(target=cancel_soon).start()
+    with pytest.raises(Cancelled):
+        executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path),
+                                           cancel=token)
+    assert sched.cancelled == ["100"]
+
+
+def test_a_job_the_study_does_not_own_is_never_killed(tmp_path):
+    sched = FakeScheduler(["running"] * 1000)
+    original = sched.submit
+
+    def renamed(spec):
+        job_id = original(spec)
+        sched.names[job_id] = "another-study-job"
+        return job_id
+
+    sched.submit = renamed
+    with pytest.raises(SimulationFailed, match="does not belong"):
+        executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+    assert sched.cancelled == []
+
+
+def test_timeout_kills_the_job(tmp_path):
+    sched = FakeScheduler(["running"] * 1000)
+    with pytest.raises(SimulationFailed, match="timed out"):
+        executor(tmp_path, sched, timeout_s=0.08).run_probe(
+            probe_job(), work_dir(tmp_path))
+    assert sched.cancelled == ["100"]
+
+
+def test_a_transient_status_error_is_retried(tmp_path):
+    sched = FakeScheduler(["running", "done"])
+    sched.status_error = SimulationFailed("bjobs hiccup")
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    out = executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+    assert out.farm.job_id == "100"
+
+
+def test_done_without_a_response_fails_after_the_grace(tmp_path):
+    sched = FakeScheduler(["done"])
+    with pytest.raises(SimulationFailed, match="no response"):
+        executor(tmp_path, sched, grace_s=0.05).run_probe(
+            probe_job(), work_dir(tmp_path))
+    # The job directory is kept for its scheduler log.
+    assert list((tmp_path / "shared").iterdir())
+
+
+def test_a_delayed_response_is_waited_for(tmp_path):
+    sched = FakeScheduler(["done"])
+
+    def delayed(spec, job_id):
+        def write():
+            time.sleep(0.03)
+            write_response(Path(spec.cwd))
+        threading.Thread(target=write).start()
+
+    sched.on_submit = delayed
+    out = executor(tmp_path, sched, grace_s=0.5).run_probe(
+        probe_job(), work_dir(tmp_path))
+    assert out.farm.job_id == "100"
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"key": "other"}, "does not answer"),
+    ({"backend": "other"}, "backend"),
+    ({"ngspice": "other"}, "simulator"),
+])
+def test_a_mismatched_response_is_rejected_and_nothing_is_copied(tmp_path, change,
+                                                                 message):
+    sched = FakeScheduler(["done"])
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd), **change)
+    work = work_dir(tmp_path)
+    with pytest.raises(SimulationFailed, match=message):
+        executor(tmp_path, sched).run_probe(probe_job(), work)
+    assert not list(work.glob("*.sp"))
