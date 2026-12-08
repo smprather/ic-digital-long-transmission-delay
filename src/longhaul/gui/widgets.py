@@ -23,6 +23,15 @@ NAME_WIDTH = 80
 VALUE_WIDTH = 104
 MAX_BOX_WIDTH = 64
 
+GROUND_PLANE_HELP = (
+    "Reference plane below the routing layer, used to calculate wire capacitance. "
+    "FOX uses the substrate without a metal plane below the route."
+)
+LAYER_ABOVE_HELP = (
+    "Metal layer above the routing layer, used to calculate wire capacitance. "
+    "Choose none to omit the metal above the route."
+)
+
 # Grid columns shared by every slider row of a window.
 COL_NAME, COL_TRACK, COL_VALUE, COL_MAX_LABEL, COL_MAX_BOX = range(5)
 GRID_COLUMNS = 5
@@ -204,10 +213,10 @@ class _Slider(QSlider):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(groove)
         painter.drawRoundedRect(QRectF(3.0, y - 2.0, self.width() - 6.0, 4.0), 2.0, 2.0)
-        # A five-sided arrow: flat base, straight sides, pointed top.
+        # The pointer faces the ticks painted immediately below this widget.
         x = self.tick_x(self.value())
-        half, base, shoulder = 7.0, y + 8.0, y - 1.0
-        arrow = [QPointF(x, y - 10.0), QPointF(x + half, shoulder),
+        half, base, shoulder = 7.0, y - 8.0, y + 1.0
+        arrow = [QPointF(x, y + 10.0), QPointF(x + half, shoulder),
                  QPointF(x + half, base), QPointF(x - half, base),
                  QPointF(x - half, shoulder)]
         painter.setBrush(handle)
@@ -355,12 +364,14 @@ class _TickStrip(QWidget):
         palette = self.palette()
         major_pen = palette.color(QPalette.ColorRole.WindowText)
         minor_pen = palette.color(QPalette.ColorRole.Mid)
+        accent = palette.color(QPalette.ColorRole.Accent)
+        active = self._slider.value() if self._slider.isEnabled() else None
         metrics = painter.fontMetrics()
         # Labelled ticks and their text: one pass over the labelled indices only.
         for k in self._labels:
             text = self._texts[k]
             x = self._slider.tick_x(k)
-            painter.setPen(major_pen)
+            painter.setPen(accent if k == active else major_pen)
             painter.drawLine(round(x), 0, round(x), MAJOR_TICK_PX)
             width = metrics.horizontalAdvance(text)
             left = min(max(x - width / 2, 0), max(self.width() - width, 0))
@@ -370,6 +381,11 @@ class _TickStrip(QWidget):
         for k in self.minor_ticks():
             x = self._slider.tick_x(k)
             painter.drawLine(round(x), 0, round(x), MINOR_TICK_PX)
+        # The chosen value gets a tick even when the scale omits nearby ticks.
+        if active is not None and self._texts and active not in self._labels:
+            x = round(self._slider.tick_x(active))
+            painter.setPen(accent)
+            painter.drawLine(x, 0, x, MAJOR_TICK_PX)
         painter.end()
 
 
@@ -385,6 +401,7 @@ class _Track(QWidget):
         column.setSpacing(0)
         column.addWidget(self.slider)
         column.addWidget(self.strip)
+        self.slider.valueChanged.connect(lambda _: self.strip.update())
         self.strip.strideChanged.connect(self.slider.setPageStep)
         self.slider.setPageStep(1)
 

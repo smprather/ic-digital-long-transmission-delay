@@ -61,6 +61,8 @@ from longhaul.gui.widgets import (
     COL_NAME,
     COL_TRACK,
     GRID_COLUMNS,
+    GROUND_PLANE_HELP,
+    LAYER_ABOVE_HELP,
     ChoiceSlider,
     FloatSlider,
     LengthValidator,
@@ -351,7 +353,7 @@ class MainWindow(QMainWindow):
         self.length_edit.setValidator(LengthValidator(self.length_edit))
         length = QHBoxLayout()
         length.addWidget(self.length_edit)
-        length.addWidget(QLabel("um"))
+        length.addWidget(QLabel("µm"))
         self._labelled_row(primary, "Length", length)
 
         self.vth_combo = QComboBox()
@@ -371,7 +373,7 @@ class MainWindow(QMainWindow):
         self._labelled_row(primary, "Cell", cell_row)
 
         self.drive_slider = ChoiceSlider("Drive", [], grid, primary.take())
-        self.layer_slider = ChoiceSlider("Layer", stack.names(), grid, primary.take())
+        self.layer_slider = ChoiceSlider("Routing layer", stack.names(), grid, primary.take())
         self.layer_slider.setValue(start.layer)
         # Max transition; real bounds are set from the cell below.
         low, high = self._tran_bounds(start.vth, start.family, start.drive)
@@ -383,12 +385,17 @@ class MainWindow(QMainWindow):
         # Every input is visible; there is no collapsed "Advanced" drawer.
         self._section(primary, "Geometry")
         self.plane_combo = QComboBox()
+        self.plane_combo.setAccessibleName("Ground plane below the route")
+        self.plane_combo.setToolTip(GROUND_PLANE_HELP)
         self.over_combo = QComboBox()
+        self.over_combo.setToolTip(LAYER_ABOVE_HELP)
+        above = QLabel("Layer above")
+        above.setBuddy(self.over_combo)
         planes = QHBoxLayout()
         planes.addWidget(self.plane_combo)
-        planes.addWidget(QLabel("Over"))
+        planes.addWidget(above)
         planes.addWidget(self.over_combo)
-        self._labelled_row(primary, "Plane", planes)
+        self._labelled_row(primary, "Ground plane", planes)
         self.width_slider = FloatSlider("Width", "x min", cfg.width_factor,
                                         grid, primary.take())
         self.spacing_slider = FloatSlider("Spacing", "x min", cfg.spacing_factor,
@@ -623,6 +630,7 @@ class MainWindow(QMainWindow):
             box.addWidget(content)
             content = box
         content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(6)
         content.addStretch(1)
         rows.grid.addLayout(content, row, COL_TRACK, 1, GRID_COLUMNS - COL_TRACK)
 

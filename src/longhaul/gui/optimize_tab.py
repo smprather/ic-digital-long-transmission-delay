@@ -43,6 +43,8 @@ from longhaul.errors import (
 from longhaul.gui.jobs import OPTIMIZE, Job
 from longhaul.gui.theme import ACCENT_HOVER, BORDER, CONTROL, PLOT_STYLE
 from longhaul.gui.widgets import (
+    GROUND_PLANE_HELP,
+    LAYER_ABOVE_HELP,
     LengthValidator,
     format_length,
     locale_number,
@@ -524,15 +526,19 @@ class OptimizeTab(QWidget):
         self.length_edit.setValidator(LengthValidator(self.length_edit))
         self.plane_combo = QComboBox()
         self.plane_combo.addItems(("FOX", "one_below", *tech.stack.names()))
+        self.plane_combo.setToolTip(GROUND_PLANE_HELP)
         self.over_combo = QComboBox()
         self.over_combo.addItems(("none", "one_above", "top", *tech.stack.names()))
+        self.over_combo.setToolTip(LAYER_ABOVE_HELP)
         fixed_box = QGroupBox("Fixed geometry (set once, never searched)")
         fixed_layout = QVBoxLayout(fixed_box)
         for label, widget in (("Length (um)", self.length_edit),
                               ("Ground plane", self.plane_combo),
-                              ("Over layer", self.over_combo)):
+                              ("Layer above", self.over_combo)):
             row = QHBoxLayout()
-            row.addWidget(QLabel(label))
+            name = QLabel(label)
+            name.setBuddy(widget)
+            row.addWidget(name)
             row.addWidget(widget, 1)
             fixed_layout.addLayout(row)
         self.length_edit.editingFinished.connect(self._on_length_edited)

@@ -101,6 +101,21 @@ def test_layer_change_moves_plane_and_over(qtbot, gui_tech):
     assert w.route().over_layer == "none"
 
 
+def test_solve_names_the_three_layers_in_relation_to_the_route(qtbot, gui_tech):
+    from PyQt6.QtWidgets import QLabel
+
+    w = window(qtbot, gui_tech, debounce_ms=5000)
+    w.resize(1280, 840)
+    w.show()
+    labels = {label.text(): label for label in w.findChildren(QLabel) if label.isVisible()}
+    assert {"Routing layer", "Ground plane", "Layer above"} <= labels.keys()
+    above = labels["Layer above"]
+    assert above.x() - w.plane_combo.geometry().right() >= 5
+    assert w.over_combo.x() - above.geometry().right() >= 5
+    assert "below" in w.plane_combo.toolTip() and "FOX" in w.plane_combo.toolTip()
+    assert "above" in w.over_combo.toolTip() and "none" in w.over_combo.toolTip()
+
+
 def test_drive_snaps_on_family_change(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     w.family_buttons["inv"].setChecked(True)
@@ -731,6 +746,49 @@ def test_ticks_align_with_handle_centres(qtbot):
     c = ChoiceSlider("Drive", ["1", "2", "4", "8", "16"])
     qtbot.addWidget(c)
     _check_alignment(qtbot, c, ["1", "2", "4", "8", "16"], c.setValue)
+
+
+def test_slider_pointer_tapers_toward_the_scale(qtbot):
+    from PyQt6.QtGui import QColor, QPalette
+
+    widget = ChoiceSlider("Drive", ["1", "2", "4"])
+    qtbot.addWidget(widget)
+    widget.setValue("2")
+    slider = widget.track.slider
+    slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    accent = QColor("#ff00ff")
+    palette = slider.palette()
+    palette.setColor(QPalette.ColorRole.Accent, accent)
+    slider.setPalette(palette)
+    _shown(qtbot, widget, 430)
+
+    image = slider.grab().toImage()
+    widths = [sum(image.pixelColor(x, y) == accent for x in range(image.width()))
+              for y in range(image.height())]
+    painted = [width for width in widths if width]
+    assert len(painted) >= 6
+    assert sum(painted[:3]) > sum(painted[-3:])
+
+
+def test_selected_tick_stays_visible_between_thinned_ticks(qtbot):
+    from PyQt6.QtGui import QColor, QPalette
+
+    widget = FloatSlider("Length", "µm", Range(0.0, 0.0, 100.0, 0.01))
+    qtbot.addWidget(widget)
+    track = widget.track
+    accent = QColor("#ff00ff")
+    palette = track.palette()
+    palette.setColor(QPalette.ColorRole.Accent, accent)
+    track.setPalette(palette)
+    _shown(qtbot, widget, 650)
+    labels = set(track.strip.labelled()) | set(track.strip.minor_ticks())
+    index = next(k for k in range(5000, 5200) if k not in labels)
+    widget.setValue(index * 0.01)
+
+    pixmap = track.strip.grab()
+    scale = pixmap.devicePixelRatio()
+    x = round(track.slider.tick_x(index))
+    assert pixmap.toImage().pixelColor(round(x * scale), round(2 * scale)) == accent
 
 
 # --- Task 13: the results panel, chart tabs and Copy results ------------------

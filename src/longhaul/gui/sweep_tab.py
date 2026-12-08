@@ -42,6 +42,7 @@ from longhaul.errors import (
 )
 from longhaul.gui.jobs import SWEEP, Job
 from longhaul.gui.theme import PLOT_STYLE
+from longhaul.gui.widgets import GROUND_PLANE_HELP, LAYER_ABOVE_HELP
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.sweep import (
     PlanPreview,
@@ -179,7 +180,7 @@ PARAM_LABELS = {
     "spacing_factor": "Spacing factor", "cap_multiplier": "Cap multiplier",
     "supply_pin_ohms": "Supply R (ohm)", "max_tran_ns": "Max transition (ns)",
     "vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Layer",
-    "ground_plane": "Ground plane", "over_layer": "Over layer",
+    "ground_plane": "Ground plane", "over_layer": "Layer above",
     "via_cuts": "Via cuts", "end_load": "End load",
 }
 
@@ -552,13 +553,19 @@ class SweepTab(QWidget):
         # layer rules
         self.plane_combo = QComboBox()
         self.plane_combo.addItems(["one_below", "fox", "nearest_below", *names])
+        self.plane_combo.setToolTip(GROUND_PLANE_HELP)
         self.over_combo = QComboBox()
         self.over_combo.addItems(["top", "none", "one_above", "nearest_above", *names])
+        self.over_combo.setToolTip(LAYER_ABOVE_HELP)
         self.rules_row = QGroupBox("While layer varies")
         rules = QGridLayout(self.rules_row)
-        rules.addWidget(QLabel("ground plane"), 0, 0)
+        ground = QLabel("Ground plane")
+        ground.setBuddy(self.plane_combo)
+        rules.addWidget(ground, 0, 0)
         rules.addWidget(self.plane_combo, 0, 1)
-        rules.addWidget(QLabel("over layer"), 1, 0)
+        above = QLabel("Layer above")
+        above.setBuddy(self.over_combo)
+        rules.addWidget(above, 1, 0)
         rules.addWidget(self.over_combo, 1, 1)
         rules.setColumnStretch(1, 1)
         self.geometry_label = QLabel()
