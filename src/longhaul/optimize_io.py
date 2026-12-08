@@ -200,7 +200,7 @@ def pareto_figure(views: Sequence[ScoredCandidate]):
                 ("Pareto", [v for v in plotted if v.pareto], ACCENT, 32, True)):
             if not subset:
                 continue
-            ax.scatter([display("delay", v.delay_worst_s)[0] for v in subset],
+            ax.scatter([display("delay", v.delay_late_s)[0] for v in subset],
                        [display("energy", v.energy_cycle_j)[0] for v in subset],
                        s=size, c=colour, label=name, zorder=3 if ring else 2,
                        **({"edgecolors": "black", "linewidths": 0.5} if ring else {}))
@@ -238,7 +238,7 @@ def write_html(path: Path, views: Sequence[ScoredCandidate],
             ("evaluated", [v for v in plotted if not v.pareto], GREY),
             ("Pareto", [v for v in plotted if v.pareto], ACCENT)):
         fig.add_trace(go.Scatter(
-            x=[display("delay", v.delay_worst_s)[0] for v in subset],
+            x=[display("delay", v.delay_late_s)[0] for v in subset],
             y=[display("energy", v.energy_cycle_j)[0] for v in subset],
             mode="markers", name=name,
             marker={"size": 9 if name == "Pareto" else 6, "color": colour},

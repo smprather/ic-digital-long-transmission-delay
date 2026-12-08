@@ -47,8 +47,9 @@ designs in batches to find the best layer, width and driver for a route.
 - **Repeater count.** The smallest `N` whose worst stage transition is within
   `max_tran_ns`, on a route of a given length, layer, width, spacing and
   driver.
-- **Timing.** Delay, rise and fall delay, per-stage delays and
-  transitions, the worst stage, and the Elmore estimate for comparison.
+- **Timing.** Base delay, early and late variation bounds, the arrival window,
+  rise and fall delay, per-stage delays and transitions, the worst stage, and
+  the Elmore estimate for comparison.
 - **Cost.** Energy / cycle, energy vs. the ideal `C·V²`, leakage, cell area,
   area per mm.
 - **Trends.** A sweep of any route parameter against any output, as CSV, PNG
@@ -245,6 +246,10 @@ Every cell output is biased with a `.nodeset` at its settled pre-edge level
 operating point converge without biasing the transient; the decks do not use
 `.ic` or `uic`.
 
+The first stage starts from the run's max transition limit (`max_tran_ns`), not
+from the cell's minimum slew: the input is the worst edge the limit allows. A
+probe is therefore limit-specific, and the limit is part of its cache key.
+
 ### The stage-count search
 
 The solver probes `N = 1, 2, …` in batches and stops at the first `N` whose
@@ -252,6 +257,42 @@ worst stage-end transition is within the limit. It stops at the first passing
 count, not the fastest one; a longer route needs more stages, and a shorter one
 needs fewer. `solve.max_stages` caps the search; when nothing passes, the
 result is `cannot_meet` with the best `N` found.
+
+### Cell variation
+
+When the Liberty library carries LVF early/late sigma tables
+(`ocv_sigma_cell_rise`, `ocv_sigma_cell_fall`), each simulated stage is looked
+up at the operating point it actually ran at: the previous stage's measured
+transition (or `max_tran_ns` for the first stage), and the stage's load. The
+load is the wire segment's capacitance **before** `cap_multiplier` plus the
+next cell's input capacitance; the multiplier models surrounding-net
+aggression and is not part of what the cell's tables describe. The restorer
+stage is included, and the edge at each stage follows the cell's polarity
+(a buffer keeps its edge, an inverter alternates).
+
+The 1σ spread of the whole route, A to B, is the root sum of squares of the
+per-stage sigmas. The reported five numbers describe the **late-critical
+edge** (the one with the largest late delay):
+
+- base delay — that edge's nominal measured delay;
+- early delay — base − N·σ_early;
+- late delay — base + N·σ_late;
+- early sigma — the edge's RSS σ_early;
+- late sigma — the edge's RSS σ_late.
+
+The arrival window is late − early = N·(σ_early + σ_late). `[variation] sigma`
+sets N (default 3, `0` disables variation); it is also a control in the GUI and
+is never an optimizer search knob. With `N = 0`, or a library without LVF data,
+the bounds collapse onto the base delay and the window is zero. Per-edge values
+and the per-stage sigma arrays are in the JSON.
+
+The synthetic development library at
+`src/longhaul/demo/ihp-sg13cmos5l/liberty-variation/` adds 2 % early and 3 %
+late sigma tables at every NLDM point, so the whole path can be exercised
+offline; it is illustrative data, not silicon data. Use
+`src/longhaul/demo/demo-variation.toml` to solve against it. Transition
+variation and the moments-based (skewness/kurtosis/mean-shift) LVF groups are
+not modelled.
 
 ### Polarity
 
@@ -393,7 +434,8 @@ or measures against is range-checked and named in the error
 (`solve.max_stages`, `path.max_pi_segment_um`, `path.default_length_um`,
 `cells.default_drive`, `wire.via_cuts.default`, `experimental.pull_ohms`,
 `rc.tc_reference_c`, `measure.delay_target_swing_pct`). The delay swing target
-must be finite and strictly between 0 and 100.
+must be finite and strictly between 0 and 100. `[variation] sigma` must be
+finite and at least 0 (`0` disables variation).
 
 Command-line overrides are checked the same way, before any tool starts, any
 candidate is scheduled and any run directory is written: `--max-tran-ns` must be
@@ -454,10 +496,11 @@ uv run longhaul gui --config X
 
 The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
-input pane leads with Length, Cell, Drive, Layer and the transition limit;
-geometry, coupling, load and supply settings sit under **Advanced**. **Run
-solve** submits the snapshot the controls hold, and **Auto update** (on by
-default) debounces and submits the latest valid snapshot as the inputs settle.
+input pane leads with Length, Cell, Drive, Layer, the transition limit and
+**N sigma**; geometry, coupling, load and supply settings sit under
+**Advanced**. **Run solve** submits the snapshot the controls hold, and **Auto
+update** (on by default) debounces and submits the latest valid snapshot as the
+inputs settle.
 
 A route schematic sits at the top of the results pane, above the result views,
 so it stays visible in both. It is derived from the accepted result only:
@@ -485,9 +528,10 @@ so it stays visible in both. It is derived from the accepted result only:
 
 The results area has two tabs:
 
-- **Results**: the summary groups delay, worst transition (with its limit, worst
-  stage and edge), repeater count, energy per cycle and area. Every remaining
-  registry value (timing, repeaters, energy, wire, polarity) is under
+- **Results**: the summary groups base delay, late delay, the arrival window,
+  worst transition (with its limit, worst stage and edge), repeater count,
+  energy per cycle and area. Every remaining
+  registry value (timing, variation, repeaters, energy, wire, polarity) is under
   **Details**, formatted through the output registry; a value the result does not
   carry is left out, and the polarity group appears only when the solve applied,
   or tried to apply, a polarity fix. A result belonging to an older route is
@@ -568,9 +612,9 @@ combination missing from the catalog is skipped and listed under `skipped:`.
 
 ### Budget
 
-`max_points` limits the number of distinct routes solved; max-tran values cost
-nothing, because probes are cached per route and stage count. A transition-limit
-axis or grouping adds points on one route, not another route slot. The curve
+`max_points` limits the number of distinct routes solved. A transition-limit
+axis or grouping adds points on one route, not another route slot, but each
+limit is its own probe: limit values are not free cache hits. The curve
 count is the product of the group-by value counts (a numeric group-by range
 takes `count` values, default 5). If it exceeds the budget the plan is refused,
 and the message names the two fixes: raise the budget or group by fewer values.
@@ -639,7 +683,8 @@ name = "delay-example"
 budget_sims = 400     # newly simulated probes; cached ones are free
 
 [objective]
-delay = 1.0           # delay, energy, area, or a weighted blend of them
+delay = 1.0           # late delay, window, energy, area, or a weighted blend
+window = 0.0
 
 [lock]
 length_um = 5000.0
@@ -669,8 +714,8 @@ It prints each wave as it finishes and the winning design:
 ```
 wave 1 (reference): 1 candidates, 0 new probes, 15 cached
 wave 2 (seed): 24 candidates, 87 new probes, 425 cached, best 1174.1 ps N=3 TopMetal1 buf_16 w=1
-reference: N=15 Metal4 buf_4 w=1 s=1 delay 8.56 ns energy 4.218 pJ area 217.7 um2
-best: N=3 TopMetal1 buf_16 w=1 s=1 | delay 1.174 ns, energy 2.237 pJ, area 136.1 um2, objective 0.1372
+reference: N=15 Metal4 buf_4 w=1 s=1 late delay 8.56 ns window 0 ps energy 4.218 pJ area 217.7 um2
+best: N=3 TopMetal1 buf_16 w=1 s=1 | late delay 1.174 ns, window 0 ps, energy 2.237 pJ, area 136.1 um2, objective 0.1372
 rows: 25, new probes: 87, cached: 440, waves: 2, stopped: budget
 pareto: 2 designs
 ```
@@ -681,8 +726,8 @@ because the delay is U-shaped in it — a loose limit picks few stages, a tight 
 picks many, and the fastest design is usually in between. Across the 1,626 routes
 with a full stage-count scan in this project's cache, the delay minimum sat
 strictly inside the scanned range for 16% of them, by a median of 21% over the
-loosest limit. The limit is not part of the probe cache key, so trying several
-limits reuses the same probes.
+loosest limit. The limit is part of the probe cache key, so each limit's probes
+are distinct; changing it never reuses another limit's answer.
 
 Anchoring the plane and the over layer to `one_below` and `top` is deliberate:
 they then follow the layer, so every candidate is compared like for like. A
@@ -719,7 +764,12 @@ saved problem file, and in a Run.
 
 ### The objective, constraints and the Pareto front
 
-The objective is `Σ weight · metric / reference`. Each metric uses the locked
+The objective is `Σ weight · metric / reference`. The metrics are **late
+delay** (`delay`), **arrival window** (`window`), energy and area. `delay` is
+the worst-case bound that includes N-sigma variation; with `N = 0` or a
+library without LVF data it is the measured base delay. `window` is
+late − early, the uncertainty span the variation creates, and it is 0 at
+`N = 0`. Each metric uses the locked
 base design's positive value when available. If that value is missing or nonpositive,
 the first positive value in a completed search wave supplies the reference
 in candidate submission order. The reference then stays fixed for the run.
@@ -730,7 +780,7 @@ point increase in the energy ratio. Constraints (`max_energy_j`, `max_area_um2`)
 infeasible without dropping its row.
 
 The delay-optimal design is rarely the energy-optimal one, so every run also
-writes the non-dominated eligible designs over delay, energy and area as
+writes the non-dominated eligible designs over delay, window, energy and area as
 `pareto.csv`. With Matplotlib installed it also writes `pareto.png`. The GUI
 marks those rows in bold.
 
@@ -763,8 +813,9 @@ The GUI's third tab does the same search:
 - The base geometry is shown above the settings, with **Import Solve tab parameters** to
   replace the snapshot explicitly. The settings scroll; **Run**, **Cancel**,
   progress and the activity line stay pinned.
-- **Goal** opens on **Minimize delay**. **Weighted objective** reveals the delay,
-  energy and area weights; the optional energy and area caps sit beside them.
+- **Goal** opens on **Minimize delay**. **Weighted objective** reveals the late
+  delay, arrival window, energy and area weights; the optional energy and area
+  caps sit beside them.
 - Each knob has a typed **Locked / Search** field, including the transition
   limit. A numeric search knob has an explicit **Range** (`min`, `max`, `step`)
   or **List** editor; categorical knobs take a comma list or `all`. Search
@@ -772,17 +823,22 @@ The GUI's third tab does the same search:
   own collapsible control, next to the search name and new-probe budget.
 - The summary above the table carries units and the percentage change against
   the locked base design, and says how many candidates were rejected.
-- The sortable results table keeps Pareto rows in bold. **Show** filters
-  **Feasible**, **Rejected**, **Failed** or **All** rows, and a **Reason** column
-  names the cap or failure for the rows that have one.
+- The sortable results table keeps Pareto rows in bold and shows base delay,
+  late delay, arrival window and both whole-route sigmas alongside stages,
+  energy and area. **Show** filters **Feasible**, **Rejected**, **Failed** or
+  **All** rows, and a **Reason** column names the cap or failure for the rows
+  that have one.
 - **Apply selected** uses the row currently selected; **Apply best** and a
   double-click use the winning candidate. Both set the Solve tab to that exact
   route and transition limit and re-solve it.
-- Selecting a row rings the matching point on the delay-vs-energy scatter by
-  candidate identity. Waves are coalesced at a bounded rate, so a burst of
+- Selecting a row rings the matching point on the late-delay-vs-energy scatter
+  by candidate identity. Waves are coalesced at a bounded rate, so a burst of
   updates does not rebuild the table and plot per wave; selection and sort order
   survive a newer batch. Editing the draft leaves the accepted run and its
   summary on screen until the next run.
+- **N sigma** sits with the transition limit and applies to the Solve tab, the
+  next sweep and the next optimization. Changing it re-derives from cached
+  probe sigmas; it is not an optimizer knob.
 - **Save** and **Load** read and write the problem file.
 
 The Solve tab pauses while an optimization runs and comes back when it ends.
@@ -851,12 +907,15 @@ are marked `plottable = False`.
 In JSON mode stdout carries one document and nothing else: progress, warnings,
 the human summary and the log path all go to stderr, for `solve` and for
 `optimize` alike. A command that has no result to report writes no document.
+`sigma_multiplier` records the N in force, and the probe object carries the
+per-stage 1σ arrays (`stage_sigma_*`).
 
 The names are:
 
 | Group | Names |
 |---|---|
 | timing | `delay_rise_s`, `delay_fall_s`, `delay_worst_s`, `delay_per_um_s`, `velocity_m_per_s`, `worst_tran_s`, `elmore_delay_s`, `worst_tran_stage`, `worst_tran_edge` |
+| variation | `delay_early_s`, `delay_late_s`, `sigma_early_s`, `sigma_late_s`, `window_s` |
 | repeaters | `n_stages`, `repeaters`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2` |
 | energy | `energy_rise_j`, `energy_fall_j`, `energy_cycle_j`, `power_per_ghz_w`, `energy_per_mm_j`, `ideal_ratio`, `leakage_w` |
 | wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `c_total_f` |
@@ -890,8 +949,8 @@ experiment; the probe key decides whether a probe is still valid.
 
 A probe's cache key hashes:
 
-- the route and N, and the end structure (open, end load or restorer), because
-  each writes a different deck;
+- the route and N, the end structure (open, end load or restorer), and the max
+  transition limit, because each writes a different deck;
 - the rise and fall decks as generated, with the stop time left out, which
   covers the config-only settings, the extracted wire capacitance, the sense
   sources, the measurements, the waveform line and the auto transient step;
@@ -906,8 +965,9 @@ A probe's cache key hashes:
   the longhaul version;
 - the technology revision of the run.
 
-The max-transition limit is never part of it, so changing the limit reuses
-earlier probes.
+The max-transition limit is part of the key (see above), so each limit's probes
+are distinct. The variation multiplier is not: changing `[variation] sigma`
+re-derives the bounds from the sigma arrays already recorded in the probe.
 
 ### The technology revision
 
@@ -1009,6 +1069,10 @@ docs/               design, plans and studies
 
 ## Known limitations
 
+- LVF support covers `ocv_sigma_cell_rise` / `ocv_sigma_cell_fall` only.
+  Transition variation and the moments-based groups (skewness, kurtosis,
+  mean-shift) are not modelled. The bundled variation library is synthetic
+  development data, not silicon characterization.
 - `[experimental] pull_ohms` is an experiment hook that adds a pull resistor
   from each stage's ground to true ground. It is off (0) by default and is not
   validated.

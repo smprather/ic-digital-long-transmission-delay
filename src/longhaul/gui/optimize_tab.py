@@ -105,9 +105,9 @@ KNOB_LABELS = {"vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Lay
 
 def _delay_per_um(view: ScoredCandidate) -> float | None:
     """The measured delay divided by the route length, in ps per micron."""
-    if view.delay_worst_s is None or not view.route.length_um:
+    if view.delay_late_s is None or not view.route.length_um:
         return None
-    return view.delay_worst_s / view.route.length_um * 1e12
+    return view.delay_late_s / view.route.length_um * 1e12
 
 
 @dataclass(frozen=True)
@@ -1118,7 +1118,8 @@ class OptimizeTab(QWidget):
 
         text = (f"best: {best.route.layer} {best.route.family}_{best.route.drive} "
                 f"w={best.route.width_factor:g} s={best.route.spacing_factor:g} "
-                f"Stages {best.n_stages} · Delay {_shown(best.delay_worst_s, 'delay')} · "
+                f"Stages {best.n_stages} · Late delay {_shown(best.delay_late_s, 'delay')} · "
+                f"Window {_shown(best.window_s, 'window')} · "
                 f"Energy {_shown(best.energy_cycle_j, 'energy')} · "
                 f"Area {_shown(best.area_um2, 'area')} · "
                 f"Objective {score_text(best.score)}")
@@ -1666,7 +1667,11 @@ def _hover_text(view: ScoredCandidate, problem, is_best: bool) -> str:
     r = view.route
     lines = [
         f"{r.layer} \u00b7 {r.family}_{r.drive}" + ("   \u2605 best" if is_best else ""),
-        f"Delay {_shown(view.delay_worst_s, 'delay')}",
+        f"Late delay {_shown(view.delay_late_s, 'delay')}",
+        f"Base delay {_shown(view.delay_worst_s, 'delay')}",
+        f"Window {_shown(view.window_s, 'window')}",
+        f"Sigma early {_shown(view.sigma_early_s, 'delay')}",
+        f"Sigma late {_shown(view.sigma_late_s, 'delay')}",
         f"Energy {_shown(view.energy_cycle_j, 'energy')}",
         f"Area {_shown(view.area_um2, 'area')}",
         f"Stages {view.n_stages}"

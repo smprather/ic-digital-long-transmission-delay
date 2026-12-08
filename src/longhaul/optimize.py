@@ -918,7 +918,7 @@ class _Run:
             best = best_row(self.problem, rows, self.refs)
             suffix = ""
             if best is not None:
-                suffix = (f", best {best.delay_worst_s * 1e12:.1f} ps "
+                suffix = (f", best {best.delay_late_s * 1e12:.1f} ps "
                           f"N={best.n_stages} {best.route.layer} "
                           f"{best.route.family}_{best.route.drive} "
                           f"w={best.route.width_factor:g}")

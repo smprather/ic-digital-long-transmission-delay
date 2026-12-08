@@ -546,7 +546,8 @@ def test_hover_text_lists_every_live_parameter(win):
     problem = tab.problem()
     view = scored_view(problem, [a_row(tab._route())], {"delay": 2e-9})[0]
     text = _hover_text(view, problem, True)
-    for field in ("Delay", "Energy", "Area", "Stages", "Limit", "Width", "Spacing",
+    for field in ("Late delay", "Base delay", "Window", "Sigma early", "Sigma late",
+                  "Energy", "Area", "Stages", "Limit", "Width", "Spacing",
                   "Plane", "Vth", "Cap mult", "Supply", "Length", "Objective"):
         assert field in text, f"{field} missing from hover text"
     # A locked knob says so, a free one does not.
@@ -1414,7 +1415,8 @@ def test_the_best_summary_shows_units_without_a_base_delta(win, qtbot):
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     text = tab.summary_label.text()
-    assert "Delay" in text and "ps" in text
+    assert "Late delay" in text and "ps" in text
+    assert "Window" in text
     assert "Energy" in text and "Area" in text
     assert "vs base" not in text and "%" not in text
 
