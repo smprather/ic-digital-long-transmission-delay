@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from longhaul.cache import file_closure, spice_file_reference
+from longhaul.cache import spice_file_reference
 from longhaul.config import LsfSettings
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
@@ -183,36 +183,48 @@ def _write_atomic(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _references(line: str) -> list[tuple[int, int, Path]]:
-    """(start, end, path) of every file a deck line references."""
+def _references(line: str) -> list[tuple[int, int, Path, bool]]:
+    """(start, end, path, follow includes) of every file a deck line references.
+
+    A SPICE include (`.include`, `.lib`) is text and may include more files; an
+    OSDI module is a binary the simulator loads whole, never parsed as text.
+    """
     out = []
     reference = spice_file_reference(line)
     if reference is not None:
         _directive, path, (start, end) = reference
-        out.append((start, end, path))
+        out.append((start, end, path, True))
     match = _PRE_OSDI.match(line)
     if match is not None:
-        out.append((match.start(2), match.end(2), Path(match.group(2))))
+        out.append((match.start(2), match.end(2), Path(match.group(2)), False))
     return out
 
 
-def stage_inputs(text: str, staging: Path) -> str:
-    """Copy every file a deck references under `staging` and point the deck there.
+def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool) -> Path:
+    """Copy one referenced file (and, for text, its own references) under `staging`."""
+    target = staged.get(path)
+    if target is not None:
+        return target
+    target = staging / str(path).lstrip("/")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged[path] = target  # before the rewrite, so an include cycle terminates
+    if not path.is_file():
+        return target
+    shutil.copy2(path, target)
+    if follow:
+        text = path.read_text(errors="replace")
+        rewritten = _rewrite_text(text, staging, staged)
+        if rewritten != text:
+            target.write_text(rewritten)
+    return target
 
-    The staged copies keep each file's absolute layout, so a relative include
-    inside a model or netlist still resolves. Only files in the reference
-    closure are copied; the worker never reads the submitter's tree directly.
-    """
+
+def _rewrite_text(text: str, staging: Path, staged: dict[Path, Path]) -> str:
     lines = []
     for line in text.splitlines(keepends=True):
         pieces, cursor = [], 0
-        for start, end, path in _references(line):
-            target = staging / str(path).lstrip("/")
-            for source in file_closure([path]):
-                dest = staging / str(source).lstrip("/")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if source.is_file() and not dest.exists():
-                    shutil.copy2(source, dest)
+        for start, end, path, follow in _references(line):
+            target = _stage(path, staging, staged, follow)
             token = line[start:end]
             quoted = len(token) >= 2 and token[0] in "\"'" and token[-1] == token[0]
             replacement = f"{token[0]}{target}{token[-1]}" if quoted else str(target)
@@ -222,6 +234,17 @@ def stage_inputs(text: str, staging: Path) -> str:
         pieces.append(line[cursor:])
         lines.append("".join(pieces))
     return "".join(lines)
+
+
+def stage_inputs(text: str, staging: Path,
+                 staged: dict[Path, Path] | None = None) -> str:
+    """Copy every file a deck references under `staging` and point the deck there.
+
+    Staged copies keep each file's absolute layout and their own include lines
+    are rewritten the same way, so both relative and absolute includes resolve
+    on the worker. `staged` memoizes the copies across a probe's retry decks.
+    """
+    return _rewrite_text(text, staging, {} if staged is None else staged)
 
 
 class LsfExecutor(ProbeExecutor):
@@ -380,12 +403,13 @@ class LsfExecutor(ProbeExecutor):
         directory = self.settings.work_dir / name
         directory.mkdir(parents=True, exist_ok=True)
         staging = directory / "inputs" / "root"
+        staged: dict[Path, Path] = {}
         edges = []
         for edge in ("rise", "fall"):
             attempts, tstop = [], None
             for _ in range(job.retries + 1):
                 deck = job.make_deck(edge, tstop)
-                text = stage_inputs(deck.text, staging)
+                text = stage_inputs(deck.text, staging, staged)
                 attempts.append({
                     "text": text, "n_stages": deck.n_stages, "tstop_s": deck.tstop_s,
                     "names": list(deck.names), "derate": deck.derate,

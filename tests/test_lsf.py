@@ -101,6 +101,32 @@ def test_find_returns_none_when_absent():
     assert LsfScheduler(runner).find("longhaul-abc-1") is None
 
 
+def test_stage_inputs_copies_the_include_tree_and_osdi_modules(tmp_path):
+    from longhaul.lsf import stage_inputs
+
+    pdk = tmp_path / "pdk"
+    pdk.mkdir()
+    extra = pdk / "extra.inc"
+    extra.write_text("* extra\n")
+    model = pdk / "models.lib"
+    model.write_text(f".include {extra}\n")
+    osdi = pdk / "device.osdi"
+    osdi.write_bytes(b"\x00\x01include\x02")
+    staging = tmp_path / "staging"
+
+    text = stage_inputs(f".lib {model} mos_tt\npre_osdi {osdi}\n", staging)
+
+    staged_model = staging / str(model).lstrip("/")
+    staged_extra = staging / str(extra).lstrip("/")
+    staged_osdi = staging / str(osdi).lstrip("/")
+    assert f".lib {staged_model} mos_tt" in text
+    assert f"pre_osdi {staged_osdi}" in text
+    # The model's own include now points at the staged copy too.
+    assert f".include {staged_extra}" in staged_model.read_text()
+    # An OSDI module is copied byte for byte, never rewritten as text.
+    assert staged_osdi.read_bytes() == osdi.read_bytes()
+
+
 # --- the LSF executor lifecycle ----------------------------------------------
 
 
