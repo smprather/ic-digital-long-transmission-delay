@@ -7,7 +7,7 @@ from conftest import CONFIG, REFERENCE_CONFIG
 from helpers import config_with_key, config_with_tran_step
 
 import longhaul
-from longhaul.config import Range, load_config
+from longhaul.config import LsfSettings, Range, load_config
 from longhaul.errors import ConfigError
 
 
@@ -338,3 +338,107 @@ def test_swing_threshold_must_lie_strictly_between_0_and_100(value, tmp_path):
 def test_an_out_of_domain_value_names_its_key(key, value, tmp_path):
     with pytest.raises(ConfigError, match=re.escape(key)):
         load_config(config_with_key(tmp_path, key, value))
+
+
+# --- optional LSF execution settings -----------------------------------------
+
+
+def _lsf_body(**changes) -> str:
+    values = {
+        "enabled": "true", "queue": '"example-batch"', "project": '"example-project"',
+        "work_dir": '"./shared-study-work"', "max_jobs": "50", "memory_mb": "1024",
+        "timeout_s": "900",
+    }
+    values.update({k: str(v) for k, v in changes.items()})
+    return "\n".join(f"{k} = {v}" for k, v in values.items())
+
+
+def _config_with_lsf(tmp_path, body: str) -> Path:
+    """A copy of the demo config with an [execution.lsf] table appended."""
+    path = tmp_path / "lsf.toml"
+    path.write_text(CONFIG.read_text() + f"\n[execution.lsf]\n{body}\n")
+    return path
+
+
+def test_lsf_execution_settings_are_optional():
+    assert load_config(CONFIG).execution_lsf is None
+
+
+def test_lsf_execution_settings_parse(tmp_path):
+    lsf = load_config(_config_with_lsf(tmp_path, _lsf_body())).execution_lsf
+    assert lsf.enabled is True
+    assert lsf.queue == "example-batch" and lsf.project == "example-project"
+    # A relative work directory follows the config file, like every other asset.
+    assert lsf.work_dir == (tmp_path / "shared-study-work").resolve()
+    assert (lsf.max_jobs, lsf.memory_mb, lsf.timeout_s) == (50, 1024, 900.0)
+    # The tuning knobs keep their documented defaults.
+    assert (lsf.slots, lsf.memory_limit_mb) == (2, None)
+    assert (lsf.poll_interval_s, lsf.grace_s, lsf.env) == (5.0, 60.0, ())
+
+
+def test_lsf_optional_settings_parse(tmp_path):
+    lsf = load_config(_config_with_lsf(tmp_path, _lsf_body(
+        slots=4, memory_limit_mb=2048, poll_interval_s=2.5, grace_s=0,
+        env='["SPICE_LIB_DIR", "LD_LIBRARY_PATH"]'))).execution_lsf
+    assert (lsf.slots, lsf.memory_limit_mb) == (4, 2048)
+    assert (lsf.poll_interval_s, lsf.grace_s) == (2.5, 0.0)
+    assert lsf.env == ("SPICE_LIB_DIR", "LD_LIBRARY_PATH")
+
+
+def test_a_disabled_lsf_table_still_parses(tmp_path):
+    lsf = load_config(_config_with_lsf(tmp_path, _lsf_body(enabled="false"))).execution_lsf
+    assert lsf is not None and lsf.enabled is False
+
+
+def test_lsf_project_is_optional(tmp_path):
+    body = "\n".join(line for line in _lsf_body().splitlines()
+                     if not line.startswith("project = "))
+    assert load_config(_config_with_lsf(tmp_path, body)).execution_lsf.project is None
+
+
+@pytest.mark.parametrize("changes, key", [
+    ({"queue": '""'}, r"execution\.lsf\.queue"),
+    ({"max_jobs": "0"}, r"execution\.lsf\.max_jobs"),
+    ({"max_jobs": "1.5"}, r"execution\.lsf\.max_jobs"),
+    ({"memory_mb": "0"}, r"execution\.lsf\.memory_mb"),
+    ({"timeout_s": "0"}, r"execution\.lsf\.timeout_s"),
+    ({"timeout_s": "nan"}, r"execution\.lsf\.timeout_s"),
+    ({"slots": "0"}, r"execution\.lsf\.slots"),
+    ({"memory_limit_mb": "0"}, r"execution\.lsf\.memory_limit_mb"),
+    ({"poll_interval_s": "0"}, r"execution\.lsf\.poll_interval_s"),
+    ({"grace_s": "-1"}, r"execution\.lsf\.grace_s"),
+    ({"env": '["not-a-name"]'}, r"execution\.lsf\.env"),
+    ({"env": "[7]"}, r"execution\.lsf\.env"),
+])
+def test_bad_lsf_setting_names_its_key(tmp_path, changes, key):
+    with pytest.raises(ConfigError, match=key):
+        load_config(_config_with_lsf(tmp_path, _lsf_body(**changes)))
+
+
+def test_lsf_missing_key_names_it(tmp_path):
+    body = "\n".join(line for line in _lsf_body().splitlines()
+                     if not line.startswith("queue = "))
+    with pytest.raises(ConfigError, match=r"execution\.lsf\.queue"):
+        load_config(_config_with_lsf(tmp_path, body))
+
+
+def test_lsf_work_dir_must_be_a_directory(tmp_path):
+    not_a_dir = tmp_path / "file"
+    not_a_dir.write_text("x")
+    with pytest.raises(ConfigError, match=r"execution\.lsf\.work_dir"):
+        load_config(_config_with_lsf(tmp_path, _lsf_body(work_dir=f'"{not_a_dir}"')))
+
+
+def test_lsf_settings_do_not_enter_the_probe_identity(pdk, tmp_path):
+    from dataclasses import replace
+
+    from helpers import fake_tech
+
+    from longhaul.cache import run_settings
+
+    tech = fake_tech(pdk, tmp_path)
+    before = run_settings(tech)
+    tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
+        enabled=True, queue="q", project=None, work_dir=tmp_path, max_jobs=1,
+        memory_mb=1, timeout_s=1.0))
+    assert run_settings(tech) == before

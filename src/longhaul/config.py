@@ -34,6 +34,29 @@ class ModelLib:
 
 
 @dataclass(frozen=True)
+class LsfSettings:
+    """The optional LSF executor's site settings.
+
+    Independent of the simulator configuration: an absent or disabled table
+    leaves every operation local, and only Sweep and Optimize select it. The
+    values are tuning knobs, not sizing guarantees.
+    """
+
+    enabled: bool
+    queue: str
+    project: str | None
+    work_dir: Path  # shared by the submit and execution hosts
+    max_jobs: int  # pending plus running probe jobs for one study
+    memory_mb: int
+    timeout_s: float  # per job, queue wait included
+    slots: int = 2  # edge processes, one host
+    memory_limit_mb: int | None = None  # an enforced limit; the reservation is separate
+    poll_interval_s: float = 5.0
+    grace_s: float = 60.0  # shared-filesystem visibility after a job reports DONE
+    env: tuple[str, ...] = ()  # names forwarded to the job; never their values
+
+
+@dataclass(frozen=True)
 class Config:
     path: Path
     liberty_search_paths: tuple[Path, ...]
@@ -90,6 +113,7 @@ class Config:
     reduce_binary: Path | None
     osdi: tuple[Path, ...]
     models: tuple[ModelLib, ...]
+    execution_lsf: LsfSettings | None
 
 
 def _get(table: dict[str, Any], key: str, prefix: str) -> Any:
@@ -373,6 +397,81 @@ def _optional_positive(root: dict, dotted: str, default: float) -> float:
     return value
 
 
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def _optional_table(root: dict, dotted: str) -> dict | None:
+    """A table that may be omitted entirely; None when any part is absent."""
+    table = root
+    for part in dotted.split("."):
+        if not isinstance(table, dict) or part not in table:
+            return None
+        table = table[part]
+    if not isinstance(table, dict):
+        raise ConfigError(f"config key {dotted} must be a table, got {table!r}")
+    return table
+
+
+def _count(table: dict, key: str, prefix: str, low: int) -> int:
+    value = _typed(_get(table, key, prefix), "int", f"{prefix}.{key}")
+    if value < low:
+        raise ConfigError(f"config key {prefix}.{key} must be at least {low}, got {value!r}")
+    return value
+
+
+def _positive_float(table: dict, key: str, prefix: str, default: float,
+                    *, allow_zero: bool = False) -> float:
+    value = table.get(key, default)
+    value = float(_typed(value, "float", f"{prefix}.{key}"))
+    ok = math.isfinite(value) and (value >= 0 if allow_zero else value > 0)
+    if not ok:
+        bound = ">= 0" if allow_zero else "> 0"
+        raise ConfigError(f"config key {prefix}.{key} must be finite and {bound}, got {value!r}")
+    return value
+
+
+def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
+    """The optional [execution.lsf] table, or None when it is absent.
+
+    A present table is validated whether or not it is enabled, so a typo in a
+    parked configuration is still reported by `longhaul check`.
+    """
+    table = _optional_table(root, "execution.lsf")
+    if table is None:
+        return None
+    prefix = "execution.lsf"
+    enabled = _typed(_get(table, "enabled", prefix), "bool", f"{prefix}.enabled")
+    queue = _typed(_get(table, "queue", prefix), "str", f"{prefix}.queue").strip()
+    if not queue:
+        raise ConfigError(f"config key {prefix}.queue must not be empty")
+    project = table.get("project")
+    if project is not None:
+        project = _typed(project, "str", f"{prefix}.project").strip() or None
+    work_dir = _asset(_typed(_get(table, "work_dir", prefix), "str", f"{prefix}.work_dir"), base)
+    if work_dir.exists() and not work_dir.is_dir():
+        raise ConfigError(f"config key {prefix}.work_dir must be a directory, got {work_dir}")
+    env_items = table.get("env", [])
+    if not isinstance(env_items, list):
+        raise ConfigError(f"config key {prefix}.env must be a list")
+    env = []
+    for item in env_items:
+        if not isinstance(item, str) or _ENV_NAME.match(item) is None:
+            raise ConfigError(
+                f"config key {prefix}.env must hold environment variable names, got {item!r}")
+        env.append(item)
+    return LsfSettings(
+        enabled=enabled, queue=queue, project=project, work_dir=work_dir,
+        max_jobs=_count(table, "max_jobs", prefix, 1),
+        memory_mb=_count(table, "memory_mb", prefix, 1),
+        timeout_s=_positive_float(table, "timeout_s", prefix, 0.0),
+        slots=_count(table, "slots", prefix, 1) if "slots" in table else 2,
+        memory_limit_mb=(_count(table, "memory_limit_mb", prefix, 1)
+                         if "memory_limit_mb" in table else None),
+        poll_interval_s=_positive_float(table, "poll_interval_s", prefix, 5.0),
+        grace_s=_positive_float(table, "grace_s", prefix, 60.0, allow_zero=True),
+        env=tuple(env))
+
+
 def _check_values(cfg: Config) -> None:
     """Range checks on values the solve and the deck divide by or count with."""
     if cfg.max_stages < 1:
@@ -501,6 +600,7 @@ def load_config(path: Path) -> Config:
         reduce_binary=_reducer(root, base),
         osdi=_paths(root, "spice.osdi", base),
         models=tuple(models),
+        execution_lsf=_lsf_settings(root, base),
     )
     _check_values(cfg)
     return cfg
