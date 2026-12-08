@@ -226,22 +226,25 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
 
 # Bumped when what a run fingerprint covers changes, so a fingerprint taken by an
 # older longhaul is never compared with one taken by a newer one.
-RUN_FINGERPRINT_VERSION = 2
+RUN_FINGERPRINT_VERSION = 3
 
 
-def run_fingerprint(tech: "Tech") -> str:
+def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
     """The identity of the resolved run inputs, recorded beside the probe identity.
 
     A probe key follows the decks a probe actually simulates. This covers what a
     run resolves its work from instead: how far the stage scan may go, the
-    defaults and grids every route inherits, and the technology revision. A change
-    here makes a recorded study a different experiment even when every probe it
-    used is still valid and reusable.
+    variation multiplier, the defaults and grids every route inherits, and the
+    technology revision. A change here makes a recorded study a different
+    experiment even when every probe it used is still valid and reusable.
     """
     cfg = tech.cfg
     return _digest({
         "version": RUN_FINGERPRINT_VERSION,
         "technology_revision": getattr(tech, "revision", None),
+        "variation": {
+            "sigma": cfg.variation_sigma if sigma is None else sigma,
+        },
         "stage_scan": {
             "max_stages": cfg.max_stages,
             "default_max_tran_ns": cfg.default_max_tran_ns,

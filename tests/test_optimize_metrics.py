@@ -250,3 +250,23 @@ def test_a_pre_variation_row_scores_on_its_base_delay():
     assert old.metric("delay") == 1e-9
     assert old.metric("window") == 0.0
     assert best_row(problem(), [old], {"delay": 1e-9}) is old
+    assert scored_view(problem(), [old], {"delay": 1e-9})[0].plottable()
+
+
+def test_a_failed_row_has_no_window_metric():
+    failed = CandidateRow(route=synthetic_route(), status="failed")
+    assert failed.metric("delay") is None
+    assert failed.metric("window") is None
+
+
+def test_a_pure_window_objective_still_scores_when_every_window_is_zero():
+    r = synthetic_route()
+    p = problem(weights={"delay": 0.0, "window": 1.0, "energy": 0.0, "area": 0.0})
+    zero_window = row(r, delay=1e-9)
+    assert refs_of(p, zero_window) == {}
+    assert objective(p, zero_window, {}) == 0.0
+    assert best_row(p, [zero_window], {}) is zero_window
+    # A positive window without a normaliser still stays unscored.
+    nonzero = replace(zero_window, window_s=5e-12)
+    assert objective(p, nonzero, {}) is None
+

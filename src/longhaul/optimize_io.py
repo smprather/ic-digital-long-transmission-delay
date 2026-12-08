@@ -22,17 +22,17 @@ ROUTE_COLUMNS = tuple(f.name for f in fields(RouteInputs))
 # Base delay first, then the variation-aware measurements the objectives read.
 MEASURE_COLUMNS = ("delay_worst_s", "delay_base_s", "delay_late_s", "window_s",
                    "sigma_early_s", "sigma_late_s", "energy_cycle_j", "area_um2")
-RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "status", "reason", "n_stages")
+RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages")
                + MEASURE_COLUMNS
                + ("wave", "seconds", "simulated", "cached"))
-CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "status", "reason", "n_stages")
+CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages")
                + MEASURE_COLUMNS
                + ("objective", "transition_met", "feasible", "eligible", "pareto",
                   "rejections", "wave", "seconds", "simulated", "cached"))
-PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "n_stages", "delay_worst_s",
-                                   "delay_base_s", "delay_late_s", "window_s", "sigma_early_s",
-                                   "sigma_late_s", "energy_cycle_j", "area_um2",
-                                   "objective"))
+PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "n_stages",
+                                   "delay_worst_s", "delay_base_s", "delay_late_s",
+                                   "window_s", "sigma_early_s", "sigma_late_s",
+                                   "energy_cycle_j", "area_um2", "objective"))
 
 
 def new_optimization_dir(root: Path, name: str) -> Path:
@@ -47,10 +47,11 @@ def _cell(value) -> str:
     return str(value)
 
 
-def write_problem(directory: Path, problem: Problem, tech, candidates: int = 0) -> Path:
+def write_problem(directory: Path, problem: Problem, tech, candidates: int = 0,
+                  *, sigma: float | None = None) -> Path:
     prov = Provenance(
         config=str(Path(tech.cfg.path).resolve()), version=longhaul.__version__,
-        settings=provenance_settings(tech), candidates=candidates)
+        settings=provenance_settings(tech, sigma=sigma), candidates=candidates)
     path = Path(directory) / "optimize.toml"
     path.write_text(dump_problem(replace(problem, provenance=prov)))
     return path
@@ -58,7 +59,8 @@ def write_problem(directory: Path, problem: Problem, tech, candidates: int = 0) 
 
 def _raw_document(row: CandidateRow) -> dict:
     doc = {f.name: getattr(row.route, f.name) for f in fields(RouteInputs)}
-    doc.update(max_tran_ns=row.max_tran_ns, status=row.status, reason=row.reason,
+    doc.update(max_tran_ns=row.max_tran_ns, sigma_multiplier=row.sigma_multiplier,
+               status=row.status, reason=row.reason,
                n_stages=row.n_stages, delay_worst_s=row.delay_worst_s,
                delay_base_s=row.delay_base_s, delay_late_s=row.delay_late_s,
                window_s=row.window_s,
@@ -142,6 +144,7 @@ def best_document(candidate, problem: Problem, stopped: str | None = None) -> di
     doc = {
         "route": asdict(candidate.route),
         "max_tran_ns": candidate.max_tran_ns,
+        "sigma_multiplier": getattr(candidate, "sigma_multiplier", None),
         "status": candidate.status,
         "n_stages": candidate.n_stages,
         "delay_worst_s": candidate.delay_worst_s,
@@ -200,7 +203,7 @@ def pareto_figure(views: Sequence[ScoredCandidate]):
                 ("Pareto", [v for v in plotted if v.pareto], ACCENT, 32, True)):
             if not subset:
                 continue
-            ax.scatter([display("delay", v.delay_late_s)[0] for v in subset],
+            ax.scatter([display("delay", v.metric("delay"))[0] for v in subset],
                        [display("energy", v.energy_cycle_j)[0] for v in subset],
                        s=size, c=colour, label=name, zorder=3 if ring else 2,
                        **({"edgecolors": "black", "linewidths": 0.5} if ring else {}))
@@ -208,7 +211,7 @@ def pareto_figure(views: Sequence[ScoredCandidate]):
     else:
         ax.text(0.5, 0.5, "no feasible pair of delay and energy",
                 ha="center", va="center", transform=ax.transAxes)
-    ax.set_xlabel(f"delay ({display('delay', None)[1]})")
+    ax.set_xlabel(f"late delay ({display('delay', None)[1]})")
     ax.set_ylabel(f"energy per cycle ({display('energy', None)[1]})")
     ax.set_title("Optimizer candidates")
     ax.grid(alpha=0.25)
@@ -238,13 +241,13 @@ def write_html(path: Path, views: Sequence[ScoredCandidate],
             ("evaluated", [v for v in plotted if not v.pareto], GREY),
             ("Pareto", [v for v in plotted if v.pareto], ACCENT)):
         fig.add_trace(go.Scatter(
-            x=[display("delay", v.delay_late_s)[0] for v in subset],
+            x=[display("delay", v.metric("delay"))[0] for v in subset],
             y=[display("energy", v.energy_cycle_j)[0] for v in subset],
             mode="markers", name=name,
             marker={"size": 9 if name == "Pareto" else 6, "color": colour},
             text=[_hover_text(v) for v in subset],
             hoverinfo="text+x+y"))
-    fig.update_layout(title=title, xaxis_title=f"delay ({display('delay', None)[1]})",
+    fig.update_layout(title=title, xaxis_title=f"late delay ({display('delay', None)[1]})",
                       yaxis_title=f"energy per cycle ({display('energy', None)[1]})",
                       template="plotly_white")
     fig.write_html(path, include_plotlyjs="cdn")

@@ -167,3 +167,37 @@ def test_the_window_is_the_sigma_span():
     s = summary()
     assert s.window_s == pytest.approx(s.late_s - s.early_s)
     assert s.window_s == pytest.approx(3.0 * (s.sigma_early_s + s.sigma_late_s))
+
+
+def _fake_arc(roles, index_1, index_2, values, name="ocv_sigma_cell_rise", sigma_type="late"):
+    from types import SimpleNamespace
+
+    tbl = SimpleNamespace(
+        name=name, sigma_type=sigma_type, index_1=index_1, index_2=index_2,
+        index_3=(), values=values, axis_roles=lambda: roles)
+    return SimpleNamespace(sigma_tables=lambda: [tbl])
+
+
+def test_from_arc_refuses_three_dimensional_sigma_table():
+    arc = _fake_arc(
+        ("input_net_transition", "total_output_net_capacitance",
+         "related_out_total_output_net_capacitance"),
+        (0.1, 0.2), (1.0, 2.0), (0.01,) * 8)
+    with pytest.raises(ConfigError, match="two-dimensional"):
+        from_arc(arc, 1e-9, 1e-15, where="buf A->Y")
+
+
+@pytest.mark.parametrize("index_1,index_2,values,match", [
+    ((0.1, 0.2), (1.0, 2.0), (0.01, -0.02, 0.03, 0.04), "finite and >= 0"),
+    ((0.1, 0.2), (1.0, 2.0), (0.01, float("nan"), 0.03, 0.04), "finite and >= 0"),
+    ((0.1, 0.2), (1.0, 2.0), (0.01, 0.02, 0.03), "3 values for a 2x2 grid"),
+    ((0.2, 0.1), (1.0, 2.0), (0.01, 0.02, 0.03, 0.04), "not sorted"),
+    ((), (1.0,), (), "empty slew axis"),
+])
+def test_from_arc_refuses_malformed_sigma_tables(index_1, index_2, values, match):
+    arc = _fake_arc(
+        ("input_net_transition", "total_output_net_capacitance"),
+        index_1, index_2, values)
+    with pytest.raises(ConfigError, match=match):
+        from_arc(arc, 1e-9, 1e-15, where="buf A->Y")
+

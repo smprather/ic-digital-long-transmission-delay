@@ -1209,6 +1209,11 @@ class MainWindow(QMainWindow):
     def _text_for(self, request: SolveRequest | None, result: SolveResult) -> str:
         """The plain-text rendering of one result, from its own submitted snapshot."""
         lines = [f"route: {_identity(request)}", f"status: {result.status}"]
+        summary = self._summary_rows(result)
+        if summary:
+            lines.append("Summary:")
+            for label, shown in summary:
+                lines.append(f"  {label}: {shown}")
         group = None
         for name, label, shown in self._pairs_for(result):
             if name != group:

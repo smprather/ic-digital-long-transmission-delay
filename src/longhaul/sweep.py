@@ -710,8 +710,8 @@ class SolveHistory:
                 continue
             self._by_route.setdefault((_key(settings), _key(route)), []).append(rec)
 
-    def cached(self, tech, settings: str, planned: PlannedRoute) -> bool:
-        """Whether every limit this route is planned at has a live solve record.
+    def uncached_limits(self, tech, settings: str, planned: PlannedRoute) -> int:
+        """How many of this route's planned limits lack a live solve record.
 
         A probe starts from the limit, so one limit's record cannot answer another.
         """
@@ -728,7 +728,11 @@ class SolveHistory:
             for limit in limits:
                 if abs(got - limit) <= max(abs(limit), 1e-30) * 1e-9:
                     found.add(limit)
-        return found == limits
+        return len(limits - found)
+
+    def cached(self, tech, settings: str, planned: PlannedRoute) -> bool:
+        """Whether every limit this route is planned at has a live solve record."""
+        return self.uncached_limits(tech, settings, planned) == 0
 
     def median_seconds(self, route: RouteInputs | None) -> float | None:
         if route is None:
@@ -752,13 +756,14 @@ def preview(tech, plan: SweepPlan, history: SolveHistory | None = None,
     for planned in plan.routes:
         if cancel is not None and cancel.cancelled:
             raise Cancelled("the preview was cancelled")
-        if history.cached(tech, settings, planned):
+        missing = history.uncached_limits(tech, settings, planned)
+        if missing == 0:
             cached += 1
             continue
         est = history.median_seconds(planned.route)
         if est is None:
             est = overall if overall is not None else FALLBACK_SECONDS
-        seconds += est
+        seconds += est * missing
     return PlanPreview(len(plan.x_values), len(plan.curves), len(plan.routes),
                        plan.point_count, cached, seconds, plan.skipped)
 

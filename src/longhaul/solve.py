@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 
 from longhaul import outputs, variation
 from longhaul.cache import append_jsonl, run_settings
-from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.logging_setup import logger
 from longhaul.model import (
     RouteFacts,
@@ -113,8 +113,8 @@ class SolveResult:
         return doc
 
 
-def _worst_delay(probe: ProbeResult) -> float:
-    return max(probe.delay_rise_s, probe.delay_fall_s)
+def _worst_delay(probe: ProbeResult, sigma_multiplier: float = 0.0) -> float:
+    return variation.summarize_probe(probe, sigma_multiplier).late_s
 
 
 def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
@@ -262,10 +262,11 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
                   cancel: CancelToken | None, say, simulate_fn,
                   done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
                   ledger: ProbeLedger | None, batch: int, note,
-                  inflight: dict[int, Future], max_tran_ns: float | None = None):
-    """Choose between the restorer and the next even N. Returns the fix, the probe to report,
-    both candidate delays, any warnings, the extra probes and why the phase stopped
-    early ("cancelled" or "budget") when it did."""
+                  inflight: dict[int, Future], max_tran_ns: float | None = None,
+                  sigma_multiplier: float = 0.0):
+    """Choose between the restorer and the next even N by late delay. Returns the
+    fix, the probe to report, both candidate delays, any warnings, the extra probes
+    and why the phase stopped early ("cancelled" or "budget") when it did."""
     cfg = tech.cfg
     policy = cfg.polarity_policy
     n = odd_probe.n_stages
@@ -280,7 +281,7 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
             tech, route, n + 1, max_tran_s, cancel, say, simulate_fn, done, failures,
             ledger, batch, note, inflight, max_tran_ns=max_tran_ns)
         if even_probe is not None:
-            even_delay = _worst_delay(even_probe)
+            even_delay = _worst_delay(even_probe, sigma_multiplier)
             for k in unresolved:
                 warnings.append(
                     f"[polarity] N={k} could not be probed ({failures[k]}), so the even "
@@ -313,7 +314,7 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
                 restorer_probe = None
 
     if restorer_probe is not None:
-        restorer_delay = _worst_delay(restorer_probe)
+        restorer_delay = _worst_delay(restorer_probe, sigma_multiplier)
     if restorer_probe is not None and (even_probe is None or restorer_delay <= even_delay):
         return "restorer", restorer_probe, even_delay, restorer_delay, warnings, extras, interrupted
     if even_probe is not None:
@@ -345,7 +346,9 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
     sigma_multiplier = tech.cfg.variation_sigma if sigma is None else sigma
-    if not (math.isfinite(sigma_multiplier) and sigma_multiplier >= 0):
+    if (isinstance(sigma_multiplier, bool)
+            or not isinstance(sigma_multiplier, (int, float))
+            or not (math.isfinite(sigma_multiplier) and sigma_multiplier >= 0)):
         raise RouteError(f"sigma: must be finite and at least 0, got {sigma_multiplier}")
     max_stages = tech.cfg.max_stages
     batch = max(1, tech.workers // 2) if batch is None else max(1, batch)
@@ -449,7 +452,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             (polarity_fix, chosen, polarity_even, polarity_restorer, warnings,
              extra_probes, interrupted) = _fix_polarity(
                 tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done,
-                failures, scope, batch, note, inflight, max_tran_ns=max_tran_ns)
+                failures, scope, batch, note, inflight, max_tran_ns=max_tran_ns,
+                sigma_multiplier=sigma_multiplier)
         except Cancelled:
             interrupted = "cancelled"
         # A cancel can also land while a cached candidate returns normally, so

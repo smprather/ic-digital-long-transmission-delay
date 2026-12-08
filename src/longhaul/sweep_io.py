@@ -46,10 +46,13 @@ def settings_digests(settings: dict) -> dict[str, str]:
             for k, v in settings.items() if k != "config"}
 
 
-def provenance_settings(tech) -> dict[str, str]:
-    """What a study records: the digests of the probe-identity settings and, beside
-    them, the fingerprint of the resolved run inputs."""
-    return {**settings_digests(run_settings(tech)), FINGERPRINT_KEY: run_fingerprint(tech)}
+def provenance_settings(tech, *, sigma: float | None = None) -> dict[str, str]:
+    """What a study records: the digests of the probe-identity settings, the
+    effective variation multiplier, and the fingerprint of the resolved run inputs."""
+    effective = tech.cfg.variation_sigma if sigma is None else sigma
+    return {**settings_digests(run_settings(tech)),
+            "variation_sigma": f"{effective:g}",
+            FINGERPRINT_KEY: run_fingerprint(tech, sigma=sigma)}
 
 
 def changed_settings(recorded: dict, current: dict) -> list[str]:
@@ -80,10 +83,11 @@ def replay_changes(spec: SweepSpec, tech) -> list[str]:
     return replay_report(spec.provenance.settings, tech)[0]
 
 
-def write_sweep_toml(directory: Path, plan: SweepPlan, tech, sweep_id: str) -> Path:
+def write_sweep_toml(directory: Path, plan: SweepPlan, tech, sweep_id: str,
+                     *, sigma: float | None = None) -> Path:
     prov = Provenance(
         config=str(Path(tech.cfg.path).resolve()), version=longhaul.__version__,
-        sweep_id=sweep_id, settings=provenance_settings(tech),
+        sweep_id=sweep_id, settings=provenance_settings(tech, sigma=sigma),
         x_values=plan.x_values, curves=tuple(map(curve_label, plan.curves)),
         skipped=plan.skipped)
     path = Path(directory) / "sweep.toml"
@@ -109,7 +113,7 @@ def copy_run_files(run_directory: Path, destination: Path) -> list[Path]:
 CSV_COLUMNS = (
     ("sweep_id", "curve", "x")
     + tuple(f.name for f in fields(RouteInputs))
-    + ("max_tran_ns", "status")
+    + ("max_tran_ns", "sigma_multiplier", "status")
     + outputs.names()
     + ("best_n", "best_worst_tran_s", "simulated", "cached", "seconds", "error", "probe_keys"))
 
@@ -139,7 +143,8 @@ class PointsCsv:
         row.update({f.name: getattr(point.route, f.name) for f in fields(RouteInputs)})
         if res is not None:
             row.update(outputs.values(res))
-            row.update(best_n=res.best_n, best_worst_tran_s=res.best_worst_tran_s,
+            row.update(sigma_multiplier=res.sigma_multiplier,
+                       best_n=res.best_n, best_worst_tran_s=res.best_worst_tran_s,
                        simulated=res.simulated, cached=res.cached, seconds=res.seconds,
                        error=res.error or point.error,
                        probe_keys=";".join(k["key"] for k in res.probe_keys))

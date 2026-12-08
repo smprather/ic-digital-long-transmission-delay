@@ -1600,3 +1600,22 @@ def test_an_optimize_run_forwards_the_sigma_override(qtbot, pdk, tmp_path):
 def test_sigma_is_not_an_optimizer_knob(win):
     win.main_tabs.setCurrentIndex(2)
     assert "sigma" not in win.optimize_tab.knobs
+
+
+def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
+    from longhaul.gui.optimize_tab import _delay_per_um, _hover_text
+    from longhaul.optimize import CandidateRow, scored_view
+
+    problem = win.optimize_tab.problem()
+    # Fall has lower nominal (900 ps) than rise (1000 ps), but is late-critical (1020 ps).
+    row = CandidateRow(
+        route=replace(win.route(), length_um=2000.0), status="met", n_stages=3,
+        max_tran_ns=0.5, delay_worst_s=1.0e-9, delay_base_s=0.9e-9,
+        delay_late_s=1.02e-9, window_s=0.15e-9, sigma_early_s=0.01e-9,
+        sigma_late_s=0.04e-9, energy_cycle_j=1e-12, area_um2=50.0)
+    view = scored_view(problem, [row], {"delay": 1.02e-9})[0]
+    text = _hover_text(view, problem, True)
+    assert "Base delay 900 ps" in text
+    assert "Late delay 1020 ps" in text
+    assert _delay_per_um(view) == pytest.approx(1.0e-9 / 2000.0 * 1e12)
+

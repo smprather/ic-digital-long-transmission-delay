@@ -1746,3 +1746,13 @@ def test_an_off_grid_config_sigma_is_kept_exactly(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     assert w.sigma_slider.value() == 2.7
     assert w.sigma_override() is None  # the config's own value, not a rounded one
+
+
+def test_copy_text_includes_headline_variation_metrics(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    w.copy_text_button.click()
+    copied = QGuiApplication.clipboard().text()
+    for label in ("Base delay:", "Late delay:", "Window:", "Early delay:"):
+        assert label in copied
+

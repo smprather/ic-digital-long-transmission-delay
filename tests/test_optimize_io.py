@@ -162,3 +162,34 @@ def test_empty_datasets_write_without_formatting_errors(pdk, tmp_path):
     assert write_pareto(tmp_path, []) == 0
     publish_candidates(tmp_path / "candidates.csv", [])
     assert list(csv.DictReader((tmp_path / "candidates.csv").open())) == []
+
+
+def test_exports_record_sigma_and_label_late_delay_axis(pdk, tmp_path):
+    from longhaul.optimize_spec import load_problem
+
+    tech = fake_tech(pdk, tmp_path)
+    problem = a_problem()
+    prob_path = write_problem(tmp_path, problem, tech, candidates=1, sigma=2.5)
+    loaded = load_problem(prob_path)
+    assert loaded.provenance.settings["variation_sigma"] == "2.5"
+
+    r = CandidateRow(route=make_route(pdk), status="met", n_stages=3,
+                     sigma_multiplier=2.5, delay_worst_s=1e-9, delay_base_s=1e-9,
+                     delay_late_s=1.1e-9, window_s=0.2e-9,
+                     energy_cycle_j=1e-12, area_um2=50.0, max_tran_ns=0.5)
+    views = scored_view(problem, [r], {"delay": 1.1e-9})
+    assert best_document(views[0], problem)["sigma_multiplier"] == 2.5
+    publish_candidates(tmp_path / "candidates.csv", views)
+    assert next(csv.DictReader((tmp_path / "candidates.csv").open()))["sigma_multiplier"] == "2.5"
+    write_pareto(tmp_path, views)
+    assert next(csv.DictReader((tmp_path / "pareto.csv").open()))["sigma_multiplier"] == "2.5"
+    ax = pareto_figure(views).axes[0]
+    assert "late delay" in ax.get_xlabel()
+
+    # Pre-variation rows (only delay_worst_s) still plot cleanly.
+    old = CandidateRow(route=make_route(pdk), status="met", n_stages=3,
+                       delay_worst_s=1e-9, energy_cycle_j=1e-12, area_um2=50.0,
+                       max_tran_ns=0.5)
+    old_ax = pareto_figure(scored_view(problem, [old], {"delay": 1e-9})).axes[0]
+    assert any(len(c.get_offsets()) == 1 for c in old_ax.collections)
+

@@ -74,29 +74,48 @@ class CellVariation:
                 0.0 if late is None else late.at(slew_s, load_f))
 
 
+def _check_axis(axis: tuple[float, ...], name: str, table_name: str, where: str) -> None:
+    if not axis:
+        raise ConfigError(f"{where}: {table_name} has an empty {name} axis")
+    for value in axis:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ConfigError(f"{where}: {table_name} {name} axis has non-finite value {value!r}")
+    for i in range(len(axis) - 1):
+        if axis[i] > axis[i + 1]:
+            raise ConfigError(f"{where}: {table_name} {name} axis is not sorted")
+
+
 def _oriented(table, where: str):
-    """(slew axis, load axis, values with slew slowest) of a sigma table."""
+    """(slew axis, load axis, values with slew slowest) of a 2D sigma table."""
     roles = table.axis_roles()
-    try:
-        slew_axis = roles.index("input_net_transition")
-        load_axis = roles.index("total_output_net_capacitance")
-    except ValueError:
+    if len(roles) != 2 or sorted(roles) != [
+            "input_net_transition", "total_output_net_capacitance"]:
         raise ConfigError(
-            f"{where}: {table.name} has axes {roles}, expected input_net_transition "
-            f"and total_output_net_capacitance") from None
-    axes = (table.index_1, table.index_2, table.index_3)
-    slew, load = axes[slew_axis], axes[load_axis]
-    values = table.values
-    if slew_axis < load_axis:
+            f"{where}: {table.name} has axes {roles}, expected two-dimensional "
+            f"input_net_transition x total_output_net_capacitance")
+    slew_axis = roles.index("input_net_transition")
+    load_axis = roles.index("total_output_net_capacitance")
+    axes = (table.index_1, table.index_2)
+    slew, load = tuple(axes[slew_axis]), tuple(axes[load_axis])
+    _check_axis(slew, "slew", table.name, where)
+    _check_axis(load, "load", table.name, where)
+    values = tuple(table.values)
+    expected = len(slew) * len(load)
+    if len(values) != expected:
+        raise ConfigError(
+            f"{where}: {table.name} has {len(values)} values for a "
+            f"{len(slew)}x{len(load)} grid")
+    for value in values:
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            raise ConfigError(
+                f"{where}: {table.name} sigma value must be finite and >= 0, got {value!r}")
+    if slew_axis == 0 and load_axis == 1:
         return slew, load, values
     # Transpose: the source is row-major with index_1 slowest.
     n1, n2 = len(axes[0]), len(axes[1])
-    if slew_axis == 1 and load_axis == 0:
-        return slew, load, tuple(values[i * n2 + j]
-                                 for j in range(n2) for i in range(n1))
-    raise ConfigError(
-        f"{where}: {table.name} has axes {roles}, expected two-dimensional "
-        f"input_net_transition x total_output_net_capacitance")
+    return slew, load, tuple(values[i * n2 + j]
+                             for j in range(n2) for i in range(n1))
 
 
 def from_arc(arc, time_s: float, cap_f: float, where: str = "timing arc") -> CellVariation | None:
@@ -129,7 +148,7 @@ def rss(values) -> float:
 
 @dataclass(frozen=True)
 class EdgeVariation:
-    """One output edge's RSS bounds: base delay and the early/late span around it."""
+    """One input-edge deck's RSS bounds: base delay and the early/late span around it."""
 
     edge: str
     base_s: float

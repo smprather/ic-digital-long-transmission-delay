@@ -68,6 +68,7 @@ class CandidateRow:
     wave: int = 0
     seconds: float = 0.0
     n_stages: int | None = None
+    sigma_multiplier: float | None = None
     delay_worst_s: float | None = None  # the larger nominal edge
     delay_base_s: float | None = None  # the late-critical edge's nominal delay
     delay_late_s: float | None = None  # the `delay` objective metric
@@ -95,8 +96,9 @@ class CandidateRow:
         value = getattr(self, METRIC_OUTPUT[name])
         if value is None and name == "delay":
             return self.delay_worst_s  # a pre-variation row still scores
-        if value is None and name == "window":
-            return 0.0  # no variation data means no window
+        if (value is None and name == "window"
+                and self.delay_late_s is None and self.delay_worst_s is not None):
+            return 0.0  # a pre-variation row has no variation data, so no window
         return value
 
 
@@ -158,6 +160,7 @@ def _row(route: RouteInputs, result: SolveResult, wave: int,
         route=route, status=result.status, max_tran_ns=max_tran_ns, wave=wave,
         seconds=result.seconds,
         n_stages=result.n_stages,
+        sigma_multiplier=result.sigma_multiplier,
         delay_worst_s=_derive(result, "delay_worst_s"),
         delay_base_s=_derive(result, "delay_base_s"),
         delay_late_s=_derive(result, "delay_late_s"),
@@ -326,11 +329,17 @@ def objective(problem: Problem, row: CandidateRow,
         if weight <= 0:
             continue
         ref = refs.get(metric)
-        if ref is None:
-            continue  # no usable normaliser has been measured yet
         value = row.metric(metric)
         if value is None:
-            return None
+            if ref is not None:
+                return None
+            continue
+        if ref is None:
+            # A zero arrival window contributes 0 under any positive normaliser,
+            # so a pure-window objective at N=0 or without LVF still scores.
+            if metric == "window" and value == 0.0:
+                used = True
+            continue  # no usable normaliser has been measured yet
         total += weight * (value / ref)
         used = True
     return total if used and math.isfinite(total) else None
@@ -483,6 +492,10 @@ class ScoredCandidate:
         return self.row.n_stages
 
     @property
+    def sigma_multiplier(self) -> float | None:
+        return self.row.sigma_multiplier
+
+    @property
     def delay_worst_s(self) -> float | None:
         return self.row.delay_worst_s
 
@@ -527,7 +540,7 @@ class ScoredCandidate:
 
     def plottable(self) -> bool:
         """Whether the candidate has the plotted late delay and energy."""
-        return self.delay_late_s is not None and self.energy_cycle_j is not None
+        return self.metric("delay") is not None and self.energy_cycle_j is not None
 
 
 def _score_one(problem: Problem, row: CandidateRow,
@@ -929,7 +942,9 @@ class _Run:
             best = best_row(self.problem, rows, self.refs)
             suffix = ""
             if best is not None:
-                suffix = (f", best {best.delay_late_s * 1e12:.1f} ps "
+                delay = best.metric("delay")
+                delay_text = "" if delay is None else f"{delay * 1e12:.1f} ps "
+                suffix = (f", best {delay_text}"
                           f"N={best.n_stages} {best.route.layer} "
                           f"{best.route.family}_{best.route.drive} "
                           f"w={best.route.width_factor:g}")

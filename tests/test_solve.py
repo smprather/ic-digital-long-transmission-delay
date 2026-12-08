@@ -704,3 +704,49 @@ def test_solve_records_the_sigma_multiplier(tmp_tech, route):
     # Variation changes no probe and no decision.
     assert [k["key"] for k in base.probe_keys] == [k["key"] for k in one.probe_keys]
     assert base.status == one.status == "met"
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf"), True])
+def test_invalid_sigma_raises_route_error(tmp_tech, route, bad):
+    from longhaul.errors import RouteError
+
+    with pytest.raises(RouteError, match="sigma"):
+        solve(tmp_tech, route, 0.5, simulate_fn=fake({1: 10}), sigma=bad)
+
+
+def test_auto_polarity_compares_late_delay(tmp_tech, inv_route):
+    # Restorer has lower nominal delay (300 ps vs 320 ps), but higher late sigma
+    # (15 ps vs 2 ps), so at 3 sigma even N has the lower late delay (326 vs 345 ps).
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
+        kind = end.kind if end is not None else "base"
+        t = 15e-12 if (n >= 3 or kind == "restorer") else 50e-12
+        if kind == "restorer":
+            return ProbeResult(
+                key=f"k{n}-r", n_stages=n, stage_length_um=1.0,
+                delay_rise_s=3.0e-10, delay_fall_s=3.0e-10,
+                tran_rise_s=(t,) * (n + 1), tran_fall_s=(t,) * (n + 1),
+                run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False,
+                end_kind="restorer", end_cell="sg13cmos5l_inv_2", end_fanout=1,
+                stage_sigma_rise_early_s=(10e-12,) + (0.0,) * n,
+                stage_sigma_rise_late_s=(15e-12,) + (0.0,) * n,
+                stage_sigma_fall_early_s=(10e-12,) + (0.0,) * n,
+                stage_sigma_fall_late_s=(15e-12,) + (0.0,) * n)
+        delay = 3.2e-10 if n == 4 else 1.0e-9
+        return ProbeResult(
+            key=f"k{n}", n_stages=n, stage_length_um=1.0,
+            delay_rise_s=delay, delay_fall_s=delay,
+            tran_rise_s=(t,) * n, tran_fall_s=(t,) * n,
+            run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False,
+            stage_sigma_rise_early_s=(2e-12,) + (0.0,) * (n - 1),
+            stage_sigma_rise_late_s=(2e-12,) + (0.0,) * (n - 1),
+            stage_sigma_fall_early_s=(2e-12,) + (0.0,) * (n - 1),
+            stage_sigma_fall_late_s=(2e-12,) + (0.0,) * (n - 1))
+
+    at_three = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim, sigma=3.0)
+    assert (at_three.n_stages, at_three.polarity_fix) == (4, "even")
+    assert at_three.polarity_delay_even_s == exact(3.2e-10 + 3 * 2e-12)
+    assert at_three.polarity_delay_restorer_s == exact(3.0e-10 + 3 * 15e-12)
+
+    at_zero = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim, sigma=0.0)
+    assert (at_zero.n_stages, at_zero.polarity_fix) == (3, "restorer")
+

@@ -141,12 +141,22 @@ def test_the_estimate_is_the_median_of_similar_solves(pdk, tmp_path):
     for seconds in (4.0, 6.0):
         record(tech, base, 5.0, seconds=seconds, simulated=1)
     pv = preview(tech, plan)
-    assert pv.seconds == 6 * 5.0
+    # 6 routes x 2 distinct limits = 12 uncached solves.
+    assert pv.seconds == 12 * 5.0
     assert (pv.x_count, pv.curves, pv.routes, pv.points) == (3, 4, 6, 12)
 
 
-def test_with_no_history_each_route_costs_two_seconds(pdk, tmp_path):
-    assert preview(fake_tech(pdk, tmp_path), small_plan(pdk)).seconds == 12.0
+def test_with_no_history_each_route_limit_costs_two_seconds(pdk, tmp_path):
+    assert preview(fake_tech(pdk, tmp_path), small_plan(pdk)).seconds == 24.0
+
+
+def test_partial_limit_caching_reduces_the_time_estimate(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    tightest = min(p.max_tran_ns for p in plan.routes[0].points)
+    record(tech, plan.routes[0].route, tightest, probe_dir(tech))
+    pv = preview(tech, plan)
+    assert pv.cached == 0  # route still has another uncached limit
+    assert pv.seconds == 22.0  # 11 uncached route-limit solves x 2 s
 
 
 def test_format_duration():
@@ -159,7 +169,7 @@ def test_describe_lists_the_values_and_elides_long_ones(pdk, tmp_path):
     plan = small_plan(pdk)
     lines = describe(plan, preview(fake_tech(pdk, tmp_path), plan))
     assert lines[0] == ("x: length_um, 3 values · 4 curves · 6 routes (12 points) · "
-                        "0 cached · about 12 s")
+                        "0 cached · about 24 s")
     assert lines[1] == "x values: 1000, 2000, 3000"
     from dataclasses import replace
     long = replace(plan, x_values=tuple(float(i) for i in range(20)), skip_groups=(("c", "why", ("1", "2")),))

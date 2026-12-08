@@ -80,10 +80,50 @@ def _table(body: str, what: str) -> tuple[str, str, str]:
     return axes["index_1"], axes["index_2"], values.group(1)
 
 
+def _mask_non_code(text: str) -> str:
+    """Replace comments and string literals with spaces so regex scans keep offsets."""
+    out = list(text)
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in "\"'":
+            quote = ch
+            out[i] = " "
+            i += 1
+            while i < n:
+                c = text[i]
+                out[i] = "\n" if c == "\n" else " "
+                if c == "\\" and i + 1 < n:
+                    i += 1
+                    out[i] = "\n" if text[i] == "\n" else " "
+                    i += 1
+                    continue
+                i += 1
+                if c == quote:
+                    break
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end < 0:
+                raise ValueError("unterminated block comment")
+            for j in range(i, end + 2):
+                out[j] = "\n" if text[j] == "\n" else " "
+            i = end + 2
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            stop = n if end < 0 else end
+            for j in range(i, stop):
+                out[j] = " "
+            i = stop
+        else:
+            i += 1
+    return "".join(out)
+
+
 def _rows(nominal: list[float], columns: int, factor: float) -> str:
     rows = []
     for start in range(0, len(nominal), columns):
-        row = ", ".join(f"{value * factor:.9g}"
+        row = ", ".join(f"{abs(value) * factor:.9g}"
                         for value in nominal[start:start + columns])
         rows.append(f'            "{row}"')
     return ", \\\n".join(rows)
@@ -105,12 +145,16 @@ def add_variation(text: str, early: float = EARLY, late: float = LATE) -> str:
 
     Idempotent: a library that already carries sigma groups is returned as is.
     """
-    if _SIGMA.search(text):
+    masked = _mask_non_code(text)
+    if _SIGMA.search(masked):
         return text
     insertions = []
-    for match in _NOMINAL.finditer(text):
-        kind, template = match.group(1), match.group(2).strip()
+    for match in _NOMINAL.finditer(masked):
+        kind = match.group(1)
         open_brace = match.end() - 1
+        header = text[match.start():open_brace]
+        header_match = _NOMINAL.match(header + "{")
+        template = header_match.group(2).strip() if header_match else ""
         close_brace = _matching_brace(text, open_brace)
         body = text[open_brace + 1:close_brace]
         index_1, index_2, raw = _table(body, kind)

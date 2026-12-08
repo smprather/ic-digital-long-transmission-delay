@@ -105,10 +105,10 @@ KNOB_LABELS = {"vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Lay
 
 
 def _delay_per_um(view: ScoredCandidate) -> float | None:
-    """The measured delay divided by the route length, in ps per micron."""
-    if view.delay_late_s is None or not view.route.length_um:
+    """The nominal delay divided by the route length, in ps per micron, matching outputs.py."""
+    if view.delay_worst_s is None or not view.route.length_um:
         return None
-    return view.delay_late_s / view.route.length_um * 1e12
+    return view.delay_worst_s / view.route.length_um * 1e12
 
 
 @dataclass(frozen=True)
@@ -1667,10 +1667,11 @@ def _hover_text(view: ScoredCandidate, problem, is_best: bool) -> str:
         return "" if knob in problem.free_knobs else "  (locked)"
 
     r = view.route
+    base = view.delay_worst_s if view.delay_base_s is None else view.delay_base_s
     lines = [
         f"{r.layer} \u00b7 {r.family}_{r.drive}" + ("   \u2605 best" if is_best else ""),
         f"Late delay {_shown(view.delay_late_s, 'delay')}",
-        f"Base delay {_shown(view.delay_worst_s, 'delay')}",
+        f"Base delay {_shown(base, 'delay')}",
         f"Window {_shown(view.window_s, 'window')}",
         f"Sigma early {_shown(view.sigma_early_s, 'delay')}",
         f"Sigma late {_shown(view.sigma_late_s, 'delay')}",

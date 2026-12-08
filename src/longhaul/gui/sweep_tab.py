@@ -142,7 +142,7 @@ class SweepWorker(QThread):
                                     "to plan with the current technology.")
             self.estimated.emit(_estimate(tech, plan, self.token))
             raise_if_cancelled(self.token)
-            write_sweep_toml(self.directory, plan, tech, sweep_id)
+            write_sweep_toml(self.directory, plan, tech, sweep_id, sigma=self.sigma)
             with PointsCsv(self.directory / "points.csv") as csv_out:
                 self.has_output = True
                 for result in run_sweep(tech, plan, sweep_id,

@@ -303,7 +303,8 @@ An inverting cell flips the edge once per stage, so an odd stage count arrives
 inverted at point B. When the smallest passing `N` is odd, `[polarity] policy`
 chooses a fix:
 
-- `auto` evaluates both fixes and keeps the lower delay;
+- `auto` evaluates both fixes and keeps the lower late delay (at the active
+  N-sigma; equal to nominal delay when `N = 0` or the library has no LVF data);
 - `even` uses the smallest passing even count above the odd one;
 - `restorer` places a restorer cell at point B (it replaces the end load and
   drives `restore_fanout` copies of itself).

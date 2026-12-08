@@ -80,6 +80,24 @@ def test_the_generator_is_idempotent(tmp_path):
     assert add_variation(once) == once
 
 
+def test_the_generator_keeps_sigmas_non_negative_and_ignores_comments(tmp_path):
+    snippet = SNIPPET.replace(
+        'values("1, 2", "3, 4")',
+        'values("-1, 2", "3, 4")',
+        1,
+    ).replace(
+        "cell_rise (tt)",
+        "/* ocv_sigma_cell_rise (ignored) { } cell_rise (ignored) { } */\n        cell_rise (tt)",
+        1,
+    )
+    out = tmp_path / "neg.lib"
+    out.write_text(add_variation(snippet, early=0.02, late=0.03))
+    arc = _arc(out)
+    early = arc.sigma_table("ocv_sigma_cell_rise", "early")
+    assert early is not None
+    assert early.values == pytest.approx([0.02, 0.04, 0.06, 0.08])
+
+
 @pytest.fixture(scope="module")
 def variation_pdk():
     cfg = load_config(VARIATION_CONFIG)

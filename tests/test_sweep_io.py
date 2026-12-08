@@ -168,3 +168,32 @@ def test_copy_run_files_leaves_out_what_the_run_never_wrote(pdk, tmp_path):
     out = tmp_path / "export"
     out.mkdir()
     assert copy_run_files(run, out) == []
+
+
+def test_a_variation_sigma_change_breaks_replay_and_keeps_the_probe_key(pdk, tmp_path):
+    from dataclasses import replace
+
+    from helpers import canned_result
+    from helpers import route as make_route
+    from longhaul.cache import probe_key
+
+    tech = fake_tech(pdk, tmp_path)
+    path = write_sweep_toml(tmp_path, small_plan(pdk), tech, "s1", sigma=2.0)
+    spec = load_sweep(path)
+    assert spec.provenance.settings["variation_sigma"] == "2"
+    # Recording at sigma=2 differs from the default config sigma=3.
+    assert replay_changes(spec, tech) == ["run_fingerprint", "variation_sigma"]
+
+    r = make_route(pdk)
+    key = probe_key(tech, r, 3)
+    tech.cfg = replace(pdk.cfg, variation_sigma=2.0)
+    assert replay_changes(spec, tech) == []
+    assert probe_key(tech, r, 3) == key
+
+    pr = replace(three_points(pdk)[0],
+                 result=replace(canned_result(r, 0.5), sigma_multiplier=2.0))
+    csv_path = tmp_path / "points.csv"
+    with PointsCsv(csv_path) as out:
+        out.write(pr, "s1")
+    assert next(csv.DictReader(csv_path.open()))["sigma_multiplier"] == "2.0"
+
