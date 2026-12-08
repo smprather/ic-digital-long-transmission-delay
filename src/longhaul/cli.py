@@ -401,7 +401,7 @@ def _optimize(args) -> int:
             try:
                 result = search(
                     schedule, problem, cancel=cancel, progress=say, refs=refs,
-                    on_wave=journal.write_rows)
+                    on_row=journal.write)
             except (KeyboardInterrupt, Cancelled):
                 cancel.cancel()
                 schedule.abort()

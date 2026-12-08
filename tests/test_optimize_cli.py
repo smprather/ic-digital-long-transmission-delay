@@ -66,7 +66,8 @@ def test_the_cli_writes_the_run_directory_and_prints_the_best(
         pdk, tmp_path, run_under, monkeypatch, capsys):
     def fake(schedule, problem, **kwargs):
         result = a_result(pdk)
-        kwargs["on_wave"](result.rows)
+        for row in result.rows:
+            kwargs["on_row"](row)
         return result
 
     monkeypatch.setattr(cli, "search", fake)
@@ -171,7 +172,8 @@ def test_optimize_json_stdout_parses_as_one_document(
         pdk, tmp_path, run_under, monkeypatch, capsys):
     def fake(schedule, problem, **kwargs):
         kwargs["progress"]("wave 1 (reference): 1 candidates, 0 new probes")
-        kwargs["on_wave"](a_result(pdk).rows)
+        for row in a_result(pdk).rows:
+            kwargs["on_row"](row)
         return a_result(pdk)
 
     monkeypatch.setattr(cli, "search", fake)
@@ -247,7 +249,7 @@ def test_the_final_csv_is_scored_with_the_final_references(
         pdk, tmp_path, run_under, monkeypatch):
     def fake(schedule, problem, **kwargs):
         row = a_candidate(pdk)
-        kwargs["on_wave"]([row])  # journaled while no normaliser exists yet
+        kwargs["on_row"](row)  # journaled while no normaliser exists yet
         refs = kwargs["refs"]
         refs.update({"delay": 2e-9, "energy": 2e-12})
         return OptimizeResult(rows=[row], best=row, refs=refs, waves=1, simulated=1,
@@ -266,7 +268,7 @@ def test_the_final_csv_is_scored_with_the_final_references(
 def test_an_interrupted_run_still_publishes_the_rows_it_finished(
         pdk, tmp_path, run_under, monkeypatch, capsys):
     def fake(schedule, problem, **kwargs):
-        kwargs["on_wave"]([a_candidate(pdk)])
+        kwargs["on_row"](a_candidate(pdk))
         raise Cancelled("stopped")
 
     monkeypatch.setattr(cli, "search", fake)

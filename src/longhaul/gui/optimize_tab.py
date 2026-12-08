@@ -312,9 +312,10 @@ class KnobEdit(QWidget):
 
 
 class OptimizeWorker(QThread):
-    """Run `search` off the GUI thread; emit each finished wave."""
+    """Run `search` off the GUI thread; emit each candidate as it finishes."""
 
-    wave = pyqtSignal(object)
+    row = pyqtSignal(object)
+    progress = pyqtSignal(str)
 
     def __init__(self, search_fn, tech, problem: Problem, job: Job):
         super().__init__()
@@ -335,7 +336,7 @@ class OptimizeWorker(QThread):
             with Schedule(tech, self.problem.jobs) as schedule:
                 self.result = self.search_fn(
                     schedule, self.problem, cancel=self.token,
-                    on_wave=self.wave.emit, refs=self.refs)
+                    on_row=self.row.emit, progress=self.progress.emit, refs=self.refs)
         except Cancelled:
             self.token.cancel()
         except Exception as e:  # noqa: BLE001 - a QThread.run exception is fatal
@@ -887,7 +888,8 @@ class OptimizeTab(QWidget):
         self.run_label.setText(f"running {problem.name!r}...")
         worker = OptimizeWorker(self.search_fn, self.tech, problem, job)
         job.worker = worker
-        worker.wave.connect(self._on_wave)
+        worker.row.connect(self._on_row)
+        worker.progress.connect(self._on_progress)
         worker.finished.connect(self._on_finished)
         self._worker = worker
         self.run_button.setEnabled(False)
@@ -900,21 +902,32 @@ class OptimizeTab(QWidget):
         if worker is not None:
             self.main.jobs.cancel(worker.job.id)
 
-    def _on_wave(self, rows: list[CandidateRow]) -> None:
+    def _on_row(self, row: CandidateRow) -> None:
         worker = self.sender()
         if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
-            return  # a late wave from a finished run
-        self.rows.extend(rows)
+            return  # a late row from a finished run
+        self.rows.append(row)
         self._refs = self._worker.refs if self._worker is not None else {}
-        # A burst of waves rebuilds the table and plot once per interval, not once
-        # per wave; the finish flushes the last one.
+        # A burst of completed candidates rebuilds the table and plot once per
+        # interval, not once per row; the finish flushes the last one.
         if not self._refresh_timer.isActive():
             self._refresh_timer.start()
+        self._update_running_status()
+
+    def _on_progress(self, message: str) -> None:
+        worker = self.sender()
+        if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
+            return
+        self.status_label.setText(f"running: {message}")
+
+    def _update_running_status(self) -> None:
         wave = max((r.wave for r in self.rows), default=0)
         self.status_label.setText(
             f"running: wave {wave} · {len(self.rows)} candidates · "
             f"{sum(r.simulated for r in self.rows)} new probes")
-        self.main.jobs.report(worker.job.id, f"wave {wave} · {len(self.rows)} candidates")
+        if self._worker is not None:
+            self.main.jobs.report(
+                self._worker.job.id, f"wave {wave} · {len(self.rows)} candidates")
 
     def _on_finished(self) -> None:
         worker = self.sender()

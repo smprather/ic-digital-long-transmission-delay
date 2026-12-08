@@ -382,3 +382,138 @@ def test_a_budget_exhausted_run_keeps_the_candidates_it_finished(pdk, tmp_path,
     finished = [r for r in found.rows if r.status == "met"]
     assert finished and found.best is not None
     assert found.stopped in ("budget", "converged")
+
+
+
+def _three_routes(pdk):
+    from dataclasses import replace
+
+    from helpers import route as make_route
+
+    return [replace(make_route(pdk), length_um=length)
+            for length in (1000.0, 2000.0, 3000.0)]
+
+
+def _gated_solver(release, started, blocked=1000.0):
+    import time
+
+    def fake(tech, route, limit, cancel=None, batch=None, ledger=None):
+        if route.length_um == blocked:
+            started.set()
+            deadline = time.monotonic() + 5
+            while not release.is_set() and time.monotonic() < deadline:
+                time.sleep(0.005)
+        return result(route, limit, 1e-9)
+    return fake
+
+
+def test_completed_candidates_reach_the_observer_before_a_blocked_one(pdk, tmp_path):
+    from longhaul.optimize import run_wave
+
+    tech = fake_tech(pdk, tmp_path)
+    release, started, done = threading.Event(), threading.Event(), threading.Event()
+    seen, lock = [], threading.Lock()
+    routes = _three_routes(pdk)
+
+    def run():
+        with Schedule(tech, jobs=2) as schedule:
+            run_wave(schedule, [(r, 0.5) for r in routes],
+                     solve_fn=_gated_solver(release, started),
+                     on_row=lambda row: (lock.acquire(), seen.append(row.route.length_um),
+                                         done.set(), lock.release()))
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert started.wait(5), "the first candidate never started"
+        assert done.wait(5), "no later candidate finished while the first was blocked"
+        with lock:
+            # The blocked first candidate has not reported; a later one has.
+            assert 1000.0 not in seen
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+    with lock:
+        assert seen == [2000.0, 3000.0, 1000.0]
+
+
+def test_a_freed_slot_starts_the_next_candidate(pdk, tmp_path):
+    import time
+
+    from longhaul.optimize import run_wave
+
+    tech = fake_tech(pdk, tmp_path)
+    release, started, third = threading.Event(), threading.Event(), threading.Event()
+    routes = _three_routes(pdk)
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        if route.length_um == 1000.0:
+            started.set()
+            while not release.is_set() and time.monotonic() < time.monotonic() + 5:
+                time.sleep(0.005)
+        elif route.length_um == 3000.0:
+            third.set()
+        return result(route, limit, 1e-9)
+
+    def run():
+        with Schedule(tech, jobs=2) as schedule:
+            run_wave(schedule, [(r, 0.5) for r in routes], solve_fn=fake)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert started.wait(5)
+        # 2000 finishes and frees a slot; 3000 must start before 1000 is released.
+        assert third.wait(5), "the third candidate waited for the blocked one"
+        assert not release.is_set()
+    finally:
+        release.set()
+        worker.join(10)
+    assert not worker.is_alive()
+
+
+def test_a_streamed_wave_keeps_submission_order_and_cancellation(pdk, tmp_path):
+
+    from longhaul.errors import Cancelled
+    from longhaul.optimize import run_wave
+
+    tech = fake_tech(pdk, tmp_path)
+    release, started, cancelled = threading.Event(), threading.Event(), threading.Event()
+    token = CancelToken()
+    routes = _three_routes(pdk)
+    seen = []
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        if route.length_um == 1000.0:
+            started.set()
+            release.wait(5)
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+        else:
+            token.cancel()
+            cancelled.set()
+        return result(route, limit, 1e-9)
+
+    holder = {}
+
+    def run():
+        with Schedule(tech, jobs=2) as schedule:
+            holder["wave"] = run_wave(schedule, [(r, 0.5) for r in routes],
+                                      solve_fn=fake, cancel=token,
+                                      on_row=seen.append)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    assert started.wait(5)
+    assert cancelled.wait(5), "the finishing candidate never cancelled the run"
+    release.set()
+    worker.join(10)
+    assert not worker.is_alive()
+    wave = holder["wave"]
+    # Final rows are in submission order, not completion order.
+    assert [r.route.length_um for r in wave.rows] == [1000.0, 2000.0]
+    assert wave.rows[0].status == "cancelled"
+    assert wave.rows[1].status == "met"
+    # The observer saw the completed row before the cancelled one.
+    assert [r.route.length_um for r in seen] == [2000.0, 1000.0]

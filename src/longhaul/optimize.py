@@ -4,7 +4,7 @@ import itertools
 import math
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, fields, replace
 from typing import NamedTuple
 
@@ -163,70 +163,99 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
              solve_fn=solve, wave: int = 0,
              budget: int | None = None,
              ledger: ProbeLedger | None = None,
-             charge: bool = True) -> WaveResult:
-    """Evaluate a wave of candidates concurrently, one chunk of `schedule.jobs` at a
-    time. Probe admission enforces the cap. After exhaustion, the built-in solver
-    can still complete candidates whose probes are already cached."""
+             charge: bool = True,
+             on_row: Callable[[CandidateRow], None] | None = None,
+             stop: Callable[[], bool] | None = None,
+             on_progress: Callable[[str], None] | None = None) -> WaveResult:
+    """Evaluate a wave of candidates with a full pool of `schedule.jobs`.
+
+    A finished candidate frees its slot for the next one, and `on_row` receives
+    each row the moment it settles, in completion order. The returned rows keep
+    submission order, so a search decision sees a deterministic wave. Probe
+    admission enforces the cap; after exhaustion, the built-in solver can still
+    complete candidates whose probes are already cached. `stop` is polled after
+    every completion (a wave-level cutoff), and no further candidates start once
+    it is true."""
     tech = schedule.tech
     start = time.monotonic()
     if ledger is None and budget is not None:
         ledger = ProbeLedger(cap=budget)
     scope = ledger.scope(charge=charge) if ledger is not None else None
-    rows: list[CandidateRow] = []
+    by_index: dict[int, CandidateRow] = {}
+    pending: dict[object, tuple[int, RouteInputs, float]] = {}
+    stream = iter(candidates)
+    index = 0
+    ended = False
     simulated = cached = 0
-    reported = reported_cached = 0
-    pending: list[tuple[RouteInputs, float, object]] = []
 
     def spent() -> bool:
         # Injected solvers may ignore admission and launch their own probes.
         return solve_fn is not solve and scope is not None and charge and scope.exhausted
 
-    def flush() -> None:
-        nonlocal simulated, cached, reported, reported_cached
-        for route, limit, future in pending:
+    def should_stop() -> bool:
+        if cancel is not None and cancel.cancelled:
+            return True
+        return stop is not None and stop()
+
+    def store(i: int, row: CandidateRow) -> None:
+        by_index[i] = row
+        if on_row is not None:
+            on_row(row)
+        if on_progress is not None:
+            on_progress(f"wave {wave}: {len(by_index)} done, {len(pending)} running")
+
+    def fill() -> None:
+        nonlocal index, ended
+        while len(pending) < schedule.jobs and not ended:
+            if should_stop() or spent():
+                return
+            try:
+                route, limit = next(stream)
+            except StopIteration:
+                ended = True
+                return
+            i = index
+            index += 1
+            try:
+                validate_route(tech.cfg, tech.catalog, tech.stack, route,
+                               wire_rc_backend=getattr(tech, "wire_rc_backend", None))
+            except RouteError as e:
+                store(i, _skipped(route, str(e), wave, limit))
+                continue
+            logger("optimize").debug(
+                "submit %s/%s %s L=%g w=%g s=%g @ %g ns (wave %d)", route.vth,
+                route.family, route.layer, route.length_um, route.width_factor,
+                route.spacing_factor, limit, wave)
+            future = schedule.submit(solve_fn, tech, route, limit,
+                                     cancel=cancel, batch=1, ledger=scope)
+            pending[future] = (i, route, limit)
+
+    fill()
+    while pending:
+        done, _ = wait(tuple(pending), return_when=FIRST_COMPLETED)
+        for future in done:
+            i, route, limit = pending.pop(future)
             try:
                 result = future.result()
             except Cancelled:
-                rows.append(CandidateRow(route=route, status="cancelled",
-                                         max_tran_ns=limit, wave=wave))
+                row = CandidateRow(route=route, status="cancelled",
+                                   max_tran_ns=limit, wave=wave)
             except (ConfigError, RouteError, SimulationFailed) as e:
-                rows.append(CandidateRow(route=route, status="failed", max_tran_ns=limit,
-                                         wave=wave, reason=str(e)))
+                row = CandidateRow(route=route, status="failed", max_tran_ns=limit,
+                                   wave=wave, reason=str(e))
             else:
-                rows.append(_row(route, result, wave, limit))
-                reported += result.simulated
-                reported_cached += result.cached
-        pending.clear()
-
-    for route, limit in candidates:
-        if cancel is not None and cancel.cancelled:
-            break
-        if not pending and spent():
-            break  # nothing in flight and the cap is spent: submit no further chunk
-        try:
-            validate_route(tech.cfg, tech.catalog, tech.stack, route,
-                           wire_rc_backend=getattr(tech, "wire_rc_backend", None))
-        except RouteError as e:
-            rows.append(_skipped(route, str(e), wave, limit))
-            continue
-        logger("optimize").debug(
-            "submit %s/%s %s L=%g w=%g s=%g @ %g ns (wave %d)", route.vth, route.family,
-            route.layer, route.length_um, route.width_factor, route.spacing_factor,
-            limit, wave)
-        pending.append((route, limit,
-                        schedule.submit(solve_fn, tech, route, limit,
-                                        cancel=cancel, batch=1, ledger=scope)))
-        if len(pending) >= schedule.jobs:
-            flush()
-    flush()
+                row = _row(route, result, wave, limit)
+                simulated += result.simulated
+                cached += result.cached
+            store(i, row)
+        fill()
+    rows = [by_index[i] for i in sorted(by_index)]
     if scope is not None:
         # What the wave spent, counted at admission: a probe that failed still launched,
         # and one that raised out of its solve is not lost. A solve_fn that never charges
         # the ledger can only report what it spent itself.
-        simulated = max(scope.launched, reported)
-        cached = max(scope.hits, reported_cached)
-    else:
-        simulated, cached = reported, reported_cached
+        simulated = max(scope.launched, simulated)
+        cached = max(scope.hits, cached)
     return WaveResult(rows, simulated, cached, time.monotonic() - start)
 
 
@@ -734,6 +763,7 @@ class _Run:
     solve_fn: Callable
     on_wave: Callable[[list[CandidateRow]], None] | None
     ledger: ProbeLedger
+    on_row: Callable[[CandidateRow], None] | None = None
     refs: dict[str, float] = field(default_factory=dict)
     evaluated: dict[CandidateIdentity, CandidateRow] = field(default_factory=dict)
     rows: list[CandidateRow] = field(default_factory=list)
@@ -742,6 +772,8 @@ class _Run:
     cached: int = 0
     reference_simulated: int = 0
     reference_cached: int = 0
+    _live_simulated: int = 0
+    _live_cached: int = 0
 
     @property
     def tech(self):
@@ -755,8 +787,10 @@ class _Run:
 
     def exhausted(self) -> bool:
         # The ledger is the gate; the tally keeps a solve_fn that reports its own
-        # probes, and never touches the ledger, inside the budget too.
-        return self.ledger.exhausted or self.selection_simulated >= self.problem.budget_sims
+        # probes, and never touches the ledger, inside the budget too. Rows that
+        # have streamed in during the open wave count immediately.
+        spent = self.selection_simulated + self._live_simulated
+        return self.ledger.exhausted or spent >= self.problem.budget_sims
 
     def cancelled(self) -> bool:
         return self.cancel is not None and self.cancel.cancelled
@@ -764,51 +798,71 @@ class _Run:
     def wave_run(self, candidates: Iterable[Candidate], label: str, *,
                  until: Callable[["_Run"], bool] | None = None,
                  reference: bool = False) -> list[CandidateRow]:
-        """Evaluate the candidates that have not been evaluated yet, one chunk of
-        `schedule.jobs` at a time. Finish checking the scheduled wave for cache hits
-        after admission closes. The open-ended feasibility fallback uses `until`
-        and ends at the budget."""
+        """Evaluate this wave with one full pool, streaming rows to the observer.
+
+        Candidates start as slots free, so a slow candidate never holds back the
+        rest of the wave. Rows are published on completion; the returned list and
+        `self.rows` are restored to submission order before the wave barrier, so
+        a search decision is deterministic. `until` is polled on each completion
+        and stops new starts; the wave drains what is already running."""
         cache_only = self.solve_fn is solve and until is None
         if self.cancelled() or (self.exhausted() and not cache_only):
             return []
         stream = iter(candidates)
         seen: set[Candidate] = set()
-        rows: list[CandidateRow] = []
-        simulated = cached = 0
-        started = False
-        chunk = max(1, self.schedule.jobs)
-        while not self.cancelled() and (cache_only or not self.exhausted()):
-            batch: list[Candidate] = []
+
+        def unseen() -> Iterator[Candidate]:
             for candidate in stream:
                 if candidate in self.evaluated or candidate in seen:
                     continue
                 seen.add(candidate)
-                batch.append(candidate)
-                if len(batch) >= chunk:
-                    break
-            if not batch:
-                break
-            if not started:
-                self.wave += 1
-                started = True
-            result = run_wave(
-                self.schedule, batch, cancel=self.cancel, solve_fn=self.solve_fn,
-                wave=self.wave, ledger=self.ledger, charge=not reference)
-            rows.extend(result.rows)
-            simulated += result.simulated
-            cached += result.cached
-            self.simulated += result.simulated
-            self.cached += result.cached
-            if reference:
-                self.reference_simulated += result.simulated
-                self.reference_cached += result.cached
-            for row in result.rows:
-                self.evaluated[row.identity] = row
-                self.rows.append(row)
-            if self.on_wave is not None:
-                self.on_wave(result.rows)
+                yield candidate
+
+        fresh = unseen()
+        first = next(fresh, None)
+        if first is None:
+            return []
+
+        def wave_candidates() -> Iterator[Candidate]:
+            yield first
+            yield from fresh
+
+        def stream_row(row: CandidateRow) -> None:
+            self._live_simulated += row.simulated
+            self._live_cached += row.cached
+            self.evaluated[row.identity] = row
+            self.rows.append(row)  # completion order until the barrier
+            if self.on_row is not None:
+                self.on_row(row)
+
+        def stop() -> bool:
+            if self.cancelled():
+                return True
             if until is not None and until(self):
-                break
+                return True
+            return not cache_only and self.exhausted()
+
+        self.wave += 1
+        base_rows = len(self.rows)
+        base_simulated, base_cached = self.simulated, self.cached
+        base_reference_simulated = self.reference_simulated
+        base_reference_cached = self.reference_cached
+        result = run_wave(
+            self.schedule, wave_candidates(), cancel=self.cancel, solve_fn=self.solve_fn,
+            wave=self.wave, ledger=self.ledger, charge=not reference,
+            on_row=stream_row, stop=stop,
+            on_progress=self.progress if self.progress is not None else None)
+        # Restore submission order for the barrier; the streamed prefix is replaced.
+        self.rows[base_rows:] = result.rows
+        for row in result.rows:
+            self.evaluated[row.identity] = row
+        self.simulated = base_simulated + result.simulated
+        self.cached = base_cached + result.cached
+        if reference:
+            self.reference_simulated = base_reference_simulated + result.simulated
+            self.reference_cached = base_reference_cached + result.cached
+        self._live_simulated = self._live_cached = 0
+        rows = result.rows
         if not rows:
             return []
         if self.progress is not None:
@@ -820,9 +874,11 @@ class _Run:
                           f"{best.route.family}_{best.route.drive} "
                           f"w={best.route.width_factor:g}")
             message = (f"wave {self.wave} ({label}): {len(rows)} candidates, "
-                       f"{simulated} new probes, {cached} cached{suffix}")
+                       f"{result.simulated} new probes, {result.cached} cached{suffix}")
             logger("optimize").info("%s", message)
             self.progress(message)
+        if self.on_wave is not None:
+            self.on_wave(rows)
         return rows
 
     def fill_refs(self) -> None:
@@ -939,6 +995,7 @@ def search(schedule: Schedule, problem: Problem, *,
            progress: Callable[[str], None] | None = None,
            solve_fn=solve,
            on_wave: Callable[[list[CandidateRow]], None] | None = None,
+           on_row: Callable[[CandidateRow], None] | None = None,
            refs: dict[str, float] | None = None,
            ledger: ProbeLedger | None = None) -> OptimizeResult:
     tech = schedule.tech
@@ -948,7 +1005,7 @@ def search(schedule: Schedule, problem: Problem, *,
     # outside the selection budget, so its wave does not charge the cap.
     ledger = ledger if ledger is not None else ProbeLedger(cap=problem.budget_sims)
     run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave, ledger,
-               refs if refs is not None else {})
+               on_row, refs if refs is not None else {})
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns)
     reference = CandidateIdentity(base, problem.max_tran_ns)

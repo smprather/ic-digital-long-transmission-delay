@@ -1175,7 +1175,7 @@ def test_a_short_window_keeps_the_results_readable(qtbot, gui_tech):
 def blocking_search(started: threading.Event, release: threading.Event):
     """An optimizer that only returns once cancelled, and then takes its time."""
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         started.set()
         while not (cancel is not None and cancel.cancelled):
             time.sleep(0.01)

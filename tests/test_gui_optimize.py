@@ -28,6 +28,13 @@ def win(qtbot, pdk, tmp_path):
     return w
 
 
+def _emit(rows, on_row):
+    """Send a fake wave's rows through the streaming observer."""
+    if on_row is not None:
+        for row in rows:
+            on_row(row)
+
+
 def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages=3):
     return CandidateRow(route=route, status="met", n_stages=n_stages, delay_worst_s=delay,
                         worst_tran_s=1e-10, energy_cycle_j=energy, area_um2=area, wave=1,
@@ -35,7 +42,7 @@ def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages
 
 
 def fake_search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-                on_wave=None, refs=None):
+                on_wave=None, on_row=None, refs=None):
     tech = schedule.tech
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     moved = apply_knob(problem, tech.stack, base, layer="Metal3")
@@ -43,8 +50,7 @@ def fake_search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
             a_row(moved, delay=1.5e-9, max_tran_ns=problem.max_tran_ns)]
     if refs is not None:
         refs.update({"delay": 2e-9})
-    if on_wave is not None:
-        on_wave(rows)
+    _emit(rows, on_row)
     return OptimizeResult(rows=rows, best=rows[1], refs={"delay": 2e-9}, waves=1,
                           simulated=2, cached=0, stopped="converged")
 
@@ -173,15 +179,14 @@ def test_the_scatter_axes_start_at_zero(qtbot, pdk, tmp_path):
 
 def test_a_scatter_dot_area_follows_the_total_area_metric(qtbot, pdk, tmp_path):
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         rows = [a_row(replace(base, length_um=1000.0), area=100.0),
                 a_row(replace(base, length_um=2000.0), area=400.0)]
         if refs is not None:
             refs.update({"delay": 2e-9})
-        if on_wave is not None:
-            on_wave(rows)
+        _emit(rows, on_row)
         return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
                               simulated=2, cached=0, stopped="converged")
 
@@ -198,15 +203,14 @@ def test_a_scatter_dot_area_follows_the_total_area_metric(qtbot, pdk, tmp_path):
 
 def test_the_stages_legend_stays_in_the_upper_right_corner(qtbot, pdk, tmp_path):
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         rows = [a_row(replace(base, length_um=1000.0), delay=1e-9, energy=1e-12),
                 a_row(replace(base, length_um=2000.0), delay=10e-9, energy=10e-12)]
         if refs is not None:
             refs.update({"delay": 2e-9})
-        if on_wave is not None:
-            on_wave(rows)
+        _emit(rows, on_row)
         return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
                               simulated=2, cached=0, stopped="converged")
 
@@ -222,7 +226,7 @@ def test_the_stages_legend_stays_in_the_upper_right_corner(qtbot, pdk, tmp_path)
 
 def test_the_stages_legend_dots_are_all_one_size(qtbot, pdk, tmp_path):
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         rows = [a_row(replace(base, length_um=1000.0), area=50.0, n_stages=3),
@@ -230,8 +234,7 @@ def test_the_stages_legend_dots_are_all_one_size(qtbot, pdk, tmp_path):
                 a_row(replace(base, length_um=3000.0), area=100.0, n_stages=12)]
         if refs is not None:
             refs.update({"delay": 2e-9})
-        if on_wave is not None:
-            on_wave(rows)
+        _emit(rows, on_row)
         return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
                               simulated=3, cached=0, stopped="converged")
 
@@ -424,7 +427,7 @@ def test_optimize_and_sweep_share_one_active_job(qtbot, pdk, tmp_path):
     sweep_started, sweep_release = threading.Event(), threading.Event()
 
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         started.set()
         release.wait(5)
         return OptimizeResult(rows=[], best=None, refs={}, waves=0, simulated=0,
@@ -471,14 +474,13 @@ def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path)
     started, release = threading.Event(), threading.Event()
 
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         moved = apply_knob(problem, tech.stack, base, layer="Metal3")
         rows = [a_row(base, max_tran_ns=problem.max_tran_ns),
                 a_row(moved, delay=1.5e-9, max_tran_ns=problem.max_tran_ns)]
-        if on_wave is not None:
-            on_wave(rows)
+        _emit(rows, on_row)
         started.set()
         while not (cancel is not None and cancel.cancelled):
             threading.Event().wait(0.01)
@@ -731,7 +733,7 @@ def a_window(qtbot, pdk, tmp_path, search):
 
 
 def interleaved_search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-                       on_wave=None, refs=None):
+                       on_wave=None, on_row=None, refs=None):
     """Four candidates whose stage counts interleave, so a contiguous slice of the
     plotted points would name the wrong candidate."""
     tech = schedule.tech
@@ -744,8 +746,7 @@ def interleaved_search(schedule, problem, *, cancel=None, progress=None, solve_f
     ]
     if refs is not None:
         refs.update({"delay": 2e-9})
-    if on_wave is not None:
-        on_wave(rows)
+    _emit(rows, on_row)
     return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
                           simulated=4, cached=0, stopped="converged")
 
@@ -754,7 +755,7 @@ def test_the_result_cells_show_numbers_and_sort_numerically(qtbot, pdk, tmp_path
     from PyQt6.QtCore import Qt
 
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         rows = [a_row(replace(base, drive=16, length_um=1000.0), delay=1e-9, energy=1e-12,
@@ -763,8 +764,7 @@ def test_the_result_cells_show_numbers_and_sort_numerically(qtbot, pdk, tmp_path
                       n_stages=3)]
         if refs is not None:
             refs.update({"delay": 2e-9})
-        if on_wave is not None:
-            on_wave(rows)
+        _emit(rows, on_row)
         return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
                               simulated=2, cached=0, stopped="converged")
 
@@ -818,15 +818,14 @@ def test_the_scatter_uses_pj_for_the_energy_axis(qtbot, pdk, tmp_path):
 
 def test_a_cap_rejected_candidate_is_kept_as_a_diagnostic(qtbot, pdk, tmp_path):
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         rows = [a_row(replace(base, length_um=1000.0), delay=1e-10, energy=4e-12),
                 a_row(replace(base, length_um=2000.0), delay=2e-9, energy=2e-12)]
         if refs is not None:
             refs.update({"delay": 2e-9})
-        if on_wave is not None:
-            on_wave(rows)
+        _emit(rows, on_row)
         return OptimizeResult(rows=rows, best=rows[1], refs={"delay": 2e-9}, waves=1,
                               simulated=2, cached=0, stopped="converged")
 
@@ -942,7 +941,7 @@ def test_apply_selected_uses_the_sorted_selected_row(win, qtbot):
 
 def test_capped_and_failed_rows_expose_their_reason_under_a_filter(qtbot, pdk, tmp_path):
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         feasible = a_row(replace(base, length_um=1000.0), delay=2e-9, energy=2e-12)
@@ -954,8 +953,7 @@ def test_capped_and_failed_rows_expose_their_reason_under_a_filter(qtbot, pdk, t
         rows = [feasible, capped, failed]
         if refs is not None:
             refs.update({"delay": 2e-9})
-        if on_wave is not None:
-            on_wave(rows)
+        _emit(rows, on_row)
         return OptimizeResult(rows=rows, best=feasible, refs={"delay": 2e-9}, waves=1,
                               simulated=3, cached=0, stopped="converged")
 
@@ -988,7 +986,7 @@ def test_a_new_wave_keeps_the_selected_candidate(qtbot, pdk, tmp_path):
     first_wave, release = threading.Event(), threading.Event()
 
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         rows1 = [a_row(replace(base, length_um=1000.0), delay=1.0e-9),
@@ -997,10 +995,10 @@ def test_a_new_wave_keeps_the_selected_candidate(qtbot, pdk, tmp_path):
                  a_row(replace(base, length_um=4000.0), delay=2.5e-9)]
         if refs is not None:
             refs.update({"delay": 2e-9})
-        on_wave(rows1)
+        _emit(rows1, on_row)
         first_wave.set()
         release.wait(5)
-        on_wave(rows2)
+        _emit(rows2, on_row)
         return OptimizeResult(rows=rows1 + rows2, best=rows2[0], refs={"delay": 2e-9},
                               waves=2, simulated=4, cached=0, stopped="converged")
 
@@ -1027,7 +1025,7 @@ def test_waves_are_coalesced_and_the_ui_stays_responsive(qtbot, pdk, tmp_path, m
     total = 200
 
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, refs=None):
+               on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         rows = []
@@ -1038,7 +1036,7 @@ def test_waves_are_coalesced_and_the_ui_stays_responsive(qtbot, pdk, tmp_path, m
             rows.extend(batch)
             if refs is not None:
                 refs.update({"delay": 2e-9})
-            on_wave(batch)
+            _emit(batch, on_row)
         release.wait(5)
         return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=40,
                               simulated=total, cached=0, stopped="converged")
