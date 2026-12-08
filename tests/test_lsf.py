@@ -41,7 +41,7 @@ def test_submit_arguments_and_job_id():
     assert LsfScheduler(runner).submit(spec()) == "123"
     assert runner.calls == [[
         "bsub", "-q", "batch", "-P", "proj", "-J", "longhaul-abc-1", "-n", "2",
-        "-R", "span[hosts=1] rusage[mem=1024]", "-M", "2048", "-W", "15",
+        "-R", "span[hosts=1] rusage[mem=1024M]", "-M", "2048M", "-W", "15",
         "-o", "/shared/j/scheduler.log", "-e", "/shared/j/scheduler.log",
         "/bin/sh", "/shared/j/job.sh"]]
 
@@ -51,7 +51,7 @@ def test_submit_omits_unset_project_and_memory_limit():
     LsfScheduler(runner).submit(spec(project=None, memory_limit_mb=None))
     assert runner.calls[0] == [
         "bsub", "-q", "batch", "-J", "longhaul-abc-1", "-n", "2",
-        "-R", "span[hosts=1] rusage[mem=1024]", "-W", "15",
+        "-R", "span[hosts=1] rusage[mem=1024M]", "-W", "15",
         "-o", "/shared/j/scheduler.log", "-e", "/shared/j/scheduler.log",
         "/bin/sh", "/shared/j/job.sh"]
 
@@ -59,8 +59,8 @@ def test_submit_omits_unset_project_and_memory_limit():
 def test_a_single_slot_job_asks_for_no_host_span():
     runner = Runner(ToolOutput(0, "Job <7> is submitted.\n", "", 0.1))
     LsfScheduler(runner).submit(spec(slots=1))
-    assert "span[hosts=1] rusage[mem=1024]" not in runner.calls[0]
-    assert "rusage[mem=1024]" in runner.calls[0]
+    assert "span[hosts=1] rusage[mem=1024M]" not in runner.calls[0]
+    assert "rusage[mem=1024M]" in runner.calls[0]
 
 
 def test_a_rejected_submission_names_bsub():
@@ -125,6 +125,44 @@ def test_stage_inputs_copies_the_include_tree_and_osdi_modules(tmp_path):
     assert f".include {staged_extra}" in staged_model.read_text()
     # An OSDI module is copied byte for byte, never rewritten as text.
     assert staged_osdi.read_bytes() == osdi.read_bytes()
+
+
+def test_stage_inputs_resolves_a_relative_include_beside_its_file(tmp_path):
+    from longhaul.lsf import stage_inputs
+
+    pdk = tmp_path / "pdk"
+    (pdk / "nested").mkdir(parents=True)
+    (pdk / "nested" / "extra.inc").write_text("* extra\n")
+    model = pdk / "models.lib"
+    model.write_text(".include nested/extra.inc\n")
+    staging = tmp_path / "staging"
+
+    stage_inputs(f".lib {model} mos_tt\n", staging, base=tmp_path / "elsewhere")
+
+    staged_model = staging / str(model).lstrip("/")
+    staged_extra = staging / str(pdk / "nested" / "extra.inc").lstrip("/")
+    # The include resolves beside the model, not beside the deck or the launch dir.
+    assert f".include {staged_extra}" in staged_model.read_text()
+    assert staged_extra.is_file()
+
+
+def test_stage_inputs_never_escapes_the_staging_root(tmp_path):
+    from longhaul.lsf import stage_inputs
+
+    pdk = tmp_path / "pdk"
+    pdk.mkdir()
+    (tmp_path / "secret.inc").write_text("* secret\n")
+    model = pdk / "models.lib"
+    model.write_text(".include ../secret.inc\n")
+    staging = tmp_path / "staging"
+
+    stage_inputs(f".lib {model} mos_tt\n", staging)
+
+    staged_model = staging / str(model).lstrip("/")
+    staged_secret = staging / str(tmp_path / "secret.inc").lstrip("/")
+    assert f".include {staged_secret}" in staged_model.read_text()
+    for staged in staging.rglob("*"):
+        assert staging.resolve() in staged.resolve().parents
 
 
 # --- the LSF executor lifecycle ----------------------------------------------
@@ -357,6 +395,136 @@ def test_a_mismatched_response_is_rejected_and_nothing_is_copied(tmp_path, chang
     assert not list(work.glob("*.sp"))
 
 
+def test_a_purged_job_still_gets_its_visibility_grace(tmp_path):
+    sched = FakeScheduler(["gone"])
+
+    def delayed(spec, job_id):
+        def write():
+            time.sleep(0.03)
+            write_response(Path(spec.cwd))
+        threading.Thread(target=write).start()
+
+    sched.on_submit = delayed
+    out = executor(tmp_path, sched, grace_s=0.5).run_probe(
+        probe_job(), work_dir(tmp_path))
+    assert out.farm.job_id == "100"
+    assert sched.cancelled == []  # a purged job is not killed
+
+
+def test_a_purged_job_without_a_response_fails_after_the_grace(tmp_path):
+    sched = FakeScheduler(["gone"])
+    with pytest.raises(SimulationFailed, match="purged"):
+        executor(tmp_path, sched, grace_s=0.05).run_probe(
+            probe_job(), work_dir(tmp_path))
+    assert sched.cancelled == []
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"runs": "two"}, "run count"),
+    ({"runs": 0}, "run count"),
+    ({"seconds": "fast"}, "runtime"),
+    ({"seconds": -1}, "runtime"),
+])
+def test_a_malformed_response_run_record_fails_that_probe(tmp_path, change, message):
+    sched = FakeScheduler(["done"])
+
+    def submit(spec, job_id):
+        directory = Path(spec.cwd)
+        write_response(directory)
+        response = json.loads((directory / "response.json").read_text())
+        response["edges"]["rise"].update(change)
+        (directory / "response.json").write_text(json.dumps(response))
+
+    sched.on_submit = submit
+    with pytest.raises(SimulationFailed, match=message):
+        executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+
+
+def test_an_ambiguous_submission_is_adopted_not_resubmitted(tmp_path):
+    sched = FakeScheduler(["done"])
+    submitted = []
+    original_submit = sched.submit
+
+    def failing_submit(spec):
+        submitted.append(spec)
+        original_submit(spec)
+        raise SimulationFailed("bsub lost contact")
+
+    sched.submit = failing_submit
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    out = executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+    assert len(submitted) == 1 and out.farm.job_id == "100"
+
+
+def test_the_environment_is_an_allowlist_not_the_submitter_s(tmp_path, monkeypatch):
+    monkeypatch.setenv("LONGHAUL_TEST_SECRET", "hunter2 with spaces")
+    monkeypatch.setenv("UNRELATED_SECRET", "do-not-forward")
+    exec_ = executor(tmp_path, FakeScheduler(), env=("LONGHAUL_TEST_SECRET",))
+    directory, _name, _request = exec_._prepare(probe_job())
+
+    script = directory / "job.sh"
+    assert "hunter2" not in script.read_text()
+    assert "env -i" in script.read_text()
+    assert "LONGHAUL_TEST_SECRET=" in script.read_text()
+    # The value lives in a private file the worker sources.
+    env_file = directory / "worker-env.sh"
+    assert env_file.stat().st_mode & 0o777 == 0o600
+    assert env_file.read_text() == "LONGHAUL_TEST_SECRET='hunter2 with spaces'\n"
+    # The job directory itself is private too.
+    assert directory.stat().st_mode & 0o777 == 0o700
+    assert "UNRELATED_SECRET" not in script.read_text()
+    # The generated script is valid POSIX shell.
+    import subprocess
+    subprocess.run(["/bin/sh", "-n", str(script)], check=True)
+
+
+def test_an_unusable_work_dir_is_a_typed_failure(tmp_path):
+    blocking = tmp_path / "not-a-dir"
+    blocking.write_text("x")
+    exec_ = executor(tmp_path, FakeScheduler(), work_dir=blocking)
+    with pytest.raises(SimulationFailed, match="prepare the LSF job"):
+        exec_.run_probe(probe_job(), work_dir(tmp_path))
+
+
+def test_stale_job_directories_are_removed(tmp_path):
+    import os
+
+    work = tmp_path / "shared"
+    work.mkdir()
+    old = work / "longhaul-old-job"
+    old.mkdir()
+    fresh = work / "longhaul-fresh-job"
+    fresh.mkdir()
+    past = time.time() - 8 * 24 * 3600
+    os.utime(old, (past, past))
+    # A directory that is not this tool's is never touched.
+    other = work / "someone-elses-job"
+    other.mkdir()
+    os.utime(other, (past, past))
+
+    executor(tmp_path, FakeScheduler())._prepare(probe_job())
+
+    assert not old.exists() and fresh.exists() and other.exists()
+
+
+def test_a_closed_executor_refuses_work(tmp_path):
+    exec_ = executor(tmp_path, FakeScheduler())
+    exec_.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        exec_.run_probe(probe_job(), work_dir(tmp_path))
+
+
+def test_a_probe_job_deadline_overrides_the_settings(tmp_path):
+    sched = FakeScheduler(["running"] * 1000)
+    job = probe_job()
+    job = type(job)(key=job.key, make_deck=job.make_deck, timeout_s=0.08,
+                    backend_identity=job.backend_identity,
+                    ngspice_identity=job.ngspice_identity)
+    with pytest.raises(SimulationFailed, match="timed out"):
+        executor(tmp_path, sched, timeout_s=30.0).run_probe(job, work_dir(tmp_path))
+    assert sched.cancelled == ["100"]
+
+
 # --- end to end: the real request, worker and response, no LSF -----------------
 
 
@@ -477,3 +645,21 @@ def test_a_failed_farm_probe_is_charged_once(pdk, tmp_path):
     with pytest.raises(SimulationFailed):
         simulate(tech, route(pdk), 1, ledger=ledger, executor=farm_executor)
     assert ledger.launched == 1 and ledger.failed == 1 and ledger.exhausted
+
+
+def test_a_failed_farm_probe_keeps_its_scheduler_log(pdk, tmp_path):
+    from helpers import fake_tech, route
+
+    from longhaul.probe import simulate
+
+    tech = fake_tech(pdk, tmp_path)
+    sched = FakeScheduler(["failed"])
+    sched.on_submit = lambda spec, job_id: (
+        Path(spec.cwd) / "scheduler.log").write_text("Job <100>: exited\n")
+    farm_executor = LsfExecutor(settings(tmp_path), ngspice_id="ngspice-test",
+                                backend_identity="ngspice:test", scheduler=sched)
+    with pytest.raises(SimulationFailed) as caught:
+        simulate(tech, route(pdk), 1, executor=farm_executor)
+    assert any(path.name == "scheduler.log" for path in caught.value.log_paths)
+    # The probe's staging is quarantined for inspection, not deleted.
+    assert list((tech.cache_dir / "probes" / "failed").iterdir())

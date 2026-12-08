@@ -84,6 +84,22 @@ def test_builds_with_defaults(qtbot, gui_tech):
     assert w.windowTitle() == "Long-haul delay · sg13cmos5l_stdcell · SS 1.08 V 125.0 C"
 
 
+def test_gui_startup_and_solve_need_no_scheduler(qtbot, gui_tech, monkeypatch, tmp_path):
+    from longhaul.config import LsfSettings
+
+    gui_tech.cfg = dataclasses.replace(gui_tech.cfg, execution_lsf=LsfSettings(
+        enabled=True, queue="example-batch", project=None,
+        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        timeout_s=10.0))
+    monkeypatch.setattr("longhaul.lsf.LsfScheduler",
+                        lambda *a, **k: pytest.fail("GUI startup built a scheduler"))
+    monkeypatch.setattr("longhaul.lsf.LsfExecutor",
+                        lambda *a, **k: pytest.fail("the Solve tab built an executor"))
+    w = window(qtbot, gui_tech)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert "Stages: 3" in w.summary_metrics_text()
+
+
 def test_startup_solve_shows_result(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)

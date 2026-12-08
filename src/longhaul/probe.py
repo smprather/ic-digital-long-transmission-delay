@@ -462,7 +462,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
             tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
             tstop_s, end=resolved_end, netlists=netlists)
 
-    job = ProbeJob(key=key, make_deck=make_deck, retries=6,
+    job = ProbeJob(key=key, make_deck=make_deck,
                    backend_identity=tech.transient_backend.identity,
                    ngspice_identity=getattr(tech, "ngspice_id", ""))
     try:
@@ -475,6 +475,15 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         logs = sorted(failed.glob("*.log"),
                       key=lambda p: (p.name != f"{failure.edge}.log", p.name))
         raise SimulationFailed(f"{failure.edge}-input deck: {failure.error}", logs) from None
+    except Cancelled:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    except SimulationFailed as error:
+        # A farm failure is not an electrical one, and its scheduler log is the
+        # evidence: keep what the executor reported and quarantine the staging.
+        failed = _move_to_failed(staging, probes, f"{key}-executor")
+        logs = [*error.log_paths, *sorted(failed.glob("*.log"))]
+        raise SimulationFailed(str(error), logs) from None
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise

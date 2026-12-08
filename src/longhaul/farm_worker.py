@@ -8,6 +8,7 @@ submitter's live objects or environment.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -22,6 +23,9 @@ from longhaul.ngspice import ngspice_identity, run_deck
 
 REQUEST_VERSION = 1
 RESPONSE_VERSION = 1
+# The worker runs ngspice decks; a request from another backend is refused rather
+# than silently executed with the wrong simulator.
+_WORKER_BACKENDS = ("ngspice",)
 
 
 def _deck(edge: str, attempt: dict) -> Deck:
@@ -40,6 +44,9 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn) -> dict:
     edge = item["edge"]
     for index, attempt in enumerate(item["attempts"]):
         deck = _deck(edge, attempt)
+        digest = hashlib.sha256(deck.text.encode()).hexdigest()
+        if digest != attempt["sha256"]:
+            raise SimulationFailed(f"{edge}: the deck text does not match its digest")
         try:
             output = run_deck_fn(deck, scratch, None)
         except MeasurementMissing:
@@ -51,8 +58,9 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn) -> dict:
         _copy(scratch / f"{edge}_wave_full.dat",
               result_dir / f"{edge}_wave_full.dat")
         return {"attempt": index, "tstop_s": deck.tstop_s,
-                "deck_sha256": attempt["sha256"], "values": output.values,
-                "runs": output.runs, "seconds": output.seconds}
+                "deck_sha256": digest, "values": output.values,
+                # Every failed attempt ran a deck too.
+                "runs": index + output.runs, "seconds": output.seconds}
     raise SimulationFailed(f"{edge}: every attempt missed a measurement")
 
 
@@ -71,6 +79,10 @@ def run_request(request_path: Path, response_path: Path, *,
         return 2
     if not isinstance(request, dict) or request.get("version") != REQUEST_VERSION:
         print("longhaul farm worker: unknown request version", file=sys.stderr)
+        return 2
+    if str(request.get("backend", "")).split(":", 1)[0] not in _WORKER_BACKENDS:
+        print(f"longhaul farm worker: unsupported backend {request.get('backend')!r}; "
+              f"this worker runs {', '.join(_WORKER_BACKENDS)}", file=sys.stderr)
         return 2
     result_dir = request_path.parent / "result"
     result_dir.mkdir(exist_ok=True)

@@ -398,6 +398,7 @@ def _optional_positive(root: dict, dotted: str, default: float) -> float:
 
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_MISSING = object()
 
 
 def _optional_table(root: dict, dotted: str) -> dict | None:
@@ -419,9 +420,11 @@ def _count(table: dict, key: str, prefix: str, low: int) -> int:
     return value
 
 
-def _positive_float(table: dict, key: str, prefix: str, default: float,
+def _positive_float(table: dict, key: str, prefix: str, default=_MISSING,
                     *, allow_zero: bool = False) -> float:
-    value = table.get(key, default)
+    if key not in table and default is _MISSING:
+        raise ConfigError(f"missing config key {prefix}.{key}")
+    value = table[key] if key in table else default
     value = float(_typed(value, "float", f"{prefix}.{key}"))
     ok = math.isfinite(value) and (value >= 0 if allow_zero else value > 0)
     if not ok:
@@ -463,7 +466,7 @@ def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
         enabled=enabled, queue=queue, project=project, work_dir=work_dir,
         max_jobs=_count(table, "max_jobs", prefix, 1),
         memory_mb=_count(table, "memory_mb", prefix, 1),
-        timeout_s=_positive_float(table, "timeout_s", prefix, 0.0),
+        timeout_s=_positive_float(table, "timeout_s", prefix),
         slots=_count(table, "slots", prefix, 1) if "slots" in table else 2,
         memory_limit_mb=(_count(table, "memory_limit_mb", prefix, 1)
                          if "memory_limit_mb" in table else None),

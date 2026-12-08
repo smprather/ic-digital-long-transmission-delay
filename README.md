@@ -822,6 +822,18 @@ farm runs reuse the same cached probes.
 
 The farm needs `bsub`, `bjobs` and `bkill` on the submit host and the same
 Python environment, simulator and shared `work_dir` on the execution hosts.
+`work_dir` must be mounted at the same absolute path on both: the request
+points the worker at staged input files by their absolute paths. Each job lives
+in a private (`0700`) directory there; failed directories are kept for their
+scheduler logs and pruned after seven days, and successful ones are removed as
+soon as the result is back.
+
+Only the variables named by `env` (plus `PATH`, `HOME` and `PYTHONPATH`) reach
+the worker: the job script execs it through `env -i`, and the values are read
+from a private (`0600`) file, never written into the job spec or its log. A
+site whose LSF records the submission environment as well should restrict that
+in its own LSF policy.
+
 Ordinary CI needs none of that: the tests drive a fake scheduler. A real smoke
 test (one probe, then a short study) is an opt-in check for a site with a farm
 account.

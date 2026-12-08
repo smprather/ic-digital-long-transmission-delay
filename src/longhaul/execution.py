@@ -23,6 +23,9 @@ if TYPE_CHECKING:
     from longhaul.config import LsfSettings
     from longhaul.tech import Tech
 
+# How many times a deck is rebuilt with a longer stop time before it gives up.
+DEFAULT_RETRIES = 6
+
 
 @dataclass(frozen=True)
 class ProbeJob:
@@ -31,9 +34,13 @@ class ProbeJob:
     key: str
     # edge, stop time (None = the deck's own estimate) -> deck
     make_deck: Callable[[str, float | None], Deck]
-    retries: int = 6
+    retries: int | None = None  # None: the executor's own default
     backend_identity: str = ""
     ngspice_identity: str = ""
+    timeout_s: float | None = None  # None: the executor's configured deadline
+
+    def retry_count(self, default: int = DEFAULT_RETRIES) -> int:
+        return default if self.retries is None else self.retries
 
 
 @dataclass(frozen=True)
@@ -99,7 +106,7 @@ class LocalExecutor:
         def run(edge: str):
             return self.backend.run_with_retry(
                 lambda tstop_s: job.make_deck(edge, tstop_s), work_dir, cancel,
-                retries=job.retries)
+                retries=job.retry_count(self.retries))
 
         outcomes: dict[str, EdgeOutcome] = {}
         errors: dict[str, SimulationFailed] = {}

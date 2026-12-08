@@ -1535,3 +1535,39 @@ def test_fit_leaves_five_percent_headroom_above_and_right(qtbot, pdk, tmp_path):
     assert x0 == 0 and y0 == 0
     # Data max 3000 ps -> fitted axis 3150 ps; a 4.0 max would become 4.2.
     assert x1 == pytest.approx(3150.0, rel=0.01)
+
+
+# --- executor policy at the GUI entry points -----------------------------------
+
+
+def test_a_gui_optimize_run_inherits_the_study_executor(qtbot, pdk, tmp_path):
+    from longhaul.config import LsfSettings
+    from longhaul.lsf import LsfExecutor
+    from longhaul.optimize import search as real_search
+    from longhaul.optimize_spec import load_problem
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
+        enabled=True, queue="example-batch", project=None,
+        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        timeout_s=10.0))
+    seen = []
+
+    def fake_solve(tech_, route, limit, cancel=None, batch=None, ledger=None,
+                   executor=None, progress=None):
+        seen.append(executor)
+        return canned_result(route, limit)
+
+    def wrapped(schedule, problem, **kwargs):
+        # The tab's own search path, with simulation faked: selection is real.
+        return real_search(schedule, problem, solve_fn=fake_solve, **kwargs)
+
+    w = MainWindow(tech, solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=wrapped)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+    tab = w.optimize_tab
+    tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), budget_sims=3, jobs=2))
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=10000)
+    assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)

@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import sys
 import threading
@@ -42,6 +43,10 @@ RESPONSE_VERSION = 1
 # LSF job names are short identifiers, not paths.
 _PREFIX = "longhaul-"
 _PRE_OSDI = re.compile(r"^(\s*pre_osdi\s+)(\S+)(.*)$", re.I)
+# Failed job directories are kept for their scheduler logs; this is how long.
+STALE_JOB_S = 7 * 24 * 3600.0
+# How often a study looks for other studies' abandoned directories.
+CLEANUP_INTERVAL_S = 3600.0
 
 # Every scheduler call is bounded: a hung bsub or bjobs must not hold a probe.
 SCHED_CALL_TIMEOUT_S = 60.0
@@ -69,6 +74,7 @@ class JobSpec:
     wall_minutes: int
     log_path: Path
     cwd: Path
+    env_names: tuple[str, ...] = ()  # forwarded names; never their values
 
 
 class Scheduler(Protocol):
@@ -155,17 +161,22 @@ class LsfScheduler:
 
 
 def submit_argv(spec: JobSpec) -> list[str]:
-    """The exact bsub command line for one job."""
+    """The exact bsub command line for one job.
+
+    Memory values carry an explicit `M` suffix: LSF's bare number follows the
+    site's `LSF_UNIT_FOR_LIMITS`, so a KB site would otherwise turn a megabyte
+    reservation into a fraction of a megabyte.
+    """
     resource = []
     if spec.slots > 1:
         resource.append("span[hosts=1]")
-    resource.append(f"rusage[mem={spec.memory_mb}]")
+    resource.append(f"rusage[mem={spec.memory_mb}M]")
     argv = ["bsub", "-q", spec.queue]
     if spec.project:
         argv += ["-P", spec.project]
     argv += ["-J", spec.name, "-n", str(spec.slots), "-R", " ".join(resource)]
     if spec.memory_limit_mb is not None:
-        argv += ["-M", str(spec.memory_limit_mb)]
+        argv += ["-M", f"{spec.memory_limit_mb}M"]
     argv += ["-W", str(spec.wall_minutes),
              "-o", str(spec.log_path), "-e", str(spec.log_path),
              *spec.command]
@@ -175,6 +186,19 @@ def submit_argv(spec: JobSpec) -> list[str]:
 def wall_minutes(timeout_s: float) -> int:
     """LSF's wall-time limit in whole minutes, rounded up and never zero."""
     return max(1, math.ceil(timeout_s / 60.0))
+
+
+def _remove_stale_jobs(work_dir: Path, max_age_s: float = STALE_JOB_S) -> None:
+    """Remove job directories left behind by killed or failed studies."""
+    if not work_dir.is_dir():
+        return
+    cutoff = time.time() - max_age_s
+    for path in work_dir.glob(f"{_PREFIX}*"):
+        try:
+            if path.is_dir() and path.stat().st_mtime < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+        except FileNotFoundError:
+            pass  # another study removed it
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -200,31 +224,42 @@ def _references(line: str) -> list[tuple[int, int, Path, bool]]:
     return out
 
 
-def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool) -> Path:
+def _resolve(path: Path, base: Path) -> Path:
+    """An absolute, normalized path: a relative reference resolves beside its file."""
+    absolute = path if path.is_absolute() else base / path
+    # Path keeps ".."; normpath collapses it, and an absolute path cannot climb
+    # above the filesystem root.
+    return Path(os.path.normpath(absolute))
+
+
+def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool,
+           base: Path) -> Path:
     """Copy one referenced file (and, for text, its own references) under `staging`."""
-    target = staged.get(path)
+    source = _resolve(path, base)
+    target = staged.get(source)
     if target is not None:
         return target
-    target = staging / str(path).lstrip("/")
+    target = staging / str(source).lstrip("/")
     target.parent.mkdir(parents=True, exist_ok=True)
-    staged[path] = target  # before the rewrite, so an include cycle terminates
-    if not path.is_file():
+    staged[source] = target  # before the rewrite, so an include cycle terminates
+    if not source.is_file():
         return target
-    shutil.copy2(path, target)
+    shutil.copy2(source, target)
     if follow:
-        text = path.read_text(errors="replace")
-        rewritten = _rewrite_text(text, staging, staged)
+        text = source.read_text(errors="replace")
+        rewritten = _rewrite_text(text, staging, staged, source.parent)
         if rewritten != text:
             target.write_text(rewritten)
     return target
 
 
-def _rewrite_text(text: str, staging: Path, staged: dict[Path, Path]) -> str:
+def _rewrite_text(text: str, staging: Path, staged: dict[Path, Path],
+                  base: Path) -> str:
     lines = []
     for line in text.splitlines(keepends=True):
         pieces, cursor = [], 0
         for start, end, path, follow in _references(line):
-            target = _stage(path, staging, staged, follow)
+            target = _stage(path, staging, staged, follow, base)
             token = line[start:end]
             quoted = len(token) >= 2 and token[0] in "\"'" and token[-1] == token[0]
             replacement = f"{token[0]}{target}{token[-1]}" if quoted else str(target)
@@ -237,14 +272,16 @@ def _rewrite_text(text: str, staging: Path, staged: dict[Path, Path]) -> str:
 
 
 def stage_inputs(text: str, staging: Path,
-                 staged: dict[Path, Path] | None = None) -> str:
+                 staged: dict[Path, Path] | None = None,
+                 base: Path | None = None) -> str:
     """Copy every file a deck references under `staging` and point the deck there.
 
     Staged copies keep each file's absolute layout and their own include lines
     are rewritten the same way, so both relative and absolute includes resolve
     on the worker. `staged` memoizes the copies across a probe's retry decks.
     """
-    return _rewrite_text(text, staging, {} if staged is None else staged)
+    return _rewrite_text(text, staging, {} if staged is None else staged,
+                         Path.cwd() if base is None else base)
 
 
 class LsfExecutor(ProbeExecutor):
@@ -270,12 +307,15 @@ class LsfExecutor(ProbeExecutor):
         self._prefix = f"{_PREFIX}{self.study_id}-"
         self._slots = threading.BoundedSemaphore(settings.max_jobs)
         self._closed = False
+        self._last_cleanup = 0.0
 
     # -- the ProbeExecutor interface ------------------------------------------
 
     def run_probe(self, job: ProbeJob, work_dir: Path, *,
                   progress: Callable[[str], None] | None = None,
                   cancel: CancelToken | None = None) -> ProbeOutcome:
+        if self._closed:
+            raise RuntimeError("the LSF executor is closed")
         raise_if_cancelled(cancel)
         while not self._slots.acquire(timeout=0.05):
             if cancel is not None and cancel.cancelled:
@@ -293,21 +333,38 @@ class LsfExecutor(ProbeExecutor):
     def _run(self, job: ProbeJob, work_dir: Path,
              progress: Callable[[str], None] | None,
              cancel: CancelToken | None) -> ProbeOutcome:
-        directory, name, request = self._prepare(job)
+        try:
+            directory, name, request = self._prepare(job)
+        except OSError as error:
+            raise SimulationFailed(f"cannot prepare the LSF job: {error}") from None
+        try:
+            return self._run_job(job, work_dir, progress, cancel, directory, name, request)
+        except SimulationFailed as error:
+            log = directory / "scheduler.log"
+            if not isinstance(error, Cancelled) and log.is_file():
+                error.log_paths.append(log)
+            raise
+
+    def _run_job(self, job: ProbeJob, work_dir: Path,
+                 progress: Callable[[str], None] | None, cancel: CancelToken | None,
+                 directory: Path, name: str, request: dict) -> ProbeOutcome:
         spec = JobSpec(
             name=name, command=("/bin/sh", str(directory / "job.sh")),
             queue=self.settings.queue, project=self.settings.project,
             slots=self.settings.slots, memory_mb=self.settings.memory_mb,
             memory_limit_mb=self.settings.memory_limit_mb,
-            wall_minutes=wall_minutes(self.settings.timeout_s),
-            log_path=directory / "scheduler.log", cwd=directory)
+            wall_minutes=wall_minutes(job.timeout_s or self.settings.timeout_s),
+            log_path=directory / "scheduler.log", cwd=directory,
+            env_names=self.settings.env)
+        timeout_s = job.timeout_s or self.settings.timeout_s
         submitted = self.clock()
         job_id = self._submit(spec, name)
         self._say(progress, f"LSF job {job_id}: submitted as {name}")
         seen_name = name
         run_start = done_at = None
-        deadline = submitted + self.settings.timeout_s
+        deadline = submitted + timeout_s
         last_status = None
+        purged = False
         while True:
             if cancel is not None and cancel.cancelled:
                 self._kill_owned(job_id, seen_name)
@@ -332,14 +389,15 @@ class LsfExecutor(ProbeExecutor):
             elif status == PENDING and last_status != PENDING:
                 self._say(progress, f"LSF job {job_id}: queued")
             last_status = status
-            if status == DONE:
+            if status in (DONE, GONE):
+                # Finished LSF jobs are commonly purged at once; either way, the
+                # result is the response file, not the scheduler's word.
                 done_at = self.clock()
+                purged = status == GONE
+                if purged:
+                    self._say(progress, f"LSF job {job_id}: finished (already purged)")
                 break
-            if status in (FAILED, GONE):
-                # A purged job may still have written its response.
-                if status == GONE and (directory / "response.json").is_file():
-                    done_at = self.clock()
-                    break
+            if status == FAILED:
                 self._kill_owned(job_id, seen_name)
                 raise SimulationFailed(
                     f"LSF job {job_id} ended with status {status}; "
@@ -347,23 +405,33 @@ class LsfExecutor(ProbeExecutor):
             if self.clock() >= deadline:
                 self._kill_owned(job_id, seen_name)
                 raise SimulationFailed(
-                    f"LSF job {job_id} timed out after {self.settings.timeout_s:g} s "
+                    f"LSF job {job_id} timed out after {timeout_s:g} s "
                     f"(queue wait included); see {directory / 'scheduler.log'}")
             self.sleep(self.settings.poll_interval_s)
 
+        # A scheduler DONE is not a result: wait for the response to become
+        # visible on the shared filesystem, whether the job finished or was purged.
         response_path = directory / "response.json"
         grace_end = self.clock() + self.settings.grace_s
         while not response_path.is_file():
             if cancel is not None and cancel.cancelled:
                 raise Cancelled("cancelled")
             if self.clock() >= grace_end:
+                how = ("was purged before its response became visible"
+                       if purged else "finished but wrote no response")
                 raise SimulationFailed(
-                    f"LSF job {job_id} finished but wrote no response after "
-                    f"{self.settings.grace_s:g} s; see {directory / 'scheduler.log'}")
+                    f"LSF job {job_id} {how} after {self.settings.grace_s:g} s; "
+                    f"see {directory / 'scheduler.log'}")
             self.sleep(self.settings.poll_interval_s)
-        received = self.clock()
         edges = self._validate(job, request, response_path)
-        self._copy_back(directory / "result", work_dir)
+        try:
+            self._copy_back(directory / "result", work_dir)
+        except OSError as error:
+            raise SimulationFailed(
+                f"cannot copy the LSF job's artifacts back: {error}") from None
+        received = self.clock()
+        # A job whose RUN was never observed (the poll interval outlasted it)
+        # reports its whole life as runtime and no queue wait.
         started = submitted if run_start is None else run_start
         stats = FarmStats(
             job_id=job_id, submit_name=name,
@@ -379,8 +447,14 @@ class LsfExecutor(ProbeExecutor):
         except SimulationFailed:
             # bsub may have reached LSF before the call failed: adopt the job
             # instead of submitting it twice.
-            found = self.scheduler.find(name)
+            try:
+                found = self.scheduler.find(name)
+            except SimulationFailed:
+                found = None
             if found is not None:
+                logger("lsf").warning(
+                    "bsub failed but job %s exists; adopting it instead of resubmitting",
+                    found)
                 return found
             raise
 
@@ -401,15 +475,21 @@ class LsfExecutor(ProbeExecutor):
 
     def _prepare(self, job: ProbeJob) -> tuple[Path, str, dict]:
         """Write the request, the staged inputs and the job script."""
+        now = self.clock()
+        if now - self._last_cleanup > CLEANUP_INTERVAL_S:
+            self._last_cleanup = now
+            _remove_stale_jobs(self.settings.work_dir)
         name = f"{self._prefix}{job.key[:8]}-{uuid.uuid4().hex[:6]}"
         directory = self.settings.work_dir / name
         directory.mkdir(parents=True, exist_ok=True)
+        # A private job directory: request, inputs and response are the study's.
+        directory.chmod(0o700)
         staging = directory / "inputs" / "root"
         staged: dict[Path, Path] = {}
         edges = []
         for edge in ("rise", "fall"):
             attempts, tstop = [], None
-            for _ in range(job.retries + 1):
+            for _ in range(job.retry_count() + 1):
                 deck = job.make_deck(edge, tstop)
                 text = stage_inputs(deck.text, staging, staged)
                 attempts.append({
@@ -420,18 +500,36 @@ class LsfExecutor(ProbeExecutor):
                 tstop = deck.tstop_s * 2
             edges.append({"edge": edge, "attempts": attempts})
         request = {"version": REQUEST_VERSION, "key": job.key,
-                   "backend": job.backend_identity, "ngspice": job.ngspice_identity,
+                   "backend": job.backend_identity or self.backend_identity,
+                   "ngspice": job.ngspice_identity or self.ngspice_id,
                    "edges": edges}
         _write_atomic(directory / "request.json", json.dumps(request, indent=2))
+        self._write_environment(directory)
         script = directory / "job.sh"
-        lines = ["#!/bin/sh", f'cd "{directory}"']
-        # Names only: a variable's value never reaches the job spec or a log.
-        lines += [f"export {variable}" for variable in self.settings.env]
-        lines.append(f'exec "{sys.executable}" -m longhaul.farm_worker '
-                     f'request.json response.json')
-        script.write_text("\n".join(lines) + "\n")
-        script.chmod(0o755)
+        forwarded = list(dict.fromkeys(("PATH", "HOME", "PYTHONPATH",
+                                        *self.settings.env)))
+        assignments = " ".join(f'{name}="${{{name}:-}}"' for name in forwarded)
+        script.write_text("\n".join([
+            "#!/bin/sh",
+            "set -eu",
+            f'cd "{directory}"',
+            "if [ -f worker-env.sh ]; then . ./worker-env.sh; fi",
+            # A clean environment: only the runtime essentials and the
+            # explicitly configured names reach the worker, whatever LSF
+            # forwarded to this shell.
+            f'exec env -i {assignments} "{sys.executable}" '
+            "-m longhaul.farm_worker request.json response.json",
+        ]) + "\n")
+        script.chmod(0o700)
         return directory, name, request
+
+    def _write_environment(self, directory: Path) -> None:
+        """The configured variables' values, in a private file, never in job.sh."""
+        path = directory / "worker-env.sh"
+        lines = [f"{name}={shlex.quote(os.environ[name])}"
+                 for name in self.settings.env if name in os.environ]
+        path.write_text("\n".join(lines) + ("\n" if lines else ""))
+        path.chmod(0o600)
 
     def _validate(self, job: ProbeJob, request: dict,
                   path: Path) -> dict[str, EdgeOutcome]:
@@ -446,10 +544,12 @@ class LsfExecutor(ProbeExecutor):
             raise SimulationFailed(
                 f"the LSF response does not answer probe {job.key}: "
                 f"{response.get('key')!r}")
-        if job.backend_identity and response.get("backend") != job.backend_identity:
+        backend = job.backend_identity or self.backend_identity
+        ngspice = job.ngspice_identity or self.ngspice_id
+        if backend and response.get("backend") != backend:
             raise SimulationFailed(
                 f"the LSF response came from another backend: {response.get('backend')!r}")
-        if job.ngspice_identity and response.get("ngspice") != job.ngspice_identity:
+        if ngspice and response.get("ngspice") != ngspice:
             raise SimulationFailed(
                 f"the LSF response came from another simulator: "
                 f"{response.get('ngspice')!r}")
@@ -483,8 +583,15 @@ class LsfExecutor(ProbeExecutor):
                         tran_step_ps=submitted["tran_step_ps"])
             runs = item.get("runs", 1)
             seconds = item.get("seconds", 0.0)
+            if (isinstance(runs, bool) or not isinstance(runs, int) or runs < 1):
+                raise SimulationFailed(
+                    f"the LSF response's {edge} run count is not a positive integer")
+            if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+                    or not math.isfinite(seconds) or seconds < 0):
+                raise SimulationFailed(
+                    f"the LSF response's {edge} runtime is not a finite number")
             edges[edge] = EdgeOutcome(deck, SimulationOutput(
-                values, "", float(seconds), int(runs)))
+                values, "", float(seconds), runs))
         return edges
 
     @staticmethod

@@ -1177,3 +1177,32 @@ def test_the_done_summary_counts_points_not_probes(qtbot, pdk, tmp_path):
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     # 6 points: 3 simulated, 3 fully cached. Probe counts never enter this line.
     assert "(3 simulated, 3 cache hits)" in w.sweep_tab.status_label.text()
+
+
+# --- executor policy at the GUI entry points -----------------------------------
+
+
+def test_a_gui_sweep_inherits_the_study_executor(qtbot, pdk, tmp_path):
+    from longhaul.config import LsfSettings
+    from longhaul.lsf import LsfExecutor
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
+        enabled=True, queue="example-batch", project=None,
+        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        timeout_s=10.0))
+    seen = []
+
+    def sweep_solve(tech, route, max_tran_ns, cancel=None, progress=None,
+                    sweep_id=None, executor=None):
+        seen.append(executor)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=sweep_solve)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)

@@ -311,3 +311,35 @@ def test_the_json_document_names_the_stop_reason(
     doc = json.loads(capsys.readouterr().out)
     assert doc["stopped"] == "budget"
     assert doc["objective"] == 1.0
+
+
+def test_the_optimize_command_selects_the_study_executor(
+        pdk, tmp_path, run_under, monkeypatch):
+    from dataclasses import replace
+
+    from helpers import canned_result
+
+    from longhaul.config import LsfSettings
+    from longhaul.lsf import LsfExecutor
+    from longhaul.optimize import search as real_search
+
+    run_under.cfg = replace(run_under.cfg, execution_lsf=LsfSettings(
+        enabled=True, queue="example-batch", project=None,
+        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        timeout_s=10.0))
+    seen = []
+
+    def fake_solve(tech, route, limit, cancel=None, batch=None, ledger=None,
+                   executor=None, progress=None):
+        seen.append(executor)
+        return canned_result(route, limit)
+
+    def wrapped(schedule, problem, **kwargs):
+        # The CLI's own search path, with simulation faked: selection is real.
+        return real_search(schedule, problem, solve_fn=fake_solve, **kwargs)
+
+    monkeypatch.setattr(cli, "search", wrapped)
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir)]) == 0
+    assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)

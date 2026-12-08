@@ -51,7 +51,13 @@ def test_a_missing_measurement_retries_with_a_longer_stop_time(tmp_path):
     assert doc["edges"]["rise"]["attempt"] == 1
     assert doc["edges"]["rise"]["tstop_s"] == 2e-9
     assert doc["edges"]["rise"]["values"] == {"delay": 1.5, "tr_1": 1.5}
+    # The failed attempt ran a deck too.
+    assert doc["edges"]["rise"]["runs"] == 2
     assert doc["edges"]["fall"]["attempt"] == 0
+    assert doc["edges"]["fall"]["runs"] == 1
+    # The response's digest is of the deck that actually ran.
+    assert doc["edges"]["rise"]["deck_sha256"] == hashlib.sha256(
+        b"rise deck 2e-09").hexdigest()
     # The successful decks and their artifacts came back with the response.
     result = tmp_path / "result"
     assert (result / "rise.sp").read_text() == "rise deck 2e-09"
@@ -81,4 +87,26 @@ def test_an_unreadable_request_fails_without_a_response(tmp_path):
     response = tmp_path / "response.json"
 
     assert run_request(request, response, run_deck_fn=retrying_run) == 2
+    assert not response.exists()
+
+
+def test_an_unsupported_backend_is_refused(tmp_path):
+    request = _request(tmp_path / "request.json")
+    doc = json.loads(request.read_text())
+    doc["backend"] = "spectre:1"
+    request.write_text(json.dumps(doc))
+    response = tmp_path / "response.json"
+
+    assert run_request(request, response, run_deck_fn=retrying_run) == 2
+    assert not response.exists()
+
+
+def test_a_deck_that_does_not_match_its_digest_is_refused(tmp_path):
+    request = _request(tmp_path / "request.json")
+    doc = json.loads(request.read_text())
+    doc["edges"][1]["attempts"][0]["text"] += "* tampered\n"
+    request.write_text(json.dumps(doc))
+    response = tmp_path / "response.json"
+
+    assert run_request(request, response, run_deck_fn=retrying_run) == 1
     assert not response.exists()

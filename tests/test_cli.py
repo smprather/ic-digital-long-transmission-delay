@@ -12,10 +12,20 @@ from conftest import CONFIG
 from helpers import canned_result, fake_tech
 from longhaul import outputs
 from longhaul.cli import _print_summary, main
+from longhaul.config import LsfSettings
 from longhaul.deck import Deck
 from longhaul.errors import ConfigError, SimulationFailed
 from longhaul.ngspice import ngspice_identity, run_deck
 from longhaul.sweep_spec import load_sweep
+
+
+def enable_lsf(tech, tmp_path, enabled=True):
+    """Give a test tech an [execution.lsf] table without touching the PDK config."""
+    tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
+        enabled=enabled, queue="example-batch", project=None,
+        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        timeout_s=10.0))
+    return tech
 
 
 @pytest.mark.slow
@@ -313,6 +323,66 @@ def test_a_run_opens_one_technology_revision(fake_cli):
     assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
                  "--out", str(fake_cli.out)]) == 0
     assert calls == [((), {})]
+
+
+# --- executor policy at the CLI entry points ----------------------------------
+
+
+def test_the_solve_command_never_selects_a_study_executor(fake_cli, tmp_path,
+                                                          monkeypatch):
+    enable_lsf(fake_cli.tech, tmp_path)
+    monkeypatch.setattr("longhaul.lsf.LsfExecutor",
+                        lambda *a, **k: pytest.fail("Solve built an LSF executor"))
+    monkeypatch.setattr("longhaul.lsf.LsfScheduler",
+                        lambda *a, **k: pytest.fail("Solve built a scheduler"))
+    seen = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             **extra):
+        seen.append(extra)
+        return canned_result(route, max_tran_ns)
+
+    monkeypatch.setattr("longhaul.cli.solve", fake)
+    assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000"]) == 0
+    assert seen and all("executor" not in extra for extra in seen)
+
+
+def test_the_check_command_needs_no_scheduler(fake_cli, tmp_path, monkeypatch):
+    enable_lsf(fake_cli.tech, tmp_path)
+    monkeypatch.setattr("longhaul.lsf.LsfScheduler",
+                        lambda *a, **k: pytest.fail("check built a scheduler"))
+    assert main(["check", "--config", str(CONFIG)]) == 0
+
+
+def test_the_sweep_command_selects_the_study_executor(fake_cli, tmp_path, monkeypatch):
+    from longhaul.lsf import LsfExecutor
+
+    enable_lsf(fake_cli.tech, tmp_path)
+    seen = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             executor=None):
+        seen.append(executor)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    monkeypatch.setattr("longhaul.cli.solve", fake)
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--out", str(fake_cli.out)]) == 0
+    assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)
+
+
+def test_the_sweep_command_stays_local_without_the_table(fake_cli, monkeypatch):
+    seen = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             **extra):
+        seen.append(extra)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    monkeypatch.setattr("longhaul.cli.solve", fake)
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--out", str(fake_cli.out)]) == 0
+    assert seen and all("executor" not in extra for extra in seen)
 
 
 def test_strict_refuses_a_replay_whose_stage_scan_changed(fake_cli, capsys):

@@ -56,18 +56,19 @@ def test_local_executor_runs_both_edges():
 
 
 def test_local_executor_keeps_the_retried_deck():
-    attempts = []
+    attempts: dict[str, list[float]] = {}
 
     def run_with_retry(make_deck, work_dir, cancel, retries=6):
         deck = make_deck(None)
-        attempts.append(deck.tstop_s)
+        attempts.setdefault(deck.edge, []).append(deck.tstop_s)
         deck = make_deck(deck.tstop_s * 2)
-        attempts.append(deck.tstop_s)
+        attempts[deck.edge].append(deck.tstop_s)
         return deck, SimulationOutput({name: 1.0 for name in deck.names}, "log", 0.1, 2)
 
     outcome = LocalExecutor(_backend(run_with_retry)).run_probe(_job(), Path("/tmp"))
 
-    assert attempts == [1e-9, 2e-9, 1e-9, 2e-9]
+    # Each edge runs at its own pace; only the order within one edge is fixed.
+    assert attempts == {"rise": [1e-9, 2e-9], "fall": [1e-9, 2e-9]}
     assert outcome.edges["rise"].deck.tstop_s == 2e-9
     assert outcome.edges["fall"].output.runs == 2
 
@@ -126,11 +127,15 @@ def test_standalone_solve_never_selects_a_study_executor(pdk, tmp_path, monkeypa
     from longhaul.probe import ProbeResult
     from longhaul.solve import solve
 
+    # Neither an imported selector nor a directly built LSF executor may appear.
     monkeypatch.setattr("longhaul.execution.study_executor",
                         lambda tech: pytest.fail("Solve selected a study executor"))
+    monkeypatch.setattr("longhaul.lsf.LsfExecutor",
+                        lambda *a, **k: pytest.fail("Solve built an LSF executor"))
     tech = fake_tech(pdk, tmp_path)
 
     def fake_simulate(tech_, route_, n, cancel=None, **extra):
+        assert "executor" not in extra
         return ProbeResult(
             key=f"k{n}", n_stages=n, stage_length_um=route_.length_um / n,
             delay_rise_s=1e-10, delay_fall_s=1e-10, tran_rise_s=(1e-11,) * n,
