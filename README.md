@@ -123,6 +123,14 @@ elsewhere. Rebuild it with:
 cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 ```
 
+The bundled reducer and demo OSDI modules are x86-64 Linux binaries, so a wheel
+built from this tree is tagged `py3-none-linux_x86_64`, not `py3-none-any`; it
+does not require the build interpreter's ABI. The build hook refuses to label
+those natives for another build host. On a machine with its own native assets
+(another architecture or OS), use the source checkout or sdist, build the
+reducer locally, and point `$LONGHAUL_REDUCER` at it; the OSDI modules in the
+chosen config must match that host too.
+
 The command-line core, `check` and `solve` never import Qt, matplotlib, plotly
 or mplcursors. Install the optional extras when you need the rest:
 
@@ -146,10 +154,12 @@ checkout or from the sdist (`uv build --sdist`).
 fresh virtual environment, then runs the bare CLI `check`, `solve`, and
 `optimize --json` from outside the checkout before installing the `gui` and
 `plots` extras. It also verifies that a plain CLI import loads no Qt or plotting
-module, that the sdist carries the sample config, and that the reducer is built
-or can be built. Override `OPEN_EDA_DIR`,
-`OPEN_EDA_COMMIT`, `PYTHON` or `SMOKE_DIR` if the sibling or scratch location
-differs; the artifacts are kept for inspection.
+module, that the sdist carries the sample config, and that the reducer is
+runnable. It probes the committed reducer with `-h`; if that fails it rebuilds
+the vendored reducer and validates the fallback the same way, then exports the
+absolute path as `LONGHAUL_REDUCER` before any config is loaded. Override
+`OPEN_EDA_DIR`, `OPEN_EDA_COMMIT`, `PYTHON` or `SMOKE_DIR` if the sibling or
+scratch location differs; the artifacts are kept for inspection.
 
 ### Check the setup
 

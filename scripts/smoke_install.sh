@@ -22,6 +22,31 @@ fail() {
     exit 1
 }
 
+# Probe the executable before trusting it; validate a rebuilt fallback the same
+# way; export the absolute path before Longhaul reads its config.
+select_reducer() {
+    if [ -x "$RECIPE" ] && "$RECIPE" -h >/dev/null 2>&1; then
+        echo "smoke: prebuilt RC reducer runs at $RECIPE"
+    else
+        echo "smoke: building the vendored RC reducer"
+        cargo build --release --manifest-path \
+            "$ROOT/vendor/spice-subckt-rc-reduce/Cargo.toml" >/dev/null
+        RECIPE="$ROOT/vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+    fi
+    [ -x "$RECIPE" ] || fail "the RC reducer was not built at $RECIPE"
+    "$RECIPE" -h >/dev/null 2>&1 || fail "the RC reducer at $RECIPE does not run"
+    export LONGHAUL_REDUCER="$RECIPE"
+    echo "smoke: RC reducer located at $LONGHAUL_REDUCER"
+}
+
+# A focused reducer-selection check for tests and disposable copies; it needs
+# neither uv nor the pinned sibling checkout.
+if [ "${LONGHAUL_SMOKE_REDUCER_CHECK:-0}" = 1 ]; then
+    select_reducer
+    echo "LONGHAUL_REDUCER=$LONGHAUL_REDUCER"
+    exit 0
+fi
+
 for tool in uv git tar; do
     command -v "$tool" >/dev/null || fail "$tool is required"
 done
@@ -67,16 +92,7 @@ grep -q 'configs/sg13cmos5l_slow.toml' "$SCRATCH/sdist-files.txt" \
     || fail "the sdist does not carry the shipped configs"
 echo "smoke: sdist carries configs/sg13cmos5l_slow.toml"
 
-if [ ! -x "$RECIPE" ]; then
-    # The prebuilt binary is committed; this is the fallback for another
-    # architecture or a tree that stripped it.
-    echo "smoke: building the vendored RC reducer"
-    cargo build --release --manifest-path \
-        "$ROOT/vendor/spice-subckt-rc-reduce/Cargo.toml" >/dev/null
-    RECIPE="$ROOT/vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
-fi
-[ -x "$RECIPE" ] || fail "the RC reducer was not built at $RECIPE"
-echo "smoke: RC reducer located at $RECIPE"
+select_reducer
 
 export XDG_CACHE_HOME="$SCRATCH/core cache"
 config="$ROOT/configs/sg13cmos5l_slow.toml"

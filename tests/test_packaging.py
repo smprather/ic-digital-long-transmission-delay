@@ -1,11 +1,15 @@
 """Packaging and import boundaries: the CLI must not drag in Qt or plotting."""
 
+import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tomllib
+import zipfile
 from pathlib import Path
 
+import pytest
 from conftest import CONFIG
 
 ROOT = Path(__file__).parents[1]
@@ -45,7 +49,8 @@ def test_gui_and_plotting_are_optional_extras():
 def test_the_source_archive_carries_the_configs_and_reducer():
     build = tomllib.loads(PYPROJECT.read_text())["tool"]["hatch"]["build"]
     listed = " ".join(build["targets"]["sdist"]["include"])
-    for needed in ("/configs", "/vendor", "/src", "/README.md", "/scripts"):
+    for needed in ("/configs", "/vendor", "/src", "/README.md", "/scripts",
+                   "/hatch_build.py"):
         assert needed in listed, f"the sdist must include {needed}"
     excluded = " ".join(build["targets"]["sdist"]["exclude"])
     assert "vendor/spice-subckt-rc-reduce/target" in excluded
@@ -95,6 +100,118 @@ def test_pyqt6_is_capped_for_el8():
     for spec in pyqt6:
         assert "<6.10" in spec.replace(" ", ""), (
             f"{spec}: Qt 6.10+ needs glibc 2.34, above EL8.10's 2.28")
+
+
+def _hatch_build():
+    path = ROOT / "hatch_build.py"
+    spec = importlib.util.spec_from_file_location("longhaul_hatch_build", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_wheel_tag_matches_the_native_payload():
+    hook = _hatch_build()
+    assert hook.wheel_tag("Linux", "x86_64") == "py3-none-linux_x86_64"
+    assert hook.wheel_tag("Linux", "amd64") == "py3-none-linux_x86_64"
+    # The same x86-64 Linux payload may not be relabelled for another host.
+    for system, machine in (("Darwin", "arm64"), ("Linux", "aarch64")):
+        with pytest.raises(RuntimeError, match="x86-64 Linux"):
+            hook.wheel_tag(system, machine)
+
+
+def test_the_built_wheel_carries_its_platform_tag_and_theme(tmp_path):
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not installed")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    result = subprocess.run(
+        [uv, "build", "--wheel", "--out-dir", str(dist), str(ROOT)],
+        capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (wheel,) = dist.glob("longhaul-*.whl")
+    assert wheel.name.endswith("-py3-none-linux_x86_64.whl"), wheel.name
+    with zipfile.ZipFile(wheel) as archive:
+        names = set(archive.namelist())
+        (wheel_meta,) = [name for name in names if name.endswith(".dist-info/WHEEL")]
+        metadata = archive.read(wheel_meta).decode()
+        assert "Tag: py3-none-linux_x86_64" in metadata
+        assert "Root-Is-Purelib: false" in metadata
+        assert "longhaul/gui/theme.py" in names
+        assert any(name.endswith("demo/bin/spice-subckt-rc-reduce") for name in names)
+        assert any(name.endswith(".osdi") for name in names)
+
+
+def _write_reducer_stub(path: Path, exit_code: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n"
+                    'if [ "$1" = "-h" ]; then echo usage; exit 0; fi\n'
+                    f"exit {exit_code}\n")
+    path.chmod(0o755)
+
+
+def _smoke_copy(tmp_path: Path, prebuilt_works: bool) -> tuple[Path, Path]:
+    """A disposable tree with the smoke script, a reducer stub and fake cargo."""
+    copy = tmp_path / "copy"
+    (copy / "scripts").mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts/smoke_install.sh", copy / "scripts/smoke_install.sh")
+    module = copy / "vendor/spice-subckt-rc-reduce"
+    module.mkdir(parents=True)
+    (module / "Cargo.toml").write_text("[package]\nname = 'probe'\n")
+    if prebuilt_works:
+        _write_reducer_stub(module / "bin/spice-subckt-rc-reduce", 0)
+    else:
+        (module / "bin").mkdir()
+        (module / "bin/spice-subckt-rc-reduce").write_text("#!/bin/sh\nexit 1\n")
+        (module / "bin/spice-subckt-rc-reduce").chmod(0o755)
+
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    cargo = fakebin / "cargo"
+    cargo.write_text(
+        "#!/bin/sh\n"
+        f'printf called > "{tmp_path}/cargo-called"\n'
+        'manifest=""\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '  if [ "$prev" = "--manifest-path" ]; then manifest="$arg"; fi\n'
+        '  prev="$arg"\n'
+        'done\n'
+        'dir=$(dirname "$manifest")\n'
+        'mkdir -p "$dir/target/release"\n'
+        'printf "#!/bin/sh\\nif [ \\"$1\\" = \\"-h\\" ]; then echo usage; exit 0; fi\\n"'
+        ' > "$dir/target/release/spice-subckt-rc-reduce"\n'
+        'chmod +x "$dir/target/release/spice-subckt-rc-reduce"\n')
+    cargo.chmod(0o755)
+    return copy, fakebin
+
+
+def test_smoke_reducer_fallback_is_runnable_and_exported(tmp_path):
+    copy, fakebin = _smoke_copy(tmp_path, prebuilt_works=False)
+    result = subprocess.run(
+        ["bash", str(copy / "scripts/smoke_install.sh")], cwd=copy,
+        capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PATH": f"{fakebin}{os.pathsep}{os.environ['PATH']}",
+             "LONGHAUL_SMOKE_REDUCER_CHECK": "1"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    fallback = copy / "vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+    assert f"LONGHAUL_REDUCER={fallback.resolve()}" in result.stdout
+    assert (tmp_path / "cargo-called").is_file()
+    assert subprocess.run([str(fallback), "-h"], capture_output=True).returncode == 0
+
+
+def test_smoke_prebuilt_reducer_stays_fast(tmp_path):
+    copy, fakebin = _smoke_copy(tmp_path, prebuilt_works=True)
+    result = subprocess.run(
+        ["bash", str(copy / "scripts/smoke_install.sh")], cwd=copy,
+        capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PATH": f"{fakebin}{os.pathsep}{os.environ['PATH']}",
+             "LONGHAUL_SMOKE_REDUCER_CHECK": "1"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    prebuilt = copy / "vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
+    assert f"LONGHAUL_REDUCER={prebuilt.resolve()}" in result.stdout
+    assert not (tmp_path / "cargo-called").exists()
 
 
 def test_locked_qt_wheels_are_manylinux_2_28():
