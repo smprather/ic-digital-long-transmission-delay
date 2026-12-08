@@ -18,7 +18,7 @@ from pathlib import Path
 
 from longhaul.deck import Deck
 from longhaul.errors import MeasurementMissing, SimulationFailed
-from longhaul.ngspice import run_deck
+from longhaul.ngspice import ngspice_identity, run_deck
 
 REQUEST_VERSION = 1
 RESPONSE_VERSION = 1
@@ -57,8 +57,12 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn) -> dict:
 
 
 def run_request(request_path: Path, response_path: Path, *,
-                run_deck_fn=run_deck) -> int:
-    """Run one request and write its response; returns a process exit code."""
+                run_deck_fn=run_deck, identity_fn=ngspice_identity) -> int:
+    """Run one request and write its response; returns a process exit code.
+
+    The response carries this host's own simulator identity, never the one the
+    request hoped for, so the coordinator can refuse a mismatched worker.
+    """
     try:
         request = json.loads(request_path.read_text())
     except (OSError, ValueError) as error:
@@ -83,7 +87,7 @@ def run_request(request_path: Path, response_path: Path, *,
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     response = {"version": RESPONSE_VERSION, "key": request["key"],
-                "backend": request["backend"], "ngspice": request["ngspice"],
+                "backend": request["backend"], "ngspice": identity_fn(),
                 "edges": edges}
     tmp = response_path.with_name(f".{response_path.name}.tmp")
     tmp.write_text(json.dumps(response))

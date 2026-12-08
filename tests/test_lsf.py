@@ -397,7 +397,8 @@ class LocalFakeScheduler(FakeScheduler):
 
         def work():
             run_request(job_dir / "request.json", job_dir / "response.json",
-                        run_deck_fn=self.run_deck_fn)
+                        run_deck_fn=self.run_deck_fn,
+                        identity_fn=lambda: "ngspice-test")
 
         threading.Thread(target=work, daemon=True).start()
         return job_id

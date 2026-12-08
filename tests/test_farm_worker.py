@@ -42,10 +42,12 @@ def test_a_missing_measurement_retries_with_a_longer_stop_time(tmp_path):
     request = _request(tmp_path / "request.json")
     response = tmp_path / "response.json"
 
-    assert run_request(request, response, run_deck_fn=retrying_run) == 0
+    assert run_request(request, response, run_deck_fn=retrying_run,
+                       identity_fn=lambda: "ngspice-test") == 0
 
     doc = json.loads(response.read_text())
     assert doc["key"] == "k" and doc["backend"] == "ngspice:test"
+    assert doc["ngspice"] == "ngspice-test"
     assert doc["edges"]["rise"]["attempt"] == 1
     assert doc["edges"]["rise"]["tstop_s"] == 2e-9
     assert doc["edges"]["rise"]["values"] == {"delay": 1.5, "tr_1": 1.5}
