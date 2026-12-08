@@ -1,6 +1,7 @@
 """The sweep file: what to vary, what to hold fixed and what to plot."""
 
 import json
+import math
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,6 +78,8 @@ def _coerce(param: str, value: Any, key: str) -> Any:
         ok = isinstance(value, (int, float)) and not isinstance(value, bool)
         if ok:
             value = float(value)
+            if not math.isfinite(value):
+                raise PlanError(f"{key}: {param} must be finite, not {value!r}")
     else:
         ok = isinstance(value, str)
     if not ok:
@@ -97,7 +100,10 @@ def value_from_text(param: str, text: str, key: str) -> Any:
         if param in _INT_PARAMS:
             return int(text)
         if param in NUMERIC:
-            return float(text)
+            value = float(text)
+            if not math.isfinite(value):
+                raise ValueError(text)
+            return value
     except ValueError:
         raise PlanError(f"{key}: {text!r} is not {_kind(param)}") from None
     return text
@@ -115,7 +121,10 @@ def _table(value: Any, key: str, allowed: tuple[str, ...]) -> dict:
 def _number(value: Any, key: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise PlanError(f"{key}: must be a number, not {value!r}")
-    return float(value)
+    value = float(value)
+    if not math.isfinite(value):
+        raise PlanError(f"{key}: must be finite, not {value!r}")
+    return value
 
 
 def _parse_axis(raw: Any, key: str, *, default_count: bool) -> Axis:
@@ -267,7 +276,9 @@ def _scalar(v: Any) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, str):
-        return json.dumps(v)
+        # Literal Unicode scalar values, not JSON's ASCII surrogate escapes:
+        # TOML has no surrogate code points.
+        return json.dumps(v, ensure_ascii=False)
     return repr(v)
 
 

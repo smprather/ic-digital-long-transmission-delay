@@ -135,6 +135,19 @@ def test_load_sweep_turns_a_non_utf8_file_into_a_plan_error(tmp_path):
         load_sweep(bad)
 
 
+@pytest.mark.parametrize("key, value", [
+    ("step", float("inf")), ("step", float("nan")),
+    ("from", float("inf")), ("to", float("nan")),
+])
+def test_nonfinite_axis_values_are_refused(key, value):
+    raw = {"param": "length_um", "from": 1000.0, "to": 2000.0,
+           "step": 100.0}
+    raw.pop("step", None)
+    raw[key] = value
+    with pytest.raises(PlanError, match=rf"sweep\.x\.{key}.*finite"):
+        parse_sweep({"sweep": {"x": raw}})
+
+
 def test_a_step_axis_round_trips_through_a_sweep_file():
     spec = parse_sweep({"sweep": {
         "x": {"param": "length_um", "from": 1000.0, "to": 2000.0, "step": 100.0}}})

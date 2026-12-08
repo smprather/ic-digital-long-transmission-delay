@@ -556,14 +556,19 @@ combination missing from the catalog is skipped and listed under `skipped:`.
 ### Budget
 
 `max_points` limits the number of distinct routes solved; max-tran values cost
-nothing, because probes are cached per route and stage count. The curve count
-is the product of the group-by value counts (a numeric group-by range takes
-`count` values, default 5). If it exceeds the budget the plan is refused, and
-the message names the two fixes: raise the budget or group by fewer values. A
-numeric x axis gets `min(grid size, max_points // curves)` values spread evenly
-over its range, endpoints included, snapped to the slider grid. A categorical x
-axis is never thinned. Before running, the command prints the plan with the
-number of cached routes and an estimated time.
+nothing, because probes are cached per route and stage count. A transition-limit
+axis or grouping adds points on one route, not another route slot. The curve
+count is the product of the group-by value counts (a numeric group-by range
+takes `count` values, default 5). If it exceeds the budget the plan is refused,
+and the message names the two fixes: raise the budget or group by fewer values.
+A numeric x axis given only `from` and `to` gets
+`min(grid size, max_points // curves)` values spread evenly over its range,
+endpoints included, snapped to the slider grid. An explicit `count` or `step`
+is never thinned: if its sampling would exceed `max_points`, the plan is
+refused with the requested sample count, the resulting route count and the
+budget, before any sample list is built. A categorical x axis is never thinned.
+Before running, the command prints the plan with the number of cached routes
+and an estimated time.
 
 ### The run directory
 

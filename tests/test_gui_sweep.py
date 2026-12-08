@@ -219,6 +219,32 @@ def test_a_file_with_a_bad_plane_leaves_the_tab_unchanged(win, tmp_path, monkeyp
     assert tab.spec() == before and tab.x_combo.currentData() == "length_um"
 
 
+def test_primary_count_survives_gui_load(win, tmp_path):
+    from longhaul.errors import PlanError
+
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    choose(tab.x_combo, "length_um")
+    tab.x_from.setText("1000")
+    tab.x_to.setText("2000")
+    tab._x.by_count.setChecked(True)
+    tab._x.count.setValue(1500)
+    assert tab.spec().x.count == 1500
+    path = tmp_path / "count.toml"
+    tab.save_to(path)
+    assert load_sweep(path).x.count == 1500
+    # Loading it back keeps the count instead of clamping it to the old maximum.
+    tab.set_spec(load_sweep(path))
+    assert tab.spec().x.count == 1500
+
+    before = tab.spec()
+    too_many = replace(before, x=replace(
+        before.x, count=tab._x.count.maximum() + 1))
+    with pytest.raises(PlanError, match=r"sweep\.x\.count"):
+        tab.set_spec(too_many)
+    assert tab.spec() == before
+
+
 def test_a_run_file_with_provenance_loads(win, tmp_path):
     from dataclasses import replace
 

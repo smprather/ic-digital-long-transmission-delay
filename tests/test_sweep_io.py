@@ -73,6 +73,30 @@ def test_sweep_toml_records_provenance_and_round_trips(pdk, tmp_path):
     assert replay_changes(spec, tech) == ["ngspice_id"]
 
 
+def test_sweep_unicode_name_round_trips(pdk, tmp_path):
+    from longhaul.sweep import plan_sweep
+    from longhaul.sweep_spec import dump_sweep, parse_sweep
+
+    name = 'Rocket 🚀 "quoted" \\path'
+    spec = parse_sweep({"sweep": {
+        "name": name, "max_points": 3,
+        "x": {"param": "length_um", "from": 1000.0, "to": 2000.0, "count": 3}}})
+    saved = tmp_path / "saved.toml"
+    saved.write_text(dump_sweep(spec))
+    assert load_sweep(saved).name == name
+
+    tech = fake_tech(pdk, tmp_path)
+    plan = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+    run = tmp_path / "run"
+    run.mkdir()
+    recorded = write_sweep_toml(run, plan, tech, "unicode")
+    loaded = load_sweep(recorded)
+    assert loaded.name == name
+    assert loaded.provenance.sweep_id == "unicode"
+    text = recorded.read_text()
+    assert "🚀" in text and "\\ud83d" not in text.lower()
+
+
 def test_changed_settings_names_added_and_removed_keys():
     assert changed_settings({"a": "1", "b": "2"}, {"a": "1", "b": "3", "c": "4"}) == ["b", "c"]
     assert changed_settings({"a": "1"}, {}) == ["a"]

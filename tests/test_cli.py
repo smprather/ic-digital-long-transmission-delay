@@ -179,6 +179,17 @@ def test_strict_refuses_a_replay_whose_settings_changed(fake_cli, capsys):
     assert main([*args, "--out", str(fake_cli.out.parent / "o3")]) == 0
 
 
+def test_a_sweep_exceeding_its_budget_exits_2_before_running(fake_cli, tmp_path, capsys):
+    sweep = tmp_path / "budget.toml"
+    sweep.write_text('[sweep]\nmax_points = 2\n'
+                     'x = { param = "length_um", from = 1000.0, to = 2000.0, count = 11 }\n')
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(sweep),
+                 "--out", str(fake_cli.out)]) == 2
+    err = capsys.readouterr().err
+    assert "11" in err and "max_points = 2" in err
+    assert fake_cli.calls == [] and not fake_cli.out.exists()
+
+
 def test_an_out_dir_that_holds_a_sweep_is_refused(fake_cli):
     fake_cli.out.mkdir()
     (fake_cli.out / "points.csv").write_text("x\n")

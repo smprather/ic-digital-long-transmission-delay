@@ -294,10 +294,46 @@ def test_a_count_distributes_points_evenly_with_endpoints(pdk):
     assert p.x_values == (10.0, 40.0, 70.0, 100.0)
 
 
-def test_an_explicit_x_sampling_is_not_thinned_by_max_points(pdk):
-    p = plan(pdk, x={"param": "supply_pin_ohms", "from": 10.0, "to": 100.0,
-                     "count": 10}, max_points=2)
-    assert len(p.x_values) == 10 and p.x_values[-1] == 100.0
+@pytest.mark.parametrize("sampling", [{"count": 11}, {"step": 100.0}])
+def test_explicit_x_sampling_must_fit_max_points(pdk, sampling):
+    with pytest.raises(PlanError) as e:
+        plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 2000.0, **sampling},
+             max_points=2)
+    message = str(e.value)
+    assert "11" in message and "max_points = 2" in message
+
+
+def test_explicit_sampling_that_fits_keeps_its_endpoints(pdk):
+    p = plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 2000.0,
+                     "count": 5}, max_points=5)
+    assert p.x_values == (1000.0, 1200.0, 1500.0, 1800.0, 2000.0)
+    assert len(p.routes) == 5
+
+
+def test_a_transition_limit_axis_or_group_costs_one_route_slot(pdk):
+    # A limit axis has many points on one physical route.
+    p = plan(pdk, x={"param": "max_tran_ns", "values": [0.3, 0.4, 0.5, 0.6]},
+             max_points=1)
+    assert len(p.routes) == 1 and len(p.routes[0].points) == 4
+    # A limit group adds curves, not routes: the two x values are the routes.
+    p = plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 2000.0, "count": 2},
+             group_by=[{"param": "max_tran_ns", "values": [0.3, 0.4, 0.5, 0.6]}],
+             max_points=2)
+    assert len(p.routes) == 2 and len(p.curves) == 4
+
+
+def test_a_grouped_tiny_step_is_rejected_before_materializing(pdk):
+    with pytest.raises(PlanError, match=r"exceed max_points = 2"):
+        plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 2000.0},
+             group_by=[{"param": "supply_pin_ohms", "from": 10.0, "to": 100.0,
+                        "step": 1e-6}], max_points=2)
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+def test_a_nonfinite_step_is_refused(pdk, value):
+    with pytest.raises(PlanError, match=r"sweep\.x\.step"):
+        plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 2000.0,
+                     "step": value})
 
 
 def test_a_grouped_numeric_axis_accepts_a_step(pdk):

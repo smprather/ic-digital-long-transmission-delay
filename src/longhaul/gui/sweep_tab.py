@@ -207,7 +207,7 @@ class AxisEdit(QWidget):
         self.start = QLineEdit()
         self.stop = QLineEdit()
         self.count = QSpinBox()
-        self.count.setRange(2, 1000)
+        self.count.setRange(2, 10_000)
         self.count.setValue(DEFAULT_COUNT)
         self.count.setToolTip("Number of values between from and to")
         self.step = QLineEdit()
@@ -972,6 +972,8 @@ class SweepTab(QWidget):
                                 f"{', '.join(combo.itemText(i) for i in range(combo.count()))}")
         if spec.max_points > self.max_points.maximum():
             raise PlanError(f"sweep.max_points: at most {self.max_points.maximum()}")
+        if spec.x.count is not None and spec.x.count > self._x.count.maximum():
+            raise PlanError(f"sweep.x.count: at most {self._x.count.maximum()}")
         for i, axis in enumerate(spec.group_by):
             if axis.count is not None and axis.count > self._group_count_max(i):
                 raise PlanError(f"sweep.group_by[{i}].count: at most "

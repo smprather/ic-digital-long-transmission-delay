@@ -225,6 +225,34 @@ def _explicit(cfg: Config, catalog: Catalog, stack: LayerStack, axis: Axis, key:
     return _dedupe(axis.values)
 
 
+def _sample_size(cfg: Config, param: str, i0: int, i1: int, *,
+                 count: int | None, step: float | None, key: str) -> int:
+    """How many indices `_sample_indices` would return, without building them."""
+    if step is not None:
+        if not (math.isfinite(step) and step > 0):
+            raise PlanError(f"{key}.step: must be finite and above 0, got {step}")
+        _anchor, quantum, _low, _high = _grid(cfg, param)
+        stride = max(1, round(step / quantum))
+        span = i1 - i0
+        size = span // stride + 1
+        if span % stride:
+            size += 1  # the final endpoint `_sample_indices` appends
+        return size
+    return min(count or DEFAULT_COUNT, i1 - i0 + 1)
+
+
+def _axis_size(cfg, catalog, stack, axis: Axis, key: str,
+               supports_planes: bool = True) -> int:
+    """The cardinality of a group axis, before its values are materialized."""
+    if axis.values is not None:
+        return len(_explicit(cfg, catalog, stack, axis, key, supports_planes))
+    if axis.param not in NUMERIC:
+        return len(_full_list(axis.param, cfg, catalog, stack, supports_planes))
+    i0, i1 = _index_range(cfg, axis, key)
+    return _sample_size(cfg, axis.param, i0, i1, count=axis.count,
+                        step=axis.step, key=key)
+
+
 def _group_values(cfg, catalog, stack, axis: Axis, key: str,
                   supports_planes: bool = True) -> list:
     if axis.values is not None:
@@ -236,6 +264,27 @@ def _group_values(cfg, catalog, stack, axis: Axis, key: str,
     return [grid.value_at(anchor, step, k)
             for k in _sample_indices(cfg, axis.param, i0, i1, count=axis.count,
                                      step=axis.step, key=key)]
+
+
+def _check_route_budget(xp: str, axis: Axis, size: int, curves: int,
+                        max_points: int) -> None:
+    """Refuse explicit sampling that would exceed the documented route budget.
+
+    A transition-limit axis multiplies points, not physical routes, so it never
+    consumes another route slot. The message names the request and the budget
+    so the user can raise the budget or sample fewer values."""
+    if xp == "max_tran_ns" or curves * size <= max_points:
+        return
+    if axis.count is not None:
+        request = f"sweep.x.count = {axis.count}"
+    elif axis.step is not None:
+        request = f"sweep.x.step = {axis.step:g}"
+    else:
+        request = f"{size} x values"
+    raise PlanError(
+        f"{request} samples {size} x values, so {curves} curves x {size} x values "
+        f"= {curves * size} routes exceed max_points = {max_points}: raise the "
+        "budget or sample fewer values")
 
 
 def _plane(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
@@ -261,8 +310,8 @@ def _sample_indices(cfg: Config, param: str, i0: int, i1: int, *,
     and the final point is appended even when the step does not divide the range,
     so an integer range never silently loses its top value."""
     if step is not None:
-        if step <= 0:
-            raise PlanError(f"{key}.step: must be above 0, got {step}")
+        if not (math.isfinite(step) and step > 0):
+            raise PlanError(f"{key}.step: must be finite and above 0, got {step}")
         _anchor, quantum, _low, _high = _grid(cfg, param)
         stride = max(1, round(step / quantum))
         indices = list(range(i0, i1 + 1, stride))
@@ -360,25 +409,38 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                 raise PlanError(f"fixed.{key} cannot be used while layer varies: "
                                 f"set {rule} ({kinds}) instead")
 
-    group_vals = [(a.param, _group_values(cfg, catalog, stack, a, key, supports_planes))
-                  for a, key in axes]
-    curves_budget = math.prod(len(v) for p, v in group_vals if p != "max_tran_ns")
+    # Cardinalities first: a range's values are not materialized until its size
+    # and every product have passed the route and plot budgets.
+    group_sizes = [(a.param, _axis_size(cfg, catalog, stack, a, key, supports_planes))
+                   for a, key in axes]
+    curves_budget = math.prod(size for p, size in group_sizes if p != "max_tran_ns")
     max_points = spec.max_points
-    n_plotted = math.prod(len(v) for _, v in group_vals)
+    n_plotted = math.prod(size for _p, size in group_sizes)
     if curves_budget > max_points:
         raise PlanError(f"{curves_budget} curves exceed max_points = {max_points}: "
                         "raise the budget or group by fewer values")
+    if n_plotted > MAX_CURVES:
+        raise PlanError(f"{n_plotted} curves exceed the plot limit of {MAX_CURVES}: "
+                        "group by fewer values")
+    group_vals = [(a.param, _group_values(cfg, catalog, stack, a, key, supports_planes))
+                  for a, key in axes]
 
     # the x values
     if x_axis.values is not None:
         x_values = _explicit(cfg, catalog, stack, x_axis, "sweep.x", supports_planes)
+        _check_route_budget(xp, x_axis, len(x_values), curves_budget, max_points)
     elif xp not in NUMERIC:
         x_values = list(_full_list(xp, cfg, catalog, stack, supports_planes))
+        _check_route_budget(xp, x_axis, len(x_values), curves_budget, max_points)
     else:
         i0, i1 = _index_range(cfg, x_axis, "sweep.x")
         anchor, step, _, _ = _grid(cfg, xp)
         if x_axis.count is not None or x_axis.step is not None:
-            # An explicit sampling is the user's ask; max_points does not thin it.
+            # Explicit sampling is the user's ask, so it is never thinned; it
+            # must fit the budget, checked from its size before materializing.
+            size = _sample_size(cfg, xp, i0, i1, count=x_axis.count,
+                                step=x_axis.step, key="sweep.x")
+            _check_route_budget(xp, x_axis, size, curves_budget, max_points)
             indices = _sample_indices(cfg, xp, i0, i1, count=x_axis.count,
                                       step=x_axis.step, key="sweep.x")
         else:
@@ -391,15 +453,6 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                     "group by fewer values")
             indices = grid.spaced(i0, i1, n_x)
         x_values = [grid.value_at(anchor, step, k) for k in indices]
-    explicit_or_cat = x_axis.values is not None or xp not in NUMERIC
-    if explicit_or_cat and xp != "max_tran_ns" and curves_budget * len(x_values) > max_points:
-        raise PlanError(
-            f"{curves_budget} curves x {len(x_values)} x values = "
-            f"{curves_budget * len(x_values)} routes exceed max_points = {max_points}: "
-            "raise the budget or group by fewer values")
-    if n_plotted > MAX_CURVES:
-        raise PlanError(f"{n_plotted} curves exceed the plot limit of {MAX_CURVES}: "
-                        "group by fewer values")
 
     # Fixed inputs keep their precision. Only axes are sampled on the grid.
     fixed = fixed_defaults(cfg, catalog, stack) | spec.fixed
