@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 
 from longhaul.deck import (
-    SETTLE_TAIL, Deck, auto_tran_step_ps, build_deck, initial_tstop, ramp_seconds,
-    stage_edges, stage_transition_estimates,
+    SETTLE_TAIL, Deck, auto_tran_step_ps, build_deck, initial_tstop,
+    max_tran_ramp_seconds, ramp_seconds, stage_edges, stage_transition_estimates,
 )
 from longhaul.model import end_spec, wire_model
 
@@ -71,6 +71,23 @@ def cell_of(ctx, family, drive=4):
 
 def test_ramp_is_31ps(ctx):
     assert ramp_seconds(cell_of(ctx, "buf"), ctx.th, "rise") == pytest.approx(0.0186e-9 / 0.6, rel=1e-9, abs=0.0)
+
+
+def test_the_input_ramp_follows_the_max_transition(ctx):
+    # The PWL ramp is full-swing; its threshold-to-threshold part is the limit.
+    th = ctx.th
+    ramp = max_tran_ramp_seconds(th, "rise", 0.1)
+    assert ramp == pytest.approx(
+        0.1e-9 / ((th.slew_upper_rise - th.slew_lower_rise) / 100), rel=1e-9, abs=0.0)
+    r = ctx.route()
+    d = ctx.deck(r, 2, max_tran_ns=0.1)
+    assert f"PWL(0 0 1e-10 0 {1e-10 + ramp:.6g} 1.08)" in d.text
+    end_cap = cell_of(ctx, ctx.cfg.end_load_family, ctx.cfg.end_load_drive).input_cap_f
+    assert d.tstop_s == pytest.approx(initial_tstop(
+        ctx.wire(r), r, 2, ramp, cell_of(ctx, r.family, r.drive), end_cap))
+    # Without a limit the cell's own minimum slew still sets the ramp.
+    assert f"{1e-10 + ramp_seconds(cell_of(ctx, r.family, r.drive), th, 'rise'):.6g}" in \
+        ctx.deck(r, 2).text
 
 
 def test_stage_edges(ctx):

@@ -284,6 +284,27 @@ def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
     assert len((tmp_path / "probes.jsonl").read_text().splitlines()) == 1
 
 
+def test_the_first_stage_starts_from_max_tran(pdk, tmp_path, monkeypatch):
+    from longhaul.deck import QUIET_S, max_tran_ramp_seconds
+
+    tech = fake_tech(pdk, tmp_path)
+    texts = []
+    base = good_runner()
+
+    def runner(make_deck, workdir, cancel, retries=3):
+        texts.append(make_deck(None).text)
+        return base(make_deck, workdir, cancel, retries)
+
+    patch_runner(monkeypatch, tech, runner)
+    r = route(pdk, length_um=2000.0)
+    first = simulate(tech, r, 2, max_tran_ns=0.25)
+    ramp = max_tran_ramp_seconds(pdk.th, "rise", 0.25)
+    assert any(f"{QUIET_S + ramp:.6g}" in text for text in texts)
+    # The limit is part of the probe: another limit is another probe.
+    other = simulate(tech, r, 2, max_tran_ns=0.5)
+    assert other.key != first.key
+
+
 def test_the_probe_carries_its_stage_delays(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     patch_runner(monkeypatch, tech, good_runner())
@@ -697,7 +718,8 @@ def test_a_failing_probe_is_still_charged_at_admission(pdk, tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("outcome", ["met", "failed"])
-def test_concurrent_limits_share_a_cold_probe(pdk, tmp_path, monkeypatch, outcome):
+def test_concurrent_requests_at_one_limit_share_a_cold_probe(pdk, tmp_path, monkeypatch,
+                                                             outcome):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
     started, release = threading.Event(), threading.Event()
@@ -708,12 +730,11 @@ def test_concurrent_limits_share_a_cold_probe(pdk, tmp_path, monkeypatch, outcom
     barrier = threading.Barrier(2, timeout=20)
     out = {}
 
-    def consumer(index, limit):
+    def consumer(index):
         barrier.wait()
-        out[index] = solve(tech, r, limit, ledger=ledger, batch=1)
+        out[index] = solve(tech, r, 2.5, ledger=ledger, batch=1)
 
-    threads = [threading.Thread(target=consumer, args=(i, limit))
-               for i, limit in enumerate((3.0, 2.5))]
+    threads = [threading.Thread(target=consumer, args=(i,)) for i in range(2)]
     for thread in threads:
         thread.start()
     assert started.wait(20)
@@ -722,13 +743,24 @@ def test_concurrent_limits_share_a_cold_probe(pdk, tmp_path, monkeypatch, outcom
     for thread in threads:
         thread.join(20)
         assert not thread.is_alive()
-    # One rise/fall pair for two limits at the same route and N.
+    # One rise/fall pair for two requests at the same route, N and limit.
     assert sorted(calls) == ["fall", "rise"]
     assert ledger.launched == 1 and ledger.shared == 1
     first, second = out[0], out[1]
     assert first.status == second.status == outcome
     assert first.error == second.error
     assert [k["key"] for k in first.probe_keys] == [k["key"] for k in second.probe_keys]
+
+
+def test_two_limits_do_not_share_a_probe(pdk, tmp_path, monkeypatch):
+    # The first stage starts from the limit, so the probe answers one limit only.
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner())
+    ledger = probe.ProbeLedger()
+    r = route(pdk)
+    solve(tech, r, 3.0, ledger=ledger, batch=1)
+    solve(tech, r, 2.5, ledger=ledger, batch=1)
+    assert ledger.launched == 2 and ledger.shared == 0
 
 
 class _FarmLocal(LocalExecutor):

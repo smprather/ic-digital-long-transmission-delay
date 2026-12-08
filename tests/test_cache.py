@@ -119,7 +119,7 @@ def test_input_file_hashes_missing_include_and_missing_config_file(pdk, tmp_path
         input_file_hashes(cfg)
 
 
-def test_probe_key_ignores_limit_and_tracks_inputs(pdk, fake_tech):
+def test_probe_key_tracks_inputs(pdk, fake_tech):
     r = route(pdk)
     assert probe_key(fake_tech, r, 3) == probe_key(fake_tech, r, 3)
     assert probe_key(fake_tech, r, 3) != probe_key(fake_tech, r, 4)
@@ -131,6 +131,14 @@ def test_probe_key_ignores_limit_and_tracks_inputs(pdk, fake_tech):
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
     other = tech_with(pdk, fake_tech.cache_dir, tran_step_ps=5.0, tran_step_auto=False)
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
+
+
+def test_probe_key_tracks_the_max_transition_limit(pdk, fake_tech):
+    # The first stage starts from the limit, so a probe answers one limit only.
+    r = route(pdk)
+    assert probe_key(fake_tech, r, 3, max_tran_ns=0.2) != probe_key(
+        fake_tech, r, 3, max_tran_ns=0.3)
+    assert probe_key(fake_tech, r, 3) != probe_key(fake_tech, r, 3, max_tran_ns=0.2)
 
 
 # Config-only inputs that change the deck; each must change the probe key.

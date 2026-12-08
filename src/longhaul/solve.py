@@ -99,7 +99,8 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
               batch: int, done: dict[int, ProbeResult],
               failures: dict[int, SimulationFailed], *, end=None, say=None,
               on_probe=None, on_failure=None, stop=None, reuse=None,
-              inflight: dict[int, tuple[Future, CancelToken]] | None = None):
+              inflight: dict[int, tuple[Future, CancelToken]] | None = None,
+              max_tran_ns: float | None = None):
     """Probe `counts` in ascending order, at most `batch` at a time.
 
     Returns (cancelled, spent, leftover). Nothing new is dispatched once `stop` says
@@ -131,6 +132,8 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                 while queue and len(pending) < batch:
                     n = queue.pop(0)
                     extra = {"ledger": ledger} if ledger is not None else {}
+                    if max_tran_ns is not None:
+                        extra["max_tran_ns"] = max_tran_ns
                     if end is not None:
                         extra["end"] = end
                     token = CancelToken(cancel)
@@ -199,7 +202,7 @@ def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s:
                     cancel: CancelToken | None, say, simulate_fn,
                     done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
                     ledger: ProbeLedger | None, batch: int, note,
-                    inflight: dict[int, Future]):
+                    inflight: dict[int, Future], max_tran_ns: float | None = None):
     """The smallest passing even N above the odd one, reusing probes already made.
 
     Returns the probe, the even counts below it whose probe failed - the fix is
@@ -222,7 +225,7 @@ def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s:
     cancelled, spent, _left = _dispatch(
         tech, route, missing, cancel, simulate_fn, ledger, batch, done, failures,
         say=say, on_failure=lambda n, e: note(n, e, "even"),
-        stop=lambda: decided() is not None, inflight=inflight)
+        stop=lambda: decided() is not None, inflight=inflight, max_tran_ns=max_tran_ns)
     if cancelled:
         return None, [], "cancelled"
     chosen = decided()
@@ -236,7 +239,7 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
                   cancel: CancelToken | None, say, simulate_fn,
                   done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
                   ledger: ProbeLedger | None, batch: int, note,
-                  inflight: dict[int, Future]):
+                  inflight: dict[int, Future], max_tran_ns: float | None = None):
     """Choose between the restorer and the next even N. Returns the fix, the probe to report,
     both candidate delays, any warnings, the extra probes and why the phase stopped
     early ("cancelled" or "budget") when it did."""
@@ -252,7 +255,7 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
     if policy in ("auto", "even"):
         even_probe, unresolved, interrupted = _even_candidate(
             tech, route, n + 1, max_tran_s, cancel, say, simulate_fn, done, failures,
-            ledger, batch, note, inflight)
+            ledger, batch, note, inflight, max_tran_ns=max_tran_ns)
         if even_probe is not None:
             even_delay = _worst_delay(even_probe)
             for k in unresolved:
@@ -263,6 +266,8 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
         end = end_spec(cfg, tech.catalog, route, "restorer")
         try:
             accounting = {"ledger": ledger} if ledger is not None else {}
+            if max_tran_ns is not None:
+                accounting["max_tran_ns"] = max_tran_ns
             restorer_probe = simulate_fn(tech, route, n, cancel, end=end, **accounting)
         except Cancelled:
             interrupted = "cancelled"
@@ -380,7 +385,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         tech, route, range(1, max_stages + 1), cancel, simulate_fn, scope, batch,
         done, failures, say=say, on_probe=on_probe,
         on_failure=lambda n, e: note(n, e, "scan"),
-        stop=lambda: verdict_now() is not None, reuse=reuse_for_even)
+        stop=lambda: verdict_now() is not None, reuse=reuse_for_even,
+        max_tran_ns=max_tran_ns)
     verdict = verdict_now()
     if cancelled:
         status = "cancelled"
@@ -416,7 +422,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             (polarity_fix, chosen, polarity_even, polarity_restorer, warnings,
              extra_probes, interrupted) = _fix_polarity(
                 tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done,
-                failures, scope, batch, note, inflight)
+                failures, scope, batch, note, inflight, max_tran_ns=max_tran_ns)
         except Cancelled:
             interrupted = "cancelled"
         # A cancel can also land while a cached candidate returns normally, so

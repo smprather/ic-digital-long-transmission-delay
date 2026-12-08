@@ -76,6 +76,7 @@ class TransientSimBackend(ABC):
         tstop_s: float | None,
         end: EndSpec | None,
         netlists: Mapping[str, Path] | None,
+        max_tran_ns: float | None = None,
     ) -> Deck:
         """Generate a simulation deck for the given route and edge."""
 
@@ -158,11 +159,12 @@ class NgspiceTransientBackend(TransientSimBackend):
         tstop_s: float | None,
         end: EndSpec | None,
         netlists: Mapping[str, Path] | None,
+        max_tran_ns: float | None = None,
     ) -> Deck:
         from longhaul.deck import build_deck
 
         return build_deck(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
-                          end=end, netlists=netlists or {})
+                          end=end, netlists=netlists or {}, max_tran_ns=max_tran_ns)
 
     def run_deck(
         self,

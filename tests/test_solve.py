@@ -50,7 +50,7 @@ def fake(curve, seen=None, cached=False, fail=None, logs=None, on_call=None, def
     the test names."""
     lock = threading.Lock()
 
-    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None):
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         if seen is not None:
             with lock:
                 seen.append(n)
@@ -104,7 +104,7 @@ def test_wire_warmed_once_before_any_probe(tmp_tech, route):
     tmp_tech.wire = wire
     inner = fake({n: 10 for n in range(1, 9)})
 
-    def sim(tech, r, n, cancel=None, ledger=None):
+    def sim(tech, r, n, cancel=None, ledger=None, max_tran_ns=None):
         with lock:
             calls.append("sim")
         return inner(tech, r, n, cancel)
@@ -127,7 +127,7 @@ def test_solve_extracts_the_cells_before_the_first_probe(tmp_tech, route):
     tmp_tech.cell_netlists = netlists
     inner = fake({n: 10 for n in range(1, 9)})
 
-    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None):
+    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         with lock:
             events.append(("sim", n))
         return inner(tech, r, n, cancel)
@@ -329,7 +329,7 @@ def fake_polarity(curve, restorer=None, seen=None, wave=None, fail=None, logs=No
         base = 1e-9 + n * 1e-10
         return (base, base + 1e-11)
 
-    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None):
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         kind = end.kind if end is not None else "base"
         with lock:
             seen.append((n, kind))
@@ -499,7 +499,7 @@ def test_a_cancel_during_the_polarity_phase_gives_cancelled(tmp_tech, inv_route,
     token = CancelToken()
     inner = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15})
 
-    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None):
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         if n >= 4 or (end is not None and end.kind == "restorer"):
             token.cancel()
             raise Cancelled("cancelled")
@@ -517,7 +517,7 @@ def test_a_cancel_seen_only_after_a_cached_candidate_still_gives_cancelled(tmp_t
     token = CancelToken()
     inner = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15})
 
-    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None):
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         if end is not None and end.kind == "restorer":
             token.cancel()
         return inner(tech, route, n, cancel, end=end)
@@ -563,7 +563,7 @@ def test_a_cancelled_preparation_never_reaches_the_first_probe(tmp_tech, route):
         token.cancel()
         return real_wire(r, end_cell)
 
-    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None):
+    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         seen.append(n)
         return inner(tech, r, n, cancel)
 
@@ -599,7 +599,7 @@ def test_a_fast_n1_cancels_and_drains_speculative_probes(tmp_tech, route):
     cancelled_counts = []
     seen, lock = [], threading.Lock()
 
-    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None):
+    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         with lock:
             seen.append(n)
         if n == 1:
@@ -650,7 +650,7 @@ def test_a_denied_probe_stops_the_solve_with_the_budget_reason(tmp_tech, route):
     seen = []
     inner = fake({1: 50, 2: 40}, seen)
 
-    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None):
+    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         if n > 2:
             raise probe_module.BudgetExhausted("the probe budget ran out")
         return inner(tech, r, n, cancel)
@@ -679,3 +679,18 @@ def test_a_failing_probe_is_charged_to_the_solve(pdk, tmp_path, monkeypatch):
     assert [f["n"] for f in r.failed] == [1]
     assert r.failed[0]["logs"] and r.failed[0]["phase"] == "scan"
     assert ledger.failed == 1
+
+
+def test_every_probe_gets_the_max_transition_limit(tmp_tech, route):
+    seen = []
+
+    def sim(tech, route, n, cancel=None, max_tran_ns=None, **extra):
+        seen.append(max_tran_ns)
+        t = 10e-12
+        return ProbeResult(
+            key=f"k{n}", n_stages=n, stage_length_um=1.0, delay_rise_s=1e-9,
+            delay_fall_s=1e-9, tran_rise_s=(t,) * n, tran_fall_s=(t,) * n,
+            run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False)
+
+    solve(tmp_tech, route, 0.25, simulate_fn=sim, batch=1)
+    assert seen and set(seen) == {0.25}

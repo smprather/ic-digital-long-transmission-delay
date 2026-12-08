@@ -276,11 +276,14 @@ _KEY_TSTOP_S = 1.0
 def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
               wire: WireModel | None = None,
               end=None,
-              netlists: Mapping[str, Path] | None = None) -> str:
-    """Cache key of a probe. The max-transition limit is not part of it.
+              netlists: Mapping[str, Path] | None = None,
+              max_tran_ns: float | None = None) -> str:
+    """Cache key of a probe. It answers one max-transition limit (or none).
 
     It hashes the rise and fall deck text (with the stop time normalised), so every input
     that reaches the simulation, from the config or from Magic's extraction, is covered.
+    The first stage starts from the max-transition limit, so the limit is part of the
+    key even before it changes the deck text.
     The deck text does not cover the *content* of a file it includes, so the content hash
     of every included netlist goes in too: a regenerated or reduced cell netlist must
     invalidate the probe.
@@ -296,13 +299,14 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
     for edge in ("rise", "fall"):
         deck = tech.transient_backend.build_deck(
             tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-            _KEY_TSTOP_S, end=end, netlists=netlists)
+            _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns)
         decks[edge] = hashlib.sha256(deck.text.encode()).hexdigest()
         for path in deck.includes:
             includes[str(path)] = _sha256(path)
     return _digest({
         "route": dataclasses.asdict(route),
         "n_stages": n_stages,
+        "max_tran_ns": max_tran_ns,
         **_config_settings(tech),
         "file_hashes": tech.file_hashes,
         "technology_revision": getattr(tech, "revision", None),

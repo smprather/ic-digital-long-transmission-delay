@@ -26,7 +26,7 @@ from longhaul.wire_rc import AnalyticalWireRCBackend
 def a_fake_solve(state, delay=0.02):
     lock = threading.Lock()
 
-    def fake(tech, route, limit, cancel=None, batch=None, ledger=None):
+    def fake(tech, route, limit, cancel=None, batch=None, ledger=None, max_tran_ns=None):
         with lock:
             state["now"] += 1
             state["max"] = max(state["max"], state["now"])
@@ -53,7 +53,7 @@ def test_a_wave_runs_every_candidate_and_bounds_concurrency():
 def test_a_cached_candidate_costs_no_budget():
     tech = synthetic_tech()
 
-    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None, max_tran_ns=None):
         return replace(canned_result(route, limit), simulated=0, cached=3)
 
     routes = [replace(synthetic_route(), length_um=100.0 * (i + 1)) for i in range(4)]
@@ -65,7 +65,7 @@ def test_a_cached_candidate_costs_no_budget():
 def test_a_failed_candidate_is_a_row_not_an_error():
     tech = synthetic_tech()
 
-    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None, max_tran_ns=None):
         return canned_result(route, limit, status="failed")
 
     with Schedule(tech, jobs=1) as schedule:
@@ -91,7 +91,7 @@ def test_optimizer_refuses_width_that_needs_more_locked_via_cuts(pdk, tmp_path):
     wide = replace(make_route(pdk), width_factor=10.0, via_cuts=1)
     two_cuts = replace(wide, via_cuts=2)
 
-    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None, max_tran_ns=None):
         calls.append(route.via_cuts)
         return canned_result(route, limit)
 
@@ -135,7 +135,7 @@ def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path):
         state = {"now": 0, "max": 0}
         lock = threading.Lock()
 
-        def fake(tech_, route, n, cancel=None, end=None, netlists=None, ledger=None):
+        def fake(tech_, route, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
             with lock:
                 state["now"] += 1
                 state["max"] = max(state["max"], state["now"])
@@ -227,7 +227,7 @@ def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypat
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     routes = four_routes(pdk)
     warm = routes[-1]
-    simulate(tech, warm, 1)  # published before the run starts
+    simulate(tech, warm, 1, max_tran_ns=2.0)  # published before the run starts
     with lock:
         calls.clear()
     ledger = probe.ProbeLedger(cap=1)

@@ -393,7 +393,8 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              netlists: Mapping[str, Path] | None = None,
              ledger: ProbeLedger | None = None,
              executor: ProbeExecutor | None = None,
-             progress: Callable[[str], None] | None = None) -> ProbeResult:
+             progress: Callable[[str], None] | None = None,
+             max_tran_ns: float | None = None) -> ProbeResult:
     """Simulate the route as `n_stages` stages, or return the cached probe.
 
     With a `ledger`, an uncached key is admitted before either edge deck starts:
@@ -412,7 +413,8 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     raise_if_cancelled(cancel)
     wire = tech.wire(route, end_cell=resolved_end.cell, **cancellable)
     raise_if_cancelled(cancel)
-    key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists)
+    key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists,
+                    max_tran_ns=max_tran_ns)
     probes = tech.cache_dir / "probes"
     final = probes / key
     cached = _read_cached(final, key=key, n_stages=n_stages, end=resolved_end)
@@ -432,7 +434,8 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         executor = LocalExecutor(tech.transient_backend)
     try:
         result = _probe(tech, route, n_stages, resolved_end, wire, netlists, key, final,
-                        probes, cancel, log, executor=executor, progress=progress)
+                        probes, cancel, log, executor=executor, progress=progress,
+                        max_tran_ns=max_tran_ns)
     except BaseException as e:
         if flight is not None:
             ledger.settle(flight, error=e)
@@ -446,7 +449,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
            wire, netlists: Mapping[str, Path], key: str, final: Path, probes: Path,
            cancel: CancelToken | None, log, *,
            executor: ProbeExecutor, progress: Callable[[str], None] | None = None,
-           ) -> ProbeResult:
+           max_tran_ns: float | None = None) -> ProbeResult:
     """Run both edge decks of an admitted probe and publish the measurements."""
     log.debug("N=%d %s/%s %s L=%g: simulating (key %s)", n_stages, route.vth,
               route.family, route.layer, route.length_um, key[:12])
@@ -460,7 +463,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     def make_deck(edge: str, tstop_s: float | None):
         return tech.transient_backend.build_deck(
             tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-            tstop_s, end=resolved_end, netlists=netlists)
+            tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
 
     job = ProbeJob(key=key, make_deck=make_deck,
                    backend_identity=tech.transient_backend.identity,

@@ -627,7 +627,7 @@ def test_spent_budget_can_find_a_cached_alternative(pdk, tmp_path, monkeypatch):
     patch_runner(monkeypatch, tech, width_aware_runner)
     base = problem().base_route(tech.cfg, tech.catalog, tech.stack)
     wide = replace(base, width_factor=2.0)
-    simulate(tech, wide, 1)  # the normal probe path published this one
+    simulate(tech, wide, 1, max_tran_ns=0.5)  # the normal probe path published this one
 
     p = problem(free={"width_factor": (1.0, 2.0)}, budget_sims=1)
     with Schedule(tech, jobs=2) as schedule:

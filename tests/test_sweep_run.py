@@ -112,6 +112,14 @@ def test_a_record_at_a_looser_limit_is_not_cached(pdk, tmp_path):
     assert preview(tech, plan).cached == 0
 
 
+def test_a_record_at_a_tighter_limit_is_not_cached(pdk, tmp_path):
+    # A probe now starts from the limit, so another limit's answer does not carry.
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    tighter = plan.routes[0].points[0].max_tran_ns / 2
+    record(tech, plan.routes[0].route, tighter, probe_dir(tech))
+    assert preview(tech, plan).cached == 0
+
+
 def test_the_estimate_is_the_median_of_similar_solves(pdk, tmp_path):
     tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
     base = plan.routes[0].route

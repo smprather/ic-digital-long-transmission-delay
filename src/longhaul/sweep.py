@@ -712,7 +712,9 @@ class SolveHistory:
         limit_s = planned.points[0].max_tran_ns * 1e-9
         for rec in self._by_route.get((settings, _key(asdict(planned.route))), ()):
             got = rec.get("max_tran_s")
-            if not isinstance(got, (int, float)) or got > limit_s * (1 + 1e-9):
+            if (not isinstance(got, (int, float)) or isinstance(got, bool)
+                    or abs(got - limit_s) > limit_s * 1e-9):
+                # A probe starts from the limit, so only the same limit's solve carries.
                 continue
             keys = rec.get("probe_keys") or []
             if keys and all((tech.cache_dir / "probes" / k["key"]).is_dir() for k in keys):

@@ -120,6 +120,18 @@ def ramp_seconds(cell: Cell, th: Thresholds, edge: str) -> float:
     return slew * th.time_unit_s * th.slew_derate / ((upper - lower) / 100)
 
 
+def max_tran_ramp_seconds(th: Thresholds, edge: str, max_tran_ns: float) -> float:
+    """The full-swing input ramp whose threshold-to-threshold transition is the limit.
+
+    `max_tran_ns` bounds the transition a deck measures, between the slew
+    thresholds; the PWL ramp around it spans the whole swing. It is not derated:
+    the derate applies to slews a library declares, not to a limit on measured ones.
+    """
+    _check_edge(edge)
+    lower, upper = _slew_pcts(th, edge)
+    return max_tran_ns * 1e-9 / ((upper - lower) / 100)
+
+
 def stage_edges(cell: Cell, n_stages: int, edge: str) -> tuple[str, ...]:
     _check_edge(edge)
     flip = {"rise": "fall", "fall": "rise"}
@@ -187,7 +199,8 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
                wire: WireModel, n_stages: int, edge: str,
                tstop_s: float | None = None,
                end: EndSpec | None = None,
-               *, netlists: Mapping[str, Path]) -> Deck:
+               *, netlists: Mapping[str, Path],
+               max_tran_ns: float | None = None) -> Deck:
     _check_edge(edge)
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")
@@ -199,7 +212,10 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     # pin at an end-load end, and nothing at an open end.
     last_cap = 0.0 if resolved_end.kind == "open" else resolved_end.cell.input_cap_f
     vdd = pvt.voltage
-    ramp = ramp_seconds(cell, th, edge)
+    # The first stage sees the run's worst allowed input transition; without a
+    # limit, the cell's own minimum slew still sizes the ramp.
+    ramp = (ramp_seconds(cell, th, edge) if max_tran_ns is None
+            else max_tran_ramp_seconds(th, edge, max_tran_ns))
     if tstop_s is None:
         tstop_s = initial_tstop(wire, route, n_stages, ramp, cell, last_cap)
 
