@@ -87,6 +87,26 @@ class SolveResult:
             "sigma_multiplier": self.sigma_multiplier,
             "timestamp": datetime.now(UTC).isoformat(),
         }
+        if self.probe is not None:
+            summary = variation.summarize_probe(self.probe, self.sigma_multiplier)
+            doc["variation"] = {
+                "critical_edge": summary.critical_edge,
+                "base_s": summary.base_s,
+                "early_s": summary.early_s,
+                "late_s": summary.late_s,
+                "sigma_early_s": summary.sigma_early_s,
+                "sigma_late_s": summary.sigma_late_s,
+                "window_s": summary.window_s,
+                "edges": {e.edge: asdict(e) for e in summary.edges},
+                "stages": {
+                    "rise": {
+                        "sigma_early_s": list(self.probe.stage_sigma_rise_early_s),
+                        "sigma_late_s": list(self.probe.stage_sigma_rise_late_s)},
+                    "fall": {
+                        "sigma_early_s": list(self.probe.stage_sigma_fall_early_s),
+                        "sigma_late_s": list(self.probe.stage_sigma_fall_late_s)},
+                },
+            }
         # The registry names are the JSON field names, so the panel, the CLI, the
         # sweep CSV and the plots all read one vocabulary.
         doc.update(outputs.values(self))

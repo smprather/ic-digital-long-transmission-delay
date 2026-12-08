@@ -382,12 +382,17 @@ def stage_sigmas(tech, route: RouteInputs, n_stages: int, wire, end: EndSpec,
     return tuple(early), tuple(late)
 
 
-def input_slew_s(cell, th, edge: str, max_tran_ns: float | None, derate: float) -> float:
-    """The first stage's input transition in the library's units."""
-    crossing = (max_tran_ns * 1e-9 if max_tran_ns is not None
-                else (cell.min_slew_rise_in if edge == "rise"
-                      else cell.min_slew_fall_in) * th.time_unit_s * derate)
-    return crossing / derate if derate else crossing
+def input_slew_s(cell, th, edge: str, max_tran_ns: float | None) -> float:
+    """The first stage's input transition in the library's table units.
+
+    `max_tran_ns` already is that unit (solve compares it with the measured
+    transition divided by the derate); without a limit, the cell's minimum
+    table slew converted to seconds is the same unit.
+    """
+    if max_tran_ns is not None:
+        return max_tran_ns * 1e-9
+    slew = cell.min_slew_rise_in if edge == "rise" else cell.min_slew_fall_in
+    return slew * th.time_unit_s
 
 
 def _read_cached(final: Path, *, key: str | None = None,
@@ -589,10 +594,10 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     cell = tech.catalog.get(route.vth, route.family, route.drive)
     rise_sigmas = stage_sigmas(
         tech, route, n_stages, wire, resolved_end, rise_deck, rise,
-        input_slew_s(cell, tech.th, "rise", max_tran_ns, rise_deck.derate))
+        input_slew_s(cell, tech.th, "rise", max_tran_ns))
     fall_sigmas = stage_sigmas(
         tech, route, n_stages, wire, resolved_end, fall_deck, fall,
-        input_slew_s(cell, tech.th, "fall", max_tran_ns, fall_deck.derate))
+        input_slew_s(cell, tech.th, "fall", max_tran_ns))
 
     def trans(deck, out):
         # Every transition the deck measured: the N stage ends, plus tr_{N+1} at

@@ -125,12 +125,7 @@ def _edge_variation(result: "SolveResult"):
     probe = result.probe
     if probe is None:
         return None
-    return variation.summarize(
-        rise=(probe.delay_rise_s, probe.stage_sigma_rise_early_s,
-              probe.stage_sigma_rise_late_s),
-        fall=(probe.delay_fall_s, probe.stage_sigma_fall_early_s,
-              probe.stage_sigma_fall_late_s),
-        n_sigma=getattr(result, "sigma_multiplier", 0.0))
+    return variation.summarize_probe(probe, getattr(result, "sigma_multiplier", 0.0))
 
 
 def _variation_field(name: str) -> Callable[["SolveResult"], float | None]:
@@ -170,7 +165,11 @@ REGISTRY: tuple[Output, ...] = (
     Output("delay_fall_s", "Fall delay", "s", "timing", _probe_field("delay_fall_s")),
     Output("delay_early_s", "Early delay", "s", "variation",
            _variation_field("early_s")),
+    Output("delay_base_s", "Base delay", "s", "variation",
+           _variation_field("base_s")),
     Output("delay_late_s", "Late delay", "s", "variation", _variation_field("late_s")),
+    Output("critical_edge", "Critical edge", "", "variation",
+           _variation_field("critical_edge"), kind="text", plottable=False),
     Output("sigma_early_s", "Early sigma", "s", "variation",
            _variation_field("sigma_early_s")),
     Output("sigma_late_s", "Late sigma", "s", "variation",

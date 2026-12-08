@@ -280,7 +280,10 @@ edge** (the one with the largest late delay):
 - early sigma — the edge's RSS σ_early;
 - late sigma — the edge's RSS σ_late.
 
-The arrival window is late − early = N·(σ_early + σ_late). `[variation] sigma`
+The arrival window is late − early = N·(σ_early + σ_late). The JSON also names
+the critical edge and carries each edge's base, sigmas and bounds; the existing
+`delay_worst_s` remains the larger nominal edge even when the late-critical edge
+is the other one. `[variation] sigma`
 sets N (default 3, `0` disables variation); it is also a control in the GUI and
 is never an optimizer search knob. With `N = 0`, or a library without LVF data,
 the bounds collapse onto the base delay and the window is zero. Per-edge values
@@ -915,7 +918,7 @@ The names are:
 | Group | Names |
 |---|---|
 | timing | `delay_rise_s`, `delay_fall_s`, `delay_worst_s`, `delay_per_um_s`, `velocity_m_per_s`, `worst_tran_s`, `elmore_delay_s`, `worst_tran_stage`, `worst_tran_edge` |
-| variation | `delay_early_s`, `delay_late_s`, `sigma_early_s`, `sigma_late_s`, `window_s` |
+| variation | `delay_base_s`, `delay_early_s`, `delay_late_s`, `sigma_early_s`, `sigma_late_s`, `window_s`, `critical_edge` |
 | repeaters | `n_stages`, `repeaters`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2` |
 | energy | `energy_rise_j`, `energy_fall_j`, `energy_cycle_j`, `power_per_ghz_w`, `energy_per_mm_j`, `ideal_ratio`, `leakage_w` |
 | wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `c_total_f` |

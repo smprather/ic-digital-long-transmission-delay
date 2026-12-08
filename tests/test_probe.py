@@ -868,33 +868,30 @@ def test_each_stage_is_looked_up_at_its_own_slew_and_unscaled_load(pdk, tmp_path
     seg_f = tech.wire(r).c_f_per_um / 2.0 * (r.length_um / 2)
     first = [c for c in calls if c[1] == 0.25e-9]
     assert len(first) == 2
-    assert first[0][2] == pytest.approx(seg_f + pdk.catalog.get(
-        r.vth, r.family, r.drive).input_cap_f)
+    assert first[0][2] == pytest.approx(
+        seg_f + pdk.catalog.get(r.vth, r.family, r.drive).input_cap_f,
+        rel=1e-9, abs=0.0)
     last = [c for c in calls if c[1] != 0.25e-9]
-    assert last and all(c[2] == pytest.approx(seg_f + end_cap) for c in last)
+    assert last and all(c[2] == pytest.approx(seg_f + end_cap, rel=1e-9, abs=0.0)
+                        for c in last)
     # The second stage's input slew is the first stage's measured transition,
     # per deck: 1 ns on the rise deck, 2 ns on the fall deck.
-    assert calls[1][1] == pytest.approx(1e-9)
-    assert calls[3][1] == pytest.approx(2e-9)
+    assert calls[1][1] == pytest.approx(1e-9, rel=1e-12, abs=0.0)
+    assert calls[3][1] == pytest.approx(2e-9, rel=1e-12, abs=0.0)
     assert p.stage_sigma_rise_early_s == (1e-12, 1e-12)
     assert p.stage_sigma_rise_late_s == (2e-12, 2e-12)
 
 
 def test_an_inverting_route_looks_up_the_edge_each_stage_produces(pdk, tmp_path,
                                                                   monkeypatch):
-    from longhaul.deck import measured_arrivals
-
     tech = _with_variation(fake_tech(pdk, tmp_path), RecordingVariation())
     patch_runner(monkeypatch, tech, good_runner())
     r = route(pdk, family="inv", length_um=2000.0)
     simulate(tech, r, 3, max_tran_ns=0.25)
     calls = tech.catalog.get(r.vth, r.family, r.drive).variation.calls
-    # The rise-input deck's stages alternate fall/rise/fall, per deck order.
-    rise_calls = calls[:3]
-    assert [c[0] for c in rise_calls] == list(measured_arrivals(
-        pdk.catalog.get(r.vth, r.family, r.drive), 3, "rise"))
-    assert [c[0] for c in calls[3:]] == list(measured_arrivals(
-        pdk.catalog.get(r.vth, r.family, r.drive), 3, "fall"))
+    # An inverter's stages alternate: rise input gives fall, rise, fall.
+    assert [c[0] for c in calls[:3]] == ["fall", "rise", "fall"]
+    assert [c[0] for c in calls[3:]] == ["rise", "fall", "rise"]
 
 
 def test_the_restorer_stage_is_in_the_chain(pdk, tmp_path, monkeypatch):
@@ -916,8 +913,12 @@ def test_the_restorer_stage_is_in_the_chain(pdk, tmp_path, monkeypatch):
 
     assert len(route_variation.calls) == 4  # two decks, two route stages
     assert len(restorer_variation.calls) == 2  # one restorer stage per deck
-    assert all(c[2] == pytest.approx(restorer.input_cap_f * pdk.cfg.restore_fanout)
+    assert all(c[2] == pytest.approx(restorer.input_cap_f * pdk.cfg.restore_fanout,
+                                     rel=1e-9, abs=0.0)
                for c in restorer_variation.calls)
+    # Rise deck: fall, rise, then the inverting restorer flips the last to fall;
+    # fall deck: rise, fall, then rise.
+    assert [c[0] for c in restorer_variation.calls] == ["fall", "rise"]
     assert len(p.stage_sigma_rise_late_s) == 3
 
 
@@ -927,3 +928,23 @@ def test_a_library_without_variation_records_zero_sigma(pdk, tmp_path, monkeypat
     p = simulate(tech, route(pdk, length_um=2000.0), 2)
     assert p.stage_sigma_rise_early_s == (0.0, 0.0)
     assert p.stage_sigma_fall_late_s == (0.0, 0.0)
+
+
+def test_the_first_stage_slew_is_the_limit_in_table_units(pdk, tmp_path, monkeypatch):
+    from longhaul.deck import max_tran_ramp_seconds
+    from longhaul.probe import input_slew_s
+
+    tech = fake_tech(pdk, tmp_path)
+    variation = RecordingVariation()
+    tech = _with_variation(tech, variation)
+    tech.th = replace(pdk.th, slew_derate=2.0)
+    patch_runner(monkeypatch, tech, good_runner())
+    p = simulate(tech, route(pdk, length_um=2000.0), 1, max_tran_ns=0.25)
+    # The library declares a 2x derate; the limit itself is the table slew.
+    assert variation.calls[0][1] == pytest.approx(0.25e-9, rel=1e-12, abs=0.0)
+    assert input_slew_s(tech.catalog.get(pdk.catalog.vths()[0], "buf", 4),
+                        tech.th, "rise", 0.25) == pytest.approx(0.25e-9)
+    # The physical ramp is twice as long, so the measured crossing / derate = limit.
+    ramp = max_tran_ramp_seconds(tech.th, "rise", 0.25)
+    assert ramp == pytest.approx(0.5e-9 / 0.6, rel=1e-9, abs=0.0)
+    assert len(p.stage_sigma_rise_late_s) == 1

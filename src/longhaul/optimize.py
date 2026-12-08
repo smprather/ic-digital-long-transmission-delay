@@ -68,7 +68,8 @@ class CandidateRow:
     wave: int = 0
     seconds: float = 0.0
     n_stages: int | None = None
-    delay_worst_s: float | None = None  # base delay, the larger nominal edge
+    delay_worst_s: float | None = None  # the larger nominal edge
+    delay_base_s: float | None = None  # the late-critical edge's nominal delay
     delay_late_s: float | None = None  # the `delay` objective metric
     window_s: float | None = None  # the `window` objective metric
     sigma_early_s: float | None = None
@@ -91,7 +92,12 @@ class CandidateRow:
         return CandidateIdentity(self.route, self.max_tran_ns)
 
     def metric(self, name: str) -> float | None:
-        return getattr(self, METRIC_OUTPUT[name])
+        value = getattr(self, METRIC_OUTPUT[name])
+        if value is None and name == "delay":
+            return self.delay_worst_s  # a pre-variation row still scores
+        if value is None and name == "window":
+            return 0.0  # no variation data means no window
+        return value
 
 
 @dataclass(frozen=True)
@@ -153,6 +159,7 @@ def _row(route: RouteInputs, result: SolveResult, wave: int,
         seconds=result.seconds,
         n_stages=result.n_stages,
         delay_worst_s=_derive(result, "delay_worst_s"),
+        delay_base_s=_derive(result, "delay_base_s"),
         delay_late_s=_derive(result, "delay_late_s"),
         window_s=_derive(result, "window_s"),
         sigma_early_s=_derive(result, "sigma_early_s"),
@@ -390,7 +397,7 @@ def _triple(item) -> tuple | None:
 
 
 def pareto(rows: Sequence[CandidateRow], caps: dict[str, float] | None = None) -> list[bool]:
-    """Mark the non-dominated rows over the three exact metrics. A row that is not
+    """Mark the non-dominated rows over the exact metrics. A row that is not
     feasible under every cap is never on the front; a row missing a metric is left
     off it."""
     caps = caps or {}
@@ -480,6 +487,10 @@ class ScoredCandidate:
         return self.row.delay_worst_s
 
     @property
+    def delay_base_s(self) -> float | None:
+        return self.row.delay_base_s
+
+    @property
     def delay_late_s(self) -> float | None:
         return self.row.delay_late_s
 
@@ -515,8 +526,8 @@ class ScoredCandidate:
         return self.row.metric(name)
 
     def plottable(self) -> bool:
-        """Whether the candidate has the delay and energy a scatter needs."""
-        return self.delay_worst_s is not None and self.energy_cycle_j is not None
+        """Whether the candidate has the plotted late delay and energy."""
+        return self.delay_late_s is not None and self.energy_cycle_j is not None
 
 
 def _score_one(problem: Problem, row: CandidateRow,

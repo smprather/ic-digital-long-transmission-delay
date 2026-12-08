@@ -605,9 +605,10 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
               solve_fn=solve,
               executor: ProbeExecutor | None = None,
               sigma: float | None = None) -> Iterator[PointResult]:
-    """Solve every point, one route at a time, tightest limit first so the probe cache
-    answers the looser limits.
+    """Solve every point, one route at a time, tightest limit first.
 
+    Each limit has its own probes (the first stage starts from the limit), so the
+    cache never answers a different limit; repeating a route and limit still hits.
     A study selects its executor here - LSF when the config enables it - and
     every solve inside it inherits that one. Closing the generator closes an
     executor the study created.
@@ -710,19 +711,24 @@ class SolveHistory:
             self._by_route.setdefault((_key(settings), _key(route)), []).append(rec)
 
     def cached(self, tech, settings: str, planned: PlannedRoute) -> bool:
-        """Decision 6: an equal-route, equal-settings record no looser than the tightest
-        limit, whose probe directories all still exist."""
-        limit_s = planned.points[0].max_tran_ns * 1e-9
+        """Whether every limit this route is planned at has a live solve record.
+
+        A probe starts from the limit, so one limit's record cannot answer another.
+        """
+        limits = {point.max_tran_ns * 1e-9 for point in planned.points}
+        found: set[float] = set()
         for rec in self._by_route.get((settings, _key(asdict(planned.route))), ()):
             got = rec.get("max_tran_s")
-            if (not isinstance(got, (int, float)) or isinstance(got, bool)
-                    or abs(got - limit_s) > limit_s * 1e-9):
-                # A probe starts from the limit, so only the same limit's solve carries.
+            if not isinstance(got, (int, float)) or isinstance(got, bool):
                 continue
             keys = rec.get("probe_keys") or []
-            if keys and all((tech.cache_dir / "probes" / k["key"]).is_dir() for k in keys):
-                return True
-        return False
+            if not keys or not all(
+                    (tech.cache_dir / "probes" / k["key"]).is_dir() for k in keys):
+                continue
+            for limit in limits:
+                if abs(got - limit) <= max(abs(limit), 1e-30) * 1e-9:
+                    found.add(limit)
+        return found == limits
 
     def median_seconds(self, route: RouteInputs | None) -> float | None:
         if route is None:

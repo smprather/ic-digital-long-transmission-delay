@@ -241,3 +241,12 @@ def test_pareto_uses_the_window():
     tight = replace(row(r, delay=1e-9, energy=1e-12, area=50.0), window_s=1e-12)
     loose = replace(tight, window_s=2e-12)
     assert pareto([tight, loose]) == [True, False]
+
+
+def test_a_pre_variation_row_scores_on_its_base_delay():
+    r = synthetic_route()
+    old = CandidateRow(route=r, status="met", delay_worst_s=1e-9, energy_cycle_j=1e-12,
+                       area_um2=50.0)
+    assert old.metric("delay") == 1e-9
+    assert old.metric("window") == 0.0
+    assert best_row(problem(), [old], {"delay": 1e-9}) is old

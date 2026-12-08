@@ -98,8 +98,8 @@ _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
                  "budget": "stopped: the probe budget ran out"}
 # How long a close waits for cancelled workers to unwind before it gives up on them.
 SHUTDOWN_TIMEOUT_S = 30.0
-# The five numbers the Solve pane leads with; every other registry entry is Details.
-SUMMARY_METRICS = (("Delay", "delay_worst_s"), ("Late delay", "delay_late_s"),
+# The headline numbers the Solve pane leads with; every other registry entry is Details.
+SUMMARY_METRICS = (("Base delay", "delay_base_s"), ("Late delay", "delay_late_s"),
                    ("Window", "window_s"),
                    ("Delay / length", "delay_per_um_s"), ("Stages", "n_stages"),
                    ("Energy / cycle", "energy_cycle_j"), ("Area", "area_um2"))
@@ -393,6 +393,9 @@ class MainWindow(QMainWindow):
         self.sigma_slider = FloatSlider(
             "N sigma", "", Range(min(cfg.variation_sigma, sigma_high), 0.0,
                                  sigma_high, 0.5), grid, primary.take())
+        # The config may sit off the slider's half-step grid; keep it exactly so a
+        # GUI run does not silently use a rounded N.
+        self.sigma_slider.setValue(cfg.variation_sigma, preserve_exact=True)
 
         # Every input is visible; there is no collapsed "Advanced" drawer.
         self._section(primary, "Geometry")

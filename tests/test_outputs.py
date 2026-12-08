@@ -11,11 +11,12 @@ SWEEP_NAMES = {
     "velocity_m_per_s", "worst_tran_s", "n_stages", "stage_length_um",
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
-    "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
+    "delay_early_s", "delay_base_s", "delay_late_s", "sigma_early_s", "sigma_late_s",
+    "window_s",
 }
 
 PANEL_ONLY_NAMES = {
-    "elmore_delay_s", "worst_tran_stage", "worst_tran_edge", "r_ohm_per_um",
+    "critical_edge", "elmore_delay_s", "worst_tran_stage", "worst_tran_edge", "r_ohm_per_um",
     "c_f_per_um", "c_ground_f_per_um", "c_couple_f_per_um", "r_total_ohm",
     "c_total_f", "polarity_fix", "polarity_alt_delay_s",
 }
@@ -210,3 +211,31 @@ def test_a_probe_without_variation_reports_no_window(result):
     v = outputs.values(replace(result, sigma_multiplier=3.0))
     assert v["window_s"] == 0.0
     assert v["delay_early_s"] == v["delay_late_s"] == v["delay_worst_s"]
+
+
+def test_the_base_delay_is_the_late_critical_edges_nominal(result):
+    # Fall has the smaller nominal delay but the larger late bound.
+    probe = replace(
+        result.probe, delay_rise_s=1.0e-9, delay_fall_s=0.9e-9,
+        stage_sigma_rise_early_s=(1e-12,), stage_sigma_rise_late_s=(1e-12,),
+        stage_sigma_fall_early_s=(1e-12,), stage_sigma_fall_late_s=(40e-12,))
+    r = replace(result, probe=probe, sigma_multiplier=3.0)
+    v = outputs.values(r)
+    assert v["critical_edge"] == "fall"
+    assert v["delay_worst_s"] == exact(1.0e-9)  # the larger nominal edge
+    assert v["delay_base_s"] == exact(0.9e-9)  # the late-critical edge
+    assert v["delay_late_s"] == exact(0.9e-9 + 3 * 40e-12)
+    assert v["window_s"] == exact(3 * (1e-12 + 40e-12))
+
+
+def test_the_json_carries_the_critical_edge_and_both_edges(result):
+    probe = replace(
+        result.probe, delay_rise_s=1.0e-9, delay_fall_s=0.9e-9,
+        stage_sigma_rise_early_s=(1e-12,), stage_sigma_rise_late_s=(1e-12,),
+        stage_sigma_fall_early_s=(1e-12,), stage_sigma_fall_late_s=(40e-12,))
+    doc = replace(result, probe=probe, sigma_multiplier=3.0).to_json()
+    assert doc["variation"]["critical_edge"] == "fall"
+    assert doc["variation"]["base_s"] == exact(0.9e-9)
+    assert set(doc["variation"]["edges"]) == {"rise", "fall"}
+    assert doc["variation"]["edges"]["fall"]["late_s"] == exact(0.9e-9 + 3 * 40e-12)
+    assert doc["variation"]["stages"]["fall"]["sigma_late_s"] == [40e-12]

@@ -94,10 +94,24 @@ def probe_dir(tech, key="abc"):
     return [{"n": 3, "key": key, "cached": False}]
 
 
+def record_route(tech, planned):
+    """A solve record for every limit the route is planned at."""
+    keys = probe_dir(tech)
+    for limit in {point.max_tran_ns for point in planned.points}:
+        record(tech, planned.route, limit, keys)
+
+
 def test_a_route_with_a_recorded_solve_and_its_probes_is_cached(pdk, tmp_path):
     tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
-    record(tech, plan.routes[0].route, 0.3, probe_dir(tech))
+    record_route(tech, plan.routes[0])
     assert preview(tech, plan).cached == 1
+
+
+def test_every_limit_of_a_route_must_be_recorded(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    tightest = min(p.max_tran_ns for p in plan.routes[0].points)
+    record(tech, plan.routes[0].route, tightest, probe_dir(tech))
+    assert preview(tech, plan).cached == 0
 
 
 def test_a_missing_probe_directory_is_not_cached(pdk, tmp_path):
@@ -206,7 +220,7 @@ def test_an_indexed_history_answers_the_same_as_a_rescan(pdk, tmp_path):
 
     tech = fake_tech(pdk, tmp_path)
     plan = small_plan(pdk)
-    record(tech, plan.routes[0].route, 0.3, probe_dir(tech))
+    record_route(tech, plan.routes[0])
     record(tech, plan.routes[1].route, 0.3, seconds=5.0, simulated=1)
     assert preview(tech, plan).cached == 1
     assert preview(tech, plan).seconds == preview(tech, plan).seconds

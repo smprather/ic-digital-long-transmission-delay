@@ -47,7 +47,7 @@ class Ctx:
     def wire(self, route):
         return wire_model(*self.pdk.model_args, route, cap_fn=fake_cap)
 
-    def deck(self, route, n_stages, edge="rise", cfg=None, **kw):
+    def deck(self, route, n_stages, edge="rise", cfg=None, th=None, **kw):
         if "netlists" not in kw:
             # The route cell and its end cell, both mapped to the first PDK netlist.
             cfg_ = cfg or self.cfg
@@ -56,7 +56,7 @@ class Ctx:
             if end.cell is not None:
                 cells.append(end.cell)
             kw["netlists"] = {c.name: cfg_.netlists[0] for c in cells}
-        return build_deck(cfg or self.cfg, self.pvt, self.th, self.catalog, route,
+        return build_deck(cfg or self.cfg, self.pvt, th or self.th, self.catalog, route,
                           self.wire(route), n_stages, edge, **kw)
 
 
@@ -74,11 +74,12 @@ def test_ramp_is_31ps(ctx):
 
 
 def test_the_input_ramp_follows_the_max_transition(ctx):
-    # The PWL ramp is full-swing; its threshold-to-threshold part is the limit.
+    # The limit is in table units; the physical crossing is limit * slew_derate.
     th = ctx.th
     ramp = max_tran_ramp_seconds(th, "rise", 0.1)
     assert ramp == pytest.approx(
-        0.1e-9 / ((th.slew_upper_rise - th.slew_lower_rise) / 100), rel=1e-9, abs=0.0)
+        0.1e-9 * th.slew_derate / ((th.slew_upper_rise - th.slew_lower_rise) / 100),
+        rel=1e-9, abs=0.0)
     r = ctx.route()
     d = ctx.deck(r, 2, max_tran_ns=0.1)
     assert f"PWL(0 0 1e-10 0 {1e-10 + ramp:.6g} 1.08)" in d.text
@@ -88,6 +89,16 @@ def test_the_input_ramp_follows_the_max_transition(ctx):
     # Without a limit the cell's own minimum slew still sets the ramp.
     assert f"{1e-10 + ramp_seconds(cell_of(ctx, r.family, r.drive), th, 'rise'):.6g}" in \
         ctx.deck(r, 2).text
+
+
+def test_a_derated_library_puts_the_limit_in_table_units(ctx):
+    th = replace(ctx.th, slew_derate=2.0)
+    ramp = max_tran_ramp_seconds(th, "rise", 0.1)
+    # The physical crossing is twice the table-unit limit.
+    assert ramp == pytest.approx(
+        0.2e-9 / ((th.slew_upper_rise - th.slew_lower_rise) / 100), rel=1e-9, abs=0.0)
+    d = ctx.deck(ctx.route(), 2, th=th, max_tran_ns=0.1)
+    assert f"{1e-10 + ramp:.6g}" in d.text
 
 
 def test_stage_edges(ctx):
@@ -602,3 +613,13 @@ def test_a_deck_with_spaced_asset_paths_runs(ctx, tmp_path):
     work.mkdir()
     _, out = run_with_retry(lambda t: replace(deck, tstop_s=t) if t else deck, work, None)
     assert out.values["delay"] > 0 and out.values["q_route"] > 0
+
+
+def test_a_non_inverting_restorer_keeps_the_edge(ctx):
+    from longhaul.model import EndSpec
+
+    r = ctx.route(family="buf")
+    restorer = cell_of(ctx, "buf", 4)
+    d = ctx.deck(r, 2, end=EndSpec("restorer", restorer, 3))
+    line = next(line for line in d.text.splitlines() if line.startswith("meas tran tr_3"))
+    assert "rise=1" in line and "fall=1" not in line

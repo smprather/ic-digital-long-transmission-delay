@@ -96,8 +96,9 @@ LEGEND_DOT_PT = 5.0  # the legend's dots, one size whatever the dots' areas are
 ZOOM_STEP = 1.25  # one wheel notch widens or narrows the view by this factor
 FIT_HEADROOM = 0.05  # fit leaves this much of the span above and right of the data
 
-MEASUREMENT_COLUMNS = ("Stages", "Delay (ps)", "Delay / length (ps/um)",
-                       "Energy (pJ)", "Area (um2)", "Objective")
+MEASUREMENT_COLUMNS = ("Stages", "Base delay (ps)", "Late delay (ps)",
+                       "Window (ps)", "Sigma early (ps)", "Sigma late (ps)",
+                       "Delay / length (ps/um)", "Energy (pJ)", "Area (um2)", "Objective")
 KNOB_LABELS = {"vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Layer",
                "width_factor": "Width factor", "spacing_factor": "Spacing factor",
                "max_tran_ns": "Max transition (ns)"}
@@ -157,9 +158,10 @@ def _column_specs(problem: Problem | None) -> list[_Column]:
     specs.extend((
         _Column("Stages", lambda v: "" if v.n_stages is None else str(v.n_stages),
                 lambda v: v.n_stages, lambda v: v.n_stages),
-        _Column("Delay (ps)", lambda v: display_text("delay", v.delay_worst_s, ".1f"),
-                lambda v: v.delay_worst_s,
-                lambda v: None if v.delay_worst_s is None else v.delay_worst_s * 1e12,
+        _Column("Base delay (ps)",
+                lambda v: display_text("delay", v.delay_base_s, ".1f"),
+                lambda v: v.delay_base_s,
+                lambda v: None if v.delay_base_s is None else v.delay_base_s * 1e12,
                 heat=True),
         _Column("Late delay (ps)",
                 lambda v: display_text("delay", v.delay_late_s, ".1f"),
@@ -1235,7 +1237,7 @@ class OptimizeTab(QWidget):
         numeric = [c for c in specs if c.plot is not None]
         everything = specs
         for combo, columns, default in (
-                (self.x_combo, numeric, "Delay (ps)"),
+                (self.x_combo, numeric, "Late delay (ps)"),
                 (self.y_combo, numeric, "Energy (pJ)"),
                 (self.color_combo, everything, "Stages")):
             current = combo.currentData()
@@ -1273,7 +1275,7 @@ class OptimizeTab(QWidget):
             return specs.get(combo.currentData()) or next(
                 (c for c in fallback if c.header == default), fallback[-1])
 
-        return (pick(self.x_combo, "Delay (ps)"), pick(self.y_combo, "Energy (pJ)"),
+        return (pick(self.x_combo, "Late delay (ps)"), pick(self.y_combo, "Energy (pJ)"),
                 pick(self.color_combo, "Stages"))
 
     def _on_selection_changed(self) -> None:

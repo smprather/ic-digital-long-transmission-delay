@@ -182,3 +182,13 @@ def summarize(*, rise: tuple[float, tuple[float, ...], tuple[float, ...]],
         early_s=critical.early_s, late_s=critical.late_s,
         sigma_early_s=critical.sigma_early_s, sigma_late_s=critical.sigma_late_s,
         window_s=critical.late_s - critical.early_s, edges=edges)
+
+
+def summarize_probe(probe, n_sigma: float) -> VariationSummary:
+    """The summary of a probe's two edges (duck-typed to stay below the probe)."""
+    return summarize(
+        rise=(probe.delay_rise_s, probe.stage_sigma_rise_early_s,
+              probe.stage_sigma_rise_late_s),
+        fall=(probe.delay_fall_s, probe.stage_sigma_fall_early_s,
+              probe.stage_sigma_fall_late_s),
+        n_sigma=n_sigma)

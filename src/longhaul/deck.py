@@ -64,7 +64,7 @@ def auto_tran_step_ps(wire: WireModel, route: RouteInputs, n_stages: int, cell: 
     """The "auto" transient step in ps, from the fastest stage's estimated transition.
 
     `clamp(fastest / 20, 1 ps, 10 ps)`. The estimate depends only on the route and
-    N, never on the max-transition limit, so a probe stays valid for every limit.
+    N, never on the max-transition limit. The limit is separate in the probe key.
 
     The addendum writes this as `min(ramp, est) / 20`, but the input ramp is a
     constant (31 ps for SG13CMOS5L) while the estimate spans 39 ps to 398 ps, so
@@ -121,15 +121,15 @@ def ramp_seconds(cell: Cell, th: Thresholds, edge: str) -> float:
 
 
 def max_tran_ramp_seconds(th: Thresholds, edge: str, max_tran_ns: float) -> float:
-    """The full-swing input ramp whose threshold-to-threshold transition is the limit.
+    """The full-swing input ramp whose derated threshold crossing is the limit.
 
-    `max_tran_ns` bounds the transition a deck measures, between the slew
-    thresholds; the PWL ramp around it spans the whole swing. It is not derated:
-    the derate applies to slews a library declares, not to a limit on measured ones.
+    `max_tran_ns` is in Liberty table units: solve compares it with the measured
+    transition divided by `slew_derate`. The physical crossing is therefore the
+    limit times the derate, and the PWL ramp spans the whole swing around it.
     """
     _check_edge(edge)
     lower, upper = _slew_pcts(th, edge)
-    return max_tran_ns * 1e-9 / ((upper - lower) / 100)
+    return max_tran_ns * 1e-9 * th.slew_derate / ((upper - lower) / 100)
 
 
 def stage_edges(cell: Cell, n_stages: int, edge: str) -> tuple[str, ...]:
@@ -150,7 +150,9 @@ def measured_arrivals(cell: Cell, n_stages: int, edge: str,
     restorer's output when there is one (the deck measures it flipped)."""
     arrivals = stage_edges(cell, n_stages, edge)
     if restorer is not None:
-        arrivals += ("rise" if arrivals[-1] == "fall" else "fall",)
+        last = arrivals[-1]
+        arrivals += ({"rise": "fall", "fall": "rise"}[last] if restorer.inverting
+                     else last,)
     return arrivals
 
 

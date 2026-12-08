@@ -46,7 +46,7 @@ def _column(tab, header):
 
 def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages=3):
     return CandidateRow(route=route, status="met", n_stages=n_stages, delay_worst_s=delay,
-                        delay_late_s=delay, window_s=0.0,
+                        delay_base_s=delay, delay_late_s=delay, window_s=0.0,
                         worst_tran_s=1e-10, energy_cycle_j=energy, area_um2=area, wave=1,
                         max_tran_ns=max_tran_ns)
 
@@ -161,7 +161,7 @@ def test_new_results_start_sorted_by_the_run_objective(
     indicator = tab.results.horizontalHeader()
     assert indicator.sortIndicatorSection() == _column(tab, header)
     assert indicator.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
-    delay_column = _column(tab, "Delay (ps)")
+    delay_column = _column(tab, "Base delay (ps)")
     assert [float(tab.results.item(r, delay_column).text()) for r in range(2)] == delays
 
     area_column = _column(tab, "Area (um2)")
@@ -574,7 +574,7 @@ def test_sorting_by_delay_orders_numerically(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    delay_column = _column(tab, "Delay (ps)")
+    delay_column = _column(tab, "Base delay (ps)")
     tab.results.sortItems(delay_column, Qt.SortOrder.AscendingOrder)
     values = [float(tab.results.item(r, delay_column).text())
               for r in range(tab.results.rowCount())]
@@ -588,7 +588,7 @@ def test_apply_uses_the_row_after_sorting(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    tab.results.sortItems(_column(tab, "Delay (ps)"), Qt.SortOrder.DescendingOrder)
+    tab.results.sortItems(_column(tab, "Base delay (ps)"), Qt.SortOrder.DescendingOrder)
     slowest = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
     tab._apply_row(0, 0)
     assert win.route().layer == slowest.route.layer
@@ -1185,7 +1185,7 @@ def test_apply_selected_uses_the_sorted_selected_row(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    tab.results.sortItems(_column(tab, "Delay (ps)"), Qt.SortOrder.DescendingOrder)
+    tab.results.sortItems(_column(tab, "Base delay (ps)"), Qt.SortOrder.DescendingOrder)
     tab.results.setCurrentCell(0, 0)
     chosen = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
     tab.apply_selected_button.click()
@@ -1470,8 +1470,8 @@ def _plot_window(qtbot, pdk, tmp_path):
 def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
     options = {tab.x_combo.itemText(i) for i in range(tab.x_combo.count())}
-    assert {"Stages", "Delay", "Delay / length", "Energy", "Area",
-            "Objective"} <= options
+    assert {"Stages", "Base delay", "Late delay", "Window", "Sigma early",
+            "Sigma late", "Delay / length", "Energy", "Area", "Objective"} <= options
     assert "Layer" not in options  # categorical columns are not axes
 
     tab.x_combo.setCurrentText("Delay / length")

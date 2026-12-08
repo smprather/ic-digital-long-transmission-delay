@@ -1739,3 +1739,10 @@ def test_a_changed_sigma_reaches_the_solve_and_the_panel(qtbot, gui_tech):
 def test_the_window_opens_at_1700x1300(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     assert (w.width(), w.height()) == (1700, 1300)
+
+
+def test_an_off_grid_config_sigma_is_kept_exactly(qtbot, gui_tech):
+    gui_tech.cfg = dataclasses.replace(gui_tech.cfg, variation_sigma=2.7)
+    w = window(qtbot, gui_tech)
+    assert w.sigma_slider.value() == 2.7
+    assert w.sigma_override() is None  # the config's own value, not a rounded one
