@@ -144,6 +144,16 @@ def stage_edges(cell: Cell, n_stages: int, edge: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def measured_arrivals(cell: Cell, n_stages: int, edge: str,
+                      restorer: Cell | None = None) -> tuple[str, ...]:
+    """The arrival edge at every measured node: each stage's output, then the
+    restorer's output when there is one (the deck measures it flipped)."""
+    arrivals = stage_edges(cell, n_stages, edge)
+    if restorer is not None:
+        arrivals += ("rise" if arrivals[-1] == "fall" else "fall",)
+    return arrivals
+
+
 # The 99%-versus-50% tail of an RC step: a settle term is SETTLE_TAIL times the
 # stage's own driver-plus-wire transition estimate, on top of the delay allowance.
 SETTLE_TAIL = 4.0
@@ -284,7 +294,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     # load is the receiver's, so it draws from the load rail. The delay and the
     # last transition are measured at the restorer's output.
     target = ends[-1]
-    arrivals = list(stage_edges(cell, n_stages, edge))
+    arrivals = list(measured_arrivals(cell, n_stages, edge))
     # Every standard-cell output gets its settled pre-edge level as a starting value, to help the
     # operating point converge: (node, arrival edge).
     nodeset_nodes = list(zip(drivers, arrivals))
@@ -296,7 +306,7 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
         L += _cell_lines(restorer, "F", "ro", "eo", route.supply_pin_ohms, "vddl_r",
                          m=resolved_end.fanout)
         target = "ro"
-        arrivals.append("rise" if arrivals[-1] == "fall" else "fall")
+        arrivals = list(measured_arrivals(cell, n_stages, edge, restorer))
         nodeset_nodes.append(("ro", arrivals[-1]))
         nodeset_nodes.append(("eo", _flip(arrivals[-1]) if restorer.inverting else arrivals[-1]))
 

@@ -21,7 +21,7 @@ from longhaul.cache import (
     publish_atomic,
     run_settings,
 )
-from longhaul.deck import QUIET_S
+from longhaul.deck import QUIET_S, measured_arrivals
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import EdgeFailure, LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
@@ -169,6 +169,11 @@ class ProbeResult:
     # Per-stage delays d_1..d_M, in seconds and not derated; they sum to the delay.
     stage_delay_rise_s: tuple[float, ...] = ()
     stage_delay_fall_s: tuple[float, ...] = ()
+    # Per-stage 1σ LVF spread, one per stage of that input-edge deck.
+    stage_sigma_rise_early_s: tuple[float, ...] = ()
+    stage_sigma_rise_late_s: tuple[float, ...] = ()
+    stage_sigma_fall_early_s: tuple[float, ...] = ()
+    stage_sigma_fall_late_s: tuple[float, ...] = ()
 
     def worst_tran_s(self) -> float:
         return max(*self.tran_rise_s, *self.tran_fall_s)
@@ -180,6 +185,10 @@ class ProbeResult:
         d["tran_fall_s"] = list(self.tran_fall_s)
         d["stage_delay_rise_s"] = list(self.stage_delay_rise_s)
         d["stage_delay_fall_s"] = list(self.stage_delay_fall_s)
+        d["stage_sigma_rise_early_s"] = list(self.stage_sigma_rise_early_s)
+        d["stage_sigma_rise_late_s"] = list(self.stage_sigma_rise_late_s)
+        d["stage_sigma_fall_early_s"] = list(self.stage_sigma_fall_early_s)
+        d["stage_sigma_fall_late_s"] = list(self.stage_sigma_fall_late_s)
         return d
 
     @classmethod
@@ -205,7 +214,11 @@ class ProbeResult:
             t_settle_rise_s=d["t_settle_rise_s"], t_settle_fall_s=d["t_settle_fall_s"],
             tran_step_ps=d["tran_step_ps"],
             stage_delay_rise_s=tuple(d["stage_delay_rise_s"]),
-            stage_delay_fall_s=tuple(d["stage_delay_fall_s"]))
+            stage_delay_fall_s=tuple(d["stage_delay_fall_s"]),
+            stage_sigma_rise_early_s=tuple(d["stage_sigma_rise_early_s"]),
+            stage_sigma_rise_late_s=tuple(d["stage_sigma_rise_late_s"]),
+            stage_sigma_fall_early_s=tuple(d["stage_sigma_fall_early_s"]),
+            stage_sigma_fall_late_s=tuple(d["stage_sigma_fall_late_s"]))
         result._validate(expected_key, expected_stages, expected_end)
         return result
 
@@ -267,9 +280,17 @@ class ProbeResult:
                     f"record has {self.n_stages} stages, expected {expected_stages}")
             extra = 1 if self.end_kind == "restorer" else 0
             for name in ("tran_rise_s", "tran_fall_s",
-                         "stage_delay_rise_s", "stage_delay_fall_s"):
+                         "stage_delay_rise_s", "stage_delay_fall_s",
+                         "stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
+                         "stage_sigma_fall_early_s", "stage_sigma_fall_late_s"):
                 if len(getattr(self, name)) != expected_stages + extra:
                     raise ValueError(f"{name} does not match {expected_stages} stages")
+        for name in ("stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
+                     "stage_sigma_fall_early_s", "stage_sigma_fall_late_s"):
+            for value in getattr(self, name):
+                real(value, name)
+                if value < 0:
+                    raise ValueError(f"{name} must not be negative")
         if expected_end is not None:
             cell = None if expected_end.cell is None else expected_end.cell.name
             if (self.end_kind, self.end_cell, self.end_fanout) != (
@@ -297,6 +318,76 @@ def stage_delays(deck, out) -> tuple[float, ...]:
     """The deck's per-stage delays d_1..d_M in order. Not derated: only
     transitions are divided by the Liberty slew derate."""
     return tuple(out.values[name] for name in deck.names if name.startswith("d_"))
+
+
+def unscaled_cap_per_um(wire, route: RouteInputs) -> float:
+    """The wire capacitance before `cap_multiplier`.
+
+    The multiplier approximately models signal-net aggression from surrounding
+    interconnects; it scales what the route simulates, but it is not part of the
+    load a cell's Liberty tables are looked up with.
+    """
+    multiplier = route.cap_multiplier
+    return wire.c_f_per_um / multiplier if multiplier else wire.c_f_per_um
+
+
+def stage_sources(tech, route: RouteInputs, n_stages: int, wire,
+                  end: EndSpec) -> tuple[tuple, ...]:
+    """(cell, load in farads) of every stage: the N route stages, then the restorer."""
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
+    seg_f = unscaled_cap_per_um(wire, route) * route.length_um / n_stages
+    sources = []
+    for k in range(1, n_stages + 1):
+        if k < n_stages:
+            extra = cell.input_cap_f  # the next repeater's input
+        elif end.kind == "open":
+            extra = 0.0
+        else:
+            extra = end.cell.input_cap_f  # the end-load or restorer input
+        sources.append((cell, seg_f + extra))
+    if end.kind == "restorer":
+        # The restorer's own stage drives its fanout load copies.
+        sources.append((end.cell, end.cell.input_cap_f * end.fanout))
+    return tuple(sources)
+
+
+def stage_sigmas(tech, route: RouteInputs, n_stages: int, wire, end: EndSpec,
+                 deck, out, input_slew_s: float) -> tuple[tuple[float, ...],
+                                                          tuple[float, ...]]:
+    """(early, late) 1σ of every stage, looked up at that stage's own operating point.
+
+    Stage k's input slew is stage k-1's measured transition (the limit for the
+    first stage), its load is the stage's wire segment plus what it drives, and
+    its output edge is the edge it actually produces, so an inverter alternates.
+    """
+    arrivals = measured_arrivals(tech.catalog.get(route.vth, route.family, route.drive),
+                                 n_stages, deck.edge, end.cell if end.kind == "restorer"
+                                 else None)
+    early: list[float] = []
+    late: list[float] = []
+    slew = input_slew_s
+    for k, (cell, load_f) in enumerate(stage_sources(tech, route, n_stages, wire, end),
+                                      start=1):
+        variation = getattr(cell, "variation", None)
+        if variation is None:
+            early.append(0.0)
+            late.append(0.0)
+        else:
+            e, l = variation.sigma(arrivals[k - 1], slew, load_f)
+            early.append(e)
+            late.append(l)
+        # The measured transition is in simulator units; the table axes are the
+        # library's, so the derate comes back off.
+        slew = out.values[f"tr_{k}"] / deck.derate
+    return tuple(early), tuple(late)
+
+
+def input_slew_s(cell, th, edge: str, max_tran_ns: float | None, derate: float) -> float:
+    """The first stage's input transition in the library's units."""
+    crossing = (max_tran_ns * 1e-9 if max_tran_ns is not None
+                else (cell.min_slew_rise_in if edge == "rise"
+                      else cell.min_slew_fall_in) * th.time_unit_s * derate)
+    return crossing / derate if derate else crossing
 
 
 def _read_cached(final: Path, *, key: str | None = None,
@@ -495,6 +586,14 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     if outcome.farm is not None:
         log.info("N=%d: %s", n_stages, outcome.farm.text())
 
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
+    rise_sigmas = stage_sigmas(
+        tech, route, n_stages, wire, resolved_end, rise_deck, rise,
+        input_slew_s(cell, tech.th, "rise", max_tran_ns, rise_deck.derate))
+    fall_sigmas = stage_sigmas(
+        tech, route, n_stages, wire, resolved_end, fall_deck, fall,
+        input_slew_s(cell, tech.th, "fall", max_tran_ns, fall_deck.derate))
+
     def trans(deck, out):
         # Every transition the deck measured: the N stage ends, plus tr_{N+1} at
         # the restorer's output when there is one, so worst_tran_s() sees it.
@@ -552,7 +651,11 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         t_settle_rise_s=edge_energy["rise"][0], t_settle_fall_s=edge_energy["fall"][0],
         tran_step_ps=rise_deck.tran_step_ps,
         stage_delay_rise_s=stage_delays(rise_deck, rise),
-        stage_delay_fall_s=stage_delays(fall_deck, fall))
+        stage_delay_fall_s=stage_delays(fall_deck, fall),
+        stage_sigma_rise_early_s=rise_sigmas[0],
+        stage_sigma_rise_late_s=rise_sigmas[1],
+        stage_sigma_fall_early_s=fall_sigmas[0],
+        stage_sigma_fall_late_s=fall_sigmas[1])
     record = {**result.to_json(), "route": dataclasses.asdict(route),
               "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
     _write_synced(staging / "result.json", json.dumps(record, indent=2, sort_keys=True))

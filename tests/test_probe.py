@@ -137,6 +137,8 @@ def test_a_0_2_0_probe_on_disk_is_a_miss_not_a_crash(tmp_path):
     "end_kind", "end_cell", "end_fanout", "energy_rise_j", "energy_fall_j",
     "i_init_rise_a", "i_init_fall_a", "t_settle_rise_s", "t_settle_fall_s",
     "tran_step_ps", "stage_delay_rise_s", "stage_delay_fall_s",
+    "stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
+    "stage_sigma_fall_early_s", "stage_sigma_fall_late_s",
 ])
 def test_from_json_requires_every_new_field(name):
     # A record written by an older version must be a miss, never a crash-free
@@ -823,3 +825,105 @@ def test_a_cancelled_waiter_leaves_the_shared_probe_alone(pdk, tmp_path, monkeyp
     assert not first.is_alive()
     assert out["leader"].status == "met" and out["leader"].n_stages == 1
     assert sorted(calls) == ["fall", "rise"] and ledger.launched == 1
+
+
+# --- per-stage variation ------------------------------------------------------
+
+
+class RecordingVariation:
+    """A CellVariation stand-in that records each lookup and answers fixed sigmas."""
+
+    def __init__(self, early=1e-12, late=2e-12):
+        self.calls = []
+        self.early, self.late = early, late
+
+    def sigma(self, output_edge, slew_s, load_f):
+        self.calls.append((output_edge, slew_s, load_f))
+        return self.early, self.late
+
+
+def _with_variation(tech, variation, keys=None):
+    from longhaul.catalog import Catalog
+
+    cells = dict(tech.catalog.cells)
+    for key in keys or list(cells):
+        cells[key] = replace(cells[key], variation=variation)
+    tech.catalog = Catalog(cells)
+    return tech
+
+
+def test_each_stage_is_looked_up_at_its_own_slew_and_unscaled_load(pdk, tmp_path,
+                                                                  monkeypatch):
+    tech = _with_variation(fake_tech(pdk, tmp_path), RecordingVariation())
+    patch_runner(monkeypatch, tech, good_runner())
+    r = route(pdk, length_um=2000.0, cap_multiplier=2.0, end_load=True)
+    p = simulate(tech, r, 2, max_tran_ns=0.25)
+
+    calls = tech.catalog.get(r.vth, r.family, r.drive).variation.calls
+    assert len(calls) == 4  # two decks, two stages each
+    end_cap = pdk.catalog.get(r.vth, pdk.cfg.end_load_family,
+                              pdk.cfg.end_load_drive).input_cap_f
+    # The load never carries cap_multiplier: the wire's configured 2x is a
+    # model of surrounding aggression, not part of this cell's load.
+    seg_f = tech.wire(r).c_f_per_um / 2.0 * (r.length_um / 2)
+    first = [c for c in calls if c[1] == 0.25e-9]
+    assert len(first) == 2
+    assert first[0][2] == pytest.approx(seg_f + pdk.catalog.get(
+        r.vth, r.family, r.drive).input_cap_f)
+    last = [c for c in calls if c[1] != 0.25e-9]
+    assert last and all(c[2] == pytest.approx(seg_f + end_cap) for c in last)
+    # The second stage's input slew is the first stage's measured transition,
+    # per deck: 1 ns on the rise deck, 2 ns on the fall deck.
+    assert calls[1][1] == pytest.approx(1e-9)
+    assert calls[3][1] == pytest.approx(2e-9)
+    assert p.stage_sigma_rise_early_s == (1e-12, 1e-12)
+    assert p.stage_sigma_rise_late_s == (2e-12, 2e-12)
+
+
+def test_an_inverting_route_looks_up_the_edge_each_stage_produces(pdk, tmp_path,
+                                                                  monkeypatch):
+    from longhaul.deck import measured_arrivals
+
+    tech = _with_variation(fake_tech(pdk, tmp_path), RecordingVariation())
+    patch_runner(monkeypatch, tech, good_runner())
+    r = route(pdk, family="inv", length_um=2000.0)
+    simulate(tech, r, 3, max_tran_ns=0.25)
+    calls = tech.catalog.get(r.vth, r.family, r.drive).variation.calls
+    # The rise-input deck's stages alternate fall/rise/fall, per deck order.
+    rise_calls = calls[:3]
+    assert [c[0] for c in rise_calls] == list(measured_arrivals(
+        pdk.catalog.get(r.vth, r.family, r.drive), 3, "rise"))
+    assert [c[0] for c in calls[3:]] == list(measured_arrivals(
+        pdk.catalog.get(r.vth, r.family, r.drive), 3, "fall"))
+
+
+def test_the_restorer_stage_is_in_the_chain(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    route_variation, restorer_variation = RecordingVariation(), RecordingVariation()
+    restorer = pdk.catalog.get(pdk.catalog.vths()[0], pdk.cfg.restore_family,
+                               pdk.cfg.restore_drive)
+    cells = dict(tech.catalog.cells)
+    for key, cell in cells.items():
+        cells[key] = replace(cell, variation=(restorer_variation
+                                             if cell.name == restorer.name
+                                             else route_variation))
+    from longhaul.catalog import Catalog
+    tech.catalog = Catalog(cells)
+    patch_runner(monkeypatch, tech, good_runner())
+    r = route(pdk, family="inv", length_um=2000.0)
+    end = end_spec(pdk.cfg, tech.catalog, r, "restorer")
+    p = simulate(tech, r, 2, end=end, max_tran_ns=0.25)
+
+    assert len(route_variation.calls) == 4  # two decks, two route stages
+    assert len(restorer_variation.calls) == 2  # one restorer stage per deck
+    assert all(c[2] == pytest.approx(restorer.input_cap_f * pdk.cfg.restore_fanout)
+               for c in restorer_variation.calls)
+    assert len(p.stage_sigma_rise_late_s) == 3
+
+
+def test_a_library_without_variation_records_zero_sigma(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner())
+    p = simulate(tech, route(pdk, length_um=2000.0), 2)
+    assert p.stage_sigma_rise_early_s == (0.0, 0.0)
+    assert p.stage_sigma_fall_late_s == (0.0, 0.0)
