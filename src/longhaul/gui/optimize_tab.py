@@ -85,6 +85,7 @@ DOT_MAX_PT2 = 160.0  # the largest, for the biggest design drawn
 RING_EXTRA_PT2 = 42.0  # a Pareto ring encloses its dot
 LEGEND_DOT_PT = 5.0  # the legend's dots, one size whatever the dots' areas are
 ZOOM_STEP = 1.25  # one wheel notch widens or narrows the view by this factor
+FIT_HEADROOM = 0.05  # fit leaves this much of the span above and right of the data
 
 MEASUREMENT_COLUMNS = ("Stages", "Delay (ps)", "Delay / length (ps/um)",
                        "Energy (pJ)", "Area (um2)", "Objective")
@@ -948,6 +949,9 @@ class OptimizeTab(QWidget):
                 f"busy: {active.mode} is running" if active is not None else "closing")
             return
         self._refresh_timer.stop()
+        # A new run starts fitted: an old zoom belongs to the old data.
+        self._zoom = None
+        self._fit_limits = None
         self.rows = []
         self.views = []
         self.result = None
@@ -1313,10 +1317,15 @@ class OptimizeTab(QWidget):
                                   linewidths=1.8, zorder=4, label="best"), [best])
         # Zero-based axes: a margin below the data hides how much of each metric a
         # design spends. A negative datum still shows rather than being clipped.
+        # Matplotlib's own 5% margin would stack with the fit's headroom.
+        ax.margins(0)
         ax.autoscale_view()
         x0, x1 = ax.get_xlim()
         y0, y1 = ax.get_ylim()
-        self._fit_limits = ((min(0.0, x0), x1), (min(0.0, y0), y1))
+        # Fit pads the top and right only, so the zero baseline stays the floor.
+        self._fit_limits = (
+            (min(0.0, x0), x1 + FIT_HEADROOM * (x1 - min(0.0, x0))),
+            (min(0.0, y0), y1 + FIT_HEADROOM * (y1 - min(0.0, y0))))
         # A wheel zoom survives a wave's redraw; Fit drops it.
         self._show_view(ax)
         self._attach_hover()

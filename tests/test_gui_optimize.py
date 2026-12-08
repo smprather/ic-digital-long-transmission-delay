@@ -1234,3 +1234,12 @@ def test_a_finished_run_flushes_the_final_plot_draw(qtbot, pdk, tmp_path):
     # visible without waiting for a mouse move to trigger a repaint.
     assert draws
     assert tab.figure.axes[0].collections
+
+
+def test_fit_leaves_five_percent_headroom_above_and_right(qtbot, pdk, tmp_path):
+    tab = _plot_window(qtbot, pdk, tmp_path)  # delays 1 and 3 ns, areas 50 and 150
+    x0, x1 = tab.figure.axes[0].get_xlim()
+    y0, y1 = tab.figure.axes[0].get_ylim()
+    assert x0 == 0 and y0 == 0
+    # Data max 3000 ps -> fitted axis 3150 ps; a 4.0 max would become 4.2.
+    assert x1 == pytest.approx(3150.0, rel=0.01)

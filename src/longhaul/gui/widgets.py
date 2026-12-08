@@ -4,8 +4,8 @@ import itertools
 import math
 from collections.abc import Sequence
 
-from PyQt6.QtCore import QLocale, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QFontMetrics, QPainter, QPalette
+from PyQt6.QtCore import QLocale, QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QFontMetrics, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import (
     QGridLayout, QLabel, QLineEdit, QSizePolicy, QSlider, QStyle, QStyleOptionSlider,
     QVBoxLayout, QWidget,
@@ -91,19 +91,7 @@ class _Slider(QSlider):
         self.setTickPosition(QSlider.TickPosition.NoTicks)
         # PageUp/PageDown land on labelled values, set by the owning row.
         self._page_positions: list[int] | None = None
-        # A slider is not a volume control: the groove is one colour on both
-        # sides of the handle. Both sub-controls are painted, because a theme that
-        # colours sub-page would otherwise show a filled "volume" bar.
-        self.setStyleSheet(
-            "QSlider::groove:horizontal { height: 4px;"
-            " background: palette(mid); border-radius: 2px; }"
-            "QSlider::sub-page:horizontal { background: palette(mid);"
-            " border-radius: 2px; }"
-            "QSlider::add-page:horizontal { background: palette(mid);"
-            " border-radius: 2px; }"
-            "QSlider::handle:horizontal { width: 12px; margin: -5px 0;"
-            " border-radius: 6px; background: palette(button);"
-            " border: 1px solid palette(mid); }")
+        self.setMinimumHeight(24)
 
     def set_page_positions(self, positions: list[int] | None) -> None:
         self._page_positions = positions
@@ -122,6 +110,39 @@ class _Slider(QSlider):
                 self.setValue(target)
             return
         super().keyPressEvent(event)
+
+    def paintEvent(self, event) -> None:
+        """One-colour groove and an arrow handle, in the palette's own accent.
+
+        The platform styles draw either a filled "volume" bar or a handle too
+        dark to see against a dark window, so the slider paints both itself.
+        """
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        palette = self.palette()
+        enabled = self.isEnabled()
+        groove = palette.color(QPalette.ColorRole.Mid)
+        handle = palette.color(QPalette.ColorRole.Highlight if enabled
+                               else QPalette.ColorRole.Mid)
+        edge = palette.color(QPalette.ColorRole.Dark)
+        opt = QStyleOptionSlider()
+        self.initStyleOption(opt)
+        rect = self.style().subControlRect(
+            QStyle.ComplexControl.CC_Slider, opt, QStyle.SubControl.SC_SliderGroove, self)
+        y = rect.center().y()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(groove)
+        painter.drawRoundedRect(QRectF(3.0, y - 2.0, self.width() - 6.0, 4.0), 2.0, 2.0)
+        # A five-sided arrow: flat base, straight sides, pointed top.
+        x = self.tick_x(self.value())
+        half, base, shoulder = 7.0, y + 8.0, y - 1.0
+        arrow = [QPointF(x, y - 10.0), QPointF(x + half, shoulder),
+                 QPointF(x + half, base), QPointF(x - half, base),
+                 QPointF(x - half, shoulder)]
+        painter.setBrush(handle)
+        painter.setPen(QPen(edge, 1.0))
+        painter.drawPolygon(*arrow)
+        painter.end()
 
     def tick_x(self, value: int) -> float:
         """x of the handle centre for `value`, from the style's own geometry."""
@@ -349,7 +370,7 @@ class FloatSlider(_Row, QWidget):
         self._max_box.setObjectName("max")
         self._max_box.setFixedWidth(MAX_BOX_WIDTH)
         grid = self._build_row(grid, row, label, self._track, self._readout)
-        max_label = QLabel("max")
+        max_label = QLabel("Max")
         max_label.setFixedHeight(self._slider.sizeHint().height())
         top = Qt.AlignmentFlag.AlignTop
         grid.addWidget(max_label, row, COL_MAX_LABEL, alignment=top)
