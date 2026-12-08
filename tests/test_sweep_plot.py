@@ -199,3 +199,12 @@ def test_a_png_without_a_legend_leaves_no_legend_space(pdk, tmp_path, monkeypatc
     monkeypatch.setattr(plot_module, "legend_handles", lambda *a, **k: ([], []))
     write_pngs(tmp_path, plan, points, ["n_stages"])
     assert len(seen) == 1  # nothing to say, so no legend was drawn
+
+
+def test_the_metric_names_the_y_axis_not_the_title(pdk):
+    plan, points = line_plan(pdk, ["met"] * 3)
+    ax = drawn_ax(plan, points, "delay_worst_s")
+    assert ax.get_title() == ""
+    assert ax.get_ylabel().startswith("Delay (") and "ns" in ax.get_ylabel()
+    stages = drawn_ax(plan, points, "n_stages")
+    assert stages.get_title() == "" and stages.get_ylabel() == "Stages"

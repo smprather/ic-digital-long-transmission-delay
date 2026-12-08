@@ -1,11 +1,14 @@
 """The Optimize tab: knobs, objective, a batched simulation search, best design."""
 
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 
 import mplcursors
+from matplotlib import colormaps
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.colors import Normalize
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
@@ -25,7 +28,6 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -84,9 +86,85 @@ RING_EXTRA_PT2 = 42.0  # a Pareto ring encloses its dot
 LEGEND_DOT_PT = 5.0  # the legend's dots, one size whatever the dots' areas are
 ZOOM_STEP = 1.25  # one wheel notch widens or narrows the view by this factor
 
-RESULT_COLUMNS = ("Layer", "Drive", "Width", "Spacing", "Family", "N",
-                  "Delay ps", "Energy pJ", "Area um2", "Objective", "Reason")
-REASON_COLUMN = len(RESULT_COLUMNS) - 1
+MEASUREMENT_COLUMNS = ("Stages", "Delay (ps)", "Delay / length (ps/um)",
+                       "Energy (pJ)", "Area (um2)", "Objective")
+KNOB_LABELS = {"vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Layer",
+               "width_factor": "Width factor", "spacing_factor": "Spacing factor",
+               "max_tran_ns": "Max transition (ns)"}
+
+
+def _delay_per_um(view: ScoredCandidate) -> float | None:
+    """The measured delay divided by the route length, in ps per micron."""
+    if view.delay_worst_s is None or not view.route.length_um:
+        return None
+    return view.delay_worst_s / view.route.length_um * 1e12
+
+
+@dataclass(frozen=True)
+class _Column:
+    """One results column: its text, its sort key and, when numeric, its plot
+    value. `heat` colours by a continuous scale; otherwise equal values share a
+    discrete colour. A column with no plot value is categorical."""
+
+    header: str
+    text: Callable[[ScoredCandidate], str]
+    sort: Callable[[ScoredCandidate], float] | None = None
+    plot: Callable[[ScoredCandidate], float | None] | None = None
+    heat: bool = False
+
+    @property
+    def menu(self) -> str:
+        """The bare metric name for an axis menu, without its unit."""
+        return self.header.split(" (", 1)[0]
+
+
+def _column_specs(problem: Problem | None) -> list[_Column]:
+    """The free knobs (minus spacing) and the measurements, in table order.
+
+    Only a live parameter earns a column; a locked knob stays in the base
+    summary. Stages counts route stages, not a restorer."""
+    specs: list[_Column] = []
+    for knob in (problem.free_knobs if problem is not None else ()):
+        if knob == "spacing_factor":
+            continue
+        if knob == "vth":
+            specs.append(_Column("Vth", lambda v: v.route.vth))
+        elif knob == "family":
+            specs.append(_Column("Family", lambda v: v.route.family))
+        elif knob == "drive":
+            specs.append(_Column("Drive", lambda v: str(v.route.drive),
+                                 lambda v: v.route.drive, lambda v: v.route.drive))
+        elif knob == "layer":
+            specs.append(_Column("Layer", lambda v: v.route.layer))
+        elif knob == "width_factor":
+            specs.append(_Column("Width (x min)", lambda v: f"{v.route.width_factor:g}",
+                                 lambda v: v.route.width_factor,
+                                 lambda v: v.route.width_factor, heat=True))
+        elif knob == "max_tran_ns":
+            specs.append(_Column("Limit (ns)", lambda v: f"{v.max_tran_ns:g}",
+                                 lambda v: v.max_tran_ns, lambda v: v.max_tran_ns,
+                                 heat=True))
+    specs.extend((
+        _Column("Stages", lambda v: "" if v.n_stages is None else str(v.n_stages),
+                lambda v: v.n_stages, lambda v: v.n_stages),
+        _Column("Delay (ps)", lambda v: display_text("delay", v.delay_worst_s, ".1f"),
+                lambda v: v.delay_worst_s,
+                lambda v: None if v.delay_worst_s is None else v.delay_worst_s * 1e12,
+                heat=True),
+        _Column("Delay / length (ps/um)",
+                lambda v: "" if _delay_per_um(v) is None else f"{_delay_per_um(v):.3f}",
+                _delay_per_um, _delay_per_um, heat=True),
+        _Column("Energy (pJ)", lambda v: display_text("energy", v.energy_cycle_j, ".3g"),
+                lambda v: v.energy_cycle_j,
+                lambda v: None if v.energy_cycle_j is None else v.energy_cycle_j * 1e12,
+                heat=True),
+        _Column("Area (um2)", lambda v: "" if v.area_um2 is None else f"{v.area_um2:.4g}",
+                lambda v: v.area_um2, lambda v: v.area_um2, heat=True),
+        _Column("Objective", lambda v: "" if v.score is None else score_text(v.score),
+                lambda v: v.score, lambda v: v.score, heat=True),
+    ))
+    return specs
+
 
 
 def _positive_integer(text: str, field: str) -> int:
@@ -168,7 +246,7 @@ class KnobEdit(QWidget):
         self.range_box = QWidget()
         range_row = QHBoxLayout(self.range_box)
         range_row.setContentsMargins(0, 0, 0, 0)
-        for label, edit in (("min", self.lo), ("max", self.hi), ("step", self.step)):
+        for label, edit in (("Min", self.lo), ("Max", self.hi), ("Step", self.step)):
             range_row.addWidget(QLabel(label))
             range_row.addWidget(edit)
         range_row.addStretch(1)
@@ -184,7 +262,7 @@ class KnobEdit(QWidget):
         free_column.addLayout(first_line)
         free_column.addWidget(self.range_box)
 
-        name = QLabel(knob)
+        name = QLabel(KNOB_LABELS.get(knob, knob))
         name.setMinimumWidth(108)
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
@@ -386,14 +464,14 @@ class OptimizeTab(QWidget):
         self.weighted_box = QWidget()
         weights = QVBoxLayout(self.weighted_box)
         weights.setContentsMargins(0, 0, 0, 0)
-        for label, spin in (("delay", self.weight_delay),
-                            ("energy", self.weight_energy),
-                            ("area", self.weight_area)):
+        for label, spin in (("Delay", self.weight_delay),
+                            ("Energy", self.weight_energy),
+                            ("Area", self.weight_area)):
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             row.addWidget(spin, 1)
             weights.addLayout(row)
-        note = QLabel("Each term is divided by the locked base design's value.")
+        note = QLabel("Each term is divided by the fixed reference design's value.")
         note.setWordWrap(True)
         weights.addWidget(note)
         self.weighted_box.setVisible(False)
@@ -410,7 +488,7 @@ class OptimizeTab(QWidget):
         self.cap_area = self._entry(0.0)
         constraint_box = QGroupBox("Constraints (optional caps; 0 = none)")
         constraints = QVBoxLayout(constraint_box)
-        for label, spin in (("energy (pJ)", self.cap_energy), ("area (um2)", self.cap_area)):
+        for label, spin in (("Energy (pJ)", self.cap_energy), ("Area (um2)", self.cap_area)):
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             row.addWidget(spin, 1)
@@ -418,7 +496,7 @@ class OptimizeTab(QWidget):
 
         # -- knobs -----------------------------------------------------------------
         self.knobs: dict[str, KnobEdit] = {}
-        knob_box = QGroupBox("Knobs (Locked = one value; Search = a grid)")
+        knob_box = QGroupBox("Knobs (Locked = one value; Search = free to optimize)")
         knob_layout = QVBoxLayout(knob_box)
         for name in KNOBS:
             row = KnobEdit(name, self._default_spec)
@@ -439,9 +517,9 @@ class OptimizeTab(QWidget):
         self.over_combo.addItems(("none", "one_above", *tech.stack.names()))
         fixed_box = QGroupBox("Fixed geometry (set once, never searched)")
         fixed_layout = QVBoxLayout(fixed_box)
-        for label, widget in (("length (um)", self.length_edit),
-                              ("ground plane", self.plane_combo),
-                              ("over layer", self.over_combo)):
+        for label, widget in (("Length (um)", self.length_edit),
+                              ("Ground plane", self.plane_combo),
+                              ("Over layer", self.over_combo)):
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             row.addWidget(widget, 1)
@@ -454,42 +532,29 @@ class OptimizeTab(QWidget):
 
         # -- search ----------------------------------------------------------------
         self.name_edit = QLineEdit("optimize")
+        self.name_edit.setToolTip(
+            "Names this problem when it is saved, and its run directory.")
         self.budget = self._entry(400)
         self.jobs = self._entry("")
         self.jobs.setPlaceholderText(f"Auto ({max(1, getattr(tech, 'workers', 1) // 2)})")
         self.tol = self._entry(0.1)
         self.restarts = self._entry(1)
-        self.tuning_button = QToolButton()
-        self.tuning_button.setText("Search tuning")
-        self.tuning_button.setCheckable(True)
-        self.tuning_button.setArrowType(Qt.ArrowType.RightArrow)
-        self.tuning_button.setToolButtonStyle(
-            Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.tuning_button.toggled.connect(self._on_tuning_toggled)
-        self.search_box = QWidget()
-        tuning_layout = QVBoxLayout(self.search_box)
-        tuning_layout.setContentsMargins(0, 0, 0, 0)
-        for label, widget in (("candidates in flight", self.jobs),
-                              ("improvement (%)", self.tol), ("restarts", self.restarts)):
-            row = QHBoxLayout()
-            row.addWidget(QLabel(label))
-            row.addWidget(widget, 1)
-            tuning_layout.addLayout(row)
-        self.search_box.setVisible(False)
         search_box = QGroupBox("Search")
         search_layout = QVBoxLayout(search_box)
-        for label, widget in (("name", self.name_edit), ("budget (new probes)", self.budget)):
+        for label, widget in (("Name", self.name_edit),
+                              ("Max new sims (cache hits are free)", self.budget),
+                              ("Candidates in flight", self.jobs),
+                              ("Improvement (%)", self.tol),
+                              ("Restarts", self.restarts)):
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
             row.addWidget(widget, 1)
             search_layout.addLayout(row)
-        search_layout.addWidget(self.tuning_button)
-        search_layout.addWidget(self.search_box)
 
         # -- buttons and status ----------------------------------------------------
         self.run_button = QPushButton("Run")
         self.cancel_button = QPushButton("Cancel")
-        self.copy_button = QPushButton("Use Solve route")
+        self.copy_button = QPushButton("Import Solve tab parameters")
         self.apply_button = QPushButton("Apply best")
         self.apply_selected_button = QPushButton("Apply selected")
         self.save_button = QPushButton("Save...")
@@ -551,8 +616,13 @@ class OptimizeTab(QWidget):
         self.filter_combo = QComboBox()
         self.filter_combo.addItems(FILTERS)
         self.filter_combo.currentTextChanged.connect(self._refresh)
-        self.results = QTableWidget(0, len(RESULT_COLUMNS))
-        self.results.setHorizontalHeaderLabels(RESULT_COLUMNS)
+        self.x_combo = QComboBox()
+        self.y_combo = QComboBox()
+        self.color_combo = QComboBox()
+        for combo in (self.x_combo, self.y_combo, self.color_combo):
+            combo.currentTextChanged.connect(self._on_plot_choice)
+        self.results = QTableWidget(0, len(MEASUREMENT_COLUMNS))
+        self.results.setHorizontalHeaderLabels(MEASUREMENT_COLUMNS)
         self.results.verticalHeader().setVisible(False)
         self.results.setSortingEnabled(True)
         self.results.horizontalHeader().setSectionResizeMode(
@@ -588,6 +658,13 @@ class OptimizeTab(QWidget):
         right_layout.addWidget(self.summary_label)
         right_layout.addLayout(result_actions)
         right_layout.addWidget(self.results, 3)
+        plot_actions = QHBoxLayout()
+        for label, combo in (("X:", self.x_combo), ("Y:", self.y_combo),
+                             ("Color by:", self.color_combo)):
+            plot_actions.addWidget(QLabel(label))
+            plot_actions.addWidget(combo)
+        plot_actions.addStretch(1)
+        right_layout.addLayout(plot_actions)
         right_layout.addWidget(self.canvas, 2)
 
         column = QHBoxLayout(self)
@@ -598,6 +675,7 @@ class OptimizeTab(QWidget):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(REFRESH_MS)
         self._refresh_timer.timeout.connect(self._refresh)
+        self._sync_plot_choices()
         self._refresh()
 
     # -- construction helpers -------------------------------------------------------
@@ -629,11 +707,6 @@ class OptimizeTab(QWidget):
 
     def _on_objective_changed(self, text: str) -> None:
         self.weighted_box.setVisible(text == "Weighted objective")
-
-    def _on_tuning_toggled(self, shown: bool) -> None:
-        self.search_box.setVisible(shown)
-        self.tuning_button.setArrowType(
-            Qt.ArrowType.DownArrow if shown else Qt.ArrowType.RightArrow)
 
     def _on_sort_indicator(self, section: int, order: Qt.SortOrder) -> None:
         if self._filling:
@@ -710,7 +783,7 @@ class OptimizeTab(QWidget):
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
                  f"cap x{format_value(fixed['cap_multiplier'])}",
                  f"end load {'on' if fixed['end_load'] else 'off'}"]
-        self.base_label.setText(f"Base geometry from {self._base_source}: " + ", ".join(parts))
+        self.base_label.setText(f"Fixed geometry from {self._base_source}: " + ", ".join(parts))
 
     # -- state ---------------------------------------------------------------------
 
@@ -880,6 +953,7 @@ class OptimizeTab(QWidget):
         self.result = None
         self._refs = {}
         self._problem = problem
+        self._sync_plot_choices()
         self.results.setRowCount(0)
         self._draw([])
         self.apply_button.setEnabled(False)
@@ -957,6 +1031,10 @@ class OptimizeTab(QWidget):
                 self._show_summary()
         self.run_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
+        # Flush the last redraw now: draw_idle can sit behind a busy event loop,
+        # leaving an empty-looking plot until the next mouse move repaints it.
+        if self.figure.axes:
+            self.canvas.draw()
 
     def _show_summary(self) -> None:
         result = self.result
@@ -979,19 +1057,12 @@ class OptimizeTab(QWidget):
             self.summary_label.setText("no feasible design in the searched space")
             return
 
-        def with_delta(value, metric: str) -> str:
-            shown = _shown(value, metric)
-            reference = self._refs.get(metric)
-            if value is not None and reference:
-                shown += f" ({100.0 * (value / reference - 1.0):+.0f}% vs base)"
-            return shown
-
         text = (f"best: {best.route.layer} {best.route.family}_{best.route.drive} "
                 f"w={best.route.width_factor:g} s={best.route.spacing_factor:g} "
-                f"N={best.n_stages} · delay {with_delta(best.delay_worst_s, 'delay')} · "
-                f"energy {with_delta(best.energy_cycle_j, 'energy')} · "
-                f"area {with_delta(best.area_um2, 'area')} · "
-                f"objective {score_text(best.score)}")
+                f"Stages {best.n_stages} · Delay {_shown(best.delay_worst_s, 'delay')} · "
+                f"Energy {_shown(best.energy_cycle_j, 'energy')} · "
+                f"Area {_shown(best.area_um2, 'area')} · "
+                f"Objective {score_text(best.score)}")
         if limits_vary(result.rows):
             text += f" · limit {best.max_tran_ns:g} ns"
         rejected = [v for v in self.views if not v.feasible]
@@ -1023,6 +1094,7 @@ class OptimizeTab(QWidget):
 
     def _fill_table(self, views: list[ScoredCandidate]) -> None:
         shown = self._filtered(views)
+        specs = _column_specs(self._problem)
 
         def key(view: ScoredCandidate):
             score = view.score
@@ -1032,7 +1104,14 @@ class OptimizeTab(QWidget):
         order = sorted(shown, key=key)
         selected = self.selected_candidate()
         identity = None if selected is None else selected.identity
-        column = self.results.currentColumn()
+        current_column = self.results.currentColumn()
+        headers = [spec.header for spec in specs]
+        if [self.results.horizontalHeaderItem(c).text()
+                for c in range(self.results.columnCount())] != headers:
+            self.results.setColumnCount(len(headers))
+            self.results.setHorizontalHeaderLabels(headers)
+            if self._sort_section >= len(headers):
+                self._sort_section, self._user_sorted = 0, False
         self._filling = True
         try:
             self.results.setSortingEnabled(False)
@@ -1040,27 +1119,13 @@ class OptimizeTab(QWidget):
             bold = QFont()
             bold.setBold(True)
             for r, view in enumerate(order):
-                row = view.row
                 reason = "" if view.feasible else (
                     "; ".join(view.rejections) or view.reason or view.status)
-                cells = (
-                    (row.route.layer, None),
-                    (str(row.route.drive), row.route.drive),
-                    (f"{row.route.width_factor:g}", row.route.width_factor),
-                    (f"{row.route.spacing_factor:g}", row.route.spacing_factor),
-                    (row.route.family, None),
-                    ("" if row.n_stages is None else str(row.n_stages), row.n_stages),
-                    (display_text("delay", row.delay_worst_s, ".1f"), row.delay_worst_s),
-                    (display_text("energy", row.energy_cycle_j, ".3g"),
-                     row.energy_cycle_j),
-                    (f"{row.area_um2:.4g}" if row.area_um2 is not None else "",
-                     row.area_um2),
-                    ("" if view.score is None else score_text(view.score), view.score),
-                    (reason, None),
-                )
-                for c, (text, sort_value) in enumerate(cells):
-                    item = _ResultItem(text, sort_value)
+                for c, column in enumerate(specs):
+                    item = _ResultItem(column.text(view),
+                                       column.sort(view) if column.sort else None)
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                    item.setToolTip(reason)
                     if view.pareto:
                         item.setFont(bold)
                     # Every cell remembers its candidate, so sorting cannot pair a
@@ -1068,11 +1133,11 @@ class OptimizeTab(QWidget):
                     item.setData(Qt.ItemDataRole.UserRole, view)
                     self.results.setItem(r, c, item)
             self.results.setSortingEnabled(True)
-            if self._user_sorted:
+            if self._user_sorted and self._sort_section < len(headers):
                 self.results.sortItems(self._sort_section, self._sort_order)
         finally:
             self._filling = False
-        self._restore_selection(identity, column)
+        self._restore_selection(identity, current_column)
         self._update_selection_mark()
 
     def _restore_selection(self, identity, column: int) -> None:
@@ -1097,6 +1162,47 @@ class OptimizeTab(QWidget):
             return None
         item = self.results.item(row, 0)
         return None if item is None else item.data(Qt.ItemDataRole.UserRole)
+
+    def _sync_plot_choices(self) -> None:
+        """Offer every table column; the numeric ones can be an axis, and any
+        column can colour the points (a float gets a heat scale)."""
+        specs = _column_specs(self._problem)
+        numeric = [c for c in specs if c.plot is not None]
+        everything = specs
+        for combo, columns, default in (
+                (self.x_combo, numeric, "Delay (ps)"),
+                (self.y_combo, numeric, "Energy (pJ)"),
+                (self.color_combo, everything, "Stages")):
+            current = combo.currentData()
+            combo.blockSignals(True)
+            combo.clear()
+            for column in columns or specs:
+                combo.addItem(column.menu, column.header)
+            headers = [column.header for column in (columns or specs)]
+            if current in headers:
+                combo.setCurrentIndex(headers.index(current))
+            elif default in headers:
+                combo.setCurrentIndex(headers.index(default))
+            combo.blockSignals(False)
+
+    def _on_plot_choice(self, _text: str = "") -> None:
+        self._update_selection_mark()
+        self._draw(self.views)
+        # A combo change is a complete redraw, not a queued one: draw_idle can
+        # wait for the next mouse event and make the choice look ignored.
+        if self.figure.axes:
+            self.canvas.draw()
+
+    def _plot_columns(self) -> tuple[_Column, _Column, _Column]:
+        specs = {c.header: c for c in _column_specs(self._problem)}
+        fallback = list(specs.values())
+
+        def pick(combo, default):
+            return specs.get(combo.currentData()) or next(
+                (c for c in fallback if c.header == default), fallback[-1])
+
+        return (pick(self.x_combo, "Delay (ps)"), pick(self.y_combo, "Energy (pJ)"),
+                pick(self.color_combo, "Stages"))
 
     def _on_selection_changed(self) -> None:
         if self._filling:
@@ -1124,11 +1230,13 @@ class OptimizeTab(QWidget):
             return
         style = qt_style(self.palette())
         ax = self.figure.axes[0]
+        xcol, ycol, _ = self._plot_columns()
+        x, y = xcol.plot(view), ycol.plot(view)
+        if x is None or y is None:
+            return
         self.selection_mark = ax.scatter(
-            [display("delay", view.delay_worst_s)[0]],
-            [display("energy", view.energy_cycle_j)[0]],
-            s=150, facecolors="none", edgecolors=style.accent, linewidths=2.0,
-            zorder=6)
+            [x], [y], s=150, facecolors="none", edgecolors=style.accent,
+            linewidths=2.0, zorder=6)
         self.canvas.draw_idle()
 
     def _draw(self, views: list[ScoredCandidate]) -> None:
@@ -1142,49 +1250,65 @@ class OptimizeTab(QWidget):
         ax = self.figure.add_subplot()
         style = qt_style(self.palette())
         apply_style(self.figure, ax, style)
-        points = [v for v in views if v.feasible and v.plottable()]
+        xcol, ycol, colour = self._plot_columns()
+        points = [v for v in views if v.feasible and v.plottable()
+                  and xcol.plot(v) is not None and ycol.plot(v) is not None]
         if points:
-            # Colour by the stage count the solver chose. A restorer is not a route
-            # stage, so n_stages is the whole story even when polarity_fix adds one.
-            counts = sorted({v.n_stages for v in points if v.n_stages})
-            colours = stage_colours(counts, style.series)
-            largest = max(v.area_um2 or 0.0 for v in points)
-            for n in counts:
-                group = [v for v in points if v.n_stages == n]
-                front = [v for v in group if v.pareto]
-                self._bind(ax.scatter([display("delay", v.delay_worst_s)[0] for v in group],
-                                      [display("energy", v.energy_cycle_j)[0] for v in group],
-                                      s=[dot_area_pt2(v.area_um2 or 0.0, largest) for v in group],
-                                      c=colours[n], edgecolors="none", alpha=0.9,
-                                      label=f"N = {n}", zorder=2), group)
-                if front:  # Pareto designs keep their colour, ringed in the theme's ink
+            xs = [xcol.plot(v) for v in points]
+            ys = [ycol.plot(v) for v in points]
+            sizes = _dot_sizes(points)
+            front = [v for v in points if v.pareto]
+            if colour.plot is not None and colour.heat:
+                values = [colour.plot(v) for v in points]
+                low, high = min(values), max(values)
+                if low == high:
+                    low, high = low - 1.0, high + 1.0
+                norm = Normalize(low, high)
+                scatter = ax.scatter(xs, ys, s=sizes, c=values,
+                                     cmap=colormaps["viridis"], norm=norm,
+                                     edgecolors="none", alpha=0.9, zorder=2)
+                self._bind(scatter, points)
+                bar = self.figure.colorbar(scatter, ax=ax, pad=0.02, fraction=0.05)
+                bar.set_label(colour.header, color=style.ink, fontsize=9)
+                bar.ax.tick_params(labelsize=8, colors=style.ink)
+                bar.outline.set_edgecolor(style.ink)
+            else:
+                categories = sorted({colour.text(v) for v in points})
+                colours = stage_colours(categories, style.series)
+                for value in categories:
+                    group = [v for v in points if colour.text(v) == value]
                     self._bind(ax.scatter(
-                        [display("delay", v.delay_worst_s)[0] for v in front],
-                        [display("energy", v.energy_cycle_j)[0] for v in front],
-                        s=[dot_area_pt2(v.area_um2 or 0.0, largest) + RING_EXTRA_PT2
-                           for v in front],
-                        facecolors="none", edgecolors=style.ink,
-                        linewidths=0.9, zorder=3), front)
-            # A fixed handle size: the dots themselves vary with the area metric.
-            handles = [Line2D([], [], linestyle="none", marker="o",
-                              markersize=LEGEND_DOT_PT, markerfacecolor=colours[n],
-                              markeredgecolor="none", label=f"N = {n}")
-                       for n in counts]
-            # A fixed corner: "best" moved the legend into the plot as points arrived.
-            ax.legend(handles=handles, loc="upper right", frameon=False, fontsize=8,
-                      title="stages", title_fontsize=8, labelcolor=style.ink)
+                        [xcol.plot(v) for v in group], [ycol.plot(v) for v in group],
+                        s=_dot_sizes(group), c=colours[value], edgecolors="none",
+                        alpha=0.9, label=value, zorder=2), group)
+                handles = [Line2D([], [], linestyle="none", marker="o",
+                                  markersize=LEGEND_DOT_PT,
+                                  markerfacecolor=colours[value], markeredgecolor="none",
+                                  label=value) for value in categories]
+                # Outside the axes on the right: the plot stays for the data, and
+                # the title is inked like the labels (titles ignore labelcolor).
+                legend = ax.legend(handles=handles, loc="upper left",
+                                   bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0,
+                                   frameon=False, fontsize=8, title=colour.header,
+                                   title_fontsize=8, labelcolor=style.ink)
+                legend.get_title().set_color(style.ink)
+            if front:  # Pareto designs keep their colour, ringed in the theme's ink
+                self._bind(ax.scatter(
+                    [xcol.plot(v) for v in front], [ycol.plot(v) for v in front],
+                    s=[_dot_size(v) + RING_EXTRA_PT2 for v in front],
+                    facecolors="none", edgecolors=style.ink, linewidths=0.9,
+                    zorder=3), front)
         else:
             ax.text(0.5, 0.5, "no feasible candidate yet", ha="center", va="center",
                     transform=ax.transAxes, color=style.muted)
-        ax.set_xlabel(f"delay ({display('delay', None)[1]})", fontsize=9, color=style.ink)
-        ax.set_ylabel(f"energy per cycle ({display('energy', None)[1]})", fontsize=9,
-                      color=style.ink)
+        ax.set_xlabel(xcol.header, fontsize=9, color=style.ink)
+        ax.set_ylabel(ycol.header, fontsize=9, color=style.ink)
         ax.tick_params(labelsize=8)
         best = (find_view(views, self.result.best)
                 if self.result is not None and self.result.best is not None else None)
-        if best is not None and best.plottable():
-            self._bind(ax.scatter([display("delay", best.delay_worst_s)[0]],
-                                  [display("energy", best.energy_cycle_j)[0]],
+        if (best is not None and best.plottable() and xcol.plot(best) is not None
+                and ycol.plot(best) is not None):
+            self._bind(ax.scatter([xcol.plot(best)], [ycol.plot(best)],
                                   s=170, facecolors="none", edgecolors=style.accent,
                                   linewidths=1.8, zorder=4, label="best"), [best])
         # Zero-based axes: a margin below the data hides how much of each metric a
@@ -1196,7 +1320,6 @@ class OptimizeTab(QWidget):
         # A wheel zoom survives a wave's redraw; Fit drops it.
         self._show_view(ax)
         self._attach_hover()
-        self.canvas.draw_idle()
 
     def _bind(self, artist, views: list[ScoredCandidate]) -> None:
         """Remember which candidates one artist drew, in its own point order."""
@@ -1244,7 +1367,8 @@ class OptimizeTab(QWidget):
                 return
             x, y, (x0, x1), (y0, y1) = self._pan
             self._set_zoom((x0 - (event.xdata - x), x1 - (event.xdata - x)),
-                           (y0 - (event.ydata - y), y1 - (event.ydata - y)))
+                           (y0 - (event.ydata - y), y1 - (event.ydata - y)),
+                           clamp=False)
         elif self._zoom_box is not None and event.x is not None and event.y is not None:
             from_axes = ax.transAxes.inverted()
             start = from_axes.transform(self._zoom_box)
@@ -1286,10 +1410,14 @@ class OptimizeTab(QWidget):
         if event.key in ("f", "F"):
             self.fit_view()
 
-    def _set_zoom(self, xs, ys) -> None:
-        """Remember and show a view, never starting below the fitted floor."""
-        (floor_x, _), (floor_y, _) = self._fit_limits or ((0.0, 0.0), (0.0, 0.0))
-        self._zoom = (_clamped(xs, floor_x), _clamped(ys, floor_y))
+    def _set_zoom(self, xs, ys, *, clamp: bool = True) -> None:
+        """Remember and show a view. A wheel zoom or box keeps the fitted floor;
+        a pan follows the pointer wherever it goes, as a pan should."""
+        if not clamp:
+            self._zoom = (tuple(sorted(xs)), tuple(sorted(ys)))
+        else:
+            (floor_x, _), (floor_y, _) = self._fit_limits or ((0.0, 0.0), (0.0, 0.0))
+            self._zoom = (_clamped(xs, floor_x), _clamped(ys, floor_y))
         if self.figure.axes:
             self._show_view(self.figure.axes[0])
         self.canvas.draw_idle()
@@ -1450,20 +1578,20 @@ def _hover_text(view: ScoredCandidate, problem, is_best: bool) -> str:
     r = view.route
     lines = [
         f"{r.layer} \u00b7 {r.family}_{r.drive}" + ("   \u2605 best" if is_best else ""),
-        f"delay {_shown(view.delay_worst_s, 'delay')}",
-        f"energy {_shown(view.energy_cycle_j, 'energy')}",
-        f"area {_shown(view.area_um2, 'area')}",
-        f"N = {view.n_stages}"
+        f"Delay {_shown(view.delay_worst_s, 'delay')}",
+        f"Energy {_shown(view.energy_cycle_j, 'energy')}",
+        f"Area {_shown(view.area_um2, 'area')}",
+        f"Stages {view.n_stages}"
         + ("" if view.polarity_fix is None else f"  ({view.polarity_fix})"),
-        f"limit {view.max_tran_ns:g} ns{mark('max_tran_ns')}",
-        f"width {r.width_factor:g} x min{mark('width_factor')}",
-        f"spacing {r.spacing_factor:g} x min{mark('spacing_factor')}",
-        f"plane {r.ground_plane} / over {r.over_layer}",
-        f"vth {r.vth}, end load {r.end_load}",
-        f"cap mult {r.cap_multiplier:g}, via cuts {r.via_cuts}",
-        f"supply {r.supply_pin_ohms:g} ohm",
-        f"length {r.length_um:g} um",
-        f"objective {score_text(view.score)}",
+        f"Limit {view.max_tran_ns:g} ns{mark('max_tran_ns')}",
+        f"Width {r.width_factor:g} x min{mark('width_factor')}",
+        f"Spacing {r.spacing_factor:g} x min{mark('spacing_factor')}",
+        f"Plane {r.ground_plane} / over {r.over_layer}",
+        f"Vth {r.vth}, end load {r.end_load}",
+        f"Cap mult {r.cap_multiplier:g}, via cuts {r.via_cuts}",
+        f"Supply {r.supply_pin_ohms:g} ohm",
+        f"Length {r.length_um:g} um",
+        f"Objective {score_text(view.score)}",
     ]
     if view.rejections:
         lines.append("rejected: " + "; ".join(view.rejections))
@@ -1483,6 +1611,15 @@ def stage_colours(counts: list[int], series=PALETTE_LIGHT) -> dict[int, str]:
             colour = "#" + "".join(f"{c:02x}" for c in rgb)
         out[n] = colour
     return out
+
+
+def _dot_sizes(points: list[ScoredCandidate]) -> list[float]:
+    largest = max((v.area_um2 or 0.0) for v in points)
+    return [_dot_size(v, largest) for v in points]
+
+
+def _dot_size(view: ScoredCandidate, largest: float | None = None) -> float:
+    return dot_area_pt2(view.area_um2 or 0.0, largest or (view.area_um2 or 0.0))
 
 
 def dot_area_pt2(area_um2: float, largest_um2: float) -> float:

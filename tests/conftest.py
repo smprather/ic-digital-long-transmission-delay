@@ -29,7 +29,12 @@ def _held_windows():
     from helpers import HELD
 
     yield
-    HELD.clear()
+    if HELD:
+        HELD.clear()
+        # Collect the closed windows here, not at an arbitrary later test: a cyclic
+        # QWidget collected while another test is drawing can crash Qt.
+        import gc
+        gc.collect()
 
 
 @dataclass(frozen=True)

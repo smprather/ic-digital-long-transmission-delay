@@ -181,14 +181,14 @@ class RouteDiagramData:
                 parts[i] = DiagramSpan("route", part.layer, part.length_um, labelled=True)
                 break
 
-        subtitle = f"{n} stages \u00b7 {n - 1} repeaters"
+        subtitle = f"{n} stages"
         word = _POLARITY_WORDS.get(result.polarity_fix)
         if word is not None:
             subtitle = f"{subtitle} \u00b7 {word}"
         above = ("no layer above" if route.over_layer == "none"
                  else f"{route.over_layer} above")
         facts = (
-            f"{route.layer} \u00b7 {_um(span)} per span",
+            f"{route.layer} \u00b7 {_um(span)} / span",
             f"{width:.2f} \u00b5m width \u00b7 {spacing:.2f} \u00b5m spacing",
             " \u00b7 ".join([f"{route.ground_plane} below", above,
                              "1 via cut" if cuts == 1 else f"{cuts} via cuts"]),

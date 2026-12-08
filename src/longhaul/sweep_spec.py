@@ -30,6 +30,7 @@ class Axis:
     start: float | None = None
     stop: float | None = None
     count: int | None = None
+    step: float | None = None
 
 
 @dataclass(frozen=True)
@@ -118,7 +119,7 @@ def _number(value: Any, key: str) -> float:
 
 
 def _parse_axis(raw: Any, key: str, *, default_count: bool) -> Axis:
-    raw = _table(raw, key, ("param", "values", "from", "to", "count"))
+    raw = _table(raw, key, ("param", "values", "from", "to", "count", "step"))
     param = raw.get("param")
     if param not in PARAMS:
         raise PlanError(f"{key}.param: {param!r} is not one of {', '.join(PARAMS)}")
@@ -132,6 +133,10 @@ def _parse_axis(raw: Any, key: str, *, default_count: bool) -> Axis:
             raise PlanError(f"{key}: a range needs both from and to")
     if "count" in raw and not has_range:
         raise PlanError(f"{key}.count: count needs a from/to range")
+    if "step" in raw and not has_range:
+        raise PlanError(f"{key}.step: step needs a from/to range")
+    if "step" in raw and "count" in raw:
+        raise PlanError(f"{key}: give either count or step, not both")
     if "values" in raw:
         vals = raw["values"]
         if not isinstance(vals, list) or not vals:
@@ -143,15 +148,18 @@ def _parse_axis(raw: Any, key: str, *, default_count: bool) -> Axis:
     start = _number(raw["from"], f"{key}.from")
     stop = _number(raw["to"], f"{key}.to")
     count = None
+    step = None
     if "count" in raw:
-        if not default_count:
-            raise PlanError(f"{key}.count: the x axis takes no count")
         count = raw["count"]
         if isinstance(count, bool) or not isinstance(count, int) or count < 2:
             raise PlanError(f"{key}.count: must be an integer of at least 2")
+    elif "step" in raw:
+        step = _number(raw["step"], f"{key}.step")
+        if not step > 0:
+            raise PlanError(f"{key}.step: must be above 0")
     elif default_count:
         count = DEFAULT_COUNT
-    return Axis(param, start=start, stop=stop, count=count)
+    return Axis(param, start=start, stop=stop, count=count, step=step)
 
 
 def _parse_provenance(raw: Any) -> Provenance:
@@ -277,6 +285,8 @@ def _axis(a: Axis) -> str:
         parts.append(f"to = {_scalar(a.stop)}")
     if a.count is not None:
         parts.append(f"count = {_scalar(a.count)}")
+    if a.step is not None:
+        parts.append(f"step = {_scalar(a.step)}")
     return "{ " + ", ".join(parts) + " }"
 
 

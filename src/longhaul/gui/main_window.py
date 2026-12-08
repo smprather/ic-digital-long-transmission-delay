@@ -33,7 +33,6 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
     QGridLayout,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -98,9 +97,10 @@ _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
 # How long a close waits for cancelled workers to unwind before it gives up on them.
 SHUTDOWN_TIMEOUT_S = 30.0
 # The five numbers the Solve pane leads with; every other registry entry is Details.
-SUMMARY_METRICS = (("Delay", "delay_worst_s"), ("Worst transition", "worst_tran_s"),
-                   ("Repeaters", "repeaters"), ("Energy per cycle", "energy_cycle_j"),
-                   ("Area", "area_um2"))
+SUMMARY_METRICS = (("Delay", "delay_worst_s"),
+                   ("Delay / length", "delay_per_um_s"), ("Stages", "n_stages"),
+                   ("Energy / cycle", "energy_cycle_j"), ("Area", "area_um2"))
+SUMMARY_NAMES = frozenset(name for _label, name in SUMMARY_METRICS)
 # Narrower than this the input rows cannot show a slider track wide enough to label
 # every choice, so the splitter never squeezes the input pane below it.
 INPUTS_MIN_WIDTH = 430
@@ -111,7 +111,9 @@ WAVE_NOTE_BAND = 0.20  # the room below the traces that missing-data notes are w
 # Levels this close are one threshold: at a 50% swing target the midpoint, both input
 # thresholds and both delay targets are numerically the same line.
 LEVEL_TOLERANCE = 1e-9
-THRESHOLD_ROLES = ("midpoint", "A input", "B delay target")
+THRESHOLD_ROLES = ("midpoint", "A input", "B delay target",
+                   "rise slew low", "rise slew high",
+                   "fall slew low", "fall slew high")
 
 
 @dataclass(frozen=True)
@@ -288,14 +290,12 @@ class MainWindow(QMainWindow):
         self.tech = tech
         self._solve_fn = solve_fn
         self._debounce_ms = debounce_ms
-        # The submitted input snapshot, the result accepted for the revision the
-        # inputs still hold, and the result kept visible as previous.
+        # The submitted input snapshot and the result accepted for the revision
+        # the inputs still hold. Nothing is shown while a new solve runs.
         self._revision = 0
         self._submitted: SolveRequest | None = None
         self._accepted: SolveResult | None = None
         self._accepted_request: SolveRequest | None = None
-        self._previous: SolveResult | None = None
-        self._previous_request: SolveRequest | None = None
         self._state = "idle"
         self._notice: str | None = None  # why no snapshot could be submitted
         self._progress: str | None = None
@@ -352,6 +352,7 @@ class MainWindow(QMainWindow):
         self.family_buttons: dict[str, QRadioButton] = {}
         self._family_group = QButtonGroup(self)
         cell_row = QHBoxLayout()
+        cell_row.addWidget(QLabel("Vth"))
         cell_row.addWidget(self.vth_combo)
         for family in sorted({f for v in catalog.vths() for f in catalog.families(v)}):
             button = QRadioButton(family)
@@ -371,32 +372,19 @@ class MainWindow(QMainWindow):
         self.tran_slider = FloatSlider("Max tran", "ns", Range(default, low, high, step),
                                        grid, primary.take())
 
-        # Everything else sits under Advanced, collapsed until it is needed.
-        self.advanced_group = QGroupBox("Advanced")
-        self.advanced_group.setCheckable(True)
-        self.advanced_group.setChecked(False)
-        advanced_body = QWidget()
-        advanced_body.hide()
-        self.advanced_group.toggled.connect(advanced_body.setVisible)
-        QVBoxLayout(self.advanced_group).addWidget(advanced_body)
-        adv_grid = QGridLayout(advanced_body)
-        adv_grid.setContentsMargins(0, 0, 0, 0)
-        adv_grid.setColumnStretch(COL_TRACK, 1)
-        adv_grid.setVerticalSpacing(6)
-        advanced = _Rows(adv_grid)
-
-        self._section(advanced, "Geometry")
+        # Every input is visible; there is no collapsed "Advanced" drawer.
+        self._section(primary, "Geometry")
         self.plane_combo = QComboBox()
         self.over_combo = QComboBox()
         planes = QHBoxLayout()
         planes.addWidget(self.plane_combo)
         planes.addWidget(QLabel("Over"))
         planes.addWidget(self.over_combo)
-        self._labelled_row(advanced, "Plane", planes)
+        self._labelled_row(primary, "Plane", planes)
         self.width_slider = FloatSlider("Width", "x min", cfg.width_factor,
-                                        adv_grid, advanced.take())
+                                        grid, primary.take())
         self.spacing_slider = FloatSlider("Spacing", "x min", cfg.spacing_factor,
-                                          adv_grid, advanced.take())
+                                          grid, primary.take())
         self.cut_buttons: dict[int, QRadioButton] = {}
         self._cut_group = QButtonGroup(self)
         cuts_row = QHBoxLayout()
@@ -406,24 +394,23 @@ class MainWindow(QMainWindow):
             self._cut_group.addButton(button)
             cuts_row.addWidget(button)
         self.cut_buttons[start.via_cuts].setChecked(True)
-        self._labelled_row(advanced, "Via cuts", cuts_row)
+        self._labelled_row(primary, "Via cuts", cuts_row)
 
-        self._section(advanced, "Coupling")
+        self._section(primary, "Coupling")
         self.cap_slider = FloatSlider("Cap mult", "", cfg.cap_multiplier,
-                                      adv_grid, advanced.take())
+                                      grid, primary.take())
 
-        self._section(advanced, "Load")
+        self._section(primary, "Load")
         self.end_load_check = QCheckBox(
             f"End load ({cfg.end_load_family}_{cfg.end_load_drive})")
         self.end_load_check.setChecked(start.end_load)
         end_load = QHBoxLayout()
         end_load.addWidget(self.end_load_check)
-        self._labelled_row(advanced, "", end_load)
+        self._labelled_row(primary, "", end_load)
 
-        self._section(advanced, "Supply")
+        self._section(primary, "Supply")
         self.supply_slider = FloatSlider("Supply R", "ohm", cfg.supply_pin_ohms,
-                                         adv_grid, advanced.take())
-        grid.addWidget(self.advanced_group, primary.take(), 0, 1, GRID_COLUMNS)
+                                         grid, primary.take())
         grid.setRowStretch(primary.take(), 1)
 
         control_scroll = QScrollArea()
@@ -485,8 +472,6 @@ class MainWindow(QMainWindow):
         self.copy_text_button.clicked.connect(self._copy_text)
         self.copy_json_button = QPushButton("Copy JSON")
         self.copy_json_button.clicked.connect(self._copy_json)
-        self.copy_previous_button = QPushButton("Copy previous result")
-        self.copy_previous_button.clicked.connect(self._copy_previous)
 
         panel = QWidget()
         self.panel = panel
@@ -503,25 +488,13 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
-        # Shown above the greyed values when they belong to an older snapshot.
-        self.stale_label = QLabel("")
-        self.stale_label.setWordWrap(True)
-        self.stale_label.setVisible(False)
-        self.details_group = QGroupBox("Details")
-        self.details_group.setCheckable(True)
-        self.details_group.setChecked(True)
-        details_column = QVBoxLayout(self.details_group)
-        details_column.setContentsMargins(0, 0, 0, 0)
-        details_column.addWidget(scroll)
-        self.details_group.toggled.connect(scroll.setVisible)
         results = QWidget()
         results_column = QVBoxLayout(results)
         results_column.setContentsMargins(0, 0, 0, 0)
         results_column.addWidget(self.summary_label)
-        results_column.addWidget(self.stale_label)
         results_column.addWidget(self.logs_label)
         results_column.addWidget(self.summary_metrics)
-        results_column.addWidget(self.details_group, 1)
+        results_column.addWidget(scroll, 1)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(results, "Results")
@@ -549,7 +522,6 @@ class MainWindow(QMainWindow):
         bottom = QHBoxLayout()
         bottom.addWidget(self.copy_text_button)
         bottom.addWidget(self.copy_json_button)
-        bottom.addWidget(self.copy_previous_button)
         bottom.addWidget(self.status_label, 1)
         central_column.addLayout(bottom)
         self.main_tabs = QTabWidget()
@@ -565,6 +537,7 @@ class MainWindow(QMainWindow):
         self.activity_label = QLabel("")
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
+        self.cancel_button.setVisible(False)  # only while there is something to cancel
         self.cancel_button.clicked.connect(self.cancel_active_job)
         root = QWidget()
         root_column = QVBoxLayout(root)
@@ -748,15 +721,6 @@ class MainWindow(QMainWindow):
         return self._accepted_request
 
     @property
-    def previous_result(self) -> SolveResult | None:
-        """The result of an older snapshot, kept visible and labelled as previous."""
-        return self._previous
-
-    @property
-    def previous_request(self) -> SolveRequest | None:
-        return self._previous_request
-
-    @property
     def error_logs(self) -> tuple[str, ...]:
         """The simulator logs of the last failure; they stay reachable after it."""
         return self._failure[1] if self._failure is not None else ()
@@ -934,20 +898,15 @@ class MainWindow(QMainWindow):
             self._render()
 
     def _mark_stale(self) -> None:
-        """The inputs changed: a new revision starts and the accepted result, if any,
-        becomes the previous one. Nothing accepted for an older revision is current."""
+        """The inputs changed: a new revision starts and the old answer is dropped,
+        because it no longer describes the controls on screen."""
         self._revision += 1
-        self._retire_result()
+        self._accepted = self._accepted_request = None
         self._state = "pending"
         self._notice = None
         self._progress = None
         self._render()
 
-    def _retire_result(self) -> None:
-        if self._accepted is not None:
-            if self._accepted.probe is not None or self._previous is None:
-                self._previous, self._previous_request = self._accepted, self._accepted_request
-            self._accepted = self._accepted_request = None
 
     def _start_solve(self) -> None:
         if self._closing:
@@ -973,7 +932,7 @@ class MainWindow(QMainWindow):
         self._pending = False
         self._progress = None
         request = SolveRequest(self._revision, route, self.max_tran_ns())
-        self._retire_result()
+        self._accepted = self._accepted_request = None
         self._submitted = request
         worker = SolveWorker(self._solve_fn, self.tech, request, job)
         job.worker = worker
@@ -1031,11 +990,7 @@ class MainWindow(QMainWindow):
             return
         request = worker.request
         if request.revision != self._revision:
-            # The inputs moved on while this ran: it may be shown, never as current.
-            if self._previous is None or result.probe is not None:
-                self._previous, self._previous_request = result, request
-            self._render()
-            return
+            return  # the inputs moved on; this answer describes nothing on screen
         self._accepted, self._accepted_request = result, request
         self._notice = None
         self._state = result.status if result.status in SOLVE_STATES else "failed"
@@ -1052,28 +1007,16 @@ class MainWindow(QMainWindow):
     # -- one render path for every state -------------------------------------------
 
     def _displayed(self) -> tuple[SolveResult | None, SolveRequest | None, bool]:
-        """The result the panel and the plots show, and whether it is the current one.
-
-        A current answer that carries no measured values shows nothing; until an
-        answer exists the previous result stays on screen, labelled as previous."""
-        if self._accepted is not None:
-            if self._accepted.probe is not None and self._accepted_request is not None:
-                return self._accepted, self._accepted_request, True
-            return None, None, False
-        if self._previous is not None and self._previous_request is not None:
-            return self._previous, self._previous_request, False
+        """The current result, if it carries measured values; nothing otherwise."""
+        if (self._accepted is not None and self._accepted.probe is not None
+                and self._accepted_request is not None):
+            return self._accepted, self._accepted_request, True
         return None, None, False
 
     def _diagram_view(self) -> tuple[SolveResult | None, str]:
-        """The result the schematic describes, and whether it is the current one.
-
-        Only a result with a selected probe has a confirmed topology, so a failed,
-        budget-stopped or cancelled solve leaves the previous schematic on screen,
-        labelled as previous, and never shows one as current."""
+        """The current result's schematic, or an empty one while none exists."""
         if self._accepted is not None and self._accepted.probe is not None:
             return self._accepted, "current"
-        if self._previous is not None and self._previous.probe is not None:
-            return self._previous, "previous"
         return None, "awaiting"
 
     def _render(self) -> None:
@@ -1085,30 +1028,25 @@ class MainWindow(QMainWindow):
             self._drawn = key
             if result is not None:
                 self._build_panel(result)
-                self._draw_waveform(result, previous=not current,
-                                    identity=_identity(request))
+                self._draw_waveform(result)
             else:
                 self._blank_results(self._empty_note())
         self._render_diagram()
-        self.result_label.setText(self._text_for(request, result, previous=not current)
+        self.result_label.setText(self._text_for(request, result)
                                   if result is not None else "")
         self.summary_label.setText(self._summary_text())
-        show_previous = self._previous is not None and self._previous_request is not None
-        if show_previous:
-            self.stale_label.setText(
-                "Previous result (stale: the inputs changed since this result) — "
-                f"{_identity(self._previous_request)}")
-        self.stale_label.setVisible(show_previous and not current)
         logs = self.error_logs
         self.logs_label.setText(f"simulator logs: {_log_links(logs)}" if logs else "")
         self.logs_label.setVisible(bool(logs))
-        self.panel.setEnabled(result is None or current)
+        # The table keeps the same text colour while a solve runs and after it
+        # finishes: the stale label, not a palette flip, says which snapshot it is.
+        self.panel.setEnabled(True)
         # Only a current result feeds the current-result copy actions.
         has_current = self._accepted is not None and self._accepted_request is not None
         self.copy_text_button.setEnabled(has_current)
         self.copy_json_button.setEnabled(has_current)
-        self.copy_previous_button.setEnabled(show_previous)
         self.activity_label.setText(self.activity_text)
+        self.cancel_button.setVisible(self.jobs.busy)
         self.cancel_button.setEnabled(self.jobs.busy)
         text, rich = self._status()
         self._set_status(text, rich)
@@ -1125,8 +1063,7 @@ class MainWindow(QMainWindow):
             self.diagram_facts.hide()
             self.diagram_note.hide()
             return
-        prefix = "Previous result · " if state == "previous" else ""
-        self.diagram_heading.setText(f"{prefix}{diagram.title} · {diagram.subtitle}")
+        self.diagram_heading.setText(f"{diagram.title} · {diagram.subtitle}")
         self.diagram_facts.setText(" · ".join(diagram.facts))
         self.diagram_note.setText(" · ".join(diagram.notes))
         self.diagram_heading.show()
@@ -1145,14 +1082,6 @@ class MainWindow(QMainWindow):
             if value is None:
                 continue
             shown = outputs.format_output(outputs.by_name(name), value)
-            if name == "worst_tran_s":
-                extras = [f"limit {result.max_tran_s * 1e9:g} ns"]
-                stage, edge = values["worst_tran_stage"], values["worst_tran_edge"]
-                if stage is not None:
-                    extras.append(f"stage {stage}")
-                if edge is not None:
-                    extras.append(str(edge))
-                shown = f"{shown} ({' \u00b7 '.join(extras)})"
             rows.append((label, shown))
         return rows
 
@@ -1210,8 +1139,7 @@ class MainWindow(QMainWindow):
                     f"worst {result.best_worst_tran_s * 1e9:.4g} ns"), False
         return "", False
 
-    def _text_for(self, request: SolveRequest | None, result: SolveResult,
-                  previous: bool) -> str:
+    def _text_for(self, request: SolveRequest | None, result: SolveResult) -> str:
         """The plain-text rendering of one result, from its own submitted snapshot."""
         lines = [f"route: {_identity(request)}", f"status: {result.status}"]
         group = None
@@ -1220,8 +1148,6 @@ class MainWindow(QMainWindow):
                 group = name
                 lines.append(f"{name}:")
             lines.append(f"  {label}: {shown}")
-        if previous:
-            lines.append("(previous result: the inputs changed since this result)")
         return "\n".join(lines)
 
     def _blank_results(self, note: str = "no result yet") -> None:
@@ -1246,7 +1172,7 @@ class MainWindow(QMainWindow):
 
     def _empty_note(self) -> str:
         """What the empty waveform says: why it holds nothing, and which snapshot any
-        previous result belongs to."""
+        current result belongs to."""
         if self._accepted is not None:
             text = "the current result has no selected probe, so no waveform"
         elif self._state == "running" and self._submitted is not None:
@@ -1261,8 +1187,6 @@ class MainWindow(QMainWindow):
             text = "the probe budget ran out: no waveform"
         else:
             text = "no result yet"
-        if self._previous is not None and self._previous_request is not None:
-            text += f"\nprevious result: {_identity(self._previous_request)}"
         return text
 
     def panel_values(self) -> dict[str, str]:
@@ -1306,7 +1230,8 @@ class MainWindow(QMainWindow):
         """The registry groups a result has values for, each with its label and value."""
         blocks: list[tuple[str, list[tuple[str, str]]]] = []
         for group in outputs.groups():
-            entries = [o for o in outputs.in_group(group) if outputs.shown(o, result)]
+            entries = [o for o in outputs.in_group(group)
+                       if o.name not in SUMMARY_NAMES and outputs.shown(o, result)]
             if not entries:
                 continue
             rows = [(output.label, outputs.format_output(output, output.derive(result)))
@@ -1396,8 +1321,7 @@ class MainWindow(QMainWindow):
             table.setRowHeight(i, row_height)
         table.setFixedHeight(table._content_height())
 
-    def _draw_waveform(self, result: SolveResult, previous: bool = False,
-                        identity: str = "") -> None:
+    def _draw_waveform(self, result: SolveResult) -> None:
         """Both decks against time in ns: node A's ramp, node B's arrival, the delay
         bracket between the two threshold crossings, and the levels they are read at.
 
@@ -1430,7 +1354,7 @@ class MainWindow(QMainWindow):
                 level_in=level_in, level_out=delay_target_level(self.tech.cfg, vdd, arrival),
                 t_in=t_in, t_out=None if t_in is None else t_in + delay * 1e9, delay_s=delay))
         apply_style(self.wave_figure, ax, style)
-        alpha = 0.4 if previous else None
+        alpha = None
         for index, trace in enumerate(traces):
             colour = style.series[index % len(style.series)]
             ax.plot(trace.times, trace.v_in, color=colour, linestyle="--", linewidth=1.0,
@@ -1454,6 +1378,9 @@ class MainWindow(QMainWindow):
                            gid="threshold", zorder=1,
                            label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
             self._mark_crossings(ax, traces, style, bool(notes))
+            delays = [d for d in (probe.delay_rise_s, probe.delay_fall_s) if d]
+            if delays:
+                ax.set_xlim(0.0, 2.0 * max(delays) * 1e9)
             ax.set_xlabel("time (ns)")
             ax.set_ylabel("voltage (V)")
             # The legend sits outside the axes, so it can never cover a trace.
@@ -1463,8 +1390,6 @@ class MainWindow(QMainWindow):
             if notes:
                 ax.text(0.01, 0.01, "\n".join(notes), transform=ax.transAxes, ha="left",
                         va="bottom", color=style.muted, fontsize="small")
-        if previous:
-            ax.set_title(f"previous result — {identity}", fontsize="small", color=style.ink)
         self.wave_figure.set_layout_engine("constrained")
         self.wave_canvas.draw_idle()
 
@@ -1532,13 +1457,21 @@ class MainWindow(QMainWindow):
     def _thresholds(self, result: SolveResult,
                     vdd: float) -> list[tuple[float, tuple[str, ...]]]:
         """The levels the plot marks, merged numerically: at a 50% swing target the
-        midpoint, both input thresholds and both delay targets are one entry."""
+        midpoint, both input thresholds and both delay targets are one entry.
+
+        The rise and fall slew thresholds are marked too, so the levels the
+        transition measurements use are visible, not just the delay crossings."""
         entries = [(vdd / 2, "midpoint")]
         for edge in ("rise", "fall"):
             entries.append((self._input_level(edge, vdd), "A input"))
             entries.append((delay_target_level(self.tech.cfg, vdd,
                                                self._arrival_edge(result, edge)),
                             "B delay target"))
+        for edge, low, high in (
+                ("rise", self.tech.th.slew_lower_rise, self.tech.th.slew_upper_rise),
+                ("fall", self.tech.th.slew_lower_fall, self.tech.th.slew_upper_fall)):
+            entries.append((low / 100.0 * vdd, f"{edge} slew low"))
+            entries.append((high / 100.0 * vdd, f"{edge} slew high"))
         merged: list[list] = []
         for level, role in entries:
             for group in merged:
@@ -1555,7 +1488,7 @@ class MainWindow(QMainWindow):
         if self._accepted is None or self._accepted_request is None:
             return
         QGuiApplication.clipboard().setText(
-            self._text_for(self._accepted_request, self._accepted, previous=False))
+            self._text_for(self._accepted_request, self._accepted))
 
     def _copy_json(self) -> None:
         """The current result's JSON. Only a current result is eligible."""
@@ -1563,15 +1496,6 @@ class MainWindow(QMainWindow):
             return
         QGuiApplication.clipboard().setText(
             json.dumps(self._accepted.to_json(), indent=2, sort_keys=True))
-
-    def _copy_previous(self) -> None:
-        """The previous result, labelled as such so it cannot pass for the current one."""
-        if self._previous is None or self._previous_request is None:
-            return
-        text = self._text_for(self._previous_request, self._previous, previous=False)
-        payload = (f"previous result — not the current inputs\n{text}\n\n"
-                   f"{json.dumps(self._previous.to_json(), indent=2, sort_keys=True)}")
-        QGuiApplication.clipboard().setText(payload)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True

@@ -1,13 +1,15 @@
 """The Sweep tab: plan, geometry, run and plots in one view."""
 
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from PyQt6.QtCore import QEvent, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
+    QButtonGroup,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -21,6 +23,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
     QTableWidget,
@@ -171,15 +174,30 @@ class PreviewWorker(QThread):
         self.done.emit(self.revision, payload)
 
 
+PARAM_LABELS = {
+    "length_um": "Length (um)", "width_factor": "Width factor",
+    "spacing_factor": "Spacing factor", "cap_multiplier": "Cap multiplier",
+    "supply_pin_ohms": "Supply R (ohm)", "max_tran_ns": "Max transition (ns)",
+    "vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Layer",
+    "ground_plane": "Ground plane", "over_layer": "Over layer",
+    "via_cuts": "Via cuts", "end_load": "End load",
+}
+
+
+def param_label(name: str) -> str:
+    return PARAM_LABELS.get(name, name.replace("_", " ").capitalize())
+
+
 class AxisEdit(QWidget):
     """One parameter's values: a typed choice list, a list, or a from/to range."""
 
     changed = pyqtSignal()
 
-    def __init__(self, with_count: bool) -> None:
+    def __init__(self, with_count: bool, step_of=None) -> None:
         super().__init__()
         self._param: str | None = None
         self._sync = False
+        self._step_of = step_of
 
         self.mode = QComboBox()
         self.mode.addItems([RANGE_MODE, LIST_MODE])
@@ -192,16 +210,32 @@ class AxisEdit(QWidget):
         self.count.setRange(2, 1000)
         self.count.setValue(DEFAULT_COUNT)
         self.count.setToolTip("Number of values between from and to")
+        self.step = QLineEdit()
+        self.step.setPlaceholderText("Step")
+        self.step.setToolTip("Spacing between values, in the parameter's units")
+        self.by_count = QRadioButton("Number of points")
+        self.by_step = QRadioButton("Step size")
+        self._sampling = QButtonGroup(self)
+        self._sampling.addButton(self.by_count)
+        self._sampling.addButton(self.by_step)
         self.range_box = QWidget()
-        row = QHBoxLayout(self.range_box)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.addWidget(QLabel("from"))
+        column = QVBoxLayout(self.range_box)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(4)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("From"))
         row.addWidget(self.start, 1)
-        row.addWidget(QLabel("to"))
+        row.addWidget(QLabel("To"))
         row.addWidget(self.stop, 1)
-        if with_count:
-            row.addWidget(QLabel("n"))
-            row.addWidget(self.count)
+        column.addLayout(row)
+        count_row = QHBoxLayout()
+        count_row.addWidget(self.by_count)
+        count_row.addWidget(self.count, 1)
+        column.addLayout(count_row)
+        step_row = QHBoxLayout()
+        step_row.addWidget(self.by_step)
+        step_row.addWidget(self.step, 1)
+        column.addLayout(step_row)
         self.choices = QListWidget()
         self.choices.setMaximumHeight(CHOICES_HEIGHT)
         self.column = QVBoxLayout(self)
@@ -217,6 +251,9 @@ class AxisEdit(QWidget):
         self.start.textChanged.connect(lambda *_: self.changed.emit())
         self.stop.textChanged.connect(lambda *_: self.changed.emit())
         self.count.valueChanged.connect(lambda *_: self.changed.emit())
+        self.step.textChanged.connect(lambda *_: self.changed.emit())
+        self.by_count.toggled.connect(self._on_sampling)
+        self.by_step.toggled.connect(self._on_sampling)
         self.choices.itemChanged.connect(self._on_choice)
         self.set_param(None)
 
@@ -238,15 +275,32 @@ class AxisEdit(QWidget):
         self.values.setVisible(listing)
         self.range_box.setVisible(not listing)
         self.choices.setVisible(False)
+        self.count.setEnabled(self.by_count.isChecked())
+        self.step.setEnabled(self.by_step.isChecked())
+
+    def _on_sampling(self, _checked: bool) -> None:
+        if self._sync:
+            return
+        self.count.setEnabled(self.by_count.isChecked())
+        self.step.setEnabled(self.by_step.isChecked())
+        if self.by_step.isChecked() and not self.step.text().strip():
+            step = self._step_of(self._param) if self._step_of and self._param else None
+            if step is not None:
+                self.step.setText(f"{step:g}")
+        self.changed.emit()
 
     def set_param(self, param: str | None, choices: tuple = ()) -> None:
         """Re-target the editors at `param`: clear them and show the right one."""
         self._param = param
         self._sync = True
         try:
-            for edit in (self.values, self.start, self.stop):
+            for edit in (self.values, self.start, self.stop, self.step):
                 edit.clear()
             self.count.setValue(DEFAULT_COUNT)
+            self._sampling.setExclusive(False)
+            self.by_count.setChecked(False)
+            self.by_step.setChecked(False)
+            self._sampling.setExclusive(True)
             self.mode.setCurrentText(RANGE_MODE)
             self.choices.clear()
             for value in choices:
@@ -326,7 +380,13 @@ class AxisEdit(QWidget):
                     self.values.clear()
                 self.start.setText(_text(axis.start))
                 self.stop.setText(_text(axis.stop))
-            if axis.count is not None:
+            self._sampling.setExclusive(False)
+            self.by_count.setChecked(axis.count is not None)
+            self.by_step.setChecked(axis.step is not None)
+            self._sampling.setExclusive(True)
+            if axis.step is not None:
+                self.step.setText(_text(axis.step))
+            elif axis.count is not None:
                 self.count.setValue(axis.count)
         finally:
             self._sync = False
@@ -350,21 +410,35 @@ class AxisEdit(QWidget):
             return Axis(param)
         if not (start and stop):
             raise PlanError(f"{key}: a range needs both from and to")
-        return Axis(param, start=value_from_text(param, start, f"{key}.from"),
-                    stop=value_from_text(param, stop, f"{key}.to"),
-                    count=self.count.value() if with_count else None)
+        axis = Axis(param, start=value_from_text(param, start, f"{key}.from"),
+                    stop=value_from_text(param, stop, f"{key}.to"))
+        if self.by_step.isChecked():
+            text = self.step.text().strip()
+            if not text:
+                raise PlanError(f"{key}.step: enter a step size")
+            step = value_from_text(param, text, f"{key}.step")
+            if not step > 0:
+                raise PlanError(f"{key}.step: must be above 0")
+            return replace(axis, step=step)
+        if self.by_count.isChecked():
+            return replace(axis, count=self.count.value())
+        if with_count:
+            return replace(axis, count=DEFAULT_COUNT)  # a group's planner default
+        return axis  # the x axis keeps the planner's budget sampling
 
 
 class GroupRow(QGroupBox):
     """One grouping axis, revealed by **Add grouping**."""
 
-    def __init__(self, number: int, choices_of) -> None:
+    def __init__(self, number: int, choices_of, step_of=None) -> None:
         super().__init__(f"Group by {number}")
         self._choices_of = choices_of
         self.param = QComboBox()
-        self.param.addItems([NONE_ITEM, *PARAMS])
+        self.param.addItem("(None)", NONE_ITEM)
+        for name in PARAMS:
+            self.param.addItem(param_label(name), name)
         self.remove_button = QPushButton("Remove")
-        self._axis = AxisEdit(with_count=True)
+        self._axis = AxisEdit(with_count=True, step_of=step_of)
         self.values = self._axis.values
         self.start = self._axis.start
         self.stop = self._axis.stop
@@ -379,28 +453,32 @@ class GroupRow(QGroupBox):
         column.setSpacing(4)
         column.addLayout(head)
         column.addWidget(self._axis)
-        self.param.currentTextChanged.connect(self._retarget)
-        self._retarget(self.param.currentText())
+        self.param.currentIndexChanged.connect(self._retarget)
+        self._retarget()
 
     @property
     def changed(self):
         return self._axis.changed
 
-    def _retarget(self, name: str) -> None:
-        param = None if name == NONE_ITEM else name
+    def _retarget(self, *_args) -> None:
+        param = self.current_param()
         self._axis.set_param(param, self._choices_of(param) if param else ())
 
+    def current_param(self) -> str | None:
+        data = self.param.currentData()
+        return None if data in (None, NONE_ITEM) else data
+
     def chosen(self) -> str | None:
-        name = self.param.currentText()
-        return None if name == NONE_ITEM else name
+        return self.current_param()
 
     def axis(self, key: str) -> Axis | None:
         name = self.chosen()
         return None if name is None else self._axis.axis(name, key, with_count=True)
 
     def set_axis(self, axis: Axis | None) -> None:
-        self.param.setCurrentText(NONE_ITEM if axis is None else axis.param)
-        self._retarget(self.param.currentText())  # also when the param did not change
+        index = self.param.findData(NONE_ITEM if axis is None else axis.param)
+        self.param.setCurrentIndex(max(index, 0))
+        self._retarget()  # also when the param did not change
         if axis is not None:
             self._axis.fill(axis)
 
@@ -453,10 +531,11 @@ class SweepTab(QWidget):
 
         # the primary axis
         self.x_combo = QComboBox()
-        self.x_combo.addItems(PARAMS)
-        self._x = AxisEdit(with_count=False)
+        for name in PARAMS:
+            self.x_combo.addItem(param_label(name), name)
+        self._x = AxisEdit(with_count=False, step_of=self._param_step)
         self.x_values, self.x_from, self.x_to = self._x.values, self._x.start, self._x.stop
-        self._x.set_param(self.x_combo.currentText(), choices_of(self.x_combo.currentText()))
+        self._x.set_param(self._x_param(), choices_of(self._x_param()))
         x_box = QGroupBox("Primary axis")
         column = QVBoxLayout(x_box)
         column.setSpacing(4)
@@ -465,7 +544,8 @@ class SweepTab(QWidget):
 
         # grouping sits behind the first axis until it is asked for
         self.add_group_button = QPushButton("Add grouping")
-        self.group_rows = [GroupRow(i + 1, choices_of) for i in range(MAX_GROUP_BY)]
+        self.group_rows = [GroupRow(i + 1, choices_of, step_of=self._param_step)
+                           for i in range(MAX_GROUP_BY)]
         for row in self.group_rows:
             row.hide()
 
@@ -510,31 +590,31 @@ class SweepTab(QWidget):
         metric_row.addWidget(self.metric_combo, 1)
         metric_row.addWidget(self.add_metric_button)
 
-        self.fixed_summary = QLabel()
-        self.fixed_summary.setWordWrap(True)
-        self.fixed_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.edit_fixed_button = QPushButton("Edit fixed values")
-        self.edit_fixed_button.setCheckable(True)
-        self.copy_button = QPushButton("Use Solve route")
+        self.copy_button = QPushButton("Import Solve tab parameters")
+        # One table: every parameter and its fixed value, or the values the sweep
+        # will try. A swept row is read-only and greyed; its cell says what varies.
         self.fixed_table = QTableWidget(len(PARAMS), 2)
-        self.fixed_table.setHorizontalHeaderLabels(["Parameter", "Fixed value"])
+        self.fixed_table.setHorizontalHeaderLabels(["Parameter", "Values"])
         self.fixed_table.verticalHeader().setVisible(False)
         header = self.fixed_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.fixed_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._fixed_row = {name: r for r, name in enumerate(PARAMS)}
+        self._fixed_text: dict[str, str] = {}
         for r, name in enumerate(PARAMS):
-            label = QTableWidgetItem(name)
+            label = QTableWidgetItem(param_label(name))
+            label.setData(Qt.ItemDataRole.UserRole, name)
             label.setFlags(Qt.ItemFlag.ItemIsEnabled)
             self.fixed_table.setItem(r, 0, label)
             self.fixed_table.setItem(r, 1, QTableWidgetItem(""))
         self.fixed_table.setFixedHeight(
             header.sizeHint().height() + sum(
                 self.fixed_table.rowHeight(r) for r in range(len(PARAMS))) + 6)
-        self.fixed_table.setVisible(False)
-        self._fixed_row = {name: r for r, name in enumerate(PARAMS)}
 
         self.plan_button = QPushButton("Plan")
+        self.plan_button.setToolTip(
+            "Check the draft and list the routes it would solve; nothing runs.")
         self.run_button = QPushButton("Run sweep")
         self.cancel_button = QPushButton("Cancel")
         self.save_button = QPushButton("Save...")
@@ -563,12 +643,8 @@ class SweepTab(QWidget):
         left.addWidget(QLabel("Metrics to plot"))
         left.addWidget(self.outputs_list)
         left.addLayout(metric_row)
-        left.addWidget(QLabel("Fixed values"))
-        left.addWidget(self.fixed_summary)
-        fixed_row = QHBoxLayout()
-        fixed_row.addWidget(self.edit_fixed_button)
-        fixed_row.addWidget(self.copy_button)
-        left.addLayout(fixed_row)
+        left.addWidget(QLabel("Parameters and values"))
+        left.addWidget(self.copy_button)
         left.addWidget(self.fixed_table)
         left.addStretch(1)
 
@@ -643,11 +719,13 @@ class SweepTab(QWidget):
         outer.addWidget(left_column)
         outer.addWidget(self.plot_area, 1)
 
-        self.x_combo.currentTextChanged.connect(self._on_x_changed)
+        self.x_combo.currentIndexChanged.connect(self._on_x_changed)
         self._x.changed.connect(self._mark_changed)
+        self._x.changed.connect(self._refresh_params_table)
         for row in self.group_rows:
-            row.param.currentTextChanged.connect(self._on_group_changed)
+            row.param.currentIndexChanged.connect(self._on_group_changed)
             row.changed.connect(self._mark_changed)
+            row.changed.connect(self._refresh_params_table)
             row.remove_button.clicked.connect(lambda _=False, r=row: self._remove_group(r))
         self.add_group_button.clicked.connect(self.add_grouping)
         self.plane_combo.currentTextChanged.connect(self._mark_changed)
@@ -657,7 +735,6 @@ class SweepTab(QWidget):
         self.add_metric_button.clicked.connect(
             lambda: self.add_metric(self.metric_combo.currentData()))
         self.fixed_table.itemChanged.connect(self._on_fixed_changed)
-        self.edit_fixed_button.toggled.connect(self.fixed_table.setVisible)
         self.plan_button.clicked.connect(self.make_plan)
         self.copy_button.clicked.connect(self.copy_from_main)
         self.save_button.clicked.connect(self._save_dialog)
@@ -669,17 +746,23 @@ class SweepTab(QWidget):
 
         self._loading = False
         self._refresh_rules()
-        self._refresh_fixed_summary()
+        self._refresh_params_table()
 
     # -- layout state -------------------------------------------------------------
 
-    def _on_x_changed(self, name: str) -> None:
+    def _x_param(self) -> str | None:
+        return self.x_combo.currentData()
+
+    def _on_x_changed(self, _index: int) -> None:
+        name = self._x_param()
         self._x.set_param(name, self._choices_of(name))
         self._refresh_rules()
+        self._refresh_params_table()
         self._mark_changed()
 
     def _on_group_changed(self, *_args) -> None:
         self._refresh_rules()
+        self._refresh_params_table()
         self._mark_changed()
 
     def _choices_of(self, param: str | None) -> tuple:
@@ -692,7 +775,7 @@ class SweepTab(QWidget):
         return self.group_rows[i].count.maximum()
 
     def _swept(self) -> list[str]:
-        return [self.x_combo.currentText(),
+        return [self._x_param(),
                 *(g.chosen() for g in self.group_rows if g.chosen())]
 
     def _refresh_rules(self, *_) -> None:
@@ -727,31 +810,99 @@ class SweepTab(QWidget):
     # -- fixed values -------------------------------------------------------------
 
     def fixed_values(self) -> dict:
+        """Every stored fixed value, including one currently swept: the plan drops
+        the swept rows, but an import still replaces the underlying value."""
         return self._fixed(PARAMS)
 
     def _fixed(self, names) -> dict:
         out = {}
         for name in names:
-            r = self._fixed_row[name]
-            out[name] = value_from_text(name, self.fixed_table.item(r, 1).text(), name)
+            out[name] = value_from_text(name, self._fixed_text.get(name, ""), name)
         return out
 
     def set_fixed(self, values: dict) -> None:
         # Names absent from `values` keep their current text; a load fills them first
         # with the config defaults (see set_spec).
+        swept = self._swept()
         for name, value in values.items():
-            self.fixed_table.item(self._fixed_row[name], 1).setText(_text(value))
+            self._fixed_text[name] = _text(value)
+        self._refresh_params_table(keep=set(values) - swept)
 
-    def _refresh_fixed_summary(self) -> None:
-        parts = []
-        for name in PARAMS:
-            text = self.fixed_table.item(self._fixed_row[name], 1).text().strip()
-            if text:
-                parts.append(f"{name} = {text}")
-        self.fixed_summary.setText(" · ".join(parts) if parts else "no fixed values set")
+    def _swept(self) -> set[str]:
+        swept = {self._x_param()}
+        for row in self.group_rows:
+            if row.chosen() in PARAMS:
+                swept.add(row.chosen())
+        return swept
 
-    def _on_fixed_changed(self, *_args) -> None:
-        self._refresh_fixed_summary()
+    def _edit_text(self, param: str, edit, with_count: bool) -> str:
+        """The axis editor's current text, without validating a half-typed range."""
+        values = edit.values.text().strip()
+        if param in NUMERIC:
+            if values:
+                return values
+            start, stop = edit.start.text().strip(), edit.stop.text().strip()
+            if not (start or stop):
+                return "all"
+            if not (start and stop):
+                return f"{start or '?'}:{stop or '?'}"
+            try:
+                if edit.by_step.isChecked() and edit.step.text().strip():
+                    return f"{start}:{stop}:{edit.step.text().strip()}"
+                if edit.by_count.isChecked() or with_count:
+                    count = (edit.count.value() if edit.by_count.isChecked()
+                             else DEFAULT_COUNT)
+                    step = ((float(stop) - float(start)) / (count - 1)
+                            if count > 1 else 0.0)
+                else:  # auto: show the parameter's own step
+                    step = self._param_step(param) or 0.0
+            except ValueError:
+                return f"{start}:{stop}"
+            return f"{start}:{stop}:{step:g}"
+        return values or "all"
+
+    def _param_step(self, param: str) -> float | None:
+        cfg = self.tech.cfg
+        if param == "length_um":
+            return cfg.length_step_um
+        if param == "max_tran_ns":
+            return cfg.max_tran_step_ns
+        rng = getattr(cfg, param, None)
+        return getattr(rng, "step", None)
+
+    def _refresh_params_table(self, keep=()) -> None:
+        """Show fixed values in editable cells; swept rows become grey read-only
+        summaries of what the axis will try."""
+        axes = {self._x_param(): (self._x, False)}
+        for row in self.group_rows:
+            if row.chosen() in PARAMS:
+                axes[row.chosen()] = (row._axis, True)
+        muted = self.palette().color(QPalette.ColorRole.PlaceholderText)
+        self.fixed_table.blockSignals(True)
+        try:
+            for name in PARAMS:
+                item = self.fixed_table.item(self._fixed_row[name], 1)
+                if name in axes:
+                    edit, with_count = axes[name]
+                    item.setText(self._edit_text(name, edit, with_count))
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    item.setForeground(muted)
+                    item.setToolTip("swept by the plan")
+                else:
+                    item.setText(self._fixed_text.get(name, ""))
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled
+                                  | Qt.ItemFlag.ItemIsEditable)
+                    item.setData(Qt.ItemDataRole.ForegroundRole, None)
+                    item.setToolTip("")
+        finally:
+            self.fixed_table.blockSignals(False)
+
+    def _on_fixed_changed(self, item) -> None:
+        if item.column() != 1:
+            return
+        name = self.fixed_table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
+        if name not in self._swept():
+            self._fixed_text[name] = item.text()
         self._mark_changed()
 
     def copy_from_main(self) -> None:
@@ -762,6 +913,7 @@ class SweepTab(QWidget):
             return
         values["max_tran_ns"] = self.main.max_tran_ns()
         self.set_fixed(values)
+        self._refresh_params_table()
 
     # -- metrics ------------------------------------------------------------------
 
@@ -790,7 +942,7 @@ class SweepTab(QWidget):
     # -- the spec -----------------------------------------------------------------
 
     def spec(self) -> SweepSpec:
-        x_param = self.x_combo.currentText()
+        x_param = self._x_param()
         x = self._x.axis(x_param, "sweep.x", with_count=False)
         groups = []
         for i, row in enumerate(self.group_rows):
@@ -826,7 +978,7 @@ class SweepTab(QWidget):
         self._loading = True
         try:
             self._name = spec.name
-            self.x_combo.setCurrentText(spec.x.param)
+            self.x_combo.setCurrentIndex(max(self.x_combo.findData(spec.x.param), 0))
             self._x.set_param(spec.x.param, self._choices_of(spec.x.param))
             self._x.fill(spec.x)
             for i, row in enumerate(self.group_rows):
@@ -848,7 +1000,7 @@ class SweepTab(QWidget):
         finally:
             self._loading = False
         self._refresh_rules()
-        self._refresh_fixed_summary()
+        self._refresh_params_table()
         self.refresh_plots()
         self._mark_changed()
 
@@ -1114,8 +1266,12 @@ class SweepTab(QWidget):
             text = f"cancelled after {done} of {self._total} points"
         else:
             results = [p.result for p in self.points if p.result is not None]
-            text = (f"done: {self._total} points ({sum(r.simulated for r in results)} "
-                    f"simulated, {sum(r.cached for r in results)} cached)")
+            # Count points, not probes: a point whose solve hit the cache entirely
+            # is a cache hit, and the two counts add up to the points on screen.
+            simulated = sum(1 for r in results if r.simulated)
+            cached = len(results) - simulated
+            text = (f"done: {self._total} points ({simulated} simulated, "
+                    f"{cached} cache hits)")
         self.status_label.setText(text)
         if run is not None:
             run.error = worker.error

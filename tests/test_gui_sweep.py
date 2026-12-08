@@ -47,11 +47,18 @@ def test_copy_from_main_tab_refreshes_the_fixed_values(win):
     assert win.sweep_tab.fixed_values()["length_um"] == 4000.0
 
 
+def choose(combo, param):
+    """Pick a parameter by its raw name; the visible text is a label."""
+    index = combo.findData(param)
+    assert index >= 0, (param, [combo.itemData(i) for i in range(combo.count())])
+    combo.setCurrentIndex(index)
+
+
 def configure(tab, max_points=6):
-    tab.x_combo.setCurrentText("length_um")
+    choose(tab.x_combo, "length_um")
     tab.x_from.setText("1000")
     tab.x_to.setText("3000")
-    tab.group_rows[0].param.setCurrentText("drive")
+    choose(tab.group_rows[0].param, "drive")
     tab.group_rows[0].values.setText("1, 4")
     tab.max_points.setValue(max_points)
 
@@ -74,8 +81,7 @@ def test_a_bad_fixed_value_names_the_parameter(win):
     win.main_tabs.setCurrentIndex(1)
     configure(win.sweep_tab)
     tab = win.sweep_tab
-    row = next(r for r in range(tab.fixed_table.rowCount())
-               if tab.fixed_table.item(r, 0).text() == "supply_pin_ohms")
+    row = tab._fixed_row["supply_pin_ohms"]
     tab.fixed_table.item(row, 1).setText("lots")
     tab.plan_button.click()
     assert "supply_pin_ohms" in tab.preview_label.text()
@@ -84,9 +90,9 @@ def test_a_bad_fixed_value_names_the_parameter(win):
 def test_layer_rules_show_only_when_layer_varies(win):
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
-    tab.x_combo.setCurrentText("length_um")
+    choose(tab.x_combo, "length_um")
     assert not tab.rules_row.isVisibleTo(tab)
-    tab.group_rows[1].param.setCurrentText("layer")
+    choose(tab.group_rows[1].param, "layer")
     assert tab.rules_row.isVisibleTo(tab)
 
 
@@ -97,7 +103,7 @@ def test_save_and_load_round_trip(win, tmp_path):
     saved = tab.spec()
     tab.save_to(tmp_path / "s.toml")
     tab.max_points.setValue(99)
-    tab.group_rows[0].param.setCurrentText("(none)")
+    choose(tab.group_rows[0].param, "(none)")
     tab.load_from(tmp_path / "s.toml")
     assert tab.spec() == saved
 
@@ -106,8 +112,7 @@ def test_big_floats_keep_every_digit_in_the_fixed_table(win):
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
     tab.set_fixed({"supply_pin_ohms": 1234567.0, "end_load": True})
-    row = next(r for r in range(tab.fixed_table.rowCount())
-               if tab.fixed_table.item(r, 0).text() == "supply_pin_ohms")
+    row = tab._fixed_row["supply_pin_ohms"]
     assert tab.fixed_table.item(row, 1).text() == "1234567.0"
     assert tab.fixed_values()["end_load"] is True
 
@@ -126,7 +131,7 @@ def test_a_swept_parameter_is_not_also_fixed(win):
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
     configure(tab, max_points=200)
-    tab.group_rows[1].param.setCurrentText("layer")
+    choose(tab.group_rows[1].param, "layer")
     fixed = tab.spec().fixed
     assert not {"length_um", "drive", "layer", "ground_plane", "over_layer"} & set(fixed)
     tab.plan_button.click()
@@ -146,11 +151,11 @@ def test_round_trip_of_every_control_with_a_varying_layer(win, tmp_path):
 
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
-    tab.x_combo.setCurrentText("width_factor")
+    choose(tab.x_combo, "width_factor")
     tab.x_from.setText("1.0")
     tab.x_to.setText("2.0")
-    tab.group_rows[0].param.setCurrentText("layer")
-    tab.group_rows[1].param.setCurrentText("cap_multiplier")
+    choose(tab.group_rows[0].param, "layer")
+    choose(tab.group_rows[1].param, "cap_multiplier")
     tab.group_rows[1].start.setText("1.0")
     tab.group_rows[1].stop.setText("1.2")
     tab.group_rows[1].count.setValue(3)
@@ -198,7 +203,7 @@ def test_a_file_with_a_bad_plane_leaves_the_tab_unchanged(win, tmp_path, monkeyp
                      .replace("max_points = 6", "max_points = 9"))
     _load_via_dialog(tab, monkeypatch, other)
     assert "plane" in tab.preview_label.text()
-    assert tab.spec() == before and tab.x_combo.currentText() == "length_um"
+    assert tab.spec() == before and tab.x_combo.currentData() == "length_um"
 
 
 def test_a_run_file_with_provenance_loads(win, tmp_path):
@@ -410,9 +415,9 @@ def test_shutdown_drops_queued_points_and_resumes_the_main_tab(qtbot, pdk, tmp_p
 def test_a_parameter_used_twice_is_refused_in_the_preview(win):
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
-    tab.x_combo.setCurrentText("drive")
+    choose(tab.x_combo, "drive")
     tab._x.values.setText("1, 4")
-    tab.group_rows[0].param.setCurrentText("drive")
+    choose(tab.group_rows[0].param, "drive")
     tab.group_rows[0].values.setText("1, 4")
     tab.plan_button.click()
     assert "already the x axis or grouped" in tab.preview_label.text()
@@ -447,10 +452,10 @@ def test_many_skips_do_not_squeeze_the_controls(win, qtbot):
     win.resize(1400, 900)
     win.show()
     qtbot.waitExposed(win)
-    tab.x_combo.setCurrentText("length_um")
+    choose(tab.x_combo, "length_um")
     tab.x_from.setText("1000")
     tab.x_to.setText("3000")
-    tab.group_rows[0].param.setCurrentText("ground_plane")
+    choose(tab.group_rows[0].param, "ground_plane")
     tab.max_points.setValue(500)
     tab.plan_button.click()
     assert tab.plan is not None and len(tab.plan.skipped) > 20
@@ -489,7 +494,7 @@ def test_grouping_sits_behind_the_first_axis(win):
     assert tab.group_rows[0].isHidden()
     tab.add_group_button.click()
     assert not tab.group_rows[0].isHidden()
-    tab.group_rows[0].param.setCurrentText("drive")
+    choose(tab.group_rows[0].param, "drive")
     tab.group_rows[0].values.setText("1, 4")
     assert [a.param for a in tab.spec().group_by] == ["drive"]
 
@@ -499,7 +504,7 @@ def test_a_loaded_grouping_is_shown(win, tmp_path):
     win.main_tabs.setCurrentIndex(1)
     configure(tab)
     tab.save_to(tmp_path / "s.toml")
-    tab.group_rows[0].param.setCurrentText("(none)")
+    choose(tab.group_rows[0].param, "(none)")
     tab.group_rows[0].hide()
     tab.load_from(tmp_path / "s.toml")
     assert not tab.group_rows[0].isHidden()
@@ -509,7 +514,7 @@ def test_a_loaded_grouping_is_shown(win, tmp_path):
 def test_numeric_axes_offer_explicit_range_and_list_modes(win):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
-    tab.x_combo.setCurrentText("length_um")
+    choose(tab.x_combo, "length_um")
     assert [tab._x.mode.itemText(i) for i in range(tab._x.mode.count())] == ["Range", "List"]
     assert not tab._x.range_box.isHidden() and tab._x.values.isHidden()
     tab._x.set_mode("List")
@@ -530,7 +535,7 @@ def test_a_mode_change_clears_the_other_editor(win):
 def test_categorical_axes_offer_typed_choices(win):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
-    tab.group_rows[0].param.setCurrentText("layer")
+    choose(tab.group_rows[0].param, "layer")
     row = tab.group_rows[0]
     assert [row.choices.item(i).text() for i in range(row.choices.count())] == \
         list(win.tech.stack.names())
@@ -539,15 +544,40 @@ def test_categorical_axes_offer_typed_choices(win):
     assert row.axis("sweep.group_by[0]").values == ("Metal1",)
 
 
-def test_the_fixed_values_have_a_compact_summary_and_a_solve_route_import(win):
+def test_the_parameter_table_shows_fixed_values_and_swept_rows(win):
+    from PyQt6.QtCore import Qt
+
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
-    tab.set_fixed({"length_um": 4321.0})
-    assert "4321" in tab.fixed_summary.text()
-    assert tab.fixed_table.isHidden()
-    tab.edit_fixed_button.click()
+    # One table is always visible; there is no Edit toggle or separate summary.
     assert not tab.fixed_table.isHidden()
-    assert tab.copy_button.text() == "Use Solve route"
+    assert not hasattr(tab, "fixed_summary") and not hasattr(tab, "edit_fixed_button")
+
+    # The primary axis starts on length, so its row is read-only and shows the
+    # numeric axis as from:to:step.
+    tab._x.start.setText("1000")
+    tab._x.stop.setText("3000")
+    tab._x.changed.emit()
+    length_value = tab.fixed_table.item(tab._fixed_row["length_um"], 1)
+    assert not length_value.flags() & Qt.ItemFlag.ItemIsEditable
+    # Auto sampling shows the parameter's own step.
+    assert length_value.text() == "1000:3000:100"
+    # Number of points is one explicit mode...
+    tab._x.by_count.setChecked(True)
+    assert length_value.text() == "1000:3000:500"
+    # ...and a step size is the other; both endpoints stay in range.
+    tab._x.by_step.setChecked(True)
+    tab._x.step.setText("100")
+    assert tab._x.axis("length_um", "sweep.x", with_count=False).step == 100.0
+    assert length_value.text() == "1000:3000:100"
+
+    # A parameter that is not swept stays editable and holds the fixed value.
+    tab.set_fixed({"supply_pin_ohms": 4321.0})
+    supply = tab.fixed_table.item(tab._fixed_row["supply_pin_ohms"], 1)
+    assert supply.flags() & Qt.ItemFlag.ItemIsEditable
+    assert supply.text() == "4321.0"
+
+    assert tab.copy_button.text() == "Import Solve tab parameters"
     win.length_edit.setText("5000")
     tab.copy_button.click()
     assert tab.fixed_values()["length_um"] == 5000.0
@@ -556,7 +586,7 @@ def test_the_fixed_values_have_a_compact_summary_and_a_solve_route_import(win):
 def test_the_plan_shows_the_actual_plane_and_over_of_every_layer(win, qtbot):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
-    tab.x_combo.setCurrentText("layer")
+    choose(tab.x_combo, "layer")
     tab._x.values.setText("Metal2, Metal1, Metal3")
     tab.plane_combo.setCurrentText("Metal1")
     tab.plan_button.click()
@@ -568,7 +598,7 @@ def test_the_plan_shows_the_actual_plane_and_over_of_every_layer(win, qtbot):
 def test_a_fixed_layer_shows_its_actual_plane_and_over(win):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
-    tab.x_combo.setCurrentText("length_um")
+    choose(tab.x_combo, "length_um")
     tab.x_from.setText("1000")
     tab.x_to.setText("3000")
     tab.plan_button.click()
@@ -877,7 +907,7 @@ def test_the_preview_runs_off_the_ui_thread_and_indexes_history_once(win, qtbot,
 
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
-    tab.x_combo.setCurrentText("length_um")
+    choose(tab.x_combo, "length_um")
     tab.x_from.setText("1000")
     tab.x_to.setText("60000")
     tab.max_points.setValue(500)
@@ -905,3 +935,47 @@ def test_the_preview_runs_off_the_ui_thread_and_indexes_history_once(win, qtbot,
         pass
     assert len(loads) == 1
     assert any(ticks)
+
+
+def test_the_numeric_axis_offers_step_or_point_count(win):
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    choose(tab.x_combo, "supply_pin_ohms")
+    tab._x.start.setText("10")
+    tab._x.stop.setText("1000")
+    tab._x.by_step.setChecked(True)
+    tab._x.step.setText("50")
+    assert tab._x.axis("supply_pin_ohms", "sweep.x", with_count=False).step == 50.0
+    tab._x.by_count.setChecked(True)
+    tab._x.count.setValue(7)
+    axis = tab._x.axis("supply_pin_ohms", "sweep.x", with_count=False)
+    assert axis.step is None and axis.count == 7
+
+
+def test_the_plan_button_explains_itself(win):
+    tab = win.sweep_tab
+    assert "nothing runs" in tab.plan_button.toolTip()
+
+
+def test_the_done_summary_counts_points_not_probes(qtbot, pdk, tmp_path):
+    from dataclasses import replace
+
+    calls = []
+
+    def solve(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        calls.append(route)
+        base = canned_result(route, max_tran_ns)
+        # The first, third, fifth point simulated probes; the others were
+        # answered entirely from cache, however many probes each reused.
+        return (replace(base, simulated=5, cached=0) if len(calls) % 2
+                else replace(base, simulated=0, cached=17))
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   sweep_solve_fn=solve)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    # 6 points: 3 simulated, 3 fully cached. Probe counts never enter this line.
+    assert "(3 simulated, 3 cache hits)" in w.sweep_tab.status_label.text()

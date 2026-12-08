@@ -100,7 +100,8 @@ X = {"param": "drive"}
     ({"sweep": {"x": {"param": "length_um", "from": 1.0}}}, r"sweep\.x"),
     ({"sweep": {"x": {"param": "length_um", "values": [1.0], "from": 1.0, "to": 2.0}}}, r"sweep\.x"),
     ({"sweep": {"x": {"param": "layer", "from": 1.0, "to": 2.0}}}, r"sweep\.x"),
-    ({"sweep": {"x": {"param": "length_um", "from": 1.0, "to": 2.0, "count": 3}}}, r"sweep\.x\.count"),
+    ({"sweep": {"x": {"param": "length_um", "from": 1.0, "to": 2.0,
+                      "count": 3, "step": 0.5}}}, r"sweep\.x: give either count or step"),
     ({"sweep": {"x": X, "group_by": [{"param": "length_um", "from": 1.0, "to": 2.0, "count": 1}]}},
      r"sweep\.group_by\[0\]\.count"),
     ({"sweep": {"x": {"param": "drive", "values": ["big"]}}}, r"sweep\.x\.values"),
@@ -132,3 +133,11 @@ def test_load_sweep_turns_a_non_utf8_file_into_a_plan_error(tmp_path):
     bad.write_bytes(b'[sweep]\nname = "\xff\xfe"\n')
     with pytest.raises(PlanError, match="s.toml"):
         load_sweep(bad)
+
+
+def test_a_step_axis_round_trips_through_a_sweep_file():
+    spec = parse_sweep({"sweep": {
+        "x": {"param": "length_um", "from": 1000.0, "to": 2000.0, "step": 100.0}}})
+    assert spec.x.step == 100.0 and spec.x.count is None
+    again = parse_sweep(tomllib.loads(dump_sweep(spec)))
+    assert again.x == spec.x

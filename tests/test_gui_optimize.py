@@ -35,6 +35,15 @@ def _emit(rows, on_row):
             on_row(row)
 
 
+def _column(tab, header):
+    for c in range(tab.results.columnCount()):
+        if tab.results.horizontalHeaderItem(c).text() == header:
+            return c
+    raise AssertionError(f"no {header!r} column: " + ", ".join(
+        tab.results.horizontalHeaderItem(c).text()
+        for c in range(tab.results.columnCount())))
+
+
 def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages=3):
     return CandidateRow(route=route, status="met", n_stages=n_stages, delay_worst_s=delay,
                         worst_tran_s=1e-10, energy_cycle_j=energy, area_um2=area, wave=1,
@@ -159,7 +168,7 @@ def test_the_scatter_colours_by_stage_count_and_has_a_legend(win, qtbot):
     ax = tab.figure.axes[0]
     labels = [t.get_text() for t in ax.get_legend().get_texts()]
     stages = sorted({r.n_stages for r in tab.rows if r.feasible})
-    assert labels == [f"N = {n}" for n in stages]
+    assert labels == [str(n) for n in stages]
     # One distinct colour per stage count, among the filled (non-ring) scatters.
     colours = set()
     for collection in ax.collections:
@@ -214,14 +223,18 @@ def test_the_stages_legend_stays_in_the_upper_right_corner(qtbot, pdk, tmp_path)
         return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
                               simulated=2, cached=0, stopped="converged")
 
+    from PyQt6.QtGui import QPalette
+
     tab = a_window(qtbot, pdk, tmp_path, search)
     ax = tab.figure.axes[0]
     tab.canvas.draw()
-    # The legend must stay put as points arrive, so it is anchored, not "best":
-    # a point in the upper right used to push it into the middle of the plot.
-    box = ax.get_legend().get_window_extent().transformed(ax.transAxes.inverted())
-    assert box.x1 == pytest.approx(1.0, abs=0.05)
-    assert box.y1 == pytest.approx(1.0, abs=0.05)
+    legend = ax.get_legend()
+    box = legend.get_window_extent().transformed(ax.transAxes.inverted())
+    # Outside the axes on the right, so points never run under it.
+    assert box.x0 >= 1.0 - 0.01
+    # The title follows the theme's ink; legend titles ignore labelcolor.
+    assert legend.get_title().get_color() == tab.palette().color(
+        QPalette.ColorRole.Text).name()
 
 
 def test_the_stages_legend_dots_are_all_one_size(qtbot, pdk, tmp_path):
@@ -297,9 +310,13 @@ def test_the_scatter_pans_with_the_middle_button_and_f_fits(qtbot, pdk, tmp_path
                         ("button_release_event", end)):
         tab.canvas.callbacks.process(
             name, MouseEvent(name, tab.canvas, *point, button=2))
-    # Dragging right and up moves the view left and down, floored at zero.
-    assert ax.get_xlim()[0] == 0 and ax.get_xlim()[1] < fitted[0][1]
-    assert ax.get_ylim()[0] == 0 and ax.get_ylim()[1] < fitted[1][1]
+    # Both axes translate with the pointer and keep their width: a pan, not a zoom.
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    assert x0 < fitted[0][0] and x1 < fitted[0][1]
+    assert y0 < fitted[1][0] and y1 < fitted[1][1]
+    assert (x1 - x0) == pytest.approx(fitted[0][1] - fitted[0][0])
+    assert (y1 - y0) == pytest.approx(fitted[1][1] - fitted[1][0])
     tab.canvas.callbacks.process(
         "key_press_event", KeyEvent("key_press_event", tab.canvas, "f"))
     assert ax.get_xlim() == pytest.approx(fitted[0])
@@ -371,12 +388,12 @@ def test_hover_text_lists_every_live_parameter(win):
     problem = tab.problem()
     view = scored_view(problem, [a_row(tab._route())], {"delay": 2e-9})[0]
     text = _hover_text(view, problem, True)
-    for field in ("delay", "energy", "area", "N =", "limit", "width", "spacing",
-                  "plane", "vth", "cap mult", "supply", "length", "objective"):
+    for field in ("Delay", "Energy", "Area", "Stages", "Limit", "Width", "Spacing",
+                  "Plane", "Vth", "Cap mult", "Supply", "Length", "Objective"):
         assert field in text, f"{field} missing from hover text"
     # A locked knob says so, a free one does not.
-    assert "limit" in text and "(locked)" in text
-    assert "width 1 x min" in text
+    assert "Limit" in text and "(locked)" in text
+    assert "Width 1 x min" in text
 
 
 def test_hover_text_never_shows_an_unavailable_score_as_a_zero(win):
@@ -388,7 +405,7 @@ def test_hover_text_never_shows_an_unavailable_score_as_a_zero(win):
     problem = tab.problem()
     view = scored_view(problem, [a_row(tab._route())], {})[0]
     assert view.score is None
-    assert "objective n/a" in _hover_text(view, problem, False)
+    assert "Objective n/a" in _hover_text(view, problem, False)
 
 
 def test_sorting_by_delay_orders_numerically(win, qtbot):
@@ -398,8 +415,7 @@ def test_sorting_by_delay_orders_numerically(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    header = tab.results.horizontalHeader()
-    delay_column = 6
+    delay_column = _column(tab, "Delay (ps)")
     tab.results.sortItems(delay_column, Qt.SortOrder.AscendingOrder)
     values = [float(tab.results.item(r, delay_column).text())
               for r in range(tab.results.rowCount())]
@@ -413,7 +429,7 @@ def test_apply_uses_the_row_after_sorting(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    tab.results.sortItems(6, Qt.SortOrder.DescendingOrder)
+    tab.results.sortItems(_column(tab, "Delay (ps)"), Qt.SortOrder.DescendingOrder)
     slowest = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
     tab._apply_row(0, 0)
     assert win.route().layer == slowest.route.layer
@@ -563,7 +579,7 @@ def test_use_solve_route_replaces_the_base_snapshot(win):
     tab = win.optimize_tab
     tab.set_problem(load_problem(SHIPPED_PROBLEM))
     assert tab.problem().locked["length_um"] == 5000.0
-    assert "Use Solve route" == tab.copy_button.text()
+    assert "Import Solve tab parameters" == tab.copy_button.text()
     win.length_edit.setText("3000")
     tab.copy_from_main()
     out = tab.problem()
@@ -768,19 +784,28 @@ def test_the_result_cells_show_numbers_and_sort_numerically(qtbot, pdk, tmp_path
         return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
                               simulated=2, cached=0, stopped="converged")
 
-    tab = a_window(qtbot, pdk, tmp_path, search)
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab._set_free("drive", True)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.results.rowCount() == 2
-    drives = [tab.results.item(r, 1).text() for r in range(2)]
-    stages = [tab.results.item(r, 5).text() for r in range(2)]
+    drive_column = _column(tab, "Drive")
+    stages_column = _column(tab, "Stages")
+    drives = [tab.results.item(r, drive_column).text() for r in range(2)]
+    stages = [tab.results.item(r, stages_column).text() for r in range(2)]
     assert all(d.strip().isdigit() for d in drives), f"Drive cells are {drives!r}"
     assert all(s.strip().isdigit() for s in stages), f"Stage cells are {stages!r}"
-    tab.results.sortItems(1, Qt.SortOrder.AscendingOrder)
-    assert [int(tab.results.item(r, 1).text()) for r in range(2)] == [2, 16]
-    tab.results.sortItems(5, Qt.SortOrder.AscendingOrder)
-    assert [int(tab.results.item(r, 5).text()) for r in range(2)] == [3, 12]
+    tab.results.sortItems(drive_column, Qt.SortOrder.AscendingOrder)
+    assert [int(tab.results.item(r, drive_column).text()) for r in range(2)] == [2, 16]
+    tab.results.sortItems(stages_column, Qt.SortOrder.AscendingOrder)
+    assert [int(tab.results.item(r, stages_column).text()) for r in range(2)] == [3, 12]
     # Every cell still carries the candidate it displays, whatever the sort.
     for r in range(2):
-        shown = tab.results.item(r, 5)
+        shown = tab.results.item(r, stages_column)
         assert shown.data(Qt.ItemDataRole.UserRole).n_stages == int(shown.text())
 
 
@@ -879,13 +904,10 @@ def test_minimize_delay_is_the_default_and_weighted_is_opt_in(win):
     tab.weight_delay.setText("0")
     tab.weight_energy.setText("2")
     assert tab.problem().weights == {"delay": 0.0, "energy": 2.0, "area": 0.0}
-    # Search tuning is behind its own explicit control.
-    assert tab.search_box.isHidden()
-    assert tab.tuning_button.text() == "Search tuning"
-    assert tab.tuning_button.toolButtonStyle() == \
-        Qt.ToolButtonStyle.ToolButtonTextBesideIcon
-    tab.tuning_button.click()
-    assert not tab.search_box.isHidden()
+    # Every search setting is visible; there is no tuning drawer.
+    for widget in (tab.jobs, tab.tol, tab.restarts):
+        assert widget.isVisibleTo(tab)
+    assert not hasattr(tab, "tuning_button") and not hasattr(tab, "search_box")
 
 
 def test_optional_caps_are_visible_and_typed(win):
@@ -930,7 +952,7 @@ def test_apply_selected_uses_the_sorted_selected_row(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    tab.results.sortItems(6, Qt.SortOrder.DescendingOrder)
+    tab.results.sortItems(_column(tab, "Delay (ps)"), Qt.SortOrder.DescendingOrder)
     tab.results.setCurrentCell(0, 0)
     chosen = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
     tab.apply_selected_button.click()
@@ -967,17 +989,14 @@ def test_capped_and_failed_rows_expose_their_reason_under_a_filter(qtbot, pdk, t
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     labels = [tab.filter_combo.itemText(i) for i in range(tab.filter_combo.count())]
     assert labels == ["Feasible", "Rejected", "Failed", "All"]
-    headers = [tab.results.horizontalHeaderItem(c).text()
-               for c in range(tab.results.columnCount())]
-    reason_column = headers.index("Reason")
     assert tab.results.rowCount() == 1
     tab.filter_combo.setCurrentText("Rejected")
     assert tab.results.rowCount() == 1
-    reason = tab.results.item(0, reason_column).text()
+    reason = tab.results.item(0, 0).toolTip()
     assert "energy" in reason and "cap" in reason
     tab.filter_combo.setCurrentText("Failed")
     assert tab.results.rowCount() == 1
-    assert "no stage count met" in tab.results.item(0, reason_column).text()
+    assert "no stage count met" in tab.results.item(0, 0).toolTip()
     tab.filter_combo.setCurrentText("All")
     assert tab.results.rowCount() == 3
 
@@ -1094,14 +1113,15 @@ def test_editing_the_draft_keeps_the_accepted_run(win, qtbot):
     assert tab.problem().weights["energy"] == 2.0
 
 
-def test_the_best_summary_shows_units_and_deltas_against_the_base(win, qtbot):
+def test_the_best_summary_shows_units_without_a_base_delta(win, qtbot):
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     text = tab.summary_label.text()
-    assert "delay" in text and "ps" in text
-    assert "-25%" in text and "vs base" in text
+    assert "Delay" in text and "ps" in text
+    assert "Energy" in text and "Area" in text
+    assert "vs base" not in text and "%" not in text
 
 
 def test_selecting_a_row_highlights_that_candidate_on_the_plot(win, qtbot):
@@ -1121,3 +1141,96 @@ def test_selecting_a_row_highlights_that_candidate_on_the_plot(win, qtbot):
     (x, y), = tab.selection_mark.get_offsets()
     assert x == pytest.approx(other.delay_worst_s * 1e12)
     assert y == pytest.approx(other.energy_cycle_j * 1e12)
+
+
+def _plot_window(qtbot, pdk, tmp_path):
+    """A window whose run frees layer, so the table offers a categorical column."""
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(apply_knob(problem, tech.stack, base, layer="Metal1"),
+                      delay=1e-9, energy=2e-12, area=50.0, n_stages=3),
+                a_row(apply_knob(problem, tech.stack, base, layer="Metal3"),
+                      delay=3e-9, energy=4e-12, area=150.0, n_stages=6)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab._set_free("layer", True)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    return tab
+
+
+def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
+    tab = _plot_window(qtbot, pdk, tmp_path)
+    options = {tab.x_combo.itemText(i) for i in range(tab.x_combo.count())}
+    assert {"Stages", "Delay", "Delay / length", "Energy", "Area",
+            "Objective"} <= options
+    assert "Layer" not in options  # categorical columns are not axes
+
+    tab.x_combo.setCurrentText("Delay / length")
+    tab.y_combo.setCurrentText("Area")
+    ax = tab.figure.axes[0]
+    assert ax.get_xlabel() == "Delay / length (ps/um)"
+    assert ax.get_ylabel() == "Area (um2)"
+    view = tab.views[0]
+    xs = [x for artist in tab.artist_candidates() for x, _y in artist.get_offsets()
+          if len(artist.get_offsets())]
+    assert view.delay_worst_s / view.route.length_um * 1e12 in [
+        pytest.approx(x) for x in xs]
+
+
+def test_colour_by_a_category_gives_a_legend(qtbot, pdk, tmp_path):
+    tab = _plot_window(qtbot, pdk, tmp_path)
+    assert "Layer" in [tab.color_combo.itemText(i) for i in range(tab.color_combo.count())]
+    tab.color_combo.setCurrentText("Layer")
+    legend = tab.figure.axes[0].get_legend()
+    assert legend is not None and legend.get_title().get_text() == "Layer"
+    assert sorted(t.get_text() for t in legend.get_texts()) == ["Metal1", "Metal3"]
+
+
+def test_colour_by_a_float_gives_a_heat_scale(qtbot, pdk, tmp_path):
+    tab = _plot_window(qtbot, pdk, tmp_path)
+    tab.color_combo.setCurrentText("Energy")
+    # One axes for the scatter and one for the colour bar; no categorical legend.
+    assert len(tab.figure.axes) == 2
+    assert tab.figure.axes[0].get_legend() is None
+    bar = tab.figure.axes[1]
+    assert bar.get_ylabel() == "Energy (pJ)"
+
+
+def test_a_finished_run_flushes_the_final_plot_draw(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        row = a_row(base)
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit([row], on_row)
+        return OptimizeResult(rows=[row], best=row, refs={"delay": 2e-9}, waves=1,
+                              simulated=1, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    draws = []
+    real_draw = tab.canvas.draw
+    tab.canvas.draw = lambda: (draws.append(1), real_draw())[1]
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    # Not just a queued draw_idle: the finish paints once, so the points are
+    # visible without waiting for a mouse move to trigger a repaint.
+    assert draws
+    assert tab.figure.axes[0].collections

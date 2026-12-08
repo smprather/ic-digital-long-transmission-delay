@@ -49,7 +49,7 @@ designs in batches to find the best layer, width and driver for a route.
   driver.
 - **Timing.** Delay, rise and fall delay, per-stage delays and
   transitions, the worst stage, and the Elmore estimate for comparison.
-- **Cost.** Energy per cycle, energy vs. the ideal `C·V²`, leakage, cell area,
+- **Cost.** Energy / cycle, energy vs. the ideal `C·V²`, leakage, cell area,
   area per mm.
 - **Trends.** A sweep of any route parameter against any output, as CSV, PNG
   and an interactive HTML page.
@@ -173,7 +173,7 @@ timing:
   Rise delay: 4.86 ns
   Fall delay: 4.05 ns
   Delay: 4.86 ns
-  Delay per length: 1.62 ps/um
+  Delay / length: 1.62 ps/um
   Signal velocity: 0.617 mm/ns
   Worst transition: 441 ps
   Elmore estimate (unrepeated): 4.18 ns
@@ -185,13 +185,13 @@ repeaters:
   Stage length: 375 um
   Cells: 8
   Area: 116 um2
-  Area per mm: 38.7 um2/mm
+  Area / mm: 38.7 um2/mm
 energy:
   E(0->1): 2.32 pJ
   E(1->0): 167 fJ
-  Energy per cycle: 2.49 pJ
-  Power per toggle rate: 2.49 mW/GHz
-  Energy per mm: 830 fJ/mm
+  Energy / cycle: 2.49 pJ
+  Power / frequency: 2.49 mW/GHz
+  Energy / mm: 830 fJ/mm
   Energy vs ideal: 1.13x ideal
   Leakage power: 13.2 nW
 simulated: 0, cached: 12, seconds: 0.03431
@@ -732,7 +732,7 @@ The GUI's third tab does the same search:
 
 ![The Optimize tab after a search, with the Pareto result highlighted in the table and plot](docs/images/optimize-tab.png)
 
-- The base geometry is shown above the settings, with **Use Solve route** to
+- The base geometry is shown above the settings, with **Import Solve tab parameters** to
   replace the snapshot explicitly. The settings scroll; **Run**, **Cancel**,
   progress and the activity line stay pinned.
 - **Goal** opens on **Minimize delay**. **Weighted objective** reveals the delay,

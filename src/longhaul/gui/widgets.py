@@ -91,6 +91,19 @@ class _Slider(QSlider):
         self.setTickPosition(QSlider.TickPosition.NoTicks)
         # PageUp/PageDown land on labelled values, set by the owning row.
         self._page_positions: list[int] | None = None
+        # A slider is not a volume control: the groove is one colour on both
+        # sides of the handle. Both sub-controls are painted, because a theme that
+        # colours sub-page would otherwise show a filled "volume" bar.
+        self.setStyleSheet(
+            "QSlider::groove:horizontal { height: 4px;"
+            " background: palette(mid); border-radius: 2px; }"
+            "QSlider::sub-page:horizontal { background: palette(mid);"
+            " border-radius: 2px; }"
+            "QSlider::add-page:horizontal { background: palette(mid);"
+            " border-radius: 2px; }"
+            "QSlider::handle:horizontal { width: 12px; margin: -5px 0;"
+            " border-radius: 6px; background: palette(button);"
+            " border: 1px solid palette(mid); }")
 
     def set_page_positions(self, positions: list[int] | None) -> None:
         self._page_positions = positions

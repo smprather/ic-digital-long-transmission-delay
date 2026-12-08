@@ -87,7 +87,7 @@ def test_builds_with_defaults(qtbot, gui_tech):
 def test_startup_solve_shows_result(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert w.panel_values()["Stages"] == "3"
+    assert "Stages: 3" in w.summary_metrics_text()
     assert "stale" not in w.result_text()
 
 
@@ -377,7 +377,7 @@ def test_change_triggers_solve_and_shows_result(qtbot, gui_tech):
     w.length_edit.editingFinished.emit()
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     assert calls[-1].length_um == 3000.0
-    assert w.panel_values()["Stages"] == "3"
+    assert "Stages: 3" in w.summary_metrics_text()
 
 
 def test_wide_wire_disables_one_cut(qtbot, gui_tech):
@@ -426,7 +426,8 @@ def test_the_panel_and_its_text_agree(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     values = w.panel_values()
-    assert values["Stages"] == "3" and values["Repeaters"] == "2"
+    summary = w.summary_metrics_text()
+    assert "Stages: 3" in summary and "Delay / length" in summary
     assert values["Rise delay"] == "1.20 ns" and values["Fall delay"] == "1.30 ns"
     assert values["Worst transition"] == "450 ps"
     # The text view is derived from the same pairs, not a second format.
@@ -460,10 +461,8 @@ def test_cannot_meet_clears_old_result(qtbot, gui_tech):
     assert "7.98 ns" not in visible_cells(w)
     assert "3000 um" in w.summary_label.text()
     assert "7.98 ns" not in w.summary_label.text()
-    # The previous result keeps its identity, labelled as previous.
-    assert w.previous_result.route.length_um == 5000.0
-    assert "previous" in w.stale_label.text().lower()
-    assert "5000 um" in w.stale_label.text() and "limit 0.5 ns" in w.stale_label.text()
+    # The old 5 mm answer is gone: nothing from it is kept or reachable.
+    assert not hasattr(w, "previous_result") and not hasattr(w, "copy_previous_button")
     # The current-result copy actions describe the 3 mm snapshot, never the 5 mm one.
     w.copy_text_button.click()
     clip = QGuiApplication.clipboard().text()
@@ -471,105 +470,57 @@ def test_cannot_meet_clears_old_result(qtbot, gui_tech):
     w.copy_json_button.click()
     doc = json.loads(QGuiApplication.clipboard().text())
     assert doc["status"] == "cannot_meet" and doc["route"]["length_um"] == 3000.0
-    # A copy taken from the previous result says where it came from.
-    w.copy_previous_button.click()
-    clip = QGuiApplication.clipboard().text()
-    assert clip.startswith("previous result") and "5000 um" in clip
 
 
-def test_copy_during_debounce_identifies_previous_route(qtbot, gui_tech):
-    # (a) a completion that arrives during the debounce
-    release, hold = threading.Event(), threading.Event()
+def test_a_result_landing_during_the_debounce_is_discarded(qtbot, gui_tech):
+    release = threading.Event()
     calls = []
 
     def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
         calls.append(route)
-        (release if len(calls) == 1 else hold).wait(5)
+        release.wait(5)
         return canned(route, max_tran_ns)
 
     w = window(qtbot, gui_tech, solve_fn, debounce_ms=1000)
     qtbot.waitUntil(lambda: len(calls) == 1, timeout=3000)
-    w.length_edit.setText("1234")  # a debounce is now pending
-    release.set()                  # the first solve finishes inside the debounce
-    qtbot.waitUntil(lambda: w.previous_result is not None, timeout=3000)
-    assert w.last_result is None and w.solve_state == "pending"
+    w.length_edit.setText("1234")  # a debounce is now pending; old answer cleared
+    assert w.accepted_result is None and w.solve_state == "pending"
+    release.set()  # the old solve finishes for the 5000 um snapshot
+    qtbot.wait(100)
+    # Its answer describes inputs that no longer exist, so it is discarded.
+    assert w.accepted_result is None and w.last_result is None
     assert not w.copy_text_button.isEnabled() and not w.copy_json_button.isEnabled()
-    assert w.copy_previous_button.isEnabled()
-    assert "previous" in w.stale_label.text().lower() and "5000 um" in w.stale_label.text()
-    w.copy_previous_button.click()
-    clip = QGuiApplication.clipboard().text()
-    assert clip.startswith("previous result")
-    # The copy carries the submitted snapshot, not what the widgets hold now.
-    assert "5000 um" in clip and "1234" not in clip
-    hold.set()
-    w.close()
-
-    # (b) a late completion after cancellation
-    late = threading.Event()
-    seen = []
-
-    def slow(tech, route, max_tran_ns, cancel=None, progress=None):
-        seen.append(route)
-        if len(seen) == 1:
-            late.wait(5)
-        return canned(route, max_tran_ns)
-
-    w2 = window(qtbot, gui_tech, slow)
-    qtbot.waitUntil(lambda: len(seen) == 1, timeout=3000)
-    w2.length_edit.setText("1234")
-    qtbot.waitUntil(lambda: "waiting for the previous solve" in w2.activity_text)
-    assert len(seen) == 1
-    late.set()  # the cancelled first solve completes late, before new work may run
-    qtbot.waitUntil(lambda: w2.solve_state == "met", timeout=3000)
-    assert w2.accepted_result.route.length_um == 1234.0
-    qtbot.waitUntil(lambda: not w2._workers, timeout=3000)
-    assert w2.solve_state == "met" and w2.previous_result is None
-    assert w2.accepted_result.route.length_um == 1234.0
-    w2.copy_text_button.click()
-    clip = QGuiApplication.clipboard().text()
-    assert "1234 um" in clip and "5000" not in clip and "previous" not in clip.lower()
-
-
-def test_stale_result_is_drawn_greyed(qtbot, gui_tech):
-    """Replaced by the schematic: a stale result keeps its identity and says so."""
+def test_changing_an_input_clears_the_result(qtbot, gui_tech):
     w = window(qtbot, gui_tech, debounce_ms=5000)
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
     w.length_edit.setText("4000")
     assert w.solve_state == "pending" and w.accepted_result is None
-    assert w.previous_result.route.length_um == 5000.0
-    assert "previous" in w.stale_label.text().lower() and "5000 um" in w.stale_label.text()
-    assert w.diagram.state == "previous"
-    assert w.diagram.data is not None and w.diagram.data.n_stages == 3
-
-
-def test_result_landing_during_debounce_is_shown_as_stale(qtbot, gui_tech):
+    assert visible_cells(w) == []
+    assert w.diagram.state == "awaiting" and w.diagram.data is None
+def test_an_old_result_never_returns_during_the_debounce(qtbot, gui_tech):
     release = threading.Event()
     calls = []
 
     def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
         calls.append(route)
         if len(calls) == 1:
-            release.wait(5)  # the first solve is still running
+            release.wait(5)
         else:
-            threading.Event().wait(5)  # the second runs "forever"
+            threading.Event().wait(5)
         return canned(route, max_tran_ns)
 
     w = window(qtbot, gui_tech, solve_fn, debounce_ms=1000)
     qtbot.waitUntil(lambda: len(calls) == 1, timeout=3000)
-    w.length_edit.setText("1234")  # a debounce is now pending
-    release.set()  # the first solve finishes inside the debounce
-    qtbot.waitUntil(lambda: w.previous_result is not None, timeout=3000)
-    # It belongs to an older snapshot: previous, never the current result.
+    w.length_edit.setText("1234")
+    release.set()
+    qtbot.wait(100)
     assert w.last_result is None and w.solve_state == "pending"
-    assert "previous" in w.stale_label.text().lower() and "5000 um" in w.stale_label.text()
-    assert not w.copy_text_button.isEnabled() and not w.copy_json_button.isEnabled()
-    qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)  # the second solve runs
+    assert visible_cells(w) == []
+    qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)
     assert w.solve_state == "running" and w.accepted_result is None
-    assert "5000 um" in w.stale_label.text()
+    assert visible_cells(w) == []
     release.clear()
     w.close()
-
-
 def test_unexpected_exception_shows_type(qtbot, gui_tech):
     def broken(tech, route, max_tran_ns, cancel=None, progress=None):
         raise KeyError("nope")
@@ -605,8 +556,8 @@ def test_cancelled_worker_does_not_update_result(qtbot, gui_tech):
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
     assert w.accepted_result.route.length_um == 1234.0
     qtbot.waitUntil(lambda: not w._workers, timeout=3000)
-    # The cancelled completion is discarded: neither current nor previous.
-    assert w.solve_state == "met" and w.previous_result is None
+    # The cancelled completion is discarded: only the new answer is kept.
+    assert w.solve_state == "met" and not hasattr(w, "previous_result")
     assert w.accepted_result.route.length_um == 1234.0
     assert "1234 um" in w.summary_label.text()
 
@@ -617,7 +568,7 @@ def test_real_solve_in_gui(qtbot, tech):
     qtbot.addWidget(keep_alive(w))
     qtbot.waitUntil(lambda: w.last_result is not None and w.last_result.status == "met",
                     timeout=30000)
-    assert int(w.panel_values()["Stages"]) >= 1
+    assert int(w.last_result.probe.n_stages) >= 1
 
 
 def test_default_max_tran_above_one_ns(qtbot, gui_tech):
@@ -802,10 +753,9 @@ def test_the_panel_is_grouped_through_the_registry(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     values = w.panel_values()
-    for label in ("Rise delay", "Worst transition", "Stages", "Energy per cycle",
-                  "Wire R per um", "Energy vs ideal"):
+    for label in ("Rise delay", "Worst transition", "R / um", "Energy vs ideal"):
         assert label in values
-    assert values["Stages"] == "3"
+    assert "Stages: 3" in w.summary_metrics_text()
     assert values["Energy vs ideal"].endswith("x ideal")
     assert "Timing:" in w.result_text() and "Energy:" in w.result_text()
 
@@ -814,7 +764,7 @@ def test_a_missing_energy_value_is_an_em_dash(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, facts=False))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     # Without facts the energy group has no values, so it is not shown at all.
-    assert "Wire R per um" not in w.panel_values()
+    assert "R / um" not in w.panel_values()
 
 
 def test_the_waveform_tab_plots_both_edges(qtbot, gui_tech, tmp_path):
@@ -874,14 +824,12 @@ def test_a_polarity_warning_reaches_the_status(qtbot, gui_tech, tmp_path):
     assert "[polarity]" in w.status_text()
 
 
-def test_stale_marking_survives_the_panel(qtbot, gui_tech, tmp_path):
+def test_marking_stale_clears_the_panel(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
     w._mark_stale()
-    assert w.accepted_result is None and w.previous_result is not None
-    assert "previous result" in w.result_text()
-
-
+    assert w.accepted_result is None
+    assert w.result_text() == "" and visible_cells(w) == []
 def test_the_delay_markers_sit_at_the_input_crossing_plus_the_delay(qtbot, gui_tech, tmp_path):
     # The deck measures each delay from the input's threshold crossing, which is
     # 0.1 ns in, so a marker drawn at t = delay would sit left of the crossing.
@@ -949,16 +897,21 @@ def test_the_waveform_merges_coincident_thresholds_into_one_entry(qtbot, gui_tec
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     ax = w.wave_axes
-    # At a 50% swing target the midpoint, both input thresholds and both delay
-    # targets are numerically the same level: one entry, not five.
+    # The 20/50/80% levels are three entries; at the 50% level the midpoint, both
+    # input thresholds and both delay targets merge into one role list.
     thresholds = _lines(ax, "threshold")
-    assert len(thresholds) == 1
-    assert thresholds[0].get_ydata()[0] == pytest.approx(0.54)
+    levels = sorted(line.get_ydata()[0] for line in thresholds)
+    assert levels == pytest.approx([0.2 * 1.08, 0.54, 0.8 * 1.08])
     entries = [t.get_text() for t in w.wave_figure.legends[0].get_texts()
                if "of VDD" in t.get_text()]
-    assert len(entries) == 1
+    assert len(entries) == 3
+    middle = next(entry for entry in entries if "50%" in entry)
     for role in ("midpoint", "A input", "B delay target"):
-        assert role in entries[0]
+        assert role in middle
+    low = next(entry for entry in entries if "20%" in entry)
+    high = next(entry for entry in entries if "80%" in entry)
+    assert "rise slew low" in low and "fall slew low" in low
+    assert "rise slew high" in high and "fall slew high" in high
 
     # A different swing target splits them again.
     cfg = dataclasses.replace(gui_tech.cfg, delay_target_swing_pct=80.0)
@@ -967,6 +920,14 @@ def test_the_waveform_merges_coincident_thresholds_into_one_entry(qtbot, gui_tec
     qtbot.waitUntil(lambda: w2.last_result is not None, timeout=3000)
     levels = sorted(line.get_ydata()[0] for line in _lines(w2.wave_axes, "threshold"))
     assert levels == pytest.approx([0.2 * 1.08, 0.54, 0.8 * 1.08])
+
+
+def test_the_wave_axis_shows_twice_the_measured_delay(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    probe = w.accepted_result.probe
+    expected = 2.0 * max(probe.delay_rise_s, probe.delay_fall_s) * 1e9
+    assert w.wave_axes.get_xlim() == pytest.approx((0.0, expected))
 
 
 def test_the_waveform_tags_node_b_on_an_inverted_arrival(qtbot, gui_tech, tmp_path):
@@ -1047,33 +1008,25 @@ def _lightness(colour):
 
 def test_the_empty_and_pending_waveform_states_stay_informative(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path), debounce_ms=5000)
-    # Nothing has arrived yet: the axes still say what they would show.
     ax = w.wave_axes
     assert ax.get_xlabel() == "time (ns)" and ax.get_ylabel() == "voltage (V)"
     assert "no result yet" in " ".join(t.get_text() for t in ax.texts)
     assert not _lines(ax, "trace:rise:B")
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
     w._mark_stale()
-    # The inputs moved on: the previous waveform stays, labelled as previous.
+    # The old waveform goes with the old result; the empty state says why.
     assert w.solve_state == "pending" and w.accepted_result is None
-    assert _lines(w.wave_axes, "trace:rise:B")
-    assert "previous result" in w.wave_axes.get_title()
-    assert "5000 um" in w.wave_axes.get_title()
-    assert w.wave_axes.get_xlabel() == "time (ns)"
-
-
-def test_a_stale_result_is_marked_in_the_results_and_waveform_tabs(qtbot, gui_tech, tmp_path):
-    # The text view is not on screen, so the visible tabs carry the stale cue.
+    assert not _lines(w.wave_axes, "trace:rise:B")
+    assert "waiting for the inputs to settle" in " ".join(
+        t.get_text() for t in w.wave_axes.texts)
+def test_a_changed_input_clears_results_and_waveform(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert not w.stale_label.isVisibleTo(w) and w.panel.isEnabled()
+    assert w.panel.isEnabled() and not hasattr(w, "stale_label")
     w._mark_stale()
-    assert w.stale_label.isVisibleTo(w) and "stale" in w.stale_label.text()
-    assert not w.panel.isEnabled()  # the values grey out
-    traces = [ln for ln in w.wave_axes.lines if ln.get_label().endswith("end of line")]
-    assert len(traces) == 2 and all(ln.get_alpha() == 0.4 for ln in traces)
-
-
+    assert visible_cells(w) == [] and w.result_text() == ""
+    assert not [ln for ln in w.wave_axes.lines
+                if ln.get_label().endswith("end of line")]
 def test_slider_values_are_the_sweep_grid(qtbot):
     s = FloatSlider("Cap", "", Range(1.1, 1.0, 2.0, 0.05))
     qtbot.addWidget(s)
@@ -1234,7 +1187,7 @@ def test_the_activity_and_cancel_live_outside_the_tabs(qtbot, pdk, tmp_path):
     assert not w.cancel_button.isEnabled()
 
 
-def test_cancelled_rerun_labels_the_previous_snapshot(qtbot, gui_tech):
+def test_cancelled_rerun_keeps_no_old_snapshot(qtbot, gui_tech):
     started = threading.Event()
     calls = 0
 
@@ -1257,13 +1210,8 @@ def test_cancelled_rerun_labels_the_previous_snapshot(qtbot, gui_tech):
     qtbot.waitUntil(lambda: w.solve_state == "cancelled")
     assert "cancelled" in w.status_text()
     assert "No current result" in w.summary_label.text()
-    assert not w.copy_json_button.isEnabled() and w.copy_previous_button.isEnabled()
-    assert "Previous result" in w.diagram_heading.text()
-
-
-# --- Task 9: the route schematic and the focused Solve pane -------------------
-
-
+    assert not w.copy_json_button.isEnabled() and not hasattr(w, "copy_previous_button")
+    assert not w.diagram_heading.isVisible()
 def diagram_result(route, n_stages, *, end_kind="end_load", end_cell=None, end_fanout=1,
                    polarity_fix=None, warnings=(), max_tran_ns=0.5):
     """A SolveResult whose probe describes exactly the end structure under test."""
@@ -1321,11 +1269,11 @@ def test_route_diagram_end_load_boundary(pdk):
     assert len(route_spans) == 12
     assert all(s.length_um == pytest.approx(5000.0 / 12) for s in route_spans)
     assert data.facts == (
-        "Metal4 · 416.7 µm per span",
+        "Metal4 · 416.7 µm / span",
         "0.20 µm width · 0.21 µm spacing",
         "Metal3 below · TopMetal1 above · 1 via cut")
     assert data.title == "5.00 mm route"
-    assert data.subtitle == "12 stages · 11 repeaters"
+    assert data.subtitle == "12 stages"
     assert data.notes == ()
     assert "before the sg13cmos5l_buf_4 end load" in data.aria_label
     # A long route keeps the first stages, an explicit omitted range and the last stage.
@@ -1371,7 +1319,7 @@ def test_route_diagram_restorer_replaces_load(pdk):
     assert isinstance(parts[boundary - 1], DiagramSpan)
     assert parts[boundary - 1].kind == "terminal"  # ... after its inversion bubble
     assert parts[boundary + 2] == fanout
-    assert "Metal4 · 300 µm per span" in data.facts
+    assert "Metal4 · 300 µm / span" in data.facts
     assert "fanout loads beyond B" in data.aria_label
     elided = data.elided(2)
     assert [c.caption for c in elided.cells] == ["Stage 1", "Stage 5", "Restorer",
@@ -1408,20 +1356,15 @@ def test_route_diagram_tracks_result_revision(qtbot, gui_tech, tmp_path):
     assert w.diagram.state == "current"
     assert w.diagram.data is not None and w.diagram.data.n_stages == 3
     assert [c.caption for c in w.diagram.data.cells][-1] == "End load"
-    assert "previous" not in w.diagram.accessibleName().lower()
-    # The inputs moved on: the schematic stays, but it can no longer pass for current.
+    assert "awaiting" not in w.diagram.accessibleName().lower()
+    # The inputs moved on: the schematic clears with the result.
     w._mark_stale()
-    assert w.diagram.state == "previous"
-    assert w.diagram.data is not None
-    assert "previous" in w.diagram.accessibleName().lower()
-    assert "previous" in w.diagram.accessibleDescription().lower()
+    assert w.diagram.state == "awaiting" and w.diagram.data is None
+    assert "awaiting" in w.diagram.accessibleName().lower()
     # A solve with no selected probe never shows a current schematic.
     w2 = window(qtbot, gui_tech, make_fake(status="failed"))
     qtbot.waitUntil(lambda: w2.solve_state == "failed", timeout=3000)
     assert w2.diagram.state == "awaiting" and w2.diagram.data is None
-    assert "awaiting" in w2.diagram.accessibleName().lower()
-
-
 def test_route_context_is_visible_in_results_and_waveform(qtbot, gui_tech):
     w = window(qtbot, gui_tech, diagram_solver(
         5, end_kind="restorer", end_cell="sg13cmos5l_inv_2", end_fanout=3,
@@ -1436,7 +1379,7 @@ def test_route_context_is_visible_in_results_and_waveform(qtbot, gui_tech):
         assert w.diagram_heading.isVisible()
         assert "polarity restored" in w.diagram_heading.text()
         assert w.diagram_facts.isVisible()
-        assert "300 µm per span" in w.diagram_facts.text()
+        assert "300 µm / span" in w.diagram_facts.text()
         assert "0.20 µm width · 0.21 µm spacing" in w.diagram_facts.text()
         assert w.diagram_note.isVisible()
         assert w.diagram_note.text() == "End load replaced by restorer"
@@ -1444,9 +1387,8 @@ def test_route_context_is_visible_in_results_and_waveform(qtbot, gui_tech):
     qtbot.wait(10)
     assert w.diagram._needed(w.diagram._shown) <= w.diagram.width()
     w._mark_stale()
-    assert w.diagram_heading.isVisible()
-    assert "Previous result" in w.diagram_heading.text()
-    assert "1.50 mm route" in w.diagram_heading.text()
+    assert not w.diagram_heading.isVisible()
+    assert w.diagram.state == "awaiting"
 
 
 def test_a_narrow_schematic_elides_the_middle_stages(qtbot, pdk):
@@ -1483,15 +1425,20 @@ def test_a_wide_schematic_draws_every_stage(qtbot, pdk):
         "Stage 1", "Stage 2", "Stage 3", "End load"]
 
 
-def test_the_summary_shows_the_limit_worst_stage_and_edge(qtbot, gui_tech, tmp_path):
+def test_the_summary_leads_with_delay_per_length_and_details_keep_the_edge(
+        qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
     summary = w.summary_metrics_text()
-    for label in ("Delay", "Worst transition", "Repeaters", "Energy per cycle", "Area"):
+    for label in ("Delay", "Delay / length", "Stages", "Energy / cycle", "Area"):
         assert label in summary
-    assert "450 ps" in summary
-    assert "limit 0.5 ns" in summary
-    assert "stage 2" in summary and "fall" in summary
+    # The worst transition moved to Details, where its stage and edge stay visible.
+    assert "Worst transition" not in summary
+    values = w.panel_values()
+    assert values["Worst transition"] == "450 ps"
+    assert values["Worst transition stage"] == "2"
+    assert values["Worst transition edge"] == "fall"
+    assert "Delay / length" in summary
 
 
 def test_per_stage_measurements_stay_in_the_json(qtbot, gui_tech, tmp_path):
@@ -1506,38 +1453,30 @@ def test_per_stage_measurements_stay_in_the_json(qtbot, gui_tech, tmp_path):
     assert doc["worst_tran_stage"] == 2 and doc["worst_tran_edge"] == "fall"
 
 
-def test_the_remaining_metrics_live_under_details(qtbot, gui_tech, tmp_path):
+def test_the_remaining_metrics_are_always_shown(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
-    assert w.details_group.title() == "Details"
-    assert w.details_group.isAncestorOf(w.panel)
-    assert not w.details_group.isAncestorOf(w.summary_metrics)
+    # There is no Details toggle: the long table is part of the results pane.
+    assert w.panel.isVisibleTo(w)
     values = w.panel_values()
-    for label in ("Rise delay", "Stage length", "Wire R per um", "Energy vs ideal"):
+    for label in ("Rise delay", "Stage length", "R / um", "Energy vs ideal"):
         assert label in values
 
 
-def test_the_primary_inputs_lead_and_advanced_holds_the_rest(qtbot, gui_tech):
-    def inside(group, widget):
-        # A slider's own widget is never laid out: its track is what the pane holds.
-        return group.isAncestorOf(getattr(widget, "track", widget))
-
+def test_every_input_is_shown_without_an_advanced_drawer(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    assert w.advanced_group.title() == "Advanced"
-    for widget in (w.plane_combo, w.over_combo, w.width_slider, w.spacing_slider,
-                   w.cap_slider, w.supply_slider, w.end_load_check):
-        assert inside(w.advanced_group, widget)
+    # Every control is visible at once; nothing hides behind a collapsed group.
     for widget in (w.length_edit, w.vth_combo, w.drive_slider, w.layer_slider,
-                   w.tran_slider, w.run_button, w.auto_update_check):
-        assert not inside(w.advanced_group, widget)
+                   w.tran_slider, w.plane_combo, w.over_combo, w.width_slider,
+                   w.spacing_slider, w.cap_slider, w.supply_slider,
+                   w.end_load_check, w.run_button, w.auto_update_check):
+        # A slider's own widget is never laid out: its track is what the pane holds.
+        assert getattr(widget, "track", widget).isVisibleTo(w), widget
+    assert not hasattr(w, "advanced_group")
+    assert not hasattr(w, "details_group")
     assert w.run_button.text() == "Run solve"
     assert w.auto_update_check.text() == "Auto update"
     assert w.auto_update_check.isChecked()
-    assert not w.plane_combo.isVisibleTo(w)
-    w.advanced_group.setChecked(True)
-    assert w.plane_combo.isVisibleTo(w)
-    w.details_group.setChecked(False)
-    assert not w.panel.isVisibleTo(w)
 
 
 def test_auto_update_holds_the_snapshot_until_run_solve(qtbot, gui_tech):

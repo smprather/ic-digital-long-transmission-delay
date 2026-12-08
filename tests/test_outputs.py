@@ -8,7 +8,7 @@ from longhaul import outputs
 
 SWEEP_NAMES = {
     "delay_rise_s", "delay_fall_s", "delay_worst_s", "delay_per_um_s",
-    "velocity_m_per_s", "worst_tran_s", "n_stages", "repeaters", "stage_length_um",
+    "velocity_m_per_s", "worst_tran_s", "n_stages", "stage_length_um",
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
 }
@@ -37,7 +37,7 @@ def test_plottable_names_match_the_sweep_design():
 
 
 def test_groups():
-    assert outputs.groups() == ("timing", "repeaters", "energy", "wire", "polarity")
+    assert outputs.groups() == ("timing", "structure", "energy", "wire", "polarity")
 
 
 def test_derived_values(result):
@@ -48,7 +48,6 @@ def test_derived_values(result):
     assert v["velocity_m_per_s"] == exact(result.route.length_um * 1e-6 / worst)
     assert v["worst_tran_s"] == exact(1.5e-11)
     assert v["worst_tran_stage"] == 3 and v["worst_tran_edge"] == "rise"
-    assert v["repeaters"] == result.probe.n_stages - 1
     assert v["area_per_mm_um2"] == exact(
         result.cell_area_um2 / (result.route.length_um / 1000))
     assert v["energy_cycle_j"] == exact(v["energy_rise_j"] + v["energy_fall_j"])
@@ -82,7 +81,7 @@ def test_the_summary_metrics_and_the_per_stage_json_survive(result):
     """The schematic replaces the stage chart, so the per-stage numbers must still be
     reachable: the summary reads them from the registry and the JSON keeps them."""
     values = outputs.values(result)
-    for name in ("delay_worst_s", "worst_tran_s", "repeaters", "energy_cycle_j",
+    for name in ("delay_worst_s", "worst_tran_s", "n_stages", "energy_cycle_j",
                  "area_um2", "worst_tran_stage", "worst_tran_edge"):
         assert name in outputs.names() and values[name] is not None
     assert values["worst_tran_stage"] == 3 and values["worst_tran_edge"] == "rise"

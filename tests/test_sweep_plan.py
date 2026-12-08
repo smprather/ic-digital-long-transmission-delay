@@ -248,3 +248,41 @@ def test_skips_collapse_to_one_line_per_curve_and_reason(pdk, tmp_path):
     assert any("values)" in s for s in skip_lines)
     capped = describe(p, pv, max_skip_lines=1)
     assert len(capped) == 4 and "more" in capped[-1]
+
+
+def test_a_sweep_range_may_leave_the_slider_bounds(pdk):
+    # supply_pin_ohms is configured 0..200 only as a slider placeholder; a sweep
+    # that asks for 10..1000 must plan 1000, not silently stop at 200.
+    p = plan(pdk, x={"param": "supply_pin_ohms", "from": 10.0, "to": 1000.0},
+             max_points=200)
+    assert p.x_values[0] == 10.0 and p.x_values[-1] == 1000.0
+    assert len(p.x_values) == 100
+
+
+def test_a_step_samples_both_endpoints(pdk):
+    p = plan(pdk, x={"param": "supply_pin_ohms", "from": 10.0, "to": 200.0,
+                     "step": 25.0}, max_points=200)
+    # Step 25 on a 10-ohm grid: every 20 ohms, with the far endpoint kept even
+    # though the step does not divide the range.
+    assert p.x_values == (10.0, 30.0, 50.0, 70.0, 90.0, 110.0, 130.0, 150.0,
+                          170.0, 190.0, 200.0)
+
+
+def test_a_count_distributes_points_evenly_with_endpoints(pdk):
+    p = plan(pdk, x={"param": "supply_pin_ohms", "from": 10.0, "to": 100.0,
+                     "count": 4}, max_points=200)
+    assert p.x_values == (10.0, 40.0, 70.0, 100.0)
+
+
+def test_an_explicit_x_sampling_is_not_thinned_by_max_points(pdk):
+    p = plan(pdk, x={"param": "supply_pin_ohms", "from": 10.0, "to": 100.0,
+                     "count": 10}, max_points=2)
+    assert len(p.x_values) == 10 and p.x_values[-1] == 100.0
+
+
+def test_a_grouped_numeric_axis_accepts_a_step(pdk):
+    p = plan(pdk, x=LENGTH,
+             group_by=[{"param": "supply_pin_ohms", "from": 10.0, "to": 100.0,
+                        "step": 30.0}], max_points=200)
+    grouped = sorted({pt.curve[0][1] for r in p.routes for pt in r.points})
+    assert grouped == [10.0, 40.0, 70.0, 100.0]

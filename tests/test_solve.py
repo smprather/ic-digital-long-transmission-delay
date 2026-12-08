@@ -79,7 +79,6 @@ def test_to_json_carries_every_registry_name(tmp_tech, route):
     # that is wrong by a factor of two.
     assert doc["delay_worst_s"] == pytest.approx(1e-9, rel=1e-9, abs=0.0)
     assert doc["delay_worst_s"] == exact(max(r.probe.delay_rise_s, r.probe.delay_fall_s))
-    assert doc["repeaters"] == 0
     assert doc["polarity_fix"] is None  # a buffer needs no fix
     json.dumps(doc)
 

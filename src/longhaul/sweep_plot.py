@@ -204,9 +204,10 @@ def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
         scaled = [v * factor for v in _all_values(plan, points, name)]
         if scaled:  # whole-number limits, so a flat or narrow plot still has whole ticks
             ax.set_ylim(math.floor(min(scaled)) - 1, math.ceil(max(scaled)) + 1)
-    ax.set_title(output.label, color=style.ink)
     ax.set_xlabel(x_axis_label(plan.x_param), color=style.ink)
-    ax.set_ylabel(unit, color=style.ink)
+    # The metric names the axis; a title would repeat it above the plot.
+    ax.set_ylabel(f"{output.label} ({unit})" if unit else output.label,
+                  color=style.ink)
     apply_style(ax.figure, ax, style)
 
 
@@ -267,8 +268,7 @@ def write_html(path: Path, plan: SweepPlan, points: Sequence[PointResult],
     from plotly.subplots import make_subplots
 
     outs = [outputs.by_name(n) for n in names]
-    fig = make_subplots(rows=math.ceil(len(outs) / 3), cols=min(3, len(outs)),
-                        subplot_titles=[o.label for o in outs])
+    fig = make_subplots(rows=math.ceil(len(outs) / 3), cols=min(3, len(outs)))
     categorical = plan.x_param not in NUMERIC
     xlabel = x_axis_label(plan.x_param)
     failed_shown = False
@@ -305,7 +305,8 @@ def write_html(path: Path, plan: SweepPlan, points: Sequence[PointResult],
                 row=row, col=col)
             failed_shown = True
         fig.update_xaxes(title_text=xlabel, row=row, col=col)
-        fig.update_yaxes(title_text=unit, row=row, col=col)
+        fig.update_yaxes(title_text=f"{output.label} ({unit})" if unit else output.label,
+                         row=row, col=col)
         if categorical:
             fig.update_xaxes(tickvals=list(range(len(plan.x_values))),
                              ticktext=[str(v) for v in plan.x_values], row=row, col=col)

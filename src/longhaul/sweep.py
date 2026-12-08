@@ -137,13 +137,15 @@ def _bounds(g: tuple[float, float, float, float]) -> tuple[int, int | None]:
 
 
 def _snap(cfg: Config, param: str, value: float, key: str) -> float:
+    """`value` on the parameter's step grid, not clamped to the slider bounds.
+
+    A sweep may deliberately leave the range the Solve sliders cover (the supply
+    pin resistance bounds, for one, are placeholders), so only the step is
+    enforced here; the fixed-value checks still use the configured range."""
     if not math.isfinite(value):
         raise PlanError(f"{key}: must be finite, got {value}")
-    anchor, step, low, high = _grid(cfg, param)
-    try:
-        return grid.snap(value, anchor, step, low, high)
-    except ValueError as exc:
-        raise PlanError(f"{key}: {exc}") from None
+    anchor, step, _low, _high = _grid(cfg, param)
+    return grid.value_at(anchor, step, grid.index_of(value, anchor, step))
 
 
 def _check_fixed_number(cfg: Config, param: str, value: float) -> None:
@@ -231,7 +233,8 @@ def _group_values(cfg, catalog, stack, axis: Axis, key: str,
     i0, i1 = _index_range(cfg, axis, key)
     anchor, step, _, _ = _grid(cfg, axis.param)
     return [grid.value_at(anchor, step, k)
-            for k in grid.spaced(i0, i1, axis.count or DEFAULT_COUNT)]
+            for k in _sample_indices(cfg, axis.param, i0, i1, count=axis.count,
+                                     step=axis.step, key=key)]
 
 
 def _plane(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
@@ -246,6 +249,26 @@ def _plane(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | 
     if rule in names[:i]:
         return rule, None
     return None, f"ground_plane: {rule!r} must be FOX or a layer below {layer}"
+
+
+def _sample_indices(cfg: Config, param: str, i0: int, i1: int, *,
+                    count: int | None, step: float | None,
+                    key: str) -> list[int]:
+    """Indices from `i0` to `i1` by a point count or a step size.
+
+    Both endpoints are always included. A step is rounded to the parameter's grid
+    and the final point is appended even when the step does not divide the range,
+    so an integer range never silently loses its top value."""
+    if step is not None:
+        if step <= 0:
+            raise PlanError(f"{key}.step: must be above 0, got {step}")
+        _anchor, quantum, _low, _high = _grid(cfg, param)
+        stride = max(1, round(step / quantum))
+        indices = list(range(i0, i1 + 1, stride))
+        if indices[-1] != i1:
+            indices.append(i1)
+        return indices
+    return grid.spaced(i0, i1, count or DEFAULT_COUNT)
 
 
 def _over(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
@@ -353,14 +376,20 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
     else:
         i0, i1 = _index_range(cfg, x_axis, "sweep.x")
         anchor, step, _, _ = _grid(cfg, xp)
-        size = i1 - i0 + 1
-        n_x = size if xp == "max_tran_ns" else min(size, max_points // curves_budget)
-        if n_x < min(2, size):
-            raise PlanError(
-                f"max_points = {max_points} leaves {n_x} x value(s) for each of "
-                f"{curves_budget} curves; at least 2 are needed: raise the budget or "
-                "group by fewer values")
-        x_values = [grid.value_at(anchor, step, k) for k in grid.spaced(i0, i1, n_x)]
+        if x_axis.count is not None or x_axis.step is not None:
+            # An explicit sampling is the user's ask; max_points does not thin it.
+            indices = _sample_indices(cfg, xp, i0, i1, count=x_axis.count,
+                                      step=x_axis.step, key="sweep.x")
+        else:
+            size = i1 - i0 + 1
+            n_x = size if xp == "max_tran_ns" else min(size, max_points // curves_budget)
+            if n_x < min(2, size):
+                raise PlanError(
+                    f"max_points = {max_points} leaves {n_x} x value(s) for each of "
+                    f"{curves_budget} curves; at least 2 are needed: raise the budget or "
+                    "group by fewer values")
+            indices = grid.spaced(i0, i1, n_x)
+        x_values = [grid.value_at(anchor, step, k) for k in indices]
     explicit_or_cat = x_axis.values is not None or xp not in NUMERIC
     if explicit_or_cat and xp != "max_tran_ns" and curves_budget * len(x_values) > max_points:
         raise PlanError(
