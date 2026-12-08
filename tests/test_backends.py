@@ -331,12 +331,12 @@ def test_begin_run_refreshes_tool_backend_identities(pdk, tmp_path, monkeypatch)
     calls = {"ngspice": 0, "magic": 0}
 
     @lru_cache(maxsize=1)
-    def fake_ngspice():
+    def fake_ngspice(cancel=None):
         calls["ngspice"] += 1
         return f"ng-{calls['ngspice']}"
 
     @lru_cache(maxsize=1)
-    def fake_magic():
+    def fake_magic(cancel=None):
         calls["magic"] += 1
         return f"magic-{calls['magic']}"
 
