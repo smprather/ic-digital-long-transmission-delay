@@ -354,6 +354,8 @@ class LsfExecutor(ProbeExecutor):
         response_path = directory / "response.json"
         grace_end = self.clock() + self.settings.grace_s
         while not response_path.is_file():
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
             if self.clock() >= grace_end:
                 raise SimulationFailed(
                     f"LSF job {job_id} finished but wrote no response after "

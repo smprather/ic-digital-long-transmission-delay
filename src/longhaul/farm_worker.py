@@ -81,14 +81,15 @@ def run_request(request_path: Path, response_path: Path, *,
                 _run_edge, item, scratch, result_dir, run_deck_fn)
                 for item in request["edges"]}
         edges = {edge: future.result() for edge, future in futures.items()}
+        # This host's own identity, computed here and not echoed from the request.
+        identity = identity_fn()
     except BaseException as error:  # noqa: BLE001 - reported to the coordinator
         print(f"longhaul farm worker: {error}", file=sys.stderr)
         return 1
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     response = {"version": RESPONSE_VERSION, "key": request["key"],
-                "backend": request["backend"], "ngspice": identity_fn(),
-                "edges": edges}
+                "backend": request["backend"], "ngspice": identity, "edges": edges}
     tmp = response_path.with_name(f".{response_path.name}.tmp")
     tmp.write_text(json.dumps(response))
     os.replace(tmp, response_path)
