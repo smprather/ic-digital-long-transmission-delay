@@ -336,6 +336,104 @@ def test_the_main_tab_pauses_during_a_sweep_and_solves_the_edits_after(qtbot, pd
     assert len(main_calls) == 2 and main_calls[-1].length_um == 4321.0
 
 
+def test_manual_solve_interrupted_by_study_restarts_with_auto_off(qtbot, pdk, tmp_path):
+    release_solve = threading.Event()
+    release_study = threading.Event()
+    solve_calls = []
+    study_calls = []
+
+    def manual(tech, route, max_tran_ns, cancel=None, progress=None):
+        solve_calls.append(route)
+        if len(solve_calls) == 2:
+            release_solve.wait(5)
+            if cancel is not None and cancel.cancelled:
+                return canned_result(route, max_tran_ns, status="cancelled")
+        return canned_result(route, max_tran_ns)
+
+    def study(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        study_calls.append(route)
+        if len(study_calls) == 1:
+            release_study.wait(5)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=manual, debounce_ms=0,
+                   sweep_solve_fn=study)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: len(solve_calls) == 1 and w.solve_state == "met", timeout=5000)
+    w.auto_update_check.setChecked(False)
+    w.length_edit.setText("4000")
+    w.run_button.click()
+    qtbot.waitUntil(lambda: len(solve_calls) == 2 and w.solve_state == "running", timeout=5000)
+
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: w._paused, timeout=5000)
+    # Editing while the study holds the slot keeps only the latest request.
+    w.length_edit.setText("4321")
+    qtbot.wait(100)
+    assert len(solve_calls) == 2
+
+    release_solve.set()
+    release_study.set()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    qtbot.waitUntil(lambda: len(solve_calls) == 3, timeout=5000)
+    qtbot.wait(150)
+    assert len(solve_calls) == 3 and solve_calls[-1].length_um == 4321.0
+    assert w.solve_state == "met" and not w.jobs.busy
+
+
+def test_closing_or_cancelling_drops_the_pending_solve(qtbot, pdk, tmp_path):
+    def interrupted_window():
+        release_solve = threading.Event()
+        release_study = threading.Event()
+        solve_calls = []
+
+        def manual(tech, route, max_tran_ns, cancel=None, progress=None):
+            solve_calls.append(route)
+            if len(solve_calls) == 2:
+                release_solve.wait(5)
+                if cancel is not None and cancel.cancelled:
+                    return canned_result(route, max_tran_ns, status="cancelled")
+            return canned_result(route, max_tran_ns)
+
+        def study(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+            release_study.wait(5)
+            return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+        w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=manual, debounce_ms=0,
+                       sweep_solve_fn=study)
+        qtbot.addWidget(keep_alive(w))
+        qtbot.waitUntil(lambda: len(solve_calls) == 1 and w.solve_state == "met",
+                       timeout=5000)
+        w.auto_update_check.setChecked(False)
+        w.length_edit.setText("4000")
+        w.run_button.click()
+        qtbot.waitUntil(lambda: len(solve_calls) == 2 and w.solve_state == "running",
+                       timeout=5000)
+        w.main_tabs.setCurrentIndex(1)
+        configure(w.sweep_tab)
+        w.sweep_tab.run_button.click()
+        qtbot.waitUntil(lambda: w._paused, timeout=5000)
+        return w, release_solve, release_study, solve_calls
+
+    # Closing while the study holds the slot never restarts the queued solve.
+    w, release_solve, release_study, solve_calls = interrupted_window()
+    threading.Timer(0.05, lambda: (release_solve.set(), release_study.set())).start()
+    w.close()
+    qtbot.wait(200)
+    assert len(solve_calls) == 2
+
+    # An explicit Cancel of the study drops the queued solve too.
+    w, release_solve, release_study, solve_calls = interrupted_window()
+    w.cancel_active_job()
+    release_solve.set()
+    release_study.set()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    qtbot.wait(200)
+    assert len(solve_calls) == 2
+
+
 def test_closing_the_window_mid_sweep_cancels_it(qtbot, pdk, tmp_path):
     release = threading.Event()
     fake, _ = blocking_solve(release, after=0)

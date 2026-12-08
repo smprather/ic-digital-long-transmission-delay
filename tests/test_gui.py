@@ -1518,6 +1518,75 @@ def test_auto_update_holds_the_snapshot_until_run_solve(qtbot, gui_tech):
     assert calls[-1].length_um == 2000.0
 
 
+def test_stale_solve_failure_cannot_overwrite_new_input_status(qtbot, gui_tech, tmp_path):
+    from longhaul.errors import SimulationFailed
+
+    release = threading.Event()
+    calls = []
+
+    def flaky(tech, route, max_tran_ns, cancel=None, progress=None):
+        calls.append(route)
+        if route.length_um == 5000.0:
+            release.wait(5)
+            raise SimulationFailed("deck timed out", [tmp_path / "n5000.log"])
+        if route.length_um == 4000.0:
+            raise SimulationFailed("deck timed out", [tmp_path / "n4000.log"])
+        return canned(route, max_tran_ns)
+
+    w = window(qtbot, gui_tech, flaky)
+    qtbot.waitUntil(lambda: len(calls) == 1 and w.solve_state == "running", timeout=3000)
+    w.auto_update_check.setChecked(False)
+    w.length_edit.setText("3000")
+    qtbot.wait(100)
+    assert w.solve_state == "pending"
+    release.set()
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+    # The failure belonged to the 5000 um request, not the 3000 um draft.
+    assert w.solve_state == "pending" and "Run solve" in w.status_text()
+    assert w.error_logs == () and "n5000.log" not in w.logs_label.text()
+
+    # A failure for the current draft still displays its simulator logs.
+    w.length_edit.setText("4000")
+    w.run_button.click()
+    qtbot.waitUntil(lambda: w.solve_state == "failed", timeout=3000)
+    assert w.error_logs == (str(tmp_path / "n4000.log"),)
+    assert "n4000.log" in w.logs_label.text()
+
+    # A cancellation of a superseded request is ignored too.
+    release.clear()
+    w.length_edit.setText("5000")
+    w.run_button.click()
+    qtbot.waitUntil(lambda: w.solve_state == "running" and w.jobs.busy, timeout=3000)
+    qtbot.waitUntil(lambda: len(calls) == 3, timeout=3000)
+    w.length_edit.setText("3500")
+    qtbot.wait(100)
+    w.cancel_active_job()
+    release.set()
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+    assert w.solve_state == "pending"
+    assert "cancelled" not in w.status_text().lower()
+
+
+def test_waveform_and_diagram_use_worker_technology_snapshot(qtbot, gui_tech, tmp_path):
+    run_tech = SimpleNamespace(**vars(gui_tech))
+    run_tech.th = dataclasses.replace(gui_tech.th, input_rise=60.0, input_fall=60.0)
+    routing = tuple(
+        dataclasses.replace(layer, min_width_um=layer.min_width_um * 2)
+        if layer.name == "Metal4" else layer
+        for layer in gui_tech.stack.routing)
+    run_tech.stack = dataclasses.replace(gui_tech.stack, routing=routing)
+    gui_tech.for_run = lambda cancel=None: run_tech
+
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    levels = [line.get_ydata()[0] for line in _lines(w.wave_axes, "threshold")]
+    assert any(abs(level - 0.648) < 1e-6 for level in levels)
+    assert w.diagram.data is not None
+    assert any("0.40" in fact and "width" in fact for fact in w.diagram.data.facts)
+    # The editable controls still describe the startup technology.
+    assert gui_tech.stack.layer("Metal4").min_width_um == 0.2
+
+
 def test_a_budget_stop_reports_its_reason_and_retained_logs(qtbot, gui_tech, tmp_path):
     def spent(tech, route, max_tran_ns, cancel=None, progress=None):
         return dataclasses.replace(

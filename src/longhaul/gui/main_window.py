@@ -259,6 +259,10 @@ class SolveWorker(QThread):
         self.request = request
         self.result: SolveResult | None = None
         self.error: str | None = None
+        self.error_logs: tuple[str, ...] = ()
+        # The technology snapshot this run actually used, kept with its result so
+        # the waveform and schematic describe the same run, not later metadata.
+        self.run_tech: Tech | None = None
         self._solve_fn = solve_fn
         self._args = (tech, request.route, request.max_tran_ns)
 
@@ -266,12 +270,14 @@ class SolveWorker(QThread):
         try:
             tech, route, limit = self._args
             tech = self.job.technology(tech)
+            self.run_tech = tech
             # progress runs on pool threads; emitting a signal is the only thing it does.
             self.result = self._solve_fn(tech, route, limit, cancel=self.token,
                                          progress=self.progress.emit)
         except Exception as e:
             known = isinstance(e, (ConfigError, RouteError, SimulationFailed))
             self.error = str(e) if known else f"{type(e).__name__}: {e}"
+            self.error_logs = tuple(str(p) for p in getattr(e, "log_paths", ()))
 
 
 def _title(tech) -> str:
@@ -298,6 +304,7 @@ class MainWindow(QMainWindow):
         self._submitted: SolveRequest | None = None
         self._accepted: SolveResult | None = None
         self._accepted_request: SolveRequest | None = None
+        self._accepted_tech: Tech | None = None
         self._state = "idle"
         self._notice: str | None = None  # why no snapshot could be submitted
         self._progress: str | None = None
@@ -312,6 +319,7 @@ class MainWindow(QMainWindow):
         self._cut_error: str | None = None
         self._pending = False  # a solve was wanted while a study owned the slot
         self._pending_manual = False
+        self._solve_manual = False  # the running solve was submitted by Run solve
         self.jobs = JobCoordinator(self)
         self.setWindowTitle(_title(tech))
 
@@ -730,6 +738,7 @@ class MainWindow(QMainWindow):
     def last_result(self, result: SolveResult | None) -> None:
         self._accepted = result
         self._accepted_request = self._submitted if result is not None else None
+        self._accepted_tech = self.tech if result is not None else None
         self._render()
 
     # -- control coupling ---------------------------------------------------------
@@ -848,7 +857,10 @@ class MainWindow(QMainWindow):
         return f"{active.mode} running{detail}"
 
     def cancel_active_job(self) -> None:
-        self.jobs.cancel(self.jobs.active_id)
+        # An explicit Cancel also drops a solve queued behind the active study.
+        if self.jobs.cancel(self.jobs.active_id):
+            self._pending = False
+            self._pending_manual = False
 
     def _on_jobs_changed(self) -> None:
         if self._building:
@@ -856,8 +868,13 @@ class MainWindow(QMainWindow):
         active = self.jobs.active
         if active is not None and active.mode != SOLVE and self._solve_job is not None:
             # A study took the slot from a running solve: the inputs still want one.
+            # Keep whether it was manual so Run solve's request resumes even with
+            # Auto update off; a study is not an input edit, so enter pending.
             self._pending = True
+            self._pending_manual = self._pending_manual or self._solve_manual
             self._solve_job = None
+            if self._state == "running":
+                self._state = "pending"
         if active is None and self._pending and not self._closing:
             self._pending = False
             if self._pending_manual:
@@ -898,7 +915,7 @@ class MainWindow(QMainWindow):
         """The inputs changed: a new revision starts and the old answer is dropped,
         because it no longer describes the controls on screen."""
         self._revision += 1
-        self._accepted = self._accepted_request = None
+        self._accepted = self._accepted_request = self._accepted_tech = None
         self._state = "pending"
         self._notice = None
         self._progress = None
@@ -922,14 +939,17 @@ class MainWindow(QMainWindow):
             return
         job = self.jobs.acquire(SOLVE)
         if job is None:
-            # Keep the latest request while a study owns the slot.
+            # Keep the latest request while a study owns the slot; remember
+            # whether Run solve submitted it, so it resumes with Auto update off.
             self._pending = True
             return
+        manual = self._pending_manual
         self._pending_manual = False
         self._pending = False
+        self._solve_manual = manual
         self._progress = None
         request = SolveRequest(self._revision, route, self.max_tran_ns())
-        self._accepted = self._accepted_request = None
+        self._accepted = self._accepted_request = self._accepted_tech = None
         self._submitted = request
         worker = SolveWorker(self._solve_fn, self.tech, request, job)
         job.worker = worker
@@ -967,28 +987,33 @@ class MainWindow(QMainWindow):
             self._current = None
             self._solve_job = None
             self._progress = None
+        request = worker.request
+        # Every outcome belongs to the job that submitted it: a late signal from a
+        # superseded job, or a completion for inputs that have since moved on, must
+        # not replace the status or presentation of the current draft.
+        current = owned and request.revision == self._revision
         if worker.token.cancelled:
             # A cancelled solve has no answer to give, not even a previous one.
-            if owned:
+            if current:
                 self._state = "cancelled"
                 self._render()
             return
         if worker.error is not None:
-            if owned:
+            if current:
                 self._state = "failed"
-                self._failure = (f"error: {worker.error}", ())
+                self._failure = (f"error: {worker.error}", worker.error_logs)
                 self._render()
             return
         result = worker.result
         if result is None or result.status == "cancelled":
-            if owned:
+            if current:
                 self._state = "cancelled"
                 self._render()
             return
-        request = worker.request
-        if request.revision != self._revision:
-            return  # the inputs moved on; this answer describes nothing on screen
+        if not current:
+            return  # the inputs moved on or another job owns the slot
         self._accepted, self._accepted_request = result, request
+        self._accepted_tech = worker.run_tech
         self._notice = None
         self._state = result.status if result.status in SOLVE_STATES else "failed"
         if result.status == "failed":
@@ -1025,7 +1050,7 @@ class MainWindow(QMainWindow):
             self._drawn = key
             if result is not None:
                 self._build_panel(result)
-                self._draw_waveform(result)
+                self._draw_waveform(result, self._accepted_tech or self.tech)
             else:
                 self._blank_results(self._empty_note())
         self._render_diagram()
@@ -1053,7 +1078,8 @@ class MainWindow(QMainWindow):
         if shown is self._drawn_diagram and state == self.diagram.state:
             return
         self._drawn_diagram = shown
-        diagram = RouteDiagramData.from_result(self.tech, shown) if shown is not None else None
+        tech = self._accepted_tech or self.tech
+        diagram = RouteDiagramData.from_result(tech, shown) if shown is not None else None
         self.diagram.set_data(diagram, state)
         if diagram is None:
             self.diagram_heading.hide()
@@ -1317,7 +1343,7 @@ class MainWindow(QMainWindow):
             table.setRowHeight(i, row_height)
         table.setFixedHeight(table._content_height())
 
-    def _draw_waveform(self, result: SolveResult) -> None:
+    def _draw_waveform(self, result: SolveResult, tech) -> None:
         """Both decks against time in ns: node A's ramp, node B's arrival, the delay
         bracket between the two threshold crossings, and the levels they are read at.
 
@@ -1328,7 +1354,7 @@ class MainWindow(QMainWindow):
         self.wave_figure.clear()
         ax = self.wave_figure.add_subplot()
         self.wave_axes = ax
-        vdd = result.facts.vdd if result.facts is not None else self.tech.pvt.voltage
+        vdd = result.facts.vdd if result.facts is not None else tech.pvt.voltage
         traces: list[_EdgeTrace] = []
         notes: list[str] = []
         for edge in ("rise", "fall"):
@@ -1338,8 +1364,8 @@ class MainWindow(QMainWindow):
             times = [r[0] * 1e9 for r in rows]
             v_in = [r[1] for r in rows]
             v_end = [r[2] for r in rows]
-            arrival = self._arrival_edge(result, edge)
-            level_in = self._input_level(edge, vdd)
+            arrival = self._arrival_edge(result, edge, tech)
+            level_in = self._input_level(tech, edge, vdd)
             delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
             t_in = _first_crossing(times, v_in, level_in, edge)
             if t_in is None:
@@ -1347,7 +1373,7 @@ class MainWindow(QMainWindow):
                              f"so no {edge} delay is marked")
             traces.append(_EdgeTrace(
                 edge=edge, times=times, v_in=v_in, v_end=v_end, arrival=arrival,
-                level_in=level_in, level_out=delay_target_level(self.tech.cfg, vdd, arrival),
+                level_in=level_in, level_out=delay_target_level(tech.cfg, vdd, arrival),
                 t_in=t_in, t_out=None if t_in is None else t_in + delay * 1e9, delay_s=delay))
         apply_style(self.wave_figure, ax, style)
         alpha = None
@@ -1369,7 +1395,7 @@ class MainWindow(QMainWindow):
         else:
             # The levels are named in the legend, so nothing inside the axes can
             # collide with them.
-            for level, roles in self._thresholds(result, vdd):
+            for level, roles in self._thresholds(tech, result, vdd):
                 ax.axhline(level, color=style.muted, linestyle=":", linewidth=0.8,
                            gid="threshold", zorder=1,
                            label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
@@ -1433,24 +1459,24 @@ class MainWindow(QMainWindow):
         ax.annotate(text, (x, y), xytext=(6, -6 if up else 6), textcoords="offset points",
                     ha="left", va="top" if up else "bottom", color=colour, fontsize="small")
 
-    def _input_level(self, edge: str, vdd: float) -> float:
+    def _input_level(self, tech, edge: str, vdd: float) -> float:
         """The level the deck triggers the input edge at: the Liberty input threshold
         for that edge, as a fraction of VDD."""
-        pct = self.tech.th.input_rise if edge == "rise" else self.tech.th.input_fall
+        pct = tech.th.input_rise if edge == "rise" else tech.th.input_fall
         return pct / 100 * vdd
 
-    def _arrival_edge(self, result: SolveResult, edge: str) -> str:
+    def _arrival_edge(self, result: SolveResult, edge: str, tech) -> str:
         """The edge that reaches node B for the deck driven by `edge`. Every inverting
         stage flips it and a restorer end flips it once more, exactly as the deck does."""
         probe = result.probe
-        cell = self.tech.catalog.get(result.route.vth, result.route.family,
-                                     result.route.drive)
+        cell = tech.catalog.get(result.route.vth, result.route.family,
+                                result.route.drive)
         arrivals = list(stage_edges(cell, probe.n_stages, edge))
         if probe.end_kind == "restorer":
             arrivals.append("fall" if arrivals[-1] == "rise" else "rise")
         return arrivals[-1]
 
-    def _thresholds(self, result: SolveResult,
+    def _thresholds(self, tech, result: SolveResult,
                     vdd: float) -> list[tuple[float, tuple[str, ...]]]:
         """The levels the plot marks, merged numerically: at a 50% swing target the
         midpoint, both input thresholds and both delay targets are one entry.
@@ -1459,13 +1485,13 @@ class MainWindow(QMainWindow):
         transition measurements use are visible, not just the delay crossings."""
         entries = [(vdd / 2, "midpoint")]
         for edge in ("rise", "fall"):
-            entries.append((self._input_level(edge, vdd), "A input"))
-            entries.append((delay_target_level(self.tech.cfg, vdd,
-                                               self._arrival_edge(result, edge)),
+            entries.append((self._input_level(tech, edge, vdd), "A input"))
+            entries.append((delay_target_level(tech.cfg, vdd,
+                                               self._arrival_edge(result, edge, tech)),
                             "B delay target"))
         for edge, low, high in (
-                ("rise", self.tech.th.slew_lower_rise, self.tech.th.slew_upper_rise),
-                ("fall", self.tech.th.slew_lower_fall, self.tech.th.slew_upper_fall)):
+                ("rise", tech.th.slew_lower_rise, tech.th.slew_upper_rise),
+                ("fall", tech.th.slew_lower_fall, tech.th.slew_upper_fall)):
             entries.append((low / 100.0 * vdd, f"{edge} slew low"))
             entries.append((high / 100.0 * vdd, f"{edge} slew high"))
         merged: list[list] = []
