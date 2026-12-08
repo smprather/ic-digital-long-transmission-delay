@@ -483,8 +483,8 @@ def test_expansion_can_continue_a_free_transition_limit_move(pdk, tmp_path):
         def wave_run(self, candidates, label):
             route, limit = next(iter(candidates))
             row = CandidateRow(route=route, status="met", max_tran_ns=limit,
-                               delay_worst_s=delays[limit], energy_cycle_j=1e-12,
-                               n_stages=3)
+                               delay_worst_s=delays[limit], delay_late_s=delays[limit],
+                               window_s=0.0, energy_cycle_j=1e-12, n_stages=3)
             self.rows.append(row)
             return [row]
 
@@ -493,8 +493,8 @@ def test_expansion_can_continue_a_free_transition_limit_move(pdk, tmp_path):
 
     def row(limit):
         return CandidateRow(route=base, status="met", max_tran_ns=limit,
-                            delay_worst_s=delays[limit], energy_cycle_j=1e-12,
-                            n_stages=3)
+                            delay_worst_s=delays[limit], delay_late_s=delays[limit],
+                            window_s=0.0, energy_cycle_j=1e-12, n_stages=3)
 
     run = Run()
     final = _expand(run, row(0.6), row(0.8), {})

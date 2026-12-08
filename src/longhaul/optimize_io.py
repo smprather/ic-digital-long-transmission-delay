@@ -15,20 +15,26 @@ from longhaul.optimize import CandidateRow, ScoredCandidate, display, score_text
 from longhaul.optimize_spec import METRICS, Problem, Provenance, dump_problem
 from longhaul.sweep_io import new_sweep_dir, provenance_settings
 
-METRIC_OUTPUT = {"delay": "delay_worst_s", "energy": "energy_cycle_j", "area": "area_um2"}
+METRIC_OUTPUT = {"delay": "delay_late_s", "window": "window_s",
+                 "energy": "energy_cycle_j", "area": "area_um2"}
 ACCENT = "#257de0"
 GREY = "#9aa4b2"
 
 ROUTE_COLUMNS = tuple(f.name for f in fields(RouteInputs))
+# Base delay first, then the variation-aware measurements the objectives read.
+MEASURE_COLUMNS = ("delay_worst_s", "delay_late_s", "window_s", "sigma_early_s",
+                   "sigma_late_s", "energy_cycle_j", "area_um2")
 RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "status", "reason", "n_stages")
-               + tuple(METRIC_OUTPUT[m] for m in METRICS)
+               + MEASURE_COLUMNS
                + ("wave", "seconds", "simulated", "cached"))
 CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "status", "reason", "n_stages")
-               + tuple(METRIC_OUTPUT[m] for m in METRICS)
+               + MEASURE_COLUMNS
                + ("objective", "transition_met", "feasible", "eligible", "pareto",
                   "rejections", "wave", "seconds", "simulated", "cached"))
 PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "n_stages", "delay_worst_s",
-                                   "energy_cycle_j", "area_um2", "objective"))
+                                   "delay_late_s", "window_s", "sigma_early_s",
+                                   "sigma_late_s", "energy_cycle_j", "area_um2",
+                                   "objective"))
 
 
 def new_optimization_dir(root: Path, name: str) -> Path:
@@ -56,6 +62,8 @@ def _raw_document(row: CandidateRow) -> dict:
     doc = {f.name: getattr(row.route, f.name) for f in fields(RouteInputs)}
     doc.update(max_tran_ns=row.max_tran_ns, status=row.status, reason=row.reason,
                n_stages=row.n_stages, delay_worst_s=row.delay_worst_s,
+               delay_late_s=row.delay_late_s, window_s=row.window_s,
+               sigma_early_s=row.sigma_early_s, sigma_late_s=row.sigma_late_s,
                worst_tran_s=row.worst_tran_s, energy_cycle_j=row.energy_cycle_j,
                area_um2=row.area_um2, wave=row.wave, seconds=row.seconds,
                simulated=row.simulated, cached=row.cached)
@@ -138,6 +146,10 @@ def best_document(candidate, problem: Problem, stopped: str | None = None) -> di
         "status": candidate.status,
         "n_stages": candidate.n_stages,
         "delay_worst_s": candidate.delay_worst_s,
+        "delay_late_s": getattr(candidate, "delay_late_s", None),
+        "window_s": getattr(candidate, "window_s", None),
+        "sigma_early_s": getattr(candidate, "sigma_early_s", None),
+        "sigma_late_s": getattr(candidate, "sigma_late_s", None),
         "worst_tran_s": candidate.worst_tran_s,
         "energy_cycle_j": candidate.energy_cycle_j,
         "area_um2": candidate.area_um2,

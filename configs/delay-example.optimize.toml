@@ -15,6 +15,7 @@ jobs = 12             # candidates in flight; default is half the machine's work
 [objective]
 # The score is sum(weight * metric / the locked base design's metric).
 delay = 1.0
+window = 0.0
 energy = 0.0
 area = 0.0
 

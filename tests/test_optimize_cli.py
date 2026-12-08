@@ -48,6 +48,7 @@ def write(tmp_path, text=PROBLEM):
 def a_result(pdk, stopped="converged", best=True):
     route = make_route(pdk, drive=2)
     row = CandidateRow(route=route, status="met", max_tran_ns=0.5, n_stages=3,
+                       delay_late_s=2e-9, window_s=0.0,
                        delay_worst_s=2e-9, worst_tran_s=1e-10, energy_cycle_j=2e-12,
                        area_um2=100.0)
     return OptimizeResult(rows=[row], best=row if best else None,
@@ -241,7 +242,9 @@ WEIGHTED_PROBLEM = PROBLEM.replace("delay = 1.0\n", "delay = 1.0\nenergy = 0.5\n
 
 def a_candidate(pdk, **kw):
     return CandidateRow(route=make_route(pdk), status="met", n_stages=3,
-                        delay_worst_s=2e-9, worst_tran_s=1e-10, energy_cycle_j=2e-12,
+                        delay_worst_s=2e-9, delay_late_s=2e-9, window_s=0.0,
+                        sigma_early_s=0.0, sigma_late_s=0.0,
+                        worst_tran_s=1e-10, energy_cycle_j=2e-12,
                         area_um2=100.0, max_tran_ns=0.5, **kw)
 
 

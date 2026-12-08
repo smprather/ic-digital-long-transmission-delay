@@ -27,10 +27,12 @@ from longhaul.optimize_spec import (
 from longhaul.probe import ProbeLedger
 from longhaul.solve import SolveResult, solve
 
-METRIC_OUTPUT = {"delay": "delay_worst_s", "energy": "energy_cycle_j", "area": "area_um2"}
+METRIC_OUTPUT = {"delay": "delay_late_s", "window": "window_s",
+                 "energy": "energy_cycle_j", "area": "area_um2"}
 # The one unit every view, plot and export shows a metric in, and the scale that
 # takes an exact SI value to it.
-METRIC_UNITS = {"delay": ("ps", 1e12), "energy": ("pJ", 1e12), "area": ("um2", 1.0)}
+METRIC_UNITS = {"delay": ("ps", 1e12), "window": ("ps", 1e12),
+                "energy": ("pJ", 1e12), "area": ("um2", 1.0)}
 CAP_METRICS = {"max_energy_j": "energy", "max_area_um2": "area"}
 
 
@@ -66,7 +68,11 @@ class CandidateRow:
     wave: int = 0
     seconds: float = 0.0
     n_stages: int | None = None
-    delay_worst_s: float | None = None
+    delay_worst_s: float | None = None  # base delay, the larger nominal edge
+    delay_late_s: float | None = None  # the `delay` objective metric
+    window_s: float | None = None  # the `window` objective metric
+    sigma_early_s: float | None = None
+    sigma_late_s: float | None = None
     worst_tran_s: float | None = None
     energy_cycle_j: float | None = None
     area_um2: float | None = None
@@ -147,6 +153,10 @@ def _row(route: RouteInputs, result: SolveResult, wave: int,
         seconds=result.seconds,
         n_stages=result.n_stages,
         delay_worst_s=_derive(result, "delay_worst_s"),
+        delay_late_s=_derive(result, "delay_late_s"),
+        window_s=_derive(result, "window_s"),
+        sigma_early_s=_derive(result, "sigma_early_s"),
+        sigma_late_s=_derive(result, "sigma_late_s"),
         worst_tran_s=_derive(result, "worst_tran_s"),
         energy_cycle_j=_derive(result, "energy_cycle_j"),
         area_um2=_derive(result, "area_um2"),
@@ -465,6 +475,22 @@ class ScoredCandidate:
     @property
     def delay_worst_s(self) -> float | None:
         return self.row.delay_worst_s
+
+    @property
+    def delay_late_s(self) -> float | None:
+        return self.row.delay_late_s
+
+    @property
+    def window_s(self) -> float | None:
+        return self.row.window_s
+
+    @property
+    def sigma_early_s(self) -> float | None:
+        return self.row.sigma_early_s
+
+    @property
+    def sigma_late_s(self) -> float | None:
+        return self.row.sigma_late_s
 
     @property
     def worst_tran_s(self) -> float | None:

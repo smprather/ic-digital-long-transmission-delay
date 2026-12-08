@@ -46,6 +46,7 @@ def _column(tab, header):
 
 def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages=3):
     return CandidateRow(route=route, status="met", n_stages=n_stages, delay_worst_s=delay,
+                        delay_late_s=delay, window_s=0.0,
                         worst_tran_s=1e-10, energy_cycle_j=energy, area_um2=area, wave=1,
                         max_tran_ns=max_tran_ns)
 
@@ -131,8 +132,8 @@ def test_a_run_fills_the_table_and_marks_pareto_rows(win, qtbot):
 
 
 @pytest.mark.parametrize("goal,energy_weight,header,delays", [
-    ("Minimize delay", "0", "Delay (ps)", [1000.0, 2000.0]),
-    ("Weighted objective", "0", "Delay (ps)", [1000.0, 2000.0]),
+    ("Minimize delay", "0", "Late delay (ps)", [1000.0, 2000.0]),
+    ("Weighted objective", "0", "Late delay (ps)", [1000.0, 2000.0]),
     ("Weighted objective", "1", "Objective", [2000.0, 1000.0]),
 ])
 def test_new_results_start_sorted_by_the_run_objective(
@@ -1125,14 +1126,16 @@ def test_minimize_delay_is_the_default_and_weighted_is_opt_in(win):
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
     assert tab.objective_combo.currentText() == "Minimize delay"
-    assert tab.problem().weights == {"delay": 1.0, "energy": 0.0, "area": 0.0}
+    assert tab.problem().weights == {"delay": 1.0, "window": 0.0, "energy": 0.0,
+                                      "area": 0.0}
     # The weighted terms only take room when the user asks for them.
     assert not tab.weight_energy.isVisibleTo(tab)
     tab.objective_combo.setCurrentText("Weighted objective")
     assert tab.weight_energy.isVisibleTo(tab)
     tab.weight_delay.setText("0")
     tab.weight_energy.setText("2")
-    assert tab.problem().weights == {"delay": 0.0, "energy": 2.0, "area": 0.0}
+    assert tab.problem().weights == {"delay": 0.0, "window": 0.0, "energy": 2.0,
+                                     "area": 0.0}
     # Every search setting is visible; there is no tuning drawer.
     for widget in (tab.jobs, tab.tol, tab.restarts):
         assert widget.isVisibleTo(tab)

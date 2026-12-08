@@ -49,7 +49,8 @@ def test_plottable_names_match_the_sweep_design():
 
 
 def test_groups():
-    assert outputs.groups() == ("timing", "structure", "energy", "wire", "polarity")
+    assert outputs.groups() == ("timing", "variation", "structure", "energy", "wire",
+                                "polarity")
 
 
 def test_derived_values(result):

@@ -161,6 +161,23 @@ def _column_specs(problem: Problem | None) -> list[_Column]:
                 lambda v: v.delay_worst_s,
                 lambda v: None if v.delay_worst_s is None else v.delay_worst_s * 1e12,
                 heat=True),
+        _Column("Late delay (ps)",
+                lambda v: display_text("delay", v.delay_late_s, ".1f"),
+                lambda v: v.delay_late_s,
+                lambda v: None if v.delay_late_s is None else v.delay_late_s * 1e12,
+                heat=True),
+        _Column("Window (ps)", lambda v: display_text("window", v.window_s, ".1f"),
+                lambda v: v.window_s,
+                lambda v: None if v.window_s is None else v.window_s * 1e12,
+                heat=True),
+        _Column("Sigma early (ps)",
+                lambda v: display_text("delay", v.sigma_early_s, ".1f"),
+                lambda v: v.sigma_early_s,
+                lambda v: None if v.sigma_early_s is None else v.sigma_early_s * 1e12),
+        _Column("Sigma late (ps)",
+                lambda v: display_text("delay", v.sigma_late_s, ".1f"),
+                lambda v: v.sigma_late_s,
+                lambda v: None if v.sigma_late_s is None else v.sigma_late_s * 1e12),
         _Column("Delay / length (ps/um)",
                 lambda v: "" if _delay_per_um(v) is None else f"{_delay_per_um(v):.3f}",
                 _delay_per_um, _delay_per_um, heat=True),
@@ -467,6 +484,7 @@ class OptimizeTab(QWidget):
 
         # -- objective -------------------------------------------------------------
         self.weight_delay = self._entry(1.0)
+        self.weight_window = self._entry(0.0)
         self.weight_energy = self._entry(0.0)
         self.weight_area = self._entry(0.0)
         self.objective_combo = QComboBox()
@@ -476,6 +494,7 @@ class OptimizeTab(QWidget):
         weights = QVBoxLayout(self.weighted_box)
         weights.setContentsMargins(0, 0, 0, 0)
         for label, spin in (("Delay", self.weight_delay),
+                            ("Window", self.weight_window),
                             ("Energy", self.weight_energy),
                             ("Area", self.weight_area)):
             row = QHBoxLayout()
@@ -858,13 +877,13 @@ class OptimizeTab(QWidget):
             else:
                 row.set_locked(getattr(base, knob))
         self.name_edit.setText(problem.name)
-        defaults = {"delay": 1.0, "energy": 0.0, "area": 0.0}
+        defaults = {"delay": 1.0, "window": 0.0, "energy": 0.0, "area": 0.0}
         weighted = any(problem.weights.get(metric, 0.0) != value
                        for metric, value in defaults.items())
         self.objective_combo.setCurrentText(
             "Weighted objective" if weighted else "Minimize delay")
-        for box, metric in ((self.weight_delay, "delay"), (self.weight_energy, "energy"),
-                            (self.weight_area, "area")):
+        for box, metric in ((self.weight_delay, "delay"), (self.weight_window, "window"),
+                            (self.weight_energy, "energy"), (self.weight_area, "area")):
             box.setText(format_value(problem.weights.get(metric, 0.0)))
         self.cap_energy.setText(_scaled_text(problem.caps.get("max_energy_j", 0.0), 12))
         self.cap_area.setText(format_value(problem.caps.get("max_area_um2", 0.0)))
@@ -877,10 +896,10 @@ class OptimizeTab(QWidget):
 
     def _weights(self) -> dict[str, float]:
         if self.objective_combo.currentText() == "Minimize delay":
-            return {"delay": 1.0, "energy": 0.0, "area": 0.0}
+            return {"delay": 1.0, "window": 0.0, "energy": 0.0, "area": 0.0}
         out = {}
-        for box, metric in ((self.weight_delay, "delay"), (self.weight_energy, "energy"),
-                            (self.weight_area, "area")):
+        for box, metric in ((self.weight_delay, "delay"), (self.weight_window, "window"),
+                            (self.weight_energy, "energy"), (self.weight_area, "area")):
             value = parse_number(box.text(), f"weight.{metric}", number=locale_number)
             if value < 0:
                 raise PlanError(f"weight.{metric}: must be at least 0, got {value}")
@@ -1163,7 +1182,8 @@ class OptimizeTab(QWidget):
             else:
                 weights = self._problem.weights if self._problem is not None else {"delay": 1.0}
                 active = {metric for metric, weight in weights.items() if weight > 0}
-                section = headers.index("Delay (ps)" if active == {"delay"} else "Objective")
+                section = headers.index(
+                    "Late delay (ps)" if active == {"delay"} else "Objective")
                 order = Qt.SortOrder.AscendingOrder
             self.results.horizontalHeader().setSortIndicator(section, order)
             self.results.setSortingEnabled(True)

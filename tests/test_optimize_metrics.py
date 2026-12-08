@@ -33,7 +33,8 @@ def problem(**kw):
 
 
 def row(route, delay=1e-9, energy=1e-12, area=50.0, status="met"):
-    return CandidateRow(route=route, status=status, delay_worst_s=delay,
+    return CandidateRow(route=route, status=status, delay_worst_s=delay, delay_late_s=delay,
+                        window_s=0.0,
                         energy_cycle_j=energy, area_um2=area)
 
 
@@ -121,8 +122,10 @@ def test_best_row_ranks_only_candidates_eligible_to_win():
 def test_ties_break_on_the_full_identity():
     r = synthetic_route()
     loose = CandidateRow(route=r, status="met", max_tran_ns=0.5, delay_worst_s=1e-9,
+                         delay_late_s=1e-9, window_s=0.0,
                          energy_cycle_j=1e-12, area_um2=50.0)
     tight = CandidateRow(route=r, status="met", max_tran_ns=0.3, delay_worst_s=1e-9,
+                          delay_late_s=1e-9, window_s=0.0,
                           energy_cycle_j=1e-12, area_um2=50.0)
     # Same route, same score: the limit is the only thing left to decide on.
     assert best_row(problem(), [loose, tight], {"delay": 1e-9}).max_tran_ns == 0.3
@@ -221,3 +224,20 @@ def test_a_varying_limit_is_reported_as_such():
     other = CandidateRow(route=r, status="met", max_tran_ns=0.3)
     assert limits_vary([one, other])
     assert not limits_vary([one])
+
+
+def test_the_window_is_a_weighted_metric():
+    r = synthetic_route()
+    p = problem(weights={"delay": 1.0, "window": 1.0})
+    reference = replace(row(r, delay=1e-9), window_s=1e-12)
+    candidate = replace(reference, window_s=2e-12)
+    refs = refs_of(p, reference)
+    assert refs["window"] == 1e-12
+    assert objective(p, candidate, refs) == pytest.approx(1.0 + 2.0)
+
+
+def test_pareto_uses_the_window():
+    r = synthetic_route()
+    tight = replace(row(r, delay=1e-9, energy=1e-12, area=50.0), window_s=1e-12)
+    loose = replace(tight, window_s=2e-12)
+    assert pareto([tight, loose]) == [True, False]

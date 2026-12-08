@@ -480,3 +480,12 @@ def test_a_concrete_plane_bounds_the_layer_grid(pdk, tmp_path):
     empty = Problem(locked={"ground_plane": names[-1], "over_layer": "none"}, **base)
     with pytest.raises(PlanError, match="no layer between"):
         empty.grid(tech, "layer")
+
+
+def test_the_window_weight_round_trips(pdk, tmp_path):
+    text = BASE.replace("[objective]\ndelay = 1.0\n",
+                        "[objective]\ndelay = 1.0\nwindow = 0.5\n")
+    problem = load_problem(write(tmp_path, text))
+    assert problem.weights == {"delay": 1.0, "window": 0.5, "energy": 0.0, "area": 0.0}
+    again = load_problem(write(tmp_path, dump_problem(problem), "window-again.toml"))
+    assert again.weights == problem.weights

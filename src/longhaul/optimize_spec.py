@@ -29,7 +29,7 @@ KNOBS = tuple(f.name for f in fields(RouteInputs) if f.name not in FIXED_FIELDS)
 LOCKABLE = KNOBS + FIXED_FIELDS
 NUMERIC = ("width_factor", "spacing_factor")
 CATEGORICAL = ("vth", "family", "drive", "layer")
-METRICS = ("delay", "energy", "area")
+METRICS = ("delay", "window", "energy", "area")
 _CAP_KEYS = ("max_energy_j", "max_area_um2")
 _SEARCH_KEYS = ("tol", "restarts", "seed_max")
 # Range grids are materialized and sorted repeatedly during search.

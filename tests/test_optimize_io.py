@@ -37,6 +37,7 @@ def a_weighted_problem(**kw):
 
 def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages=3):
     return CandidateRow(route=route, status="met", n_stages=n_stages, delay_worst_s=delay,
+                        delay_late_s=delay, window_s=0.0,
                         energy_cycle_j=energy, area_um2=area, max_tran_ns=max_tran_ns)
 
 
