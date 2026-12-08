@@ -1700,3 +1700,42 @@ def test_a_budget_stop_reports_its_reason_and_retained_logs(qtbot, gui_tech, tmp
     assert w.error_logs == ("/tmp/n4.log",) and "file://" in w.logs_label.text()
     # No probe was selected, so no schematic may pass for the current result.
     assert w.diagram.state == "awaiting" and w.diagram.data is None
+
+
+# --- N-sigma ---------------------------------------------------------------
+
+
+def test_the_sigma_control_defaults_to_the_config(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    assert w.sigma_slider.minimum() == 0.0
+    assert w.sigma_slider.value() == gui_tech.cfg.variation_sigma
+    # The default is the config's, so nothing is forwarded.
+    assert w.sigma_override() is None
+
+
+def test_a_changed_sigma_reaches_the_solve_and_the_panel(qtbot, gui_tech):
+    calls = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, **extra):
+        calls.append(extra)
+        return canned(route, max_tran_ns)
+
+    w = window(qtbot, gui_tech, solve_fn=fake)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert calls and "sigma" not in calls[-1]
+    # The five numbers are shown, sigma included: the headline pair in the
+    # summary bar, the rest in the panel.
+    cells = visible_cells(w)
+    for label in ("Early delay", "Early sigma", "Late sigma"):
+        assert label in cells, cells
+    summary = w.summary_metrics_text()
+    for label in ("Late delay", "Window"):
+        assert label in summary
+    w.sigma_slider.setValue(1.0)
+    qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)
+    assert calls[-1]["sigma"] == 1.0
+
+
+def test_the_window_opens_at_1700x1300(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    assert (w.width(), w.height()) == (1700, 1300)

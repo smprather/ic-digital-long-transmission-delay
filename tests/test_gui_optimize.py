@@ -1574,3 +1574,27 @@ def test_a_gui_optimize_run_inherits_the_study_executor(qtbot, pdk, tmp_path):
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=10000)
     assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)
+
+
+def test_an_optimize_run_forwards_the_sigma_override(qtbot, pdk, tmp_path):
+    seen = []
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None, sigma=None):
+        seen.append(sigma)
+        return OptimizeResult(rows=[], best=None, refs={}, waves=0, simulated=0,
+                              cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.sigma_slider.setValue(1.0)
+    w.main_tabs.setCurrentIndex(2)
+    w.optimize_tab.run_button.click()
+    qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
+    assert seen == [1.0]
+
+
+def test_sigma_is_not_an_optimizer_knob(win):
+    win.main_tabs.setCurrentIndex(2)
+    assert "sigma" not in win.optimize_tab.knobs

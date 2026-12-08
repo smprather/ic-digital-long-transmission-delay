@@ -99,7 +99,8 @@ _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
 # How long a close waits for cancelled workers to unwind before it gives up on them.
 SHUTDOWN_TIMEOUT_S = 30.0
 # The five numbers the Solve pane leads with; every other registry entry is Details.
-SUMMARY_METRICS = (("Delay", "delay_worst_s"),
+SUMMARY_METRICS = (("Delay", "delay_worst_s"), ("Late delay", "delay_late_s"),
+                   ("Window", "window_s"),
                    ("Delay / length", "delay_per_um_s"), ("Stages", "n_stages"),
                    ("Energy / cycle", "energy_cycle_j"), ("Area", "area_um2"))
 SUMMARY_NAMES = frozenset(name for _label, name in SUMMARY_METRICS)
@@ -127,6 +128,7 @@ class SolveRequest:
     revision: int
     route: RouteInputs
     max_tran_ns: float
+    sigma: float | None = None  # the N-sigma override, None when it is the config's
 
 
 class _Rows:
@@ -266,16 +268,18 @@ class SolveWorker(QThread):
         # the waveform and schematic describe the same run, not later metadata.
         self.run_tech: Tech | None = None
         self._solve_fn = solve_fn
-        self._args = (tech, request.route, request.max_tran_ns)
+        self._args = (tech, request.route, request.max_tran_ns, request.sigma)
 
     def run(self) -> None:
         try:
-            tech, route, limit = self._args
+            tech, route, limit, sigma = self._args
             tech = self.job.technology(tech)
             self.run_tech = tech
+            # Only an override is forwarded; the default is already in the config.
+            extra = {"sigma": sigma} if sigma is not None else {}
             # progress runs on pool threads; emitting a signal is the only thing it does.
             self.result = self._solve_fn(tech, route, limit, cancel=self.token,
-                                         progress=self.progress.emit)
+                                         progress=self.progress.emit, **extra)
         except Exception as e:
             known = isinstance(e, (ConfigError, RouteError, SimulationFailed))
             self.error = str(e) if known else f"{type(e).__name__}: {e}"
@@ -324,6 +328,8 @@ class MainWindow(QMainWindow):
         self._solve_manual = False  # the running solve was submitted by Run solve
         self.jobs = JobCoordinator(self)
         self.setWindowTitle(_title(tech))
+        # The default launch size: room for the inputs and both results columns.
+        self.resize(1700, 1300)
 
         cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
         start = default_route(cfg, catalog, stack)
@@ -381,6 +387,12 @@ class MainWindow(QMainWindow):
         default = min(max(round(cfg.default_max_tran_ns / step) * step, low), high)
         self.tran_slider = FloatSlider("Max tran", "ns", Range(default, low, high, step),
                                        grid, primary.take())
+        # How many sigmas the variation bounds report; 0 disables variation. It is
+        # a run setting, never an optimizer knob.
+        sigma_high = max(10.0, cfg.variation_sigma)
+        self.sigma_slider = FloatSlider(
+            "N sigma", "", Range(min(cfg.variation_sigma, sigma_high), 0.0,
+                                 sigma_high, 0.5), grid, primary.take())
 
         # Every input is visible; there is no collapsed "Advanced" drawer.
         self._section(primary, "Geometry")
@@ -584,6 +596,7 @@ class MainWindow(QMainWindow):
         self.layer_slider.changed.connect(self._on_layer_changed)
         self.length_edit.textChanged.connect(self._schedule)
         self.tran_slider.valueChanged.connect(self._schedule)
+        self.sigma_slider.valueChanged.connect(self._schedule)
         self.plane_combo.currentTextChanged.connect(self._schedule)
         self.over_combo.currentTextChanged.connect(self._schedule)
         self.width_slider.valueChanged.connect(self._on_width_changed)
@@ -654,6 +667,19 @@ class MainWindow(QMainWindow):
 
     def max_tran_ns(self) -> float:
         return self.tran_slider.value()
+
+    def sigma(self) -> float:
+        """The N-sigma control's value."""
+        return self.sigma_slider.value()
+
+    def sigma_override(self) -> float | None:
+        """The N-sigma value when it differs from the config's, else None.
+
+        At the config's own value there is nothing to forward: every run
+        already reads it from the config.
+        """
+        value = self.sigma()
+        return None if value == self.tech.cfg.variation_sigma else value
 
     def tran_bounds(self) -> tuple[float, float]:
         """The transition slider's current bounds, for the optimizer's grid default."""
@@ -962,7 +988,8 @@ class MainWindow(QMainWindow):
         self._pending = False
         self._solve_manual = manual
         self._progress = None
-        request = SolveRequest(self._revision, route, self.max_tran_ns())
+        request = SolveRequest(self._revision, route, self.max_tran_ns(),
+                               self.sigma_override())
         self._accepted = self._accepted_request = self._accepted_tech = None
         self._submitted = request
         worker = SolveWorker(self._solve_fn, self.tech, request, job)

@@ -179,7 +179,8 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
              on_row: Callable[[CandidateRow], None] | None = None,
              stop: Callable[[], bool] | None = None,
              on_progress: Callable[[str], None] | None = None,
-             executor: ProbeExecutor | None = None) -> WaveResult:
+             executor: ProbeExecutor | None = None,
+             sigma: float | None = None) -> WaveResult:
     """Evaluate a wave of candidates with a full pool of `schedule.jobs`.
 
     A finished candidate frees its slot for the next one, and `on_row` receives
@@ -244,6 +245,8 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
                 extra["executor"] = executor
                 if on_progress is not None:
                     extra["progress"] = on_progress
+            if sigma is not None:
+                extra["sigma"] = sigma
             future = schedule.submit(solve_fn, tech, route, limit,
                                      cancel=cancel, batch=1, ledger=scope, **extra)
             pending[future] = (i, route, limit)
@@ -813,6 +816,7 @@ class _Run:
     reference_simulated: int = 0
     reference_cached: int = 0
     executor: ProbeExecutor | None = None
+    sigma: float | None = None
     _live_simulated: int = 0
     _live_cached: int = 0
 
@@ -895,7 +899,7 @@ class _Run:
             wave=self.wave, ledger=self.ledger, charge=not reference,
             on_row=stream_row, stop=stop,
             on_progress=self.progress if self.progress is not None else None,
-            executor=self.executor)
+            executor=self.executor, sigma=self.sigma)
         # Restore submission order for the barrier; the streamed prefix is replaced.
         self.rows[base_rows:] = result.rows
         for row in result.rows:
@@ -1039,7 +1043,8 @@ def search(schedule: Schedule, problem: Problem, *,
            on_row: Callable[[CandidateRow], None] | None = None,
            refs: dict[str, float] | None = None,
            ledger: ProbeLedger | None = None,
-           executor: ProbeExecutor | None = None) -> OptimizeResult:
+           executor: ProbeExecutor | None = None,
+           sigma: float | None = None) -> OptimizeResult:
     """Run the search, selecting the study's executor and closing what it created.
 
     Only Optimize calls this, so an LSF executor configured for the study never
@@ -1050,7 +1055,7 @@ def search(schedule: Schedule, problem: Problem, *,
     try:
         return _search(schedule, problem, cancel=cancel, progress=progress,
                        solve_fn=solve_fn, on_wave=on_wave, on_row=on_row, refs=refs,
-                       ledger=ledger, executor=selected)
+                       ledger=ledger, executor=selected, sigma=sigma)
     finally:
         if owned and selected is not None:
             selected.close()
@@ -1064,7 +1069,8 @@ def _search(schedule: Schedule, problem: Problem, *,
             on_row: Callable[[CandidateRow], None] | None = None,
             refs: dict[str, float] | None = None,
             ledger: ProbeLedger | None = None,
-            executor: ProbeExecutor | None = None) -> OptimizeResult:
+            executor: ProbeExecutor | None = None,
+            sigma: float | None = None) -> OptimizeResult:
     tech = schedule.tech
     grids = {knob: problem.grid(tech, knob) for knob in problem.free_knobs}
     # One run-scoped ledger charges every probe when it is admitted and shares a launch
@@ -1073,7 +1079,8 @@ def _search(schedule: Schedule, problem: Problem, *,
     ledger = ledger if ledger is not None else ProbeLedger(cap=problem.budget_sims)
     rules = problem.rules(tech.cfg)
     run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave, ledger,
-               on_row, refs if refs is not None else {}, rules, executor=executor)
+               on_row, refs if refs is not None else {}, rules, executor=executor,
+               sigma=sigma)
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns,
                             rules=rules)

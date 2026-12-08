@@ -422,13 +422,15 @@ class OptimizeWorker(QThread):
     row = pyqtSignal(object)
     progress = pyqtSignal(str)
 
-    def __init__(self, search_fn, tech, problem: Problem, job: Job):
+    def __init__(self, search_fn, tech, problem: Problem, job: Job,
+                 sigma: float | None = None):
         super().__init__()
         self.search_fn = search_fn
         self.tech = tech
         self.problem = problem
         self.job = job
         self.token = job.token
+        self.sigma = sigma
         self.refs: dict[str, float] = {}
         self.result: OptimizeResult | None = None
         self.error: str | None = None
@@ -439,9 +441,11 @@ class OptimizeWorker(QThread):
             if tech is not self.tech:
                 check_problem(self.problem, tech)
             with Schedule(tech, self.problem.jobs) as schedule:
+                extra = {"sigma": self.sigma} if self.sigma is not None else {}
                 self.result = self.search_fn(
                     schedule, self.problem, cancel=self.token,
-                    on_row=self.row.emit, progress=self.progress.emit, refs=self.refs)
+                    on_row=self.row.emit, progress=self.progress.emit, refs=self.refs,
+                    **extra)
         except Cancelled:
             self.token.cancel()
         except Exception as e:  # noqa: BLE001 - a QThread.run exception is fatal
@@ -1014,7 +1018,8 @@ class OptimizeTab(QWidget):
         self.apply_selected_button.setEnabled(False)
         self.summary_label.setText("running...")
         self.run_label.setText(f"running {problem.name!r}...")
-        worker = OptimizeWorker(self.search_fn, self.tech, problem, job)
+        worker = OptimizeWorker(self.search_fn, self.tech, problem, job,
+                                sigma=self.main.sigma_override())
         job.worker = worker
         worker.row.connect(self._on_row)
         worker.progress.connect(self._on_progress)

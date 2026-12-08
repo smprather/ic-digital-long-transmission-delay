@@ -116,13 +116,14 @@ class SweepWorker(QThread):
     estimated = pyqtSignal(object)
 
     def __init__(self, solve_fn, tech, plan: SweepPlan, directory: Path,
-                 job: Job) -> None:
+                 job: Job, sigma: float | None = None) -> None:
         super().__init__()
         self.job = job
         self.token = job.token
         self.error: str | None = None
         self.has_output = False
         self.directory = directory
+        self.sigma = sigma
         self._solve_fn, self._tech, self._plan = solve_fn, tech, plan
 
     def run(self) -> None:
@@ -145,7 +146,8 @@ class SweepWorker(QThread):
             with PointsCsv(self.directory / "points.csv") as csv_out:
                 self.has_output = True
                 for result in run_sweep(tech, plan, sweep_id,
-                                        cancel=self.token, solve_fn=self._solve_fn):
+                                        cancel=self.token, solve_fn=self._solve_fn,
+                                        sigma=self.sigma):
                     csv_out.write(result, sweep_id)
                     self.point.emit(result)
         except Cancelled:
@@ -1211,7 +1213,8 @@ class SweepTab(QWidget):
         self._total = plan.point_count
         self._build_plots(plan.spec.outputs)
         self._redraw()
-        worker = SweepWorker(self.solve_fn, self.tech, plan, directory, job)
+        worker = SweepWorker(self.solve_fn, self.tech, plan, directory, job,
+                             sigma=self.main.sigma_override())
         job.worker = worker
         worker.estimated.connect(self._on_run_preview)
         worker.point.connect(self._on_point)

@@ -603,7 +603,8 @@ class PointResult:
 def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None = None,
               progress: Callable[[str], None] | None = None,
               solve_fn=solve,
-              executor: ProbeExecutor | None = None) -> Iterator[PointResult]:
+              executor: ProbeExecutor | None = None,
+              sigma: float | None = None) -> Iterator[PointResult]:
     """Solve every point, one route at a time, tightest limit first so the probe cache
     answers the looser limits.
 
@@ -619,6 +620,8 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                 if cancel is not None and cancel.cancelled:
                     return
                 extra = {"executor": executor} if executor is not None else {}
+                if sigma is not None:
+                    extra["sigma"] = sigma
                 try:
                     result = solve_fn(tech, planned.route, point.max_tran_ns, cancel=cancel,
                                       progress=progress, sweep_id=sweep_id, **extra)

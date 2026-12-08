@@ -1206,3 +1206,22 @@ def test_a_gui_sweep_inherits_the_study_executor(qtbot, pdk, tmp_path):
     w.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)
+
+
+def test_a_sweep_forwards_the_sigma_override(qtbot, pdk, tmp_path):
+    seen = []
+
+    def solve(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+              sigma=None):
+        seen.append(sigma)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=solve)
+    qtbot.addWidget(keep_alive(w))
+    w.sigma_slider.setValue(1.0)
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    assert seen and all(value == 1.0 for value in seen)
