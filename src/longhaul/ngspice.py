@@ -109,12 +109,17 @@ def stderr_excerpt(text: str, limit: int = STDERR_EXCERPT_CHARS) -> str:
     return text if len(text) <= limit else "..." + text[-limit:]
 
 
-def tool_version(exe: str, tool: str) -> str:
+def tool_version(exe: str, tool: str, cancel: CancelToken | None = None) -> str:
     """`exe --version`, as a typed failure when the tool cannot be started, exits
-    non-zero or does not answer in time."""
+    non-zero or does not answer in time.
+
+    A run token kills the identity subprocess like any other tool run, so a
+    cancelled startup never leaves a version probe behind."""
     try:
         out = run_tool([exe, "--version"], timeout_s=IDENTITY_TIMEOUT_S, tool=tool,
-                       phase="startup (--version)")
+                       phase="startup (--version)", cancel=cancel)
+    except Cancelled:
+        raise
     except SimulationFailed as e:
         raise ConfigError(str(e)) from None
     if out.code != 0:
@@ -273,7 +278,7 @@ def _spinit(exe_path: Path) -> Path | None:
     return next((p for p in candidates if p.is_file()), None)
 
 
-def ngspice_identity() -> str:
+def ngspice_identity(cancel: CancelToken | None = None) -> str:
     """`ngspice --version`, the sha256 of the PATH executable and, for a shell wrapper, of
     the `ngspice.bin` beside it, plus the sha256 of the spinit and of `~/.spiceinit` when
     they exist (both run before every deck)."""
@@ -281,7 +286,7 @@ def ngspice_identity() -> str:
     if exe is None:
         raise ConfigError("ngspice is not on the PATH; install ngspice or add it to PATH")
     exe_path = Path(exe)
-    parts = [tool_version(exe, "ngspice"), f"sha256={_sha256(exe_path)}"]
+    parts = [tool_version(exe, "ngspice", cancel=cancel), f"sha256={_sha256(exe_path)}"]
     with open(exe_path, "rb") as f:
         wrapper = f.read(2) == b"#!"
     binary = exe_path.parent / "ngspice.bin"

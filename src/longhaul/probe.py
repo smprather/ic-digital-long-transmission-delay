@@ -182,10 +182,17 @@ class ProbeResult:
         return d
 
     @classmethod
-    def from_json(cls, d: dict, run_dir: Path, cached: bool = True) -> "ProbeResult":
+    def from_json(cls, d: dict, run_dir: Path, cached: bool = True, *,
+                  expected_key: str | None = None,
+                  expected_stages: int | None = None,
+                  expected_end=None) -> "ProbeResult":
         """Every field is required: a record from an older version raises KeyError,
-        which the cache treats as a miss."""
-        return cls(
+        which the cache treats as a miss.
+
+        `expected_key`, `expected_stages` and `expected_end` are the request the
+        record is supposed to describe; a mismatch is a ValueError, so a corrupt
+        or swapped record is a cache miss and is never served."""
+        result = cls(
             key=d["key"], n_stages=d["n_stages"], stage_length_um=d["stage_length_um"],
             delay_rise_s=d["delay_rise_s"], delay_fall_s=d["delay_fall_s"],
             tran_rise_s=tuple(d["tran_rise_s"]), tran_fall_s=tuple(d["tran_fall_s"]),
@@ -198,6 +205,71 @@ class ProbeResult:
             tran_step_ps=d["tran_step_ps"],
             stage_delay_rise_s=tuple(d["stage_delay_rise_s"]),
             stage_delay_fall_s=tuple(d["stage_delay_fall_s"]))
+        result._validate(expected_key, expected_stages, expected_end)
+        return result
+
+    def _validate(self, expected_key: str | None, expected_stages: int | None,
+                  expected_end) -> None:
+        """The live writer's schema, plus the request this record must answer."""
+
+        def real(value, name: str, *, positive: bool = False):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} is not a number")
+            if not math.isfinite(value):
+                raise ValueError(f"{name} is not finite")
+            if positive and value <= 0:
+                raise ValueError(f"{name} must be positive")
+
+        def optional(value, name: str):
+            if value is not None:
+                real(value, name)
+
+        if not isinstance(self.key, str) or not self.key:
+            raise ValueError("probe key must be text")
+        if (isinstance(self.n_stages, bool) or not isinstance(self.n_stages, int)
+                or self.n_stages < 1):
+            raise ValueError("n_stages must be an integer of at least 1")
+        real(self.stage_length_um, "stage_length_um", positive=True)
+        real(self.delay_rise_s, "delay_rise_s")
+        real(self.delay_fall_s, "delay_fall_s")
+        real(self.seconds, "seconds")
+        if (isinstance(self.ngspice_runs, bool)
+                or not isinstance(self.ngspice_runs, int) or self.ngspice_runs < 0):
+            raise ValueError("ngspice_runs must be a non-negative integer")
+        if self.end_kind not in ("open", "end_load", "restorer"):
+            raise ValueError(f"unknown end_kind {self.end_kind!r}")
+        if self.end_cell is not None and not isinstance(self.end_cell, str):
+            raise ValueError("end_cell must be text or null")
+        if (isinstance(self.end_fanout, bool) or not isinstance(self.end_fanout, int)
+                or self.end_fanout < 1):
+            raise ValueError("end_fanout must be an integer of at least 1")
+        for name in ("energy_rise_j", "energy_fall_j", "i_init_rise_a", "i_init_fall_a",
+                     "t_settle_rise_s", "t_settle_fall_s", "tran_step_ps"):
+            optional(getattr(self, name), name)
+        if not self.tran_rise_s or not self.tran_fall_s:
+            raise ValueError("transitions must not be empty")
+        for name in ("tran_rise_s", "tran_fall_s"):
+            for value in getattr(self, name):
+                real(value, name, positive=True)
+        for name in ("stage_delay_rise_s", "stage_delay_fall_s"):
+            for value in getattr(self, name):
+                real(value, name)
+        if expected_key is not None and self.key != expected_key:
+            raise ValueError(f"record key {self.key!r} does not answer {expected_key!r}")
+        if expected_stages is not None:
+            if self.n_stages != expected_stages:
+                raise ValueError(
+                    f"record has {self.n_stages} stages, expected {expected_stages}")
+            extra = 1 if self.end_kind == "restorer" else 0
+            for name in ("tran_rise_s", "tran_fall_s",
+                         "stage_delay_rise_s", "stage_delay_fall_s"):
+                if len(getattr(self, name)) != expected_stages + extra:
+                    raise ValueError(f"{name} does not match {expected_stages} stages")
+        if expected_end is not None:
+            cell = None if expected_end.cell is None else expected_end.cell.name
+            if (self.end_kind, self.end_cell, self.end_fanout) != (
+                    expected_end.kind, cell, expected_end.fanout):
+                raise ValueError("record end topology does not match the request")
 
 
 def _refuse_stale_inputs(tech: Tech) -> None:
@@ -222,11 +294,14 @@ def stage_delays(deck, out) -> tuple[float, ...]:
     return tuple(out.values[name] for name in deck.names if name.startswith("d_"))
 
 
-def _read_cached(final: Path) -> ProbeResult | None:
-    """The published probe in `final`, or None when it is missing or unreadable."""
+def _read_cached(final: Path, *, key: str | None = None,
+                 n_stages: int | None = None, end=None) -> ProbeResult | None:
+    """The published probe in `final`, or None when it is missing, unreadable,
+    or does not describe the request the key names."""
     try:
         record = json.loads((final / "result.json").read_text())
-        return ProbeResult.from_json(record, final, cached=True)
+        return ProbeResult.from_json(record, final, cached=True, expected_key=key,
+                                     expected_stages=n_stages, expected_end=end)
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -332,7 +407,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists)
     probes = tech.cache_dir / "probes"
     final = probes / key
-    cached = _read_cached(final)
+    cached = _read_cached(final, key=key, n_stages=n_stages, end=resolved_end)
     log = logger("probe")
     if cached is not None:
         if ledger is not None:
@@ -462,7 +537,8 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     record = {**result.to_json(), "route": dataclasses.asdict(route),
               "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
     _write_synced(staging / "result.json", json.dumps(record, indent=2, sort_keys=True))
-    if final.exists() and _read_cached(final) is None:
+    if final.exists() and _read_cached(final, key=key, n_stages=n_stages,
+                                       end=resolved_end) is None:
         # A published probe that cannot be read: set it aside so this one takes its place.
         try:
             _move_to_failed(final, probes, f"{key}-unreadable")

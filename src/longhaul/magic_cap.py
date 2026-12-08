@@ -60,14 +60,31 @@ def _sha256_file(path: Path) -> str:
 
 
 @functools.cache
-def magic_identity() -> str:
-    """The `magic --version` text plus the sha256 of the resolved executable."""
+def _cached_magic_version(exe: str) -> str:
+    """The version probe without a run token; the token is never a cache key."""
+    from longhaul.ngspice import tool_version
+
+    return tool_version(exe, "magic")
+
+
+def magic_identity(cancel=None) -> str:
+    """The `magic --version` text plus the sha256 of the resolved executable.
+
+    With a cancel token the version probe is uncached and cancellable: the token
+    is not part of any identity cache key."""
     from longhaul.ngspice import tool_version
 
     exe = shutil.which("magic")
     if exe is None:
         raise ConfigError("magic is not on the PATH; install Magic or add it to PATH")
-    return f"{tool_version(exe, 'magic')} sha256={_sha256_file(Path(exe))}"
+    version = (tool_version(exe, "magic", cancel=cancel) if cancel is not None
+               else _cached_magic_version(exe))
+    return f"{version} sha256={_sha256_file(Path(exe))}"
+
+
+def reset_magic_identity() -> None:
+    """Forget the cached, token-free version probe before a new logical run."""
+    _cached_magic_version.cache_clear()
 
 
 def technology_files(magicrc: Path) -> list[Path]:

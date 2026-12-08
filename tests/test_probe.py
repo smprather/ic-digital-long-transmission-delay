@@ -147,6 +147,62 @@ def test_from_json_requires_every_new_field(name):
         ProbeResult.from_json(d, Path("/y"))
 
 
+@pytest.mark.parametrize("corruption", [
+    "key", "stages", "end_kind", "empty_transitions", "negative_slew",
+    "nonfinite_delay", "short_stage_delays", "wrong_fanout",
+])
+def test_inconsistent_result_json_is_a_cache_miss(pdk, tmp_path, monkeypatch,
+                                                  corruption):
+    tech = fake_tech(pdk, tmp_path)
+    calls = []
+    patch_runner(monkeypatch, tech, good_runner(calls))
+    r = route(pdk, length_um=2000.0)
+    first = simulate(tech, r, 2)
+    path = first.run_dir / "result.json"
+    record = json.loads(path.read_text())
+    if corruption == "key":
+        record["key"] = "someone-else"
+    elif corruption == "stages":
+        record["n_stages"] = 999
+    elif corruption == "end_kind":
+        record["end_kind"] = "open"
+    elif corruption == "empty_transitions":
+        record["tran_rise_s"] = []
+    elif corruption == "negative_slew":
+        record["tran_rise_s"][0] = -1e-10
+    elif corruption == "nonfinite_delay":
+        record["delay_rise_s"] = float("nan")
+    elif corruption == "short_stage_delays":
+        record["stage_delay_rise_s"] = []
+    else:
+        record["end_fanout"] = 3
+    path.write_text(json.dumps(record))
+
+    calls.clear()
+    again = simulate(tech, r, 2)
+    assert not again.cached
+    assert sorted(calls) == ["fall", "rise"]
+    assert again.key == first.key and again.run_dir == first.run_dir
+    # The recomputed record replaced the corrupt one in place.
+    assert json.loads(path.read_text())["delay_rise_s"] == first.delay_rise_s
+    assert not list((tech.cache_dir / "probes").glob(".staging-*"))
+
+
+@pytest.mark.parametrize("kind", ["open", "end_load", "restorer"])
+def test_a_well_formed_record_still_loads(pdk, tmp_path, monkeypatch, kind):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner())
+    r = route(pdk, family="inv" if kind == "restorer" else "buf")
+    if kind == "open":
+        r = replace(r, end_load=False)
+    end = end_spec(pdk.cfg, pdk.catalog, r, "restorer") if kind == "restorer" else None
+    first = simulate(tech, r, 2, end=end)
+    assert first.end_kind == kind
+    patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))
+    again = simulate(tech, r, 2, end=end)
+    assert again.cached and again.end_kind == kind
+
+
 def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls = []

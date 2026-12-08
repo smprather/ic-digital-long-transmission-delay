@@ -352,6 +352,74 @@ def test_a_changed_input_is_not_served_from_the_cache(pdk, tmp_path, monkeypatch
         simulate(tech, r, 2)
 
 
+# --- Review follow-up: identity probes obey cancellation and corruption ------
+
+
+def test_cancel_during_tool_identity_stops_before_magic(pdk, tmp_path, monkeypatch):
+    import os
+    import threading
+    import time
+
+    from longhaul.errors import Cancelled, SimulationFailed
+    from longhaul.ngspice import CancelToken, run_tool, tool_version
+    from longhaul.tech import Tech
+    from longhaul.transient import NgspiceTransientBackend
+    from longhaul.wire_rc import MagicWireRCBackend
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    started = tmp_path / "ngspice.pid"
+    magic_started = tmp_path / "magic-started"
+    ngspice = bin_dir / "ngspice"
+    ngspice.write_text("#!/bin/sh\n"
+                       f'printf "%s\\n" "$$" > "{started}"\n'
+                       "sleep 30\n"
+                       "echo ngspice-1\n")
+    ngspice.chmod(0o755)
+    magic = bin_dir / "magic"
+    magic.write_text(f'#!/bin/sh\ntouch "{magic_started}"\necho magic-1\n')
+    magic.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    cache = tmp_path / "cache"
+    tech = Tech(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules, {},
+                "", "", cache, 1,
+                MagicWireRCBackend(pdk.cfg.magicrc, "ngspice", "", cache),
+                NgspiceTransientBackend(""))
+
+    token = CancelToken()
+
+    def cancel_when_started():
+        deadline = time.monotonic() + 5
+        while not started.is_file() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        token.cancel()
+
+    threading.Thread(target=cancel_when_started, daemon=True).start()
+    began = time.monotonic()
+    with pytest.raises(Cancelled):
+        tech.begin_run(cancel=token)
+    assert time.monotonic() - began < 10
+    assert started.is_file()
+    pid = int(started.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert not magic_started.exists(), "Magic was launched after cancellable ngspice identity"
+
+    # The no-token paths still behave as before: a version string, a typed
+    # startup error, and a typed timeout.
+    quick = bin_dir / "quick-ngspice"
+    quick.write_text('#!/bin/sh\necho "ngspice-9"\n')
+    quick.chmod(0o755)
+    assert tool_version(str(quick), "ngspice") == "ngspice-9"
+    bad = bin_dir / "bad-ngspice"
+    bad.write_text("#!/bin/sh\necho broken >&2\nexit 42\n")
+    bad.chmod(0o755)
+    with pytest.raises(ConfigError, match="status 42"):
+        tool_version(str(bad), "ngspice")
+    with pytest.raises(SimulationFailed, match="timed out"):
+        run_tool([str(ngspice)], timeout_s=0.2, tool="ngspice", phase="startup")
+
+
 # --- Review follow-up: prebuilt LPE sources are part of the technology -------
 
 

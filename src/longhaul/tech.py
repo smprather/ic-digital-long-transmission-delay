@@ -19,7 +19,13 @@ from longhaul.config import Config, load_config
 from longhaul.errors import ConfigError, RouteError
 from longhaul.liberty import Pvt, Thresholds, load_libraries
 from longhaul.lpe import extract_cell_lpe
-from longhaul.magic_cap import CapGeometry, CapPerUm, extract_cap_per_um, magic_identity
+from longhaul.magic_cap import (
+    CapGeometry,
+    CapPerUm,
+    extract_cap_per_um,
+    magic_identity,
+    reset_magic_identity,
+)
 from longhaul.magic_rules import MagicRules, read_magic_rules
 from longhaul.model import (
     EndSpec,
@@ -88,14 +94,16 @@ class Tech:
         previous = self.revision
         self.file_hashes = input_file_hashes(self.cfg)
         if getattr(self.transient_backend, "requires_tools", False):
-            self.ngspice_id = ngspice_identity()
+            self.ngspice_id = ngspice_identity(cancel)
             if hasattr(self.transient_backend, "ngspice_id"):
                 self.transient_backend.ngspice_id = self.ngspice_id
+        raise_if_cancelled(cancel)
         if getattr(self.wire_rc_backend, "requires_tools", False):
-            magic_identity.cache_clear()
-            self.magic_id = magic_identity()
+            reset_magic_identity()
+            self.magic_id = magic_identity(cancel)
             if hasattr(self.wire_rc_backend, "magic_id"):
                 self.wire_rc_backend.magic_id = self.magic_id
+        raise_if_cancelled(cancel)
         revision = technology_revision(self)
         if revision != previous:
             self._netlists.clear()
