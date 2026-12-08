@@ -113,6 +113,7 @@ class Config:
     reduce_binary: Path | None
     osdi: tuple[Path, ...]
     models: tuple[ModelLib, ...]
+    variation_sigma: float
     execution_lsf: LsfSettings | None
 
 
@@ -475,6 +476,18 @@ def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
         env=tuple(env))
 
 
+def _variation_sigma(root: dict) -> float:
+    """The [variation] sigma multiplier: how many sigmas the bounds report.
+
+    0 disables variation; it changes no simulation, so it is not part of the
+    probe identity.
+    """
+    table = _optional_table(root, "variation")
+    if table is None or "sigma" not in table:
+        return 3.0
+    return _positive_float(table, "sigma", "variation", allow_zero=True)
+
+
 def _check_values(cfg: Config) -> None:
     """Range checks on values the solve and the deck divide by or count with."""
     if cfg.max_stages < 1:
@@ -603,6 +616,7 @@ def load_config(path: Path) -> Config:
         reduce_binary=_reducer(root, base),
         osdi=_paths(root, "spice.osdi", base),
         models=tuple(models),
+        variation_sigma=_variation_sigma(root),
         execution_lsf=_lsf_settings(root, base),
     )
     _check_values(cfg)

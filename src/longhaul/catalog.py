@@ -10,6 +10,7 @@ import lef_tools
 
 from longhaul.config import Config
 from longhaul.errors import ConfigError
+from longhaul.variation import CellVariation, from_arc
 from longhaul.liberty import LoadedLibrary, library_units
 
 
@@ -33,6 +34,8 @@ class Cell:
     height_um: float
     drive_ohms: float  # delay-vs-load slope at the smallest slew, the larger output edge
     input_cap_f: float  # input pin capacitance
+    # LVF early/late 1σ delay spread, None when the library has no sigma tables.
+    variation: CellVariation | None = None
 
 
 @dataclass
@@ -160,6 +163,19 @@ def _input_cap_f(cell_name: str, pin) -> float:
     return max(caps)
 
 
+def _cell_variation(cell_name: str, out_pin, input_pin: str,
+                    time_s: float, cap_f: float) -> CellVariation | None:
+    """The arc's LVF tables in SI, or None when the library carries no sigma data."""
+    variation = None
+    for arc in out_pin.timing_arcs(related_pin=input_pin):
+        found = from_arc(arc, time_s, cap_f, where=f"{cell_name} {input_pin}->{out_pin.name}")
+        if found is not None and variation is not None:
+            raise ConfigError(f"{cell_name}: more than one timing arc carries LVF data "
+                              f"for {input_pin}->{out_pin.name}")
+        variation = found or variation
+    return variation
+
+
 def _attributes(cfg: Config, lib: LoadedLibrary, name: str, cell, m) -> tuple[str, str, int]:
     groups = m.groupdict()
     family = groups.get("family") or cell.cell_footprint
@@ -269,5 +285,6 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary]) -> Catalog:
                 width_um=macro.width_microns, height_um=macro.height_microns,
                 drive_ohms=_drive_ohms(name, out, inp.name, (rise_kind, fall_kind),
                                        time_s, cap_f),
-                input_cap_f=_input_cap_f(name, inp))
+                input_cap_f=_input_cap_f(name, inp),
+                variation=_cell_variation(name, out, inp.name, time_s, cap_f))
     return Catalog(cells, warnings)

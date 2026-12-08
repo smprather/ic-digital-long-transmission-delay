@@ -1,0 +1,121 @@
+"""Liberty Variation Format tables: per-cell 1σ early/late delay spread.
+
+A cell's LVF data is one sigma lookup per output edge and sigma type, on the
+same slew/load axes as the nominal delay tables. It is converted to SI when the
+catalog is built, so the probe looks a stage up with the seconds and farads it
+already measures.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from longhaul.errors import ConfigError
+
+SIGMA_TYPES = ("early", "late", "early_and_late")
+_EDGE_OF = {"ocv_sigma_cell_rise": "rise", "ocv_sigma_cell_fall": "fall"}
+
+
+@dataclass(frozen=True)
+class SigmaTable:
+    """One 1σ lookup table in SI units, flat and row-major with slew slowest."""
+
+    slew_s: tuple[float, ...]
+    load_f: tuple[float, ...]
+    sigma_s: tuple[float, ...]
+
+    def at(self, slew_s: float, load_f: float) -> float:
+        """The bilinear interpolation at (slew, load), held at the grid's edges."""
+        return _bilinear(self.slew_s, self.load_f, self.sigma_s, slew_s, load_f)
+
+
+def _bracket(axis: tuple[float, ...], value: float) -> tuple[int, int, float]:
+    """(low index, high index, fraction) of `value` on a sorted axis, clamped."""
+    if len(axis) == 1 or value <= axis[0]:
+        return 0, 0, 0.0
+    if value >= axis[-1]:
+        return len(axis) - 1, len(axis) - 1, 0.0
+    for i in range(len(axis) - 1):
+        if value <= axis[i + 1]:
+            span = axis[i + 1] - axis[i]
+            return i, i + 1, 0.0 if span == 0 else (value - axis[i]) / span
+    return len(axis) - 1, len(axis) - 1, 0.0
+
+
+def _bilinear(rows: tuple[float, ...], cols: tuple[float, ...],
+              values: tuple[float, ...], row: float, col: float) -> float:
+    i0, i1, fi = _bracket(rows, row)
+    j0, j1, fj = _bracket(cols, col)
+    n = len(cols)
+
+    def v(i: int, j: int) -> float:
+        return values[i * n + j]
+
+    top = v(i0, j0) + (v(i0, j1) - v(i0, j0)) * fj
+    bottom = v(i1, j0) + (v(i1, j1) - v(i1, j0)) * fj
+    return top + (bottom - top) * fi
+
+
+@dataclass(frozen=True)
+class CellVariation:
+    """The LVF tables of one cell, per output edge and sigma type."""
+
+    rise_early: SigmaTable | None
+    rise_late: SigmaTable | None
+    fall_early: SigmaTable | None
+    fall_late: SigmaTable | None
+
+    def sigma(self, output_edge: str, slew_s: float, load_f: float) -> tuple[float, float]:
+        """(early, late) 1σ delay spread in seconds; a missing table is 0."""
+        early, late = (self.rise_early, self.rise_late) if output_edge == "rise" \
+            else (self.fall_early, self.fall_late)
+        return (0.0 if early is None else early.at(slew_s, load_f),
+                0.0 if late is None else late.at(slew_s, load_f))
+
+
+def _oriented(table, where: str):
+    """(slew axis, load axis, values with slew slowest) of a sigma table."""
+    roles = table.axis_roles()
+    try:
+        slew_axis = roles.index("input_net_transition")
+        load_axis = roles.index("total_output_net_capacitance")
+    except ValueError:
+        raise ConfigError(
+            f"{where}: {table.name} has axes {roles}, expected input_net_transition "
+            f"and total_output_net_capacitance") from None
+    axes = (table.index_1, table.index_2, table.index_3)
+    slew, load = axes[slew_axis], axes[load_axis]
+    values = table.values
+    if slew_axis < load_axis:
+        return slew, load, values
+    # Transpose: the source is row-major with index_1 slowest.
+    n1, n2 = len(axes[0]), len(axes[1])
+    if slew_axis == 1 and load_axis == 0:
+        return slew, load, tuple(values[i * n2 + j]
+                                 for j in range(n2) for i in range(n1))
+    raise ConfigError(
+        f"{where}: {table.name} has axes {roles}, expected two-dimensional "
+        f"input_net_transition x total_output_net_capacitance")
+
+
+def from_arc(arc, time_s: float, cap_f: float, where: str = "timing arc") -> CellVariation | None:
+    """A timing arc's LVF tables in SI, or None when it has none."""
+    found = {"rise": {}, "fall": {}}
+    for table in arc.sigma_tables():
+        edge = _EDGE_OF.get(table.name)
+        if edge is None:
+            continue
+        kind = table.sigma_type or "early_and_late"
+        if kind not in SIGMA_TYPES:
+            raise ConfigError(f"{where}: {table.name} has sigma_type {kind!r}")
+        slew, load, values = _oriented(table, where)
+        converted = SigmaTable(
+            tuple(v * time_s for v in slew), tuple(v * cap_f for v in load),
+            tuple(v * time_s for v in values))
+        for sigma_type in (("early", "late") if kind == "early_and_late" else (kind,)):
+            found[edge][sigma_type] = converted
+    if not any(found.values()):
+        return None
+    return CellVariation(
+        rise_early=found["rise"].get("early"), rise_late=found["rise"].get("late"),
+        fall_early=found["fall"].get("early"), fall_late=found["fall"].get("late"))

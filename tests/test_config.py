@@ -442,3 +442,38 @@ def test_lsf_settings_do_not_enter_the_probe_identity(pdk, tmp_path):
         enabled=True, queue="q", project=None, work_dir=tmp_path, max_jobs=1,
         memory_mb=1, timeout_s=1.0))
     assert run_settings(tech) == before
+
+
+# --- the variation multiplier ------------------------------------------------
+
+
+def test_variation_sigma_defaults_to_three():
+    assert load_config(CONFIG).variation_sigma == 3.0
+
+
+@pytest.mark.parametrize("value, expected", [(1.5, 1.5), (0, 0.0)])
+def test_variation_sigma_parses(tmp_path, value, expected):
+    path = tmp_path / "v.toml"
+    path.write_text(CONFIG.read_text() + f"\n[variation]\nsigma = {value!r}\n")
+    assert load_config(path).variation_sigma == expected
+
+
+@pytest.mark.parametrize("value", [-1, float("nan"), float("inf")])
+def test_bad_variation_sigma_names_its_key(tmp_path, value):
+    path = tmp_path / "v.toml"
+    path.write_text(CONFIG.read_text() + f"\n[variation]\nsigma = {value!r}\n")
+    with pytest.raises(ConfigError, match=r"variation\.sigma"):
+        load_config(path)
+
+
+def test_variation_sigma_does_not_enter_the_probe_identity(pdk, tmp_path):
+    from dataclasses import replace
+
+    from helpers import fake_tech
+
+    from longhaul.cache import run_settings
+
+    tech = fake_tech(pdk, tmp_path)
+    before = run_settings(tech)
+    tech.cfg = replace(tech.cfg, variation_sigma=1.0)
+    assert run_settings(tech) == before
