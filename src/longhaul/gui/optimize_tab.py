@@ -982,7 +982,8 @@ class OptimizeTab(QWidget):
         self._refs = {}
         self._problem = problem
         self._sync_plot_choices()
-        self.results.setRowCount(0)
+        self._user_sorted = False
+        self._fill_table([])
         self._draw([])
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
@@ -1123,30 +1124,21 @@ class OptimizeTab(QWidget):
     def _fill_table(self, views: list[ScoredCandidate]) -> None:
         shown = self._filtered(views)
         specs = _column_specs(self._problem)
-
-        def key(view: ScoredCandidate):
-            score = view.score
-            return (score is None, score if score is not None else 0.0,
-                    view.delay_worst_s or 0.0)
-
-        order = sorted(shown, key=key)
         selected = self.selected_candidate()
         identity = None if selected is None else selected.identity
         current_column = self.results.currentColumn()
         headers = [spec.header for spec in specs]
-        if [self.results.horizontalHeaderItem(c).text()
-                for c in range(self.results.columnCount())] != headers:
-            self.results.setColumnCount(len(headers))
-            self.results.setHorizontalHeaderLabels(headers)
-            if self._sort_section >= len(headers):
-                self._sort_section, self._user_sorted = 0, False
         self._filling = True
         try:
             self.results.setSortingEnabled(False)
-            self.results.setRowCount(len(order))
+            if [self.results.horizontalHeaderItem(c).text()
+                    for c in range(self.results.columnCount())] != headers:
+                self.results.setColumnCount(len(headers))
+                self.results.setHorizontalHeaderLabels(headers)
+            self.results.setRowCount(len(shown))
             bold = QFont()
             bold.setBold(True)
-            for r, view in enumerate(order):
+            for r, view in enumerate(shown):
                 reason = "" if view.feasible else (
                     "; ".join(view.rejections) or view.reason or view.status)
                 for c, column in enumerate(specs):
@@ -1160,9 +1152,15 @@ class OptimizeTab(QWidget):
                     # row with another candidate's design when Apply reads it.
                     item.setData(Qt.ItemDataRole.UserRole, view)
                     self.results.setItem(r, c, item)
+            if self._user_sorted and 0 <= self._sort_section < len(headers):
+                section, order = self._sort_section, self._sort_order
+            else:
+                weights = self._problem.weights if self._problem is not None else {"delay": 1.0}
+                active = {metric for metric, weight in weights.items() if weight > 0}
+                section = headers.index("Delay (ps)" if active == {"delay"} else "Objective")
+                order = Qt.SortOrder.AscendingOrder
+            self.results.horizontalHeader().setSortIndicator(section, order)
             self.results.setSortingEnabled(True)
-            if self._user_sorted and self._sort_section < len(headers):
-                self.results.sortItems(self._sort_section, self._sort_order)
         finally:
             self._filling = False
         self._restore_selection(identity, current_column)

@@ -130,6 +130,46 @@ def test_a_run_fills_the_table_and_marks_pareto_rows(win, qtbot):
     assert tab.apply_button.isEnabled()
 
 
+@pytest.mark.parametrize("goal,energy_weight,header,delays", [
+    ("Minimize delay", "0", "Delay (ps)", [1000.0, 2000.0]),
+    ("Weighted objective", "0", "Delay (ps)", [1000.0, 2000.0]),
+    ("Weighted objective", "1", "Objective", [2000.0, 1000.0]),
+])
+def test_new_results_start_sorted_by_the_run_objective(
+        win, qtbot, goal, energy_weight, header, delays):
+    def search(schedule, problem, *, refs, on_row=None, **kwargs):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        slower = a_row(base, delay=2e-9, energy=1e-12, n_stages=1)
+        faster = a_row(replace(base, drive=2), delay=1e-9, energy=6e-12, n_stages=5)
+        rows = [slower, faster]
+        refs.update({"delay": 2e-9, "energy": 1e-12})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=None, refs=refs, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    tab.search_fn = search
+    tab.objective_combo.setCurrentText(goal)
+    tab.weight_energy.setText(energy_weight)
+    tab.results.sortItems(_column(tab, "Stages"), Qt.SortOrder.DescendingOrder)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.results.rowCount() == 2
+    indicator = tab.results.horizontalHeader()
+    assert indicator.sortIndicatorSection() == _column(tab, header)
+    assert indicator.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+    delay_column = _column(tab, "Delay (ps)")
+    assert [float(tab.results.item(r, delay_column).text()) for r in range(2)] == delays
+
+    area_column = _column(tab, "Area (um2)")
+    tab.results.sortItems(area_column, Qt.SortOrder.DescendingOrder)
+    tab.filter_combo.setCurrentText("All")
+    assert indicator.sortIndicatorSection() == area_column
+    assert indicator.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+
+
 def test_apply_best_sets_the_solve_tab(win, qtbot):
     tab = win.optimize_tab
     win.plane_combo.setCurrentText("Metal2")
