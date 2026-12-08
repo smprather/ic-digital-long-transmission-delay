@@ -13,6 +13,7 @@ from helpers import fake_tech, patch_runner, route
 from longhaul import probe
 from longhaul.cache import probe_key, run_settings
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
+from longhaul.execution import FarmStats, LocalExecutor, ProbeOutcome
 from longhaul.model import default_route, end_spec
 from longhaul.ngspice import CancelToken, RunOutput, parse_measurements
 from longhaul.probe import ProbeResult, simulate
@@ -728,6 +729,35 @@ def test_concurrent_limits_share_a_cold_probe(pdk, tmp_path, monkeypatch, outcom
     assert first.status == second.status == outcome
     assert first.error == second.error
     assert [k["key"] for k in first.probe_keys] == [k["key"] for k in second.probe_keys]
+
+
+class _FarmLocal(LocalExecutor):
+    """The local executor, tagged as if a farm had run it."""
+
+    def run_probe(self, job, work_dir, *, progress=None, cancel=None):
+        out = super().run_probe(job, work_dir, progress=progress, cancel=cancel)
+        return ProbeOutcome(out.edges,
+                            FarmStats("42", "longhaul-test-42", 1.5, 2.5, 0.25))
+
+
+def test_farm_provenance_is_recorded_beside_the_probe_not_in_it(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner())
+    r = route(pdk, length_um=2000.0)
+    result = simulate(tech, r, 2, executor=_FarmLocal(tech.transient_backend))
+    assert not result.cached
+    records = [json.loads(line) for line in
+               (tech.cache_dir / "probes.jsonl").read_text().splitlines()]
+    assert records[-1]["execution"] == {
+        "job_id": "42", "submit_name": "longhaul-test-42",
+        "queue_wait_s": 1.5, "runtime_s": 2.5, "transfer_s": 0.25}
+    # The published numerical record carries none of it.
+    published = json.loads((result.run_dir / "result.json").read_text())
+    assert "execution" not in published
+    # And the key is the same one a local run would use: it answers from the cache.
+    patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))
+    again = simulate(tech, r, 2)
+    assert again.cached and again.key == result.key
 
 
 def test_a_cancelled_waiter_leaves_the_shared_probe_alone(pdk, tmp_path, monkeypatch):

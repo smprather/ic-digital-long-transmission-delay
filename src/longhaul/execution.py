@@ -1,0 +1,124 @@
+"""Where an admitted probe's edge decks run: the executor seam.
+
+The probe coordinator keeps cache lookup, in-flight key deduplication, budget
+admission, measurement validation and result publication. An executor only runs
+the two edge decks of one admitted probe, so a site can plug in a farm without
+committing its queue, resource or filesystem settings to the rest of Longhaul.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
+
+from longhaul.deck import Deck
+from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.ngspice import CancelToken, raise_if_cancelled
+from longhaul.transient import SimulationOutput, TransientSimBackend
+
+if TYPE_CHECKING:
+    from longhaul.tech import Tech
+
+
+@dataclass(frozen=True)
+class ProbeJob:
+    """One admitted probe's simulation work, handed to an executor."""
+
+    key: str
+    # edge, stop time (None = the deck's own estimate) -> deck
+    make_deck: Callable[[str, float | None], Deck]
+    retries: int = 6
+    backend_identity: str = ""
+    ngspice_identity: str = ""
+
+
+@dataclass(frozen=True)
+class EdgeOutcome:
+    """The deck that finally ran for one edge, and what it measured."""
+
+    deck: Deck
+    output: SimulationOutput
+
+
+@dataclass(frozen=True)
+class FarmStats:
+    """Scheduler provenance for one probe, kept out of the numerical result."""
+
+    job_id: str
+    submit_name: str
+    queue_wait_s: float
+    runtime_s: float
+    transfer_s: float
+
+    def text(self) -> str:
+        return (f"job {self.job_id}: queue {self.queue_wait_s:.3g} s, "
+                f"run {self.runtime_s:.3g} s, transfer {self.transfer_s:.3g} s")
+
+
+@dataclass(frozen=True)
+class ProbeOutcome:
+    edges: Mapping[str, EdgeOutcome]
+    farm: FarmStats | None = None
+
+
+class EdgeFailure(SimulationFailed):
+    """One edge's deck failed; the probe quarantines its staging directory."""
+
+    def __init__(self, edge: str, error: SimulationFailed) -> None:
+        super().__init__(str(error), error.log_paths)
+        self.edge = edge
+        self.error = error
+
+
+class ProbeExecutor(Protocol):
+    """Runs the edge decks of one admitted probe."""
+
+    def run_probe(self, job: ProbeJob, work_dir: Path, *,
+                  progress: Callable[[str], None] | None = None,
+                  cancel: CancelToken | None = None) -> ProbeOutcome: ...
+
+    def close(self) -> None: ...
+
+
+class LocalExecutor:
+    """Run both edges in this process, exactly as Longhaul always has."""
+
+    def __init__(self, backend: TransientSimBackend, retries: int = 6) -> None:
+        self.backend = backend
+        self.retries = retries
+
+    def run_probe(self, job: ProbeJob, work_dir: Path, *,
+                  progress: Callable[[str], None] | None = None,
+                  cancel: CancelToken | None = None) -> ProbeOutcome:
+        raise_if_cancelled(cancel)
+
+        def run(edge: str):
+            return self.backend.run_with_retry(
+                lambda tstop_s: job.make_deck(edge, tstop_s), work_dir, cancel,
+                retries=job.retries)
+
+        outcomes: dict[str, EdgeOutcome] = {}
+        errors: dict[str, SimulationFailed] = {}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {edge: pool.submit(run, edge) for edge in ("rise", "fall")}
+        # The pool context waited for both futures.
+        for edge, future in futures.items():
+            try:
+                deck, output = future.result()
+            except SimulationFailed as error:
+                errors[edge] = error
+            else:
+                outcomes[edge] = EdgeOutcome(deck, output)
+        if errors:
+            if (cancel is not None and cancel.cancelled) or any(
+                    isinstance(error, Cancelled) for error in errors.values()):
+                raise Cancelled("cancelled")
+            edge, error = next(iter(errors.items()))  # the rise deck's, when both failed
+            raise EdgeFailure(edge, error)
+        return ProbeOutcome(outcomes)
+
+    def close(self) -> None:
+        pass

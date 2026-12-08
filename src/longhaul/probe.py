@@ -9,8 +9,7 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,6 +23,7 @@ from longhaul.cache import (
 )
 from longhaul.deck import QUIET_S
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
+from longhaul.execution import EdgeFailure, LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
 from longhaul.model import EndSpec, RouteInputs, end_spec
 from longhaul.ngspice import CancelToken, raise_if_cancelled
@@ -391,13 +391,16 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              cancel: CancelToken | None = None,
              end: EndSpec | None = None,
              netlists: Mapping[str, Path] | None = None,
-             ledger: ProbeLedger | None = None) -> ProbeResult:
+             ledger: ProbeLedger | None = None,
+             executor: ProbeExecutor | None = None,
+             progress: Callable[[str], None] | None = None) -> ProbeResult:
     """Simulate the route as `n_stages` stages, or return the cached probe.
 
     With a `ledger`, an uncached key is admitted before either edge deck starts:
     admission reserves the launch against the run's cap, and a second in-process
     request for the same key waits for the first one's outcome instead of launching
-    a duplicate probe.
+    a duplicate probe. `executor` runs the admitted probe's decks (local by
+    default); it never sees cache hits.
     """
     raise_if_cancelled(cancel)
     _refuse_stale_inputs(tech)
@@ -425,9 +428,11 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         flight, owner = ledger.admit(key)
         if not owner:
             return ledger.join(flight, cancel)
+    if executor is None:
+        executor = LocalExecutor(tech.transient_backend)
     try:
         result = _probe(tech, route, n_stages, resolved_end, wire, netlists, key, final,
-                        probes, cancel, log)
+                        probes, cancel, log, executor=executor, progress=progress)
     except BaseException as e:
         if flight is not None:
             ledger.settle(flight, error=e)
@@ -439,7 +444,9 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
 
 def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
            wire, netlists: Mapping[str, Path], key: str, final: Path, probes: Path,
-           cancel: CancelToken | None, log) -> ProbeResult:
+           cancel: CancelToken | None, log, *,
+           executor: ProbeExecutor, progress: Callable[[str], None] | None = None,
+           ) -> ProbeResult:
     """Run both edge decks of an admitted probe and publish the measurements."""
     log.debug("N=%d %s/%s %s L=%g: simulating (key %s)", n_stages, route.vth,
               route.family, route.layer, route.length_um, key[:12])
@@ -450,36 +457,31 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     staging.mkdir()
     start = time.monotonic()
 
-    def run(edge: str):
-        def make_deck(tstop_s):
-            return tech.transient_backend.build_deck(
-                tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-                tstop_s, end=resolved_end, netlists=netlists)
-        return tech.transient_backend.run_with_retry(make_deck, staging, cancel)
+    def make_deck(edge: str, tstop_s: float | None):
+        return tech.transient_backend.build_deck(
+            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+            tstop_s, end=resolved_end, netlists=netlists)
 
-    outcomes, errors = {}, {}
+    job = ProbeJob(key=key, make_deck=make_deck, retries=6,
+                   backend_identity=tech.transient_backend.identity,
+                   ngspice_identity=getattr(tech, "ngspice_id", ""))
     try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {edge: pool.submit(run, edge) for edge in ("rise", "fall")}
-        # The pool context waited for both futures.
-        for edge, future in futures.items():
-            try:
-                outcomes[edge] = future.result()
-            except SimulationFailed as e:
-                errors[edge] = e
+        outcome = executor.run_probe(job, staging, progress=progress, cancel=cancel)
+    except EdgeFailure as failure:
+        if cancel is not None and cancel.cancelled:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise Cancelled("cancelled") from None
+        failed = _move_to_failed(staging, probes, key)
+        logs = sorted(failed.glob("*.log"),
+                      key=lambda p: (p.name != f"{failure.edge}.log", p.name))
+        raise SimulationFailed(f"{failure.edge}-input deck: {failure.error}", logs) from None
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    if errors:
-        if (cancel is not None and cancel.cancelled) or any(
-                isinstance(e, Cancelled) for e in errors.values()):
-            shutil.rmtree(staging, ignore_errors=True)
-            raise Cancelled("cancelled")
-        edge, error = next(iter(errors.items()))  # the rise deck's, when both failed
-        failed = _move_to_failed(staging, probes, key)
-        logs = sorted(failed.glob("*.log"), key=lambda p: (p.name != f"{edge}.log", p.name))
-        raise SimulationFailed(f"{edge}-input deck: {error}", logs)
-    (rise_deck, rise), (fall_deck, fall) = outcomes["rise"], outcomes["fall"]
+    rise_deck, rise = outcome.edges["rise"].deck, outcome.edges["rise"].output
+    fall_deck, fall = outcome.edges["fall"].deck, outcome.edges["fall"].output
+    if outcome.farm is not None:
+        log.info("N=%d: %s", n_stages, outcome.farm.text())
 
     def trans(deck, out):
         # Every transition the deck measured: the N stage ends, plus tr_{N+1} at
@@ -559,5 +561,9 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     finally:
         os.close(fd)
     if published:
-        append_jsonl(tech.cache_dir / "probes.jsonl", record)
+        # Scheduler provenance goes to the journal beside the probe, never into
+        # the published numerical record or the key.
+        entry = record if outcome.farm is None else {
+            **record, "execution": dataclasses.asdict(outcome.farm)}
+        append_jsonl(tech.cache_dir / "probes.jsonl", entry)
     return result
