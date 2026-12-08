@@ -516,7 +516,7 @@ class OptimizeTab(QWidget):
         self.plane_combo = QComboBox()
         self.plane_combo.addItems(("FOX", "one_below", *tech.stack.names()))
         self.over_combo = QComboBox()
-        self.over_combo.addItems(("none", "one_above", *tech.stack.names()))
+        self.over_combo.addItems(("none", "one_above", "top", *tech.stack.names()))
         fixed_box = QGroupBox("Fixed geometry (set once, never searched)")
         fixed_layout = QVBoxLayout(fixed_box)
         for label, widget in (("Length (um)", self.length_edit),
@@ -816,7 +816,12 @@ class OptimizeTab(QWidget):
         check_problem(problem, self.tech)
         base = problem.base_route(self.tech.cfg, self.tech.catalog, self.tech.stack)
         self._study = problem
-        self._fixed = {name: problem.locked.get(name, getattr(base, name))
+        # Keep the raw rule (an explicit lock or the config's inherited default)
+        # so Save and Run preserve "top"/"one_below" rather than materializing
+        # the layer they happened to resolve to for this base.
+        rules = problem.rules(self.tech.cfg)
+        self._fixed = {name: (rules[name] if name in rules
+                              else problem.locked.get(name, getattr(base, name)))
                        for name in FIXED_FIELDS}
         self._defaults = {knob: problem.locked.get(knob, getattr(base, knob))
                           for knob in KNOBS if knob != "max_tran_ns"}

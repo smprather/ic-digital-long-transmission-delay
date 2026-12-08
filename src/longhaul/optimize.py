@@ -540,14 +540,21 @@ def limits_vary(rows: Iterable[CandidateRow]) -> bool:
 
 # -- the search space ------------------------------------------------------------
 
-def apply(problem: Problem, stack, route: RouteInputs, **changes) -> RouteInputs:
-    """Change fields, re-apply locked plane/over rules after a layer move, and
-    resolve the rules against the layer."""
+def apply(problem: Problem, stack, route: RouteInputs, rules: dict | None = None,
+          **changes) -> RouteInputs:
+    """Change fields, re-apply the plane/over rules after a layer move, and
+    resolve them against the resulting layer.
+
+    `rules` is the raw rule set from `Problem.rules(cfg)`: an explicit lock or
+    the config's inherited default, whichever applies. Passing it is what keeps
+    a rule such as `top` following the layer instead of freezing the value it
+    had for the previous layer. Without it only explicit locks are reapplied."""
     out = replace(route, **changes)
     if "layer" in changes:
+        source = problem.locked if rules is None else rules
         for knob in ("ground_plane", "over_layer"):
-            if knob in problem.locked:
-                out = replace(out, **{knob: problem.locked[knob]})
+            if knob in source:
+                out = replace(out, **{knob: source[knob]})
     return resolve_rules(out, stack)
 
 
@@ -574,7 +581,7 @@ def _nearest_value(values: Sequence, current):
 
 
 def start_candidate(problem: Problem, grids: dict[str, Grid], stack, base: RouteInputs,
-                    limit: float) -> CandidateIdentity:
+                    limit: float, rules: dict | None = None) -> CandidateIdentity:
     """The deterministic in-domain starting candidate: the base moved onto the
     nearest value of every free knob.
 
@@ -589,20 +596,21 @@ def start_candidate(problem: Problem, grids: dict[str, Grid], stack, base: Route
         moved = _nearest_value(grid.values, current)
         if moved != current:
             changes[knob] = moved
-    route = apply(problem, stack, base, **changes) if changes else base
+    route = apply(problem, stack, base, rules=rules, **changes) if changes else base
     return CandidateIdentity(route, limit)
 
 
 def _candidate(problem: Problem, stack, route: RouteInputs, limit: float,
-               changes: dict) -> CandidateIdentity:
+               changes: dict, rules: dict | None = None) -> CandidateIdentity:
     """One in-domain candidate: `changes` applied to an already resolved route."""
     limit = changes.pop("max_tran_ns", limit)
-    return CandidateIdentity(apply(problem, stack, route, **changes) if changes else route,
-                             limit)
+    return CandidateIdentity(
+        apply(problem, stack, route, rules=rules, **changes) if changes else route, limit)
 
 
 def alternatives(problem: Problem, grids: dict[str, Grid], stack,
-                 start: CandidateIdentity) -> Iterator[CandidateIdentity]:
+                 start: CandidateIdentity,
+                 rules: dict | None = None) -> Iterator[CandidateIdentity]:
     """In-domain candidates to try when the reference and the seed wave produced
     nothing feasible.
 
@@ -621,13 +629,14 @@ def alternatives(problem: Problem, grids: dict[str, Grid], stack,
                    for k in numeric}
         for combo in itertools.product(*(ordered[k] for k in numeric)):
             yield _candidate(problem, stack, start.route, start.max_tran_ns,
-                             dict(zip(numeric, combo, strict=True)))
+                             dict(zip(numeric, combo, strict=True)), rules=rules)
     for combo in itertools.product(*(grids[k].values for k in knobs)):
         yield _candidate(problem, stack, start.route, start.max_tran_ns,
-                         dict(zip(knobs, combo, strict=True)))
+                         dict(zip(knobs, combo, strict=True)), rules=rules)
 
 
-def seed_candidates(problem: Problem, tech, base: RouteInputs) -> list[Candidate]:
+def seed_candidates(problem: Problem, tech, base: RouteInputs,
+                    rules: dict | None = None) -> list[Candidate]:
     """The in-domain start plus a factorial of the free categorical knobs (all of
     them when the product fits `seed_max`, else layer x drive when both are
     free), crossed with the limits to try.
@@ -636,7 +645,8 @@ def seed_candidates(problem: Problem, tech, base: RouteInputs) -> list[Candidate
     and they multiply. When the cross is too big, the limits are thinned to evenly
     spaced values (endpoints kept) so every route still sees the spread of limits."""
     all_grids = {k: problem.grid(tech, k) for k in problem.free_knobs}
-    start = start_candidate(problem, all_grids, tech.stack, base, problem.max_tran_ns)
+    start = start_candidate(problem, all_grids, tech.stack, base, problem.max_tran_ns,
+                            rules=rules)
     grids = {k: g for k, g in all_grids.items() if k in CATEGORICAL}
     limits = list(_limits(problem, tech))
     if not grids:
@@ -648,11 +658,12 @@ def seed_candidates(problem: Problem, tech, base: RouteInputs) -> list[Candidate
         keys = list(grids)
         if product <= problem.seed_max:
             combos = itertools.product(*(grids[k].values for k in keys))
-            routes = [apply(problem, tech.stack, start.route,
+            routes = [apply(problem, tech.stack, start.route, rules=rules,
                             **dict(zip(keys, combo, strict=True)))
                       for combo in combos]
         elif "layer" in grids and "drive" in grids:
-            routes = [apply(problem, tech.stack, start.route, layer=layer, drive=drive)
+            routes = [apply(problem, tech.stack, start.route, rules=rules,
+                            layer=layer, drive=drive)
                       for layer in grids["layer"].values for drive in grids["drive"].values]
         else:
             routes = [start.route]
@@ -690,7 +701,7 @@ def step_value(grid: Grid, value: float, delta: float) -> float | None:
 
 
 def neighbours(problem: Problem, tech, incumbent: Candidate,
-               steps: dict[str, float]) -> list[Candidate]:
+               steps: dict[str, float], rules: dict | None = None) -> list[Candidate]:
     """Every value of each free categorical knob, one step each way on each free
     numeric knob, and one step each way on a free limit, deduped."""
     route, limit = incumbent
@@ -712,7 +723,8 @@ def neighbours(problem: Problem, tech, incumbent: Candidate,
         elif knob in CATEGORICAL:
             for value in grid.values:
                 if value != getattr(route, knob):
-                    add((apply(problem, tech.stack, route, **{knob: value}), limit))
+                    add((apply(problem, tech.stack, route, rules=rules,
+                               **{knob: value}), limit))
         else:
             value = getattr(route, knob)
             step = steps.get(knob)
@@ -721,7 +733,8 @@ def neighbours(problem: Problem, tech, incumbent: Candidate,
             for delta in (-step, step):
                 moved = step_value(grid, value, delta)
                 if moved is not None:
-                    add((apply(problem, tech.stack, route, **{knob: moved}), limit))
+                    add((apply(problem, tech.stack, route, rules=rules,
+                               **{knob: moved}), limit))
     return out
 
 
@@ -765,6 +778,7 @@ class _Run:
     ledger: ProbeLedger
     on_row: Callable[[CandidateRow], None] | None = None
     refs: dict[str, float] = field(default_factory=dict)
+    rules: dict[str, str] = field(default_factory=dict)
     evaluated: dict[CandidateIdentity, CandidateRow] = field(default_factory=dict)
     rows: list[CandidateRow] = field(default_factory=list)
     wave: int = 0
@@ -956,7 +970,7 @@ def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
             value = getattr(incumbent.route, knob)
             moved = step_value(grid, value, delta)
             wave = ([(apply(run.problem, run.tech.stack, incumbent.route,
-                            **{knob: moved}), incumbent.max_tran_ns)]
+                            rules=run.rules, **{knob: moved}), incumbent.max_tran_ns)]
                     if moved is not None else [])
         if not wave:
             break
@@ -974,7 +988,7 @@ def _descend(run: _Run, incumbent: CandidateRow,
     while not run.exhausted() and not run.cancelled():
         rows = run.wave_run(
             neighbours(run.problem, run.tech, (incumbent.route, incumbent.max_tran_ns),
-                       steps), "neighbour")
+                       steps, rules=run.rules), "neighbour")
         candidate = best_row(run.problem, rows, run.refs)
         if candidate is not None and run.improves(candidate, incumbent):
             previous, incumbent = incumbent, candidate
@@ -1001,10 +1015,12 @@ def search(schedule: Schedule, problem: Problem, *,
     # between concurrent requests for the same key. An external reference is paid for
     # outside the selection budget, so its wave does not charge the cap.
     ledger = ledger if ledger is not None else ProbeLedger(cap=problem.budget_sims)
+    rules = problem.rules(tech.cfg)
     run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave, ledger,
-               on_row, refs if refs is not None else {})
+               on_row, refs if refs is not None else {}, rules)
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-    start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns)
+    start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns,
+                            rules=rules)
     reference = CandidateIdentity(base, problem.max_tran_ns)
     # A design the user's domain excludes is an external reference: it is solved
     # to normalise the scores, it is paid for outside the selection budget, and it
@@ -1016,7 +1032,7 @@ def search(schedule: Schedule, problem: Problem, *,
     # sees the normalisers appear as the reference is solved.
     run.refs.update(references(problem, base_row))
 
-    seed = seed_candidates(problem, tech, base)
+    seed = seed_candidates(problem, tech, base, rules=rules)
     logger("optimize").info(
         "search: %d free knob(s), %d seed candidates, budget %d new probes, %d in flight",
         len(problem.free_knobs), len(seed), problem.budget_sims, schedule.jobs)
@@ -1028,7 +1044,8 @@ def search(schedule: Schedule, problem: Problem, *,
         # normalisers from the rows in submission order. Deciding the references
         # from whichever alternative finished first would make the winner depend
         # on worker timing.
-        run.wave_run(alternatives(problem, grids, tech.stack, start), "alternative")
+        run.wave_run(alternatives(problem, grids, tech.stack, start, rules=rules),
+                     "alternative")
         run.fill_refs()
 
     # Rank every eligible scored row, so the search starts from the best design

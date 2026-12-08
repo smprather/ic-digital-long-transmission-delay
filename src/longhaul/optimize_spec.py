@@ -97,10 +97,22 @@ class Problem:
     def limit_is_free(self) -> bool:
         return "max_tran_ns" in self.free
 
+    def rules(self, cfg) -> dict[str, str]:
+        """The effective plane and over rules, still unresolved.
+
+        An explicit lock wins over the config's raw default. Keeping the rule
+        (rather than a layer resolved against today's layer) is what lets it
+        follow every candidate layer the search tries."""
+        return {knob: self.locked.get(knob, getattr(cfg, knob))
+                for knob in ("ground_plane", "over_layer")}
+
     def base_route(self, cfg, catalog, stack) -> RouteInputs:
         route = default_route(cfg, catalog, stack)
         route = replace(route, **{k: v for k, v in self.locked.items()
                                   if k != "max_tran_ns"})
+        # default_route may already have resolved the config's over rule against
+        # the config's layer; put the raw rule back before resolving it here.
+        route = replace(route, **self.rules(cfg))
         return resolve_rules(route, stack)
 
     @property
@@ -132,8 +144,8 @@ class Problem:
         route validation would only skip."""
         stack = tech.stack
         names = stack.names()
-        ground = self.locked.get("ground_plane", tech.cfg.ground_plane)
-        over = self.locked.get("over_layer", tech.cfg.over_layer)
+        rules = self.rules(tech.cfg)
+        ground, over = rules["ground_plane"], rules["over_layer"]
         low = stack.index(ground) + 1 if ground in names else 0
         high = stack.index(over) if over in names else len(names)
         values = tuple(n for n in grid.values if low <= stack.index(n) < high)
@@ -248,8 +260,8 @@ def _domain_check(tech, knob: str, value, where: str) -> None:
             allowed = (*stack.names(), "FOX", "fox", "one_below")
             hint = "a layer, FOX or one_below"
         else:
-            allowed = (*stack.names(), "none", "one_above")
-            hint = "a layer, none or one_above"
+            allowed = (*stack.names(), "none", "one_above", "top")
+            hint = "a layer, none, one_above or top"
         if value not in allowed:
             raise PlanError(f"{where}: {value!r} is not {hint}")
         backend = getattr(tech, "wire_rc_backend", None)

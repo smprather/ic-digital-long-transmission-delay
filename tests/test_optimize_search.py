@@ -270,6 +270,45 @@ def test_a_concrete_plane_keeps_only_the_layers_it_can_serve(pdk, tmp_path):
     assert found.best.route.over_layer == "Metal2"
 
 
+def test_all_layers_reapplies_inherited_top_rule(pdk, tmp_path):
+    locked = {k: v for k, v in problem().locked.items()
+              if k not in ("ground_plane", "over_layer")}
+
+    def recorder(seen):
+        def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+            seen.add((route.layer, route.ground_plane, route.over_layer))
+            return result(route, limit, 1e-9)
+        return fake
+
+    # Start at the config layer (Metal4) and move up to the top layer.
+    tech = fake_tech(pdk, tmp_path)
+    seen = set()
+    p = problem(locked=locked, free={"layer": "all"})
+    with Schedule(tech, jobs=2) as schedule:
+        search(schedule, p, solve_fn=recorder(seen))
+    assert ("Metal4", "Metal3", "TopMetal1") in seen
+    assert ("TopMetal1", "Metal3", "none") in seen
+
+    # Start at the top layer and move back down; the inherited relative ground
+    # rule follows each candidate too.
+    top_tech = fake_tech(pdk, tmp_path)
+    top_tech.cfg = replace(top_tech.cfg, layer="TopMetal1", ground_plane="one_below")
+    seen = set()
+    p = problem(locked=locked, free={"layer": "all"})
+    with Schedule(top_tech, jobs=2) as schedule:
+        search(schedule, p, solve_fn=recorder(seen))
+    assert ("TopMetal1", "Metal4", "none") in seen
+    assert ("Metal4", "Metal3", "TopMetal1") in seen
+
+    # An explicit `top` lock builds the same concrete candidates.
+    explicit = problem(locked={**locked, "over_layer": "top"},
+                       free={"layer": "all"})
+    base = explicit.base_route(tech.cfg, tech.catalog, tech.stack)
+    seeds = seed_candidates(explicit, tech, base, rules=explicit.rules(tech.cfg))
+    top = next(c for c in seeds if c.route.layer == "TopMetal1")
+    assert top.route.over_layer == "none"
+
+
 def test_restarts_that_differ_only_in_the_transition_limit(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     locked = {k: v for k, v in problem().locked.items() if k != "max_tran_ns"}

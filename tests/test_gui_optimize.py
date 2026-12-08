@@ -616,6 +616,24 @@ def test_fixed_geometry_is_settable_but_not_searchable(win):
     assert tab.problem().locked["length_um"] == 4200.0
 
 
+def test_explicit_top_over_lock_round_trips_through_the_gui(win, tmp_path):
+    from dataclasses import replace as dataclass_replace
+
+    from longhaul.optimize_spec import dump_problem, load_problem
+
+    original = load_problem(SHIPPED_PROBLEM)
+    problem = dataclass_replace(
+        original, locked={**original.locked, "over_layer": "top"})
+    tab = win.optimize_tab
+    tab.set_problem(problem)
+    assert tab.over_combo.currentText() == "top"
+    out = tab.problem()
+    assert out.locked["over_layer"] == "top"
+    saved = tmp_path / "top.toml"
+    saved.write_text(dump_problem(out))
+    assert load_problem(saved).locked["over_layer"] == "top"
+
+
 def test_loaded_energy_cap_and_tolerance_round_trip_exactly(win):
     from longhaul.optimize_spec import load_problem
 

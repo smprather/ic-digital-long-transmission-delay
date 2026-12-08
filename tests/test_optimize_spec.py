@@ -387,13 +387,53 @@ def test_a_free_cell_knob_can_make_a_locked_drive_available(pdk, tmp_path, free)
         check_problem(load_problem(write(tmp_path, text.replace(free, ""))), tech)
 
 
-def test_only_one_step_relative_planes_are_offered(pdk, tmp_path):
+def test_relative_planes_accept_one_step_and_top(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     check_problem(load_problem(write(tmp_path, BASE)), tech)  # one_below / one_above
-    for old, new in (('ground_plane = "one_below"', 'ground_plane = "two_below"'),
-                     ('over_layer = "one_above"', 'over_layer = "top"')):
-        with pytest.raises(PlanError, match="ground_plane|over_layer"):
-            check_problem(load_problem(write(tmp_path, BASE.replace(old, new))), tech)
+    with pytest.raises(PlanError, match="ground_plane"):
+        check_problem(load_problem(write(
+            tmp_path, BASE.replace('ground_plane = "one_below"',
+                                   'ground_plane = "two_below"'))), tech)
+    with pytest.raises(PlanError, match="over_layer"):
+        check_problem(load_problem(write(
+            tmp_path, BASE.replace('over_layer = "one_above"',
+                                   'over_layer = "two_above"'))), tech)
+    # `top` is the documented explicit rule: it resolves to the stack's top
+    # layer (or none when the candidate already is that layer).
+    top = load_problem(write(tmp_path, BASE.replace(
+        'over_layer = "one_above"', 'over_layer = "top"')))
+    check_problem(top, tech)
+    assert top.locked["over_layer"] == "top"
+    dumped = write(tmp_path, dump_problem(top), "top.toml")
+    assert load_problem(dumped).locked["over_layer"] == "top"
+
+
+def test_inherited_rules_survive_until_the_candidate_layer_is_known(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    # No explicit plane locks: the config's raw rules are inherited.
+    text = BASE.replace('ground_plane = "one_below"\n', "").replace(
+        'over_layer = "one_above"\n', "")
+    problem = load_problem(write(tmp_path, text))
+    assert problem.rules(tech.cfg) == {
+        "ground_plane": tech.cfg.ground_plane,
+        "over_layer": tech.cfg.over_layer}
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    assert (base.layer, base.over_layer) == ("Metal4", "TopMetal1")
+    # The concrete ground plane still bounds the searchable layers, while the
+    # "top" over rule itself bounds nothing: every layer has a valid over layer.
+    assert problem.grid(tech, "layer").values == ("Metal4", "TopMetal1")
+
+
+def test_a_backend_without_plane_support_refuses_top(pdk, tmp_path):
+    from longhaul.wire_rc import AnalyticalWireRCBackend
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.wire_rc_backend = AnalyticalWireRCBackend()
+    problem = load_problem(write(tmp_path, BASE.replace(
+        'ground_plane = "one_below"', 'ground_plane = "FOX"').replace(
+        'over_layer = "one_above"', 'over_layer = "top"')))
+    with pytest.raises(PlanError, match=r"over_layer.*models no planes"):
+        check_problem(problem, tech)
 
 
 def test_a_concrete_plane_bounds_the_layer_grid(pdk, tmp_path):

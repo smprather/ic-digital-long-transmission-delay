@@ -667,7 +667,11 @@ limits reuses the same probes.
 Anchoring the plane and the over layer to `one_below` and `top` is deliberate:
 they then follow the layer, so every candidate is compared like for like. A
 concrete layer in those keys narrows the layers they are valid for, and the run
-reports the combinations it skipped.
+reports the combinations it skipped. `[lock] over_layer = "top"` is accepted
+explicitly; when a lock omits either rule, the config's raw default is inherited
+and keeps following each candidate layer instead of freezing where the base
+happened to resolve it. The same rules apply in the GUI's fixed geometry, in a
+saved problem file, and in a Run.
 
 ### How the search spends its budget
 
