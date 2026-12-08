@@ -51,7 +51,7 @@ from PyQt6.QtWidgets import (
 from longhaul import outputs
 from longhaul.config import Range
 from longhaul.deck import delay_target_level, stage_edges
-from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
+from longhaul.errors import ConfigError, RouteError, SimulationFailed
 from longhaul.gui.jobs import SOLVE, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
