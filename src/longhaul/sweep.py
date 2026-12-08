@@ -19,6 +19,7 @@ from longhaul.errors import (
     RouteError,
     SimulationFailed,
 )
+from longhaul.execution import ProbeExecutor, study_executor
 from longhaul.liberty import Thresholds
 from longhaul.model import (
     RouteInputs,
@@ -601,22 +602,35 @@ class PointResult:
 
 def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None = None,
               progress: Callable[[str], None] | None = None,
-              solve_fn=solve) -> Iterator[PointResult]:
+              solve_fn=solve,
+              executor: ProbeExecutor | None = None) -> Iterator[PointResult]:
     """Solve every point, one route at a time, tightest limit first so the probe cache
-    answers the looser limits."""
-    for planned in plan.routes:
-        for point in planned.points:
-            if cancel is not None and cancel.cancelled:
-                return
-            try:
-                result = solve_fn(tech, planned.route, point.max_tran_ns, cancel=cancel,
-                                  progress=progress, sweep_id=sweep_id)
-            except (ConfigError, RouteError, SimulationFailed) as e:
-                yield PointResult(planned.route, point, None, str(e))
-                continue
-            yield PointResult(planned.route, point, result)
-            if result.status == "cancelled":
-                return
+    answers the looser limits.
+
+    A study selects its executor here - LSF when the config enables it - and
+    every solve inside it inherits that one. Closing the generator closes an
+    executor the study created.
+    """
+    owned = executor is None
+    executor = study_executor(tech) if owned else executor
+    try:
+        for planned in plan.routes:
+            for point in planned.points:
+                if cancel is not None and cancel.cancelled:
+                    return
+                extra = {"executor": executor} if executor is not None else {}
+                try:
+                    result = solve_fn(tech, planned.route, point.max_tran_ns, cancel=cancel,
+                                      progress=progress, sweep_id=sweep_id, **extra)
+                except (ConfigError, RouteError, SimulationFailed) as e:
+                    yield PointResult(planned.route, point, None, str(e))
+                    continue
+                yield PointResult(planned.route, point, result)
+                if result.status == "cancelled":
+                    return
+    finally:
+        if owned and executor is not None:
+            executor.close()
 
 
 FALLBACK_SECONDS = 2.0

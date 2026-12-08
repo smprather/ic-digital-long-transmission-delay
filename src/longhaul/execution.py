@@ -20,6 +20,7 @@ from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.transient import SimulationOutput, TransientSimBackend
 
 if TYPE_CHECKING:
+    from longhaul.config import LsfSettings
     from longhaul.tech import Tech
 
 
@@ -122,3 +123,22 @@ class LocalExecutor:
 
     def close(self) -> None:
         pass
+
+
+def _lsf_executor(settings: "LsfSettings", tech: "Tech") -> ProbeExecutor:
+    from longhaul.lsf import LsfExecutor
+
+    return LsfExecutor(settings, ngspice_id=getattr(tech, "ngspice_id", ""),
+                       backend_identity=tech.transient_backend.identity)
+
+
+def study_executor(tech: "Tech") -> ProbeExecutor | None:
+    """The executor a Sweep or Optimize study selects, or None to stay local.
+
+    Only those two operations call this. Solve never does, so opening the same
+    config in the Solve tab or the GUI leaves interactive work local.
+    """
+    settings = getattr(tech.cfg, "execution_lsf", None)
+    if settings is None or not settings.enabled:
+        return None
+    return _lsf_executor(settings, tech)

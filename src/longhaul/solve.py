@@ -18,6 +18,7 @@ from longhaul.model import (
     validate_route,
     via_stack_ohm,
 )
+from longhaul.execution import ProbeExecutor
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.probe import BudgetExhausted, ProbeLedger, ProbeResult, simulate
 from longhaul.tech import Tech
@@ -301,7 +302,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           progress: Callable[[str], None] | None = None,
           simulate_fn=simulate, sweep_id: str | None = None,
           batch: int | None = None,
-          ledger: ProbeLedger | None = None) -> SolveResult:
+          ledger: ProbeLedger | None = None,
+          executor: ProbeExecutor | None = None) -> SolveResult:
     """Return the smallest N whose worst stage-end transition is within the limit.
 
     `batch` is how many N values are probed at once; the default is half the
@@ -316,6 +318,14 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     max_stages = tech.cfg.max_stages
     batch = max(1, tech.workers // 2) if batch is None else max(1, batch)
     say = progress or (lambda _msg: None)
+    if executor is not None:
+        # A study's executor and progress ride along with every probe of this
+        # solve. An injected solver sees them only when a study selected one.
+        inner = simulate_fn
+
+        def simulate_fn(tech, route, n, cancel=None, **extra):
+            return inner(tech, route, n, cancel, executor=executor, progress=say, **extra)
+
     log = logger("solve")
     log.debug("route %s/%s %s L=%g, limit %g ns, batch %d", route.vth, route.family,
               route.layer, route.length_um, max_tran_ns, batch)

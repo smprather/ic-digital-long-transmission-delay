@@ -22,6 +22,36 @@ def test_routes_run_in_plan_order_tightest_limit_first(pdk, tmp_path):
     assert {c[2] for c in calls} == {"s1"} and len(got) == plan.point_count == 12
 
 
+def test_sweep_selects_and_closes_the_study_executor(pdk, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    closed = []
+    sentinel = SimpleNamespace(close=lambda: closed.append(True))
+    monkeypatch.setattr("longhaul.sweep.study_executor", lambda tech: sentinel)
+    seen = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             executor=None):
+        seen.append(executor)
+        return canned_result(route, max_tran_ns)
+
+    list(run_sweep(fake_tech(pdk, tmp_path), small_plan(pdk), "s", solve_fn=fake))
+    assert seen and all(e is sentinel for e in seen)
+    assert closed == [True]
+
+
+def test_sweep_stays_local_without_execution_settings(pdk, tmp_path):
+    seen = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             **extra):
+        seen.append(extra)
+        return canned_result(route, max_tran_ns)
+
+    list(run_sweep(fake_tech(pdk, tmp_path), small_plan(pdk), "s", solve_fn=fake))
+    assert seen and all("executor" not in extra for extra in seen)
+
+
 def test_cancel_stops_before_the_next_solve(pdk, tmp_path):
     token, calls = CancelToken(), []
     def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):

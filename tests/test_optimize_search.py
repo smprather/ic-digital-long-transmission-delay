@@ -81,6 +81,27 @@ def test_the_seed_wave_is_one_factorial(pdk, tmp_path):
     assert seeds[0] == (base, p.max_tran_ns)
 
 
+def test_search_selects_and_closes_the_study_executor(pdk, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    closed = []
+    sentinel = SimpleNamespace(close=lambda: closed.append(True))
+    monkeypatch.setattr("longhaul.optimize.study_executor", lambda tech: sentinel)
+    tech = fake_tech(pdk, tmp_path)
+    base = landscape(tech)
+    seen = []
+
+    def solve_fn(tech_, route, limit, cancel=None, batch=None, ledger=None,
+                 executor=None, progress=None):
+        seen.append(executor)
+        return base(tech_, route, limit, cancel=cancel, batch=batch, ledger=ledger)
+
+    with Schedule(tech, jobs=2) as schedule:
+        search(schedule, problem(), solve_fn=solve_fn)
+    assert seen and all(e is sentinel for e in seen)
+    assert closed == [True]
+
+
 def test_pattern_search_finds_the_known_optimum(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     with Schedule(tech, jobs=2) as schedule:
