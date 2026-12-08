@@ -122,7 +122,8 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
         c_sw_f=c_sw,
         drive_ohms=cell.drive_ohms,
         via_up_ohm=wire.via_up_ohm,
-        via_down_end_ohm=wire.via_down_end_ohm,
+        # An open end has no final via: the deck stops at the last wire node.
+        via_down_end_ohm=0.0 if end.kind == "open" else wire.via_down_end_ohm,
         end_input_cap_f=end_input_cap,
         cell_name=cell.name,
         cell_width_um=cell.width_um,
@@ -168,6 +169,12 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
     )
 
 
+def required_via_cuts(stack: LayerStack, route: RouteInputs) -> int:
+    """The LEF minimum number of via cuts for the route's width on its layer."""
+    layer = stack.layer(route.layer)
+    return layer.min_cuts(route.width_factor * layer.min_width_um)
+
+
 def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: RouteInputs,
                    wire_rc_backend=None) -> None:
     """Raise RouteError, starting with the field name, for an unusable route.
@@ -200,6 +207,12 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
     if route.layer not in stack.names():
         raise RouteError(f"layer: unknown routing layer {route.layer!r}")
     index = stack.index(route.layer)
+    needed = required_via_cuts(stack, route)
+    if route.via_cuts < needed:
+        width = route.width_factor * stack.layer(route.layer).min_width_um
+        raise RouteError(
+            f"via_cuts: {route.via_cuts} is below the {needed} needed for a "
+            f"{width:g} um wire on {route.layer}")
     if route.ground_plane != "FOX" and (
             route.ground_plane not in stack.names() or stack.index(route.ground_plane) >= index):
         raise RouteError(
@@ -229,7 +242,7 @@ def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, 
     layer = stack.layer(route.layer)
     width = route.width_factor * layer.min_width_um
     spacing = route.spacing_factor * layer.min_spacing(width)
-    return width, spacing, max(route.via_cuts, layer.min_cuts(width))
+    return width, spacing, max(route.via_cuts, required_via_cuts(stack, route))
 
 
 def via_stack_ohm(cfg: Config, rules: MagicRules, stack: LayerStack,

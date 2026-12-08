@@ -459,6 +459,39 @@ def test_solving_reports_route_facts(tmp_tech, inv_route):
     assert r.facts is not None and r.facts.vdd == exact(1.08)
 
 
+def test_restorer_facts_use_the_selected_receivers_pin_layer(tmp_tech, inv_route):
+    from longhaul.catalog import Catalog
+    from longhaul.model import via_stack_ohm, wire_geometry
+
+    restorer = tmp_tech.catalog.get(inv_route.vth, tmp_tech.cfg.restore_family,
+                                    tmp_tech.cfg.restore_drive)
+    cells = dict(tmp_tech.catalog.cells)
+    cells[(restorer.vth, restorer.family, restorer.drive)] = dataclasses.replace(
+        restorer, pin_layer="Metal3")
+    tmp_tech.catalog = Catalog(cells)
+    sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15},
+                        wave={(3, "restorer"): (3e-10, 3.2e-10),
+                              (4, "base"): (4e-10, 4.1e-10)})
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    assert r.polarity_fix == "restorer" and r.facts is not None
+    cuts = wire_geometry(tmp_tech.stack, inv_route)[2]
+    chosen = via_stack_ohm(tmp_tech.cfg, tmp_tech.rules, tmp_tech.stack, "Metal3",
+                           inv_route.layer, cuts)
+    load = tmp_tech.catalog.get(inv_route.vth, tmp_tech.cfg.end_load_family,
+                                tmp_tech.cfg.end_load_drive)
+    default = via_stack_ohm(tmp_tech.cfg, tmp_tech.rules, tmp_tech.stack,
+                            load.pin_layer, inv_route.layer, cuts)
+    assert chosen != default
+    assert r.facts.via_down_end_ohm == pytest.approx(chosen, rel=1e-9, abs=0.0)
+    # The Elmore estimate consumes those facts, so it reflects the restorer too.
+    f = r.facts
+    expected = ((f.drive_ohms + f.via_up_ohm + f.via_down_end_ohm)
+                * (f.c_total_f + f.end_input_cap_f)
+                + 0.5 * f.r_total_ohm * f.c_total_f)
+    assert outputs.values(r)["elmore_delay_s"] == pytest.approx(
+        expected, rel=1e-9, abs=0.0)
+
+
 @pytest.mark.parametrize("policy", ["even", "restorer"])
 def test_a_cancel_during_the_polarity_phase_gives_cancelled(tmp_tech, inv_route, policy):
     # Cancelled is a SimulationFailed. The polarity phase must not swallow it as

@@ -182,8 +182,20 @@ def synthetic_route(**changes):
     return replace(base, **changes)
 
 
+class _SyntheticLayer:
+    """One routing layer's LEF minima, enough for validate_route()."""
+
+    min_width_um = 0.2
+
+    def min_cuts(self, width_um):
+        return 1
+
+    def min_spacing(self, width_um):
+        return 0.2
+
+
 class _SyntheticStack:
-    """The layer order validate_route() checks, without a tech LEF."""
+    """The layer order and minima validate_route() checks, without a tech LEF."""
 
     _names = ("Metal1", "Metal2", "Metal3", "Metal4")
 
@@ -192,6 +204,10 @@ class _SyntheticStack:
 
     def index(self, name):
         return self._names.index(name)
+
+    def layer(self, name):
+        self.index(name)
+        return _SyntheticLayer()
 
 
 def synthetic_tech(workers=2):

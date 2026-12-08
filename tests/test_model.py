@@ -67,6 +67,15 @@ def test_route_facts_open_end_charges_no_input(pdk):
     assert f.end_input_cap_f == 0.0
 
 
+def test_open_route_facts_have_no_final_down_via(pdk):
+    cfg, catalog = pdk.cfg, pdk.catalog
+    r = replace(route(pdk), end_load=False, length_um=50.0)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    assert wire.via_down_end_ohm > 0  # the default receiver's pin layer is wired
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 1)
+    assert f.via_down_end_ohm == 0.0
+
+
 def test_wire_model_end_cell_override(pdk):
     # The restorer's pin layer decides the last stage's down-via resistance.
     r = route(pdk)

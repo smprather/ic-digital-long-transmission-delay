@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 
 from longhaul import outputs
@@ -16,6 +16,7 @@ from longhaul.model import (
     end_spec,
     route_facts,
     validate_route,
+    via_stack_ohm,
 )
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.probe import BudgetExhausted, ProbeLedger, ProbeResult, simulate
@@ -433,7 +434,19 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     if chosen is not None:
         end = end_spec(tech.cfg, tech.catalog, route, "restorer" if polarity_fix == "restorer"
                        else None)
-        facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, wire, end,
+        fact_wire = wire
+        # `wire` was warmed with the default receiver's pin layer. A restorer on a
+        # different pin layer changes only the final down-via, so reuse the warm
+        # extraction and correct that one resistance rather than extract again.
+        if end.cell is not None:
+            default_end = end_spec(tech.cfg, tech.catalog, route, "end_load")
+            default_pin = None if default_end.cell is None else default_end.cell.pin_layer
+            if end.cell.pin_layer != default_pin:
+                fact_wire = replace(
+                    wire, via_down_end_ohm=via_stack_ohm(
+                        tech.cfg, tech.rules, tech.stack, end.cell.pin_layer,
+                        route.layer, wire.cuts))
+        facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, fact_wire, end,
                             chosen.n_stages)
 
     probes = [*(done[n] for n in done), *extra_probes]

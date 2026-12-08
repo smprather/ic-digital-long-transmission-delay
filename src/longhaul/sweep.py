@@ -23,6 +23,7 @@ from longhaul.liberty import Thresholds
 from longhaul.model import (
     RouteInputs,
     default_route,
+    required_via_cuts,
     resolve_over,
     tran_bounds_ns,
     validate_route,
@@ -468,15 +469,12 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             if (route.vth, route.family, route.drive) not in catalog.cells:
                 skip(prefix_curve, shown_x, "no such cell")
                 continue
-            try:
-                validate_route(cfg, catalog, stack, route,
-                               wire_rc_backend=wire_rc_backend)
-            except RouteError as exc:
-                skip(prefix_curve, shown_x, str(exc))
-                continue
-            if "via_cuts" not in swept:
-                needed = stack.layer(route.layer).min_cuts(
-                    route.width_factor * stack.layer(route.layer).min_width_um)
+            if "via_cuts" not in swept and route.layer in stack.names():
+                # An unswept default is a floor, not a choice: take the smallest
+                # configured count the LEF allows, before the route is validated
+                # and before it becomes a PlannedRoute identity. An unknown layer
+                # is left to validate_route, which names the field.
+                needed = required_via_cuts(stack, route)
                 if route.via_cuts < needed:
                     fits = [c for c in sorted(cfg.via_cut_choices) if c >= needed]
                     if not fits:
@@ -484,6 +482,12 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                              f"no via cut choice reaches the {needed} cuts needed")
                         continue
                     route = replace(route, via_cuts=fits[0])
+            try:
+                validate_route(cfg, catalog, stack, route,
+                               wire_rc_backend=wire_rc_backend)
+            except RouteError as exc:
+                skip(prefix_curve, shown_x, str(exc))
+                continue
             cell = catalog.get(route.vth, route.family, route.drive)
             lo, hi = tran_bounds_ns(cfg, th, cell)
             points = []

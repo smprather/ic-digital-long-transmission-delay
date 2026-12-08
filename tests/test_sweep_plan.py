@@ -184,6 +184,15 @@ def test_wide_wires_take_the_smallest_feasible_via_cut_count(pdk):
     by_width = {r.route.width_factor: r.route.via_cuts for r in p.routes}
     assert by_width[1.0] == 1 and by_width[10.0] == 2
 
+    # An explicitly swept cut count is a real choice: one cut on a wide wire is
+    # skipped, while two cuts plans the route with the count in its identity.
+    explicit = plan(pdk, x={"param": "width_factor"},
+                    group_by=[{"param": "via_cuts", "values": [1, 2]}],
+                    fixed={"layer": "Metal4"})
+    pairs = {(r.route.width_factor, r.route.via_cuts) for r in explicit.routes}
+    assert (10.0, 1) not in pairs and (10.0, 2) in pairs and (1.0, 1) in pairs
+    assert any("via_cuts" in entry for entry in explicit.skipped)
+
 
 @pytest.mark.parametrize("axis", [
     {"param": "length_um", "from": float("nan"), "to": 2000.0},

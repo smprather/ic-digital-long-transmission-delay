@@ -656,12 +656,6 @@ class MainWindow(QMainWindow):
                        wire_rc_backend=getattr(self.tech, "wire_rc_backend", None))
         if not (math.isfinite(max_tran_ns) and max_tran_ns > 0):
             raise RouteError(f"max_tran_ns: must be finite and above 0, got {max_tran_ns}")
-        layer = stack.layer(route.layer)
-        width = route.width_factor * layer.min_width_um
-        needed = layer.min_cuts(width)
-        if route.via_cuts < needed:
-            raise RouteError(f"via_cuts: {route.via_cuts} is below the {needed} needed for a "
-                             f"{width:g} um wire on {route.layer}")
 
     def show_route(self, route: RouteInputs, max_tran_ns: float) -> None:
         """Set every control from a route, then solve. Used by Apply best.

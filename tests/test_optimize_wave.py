@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from helpers import (
     canned_result,
+    fake_cap,
     fake_tech,
     patch_runner,
     synthetic_route,
@@ -80,6 +81,29 @@ def test_a_route_rejected_before_the_solve_is_skipped():
                         solve_fn=lambda *a, **k: pytest.fail("should not solve"))
     assert wave.rows[0].status == "skipped"
     assert "ground_plane" in wave.rows[0].reason
+
+
+def test_optimizer_refuses_width_that_needs_more_locked_via_cuts(pdk, tmp_path):
+    from longhaul.model import wire_model
+
+    tech = fake_tech(pdk, tmp_path)
+    calls = []
+    wide = replace(make_route(pdk), width_factor=10.0, via_cuts=1)
+    two_cuts = replace(wide, via_cuts=2)
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        calls.append(route.via_cuts)
+        return canned_result(route, limit)
+
+    with Schedule(tech, jobs=1) as schedule:
+        wave = run_wave(schedule, [(wide, 0.5), (two_cuts, 0.5)], solve_fn=fake)
+    # The too-narrow cut count is a field-specific skip before any probe starts.
+    assert wave.rows[0].status == "skipped"
+    assert wave.rows[0].reason.startswith("via_cuts")
+    assert calls == [2]
+    # The two-cut counterpart is the route that solves, and its geometry agrees.
+    assert wave.rows[1].status == "met" and wave.rows[1].route.via_cuts == 2
+    assert wire_model(*pdk.model_args, two_cuts, cap_fn=fake_cap).cuts == 2
 
 
 def test_a_route_the_wire_backend_refuses_is_skipped():

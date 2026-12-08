@@ -747,6 +747,15 @@ def test_an_unusable_candidate_is_refused_before_the_route_changes(qtbot, pdk, t
     with pytest.raises(RouteError, match="max_tran_ns"):
         w.show_route(before, -1.0)
     assert w.route() == before and w.max_tran_ns() == 0.5
+    # A wide wire needs two cuts: the locked one-cut candidate is refused before
+    # any control moves, and the two-cut counterpart round-trips exactly.
+    wide = replace(before, width_factor=10.0, via_cuts=1)
+    with pytest.raises(RouteError, match="via_cuts"):
+        w.show_route(wide, 0.5)
+    assert w.route() == before
+    two_cuts = replace(wide, via_cuts=2)
+    w.show_route(two_cuts, 0.5)
+    assert w.route() == two_cuts and w.route().via_cuts == 2
 
 
 # --- Task 7: the table, the scatter and the exports describe the same view -----
