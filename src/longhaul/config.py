@@ -296,6 +296,12 @@ def _range(root: dict, dotted: str) -> Range:
         raise ConfigError(f"config key {dotted}: min must be below max, got {low!r}, {high!r}")
     if not low <= default <= high:
         raise ConfigError(f"config key {dotted}.default {default!r} is outside {low!r}..{high!r}")
+    if dotted == "wire.width_factor" and not (low > 0 and default > 0):
+        # Width divides the sheet resistance: a zero reaches the solver as a
+        # raw ZeroDivisionError, so refuse it here and name the key.
+        raise ConfigError(
+            f"config key {dotted}: min and default must be strictly above 0, "
+            f"got {low!r}, {default!r}")
     if not _on_grid(high - low, step):
         raise ConfigError(f"config key {dotted}: max - min must be a multiple of step {step!r}")
     if not _on_grid(default - low, step):
@@ -327,9 +333,9 @@ def _at_least(root: dict, dotted: str, kind: str, low: float) -> Any:
 def _step_policy(root: dict, dotted: str) -> tuple[float | None, bool]:
     """`"auto"`, or a fixed transient step in picoseconds."""
     *parents, key = dotted.split(".")
-    table = root
-    for i, name in enumerate(parents):
-        table = _get(table, name, ".".join(parents[:i]))
+    # A typed lookup: `solve = 7` is a config error naming `solve`, not a
+    # TypeError from probing an integer as a table.
+    table = _table(root, ".".join(parents)) if parents else root
     if key not in table and f"{key}_ps" in table:
         raise ConfigError(
             f'{dotted}_ps was renamed {dotted} in 0.3.0: set {dotted} = "auto" (the '
@@ -352,9 +358,14 @@ def _step_policy(root: dict, dotted: str) -> tuple[float | None, bool]:
 def _optional_positive(root: dict, dotted: str, default: float) -> float:
     *parents, key = dotted.split(".")
     table = root
-    for i, name in enumerate(parents):
-        table = _get(table, name, ".".join(parents[:i]))
-    if not isinstance(table, dict) or key not in table:
+    for part in parents:
+        if not isinstance(table, dict) or part not in table:
+            return default
+        table = table[part]
+    if not isinstance(table, dict):
+        raise ConfigError(
+            f"config key {'.'.join(parents)} must be a table, got {table!r}")
+    if key not in table:
         return default
     value = _typed(table[key], "float", dotted)
     if not (math.isfinite(value) and value > 0):

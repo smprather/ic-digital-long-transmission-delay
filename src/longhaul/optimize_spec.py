@@ -6,6 +6,7 @@ import tomllib
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
+from longhaul import grid
 from longhaul.config import Range
 from longhaul.errors import PlanError, RouteError
 from longhaul.model import RouteInputs, default_route, validate_route
@@ -35,11 +36,19 @@ _SEARCH_KEYS = ("tol", "restarts", "seed_max")
 _MAX_RANGE_POINTS = 1_000_000
 
 
+def _step_tolerance(low: float, high: float) -> float:
+    """One relative tolerance for the span/step comparisons and step count."""
+    return 1e-9 * max(1.0, abs(low), abs(high))
+
+
 def _range_steps(low: float, high: float, step: float, where: str) -> int:
-    steps = (high - low) / step + 1e-9
+    steps = (high - low) / step
     if not math.isfinite(steps) or steps >= _MAX_RANGE_POINTS:
         raise PlanError(f"{where}: step {step:g} produces more than "
                         f"{_MAX_RANGE_POINTS:,} grid values; increase the step")
+    nearest = round(steps)
+    if abs(steps - nearest) <= 1e-9 * max(1.0, abs(steps)):
+        steps = nearest  # 0.4:0.5:0.1 is one step, not 0.9999999999999998
     return math.floor(steps)
 
 
@@ -53,7 +62,7 @@ class KnobRange:
         if self.step <= 0 or self.max < self.min:
             return ()
         n = _range_steps(self.min, self.max, self.step, where)
-        return tuple(round(self.min + i * self.step, 10) for i in range(n + 1))
+        return tuple(grid.value_at(self.min, self.step, i) for i in range(n + 1))
 
 
 @dataclass(frozen=True)
@@ -457,9 +466,10 @@ def _entries(text: str, where: str) -> list[tuple[str, bool]]:
 def _check_range(low: float, high: float, step: float, where: str) -> None:
     if not (low < high) or step <= 0:
         raise PlanError(f"{where}: need min < max and step > 0")
-    if step > high - low:
+    if step > high - low + _step_tolerance(low, high):
         # A step wider than the span keeps one value, which is what a three-value
-        # list written with colons silently becomes. Refuse it instead.
+        # list written with colons silently becomes. Refuse it instead. A step
+        # that equals the span is exactly one step, endpoints included.
         raise PlanError(f"{where}: {low}:{high}:{step} has a step wider than its span, "
                         f"so it is not a range; separate the values of a list with commas")
     _range_steps(low, high, step, where)

@@ -49,6 +49,17 @@ def test_fixed_route_values_keep_their_precision(pdk):
     assert all(point.max_tran_ns == 0.47 for item in p.routes for point in item.points)
 
 
+def test_a_width_sweep_snaps_its_default_to_itself(pdk):
+    from longhaul.config import Range
+
+    cfg = replace(pdk.cfg, width_factor=Range(1.15, 1.05, 2.05, 0.1))
+    p = plan_sweep(parse_sweep({"sweep": {
+        "x": {"param": "width_factor", "values": [1.15]}, "max_points": 10}}),
+        cfg, pdk.catalog, pdk.stack, pdk.th)
+    assert p.x_values == (1.15,)
+    assert p.routes[0].route.width_factor == 1.15
+
+
 def test_sweep_values_are_the_slider_grid(pdk):
     p = plan(pdk, x={"param": "cap_multiplier"})
     assert p.x_values == tuple(value_at(1.0, 0.05, k) for k in range(21))

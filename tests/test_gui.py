@@ -149,6 +149,15 @@ def test_a_delivered_value_shows_its_own_digits(qtbot):
     assert s.value() in (0.5, 0.55) and s.value() != 0.47
 
 
+def test_slider_keeps_anchor_precision(qtbot):
+    s = FloatSlider("Width", "x min", Range(1.15, 1.05, 2.05, 0.1))
+    qtbot.addWidget(s)
+    assert (s.minimum(), s.maximum(), s.value()) == (1.05, 2.05, 1.15)
+    s._slider.setValue(s._slider.value() + 1)
+    assert s.value() == 1.25
+    assert s._readout.text().startswith("1.25")
+
+
 def test_float_slider_value_has_no_float_noise(qtbot):
     s = FloatSlider("Cap", "", Range(1.1, 1.0, 2.0, 0.05))
     qtbot.addWidget(s)

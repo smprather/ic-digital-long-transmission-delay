@@ -72,6 +72,39 @@ def test_numeric_tran_step(tmp_path):
     assert cfg.tran_step_auto is False and cfg.tran_step_ps == 5.0
 
 
+def _config_with_width_range(text, body):
+    """A copy of the demo config whose width-factor table is `body`."""
+    return re.sub(r"(?ms)^\[wire\.width_factor\].*?(?=^\[)",
+                  f"[wire.width_factor]\n{body}\n\n", text)
+
+
+def test_width_range_keeps_its_decimal_endpoints_and_default(tmp_path):
+    path = tmp_path / "width.toml"
+    path.write_text(_config_with_width_range(
+        CONFIG.read_text(),
+        "default = 1.15\nmin = 1.05\nmax = 2.05\nstep = 0.1"))
+    cfg = load_config(path)
+    assert cfg.width_factor == Range(1.15, 1.05, 2.05, 0.1)
+
+
+def test_a_scalar_solve_table_is_refused_by_key(tmp_path):
+    text = "solve = 7\n" + re.sub(r"(?ms)^\[solve\].*?(?=^\[)", "",
+                                  CONFIG.read_text())
+    path = tmp_path / "scalar-solve.toml"
+    path.write_text(text)
+    with pytest.raises(ConfigError, match="solve"):
+        load_config(path)
+
+
+def test_a_zero_width_range_is_refused_by_key(tmp_path):
+    path = tmp_path / "zero-width.toml"
+    path.write_text(_config_with_width_range(
+        CONFIG.read_text(),
+        "default = 0.0\nmin = 0.0\nmax = 10.0\nstep = 0.5"))
+    with pytest.raises(ConfigError, match=r"wire\.width_factor"):
+        load_config(path)
+
+
 @pytest.mark.parametrize("value", ["fast", 0, -1.0, "10p"])
 def test_bad_tran_step(value, tmp_path):
     with pytest.raises(ConfigError, match=r"solve\.tran_step"):

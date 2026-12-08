@@ -436,6 +436,24 @@ def test_a_backend_without_plane_support_refuses_top(pdk, tmp_path):
         check_problem(problem, tech)
 
 
+def test_one_step_transition_range_round_trips(pdk, tmp_path):
+    text = BASE.replace("max_tran_ns = 0.5\n", "").replace(
+        "width_factor = { min = 1.0, max = 2.0, step = 0.5 }",
+        "width_factor = { min = 1.0, max = 2.0, step = 0.5 }\n"
+        "max_tran_ns = { min = 0.4, max = 0.5, step = 0.1 }")
+    problem = load_problem(write(tmp_path, text, "range.toml"))
+    assert problem.free["max_tran_ns"] == KnobRange(0.4, 0.5, 0.1)
+    assert problem.free["max_tran_ns"].values() == (0.4, 0.5)
+    assert problem.max_tran_ns == 0.5
+
+    # The GUI's cell parser reads the same one-step range.
+    gui = parse_free_spec("max_tran_ns", "0.4:0.5:0.1")
+    assert gui == KnobRange(0.4, 0.5, 0.1)
+    assert gui.values() == (0.4, 0.5)
+    with pytest.raises(PlanError, match="wider than its span"):
+        parse_free_spec("max_tran_ns", "0.4:0.5:0.2")
+
+
 def test_a_concrete_plane_bounds_the_layer_grid(pdk, tmp_path):
     from longhaul.optimize_spec import Problem
 

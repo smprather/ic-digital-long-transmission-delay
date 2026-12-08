@@ -1,18 +1,26 @@
 """Grid arithmetic shared by the GUI sliders and the sweep tool.
 
-A grid is anchor + index * step, rounded to the step's decimals so a value is
-the same float wherever it is computed.
+A grid is anchor + index * step, rounded to the decimal precision of both the
+anchor and the step, so a value is the same float wherever it is computed and
+the anchor's own digits survive. The precision is read from the decimal
+representation, so scientific notation such as 1e-6 keeps its six places.
 """
 import math
+from decimal import Decimal
 
 
-def decimals(step: float) -> int:
-    text = f"{step:.10g}"
-    return len(text.split(".")[1]) if "." in text else 0
+def _places(value: float) -> int:
+    exponent = Decimal(repr(float(value))).normalize().as_tuple().exponent
+    return max(0, -exponent)
+
+
+def decimals(value: float, step: float | None = None) -> int:
+    """The decimal places needed for `value` and, when given, `step`."""
+    return max(_places(value), 0 if step is None else _places(step))
 
 
 def value_at(anchor: float, step: float, index: int) -> float:
-    return round(anchor + index * step, decimals(step))
+    return round(anchor + index * step, decimals(anchor, step))
 
 
 def index_of(value: float, anchor: float, step: float) -> int:

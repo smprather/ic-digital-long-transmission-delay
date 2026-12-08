@@ -358,7 +358,7 @@ class FloatSlider(_Row, QWidget):
         self._step = rng.step
         self._anchor = rng.min
         self._lo = 0  # absolute grid indices: value = anchor + index * step
-        self._d = decimals(rng.step)
+        self._d = decimals(rng.min, rng.step)
         self._hi = self._index(rng.max)
         self._idx = min(max(self._index(rng.default), self._lo), self._hi)
         self._exact: float | None = None  # a delivered value that is off the grid

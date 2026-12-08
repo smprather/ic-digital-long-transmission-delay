@@ -15,6 +15,22 @@ def test_value_at_is_exact_on_the_grid():
     assert index_of(1.1, 1.0, 0.05) == 2
 
 
+def test_grid_keeps_anchor_precision():
+    assert value_at(1.05, 0.1, 0) == 1.05
+    assert value_at(1.05, 0.1, 1) == 1.15
+    assert value_at(1.05, 0.1, 10) == 2.05
+    assert index_of(1.15, 1.05, 0.1) == 1
+    assert decimals(1.05, 0.1) == 2
+
+
+def test_grid_handles_scientific_notation():
+    values = [value_at(0.0, 1e-6, i) for i in range(6)]
+    assert values == [0.0, 1e-6, 2e-6, 3e-6, 4e-6, 5e-6]
+    assert len(set(values)) == 6
+    assert decimals(1e-6) == 6 and decimals(1.5e-5) == 6
+    assert value_at(0.001, 1e-6, 1) == pytest.approx(0.001001, rel=1e-15, abs=0.0)
+
+
 @pytest.mark.parametrize("value, anchor, step, low, high, expected", [
     (1.12, 1.0, 0.05, 1.0, 2.0, 1.1),
     (0.5, 1.0, 0.05, 1.0, 2.0, 1.0),
