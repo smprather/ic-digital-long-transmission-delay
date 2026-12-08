@@ -1,4 +1,5 @@
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -321,6 +322,119 @@ def test_a_simulator_failure_leaves_candidate_feasibility_unknown(pdk, tmp_path)
                        solve_fn=evaluate)
     assert {row.status for row in found.rows} == {"failed", "cannot_meet"}
     assert found.best is None and found.stopped == "no_feasible"
+
+
+# --- Review follow-up: references freeze at an ordered wave boundary ----------
+
+
+def measured(route, limit, delay, energy_cycle):
+    """A met result with a chosen delay and cycle energy."""
+    base = result(route, limit, delay)
+    probe = replace(base.probe, energy_rise_j=energy_cycle / 2,
+                    energy_fall_j=energy_cycle / 2)
+    return replace(base, probe=probe)
+
+
+def _reference_order_solver(first_completed):
+    """Width 1 is infeasible; width 2 or 3 reports first, as `first_completed` says."""
+    gate = threading.Event()
+    measurements = {2.0: (1e-9, 4e-12), 3.0: (4e-9, 1e-12)}
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        width = route.width_factor
+        if width == 1.0:
+            return unmet(route, limit)
+        if width == first_completed:
+            gate.set()
+        else:
+            assert gate.wait(5), "the other alternative never completed"
+        delay, energy = measurements[width]
+        return measured(route, limit, delay, energy)
+
+    return fake
+
+
+def test_alternative_reference_is_independent_of_worker_completion_order(pdk, tmp_path):
+    from longhaul.optimize import best_candidate
+
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"width_factor": (1.0, 2.0, 3.0)},
+                weights={"delay": 1.0, "energy": 1.0, "area": 0.0})
+    found = {}
+    for first in (2.0, 3.0):
+        with Schedule(tech, jobs=2) as schedule:
+            found[first] = search(schedule, p,
+                                  solve_fn=_reference_order_solver(first))
+
+    two_first, three_first = found[2.0], found[3.0]
+    # The first positive measurement in submission order freezes both metrics.
+    assert two_first.refs == three_first.refs == {"delay": 1e-9, "energy": 4e-12}
+    assert two_first.best.identity == three_first.best.identity
+    assert two_first.best.route.width_factor == 2.0
+    first_score = best_candidate(p, two_first.rows, two_first.refs).score
+    second_score = best_candidate(p, three_first.rows, three_first.refs).score
+    assert first_score == second_score
+    # Every candidate is present in both runs, so the ranking covers the same set.
+    assert {row.identity for row in two_first.rows} == {
+        row.identity for row in three_first.rows}
+
+
+def test_a_supplied_reference_normalizer_is_preserved(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"width_factor": (1.0, 2.0)},
+                weights={"delay": 1.0, "energy": 1.0, "area": 0.0})
+    refs = {"delay": 2e-9}
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        if route.width_factor == 1.0:
+            return unmet(route, limit)
+        return measured(route, limit, 1e-9, 4e-12)
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake, refs=refs)
+    assert found.refs["delay"] == 2e-9
+    assert found.refs["energy"] == 4e-12
+
+
+def test_spent_budget_can_find_a_cached_alternative(pdk, tmp_path, monkeypatch):
+    import re
+
+    from longhaul.magic_cap import CapPerUm
+    from longhaul.ngspice import RunOutput
+    from longhaul.probe import simulate
+    from longhaul.solve import solve
+
+    tech = fake_tech(
+        pdk, tmp_path,
+        cap_fn=lambda g: CapPerUm(g.width_um * 1000.0, 40.0, 0.0, 0.0))
+    tech.cfg = replace(tech.cfg, max_stages=1)
+
+    def width_aware_runner(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        values = _deck_values(deck)
+        cap = float(re.search(r"^Ca1_0 \S+ \S+ ([\d.eE+-]+)$",
+                              deck.text, re.M).group(1))
+        if cap < 1e-14:  # the narrow width: its transition misses the limit
+            for name in (n for n in deck.names if n.startswith("tr_")):
+                values[name] = 9e-10 * deck.derate
+        return deck, RunOutput(values, "ok", 0.1, runs=1)
+
+    patch_runner(monkeypatch, tech, width_aware_runner)
+    base = problem().base_route(tech.cfg, tech.catalog, tech.stack)
+    wide = replace(base, width_factor=2.0)
+    simulate(tech, wide, 1)  # the normal probe path published this one
+
+    p = problem(free={"width_factor": (1.0, 2.0)}, budget_sims=1)
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p)
+    assert found.best is not None and found.best.route.width_factor == 2.0
+    assert found.best.delay_worst_s == 1.2e-9
+    assert (found.simulated, found.cached) == (1, 1)
+    # Width 1 was the only launch, and it spent the whole budget.
+    assert (found.rows[0].route.width_factor, found.rows[0].simulated) == (1.0, 1)
+    assert found.stopped == "budget"
 
 
 # --- Task 8: the run's counts are the probes it admitted ----------------------

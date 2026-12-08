@@ -796,16 +796,19 @@ class _Run:
         return self.cancel is not None and self.cancel.cancelled
 
     def wave_run(self, candidates: Iterable[Candidate], label: str, *,
-                 until: Callable[["_Run"], bool] | None = None,
                  reference: bool = False) -> list[CandidateRow]:
         """Evaluate this wave with one full pool, streaming rows to the observer.
 
         Candidates start as slots free, so a slow candidate never holds back the
         rest of the wave. Rows are published on completion; the returned list and
         `self.rows` are restored to submission order before the wave barrier, so
-        a search decision is deterministic. `until` is polled on each completion
-        and stops new starts; the wave drains what is already running."""
-        cache_only = self.solve_fn is solve and until is None
+        a search decision - and the normalisers it freezes - is deterministic.
+
+        The probe ledger is the hard launch cap. The built-in solver can still
+        answer from the cache after the cap is spent, so a wave of alternatives
+        keeps its cached candidates; an injected solver that cannot prove it
+        respects the ledger is stopped at the cap instead."""
+        cache_only = self.solve_fn is solve
         if self.cancelled() or (self.exhausted() and not cache_only):
             return []
         stream = iter(candidates)
@@ -837,8 +840,6 @@ class _Run:
 
         def stop() -> bool:
             if self.cancelled():
-                return True
-            if until is not None and until(self):
                 return True
             return not cache_only and self.exhausted()
 
@@ -904,10 +905,6 @@ class _Run:
             if score is not None:
                 out.append((score, row))
         return sorted(out, key=lambda item: (item[0], item[1].identity.key()))
-
-    def rescored(self) -> bool:
-        self.fill_refs()
-        return bool(self.scored())
 
     def improves(self, candidate: CandidateRow, incumbent: CandidateRow | None) -> bool:
         """Whether `candidate` is a move worth taking: eligible, scored, and better
@@ -1027,9 +1024,11 @@ def search(schedule: Schedule, problem: Problem, *,
     run.fill_refs()
     if not run.scored():
         # Nothing feasible yet, which is what an infeasible reference leaves
-        # behind: sample the numeric alternatives before abandoning the domain.
-        run.wave_run(alternatives(problem, grids, tech.stack, start), "alternative",
-                     until=_Run.rescored)
+        # behind: sample the bounded alternative wave, then freeze the missing
+        # normalisers from the rows in submission order. Deciding the references
+        # from whichever alternative finished first would make the winner depend
+        # on worker timing.
+        run.wave_run(alternatives(problem, grids, tech.stack, start), "alternative")
         run.fill_refs()
 
     # Rank every eligible scored row, so the search starts from the best design
