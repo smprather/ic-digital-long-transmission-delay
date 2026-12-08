@@ -11,6 +11,7 @@ SWEEP_NAMES = {
     "velocity_m_per_s", "worst_tran_s", "n_stages", "stage_length_um",
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
+    "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
 }
 
 PANEL_ONLY_NAMES = {
@@ -28,6 +29,17 @@ def exact(value):
     factor of two.
     """
     return pytest.approx(value, rel=1e-9, abs=0.0)
+
+
+def sigma_result(result, n_sigma=3.0):
+    """The fixture result with per-stage sigma on both edges and a sigma setting."""
+    probe = replace(
+        result.probe,
+        stage_sigma_rise_early_s=(1e-12, 1e-12, 0.0),
+        stage_sigma_rise_late_s=(2e-12, 0.0, 0.0),
+        stage_sigma_fall_early_s=(3e-12,),
+        stage_sigma_fall_late_s=(4e-12, 1e-12))
+    return replace(result, probe=probe, sigma_multiplier=n_sigma)
 
 
 
@@ -165,3 +177,35 @@ def test_a_zero_delay_gives_no_velocity_rather_than_raising(result):
 ])
 def test_si_prefix(value, unit, expected):
     assert outputs.si_prefix(value, unit) == expected
+
+
+def test_variation_outputs_describe_the_late_critical_edge(result):
+    import math
+
+    r = sigma_result(result)
+    v = outputs.values(r)
+    # The fall edge has the larger late bound; every headline number is its own.
+    assert v["delay_worst_s"] == exact(0.34e-9)
+    assert v["delay_early_s"] == exact(0.34e-9 - 3 * 3e-12)
+    assert v["delay_late_s"] == exact(0.34e-9 + 3 * math.sqrt(17) * 1e-12)
+    assert v["sigma_early_s"] == exact(3e-12)
+    assert v["sigma_late_s"] == exact(math.sqrt(17) * 1e-12)
+    assert v["window_s"] == exact(3 * (3 + math.sqrt(17)) * 1e-12)
+
+
+def test_zero_sigma_leaves_no_window_even_when_the_edges_differ(result):
+    import math
+
+    r = sigma_result(result, n_sigma=0.0)
+    v = outputs.values(r)
+    assert v["window_s"] == 0.0
+    assert v["delay_early_s"] == v["delay_late_s"] == v["delay_worst_s"]
+    # N scales the bounds, not the measurement: the 1σ spread is still reported.
+    assert v["sigma_early_s"] == exact(3e-12)
+    assert v["sigma_late_s"] == exact(math.sqrt(17) * 1e-12)
+
+
+def test_a_probe_without_variation_reports_no_window(result):
+    v = outputs.values(replace(result, sigma_multiplier=3.0))
+    assert v["window_s"] == 0.0
+    assert v["delay_early_s"] == v["delay_late_s"] == v["delay_worst_s"]

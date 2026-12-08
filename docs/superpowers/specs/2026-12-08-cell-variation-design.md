@@ -36,8 +36,10 @@ optimizer trade worst-case delay against arrival-window uncertainty.
   - late delay = base + N·σ_late;
   - early sigma = its RSS σ_early;
   - late sigma = its RSS σ_late.
-  Window = late − early = N·(σ_early + σ_late). With `N = 0`, or a library
-  without LVF data, early = late = base, both sigmas = 0 and window = 0.
+  Window = late − early = N·(σ_early + σ_late). With `N = 0` the bounds
+  collapse onto the base and the window is 0; the reported 1σ spreads stay as
+  measured, since N scales the bounds, not the measurement. A library without
+  LVF data has zero spreads, so early = late = base and window = 0 at any N.
   `delay_worst_s` stays the maximum nominal delay and remains available even
   when the late-critical edge is the other one; the five numbers name their
   edge's base explicitly in JSON. Per-edge early/late/sigma and per-stage

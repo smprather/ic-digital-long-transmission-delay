@@ -1,12 +1,13 @@
 """Stage-count solve: the smallest passing N, found by a batched upward scan."""
 
+import math
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 
-from longhaul import outputs
+from longhaul import outputs, variation
 from longhaul.cache import append_jsonl, run_settings
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.logging_setup import logger
@@ -51,6 +52,7 @@ class SolveResult:
     sweep_id: str | None = None
     # Every count whose probe failed, in both scans: {"n", "phase", "error", "logs"}.
     failed: tuple[dict, ...] = ()
+    sigma_multiplier: float = 0.0  # how many sigmas the variation bounds report
 
     def to_json(self) -> dict:
         probe = None
@@ -82,6 +84,7 @@ class SolveResult:
             "warnings": list(self.warnings),
             "sweep_id": self.sweep_id,
             "failed": list(self.failed),
+            "sigma_multiplier": self.sigma_multiplier,
             "timestamp": datetime.now(UTC).isoformat(),
         }
         # The registry names are the JSON field names, so the panel, the CLI, the
@@ -308,7 +311,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           simulate_fn=simulate, sweep_id: str | None = None,
           batch: int | None = None,
           ledger: ProbeLedger | None = None,
-          executor: ProbeExecutor | None = None) -> SolveResult:
+          executor: ProbeExecutor | None = None,
+          sigma: float | None = None) -> SolveResult:
     """Return the smallest N whose worst stage-end transition is within the limit.
 
     `batch` is how many N values are probed at once; the default is half the
@@ -320,6 +324,9 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                    wire_rc_backend=getattr(tech, "wire_rc_backend", None))
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
+    sigma_multiplier = tech.cfg.variation_sigma if sigma is None else sigma
+    if not (math.isfinite(sigma_multiplier) and sigma_multiplier >= 0):
+        raise RouteError(f"sigma: must be finite and at least 0, got {sigma_multiplier}")
     max_stages = tech.cfg.max_stages
     batch = max(1, tech.workers // 2) if batch is None else max(1, batch)
     say = progress or (lambda _msg: None)
@@ -488,7 +495,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         error_logs=error_logs, settings=run_settings(tech),
         facts=facts, polarity_fix=polarity_fix,
         polarity_delay_even_s=polarity_even, polarity_delay_restorer_s=polarity_restorer,
-        warnings=tuple(warnings), sweep_id=sweep_id, failed=tuple(failed))
+        warnings=tuple(warnings), sweep_id=sweep_id, failed=tuple(failed),
+        sigma_multiplier=sigma_multiplier)
     log.info("done: %s, N=%s, %.2f s, %d simulated, %d cached", status,
              result.n_stages, result.seconds, result.simulated, result.cached)
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())

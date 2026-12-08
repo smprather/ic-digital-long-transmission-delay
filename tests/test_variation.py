@@ -114,3 +114,56 @@ def test_an_unoriented_sigma_table_is_refused(tmp_path):
     arc = _library(tmp_path, axes="variable_1 : related_pin_transition;")
     with pytest.raises(ConfigError, match="ocv_sigma_cell_rise"):
         from_arc(arc, 1e-9, 1e-15, where="buf A->Y")
+
+
+# --- the RSS summary ---------------------------------------------------------
+
+
+def test_rss_sums_squares():
+    from longhaul.variation import rss
+
+    assert rss(()) == 0.0
+    assert rss((3e-12, 4e-12)) == pytest.approx(5e-12)
+    # Sigma adds in quadrature, never linearly.
+    assert rss((1e-12, 1e-12)) == pytest.approx(2 ** 0.5 * 1e-12)
+
+
+def summary(rise=(1e-9, (1e-12, 1e-12), (2e-12, 2e-12)),
+            fall=(1.2e-9, (3e-12,), (4e-12,)), n_sigma=3.0):
+    from longhaul.variation import summarize
+
+    return summarize(rise=rise, fall=fall, n_sigma=n_sigma)
+
+
+def test_the_summary_describes_the_late_critical_edge():
+    s = summary()
+    # The fall edge's late delay (1.2 ns + 3*4 ps) is the larger one.
+    assert s.critical_edge == "fall"
+    assert s.base_s == pytest.approx(1.2e-9)
+    assert s.sigma_early_s == pytest.approx(3e-12)
+    assert s.sigma_late_s == pytest.approx(4e-12)
+    assert s.early_s == pytest.approx(1.2e-9 - 9e-12)
+    assert s.late_s == pytest.approx(1.2e-9 + 12e-12)
+    assert s.window_s == pytest.approx(21e-12)
+
+
+def test_the_summary_keeps_both_edges():
+    s = summary()
+    assert [(e.edge, e.base_s) for e in s.edges] == [("rise", 1e-9), ("fall", 1.2e-9)]
+    assert s.edges[0].sigma_late_s == pytest.approx(2 ** 0.5 * 2e-12)
+    assert s.edges[0].late_s == pytest.approx(1e-9 + 3 * 2 ** 0.5 * 2e-12)
+
+
+def test_zero_sigma_collapses_to_the_base():
+    # Even when the two edges differ, N=0 means no window at all.
+    s = summary(n_sigma=0.0)
+    assert s.window_s == 0.0
+    assert s.early_s == s.late_s == s.base_s
+    # N scales the bounds, not the measurement: the 1σ spread is still reported.
+    assert s.sigma_early_s > 0 and s.sigma_late_s > 0
+
+
+def test_the_window_is_the_sigma_span():
+    s = summary()
+    assert s.window_s == pytest.approx(s.late_s - s.early_s)
+    assert s.window_s == pytest.approx(3.0 * (s.sigma_early_s + s.sigma_late_s))

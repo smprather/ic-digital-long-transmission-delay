@@ -8,6 +8,7 @@ already measures.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from longhaul.errors import ConfigError
@@ -119,3 +120,65 @@ def from_arc(arc, time_s: float, cap_f: float, where: str = "timing arc") -> Cel
     return CellVariation(
         rise_early=found["rise"].get("early"), rise_late=found["rise"].get("late"),
         fall_early=found["fall"].get("early"), fall_late=found["fall"].get("late"))
+
+
+def rss(values) -> float:
+    """Root sum of squares: independent 1σ contributions add in quadrature."""
+    return math.sqrt(sum(v * v for v in values))
+
+
+@dataclass(frozen=True)
+class EdgeVariation:
+    """One output edge's RSS bounds: base delay and the early/late span around it."""
+
+    edge: str
+    base_s: float
+    sigma_early_s: float
+    sigma_late_s: float
+    early_s: float
+    late_s: float
+
+
+@dataclass(frozen=True)
+class VariationSummary:
+    """The five headline numbers, for the edge with the largest late delay.
+
+    Early and late are the nominal delay minus and plus N times the whole-route
+    RSS 1σ; the window is their difference. Every edge's own values are kept in
+    `edges` (rise first).
+    """
+
+    critical_edge: str
+    base_s: float
+    early_s: float
+    late_s: float
+    sigma_early_s: float
+    sigma_late_s: float
+    window_s: float
+    edges: tuple[EdgeVariation, ...]
+
+
+def _edge(edge: str, base_s: float, stage_early, stage_late,
+          n_sigma: float) -> EdgeVariation:
+    sigma_early, sigma_late = rss(stage_early), rss(stage_late)
+    return EdgeVariation(edge, base_s, sigma_early, sigma_late,
+                         base_s - n_sigma * sigma_early,
+                         base_s + n_sigma * sigma_late)
+
+
+def summarize(*, rise: tuple[float, tuple[float, ...], tuple[float, ...]],
+              fall: tuple[float, tuple[float, ...], tuple[float, ...]],
+              n_sigma: float) -> VariationSummary:
+    """Summarize both edges; each is (base delay, per-stage early σ, per-stage late σ).
+
+    Takes plain numbers rather than a ProbeResult so this module stays below the
+    probe in the import order (the catalog builds on it).
+    """
+    edges = (_edge("rise", *rise, n_sigma), _edge("fall", *fall, n_sigma))
+    # The edge whose late bound is worst; a tie keeps the earlier (rise).
+    critical = max(edges, key=lambda e: e.late_s)
+    return VariationSummary(
+        critical_edge=critical.edge, base_s=critical.base_s,
+        early_s=critical.early_s, late_s=critical.late_s,
+        sigma_early_s=critical.sigma_early_s, sigma_late_s=critical.sigma_late_s,
+        window_s=critical.late_s - critical.early_s, edges=edges)

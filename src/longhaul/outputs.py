@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from longhaul import variation
+
 if TYPE_CHECKING:
     from longhaul.solve import SolveResult
 
@@ -118,6 +120,24 @@ def _area_per_mm(result: "SolveResult") -> float | None:
     return area / (result.route.length_um / 1000.0)
 
 
+def _edge_variation(result: "SolveResult"):
+    """The RSS summary of both edges, or None without a probe."""
+    probe = result.probe
+    if probe is None:
+        return None
+    return variation.summarize(
+        rise=(probe.delay_rise_s, probe.stage_sigma_rise_early_s,
+              probe.stage_sigma_rise_late_s),
+        fall=(probe.delay_fall_s, probe.stage_sigma_fall_early_s,
+              probe.stage_sigma_fall_late_s),
+        n_sigma=getattr(result, "sigma_multiplier", 0.0))
+
+
+def _variation_field(name: str) -> Callable[["SolveResult"], float | None]:
+    return lambda result: (None if (v := _edge_variation(result)) is None
+                           else getattr(v, name))
+
+
 def _polarity_fix(result: "SolveResult") -> str | None:
     """None when no fix applied (a buffer, or an even N); "none" when an odd N
     inverts and no fix was usable; otherwise "even" or "restorer"."""
@@ -148,6 +168,14 @@ REGISTRY: tuple[Output, ...] = (
     Output("delay_worst_s", "Delay", "s", "timing", _delay_worst),
     Output("delay_rise_s", "Rise delay", "s", "timing", _probe_field("delay_rise_s")),
     Output("delay_fall_s", "Fall delay", "s", "timing", _probe_field("delay_fall_s")),
+    Output("delay_early_s", "Early delay", "s", "timing",
+           _variation_field("early_s")),
+    Output("delay_late_s", "Late delay", "s", "timing", _variation_field("late_s")),
+    Output("sigma_early_s", "Early sigma", "s", "timing",
+           _variation_field("sigma_early_s")),
+    Output("sigma_late_s", "Late sigma", "s", "timing",
+           _variation_field("sigma_late_s")),
+    Output("window_s", "Arrival window", "s", "timing", _variation_field("window_s")),
     Output("delay_per_um_s", "Delay / length", "s/um", "timing",
            lambda r: None if _delay_worst(r) is None else _delay_worst(r) / r.route.length_um,
            display=("ps/um", 1e12)),

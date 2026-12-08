@@ -694,3 +694,13 @@ def test_every_probe_gets_the_max_transition_limit(tmp_tech, route):
 
     solve(tmp_tech, route, 0.25, simulate_fn=sim, batch=1)
     assert seen and set(seen) == {0.25}
+
+
+def test_solve_records_the_sigma_multiplier(tmp_tech, route):
+    base = solve(tmp_tech, route, 0.5, simulate_fn=fake({1: 10}))
+    assert base.sigma_multiplier == tmp_tech.cfg.variation_sigma
+    one = solve(tmp_tech, route, 0.5, simulate_fn=fake({1: 10}), sigma=1.0)
+    assert one.sigma_multiplier == 1.0
+    # Variation changes no probe and no decision.
+    assert [k["key"] for k in base.probe_keys] == [k["key"] for k in one.probe_keys]
+    assert base.status == one.status == "met"
