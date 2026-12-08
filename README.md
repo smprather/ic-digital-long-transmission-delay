@@ -787,6 +787,45 @@ The GUI's third tab does the same search:
 
 The Solve tab pauses while an optimization runs and comes back when it ends.
 
+## Farm execution (LSF)
+
+Sweep and Optimize can run their probes on an LSF farm. It is opt-in and off
+by default: without an `[execution.lsf]` table (or with `enabled = false`) every
+operation stays local. Standalone Solve and the GUI's Solve tab always stay
+local, even when they open the same config, because submission and queue
+latency can dominate a short interactive solve; the solves inside a Sweep or
+Optimize inherit that study's executor.
+
+```toml
+[execution.lsf]
+enabled = true
+queue = "example-batch"
+project = "example-project"       # optional
+work_dir = "./shared-study-work"  # must be shared by submit and execution hosts
+max_jobs = 50                    # pending plus running probe jobs for one study
+memory_mb = 1024                 # rusage[mem=...] reservation
+timeout_s = 900                  # per job, queue wait included
+# slots = 2                      # edge processes on one host (default 2)
+# memory_limit_mb = 2048         # an enforced -M limit, separate from the reservation
+# poll_interval_s = 5.0
+# grace_s = 60.0                 # shared-filesystem visibility after DONE
+# env = ["SPICE_LIB_DIR"]        # names forwarded to the job, never their values
+```
+
+Each admitted, uncached probe is one `bsub` job with both edges in it; the
+coordinator keeps cache lookup, duplicate-probe sharing, the probe budget,
+measurement validation and publication. `bjobs` tracks the job and `bkill`
+cancels only jobs this study submitted, including on timeout and cancellation.
+Scheduler timings (queue wait, worker runtime, transfer) are recorded as
+provenance in `probes.jsonl`, never in the numerical cache key, so local and
+farm runs reuse the same cached probes.
+
+The farm needs `bsub`, `bjobs` and `bkill` on the submit host and the same
+Python environment, simulator and shared `work_dir` on the execution hosts.
+Ordinary CI needs none of that: the tests drive a fake scheduler. A real smoke
+test (one probe, then a short study) is an opt-in check for a site with a farm
+account.
+
 ## Results and JSON
 
 `src/longhaul/outputs.py` defines one vocabulary — name, label, unit, group and
