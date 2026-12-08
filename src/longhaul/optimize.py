@@ -637,13 +637,12 @@ def alternatives(problem: Problem, grids: dict[str, Grid], stack,
 
 def seed_candidates(problem: Problem, tech, base: RouteInputs,
                     rules: dict | None = None) -> list[Candidate]:
-    """The in-domain start plus a factorial of the free categorical knobs (all of
-    them when the product fits `seed_max`, else layer x drive when both are
-    free), crossed with the limits to try.
+    """The in-domain start plus a factorial of the free categorical knobs, crossed
+    with the limits to try, capped at `seed_max` distinct full identities.
 
-    `seed_max` bounds the whole seed wave, limits included: the limit grid can be long,
-    and they multiply. When the cross is too big, the limits are thinned to evenly
-    spaced values (endpoints kept) so every route still sees the spread of limits."""
+    The cap counts unique identities, limit included. Duplicates are removed
+    before slots are allocated; the start is kept when routes are thinned and
+    both ends of a thinned limit grid are kept when slots permit."""
     all_grids = {k: problem.grid(tech, k) for k in problem.free_knobs}
     start = start_candidate(problem, all_grids, tech.stack, base, problem.max_tran_ns,
                             rules=rules)
@@ -652,36 +651,35 @@ def seed_candidates(problem: Problem, tech, base: RouteInputs,
     if not grids:
         routes = [start.route]
     else:
-        product = 1
-        for grid in grids.values():
-            product *= len(grid.values)
         keys = list(grids)
-        if product <= problem.seed_max:
-            combos = itertools.product(*(grids[k].values for k in keys))
-            routes = [apply(problem, tech.stack, start.route, rules=rules,
-                            **dict(zip(keys, combo, strict=True)))
-                      for combo in combos]
-        elif "layer" in grids and "drive" in grids:
-            routes = [apply(problem, tech.stack, start.route, rules=rules,
-                            layer=layer, drive=drive)
-                      for layer in grids["layer"].values for drive in grids["drive"].values]
-        else:
-            routes = [start.route]
-    routes = [start.route, *routes]
+        combos = itertools.product(*(grids[k].values for k in keys))
+        routes = [apply(problem, tech.stack, start.route, rules=rules,
+                        **dict(zip(keys, combo, strict=True)))
+                  for combo in combos]
+    # Deduplicate before allocating slots: the start may also be a factorial
+    # value, and a cap must not spend two slots on one identity.
+    routes = list(dict.fromkeys([start.route, *routes]))
+    limits = list(dict.fromkeys(limits))
     # Keep the wave within seed_max. The limit grid is the cheap dimension to thin:
-    # evenly spaced limits (both ends kept) still show the whole spread, while a
-    # route the seed drops is a design it never sees.
-    if len(limits) > 1 and len(routes) * len(limits) > problem.seed_max:
-        keep = max(2, problem.seed_max // max(1, len(routes)))
+    # evenly spaced limits (both ends kept when slots permit) still show the whole
+    # spread, while a route the seed drops is a design it never sees.
+    if len(routes) * len(limits) > problem.seed_max:
+        floor = 2 if problem.seed_max >= 2 else 1
+        keep = min(len(limits), max(floor, problem.seed_max // max(1, len(routes))))
         if keep < len(limits):
-            picks = [round(i * (len(limits) - 1) / (keep - 1)) for i in range(keep)]
+            picks = ([round(i * (len(limits) - 1) / (keep - 1)) for i in range(keep)]
+                     if keep > 1 else [0])
             limits = [limits[i] for i in sorted(set(picks))]
     if len(routes) * len(limits) > problem.seed_max:
-        keep = max(1, problem.seed_max // max(1, len(limits)))
-        picks = [round(i * (len(routes) - 1) / (keep - 1)) for i in range(keep)] \
-            if keep > 1 else [0]
+        keep = min(len(routes), max(1, problem.seed_max // max(1, len(limits))))
+        picks = ([round(i * (len(routes) - 1) / (keep - 1)) for i in range(keep)]
+                 if keep > 1 else [0])
         routes = [routes[i] for i in sorted(set(picks))]
-    return [CandidateIdentity(route, limit) for limit in limits for route in routes]
+    # Thinning keeps the start first and deduplicates the full identity, limit
+    # included; the slice is a hard cap for degenerate grids.
+    seeds = list(dict.fromkeys(
+        CandidateIdentity(route, limit) for limit in limits for route in routes))
+    return seeds[:problem.seed_max]
 
 
 def _near_index(values: Sequence[float], value: float) -> int:
@@ -949,7 +947,7 @@ def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
     """Continue a numeric move that improved, up to four more steps in the same
     direction. The limit is one of those numerics when it is free."""
     changed = [k for k in run.problem.free_knobs
-               if k in NUMERIC and k in run.grids]
+               if k in run.grids and (k in NUMERIC or k == "max_tran_ns")]
     numeric_moves = []
     for knob in changed:
         if knob == "max_tran_ns":

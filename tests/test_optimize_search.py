@@ -363,6 +363,89 @@ def test_a_simulator_failure_leaves_candidate_feasibility_unknown(pdk, tmp_path)
     assert found.best is None and found.stopped == "no_feasible"
 
 
+# --- Review follow-up: unique seeds and domain exhaustion ---------------------
+
+
+def test_seed_cap_counts_unique_candidate_identities(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"drive": [1, 2, 4]}, seed_max=3)
+    base = p.base_route(tech.cfg, tech.catalog, tech.stack)
+    seeds = seed_candidates(p, tech, base)
+    # The start is drive 4; the domain contains every drive exactly once.
+    assert [c.route.drive for c in seeds] == [4, 1, 2]
+    assert len({c for c in seeds}) == 3
+
+    # Two limits with room for one seed: exactly one deterministic identity.
+    locked = {k: v for k, v in problem().locked.items() if k != "max_tran_ns"}
+    p = problem(locked=locked, free={"drive": [1, 2, 4],
+                                     "max_tran_ns": [0.4, 0.5]},
+                max_tran_ns=0.5, seed_max=1)
+    base = p.base_route(tech.cfg, tech.catalog, tech.stack)
+    seeds = seed_candidates(p, tech, base)
+    assert [(c.route.drive, c.max_tran_ns) for c in seeds] == [(4, 0.5)]
+
+    # The cap forces thinning but keeps the start and distinct identities.
+    p = problem(free={"drive": [1, 2, 4]}, seed_max=2)
+    seeds = seed_candidates(p, tech, p.base_route(tech.cfg, tech.catalog, tech.stack))
+    assert [c.route.drive for c in seeds] == [4, 2]
+    assert len({c for c in seeds}) == 2
+
+
+def test_duplicate_values_do_not_hide_exhausted_domain(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"drive": [4, 4]})
+
+    def never(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        return unmet(route, limit)
+
+    with Schedule(tech, jobs=1) as schedule:
+        found = search(schedule, p, solve_fn=never)
+    assert found.best is None and found.stopped == "infeasible"
+
+
+def test_expansion_can_continue_a_free_transition_limit_move(pdk, tmp_path):
+    from types import SimpleNamespace
+
+    from longhaul.optimize import CandidateRow, _expand
+
+    tech = fake_tech(pdk, tmp_path)
+    locked = {k: v for k, v in problem().locked.items() if k != "max_tran_ns"}
+    p = problem(locked=locked, free={"max_tran_ns": (0.2, 0.4, 0.6, 0.8)},
+                max_tran_ns=0.8)
+    base = p.base_route(tech.cfg, tech.catalog, tech.stack)
+    delays = {0.2: 1e-10, 0.4: 2e-10, 0.6: 3e-10, 0.8: 4e-10}
+
+    class Run:
+        def __init__(self):
+            self.problem = p
+            self.tech = SimpleNamespace(stack=tech.stack)
+            self.grids = {"max_tran_ns": p.grid(tech, "max_tran_ns")}
+            self.refs = {"delay": 1e-9}
+            self.rows = []
+
+        def wave_run(self, candidates, label):
+            route, limit = next(iter(candidates))
+            row = CandidateRow(route=route, status="met", max_tran_ns=limit,
+                               delay_worst_s=delays[limit], energy_cycle_j=1e-12,
+                               n_stages=3)
+            self.rows.append(row)
+            return [row]
+
+        def improves(self, candidate, incumbent):
+            return candidate.delay_worst_s < incumbent.delay_worst_s
+
+    def row(limit):
+        return CandidateRow(route=base, status="met", max_tran_ns=limit,
+                            delay_worst_s=delays[limit], energy_cycle_j=1e-12,
+                            n_stages=3)
+
+    run = Run()
+    final = _expand(run, row(0.6), row(0.8), {})
+    # The limit is a numeric move too: 0.6 continues through 0.4 to 0.2.
+    assert final.max_tran_ns == 0.2
+    assert [r.max_tran_ns for r in run.rows] == [0.4, 0.2]
+
+
 # --- Review follow-up: references freeze at an ordered wave boundary ----------
 
 
@@ -636,6 +719,12 @@ def test_a_streamed_wave_keeps_submission_order_and_cancellation(pdk, tmp_path):
     token = CancelToken()
     routes = _three_routes(pdk)
     seen = []
+    first_seen = threading.Event()
+
+    def record(row):
+        seen.append(row)
+        if row.route.length_um == 2000.0:
+            first_seen.set()
 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         if route.length_um == 1000.0:
@@ -654,12 +743,15 @@ def test_a_streamed_wave_keeps_submission_order_and_cancellation(pdk, tmp_path):
         with Schedule(tech, jobs=2) as schedule:
             holder["wave"] = run_wave(schedule, [(r, 0.5) for r in routes],
                                       solve_fn=fake, cancel=token,
-                                      on_row=seen.append)
+                                      on_row=record)
 
     worker = threading.Thread(target=run)
     worker.start()
     assert started.wait(5)
     assert cancelled.wait(5), "the finishing candidate never cancelled the run"
+    # Hold the blocked candidate until its peer's row has actually streamed:
+    # releasing earlier makes the observer order itself a thread race.
+    assert first_seen.wait(5), "the finished candidate never reached the observer"
     release.set()
     worker.join(10)
     assert not worker.is_alive()

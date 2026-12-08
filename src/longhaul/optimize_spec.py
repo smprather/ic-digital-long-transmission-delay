@@ -296,10 +296,11 @@ def _domain_check(tech, knob: str, value, where: str) -> None:
 
 def _explicit(tech, knob: str, spec, where: str) -> tuple:
     """The values a free categorical knob names, each one checked against the
-    technology. A range is refused: a categorical knob takes a list."""
+    technology and deduplicated in the order the study named them. A range is
+    refused: a categorical knob takes a list."""
     if isinstance(spec, KnobRange):
         raise PlanError(f"{where}: {knob} takes a list of values, not a range")
-    values = tuple(spec)
+    values = tuple(dict.fromkeys(spec))
     for value in values:
         _domain_check(tech, knob, value, where)
     return values
