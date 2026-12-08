@@ -352,6 +352,103 @@ def test_a_changed_input_is_not_served_from_the_cache(pdk, tmp_path, monkeypatch
         simulate(tech, r, 2)
 
 
+# --- Review follow-up: prebuilt LPE sources are part of the technology -------
+
+
+def _copied_prebuilt(tmp_path, name="prebuilt"):
+    import shutil
+
+    dest = tmp_path / name
+    shutil.copytree(CONFIG.parent / "ihp-sg13cmos5l/lpe", dest)
+    return dest
+
+
+def _tech_on_prebuilt(pdk, tmp_path, prebuilt):
+    from longhaul.cache import input_file_hashes
+    from longhaul.tech import Tech
+
+    cfg = replace(pdk.cfg, lpe_prebuilt=tuple(prebuilt))
+    return Tech(cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules,
+                input_file_hashes(cfg), "ngspice-test", "magic-test",
+                tmp_path / "cache", 2, FakeWireRCBackend(), FixedTransientBackend())
+
+
+def test_prebuilt_lpe_change_invalidates_run_revision_and_probe(pdk, tmp_path, monkeypatch):
+    from helpers import route
+
+    from longhaul.probe import simulate
+
+    prebuilt = _copied_prebuilt(tmp_path)
+    source = prebuilt / "sg13cmos5l_buf_4.spice"
+    original = source.read_text()
+    tech = _tech_on_prebuilt(pdk, tmp_path, [prebuilt])
+    cell = tech.catalog.get("std", "buf", 4)
+    first_netlist = tech.cell_netlists([cell])[cell.name]
+    assert first_netlist.is_file() and first_netlist.parent.name == "lpe_reduced"
+    patch_runner(monkeypatch, tech, _runner)
+    r = route(pdk, length_um=2000.0)
+    first = simulate(tech, r, 2)
+    assert not first.cached
+    first_revision, first_key = tech.revision, first.key
+
+    changed = original.replace("C3 VDD X 0.76927f", "C3 VDD X 500f")
+    assert changed != original
+    source.write_text(changed)
+    assert tech.changed_inputs() == (str(source.resolve()),)
+    with pytest.raises(ConfigError, match=source.name):
+        simulate(tech, r, 2)  # the open run refuses the superseded identity
+
+    run = tech.for_run()
+    assert run.revision != first_revision and run.changed_inputs() == ()
+    second_netlist = run.cell_netlists([cell])[cell.name]
+    assert second_netlist != first_netlist and second_netlist.is_file()
+    second = simulate(run, r, 2)
+    assert not second.cached and second.key != first_key
+
+    # The identical inputs again select the original reduction and probe.
+    source.write_text(original)
+    again = _tech_on_prebuilt(pdk, tmp_path, [prebuilt])
+    assert again.revision == first_revision
+    assert again.cell_netlists([cell])[cell.name] == first_netlist
+    assert simulate(again, r, 2).cached
+
+
+def test_prebuilt_precedence_follows_directory_order(pdk, tmp_path):
+    import shutil
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    shipped = _shipped_netlist(pdk.catalog.get("std", "buf", 4)).parent
+    # Both directories cover the catalog, so the config needs no GDS; only the
+    # buf_4 source is temporarily absent from the first directory.
+    shutil.copytree(shipped, first)
+    shutil.copytree(shipped, second)
+    cell = pdk.catalog.get("std", "buf", 4)
+    fallback = second / f"{cell.name}.spice"
+    (first / f"{cell.name}.spice").unlink()
+
+    tech = _tech_on_prebuilt(pdk, tmp_path, [first, second])
+    only_second = tech.cell_netlists([cell])[cell.name]
+    revision = tech.revision
+
+    # A different source appears in the directory searched first.
+    earlier = first / f"{cell.name}.spice"
+    earlier.write_text(fallback.read_text().replace("C3 VDD X 0.76927f", "C3 VDD X 500f"))
+    assert tech.changed_inputs() == (str(earlier.resolve()),)
+    run = tech.for_run()
+    assert run.revision != revision
+    chosen = run.cell_netlists([cell])[cell.name]
+    fresh = _tech_on_prebuilt(pdk, tmp_path, [first, second])
+    assert chosen != only_second
+    assert chosen == fresh.cell_netlists([cell])[cell.name]
+
+    # With both sources present, swapping the directories swaps precedence.
+    switched = _tech_on_prebuilt(pdk, tmp_path, [second, first])
+    assert switched.revision != run.revision
+    assert switched.cell_netlists([cell])[cell.name] == only_second
+    assert switched.revision == _tech_on_prebuilt(
+        pdk, tmp_path, [second, first]).revision
+
+
 @pytest.mark.slow
 def test_solve_accepts_spaced_paths_from_another_cwd(tmp_path, monkeypatch):
     import shutil

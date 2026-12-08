@@ -102,8 +102,24 @@ def check_configured_files(cfg: Config) -> None:
             raise ConfigError(f"configured file does not exist: {path} ({key})")
 
 
+def prebuilt_sources(cfg: Config) -> list[Path]:
+    """Every prebuilt SPICE source in the configured search directories.
+
+    A cell is read from the first directory that holds `<cell>.spice`, so the
+    directories' order is part of the identity even when the set of files is
+    the same. A missing directory simply contributes no sources; extraction
+    falls back to Magic.
+    """
+    return [path for directory in cfg.lpe_prebuilt
+            for path in sorted(Path(directory).glob("*.spice")) if path.is_file()]
+
+
 def input_file_hashes(cfg: Config) -> dict[str, str]:
-    """sha256 of every file a simulation reads, keyed by absolute path."""
+    """sha256 of every file a simulation reads, keyed by absolute path.
+
+    Prebuilt LPE sources and everything they include are part of the snapshot:
+    they replace an extraction, so changing one changes what a cell simulates.
+    """
     check_configured_files(cfg)
     files = [p for p, _vth in find_libraries(cfg)]
     files += cfg.lef_files + cfg.osdi + (cfg.magic_tech,)
@@ -111,7 +127,9 @@ def input_file_hashes(cfg: Config) -> dict[str, str]:
     files += technology_files(cfg.magicrc)
     if cfg.reduce_algorithm != "none" and cfg.reduce_binary is not None:
         files.append(cfg.reduce_binary)
-    files += file_closure([*cfg.netlists, *(m.path for m in cfg.models)])
+    prebuilt = prebuilt_sources(cfg)
+    files += prebuilt
+    files += file_closure([*cfg.netlists, *(m.path for m in cfg.models), *prebuilt])
     return {str(p): _sha256(p) for p in sorted({Path(f).resolve() for f in files})}
 
 
@@ -140,6 +158,7 @@ def _config_settings(tech: "Tech") -> dict:
         "polarity": {"policy": cfg.polarity_policy, "family": cfg.restore_family,
                      "drive": cfg.restore_drive, "fanout": cfg.restore_fanout},
         "lpe_gds": str(cfg.lpe_gds),
+        "lpe_prebuilt": [str(Path(d).resolve()) for d in cfg.lpe_prebuilt],
         "reduce": {"algorithm": cfg.reduce_algorithm, "tau": cfg.reduce_tau,
                    "max_fill": cfg.reduce_max_fill, "r_threshold": cfg.reduce_r_threshold,
                    "short_body_to_rail": cfg.reduce_short_body_to_rail,
@@ -162,7 +181,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 3  # bumped for backend identities
+TECH_REVISION_VERSION = 4  # bumped for prebuilt sources and their directory order
 
 
 def technology_revision(tech: "Tech") -> str:

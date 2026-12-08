@@ -12,6 +12,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from longhaul.cache import file_closure
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
 
@@ -38,12 +39,20 @@ def reducer_id(binary: Path) -> str:
 
 
 def _sha256_file(path: Path) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    path = Path(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "missing"
 
 
 def reduce_key(src: Path, settings: ReduceSettings, reducer: str) -> str:
-    """Cache key of one reduced netlist: the source, the settings and the binary."""
-    payload = {"source": _sha256_file(src), "settings": vars(settings), "reducer": reducer}
+    """Cache key of one reduced netlist: the source and every file it includes,
+    the settings and the binary.
+
+    A prebuilt source may include other files; the reducer reads them through
+    the source, so their content belongs in the key. Includes resolve relative
+    to the file that names them, exactly as the reducer resolves them.
+    """
+    sources = {str(path): _sha256_file(path) for path in file_closure([Path(src)])}
+    payload = {"sources": sources, "settings": vars(settings), "reducer": reducer}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 

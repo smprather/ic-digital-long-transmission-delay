@@ -148,6 +148,47 @@ def test_lump_is_cached(tmp_path, monkeypatch):
     assert first.stat().st_mtime_ns == before
 
 
+def test_key_follows_a_transitive_include(tmp_path):
+    src = tmp_path / "in.spice"
+    src.write_text(".include inner.lib\n")
+    inner = tmp_path / "inner.lib"
+    inner.write_text("* one\n")
+    base = reduce_key(src, LUMP, "abc")
+    assert base == reduce_key(src, LUMP, "abc")
+    inner.write_text("* two\n")
+    assert reduce_key(src, LUMP, "abc") != base
+
+
+def test_key_resolves_includes_relative_to_their_own_file(tmp_path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    src = sub / "in.spice"
+    src.write_text(".lib shared.lib tt\n")
+    shared = sub / "shared.lib"
+    shared.write_text("* one\n")
+    base = reduce_key(src, LUMP, "abc")
+    # A same-named file beside the top-level source is not the one it includes.
+    (tmp_path / "shared.lib").write_text("* elsewhere\n")
+    assert reduce_key(src, LUMP, "abc") == base
+    shared.write_text("* two\n")
+    assert reduce_key(src, LUMP, "abc") != base
+
+
+def test_reduction_cache_rebuilds_when_an_include_changes(tmp_path):
+    binary = script_binary(tmp_path / "reduce", 'cp "$1" "$OUT"')
+    cfg = replace(load_config(CONFIG), reduce_algorithm="lump",
+                  reduce_binary=str(binary))
+    src = tmp_path / "in.spice"
+    src.write_text(".include inner.lib\n* body\n")
+    inner = tmp_path / "inner.lib"
+    inner.write_text("* one\n")
+    first = reduced_cell_netlist(cfg, tmp_path / "cache", src)
+    inner.write_text("* two\n")
+    second = reduced_cell_netlist(cfg, tmp_path / "cache", src)
+    assert second != first and second.is_file()
+    assert second.read_text() == src.read_text()
+
+
 def test_ticer_keeps_the_cell_working(tmp_path):
     cfg = load_config(CONFIG)
     out = reduced_cell_netlist(replace(cfg, reduce_algorithm="ticer"), tmp_path, VENDORED)

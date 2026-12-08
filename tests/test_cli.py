@@ -305,6 +305,30 @@ def test_strict_refuses_a_replay_whose_stage_scan_changed(fake_cli, capsys):
     assert main([*args, "--out", str(fake_cli.out.parent / "o3")]) == 0
 
 
+def test_strict_refuses_a_replay_whose_prebuilt_source_changed(fake_cli, tmp_path, capsys):
+    import shutil
+
+    from longhaul.cache import input_file_hashes, technology_revision
+
+    prebuilt = tmp_path / "prebuilt"
+    shutil.copytree(CONFIG.parent / "ihp-sg13cmos5l/lpe", prebuilt)
+    fake_cli.tech.cfg = replace(fake_cli.tech.cfg, lpe_prebuilt=(prebuilt,))
+    fake_cli.tech.file_hashes = input_file_hashes(fake_cli.tech.cfg)
+    fake_cli.tech.revision = technology_revision(fake_cli.tech)
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--out", str(fake_cli.out)]) == 0
+
+    source = prebuilt / "sg13cmos5l_buf_4.spice"
+    source.write_text(source.read_text().replace("C3 VDD X 0.76927f", "C3 VDD X 500f"))
+    fake_cli.tech.file_hashes = input_file_hashes(fake_cli.tech.cfg)
+    fake_cli.tech.revision = technology_revision(fake_cli.tech)
+    replay = fake_cli.out / "sweep.toml"
+    args = ["sweep", "--config", str(CONFIG), "--sweep", str(replay)]
+    assert main([*args, "--strict", "--out", str(fake_cli.out.parent / "o2")]) == 2
+    assert "technology_revision" in capsys.readouterr().err
+    assert main([*args, "--out", str(fake_cli.out.parent / "o3")]) == 0
+
+
 def test_a_study_without_a_fingerprint_gets_an_intelligible_diagnostic(fake_cli, capsys):
     assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
                  "--out", str(fake_cli.out)]) == 0

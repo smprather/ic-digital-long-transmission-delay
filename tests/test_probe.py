@@ -11,7 +11,7 @@ from helpers import fake_tech, patch_runner, route
 
 from longhaul import probe
 from longhaul.cache import probe_key, run_settings
-from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.model import default_route, end_spec
 from longhaul.ngspice import CancelToken, RunOutput, parse_measurements
 from longhaul.probe import ProbeResult, simulate
@@ -57,6 +57,54 @@ def failing_runner(make_deck, workdir, cancel, retries=3):
     if deck.edge == "fall":
         raise SimulationFailed("measurement missing", [workdir / "fall.log"])
     return deck, RunOutput(_values(deck), "ok", 0.1)
+
+
+def _prebuilt_tech(pdk, tmp_path):
+    """A tool-free Tech whose cell netlists come from a writable demo copy."""
+    import shutil
+
+    from conftest import CONFIG
+    from helpers import FakeWireRCBackend, FixedTransientBackend
+
+    from longhaul.cache import input_file_hashes
+    from longhaul.tech import Tech
+
+    prebuilt = tmp_path / "prebuilt"
+    shutil.copytree(CONFIG.parent / "ihp-sg13cmos5l/lpe", prebuilt)
+    cfg = replace(pdk.cfg, lpe_prebuilt=(prebuilt,))
+    tech = Tech(cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules,
+                input_file_hashes(cfg), "ngspice-test", "magic-test",
+                tmp_path / "cache", 2, FakeWireRCBackend(), FixedTransientBackend())
+    return tech, prebuilt / "sg13cmos5l_buf_4.spice"
+
+
+def test_a_changed_prebuilt_source_is_not_served_or_published(pdk, tmp_path, monkeypatch):
+    tech, source = _prebuilt_tech(pdk, tmp_path)
+    r = route(pdk, length_um=2000.0)
+    runner = good_runner()
+    patch_runner(monkeypatch, tech, runner)
+    first = simulate(tech, r, 2)
+    assert not first.cached
+    probes = tech.cache_dir / "probes"
+    published = {p.name for p in probes.iterdir() if not p.name.startswith(".")}
+
+    original = source.read_text()
+    source.write_text(original.replace("C3 VDD X 0.76927f", "C3 VDD X 500f"))
+    with pytest.raises(ConfigError, match=source.name):
+        simulate(tech, r, 2)  # an open run does not serve the earlier identity
+
+    # A change while the decks run leaves no new probe published.
+    tech.begin_run()
+
+    def changing(make_deck, workdir, cancel, retries=3):
+        deck, out = runner(make_deck, workdir, cancel, retries)
+        source.write_text(original + "\n* changed mid run\n")
+        return deck, out
+
+    patch_runner(monkeypatch, tech, changing)
+    with pytest.raises(ConfigError, match=source.name):
+        simulate(tech, r, 2)
+    assert {p.name for p in probes.iterdir() if not p.name.startswith(".")} == published
 
 
 def test_probe_result_json_roundtrip():

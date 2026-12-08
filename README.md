@@ -820,6 +820,9 @@ A probe's cache key hashes:
   netlist that changes invalidates the probe that used it;
 - the content of the Liberty, LEF, netlist, OSDI and Magic tech files, and of
   the model libraries with everything they include;
+- the content of every prebuilt LPE source in `spice.lpe.prebuilt`, with
+  everything those sources include, and the ordered prebuilt directories
+  (a cell comes from the first directory that holds it);
 - the ngspice build with its spinit and `~/.spiceinit`, the Magic build, and
   the longhaul version;
 - the technology revision of the run.
@@ -830,10 +833,14 @@ earlier probes.
 ### The technology revision
 
 `Tech.revision` identifies the technology one logical run reads: the content of
-every configured file with everything those files include, both tool builds, and
-the config-only settings that reach a simulation. It is a digest, taken when the
-`Tech` is loaded, and it is part of every probe key and of the settings recorded
-with a probe or a solve.
+every configured file with everything those files include, including the
+prebuilt LPE sources and the order of their search directories, both tool
+builds, and the config-only settings that reach a simulation. It is a digest,
+taken when the `Tech` is loaded, and it is part of every probe key and of the
+settings recorded with a probe or a solve. `cache.TECH_REVISION_VERSION` records
+the revision format, so a revision taken by an older longhaul is never compared
+with one taken by a newer one; it was bumped when prebuilt sources joined the
+identity.
 
 - `Tech.begin_run()` opens the next logical run: it reads the file and tool
   identities again, re-derives the revision and, when the revision moved, drops
@@ -851,6 +858,12 @@ with a probe or a solve.
 
 ### Cache identity details
 
+- A cell with a prebuilt `<cell>.spice` is read from the first configured
+  `spice.lpe.prebuilt` directory that holds it; a source appearing in an earlier
+  directory, or two directories swapping order, selects a different source and
+  therefore a different revision. A reduced netlist is keyed by its source and
+  every file that source includes, with relative includes resolved against the
+  file that names them, so a change to an include rebuilds the reduction.
 - An LPE netlist's key includes the **requested port order**, because the
   `.subckt` line is rewritten to it and the deck wires the cell by position.
   Two orders for one cell are two cached netlists, and a reduced netlist derived

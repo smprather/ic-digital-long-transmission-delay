@@ -346,6 +346,54 @@ def test_a_missing_configured_file_names_its_config_key(pdk, tmp_path):
     cfg = replace(pdk.cfg, magicrc=tmp_path / "no_such.magicrc")
     with pytest.raises(ConfigError, match=r"rc\.magicrc"):
         check_configured_files(cfg)
+def test_prebuilt_sources_and_their_includes_are_input_files(pdk, tmp_path):
+    prebuilt = tmp_path / "prebuilt"
+    prebuilt.mkdir()
+    src = prebuilt / "sg13cmos5l_buf_4.spice"
+    src.write_text('.subckt sg13cmos5l_buf_4 X A VDD VSS\n.include inner.lib\n'
+                   '.lib shared.lib tt\n.ends\n')
+    inner = prebuilt / "inner.lib"
+    inner.write_text("* one\n")
+    shared = prebuilt / "shared.lib"
+    shared.write_text("* one\n")
+    cfg = replace(pdk.cfg, lpe_prebuilt=(prebuilt,))
+
+    frozen = input_file_hashes(cfg)
+    for path in (src, inner, shared):
+        assert frozen[str(path.resolve())]
+
+    inner.write_text("* two\n")
+    assert input_file_hashes(cfg)[str(inner.resolve())] != frozen[str(inner.resolve())]
+    shared.write_text("* two\n")
+    assert input_file_hashes(cfg)[str(shared.resolve())] != frozen[str(shared.resolve())]
+    src.write_text(src.read_text() + "* changed\n")
+    assert input_file_hashes(cfg)[str(src.resolve())] != frozen[str(src.resolve())]
+
+
+def test_prebuilt_directory_order_moves_the_revision_and_fingerprint(pdk, tmp_path):
+    from longhaul.cache import run_fingerprint, technology_revision
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "cell.spice").write_text("* one\n")
+    (second / "cell.spice").write_text("* one\n")
+    tech = make_fake_tech(pdk, tmp_path)
+
+    def identity(cfg):
+        tech.cfg = cfg
+        tech.file_hashes = input_file_hashes(cfg)
+        tech.revision = technology_revision(tech)
+        return tech.revision, run_settings(tech), run_fingerprint(tech)
+
+    before = identity(replace(pdk.cfg, lpe_prebuilt=(first, second)))
+    after = identity(replace(pdk.cfg, lpe_prebuilt=(second, first)))
+    assert before[0] != after[0]
+    assert before[2] != after[2]
+    # The files themselves are the same set; only their declared precedence moved.
+    assert before[1]["files_sha256"] == after[1]["files_sha256"]
+
+
 def test_extraction_assets_are_part_of_the_input_revision(pdk, tmp_path):
     from dataclasses import replace
 
