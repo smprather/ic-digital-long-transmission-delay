@@ -8,11 +8,9 @@ from longhaul.optimize import (
     CandidateRow,
     best_of,
     best_row,
-    cap_rejections,
     display,
     display_text,
     eligible,
-    feasible,
     in_domain,
     limits_vary,
     objective,
@@ -27,7 +25,7 @@ from longhaul.optimize_spec import Problem
 def problem(**kw):
     base = {"name": "t", "locked": {}, "free": {},
             "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
-            "caps": {}, "max_tran_ns": 0.5}
+            "max_tran_ns": 0.5}
     base.update(kw)
     return Problem(**base)
 
@@ -56,14 +54,6 @@ def test_the_objective_normalizes_a_metric_before_applying_its_weight():
     assert objective(p, reference, references(p, reference)) == 1e308
     candidate = replace(reference, area_um2=200.0)
     assert objective(p, candidate, references(p, reference)) is None
-
-
-def test_a_cap_makes_a_candidate_infeasible_but_keeps_its_row():
-    r = synthetic_route()
-    p = problem(caps={"max_energy_j": 3e-12})
-    candidate = row(r, energy=4e-12)
-    assert not feasible(candidate, p.caps)
-    assert objective(p, candidate, refs_of(p, row(r, energy=2e-12))) is None
 
 
 def test_a_zero_reference_metric_is_dropped_from_the_blend():
@@ -137,37 +127,7 @@ def test_ties_break_on_the_full_identity():
 def weighted_problem(**kw):
     """Delay weighted 1.0 and energy 0.5, with an energy cap of 3 pJ."""
     return problem(weights={"delay": 1.0, "energy": 0.5},
-                   caps={"max_energy_j": 3e-12}, **kw)
-
-
-def test_the_scored_view_keeps_a_cap_rejection_separate_from_a_met_transition():
-    r = synthetic_route()
-    p = weighted_problem()
-    reference = row(r, delay=1e-9, energy=2e-12)
-    capped = row(replace(r, length_um=1000.0), delay=1e-10, energy=4e-12)
-    lean = row(replace(r, length_um=2000.0), delay=1e-9, energy=1e-12)
-    views = scored_view(p, [reference, capped, lean], references(p, reference))
-    # Every one of them met its transition limit; only the cap rejects the fast one.
-    assert [v.transition_met for v in views] == [True, True, True]
-    assert [v.feasible for v in views] == [True, False, True]
-    assert views[0].rejections == ()
-    assert "energy" in views[1].rejections[0]
-    # A rejected row keeps its exact metrics as a diagnostic, and carries no score.
-    assert views[1].energy_cycle_j == 4e-12 and views[1].score is None
-    assert cap_rejections(capped, p.caps) == views[1].rejections
-    assert cap_rejections(reference, p.caps) == ()
-
-
-def test_a_cap_rejected_candidate_is_off_the_feasible_pareto_front():
-    r = synthetic_route()
-    p = weighted_problem()
-    reference = row(r, delay=1e-9, energy=2e-12)
-    capped = row(replace(r, length_um=1000.0), delay=1e-10, energy=4e-12)
-    lean = row(replace(r, length_um=2000.0), delay=1e-9, energy=1e-12)
-    views = scored_view(p, [reference, capped, lean], references(p, reference))
-    # The capped candidate has the best delay of all three and is still off the front.
-    assert [v.pareto for v in views] == [False, False, True]
-    assert pareto([reference, capped, lean], p.caps) == [False, False, True]
+                   **kw)
 
 
 def test_an_out_of_domain_reference_cannot_dominate_the_pareto_front():
@@ -210,12 +170,12 @@ def test_the_winner_comes_from_the_scored_view():
     r = synthetic_route()
     p = weighted_problem()
     reference = row(r, delay=1e-9, energy=2e-12)
-    capped = row(replace(r, length_um=1000.0), delay=1e-10, energy=4e-12)
+    worse = row(replace(r, length_um=1000.0), delay=2e-9, energy=4e-12)
     refs = references(p, reference)
-    views = scored_view(p, [reference, capped], refs)
+    views = scored_view(p, [reference, worse], refs)
     winner = best_of(views)
     assert winner is not None and winner.row is reference
-    assert best_row(p, [reference, capped], refs) is reference
+    assert best_row(p, [reference, worse], refs) is reference
 
 
 def test_a_varying_limit_is_reported_as_such():

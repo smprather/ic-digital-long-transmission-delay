@@ -162,7 +162,7 @@ def test_round_trip_writes_a_runnable_file(pdk, tmp_path):
     problem = load_problem(write(tmp_path, BASE))
     again = load_problem(write(tmp_path, dump_problem(problem), "again.toml"))
     assert again.locked == problem.locked and again.free == problem.free
-    assert again.weights == problem.weights and again.caps == problem.caps
+    assert again.weights == problem.weights
     assert again.max_tran_ns == problem.max_tran_ns
     check_problem(again, tech)
 
@@ -465,7 +465,7 @@ def test_a_concrete_plane_bounds_the_layer_grid(pdk, tmp_path):
 
     tech = fake_tech(pdk, tmp_path)
     names = tech.stack.names()
-    base = dict(name="t", free={"layer": "all"}, weights={"delay": 1.0}, caps={},
+    base = dict(name="t", free={"layer": "all"}, weights={"delay": 1.0},
                 max_tran_ns=0.5)
     concrete = Problem(locked={"ground_plane": names[1], "over_layer": names[3]},
                        **base)

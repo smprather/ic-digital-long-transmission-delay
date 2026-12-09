@@ -33,7 +33,6 @@ METRIC_OUTPUT = {"delay": "delay_late_s", "window": "window_s",
 # takes an exact SI value to it.
 METRIC_UNITS = {"delay": ("ps", 1e12), "window": ("ps", 1e12),
                 "energy": ("pJ", 1e12), "area": ("um2", 1.0)}
-CAP_METRICS = {"max_energy_j": "energy", "max_area_um2": "area"}
 
 
 class CandidateIdentity(NamedTuple):
@@ -292,17 +291,6 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
 
 # -- scoring ---------------------------------------------------------------------
 
-def feasible(row: CandidateRow, caps: dict[str, float]) -> bool:
-    if not row.feasible:
-        return False
-    energy_cap = caps.get("max_energy_j", 0.0)
-    area_cap = caps.get("max_area_um2", 0.0)
-    return not (
-        (energy_cap > 0
-         and (row.energy_cycle_j is None or row.energy_cycle_j > energy_cap))
-        or (area_cap > 0 and (row.area_um2 is None or row.area_um2 > area_cap)))
-
-
 def references(problem: Problem, row: CandidateRow | None) -> dict[str, float]:
     """The normaliser of each weighted metric, from one reference row."""
     out = {}
@@ -321,7 +309,7 @@ def objective(problem: Problem, row: CandidateRow,
               refs: dict[str, float]) -> float | None:
     """The weighted, reference-normalised score; None when the row is infeasible or
     a weighted metric is missing."""
-    if not feasible(row, problem.caps):
+    if not row.feasible:
         return None
     total = 0.0
     used = False
@@ -379,8 +367,8 @@ def in_domain(problem: Problem, route: RouteInputs, limit: float) -> bool:
 
 def eligible(problem: Problem, row: CandidateRow) -> bool:
     """Whether `row` may be reported as the winner: it lies inside the domain and
-    meets the transition limit and every cap."""
-    return in_domain(problem, row.route, row.max_tran_ns) and feasible(row, problem.caps)
+    meets the transition limit."""
+    return in_domain(problem, row.route, row.max_tran_ns) and row.feasible
 
 
 def _front(entries: Sequence[tuple | None]) -> list[bool]:
@@ -405,12 +393,11 @@ def _triple(item) -> tuple | None:
     return values if all(v is not None for v in values) else None
 
 
-def pareto(rows: Sequence[CandidateRow], caps: dict[str, float] | None = None) -> list[bool]:
-    """Mark the non-dominated rows over the exact metrics. A row that is not
-    feasible under every cap is never on the front; a row missing a metric is left
+def pareto(rows: Sequence[CandidateRow]) -> list[bool]:
+    """Mark the non-dominated rows over the exact metrics. A row that did not meet
+    its transition limit is never on the front; a row missing a metric is left
     off it."""
-    caps = caps or {}
-    return _front([_triple(r) if feasible(r, caps) else None for r in rows])
+    return _front([_triple(r) if r.feasible else None for r in rows])
 
 
 # -- the scored view ------------------------------------------------------------
@@ -432,22 +419,6 @@ def display_text(metric: str, value: float | None, spec: str = ".4g") -> str:
 def score_text(score: float | None) -> str:
     """A score as text: an unavailable score never reads as a zero."""
     return "n/a" if score is None else f"{score:.4g}"
-
-
-def cap_rejections(row: CandidateRow, caps: dict[str, float]) -> tuple[str, ...]:
-    """Why `row` breaks a cap, one message per cap it breaks."""
-    out = []
-    for key, metric in CAP_METRICS.items():
-        cap = caps.get(key, 0.0)
-        if cap <= 0:
-            continue
-        value = row.metric(metric)
-        if value is None or value > cap:
-            unit = METRIC_UNITS[metric][0]
-            shown = "unavailable" if value is None else display_text(metric, value)
-            out.append(f"{metric} {shown} {unit} exceeds the "
-                       f"{display_text(metric, cap)} {unit} cap")
-    return tuple(out)
 
 
 @dataclass(frozen=True)
@@ -546,11 +517,10 @@ class ScoredCandidate:
 def _score_one(problem: Problem, row: CandidateRow,
                refs: dict[str, float]) -> ScoredCandidate:
     transition_met = row.feasible
-    rejections = ((row.reason or f"status {row.status}",) if not transition_met
-                  else cap_rejections(row, problem.caps))
+    rejections = ((row.reason or f"status {row.status}",) if not transition_met else ())
     return ScoredCandidate(
         row=row, transition_met=transition_met,
-        feasible=transition_met and not rejections,
+        feasible=transition_met,
         eligible=eligible(problem, row), rejections=rejections,
         score=objective(problem, row, refs))
 

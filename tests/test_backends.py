@@ -421,7 +421,7 @@ def test_optimizer_refuses_planes_the_backend_cannot_model(pdk, tmp_path):
     tech.wire_rc_backend = AnalyticalWireRCBackend()
     base = {"name": "t", "free": {},
             "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
-            "caps": {}, "max_tran_ns": 0.5}
+            "max_tran_ns": 0.5}
     bad = Problem(locked={"ground_plane": "Metal3", "over_layer": "none"}, **base)
     with pytest.raises(PlanError, match="ground_plane"):
         check_problem(bad, tech)

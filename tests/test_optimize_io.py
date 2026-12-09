@@ -25,7 +25,7 @@ from longhaul.optimize_spec import Problem
 def a_problem(**kw):
     base = {"name": "t", "locked": {"length_um": 5000.0, "max_tran_ns": 0.5},
             "free": {}, "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
-            "caps": {}, "max_tran_ns": 0.5}
+            "max_tran_ns": 0.5}
     base.update(kw)
     return Problem(**base)
 
@@ -122,20 +122,6 @@ def test_the_pareto_csv_carries_the_tested_limit(pdk, tmp_path):
     write_pareto(tmp_path, scored_view(a_problem(), rows, {"delay": 1e-9}))
     csv_rows = list(csv.DictReader((tmp_path / "pareto.csv").open()))
     assert [r["max_tran_ns"] for r in csv_rows] == ["0.3", "0.5"]
-
-
-def test_a_cap_rejected_candidate_is_never_on_the_front(pdk, tmp_path):
-    problem = a_weighted_problem(caps={"max_energy_j": 3e-12})
-    rows = [a_row(make_route(pdk, length_um=1000.0), delay=1e-10, energy=4e-12),
-            a_row(make_route(pdk, length_um=2000.0), delay=2e-9, energy=2e-12)]
-    views = scored_view(problem, rows, references(problem, rows[1]))
-    assert write_pareto(tmp_path, views) == 1
-    assert len(list(csv.DictReader((tmp_path / "pareto.csv").open()))) == 1
-    # The rejected candidate keeps its reason in the scored export.
-    published = publish_candidates(tmp_path / "candidates.csv", views)
-    rejected = [r for r in csv.DictReader(published.open()) if r["feasible"] == "false"]
-    assert len(rejected) == 1 and "energy" in rejected[0]["rejections"]
-    assert rejected[0]["objective"] == ""
 
 
 def test_the_plot_uses_pj_for_the_energy_axis(pdk):

@@ -767,7 +767,7 @@ saved problem file, and in a Run.
 - **Every candidate is recorded**, including `cannot_meet`, failures and
   skipped combinations, so you can see what the search rejected.
 
-### The objective, constraints and the Pareto front
+### The objective and the Pareto front
 
 The objective is `Σ weight · metric / reference`. The metrics are **late
 delay** (`delay`), **arrival window** (`window`), energy and area. `delay` is
@@ -781,8 +781,7 @@ in candidate submission order. The reference then stays fixed for the run.
 A metric contributes once it has a positive reference. With
 `delay = 1, energy = 0.5`,
 a one percentage point decrease in the delay ratio offsets a two percentage
-point increase in the energy ratio. Constraints (`max_energy_j`, `max_area_um2`) mark a candidate
-infeasible without dropping its row.
+point increase in the energy ratio.
 
 The delay-optimal design is rarely the energy-optimal one, so every run also
 writes the non-dominated eligible designs over delay, window, energy and area as
@@ -825,7 +824,7 @@ The GUI's third tab does the same search:
   it.
 - **Objective** is one weight list: late variation delay starts at 1.0, and the
   arrival window, energy and area at 0.0. Raise any term to trade it against the
-  others; the optional energy and area caps sit beside them.
+  others.
 - Each non-monotonic knob has a typed **Locked / Search** field, including the
   transition limit; spacing is always locked because more spacing only helps.
   A numeric search knob has an explicit **Range** (`min`, `max`, `step`)
@@ -836,7 +835,7 @@ The GUI's third tab does the same search:
   the locked base design, and says how many candidates were rejected.
 - The sortable results table keeps Pareto rows in bold and shows base delay,
   late variation delay, arrival window and both whole-route sigmas alongside stages,
-  energy and area. **Show** filters **Feasible**, **Rejected**, **Failed** or
+  energy and area. **Show** filters **Feasible**, **Failed** or
   **All** rows, and a **Reason** column names the cap or failure for the rows
   that have one.
 - **Apply selected** uses the row currently selected; **Apply best** and a

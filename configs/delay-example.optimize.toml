@@ -20,11 +20,6 @@ window = 0.0
 energy = 0.0
 area = 0.0
 
-[constraints]
-# 0 means no cap. A candidate over a cap is kept in the CSV as infeasible.
-max_energy_j = 0.0
-max_area_um2 = 0.0
-
 [lock]
 # Every RouteInputs field not listed under [free] must be locked here.
 length_um = 5000.0

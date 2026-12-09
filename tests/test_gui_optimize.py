@@ -695,7 +695,6 @@ def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_
     assert out.fixed == problem.fixed
     assert out.locked["max_tran_ns"] == problem.max_tran_ns == 0.4
     assert out.weights == problem.weights
-    assert out.caps == problem.caps
     assert out.seed_max == problem.seed_max
     assert out.jobs == problem.jobs == 12
     assert out.budget_sims == problem.budget_sims
@@ -840,19 +839,14 @@ def test_invalid_optimizer_length_blocks_run_and_save(
     assert load_problem(target).locked["length_um"] == 3001.25
 
 
-def test_loaded_energy_cap_and_tolerance_round_trip_exactly(win):
+def test_loaded_tolerance_round_trips_exactly(win):
     from longhaul.optimize_spec import load_problem
 
-    original = load_problem(SHIPPED_PROBLEM)
-    problem = replace(original, caps={**original.caps, "max_energy_j": 1.3e-12},
-                      tol=0.0007)
+    problem = replace(load_problem(SHIPPED_PROBLEM), tol=0.0007)
     tab = win.optimize_tab
     tab.set_problem(problem)
-    assert tab.problem().caps["max_energy_j"] == problem.caps["max_energy_j"]
     assert tab.problem().tol == problem.tol
-    tab.cap_energy.setText("2")
     tab.tol.setText("1")
-    assert tab.problem().caps["max_energy_j"] == 2e-12
     assert tab.problem().tol == 0.01
 
 
@@ -1071,36 +1065,6 @@ def test_the_scatter_uses_pj_for_the_energy_axis(qtbot, pdk, tmp_path):
     assert 1.0 in [pytest.approx(y) for y in ys], "1e-12 J must plot at 1 pJ"
 
 
-def test_a_cap_rejected_candidate_is_kept_as_a_diagnostic(qtbot, pdk, tmp_path):
-    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, on_row=None, refs=None):
-        tech = schedule.tech
-        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-        rows = [a_row(replace(base, length_um=1000.0), delay=1e-10, energy=4e-12),
-                a_row(replace(base, length_um=2000.0), delay=2e-9, energy=2e-12)]
-        if refs is not None:
-            refs.update({"delay": 2e-9})
-        _emit(rows, on_row)
-        return OptimizeResult(rows=rows, best=rows[1], refs={"delay": 2e-9}, waves=1,
-                              simulated=2, cached=0, stopped="converged")
-
-    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
-                   optimize_search_fn=search)
-    qtbot.addWidget(keep_alive(w))
-    w.main_tabs.setCurrentIndex(2)
-    tab = w.optimize_tab
-    tab.cap_energy.setText("3")  # a 3 pJ cap, entered before the run
-    tab.run_button.click()
-    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    rejected = [v for v in tab.views if not v.feasible]
-    assert len(rejected) == 1
-    assert rejected[0].transition_met and "energy" in rejected[0].rejections[0]
-    # The rejected candidate is off the front and off the table, but still available.
-    assert not rejected[0].pareto and rejected[0].score is None
-    assert tab.results.rowCount() == 1
-    assert all(v.feasible for views in tab.artist_candidates().values() for v in views)
-
-
 # --- Task 12: the Optimize tab from setup through applying a result ------------
 
 
@@ -1138,18 +1102,6 @@ def test_delay_is_the_default_weight_and_every_term_is_visible(win):
     for widget in (tab.jobs, tab.tol, tab.restarts):
         assert widget.isVisibleTo(tab)
     assert not hasattr(tab, "tuning_button") and not hasattr(tab, "search_box")
-
-
-def test_optional_caps_are_visible_and_typed(win):
-    win.main_tabs.setCurrentIndex(2)
-    tab = win.optimize_tab
-    for box in (tab.cap_energy, tab.cap_area):
-        assert box.isVisibleTo(tab)
-    tab.cap_energy.setText("3")
-    tab.cap_area.setText("120")
-    caps = tab.problem().caps
-    assert caps["max_energy_j"] == pytest.approx(3e-12)
-    assert caps["max_area_um2"] == 120.0
 
 
 def test_every_knob_offers_locked_search_and_list_range_editors(win):
@@ -1254,44 +1206,38 @@ def test_objective_plot_keeps_feasible_rows_while_scores_are_pending(qtbot, pdk,
     assert len(tab.figure.axes) == 2
 
 
-def test_capped_and_failed_rows_expose_their_reason_under_a_filter(qtbot, pdk, tmp_path):
+def test_failed_rows_expose_their_reason_under_a_filter(qtbot, pdk, tmp_path):
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
                on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-        feasible = a_row(replace(base, length_um=1000.0), delay=2e-9, energy=2e-12)
-        capped = a_row(replace(base, length_um=2000.0), delay=1e-10, energy=4e-12)
+        good = a_row(replace(base, length_um=1000.0), delay=2e-9, energy=2e-12)
         failed = CandidateRow(route=replace(base, length_um=3000.0),
                               status="cannot_meet", max_tran_ns=problem.max_tran_ns,
                               n_stages=None, reason="no stage count met the limit",
                               wave=1)
-        rows = [feasible, capped, failed]
+        rows = [good, failed]
         if refs is not None:
             refs.update({"delay": 2e-9})
         _emit(rows, on_row)
-        return OptimizeResult(rows=rows, best=feasible, refs={"delay": 2e-9}, waves=1,
-                              simulated=3, cached=0, stopped="converged")
+        return OptimizeResult(rows=rows, best=good, refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
 
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
                    optimize_search_fn=search)
     qtbot.addWidget(keep_alive(w))
     w.main_tabs.setCurrentIndex(2)
     tab = w.optimize_tab
-    tab.cap_energy.setText("3")
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     labels = [tab.filter_combo.itemText(i) for i in range(tab.filter_combo.count())]
-    assert labels == ["Feasible", "Rejected", "Failed", "All"]
+    assert labels == ["Feasible", "Failed", "All"]
     assert tab.results.rowCount() == 1
-    tab.filter_combo.setCurrentText("Rejected")
-    assert tab.results.rowCount() == 1
-    reason = tab.results.item(0, 0).toolTip()
-    assert "energy" in reason and "cap" in reason
     tab.filter_combo.setCurrentText("Failed")
     assert tab.results.rowCount() == 1
     assert "no stage count met" in tab.results.item(0, 0).toolTip()
     tab.filter_combo.setCurrentText("All")
-    assert tab.results.rowCount() == 3
+    assert tab.results.rowCount() == 2
 
 
 def test_a_new_wave_keeps_the_selected_candidate(qtbot, pdk, tmp_path):
@@ -1396,7 +1342,6 @@ def test_editing_the_draft_keeps_the_accepted_run(win, qtbot):
     summary = tab.summary_label.text()
     tab.weight_delay.setText("0")
     tab.weight_energy.setText("2")
-    tab.cap_energy.setText("5")
     tab.knobs["width_factor"].set_mode("Search")
     # The shown result still belongs to the run that produced it.
     assert tab.run_problem is accepted

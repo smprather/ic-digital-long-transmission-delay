@@ -31,7 +31,6 @@ LOCKABLE = KNOBS + FIXED_FIELDS
 NUMERIC = ("width_factor",)
 CATEGORICAL = ("vth", "family", "drive", "layer")
 METRICS = ("delay", "window", "energy", "area")
-_CAP_KEYS = ("max_energy_j", "max_area_um2")
 _SEARCH_KEYS = ("tol", "restarts", "seed_max")
 # Range grids are materialized and sorted repeatedly during search.
 _MAX_RANGE_POINTS = 1_000_000
@@ -88,7 +87,6 @@ class Problem:
     locked: dict
     free: dict
     weights: dict[str, float]
-    caps: dict[str, float]
     max_tran_ns: float  # the locked limit, or the grid's starting value when free
     jobs: int | None = None
     budget_sims: int = 400
@@ -632,9 +630,12 @@ def load_problem(path: Path) -> Problem:
         raise PlanError(f"{path}: optimizer problem must be UTF-8") from None
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise PlanError(f"{path}: {e}") from None
+    if "constraints" in doc:
+        raise PlanError(
+            "the [constraints] table was removed; energy and area caps are no longer "
+            "supported")
     for key in doc:
-        if key not in ("optimize", "objective", "constraints", "lock", "free", "search",
-                       "provenance"):
+        if key not in ("optimize", "objective", "lock", "free", "search", "provenance"):
             raise PlanError(f"unknown table {key!r}")
 
     opt = _table(doc, "optimize")
@@ -659,12 +660,6 @@ def load_problem(path: Path) -> Problem:
     _only(obj, METRICS, "objective")
     weights = {m: _number(obj.get(m, 0.0), f"objective.{m}") for m in METRICS}
     _check_weights(weights)
-
-    con = _table(doc, "constraints")
-    _only(con, _CAP_KEYS, "constraints")
-    caps = {k: _number(con.get(k, 0.0), f"constraints.{k}") for k in _CAP_KEYS}
-    if any(v < 0 for v in caps.values()):
-        raise PlanError("constraints: caps must be at least 0 (0 means no cap)")
 
     lock = _table(doc, "lock")
     _only(lock, LOCKABLE, "lock")
@@ -722,7 +717,7 @@ def load_problem(path: Path) -> Problem:
 
     # A locked limit is the single limit; a free one starts at the loosest in its
     # grid, and every candidate carries its own.
-    return Problem(name=name, locked=locked, free=free_specs, weights=weights, caps=caps,
+    return Problem(name=name, locked=locked, free=free_specs, weights=weights,
                    max_tran_ns=reference_limit(locked, free_specs), jobs=jobs,
                    budget_sims=budget, tol=tol, restarts=restarts, seed_max=seed_max,
                    sigma=sigma, provenance=provenance)
@@ -809,8 +804,6 @@ def dump_problem(problem: Problem) -> str:
         lines.append(f"sigma = {_toml_value(problem.sigma)}")
     lines += ["", "[objective]"]
     lines += [f"{m} = {_toml_value(problem.weights.get(m, 0.0))}" for m in METRICS]
-    lines += ["", "[constraints]"]
-    lines += [f"{k} = {_toml_value(problem.caps.get(k, 0.0))}" for k in _CAP_KEYS]
     lines += ["", "[lock]"]
     lines += [f"{k} = {_toml_value(v)}" for k, v in problem.locked.items()]
     lines += ["", "[free]"]

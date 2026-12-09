@@ -91,7 +91,7 @@ PLOT_HEIGHT = 300
 _METRIC_COLORS = LinearSegmentedColormap.from_list(
     "longhaul_metric", ("#5263be", "#498dcb", "#55bfcf", ACCENT_HOVER))
 REFRESH_MS = 80  # the most often a burst of waves may rebuild the table and plot
-FILTERS = ("Feasible", "Rejected", "Failed", "All")
+FILTERS = ("Feasible", "Failed", "All")
 DOT_MIN_PT2 = 12.0  # the smallest scatter dot, so a tiny design stays visible
 DOT_MAX_PT2 = 160.0  # the largest, for the biggest design drawn
 RING_EXTRA_PT2 = 42.0  # a Pareto ring encloses its dot
@@ -511,17 +511,6 @@ class OptimizeTab(QWidget):
         objective_layout = QVBoxLayout(objective_box)
         objective_layout.addWidget(self.weighted_box)
 
-        # -- constraints -----------------------------------------------------------
-        self.cap_energy = self._entry(0.0)
-        self.cap_area = self._entry(0.0)
-        constraint_box = QGroupBox("Constraints (optional caps; 0 = none)")
-        constraints = QVBoxLayout(constraint_box)
-        for label, spin in (("Energy (pJ)", self.cap_energy), ("Area (um2)", self.cap_area)):
-            row = QHBoxLayout()
-            row.addWidget(QLabel(label))
-            row.addWidget(spin, 1)
-            constraints.addLayout(row)
-
         # -- knobs -----------------------------------------------------------------
         self.knobs: dict[str, KnobEdit] = {}
         knob_box = QGroupBox("Knobs (Locked = one value; Search = free to optimize)")
@@ -652,7 +641,6 @@ class OptimizeTab(QWidget):
         left = QVBoxLayout(controls)
         left.setSpacing(8)
         left.addWidget(objective_box)
-        left.addWidget(constraint_box)
         left.addWidget(knob_box)
         left.addWidget(fixed_box)
         left.addWidget(search_box)
@@ -934,8 +922,6 @@ class OptimizeTab(QWidget):
         for box, metric in ((self.weight_delay, "delay"), (self.weight_window, "window"),
                             (self.weight_energy, "energy"), (self.weight_area, "area")):
             box.setText(format_value(problem.weights.get(metric, 0.0)))
-        self.cap_energy.setText(_scaled_text(problem.caps.get("max_energy_j", 0.0), 12))
-        self.cap_area.setText(format_value(problem.caps.get("max_area_um2", 0.0)))
         self.budget.setText(str(problem.budget_sims))
         self.jobs.setText("" if problem.jobs is None else str(problem.jobs))
         self.tol.setText(_scaled_text(problem.tol, 2))
@@ -953,20 +939,6 @@ class OptimizeTab(QWidget):
             if value < 0:
                 raise PlanError(f"weight.{metric}: must be at least 0, got {value}")
             out[metric] = value
-        return out
-
-    def _caps(self) -> dict[str, float]:
-        loaded_energy = (None if self._study is None
-                         else self._study.caps.get("max_energy_j", 0.0))
-        out = {
-            "max_energy_j": _read_scaled(self.cap_energy.text(), "cap.max_energy_j", 12,
-                                         loaded_energy),
-            "max_area_um2": parse_number(self.cap_area.text(), "cap.max_area_um2",
-                                         number=locale_number),
-        }
-        for key, value in out.items():
-            if value < 0:
-                raise PlanError(f"cap.{key}: must be at least 0, got {value}")
         return out
 
     def _tol(self) -> float:
@@ -1006,7 +978,6 @@ class OptimizeTab(QWidget):
             name=self.name_edit.text().strip() or "optimize",
             locked=locked, free=free,
             weights=self._weights(),
-            caps=self._caps(),
             max_tran_ns=limit,
             jobs=_positive_integer(jobs, "optimize.jobs") if jobs else None,
             budget_sims=_positive_integer(self.budget.text(), "optimize.budget_sims"),
@@ -1194,8 +1165,6 @@ class OptimizeTab(QWidget):
             return list(views)
         if mode == "Feasible":
             return [v for v in views if v.feasible]
-        if mode == "Rejected":
-            return [v for v in views if v.transition_met and not v.feasible]
         return [v for v in views if not v.transition_met]
 
     def _fill_table(self, views: list[ScoredCandidate]) -> None:
