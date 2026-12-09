@@ -823,9 +823,9 @@ The GUI's third tab does the same search:
   cap multiplier, end load and N sigma. They are editable but never searched;
   Import replaces the route snapshot, and the line above the settings confirms
   it.
-- **Goal** opens on **Minimize delay**. **Weighted objective** reveals the late
-  delay, arrival window, energy and area weights; the optional energy and area
-  caps sit beside them.
+- **Objective** is one weight list: late variation delay starts at 1.0, and the
+  arrival window, energy and area at 0.0. Raise any term to trade it against the
+  others; the optional energy and area caps sit beside them.
 - Each non-monotonic knob has a typed **Locked / Search** field, including the
   transition limit; spacing is always locked because more spacing only helps.
   A numeric search knob has an explicit **Range** (`min`, `max`, `step`)

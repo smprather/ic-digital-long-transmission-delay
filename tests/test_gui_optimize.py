@@ -132,13 +132,12 @@ def test_a_run_fills_the_table_and_marks_pareto_rows(win, qtbot):
     assert tab.apply_button.isEnabled()
 
 
-@pytest.mark.parametrize("goal,energy_weight,header,delays", [
-    ("Minimize delay", "0", "Late variation delay (ps)", [1000.0, 2000.0]),
-    ("Weighted objective", "0", "Late variation delay (ps)", [1000.0, 2000.0]),
-    ("Weighted objective", "1", "Objective", [2000.0, 1000.0]),
+@pytest.mark.parametrize("energy_weight,header,delays", [
+    ("0", "Late variation delay (ps)", [1000.0, 2000.0]),
+    ("1", "Objective", [2000.0, 1000.0]),
 ])
 def test_new_results_start_sorted_by_the_run_objective(
-        win, qtbot, goal, energy_weight, header, delays):
+        win, qtbot, energy_weight, header, delays):
     def search(schedule, problem, *, refs, on_row=None, **kwargs):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
@@ -153,7 +152,6 @@ def test_new_results_start_sorted_by_the_run_objective(
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
     tab.search_fn = search
-    tab.objective_combo.setCurrentText(goal)
     tab.weight_energy.setText(energy_weight)
     tab.results.sortItems(_column(tab, "Stages"), Qt.SortOrder.DescendingOrder)
     tab.run_button.click()
@@ -1124,16 +1122,14 @@ def test_run_and_cancel_stay_visible_at_a_short_window(win, qtbot):
     assert not tab.settings_scroll.isAncestorOf(tab.run_button)
 
 
-def test_minimize_delay_is_the_default_and_weighted_is_opt_in(win):
+def test_delay_is_the_default_weight_and_every_term_is_visible(win):
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
-    assert tab.objective_combo.currentText() == "Minimize delay"
     assert tab.problem().weights == {"delay": 1.0, "window": 0.0, "energy": 0.0,
                                       "area": 0.0}
-    # The weighted terms only take room when the user asks for them.
-    assert not tab.weight_energy.isVisibleTo(tab)
-    tab.objective_combo.setCurrentText("Weighted objective")
-    assert tab.weight_energy.isVisibleTo(tab)
+    for box in (tab.weight_delay, tab.weight_window, tab.weight_energy,
+                tab.weight_area):
+        assert box.isVisibleTo(tab)
     tab.weight_delay.setText("0")
     tab.weight_energy.setText("2")
     assert tab.problem().weights == {"delay": 0.0, "window": 0.0, "energy": 2.0,
@@ -1398,7 +1394,6 @@ def test_editing_the_draft_keeps_the_accepted_run(win, qtbot):
     accepted = tab.run_problem
     views = list(tab.views)
     summary = tab.summary_label.text()
-    tab.objective_combo.setCurrentText("Weighted objective")
     tab.weight_delay.setText("0")
     tab.weight_energy.setText("2")
     tab.cap_energy.setText("5")

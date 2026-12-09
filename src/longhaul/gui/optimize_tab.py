@@ -493,14 +493,11 @@ class OptimizeTab(QWidget):
         self.weight_window = self._entry(0.0)
         self.weight_energy = self._entry(0.0)
         self.weight_area = self._entry(0.0)
-        self.objective_combo = QComboBox()
-        self.objective_combo.addItems(["Minimize delay", "Weighted objective"])
-        self.objective_combo.currentTextChanged.connect(self._on_objective_changed)
         self.weighted_box = QWidget()
         weights = QVBoxLayout(self.weighted_box)
         weights.setContentsMargins(0, 0, 0, 0)
-        for label, spin in (("Delay", self.weight_delay),
-                            ("Window", self.weight_window),
+        for label, spin in (("Late variation delay", self.weight_delay),
+                            ("Arrival window", self.weight_window),
                             ("Energy", self.weight_energy),
                             ("Area", self.weight_area)):
             row = QHBoxLayout()
@@ -510,13 +507,8 @@ class OptimizeTab(QWidget):
         note = QLabel("Each term is divided by the fixed reference design's value.")
         note.setWordWrap(True)
         weights.addWidget(note)
-        self.weighted_box.setVisible(False)
-        objective_box = QGroupBox("Objective")
+        objective_box = QGroupBox("Objective (weights; delay defaults to 1)")
         objective_layout = QVBoxLayout(objective_box)
-        goal = QHBoxLayout()
-        goal.addWidget(QLabel("Goal"))
-        goal.addWidget(self.objective_combo, 1)
-        objective_layout.addLayout(goal)
         objective_layout.addWidget(self.weighted_box)
 
         # -- constraints -----------------------------------------------------------
@@ -787,9 +779,6 @@ class OptimizeTab(QWidget):
     def _set_free(self, knob: str, free: bool) -> None:
         self.knobs[knob].set_mode("Search" if free else "Locked")
 
-    def _on_objective_changed(self, text: str) -> None:
-        self.weighted_box.setVisible(text == "Weighted objective")
-
     def _on_sort_indicator(self, section: int, order: Qt.SortOrder) -> None:
         if self._filling:
             return
@@ -942,11 +931,6 @@ class OptimizeTab(QWidget):
             else:
                 row.set_locked(getattr(base, knob))
         self.name_edit.setText(problem.name)
-        defaults = {"delay": 1.0, "window": 0.0, "energy": 0.0, "area": 0.0}
-        weighted = any(problem.weights.get(metric, 0.0) != value
-                       for metric, value in defaults.items())
-        self.objective_combo.setCurrentText(
-            "Weighted objective" if weighted else "Minimize delay")
         for box, metric in ((self.weight_delay, "delay"), (self.weight_window, "window"),
                             (self.weight_energy, "energy"), (self.weight_area, "area")):
             box.setText(format_value(problem.weights.get(metric, 0.0)))
@@ -962,8 +946,6 @@ class OptimizeTab(QWidget):
                         else self.tech.cfg.variation_sigma)
 
     def _weights(self) -> dict[str, float]:
-        if self.objective_combo.currentText() == "Minimize delay":
-            return {"delay": 1.0, "window": 0.0, "energy": 0.0, "area": 0.0}
         out = {}
         for box, metric in ((self.weight_delay, "delay"), (self.weight_window, "window"),
                             (self.weight_energy, "energy"), (self.weight_area, "area")):
