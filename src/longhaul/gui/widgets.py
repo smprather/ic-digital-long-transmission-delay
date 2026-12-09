@@ -169,12 +169,26 @@ class _Slider(QSlider):
     def __init__(self) -> None:
         super().__init__(Qt.Orientation.Horizontal)
         self.setTickPosition(QSlider.TickPosition.NoTicks)
+        # One position is one defined step; the wheel and arrow keys use it.
+        self.setSingleStep(1)
         # PageUp/PageDown land on labelled values, set by the owning row.
         self._page_positions: list[int] | None = None
         self.setMinimumHeight(24)
 
     def set_page_positions(self, positions: list[int] | None) -> None:
         self._page_positions = positions
+
+    def wheelEvent(self, event) -> None:
+        """One step per wheel notch, never a page or a style-defined jump."""
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta == 0 or not self.isEnabled():
+            event.ignore()
+            return
+        direction = 1 if delta > 0 else -1
+        if event.inverted():
+            direction = -direction
+        self.setValue(self.value() + direction * self.singleStep())
+        event.accept()
 
     def keyPressEvent(self, event) -> None:
         key = event.key()

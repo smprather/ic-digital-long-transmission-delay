@@ -1766,3 +1766,51 @@ def test_each_tab_has_its_own_sigma(qtbot, gui_tech):
     w.main_tabs.setCurrentIndex(2)
     w.optimize_tab.sigma_slider.setValue(1.5)
     assert (w.sigma(), w.sweep_tab.sigma(), w.optimize_tab.sigma()) == (1.0, 2.0, 1.5)
+
+
+def _wheel(widget, delta: int):
+    from PyQt6.QtCore import QPointF
+    from PyQt6.QtGui import QWheelEvent
+    from PyQt6.QtWidgets import QApplication
+
+    event = QWheelEvent(
+        QPointF(1, 1), QPointF(1, 1), QPoint(0, 0), QPoint(0, delta),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(widget, event)
+
+
+def test_every_slider_has_a_single_step(qtbot):
+    slider = FloatSlider("Cap", "", Range(1.1, 1.0, 2.0, 0.05))
+    qtbot.addWidget(slider)
+    assert slider.track.slider.singleStep() == 1
+
+
+def test_the_wheel_moves_a_float_slider_one_step(qtbot):
+    slider = FloatSlider("Cap", "", Range(1.1, 1.0, 2.0, 0.05))
+    qtbot.addWidget(slider)
+    slider.setValue(1.1)
+    _wheel(slider.track.slider, 120)
+    assert slider.value() == pytest.approx(1.15)
+    _wheel(slider.track.slider, -120)
+    assert slider.value() == pytest.approx(1.1)
+
+
+def test_the_wheel_moves_a_choice_slider_one_choice(qtbot):
+    slider = ChoiceSlider("Drive", ["1", "2", "4"])
+    qtbot.addWidget(slider)
+    assert slider.value() == "1"
+    _wheel(slider.track.slider, 120)
+    assert slider.value() == "2"
+    _wheel(slider.track.slider, -120)
+    assert slider.value() == "1"
+
+
+def test_the_wheel_steps_every_main_window_slider(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    for slider in (w.width_slider, w.spacing_slider, w.cap_slider,
+                   w.supply_slider, w.tran_slider, w.sigma_slider):
+        assert slider.track.slider.singleStep() == 1
+        before = slider.value()
+        _wheel(slider.track.slider, 120)
+        assert slider.value() != before

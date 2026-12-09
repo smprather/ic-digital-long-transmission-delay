@@ -503,9 +503,10 @@ The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
 input pane leads with Length, Cell, Drive, Layer, the transition limit and
 **N sigma**; geometry, coupling, load and supply settings sit under
-**Advanced**. **Run solve** submits the snapshot the controls hold, and **Auto
-update** (on by default) debounces and submits the latest valid snapshot as the
-inputs settle.
+**Advanced**. Every slider moves one defined step per wheel notch: one grid
+step for a numeric slider, one choice for a discrete one. **Run solve** submits
+the snapshot the controls hold, and **Auto update** (on by default) debounces
+and submits the latest valid snapshot as the inputs settle.
 
 A route schematic sits at the top of the results pane, above the result views,
 so it stays visible in both. It is derived from the accepted result only:
