@@ -133,8 +133,8 @@ def test_a_run_fills_the_table_and_marks_pareto_rows(win, qtbot):
 
 
 @pytest.mark.parametrize("goal,energy_weight,header,delays", [
-    ("Minimize delay", "0", "Late delay (ps)", [1000.0, 2000.0]),
-    ("Weighted objective", "0", "Late delay (ps)", [1000.0, 2000.0]),
+    ("Minimize delay", "0", "Late variation delay (ps)", [1000.0, 2000.0]),
+    ("Weighted objective", "0", "Late variation delay (ps)", [1000.0, 2000.0]),
     ("Weighted objective", "1", "Objective", [2000.0, 1000.0]),
 ])
 def test_new_results_start_sorted_by_the_run_objective(
@@ -547,7 +547,7 @@ def test_hover_text_lists_every_live_parameter(win):
     problem = tab.problem()
     view = scored_view(problem, [a_row(tab._route())], {"delay": 2e-9})[0]
     text = _hover_text(view, problem, True)
-    for field in ("Late delay", "Base delay", "Window", "Sigma early", "Sigma late",
+    for field in ("Late variation delay", "Base delay", "Window", "Sigma early", "Sigma late",
                   "Energy", "Area", "Stages", "Limit", "Width", "Spacing",
                   "Plane", "Vth", "Cap mult", "Supply", "Length", "Objective"):
         assert field in text, f"{field} missing from hover text"
@@ -1416,7 +1416,7 @@ def test_the_best_summary_shows_units_without_a_base_delta(win, qtbot):
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     text = tab.summary_label.text()
-    assert "Late delay" in text and "ps" in text
+    assert "Late variation delay" in text and "ps" in text
     assert "Window" in text
     assert "Energy" in text and "Area" in text
     assert "vs base" not in text and "%" not in text
@@ -1471,7 +1471,7 @@ def _plot_window(qtbot, pdk, tmp_path):
 def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
     options = {tab.x_combo.itemText(i) for i in range(tab.x_combo.count())}
-    assert {"Stages", "Base delay", "Late delay", "Window", "Sigma early",
+    assert {"Stages", "Base delay", "Late variation delay", "Window", "Sigma early",
             "Sigma late", "Delay / length", "Energy", "Area", "Objective"} <= options
     assert "Layer" not in options  # categorical columns are not axes
 
@@ -1618,7 +1618,7 @@ def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
     view = scored_view(problem, [row], {"delay": 1.02e-9})[0]
     text = _hover_text(view, problem, True)
     assert "Base delay 900 ps" in text
-    assert "Late delay 1020 ps" in text
+    assert "Late variation delay 1020 ps" in text
     assert _delay_per_um(view) == pytest.approx(1.0e-9 / 2000.0 * 1e12)
 
 

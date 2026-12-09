@@ -1,4 +1,4 @@
-"""Liberty Variation Format tables: per-cell 1σ early/late delay spread.
+"""Liberty Variation Format tables: per-cell 1σ early/late variation delay spread.
 
 A cell's LVF data is one sigma lookup per output edge and sigma type, on the
 same slew/load axes as the nominal delay tables. It is converted to SI when the
@@ -161,7 +161,7 @@ class EdgeVariation:
 
 @dataclass(frozen=True)
 class VariationSummary:
-    """The five headline numbers, for the edge with the largest late delay.
+    """The five headline numbers, for the edge with the largest late variation delay.
 
     Early and late are the nominal delay minus and plus N times the whole-route
     RSS 1σ; the window is their difference. Every edge's own values are kept in

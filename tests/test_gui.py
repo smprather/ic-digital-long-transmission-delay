@@ -1726,10 +1726,10 @@ def test_a_changed_sigma_reaches_the_solve_and_the_panel(qtbot, gui_tech):
     # The five numbers are shown, sigma included: the headline pair in the
     # summary bar, the rest in the panel.
     cells = visible_cells(w)
-    for label in ("Early delay", "Early sigma", "Late sigma"):
+    for label in ("Early variation delay", "Early sigma", "Late sigma"):
         assert label in cells, cells
     summary = w.summary_metrics_text()
-    for label in ("Late delay", "Window"):
+    for label in ("Late variation delay", "Window"):
         assert label in summary
     w.sigma_slider.setValue(1.0)
     qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)
@@ -1753,7 +1753,7 @@ def test_copy_text_includes_headline_variation_metrics(qtbot, gui_tech):
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     w.copy_text_button.click()
     copied = QGuiApplication.clipboard().text()
-    for label in ("Base delay:", "Late delay:", "Window:", "Early delay:"):
+    for label in ("Base delay:", "Late variation delay:", "Window:", "Early variation delay:"):
         assert label in copied
 
 

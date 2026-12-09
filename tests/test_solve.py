@@ -716,7 +716,7 @@ def test_invalid_sigma_raises_route_error(tmp_tech, route, bad):
 
 def test_auto_polarity_compares_late_delay(tmp_tech, inv_route):
     # Restorer has lower nominal delay (300 ps vs 320 ps), but higher late sigma
-    # (15 ps vs 2 ps), so at 3 sigma even N has the lower late delay (326 vs 345 ps).
+    # (15 ps vs 2 ps), so at 3 sigma even N has the lower late variation delay (326 vs 345 ps).
     def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         kind = end.kind if end is not None else "base"
         t = 15e-12 if (n >= 3 or kind == "restorer") else 50e-12

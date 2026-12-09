@@ -8,7 +8,7 @@ from longhaul import outputs
 
 SWEEP_NAMES = {
     "delay_rise_s", "delay_fall_s", "delay_worst_s", "delay_per_um_s",
-    "velocity_m_per_s", "worst_tran_s", "n_stages", "stage_length_um",
+    "worst_tran_s", "n_stages", "stage_length_um",
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
     "delay_early_s", "delay_base_s", "delay_late_s", "sigma_early_s", "sigma_late_s",
@@ -59,7 +59,6 @@ def test_derived_values(result):
     worst = max(result.probe.delay_rise_s, result.probe.delay_fall_s)
     assert v["delay_worst_s"] == exact(worst)
     assert v["delay_per_um_s"] == exact(worst / result.route.length_um)
-    assert v["velocity_m_per_s"] == exact(result.route.length_um * 1e-6 / worst)
     assert v["worst_tran_s"] == exact(1.5e-11)
     assert v["worst_tran_stage"] == 3 and v["worst_tran_edge"] == "rise"
     assert v["area_per_mm_um2"] == exact(
@@ -145,7 +144,6 @@ def test_format_si_none_is_a_dash():
 
 def test_format_output_display_and_template():
     assert outputs.format_output(outputs.by_name("delay_per_um_s"), 1.2e-12) == "1.20 ps/um"
-    assert outputs.format_output(outputs.by_name("velocity_m_per_s"), 1.5e8) == "150 mm/ns"
     assert outputs.format_output(outputs.by_name("ideal_ratio"), 1.337) == "1.34x ideal"
     assert outputs.format_output(outputs.by_name("polarity_fix"), "restorer") == "restorer"
     assert outputs.format_output(outputs.by_name("cells"), 12.0) == "12"
@@ -166,10 +164,9 @@ def test_a_squared_unit_takes_no_prefix():
     assert outputs.format_si(40.32, "um2") == "40.3 um2"
 
 
-def test_a_zero_delay_gives_no_velocity_rather_than_raising(result):
+def test_a_zero_delay_still_reports_per_length(result):
     probe = replace(result.probe, delay_rise_s=0.0, delay_fall_s=0.0)
     values = outputs.values(replace(result, probe=probe))
-    assert values["velocity_m_per_s"] is None
     assert values["delay_per_um_s"] == 0.0
 
 

@@ -99,7 +99,7 @@ _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
 # How long a close waits for cancelled workers to unwind before it gives up on them.
 SHUTDOWN_TIMEOUT_S = 30.0
 # The headline numbers the Solve pane leads with; every other registry entry is Details.
-SUMMARY_METRICS = (("Base delay", "delay_base_s"), ("Late delay", "delay_late_s"),
+SUMMARY_METRICS = (("Base delay", "delay_base_s"), ("Late variation delay", "delay_late_s"),
                    ("Window", "window_s"),
                    ("Delay / length", "delay_per_um_s"), ("Stages", "n_stages"),
                    ("Energy / cycle", "energy_cycle_j"), ("Area", "area_um2"))

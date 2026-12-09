@@ -184,7 +184,7 @@ def test_exports_record_sigma_and_label_late_delay_axis(pdk, tmp_path):
     write_pareto(tmp_path, views)
     assert next(csv.DictReader((tmp_path / "pareto.csv").open()))["sigma_multiplier"] == "2.5"
     ax = pareto_figure(views).axes[0]
-    assert "late delay" in ax.get_xlabel()
+    assert "late variation delay" in ax.get_xlabel()
 
     # Pre-variation rows (only delay_worst_s) still plot cleanly.
     old = CandidateRow(route=make_route(pdk), status="met", n_stages=3,

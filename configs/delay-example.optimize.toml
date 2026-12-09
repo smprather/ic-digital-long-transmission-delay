@@ -14,7 +14,7 @@ jobs = 12             # candidates in flight; default is half the machine's work
 
 [objective]
 # The score is sum(weight * metric / the locked base design's metric).
-# delay is the late (N-sigma) delay; window is late - early.
+# delay is the late variation delay; window is late - early.
 delay = 1.0
 window = 0.0
 energy = 0.0

@@ -539,7 +539,7 @@ class ScoredCandidate:
         return self.row.metric(name)
 
     def plottable(self) -> bool:
-        """Whether the candidate has the plotted late delay and energy."""
+        """Whether the candidate has the plotted late variation delay and energy."""
         return self.metric("delay") is not None and self.energy_cycle_j is not None
 
 

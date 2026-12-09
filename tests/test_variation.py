@@ -137,7 +137,7 @@ def summary(rise=(1e-9, (1e-12, 1e-12), (2e-12, 2e-12)),
 
 def test_the_summary_describes_the_late_critical_edge():
     s = summary()
-    # The fall edge's late delay (1.2 ns + 3*4 ps) is the larger one.
+    # The fall edge's late variation delay (1.2 ns + 3*4 ps) is the larger one.
     assert s.critical_edge == "fall"
     assert s.base_s == pytest.approx(1.2e-9)
     assert s.sigma_early_s == pytest.approx(3e-12)

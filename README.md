@@ -185,7 +185,6 @@ timing:
   Fall delay: 4.05 ns
   Delay: 4.86 ns
   Delay / length: 1.62 ps/um
-  Signal velocity: 0.617 mm/ns
   Worst transition: 441 ps
   Elmore estimate (unrepeated): 4.18 ns
   Worst transition stage: 7
@@ -272,11 +271,11 @@ stage is included, and the edge at each stage follows the cell's polarity
 
 The 1σ spread of the whole route, A to B, is the root sum of squares of the
 per-stage sigmas. The reported five numbers describe the **late-critical
-edge** (the one with the largest late delay):
+edge** (the one with the largest late variation delay):
 
 - base delay — that edge's nominal measured delay;
-- early delay — base − N·σ_early;
-- late delay — base + N·σ_late;
+- early variation delay — base − N·σ_early;
+- late variation delay — base + N·σ_late;
 - early sigma — the edge's RSS σ_early;
 - late sigma — the edge's RSS σ_late.
 
@@ -304,7 +303,7 @@ An inverting cell flips the edge once per stage, so an odd stage count arrives
 inverted at point B. When the smallest passing `N` is odd, `[polarity] policy`
 chooses a fix:
 
-- `auto` evaluates both fixes and keeps the lower late delay (at the active
+- `auto` evaluates both fixes and keeps the lower late variation delay (at the active
   N-sigma; equal to nominal delay when `N = 0` or the library has no LVF data);
 - `even` uses the smallest passing even count above the odd one;
 - `restorer` places a restorer cell at point B (it replaces the end load and
@@ -534,7 +533,7 @@ so it stays visible in both. It is derived from the accepted result only:
 
 The results area has two tabs:
 
-- **Results**: the summary groups base delay, late delay, the arrival window,
+- **Results**: the summary groups base delay, late variation delay, the arrival window,
   worst transition (with its limit, worst stage and edge), repeater count,
   energy per cycle and area. Every remaining
   registry value (timing, variation, repeaters, energy, wire, polarity) is under
@@ -689,7 +688,7 @@ name = "delay-example"
 budget_sims = 400     # newly simulated probes; cached ones are free
 
 [objective]
-delay = 1.0           # late delay, window, energy, area, or a weighted blend
+delay = 1.0           # late variation delay, window, energy, area, or a weighted blend
 window = 0.0
 
 [lock]
@@ -720,8 +719,8 @@ It prints each wave as it finishes and the winning design:
 ```
 wave 1 (reference): 1 candidates, 0 new probes, 15 cached
 wave 2 (seed): 24 candidates, 87 new probes, 425 cached, best 1174.1 ps N=3 TopMetal1 buf_16 w=1
-reference: N=15 Metal4 buf_4 w=1 s=1 late delay 8.56 ns window 0 ps energy 4.218 pJ area 217.7 um2
-best: N=3 TopMetal1 buf_16 w=1 s=1 | late delay 1.174 ns, window 0 ps, energy 2.237 pJ, area 136.1 um2, objective 0.1372
+reference: N=15 Metal4 buf_4 w=1 s=1 late variation delay 8.56 ns window 0 ps energy 4.218 pJ area 217.7 um2
+best: N=3 TopMetal1 buf_16 w=1 s=1 | late variation delay 1.174 ns, window 0 ps, energy 2.237 pJ, area 136.1 um2, objective 0.1372
 rows: 25, new probes: 87, cached: 440, waves: 2, stopped: budget
 pareto: 2 designs
 ```
@@ -836,7 +835,7 @@ The GUI's third tab does the same search:
 - The summary above the table carries units and the percentage change against
   the locked base design, and says how many candidates were rejected.
 - The sortable results table keeps Pareto rows in bold and shows base delay,
-  late delay, arrival window and both whole-route sigmas alongside stages,
+  late variation delay, arrival window and both whole-route sigmas alongside stages,
   energy and area. **Show** filters **Feasible**, **Rejected**, **Failed** or
   **All** rows, and a **Reason** column names the cap or failure for the rows
   that have one.
@@ -926,7 +925,7 @@ The names are:
 
 | Group | Names |
 |---|---|
-| timing | `delay_rise_s`, `delay_fall_s`, `delay_worst_s`, `delay_per_um_s`, `velocity_m_per_s`, `worst_tran_s`, `elmore_delay_s`, `worst_tran_stage`, `worst_tran_edge` |
+| timing | `delay_rise_s`, `delay_fall_s`, `delay_worst_s`, `delay_per_um_s`, `worst_tran_s`, `elmore_delay_s`, `worst_tran_stage`, `worst_tran_edge` |
 | variation | `delay_base_s`, `delay_early_s`, `delay_late_s`, `sigma_early_s`, `sigma_late_s`, `window_s`, `critical_edge` |
 | repeaters | `n_stages`, `repeaters`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2` |
 | energy | `energy_rise_j`, `energy_fall_j`, `energy_cycle_j`, `power_per_ghz_w`, `energy_per_mm_j`, `ideal_ratio`, `leakage_w` |

@@ -264,7 +264,7 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
                   ledger: ProbeLedger | None, batch: int, note,
                   inflight: dict[int, Future], max_tran_ns: float | None = None,
                   sigma_multiplier: float = 0.0):
-    """Choose between the restorer and the next even N by late delay. Returns the
+    """Choose between the restorer and the next even N by late variation delay. Returns the
     fix, the probe to report, both candidate delays, any warnings, the extra probes
     and why the phase stopped early ("cancelled" or "budget") when it did."""
     cfg = tech.cfg

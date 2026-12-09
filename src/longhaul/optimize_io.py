@@ -211,7 +211,7 @@ def pareto_figure(views: Sequence[ScoredCandidate]):
     else:
         ax.text(0.5, 0.5, "no feasible pair of delay and energy",
                 ha="center", va="center", transform=ax.transAxes)
-    ax.set_xlabel(f"late delay ({display('delay', None)[1]})")
+    ax.set_xlabel(f"late variation delay ({display('delay', None)[1]})")
     ax.set_ylabel(f"energy per cycle ({display('energy', None)[1]})")
     ax.set_title("Optimizer candidates")
     ax.grid(alpha=0.25)
@@ -247,7 +247,7 @@ def write_html(path: Path, views: Sequence[ScoredCandidate],
             marker={"size": 9 if name == "Pareto" else 6, "color": colour},
             text=[_hover_text(v) for v in subset],
             hoverinfo="text+x+y"))
-    fig.update_layout(title=title, xaxis_title=f"late delay ({display('delay', None)[1]})",
+    fig.update_layout(title=title, xaxis_title=f"late variation delay ({display('delay', None)[1]})",
                       yaxis_title=f"energy per cycle ({display('energy', None)[1]})",
                       template="plotly_white")
     fig.write_html(path, include_plotlyjs="cdn")

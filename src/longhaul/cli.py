@@ -353,7 +353,7 @@ STOP_REASONS = {
 def _summary_row(row) -> str:
     return (f"N={row.n_stages} {row.route.layer} {row.route.family}_{row.route.drive} "
             f"w={row.route.width_factor:g} s={row.route.spacing_factor:g} "
-            f"late delay {_metric(row.delay_late_s, 'delay')} "
+            f"late variation delay {_metric(row.delay_late_s, 'delay')} "
             f"window {_metric(row.window_s, 'window')} "
             f"energy {_metric(row.energy_cycle_j, 'energy')} "
             f"area {_metric(row.area_um2, 'area')}")
@@ -436,7 +436,7 @@ def _optimize(args) -> int:
         say(f"best: N={best.n_stages} {best.route.layer} {best.route.family}_"
             f"{best.route.drive} w={best.route.width_factor:g} "
             f"s={best.route.spacing_factor:g} | "
-            f"late delay {_metric(best.delay_late_s, 'delay')}, "
+            f"late variation delay {_metric(best.delay_late_s, 'delay')}, "
             f"window {_metric(best.window_s, 'window')}, "
             f"energy {_metric(best.energy_cycle_j, 'energy')}, "
             f"area {_metric(best.area_um2, 'area')}, "

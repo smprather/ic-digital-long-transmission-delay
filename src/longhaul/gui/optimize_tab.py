@@ -99,7 +99,7 @@ LEGEND_DOT_PT = 5.0  # the legend's dots, one size whatever the dots' areas are
 ZOOM_STEP = 1.25  # one wheel notch widens or narrows the view by this factor
 FIT_HEADROOM = 0.05  # fit leaves this much of the span above and right of the data
 
-MEASUREMENT_COLUMNS = ("Stages", "Base delay (ps)", "Late delay (ps)",
+MEASUREMENT_COLUMNS = ("Stages", "Base delay (ps)", "Late variation delay (ps)",
                        "Window (ps)", "Sigma early (ps)", "Sigma late (ps)",
                        "Delay / length (ps/um)", "Energy (pJ)", "Area (um2)", "Objective")
 KNOB_LABELS = {"vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Layer",
@@ -163,7 +163,7 @@ def _column_specs(problem: Problem | None) -> list[_Column]:
                 lambda v: v.delay_base_s,
                 lambda v: None if v.delay_base_s is None else v.delay_base_s * 1e12,
                 heat=True),
-        _Column("Late delay (ps)",
+        _Column("Late variation delay (ps)",
                 lambda v: display_text("delay", v.delay_late_s, ".1f"),
                 lambda v: v.delay_late_s,
                 lambda v: None if v.delay_late_s is None else v.delay_late_s * 1e12,
@@ -1182,7 +1182,7 @@ class OptimizeTab(QWidget):
 
         text = (f"best: {best.route.layer} {best.route.family}_{best.route.drive} "
                 f"w={best.route.width_factor:g} s={best.route.spacing_factor:g} "
-                f"Stages {best.n_stages} · Late delay {_shown(best.delay_late_s, 'delay')} · "
+                f"Stages {best.n_stages} · Late variation delay {_shown(best.delay_late_s, 'delay')} · "
                 f"Window {_shown(best.window_s, 'window')} · "
                 f"Energy {_shown(best.energy_cycle_j, 'energy')} · "
                 f"Area {_shown(best.area_um2, 'area')} · "
@@ -1253,7 +1253,7 @@ class OptimizeTab(QWidget):
                 weights = self._problem.weights if self._problem is not None else {"delay": 1.0}
                 active = {metric for metric, weight in weights.items() if weight > 0}
                 section = headers.index(
-                    "Late delay (ps)" if active == {"delay"} else "Objective")
+                    "Late variation delay (ps)" if active == {"delay"} else "Objective")
                 order = Qt.SortOrder.AscendingOrder
             self.results.horizontalHeader().setSortIndicator(section, order)
             self.results.setSortingEnabled(True)
@@ -1299,7 +1299,7 @@ class OptimizeTab(QWidget):
         numeric = [c for c in specs if c.plot is not None]
         everything = specs
         for combo, columns, default in (
-                (self.x_combo, numeric, "Late delay (ps)"),
+                (self.x_combo, numeric, "Late variation delay (ps)"),
                 (self.y_combo, numeric, "Energy (pJ)"),
                 (self.color_combo, everything, "Stages")):
             current = combo.currentData()
@@ -1337,7 +1337,7 @@ class OptimizeTab(QWidget):
             return specs.get(combo.currentData()) or next(
                 (c for c in fallback if c.header == default), fallback[-1])
 
-        return (pick(self.x_combo, "Late delay (ps)"), pick(self.y_combo, "Energy (pJ)"),
+        return (pick(self.x_combo, "Late variation delay (ps)"), pick(self.y_combo, "Energy (pJ)"),
                 pick(self.color_combo, "Stages"))
 
     def _on_selection_changed(self) -> None:
@@ -1732,7 +1732,7 @@ def _hover_text(view: ScoredCandidate, problem, is_best: bool) -> str:
     base = view.delay_worst_s if view.delay_base_s is None else view.delay_base_s
     lines = [
         f"{r.layer} \u00b7 {r.family}_{r.drive}" + ("   \u2605 best" if is_best else ""),
-        f"Late delay {_shown(view.delay_late_s, 'delay')}",
+        f"Late variation delay {_shown(view.delay_late_s, 'delay')}",
         f"Base delay {_shown(base, 'delay')}",
         f"Window {_shown(view.window_s, 'window')}",
         f"Sigma early {_shown(view.sigma_early_s, 'delay')}",
