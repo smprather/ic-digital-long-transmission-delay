@@ -1232,3 +1232,13 @@ def test_the_metrics_list_tracks_real_hover(win):
     outputs = win.sweep_tab.outputs_list
     assert outputs.viewport().testAttribute(Qt.WidgetAttribute.WA_Hover)
     assert outputs.viewport().hasMouseTracking()
+
+
+def test_a_categorical_axis_hides_the_range_list_mode(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    choose(tab.x_combo, "drive")
+    assert tab._x.mode.isHidden()
+    assert not tab._x.choices.isHidden()
+    choose(tab.x_combo, "length_um")
+    assert not tab._x.mode.isHidden()
