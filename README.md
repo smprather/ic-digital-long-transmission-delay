@@ -532,8 +532,10 @@ so it stays visible in both. It is derived from the accepted result only:
   an awaiting-result state. A polarity repair is never inferred from the config.
 
 The Sweep tab shows the plan's total point count as the draft changes; it does
-not expose a planning budget, so nothing is thinned silently. A sweep file can
-still set `max_points` for the CLI or a replay.
+not expose a planning budget, so nothing is thinned silently. A large plan is
+not blocked or confirmed: **Run** starts it, **Cancel** stops it, and solved
+points are cached for the rerun. A sweep file can still set `max_points` for
+the CLI or a replay.
 
 The results area has two tabs:
 

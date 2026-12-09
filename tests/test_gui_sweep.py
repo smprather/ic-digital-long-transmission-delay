@@ -1253,3 +1253,18 @@ def test_the_sweep_tab_shows_a_live_point_count_without_a_budget(win, qtbot):
     configure(tab)
     qtbot.waitUntil(lambda: "6 points" in tab.point_count_label.text(), timeout=3000)
     assert "6 routes" in tab.point_count_label.text()
+
+
+def test_a_ten_thousand_point_request_is_planned_in_full(win, qtbot):
+    # No confirmation, warning or thinning: the tab shows what will run and lets
+    # the user cancel it. The cache makes a rerun after cancelling cheap.
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    choose(tab.x_combo, "length_um")
+    tab.x_from.setText("100")
+    tab.x_to.setText("1000000")
+    tab._x.by_count.setChecked(True)
+    tab._x.count.setValue(10_000)
+    qtbot.waitUntil(
+        lambda: "10,000 points" in tab.point_count_label.text(), timeout=30000)
+    assert "10,000 routes" in tab.point_count_label.text()
