@@ -66,17 +66,19 @@ designs in batches to find the best layer, width and driver for a route.
 - A Linux with glibc 2.28 or newer (Red Hat Enterprise Linux 8.10+, Rocky/Alma
   8.10+). PyQt6 is capped below 6.10 because Qt 6.10 needs glibc 2.34; every
   other dependency already runs on 2.28.
-- A sibling checkout of
-  [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools) at
-  commit `400af718be47c25345f62543c27688d63569838d`. It is not published on
-  PyPI, so both the editable development install and the clean wheel install
-  take it from that pinned source.
+- Nothing extra for
+  [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools):
+  it is not published on PyPI, so `pyproject.toml` pins it by exact git
+  commit (`f711ecb5a7351bc66b0dfc5c8aa7ace612df197c`) and both the
+  development install and the wheel install fetch and build it from GitHub.
+  That first build needs network access and Rust/cargo on `PATH`.
 - ngspice 46 and Magic 8.3
 - The IHP Open PDK at `~/pdk` (not needed for the packaged demo, which vendors
   the subset it reads)
 - The OSDI files in `~/SG13CMOS5L-custom-cells/tech/osdi` (the demo vendors its
   own)
-- Rust and cargo only to rebuild the RC reducer (a prebuilt binary ships)
+- Rust and cargo, to build `open-eda-file-tools` from its pinned git source
+  and to rebuild the RC reducer (a prebuilt reducer binary ships)
 
 **GUI on RHEL 8.10.** Qt's X11 plugin needs `libxcb-cursor.so.0`, which ships in
 the `xcb-util-cursor` package:
@@ -103,7 +105,7 @@ uv run --python 3.15 pytest
 
 ```sh
 uv sync
-uv sync --reinstall-package open-eda-file-tools   # after pulling the sibling repo
+uv sync --reinstall-package open-eda-file-tools   # after bumping the pinned commit in pyproject.toml
 ```
 
 `uv sync` installs the dev group, so the GUI and plotting stack are present and
@@ -125,10 +127,10 @@ cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 ```
 
 The wheel is tagged `py3-none-linux_x86_64` for the bundled reducer and demo
-OSDI modules. To run from source on a different architecture, install the
-pinned `open-eda-file-tools` checkout into your Python environment, build the
-reducer locally, and set `$LONGHAUL_REDUCER` to its path. With a config that names
-native OSDI modules for your host, run
+OSDI modules. To run from source on a different architecture, `uv sync`
+resolves the pinned `open-eda-file-tools` commit on its own; build the
+reducer locally, set `$LONGHAUL_REDUCER` to its path, and use a config that
+names native OSDI modules for your host. Then run
 `PYTHONPATH=src python -m longhaul.cli solve --config X` from the source tree.
 
 The command-line core, `check` and `solve` never import Qt, matplotlib, plotly
@@ -148,17 +150,18 @@ reducer source, use the checkout or the sdist (`uv build --sdist`).
 
 ### Clean install smoke check
 
-`scripts/smoke_install.sh` builds a wheel and sdist, builds
-`open-eda-file-tools` from the pinned sibling commit, installs both into a
-fresh virtual environment, then runs the bare CLI `check`, `solve`, and
+`scripts/smoke_install.sh` builds a wheel and sdist, installs the wheel
+into a fresh virtual environment (resolving the pinned
+`open-eda-file-tools` git dependency), then runs the bare CLI `check`,
+`solve`, and
 `optimize --json` from outside the checkout before installing the `gui` and
 `plots` extras. It also verifies that a plain CLI import loads no Qt or plotting
 module, that the sdist carries the sample config, and that the reducer is
 runnable. It probes the committed reducer with `-h`; if that fails it rebuilds
 the vendored reducer and validates the fallback the same way, then exports the
 absolute path as `LONGHAUL_REDUCER` before any config is loaded. Override
-`OPEN_EDA_DIR`, `OPEN_EDA_COMMIT`, `PYTHON` or `SMOKE_DIR` if the sibling or
-scratch location differs. The script also runs the installed `demo --gui`
+`PYTHON` or `SMOKE_DIR` if the interpreter or scratch location differs. The
+script also runs the installed `demo --gui`
 entry point and checks its dark palette and completed solve under offscreen Qt
 and, when available, X11. The artifacts are kept for inspection.
 
@@ -894,6 +897,15 @@ cancels only jobs this study submitted, including on timeout and cancellation.
 Scheduler timings (queue wait, worker runtime, transfer) are recorded as
 provenance in `probes.jsonl`, never in the numerical cache key, so local and
 farm runs reuse the same cached probes.
+
+In a Sweep, every planned point is eligible from the start: point solves run
+concurrently through the one study executor, and each point is reported as it
+finishes. `max_jobs` caps pending plus running probe jobs across the whole
+sweep, so freed slots refill from the next point's probes instead of waiting
+for the current point to end. Cached probes submit nothing, and cancelling
+stops new submissions, kills only this study's queued and running jobs, and
+keeps the points that already finished. Sweeps without LSF, and standalone
+Solve, keep their one-at-a-time local behavior.
 
 The farm needs `bsub`, `bjobs` and `bkill` on the submit host and the same
 Python environment, simulator and shared `work_dir` on the execution hosts.

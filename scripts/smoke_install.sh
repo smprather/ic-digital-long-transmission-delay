@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# Build both pinned projects, install them into a fresh venv, and prove that the
-# installed commands can solve and search from outside the checkout.
+# Build longhaul, install it (with its git-pinned open-eda-file-tools
+# dependency) into a fresh venv, and prove that the installed commands can
+# solve and search from outside the checkout.
 #
 #   scripts/smoke_install.sh
 #
-# Override OPEN_EDA_DIR, OPEN_EDA_COMMIT, PYTHON or SMOKE_DIR when the pinned
-# sibling lives elsewhere. PYTHON picks the interpreter to install into; 3.14
-# is the floor and 3.15 is supported too. The scratch directory is kept for
-# inspection.
+# Override PYTHON or SMOKE_DIR when needed. PYTHON picks the interpreter to
+# install into; 3.14 is the floor and 3.15 is supported too. The scratch
+# directory is kept for inspection. Building the pinned dependency from its
+# git source needs network access plus cargo on PATH.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-OPEN_EDA_DIR=${OPEN_EDA_DIR:-"$ROOT/../open-eda-file-tools"}
-OPEN_EDA_COMMIT=${OPEN_EDA_COMMIT:-400af718be47c25345f62543c27688d63569838d}
 PYTHON=${PYTHON:-3.14}
 SCRATCH=${SMOKE_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/longhaul-smoke.XXXXXX")}
 RECIPE="$ROOT/vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
@@ -40,36 +39,29 @@ select_reducer() {
 }
 
 # A focused reducer-selection check for tests and disposable copies; it needs
-# neither uv nor the pinned sibling checkout.
+# neither uv nor network access.
 if [ "${LONGHAUL_SMOKE_REDUCER_CHECK:-0}" = 1 ]; then
     select_reducer
     echo "LONGHAUL_REDUCER=$LONGHAUL_REDUCER"
     exit 0
 fi
 
-for tool in uv git tar; do
-    command -v "$tool" >/dev/null || fail "$tool is required"
+for tool in uv git tar cargo; do
+    command -v "$tool" >/dev/null || fail "$tool is required (cargo builds the pinned open-eda-file-tools dependency)"
 done
-[ -d "$OPEN_EDA_DIR" ] || fail "missing open-eda-file-tools at $OPEN_EDA_DIR"
-actual=$(git -C "$OPEN_EDA_DIR" rev-parse HEAD)
-[ "$actual" = "$OPEN_EDA_COMMIT" ] || fail "open-eda-file-tools is at $actual; pin is $OPEN_EDA_COMMIT"
 
 mkdir -p "$SCRATCH/dist"
 echo "smoke: building longhaul in $SCRATCH"
 uv build --wheel --sdist --out-dir "$SCRATCH/dist" "$ROOT" >/dev/null
-echo "smoke: building open-eda-file-tools at $OPEN_EDA_COMMIT"
-uv build --wheel --out-dir "$SCRATCH/dist" "$OPEN_EDA_DIR" >/dev/null
 
-eda_wheel=$(find "$SCRATCH/dist" -maxdepth 1 -name 'open_eda_file_tools-*.whl' -print -quit)
 longhaul_wheel=$(find "$SCRATCH/dist" -maxdepth 1 -name 'longhaul-*.whl' -print -quit)
 sdist=$(find "$SCRATCH/dist" -maxdepth 1 -name 'longhaul-*.tar.gz' -print -quit)
-[ -n "$eda_wheel" ] || fail "open-eda-file-tools wheel was not built"
 [ -n "$longhaul_wheel" ] || fail "longhaul wheel was not built"
 [ -n "$sdist" ] || fail "longhaul sdist was not built"
 
-echo "smoke: installing into $SCRATCH/venv"
+echo "smoke: installing into $SCRATCH/venv (resolves the pinned git dependency)"
 uv venv --python "$PYTHON" "$SCRATCH/venv" >/dev/null
-uv pip install --python "$SCRATCH/venv/bin/python" "$eda_wheel" "$longhaul_wheel" >/dev/null
+uv pip install --python "$SCRATCH/venv/bin/python" "$longhaul_wheel" >/dev/null
 
 cd "$SCRATCH"
 ./venv/bin/longhaul --help >/dev/null

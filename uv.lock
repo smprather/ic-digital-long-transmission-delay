@@ -368,6 +368,7 @@ plots = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "lsf-emulator" },
     { name = "matplotlib" },
     { name = "mplcursors" },
     { name = "plotly" },
@@ -383,7 +384,7 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.10" },
     { name = "mplcursors", marker = "extra == 'all'", specifier = ">=0.7.1" },
     { name = "mplcursors", marker = "extra == 'gui'", specifier = ">=0.7.1" },
-    { name = "open-eda-file-tools", editable = "../open-eda-file-tools" },
+    { name = "open-eda-file-tools", git = "https://github.com/smprather/open-eda-file-tools?rev=f711ecb5a7351bc66b0dfc5c8aa7ace612df197c" },
     { name = "plotly", marker = "extra == 'all'", specifier = ">=7.2.0" },
     { name = "plotly", marker = "extra == 'plots'", specifier = ">=7.2.0" },
     { name = "pyqt6", marker = "extra == 'all'", specifier = ">=6.9,<6.10" },
@@ -393,12 +394,22 @@ provides-extras = ["gui", "plots", "all"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "lsf-emulator", specifier = "==0.2.0" },
     { name = "matplotlib", specifier = ">=3.10" },
     { name = "mplcursors", specifier = ">=0.7.1" },
     { name = "plotly", specifier = ">=7.2.0" },
     { name = "pyqt6", specifier = ">=6.9,<6.10" },
     { name = "pytest" },
     { name = "pytest-qt" },
+]
+
+[[package]]
+name = "lsf-emulator"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/e3/58eb9bbdfdcf091e1d6e357477d773dd9e30e2da034c8731160917e66cb8/lsf_emulator-0.2.0.tar.gz", hash = "sha256:1cf699c7d3a5157798999973f23a1712832457294f5e54f91518a6d5d8ad4834", size = 114047, upload-time = "2026-12-09T19:57:35.633Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9d/51/b8775ea3347e0bac9583cb806f242de979e459adce6008ed89c8965defb4/lsf_emulator-0.2.0-py3-none-any.whl", hash = "sha256:31a1d74757009470e7ec1f100b4f624715c006f90243dc81b3839ccd2687b158", size = 74198, upload-time = "2026-12-09T19:57:34.53Z" },
 ]
 
 [[package]]
@@ -544,34 +555,13 @@ wheels = [
 [[package]]
 name = "open-eda-file-tools"
 version = "2026.11.20"
-source = { editable = "../open-eda-file-tools" }
+source = { git = "https://github.com/smprather/open-eda-file-tools?rev=f711ecb5a7351bc66b0dfc5c8aa7ace612df197c#f711ecb5a7351bc66b0dfc5c8aa7ace612df197c" }
 dependencies = [
     { name = "click" },
     { name = "fastapi" },
     { name = "polars" },
     { name = "rich-click" },
     { name = "uvicorn", extra = ["standard"] },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "click", specifier = ">=8.4.1" },
-    { name = "fastapi", specifier = ">=0.136.3" },
-    { name = "polars", specifier = ">=2.1.0" },
-    { name = "rich-click", specifier = ">=1.9.8" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.48.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "liberty-parser", specifier = ">=0.0.29" },
-    { name = "maturin", specifier = ">=1.8,<2" },
-    { name = "py7zr", specifier = ">=1.1.0" },
-    { name = "pymupdf4llm", specifier = ">=1.27.2.3" },
-    { name = "pypdf", specifier = ">=6.12.2" },
-    { name = "pytest", specifier = ">=9.0.1" },
-    { name = "ruff", specifier = ">=0.15.12" },
-    { name = "ty", specifier = ">=0.0.35" },
 ]
 
 [[package]]

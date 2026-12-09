@@ -56,6 +56,23 @@ def test_the_source_archive_carries_the_configs_and_reducer():
     assert "vendor/spice-subckt-rc-reduce/target" in excluded
 
 
+def test_open_eda_dependency_is_pinned_to_an_exact_git_commit():
+    """A bare name resolves nowhere (unpublished) and a path source needs a sibling."""
+    import re
+
+    parsed = tomllib.loads(PYPROJECT.read_text())
+    dep = next(d for d in parsed["project"]["dependencies"]
+               if d.startswith("open-eda-file-tools"))
+    match = re.fullmatch(
+        r"open-eda-file-tools @ "
+        r"git\+https://github\.com/smprather/open-eda-file-tools@([0-9a-f]{40})",
+        dep)
+    assert match, f"dependency must pin an exact git commit, got {dep!r}"
+    sources = parsed["tool"].get("uv", {}).get("sources", {})
+    assert "path" not in sources.get("open-eda-file-tools", {}), (
+        "the sibling-checkout path source must go; the commit is the pin")
+
+
 def _glibc_versions(binary: Path) -> set[tuple[int, int]]:
     import re
     import shutil

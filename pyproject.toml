@@ -8,7 +8,8 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-    "open-eda-file-tools",
+    # Unpublished; the exact commit is the pin (see vendor-style note in README).
+    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@f711ecb5a7351bc66b0dfc5c8aa7ace612df197c",
 ]
 
 [project.optional-dependencies]
@@ -41,11 +42,18 @@ dev = [
     "matplotlib>=3.10",
     "plotly>=7.2.0",
     "mplcursors>=0.7.1",
+    # Real-daemon LSF client tests (slow); the fake scheduler covers the rest.
+    "lsf-emulator==0.2.0",
 ]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+# The open-eda-file-tools dependency is a direct git reference; allow it into
+# the wheel and sdist metadata so pip installs resolve the same commit.
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/longhaul"]
@@ -77,9 +85,9 @@ exclude = [
     "**/__pycache__",
 ]
 
-[tool.uv.sources]
-open-eda-file-tools = { path = "../open-eda-file-tools", editable = true }
-
 [tool.pytest.ini_options]
 markers = ["slow: needs ngspice or Magic"]
 testpaths = ["tests"]
+# tests/test_variation_lib.py imports scripts.make_variation_lib, so the repo
+# root must be importable without relying on shell PYTHONPATH.
+pythonpath = ["."]
