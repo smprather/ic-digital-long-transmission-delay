@@ -74,6 +74,7 @@ class JobSpec:
     wall_minutes: int
     log_path: Path
     cwd: Path
+    memory_unit: str = "MB"  # the site's LSF_UNIT_FOR_LIMITS
     env_names: tuple[str, ...] = ()  # forwarded names; never their values
 
 
@@ -90,7 +91,7 @@ class Scheduler(Protocol):
 
 
 _SUBMITTED = re.compile(r"Job <(\d+)> is submitted")
-_NOT_FOUND = re.compile(r"Job <\d+> is not found")
+_NOT_FOUND = re.compile(r"Job <\d+> is not found|No (?:matching )?job found", re.I)
 
 
 def parse_submitted(text: str) -> str | None:
@@ -99,13 +100,20 @@ def parse_submitted(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def parse_status(text: str) -> tuple[str, str] | None:
-    """(status, job name) from one `bjobs -o "jobid name stat"` line, or None."""
+def parse_status(text: str, job_id: str | None = None) -> tuple[str, str] | None:
+    """(status, "") from a plain bjobs table row, or None.
+
+    The plain table is what every LSF version prints; `-o` formats are not
+    portable to the local emulator. The job name is not needed here: the executor
+    already owns the name it submitted.
+    """
     for line in text.splitlines():
         parts = line.split()
         if len(parts) < 3 or not parts[0].isdigit():
             continue
-        return _STATUS.get(parts[2].upper(), UNKNOWN), parts[1]
+        if job_id is not None and parts[0] != job_id:
+            continue
+        return _STATUS.get(parts[2].upper(), UNKNOWN), ""
     return None
 
 
@@ -129,14 +137,13 @@ class LsfScheduler:
         return job_id
 
     def status(self, job_id: str) -> tuple[str, str]:
-        out = self._call(["bjobs", "-noheader", "-o", "jobid name stat", job_id],
-                         "status")
+        out = self._call(["bjobs", "-a", job_id], "status")
         text = out.stdout + out.stderr
         if _NOT_FOUND.search(text):
             return GONE, ""
         if out.code != 0:
             raise SimulationFailed(f"bjobs {job_id} failed: {text.strip() or out.code}")
-        parsed = parse_status(out.stdout)
+        parsed = parse_status(out.stdout, job_id)
         if parsed is None:
             raise SimulationFailed(f"bjobs {job_id} gave no job line: {text.strip()}")
         return parsed
@@ -148,35 +155,39 @@ class LsfScheduler:
             raise SimulationFailed(f"bkill {job_id} failed: {text.strip() or out.code}")
 
     def find(self, name: str) -> str | None:
-        out = self._call(["bjobs", "-J", name, "-noheader", "-o", "jobid"], "lookup")
+        out = self._call(["bjobs", "-a", "-J", name], "lookup")
         text = out.stdout + out.stderr
         if _NOT_FOUND.search(text):
             return None
         if out.code != 0:
             raise SimulationFailed(f"bjobs -J {name} failed: {text.strip() or out.code}")
-        for token in out.stdout.split():
-            if token.isdigit():
-                return token
+        for line in out.stdout.splitlines():
+            first = line.split()[0] if line.split() else ""
+            if first.isdigit():
+                return first
         return None
 
 
 def submit_argv(spec: JobSpec) -> list[str]:
     """The exact bsub command line for one job.
 
-    Memory values carry an explicit `M` suffix: LSF's bare number follows the
-    site's `LSF_UNIT_FOR_LIMITS`, so a KB site would otherwise turn a megabyte
-    reservation into a fraction of a megabyte.
+    Memory values are bare numbers in the site's ``LSF_UNIT_FOR_LIMITS`` unit
+    (``[execution.lsf] memory_unit``), not megabytes with a suffix: LSF reads
+    the configured unit, and ``rusage[mem=512M]`` is rejected by some sites.
     """
+    def value(mb: int) -> int:
+        return mb * 1024 if spec.memory_unit == "KB" else mb
+
     resource = []
     if spec.slots > 1:
         resource.append("span[hosts=1]")
-    resource.append(f"rusage[mem={spec.memory_mb}M]")
+    resource.append(f"rusage[mem={value(spec.memory_mb)}]")
     argv = ["bsub", "-q", spec.queue]
     if spec.project:
         argv += ["-P", spec.project]
     argv += ["-J", spec.name, "-n", str(spec.slots), "-R", " ".join(resource)]
     if spec.memory_limit_mb is not None:
-        argv += ["-M", f"{spec.memory_limit_mb}M"]
+        argv += ["-M", str(value(spec.memory_limit_mb))]
     argv += ["-W", str(spec.wall_minutes),
              "-o", str(spec.log_path), "-e", str(spec.log_path),
              *spec.command]
@@ -355,34 +366,36 @@ class LsfExecutor(ProbeExecutor):
             memory_limit_mb=self.settings.memory_limit_mb,
             wall_minutes=wall_minutes(job.timeout_s or self.settings.timeout_s),
             log_path=directory / "scheduler.log", cwd=directory,
-            env_names=self.settings.env)
+            memory_unit=self.settings.memory_unit, env_names=self.settings.env)
         timeout_s = job.timeout_s or self.settings.timeout_s
         submitted = self.clock()
         job_id = self._submit(spec, name)
         self._say(progress, f"LSF job {job_id}: submitted as {name}")
-        seen_name = name
+        reported_name = name
         run_start = done_at = None
         deadline = submitted + timeout_s
         last_status = None
         purged = False
         while True:
             if cancel is not None and cancel.cancelled:
-                self._kill_owned(job_id, seen_name)
+                self._kill_owned(job_id, name)
                 raise Cancelled("cancelled")
             try:
-                status, seen_name = self.scheduler.status(job_id)
+                status, reported = self.scheduler.status(job_id)
             except SimulationFailed as error:
                 if self.clock() >= deadline:
-                    self._kill_owned(job_id, seen_name)
+                    self._kill_owned(job_id, name)
                     raise SimulationFailed(
                         f"LSF job {job_id}: status could not be read before the "
                         f"deadline: {error}") from None
                 self.sleep(self.settings.poll_interval_s)
                 continue
-            if seen_name and not seen_name.startswith(self._prefix):
+            if reported:
+                reported_name = reported
+            if reported_name and not reported_name.startswith(self._prefix):
                 raise SimulationFailed(
                     f"LSF job {job_id} does not belong to this study "
-                    f"(the scheduler reports {seen_name!r}); not touching it")
+                    f"(the scheduler reports {reported_name!r}); not touching it")
             if status == RUNNING and run_start is None:
                 run_start = self.clock()
                 self._say(progress, f"LSF job {job_id}: running")
@@ -398,12 +411,12 @@ class LsfExecutor(ProbeExecutor):
                     self._say(progress, f"LSF job {job_id}: finished (already purged)")
                 break
             if status == FAILED:
-                self._kill_owned(job_id, seen_name)
+                self._kill_owned(job_id, name)
                 raise SimulationFailed(
                     f"LSF job {job_id} ended with status {status}; "
                     f"see {directory / 'scheduler.log'}")
             if self.clock() >= deadline:
-                self._kill_owned(job_id, seen_name)
+                self._kill_owned(job_id, name)
                 raise SimulationFailed(
                     f"LSF job {job_id} timed out after {timeout_s:g} s "
                     f"(queue wait included); see {directory / 'scheduler.log'}")

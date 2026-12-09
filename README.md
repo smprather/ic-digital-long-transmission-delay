@@ -874,6 +874,7 @@ project = "example-project"       # optional
 work_dir = "./shared-study-work"  # must be shared by submit and execution hosts
 max_jobs = 50                    # pending plus running probe jobs for one study
 memory_mb = 1024                 # rusage[mem=...] reservation
+memory_unit = "MB"               # the site's LSF_UNIT_FOR_LIMITS: "MB" or "KB"
 timeout_s = 900                  # per job, queue wait included
 # slots = 2                      # edge processes on one host (default 2)
 # memory_limit_mb = 2048         # an enforced -M limit, separate from the reservation

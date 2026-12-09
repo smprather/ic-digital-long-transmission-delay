@@ -373,14 +373,17 @@ def test_lsf_execution_settings_parse(tmp_path):
     assert (lsf.max_jobs, lsf.memory_mb, lsf.timeout_s) == (50, 1024, 900.0)
     # The tuning knobs keep their documented defaults.
     assert (lsf.slots, lsf.memory_limit_mb) == (2, None)
+    assert lsf.memory_unit == "MB"
     assert (lsf.poll_interval_s, lsf.grace_s, lsf.env) == (5.0, 60.0, ())
 
 
 def test_lsf_optional_settings_parse(tmp_path):
     lsf = load_config(_config_with_lsf(tmp_path, _lsf_body(
         slots=4, memory_limit_mb=2048, poll_interval_s=2.5, grace_s=0,
+        memory_unit='"kb"',
         env='["SPICE_LIB_DIR", "LD_LIBRARY_PATH"]'))).execution_lsf
     assert (lsf.slots, lsf.memory_limit_mb) == (4, 2048)
+    assert lsf.memory_unit == "KB"
     assert (lsf.poll_interval_s, lsf.grace_s) == (2.5, 0.0)
     assert lsf.env == ("SPICE_LIB_DIR", "LD_LIBRARY_PATH")
 
@@ -407,6 +410,7 @@ def test_lsf_project_is_optional(tmp_path):
     ({"memory_limit_mb": "0"}, r"execution\.lsf\.memory_limit_mb"),
     ({"poll_interval_s": "0"}, r"execution\.lsf\.poll_interval_s"),
     ({"grace_s": "-1"}, r"execution\.lsf\.grace_s"),
+    ({"memory_unit": '"GB"'}, r"execution\.lsf\.memory_unit"),
     ({"env": '["not-a-name"]'}, r"execution\.lsf\.env"),
     ({"env": "[7]"}, r"execution\.lsf\.env"),
 ])

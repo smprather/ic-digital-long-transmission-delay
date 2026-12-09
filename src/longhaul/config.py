@@ -49,6 +49,7 @@ class LsfSettings:
     max_jobs: int  # pending plus running probe jobs for one study
     memory_mb: int
     timeout_s: float  # per job, queue wait included
+    memory_unit: str = "MB"  # the site's LSF_UNIT_FOR_LIMITS
     slots: int = 2  # edge processes, one host
     memory_limit_mb: int | None = None  # an enforced limit; the reservation is separate
     poll_interval_s: float = 5.0
@@ -434,6 +435,13 @@ def _positive_float(table: dict, key: str, prefix: str, default=_MISSING,
     return value
 
 
+def _unit(table: dict, key: str, prefix: str) -> str:
+    value = _typed(table.get(key, "MB"), "str", f"{prefix}.{key}").upper()
+    if value not in ("KB", "MB"):
+        raise ConfigError(f"config key {prefix}.{key} must be KB or MB, got {value!r}")
+    return value
+
+
 def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
     """The optional [execution.lsf] table, or None when it is absent.
 
@@ -468,6 +476,7 @@ def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
         max_jobs=_count(table, "max_jobs", prefix, 1),
         memory_mb=_count(table, "memory_mb", prefix, 1),
         timeout_s=_positive_float(table, "timeout_s", prefix),
+        memory_unit=_unit(table, "memory_unit", prefix),
         slots=_count(table, "slots", prefix, 1) if "slots" in table else 2,
         memory_limit_mb=(_count(table, "memory_limit_mb", prefix, 1)
                          if "memory_limit_mb" in table else None),
