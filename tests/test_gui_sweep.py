@@ -1234,11 +1234,13 @@ def test_the_metrics_list_tracks_real_hover(win):
     assert outputs.viewport().hasMouseTracking()
 
 
-def test_a_categorical_axis_hides_the_range_list_mode(win):
+def test_a_categorical_axis_pins_the_mode_to_a_disabled_list(win):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
     choose(tab.x_combo, "drive")
-    assert tab._x.mode.isHidden()
+    assert not tab._x.mode.isHidden()  # no layout jump between axis kinds
+    assert tab._x.mode.currentText() == "List"
+    assert not tab._x.mode.isEnabled()
     assert not tab._x.choices.isHidden()
     choose(tab.x_combo, "length_um")
-    assert not tab._x.mode.isHidden()
+    assert tab._x.mode.isEnabled() and tab._x.mode.currentText() == "Range"

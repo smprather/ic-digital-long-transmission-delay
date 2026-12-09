@@ -266,20 +266,23 @@ class AxisEdit(QWidget):
     def _apply_mode(self) -> None:
         param = self._param
         if param is None:
-            self.mode.setVisible(False)
+            self.mode.setEnabled(False)
             self.values.setVisible(False)
             self.range_box.setVisible(False)
             self.choices.setVisible(False)
             return
         if param not in NUMERIC:
-            # A categorical axis has values, not a from/to range: the mode selector
-            # would only offer a choice that cannot apply.
-            self.mode.setVisible(False)
+            # A categorical axis has values, not a from/to range. Keep the selector
+            # in place so the panel does not jump, but pin it to List and disable it.
+            self.mode.blockSignals(True)
+            self.mode.setCurrentText(LIST_MODE)
+            self.mode.blockSignals(False)
+            self.mode.setEnabled(False)
             self.values.setVisible(False)
             self.range_box.setVisible(False)
             self.choices.setVisible(True)
             return
-        self.mode.setVisible(True)
+        self.mode.setEnabled(True)
         listing = self.mode.currentText() == LIST_MODE
         self.values.setVisible(listing)
         self.range_box.setVisible(not listing)
