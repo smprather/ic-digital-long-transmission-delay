@@ -830,7 +830,7 @@ The GUI's third tab does the same search:
   transition limit; spacing is always locked because more spacing only helps.
   A numeric search knob has an explicit **Range** (`min`, `max`, `step`)
   or **List** editor; categorical knobs take a comma list or `all`. Search
-  tuning (candidates in flight, improvement threshold, restarts) is behind its
+  tuning (candidates in flight, convergence criteria, restarts) is behind its
   own collapsible control, next to the search name and new-probe budget.
 - The summary above the table carries units and the percentage change against
   the locked base design, and says how many candidates were rejected.

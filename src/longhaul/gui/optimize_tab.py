@@ -615,7 +615,7 @@ class OptimizeTab(QWidget):
         for label, widget in (("Name", self.name_edit),
                               ("Max new sims (cache hits are free)", self.budget),
                               ("Candidates in flight", self.jobs),
-                              ("Improvement (%)", self.tol),
+                              ("Convergence criteria (%)", self.tol),
                               ("Restarts", self.restarts)):
             row = QHBoxLayout()
             row.addWidget(QLabel(label))
