@@ -79,8 +79,8 @@ def test_solve_reports_the_cuts_chosen_for_an_implicit_default(capsys):
 def test_summary_has_the_headline_metrics(capsys):
     assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000"]) == 0
     out = capsys.readouterr().out
-    for label in ("Rise delay", "Delay", "Worst transition", "Stages",
-                  "Energy / cycle", "Energy vs ideal"):
+    for label in ("Rise delay", "Worst nominal delay", "Base delay / length",
+                  "Worst transition", "Stages", "Energy / cycle", "Energy vs ideal"):
         assert label in out
 
 
@@ -107,7 +107,7 @@ SWEEP = '''
 name = "t"
 max_points = 3
 x = { param = "length_um", from = 1000.0, to = 3000.0 }
-outputs = ["delay_worst_s", "n_stages"]
+outputs = ["delay_base_s", "n_stages"]
 '''
 
 
@@ -163,7 +163,7 @@ def test_a_sweep_writes_its_files(fake_cli, capsys):
     out = fake_cli.out
     assert load_sweep(out / "sweep.toml").provenance.sweep_id == "out"
     assert len(list(csv.DictReader((out / "points.csv").open()))) == 3
-    assert (out / "delay_worst_s.png").exists() and (out / "n_stages.png").exists()
+    assert (out / "delay_base_s.png").exists() and (out / "n_stages.png").exists()
     assert (out / "index.html").exists()
     printed = capsys.readouterr().out
     assert "[3/3]" in printed and "points: met 3, cannot meet 0, failed 0, cancelled 0" in printed
@@ -234,7 +234,7 @@ def test_ctrl_c_cancels_and_keeps_the_partial_results(fake_cli, monkeypatch, cap
                  "--out", str(fake_cli.out)]) == 130
     rows = list(csv.DictReader((fake_cli.out / "points.csv").open()))
     assert [r["status"] for r in rows] == ["met", "cancelled"]
-    assert (fake_cli.out / "delay_worst_s.png").exists()
+    assert (fake_cli.out / "delay_base_s.png").exists()
     assert "cancelled after 1 of 3 points" in capsys.readouterr().out
 
 

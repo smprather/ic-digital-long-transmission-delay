@@ -73,7 +73,7 @@ def configure(tab, max_points=6):
     tab.x_to.setText("3000")
     choose(tab.group_rows[0].param, "drive")
     tab.group_rows[0].values.setText("1, 4")
-    tab.max_points.setValue(max_points)
+    tab.set_max_points(max_points)
 
 
 def test_plan_shows_the_preview(win):
@@ -115,7 +115,7 @@ def test_save_and_load_round_trip(win, tmp_path):
     configure(tab)
     saved = tab.spec()
     tab.save_to(tmp_path / "s.toml")
-    tab.max_points.setValue(99)
+    tab.set_max_points(99)
     choose(tab.group_rows[0].param, "(none)")
     tab.load_from(tmp_path / "s.toml")
     assert tab.spec() == saved
@@ -172,7 +172,7 @@ def test_round_trip_of_every_control_with_a_varying_layer(win, tmp_path):
     tab.group_rows[1].start.setText("1.0")
     tab.group_rows[1].stop.setText("1.2")
     tab.group_rows[1].count.setValue(3)
-    tab.max_points.setValue(77)
+    tab.set_max_points(77)
     tab.plane_combo.setCurrentText("fox")
     tab.over_combo.setCurrentText("none")
     tab.outputs_list.item(1).setCheckState(Qt.CheckState.Checked)
@@ -257,7 +257,7 @@ def test_a_run_file_with_provenance_loads(win, tmp_path):
     prov = Provenance("cfg.toml", "1.0", "id1", {"a": "b"}, (1000.0,), ("all points",), ())
     path = tmp_path / "sweep.toml"
     path.write_text(dump_sweep(replace(spec, provenance=prov)))
-    tab.max_points.setValue(99)
+    tab.set_max_points(99)
     tab.load_from(path)
     assert tab.spec() == spec
 
@@ -292,7 +292,7 @@ def test_run_streams_points_into_the_plots(win, qtbot):
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert len(tab.points) == 6 and tab.status_label.text().startswith("done: 6 points")
-    ax = tab.plot_canvases["delay_worst_s"].figure.axes[0]
+    ax = tab.plot_canvases["delay_base_s"].figure.axes[0]
     assert [a for a in ax.get_children() if a.get_gid() == "curve:1"]
     (run,) = (win.tech.cache_dir / "sweeps").iterdir()
     assert len((run / "points.csv").read_text().splitlines()) == 7
@@ -477,7 +477,7 @@ def test_export_writes_pngs_csv_and_html(win, qtbot, tmp_path):
     qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
     win.sweep_tab.export_to(tmp_path / "exp")
     names = {p.name for p in (tmp_path / "exp").iterdir()}
-    assert {"points.csv", "sweep.toml", "index.html", "delay_worst_s.png"} <= names
+    assert {"points.csv", "sweep.toml", "index.html", "delay_base_s.png"} <= names
 
 
 def test_the_main_status_comes_back_when_a_sweep_ends_with_nothing_pending(qtbot, pdk, tmp_path):
@@ -602,7 +602,7 @@ def test_many_skips_do_not_squeeze_the_controls(win, qtbot):
     tab.x_from.setText("1000")
     tab.x_to.setText("3000")
     choose(tab.group_rows[0].param, "ground_plane")
-    tab.max_points.setValue(500)
+    tab.set_max_points(500)
     tab.plan_button.click()
     assert tab.plan is not None and len(tab.plan.skipped) > 20
     win.repaint()
@@ -617,7 +617,7 @@ def test_many_skips_do_not_squeeze_the_controls(win, qtbot):
 def test_a_new_study_starts_with_delay_and_loaded_selections_survive(win, tmp_path):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
-    assert tab.chosen_metrics() == ("delay_worst_s",)
+    assert tab.chosen_metrics() == ("delay_base_s",)
     spec = replace(tab.spec(), outputs=("n_stages", "energy_cycle_j"))
     path = tmp_path / "s.toml"
     path.write_text(dump_sweep(spec))
@@ -630,8 +630,8 @@ def test_metrics_are_added_one_at_a_time(win):
     win.main_tabs.setCurrentIndex(1)
     tab.add_metric("n_stages")
     tab.add_metric("n_stages")
-    assert tab.chosen_metrics() == ("delay_worst_s", "n_stages")
-    assert set(tab.plot_canvases) == {"delay_worst_s", "n_stages"}
+    assert tab.chosen_metrics() == ("delay_base_s", "n_stages")
+    assert set(tab.plot_canvases) == {"delay_base_s", "n_stages"}
 
 
 def test_grouping_sits_behind_the_first_axis(win):
@@ -774,12 +774,12 @@ def test_planning_and_running_keep_independent_spec_snapshots(win, qtbot):
     configure(tab)
     tab.plan_button.click()
     planned = tab.plan
-    tab.max_points.setValue(12)
+    tab.set_max_points(12)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.plan is planned and tab.plan.spec.max_points == 6
     assert tab.last_run.plan.spec.max_points == 12
-    tab.max_points.setValue(30)
+    tab.set_max_points(30)
     assert tab.plan.spec.max_points == 6 and tab.last_run.plan.spec.max_points == 12
 
 
@@ -790,7 +790,7 @@ def test_editing_the_draft_cannot_relabel_or_export_the_run_as_current(win, qtbo
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.run_is_current and tab.draft_label.text() == ""
-    tab.max_points.setValue(9)
+    tab.set_max_points(9)
     assert not tab.run_is_current
     assert "draft" in tab.draft_label.text().lower()
     assert tab.status_label.text().startswith("done: 6 points")
@@ -813,7 +813,7 @@ def test_a_later_failed_run_leaves_the_completed_export_coherent(win, qtbot, tmp
     def boom(*a, **k):
         raise OSError("no room left")
     monkeypatch.setattr(sweep_tab_module, "new_sweep_dir", boom)
-    tab.max_points.setValue(8)
+    tab.set_max_points(8)
     tab.run_button.click()
     assert tab.status_label.text().startswith("error: ")
     assert tab.last_run is good
@@ -870,7 +870,7 @@ def test_the_plot_grid_fits_the_window_width_with_four_metrics(win, qtbot):
     qtbot.waitExposed(win)
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
-    for name in ("delay_worst_s", "n_stages", "energy_cycle_j", "area_um2"):
+    for name in ("delay_base_s", "n_stages", "energy_cycle_j", "area_um2"):
         tab.add_metric(name)
     tab.refresh_plots()
     qtbot.wait(50)
@@ -1108,7 +1108,7 @@ def test_the_preview_runs_off_the_ui_thread_and_indexes_history_once(win, qtbot,
     choose(tab.x_combo, "length_um")
     tab.x_from.setText("1000")
     tab.x_to.setText("60000")
-    tab.max_points.setValue(500)
+    tab.set_max_points(500)
     route = default_route(win.tech.cfg, win.tech.catalog, win.tech.stack)
     _write_history(win.tech, 10_000, route)
 
@@ -1244,3 +1244,12 @@ def test_a_categorical_axis_pins_the_mode_to_a_disabled_list(win):
     assert not tab._x.choices.isHidden()
     choose(tab.x_combo, "length_um")
     assert tab._x.mode.isEnabled() and tab._x.mode.currentText() == "Range"
+
+
+def test_the_sweep_tab_shows_a_live_point_count_without_a_budget(win, qtbot):
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    assert not hasattr(tab, "max_points")
+    configure(tab)
+    qtbot.waitUntil(lambda: "6 points" in tab.point_count_label.text(), timeout=3000)
+    assert "6 routes" in tab.point_count_label.text()

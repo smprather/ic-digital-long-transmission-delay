@@ -101,7 +101,7 @@ SHUTDOWN_TIMEOUT_S = 30.0
 # The headline numbers the Solve pane leads with; every other registry entry is Details.
 SUMMARY_METRICS = (("Base delay", "delay_base_s"), ("Late variation delay", "delay_late_s"),
                    ("Window", "window_s"),
-                   ("Delay / length", "delay_per_um_s"), ("Stages", "n_stages"),
+                   ("Base delay / length", "delay_per_um_s"), ("Stages", "n_stages"),
                    ("Energy / cycle", "energy_cycle_j"), ("Area", "area_um2"))
 SUMMARY_NAMES = frozenset(name for _label, name in SUMMARY_METRICS)
 # Narrower than this the input rows cannot show a slider track wide enough to label

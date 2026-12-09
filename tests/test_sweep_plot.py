@@ -205,6 +205,6 @@ def test_the_metric_names_the_y_axis_not_the_title(pdk):
     plan, points = line_plan(pdk, ["met"] * 3)
     ax = drawn_ax(plan, points, "delay_worst_s")
     assert ax.get_title() == ""
-    assert ax.get_ylabel().startswith("Delay (") and "ns" in ax.get_ylabel()
+    assert ax.get_ylabel().startswith("Worst nominal delay (") and "ns" in ax.get_ylabel()
     stages = drawn_ax(plan, points, "n_stages")
     assert stages.get_title() == "" and stages.get_ylabel() == "Stages"

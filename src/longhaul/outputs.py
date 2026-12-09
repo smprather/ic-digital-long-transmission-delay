@@ -59,6 +59,12 @@ def _delay_worst(result: "SolveResult") -> float | None:
     return None if p is None else max(p.delay_rise_s, p.delay_fall_s)
 
 
+def _base_delay(result: "SolveResult") -> float | None:
+    """The late-critical edge's nominal delay; the primary base measurement."""
+    summary = _edge_variation(result)
+    return None if summary is None else summary.base_s
+
+
 def _worst_tran(result: "SolveResult") -> float | None:
     p = result.probe
     if p is None or not p.tran_rise_s or not p.tran_fall_s:
@@ -158,9 +164,10 @@ def _probe_field(name: str) -> Callable[["SolveResult"], Any]:
 
 
 REGISTRY: tuple[Output, ...] = (
-    # Timing. Delay leads: it is the number the tool exists to answer, and the panel
-    # and the CLI summary both follow this order.
-    Output("delay_worst_s", "Delay", "s", "timing", _delay_worst),
+    # Timing. The nominal worst-of-edges delay stays available, but the primary
+    # base measurement is the variation summary's critical-edge base delay below.
+    Output("delay_worst_s", "Worst nominal delay", "s", "timing", _delay_worst,
+           plottable=False),
     Output("delay_rise_s", "Rise delay", "s", "timing", _probe_field("delay_rise_s")),
     Output("delay_fall_s", "Fall delay", "s", "timing", _probe_field("delay_fall_s")),
     Output("delay_early_s", "Early variation delay", "s", "variation",
@@ -175,8 +182,8 @@ REGISTRY: tuple[Output, ...] = (
     Output("sigma_late_s", "Late sigma", "s", "variation",
            _variation_field("sigma_late_s")),
     Output("window_s", "Arrival window", "s", "variation", _variation_field("window_s")),
-    Output("delay_per_um_s", "Delay / length", "s/um", "timing",
-           lambda r: None if _delay_worst(r) is None else _delay_worst(r) / r.route.length_um,
+    Output("delay_per_um_s", "Base delay / length", "s/um", "timing",
+           lambda r: None if _base_delay(r) is None else _base_delay(r) / r.route.length_um,
            display=("ps/um", 1e12)),
     Output("worst_tran_s", "Worst transition", "s", "timing", _worst_tran),
     Output("elmore_delay_s", "Elmore estimate (unrepeated)", "s", "timing", _elmore,
@@ -232,7 +239,11 @@ def names() -> tuple[str, ...]:
 
 
 def plottable_names() -> tuple[str, ...]:
-    return tuple(o.name for o in REGISTRY if o.plottable)
+    names = [o.name for o in REGISTRY if o.plottable]
+    if "delay_base_s" in names:
+        names.remove("delay_base_s")
+        names.insert(0, "delay_base_s")
+    return tuple(names)
 
 
 def by_name(name: str) -> Output:

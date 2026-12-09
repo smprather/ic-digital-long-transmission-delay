@@ -491,7 +491,7 @@ def test_the_panel_and_its_text_agree(qtbot, gui_tech):
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     values = w.panel_values()
     summary = w.summary_metrics_text()
-    assert "Stages: 3" in summary and "Delay / length" in summary
+    assert "Stages: 3" in summary and "Base delay / length" in summary
     assert values["Rise delay"] == "1.20 ns" and values["Fall delay"] == "1.30 ns"
     assert values["Worst transition"] == "450 ps"
     # The text view is derived from the same pairs, not a second format.
@@ -1547,7 +1547,8 @@ def test_the_summary_leads_with_delay_per_length_and_details_keep_the_edge(
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
     summary = w.summary_metrics_text()
-    for label in ("Delay", "Delay / length", "Stages", "Energy / cycle", "Area"):
+    for label in ("Base delay", "Base delay / length", "Stages", "Energy / cycle",
+                  "Area"):
         assert label in summary
     # The worst transition moved to Details, where its stage and edge stay visible.
     assert "Worst transition" not in summary
@@ -1555,7 +1556,7 @@ def test_the_summary_leads_with_delay_per_length_and_details_keep_the_edge(
     assert values["Worst transition"] == "450 ps"
     assert values["Worst transition stage"] == "2"
     assert values["Worst transition edge"] == "fall"
-    assert "Delay / length" in summary
+    assert "Base delay / length" in summary
 
 
 def test_per_stage_measurements_stay_in_the_json(qtbot, gui_tech, tmp_path):

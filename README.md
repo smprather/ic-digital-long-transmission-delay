@@ -183,8 +183,8 @@ status: met
 timing:
   Rise delay: 4.86 ns
   Fall delay: 4.05 ns
-  Delay: 4.86 ns
-  Delay / length: 1.62 ps/um
+  Worst nominal delay: 4.86 ns
+  Base delay / length: 1.62 ps/um
   Worst transition: 441 ps
   Elmore estimate (unrepeated): 4.18 ns
   Worst transition stage: 7
@@ -531,6 +531,10 @@ so it stays visible in both. It is derived from the accepted result only:
   the previous schematic stays on screen labelled as previous, or the pane shows
   an awaiting-result state. A polarity repair is never inferred from the config.
 
+The Sweep tab shows the plan's total point count as the draft changes; it does
+not expose a planning budget, so nothing is thinned silently. A sweep file can
+still set `max_points` for the CLI or a replay.
+
 The results area has two tabs:
 
 - **Results**: the summary groups base delay, late variation delay, the arrival window,
@@ -598,7 +602,7 @@ group_by = [               # one curve per combination
 ]
 plane = "one_below"        # ground plane rule, used when layer varies
 over = "top"               # over-layer rule, used when layer varies
-outputs = "all"            # or a list of output names, e.g. ["delay_worst_s", "n_stages"]
+outputs = "all"            # or a list of output names, e.g. ["delay_base_s", "n_stages"]
 
 [sweep.fixed]              # anything omitted takes the config default
 family = "buf"

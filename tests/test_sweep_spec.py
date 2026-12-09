@@ -106,7 +106,7 @@ X = {"param": "drive"}
      r"sweep\.group_by\[0\]\.count"),
     ({"sweep": {"x": {"param": "drive", "values": ["big"]}}}, r"sweep\.x\.values"),
     ({"sweep": {"x": X, "max_points": 0}}, r"sweep\.max_points"),
-    ({"sweep": {"x": X, "outputs": ["delay_worst_s", "polarity_fix"]}}, r"sweep\.outputs"),
+    ({"sweep": {"x": X, "outputs": ["delay_base_s", "polarity_fix"]}}, r"sweep\.outputs"),
     ({"sweep": {"x": X, "fixed": {"colour": "red"}}}, r"sweep\.fixed\.colour"),
     ({"sweep": {"x": X, "fixed": {"drive": "four"}}}, r"sweep\.fixed\.drive"),
     ({"sweep": {"x": X, "unknown": 1}}, r"sweep\.unknown"),

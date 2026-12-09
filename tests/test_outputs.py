@@ -7,16 +7,15 @@ import pytest
 from longhaul import outputs
 
 SWEEP_NAMES = {
-    "delay_rise_s", "delay_fall_s", "delay_worst_s", "delay_per_um_s",
+    "delay_rise_s", "delay_fall_s", "delay_base_s", "delay_per_um_s",
     "worst_tran_s", "n_stages", "stage_length_um",
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
-    "delay_early_s", "delay_base_s", "delay_late_s", "sigma_early_s", "sigma_late_s",
-    "window_s",
+    "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
 }
 
 PANEL_ONLY_NAMES = {
-    "critical_edge", "elmore_delay_s", "worst_tran_stage", "worst_tran_edge", "r_ohm_per_um",
+    "critical_edge", "delay_worst_s", "elmore_delay_s", "worst_tran_stage", "worst_tran_edge", "r_ohm_per_um",
     "c_f_per_um", "c_ground_f_per_um", "c_couple_f_per_um", "r_total_ohm",
     "c_total_f", "polarity_fix", "polarity_alt_delay_s",
 }
@@ -58,7 +57,10 @@ def test_derived_values(result):
     v = outputs.values(result)
     worst = max(result.probe.delay_rise_s, result.probe.delay_fall_s)
     assert v["delay_worst_s"] == exact(worst)
-    assert v["delay_per_um_s"] == exact(worst / result.route.length_um)
+    from longhaul.variation import summarize_probe
+
+    base = summarize_probe(result.probe, result.sigma_multiplier).base_s
+    assert v["delay_per_um_s"] == exact(base / result.route.length_um)
     assert v["worst_tran_s"] == exact(1.5e-11)
     assert v["worst_tran_stage"] == 3 and v["worst_tran_edge"] == "rise"
     assert v["area_per_mm_um2"] == exact(

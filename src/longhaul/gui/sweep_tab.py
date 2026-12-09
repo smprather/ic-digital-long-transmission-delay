@@ -89,8 +89,11 @@ PREVIEW_SKIPS = 8  # skip lines the preview shows before "... and N more"
 PREVIEW_HEIGHT = 170  # the preview scrolls past this, so the controls keep their space
 CHOICES_HEIGHT = 110
 RANGE_MODE, LIST_MODE = "Range", "List"
+# The GUI does not thin a plan; a loaded sweep file may carry its own budget.
+GUI_MAX_POINTS = 1_000_000
+COUNT_MS = 180
 # A new study starts with the number the tool exists to answer.
-DEFAULT_METRIC = "delay_worst_s"
+DEFAULT_METRIC = "delay_base_s"
 
 
 def _text(value) -> str:
@@ -583,12 +586,13 @@ class SweepTab(QWidget):
         self.geometry_label.setWordWrap(True)
         self.geometry_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
 
-        self.max_points = QSpinBox()
-        self.max_points.setRange(1, 1_000_000)
-        self.max_points.setValue(DEFAULT_MAX_POINTS)
+        # The GUI plans the real sweep and shows its size; there is no thinning
+        # budget to set here. A loaded sweep file keeps its own max_points.
+        self._max_points = GUI_MAX_POINTS
+        self.point_count_label = QLabel("—")
         budget = QHBoxLayout()
-        budget.addWidget(QLabel("Max points"))
-        budget.addWidget(self.max_points)
+        budget.addWidget(QLabel("Total points"))
+        budget.addWidget(self.point_count_label)
         budget.addStretch(1)
         sigma_high = max(10.0, tech.cfg.variation_sigma)
         self.sigma_slider = FloatSlider(
@@ -728,6 +732,10 @@ class SweepTab(QWidget):
         self._redraw_timer.setSingleShot(True)
         self._redraw_timer.setInterval(REDRAW_MS)
         self._redraw_timer.timeout.connect(self._redraw)
+        self._count_timer = QTimer(self)
+        self._count_timer.setSingleShot(True)
+        self._count_timer.setInterval(COUNT_MS)
+        self._count_timer.timeout.connect(self._preview_count)
 
         self.legend_figure = Figure(figsize=(6, 0.8), facecolor=PLOT_STYLE.figure)
         self.legend_canvas = FigureCanvasQTAgg(self.legend_figure)
@@ -761,7 +769,6 @@ class SweepTab(QWidget):
         self.add_group_button.clicked.connect(self.add_grouping)
         self.plane_combo.currentTextChanged.connect(self._mark_changed)
         self.over_combo.currentTextChanged.connect(self._mark_changed)
-        self.max_points.valueChanged.connect(self._mark_changed)
         self.outputs_list.itemChanged.connect(self._on_metric_changed)
         self.add_metric_button.clicked.connect(
             lambda: self.add_metric(self.metric_combo.currentData()))
@@ -834,6 +841,8 @@ class SweepTab(QWidget):
         self._displayed_plan = None
         self.geometry_label.clear()
         self.preview_label.clear()
+        self.point_count_label.setText("planning…")
+        self._count_timer.start()
         self._refresh_draft()
 
     @property
@@ -842,6 +851,11 @@ class SweepTab(QWidget):
         return self._revision
 
     # -- fixed values -------------------------------------------------------------
+
+    def set_max_points(self, value: int) -> None:
+        """Set the planning budget programmatically; the GUI itself does not expose it."""
+        self._max_points = int(value)
+        self._mark_changed()
 
     def sigma(self) -> float:
         """The N-sigma value this sweep runs with."""
@@ -1005,7 +1019,7 @@ class SweepTab(QWidget):
         if not chosen:
             raise PlanError("outputs: tick at least one output to plot")
         return SweepSpec(
-            name=self._name, max_points=self.max_points.value(), x=x,
+            name=self._name, max_points=self._max_points, x=x,
             group_by=tuple(groups), plane=self.plane_combo.currentText(),
             over=self.over_combo.currentText(), outputs=chosen, fixed=fixed)
 
@@ -1016,8 +1030,6 @@ class SweepTab(QWidget):
             if combo.findText(value) < 0:
                 raise PlanError(f"sweep.{key}: {value!r} is not one of "
                                 f"{', '.join(combo.itemText(i) for i in range(combo.count()))}")
-        if spec.max_points > self.max_points.maximum():
-            raise PlanError(f"sweep.max_points: at most {self.max_points.maximum()}")
         if spec.x.count is not None and spec.x.count > self._x.count.maximum():
             raise PlanError(f"sweep.x.count: at most {self._x.count.maximum()}")
         for i, axis in enumerate(spec.group_by):
@@ -1034,7 +1046,7 @@ class SweepTab(QWidget):
                 axis = spec.group_by[i] if i < len(spec.group_by) else None
                 row.set_axis(axis)
                 row.setVisible(axis is not None)
-            self.max_points.setValue(spec.max_points)
+            self._max_points = spec.max_points
             self.plane_combo.setCurrentText(spec.plane)
             self.over_combo.setCurrentText(spec.over)
             wanted = set(spec.outputs)
@@ -1064,7 +1076,16 @@ class SweepTab(QWidget):
             self._displayed_plan = None
             self.geometry_label.clear()
             self.preview_label.setText(str(exc))
+            self.point_count_label.setText("—")
             return None
+
+    def _preview_count(self) -> None:
+        """Refresh the plan's shape (and the total point count) without the cache."""
+        plan = self._build_plan()
+        if plan is not None:
+            self._displayed_plan = plan
+            self._show_preview(plan, pending_preview(plan))
+            self._show_geometry(plan)
 
     def make_plan(self) -> SweepPlan | None:
         """Plan the draft. The plan itself is built here; the cache estimate needs
@@ -1072,6 +1093,7 @@ class SweepTab(QWidget):
         if self.main.jobs.closing:
             return None
         self._stop_preview()
+        self._count_timer.stop()
         self.plan = self._build_plan()
         if self.plan is not None:
             self._display_plan(self.plan)
@@ -1085,6 +1107,8 @@ class SweepTab(QWidget):
 
     def _show_preview(self, plan: SweepPlan, payload: PlanPreview | str) -> None:
         estimate = pending_preview(plan) if isinstance(payload, str) else payload
+        self.point_count_label.setText(
+            f"{plan.point_count:,} points · {len(plan.routes):,} routes")
         lines = describe(plan, estimate, max_skip_lines=PREVIEW_SKIPS)
         if isinstance(payload, str):
             lines[0] = lines[0].removesuffix("pending") + f"unavailable ({payload})"
@@ -1222,6 +1246,7 @@ class SweepTab(QWidget):
     def run(self) -> None:
         if self.running:
             return
+        self._count_timer.stop()
         plan = self._build_plan()
         if plan is None:
             return
