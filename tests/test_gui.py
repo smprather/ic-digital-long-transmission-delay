@@ -1814,3 +1814,24 @@ def test_the_wheel_steps_every_main_window_slider(qtbot, gui_tech):
         before = slider.value()
         _wheel(slider.track.slider, 120)
         assert slider.value() != before
+
+
+def test_a_hovered_list_checkbox_uses_the_hover_fill():
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtGui import QImage, QPainter
+    from PyQt6.QtWidgets import QStyle, QStyleOptionViewItem
+
+    from longhaul.gui.theme import HOVER, _LonghaulStyle
+
+    style = _LonghaulStyle("Fusion")
+    option = QStyleOptionViewItem()
+    option.rect = QRect(0, 0, 16, 16)
+    option.state = (QStyle.StateFlag.State_Enabled
+                    | QStyle.StateFlag.State_MouseOver)
+    image = QImage(16, 16, QImage.Format.Format_ARGB32)
+    image.fill(0)
+    painter = QPainter(image)
+    style.drawPrimitive(QStyle.PrimitiveElement.PE_IndicatorItemViewItemCheck,
+                        option, painter, None)
+    painter.end()
+    assert image.pixelColor(8, 8).name() == HOVER

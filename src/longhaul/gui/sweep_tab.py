@@ -590,6 +590,12 @@ class SweepTab(QWidget):
 
         self.outputs_list = QListWidget()
         self.outputs_list.setFixedHeight(130)
+        # Track the real pointer: without this, only a wheel repaint marks an item
+        # hovered, so the checkbox fill appears on scroll and never on hover.
+        self.outputs_list.setMouseTracking(True)
+        self.outputs_list.viewport().setMouseTracking(True)
+        self.outputs_list.viewport().setAttribute(
+            Qt.WidgetAttribute.WA_Hover, True)
         for name in outputs.plottable_names():
             item = QListWidgetItem(outputs.by_name(name).label)
             item.setData(Qt.ItemDataRole.UserRole, name)

@@ -1225,3 +1225,10 @@ def test_a_sweep_forwards_the_sigma_override(qtbot, pdk, tmp_path):
     w.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     assert seen and all(value == 1.0 for value in seen)
+
+
+def test_the_metrics_list_tracks_real_hover(win):
+    win.main_tabs.setCurrentIndex(1)
+    outputs = win.sweep_tab.outputs_list
+    assert outputs.viewport().testAttribute(Qt.WidgetAttribute.WA_Hover)
+    assert outputs.viewport().hasMouseTracking()
