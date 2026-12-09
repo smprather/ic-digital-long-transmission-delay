@@ -41,7 +41,7 @@ def test_submit_arguments_and_job_id():
     assert LsfScheduler(runner).submit(spec()) == "123"
     assert runner.calls == [[
         "bsub", "-q", "batch", "-P", "proj", "-J", "longhaul-abc-1", "-n", "2",
-        "-R", "span[hosts=1] rusage[mem=1024]", "-M", "2048", "-W", "15",
+        "-R", "span[hosts=1] rusage[mem=1024M]", "-M", "2048M", "-W", "15",
         "-o", "/shared/j/scheduler.log", "-e", "/shared/j/scheduler.log",
         "/bin/sh", "/shared/j/job.sh"]]
 
@@ -51,7 +51,7 @@ def test_submit_omits_unset_project_and_memory_limit():
     LsfScheduler(runner).submit(spec(project=None, memory_limit_mb=None))
     assert runner.calls[0] == [
         "bsub", "-q", "batch", "-J", "longhaul-abc-1", "-n", "2",
-        "-R", "span[hosts=1] rusage[mem=1024]", "-W", "15",
+        "-R", "span[hosts=1] rusage[mem=1024M]", "-W", "15",
         "-o", "/shared/j/scheduler.log", "-e", "/shared/j/scheduler.log",
         "/bin/sh", "/shared/j/job.sh"]
 
@@ -59,17 +59,8 @@ def test_submit_omits_unset_project_and_memory_limit():
 def test_a_single_slot_job_asks_for_no_host_span():
     runner = Runner(ToolOutput(0, "Job <7> is submitted.\n", "", 0.1))
     LsfScheduler(runner).submit(spec(slots=1))
-    assert "span[hosts=1] rusage[mem=1024]" not in runner.calls[0]
-    assert "rusage[mem=1024]" in runner.calls[0]
-
-
-def test_a_kb_site_gets_memory_in_kb():
-    # LSF_UNIT_FOR_LIMITS sets the unit for bare numbers; a suffix is not portable.
-    runner = Runner(ToolOutput(0, "Job <7> is submitted.\n", "", 0.1))
-    LsfScheduler(runner).submit(spec(memory_unit="KB"))
-    assert any("rusage[mem=1048576]" in arg for arg in runner.calls[0])
-    index = runner.calls[0].index("-M")
-    assert runner.calls[0][index + 1] == "2097152"
+    assert "span[hosts=1] rusage[mem=1024M]" not in runner.calls[0]
+    assert "rusage[mem=1024M]" in runner.calls[0]
 
 
 def test_a_rejected_submission_names_bsub():

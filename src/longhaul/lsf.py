@@ -74,7 +74,6 @@ class JobSpec:
     wall_minutes: int
     log_path: Path
     cwd: Path
-    memory_unit: str = "MB"  # the site's LSF_UNIT_FOR_LIMITS
     env_names: tuple[str, ...] = ()  # forwarded names; never their values
 
 
@@ -171,23 +170,20 @@ class LsfScheduler:
 def submit_argv(spec: JobSpec) -> list[str]:
     """The exact bsub command line for one job.
 
-    Memory values are bare numbers in the site's ``LSF_UNIT_FOR_LIMITS`` unit
-    (``[execution.lsf] memory_unit``), not megabytes with a suffix: LSF reads
-    the configured unit, and ``rusage[mem=512M]`` is rejected by some sites.
+    Memory values carry an explicit `M` suffix: LSF's bare number follows the
+    site's `LSF_UNIT_FOR_LIMITS`, so a KB site would otherwise turn a megabyte
+    reservation into a fraction of a megabyte.
     """
-    def value(mb: int) -> int:
-        return mb * 1024 if spec.memory_unit == "KB" else mb
-
     resource = []
     if spec.slots > 1:
         resource.append("span[hosts=1]")
-    resource.append(f"rusage[mem={value(spec.memory_mb)}]")
+    resource.append(f"rusage[mem={spec.memory_mb}M]")
     argv = ["bsub", "-q", spec.queue]
     if spec.project:
         argv += ["-P", spec.project]
     argv += ["-J", spec.name, "-n", str(spec.slots), "-R", " ".join(resource)]
     if spec.memory_limit_mb is not None:
-        argv += ["-M", str(value(spec.memory_limit_mb))]
+        argv += ["-M", f"{spec.memory_limit_mb}M"]
     argv += ["-W", str(spec.wall_minutes),
              "-o", str(spec.log_path), "-e", str(spec.log_path),
              *spec.command]
@@ -366,7 +362,7 @@ class LsfExecutor(ProbeExecutor):
             memory_limit_mb=self.settings.memory_limit_mb,
             wall_minutes=wall_minutes(job.timeout_s or self.settings.timeout_s),
             log_path=directory / "scheduler.log", cwd=directory,
-            memory_unit=self.settings.memory_unit, env_names=self.settings.env)
+            env_names=self.settings.env)
         timeout_s = job.timeout_s or self.settings.timeout_s
         submitted = self.clock()
         job_id = self._submit(spec, name)

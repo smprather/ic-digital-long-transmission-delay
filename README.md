@@ -876,7 +876,6 @@ project = "example-project"       # optional
 work_dir = "./shared-study-work"  # must be shared by submit and execution hosts
 max_jobs = 50                    # pending plus running probe jobs for one study
 memory_mb = 1024                 # rusage[mem=...] reservation
-memory_unit = "MB"               # the site's LSF_UNIT_FOR_LIMITS: "MB" or "KB"
 timeout_s = 900                  # per job, queue wait included
 # slots = 2                      # edge processes on one host (default 2)
 # memory_limit_mb = 2048         # an enforced -M limit, separate from the reservation
@@ -884,6 +883,9 @@ timeout_s = 900                  # per job, queue wait included
 # grace_s = 60.0                 # shared-filesystem visibility after DONE
 # env = ["SPICE_LIB_DIR"]        # names forwarded to the job, never their values
 ```
+
+Memory values are sent with an explicit `M` suffix, so the cluster's
+`LSF_UNIT_FOR_LIMITS` setting never has to be copied into this file.
 
 Each admitted, uncached probe is one `bsub` job with both edges in it; the
 coordinator keeps cache lookup, duplicate-probe sharing, the probe budget,
