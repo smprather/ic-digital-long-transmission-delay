@@ -102,9 +102,10 @@ def parse_submitted(text: str) -> str | None:
 def parse_status(text: str, job_id: str | None = None) -> tuple[str, str] | None:
     """(status, "") from a plain bjobs table row, or None.
 
-    The plain table is what every LSF version prints; `-o` formats are not
-    portable to the local emulator. The job name is not needed here: the executor
-    already owns the name it submitted.
+    The plain table is what every LSF version prints, emulator included. Its
+    columns are only whitespace-aligned, so long host and job names collide
+    into neighbouring fields; the name is never read from it. Callers that
+    need the name use `bjobs -o` instead (see `_parse_status_fields`).
     """
     for line in text.splitlines():
         parts = line.split()
@@ -113,6 +114,23 @@ def parse_status(text: str, job_id: str | None = None) -> tuple[str, str] | None
         if job_id is not None and parts[0] != job_id:
             continue
         return _STATUS.get(parts[2].upper(), UNKNOWN), ""
+    return None
+
+
+def _parse_status_fields(text: str, job_id: str) -> tuple[str, str] | None:
+    """(status, name) from `bjobs -o` output, indexed by its header row."""
+    lines = [line.split() for line in text.splitlines() if line.split()]
+    if not lines or "STAT" not in lines[0] or "JOBID" not in lines[0]:
+        return None
+    header = lines[0]
+    stat_at = header.index("STAT")
+    name_at = header.index("JOB_NAME") if "JOB_NAME" in header else None
+    for parts in lines[1:]:
+        if parts[0] != job_id:
+            continue
+        status = _STATUS.get(parts[stat_at].upper(), UNKNOWN) if len(parts) > stat_at else UNKNOWN
+        name = parts[name_at] if name_at is not None and len(parts) > name_at else ""
+        return status, name
     return None
 
 
@@ -136,13 +154,19 @@ class LsfScheduler:
         return job_id
 
     def status(self, job_id: str) -> tuple[str, str]:
-        out = self._call(["bjobs", "-a", job_id], "status")
+        out = self._call(["bjobs", "-a", "-o", "JOBID STAT JOB_NAME", job_id], "status")
         text = out.stdout + out.stderr
         if _NOT_FOUND.search(text):
             return GONE, ""
         if out.code != 0:
             raise SimulationFailed(f"bjobs {job_id} failed: {text.strip() or out.code}")
-        parsed = parse_status(out.stdout, job_id)
+        parsed = _parse_status_fields(out.stdout, job_id)
+        if parsed is not None:
+            return parsed
+        # A scheduler without usable -o fields still answers the plain table;
+        # its status word is readable even though its name column is not.
+        plain = self._call(["bjobs", "-a", job_id], "status")
+        parsed = parse_status(plain.stdout, job_id)
         if parsed is None:
             raise SimulationFailed(f"bjobs {job_id} gave no job line: {text.strip()}")
         return parsed
@@ -315,6 +339,14 @@ class LsfExecutor(ProbeExecutor):
         self._slots = threading.BoundedSemaphore(settings.max_jobs)
         self._closed = False
         self._last_cleanup = 0.0
+
+    # A study may run several sweep points against this one executor at once;
+    # the semaphore above is what keeps pending plus running jobs at max_jobs.
+    allows_concurrent_points = True
+
+    @property
+    def max_jobs(self) -> int:
+        return self.settings.max_jobs
 
     # -- the ProbeExecutor interface ------------------------------------------
 

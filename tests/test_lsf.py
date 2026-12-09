@@ -75,10 +75,22 @@ def test_a_rejected_submission_names_bsub():
 ])
 def test_status_words(word, status):
     runner = Runner(ToolOutput(
-        0, f"JOBID USER STAT QUEUE FROM_HOST EXEC_HOST JOB_NAME SUBMIT_TIME\n"
-           f"123 mylesp {word} normal host1 host2 longhaul-abc-1 now\n", "", 0.1))
-    assert LsfScheduler(runner).status("123") == (status, "")
-    assert runner.calls == [["bjobs", "-a", "123"]]
+        0, f"JOBID STAT JOB_NAME\n123 {word} longhaul-abc-1\n", "", 0.1))
+    assert LsfScheduler(runner).status("123") == (status, "longhaul-abc-1")
+    assert runner.calls == [["bjobs", "-a", "-o", "JOBID STAT JOB_NAME", "123"]]
+
+
+def test_status_falls_back_to_the_plain_table_without_fields():
+    runner = Runner(ToolOutput(0, "no fields here\n", "", 0.1),
+                    ToolOutput(0, "JOBID USER STAT QUEUE\n123 mylesp RUN normal\n", "", 0.1))
+    assert LsfScheduler(runner).status("123") == ("running", "")
+    assert runner.calls[1] == ["bjobs", "-a", "123"]
+
+
+def test_parse_status_short_row_has_no_name_column():
+    from longhaul.lsf import parse_status
+
+    assert parse_status("123 mylesp RUN\n", "123") == ("running", "")
 
 
 def test_a_missing_job_is_gone():
@@ -324,6 +336,54 @@ def test_max_jobs_caps_concurrent_farm_jobs(tmp_path):
         assert not thread.is_alive()
     assert not errors and sched.high_water == 2
     assert len(sched.submitted) == 4
+
+
+def test_lsf_sweep_points_overlap_within_max_jobs(pdk, tmp_path):
+    """Issue #7: a second sweep point submits while the first is still queued."""
+    from dataclasses import replace
+
+    from helpers import fake_tech, small_plan
+    from longhaul.solve import solve as real_solve
+    from longhaul.sweep import run_sweep
+
+    sched = FakeScheduler()
+    sched.release.clear()
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    exec_ = executor(tmp_path, sched, max_jobs=2, timeout_s=30.0)
+    tech = fake_tech(pdk, tmp_path / "cache")
+    tech.cfg = replace(pdk.cfg, max_stages=2)
+    plan = replace(small_plan(pdk), routes=small_plan(pdk).routes[:1])
+    entered, got, errors = [], [], []
+
+    def tracking(tech_, route, max_tran_ns, cancel=None, progress=None,
+                 sweep_id=None, **extra):
+        entered.append(max_tran_ns)
+        return real_solve(tech_, route, max_tran_ns, cancel=cancel,
+                          progress=progress, sweep_id=sweep_id, **extra)
+
+    def drain():
+        try:
+            for item in run_sweep(tech, plan, "s", solve_fn=tracking, executor=exec_):
+                got.append(item)
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    thread = threading.Thread(target=drain, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline and len(entered) < 2:
+        time.sleep(0.01)
+    assert len(entered) >= 2, "second point never started while the first was queued"
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline and len(sched.submitted) < 2:
+        time.sleep(0.01)
+    assert len(sched.submitted) >= 2, "the second point submitted no probe"
+    assert sched.high_water <= 2
+    sched.release.set()
+    thread.join(30)
+    assert not thread.is_alive() and not errors
+    assert len(got) == plan.point_count == 2
+    assert sched.high_water <= 2
 
 
 def test_cancel_kills_the_owned_job(tmp_path):
@@ -680,3 +740,70 @@ def test_a_failed_farm_probe_keeps_its_scheduler_log(pdk, tmp_path):
     assert any(path.name == "scheduler.log" for path in caught.value.log_paths)
     # The probe's staging is quarantined for inspection, not deleted.
     assert list((tech.cache_dir / "probes" / "failed").iterdir())
+
+
+@pytest.mark.slow
+def test_scheduler_client_against_the_real_emulator(tmp_path, monkeypatch):
+    """Wire compatibility with lsfem: submit, -o status with name, bkill.
+
+    The dev dependency provides the binaries. Where no daemon can start
+    (for example a sandbox without Unix sockets) the test skips instead of
+    failing; the fake-scheduler tests above cover the logic either way.
+    """
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    bindir = Path(sys.executable).parent
+    if not (bindir / "bsub").exists():
+        found = shutil.which("bsub")
+        if found is None:
+            pytest.skip("lsf-emulator binaries not installed (dev dependency)")
+        bindir = Path(found).parent
+    monkeypatch.setenv("LSF_EMULATOR_ROOT", str(tmp_path / "lsfem-root"))
+    monkeypatch.setenv("PATH", str(bindir) + ":" + os.environ["PATH"])
+
+    def job_spec(name, command):
+        return JobSpec(name=name, command=command, queue="normal", project=None,
+                       slots=1, memory_mb=1024, memory_limit_mb=None, wall_minutes=1,
+                       log_path=tmp_path / "scheduler.log", cwd=tmp_path)
+
+    def poll_until(sched, job_id, want, timeout=30.0):
+        deadline = time.monotonic() + timeout
+        last = ("", "")
+        while time.monotonic() < deadline:
+            last = sched.status(job_id)
+            if last[0] in want:
+                return last
+            time.sleep(0.1)
+        return last
+
+    sched = LsfScheduler()
+    try:
+        try:
+            job_id = sched.submit(job_spec(
+                "longhaul-emulator-test-1", ("/bin/sh", "-c", "true")))
+        except SimulationFailed as error:
+            pytest.skip(f"emulator daemon unavailable: {error}")
+        status, name = poll_until(sched, job_id, {"done"})
+        assert status == "done"
+        assert name == "longhaul-emulator-test-1"
+
+        # A bare argv with no spaces or shell metacharacters: the emulator
+        # writes job.sh by joining argv, and a shell compound would break.
+        sleep = shutil.which("sleep")
+        assert sleep is not None
+        sleeper = sched.submit(job_spec(
+            "longhaul-emulator-test-2", (sleep, "30")))
+        status, _ = poll_until(sched, sleeper, {"running"})
+        assert status == "running"
+        sched.cancel(sleeper)
+        status, _ = poll_until(sched, sleeper, {"failed", "gone", "done"}, timeout=15.0)
+        assert status in ("failed", "gone", "done")
+    finally:
+        try:
+            subprocess.run([str(bindir / "lsf-emulator"), "daemon", "stop"],
+                           capture_output=True, timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass

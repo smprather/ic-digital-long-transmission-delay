@@ -5,6 +5,8 @@ import json
 import math
 import statistics
 from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError as FuturesCancelledError
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
@@ -605,33 +607,68 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
               solve_fn=solve,
               executor: ProbeExecutor | None = None,
               sigma: float | None = None) -> Iterator[PointResult]:
-    """Solve every point, one route at a time, tightest limit first.
+    """Solve every point, tightest limit first.
 
     Each limit has its own probes (the first stage starts from the limit), so the
     cache never answers a different limit; repeating a route and limit still hits.
     A study selects its executor here - LSF when the config enables it - and
     every solve inside it inherits that one. Closing the generator closes an
     executor the study created.
+
+    A farm executor (`allows_concurrent_points`) runs points concurrently
+    through that one executor and yields each point as it finishes; the
+    executor's own job cap bounds the farm. Every other executor, and no
+    executor, keeps the plain one-at-a-time order.
     """
     owned = executor is None
     executor = study_executor(tech) if owned else executor
+    points = [(planned.route, point) for planned in plan.routes for point in planned.points]
+
+    def solve_point(route, point) -> PointResult:
+        extra = {"executor": executor} if executor is not None else {}
+        if sigma is not None:
+            extra["sigma"] = sigma
+        try:
+            result = solve_fn(tech, route, point.max_tran_ns, cancel=cancel,
+                              progress=progress, sweep_id=sweep_id, **extra)
+        except (ConfigError, RouteError, SimulationFailed) as e:
+            return PointResult(route, point, None, str(e))
+        return PointResult(route, point, result)
+
     try:
-        for planned in plan.routes:
-            for point in planned.points:
+        concurrent = (executor is not None and len(points) > 1
+                      and getattr(executor, "allows_concurrent_points", False))
+        if not concurrent:
+            for route, point in points:
                 if cancel is not None and cancel.cancelled:
                     return
-                extra = {"executor": executor} if executor is not None else {}
-                if sigma is not None:
-                    extra["sigma"] = sigma
-                try:
-                    result = solve_fn(tech, planned.route, point.max_tran_ns, cancel=cancel,
-                                      progress=progress, sweep_id=sweep_id, **extra)
-                except (ConfigError, RouteError, SimulationFailed) as e:
-                    yield PointResult(planned.route, point, None, str(e))
-                    continue
-                yield PointResult(planned.route, point, result)
-                if result.status == "cancelled":
+                done = solve_point(route, point)
+                yield done
+                if done.result is not None and done.result.status == "cancelled":
                     return
+            return
+        cap = getattr(executor, "max_jobs", None)
+        workers = max(1, min(len(points), cap)) if cap else min(len(points), 8)
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = [pool.submit(solve_point, route, point) for route, point in points]
+            stopping = False
+            for future in as_completed(futures):
+                if stopping:
+                    try:
+                        future.result()
+                    except (Cancelled, FuturesCancelledError):
+                        pass
+                    continue
+                done = future.result()
+                yield done
+                if (done.result is not None and done.result.status == "cancelled"
+                        or cancel is not None and cancel.cancelled):
+                    stopping = True
+                    for other in futures:
+                        other.cancel()
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
     finally:
         if owned and executor is not None:
             executor.close()

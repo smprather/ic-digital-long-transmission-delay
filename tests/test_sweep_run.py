@@ -1,13 +1,17 @@
 # tests/test_sweep_run.py
 import json
+import threading
+import time
 
 import pytest
 from helpers import canned_result, fake_tech, small_plan
 
 from longhaul.cache import run_settings
-from longhaul.errors import RouteError
+from longhaul.errors import Cancelled, RouteError
+from longhaul.execution import EdgeOutcome, ProbeOutcome
 from longhaul.ngspice import CancelToken
 from longhaul.sweep import describe, format_duration, preview, run_sweep
+from longhaul.transient import SimulationOutput
 
 
 def test_routes_run_in_plan_order_tightest_limit_first(pdk, tmp_path):
@@ -253,3 +257,140 @@ def test_a_preview_without_history_says_the_estimate_is_pending(pdk):
     pv = pending_preview(plan)
     assert not pv.known and (pv.routes, pv.points, pv.cached) == (6, 12, 0)
     assert "pending" in describe(plan, pv)[0]
+
+
+# --- Issue #7: points of an LSF sweep run concurrently ------------------------
+
+
+class _GatedFarmExecutor:
+    """A ProbeExecutor that declares farm concurrency and blocks on a gate.
+
+    Every probe returns instantly passing measurements once through the gate,
+    so a point finishes after its first probe. The gate is the only thing
+    holding points in flight, which makes overlap deterministic to observe.
+    """
+
+    allows_concurrent_points = True
+    max_jobs = 3
+
+    def __init__(self):
+        self.gate = threading.Event()
+        self.gate.set()
+        self.lock = threading.Lock()
+        self.submitted = []
+
+    def run_probe(self, job, work_dir, progress=None, cancel=None):
+        with self.lock:
+            self.submitted.append(job.key)
+        while not self.gate.wait(0.01):
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+        outcomes = {}
+        for edge in ("rise", "fall"):
+            deck = job.make_deck(edge, None)
+            values = {}
+            for name in deck.names:
+                if name.startswith("tr_"):
+                    values[name] = 1e-11
+                elif name == "t_settle":
+                    values[name] = 1e-9  # after the input edge, which ramps over the limit
+                elif name == "i_init":
+                    values[name] = 0.0
+                else:
+                    values[name] = 1e-12
+            outcomes[edge] = EdgeOutcome(deck, SimulationOutput(values=values))
+        return ProbeOutcome(outcomes)
+
+    def close(self):
+        pass
+
+
+def _tracking_solve(entered, exited):
+    from longhaul.solve import solve as real_solve
+
+    def tracking(tech, route, max_tran_ns, cancel=None, progress=None,
+                 sweep_id=None, **extra):
+        entered.append((route.length_um, route.drive, max_tran_ns))
+        try:
+            return real_solve(tech, route, max_tran_ns, cancel=cancel,
+                              progress=progress, sweep_id=sweep_id, **extra)
+        finally:
+            exited.append((route.length_um, route.drive, max_tran_ns))
+
+    return tracking
+
+
+def _run_in_thread(tech, plan, solve_fn, executor, got, errors, cancel=None):
+    def drain():
+        try:
+            for item in run_sweep(tech, plan, "s", cancel=cancel,
+                                  solve_fn=solve_fn, executor=executor):
+                got.append(item)
+        except BaseException as error:  # noqa: BLE001 - asserted in the test thread
+            errors.append(error)
+
+    thread = threading.Thread(target=drain, daemon=True)
+    thread.start()
+    return thread
+
+
+def _wait_for(predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_farm_sweep_second_point_starts_before_the_first_finishes(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    farm = _GatedFarmExecutor()
+    farm.gate.clear()
+    entered, exited, got, errors = [], [], [], []
+    thread = _run_in_thread(tech, plan, _tracking_solve(entered, exited), farm,
+                            got, errors)
+    assert _wait_for(lambda: len(entered) >= 2), "second point never started"
+    assert exited == [], "a point finished while every probe was gated"
+    assert len(farm.submitted) >= 2
+    farm.gate.set()
+    thread.join(30)
+    assert not thread.is_alive() and not errors
+    assert {(g.route.length_um, g.route.drive, g.point.max_tran_ns) for g in got} == {
+        (r.route.length_um, r.route.drive, p.max_tran_ns)
+        for r in plan.routes for p in r.points}
+    assert all(g.status == "met" for g in got)
+
+
+def test_farm_sweep_cancel_keeps_completed_points_and_stops_submits(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    farm = _GatedFarmExecutor()
+    farm.gate.clear()
+    token = CancelToken()
+    entered, exited, got, errors = [], [], [], []
+    thread = _run_in_thread(tech, plan, _tracking_solve(entered, exited), farm,
+                            got, errors, cancel=token)
+    assert _wait_for(lambda: len(entered) >= 2), "points never overlapped"
+    farm.gate.set()
+    assert _wait_for(lambda: len(got) >= 1), "no point completed after the gate opened"
+    token.cancel()
+    thread.join(30)
+    assert not thread.is_alive(), "run_sweep did not return after cancellation"
+    assert not errors
+    assert got[0].status == "met"
+    submits = len(farm.submitted)
+    time.sleep(0.3)
+    assert len(farm.submitted) == submits
+
+
+def test_farm_sweep_cached_points_submit_nothing(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    farm = _GatedFarmExecutor()
+    first = list(run_sweep(tech, plan, "s", solve_fn=_tracking_solve([], []),
+                           executor=farm))
+    assert first and farm.submitted, "the first run must submit probes"
+    farm.submitted.clear()
+    second = list(run_sweep(tech, plan, "s", solve_fn=_tracking_solve([], []),
+                            executor=farm))
+    assert farm.submitted == []
+    assert [g.status for g in second] == [g.status for g in first]
