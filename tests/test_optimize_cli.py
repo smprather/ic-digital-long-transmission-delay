@@ -346,3 +346,18 @@ def test_the_optimize_command_selects_the_study_executor(
     assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
                  "--out", str(out_dir)]) == 0
     assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)
+
+
+def test_the_cli_uses_the_problems_sigma(pdk, tmp_path, run_under, monkeypatch):
+    seen = []
+
+    def fake(schedule, problem, **kwargs):
+        seen.append(kwargs.get("sigma"))
+        return a_result(pdk)
+
+    monkeypatch.setattr(cli, "search", fake)
+    text = PROBLEM.replace('[optimize]\nname = "demo"\n',
+                           '[optimize]\nname = "demo"\nsigma = 1.5\n')
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path, text)),
+                 "--out", str(tmp_path / "run")]) == 0
+    assert seen == [1.5]

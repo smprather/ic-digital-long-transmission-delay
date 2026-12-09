@@ -560,6 +560,11 @@ class OptimizeTab(QWidget):
             "Via cuts", [str(cut) for cut in tech.cfg.via_cut_choices])
         self.supply_slider = FloatSlider("Supply R", "ohm", tech.cfg.supply_pin_ohms)
         self.cap_slider = FloatSlider("Cap multiplier", "x", tech.cfg.cap_multiplier)
+        sigma_high = max(10.0, tech.cfg.variation_sigma)
+        self.sigma_slider = FloatSlider(
+            "N sigma", "", Range(min(tech.cfg.variation_sigma, sigma_high), 0.0,
+                                 sigma_high, 0.5))
+        self.sigma_slider.setValue(tech.cfg.variation_sigma, preserve_exact=True)
         self.end_load_check = QCheckBox("End load")
         fixed_box = QGroupBox("Fixed parameters (set once, never searched)")
         fixed_box.setCheckable(True)
@@ -581,6 +586,7 @@ class OptimizeTab(QWidget):
         content_layout.addWidget(self.via_slider)
         content_layout.addWidget(self.supply_slider)
         content_layout.addWidget(self.cap_slider)
+        content_layout.addWidget(self.sigma_slider)
         content_layout.addWidget(self.end_load_check)
         fixed_layout.addWidget(fixed_content)
         fixed_content.setVisible(False)
@@ -862,6 +868,20 @@ class OptimizeTab(QWidget):
         for widget in widgets:
             widget.blockSignals(False)
 
+    def sigma(self) -> float:
+        """The N-sigma value this study runs with."""
+        return self.sigma_slider.value()
+
+    def _set_sigma(self, value: float) -> None:
+        self.sigma_slider.blockSignals(True)
+        self.sigma_slider.setValue(value, preserve_exact=True)
+        self.sigma_slider.blockSignals(False)
+
+    def sigma_override(self) -> float | None:
+        """The study's N-sigma when it differs from the config's."""
+        value = self.sigma()
+        return None if value == self.tech.cfg.variation_sigma else value
+
     def _show_base(self) -> None:
         fixed = self._fixed_fields()
         parts = [f"length {format_value(fixed['length_um'])} um",
@@ -938,6 +958,8 @@ class OptimizeTab(QWidget):
         self.restarts.setText(str(problem.restarts))
         self._show_base()
         self._sync_fixed_editors()
+        self._set_sigma(problem.sigma if problem.sigma is not None
+                        else self.tech.cfg.variation_sigma)
 
     def _weights(self) -> dict[str, float]:
         if self.objective_combo.currentText() == "Minimize delay":
@@ -1008,6 +1030,7 @@ class OptimizeTab(QWidget):
             budget_sims=_positive_integer(self.budget.text(), "optimize.budget_sims"),
             tol=self._tol(), restarts=_positive_integer(self.restarts.text(), "search.restarts"),
             seed_max=study.seed_max if study is not None else 64,
+            sigma=self.sigma(),
             provenance=study.provenance if study is not None else None)
 
     # -- the run -------------------------------------------------------------------
@@ -1060,7 +1083,7 @@ class OptimizeTab(QWidget):
         self.summary_label.setText("running...")
         self.run_label.setText(f"running {problem.name!r}...")
         worker = OptimizeWorker(self.search_fn, self.tech, problem, job,
-                                sigma=self.main.sigma_override())
+                                sigma=self.sigma_override())
         job.worker = worker
         worker.row.connect(self._on_row)
         worker.progress.connect(self._on_progress)

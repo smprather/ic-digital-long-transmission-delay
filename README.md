@@ -283,9 +283,10 @@ edge** (the one with the largest late delay):
 The arrival window is late − early = N·(σ_early + σ_late). The JSON also names
 the critical edge and carries each edge's base, sigmas and bounds; the existing
 `delay_worst_s` remains the larger nominal edge even when the late-critical edge
-is the other one. `[variation] sigma`
-sets N (default 3, `0` disables variation); it is also a control in the GUI and
-is never an optimizer search knob. With `N = 0`, or a library without LVF data,
+is the other one. `[variation] sigma` sets the default N (default 3, `0`
+disables variation); the Solve, Sweep and Optimize tabs each have their own
+control, so N can be tinkered per run. It is never an optimizer search knob.
+With `N = 0`, or a library without LVF data,
 the bounds collapse onto the base delay and the window is zero. Per-edge values
 and the per-stage sigma arrays are in the JSON.
 
@@ -819,8 +820,9 @@ The GUI's third tab does the same search:
   progress and the activity line stay pinned.
 - **Fixed parameters** is a collapsible group with every anchored field:
   length, spacing, ground plane, over layer, via cuts, supply-pin resistance,
-  cap multiplier and end load. They are editable but never searched; Import
-  replaces the whole snapshot, and the line above the settings confirms it.
+  cap multiplier, end load and N sigma. They are editable but never searched;
+  Import replaces the route snapshot, and the line above the settings confirms
+  it.
 - **Goal** opens on **Minimize delay**. **Weighted objective** reveals the late
   delay, arrival window, energy and area weights; the optional energy and area
   caps sit beside them.
@@ -845,9 +847,9 @@ The GUI's third tab does the same search:
   updates does not rebuild the table and plot per wave; selection and sort order
   survive a newer batch. Editing the draft leaves the accepted run and its
   summary on screen until the next run.
-- **N sigma** sits with the transition limit and applies to the Solve tab, the
-  next sweep and the next optimization. Changing it re-derives from cached
-  probe sigmas; it is not an optimizer knob.
+- **N sigma** is in the fixed parameters group and applies to this study; it is
+  saved in the problem file, re-derives from cached probe sigmas, and is not an
+  optimizer knob. The Solve and Sweep tabs each have their own N sigma control.
 - **Save** and **Load** read and write the problem file.
 
 The Solve tab pauses while an optimization runs and comes back when it ends.

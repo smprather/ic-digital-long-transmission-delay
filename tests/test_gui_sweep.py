@@ -1219,8 +1219,8 @@ def test_a_sweep_forwards_the_sigma_override(qtbot, pdk, tmp_path):
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
                    sweep_solve_fn=solve)
     qtbot.addWidget(keep_alive(w))
-    w.sigma_slider.setValue(1.0)
     w.main_tabs.setCurrentIndex(1)
+    w.sweep_tab.sigma_slider.setValue(1.0)
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)

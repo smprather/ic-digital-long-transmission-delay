@@ -1591,8 +1591,8 @@ def test_an_optimize_run_forwards_the_sigma_override(qtbot, pdk, tmp_path):
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
                    optimize_search_fn=search)
     qtbot.addWidget(keep_alive(w))
-    w.sigma_slider.setValue(1.0)
     w.main_tabs.setCurrentIndex(2)
+    w.optimize_tab.sigma_slider.setValue(1.0)
     w.optimize_tab.run_button.click()
     qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
     assert seen == [1.0]
@@ -1633,12 +1633,14 @@ def test_every_fixed_parameter_is_editable_in_one_place(win):
     tab.via_slider.setValue("2")
     tab.supply_slider.setValue(10.0)
     tab.cap_slider.setValue(1.5)
+    tab.sigma_slider.setValue(1.5)
     tab.end_load_check.setChecked(True)
     problem = tab.problem()
     assert problem.locked["spacing_factor"] == 2.0
     assert problem.locked["via_cuts"] == 2
     assert problem.locked["supply_pin_ohms"] == 10.0
     assert problem.locked["cap_multiplier"] == 1.5
+    assert problem.sigma == 1.5
     assert problem.locked["end_load"] is True
     # Import remains the explicit way to replace the whole snapshot.
     tab.spacing_slider.setValue(1.0)

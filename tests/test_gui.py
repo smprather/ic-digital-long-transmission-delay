@@ -1756,3 +1756,13 @@ def test_copy_text_includes_headline_variation_metrics(qtbot, gui_tech):
     for label in ("Base delay:", "Late delay:", "Window:", "Early delay:"):
         assert label in copied
 
+
+
+def test_each_tab_has_its_own_sigma(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    w.sigma_slider.setValue(1.0)
+    w.main_tabs.setCurrentIndex(1)
+    w.sweep_tab.sigma_slider.setValue(2.0)
+    w.main_tabs.setCurrentIndex(2)
+    w.optimize_tab.sigma_slider.setValue(1.5)
+    assert (w.sigma(), w.sweep_tab.sigma(), w.optimize_tab.sigma()) == (1.0, 2.0, 1.5)

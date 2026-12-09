@@ -95,6 +95,7 @@ class Problem:
     tol: float = 0.001
     restarts: int = 1
     seed_max: int = 64
+    sigma: float | None = None  # N-sigma override; None uses the config's
     provenance: Provenance | None = None
 
     @property
@@ -637,7 +638,7 @@ def load_problem(path: Path) -> Problem:
             raise PlanError(f"unknown table {key!r}")
 
     opt = _table(doc, "optimize")
-    _only(opt, ("name", "budget_sims", "jobs"), "optimize")
+    _only(opt, ("name", "budget_sims", "jobs", "sigma"), "optimize")
     name = opt.get("name", "optimize")
     if not isinstance(name, str) or not name:
         raise PlanError("optimize.name must be a non-empty string")
@@ -647,6 +648,12 @@ def load_problem(path: Path) -> Problem:
     jobs = opt.get("jobs")
     if jobs is not None and (isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1):
         raise PlanError("optimize.jobs must be an integer of at least 1")
+    sigma = opt.get("sigma")
+    if sigma is not None:
+        if (isinstance(sigma, bool) or not isinstance(sigma, (int, float))
+                or not math.isfinite(sigma) or sigma < 0):
+            raise PlanError("optimize.sigma must be a finite number at least 0")
+        sigma = float(sigma)
 
     obj = _table(doc, "objective")
     _only(obj, METRICS, "objective")
@@ -718,7 +725,7 @@ def load_problem(path: Path) -> Problem:
     return Problem(name=name, locked=locked, free=free_specs, weights=weights, caps=caps,
                    max_tran_ns=reference_limit(locked, free_specs), jobs=jobs,
                    budget_sims=budget, tol=tol, restarts=restarts, seed_max=seed_max,
-                   provenance=provenance)
+                   sigma=sigma, provenance=provenance)
 
 
 # Which free knob can change the outcome of a route error, by the field the error
@@ -735,6 +742,9 @@ def check_problem(problem: Problem, tech) -> None:
     A combination of individually valid values that only some free values can
     serve is not a bad study: the search skips those candidates."""
     _check_weights(problem.weights)
+    if problem.sigma is not None and not (
+            math.isfinite(problem.sigma) and problem.sigma >= 0):
+        raise PlanError("optimize.sigma must be a finite number at least 0")
     for name, value in problem.locked.items():
         _domain_check(tech, name, value, f"lock.{name}")
     for knob in problem.free:
@@ -795,6 +805,8 @@ def dump_problem(problem: Problem) -> str:
              f"budget_sims = {problem.budget_sims}"]
     if problem.jobs is not None:
         lines.append(f"jobs = {problem.jobs}")
+    if problem.sigma is not None:
+        lines.append(f"sigma = {_toml_value(problem.sigma)}")
     lines += ["", "[objective]"]
     lines += [f"{m} = {_toml_value(problem.weights.get(m, 0.0))}" for m in METRICS]
     lines += ["", "[constraints]"]

@@ -495,3 +495,20 @@ def test_spacing_is_always_locked(tmp_path):
     text = BASE.replace("[free]\n", "[free]\nspacing_factor = [1, 2]\n")
     with pytest.raises(PlanError, match="spacing is always locked"):
         load_problem(write(tmp_path, text))
+
+
+def test_sigma_round_trips_through_the_problem_file(tmp_path):
+    text = BASE.replace('[optimize]\nname = "t"\n',
+                        '[optimize]\nname = "t"\nsigma = 1.5\n')
+    problem = load_problem(write(tmp_path, text))
+    assert problem.sigma == 1.5
+    again = load_problem(write(tmp_path, dump_problem(problem), "sigma-again.toml"))
+    assert again.sigma == 1.5
+
+
+@pytest.mark.parametrize("value", [-1, float("nan"), "soon"])
+def test_a_bad_sigma_is_refused(tmp_path, value):
+    text = BASE.replace('[optimize]\nname = "t"\n',
+                        f'[optimize]\nname = "t"\nsigma = {value!r}\n')
+    with pytest.raises(PlanError, match=r"optimize\.sigma"):
+        load_problem(write(tmp_path, text))

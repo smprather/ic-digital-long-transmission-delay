@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul import outputs
+from longhaul.config import Range
 from longhaul.errors import (
     Cancelled,
     ConfigError,
@@ -42,7 +43,7 @@ from longhaul.errors import (
 )
 from longhaul.gui.jobs import SWEEP, Job
 from longhaul.gui.theme import PLOT_STYLE
-from longhaul.gui.widgets import GROUND_PLANE_HELP, LAYER_ABOVE_HELP
+from longhaul.gui.widgets import GROUND_PLANE_HELP, LAYER_ABOVE_HELP, FloatSlider
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.sweep import (
     PlanPreview,
@@ -581,6 +582,11 @@ class SweepTab(QWidget):
         budget.addWidget(QLabel("Max points"))
         budget.addWidget(self.max_points)
         budget.addStretch(1)
+        sigma_high = max(10.0, tech.cfg.variation_sigma)
+        self.sigma_slider = FloatSlider(
+            "N sigma", "", Range(min(tech.cfg.variation_sigma, sigma_high), 0.0,
+                                 sigma_high, 0.5))
+        self.sigma_slider.setValue(tech.cfg.variation_sigma, preserve_exact=True)
 
         self.outputs_list = QListWidget()
         self.outputs_list.setFixedHeight(130)
@@ -650,6 +656,7 @@ class SweepTab(QWidget):
         left.addWidget(self.rules_row)
         left.addWidget(self.geometry_label)
         left.addLayout(budget)
+        left.addWidget(self.sigma_slider)
         left.addWidget(QLabel("Metrics to plot"))
         left.addWidget(self.outputs_list)
         left.addLayout(metric_row)
@@ -821,6 +828,15 @@ class SweepTab(QWidget):
         return self._revision
 
     # -- fixed values -------------------------------------------------------------
+
+    def sigma(self) -> float:
+        """The N-sigma value this sweep runs with."""
+        return self.sigma_slider.value()
+
+    def sigma_override(self) -> float | None:
+        """The sweep's N-sigma when it differs from the config's."""
+        value = self.sigma()
+        return None if value == self.tech.cfg.variation_sigma else value
 
     def fixed_values(self) -> dict:
         """Every stored fixed value, including one currently swept: the plan drops
@@ -1214,7 +1230,7 @@ class SweepTab(QWidget):
         self._build_plots(plan.spec.outputs)
         self._redraw()
         worker = SweepWorker(self.solve_fn, self.tech, plan, directory, job,
-                             sigma=self.main.sigma_override())
+                             sigma=self.sigma_override())
         job.worker = worker
         worker.estimated.connect(self._on_run_preview)
         worker.point.connect(self._on_point)
