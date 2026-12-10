@@ -1,0 +1,294 @@
+# Long-haul delay solver: the packaged demo (IHP SG13CMOS5L, slow corner).
+#
+# Every PDK file it reads is vendored beside it under ihp-sg13cmos5l/, so the
+# demo runs offline from an installed wheel. Only ngspice and Magic are
+# external tools. Run it with `longhaul demo`, or open the GUI on it with
+# `longhaul demo --gui`.
+#
+# Paths expand ~ and $VARS. Regexes are Python `re` syntax; single-quoted
+# TOML strings keep backslashes literal.
+
+[liberty]
+# Folders searched for Liberty files. A file is loaded when its full path
+# matches one of the [[liberty.sources]] regexes.
+search_paths = ["ihp-sg13cmos5l/liberty"]
+
+# Reads corner, voltage and temperature from each library name. IHP writes
+# `process : 1` at every corner, so the corner can only come from the name.
+# Voltage and temperature are cross-checked against nom_voltage and
+# nom_temperature. Every loaded library must agree on all three; Vth may
+# differ.
+pvt_regex = '_(?P<corner>typ|fast|slow)_(?P<voltage>\d+p\d+)V_(?P<temperature>m?\d+)C$'
+
+[liberty.corner_names]
+typ = "TT"
+fast = "FF"
+slow = "SS"
+
+# One entry per Vth flavor. SG13CMOS5L ships a single flavor.
+[[liberty.sources]]
+regex = '/sg13cmos5l_stdcell_slow_1p08V_125C\.lib$'
+vth = "std"
+
+[cells]
+# Only cells whose names match appear in the cell picker. Named groups set
+# the picker fields: family (buffer or inverter), drive (strength slider),
+# vth (overrides the source's vth). A matching cell that is not a plain
+# one-input, one-output buffer or inverter is dropped with a warning.
+regex = '^sg13cmos5l_(?P<family>buf|inv)_(?P<drive>\d+)$'
+
+# Cell selected at startup. Vth starts at the first catalog Vth; when this
+# family and drive do not exist there, the nearest drive is used.
+default_family = "buf"
+default_drive = 4
+
+[path]
+# Total wire length from point A (the drive cell) to point B (the final
+# loading buffer, or the open wire end when that is disabled). The GUI's
+# length entry starts at this value.
+default_length_um = 5000.0
+
+# Sweeps snap route lengths to multiples of this (um)
+length_step_um = 100.0
+
+# Longest pi segment in the wire model. Each wire run between cells is split
+# into the fewest equal pieces that keep every piece at or below this length.
+max_pi_segment_um = 50.0
+
+[wire]
+# Dropdown defaults. `layer` is a routing layer from the tech LEF;
+# `ground_plane` is a layer below it, or "FOX" for the substrate;
+# `over_layer` is a layer above it (external net loading from above), or
+# "none". "top" means the topmost routing layer, and becomes "none" when
+# `layer` is itself the top layer. (layer and ground_plane defaults are
+# placeholders.)
+layer = "Metal4"
+ground_plane = "Metal3"
+over_layer = "top"
+
+# Cuts per via in the stacks that take every driver output up from its pin
+# layer to `layer`, and every receiving input pin back down. All
+# SG13CMOS5L buffer and inverter pins are on Metal1. The GUI shows
+# `choices` as radio buttons; `default` is selected at start.
+[wire.via_cuts]
+choices = [1, 2]
+default = 1
+
+# Every slider shows its max in an entry box beside it; editing the box
+# changes the slider's range.
+
+# Wire width, as a multiple of the layer's minimum width. (max is a
+# placeholder.)
+[wire.width_factor]
+default = 1.0
+min = 1.0
+max = 10.0
+# Sliders snap to step, and a tick marks every step.
+step = 0.5
+
+# Same-layer neighbor wire on each side, at this many times the layer's
+# minimum spacing for a wire of the chosen width (the LEF spacing table
+# raises the minimum for wide wires). (Default 1.0 = densest routing, a
+# placeholder.)
+[wire.spacing_factor]
+default = 1.0
+min = 1.0
+max = 10.0
+# Sliders snap to step, and a tick marks every step.
+step = 0.5
+
+# All wire capacitance (to the neighbors, the ground plane and the over
+# layer) goes straight to ground and is scaled by this factor. (min and max
+# are placeholders.)
+[wire.cap_multiplier]
+default = 1.1
+min = 1.0
+max = 2.0
+# Sliders snap to step, and a tick marks every step.
+step = 0.05
+
+# Not in the GUI. For the experiment on whether the coupled nets' pulling
+# strength matters: when above 0, each stage's wire caps join one node that
+# goes to ground through this resistance. 0 grounds every cap directly.
+[experimental]
+pull_ohms = 0.0
+
+[rc]
+# Wire R and C (area and fringe to the plane layer, sidewall coupling vs
+# spacing) and via resistance come from Magic's extraction rules at this RC
+# corner: "" (typical), hrhc, hrlc, lrhc, lrlc. High R / high C pairs with
+# the slow corner.
+magic_tech = "ihp-sg13cmos5l/magic/ihp-sg13cmos5l-extract.tech"
+corner = "hrhc"
+
+# Wire capacitance per um comes from running Magic's own extraction on a
+# test structure, once per geometry (cached). Magic starts with this rc
+# file and extracts with style "<magic_style>(<corner>)".
+magicrc = "ihp-sg13cmos5l/magic/ihp-sg13cmos5l.magicrc"
+magic_style = "ngspice"
+
+# Metal sheet resistance scales with temperature (the libraries' corner
+# temperature): R(T) = R(T0) * (1 + TC1 * (T - T0)), T0 = 300 K.
+tc_reference_c = 26.85
+
+# LEF layer name -> Magic layer name. FOX is the substrate.
+[rc.magic_layers]
+Metal1 = "metal1"
+Metal2 = "metal2"
+Metal3 = "metal3"
+Metal4 = "metal4"
+TopMetal1 = "metal5"
+FOX = "substrate"
+
+# LEF cut layer -> Magic contact name, for per-cut via resistance.
+[rc.magic_vias]
+Via1 = "via1"
+Via2 = "via2"
+Via3 = "via3"
+TopVia1 = "via4"
+
+# TC1 in ppm/K, SG13CMOS5L process specification Rev. 0.2, section 3.3.
+# The spec gives none for vias, so via resistance does not scale.
+[rc.tc1_ppm_per_k]
+Metal1 = 3400
+Metal2 = 3500
+Metal3 = 3500
+Metal4 = 3500
+TopMetal1 = 3700
+
+# Resistance between the ideal supply and each cell's power pin, and between
+# each cell's ground pin and ideal ground: one resistor per pin, per cell
+# (drive cell, every repeater, and the end load). (min and max are
+# placeholders.)
+[supply.pin_ohms]
+default = 50.0
+min = 0.0
+max = 200.0
+# Sliders snap to step, and a tick marks every step.
+step = 10.0
+
+[solve]
+# Max-transition slider default, in ns. The slider's range runs from the
+# smallest to the largest input-slew index of the selected cell's Liberty
+# delay tables. (0.5 is a placeholder.)
+default_max_tran_ns = 0.5
+
+# The max-transition slider snaps to multiples of this, in ns, and a tick
+# marks every one.
+max_tran_step_ns = 0.05
+
+# Upper limit on the stage count search (an upward scan, so a limit the
+# cell cannot meet costs this many probes). Past it, the cell is reported as
+# unable to meet the max transition, with the best value reached.
+# (Placeholder.)
+max_stages = 64
+
+# ngspice transient step; written as both tstep and tmax in `.tran`.
+# "auto" sizes it from the fastest stage's estimated transition:
+# clamp(estimate / 20, 1 ps, 10 ps), so a short, fast route gets 1-3 ps and a
+# long one keeps the 10 ps cap (measured: 2.0 ps at 50 um, 10 ps from 1 mm up).
+# A number is a fixed step in ps. The input ramp is not part of the formula: it
+# is a constant 31 ps for every SG13CMOS5L route, so min(ramp, estimate) would
+# pin every route to 1.55 ps (ledger ruling R3).
+tran_step = "auto"
+
+# Multiplies the auto step, applied after the 1-10 ps clamp so that halving a
+# 1 ps step is not a no-op. Only the convergence tests change it.
+tran_step_scale = 1.0
+
+# Not in the GUI. Delay ends when the target (the final loading buffer's
+# input pin, or the open wire end) has completed this much of its swing:
+# X% of VDD on a rising edge, (100 - X)% of VDD on a falling edge. The start
+# is always the input ramp at 50%.
+[measure]
+delay_target_swing_pct = 50.0
+
+# Final loading buffer at point B (a GUI checkbox). It is picked from the
+# cell catalog by family and drive and takes the selected cell's Vth.
+# Delay is measured 50% to 50%, from the ramp at the drive cell's input to
+# this buffer's input pin (after the down-vias); when disabled, to the open
+# wire end at B.
+[end_load]
+enabled = true
+family = "buf"
+drive = 4
+
+# Inverter routes only. An even stage count preserves polarity; an odd one does
+# not, so the solver picks a fix:
+#   "auto"     - evaluate both and keep the lower delay
+#   "even"     - the smallest passing even stage count above the odd one
+#   "restorer" - a restorer cell at point B
+# The restorer replaces the end load and drives `restore_fanout` copies of
+# itself, written as one instance with m=. Its output transition must also meet
+# the max transition; when it does not, the fix is not used and the result
+# carries a warning naming [polarity]. Buffer routes ignore this section.
+[polarity]
+policy = "auto"
+restore_family = "inv"
+restore_drive = 2
+restore_fanout = 3
+
+[lef]
+# Tech LEF first (routing layers), then cell LEFs. Each selectable cell's
+# supply pins come from its LEF pins with USE POWER / USE GROUND; the IHP
+# Liberty files have no pg_pin groups.
+files = [
+  "ihp-sg13cmos5l/lef/sg13cmos5l_tech.lef",
+  "ihp-sg13cmos5l/lef/sg13cmos5l_stdcell.lef",
+]
+
+[spice]
+simulator = "ngspice"
+
+# Transistor netlists: the catalog's cells and their `.subckt` port order; decks
+# include the extracted netlists, never these. Every selectable cell needs a
+# .subckt here.
+netlists = [
+  "ihp-sg13cmos5l/spice/sg13cmos5l_stdcell.spice",
+]
+
+# Compiled Verilog-A compact models, loaded before the deck is read.
+osdi = [
+  "ihp-sg13cmos5l/osdi/psp103.osdi",
+  "ihp-sg13cmos5l/osdi/psp103_nqs.osdi",
+]
+
+# Every catalog cell has a full-accuracy extracted netlist here, made from
+# the PDK's standard-cell GDS with Magic. They are reduced at runtime, so the
+# demo needs neither the GDS nor a simulator beyond ngspice.
+[spice.lpe]
+prebuilt = ["ihp-sg13cmos5l/lpe"]
+
+# The vendored netlists are full-accuracy extractions (every R and C); the
+# demo reduces them to one lump at runtime with the vendored reducer beside
+# this file. Set algorithm = "none" to simulate the full RC network instead.
+[spice.lpe.reduce]
+algorithm = "lump"
+tau = 1e-14
+max_fill = 6
+r_threshold = 0.0
+short_body_to_rail = true
+binary = "bin/spice-subckt-rc-reduce"
+
+# Loaded as `.lib <path> <section>`. {corner} is the libraries' corner in
+# lower case: SS -> mos_ss.
+[[spice.models]]
+path = "ihp-sg13cmos5l/ngspice/models/cornerMOSlv.lib"
+section = "mos_{corner}"
+
+# --- Try the farm path -------------------------------------------------------
+# Same self-contained demo technology as demo.toml, with execution on LSF.
+# Needs bsub/bjobs/bkill on PATH (the lsf-emulator works) and a queue named
+# "normal". Job staging lands in work_dir; probes cache as usual, so a second
+# run submits nothing. Try it with:
+#   longhaul check --config src/longhaul/demo/lsf.toml
+#   longhaul solve --config src/longhaul/demo/lsf.toml --set length_um=2000
+#   longhaul sweep --config src/longhaul/demo/lsf.toml --sweep <spec> --out out
+[execution.lsf]
+enabled = true
+queue = "normal"
+work_dir = "/tmp/longhaul-lsf-work"
+max_jobs = 4
+memory_mb = 1024
+timeout_s = 600
+poll_interval_s = 0.5
