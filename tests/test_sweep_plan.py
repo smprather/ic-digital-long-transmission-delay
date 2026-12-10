@@ -49,6 +49,23 @@ def test_fixed_route_values_keep_their_precision(pdk):
     assert all(point.max_tran_ns == 0.47 for item in p.routes for point in item.points)
 
 
+def test_grouping_by_sigma_makes_a_curve_per_sigma_without_touching_routes(pdk):
+    p = plan(pdk, x={"param": "length_um", "values": [1000.0, 2000.0]},
+             group_by=[{"param": "sigma", "values": [1.0, 3.0]}])
+    assert len(p.routes) == 2 and len(p.curves) == 2
+    assert {pt.sigma for r in p.routes for pt in r.points} == {1.0, 3.0}
+    assert curve_label(p.routes[0].points[0].curve) == "sigma=1"
+    assert {r.route.length_um for r in p.routes} == {1000.0, 2000.0}
+
+
+def test_sigma_as_the_x_axis(pdk):
+    p = plan(pdk, x={"param": "sigma", "from": 0.0, "to": 2.0, "count": 3})
+    assert p.x_values == (0.0, 1.0, 2.0)
+    assert len(p.routes) == 1
+    assert [pt.x for pt in p.routes[0].points] == [0.0, 1.0, 2.0]
+    assert [pt.sigma for pt in p.routes[0].points] == [0.0, 1.0, 2.0]
+
+
 def test_a_width_sweep_snaps_its_default_to_itself(pdk):
     from longhaul.config import Range
 

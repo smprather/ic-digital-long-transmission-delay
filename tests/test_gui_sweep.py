@@ -1220,11 +1220,27 @@ def test_a_sweep_forwards_the_sigma_override(qtbot, pdk, tmp_path):
                    sweep_solve_fn=solve)
     qtbot.addWidget(keep_alive(w))
     w.main_tabs.setCurrentIndex(1)
-    w.sweep_tab.sigma_slider.setValue(1.0)
+    w.sweep_tab.set_fixed({"sigma": 1.0})
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     assert seen and all(value == 1.0 for value in seen)
+
+
+def test_sigma_can_be_a_grouping_axis(qtbot, pdk, tmp_path):
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    tab = w.sweep_tab
+    configure(tab)
+    choose(tab.group_rows[0].param, "sigma")
+    tab.group_rows[0].values.setText("1, 3")
+
+    spec = tab.spec()
+    assert [axis.param for axis in spec.group_by] == ["sigma"]
+    assert "sigma" not in spec.fixed
+    item = tab.fixed_table.item(tab._fixed_row["sigma"], 1)
+    assert not item.flags() & Qt.ItemFlag.ItemIsEditable
 
 
 def test_the_metrics_list_tracks_real_hover(win):

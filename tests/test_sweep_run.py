@@ -394,3 +394,22 @@ def test_farm_sweep_cached_points_submit_nothing(pdk, tmp_path):
                             executor=farm))
     assert farm.submitted == []
     assert [g.status for g in second] == [g.status for g in first]
+
+
+def test_a_points_own_sigma_wins_over_the_study_sigma(pdk, tmp_path):
+    from longhaul.sweep import PlannedRoute, Point, SweepPlan
+
+    seen = []
+
+    def solve(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+              sigma=None):
+        seen.append(sigma)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    base = small_plan(pdk)
+    points = (Point(0.5, 1000.0, (("sigma", 1.0),), sigma=1.0),
+              Point(0.5, 1000.0, (("sigma", 2.0),), sigma=2.0))
+    plan = SweepPlan(base.spec, "length_um", (1000.0,), (points[0].curve, points[1].curve),
+                     (PlannedRoute(base.routes[0].route, points),), (), (), ())
+    list(run_sweep(fake_tech(pdk, tmp_path), plan, "s", solve_fn=solve, sigma=9.0))
+    assert seen == [1.0, 2.0]

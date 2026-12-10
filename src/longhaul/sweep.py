@@ -56,6 +56,10 @@ class Point:
     max_tran_ns: float
     x: Any
     curve: _CURVE
+    # The sigma this point solves at; None takes the spec's fixed sigma, then
+    # the study's, then the config's. Sigma is applied after the probes, so
+    # sweeping it reuses cached probes and costs no extra simulations.
+    sigma: float | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +135,8 @@ def _grid(cfg: Config, param: str) -> tuple[float, float, float, float]:
         return 0.0, cfg.length_step_um, cfg.length_step_um, math.inf
     if param == "max_tran_ns":
         return 0.0, cfg.max_tran_step_ns, cfg.max_tran_step_ns, math.inf
+    if param == "sigma":
+        return 0.0, 0.5, 0.0, math.inf
     r = getattr(cfg, param)
     return r.min, r.step, r.min, r.max
 
@@ -482,14 +488,17 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
     fixed = fixed_defaults(cfg, catalog, stack) | spec.fixed
     if not supports_planes:
         fixed["ground_plane"], fixed["over_layer"] = "FOX", "none"
+    fixed.setdefault("sigma", cfg.variation_sigma)
     for param in NUMERIC:
         if param not in swept:
             _check_fixed_number(cfg, param, fixed[param])
     fixed_tran = fixed.pop("max_tran_ns")
+    fixed.pop("sigma")  # not a route field; points carry it (see Point.sigma)
     base = RouteInputs(**fixed)
 
     tran_group = next((v for p, v in group_vals if p == "max_tran_ns"), None)
-    route_groups = [(p, v) for p, v in group_vals if p != "max_tran_ns"]
+    sigma_group = next((v for p, v in group_vals if p == "sigma"), None)
+    route_groups = [(p, v) for p, v in group_vals if p not in ("max_tran_ns", "sigma")]
     names = [p for p, _ in group_vals]
     curves = tuple(tuple(zip(names, combo))
                    for combo in itertools.product(*(v for _, v in group_vals)))
@@ -511,26 +520,34 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
         skipped.append(f"{curve_label(curve)} | {xp}={xtext}: {why}")
         skip_groups.setdefault((curve_label(curve), group_why or why), []).append(xtext)
 
-    def label_for(limit, assigned):
-        return tuple((p, limit if p == "max_tran_ns" else assigned[p]) for p, _ in group_vals)
+    def label_for(limit, assigned, sigma=None):
+        return tuple(
+            (p, limit if p == "max_tran_ns" else sigma if p == "sigma" else assigned[p])
+            for p, _ in group_vals)
 
     for combo in itertools.product(*(v for _, v in route_groups)):
         assigned = dict(zip((p for p, _ in route_groups), combo))
-        xs = [None] if xp == "max_tran_ns" else x_values
+        xs = [None] if xp in ("max_tran_ns", "sigma") else x_values
         for x in xs:
             values = dict(assigned)
             if x is not None:
                 values[xp] = x
             route = base
             for k, v in values.items():
-                if k == "max_tran_ns":
+                if k in ("max_tran_ns", "sigma"):
                     continue
                 route = replace(route, **{k: v})
             if xp == "max_tran_ns":
                 limits = [(v, v) for v in x_values]
             else:
                 limits = [(t, x) for t in (tran_group or [fixed_tran])]
-            shown_x = "any" if xp == "max_tran_ns" else _text(x)
+            shown_x = "any" if xp in ("max_tran_ns", "sigma") else _text(x)
+            if xp == "sigma":
+                sigmas = list(x_values)
+            elif sigma_group is not None:
+                sigmas = list(sigma_group)
+            else:
+                sigmas = [None]
 
             prefix_curve = tuple((p, assigned[p]) for p, _ in route_groups)
 
@@ -570,15 +587,23 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             lo, hi = tran_bounds_ns(cfg, th, cell)
             points = []
             for limit, px in sorted(limits, key=lambda t: t[0]):
-                curve = label_for(limit, assigned) if tran_group is not None else prefix_curve
+                shown_px = sigmas[0] if xp == "sigma" else px
+                curve = (label_for(limit, assigned, sigmas[0])
+                         if tran_group is not None or sigma_group is not None
+                         else prefix_curve)
                 if not lo <= limit <= hi:
-                    skip(curve, _text(px),
+                    skip(curve, _text(shown_px),
                          f"max_tran_ns={limit:g} outside the {lo:g}..{hi:g} ns span "
                          f"of {cell.name}",
                          (f"max_tran_ns outside the {lo:g}..{hi:g} ns span of {cell.name}"
                           if xp == "max_tran_ns" else None))
                     continue
-                points.append(Point(limit, px, curve))
+                for sigma_value in sigmas:
+                    point_curve = (label_for(limit, assigned, sigma_value)
+                                   if tran_group is not None or sigma_group is not None
+                                   else prefix_curve)
+                    points.append(Point(limit, sigma_value if xp == "sigma" else px,
+                                        point_curve, sigma_value))
             if points:
                 routes.append(PlannedRoute(route, tuple(points)))
 
@@ -626,8 +651,17 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
 
     def solve_point(route, point) -> PointResult:
         extra = {"executor": executor} if executor is not None else {}
-        if sigma is not None:
-            extra["sigma"] = sigma
+        # Precedence: the point's own sigma (swept), then the spec's fixed
+        # sigma, then the study sigma this run was asked for.
+        point_sigma = point.sigma
+        if point_sigma is None:
+            point_sigma = plan.spec.fixed.get("sigma")
+        if point_sigma is None:
+            point_sigma = sigma
+        # Omit the kwarg at the config default: solve() falls back to it, and
+        # solve functions that predate the sigma parameter never see it.
+        if point_sigma is not None and point_sigma != tech.cfg.variation_sigma:
+            extra["sigma"] = point_sigma
         try:
             result = solve_fn(tech, route, point.max_tran_ns, cancel=cancel,
                               progress=progress, sweep_id=sweep_id, **extra)

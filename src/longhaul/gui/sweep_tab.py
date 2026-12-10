@@ -43,7 +43,7 @@ from longhaul.errors import (
 )
 from longhaul.gui.jobs import SWEEP, Job
 from longhaul.gui.theme import PLOT_STYLE
-from longhaul.gui.widgets import GROUND_PLANE_HELP, LAYER_ABOVE_HELP, FloatSlider
+from longhaul.gui.widgets import GROUND_PLANE_HELP, LAYER_ABOVE_HELP
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.sweep import (
     PlanPreview,
@@ -185,6 +185,7 @@ PARAM_LABELS = {
     "length_um": "Length (um)", "width_factor": "Width factor",
     "spacing_factor": "Spacing factor", "cap_multiplier": "Cap multiplier",
     "supply_pin_ohms": "Supply R (ohm)", "max_tran_ns": "Max transition (ns)",
+    "sigma": "N sigma",
     "vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Layer",
     "ground_plane": "Ground plane", "over_layer": "Layer above",
     "via_cuts": "Via cuts", "end_load": "End load",
@@ -594,11 +595,6 @@ class SweepTab(QWidget):
         budget.addWidget(QLabel("Total points"))
         budget.addWidget(self.point_count_label)
         budget.addStretch(1)
-        sigma_high = max(10.0, tech.cfg.variation_sigma)
-        self.sigma_slider = FloatSlider(
-            "N sigma", "", Range(min(tech.cfg.variation_sigma, sigma_high), 0.0,
-                                 sigma_high, 0.5))
-        self.sigma_slider.setValue(tech.cfg.variation_sigma, preserve_exact=True)
 
         self.outputs_list = QListWidget()
         self.outputs_list.setFixedHeight(130)
@@ -615,17 +611,11 @@ class SweepTab(QWidget):
             item.setCheckState(Qt.CheckState.Checked if name == DEFAULT_METRIC
                                else Qt.CheckState.Unchecked)
             self.outputs_list.addItem(item)
-        self.metric_combo = QComboBox()
-        for name in outputs.plottable_names():
-            self.metric_combo.addItem(outputs.by_name(name).label, name)
-        self.add_metric_button = QPushButton("Add metric")
-        metric_row = QHBoxLayout()
-        metric_row.addWidget(self.metric_combo, 1)
-        metric_row.addWidget(self.add_metric_button)
-
         self.copy_button = QPushButton("Import Solve tab parameters")
         # One table: every parameter and its fixed value, or the values the sweep
         # will try. A swept row is read-only and greyed; its cell says what varies.
+        # N sigma sits in PARAMS like any other axis; it is not a route field,
+        # so Import Solve tab parameters leaves its row alone.
         self.fixed_table = QTableWidget(len(PARAMS), 2)
         self.fixed_table.setHorizontalHeaderLabels(["Parameter", "Values"])
         self.fixed_table.verticalHeader().setVisible(False)
@@ -634,7 +624,7 @@ class SweepTab(QWidget):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.fixed_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._fixed_row = {name: r for r, name in enumerate(PARAMS)}
-        self._fixed_text: dict[str, str] = {}
+        self._fixed_text: dict[str, str] = {"sigma": _text(tech.cfg.variation_sigma)}
         for r, name in enumerate(PARAMS):
             label = QTableWidgetItem(param_label(name))
             label.setData(Qt.ItemDataRole.UserRole, name)
@@ -643,7 +633,7 @@ class SweepTab(QWidget):
             self.fixed_table.setItem(r, 1, QTableWidgetItem(""))
         self.fixed_table.setFixedHeight(
             header.sizeHint().height() + sum(
-                self.fixed_table.rowHeight(r) for r in range(len(PARAMS))) + 6)
+                self.fixed_table.rowHeight(r) for r in range(self.fixed_table.rowCount())) + 6)
 
         self.plan_button = QPushButton("Plan")
         self.plan_button.setToolTip(
@@ -674,10 +664,8 @@ class SweepTab(QWidget):
         left.addWidget(self.rules_row)
         left.addWidget(self.geometry_label)
         left.addLayout(budget)
-        left.addWidget(self.sigma_slider)
         left.addWidget(QLabel("Metrics to plot"))
         left.addWidget(self.outputs_list)
-        left.addLayout(metric_row)
         left.addWidget(QLabel("Parameters and values"))
         left.addWidget(self.copy_button)
         left.addWidget(self.fixed_table)
@@ -770,8 +758,6 @@ class SweepTab(QWidget):
         self.plane_combo.currentTextChanged.connect(self._mark_changed)
         self.over_combo.currentTextChanged.connect(self._mark_changed)
         self.outputs_list.itemChanged.connect(self._on_metric_changed)
-        self.add_metric_button.clicked.connect(
-            lambda: self.add_metric(self.metric_combo.currentData()))
         self.fixed_table.itemChanged.connect(self._on_fixed_changed)
         self.plan_button.clicked.connect(self.make_plan)
         self.copy_button.clicked.connect(self.copy_from_main)
@@ -858,8 +844,15 @@ class SweepTab(QWidget):
         self._mark_changed()
 
     def sigma(self) -> float:
-        """The N-sigma value this sweep runs with."""
-        return self.sigma_slider.value()
+        """The N-sigma value this sweep runs with, from the table's last row."""
+        text = self._fixed_text.get("sigma", "")
+        try:
+            value = float(text)
+        except ValueError:
+            raise PlanError(f"N sigma: {text!r} is not a number") from None
+        if value < 0:
+            raise PlanError(f"N sigma must be non-negative, got {value:g}")
+        return value
 
     def sigma_override(self) -> float | None:
         """The sweep's N-sigma when it differs from the config's."""
@@ -920,6 +913,8 @@ class SweepTab(QWidget):
 
     def _param_step(self, param: str) -> float | None:
         cfg = self.tech.cfg
+        if param == "sigma":
+            return 0.5
         if param == "length_um":
             return cfg.length_step_um
         if param == "max_tran_ns":
@@ -1015,6 +1010,7 @@ class SweepTab(QWidget):
         # Their rows are not read, so an empty or bad row there cannot block planning.
         drop = swept | ({"ground_plane", "over_layer"} if "layer" in swept else set())
         fixed = self._fixed([k for k in PARAMS if k not in drop])
+        self.sigma()  # a bad N-sigma cell fails planning here, not mid-run
         chosen = self.chosen_metrics()
         if not chosen:
             raise PlanError("outputs: tick at least one output to plot")

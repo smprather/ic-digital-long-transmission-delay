@@ -11,7 +11,7 @@ from longhaul import outputs as outputs_mod
 from longhaul.errors import PlanError
 
 NUMERIC = ("length_um", "width_factor", "spacing_factor", "cap_multiplier",
-           "supply_pin_ohms", "max_tran_ns")
+           "supply_pin_ohms", "max_tran_ns", "sigma")
 CATEGORICAL = ("vth", "family", "drive", "layer", "ground_plane", "over_layer",
                "via_cuts", "end_load")
 PARAMS = NUMERIC + CATEGORICAL
