@@ -3,8 +3,9 @@
 A deck builder records what to measure as `Measure` specs. ngspice renders
 them as `meas` lines; other backends evaluate the same specs in Python from
 the simulated waveforms, following ngspice `meas` semantics: crossings are
-found independently from t=0 and linearly interpolated, and avg/integ use
-the trapezoid rule with linearly interpolated end points.
+found independently (from the crossing's `after_s` when set) and linearly
+interpolated, and avg/integ use the trapezoid rule with linearly
+interpolated end points.
 """
 
 import bisect
@@ -31,11 +32,13 @@ class Signal:
 
 @dataclass(frozen=True)
 class Crossing:
-    """The first crossing of `level` by `signal` in direction `edge`."""
+    """The first crossing of `level` by `signal` in direction `edge` at or
+    after `after_s` (the start of the window it belongs to)."""
 
     signal: Signal
     level: float
     edge: str  # "rise" or "fall"
+    after_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -65,7 +68,9 @@ def _crossing_time(time: Sequence[float], values: Sequence[float],
             span = curr - prev
             if span == 0:
                 return None
-            return time[i - 1] + (level - prev) * (time[i] - time[i - 1]) / span
+            at = time[i - 1] + (level - prev) * (time[i] - time[i - 1]) / span
+            if at >= crossing.after_s:
+                return at
     return None
 
 
@@ -124,8 +129,8 @@ def evaluate(measures: Sequence[Measure], time: Sequence[float],
         elif measure.kind in ("avg", "integ"):
             values = series(measure.signal)
             stop = measure.stop_s
-            if measure.kind == "integ":
-                stop = results.get(measure.stop_at) if measure.stop_at else None
+            if measure.kind == "integ" and measure.stop_at:
+                stop = results.get(measure.stop_at)
             if values is not None and stop is not None and stop > measure.start_s:
                 area = _integral(times, values, measure.start_s, stop)
                 value = area if measure.kind == "integ" else area / (stop - measure.start_s)
@@ -134,19 +139,23 @@ def evaluate(measures: Sequence[Measure], time: Sequence[float],
     return results
 
 
-def check_measurements(found: Mapping[str, float], names: Sequence[str]) -> dict[str, float]:
+def check_measurements(found: Mapping[str, float], names: Sequence[str],
+                       optional: Sequence[str] = ()) -> dict[str, float]:
     """The named measurements from `found`, raising as ngspice parsing always has.
 
     Missing or non-finite values raise MeasurementMissing; a non-positive
     `tr_*` raises SimulationFailed. Name lookup is case-insensitive, as
-    simulator output casing is not consistent.
+    simulator output casing is not consistent. Names in `optional` may be
+    missing or non-finite and are then left out of the result.
     """
     lowered = {name.lower(): value for name, value in found.items()}
-    missing = [n for n in names if n.lower() not in lowered
-               or not math.isfinite(lowered[n.lower()])]
+    optional_lower = {n.lower() for n in optional}
+    missing = [n for n in names if n.lower() not in optional_lower
+               and (n.lower() not in lowered or not math.isfinite(lowered[n.lower()]))]
     if missing:
         raise MeasurementMissing(f"measurement missing or not finite: {', '.join(missing)}")
-    values = {n: float(lowered[n.lower()]) for n in names}
+    values = {n: float(lowered[n.lower()]) for n in names
+              if n.lower() in lowered and math.isfinite(lowered[n.lower()])}
     bad = [n for n, v in values.items() if n.lower().startswith("tr_") and not v > 0]
     if bad:
         raise SimulationFailed(f"transition time not positive: {', '.join(bad)}")
@@ -166,14 +175,14 @@ def _crossing_to_json(crossing: Crossing | None) -> dict | None:
     if crossing is None:
         return None
     return {"signal": signal_to_json(crossing.signal), "level": crossing.level,
-            "edge": crossing.edge}
+            "edge": crossing.edge, "after_s": crossing.after_s}
 
 
 def _crossing_from_json(doc: Mapping | None) -> Crossing | None:
     if doc is None:
         return None
     return Crossing(signal=signal_from_json(doc["signal"]), level=doc["level"],
-                    edge=doc["edge"])
+                    edge=doc["edge"], after_s=doc.get("after_s", 0.0))
 
 
 def measure_to_json(measure: Measure) -> dict:

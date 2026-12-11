@@ -3,12 +3,13 @@
 import json
 import math
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from longhaul import outputs as outputs_mod
 from longhaul.errors import PlanError
+from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 
 NUMERIC = ("length_um", "width_factor", "spacing_factor", "cap_multiplier",
            "supply_pin_ohms", "max_tran_ns", "sigma")
@@ -56,6 +57,7 @@ class SweepSpec:
     outputs: tuple[str, ...]
     fixed: dict[str, Any]
     provenance: Provenance | None = None
+    sides: SideRoutes = field(default_factory=SideRoutes)
 
 
 def _kind(param: str) -> str:
@@ -193,7 +195,7 @@ def _parse_provenance(raw: Any) -> Provenance:
 
 
 def parse_sweep(doc: dict) -> SweepSpec:
-    doc = _table(doc, "<file>", ("sweep", "provenance"))
+    doc = _table(doc, "<file>", ("sweep", "provenance", "sides"))
     if "sweep" not in doc:
         raise PlanError("sweep: the file needs a [sweep] table")
     sw = _table(doc["sweep"], "sweep",
@@ -256,7 +258,8 @@ def parse_sweep(doc: dict) -> SweepSpec:
 
     prov = _parse_provenance(doc["provenance"]) if "provenance" in doc else None
     return SweepSpec(name, max_points, x, tuple(groups), plane, over,
-                     tuple(outs), fixed, prov)
+                     tuple(outs), fixed, prov,
+                     sides=parse_sides_table(doc.get("sides")))
 
 
 def load_sweep(path: Path) -> SweepSpec:
@@ -318,6 +321,7 @@ def dump_sweep(spec: SweepSpec) -> str:
               "",
               "[sweep.fixed]"]
     lines += [f"{k} = {_scalar(v)}" for k, v in spec.fixed.items()]
+    lines += ["", *dump_sides_table(spec.sides).splitlines()]
     p = spec.provenance
     if p is not None:
         lines += ["", "[provenance]",

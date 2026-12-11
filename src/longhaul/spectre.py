@@ -112,7 +112,8 @@ def _psf_file(workdir: Path, edge: str, log: Path) -> Path:
 
 def _values(deck: Deck, waveforms: Waveforms) -> dict[str, float]:
     signals = {s: waveforms.signal(s) for s in saved_signals(deck.measures, deck.waveform)}
-    return check_measurements(evaluate(deck.measures, waveforms.time, signals), deck.names)
+    return check_measurements(evaluate(deck.measures, waveforms.time, signals),
+                              deck.names, deck.optional)
 
 
 def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = None) -> RunOutput:
@@ -150,12 +151,11 @@ def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = Non
         values = _values(deck, waveforms)
     except SimulationFailed as e:
         raise type(e)(str(e), [log]) from None
-    vin = waveforms.signal(deck.waveform[0])
-    vt = waveforms.signal(deck.waveform[1])
-    rows = "\n".join(f"{t:.9e} {a:.9e} {b:.9e}"
-                     for t, a, b in zip(waveforms.time, vin, vt))
-    (workdir / f"{deck.edge}_wave_full.dat").write_text(
-        f"time v(in) v({deck.waveform[1].name})\n{rows}\n")
+    columns = [waveforms.signal(s) for s in deck.waveform]
+    rows = "\n".join(f"{t:.9e} " + " ".join(f"{values[i]:.9e}" for values in columns)
+                     for i, t in enumerate(waveforms.time))
+    header = "time " + " ".join(spice_signal(s) for s in deck.waveform)
+    (workdir / f"{deck.edge}_wave_full.dat").write_text(f"{header}\n{rows}\n")
     return RunOutput(values, out.stdout + out.stderr, out.seconds)
 
 

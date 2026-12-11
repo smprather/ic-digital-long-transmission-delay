@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 
 from longhaul import grid
 from longhaul.catalog import Catalog, Cell
@@ -11,6 +11,7 @@ from longhaul.errors import ConfigError, RouteError
 from longhaul.liberty import Pvt, Thresholds
 from longhaul.magic_cap import CapGeometry, CapPerUm
 from longhaul.magic_rules import MagicRules
+from longhaul.sides import SideRoutes, validate_sides
 from longhaul.techlef import LayerStack
 from longhaul.wire_rc import magic_via_cut_ohm
 
@@ -30,6 +31,16 @@ class RouteInputs:
     via_cuts: int
     supply_pin_ohms: float
     end_load: bool
+    sides: SideRoutes = field(default_factory=SideRoutes)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "sides", self.sides.effective())
+
+
+# Every scalar route field, for the derived field lists (knobs, columns, --set
+# keys) that must not treat the nested side-routes value as a scalar.
+ROUTE_SCALAR_FIELDS: tuple[str, ...] = tuple(
+    f.name for f in fields(RouteInputs) if f.name != "sides")
 
 
 @dataclass(frozen=True)
@@ -41,6 +52,9 @@ class WireModel:
     c_f_per_um: float
     c_ground_f_per_um: float
     c_couple_f_per_um: float
+    # Total lateral coupling to both neighbors before the multiplier, which
+    # the scaled fields above have already applied.
+    c_couple_unscaled_f_per_um: float
     cap: CapPerUm | None  # None when using wire RC backend
     via_up_ohm: float
     via_down_ohm: float
@@ -194,6 +208,73 @@ def required_via_cuts(stack: LayerStack, route: RouteInputs) -> int:
     return layer.min_cuts(route.width_factor * layer.min_width_um)
 
 
+# The grid the track search compares on: far below any LEF manufacturing grid,
+# so floating-point noise at an exact fit cannot skip a track.
+GRID_UM = 1e-6
+# Grid steps per micron. Dividing an integer count by it gives the nearest float
+# to the decimal value (0.28, not 0.27999999999999997 from multiplying by 1e-6).
+GRID_PER_UM = 1_000_000
+
+
+@dataclass(frozen=True)
+class TrackGeometry:
+    """Where the same-layer neighbors sit: the snapped gap on routing tracks."""
+
+    layer: str
+    direction: str
+    pitch_um: float
+    offset_um: float | None
+    width_um: float
+    min_gap_um: float
+    tracks: int
+    gap_um: float
+
+    @property
+    def skipped(self) -> int:
+        """Tracks between the victim and each neighbor that carry no wire."""
+        return self.tracks - 1
+
+    @property
+    def exact(self) -> bool:
+        """Whether the snapped gap meets the requested minimum exactly, on the grid."""
+        return round(self.gap_um / GRID_UM) == round(self.min_gap_um / GRID_UM)
+
+
+def track_geometry(stack: LayerStack, route: RouteInputs) -> TrackGeometry:
+    """The track-snapped neighbor geometry for `route`.
+
+    The victim is centered on a track of its layer. Each neighbor sits on the
+    nearest track on its side whose edge-to-edge gap meets the requested
+    minimum (`spacing_factor` times the width-dependent LEF minimum spacing,
+    long parallel run). The search runs on integers of `GRID_UM`, so an exact
+    fit counts as meeting the minimum. A layer with no preferred direction,
+    or no positive pitch across its routes, is a `RouteError` naming it.
+    """
+    layer = stack.layer(route.layer)
+    direction = layer.direction
+    if direction not in ("HORIZONTAL", "VERTICAL"):
+        raise RouteError(
+            f"layer: {route.layer} has no preferred routing direction in the tech LEF")
+    if direction == "HORIZONTAL":
+        pitch, offset = layer.pitch_y_um, layer.offset_y_um
+    else:
+        pitch, offset = layer.pitch_x_um, layer.offset_x_um
+    pitch_error = RouteError(
+        f"layer: {route.layer} has no track pitch across its "
+        f"{direction.lower()} routes in the tech LEF")
+    if pitch is None or not math.isfinite(pitch) or pitch <= 0:
+        raise pitch_error
+    width = route.width_factor * layer.min_width_um
+    min_gap = route.spacing_factor * layer.min_spacing(width)
+    P, W, G = (round(x / GRID_UM) for x in (pitch, width, min_gap))
+    if P <= 0:
+        raise pitch_error
+    k = max(1, -(-(G + W) // P))  # smallest k >= 1 with k*P - W >= G
+    return TrackGeometry(
+        layer=route.layer, direction=direction, pitch_um=pitch, offset_um=offset,
+        width_um=width, min_gap_um=min_gap, tracks=k, gap_um=(k * P - W) / GRID_PER_UM)
+
+
 def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: RouteInputs,
                    wire_rc_backend=None) -> None:
     """Raise RouteError, starting with the field name, for an unusable route.
@@ -215,6 +296,9 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         value = getattr(route, f.name)
         if f.type in (float, "float") and not math.isfinite(value):
             raise RouteError(f"{f.name}: must be finite, got {value}")
+    validate_sides(route.sides)
+    if route.sides.active and cfg.pull_ohms > 0:
+        raise RouteError("sides: active side geometries need experimental.pull_ohms = 0")
     if not route.length_um > 0:
         raise RouteError(f"length_um: must be positive, got {route.length_um}")
     for name in ("width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms"):
@@ -225,6 +309,7 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         raise RouteError(f"via_cuts: {route.via_cuts} is not one of {list(cfg.via_cut_choices)}")
     if route.layer not in stack.names():
         raise RouteError(f"layer: unknown routing layer {route.layer!r}")
+    track_geometry(stack, route)
     index = stack.index(route.layer)
     needed = required_via_cuts(stack, route)
     if route.via_cuts < needed:
@@ -255,13 +340,14 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
 def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, int]:
     """The wire's width, spacing and via cuts, from the LEF rules alone.
 
+    The spacing is the track-snapped gap from `track_geometry`: the gap the
+    routing tracks actually give, which may exceed the requested minimum.
     The physical geometry of a route needs no extraction, so a presentation can show
     it without running Magic; `wire_model` builds the electrical model on top of it.
     """
-    layer = stack.layer(route.layer)
-    width = route.width_factor * layer.min_width_um
-    spacing = route.spacing_factor * layer.min_spacing(width)
-    return width, spacing, max(route.via_cuts, required_via_cuts(stack, route))
+    geometry = track_geometry(stack, route)
+    return (geometry.width_um, geometry.gap_um,
+            max(route.via_cuts, required_via_cuts(stack, route)))
 
 
 def via_stack_ohm(cut_ohm: Callable[[str], float], stack: LayerStack,
@@ -304,6 +390,7 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
         r_ohm_per_um=r_per_um, c_f_per_um=cap.total_af * 1e-18 * route.cap_multiplier,
         c_ground_f_per_um=(cap.down_af + cap.up_af + cap.sub_af) * 1e-18 * route.cap_multiplier,
         c_couple_f_per_um=cap.couple_af * 1e-18 * route.cap_multiplier,
+        c_couple_unscaled_f_per_um=cap.couple_af * 1e-18,
         cap=cap, via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))
 
@@ -323,11 +410,13 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
     cell = catalog.get(route.vth, route.family, route.drive)
     end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
     width, spacing, cuts = wire_geometry(stack, route)
+    # The backend sees no multiplier; this function scales ground and coupling
+    # itself, so an active side geometry can scale only the ground-referenced part.
     rc = wire_rc_backend.rc_per_um(
         cfg=cfg, pvt=pvt, layer=route.layer, width_um=width, spacing_um=spacing,
         ground_plane=None if route.ground_plane in ("FOX", "none") else route.ground_plane,
         over_plane=None if route.over_layer == "none" else route.over_layer,
-        cap_multiplier=route.cap_multiplier, rules=rules, stack=stack, cancel=cancel)
+        cap_multiplier=1.0, rules=rules, stack=stack, cancel=cancel)
     bad = []
     if not (math.isfinite(rc.r_ohm_per_um) and rc.r_ohm_per_um > 0):
         bad.append(f"r={rc.r_ohm_per_um!r}")
@@ -349,10 +438,12 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
             lambda cut: wire_rc_backend.via_cut_ohm(cfg, pvt, cut, stack, rules),
             stack, pin_layer, route.layer, cuts)
 
+    multiplier = route.cap_multiplier
     return WireModel(
         width_um=width, spacing_um=spacing, cuts=cuts,
-        r_ohm_per_um=rc.r_ohm_per_um, c_f_per_um=rc.c_f_per_um,
-        c_ground_f_per_um=rc.c_ground_f_per_um,
-        c_couple_f_per_um=rc.c_couple_f_per_um, cap=None,
+        r_ohm_per_um=rc.r_ohm_per_um, c_f_per_um=rc.c_f_per_um * multiplier,
+        c_ground_f_per_um=rc.c_ground_f_per_um * multiplier,
+        c_couple_f_per_um=rc.c_couple_f_per_um * multiplier,
+        c_couple_unscaled_f_per_um=rc.c_couple_f_per_um, cap=None,
         via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))

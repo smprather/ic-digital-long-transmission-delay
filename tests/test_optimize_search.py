@@ -1,6 +1,7 @@
 import threading
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from helpers import fake_tech, patch_runner
@@ -23,7 +24,7 @@ WIDTH = KnobRange(1.0, 4.0, 0.5)
 
 
 def problem(**kw):
-    base = dict(  # noqa: C408  keyword form keeps the long literal readable
+    base: dict[str, Any] = dict(  # noqa: C408  keyword form keeps the long literal readable
         name="t",
         locked={"length_um": 5000.0, "max_tran_ns": 0.5, "spacing_factor": 1.0,
                 "ground_plane": "one_below", "over_layer": "one_above", "family": "buf",

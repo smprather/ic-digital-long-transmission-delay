@@ -10,6 +10,7 @@ from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -28,6 +29,7 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -42,9 +44,11 @@ from longhaul.errors import (
     SimulationFailed,
 )
 from longhaul.gui.jobs import SWEEP, Job
+from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import GROUND_PLANE_HELP, LAYER_ABOVE_HELP
 from longhaul.ngspice import CancelToken, raise_if_cancelled
+from longhaul.sides import SideRoutes
 from longhaul.sweep import (
     PlanPreview,
     PointResult,
@@ -531,6 +535,8 @@ class SweepTab(QWidget):
         self.solve_fn = solve_fn
         self.plan: SweepPlan | None = None
         self._name = "sweep"
+        self._sides = SideRoutes()
+        self._side_dialog: SideRoutesDialog | None = None
         self._revision = 0
         self._loading = True
         self._run: RunSnapshot | None = None  # the newest attempt
@@ -612,6 +618,15 @@ class SweepTab(QWidget):
                                else Qt.CheckState.Unchecked)
             self.outputs_list.addItem(item)
         self.copy_button = QPushButton("Import Solve tab parameters")
+        self.side_check = QCheckBox("Active side geometries")
+        self.side_button = QToolButton()
+        self.side_button.setText("⚙")
+        self.side_button.setToolTip("Side-route settings")
+        self.side_button.setAccessibleName("Side-route settings")
+        sides_row = QHBoxLayout()
+        sides_row.addWidget(self.side_check)
+        sides_row.addWidget(self.side_button)
+        sides_row.addStretch(1)
         # One table: every parameter and its fixed value, or the values the sweep
         # will try. A swept row is read-only and greyed; its cell says what varies.
         # N sigma sits in PARAMS like any other axis; it is not a route field,
@@ -668,6 +683,7 @@ class SweepTab(QWidget):
         left.addWidget(self.outputs_list)
         left.addWidget(QLabel("Parameters and values"))
         left.addWidget(self.copy_button)
+        left.addLayout(sides_row)
         left.addWidget(self.fixed_table)
         left.addStretch(1)
 
@@ -761,6 +777,8 @@ class SweepTab(QWidget):
         self.fixed_table.itemChanged.connect(self._on_fixed_changed)
         self.plan_button.clicked.connect(self.make_plan)
         self.copy_button.clicked.connect(self.copy_from_main)
+        self.side_check.toggled.connect(self._mark_changed)
+        self.side_button.clicked.connect(self.open_side_dialog)
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button.clicked.connect(self._load_dialog)
         self.run_button.clicked.connect(self.run)
@@ -957,14 +975,46 @@ class SweepTab(QWidget):
             self._fixed_text[name] = item.text()
         self._mark_changed()
 
+    def side_settings(self) -> SideRoutes:
+        """The dialog's entered settings with `active` from the checkbox."""
+        entered = (self._side_dialog.settings() if self._side_dialog is not None
+                   else self._sides)
+        return replace(entered, active=self.side_check.isChecked())
+
+    def open_side_dialog(self) -> SideRoutesDialog:
+        """Show the tab's one modeless side-routes dialog, creating it on first use."""
+        if self._side_dialog is None:
+            self._side_dialog = SideRoutesDialog(self, plan=False)
+            self._side_dialog.set_settings(self._sides)
+            self._side_dialog.changed.connect(self._on_side_dialog_changed)
+        self._side_dialog.show()
+        self._side_dialog.raise_()
+        return self._side_dialog
+
+    def _on_side_dialog_changed(self) -> None:
+        if self._side_dialog is not None:
+            self._sides = self._side_dialog.settings()
+        self._mark_changed()
+
+    def _set_sides(self, sides: SideRoutes) -> None:
+        """Store entered settings and show them without marking a draft edit."""
+        self._sides = sides
+        self.side_check.blockSignals(True)
+        self.side_check.setChecked(sides.active)
+        self.side_check.blockSignals(False)
+        if self._side_dialog is not None:
+            self._side_dialog.set_settings(sides)
+
     def copy_from_main(self) -> None:
         try:
             values = asdict(self.main.route())
+            values.pop("sides", None)  # copied as entered settings below, not a fixed row
         except RouteError as exc:
             self.preview_label.setText(str(exc))
             return
         values["max_tran_ns"] = self.main.max_tran_ns()
         self.set_fixed(values)
+        self._set_sides(self.main.side_settings())
         self._refresh_params_table()
         # An import is a draft edit: start the next revision, stop any preview
         # still reading the old draft, and leave the shown run and its export
@@ -1017,7 +1067,8 @@ class SweepTab(QWidget):
         return SweepSpec(
             name=self._name, max_points=self._max_points, x=x,
             group_by=tuple(groups), plane=self.plane_combo.currentText(),
-            over=self.over_combo.currentText(), outputs=chosen, fixed=fixed)
+            over=self.over_combo.currentText(), outputs=chosen, fixed=fixed,
+            sides=self.side_settings())
 
     def set_spec(self, spec: SweepSpec) -> None:
         # Check everything first: a failure must leave the controls as they were.
@@ -1035,6 +1086,7 @@ class SweepTab(QWidget):
         self._loading = True
         try:
             self._name = spec.name
+            self._set_sides(spec.sides)
             self.x_combo.setCurrentIndex(max(self.x_combo.findData(spec.x.param), 0))
             self._x.set_param(spec.x.param, self._choices_of(spec.x.param))
             self._x.fill(spec.x)

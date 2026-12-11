@@ -88,6 +88,31 @@ def test_a_failed_candidate_is_a_row_not_an_error():
     assert wave.rows[0].status == "failed" and wave.rows[0].reason == "boom"
 
 
+def test_width_candidates_cross_a_track_boundary(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+
+    def fake_sim(tech_, route, n, cancel=None, end=None, netlists=None, ledger=None,
+                 max_tran_ns=None, **kw):
+        return probe.ProbeResult(
+            key=f"k{n}", n_stages=n, stage_length_um=route.length_um / n,
+            delay_rise_s=1e-10, delay_fall_s=1e-10,
+            tran_rise_s=(1e-11,) * n, tran_fall_s=(1e-11,) * n,
+            run_dir=Path("/nonexistent"), seconds=0.0, ngspice_runs=2, cached=False)
+
+    def real_solve(tech_, route, limit, cancel=None, batch=None, ledger=None, **kw):
+        return solve(tech_, route, limit, cancel=cancel, batch=1, ledger=ledger,
+                     simulate_fn=fake_sim)
+
+    routes = [replace(make_route(pdk), layer="Metal1", ground_plane="FOX",
+                      over_layer="TopMetal1", width_factor=w)
+              for w in (1.5, 2.0)]
+    with Schedule(tech, jobs=2) as schedule:
+        wave = run_wave(schedule, [(r, 0.5) for r in routes], solve_fn=real_solve)
+    assert [r.status for r in wave.rows] == ["met", "met"]
+    assert [r.gap_um for r in wave.rows] == pytest.approx([0.18, 0.52])
+    assert [r.track_pitch_um for r in wave.rows] == pytest.approx([0.42, 0.42])
+
+
 def test_a_route_rejected_before_the_solve_is_skipped():
     tech = synthetic_tech()
     bad = replace(synthetic_route(), layer="Metal2", ground_plane="Metal4")

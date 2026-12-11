@@ -35,6 +35,7 @@ class Deck:
     models: tuple[ModelInclude, ...] = ()  # resolved model includes, in deck order
     measures: tuple[Measure, ...] = ()  # simulator-neutral specs, in meas-line order
     waveform: tuple[Signal, ...] = ()  # (v(in), v(target)) written by wrdata
+    optional: tuple[str, ...] = ()  # measurement names that may be absent
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class Circuit:
     names: tuple[str, ...]
     derate: float
     end: EndSpec
+    optional: tuple[str, ...] = ()  # measurement names that may be absent
 
 
 def deck_from_circuit(circuit: Circuit, text: str) -> Deck:
@@ -63,7 +65,7 @@ def deck_from_circuit(circuit: Circuit, text: str) -> Deck:
     return Deck(text, circuit.edge, circuit.n_stages, circuit.tstop_s, circuit.names,
                 circuit.derate, circuit.includes, circuit.step_ps, circuit.end,
                 models=circuit.models, measures=circuit.measures,
-                waveform=circuit.waveform)
+                waveform=circuit.waveform, optional=circuit.optional)
 
 
 def _check_edge(edge: str) -> None:
@@ -285,25 +287,30 @@ def ngspice_meas_line(measure: Measure) -> str:
     just above it: ngspice's control language substitutes `$&vector` before
     the integ command runs.
     """
-    def crossing_text(crossing: Crossing) -> str:
-        return f"{spice_signal(crossing.signal)} val={crossing.level:.6g} {crossing.edge}=1"
-
     def time_text(seconds: float) -> str:
         return "0" if seconds == 0 else f"{seconds * 1e12:g}p"
+
+    def crossing_text(crossing: Crossing) -> str:
+        td = f" td={time_text(crossing.after_s)}" if crossing.after_s else ""
+        return f"{spice_signal(crossing.signal)} val={crossing.level:.6g} {crossing.edge}=1{td}"
 
     trig, targ, signal = measure.trig, measure.targ, measure.signal
     if measure.kind == "trig_targ" and trig is not None and targ is not None:
         return (f"meas tran {measure.name} trig {crossing_text(trig)} "
                 f"targ {crossing_text(targ)}")
     if measure.kind == "when" and targ is not None:
+        td = f" td={time_text(targ.after_s)}" if targ.after_s else ""
         return (f"meas tran {measure.name} when {spice_signal(targ.signal)}="
-                f"{targ.level:.6g} {targ.edge}=1")
+                f"{targ.level:.6g} {targ.edge}=1{td}")
     if measure.kind == "avg" and signal is not None and measure.stop_s is not None:
         return (f"meas tran {measure.name} avg {spice_signal(signal)} "
                 f"from={time_text(measure.start_s)} to={time_text(measure.stop_s)}")
     if measure.kind == "integ" and signal is not None and measure.stop_at is not None:
         return (f"meas tran {measure.name} integ {spice_signal(signal)} "
                 f"from={time_text(measure.start_s)} to=$&{measure.stop_at}")
+    if measure.kind == "integ" and signal is not None and measure.stop_s is not None:
+        return (f"meas tran {measure.name} integ {spice_signal(signal)} "
+                f"from={time_text(measure.start_s)} to={time_text(measure.stop_s)}")
     raise ValueError(f"measure {measure.name}: kind {measure.kind!r} is unknown "
                      f"or lacks the fields it needs")
 
@@ -314,6 +321,12 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
                   end: EndSpec | None = None,
                   *, netlists: Mapping[str, Path],
                   max_tran_ns: float | None = None) -> Circuit:
+    if route.sides.active:
+        from longhaul.active_deck import build_active_circuit
+
+        return build_active_circuit(cfg, pvt, th, catalog, route, wire, n_stages,
+                                    end=end, netlists=netlists,
+                                    max_tran_ns=max_tran_ns)
     _check_edge(edge)
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")
@@ -488,7 +501,8 @@ def render_ngspice(circuit: Circuit, osdi: Sequence[Path]) -> str:
     # The waveform is written undecimated: probe reads it and writes the
     # decimated copy, so decimation can never affect a measurement.
     lines += ["set wr_singlescale", "set wr_vecnames",
-              f"wrdata {circuit.edge}_wave_full.dat v(in) v({circuit.waveform[1].name})",
+              f"wrdata {circuit.edge}_wave_full.dat "
+              + " ".join(spice_signal(s) for s in circuit.waveform),
               ".endc", ".end"]
     return "\n".join(lines) + "\n"
 

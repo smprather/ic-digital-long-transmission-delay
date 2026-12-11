@@ -83,12 +83,28 @@ def test_to_json_carries_every_registry_name(tmp_tech, route):
     json.dumps(doc)
 
 
+def test_solve_records_track_geometry(tmp_tech, route):
+    from longhaul.model import track_geometry
+
+    expected = track_geometry(tmp_tech.stack, route)
+    met = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 30}))
+    assert met.status == "met"
+    assert met.geometry == expected
+    assert met.to_json()["geometry"]["gap_um"] == pytest.approx(expected.gap_um)
+    unmet = solve(tmp_tech, route, 1e-12, simulate_fn=fake({n: 10 for n in range(1, 9)}))
+    assert unmet.status == "cannot_meet"
+    assert unmet.geometry == expected
+
+
 def test_to_json_without_a_probe_is_all_none(tmp_tech, route):
     r = solve(tmp_tech, route, 1e-12, simulate_fn=fake({n: 10 for n in range(1, 9)}))
     assert r.status == "cannot_meet" and r.probe is None
     doc = r.to_json()
     assert set(outputs.names()) <= set(doc)
-    assert all(doc[name] is None for name in outputs.names())
+    # The geometry outputs read the route alone, so they survive a missing probe.
+    geometry_names = ("min_gap_um", "gap_um", "track_pitch_um")
+    assert all(doc[name] is None for name in outputs.names() if name not in geometry_names)
+    assert all(doc[name] is not None for name in geometry_names)
 
 
 def test_wire_warmed_once_before_any_probe(tmp_tech, route):
@@ -352,6 +368,86 @@ def fake_polarity(curve, restorer=None, seen=None, wave=None, fail=None, logs=No
             end_fanout=end.fanout if end is not None else 1)
 
     return sim
+
+
+def _infeasible(probe, reason="rise-input window: stage 1 end does not reach the "
+                              "delay target by 2.6 ns"):
+    """A probe result in the infeasible active shape."""
+    return replace(probe, mode="active", infeasible=reason, delay_rise_s=0.0,
+                   delay_fall_s=0.0, tran_rise_s=(), tran_fall_s=(),
+                   stage_delay_rise_s=(), stage_delay_fall_s=(),
+                   stage_sigma_rise_early_s=(), stage_sigma_rise_late_s=(),
+                   stage_sigma_fall_early_s=(), stage_sigma_fall_late_s=(),
+                   energy_rise_j=None, energy_fall_j=None,
+                   i_init_rise_a=1e-6, i_init_fall_a=1e-6)
+
+
+def fake_with_infeasible(curve, infeasible_at=(), **kwargs):
+    """fake() with some counts answered by an infeasible active probe."""
+    base = fake(curve, **kwargs)
+
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None,
+            max_tran_ns=None):
+        probe = base(tech, route, n, cancel, end=end, netlists=netlists,
+                     ledger=ledger, max_tran_ns=max_tran_ns)
+        return _infeasible(probe) if n in infeasible_at else probe
+
+    return sim
+
+
+def test_infeasible_counts_are_skipped_not_failed(tmp_tech, route):
+    from longhaul.sides import SideRoutes
+
+    active = replace(route, sides=SideRoutes(active=True, period_ns=5.0))
+    lines: list[str] = []
+    sim = fake_with_infeasible({1: 50, 2: 40, 3: 18}, infeasible_at={1, 2})
+    r = solve(tmp_tech, active, 0.020, simulate_fn=sim, progress=lines.append)
+
+    assert (r.status, r.n_stages) == ("met", 3)
+    assert any(line.startswith("N=1: infeasible at 5 ns (") for line in lines)
+    assert any(line.startswith("N=2: infeasible at 5 ns (") for line in lines)
+
+
+def test_all_infeasible_is_cannot_meet_with_a_warning(tmp_tech, route):
+    from longhaul.sides import SideRoutes
+
+    active = replace(route, sides=SideRoutes(active=True, period_ns=5.0))
+    sim = fake_with_infeasible({}, infeasible_at=set(range(1, 9)))
+    r = solve(tmp_tech, active, 0.020, simulate_fn=sim)
+
+    assert r.status == "cannot_meet"
+    assert r.best_n is None and r.best_worst_tran_s is None
+    assert "[sides] infeasible at the 5 ns period: N=1, 2, 3, 4, 5, 6, 7, 8" in r.warnings
+
+
+def test_period_shorter_than_the_ramp_is_a_route_error(tmp_tech, route):
+    from longhaul.sides import SideRoutes
+
+    active = replace(route, sides=SideRoutes(active=True, period_ns=0.01))
+    with pytest.raises(RouteError, match=r"^sides\.period_ns: half the period"):
+        solve(tmp_tech, active, 0.020, simulate_fn=fake({1: 10}))
+
+
+def test_an_infeasible_restorer_is_not_used(tmp_tech, inv_route):
+    from longhaul.sides import SideRoutes
+
+    active = replace(inv_route, sides=SideRoutes(active=True, period_ns=5.0))
+    base = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15})
+
+    def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None,
+            max_tran_ns=None):
+        probe = base(tech, route, n, cancel, end=end, netlists=netlists,
+                     ledger=ledger, max_tran_ns=max_tran_ns)
+        if end is not None and end.kind == "restorer":
+            return _infeasible(probe)
+        return probe
+
+    r = solve(tmp_tech, active, 0.020, simulate_fn=sim)
+
+    assert (r.n_stages, r.polarity_fix) == (4, "even")
+    assert any(w.startswith(
+        "[polarity] the restorer probe at N=3 is infeasible at the 5 ns period (")
+        for w in r.warnings)
 
 
 def test_a_buffer_route_needs_no_fix(tmp_tech, route):

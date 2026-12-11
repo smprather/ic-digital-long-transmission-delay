@@ -67,6 +67,8 @@ class CandidateRow:
     wave: int = 0
     seconds: float = 0.0
     n_stages: int | None = None
+    gap_um: float | None = None
+    track_pitch_um: float | None = None
     sigma_multiplier: float | None = None
     delay_worst_s: float | None = None  # the larger nominal edge
     delay_base_s: float | None = None  # the late-critical edge's nominal delay
@@ -165,6 +167,8 @@ def _row(route: RouteInputs, result: SolveResult, wave: int,
         route=route, status=result.status, max_tran_ns=max_tran_ns, wave=wave,
         seconds=result.seconds,
         n_stages=result.n_stages,
+        gap_um=_derive(result, "gap_um"),
+        track_pitch_um=_derive(result, "track_pitch_um"),
         sigma_multiplier=result.sigma_multiplier,
         delay_worst_s=_derive(result, "delay_worst_s"),
         delay_base_s=_derive(result, "delay_base_s"),

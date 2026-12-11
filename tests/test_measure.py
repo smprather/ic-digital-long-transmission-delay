@@ -36,6 +36,43 @@ def test_trig_and_targ_are_found_independently():
     assert evaluate([m], T, UP)["d"] == pytest.approx(1.2 - 1.8)  # may be negative, as in ngspice
 
 
+def test_crossing_after_skips_earlier_crossings():
+    time = [0.0, 1e-9, 2e-9, 3e-9, 4e-9]
+    vals = [0.0, 1.0, 0.0, 1.0, 0.0]  # rises cross 0.5 at 0.5 ns and 2.5 ns
+    after = Measure("t", "when", targ=Crossing(V, 0.5, "rise", after_s=2e-9))
+    assert evaluate([after], time, {V: vals})["t"] == pytest.approx(2.5e-9)
+    # A window starting mid-segment but before the crossing time still takes it.
+    straddle = Measure("t", "when", targ=Crossing(V, 0.5, "rise", after_s=2.4e-9))
+    assert evaluate([straddle], time, {V: vals})["t"] == pytest.approx(2.5e-9)
+    # A window starting after the crossing time leaves the measure out.
+    late = Measure("t", "when", targ=Crossing(V, 0.5, "rise", after_s=2.6e-9))
+    assert evaluate([late], time, {V: vals}) == {}
+
+
+def test_fixed_stop_integral():
+    time = [0.0, 1.0, 2.0, 3.0]
+    m = Measure("q", "integ", signal=I, start_s=1.0, stop_s=3.0)
+    assert evaluate([m], time, {I: [2.0, 2.0, 2.0, 2.0]})["q"] == pytest.approx(4.0)
+
+
+def test_optional_names_may_be_missing():
+    assert check_measurements({"a": 1.0}, ("a", "b"), optional=("b",)) == {"a": 1.0}
+    assert check_measurements({"a": 1.0, "b": float("inf")}, ("a", "b"),
+                              optional=("b",)) == {"a": 1.0}
+    with pytest.raises(MeasurementMissing, match="a"):
+        check_measurements({}, ("a", "b"), optional=("b",))
+
+
+def test_measure_json_round_trips_after_s():
+    m = Measure("t", "when", targ=Crossing(V, 0.5, "rise", after_s=2e-9))
+    assert measure_from_json(json.loads(json.dumps(measure_to_json(m)))) == m
+    old = {"name": "t", "kind": "when", "trig": None,
+           "targ": {"signal": {"kind": "v", "name": "x"}, "level": 0.5, "edge": "rise"},
+           "signal": None, "start_s": 0.0, "stop_s": None, "stop_at": None}
+    targ = measure_from_json(old).targ
+    assert targ is not None and targ.after_s == 0.0
+
+
 def test_a_missing_crossing_leaves_the_measure_out():
     m = Measure("t", "when", targ=Crossing(V, 0.5, "fall"))
     assert evaluate([m], T, UP) == {}
@@ -122,4 +159,47 @@ def test_the_python_engine_agrees_with_ngspice_meas(pdk, tmp_path, changes, kind
     mine = evaluate(used.measures, times, columns)
     for name in used.names:
         rel = 1e-2 if name in ("i_init", "q_route") else 1e-3
+        assert mine[name] == pytest.approx(out.values[name], rel=rel, abs=0.0), name
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(("changes", "kind", "n"), [
+    ({"family": "buf", "drive": 4, "length_um": 2000.0, "supply_pin_ohms": 10.0}, None, 3),
+    ({"family": "inv", "drive": 4, "length_um": 2000.0, "supply_pin_ohms": 10.0}, "restorer", 2),
+])
+def test_the_python_engine_agrees_with_ngspice_meas_on_the_cycle_deck(pdk, tmp_path,
+                                                                      changes, kind, n):
+    from dataclasses import replace
+
+    from longhaul.ngspice import run_with_retry
+    from longhaul.sides import Aggressor, SideRoutes
+
+    if kind is None:
+        sides = SideRoutes(active=True, period_ns=20.0,
+                           left=Aggressor("opposite", stagger=0.25),
+                           right=Aggressor("shield"))
+    else:
+        sides = SideRoutes(active=True, period_ns=20.0,
+                           left=Aggressor("same", phase_deg=90.0),
+                           right=Aggressor("static0"))
+    r = route(pdk, **{**changes, "sides": sides})
+    deck = _deck(pdk, r, n, "cycle", kind)
+    assert deck.edge == "cycle"
+    signals = saved_signals(deck.measures, deck.waveform)
+    lines = deck.text.replace("set wr_singlescale", "set wr_singlescale\nset numdgt=12").splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("wrdata "))
+    lines.insert(at + 1, "wrdata all.dat " + " ".join(_signal_text(s) for s in signals))
+    deck = replace(deck, text="\n".join(lines) + "\n")
+
+    # Same splice caveat as the lumped test: one text, no stop-time rebuild.
+    used, out = run_with_retry(lambda _: deck, tmp_path, None, retries=0)
+    rows = _all_waveform_rows(tmp_path / "all.dat")
+    times = [row[0] for row in rows]
+    columns = {signal: [row[i + 1] for row in rows] for i, signal in enumerate(signals)}
+    mine = evaluate(used.measures, times, columns)
+    assert set(mine) == set(out.values)
+    for name in used.names:
+        if name not in out.values:
+            continue
+        rel = 1e-2 if name in ("i_init", "q_rise", "q_fall") else 1e-3
         assert mine[name] == pytest.approx(out.values[name], rel=rel, abs=0.0), name

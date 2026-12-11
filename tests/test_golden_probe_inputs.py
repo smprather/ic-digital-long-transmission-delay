@@ -84,6 +84,42 @@ def test_the_spectre_deck_is_pinned(pdk):
     _check("spectre_buf4_end_load_n3_rise.sp", _portable(deck.text))
 
 
+def _active_route(pdk):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    route = make_route(pdk, family="buf", drive=4)
+    return replace(route, sides=SideRoutes(
+        True, 20.0, Aggressor("opposite", 0.0, 0.25), Aggressor("shield")))
+
+
+def _active_netlists(pdk, cfg, route, kind):
+    end = end_spec(cfg, pdk.catalog, route, kind)
+    cells = [pdk.catalog.get(route.vth, route.family, route.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    netlists = {c.name: cfg.lpe_prebuilt[0] / f"{c.name}.spice" for c in cells}
+    return end, netlists
+
+
+def test_the_active_deck_is_pinned(pdk):
+    route = _active_route(pdk)
+    end, netlists = _active_netlists(pdk, pdk.cfg, route, None)
+    wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
+    deck = build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, 3, "cycle",
+                      end=end, netlists=netlists, max_tran_ns=0.5)
+    _check("deck_active_buf4_n3.sp", _portable(deck.text))
+
+
+def test_the_active_spectre_deck_is_pinned(pdk):
+    cfg = replace(pdk.cfg, osdi=())
+    route = _active_route(pdk)
+    end, netlists = _active_netlists(pdk, cfg, route, None)
+    wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
+    deck = build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, 3, "cycle",
+                              end=end, netlists=netlists, max_tran_ns=0.5)
+    _check("spectre_active_buf4_n3.sp", _portable(deck.text))
+
+
 def test_the_shipped_run_settings_are_unchanged(pdk, tmp_path):
     settings = _config_settings(fake_tech(pdk, tmp_path))
     settings.pop("version")  # a release is an explicit, separate decision

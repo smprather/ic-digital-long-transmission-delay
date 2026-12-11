@@ -37,6 +37,26 @@ def test_loads_reference_config():
     assert "~" not in str(cfg.magicrc)
 
 
+def test_shield_tap_defaults_to_50_um(tmp_path):
+    path = _config_copy(tmp_path, r"\[side_routes\]\n(?:#[^\n]*\n)?shield_tap_um = 50\.0\n", "")
+    assert load_config(path).shield_tap_um == 50.0
+
+
+def test_shield_tap_reads_the_configured_value(tmp_path):
+    from helpers import config_with_key
+
+    assert load_config(config_with_key(
+        tmp_path, "side_routes.shield_tap_um", 25.0)).shield_tap_um == 25.0
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("inf")])
+def test_shield_tap_must_be_positive(tmp_path, value):
+    from helpers import config_with_key
+
+    with pytest.raises(ConfigError, match="side_routes.shield_tap_um"):
+        load_config(config_with_key(tmp_path, "side_routes.shield_tap_um", value))
+
+
 def test_reference_config_addendum_values():
     cfg = load_config(REFERENCE_CONFIG)
     assert (cfg.polarity_policy, cfg.restore_family, cfg.restore_drive, cfg.restore_fanout) == (

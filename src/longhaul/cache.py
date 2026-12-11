@@ -20,7 +20,7 @@ from longhaul.config import Config
 from longhaul.errors import ConfigError
 from longhaul.liberty import find_libraries
 from longhaul.magic_cap import technology_files
-from longhaul.model import RouteInputs, WireModel, end_spec
+from longhaul.model import RouteInputs, WireModel, end_spec, track_geometry
 
 if TYPE_CHECKING:
     from longhaul.tech import Tech
@@ -161,6 +161,7 @@ def _config_settings(tech: "Tech") -> dict:
     cfg = tech.cfg
     return {
         "pull_ohms": cfg.pull_ohms,
+        "shield_tap_um": cfg.shield_tap_um,
         "delay_target_swing_pct": cfg.delay_target_swing_pct,
         "max_pi_segment_um": cfg.max_pi_segment_um,
         "tran_step_ps": cfg.tran_step_ps,
@@ -310,7 +311,9 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
         netlists = tech.cell_netlists(tech.cells_for(route, end))
     decks = {}
     includes: dict[str, str] = {}
-    for edge in ("rise", "fall"):
+    # An active route runs the one cycle deck; a lumped route runs both edges.
+    edges = ("cycle",) if route.sides.active else ("rise", "fall")
+    for edge in edges:
         deck = tech.transient_backend.build_deck(
             tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
             _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns)
@@ -319,6 +322,7 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
             includes[str(path)] = _sha256(path)
     return _digest({
         "route": dataclasses.asdict(route),
+        "geometry": dataclasses.asdict(track_geometry(tech.stack, route)),
         "n_stages": n_stages,
         "max_tran_ns": max_tran_ns,
         **_config_settings(tech),

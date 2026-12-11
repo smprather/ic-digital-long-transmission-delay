@@ -146,6 +146,19 @@ def test_a_spectre_run_measures_from_the_psf_waveforms(pdk, tmp_path, monkeypatc
     assert (work / "rise_wave_full.dat").read_text().splitlines()[0].split()[0] == "time"
 
 
+def test_spectre_wave_file_has_every_waveform_signal(pdk, tmp_path, monkeypatch):
+    from longhaul.measure import Signal
+
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path))
+    deck = replace(_spectre_deck(pdk), waveform=_spectre_deck(pdk).waveform
+                   + (Signal("v", "p2"),))
+    work = tmp_path / "work"
+    SpectreTransientBackend("fake").run_deck(deck, work, None)
+    lines = (work / "rise_wave_full.dat").read_text().splitlines()
+    assert lines[0].split() == ["time", "v(in)", "v(p3)", "v(p2)"]
+    assert all(len(line.split()) == 4 for line in lines[1:])
+
+
 def test_the_newer_output_name_is_read_too(pdk, tmp_path, monkeypatch):
     out, _work = _run_ideal(pdk, tmp_path, monkeypatch, out_name="timeSweep.tran.tran")
     assert out.values["d_1"] == pytest.approx(10e-12, rel=1e-6)
@@ -255,4 +268,60 @@ def test_spectre_output_built_from_ngspice_waveforms_measures_like_ngspice(pdk, 
     sp_out = SpectreTransientBackend("fake").run_deck(sp_deck, tmp_path / "sp", None)
     for name in ng_out.values:
         rel = 1e-2 if name in ("i_init", "q_route") else 1e-3
+        assert sp_out.values[name] == pytest.approx(ng_out.values[name], rel=rel, abs=0.0), name
+
+
+@pytest.mark.slow
+def test_spectre_measures_an_active_cycle_like_ngspice(pdk, tmp_path, monkeypatch):
+    from longhaul.deck import build_deck
+    from longhaul.ngspice import run_with_retry as ng_run_with_retry
+    from longhaul.sides import Aggressor, SideRoutes
+
+    cfg = pdk.cfg
+    sides = SideRoutes(active=True, period_ns=20.0,
+                       left=Aggressor("opposite", stagger=0.25),
+                       right=Aggressor("shield"))
+    r = route(pdk, length_um=2000.0, family="buf", drive=4, supply_pin_ohms=10.0,
+              sides=sides)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    end = end_spec(cfg, pdk.catalog, r)
+    cells = [pdk.catalog.get(r.vth, r.family, r.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    netlists = {c.name: cfg.netlists[0] for c in cells}
+    ng_deck = build_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "cycle", end=end,
+                         netlists=netlists)
+    assert ng_deck.edge == "cycle"
+    signals = saved_signals(ng_deck.measures, ng_deck.waveform)
+    lines = ng_deck.text.replace("set wr_singlescale",
+                                 "set wr_singlescale\nset numdgt=12").splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("wrdata "))
+    lines.insert(at + 1, "wrdata all.dat " + " ".join(spice_signal(s) for s in signals))
+    ng_deck = replace(ng_deck, text="\n".join(lines) + "\n")
+
+    ng_work = tmp_path / "ng"
+    ng_work.mkdir()
+    _used, ng_out = ng_run_with_retry(lambda _: ng_deck, ng_work, None, retries=0)
+    rows = []
+    for line in (ng_work / "all.dat").read_text().splitlines():
+        try:
+            rows.append([float(part) for part in line.split()])
+        except ValueError:
+            continue
+    times = [row[0] for row in rows]
+    traces = {}
+    for i, signal in enumerate(signals):
+        name = signal.name if signal.kind == "v" else f"{signal.name.lower()}:p"
+        traces[name] = [row[i + 1] for row in rows]
+    psf_path = tmp_path / "ng.tran"
+    write_psf_ascii(psf_path, times, traces)
+    _fake_spectre(tmp_path, monkeypatch, psf_path)
+
+    sp_cfg = replace(cfg, osdi=())
+    sp_deck = build_spectre_deck(sp_cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3,
+                                 "cycle", end=end, netlists=netlists)
+    sp_out = SpectreTransientBackend("fake").run_deck(sp_deck, tmp_path / "sp", None)
+    assert set(sp_out.values) == set(ng_out.values)
+    for name in ng_out.values:
+        rel = 1e-2 if name in ("i_init", "q_rise", "q_fall") else 1e-3
         assert sp_out.values[name] == pytest.approx(ng_out.values[name], rel=rel, abs=0.0), name

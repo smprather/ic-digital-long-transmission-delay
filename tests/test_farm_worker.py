@@ -17,18 +17,19 @@ from longhaul.measure import (
 from longhaul.ngspice import RunOutput
 
 
-def _attempt(edge: str, tstop_s: float, measures=(), waveform=()) -> dict:
+def _attempt(edge: str, tstop_s: float, measures=(), waveform=(), optional=()) -> dict:
     deck = Deck(text=f"{edge} deck {tstop_s}", edge=edge, n_stages=1, tstop_s=tstop_s,
-                names=("delay", "tr_1"), derate=1.0)
+                names=("delay", "tr_1"), derate=1.0, optional=tuple(optional))
     return {"text": deck.text, "n_stages": deck.n_stages, "tstop_s": deck.tstop_s,
-            "names": list(deck.names), "derate": deck.derate, "tran_step_ps": None,
+            "names": list(deck.names), "optional": list(deck.optional),
+            "derate": deck.derate, "tran_step_ps": None,
             "measures": [measure_to_json(m) for m in measures],
             "waveform": [signal_to_json(s) for s in waveform],
             "sha256": hashlib.sha256(deck.text.encode()).hexdigest()}
 
 
 def _request(path: Path) -> Path:
-    doc = {"version": 2, "key": "k", "backend": "ngspice:test", "simulator": "ngspice-test",
+    doc = {"version": 3, "key": "k", "backend": "ngspice:test", "simulator": "ngspice-test",
            "edges": [
                {"edge": "rise", "attempts": [_attempt("rise", 1e-9),
                                              _attempt("rise", 2e-9)]},
@@ -128,7 +129,7 @@ def test_a_spectre_request_runs_on_the_spectre_backend(tmp_path):
         return RunOutput({name: 1.5 for name in deck.names}, "ok", 0.1, runs=1)
 
     request = tmp_path / "request.json"
-    doc = {"version": 2, "key": "k", "backend": "spectre:fake", "simulator": "fake",
+    doc = {"version": 3, "key": "k", "backend": "spectre:fake", "simulator": "fake",
            "edges": [{"edge": "rise", "attempts": [_attempt("rise", 1e-9, measures, waveform)]},
                      {"edge": "fall", "attempts": [_attempt("fall", 1e-9, measures, waveform)]}]}
     request.write_text(json.dumps(doc))
@@ -167,3 +168,30 @@ def test_a_deck_that_does_not_match_its_digest_is_refused(tmp_path):
     assert run_request(request, response,
                        backends={"ngspice": (retrying_run, lambda: "ngspice-test")}) == 1
     assert not response.exists()
+
+
+def test_a_missing_optional_crossing_keeps_the_run(tmp_path):
+    doc = {"version": 3, "key": "k", "backend": "ngspice:test",
+           "simulator": "ngspice-test",
+           "edges": [{"edge": "cycle",
+                      "attempts": [_attempt("cycle", 1e-9, optional=("integ_shield",))]}]}
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(doc))
+    response = tmp_path / "response.json"
+
+    def run(deck, workdir, cancel):
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+        if "integ_shield" not in deck.optional:
+            raise MeasurementMissing("integ_shield missing")
+        # The optional crossing never happened; simulate drops it.
+        return RunOutput({"delay": 1.5}, "ok", 0.1, runs=1)
+
+    assert run_request(request, response,
+                       backends={"ngspice": (run, lambda: "ngspice-test")}) == 0
+
+    out = json.loads(response.read_text())
+    assert out["version"] == 3
+    assert out["edges"]["cycle"]["attempt"] == 0
+    assert out["edges"]["cycle"]["values"] == {"delay": 1.5}

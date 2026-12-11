@@ -149,6 +149,64 @@ def test_probe_key_tracks_inputs(pdk, fake_tech):
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
 
 
+def test_probe_key_covers_the_resolved_geometry(pdk, fake_tech):
+    r = route(pdk)
+    stack = replace(pdk.stack, routing=tuple(
+        replace(layer, pitch_x_um=0.96) if layer.name == r.layer else layer
+        for layer in pdk.stack.routing))
+    other = types.SimpleNamespace(**{**vars(fake_tech), "stack": stack})
+    assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)  # ty: ignore[invalid-argument-type]
+
+
+def _sides_route(pdk, sides):
+    return route(pdk, sides=sides)
+
+
+def test_active_and_lumped_keys_differ(pdk, fake_tech):
+    from longhaul.sides import SideRoutes
+
+    r = route(pdk)
+    assert probe_key(fake_tech, r, 3) != probe_key(
+        fake_tech, _sides_route(pdk, SideRoutes(active=True)), 3)
+
+
+def test_inactive_keys_ignore_the_dialog_settings(pdk, fake_tech):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    r = route(pdk)
+    inactive = _sides_route(pdk, SideRoutes(False, 7.0, Aggressor("same", 30.0, 0.2)))
+    assert probe_key(fake_tech, inactive, 3) == probe_key(fake_tech, r, 3)
+
+
+def test_active_keys_follow_every_setting(pdk, fake_tech):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    base = _sides_route(pdk, SideRoutes(active=True, period_ns=5.0))
+    before = probe_key(fake_tech, base, 3)
+    variants = [
+        SideRoutes(active=True, period_ns=6.0),
+        SideRoutes(active=True, left=Aggressor("same")),
+        SideRoutes(active=True, right=Aggressor("same")),
+        SideRoutes(active=True, left=Aggressor("opposite", phase_deg=45.0)),
+        SideRoutes(active=True, right=Aggressor("opposite", stagger=0.25)),
+    ]
+    for sides in variants:
+        assert probe_key(fake_tech, _sides_route(pdk, sides), 3) != before, sides
+
+
+def test_ignored_fields_do_not_split_active_keys(pdk, fake_tech):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    shield_phase = _sides_route(pdk, SideRoutes(
+        active=True, left=Aggressor("shield", phase_deg=90.0, stagger=0.3)))
+    shield_plain = _sides_route(pdk, SideRoutes(active=True, left=Aggressor("shield")))
+    assert probe_key(fake_tech, shield_phase, 3) == probe_key(fake_tech, shield_plain, 3)
+    static_phase = _sides_route(pdk, SideRoutes(
+        active=True, right=Aggressor("static0", phase_deg=90.0)))
+    static_plain = _sides_route(pdk, SideRoutes(active=True, right=Aggressor("static0")))
+    assert probe_key(fake_tech, static_phase, 3) == probe_key(fake_tech, static_plain, 3)
+
+
 def test_probe_key_tracks_the_max_transition_limit(pdk, fake_tech):
     # The first stage starts from the limit, so a probe answers one limit only.
     r = route(pdk)

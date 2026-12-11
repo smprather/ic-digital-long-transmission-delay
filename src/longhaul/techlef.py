@@ -16,6 +16,11 @@ class RoutingLayer:
     name: str
     min_width_um: float
     spacing_um: float | None
+    direction: str | None
+    pitch_x_um: float | None
+    pitch_y_um: float | None
+    offset_x_um: float | None
+    offset_y_um: float | None
     lef_layer: object = field(compare=False, repr=False)
 
     def min_spacing(self, width_um: float, parallel_run_um: float = math.inf) -> float:
@@ -66,7 +71,9 @@ def _routing_layer(lef_layer) -> RoutingLayer:
     min_width = lef_layer.min_width_um
     if min_width is None:
         min_width = lef_layer.width_um
-    return RoutingLayer(lef_layer.name, min_width, lef_layer.spacing_um, lef_layer)
+    return RoutingLayer(lef_layer.name, min_width, lef_layer.spacing_um,
+                        lef_layer.direction, lef_layer.pitch_x_um, lef_layer.pitch_y_um,
+                        lef_layer.offset_x_um, lef_layer.offset_y_um, lef_layer)
 
 
 def read_tech_lef(path: Path) -> LayerStack:

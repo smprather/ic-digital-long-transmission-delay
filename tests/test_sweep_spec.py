@@ -34,6 +34,34 @@ max_tran_ns = 0.5
 '''
 
 
+def test_older_files_load_inactive():
+    from longhaul.sides import SideRoutes
+
+    assert parse_sweep(tomllib.loads(EXAMPLE)).sides == SideRoutes()
+
+
+def test_sides_round_trip_through_the_dump():
+    from longhaul.sides import Aggressor, SideRoutes
+
+    spec = parse_sweep(tomllib.loads(EXAMPLE))
+    active = replace(spec, sides=SideRoutes(active=True, period_ns=5.0,
+                                            left=Aggressor("same", 30.0, 0.1)))
+    text = dump_sweep(active)
+    assert "[sides]" in text
+    assert parse_sweep(tomllib.loads(text)).sides == active.sides
+    # Dumps always write the table, even for the inactive default.
+    assert "[sides]" in dump_sweep(spec)
+
+
+def test_inactive_study_keeps_the_settings_in_its_file():
+    from longhaul.sides import Aggressor, SideRoutes
+
+    entered = SideRoutes(False, 7.0, Aggressor("same", 30.0, 0.2))
+    spec = replace(parse_sweep(tomllib.loads(EXAMPLE)), sides=entered)
+    again = parse_sweep(tomllib.loads(dump_sweep(spec)))
+    assert again.sides == entered  # as entered, not collapsed to the default
+
+
 def test_parses_the_spec_example():
     spec = parse_sweep(tomllib.loads(EXAMPLE))
     assert (spec.name, spec.max_points) == ("drive-vs-length", 200)

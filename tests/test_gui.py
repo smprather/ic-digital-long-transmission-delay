@@ -1390,7 +1390,7 @@ def test_route_diagram_end_load_boundary(pdk):
     assert all(s.length_um == pytest.approx(5000.0 / 12) for s in route_spans)
     assert data.facts == (
         "Metal4 · 416.7 µm / span",
-        "0.20 µm width · 0.21 µm spacing",
+        "0.20 µm width · 0.28 µm spacing",
         "Metal3 below · TopMetal1 above · 1 via cut")
     assert data.title == "5.00 mm route"
     assert data.subtitle == "12 stages"
@@ -1500,7 +1500,7 @@ def test_route_context_is_visible_in_results_and_waveform(qtbot, gui_tech):
         assert "polarity restored" in w.diagram_heading.text()
         assert w.diagram_facts.isVisible()
         assert "300 µm / span" in w.diagram_facts.text()
-        assert "0.20 µm width · 0.21 µm spacing" in w.diagram_facts.text()
+        assert "0.20 µm width · 0.28 µm spacing" in w.diagram_facts.text()
         assert w.diagram_note.isVisible()
         assert w.diagram_note.text() == "End load replaced by restorer"
     w.splitter.setSizes([600, 392])
@@ -1966,3 +1966,250 @@ def test_a_problem_the_tech_refuses_stops_the_gui(launch, capsys):
     assert len(launch.errors) == 1 and "NoSuchLayer" in launch.errors[0]
     assert not any(w.isVisible() for w in launch.windows)
     assert capsys.readouterr().err.startswith("error:")
+
+
+def test_side_toggle_reaches_the_route(qtbot, gui_tech):
+    from longhaul.sides import SideRoutes
+
+    w = window(qtbot, gui_tech)
+    assert w.route().sides == SideRoutes()
+    w.side_check.setChecked(True)
+    assert w.route().sides.active is True
+    qtbot.waitUntil(lambda: w.status_text() != "")
+    assert "not simulated yet" not in w.status_text()
+
+
+def test_showing_an_active_route_brings_its_settings(qtbot, gui_tech):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    w = window(qtbot, gui_tech)
+    dialog = w.open_side_dialog()
+    sides = SideRoutes(active=True, period_ns=10.0, right=Aggressor(mode="shield"))
+    w.show_route(dataclasses.replace(w.route(), sides=sides), 0.5)
+
+    assert w.side_check.isChecked()
+    assert w.route().sides == sides.effective()
+    assert dialog.period_spin.value() == 10.0
+
+
+def test_solve_tab_round_trips_its_file(qtbot, gui_tech, tmp_path):
+    from longhaul.solve_file import load_solve
+
+    w = window(qtbot, gui_tech)
+    w.length_edit.setText("4321")
+    dialog = w.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    dialog.phase_spin["left"].setValue(45.0)
+    dialog.period_spin.setValue(9.0)
+    w.side_check.setChecked(True)
+    w.sigma_slider.setValue(2.5, preserve_exact=True)
+    path = tmp_path / "solve.toml"
+    w.save_to(path)
+
+    fresh = window(qtbot, gui_tech)
+    fresh.load_from(path)
+    assert fresh.solve_file() == w.solve_file()
+    assert load_solve(path) == w.solve_file()
+
+
+def test_loading_keeps_entered_settings_while_inactive(qtbot, gui_tech, tmp_path):
+    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.solve_file import SolveFile, dump_solve
+
+    entered = SideRoutes(active=False, period_ns=9.0,
+                         left=Aggressor("same", 45.0, 0.0))
+    path = tmp_path / "solve.toml"
+    path.write_text(dump_solve(SolveFile({"length_um": 4000.0}, entered)))
+    w = window(qtbot, gui_tech)
+
+    w.load_from(path)
+
+    assert not w.side_check.isChecked()
+    assert w.side_settings().left == Aggressor("same", 45.0, 0.0)
+    assert w.side_settings().period_ns == 9.0
+    w.side_check.setChecked(True)
+    assert w.route().sides.active is True
+    assert w.route().sides.left == Aggressor("same", 45.0, 0.0)
+
+
+def test_a_file_the_tab_cannot_show_changes_nothing(qtbot, gui_tech, tmp_path):
+    from longhaul.errors import RouteError
+    from longhaul.solve_file import SolveFile, dump_solve
+
+    w = window(qtbot, gui_tech)
+    before = w.solve_file()
+    path = tmp_path / "solve.toml"
+    path.write_text(dump_solve(SolveFile({"layer": "NoSuchLayer"})))
+
+    with pytest.raises(RouteError, match="layer"):
+        w.load_from(path)
+
+    assert w.solve_file() == before
+
+
+def test_gui_preloads_a_solve_file(launch):
+    path = launch.write("solve.toml",
+                        "[solve]\nlength_um = 4321.0\n\n[sides]\nactive = true\n"
+                        "period_ns = 9.0\n"
+                        'left = { mode = "same", phase_deg = 45.0, stagger = 0.0 }\n')
+    assert launch.run("--solve", path) == 0
+    assert launch.errors == []
+    w = launch.windows[0]
+    assert w.route().sides.active is True
+    assert w.route().length_um == 4321.0
+    assert w.side_settings().left.mode == "same"
+
+
+def _cycle_wave_text(amplitude=None, vdd=1.08):
+    """A canned cycle_wave.dat: the input crosses in the first cycle too, then
+    rises in the rise window (20.1-30.1 ns) and falls in the fall window."""
+    amp = vdd if amplitude is None else amplitude
+
+    def ramp(t, a, b):
+        return min(1.0, max(0.0, (t - a) / (b - a)))
+
+    def vin(t):
+        return amp * (ramp(t, 5.1, 6.1) - ramp(t, 15.1, 16.1)
+                      + ramp(t, 20.1, 21.1) - ramp(t, 35.1, 36.1))
+
+    lines = ["time v(in) v(target) v(lsrc) v(lfar) v(rsrc) v(rfar)"]
+    t = 0.1
+    while t <= 40.1 + 1e-9:
+        lines.append(f"{t * 1e-9:.10e} {vin(t):.10g} {vin(t - 0.3):.10g} "
+                     f"{amp - vin(t):.10g} {amp - vin(t - 0.4):.10g} 0 0")
+        t += 0.25
+    return "\n".join(lines) + "\n"
+
+
+def _active_result(result, run_dir, amplitude=None):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    sides = SideRoutes(active=True, period_ns=20.0, left=Aggressor("opposite"),
+                       right=Aggressor("shield"))
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "cycle_wave.dat").write_text(_cycle_wave_text(amplitude))
+    return dataclasses.replace(
+        result,
+        route=dataclasses.replace(result.route, sides=sides),
+        probe=dataclasses.replace(result.probe, mode="active", run_dir=run_dir,
+                                  delay_rise_s=0.3e-9, delay_fall_s=0.35e-9))
+
+
+def test_active_waveform_plots_victim_and_driven_neighbors(qtbot, gui_tech, tmp_path,
+                                                           result):
+    active = _active_result(result, tmp_path)
+    w = window(qtbot, gui_tech)
+
+    w._draw_waveform(active, gui_tech)
+
+    ax = w.wave_axes
+    labels = [line.get_label() for line in ax.get_lines()]
+    for expected in ("victim at A", "victim end of line",
+                     "left neighbor at A", "left neighbor at B"):
+        assert expected in labels
+    assert not any("right neighbor" in label for label in labels)
+    texts = [text.get_text() for text in ax.texts]
+    assert "rise window" in texts and "fall window" in texts
+    assert ax.get_xlim() == pytest.approx((20.1, 40.1))
+
+
+def test_active_delay_brackets_start_in_their_windows(qtbot, gui_tech, tmp_path, result):
+    active = _active_result(result, tmp_path)
+    w = window(qtbot, gui_tech)
+
+    w._draw_waveform(active, gui_tech)
+
+    brackets = {line.get_gid(): line.get_xdata()[0] for line in w.wave_axes.get_lines()
+                if str(line.get_gid()).startswith("bracket:")}
+    rise_at = 20.1 + gui_tech.th.input_rise / 100.0
+    fall_at = 35.1 + (1.0 - gui_tech.th.input_fall / 100.0)
+    assert brackets["bracket:rise"] == pytest.approx(rise_at)
+    assert brackets["bracket:fall"] == pytest.approx(fall_at)
+
+
+def test_the_chosen_probes_cycle_file_is_plotted(qtbot, gui_tech, tmp_path, result):
+    chosen = _active_result(result, tmp_path / "chosen")
+    decoy_dir = tmp_path / "decoy"
+    decoy_dir.mkdir()
+    (decoy_dir / "cycle_wave.dat").write_text(_cycle_wave_text(amplitude=0.5))
+    w = window(qtbot, gui_tech)
+
+    w._draw_waveform(chosen, gui_tech)
+
+    victim = next(line for line in w.wave_axes.get_lines()
+                  if line.get_gid() == "trace:victim:A")
+    assert max(victim.get_ydata()) == pytest.approx(result.facts.vdd)
+
+
+def test_no_probe_leaves_the_waveform_blank(qtbot, gui_tech, tmp_path, result):
+    w = window(qtbot, gui_tech)
+
+    w._draw_waveform(dataclasses.replace(result, probe=None), gui_tech)
+    assert "no waveform recorded" in w.wave_axes.texts[0].get_text()
+
+    # An active probe whose cycle file is missing is blank the same way.
+    active = _active_result(result, tmp_path / "empty")
+    (tmp_path / "empty" / "cycle_wave.dat").unlink()
+    w._draw_waveform(active, gui_tech)
+    assert "no waveform recorded" in w.wave_axes.texts[0].get_text()
+
+
+def test_side_dialog_is_modeless_and_reused(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    assert w.open_side_dialog() is w.open_side_dialog()
+    assert not w.open_side_dialog().isModal()
+    assert w.open_side_dialog().plan_view is not None
+
+
+def test_plan_view_follows_width_spacing_and_layer(qtbot, gui_tech):
+    from longhaul.gui.side_routes import plan_text
+    from longhaul.model import track_geometry
+
+    w = window(qtbot, gui_tech)
+    view = w.open_side_dialog().plan_view
+    assert "0.28 µm ≥ 0.21 µm" in view.texts()  # default Metal4 1.0x
+    w.width_slider.setValue(1.5)
+    assert "0.66 µm ≥ 0.21 µm" in view.texts()
+    w.width_slider.setValue(1.0)
+    w.spacing_slider.setValue(1.5)
+    expected = track_geometry(w.tech.stack, w.route())
+    assert plan_text(expected).gap in view.texts()
+    w.spacing_slider.setValue(1.0)
+    w.layer_slider.setValue("Metal1")
+    assert "0.26 µm ≥ 0.18 µm" in view.texts()
+
+
+def test_dialog_settings_survive_the_toggle(qtbot, gui_tech):
+    from longhaul.sides import SideRoutes
+
+    w = window(qtbot, gui_tech)
+    dialog = w.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    w.side_check.setChecked(False)
+    assert w.route().sides == SideRoutes()
+    w.side_check.setChecked(True)
+    assert w.route().sides.left.mode == "same"
+
+
+def test_showing_an_inactive_route_keeps_the_entered_settings(qtbot, gui_tech):
+    from longhaul.sides import SideRoutes
+
+    w = window(qtbot, gui_tech)
+    dialog = w.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    w.side_check.setChecked(True)
+    inactive = dataclasses.replace(w.route(), sides=SideRoutes())
+    w.show_route(inactive, 0.5)
+    assert not w.side_check.isChecked()
+    assert dialog.settings().left.mode == "same"  # the entered value survives
+
+
+def test_plan_view_shows_a_route_error(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    view = w.open_side_dialog().plan_view
+    w.length_edit.setText("")
+    w.width_slider.setValue(1.5)  # a refresh trigger with the length now invalid
+    assert view.texts()[0].startswith("length_um:")

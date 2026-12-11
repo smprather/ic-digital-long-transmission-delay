@@ -56,6 +56,7 @@
     "short_body_to_rail": true,
     "tau": 1e-14
   },
+  "shield_tap_um": 50.0,
   "tc1_ppm_per_k": {
     "Metal1": 3400.0,
     "Metal2": 3500.0,

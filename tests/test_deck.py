@@ -800,3 +800,20 @@ def test_the_ngspice_meas_lines_are_rendered_from_the_measures(ctx):
     assert rendered == [line for line in d.text.splitlines() if line.startswith("meas tran ")]
     assert {m.name for m in d.measures} == set(d.names)
     assert d.waveform[0] == Signal("v", "in")
+
+
+def test_ngspice_renders_window_start_and_fixed_stop():
+    from longhaul.deck import ngspice_meas_line
+    from longhaul.measure import Crossing, Measure, Signal
+
+    when = Measure("t", "when", targ=Crossing(Signal("v", "a"), 0.5, "rise", after_s=2e-9))
+    assert ngspice_meas_line(when) == "meas tran t when v(a)=0.5 rise=1 td=2000p"
+    integ = Measure("q", "integ", signal=Signal("i", "VSENSE"), start_s=1e-9, stop_s=3e-9)
+    assert ngspice_meas_line(integ) == "meas tran q integ i(vsense) from=1000p to=3000p"
+    plain = Measure("t", "when", targ=Crossing(Signal("v", "a"), 0.5, "rise"))
+    assert "td=" not in ngspice_meas_line(plain)
+    pair = Measure("d", "trig_targ",
+                   trig=Crossing(Signal("v", "a"), 0.2, "rise", after_s=1e-9),
+                   targ=Crossing(Signal("v", "b"), 0.8, "rise", after_s=1e-9))
+    assert ngspice_meas_line(pair) == (
+        "meas tran d trig v(a) val=0.2 rise=1 td=1000p targ v(b) val=0.8 rise=1 td=1000p")

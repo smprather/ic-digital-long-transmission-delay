@@ -51,3 +51,11 @@ width_factor = { min = 1.0, max = 4.0, step = 0.5 }
 tol = 0.001           # relative improvement that counts as a move
 restarts = 1          # independent descents from the best distinct seeds
 seed_max = 64         # the seed factorial's candidate budget
+
+# Neighbor wires beside the victim wire. Uncomment to simulate them switching
+# alongside it (see the README's Sweep file section for what each key means).
+# [sides]
+# active = false
+# period_ns = 20.0
+# left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
+# right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }

@@ -6,11 +6,12 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
+from matplotlib.transforms import blended_transform_factory
 from PyQt6.QtCore import (
     QCoreApplication,
     QEventLoop,
@@ -29,6 +30,7 @@ from PyQt6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -44,17 +46,20 @@ from PyQt6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from longhaul import outputs
+from longhaul.active_deck import CycleTiming
 from longhaul.config import Range
-from longhaul.deck import delay_target_level, stage_edges
-from longhaul.errors import ConfigError, RouteError, SimulationFailed
+from longhaul.deck import QUIET_S, delay_target_level, stage_edges
+from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.gui.jobs import SOLVE, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
+from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
@@ -71,15 +76,19 @@ from longhaul.gui.widgets import (
 )
 from longhaul.liberty import find_libraries
 from longhaul.model import (
+    ROUTE_SCALAR_FIELDS,
     RouteInputs,
     default_route,
     resolve_over,
+    track_geometry,
     tran_bounds_ns,
     validate_route,
 )
 from longhaul.optimize import search
 from longhaul.optimize_spec import Problem
+from longhaul.sides import SideRoutes
 from longhaul.solve import SolveResult, solve
+from longhaul.solve_file import SolveFile, dump_solve, load_solve
 from longhaul.sweep_plot import apply_style
 from longhaul.sweep_spec import SweepSpec
 from longhaul.tech import Tech
@@ -203,6 +212,34 @@ def _log_links(logs) -> str:
     return ", ".join(parts)
 
 
+def _read_cycle_wave(path: Path) -> list[tuple[float, ...]]:
+    """The numeric samples of a decimated cycle waveform (7 columns), or empty."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return []
+    rows = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 7:
+            continue
+        try:
+            rows.append(tuple(float(part) for part in parts))
+        except ValueError:
+            continue
+    return rows
+
+
+def _blank_wave(ax, style) -> None:
+    """The empty waveform state: no ticks, the one muted sentence."""
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_xlabel("time (ns)")
+    ax.set_ylabel("voltage (V)")
+    ax.text(0.5, 0.5, "no waveform recorded", ha="center", va="center",
+            transform=ax.transAxes, color=style.muted)
+
+
 def _read_wave(path: Path) -> list[tuple[float, float, float]]:
     """The numeric samples of a decimated waveform, or an empty list."""
     try:
@@ -319,6 +356,8 @@ class MainWindow(QMainWindow):
         self._failure: tuple[str, tuple[str, ...]] | None = None  # message, simulator logs
         self._drawn: tuple[int, bool] | None = None  # what the panel and plots show
         self._drawn_diagram: SolveResult | None = None
+        self._side_dialog: SideRoutesDialog | None = None
+        self._side_settings = SideRoutes()
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
         self._solve_job = None  # the job of the solve worker that is running
@@ -431,6 +470,15 @@ class MainWindow(QMainWindow):
         self._section(primary, "Coupling")
         self.cap_slider = FloatSlider("Cap mult", "", cfg.cap_multiplier,
                                       grid, primary.take())
+        self.side_check = QCheckBox("Active side geometries")
+        self.side_button = QToolButton()
+        self.side_button.setText("⚙")
+        self.side_button.setToolTip("Side-route settings")
+        self.side_button.setAccessibleName("Side-route settings")
+        side_row = QHBoxLayout()
+        side_row.addWidget(self.side_check)
+        side_row.addWidget(self.side_button)
+        self._labelled_row(primary, "", side_row)
 
         self._section(primary, "Load")
         self.end_load_check = QCheckBox(
@@ -505,6 +553,10 @@ class MainWindow(QMainWindow):
         self.copy_text_button.clicked.connect(self._copy_text)
         self.copy_json_button = QPushButton("Copy JSON")
         self.copy_json_button.clicked.connect(self._copy_json)
+        self.save_button = QPushButton("Save...")
+        self.save_button.clicked.connect(self._save_dialog)
+        self.load_button = QPushButton("Load...")
+        self.load_button.clicked.connect(self._load_dialog)
 
         panel = QWidget()
         self.panel = panel
@@ -561,6 +613,8 @@ class MainWindow(QMainWindow):
         bottom = QHBoxLayout()
         bottom.addWidget(self.copy_text_button)
         bottom.addWidget(self.copy_json_button)
+        bottom.addWidget(self.save_button)
+        bottom.addWidget(self.load_button)
         bottom.addWidget(self.status_label, 1)
         central_column.addLayout(bottom)
         self.main_tabs = QTabWidget()
@@ -610,17 +664,25 @@ class MainWindow(QMainWindow):
         self.supply_slider.valueChanged.connect(self._schedule)
         self._cut_group.buttonToggled.connect(self._schedule)
         self.end_load_check.toggled.connect(self._schedule)
+        self.side_check.toggled.connect(self._on_side_toggled)
+        self.side_button.clicked.connect(self.open_side_dialog)
+        self.layer_slider.changed.connect(self._refresh_side_plan)
+        self.width_slider.valueChanged.connect(self._refresh_side_plan)
+        self.spacing_slider.valueChanged.connect(self._refresh_side_plan)
 
         self._panel_pairs: list[tuple[str, str, str]] = []
         self._building = False
         self._schedule()
 
-    def preload(self, sweep: SweepSpec | None = None,
+    def preload(self, solve: SolveFile | None = None,
+                sweep: SweepSpec | None = None,
                 problem: Problem | None = None) -> None:
-        """Open the Sweep and Optimize tabs on these studies as a user would: a
-        tab's first opening copies the Solve route, then the study loads over it.
-        The window is left on the last tab loaded. A study its tab refuses raises
-        PlanError or RouteError."""
+        """Load a Solve file first, then open the Sweep and Optimize tabs on
+        these studies as a user would: a tab's first opening copies the Solve
+        route, then the study loads over it. The window is left on the last
+        tab loaded. A study its tab refuses raises PlanError or RouteError."""
+        if solve is not None:
+            self.set_solve_file(solve)
         if sweep is not None:
             self.main_tabs.setCurrentWidget(self.sweep_tab)
             self.sweep_tab.set_spec(sweep)
@@ -681,7 +743,8 @@ class MainWindow(QMainWindow):
             over_layer=self.over_combo.currentText(),
             width_factor=self.width_slider.value(), spacing_factor=self.spacing_slider.value(),
             cap_multiplier=self.cap_slider.value(), via_cuts=cuts,
-            supply_pin_ohms=self.supply_slider.value(), end_load=self.end_load_check.isChecked())
+            supply_pin_ohms=self.supply_slider.value(), end_load=self.end_load_check.isChecked(),
+            sides=self.side_settings())
 
     def max_tran_ns(self) -> float:
         return self.tran_slider.value()
@@ -698,6 +761,51 @@ class MainWindow(QMainWindow):
         """
         value = self.sigma()
         return None if value == self.tech.cfg.variation_sigma else value
+
+    def side_settings(self) -> SideRoutes:
+        """The dialog's entered settings with `active` from the checkbox."""
+        entered = (self._side_dialog.settings() if self._side_dialog is not None
+                   else self._side_settings)
+        return replace(entered, active=self.side_check.isChecked())
+
+    def open_side_dialog(self) -> SideRoutesDialog:
+        """Show the one modeless side-routes dialog, creating it on first use."""
+        if self._side_dialog is None:
+            self._side_dialog = SideRoutesDialog(self, plan=True)
+            self._side_dialog.set_settings(self._side_settings)
+            self._side_dialog.changed.connect(self._on_side_settings_changed)
+        self._side_dialog.show()
+        self._side_dialog.raise_()
+        self._refresh_side_plan()
+        return self._side_dialog
+
+    def _on_side_toggled(self, *_args) -> None:
+        self._schedule()
+        self._refresh_side_plan()
+
+    def _on_side_settings_changed(self) -> None:
+        if self._side_dialog is not None:
+            self._side_settings = self._side_dialog.settings()
+        self._schedule()
+        self._refresh_side_plan()
+
+    def _refresh_side_plan(self, *_args) -> None:
+        """Redraw the dialog's plan view from the current route, when visible.
+
+        Refreshing never submits a solve; only the schedule does that.
+        """
+        dialog = self._side_dialog
+        if dialog is None or not dialog.isVisible():
+            return
+        view = dialog.plan_view
+        if view is None:
+            return
+        try:
+            geometry = track_geometry(self.tech.stack, self.route())
+        except RouteError as exc:
+            view.set_geometry(None, str(exc))
+            return
+        view.set_geometry(geometry)
 
     def tran_bounds(self) -> tuple[float, float]:
         """The transition slider's current bounds, for the optimizer's grid default."""
@@ -740,6 +848,13 @@ class MainWindow(QMainWindow):
                 self.cut_buttons[route.via_cuts].setChecked(True)
             self.supply_slider.setValue(route.supply_pin_ohms, preserve_exact=True)
             self.end_load_check.setChecked(route.end_load)
+            # An inactive route carries only the default settings, so it keeps
+            # what the dialog holds; an active one brings its own.
+            if route.sides.active:
+                self._side_settings = route.sides
+                if self._side_dialog is not None:
+                    self._side_dialog.set_settings(route.sides)
+            self.side_check.setChecked(route.sides.active)
             self._refresh_tran_bounds()
             self.tran_slider.setValue(max_tran_ns, preserve_exact=True)
         finally:
@@ -747,6 +862,57 @@ class MainWindow(QMainWindow):
         self._mark_stale()
         self._pending_manual = True
         self._timer.start(0)
+
+    def solve_file(self) -> SolveFile:
+        """The tab as a SolveFile: every route scalar, the limit, sigma, and
+        the entered neighbor settings with the checkbox's `active`."""
+        current = self.route()
+        values = {name: getattr(current, name) for name in ROUTE_SCALAR_FIELDS}
+        values["max_tran_ns"] = self.max_tran_ns()
+        values["sigma"] = self.sigma()
+        return SolveFile(values, sides=self.side_settings())
+
+    def set_solve_file(self, f: SolveFile) -> None:
+        """Set every control from a SolveFile, refusing it whole first.
+
+        `show_route` rejects a route no control can show before any control
+        moves; the file's entered settings then win over the route's
+        effective ones, even while inactive. Schedules one solve.
+        """
+        route = f.route(self.route())
+        limit = f.values.get("max_tran_ns", self.max_tran_ns())
+        self.show_route(route, limit)
+        self._side_settings = f.sides
+        self.side_check.setChecked(f.sides.active)
+        if self._side_dialog is not None:
+            self._side_dialog.set_settings(f.sides)
+        if "sigma" in f.values:
+            self.sigma_slider.setValue(f.values["sigma"], preserve_exact=True)
+
+    def save_to(self, path) -> None:
+        Path(path).write_text(dump_solve(self.solve_file()))
+
+    def load_from(self, path) -> None:
+        self.set_solve_file(load_solve(Path(path)))
+
+    def _save_dialog(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save solve", "solve.toml",
+                                              "Solve files (*.toml)")
+        if not path:
+            return
+        try:
+            self.save_to(path)
+        except (PlanError, OSError) as exc:
+            self.status_label.setText(str(exc))
+
+    def _load_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Load solve", "", "Solve files (*.toml)")
+        if not path:
+            return
+        try:
+            self.load_from(path)
+        except (PlanError, RouteError, OSError) as exc:
+            self.status_label.setText(str(exc))
 
     def result_text(self) -> str:
         return self.result_label.text()
@@ -1163,8 +1329,12 @@ class MainWindow(QMainWindow):
             value = values[name]
             if value is None:
                 continue
-            shown = outputs.format_output(outputs.by_name(name), value)
-            rows.append((label, shown))
+            output = outputs.by_name(name)
+            shown = outputs.format_output(output, value)
+            # The summary keeps its short labels, except an active result's
+            # energy, which carries the longer leakage-inclusive label.
+            rows.append((outputs.label(output, result) if name == "energy_cycle_j"
+                         else label, shown))
         return rows
 
     def _summary_text(self) -> str:
@@ -1321,7 +1491,8 @@ class MainWindow(QMainWindow):
                        if o.name not in SUMMARY_NAMES and outputs.shown(o, result)]
             if not entries:
                 continue
-            rows = [(output.label, outputs.format_output(output, output.derive(result)))
+            rows = [(outputs.label(output, result),
+                     outputs.format_output(output, output.derive(result)))
                     for output in entries]
             blocks.append((group.capitalize(), rows))
         return blocks
@@ -1419,6 +1590,17 @@ class MainWindow(QMainWindow):
         ax = self.wave_figure.add_subplot()
         self.wave_axes = ax
         vdd = result.facts.vdd if result.facts is not None else tech.pvt.voltage
+        if probe is not None and probe.mode == "active":
+            self._draw_active_waveform(result, tech, probe, ax, style, vdd)
+            self.wave_figure.set_layout_engine("constrained")
+            self.wave_canvas.draw_idle()
+            return
+        if probe is None:
+            apply_style(self.wave_figure, ax, style)
+            _blank_wave(ax, style)
+            self.wave_figure.set_layout_engine("constrained")
+            self.wave_canvas.draw_idle()
+            return
         traces: list[_EdgeTrace] = []
         notes: list[str] = []
         for edge in ("rise", "fall"):
@@ -1450,12 +1632,7 @@ class MainWindow(QMainWindow):
                     alpha=alpha, label=f"{trace.edge} end of line",
                     gid=f"trace:{trace.edge}:B", zorder=3)
         if not traces:
-            ax.set_xticks([])
-            ax.set_yticks([])
-            ax.set_xlabel("time (ns)")
-            ax.set_ylabel("voltage (V)")
-            ax.text(0.5, 0.5, "no waveform recorded", ha="center", va="center",
-                    transform=ax.transAxes, color=style.muted)
+            _blank_wave(ax, style)
         else:
             # The levels are named in the legend, so nothing inside the axes can
             # collide with them.
@@ -1478,6 +1655,78 @@ class MainWindow(QMainWindow):
                         va="bottom", color=style.muted, fontsize="small")
         self.wave_figure.set_layout_engine("constrained")
         self.wave_canvas.draw_idle()
+
+    def _draw_active_waveform(self, result: SolveResult, tech, probe, ax, style,
+                              vdd: float) -> None:
+        """The measured cycle: the victim and its driven neighbors over both
+        windows, each window's delay bracket read from the probe's own delays.
+
+        Columns of `cycle_wave.dat`: time, victim at A, victim end of line,
+        then each neighbor's source and far end. A shield side is not drawn:
+        its columns are the deck's constant-zero placeholders.
+        """
+        timing = CycleTiming(QUIET_S, result.route.sides.period_ns * 1e-9)
+        rows = _read_cycle_wave(probe.run_dir / "cycle_wave.dat")
+        apply_style(self.wave_figure, ax, style)
+        if not rows:
+            _blank_wave(ax, style)
+            return
+        times = [row[0] * 1e9 for row in rows]
+        columns = [[row[i] for row in rows] for i in range(7)]
+        traces: list[_EdgeTrace] = []
+        notes: list[str] = []
+        for edge in ("rise", "fall"):
+            start_s, _end_s = timing.window(edge)
+            level_in = self._input_level(tech, edge, vdd)
+            arrival = self._arrival_edge(result, edge, tech)
+            delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
+            inside = [i for i, t in enumerate(times) if t >= start_s * 1e9]
+            t_in = _first_crossing([times[i] for i in inside],
+                                   [columns[1][i] for i in inside], level_in, edge)
+            if t_in is None:
+                notes.append(f"{edge} input: node A never crosses {level_in:.3g} V, "
+                             f"so no {edge} delay is marked")
+            traces.append(_EdgeTrace(
+                edge=edge, times=times, v_in=columns[1], v_end=columns[2],
+                arrival=arrival, level_in=level_in,
+                level_out=delay_target_level(tech.cfg, vdd, arrival),
+                t_in=t_in, t_out=None if t_in is None else t_in + delay * 1e9,
+                delay_s=delay))
+        victim_colour = style.series[0]
+        ax.plot(times, columns[1], color=victim_colour, linestyle="--", linewidth=1.0,
+                label="victim at A", gid="trace:victim:A", zorder=2)
+        ax.plot(times, columns[2], color=victim_colour, linestyle="-", linewidth=1.6,
+                label="victim end of line", gid="trace:victim:B", zorder=3)
+        for side, source, far, colour in (
+                ("left", columns[3], columns[4], style.series[1]),
+                ("right", columns[5], columns[6], style.series[2])):
+            if getattr(result.route.sides, side).mode == "shield":
+                continue
+            ax.plot(times, source, color=colour, linewidth=0.9,
+                    label=f"{side} neighbor at A", gid=f"trace:{side}:A", zorder=2)
+            ax.plot(times, far, color=colour, linewidth=0.9,
+                    label=f"{side} neighbor at B", gid=f"trace:{side}:B", zorder=2)
+        top = blended_transform_factory(ax.transData, ax.transAxes)
+        for edge, colour in (("rise", style.series[0]), ("fall", style.series[1])):
+            start_s, end_s = timing.window(edge)
+            ax.axvspan(start_s * 1e9, end_s * 1e9, color=colour, alpha=0.08, zorder=0)
+            ax.text((start_s + end_s) / 2 * 1e9, 0.97, f"{edge} window",
+                    ha="center", va="top", transform=top, color=style.muted,
+                    fontsize="small")
+        for level, roles in self._thresholds(tech, result, vdd):
+            ax.axhline(level, color=style.muted, linestyle=":", linewidth=0.8,
+                       gid="threshold", zorder=1,
+                       label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
+        self._mark_crossings(ax, traces, style, bool(notes))
+        ax.set_xlim(timing.window("rise")[0] * 1e9, timing.window("fall")[1] * 1e9)
+        ax.set_xlabel("time (ns)")
+        ax.set_ylabel("voltage (V)")
+        handles, labels = ax.get_legend_handles_labels()
+        self.wave_figure.legend(handles, labels, loc="outside lower center", ncols=2,
+                                frameon=False, fontsize="small", labelcolor=style.ink)
+        if notes:
+            ax.text(0.01, 0.01, "\n".join(notes), transform=ax.transAxes, ha="left",
+                    va="bottom", color=style.muted, fontsize="small")
 
     def _mark_crossings(self, ax, traces: list[_EdgeTrace], style, noted: bool) -> None:
         """The input and arrival crossings, the tags naming the node and the edge that

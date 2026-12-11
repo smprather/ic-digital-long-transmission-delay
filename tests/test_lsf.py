@@ -224,12 +224,14 @@ def settings(tmp_path, **changes) -> LsfSettings:
     return LsfSettings(**base)
 
 
-def probe_job(key="k") -> ProbeJob:
+def probe_job(key="k", decks=("rise", "fall"), retries=None, optional=()) -> ProbeJob:
     def make_deck(edge, tstop_s):
+        names = ("delay", "tr_1") + (("integ_shield",) if optional else ())
         return Deck(text=f"{edge} deck {tstop_s}", edge=edge, n_stages=1,
-                    tstop_s=tstop_s or 1e-9, names=("delay", "tr_1"), derate=1.0)
+                    tstop_s=tstop_s or 1e-9, names=names, derate=1.0,
+                    optional=tuple(optional))
     return ProbeJob(key=key, make_deck=make_deck, backend_identity="ngspice:test",
-                    simulator_identity="ngspice-test")
+                    simulator_identity="ngspice-test", decks=decks, retries=retries)
 
 
 class FakeScheduler:
@@ -296,7 +298,7 @@ def write_response(job_dir: Path, *, key=None, backend=None, simulator=None) -> 
         (job_dir / "result" / f"{edge}.sp").write_text(attempt["text"])
         (job_dir / "result" / f"{edge}.log").write_text("ok")
         (job_dir / "result" / f"{edge}_wave_full.dat").write_text("time v(x)\n")
-    response = {"version": 2, "key": key or request["key"],
+    response = {"version": 3, "key": key or request["key"],
                 "backend": backend or request["backend"],
                 "simulator": simulator or request["simulator"], "edges": edges}
     tmp = job_dir / "response.tmp"
@@ -549,6 +551,62 @@ def test_a_malformed_response_run_record_fails_that_probe(tmp_path, change, mess
         executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
 
 
+def test_lsf_prepare_carries_one_named_cycle_deck(tmp_path):
+    job = probe_job(decks=("cycle",), retries=0, optional=("integ_shield",))
+    _directory, _name, request = executor(tmp_path, FakeScheduler())._prepare(job)
+
+    assert request["version"] == 3
+    assert [item["edge"] for item in request["edges"]] == ["cycle"]
+    attempts = request["edges"][0]["attempts"]
+    assert len(attempts) == 1  # retries=0 means one attempt
+    assert attempts[0]["optional"] == ["integ_shield"]
+
+
+def _submit_dropping(name: str):
+    def submit(spec, job_id):
+        directory = Path(spec.cwd)
+        write_response(directory)
+        response = json.loads((directory / "response.json").read_text())
+        for item in response["edges"].values():
+            item["values"].pop(name, None)
+        (directory / "response.json").write_text(json.dumps(response))
+
+    return submit
+
+
+def test_lsf_response_may_miss_an_optional_measurement(tmp_path):
+    sched = FakeScheduler(["done"])
+    sched.on_submit = _submit_dropping("integ_shield")
+    job = probe_job(optional=("integ_shield",))
+    out = executor(tmp_path, sched).run_probe(job, work_dir(tmp_path))
+
+    assert "integ_shield" not in out.edges["rise"].output.values
+    assert out.edges["rise"].output.values["delay"] == 1.0
+
+
+def test_lsf_response_missing_a_required_measurement_is_refused(tmp_path):
+    sched = FakeScheduler(["done"])
+    sched.on_submit = _submit_dropping("delay")
+    job = probe_job(optional=("integ_shield",))
+    with pytest.raises(SimulationFailed, match="do not match"):
+        executor(tmp_path, sched).run_probe(job, work_dir(tmp_path))
+
+
+def test_lsf_response_with_an_unknown_value_is_refused(tmp_path):
+    sched = FakeScheduler(["done"])
+
+    def submit(spec, job_id):
+        directory = Path(spec.cwd)
+        write_response(directory)
+        response = json.loads((directory / "response.json").read_text())
+        response["edges"]["rise"]["values"]["bogus"] = 1.0
+        (directory / "response.json").write_text(json.dumps(response))
+
+    sched.on_submit = submit
+    with pytest.raises(SimulationFailed, match="do not match"):
+        executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+
+
 def test_an_ambiguous_submission_is_adopted_not_resubmitted(tmp_path):
     sched = FakeScheduler(["done"])
     submitted = []
@@ -711,6 +769,112 @@ def test_farm_and_local_execution_publish_the_same_probe(pdk, tmp_path, monkeypa
     assert dataclasses.replace(local, run_dir=farm.run_dir, seconds=0.0) == \
         dataclasses.replace(farm, seconds=0.0)
     assert (farm_tech.cache_dir / "probes" / farm.key / "result.json").is_file()
+
+
+def _cycle_values(deck: Deck, *, drop=None) -> dict:
+    """Canned cycle measurements: crossings inside both windows (period from tstop)."""
+    from longhaul.deck import QUIET_S
+
+    period = (deck.tstop_s - QUIET_S) / 2
+    measured = deck.n_stages + (1 if deck.end is not None and deck.end.kind == "restorer"
+                                 else 0)
+    values = {"q_rise": 2e-13, "q_fall": 1.8e-13, "i_init": 1e-6}
+    for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
+        values[f"a_{edge}"] = base + 40e-12
+        for k in range(1, measured + 1):
+            at = base + 40e-12 + k * 80e-12
+            values[f"lo{k}_{edge}"] = at - 8e-12
+            values[f"hi{k}_{edge}"] = at + 8e-12
+            values[f"at{k}_{edge}"] = at
+    if drop is not None:
+        values.pop(drop, None)
+    return values
+
+
+def _cycle_run(drop=None):
+    def run(deck, workdir, cancel):
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+        return RunOutput(_cycle_values(deck, drop=drop), "ok", 0.1, runs=1)
+
+    return run
+
+
+def _active_route(pdk):
+    from helpers import route
+
+    from longhaul.sides import SideRoutes
+
+    return route(pdk, length_um=2000.0,
+                 sides=SideRoutes(active=True, period_ns=5.0))
+
+
+def test_farm_and_local_execution_publish_the_same_active_probe(pdk, tmp_path, monkeypatch):
+    import dataclasses
+    import json
+
+    from helpers import fake_tech, patch_runner
+
+    from longhaul.probe import simulate
+
+    r = _active_route(pdk)
+    local_tech = fake_tech(pdk, tmp_path / "local")
+
+    def local_runner(make_deck, workdir, cancel, retries=6):
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+        return deck, RunOutput(_cycle_values(deck), "ok", 0.1, runs=1)
+
+    patch_runner(monkeypatch, local_tech, local_runner)
+    local = simulate(local_tech, r, 2)
+
+    farm_tech = fake_tech(pdk, tmp_path / "farm")
+    sched = LocalFakeScheduler(_cycle_run())
+    submitted: list[dict] = []
+    real_submit = sched.submit
+
+    def recording_submit(spec):
+        submitted.append(json.loads((Path(spec.cwd) / "request.json").read_text()))
+        return real_submit(spec)
+
+    sched.submit = recording_submit
+    farm_executor = LsfExecutor(settings(tmp_path), simulator_id="ngspice-test",
+                                backend_identity="ngspice:test", scheduler=sched)
+    farm = simulate(farm_tech, r, 2, executor=farm_executor)
+
+    assert len(sched.requests) == 1
+    assert [item["edge"] for item in submitted[0]["edges"]] == ["cycle"]
+    assert farm.key == local.key  # scheduler metadata is not in the key
+    assert not local.cached and not farm.cached
+    assert farm.mode == "active" and farm.infeasible is None
+    assert dataclasses.replace(local, run_dir=farm.run_dir, seconds=0.0) == \
+        dataclasses.replace(farm, seconds=0.0)
+    assert (farm_tech.cache_dir / "probes" / farm.key / "result.json").is_file()
+
+
+def test_an_infeasible_active_probe_comes_back_from_the_farm(pdk, tmp_path):
+    from helpers import fake_tech
+
+    from longhaul.probe import simulate
+
+    tech = fake_tech(pdk, tmp_path)
+    sched = LocalFakeScheduler(_cycle_run(drop="at2_fall"))
+    farm_executor = LsfExecutor(settings(tmp_path), simulator_id="ngspice-test",
+                                backend_identity="ngspice:test", scheduler=sched)
+
+    result = simulate(tech, _active_route(pdk), 2, executor=farm_executor)
+    again = simulate(tech, _active_route(pdk), 2, executor=farm_executor)
+
+    # The worker kept the run despite the missing optional crossing, the
+    # submitter validated the response, and the infeasible result published.
+    assert len(sched.requests) == 1
+    assert result.mode == "active"
+    assert result.infeasible is not None and "fall" in result.infeasible
+    assert result.delay_rise_s == 0.0 and result.energy_rise_j is None
+    assert again.cached and again.infeasible == result.infeasible
 
 
 def test_concurrent_duplicate_probes_submit_one_farm_job(pdk, tmp_path):

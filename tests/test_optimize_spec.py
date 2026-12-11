@@ -1,4 +1,5 @@
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from helpers import fake_tech
@@ -155,6 +156,37 @@ def test_free_length_all_is_refused(tmp_path):
                                                             'length_um = "all"')
     with pytest.raises(PlanError, match="length_um"):
         load_problem(write(tmp_path, text))
+
+
+def test_older_files_load_inactive(tmp_path):
+    from longhaul.sides import SideRoutes
+
+    assert load_problem(write(tmp_path, BASE)).sides == SideRoutes()
+
+
+def test_problem_candidates_carry_the_sides(pdk, tmp_path):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    tech = fake_tech(pdk, tmp_path)
+    text = BASE + '\n[sides]\nactive = true\nperiod_ns = 5.0\n' \
+        'left = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
+    problem = load_problem(write(tmp_path, text))
+    check_problem(problem, tech)
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    assert problem.sides == SideRoutes(active=True, period_ns=5.0,
+                                       left=Aggressor("same", 30.0, 0.1))
+    assert base.sides == problem.sides.effective()
+
+
+def test_inactive_study_keeps_the_settings_in_its_file(tmp_path):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    entered = SideRoutes(False, 7.0, Aggressor("same", 30.0, 0.2))
+    problem = replace(load_problem(write(tmp_path, BASE)), sides=entered)
+    text = dump_problem(problem)
+    assert "[sides]" in text
+    again = load_problem(write(tmp_path, text, "again.toml"))
+    assert again.sides == entered  # as entered, not collapsed to the default
 
 
 def test_round_trip_writes_a_runnable_file(pdk, tmp_path):
@@ -465,8 +497,8 @@ def test_a_concrete_plane_bounds_the_layer_grid(pdk, tmp_path):
 
     tech = fake_tech(pdk, tmp_path)
     names = tech.stack.names()
-    base = dict(name="t", free={"layer": "all"}, weights={"delay": 1.0},
-                max_tran_ns=0.5)
+    base: dict[str, Any] = dict(name="t", free={"layer": "all"}, weights={"delay": 1.0},
+                                max_tran_ns=0.5)
     concrete = Problem(locked={"ground_plane": names[1], "over_layer": names[3]},
                        **base)
     assert concrete.grid(tech, "layer").values == names[2:3]

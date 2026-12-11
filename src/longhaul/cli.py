@@ -40,6 +40,7 @@ from longhaul.optimize_io import (
 from longhaul.optimize_io import write_html as write_optimize_html
 from longhaul.optimize_spec import check_problem, load_problem, parse_value
 from longhaul.solve import SolveResult, solve
+from longhaul.solve_file import load_solve
 from longhaul.sweep import (
     PointResult,
     curve_label,
@@ -127,6 +128,9 @@ def _parse_sets(pairs: list[str]) -> dict:
         key, sep, value = pair.partition("=")
         if not sep:
             raise RouteError(f"--set expects key=value, got {pair!r}")
+        if key == "sides":
+            raise RouteError("sides cannot be set with --set; neighbor settings "
+                             "come from a solve, sweep or optimize file")
         if key not in fields:
             raise RouteError(f"unknown --set key {key!r}; valid keys: {', '.join(fields)}")
         try:
@@ -157,14 +161,19 @@ def _check(args) -> int:
     return 0
 
 
-def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float) -> tuple[SolveResult | None, bool]:
+def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
+               sigma: float | None = None) -> tuple[SolveResult | None, bool]:
     """Run solve in a worker thread; on Ctrl-C cancel it and wait. Returns (result, interrupted)."""
     cancel = CancelToken()
     box: dict = {}
 
     def work() -> None:
         try:
-            box["result"] = solve(tech, route, max_tran_ns, cancel=cancel)
+            if sigma is None:
+                box["result"] = solve(tech, route, max_tran_ns, cancel=cancel)
+            else:
+                box["result"] = solve(tech, route, max_tran_ns, cancel=cancel,
+                                      sigma=sigma)
         except BaseException as e:  # re-raised in the main thread
             box["error"] = e
 
@@ -187,6 +196,14 @@ def _print_summary(result: SolveResult, stream=None) -> None:
         print(text, file=stream)
 
     say(f"status: {result.status}")
+    if result.status in ("met", "cannot_meet"):
+        shown = [o for o in (outputs.by_name(name) for name in
+                             ("min_gap_um", "gap_um", "track_pitch_um"))
+                 if outputs.shown(o, result)]
+        if shown:
+            say("geometry:")
+            for output in shown:
+                say(f"  {outputs.label(output, result)}: {outputs.format_output(output, output.derive(result))}")
     if result.status == "met":
         for group in ("timing", "variation", "structure", "energy", "polarity"):
             shown = [o for o in outputs.in_group(group) if outputs.shown(o, result)]
@@ -194,10 +211,14 @@ def _print_summary(result: SolveResult, stream=None) -> None:
                 continue
             say(f"{group}:")
             for output in shown:
-                say(f"  {output.label}: {outputs.format_output(output, output.derive(result))}")
+                say(f"  {outputs.label(output, result)}: {outputs.format_output(output, output.derive(result))}")
         say(f"simulated: {result.simulated}, cached: {result.cached}, seconds: {result.seconds:.4g}")
     elif result.status == "cannot_meet":
-        say(f"best: {result.best_n} stages, worst transition {result.best_worst_tran_s * 1e9:.4g} ns")
+        if result.best_worst_tran_s is None:
+            say("best: no feasible stage count")
+        else:
+            say(f"best: {result.best_n} stages, worst transition "
+                f"{result.best_worst_tran_s * 1e9:.4g} ns")
     elif result.status == "failed":
         say(f"error: {result.error}")
     for warning in result.warnings:
@@ -205,18 +226,29 @@ def _print_summary(result: SolveResult, stream=None) -> None:
 
 
 def _solve(args) -> int:
-    # Validate --set and --max-tran-ns before load_tech so a typo needs no tools.
+    # Validate --set, --max-tran-ns and the Solve file before load_tech so a
+    # typo needs no tools.
     overrides = _parse_sets(args.set)
     if args.max_tran_ns is not None and not (math.isfinite(args.max_tran_ns)
                                              and args.max_tran_ns > 0):
         return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
+    solve_path = getattr(args, "solve", None)
+    solve_file = load_solve(solve_path) if solve_path is not None else None
     tech = load_tech(args.config)
     _begin_run(tech)
-    route = replace(default_route(tech.cfg, tech.catalog, tech.stack), **overrides)
-    if "via_cuts" not in overrides:
-        route = promote_via_cuts(tech.cfg, tech.stack, route)
+    route = default_route(tech.cfg, tech.catalog, tech.stack)
+    sigma = None
     max_tran_ns = args.max_tran_ns if args.max_tran_ns is not None else tech.cfg.default_max_tran_ns
-    result, interrupted = _run_solve(tech, route, max_tran_ns)
+    if solve_file is not None:
+        route = solve_file.route(route)
+        if args.max_tran_ns is None and "max_tran_ns" in solve_file.values:
+            max_tran_ns = solve_file.values["max_tran_ns"]
+        sigma = solve_file.values.get("sigma")
+    route = replace(route, **overrides)
+    if ("via_cuts" not in overrides
+            and not (solve_file is not None and "via_cuts" in solve_file.values)):
+        route = promote_via_cuts(tech.cfg, tech.stack, route)
+    result, interrupted = _run_solve(tech, route, max_tran_ns, sigma=sigma)
     # JSON mode keeps stdout to one document; the human rendering goes to stderr.
     if args.json and result is not None:
         print(json.dumps(result.to_json(), indent=2))
@@ -473,12 +505,14 @@ def _gui(args) -> int:
     install_theme(app)
     try:
         # The study files first: a bad one needs no tools. `demo --gui` has none.
+        solve_path = getattr(args, "solve", None)
+        solve_file = load_solve(solve_path) if solve_path is not None else None
         sweep_path, opt_path = getattr(args, "sweep", None), getattr(args, "opt", None)
         sweep = load_sweep(sweep_path) if sweep_path is not None else None
         problem = load_problem(opt_path) if opt_path is not None else None
         tech = load_tech(args.config)
         window = MainWindow(tech)
-        window.preload(sweep=sweep, problem=problem)
+        window.preload(solve=solve_file, sweep=sweep, problem=problem)
     except (ConfigError, PlanError, RouteError) as e:
         gui.show_startup_error(str(e))
         return _fail(str(e))
@@ -514,6 +548,8 @@ def _parser() -> argparse.ArgumentParser:
                        help="also log every ngspice run and cache hit")
         p.set_defaults(handler=handler)
         if name == "solve":
+            p.add_argument("--solve", type=Path, default=None,
+                           help="start from this Solve TOML file (see README)")
             p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                            help="override a RouteInputs field (repeatable)")
             p.add_argument("--max-tran-ns", type=float, default=None,
@@ -542,6 +578,8 @@ def _parser() -> argparse.ArgumentParser:
                            help="refuse a replay whose settings changed")
             p.add_argument("--json", action="store_true", help="print the best design as JSON")
         if name == "gui":
+            p.add_argument("--solve", type=Path, default=None,
+                           help="load this Solve TOML into the Solve tab at startup")
             p.add_argument("--sweep", type=Path, default=None,
                            help="open the Sweep tab on this sweep TOML")
             p.add_argument("--opt", type=Path, default=None,

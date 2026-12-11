@@ -13,7 +13,7 @@ from typing import Self
 import longhaul
 from longhaul import outputs
 from longhaul.cache import run_fingerprint, run_settings
-from longhaul.model import RouteInputs
+from longhaul.model import ROUTE_SCALAR_FIELDS, RouteInputs
 from longhaul.sweep import PointResult, SweepPlan, curve_label
 from longhaul.sweep_spec import Provenance, SweepSpec, dump_sweep
 
@@ -112,7 +112,7 @@ def copy_run_files(run_directory: Path, destination: Path) -> list[Path]:
 
 CSV_COLUMNS = (
     ("sweep_id", "curve", "x")
-    + tuple(f.name for f in fields(RouteInputs))
+    + ROUTE_SCALAR_FIELDS
     + ("max_tran_ns", "sigma_multiplier", "status")
     + outputs.names()
     + ("best_n", "best_worst_tran_s", "simulated", "cached", "seconds", "error", "probe_keys"))

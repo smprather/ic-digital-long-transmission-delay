@@ -3,13 +3,19 @@
 import itertools
 import math
 import tomllib
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 from longhaul import grid
 from longhaul.config import Range
 from longhaul.errors import PlanError, RouteError
-from longhaul.model import RouteInputs, default_route, validate_route
+from longhaul.model import (
+    ROUTE_SCALAR_FIELDS,
+    RouteInputs,
+    default_route,
+    validate_route,
+)
+from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 
 # The fields a search may *move*. The rest are anchored: they can be set in [lock]
 # but not freed, because every weighted criterion is monotone in them (or they are
@@ -24,7 +30,7 @@ from longhaul.model import RouteInputs, default_route, validate_route
 #   over_layer       a farther over layer only lowers total capacitance (measured)
 FIXED_FIELDS = ("length_um", "spacing_factor", "via_cuts", "supply_pin_ohms",
                 "cap_multiplier", "end_load", "ground_plane", "over_layer")
-KNOBS = tuple(f.name for f in fields(RouteInputs) if f.name not in FIXED_FIELDS) \
+KNOBS = tuple(name for name in ROUTE_SCALAR_FIELDS if name not in FIXED_FIELDS) \
     + ("max_tran_ns",)
 # Every field a [lock] may name: the searched knobs plus the anchored geometry.
 LOCKABLE = KNOBS + FIXED_FIELDS
@@ -95,6 +101,7 @@ class Problem:
     seed_max: int = 64
     sigma: float | None = None  # N-sigma override; None uses the config's
     provenance: Provenance | None = None
+    sides: SideRoutes = field(default_factory=SideRoutes)
 
     @property
     def free_knobs(self) -> tuple[str, ...]:
@@ -120,6 +127,7 @@ class Problem:
         # default_route may already have resolved the config's over rule against
         # the config's layer; put the raw rule back before resolving it here.
         route = replace(route, **self.rules(cfg))
+        route = replace(route, sides=self.sides)
         return resolve_rules(route, stack)
 
     @property
@@ -375,7 +383,7 @@ def _grid(tech, knob: str, spec, where: str) -> Grid:
 # -- typed values from text ------------------------------------------------------
 
 _BOOL_WORDS = {"true": True, "false": False, "1": True, "0": False, "yes": True, "no": False}
-_FIELD_KINDS = {f.name: f.type for f in fields(RouteInputs)}
+_FIELD_KINDS = {f.name: f.type for f in fields(RouteInputs) if f.name in ROUTE_SCALAR_FIELDS}
 
 
 def parse_number(text: str, where: str, number=float) -> float:
@@ -643,7 +651,8 @@ def load_problem(path: Path) -> Problem:
             "the [constraints] table was removed; energy and area caps are no longer "
             "supported")
     for key in doc:
-        if key not in ("optimize", "objective", "lock", "free", "search", "provenance"):
+        if key not in ("optimize", "objective", "lock", "free", "search", "provenance",
+                       "sides"):
             raise PlanError(f"unknown table {key!r}")
 
     opt = _table(doc, "optimize")
@@ -728,7 +737,8 @@ def load_problem(path: Path) -> Problem:
     return Problem(name=name, locked=locked, free=free_specs, weights=weights,
                    max_tran_ns=reference_limit(locked, free_specs), jobs=jobs,
                    budget_sims=budget, tol=tol, restarts=restarts, seed_max=seed_max,
-                   sigma=sigma, provenance=provenance)
+                   sigma=sigma, provenance=provenance,
+                   sides=parse_sides_table(doc.get("sides")))
 
 
 # Which free knob can change the outcome of a route error, by the field the error
@@ -821,6 +831,7 @@ def dump_problem(problem: Problem) -> str:
               f"tol = {_toml_value(problem.tol)}",
               f"restarts = {problem.restarts}",
               f"seed_max = {problem.seed_max}"]
+    lines += ["", *dump_sides_table(problem.sides).splitlines()]
     if problem.provenance is not None:
         prov = problem.provenance
         lines += ["", "[provenance]",

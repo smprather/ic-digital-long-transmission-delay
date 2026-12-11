@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import math
 import os
 import threading
 import time
@@ -18,6 +19,25 @@ from longhaul.model import default_route, end_spec
 from longhaul.ngspice import CancelToken, RunOutput, parse_measurements
 from longhaul.probe import ProbeResult, simulate
 from longhaul.solve import solve
+
+
+def test_wave_rows_keep_every_column(tmp_path):
+    from longhaul.probe import _decimate_waveforms, _wave_rows
+
+    full = tmp_path / "cycle_wave_full.dat"
+    rows = ["time v(in) v(b) v(s) v(e)"]
+    rows += [f"{i * 1e-12:.6e} {i}.0 {i + 1}.0 {i + 2}.0 {i + 3}.0" for i in range(10)]
+    full.write_text("\n".join(rows) + "\n")
+    parsed = _wave_rows(full)
+    assert parsed is not None
+    assert all(len(row) == 5 for row in parsed)
+    _decimate_waveforms(tmp_path)
+    assert not full.exists()
+    published = (tmp_path / "cycle_wave.dat").read_text().splitlines()
+    body = [line for line in published if line[0].isdigit()]
+    assert all(len(line.split()) == 5 for line in body)
+    assert float(body[0].split()[0]) == pytest.approx(0.0)
+    assert float(body[-1].split()[0]) == pytest.approx(9e-12)
 
 
 def _values(deck):
@@ -136,7 +156,8 @@ def test_a_0_2_0_probe_on_disk_is_a_miss_not_a_crash(tmp_path):
 @pytest.mark.parametrize("name", [
     "end_kind", "end_cell", "end_fanout", "energy_rise_j", "energy_fall_j",
     "i_init_rise_a", "i_init_fall_a", "t_settle_rise_s", "t_settle_fall_s",
-    "tran_step_ps", "stage_delay_rise_s", "stage_delay_fall_s",
+    "tran_step_ps", "mode", "infeasible",
+    "stage_delay_rise_s", "stage_delay_fall_s",
     "stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
     "stage_sigma_fall_early_s", "stage_sigma_fall_late_s",
 ])
@@ -149,6 +170,132 @@ def test_from_json_requires_every_new_field(name):
     d.pop(name)
     with pytest.raises(KeyError):
         ProbeResult.from_json(d, Path("/y"))
+
+
+def _cycle_values(deck, *, infeasible=False, q_rise=2e-13, q_fall=1.8e-13, i_init=1e-6):
+    """Canned cycle-deck measurements: crossings inside each edge's window."""
+    from longhaul.deck import QUIET_S
+
+    period = (deck.tstop_s - QUIET_S) / 2
+    measured = deck.n_stages + (1 if deck.end is not None and deck.end.kind == "restorer"
+                                 else 0)
+    values = {"q_rise": q_rise, "q_fall": q_fall, "i_init": i_init}
+    for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
+        values[f"a_{edge}"] = base + 40e-12
+        for k in range(1, measured + 1):
+            at = base + 40e-12 + k * 80e-12
+            values[f"lo{k}_{edge}"] = at - 8e-12
+            values[f"hi{k}_{edge}"] = at + 8e-12
+            values[f"at{k}_{edge}"] = at
+    if infeasible:
+        del values[f"at{measured}_fall"]
+    return values
+
+
+def cycle_runner(calls=None, decks=None, **values_changes):
+    def run(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        if calls is not None:
+            calls.append(deck.edge)
+        if decks is not None:
+            decks.append(deck)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        rows = ["time v(in) v(x) v(s) v(e) v(s2) v(e2)"]
+        rows += [f"{i * 1e-12:.6e} 0.0 0.0 0.0 0.0 0.0 0.0" for i in range(100)]
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("\n".join(rows) + "\n")
+        return deck, RunOutput(_cycle_values(deck, **values_changes), "ok", 0.1, runs=1)
+
+    return run
+
+
+def _active_route(pdk):
+    from longhaul.sides import SideRoutes
+
+    return route(pdk, length_um=2000.0, sides=SideRoutes(active=True, period_ns=5.0))
+
+
+def test_active_probe_runs_one_cycle_deck_and_measures_both_edges(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    calls: list[str] = []
+    decks = []
+    patch_runner(monkeypatch, tech, cycle_runner(calls, decks))
+
+    result = simulate(tech, _active_route(pdk), 2)
+
+    assert calls == ["cycle"]
+    assert result.mode == "active" and result.infeasible is None
+    assert result.delay_rise_s == pytest.approx(160e-12, rel=1e-9, abs=0.0)
+    assert result.delay_fall_s == pytest.approx(160e-12, rel=1e-9, abs=0.0)
+    assert result.tran_rise_s == pytest.approx(
+        (16e-12 / decks[0].derate,) * 2, rel=1e-9, abs=0.0)
+    assert result.stage_delay_rise_s == pytest.approx((80e-12, 80e-12), rel=1e-9, abs=0.0)
+    assert result.stage_delay_fall_s == pytest.approx((80e-12, 80e-12), rel=1e-9, abs=0.0)
+    assert result.i_init_rise_a == result.i_init_fall_a == 1e-6
+    assert result.t_settle_rise_s is None and result.t_settle_fall_s is None
+    assert result.tran_step_ps == decks[0].tran_step_ps
+    assert result.ngspice_runs == 1
+
+
+def test_active_energy_is_the_victim_rail_with_leakage(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, cycle_runner())
+
+    result = simulate(tech, _active_route(pdk), 2)
+
+    # No leakage subtraction: the whole window's victim charge, times VDD.
+    assert result.energy_rise_j == pytest.approx(
+        tech.pvt.voltage * 2e-13, rel=1e-9, abs=0.0)
+    assert result.energy_fall_j == pytest.approx(
+        tech.pvt.voltage * 1.8e-13, rel=1e-9, abs=0.0)
+
+
+def test_active_window_charge_may_be_negative(pdk, tmp_path, monkeypatch):
+    # Coupled charge returned to the victim rail is physical, not a failure.
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, cycle_runner(q_fall=-1.2e-12))
+
+    result = simulate(tech, _active_route(pdk), 2)
+
+    assert result.energy_fall_j == pytest.approx(
+        tech.pvt.voltage * -1.2e-12, rel=1e-9, abs=0.0)
+    assert simulate(tech, _active_route(pdk), 2).cached  # the record validates
+
+
+def test_an_infeasible_probe_is_cached_and_round_trips(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    calls: list[str] = []
+    patch_runner(monkeypatch, tech, cycle_runner(calls, infeasible=True))
+
+    first = simulate(tech, _active_route(pdk), 2)
+    second = simulate(tech, _active_route(pdk), 2)
+
+    assert calls == ["cycle"]  # the second simulate is a cache hit
+    assert second.cached
+    assert first.mode == "active" and first.infeasible is not None
+    assert "fall" in first.infeasible
+    assert first.delay_rise_s == 0.0 and first.delay_fall_s == 0.0
+    assert first.tran_rise_s == () and first.tran_fall_s == ()
+    assert first.stage_delay_rise_s == () and first.stage_sigma_rise_early_s == ()
+    assert first.energy_rise_j is None and first.energy_fall_j is None
+    assert first.t_settle_rise_s is None
+    assert first.i_init_rise_a == first.i_init_fall_a == 1e-6
+    assert first.worst_tran_s() == math.inf
+    assert second.infeasible == first.infeasible
+
+
+def test_infeasible_shape_is_validated():
+    from longhaul.probe import ProbeResult as PR
+
+    good = PR("k", 2, 100.0, 0.0, 0.0, (), (), Path("/x"), 0.5, 1, False,
+              mode="active",
+              infeasible="rise-input window: stage 1 end does not reach the "
+                         "delay target by 2.6 ns",
+              i_init_rise_a=1e-6, i_init_fall_a=1e-6)
+    PR.from_json(good.to_json(), Path("/y"))  # the exact shape round-trips
+    bad = dataclasses.replace(good, delay_rise_s=1e-9)
+    with pytest.raises(ValueError, match="infeasible"):
+        PR.from_json(bad.to_json(), Path("/y"))
 
 
 @pytest.mark.parametrize("corruption", [

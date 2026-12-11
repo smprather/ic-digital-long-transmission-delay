@@ -413,3 +413,48 @@ def test_a_points_own_sigma_wins_over_the_study_sigma(pdk, tmp_path):
                      (PlannedRoute(base.routes[0].route, points),), (), (), ())
     list(run_sweep(fake_tech(pdk, tmp_path), plan, "s", solve_fn=solve, sigma=9.0))
     assert seen == [1.0, 2.0]
+
+
+def test_width_sweep_crosses_a_track_boundary(pdk, tmp_path):
+    import csv
+    from pathlib import Path
+
+    from longhaul.probe import ProbeResult
+    from longhaul.solve import solve as solve_route
+    from longhaul.sweep import plan_sweep
+    from longhaul.sweep_io import PointsCsv
+    from longhaul.sweep_spec import parse_sweep
+
+    tech = fake_tech(pdk, tmp_path)
+    plan = plan_sweep(parse_sweep({"sweep": {
+        "name": "t", "x": {"param": "width_factor", "values": [1.5, 2.0]},
+        "fixed": {"layer": "Metal1", "ground_plane": "FOX",
+                  "over_layer": "TopMetal1"}}}),
+        pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+    def fake_sim(tech_, route, n, cancel=None, end=None, netlists=None, ledger=None,
+                 max_tran_ns=None, **kw):
+        return ProbeResult(
+            key=f"k{n}", n_stages=n, stage_length_um=route.length_um / n,
+            delay_rise_s=1e-10, delay_fall_s=1e-10,
+            tran_rise_s=(1e-11,) * n, tran_fall_s=(1e-11,) * n,
+            run_dir=Path("/nonexistent"), seconds=0.0, ngspice_runs=2, cached=False)
+
+    def through_real_solve(tech_, route, limit, cancel=None, progress=None,
+                           sweep_id=None, **kw):
+        return solve_route(tech_, route, limit, cancel=cancel, progress=progress,
+                           sweep_id=sweep_id, simulate_fn=fake_sim)
+
+    points = list(run_sweep(tech, plan, "s-going", solve_fn=through_real_solve))
+    tracks = []
+    for pt in points:
+        result = pt.result
+        assert result is not None and result.geometry is not None
+        tracks.append(result.geometry.tracks)
+    assert tracks == [1, 2]
+    path = tmp_path / "points.csv"
+    with PointsCsv(path) as writer:
+        for pt in points:
+            writer.write(pt, "s-going")
+    rows = list(csv.DictReader(path.open()))
+    assert [float(r["gap_um"]) for r in rows] == pytest.approx([0.18, 0.52])

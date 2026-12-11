@@ -1,0 +1,292 @@
+"""The active (cycle) circuit: three wires on a common mesh."""
+
+import itertools
+from dataclasses import replace
+
+import pytest
+from helpers import fake_cap
+from helpers import route as make_route
+
+from longhaul.active_deck import (
+    CYCLE,
+    CycleTiming,
+    build_active_circuit,
+    derive_cycle,
+    edge_view,
+    mesh_positions,
+)
+from longhaul.deck import QUIET_S, build_circuit
+from longhaul.model import end_spec, wire_model
+from longhaul.sides import Aggressor, SideRoutes
+
+
+def _circuit(pdk, sides, n=3, length=300.0, layer="Metal4", width_factor=1.0,
+             cap_multiplier=1.0, cfg=None, kind=None, max_tran_ns=None):
+    cfg = cfg or pdk.cfg
+    route = replace(make_route(pdk), layer=layer, length_um=length,
+                    width_factor=width_factor, cap_multiplier=cap_multiplier, sides=sides)
+    wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
+    end = end_spec(pdk.cfg, pdk.catalog, route, kind)
+    cells = [pdk.catalog.get(route.vth, route.family, route.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    circuit = build_active_circuit(
+        cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, n, end=end,
+        netlists={c.name: pdk.cfg.netlists[0] for c in cells}, max_tran_ns=max_tran_ns)
+    return circuit, wire
+
+
+def _parts(circuit, prefix):
+    return [line.split() for line in circuit.elements
+            if line.split()[0].startswith(prefix)]
+
+
+def _cap_sum(circuit, prefix):
+    return sum(float(p[3]) for p in _parts(circuit, prefix) if p[0].startswith("C"))
+
+
+def _pwl_points(line):
+    inside = line[line.index("PWL(") + 4:line.rindex(")")]
+    values = [float(x) for x in inside.split()]
+    return list(zip(values[0::2], values[1::2]))
+
+
+def _edge_starts(points):
+    return [points[i][0] for i in range(len(points) - 1)
+            if points[i][1] != points[i + 1][1]]
+
+
+def test_timing_windows():
+    t = CycleTiming(1e-10, 20e-9)
+    assert t.window("rise") == pytest.approx((20.1e-9, 30.1e-9))
+    assert t.window("fall") == pytest.approx((30.1e-9, 40.1e-9))
+    assert t.tstop_s == pytest.approx(40.1e-9)
+
+
+@pytest.mark.parametrize("length,stage,staggers,taps,piece,expected", [
+    (300.0, 100.0, (0.0,), (), 1000.0, (0, 100, 200, 300)),
+    (300.0, 100.0, (0.5,), (), 1000.0, (0, 50, 100, 150, 200, 250, 300)),
+    (300.0, 100.0, (0.0,), (0, 50, 100, 150, 200, 250, 300), 1000.0,
+     (0, 50, 100, 150, 200, 250, 300)),
+    (100.0, 100.0, (0.0,), (0, 100), 30.0, (0, 25, 50, 75, 100)),
+])
+def test_mesh_positions(length, stage, staggers, taps, piece, expected):
+    assert mesh_positions(length, stage, staggers, taps, piece) == pytest.approx(expected)
+
+
+def test_capacitance_totals(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
+    circuit, wire = _circuit(pdk, sides)
+    length = 300.0
+    assert _cap_sum(circuit, "Cgvw") == pytest.approx(
+        wire.c_ground_f_per_um * length, rel=1e-9)
+    assert _cap_sum(circuit, "Cllw") == pytest.approx(
+        wire.c_couple_unscaled_f_per_um / 2 * length, rel=1e-9)
+    assert _cap_sum(circuit, "Clrw") == pytest.approx(
+        wire.c_couple_unscaled_f_per_um / 2 * length, rel=1e-9)
+    assert _cap_sum(circuit, "Cglw") == pytest.approx(
+        (wire.c_ground_f_per_um + wire.c_couple_unscaled_f_per_um / 2) * length, rel=1e-9)
+
+
+def test_multiplier_scales_only_ground_terms(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
+    plain, _w1 = _circuit(pdk, sides, cap_multiplier=1.0)
+    scaled, _w2 = _circuit(pdk, sides, cap_multiplier=1.5)
+    for prefix in ("Cllw", "Clrw"):
+        assert _cap_sum(scaled, prefix) == pytest.approx(_cap_sum(plain, prefix), rel=1e-12)
+    assert _cap_sum(scaled, "Cgvw") == pytest.approx(1.5 * _cap_sum(plain, "Cgvw"), rel=1e-12)
+
+
+def test_aggressor_repeater_positions(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite", 0.0, 0.5), Aggressor("shield"))
+    circuit, _wire = _circuit(pdk, sides)
+    positions = mesh_positions(300.0, 100.0, (0.5,), (), pdk.cfg.max_pi_segment_um)
+    ups = _parts(circuit, "Rupl")
+    assert len(ups) == 3
+    landed = [positions[int(p[2][2:].removesuffix("b"))] for p in ups]
+    assert landed == pytest.approx([50.0, 150.0, 250.0])
+    aligned, _w = _circuit(pdk, SideRoutes(True, 20.0, Aggressor("opposite"),
+                                           Aggressor("shield")))
+    assert len(_parts(aligned, "Rupl")) == 3
+    assert not _parts(aligned, "Rdnl1")
+    first = next(line.split() for line in aligned.elements
+                 if line.split()[0] == "Xl1")
+    assert "lsrc" in first[1:-1]
+
+
+def test_stagger_half_with_one_stage(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite", 0.0, 0.5), Aggressor("shield"))
+    circuit, _wire = _circuit(pdk, sides, n=1)
+    assert len([l for l in circuit.elements if l.split()[0] == "Xl1"]) == 1
+    down = _parts(circuit, "Rdnl1")
+    assert len(down) == 1 and down[0][1].startswith("lw")
+    up = _parts(circuit, "Rupl1")
+    assert len(up) == 1 and up[0][2].endswith("b")
+
+
+def test_shield_taps(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("shield"), Aggressor("shield"))
+    short, _wire = _circuit(pdk, sides, n=1, length=30.0)
+    # Shorter than one tap interval: tied at A and B only, nothing between.
+    assert _parts(short, "Rlw") == []
+    assert all(p[2] == "0" for p in _parts(short, "Cllw"))
+    # Ground itself cannot be saved as a waveform, so shield terminals get
+    # constant-zero nodes (the hand ngspice run showed v(0) breaks wrdata).
+    assert "Vlsrc lsrc 0 0" in short.elements
+    assert "Vlfar lfar 0 0" in short.elements
+    cfg = replace(pdk.cfg, max_pi_segment_um=25.0)
+    long, _w = _circuit(pdk, sides, n=3, length=150.0, cfg=cfg)
+    series = _parts(long, "Rlw")
+    grounded = [p for p in series if "0" in p[1:3]]
+    assert len(grounded) == 6  # two mesh intervals meet each of the 4 taps (ends: one)
+    assert all(p[1] != p[2] for p in _parts(long, "Rlw"))  # no 0-to-0 resistor
+
+
+def test_static0_source_is_dc_zero(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("static0"), Aggressor("shield"))
+    circuit, _wire = _circuit(pdk, sides)
+    assert "Vlsrc lsrc 0 0" in circuit.elements
+    assert any(line.split()[0] == "Xl1" for line in circuit.elements)  # still driven
+
+
+def test_phase_shifts_the_aggressor_edges(pdk):
+    plain = SideRoutes(True, 20.0, Aggressor("same", 0.0), Aggressor("shield"))
+    circuit, _wire = _circuit(pdk, plain)
+    victim = _edge_starts(_pwl_points(
+        next(l for l in circuit.elements if l.startswith("VIN "))))
+    aggressor = _edge_starts(_pwl_points(
+        next(l for l in circuit.elements if l.startswith("Vlsrc "))))
+    assert aggressor == pytest.approx(victim)
+    shifted = SideRoutes(True, 20.0, Aggressor("same", 180.0), Aggressor("shield"))
+    circuit, _wire = _circuit(pdk, shifted)
+    points = _pwl_points(next(l for l in circuit.elements if l.startswith("Vlsrc ")))
+    assert _edge_starts(points) == pytest.approx([s + 10e-9 for s in victim])
+    assert _edge_starts(points)[-1] == pytest.approx(QUIET_S + 40e-9)
+    times = [t for t, _v in points]
+    assert all(b > a for a, b in itertools.pairwise(times))
+
+
+def test_opposite_polarity_inverts_the_source(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
+    circuit, _wire = _circuit(pdk, sides)
+    victim = _pwl_points(next(l for l in circuit.elements if l.startswith("VIN ")))
+    aggressor = _pwl_points(next(l for l in circuit.elements if l.startswith("Vlsrc ")))
+    assert [t for t, _v in aggressor] == pytest.approx([t for t, _v in victim])
+    assert [v for _t, v in aggressor] == pytest.approx(
+        [pdk.pvt.voltage - v for _t, v in victim])
+
+
+def test_measures_are_windowed_and_optional(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("opposite"))
+    circuit, _wire = _circuit(pdk, sides)
+    assert circuit.edge == CYCLE
+    timing = CycleTiming(QUIET_S, 20e-9)
+    crossings = [m for m in circuit.measures if m.kind == "when"]
+    assert set(circuit.optional) == {m.name for m in crossings}
+    for m in crossings:
+        edge = "rise" if m.name.endswith("_rise") else "fall"
+        assert m.targ is not None and m.targ.after_s == pytest.approx(timing.window(edge)[0])
+    assert "q_rise" not in circuit.optional and "q_fall" not in circuit.optional
+    assert "i_init" not in circuit.optional
+    q_rise = next(m for m in circuit.measures if m.name == "q_rise")
+    assert (q_rise.start_s, q_rise.stop_s) == pytest.approx(
+        (*timing.window("rise"),))
+    assert circuit.tstop_s == pytest.approx(timing.tstop_s)
+
+
+def test_pull_ohms_is_refused(pdk):
+    cfg = replace(pdk.cfg, pull_ohms=10.0)
+    with pytest.raises(ValueError, match="pull_ohms"):
+        _circuit(pdk, SideRoutes(active=True), cfg=cfg)
+
+
+def _cycle_values():
+    ns = 1e-9
+    return {
+        "a_rise": 20.5 * ns, "lo1_rise": 21 * ns, "hi1_rise": 22 * ns, "at1_rise": 21.5 * ns,
+        "lo2_rise": 23 * ns, "hi2_rise": 24.5 * ns, "at2_rise": 24 * ns,
+        "a_fall": 30.6 * ns, "lo1_fall": 31 * ns, "hi1_fall": 32 * ns, "at1_fall": 31.4 * ns,
+        "lo2_fall": 33 * ns, "hi2_fall": 34.2 * ns, "at2_fall": 33.8 * ns,
+        "q_rise": 3e-12, "q_fall": 4e-12, "i_init": 5e-9,
+    }
+
+
+def test_derive_cycle_matches_the_lumped_definitions():
+    values = derive_cycle(_cycle_values(), CycleTiming(QUIET_S, 20e-9), 2)
+    assert values.infeasible is None
+    rise = values.edges["rise"]
+    assert rise["delay"] == pytest.approx(3.5e-9)
+    assert rise["tr_1"] == pytest.approx(1e-9)
+    assert rise["tr_2"] == pytest.approx(1.5e-9)
+    assert rise["d_1"] == pytest.approx(1e-9)
+    assert rise["d_2"] == pytest.approx(2.5e-9)
+    assert rise["d_1"] + rise["d_2"] == pytest.approx(rise["delay"])
+    fall = values.edges["fall"]
+    assert fall["delay"] == pytest.approx(3.2e-9)
+    assert fall["tr_1"] == pytest.approx(1e-9)
+    assert fall["d_1"] == pytest.approx(0.8e-9)
+    assert values.charge_c == {"rise": 3e-12, "fall": 4e-12}
+    assert values.i_init_a == pytest.approx(5e-9)
+
+
+def test_a_missing_crossing_is_infeasible():
+    values = _cycle_values()
+    del values["at2_fall"]
+    derived = derive_cycle(values, CycleTiming(QUIET_S, 20e-9), 2)
+    assert derived.edges == {}
+    assert derived.infeasible is not None
+    assert derived.infeasible.startswith(
+        "fall-input window: stage 2 end does not reach the delay target by 40.1 ns")
+
+
+def test_a_late_crossing_is_infeasible():
+    values = _cycle_values()
+    values["hi1_rise"] = 31e-9  # after the rise window ends at 30.1 ns
+    derived = derive_cycle(values, CycleTiming(QUIET_S, 20e-9), 2)
+    assert derived.edges == {}
+    assert derived.infeasible is not None
+    assert derived.infeasible.startswith(
+        "rise-input window: stage 1 end does not reach the slew band by 30.1 ns")
+
+
+def test_rise_problems_are_reported_first():
+    values = _cycle_values()
+    del values["at1_rise"]
+    del values["at1_fall"]
+    derived = derive_cycle(values, CycleTiming(QUIET_S, 20e-9), 2)
+    assert derived.infeasible is not None
+    assert derived.infeasible.startswith("rise-input window: stage 1 end")
+    values = _cycle_values()
+    del values["a_rise"]
+    derived = derive_cycle(values, CycleTiming(QUIET_S, 20e-9), 2)
+    assert derived.infeasible is not None
+    assert derived.infeasible.startswith(
+        "rise-input window: the input does not reach the input threshold by 30.1 ns")
+    values = _cycle_values()  # no stage-3 crossings at all: the restorer is missing
+    derived = derive_cycle(values, CycleTiming(QUIET_S, 20e-9), 3, restorer=True)
+    assert derived.infeasible is not None
+    assert derived.infeasible.startswith("rise-input window: the restorer output")
+
+
+def test_edge_view_names_match_the_lumped_deck(pdk):
+    from longhaul.deck import deck_from_circuit, render_ngspice
+
+    circuit, _wire = _circuit(pdk, SideRoutes(active=True))
+    view = edge_view(deck_from_circuit(circuit, render_ngspice(circuit, ())), "fall", 3)
+    assert view.edge == "fall"
+    assert view.names == ("delay", "tr_1", "tr_2", "tr_3", "d_1", "d_2", "d_3")
+    assert view.optional == ()
+
+
+def test_lumped_circuit_unchanged_when_inactive(pdk):
+    route = make_route(pdk)
+    wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
+    end = end_spec(pdk.cfg, pdk.catalog, route)
+    cells = [pdk.catalog.get(route.vth, route.family, route.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    circuit = build_circuit(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, 3, "rise",
+                            end=end, netlists={c.name: pdk.cfg.netlists[0] for c in cells})
+    assert circuit.edge == "rise"
+    assert circuit.optional == ()
+    assert len(circuit.waveform) == 2

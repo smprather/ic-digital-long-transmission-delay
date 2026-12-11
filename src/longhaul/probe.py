@@ -174,8 +174,14 @@ class ProbeResult:
     stage_sigma_rise_late_s: tuple[float, ...] = ()
     stage_sigma_fall_early_s: tuple[float, ...] = ()
     stage_sigma_fall_late_s: tuple[float, ...] = ()
+    mode: str = "lumped"  # "lumped" (two edge decks) or "active" (one cycle deck)
+    # Why this probe is infeasible at its period, or None when it measured.
+    # An infeasible result stores delays 0.0, empty tuples and no energies.
+    infeasible: str | None = None
 
     def worst_tran_s(self) -> float:
+        if self.infeasible is not None:
+            return math.inf
         return max(*self.tran_rise_s, *self.tran_fall_s)
 
     def to_json(self) -> dict:
@@ -218,7 +224,8 @@ class ProbeResult:
             stage_sigma_rise_early_s=tuple(d["stage_sigma_rise_early_s"]),
             stage_sigma_rise_late_s=tuple(d["stage_sigma_rise_late_s"]),
             stage_sigma_fall_early_s=tuple(d["stage_sigma_fall_early_s"]),
-            stage_sigma_fall_late_s=tuple(d["stage_sigma_fall_late_s"]))
+            stage_sigma_fall_late_s=tuple(d["stage_sigma_fall_late_s"]),
+            mode=d["mode"], infeasible=d["infeasible"])
         result._validate(expected_key, expected_stages, expected_end)
         return result
 
@@ -264,7 +271,27 @@ class ProbeResult:
         for name in ("energy_rise_j", "energy_fall_j", "i_init_rise_a", "i_init_fall_a",
                      "t_settle_rise_s", "t_settle_fall_s", "tran_step_ps"):
             optional(getattr(self, name), name)
-        if not self.tran_rise_s or not self.tran_fall_s:
+        if self.mode not in ("lumped", "active"):
+            raise ValueError(f"unknown mode {self.mode!r}")
+        if self.infeasible is not None:
+            # The exact infeasible shape: nothing measured, leakage kept.
+            if not isinstance(self.infeasible, str) or not self.infeasible:
+                raise ValueError("infeasible must name the reason as text")
+            if self.delay_rise_s != 0.0 or self.delay_fall_s != 0.0:
+                raise ValueError("an infeasible result stores delays of 0.0")
+            for name in ("tran_rise_s", "tran_fall_s", "stage_delay_rise_s",
+                         "stage_delay_fall_s", "stage_sigma_rise_early_s",
+                         "stage_sigma_rise_late_s", "stage_sigma_fall_early_s",
+                         "stage_sigma_fall_late_s"):
+                if getattr(self, name):
+                    raise ValueError(f"an infeasible result stores no {name}")
+            if (self.energy_rise_j is not None or self.energy_fall_j is not None
+                    or self.t_settle_rise_s is not None
+                    or self.t_settle_fall_s is not None):
+                raise ValueError("an infeasible result stores no energies or settle times")
+            if self.i_init_rise_a is None or self.i_init_fall_a is None:
+                raise ValueError("an infeasible result keeps its measured leakage current")
+        if self.infeasible is None and (not self.tran_rise_s or not self.tran_fall_s):
             raise ValueError("transitions must not be empty")
         for name in ("tran_rise_s", "tran_fall_s"):
             for value in getattr(self, name):
@@ -278,13 +305,14 @@ class ProbeResult:
             if self.n_stages != expected_stages:
                 raise ValueError(
                     f"record has {self.n_stages} stages, expected {expected_stages}")
-            extra = 1 if self.end_kind == "restorer" else 0
-            for name in ("tran_rise_s", "tran_fall_s",
-                         "stage_delay_rise_s", "stage_delay_fall_s",
-                         "stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
-                         "stage_sigma_fall_early_s", "stage_sigma_fall_late_s"):
-                if len(getattr(self, name)) != expected_stages + extra:
-                    raise ValueError(f"{name} does not match {expected_stages} stages")
+            if self.infeasible is None:
+                extra = 1 if self.end_kind == "restorer" else 0
+                for name in ("tran_rise_s", "tran_fall_s",
+                             "stage_delay_rise_s", "stage_delay_fall_s",
+                             "stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
+                             "stage_sigma_fall_early_s", "stage_sigma_fall_late_s"):
+                    if len(getattr(self, name)) != expected_stages + extra:
+                        raise ValueError(f"{name} does not match {expected_stages} stages")
         for name in ("stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
                      "stage_sigma_fall_early_s", "stage_sigma_fall_late_s"):
             for value in getattr(self, name):
@@ -428,23 +456,25 @@ def _failed(edge: str, message: str, staging: Path, probes: Path,
     return SimulationFailed(f"{edge}-input deck: {message}", sorted(failed.glob("*.log")))
 
 
-def _wave_rows(path: Path) -> list[tuple[float, str, str]] | None:
+def _wave_rows(path: Path) -> list[tuple[float, *tuple[str, ...]]] | None:
     """The numeric samples of a `wrdata` file, or None when it is missing/unusable.
 
-    `wr_vecnames` writes a header line per vector, so rows that do not parse as
-    three numbers are skipped.
+    Each row is the time as a float followed by the remaining column texts,
+    however many waveform signals the deck wrote. `wr_vecnames` writes a
+    header line per vector, so rows whose first token is not a number are
+    skipped.
     """
     try:
         text = path.read_text()
     except OSError:
         return None
-    rows = []
+    rows: list[tuple[float, *tuple[str, ...]]] = []
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) != 3:
+        if len(parts) < 2:
             continue
         try:
-            rows.append((float(parts[0]), parts[1], parts[2]))
+            rows.append((float(parts[0]), *parts[1:]))
         except ValueError:
             continue
     return rows or None
@@ -465,8 +495,8 @@ def _decimate_waveforms(staging: Path) -> None:
     published directory carries only the decimated copy, keeping the first and
     last sample. A missing or unusable file leaves the decimated one absent.
     """
-    for edge in ("rise", "fall"):
-        full = staging / f"{edge}_wave_full.dat"
+    for full in sorted(staging.glob("*_wave_full.dat")):
+        edge = full.name.removesuffix("_wave_full.dat")
         rows = _wave_rows(full)
         if rows is None:
             full.unlink(missing_ok=True)
@@ -474,11 +504,10 @@ def _decimate_waveforms(staging: Path) -> None:
         if len(rows) > MAX_WAVE_POINTS:
             step = (len(rows) - 1) / (MAX_WAVE_POINTS - 1)
             rows = [rows[round(i * step)] for i in range(MAX_WAVE_POINTS)]
-        # Every line that is not a sample, wr_vecnames' header included (which,
-        # like a sample, has three tokens).
+        # Every line that is not a sample, wr_vecnames' header included.
         head = [line for line in full.read_text().splitlines()
                 if line.strip() and not _numeric(line)]
-        body = [f"{t:.6e} {a} {b}" for t, a, b in rows]
+        body = [f"{row[0]:.6e} " + " ".join(row[1:]) for row in rows]
         (staging / f"{edge}_wave.dat").write_text("\n".join(head + body) + "\n")
         full.unlink()
 
@@ -541,6 +570,44 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     return result
 
 
+def _publish(tech: Tech, route: RouteInputs, staging: Path, final: Path, probes: Path,
+             key: str, n_stages: int, resolved_end: EndSpec, result: ProbeResult,
+             outcome) -> ProbeResult:
+    """Journal and atomically publish one measured probe, lumped or active."""
+    try:
+        _refuse_stale_inputs(tech)  # nothing is published under a superseded identity
+    except ConfigError:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    _decimate_waveforms(staging)
+    record = {**result.to_json(), "route": dataclasses.asdict(route),
+              "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
+    _write_synced(staging / "result.json", json.dumps(record, indent=2, sort_keys=True))
+    # Serialize the final recheck, quarantine and publish across processes.
+    # The probes directory is stable and locking it needs no per-key lock files.
+    fd = os.open(probes, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if final.exists():
+            winner = _read_cached(final, key=key, n_stages=n_stages, end=resolved_end)
+            if winner is not None:
+                shutil.rmtree(staging)
+                # Keep the published measurements and account for the decks we ran.
+                return dataclasses.replace(winner, cached=False, seconds=result.seconds,
+                                           ngspice_runs=result.ngspice_runs)
+            _move_to_failed(final, probes, f"{key}-unreadable")
+        published = publish_atomic(staging, final)
+    finally:
+        os.close(fd)
+    if published:
+        # Scheduler provenance goes to the journal beside the probe, never into
+        # the published numerical record or the key.
+        entry = record if outcome.farm is None else {
+            **record, "execution": dataclasses.asdict(outcome.farm)}
+        append_jsonl(tech.cache_dir / "probes.jsonl", entry)
+    return result
+
+
 def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
            wire, netlists: Mapping[str, Path], key: str, final: Path, probes: Path,
            cancel: CancelToken | None, log, *,
@@ -555,6 +622,11 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     staging = probes / f".staging-{key}-{uuid.uuid4().hex}"
     staging.mkdir()
     start = time.monotonic()
+    if route.sides.active:
+        return _probe_active(tech, route, n_stages, resolved_end, wire, netlists, key,
+                             final, probes, cancel, log, executor=executor,
+                             progress=progress, max_tran_ns=max_tran_ns,
+                             staging=staging, start=start)
 
     def make_deck(edge: str, tstop_s: float | None):
         return tech.transient_backend.build_deck(
@@ -571,8 +643,9 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
             shutil.rmtree(staging, ignore_errors=True)
             raise Cancelled("cancelled") from None
         failed = _move_to_failed(staging, probes, key)
+        failed_edge = failure.edge
         logs = sorted(failed.glob("*.log"),
-                      key=lambda p: (p.name != f"{failure.edge}.log", p.name))
+                      key=lambda p: (p.name != f"{failed_edge}.log", p.name))
         raise SimulationFailed(f"{failure.edge}-input deck: {failure.error}", logs) from None
     except Cancelled:
         shutil.rmtree(staging, ignore_errors=True)
@@ -632,12 +705,6 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         other = edge_energy["fall" if edge == "rise" else "rise"][2]
         return vdd * charge - vdd * (i_init + other) / 2.0 * (settle - QUIET_S)
 
-    try:
-        _refuse_stale_inputs(tech)  # nothing is published under a superseded identity
-    except ConfigError:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    _decimate_waveforms(staging)
     elapsed = time.monotonic() - start
     log.debug("N=%d: %.2f s, %d ngspice run(s), rise %.4g ns fall %.4g ns", n_stages,
               elapsed, rise.runs + fall.runs, rise.values["delay"] * 1e9,
@@ -661,29 +728,115 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         stage_sigma_rise_late_s=rise_sigmas[1],
         stage_sigma_fall_early_s=fall_sigmas[0],
         stage_sigma_fall_late_s=fall_sigmas[1])
-    record = {**result.to_json(), "route": dataclasses.asdict(route),
-              "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
-    _write_synced(staging / "result.json", json.dumps(record, indent=2, sort_keys=True))
-    # Serialize the final recheck, quarantine and publish across processes.
-    # The probes directory is stable and locking it needs no per-key lock files.
-    fd = os.open(probes, os.O_RDONLY | os.O_DIRECTORY)
+    return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
+                    result, outcome)
+
+
+def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
+                  wire, netlists: Mapping[str, Path], key: str, final: Path, probes: Path,
+                  cancel: CancelToken | None, log, *,
+                  executor: ProbeExecutor, progress: Callable[[str], None] | None = None,
+                  max_tran_ns: float | None = None, staging: Path, start: float) -> ProbeResult:
+    """Run the one cycle deck of an active probe and publish its measurements.
+
+    Admission, staging and publication are shared with the lumped probe; only the
+    job (one deck, no retries) and the derivation differ. Energies are the victim
+    rail's window charge times VDD, leakage included. A cycle that cannot settle
+    inside its windows publishes as infeasible and is cached like any result.
+    """
+    from longhaul.active_deck import CYCLE, CycleTiming, derive_cycle, edge_view
+
+    def make_deck(edge: str, tstop_s: float | None):
+        return tech.transient_backend.build_deck(
+            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+            tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
+
+    job = ProbeJob(key=key, make_deck=make_deck, retries=0, decks=(CYCLE,),
+                   backend_identity=tech.transient_backend.identity,
+                   simulator_identity=tech.transient_backend.simulator_identity)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        if final.exists():
-            winner = _read_cached(final, key=key, n_stages=n_stages, end=resolved_end)
-            if winner is not None:
-                shutil.rmtree(staging)
-                # Keep the published measurements and account for the decks we ran.
-                return dataclasses.replace(winner, cached=False, seconds=result.seconds,
-                                           ngspice_runs=result.ngspice_runs)
-            _move_to_failed(final, probes, f"{key}-unreadable")
-        published = publish_atomic(staging, final)
-    finally:
-        os.close(fd)
-    if published:
-        # Scheduler provenance goes to the journal beside the probe, never into
-        # the published numerical record or the key.
-        entry = record if outcome.farm is None else {
-            **record, "execution": dataclasses.asdict(outcome.farm)}
-        append_jsonl(tech.cache_dir / "probes.jsonl", entry)
-    return result
+        outcome = executor.run_probe(job, staging, progress=progress, cancel=cancel)
+    except EdgeFailure as failure:
+        if cancel is not None and cancel.cancelled:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise Cancelled("cancelled") from None
+        failed = _move_to_failed(staging, probes, key)
+        failed_edge = failure.edge
+        logs = sorted(failed.glob("*.log"),
+                      key=lambda p: (p.name != f"{failed_edge}.log", p.name))
+        raise SimulationFailed(f"{failure.edge}-input deck: {failure.error}", logs) from None
+    except Cancelled:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    except SimulationFailed as error:
+        failed = _move_to_failed(staging, probes, f"{key}-executor")
+        logs = [*error.log_paths, *sorted(failed.glob("*.log"))]
+        raise SimulationFailed(str(error), logs) from None
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    deck, out = outcome.edges[CYCLE].deck, outcome.edges[CYCLE].output
+    if outcome.farm is not None:
+        log.info("N=%d: %s", n_stages, outcome.farm.text())
+    timing = CycleTiming(QUIET_S, route.sides.period_ns * 1e-9)
+    restorer = resolved_end.kind == "restorer"
+    measured = n_stages + (1 if restorer else 0)
+    derived = derive_cycle(out.values, timing, measured, restorer=restorer)
+    vdd = tech.pvt.voltage
+    if not math.isfinite(derived.i_init_a):
+        raise _failed(CYCLE, f"i_init {derived.i_init_a!r} is not finite", staging, probes, key)
+    # A window's charge may be negative: an aggressor that switches before the
+    # victim node beside it pushes that node past the rail, and the victim's
+    # driver returns the coupled charge to the route supply.
+    for edge in ("rise", "fall"):
+        charge = derived.charge_c[edge]
+        if not math.isfinite(charge):
+            raise _failed(CYCLE, f"q_{edge} {charge!r} is not finite", staging, probes, key)
+    end_cell = resolved_end.cell.name if resolved_end.cell is not None else None
+    seconds = time.monotonic() - start
+    if derived.infeasible is not None:
+        log.debug("N=%d: infeasible at %g ns (%s)", n_stages, route.sides.period_ns,
+                  derived.infeasible)
+        result = ProbeResult(
+            key=key, n_stages=n_stages, stage_length_um=route.length_um / n_stages,
+            delay_rise_s=0.0, delay_fall_s=0.0, tran_rise_s=(), tran_fall_s=(),
+            run_dir=final, seconds=seconds, ngspice_runs=out.runs, cached=False,
+            end_kind=resolved_end.kind, end_cell=end_cell, end_fanout=resolved_end.fanout,
+            i_init_rise_a=derived.i_init_a, i_init_fall_a=derived.i_init_a,
+            tran_step_ps=deck.tran_step_ps, mode="active",
+            infeasible=derived.infeasible)
+        return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
+                        result, outcome)
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
+    sigmas: dict[str, tuple] = {}
+    trans: dict[str, tuple[float, ...]] = {}
+    stage_delay: dict[str, tuple[float, ...]] = {}
+    for edge in ("rise", "fall"):
+        view = edge_view(deck, edge, measured)
+        edge_out = dataclasses.replace(out, values=derived.edges[edge])
+        sigmas[edge] = stage_sigmas(
+            tech, route, n_stages, wire, resolved_end, view, edge_out,
+            input_slew_s(cell, tech.th, edge, max_tran_ns))
+        trans[edge] = tuple(derived.edges[edge][f"tr_{k}"] / deck.derate
+                            for k in range(1, measured + 1))
+        stage_delay[edge] = stage_delays(view, edge_out)
+    log.debug("N=%d: %.2f s, %d ngspice run(s), rise %.4g ns fall %.4g ns", n_stages,
+              seconds, out.runs, derived.edges["rise"]["delay"] * 1e9,
+              derived.edges["fall"]["delay"] * 1e9)
+    result = ProbeResult(
+        key=key, n_stages=n_stages, stage_length_um=route.length_um / n_stages,
+        delay_rise_s=derived.edges["rise"]["delay"],
+        delay_fall_s=derived.edges["fall"]["delay"],
+        tran_rise_s=trans["rise"], tran_fall_s=trans["fall"],
+        run_dir=final, seconds=seconds, ngspice_runs=out.runs, cached=False,
+        end_kind=resolved_end.kind, end_cell=end_cell, end_fanout=resolved_end.fanout,
+        energy_rise_j=vdd * derived.charge_c["rise"],
+        energy_fall_j=vdd * derived.charge_c["fall"],
+        i_init_rise_a=derived.i_init_a, i_init_fall_a=derived.i_init_a,
+        tran_step_ps=deck.tran_step_ps,
+        stage_delay_rise_s=stage_delay["rise"], stage_delay_fall_s=stage_delay["fall"],
+        stage_sigma_rise_early_s=sigmas["rise"][0], stage_sigma_rise_late_s=sigmas["rise"][1],
+        stage_sigma_fall_early_s=sigmas["fall"][0], stage_sigma_fall_late_s=sigmas["fall"][1],
+        mode="active")
+    return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
+                    result, outcome)

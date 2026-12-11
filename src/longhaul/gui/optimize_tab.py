@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -52,6 +53,7 @@ from longhaul.gui.scatter import (
     heat_colours,
     size_key,
 )
+from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
     GROUND_PLANE_HELP,
@@ -95,6 +97,7 @@ from longhaul.optimize_spec import (
     reference_limit,
     resolve_rules,
 )
+from longhaul.sides import SideRoutes
 
 LEFT_WIDTH = 470
 REFRESH_MS = 80  # the most often a burst of waves may rebuild the table and plot
@@ -564,6 +567,8 @@ class OptimizeTab(QWidget):
         # The typed problem a file supplied: its seed cap and provenance have no
         # editor, and its geometry is the source of truth for the fixed fields.
         self._study: Problem | None = None
+        self._sides = SideRoutes()
+        self._side_dialog: SideRoutesDialog | None = None
         self._fixed: dict | None = None
         self._defaults: dict = {}
         self._base_source = "the Solve tab"
@@ -703,6 +708,15 @@ class OptimizeTab(QWidget):
         self.run_button.setProperty("primary", True)
         self.cancel_button = QPushButton("Cancel")
         self.copy_button = QPushButton("Import Solve tab parameters")
+        self.side_check = QCheckBox("Active side geometries")
+        self.side_button = QToolButton()
+        self.side_button.setText("⚙")
+        self.side_button.setToolTip("Side-route settings")
+        self.side_button.setAccessibleName("Side-route settings")
+        sides_row = QHBoxLayout()
+        sides_row.addWidget(self.side_check)
+        sides_row.addWidget(self.side_button)
+        sides_row.addStretch(1)
         self.apply_button = QPushButton("Apply best")
         self.apply_selected_button = QPushButton("Apply selected")
         self.save_button = QPushButton("Save...")
@@ -711,6 +725,7 @@ class OptimizeTab(QWidget):
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
         self.copy_button.clicked.connect(self.copy_from_main)
+        self.side_button.clicked.connect(self.open_side_dialog)
         self.run_button.clicked.connect(self.run)
         self.cancel_button.clicked.connect(self.cancel)
         self.apply_button.clicked.connect(self.apply_best)
@@ -748,6 +763,7 @@ class OptimizeTab(QWidget):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(self.base_label)
         left_layout.addWidget(self.copy_button)
+        left_layout.addLayout(sides_row)
         left_layout.addWidget(self.settings_scroll, 1)
         left_layout.addWidget(self.progress_label)
         actions = QHBoxLayout()
@@ -971,6 +987,35 @@ class OptimizeTab(QWidget):
 
     # -- state ---------------------------------------------------------------------
 
+    def side_settings(self) -> SideRoutes:
+        """The dialog's entered settings with `active` from the checkbox."""
+        entered = (self._side_dialog.settings() if self._side_dialog is not None
+                   else self._sides)
+        return replace(entered, active=self.side_check.isChecked())
+
+    def open_side_dialog(self) -> SideRoutesDialog:
+        """Show the tab's one modeless side-routes dialog, creating it on first use."""
+        if self._side_dialog is None:
+            self._side_dialog = SideRoutesDialog(self, plan=False)
+            self._side_dialog.set_settings(self._sides)
+            self._side_dialog.changed.connect(self._on_side_dialog_changed)
+        self._side_dialog.show()
+        self._side_dialog.raise_()
+        return self._side_dialog
+
+    def _on_side_dialog_changed(self) -> None:
+        if self._side_dialog is not None:
+            self._sides = self._side_dialog.settings()
+
+    def _set_sides(self, sides: SideRoutes) -> None:
+        """Store entered settings and show them; problem() reads the result."""
+        self._sides = sides
+        self.side_check.blockSignals(True)
+        self.side_check.setChecked(sides.active)
+        self.side_check.blockSignals(False)
+        if self._side_dialog is not None:
+            self._side_dialog.set_settings(sides)
+
     def copy_from_main(self) -> None:
         """Explicitly replace the optimizer's base snapshot with the Solve tab's
         route and its concrete reference layers."""
@@ -984,6 +1029,7 @@ class OptimizeTab(QWidget):
                           if knob != "max_tran_ns"}
         self._defaults["max_tran_ns"] = self.main.max_tran_ns()
         self._base_source = "the Solve tab"
+        self._set_sides(self.main.side_settings())
         for knob in KNOBS:
             if self._free(knob):
                 continue
@@ -996,6 +1042,7 @@ class OptimizeTab(QWidget):
         check_problem(problem, self.tech)
         base = problem.base_route(self.tech.cfg, self.tech.catalog, self.tech.stack)
         self._study = problem
+        self._set_sides(problem.sides)
         # Keep the raw rule (an explicit lock or the config's inherited default)
         # so Save and Run preserve "top"/"one_below" rather than materializing
         # the layer they happened to resolve to for this base.
@@ -1085,7 +1132,8 @@ class OptimizeTab(QWidget):
             tol=self._tol(), restarts=_positive_integer(self.restarts.text(), "search.restarts"),
             seed_max=study.seed_max if study is not None else 64,
             sigma=self.sigma(),
-            provenance=study.provenance if study is not None else None)
+            provenance=study.provenance if study is not None else None,
+            sides=self.side_settings())
 
     # -- the run -------------------------------------------------------------------
 

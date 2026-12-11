@@ -1,0 +1,449 @@
+"""The active (cycle) circuit: victim and neighbor wires on a common mesh."""
+
+import itertools
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from longhaul.catalog import Catalog, Cell
+from longhaul.config import Config, resolve_models
+from longhaul.deck import (
+    QUIET_S,
+    Deck,
+    _cell_lines,
+    _flip,
+    _slew_pcts,
+    delay_target_level,
+    initial_level,
+    max_tran_ramp_seconds,
+    measured_arrivals,
+    ramp_seconds,
+    tran_step_ps,
+)
+from longhaul.errors import RouteError
+from longhaul.liberty import Pvt, Thresholds
+from longhaul.measure import Crossing, Measure, Signal
+from longhaul.model import GRID_PER_UM, EndSpec, RouteInputs, WireModel, end_spec
+from longhaul.sides import Aggressor
+
+CYCLE = "cycle"
+
+
+def check_period(tech, route: RouteInputs, max_tran_ns: float | None) -> None:
+    """Refuse a period whose half-cycle cannot contain the input ramp.
+
+    The slower of the cell's two input ramps (at the run's transition limit)
+    must fit strictly inside half the period.
+    """
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
+    slower_s = max(_ramp(cell, tech.th, "rise", max_tran_ns),
+                   _ramp(cell, tech.th, "fall", max_tran_ns))
+    half_ns = route.sides.period_ns / 2
+    if not half_ns * 1e-9 > slower_s:
+        raise RouteError(
+            f"sides.period_ns: half the period ({half_ns:.4g} ns) must exceed "
+            f"the input ramp ({slower_s * 1e9:.4g} ns)")
+
+
+@dataclass(frozen=True)
+class CycleTiming:
+    """The two measured windows of the second cycle, and the fixed stop time."""
+
+    t0_s: float
+    period_s: float
+
+    def window(self, edge: str) -> tuple[float, float]:
+        if edge == "rise":
+            return (self.t0_s + self.period_s, self.t0_s + 1.5 * self.period_s)
+        if edge == "fall":
+            return (self.t0_s + 1.5 * self.period_s, self.t0_s + 2 * self.period_s)
+        raise ValueError(f"unknown edge {edge!r}")
+
+    @property
+    def tstop_s(self) -> float:
+        return self.t0_s + 2 * self.period_s
+
+
+def mesh_positions(length_um: float, stage_um: float, staggers: Sequence[float],
+                   taps_um: Sequence[float], max_piece_um: float) -> tuple[float, ...]:
+    """Common mesh positions in µm, from 0 to `length_um`, on the 1e-6 grid.
+
+    Landmarks are the ends, every victim stage boundary, every aggressor
+    repeater position for the given staggers, and every tap. Each interval
+    between consecutive landmarks is split into equal pieces of at most
+    `max_piece_um`.
+    """
+    def grid(um: float) -> int:
+        return round(um * GRID_PER_UM)
+
+    n_stages = round(length_um / stage_um) if stage_um > 0 else 0
+    marks = {0, grid(length_um)}
+    for k in range(1, n_stages):
+        marks.add(grid(k * stage_um))
+    for stagger in staggers:
+        for k in range(n_stages):
+            marks.add(grid((k + stagger) * stage_um))
+    for tap in taps_um:
+        marks.add(grid(tap))
+    piece = grid(max_piece_um)
+    positions: set[int] = set()
+    ordered = sorted(marks)
+    for start, stop in itertools.pairwise(ordered):
+        span = stop - start
+        pieces = max(1, -(-span // piece)) if piece > 0 else 1
+        for i in range(pieces):
+            positions.add(start + i * span // pieces)
+    positions.add(grid(length_um))
+    return tuple(p / GRID_PER_UM for p in sorted(positions))
+
+
+def _square_wave_points(t0_s: float, period_s: float, delay_s: float, inverted: bool,
+                        ramp_rise_s: float, ramp_fall_s: float,
+                        vdd: float) -> list[tuple[float, float]]:
+    """PWL points for a 50%-duty wave: the victim's edges, optionally inverted
+    and delayed. Inverts by swapping each edge's direction, so an opposite
+    aggressor's first edge is a fall from VDD."""
+    first_level = vdd if inverted else 0.0
+    points: list[tuple[float, float]] = [(0.0, first_level)]
+    level = first_level
+    for fraction, edge in ((0.0, "rise"), (0.5, "fall"), (1.0, "rise"), (1.5, "fall")):
+        own_edge = _flip(edge) if inverted else edge
+        to_level = vdd if own_edge == "rise" else 0.0
+        ramp = ramp_rise_s if own_edge == "rise" else ramp_fall_s
+        start = t0_s + delay_s + fraction * period_s
+        points.append((start, level))
+        points.append((start + ramp, to_level))
+        level = to_level
+    return points
+
+
+def _pwl_text(points: Sequence[tuple[float, float]]) -> str:
+    return "PWL(" + " ".join(f"{t:.6g} {v:.6g}" for t, v in points) + ")"
+
+
+def _ramp(cell: Cell, th: Thresholds, edge: str, max_tran_ns: float | None) -> float:
+    if max_tran_ns is None:
+        return ramp_seconds(cell, th, edge)
+    return max_tran_ramp_seconds(th, edge, max_tran_ns)
+
+
+def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog,
+                         route: RouteInputs, wire: WireModel, n_stages: int,
+                         end: EndSpec | None = None, *,
+                         netlists: Mapping[str, Path],
+                         max_tran_ns: float | None = None):
+    """The cycle circuit: victim plus both neighbor wires on one common mesh.
+
+    Returns a `Circuit` with `edge == CYCLE`; every crossing measure is
+    optional and windowed to the second cycle, so a missing crossing comes
+    back absent instead of failing the run.
+    """
+    from longhaul.deck import Circuit
+
+    if cfg.pull_ohms > 0:
+        raise ValueError(
+            "experimental.pull_ohms has no meaning for an active side geometry; "
+            "refusing it in the active circuit builder")
+    if n_stages < 1:
+        raise ValueError("n_stages must be at least 1")
+    sides = route.sides
+    timing = CycleTiming(QUIET_S, sides.period_ns * 1e-9)
+    cell = catalog.get(route.vth, route.family, route.drive)
+    resolved_end = end if end is not None else end_spec(cfg, catalog, route)
+    load = resolved_end.cell if resolved_end.kind == "end_load" else None
+    restorer = resolved_end.cell if resolved_end.kind == "restorer" else None
+    end_cell = resolved_end.cell
+    last_cap = 0.0 if end_cell is None else end_cell.input_cap_f
+    vdd = pvt.voltage
+    ramp_rise = _ramp(cell, th, "rise", max_tran_ns)
+    ramp_fall = _ramp(cell, th, "fall", max_tran_ns)
+    cells = [cell] if resolved_end.cell is None else [cell, resolved_end.cell]
+    for c in cells:
+        if c.name not in netlists:
+            raise ValueError(f"no netlist for cell {c.name}")
+    includes = tuple(dict.fromkeys(netlists[c.name] for c in cells))
+
+    length = route.length_um
+    stage_um = length / n_stages
+    driven = {side: sides.left if side == "l" else sides.right
+              for side in ("l", "r")}
+    driven = {s: a for s, a in driven.items() if a.mode != "shield"}
+    tap_um = cfg.shield_tap_um
+    taps = ([i * tap_um for i in range(int(length // tap_um) + 1)] + [length]
+            if any(a.mode == "shield" for a in (sides.left, sides.right)) else [])
+    positions = mesh_positions(length, stage_um,
+                               [a.stagger for a in driven.values()], taps,
+                               cfg.max_pi_segment_um)
+
+    def grid(um: float) -> int:
+        return round(um * GRID_PER_UM)
+
+    index_of = {grid(p): j for j, p in enumerate(positions)}
+    victim_repeaters = {index_of[grid(k * stage_um)] for k in range(n_stages)}
+    repeater_at: dict[str, set[int]] = {"vw": victim_repeaters}
+    repeater_order: dict[str, list[int]] = {}
+    for side, aggressor in driven.items():
+        prefix = f"{side}w"
+        order = [index_of[grid((k + aggressor.stagger) * stage_um)]
+                 for k in range(n_stages)]
+        repeater_order[prefix] = order
+        repeater_at[prefix] = set(order)
+    tap_at: dict[str, set[int]] = {}
+    for side, aggressor in (("l", sides.left), ("r", sides.right)):
+        if aggressor.mode == "shield":
+            tap_at[f"{side}w"] = {index_of[grid(t)] for t in taps}
+
+    def start_node(prefix: str, j: int) -> str:
+        if j in tap_at.get(prefix, set()):
+            return "0"
+        return f"{prefix}{j}b" if j in repeater_at.get(prefix, set()) else f"{prefix}{j}"
+
+    def end_node(prefix: str, j: int) -> str:
+        return "0" if j in tap_at.get(prefix, set()) else f"{prefix}{j}"
+
+    elements: list[str] = []
+    elements.append(f"VDD vdd 0 {vdd:.6g}")
+    elements.append("VSENSE vdd vdd_r 0")
+    elements.append(f"VDDL vddl 0 {vdd:.6g}")
+    elements.append("VSENSEL vddl vddl_r 0")
+    elements.append(f"VDDN vddn 0 {vdd:.6g}")
+    elements.append("VIN in 0 " + _pwl_text(_square_wave_points(
+        timing.t0_s, timing.period_s, 0.0, False, ramp_rise, ramp_fall, vdd)))
+    for side in ("l", "r"):
+        aggressor = sides.left if side == "l" else sides.right
+        prefix = f"{side}w"
+        if aggressor.mode == "shield":
+            # A shield's terminals are ground itself, which neither simulator
+            # can save; give its waveform signals constant-zero nodes instead.
+            elements.append(f"V{side}src {side}src 0 0")
+            elements.append(f"V{side}far {side}far 0 0")
+            continue
+        # A staggered source drives the lead-in mesh node at A directly.
+        source_node = prefix + "0" if aggressor.stagger > 0 else f"{side}src"
+        if aggressor.mode == "static0":
+            elements.append(f"V{side}src {source_node} 0 0")
+        else:
+            delay = aggressor.phase_deg / 360 * timing.period_s
+            elements.append(f"V{side}src {source_node} 0 " + _pwl_text(
+                _square_wave_points(timing.t0_s, timing.period_s, delay,
+                                    aggressor.mode == "opposite",
+                                    ramp_rise, ramp_fall, vdd)))
+
+    def boundary_index(k: int) -> int:
+        return index_of[grid(k * stage_um)]
+
+    ends: list[str] = []
+    drivers: list[str] = []
+    node_in = "in"
+    for k in range(1, n_stages + 1):
+        last = k == n_stages
+        start = start_node("vw", boundary_index(k - 1))
+        out = f"o{k}" if wire.via_up_ohm > 0 else start
+        elements += _cell_lines(cell, str(k), node_in, out,
+                                route.supply_pin_ohms, "vdd_r")
+        drivers.append(out)
+        if wire.via_up_ohm > 0:
+            elements.append(f"Rup{k} {out} {start} {wire.via_up_ohm:.6g}")
+        arrive = end_node("vw", boundary_index(k))
+        via = wire.via_down_end_ohm if last else wire.via_down_ohm
+        if (not last or resolved_end.kind != "open") and via > 0:
+            elements.append(f"Rdn{k} {arrive} p{k} {via:.6g}")
+            stage_end = f"p{k}"
+        else:
+            stage_end = arrive
+        ends.append(stage_end)
+        node_in = stage_end
+
+    target = ends[-1]
+    arrivals_rise = list(measured_arrivals(cell, n_stages, "rise"))
+    nodeset_nodes: list[tuple[str, str]] = list(zip(drivers, arrivals_rise))
+    if load is not None:
+        elements += _cell_lines(load, "L", ends[-1], "eo",
+                                route.supply_pin_ohms, "vddl_r")
+        nodeset_nodes.append(("eo", _flip(arrivals_rise[-1])
+                              if load.inverting else arrivals_rise[-1]))
+    elif restorer is not None:
+        elements += _cell_lines(restorer, "R", ends[-1], "ro",
+                                route.supply_pin_ohms, "vdd_r")
+        elements += _cell_lines(restorer, "F", "ro", "eo",
+                                route.supply_pin_ohms, "vddl_r",
+                                m=resolved_end.fanout)
+        target = "ro"
+        arrivals_rise = list(measured_arrivals(cell, n_stages, "rise", restorer))
+        nodeset_nodes.append(("ro", arrivals_rise[-1]))
+        nodeset_nodes.append(("eo", _flip(arrivals_rise[-1])
+                              if restorer.inverting else arrivals_rise[-1]))
+
+    # The common mesh: series R and pi ground caps per wire, lateral caps to
+    # each neighbor at corresponding nodes.
+    couple_half = wire.c_couple_unscaled_f_per_um / 2
+    for j in range(len(positions) - 1):
+        piece_um = positions[j + 1] - positions[j]
+        for prefix in ("vw", "lw", "rw"):
+            a, b = start_node(prefix, j), end_node(prefix, j + 1)
+            if not (a == "0" and b == "0"):
+                elements.append(f"R{prefix}{j} {a} {b} {wire.r_ohm_per_um * piece_um:.6g}")
+            ground = (wire.c_ground_f_per_um if prefix == "vw"
+                      else wire.c_ground_f_per_um + couple_half)
+            half = ground * piece_um / 2
+            if a != "0":
+                elements.append(f"Cg{prefix}{j}a {a} 0 {half:.6g}")
+            if b != "0":
+                elements.append(f"Cg{prefix}{j}b {b} 0 {half:.6g}")
+        lateral = couple_half * piece_um / 2
+        for prefix in ("lw", "rw"):
+            elements.append(f"Cl{prefix}{j}a {start_node('vw', j)} "
+                            f"{start_node(prefix, j)} {lateral:.6g}")
+            elements.append(f"Cl{prefix}{j}b {end_node('vw', j + 1)} "
+                            f"{end_node(prefix, j + 1)} {lateral:.6g}")
+
+    # Driven aggressor repeaters on the neighbor rail.
+    for side, aggressor in driven.items():
+        prefix = f"{side}w"
+        first_edge = "fall" if aggressor.mode == "opposite" else "rise"
+        arrivals = measured_arrivals(cell, n_stages, first_edge)
+        for k in range(n_stages):
+            j = repeater_order[prefix][k]
+            if k == 0 and aggressor.stagger == 0:
+                node_in = f"{side}src"
+            elif wire.via_down_ohm > 0:
+                node_in = f"{side}{k + 1}i"
+                elements.append(f"Rdn{side}{k + 1} {end_node(prefix, j)} {node_in} "
+                                f"{wire.via_down_ohm:.6g}")
+            else:
+                node_in = end_node(prefix, j)
+            out = f"{side}{k + 1}o" if wire.via_up_ohm > 0 else start_node(prefix, j)
+            elements += _cell_lines(cell, f"{side}{k + 1}", node_in, out,
+                                    route.supply_pin_ohms, "vddn")
+            nodeset_nodes.append((out, arrivals[k]))
+            if wire.via_up_ohm > 0:
+                elements.append(f"Rup{side}{k + 1} {out} {start_node(prefix, j)} "
+                                f"{wire.via_up_ohm:.6g}")
+    nodesets = tuple((node, initial_level(arr, vdd)) for node, arr in nodeset_nodes)
+
+    measured_nodes = list(ends) + ([target] if restorer is not None else [])
+    measures: list[Measure] = []
+    crossing_names: list[str] = []
+    for edge in ("rise", "fall"):
+        start_s = timing.window(edge)[0]
+        arrivals = measured_arrivals(cell, n_stages, edge, restorer)
+        in_pct = th.input_rise if edge == "rise" else th.input_fall
+        measures.append(Measure(
+            f"a_{edge}", "when",
+            targ=Crossing(Signal("v", "in"), in_pct / 100 * vdd, edge, after_s=start_s)))
+        crossing_names.append(f"a_{edge}")
+        for k, (node, arr) in enumerate(zip(measured_nodes, arrivals), start=1):
+            lo, hi = (x / 100 * vdd for x in _slew_pcts(th, arr))
+            at = delay_target_level(cfg, vdd, arr)
+            signal = Signal("v", node)
+            for name, level in ((f"lo{k}_{edge}", lo), (f"hi{k}_{edge}", hi),
+                                (f"at{k}_{edge}", at)):
+                measures.append(Measure(
+                    name, "when", targ=Crossing(signal, level, arr, after_s=start_s)))
+                crossing_names.append(name)
+    sense = Signal("i", "VSENSE")
+    measures.append(Measure("q_rise", "integ", signal=sense,
+                            start_s=timing.window("rise")[0],
+                            stop_s=timing.window("rise")[1]))
+    measures.append(Measure("q_fall", "integ", signal=sense,
+                            start_s=timing.window("fall")[0],
+                            stop_s=timing.window("fall")[1]))
+    measures.append(Measure("i_init", "avg", signal=sense, start_s=0.0,
+                            stop_s=timing.t0_s))
+    names = tuple(m.name for m in measures)
+
+    def source_signal(side: str, aggressor: Aggressor) -> Signal:
+        if aggressor.mode == "shield":
+            return Signal("v", f"{side}src")
+        if aggressor.stagger > 0:
+            return Signal("v", f"{side}w0")
+        return Signal("v", f"{side}src")
+
+    def far_signal(side: str, aggressor: Aggressor) -> Signal:
+        if aggressor.mode == "shield":
+            return Signal("v", f"{side}far")
+        return Signal("v", f"{side}w{len(positions) - 1}")
+
+    title = f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um cycle input"
+    return Circuit(
+        title=title, temperature_c=pvt.temperature, models=resolve_models(
+            cfg.models, pvt.corner, [c.vth for c in cells]),
+        includes=includes, elements=tuple(elements), nodesets=nodesets,
+        step_ps=tran_step_ps(cfg, wire, route, n_stages, cell, last_cap),
+        tstop_s=timing.tstop_s, measures=tuple(measures),
+        waveform=(Signal("v", "in"), Signal("v", target),
+                  source_signal("l", sides.left), far_signal("l", sides.left),
+                  source_signal("r", sides.right), far_signal("r", sides.right)),
+        edge=CYCLE, n_stages=n_stages, names=names, derate=th.slew_derate,
+        end=resolved_end, optional=tuple(crossing_names))
+
+
+@dataclass(frozen=True)
+class CycleValues:
+    """Per-edge values derived from one cycle run's crossing times."""
+
+    edges: dict[str, dict[str, float]]
+    infeasible: str | None
+    charge_c: dict[str, float]
+    i_init_a: float
+
+
+def _first_problem(values: Mapping[str, float], timing: CycleTiming, measured: int,
+                   restorer: bool) -> str | None:
+    for edge in ("rise", "fall"):
+        end_s = timing.window(edge)[1]
+        checks = [(f"a_{edge}", 0, "the input threshold")]
+        for k in range(1, measured + 1):
+            checks += [(f"lo{k}_{edge}", k, "the slew band"),
+                       (f"hi{k}_{edge}", k, "the slew band"),
+                       (f"at{k}_{edge}", k, "the delay target")]
+        for name, k, what in checks:
+            at = values.get(name)
+            if at is None or at > end_s:
+                if k == 0:
+                    subject = "the input"
+                elif restorer and k == measured:
+                    subject = "the restorer output"
+                else:
+                    subject = f"stage {k} end"
+                return f"{edge}-input window: {subject} does not reach {what} " \
+                       f"by {end_s * 1e9:.4g} ns"
+    return None
+
+
+def derive_cycle(values: Mapping[str, float], timing: CycleTiming, measured: int,
+                 *, restorer: bool = False) -> CycleValues:
+    """Delay, transitions and stage delays per edge from crossing times.
+
+    A missing crossing, or one later than its window's end, makes the cycle
+    infeasible at this period: `edges` is empty and `infeasible` names the
+    first problem (rise window first, then stage order). The charges and
+    leakage current are still reported. `restorer` only changes how the last
+    measured node's problem is worded.
+    """
+    charge = {"rise": float(values["q_rise"]), "fall": float(values["q_fall"])}
+    i_init = float(values["i_init"])
+    problem = _first_problem(values, timing, measured, restorer)
+    if problem is not None:
+        return CycleValues(edges={}, infeasible=problem, charge_c=charge, i_init_a=i_init)
+    edges: dict[str, dict[str, float]] = {}
+    for edge in ("rise", "fall"):
+        origin = float(values[f"a_{edge}"])
+        derived = {"delay": float(values[f"at{measured}_{edge}"]) - origin}
+        previous = origin
+        for k in range(1, measured + 1):
+            derived[f"tr_{k}"] = abs(float(values[f"hi{k}_{edge}"])
+                                     - float(values[f"lo{k}_{edge}"]))
+            at = float(values[f"at{k}_{edge}"])
+            derived[f"d_{k}"] = at - previous
+            previous = at
+        edges[edge] = derived
+    return CycleValues(edges=edges, infeasible=None, charge_c=charge, i_init_a=i_init)
+
+
+def edge_view(deck: Deck, edge: str, measured: int) -> Deck:
+    """The cycle deck seen as one lumped edge deck: its edge and lumped names,
+    for the per-edge consumers (`stage_sigmas`, transitions, stage delays)."""
+    names = (("delay",) + tuple(f"tr_{k}" for k in range(1, measured + 1))
+             + tuple(f"d_{k}" for k in range(1, measured + 1)))
+    return replace(deck, edge=edge, names=names, optional=())

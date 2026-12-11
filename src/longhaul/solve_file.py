@@ -1,0 +1,68 @@
+"""The Solve file: one route, its transition limit and its neighbor settings.
+
+A Solve file states any subset of Sweep's `PARAMS` (every route scalar field,
+`max_tran_ns` and `sigma`) under `[solve]`, typed and printed exactly as a
+Sweep file types and prints them, plus the shared `[sides]` table. The GUI's
+Save/Load and `longhaul solve --solve` / `longhaul gui --solve` read it.
+"""
+
+import dataclasses
+import tomllib
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from longhaul.errors import PlanError
+from longhaul.model import RouteInputs
+from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
+from longhaul.sweep_spec import PARAMS, _coerce, _scalar, _table
+
+
+@dataclass(frozen=True)
+class SolveFile:
+    """A typed subset of the Solve tab's settings, as entered."""
+
+    values: dict[str, Any] = field(default_factory=dict)
+    sides: SideRoutes = field(default_factory=SideRoutes)
+
+    def route(self, base: RouteInputs) -> RouteInputs:
+        """`base` with every route field the file names replaced.
+
+        `max_tran_ns` and `sigma` are not route fields and stay in `values`.
+        The route applies `sides.effective()`, as every route does.
+        """
+        route_fields = {f.name for f in dataclasses.fields(RouteInputs)}
+        named = {k: v for k, v in self.values.items() if k in route_fields}
+        return replace(base, **named, sides=self.sides)
+
+
+def parse_solve(doc: dict) -> SolveFile:
+    """A parsed TOML document as a SolveFile; errors name `solve.<key>`/`sides.<key>`."""
+    doc = _table(doc, "<file>", ("solve", "sides"))
+    if "solve" not in doc:
+        raise PlanError("solve: the file needs a [solve] table")
+    raw = _table(doc["solve"], "solve", PARAMS)
+    values = {k: _coerce(k, v, f"solve.{k}") for k, v in raw.items()}
+    return SolveFile(values, sides=parse_sides_table(doc.get("sides")))
+
+
+def load_solve(path: Path) -> SolveFile:
+    """Read a Solve file; an unreadable or non-TOML path names the path."""
+    path = Path(path)
+    try:
+        doc = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as exc:
+        raise PlanError(f"{path}: not valid TOML: {exc}") from None
+    except OSError as exc:
+        raise PlanError(f"{path}: cannot be read: {exc}") from None
+    except ValueError as exc:  # not UTF-8 text
+        raise PlanError(f"{path}: cannot be decoded: {exc}") from None
+    return parse_solve(doc)
+
+
+def dump_solve(f: SolveFile) -> str:
+    """The file text: `[solve]` (the keys it holds, in PARAMS order), then `[sides]`."""
+    lines = ["[solve]"]
+    lines += [f"{k} = {_scalar(f.values[k])}" for k in PARAMS if k in f.values]
+    lines += ["", *dump_sides_table(f.sides).splitlines()]
+    return "\n".join(lines) + "\n"

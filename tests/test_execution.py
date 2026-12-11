@@ -73,6 +73,25 @@ def test_local_executor_keeps_the_retried_deck():
     assert outcome.edges["fall"].output.runs == 2
 
 
+def test_local_executor_runs_only_the_named_decks():
+    seen: list[str] = []
+    retries_seen: list[int] = []
+
+    def run_with_retry(make_deck, work_dir, cancel, retries=6):
+        deck = make_deck(None)
+        seen.append(deck.edge)
+        retries_seen.append(retries)
+        return deck, SimulationOutput({name: 1.0 for name in deck.names}, "log", 0.1, 1)
+
+    job = ProbeJob(key="k", make_deck=lambda edge, tstop: _deck(edge, tstop or 1e-9),
+                   retries=0, decks=("cycle",))
+    outcome = LocalExecutor(_backend(run_with_retry)).run_probe(job, Path("/tmp"))
+
+    assert seen == ["cycle"]
+    assert retries_seen == [0]
+    assert set(outcome.edges) == {"cycle"}
+
+
 def test_local_executor_names_the_first_failing_edge():
     def run_with_retry(make_deck, work_dir, cancel, retries=6):
         deck = make_deck(None)

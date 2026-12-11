@@ -213,6 +213,11 @@ class _SyntheticLayer:
     """One routing layer's LEF minima, enough for validate_route()."""
 
     min_width_um = 0.2
+    direction = "HORIZONTAL"
+    pitch_x_um = 0.48
+    pitch_y_um = 0.42
+    offset_x_um = 0.0
+    offset_y_um = 0.0
 
     def min_cuts(self, width_um):
         return 1

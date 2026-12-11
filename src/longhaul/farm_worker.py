@@ -23,8 +23,8 @@ from longhaul.measure import measure_from_json, signal_from_json
 from longhaul.ngspice import ngspice_identity, run_deck
 from longhaul.spectre import run_spectre_deck, spectre_identity
 
-REQUEST_VERSION = 2
-RESPONSE_VERSION = 2
+REQUEST_VERSION = 3
+RESPONSE_VERSION = 3
 
 
 def _deck(edge: str, attempt: dict) -> Deck:
@@ -32,7 +32,8 @@ def _deck(edge: str, attempt: dict) -> Deck:
                 tstop_s=attempt["tstop_s"], names=tuple(attempt["names"]),
                 derate=attempt["derate"], tran_step_ps=attempt["tran_step_ps"],
                 measures=tuple(measure_from_json(m) for m in attempt["measures"]),
-                waveform=tuple(signal_from_json(s) for s in attempt["waveform"]))
+                waveform=tuple(signal_from_json(s) for s in attempt["waveform"]),
+                optional=tuple(attempt.get("optional", ())))
 
 
 def _copy(source: Path, destination: Path) -> None:
@@ -97,7 +98,7 @@ def run_request(request_path: Path, response_path: Path, *, backends=None) -> in
     result_dir.mkdir(exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="longhaul-probe-"))
     try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=len(request["edges"]) or 1) as pool:
             futures = {item["edge"]: pool.submit(
                 _run_edge, item, scratch, result_dir, run_deck_fn)
                 for item in request["edges"]}

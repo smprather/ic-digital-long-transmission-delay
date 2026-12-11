@@ -10,7 +10,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 import longhaul
-from longhaul.model import RouteInputs
+from longhaul.model import ROUTE_SCALAR_FIELDS, RouteInputs
 from longhaul.optimize import CandidateRow, ScoredCandidate, display, score_text
 from longhaul.optimize_spec import Problem, Provenance, dump_problem
 from longhaul.sweep_io import new_sweep_dir, provenance_settings
@@ -18,18 +18,21 @@ from longhaul.sweep_io import new_sweep_dir, provenance_settings
 ACCENT = "#257de0"
 GREY = "#9aa4b2"
 
-ROUTE_COLUMNS = tuple(f.name for f in fields(RouteInputs))
+ROUTE_COLUMNS = ROUTE_SCALAR_FIELDS
 # Base delay first, then the variation-aware measurements the objectives read.
 MEASURE_COLUMNS = ("delay_worst_s", "delay_base_s", "delay_late_s", "window_s",
                    "sigma_early_s", "sigma_late_s", "energy_cycle_j", "area_um2")
-RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages")
+RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
+                                "gap_um", "track_pitch_um")
                + MEASURE_COLUMNS
                + ("wave", "seconds", "simulated", "cached"))
-CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages")
+CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
+                                "gap_um", "track_pitch_um")
                + MEASURE_COLUMNS
                + ("objective", "transition_met", "feasible", "eligible", "pareto",
                   "rejections", "wave", "seconds", "simulated", "cached"))
 PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "n_stages",
+                                   "gap_um", "track_pitch_um",
                                    "delay_worst_s", "delay_base_s", "delay_late_s",
                                    "window_s", "sigma_early_s", "sigma_late_s",
                                    "energy_cycle_j", "area_um2", "objective"))
@@ -61,7 +64,8 @@ def _raw_document(row: CandidateRow) -> dict:
     doc = {f.name: getattr(row.route, f.name) for f in fields(RouteInputs)}
     doc.update(max_tran_ns=row.max_tran_ns, sigma_multiplier=row.sigma_multiplier,
                status=row.status, reason=row.reason,
-               n_stages=row.n_stages, delay_worst_s=row.delay_worst_s,
+               n_stages=row.n_stages, gap_um=row.gap_um, track_pitch_um=row.track_pitch_um,
+               delay_worst_s=row.delay_worst_s,
                delay_base_s=row.delay_base_s, delay_late_s=row.delay_late_s,
                window_s=row.window_s,
                sigma_early_s=row.sigma_early_s, sigma_late_s=row.sigma_late_s,

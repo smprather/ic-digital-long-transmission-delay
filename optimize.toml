@@ -31,3 +31,11 @@ max_tran_ns = { min = 0.1, max = 2.0, step = 0.05 }
 tol = 0.0001
 restarts = 1
 seed_max = 64
+
+# Neighbor wires beside the victim wire. Uncomment to simulate them switching
+# alongside it (see the README's Sweep file section for what each key means).
+# [sides]
+# active = false
+# period_ns = 20.0
+# left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
+# right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }

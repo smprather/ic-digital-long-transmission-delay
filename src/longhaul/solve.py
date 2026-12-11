@@ -15,8 +15,10 @@ from longhaul.logging_setup import logger
 from longhaul.model import (
     RouteFacts,
     RouteInputs,
+    TrackGeometry,
     end_spec,
     route_facts,
+    track_geometry,
     validate_route,
     via_stack_ohm,
 )
@@ -54,6 +56,7 @@ class SolveResult:
     # Every count whose probe failed, in both scans: {"n", "phase", "error", "logs"}.
     failed: tuple[dict, ...] = ()
     sigma_multiplier: float = 0.0  # how many sigmas the variation bounds report
+    geometry: TrackGeometry | None = None  # the route's track-snapped neighbor geometry
 
     def to_json(self) -> dict:
         probe = None
@@ -79,6 +82,7 @@ class SolveResult:
             "error_logs": list(self.error_logs),
             "settings": self.settings,
             "facts": asdict(self.facts) if self.facts is not None else None,
+            "geometry": asdict(self.geometry) if self.geometry is not None else None,
             "polarity_fix": self.polarity_fix,
             "polarity_delay_even_s": self.polarity_delay_even_s,
             "polarity_delay_restorer_s": self.polarity_delay_restorer_s,
@@ -304,10 +308,15 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
             restorer_probe = None
         if restorer_probe is not None:
             extras.append(restorer_probe)
+            if restorer_probe.infeasible is not None:
+                warnings.append(
+                    f"[polarity] the restorer probe at N={n} is infeasible at the "
+                    f"{route.sides.period_ns:g} ns period ({restorer_probe.infeasible})")
+                restorer_probe = None
             # The restorer's own output transition counts too: every transition
             # in the probe, not only the stage ends.
-            worst = restorer_probe.worst_tran_s()
-            if worst > max_tran_s:
+            worst = restorer_probe.worst_tran_s() if restorer_probe is not None else None
+            if worst is not None and worst > max_tran_s:
                 warnings.append(
                     f"[polarity] the restorer output transition at N={n} is "
                     f"{worst * 1e9:.3f} ns, over the {max_tran_s * 1e9:.3f} ns limit; "
@@ -344,6 +353,11 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     the same key."""
     validate_route(tech.cfg, tech.catalog, tech.stack, route,
                    wire_rc_backend=getattr(tech, "wire_rc_backend", None))
+    if route.sides.active:
+        from longhaul.active_deck import check_period
+
+        check_period(tech, route, max_tran_ns)
+    geometry = track_geometry(tech.stack, route)
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9
     sigma_multiplier = tech.cfg.variation_sigma if sigma is None else sigma
@@ -404,6 +418,11 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                        "logs": [str(p) for p in failure.log_paths]})
 
     def on_probe(n: int, probe: ProbeResult) -> None:
+        if probe.infeasible is not None:
+            say(f"N={n}: infeasible at {route.sides.period_ns:g} ns ({probe.infeasible})")
+            log.info("N=%d: infeasible at %g ns (%s)", n, route.sides.period_ns,
+                     probe.infeasible)
+            return
         say(f"N={n}: worst {probe.worst_tran_s() * 1e9:.3f} ns")
         log.info("N=%d: worst %.3f ns (limit %.3f) %s", n,
                  probe.worst_tran_s() * 1e9, max_tran_ns,
@@ -444,8 +463,10 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     if chosen is not None:
         best_n, best = chosen.n_stages, chosen.worst_tran_s()
     elif ordered:
-        best_n = min(ordered, key=lambda n: (done[n].worst_tran_s(), n))
-        best = done[best_n].worst_tran_s()
+        feasible = [n for n in ordered if done[n].infeasible is None]
+        if feasible:
+            best_n = min(feasible, key=lambda n: (done[n].worst_tran_s(), n))
+            best = done[best_n].worst_tran_s()
 
     # Polarity. An inverting cell flips the edge once per stage, so an odd N
     # arrives inverted. The fix is either a restorer cell at B or the smallest
@@ -474,6 +495,13 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             if interrupted == "budget":
                 warnings = ["[polarity] the polarity fix was not evaluated: the probe "
                             "budget ran out"]
+
+    if status == "cannot_meet":
+        infeasible_ns = [n for n in sorted(done) if done[n].infeasible is not None]
+        if infeasible_ns:
+            warnings.append(
+                f"[sides] infeasible at the {route.sides.period_ns:g} ns period: "
+                f"N={', '.join(str(n) for n in infeasible_ns)}")
 
     cell_count = cell_area = None
     if chosen is not None:
@@ -527,7 +555,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         facts=facts, polarity_fix=polarity_fix,
         polarity_delay_even_s=polarity_even, polarity_delay_restorer_s=polarity_restorer,
         warnings=tuple(warnings), sweep_id=sweep_id, failed=tuple(failed),
-        sigma_multiplier=sigma_multiplier)
+        sigma_multiplier=sigma_multiplier, geometry=geometry)
     log.info("done: %s, N=%s, %.2f s, %d simulated, %d cached", status,
              result.n_stages, result.seconds, result.simulated, result.cached)
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())

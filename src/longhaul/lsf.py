@@ -39,8 +39,8 @@ from longhaul.measure import measure_to_json, signal_to_json
 from longhaul.ngspice import CancelToken, ToolOutput, raise_if_cancelled, run_tool
 from longhaul.transient import SimulationOutput
 
-REQUEST_VERSION = 2
-RESPONSE_VERSION = 2
+REQUEST_VERSION = 3
+RESPONSE_VERSION = 3
 # LSF job names are short identifiers, not paths.
 _PREFIX = "longhaul-"
 _PRE_OSDI = re.compile(r"^(\s*pre_osdi\s+)(\S+)(.*)$", re.I)
@@ -529,14 +529,15 @@ class LsfExecutor(ProbeExecutor):
         staging = directory / "inputs" / "root"
         staged: dict[Path, Path] = {}
         edges = []
-        for edge in ("rise", "fall"):
+        for edge in job.decks:
             attempts, tstop = [], None
             for _ in range(job.retry_count() + 1):
                 deck = job.make_deck(edge, tstop)
                 text = stage_inputs(deck.text, staging, staged)
                 attempts.append({
                     "text": text, "n_stages": deck.n_stages, "tstop_s": deck.tstop_s,
-                    "names": list(deck.names), "derate": deck.derate,
+                    "names": list(deck.names), "optional": list(deck.optional),
+                    "derate": deck.derate,
                     "tran_step_ps": deck.tran_step_ps,
                     "measures": [measure_to_json(m) for m in deck.measures],
                     "waveform": [signal_to_json(s) for s in deck.waveform],
@@ -612,8 +613,10 @@ class LsfExecutor(ProbeExecutor):
                 raise SimulationFailed(
                     f"the LSF response's {edge} deck is not the one submitted")
             values = item.get("values")
-            names = submitted["names"]
-            if not isinstance(values, dict) or set(values) != set(names):
+            names = set(submitted["names"])
+            optional = set(submitted.get("optional", ()))
+            if (not isinstance(values, dict) or not set(values) <= names
+                    or not names - optional <= set(values)):
                 raise SimulationFailed(
                     f"the LSF response's {edge} measurements do not match the deck")
             for value in values.values():
@@ -623,8 +626,9 @@ class LsfExecutor(ProbeExecutor):
                         f"the LSF response's {edge} measurements are not finite numbers")
             deck = Deck(text=submitted["text"], edge=edge,
                         n_stages=submitted["n_stages"], tstop_s=submitted["tstop_s"],
-                        names=tuple(names), derate=submitted["derate"],
-                        tran_step_ps=submitted["tran_step_ps"])
+                        names=tuple(submitted["names"]), derate=submitted["derate"],
+                        tran_step_ps=submitted["tran_step_ps"],
+                        optional=tuple(submitted.get("optional", ())))
             runs = item.get("runs", 1)
             seconds = item.get("seconds", 0.0)
             if (isinstance(runs, bool) or not isinstance(runs, int) or runs < 1):

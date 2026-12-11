@@ -1,6 +1,7 @@
 import csv
 import json
 from dataclasses import fields
+from typing import Any
 
 import pytest
 from helpers import fake_tech
@@ -23,9 +24,10 @@ from longhaul.optimize_spec import Problem
 
 
 def a_problem(**kw):
-    base = {"name": "t", "locked": {"length_um": 5000.0, "max_tran_ns": 0.5},
-            "free": {}, "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
-            "max_tran_ns": 0.5}
+    base: dict[str, Any] = {
+        "name": "t", "locked": {"length_um": 5000.0, "max_tran_ns": 0.5},
+        "free": {}, "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
+        "max_tran_ns": 0.5}
     base.update(kw)
     return Problem(**base)
 
@@ -41,6 +43,14 @@ def a_row(route, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages
                         energy_cycle_j=energy, area_um2=area, max_tran_ns=max_tran_ns)
 
 
+def test_candidate_columns_carry_the_geometry():
+    from longhaul.optimize_io import CSV_COLUMNS, PARETO_COLUMNS, RAW_COLUMNS
+
+    for columns in (RAW_COLUMNS, CSV_COLUMNS, PARETO_COLUMNS):
+        at = columns.index("n_stages")
+        assert columns[at + 1:at + 3] == ("gap_um", "track_pitch_um")
+
+
 def test_the_published_csv_scores_from_frozen_references(pdk, tmp_path):
     route = make_route(pdk)
     problem = a_weighted_problem()
@@ -49,7 +59,7 @@ def test_the_published_csv_scores_from_frozen_references(pdk, tmp_path):
     path = tmp_path / "candidates.csv"
     publish_candidates(path, views)
     rows = list(csv.DictReader(path.open()))
-    assert list(rows[0])[:13] == [f.name for f in fields(RouteInputs)]
+    assert list(rows[0])[:13] == [f.name for f in fields(RouteInputs) if f.name != "sides"]
     assert rows[0]["layer"] == route.layer
     # Delay 1.0 and energy 0.5 at the reference's own values: the sum of the weights.
     assert float(rows[0]["objective"]) == 1.5

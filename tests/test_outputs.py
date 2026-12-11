@@ -12,12 +12,14 @@ SWEEP_NAMES = {
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
     "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
+    "gap_um",
 }
 
 PANEL_ONLY_NAMES = {
     "critical_edge", "delay_worst_s", "elmore_delay_s", "worst_tran_stage", "worst_tran_edge", "r_ohm_per_um",
     "c_f_per_um", "c_ground_f_per_um", "c_couple_f_per_um", "r_total_ohm",
     "c_total_f", "polarity_fix", "polarity_alt_delay_s",
+    "min_gap_um", "track_pitch_um",
 }
 
 
@@ -51,6 +53,19 @@ def test_plottable_names_match_the_sweep_design():
 def test_groups():
     assert outputs.groups() == ("timing", "variation", "structure", "energy", "wire",
                                 "polarity")
+
+
+def test_active_energy_labels(result):
+    active = replace(result, probe=replace(result.probe, mode="active"))
+    assert outputs.label(outputs.by_name("energy_rise_j"), active) == \
+        "Victim E(0->1), incl. leakage"
+    assert outputs.label(outputs.by_name("energy_fall_j"), active) == \
+        "Victim E(1->0), incl. leakage"
+    assert outputs.label(outputs.by_name("energy_cycle_j"), active) == \
+        "Victim supply energy / cycle, incl. leakage"
+    # Lumped results keep the registry labels, and other names are untouched.
+    assert outputs.label(outputs.by_name("energy_rise_j"), result) == "E(0->1)"
+    assert outputs.label(outputs.by_name("delay_rise_s"), active) == "Rise delay"
 
 
 def test_derived_values(result):
@@ -90,6 +105,25 @@ def test_wire_values_come_from_the_facts(result):
     assert v["c_couple_f_per_um"] == result.facts.c_couple_f_per_um
     assert v["r_total_ohm"] == result.facts.r_total_ohm
     assert v["c_total_f"] == result.facts.c_total_f
+
+
+def test_geometry_outputs(result):
+    from longhaul.model import TrackGeometry
+
+    geometry = TrackGeometry(layer="Metal1", direction="HORIZONTAL", pitch_um=0.42,
+                             offset_um=0.0, width_um=0.16, min_gap_um=0.18,
+                             tracks=1, gap_um=0.26)
+    v = outputs.values(replace(result, geometry=geometry))
+    assert v["gap_um"] == geometry.gap_um
+    assert v["min_gap_um"] == geometry.min_gap_um
+    assert v["track_pitch_um"] == geometry.pitch_um
+    bare = outputs.values(replace(result, geometry=None))
+    assert bare["gap_um"] is None and bare["min_gap_um"] is None
+    assert bare["track_pitch_um"] is None
+    assert "gap_um" in outputs.plottable_names()
+    assert "min_gap_um" not in outputs.plottable_names()
+    assert "track_pitch_um" not in outputs.plottable_names()
+    assert outputs.format_output(outputs.by_name("gap_um"), 0.26) == "0.260 um"
 
 
 def test_the_summary_metrics_and_the_per_stage_json_survive(result):

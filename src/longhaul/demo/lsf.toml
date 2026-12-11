@@ -113,6 +113,10 @@ step = 0.05
 [experimental]
 pull_ohms = 0.0
 
+[side_routes]
+# Ground-tie spacing along a grounded shield neighbor wire, in um.
+shield_tap_um = 50.0
+
 [rc]
 # Wire R and C (area and fringe to the plane layer, sidewall coupling vs
 # spacing) and via resistance come from Magic's extraction rules at this RC

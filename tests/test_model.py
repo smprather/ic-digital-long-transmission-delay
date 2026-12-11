@@ -90,7 +90,7 @@ def test_wire_model_end_cell_override(pdk):
 def test_metal4_min_width_at_ss(pdk):
     w = wire_model(*pdk.model_args, route(pdk, layer="Metal4"), cap_fn=fake_cap)
     assert isinstance(w, WireModel)
-    assert w.width_um == pytest.approx(0.20) and w.spacing_um == pytest.approx(0.21)
+    assert w.width_um == pytest.approx(0.20) and w.spacing_um == pytest.approx(0.28)
     assert w.r_ohm_per_um == pytest.approx(0.103 / 0.2 * (1 + 3500e-6 * (125 - 26.85)))
     assert w.c_f_per_um == pytest.approx(540e-18 * 1.1, rel=1e-9, abs=0.0)
     assert w.cap == CapPerUm(500.0, 40.0, 0.0, 0.0)
@@ -102,7 +102,7 @@ def test_two_cuts_and_wide_wire(pdk):
     assert wire_model(*pdk.model_args, route(pdk, via_cuts=2), cap_fn=fake_cap).via_up_ohm == pytest.approx(30.0)
     w = wire_model(*pdk.model_args, route(pdk, width_factor=7.5, via_cuts=1), cap_fn=fake_cap)
     assert (w.cuts, w.via_up_ohm) == (2, pytest.approx(30.0))
-    assert wire_model(*pdk.model_args, route(pdk, width_factor=2.0), cap_fn=fake_cap).spacing_um == pytest.approx(0.24)
+    assert wire_model(*pdk.model_args, route(pdk, width_factor=2.0), cap_fn=fake_cap).spacing_um == pytest.approx(0.56)
 
 
 def test_topmetal_and_metal1_vias(pdk):
@@ -123,7 +123,7 @@ def test_cap_geometry_for_default_route(pdk):
     wire_model(*pdk.model_args, route(pdk), cap_fn=spy)
     (g,) = seen
     assert (g.layer, g.width_um, g.spacing_um, g.below, g.above, g.variant) == (
-        "metal4", 0.2, 0.21, "metal3", "metal5", "hrhc")
+        "metal4", 0.2, 0.28, "metal3", "metal5", "hrhc")
 
 
 def test_cap_geometry_fox_and_none(pdk):

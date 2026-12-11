@@ -158,6 +158,7 @@ class Config:
     lpe_prebuilt_libraries: tuple[Path, ...] = ()
     simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
     rc_backend: str = "magic"  # rc.backend: "magic" or a "module:callable" site factory
+    shield_tap_um: float = 50.0  # side_routes.shield_tap_um
 
 
 def _get(table: dict[str, Any], key: str, prefix: str) -> Any:
@@ -712,6 +713,7 @@ def load_config(path: Path) -> Config:
         spacing_factor=_range(root, "wire.spacing_factor"),
         cap_multiplier=_range(root, "wire.cap_multiplier"),
         pull_ohms=_scalar(root, "experimental.pull_ohms", "float"),
+        shield_tap_um=_optional_positive(root, "side_routes.shield_tap_um", 50.0),
         magic_tech=(_asset(_scalar(root, "rc.magic_tech", "str"), base) if magic_keys
                     else _optional_asset(root, "rc.magic_tech", base)),
         magicrc=(_asset(_scalar(root, "rc.magicrc", "str"), base) if magic_keys

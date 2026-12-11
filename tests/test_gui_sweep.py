@@ -60,6 +60,15 @@ def test_copy_from_main_tab_refreshes_the_fixed_values(win):
     assert win.sweep_tab.fixed_values()["length_um"] == 4000.0
 
 
+def test_import_solve_tab_parameters_adds_no_sides_row(win):
+    from longhaul.sweep_spec import PARAMS
+
+    win.main_tabs.setCurrentIndex(1)
+    win.sweep_tab.copy_button.click()
+    assert "sides" not in win.sweep_tab.fixed_values()
+    assert win.sweep_tab.fixed_table.rowCount() == len(PARAMS)
+
+
 def choose(combo, param):
     """Pick a parameter by its raw name; the visible text is a label."""
     index = combo.findData(param)
@@ -185,6 +194,124 @@ def test_round_trip_of_every_control_with_a_varying_layer(win, tmp_path):
         x=Axis("length_um"), group_by=(), outputs=saved.outputs[:1]))
     tab.load_from(tmp_path / "s.toml")
     assert tab.spec() == saved
+
+
+def test_a_loaded_sweep_keeps_its_sides(win):
+    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sweep_spec import parse_sweep
+
+    tab = win.sweep_tab
+    sides = SideRoutes(active=True, period_ns=9.0, left=Aggressor("same"))
+    loaded = parse_sweep({"sweep": {"x": {"param": "drive"}}})
+    tab.set_spec(replace(loaded, sides=sides))
+    assert tab.spec().sides == sides
+
+
+def test_the_tab_has_its_own_side_dialog(win):
+    tab = win.sweep_tab
+    assert tab.side_check.text() == "Active side geometries"
+    assert tab.side_button.toolTip() == "Side-route settings"
+    assert tab.side_button.accessibleName() == "Side-route settings"
+
+    dialog = tab.open_side_dialog()
+    assert dialog.plan_view is None
+    assert not dialog.isModal()
+    assert tab.open_side_dialog() is dialog
+
+
+def test_spec_carries_the_entered_settings(win):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    dialog = tab.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    dialog.phase_spin["left"].setValue(45.0)
+
+    # The checkbox stays off: the entered values still land in the spec.
+    assert tab.spec().sides == SideRoutes(
+        active=False, left=Aggressor("same", 45.0, 0.0))
+
+
+def test_loading_a_study_sets_the_dialog(win):
+    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.sweep_spec import parse_sweep
+
+    tab = win.sweep_tab
+    sides = SideRoutes(active=True, period_ns=9.0, left=Aggressor("same", 45.0, 0.1))
+    tab.set_spec(replace(parse_sweep({"sweep": {"x": {"param": "drive"}}}),
+                         sides=sides))
+
+    assert tab.side_check.isChecked()
+    dialog = tab.open_side_dialog()
+    assert dialog.settings().left == Aggressor("same", 45.0, 0.1)
+    assert dialog.period_spin.value() == 9.0
+
+
+def test_import_copies_the_solve_settings(win):
+    tab = win.sweep_tab
+    dialog = win.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    win.side_check.setChecked(True)
+
+    tab.copy_from_main()
+
+    assert tab.side_settings() == win.side_settings()
+    assert tab.side_check.isChecked()
+
+
+def test_edits_after_import_stay_in_their_tab(win):
+    tab = win.sweep_tab
+    main_dialog = win.open_side_dialog()
+    combo = main_dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    main_before = win.side_settings()
+    tab.copy_from_main()
+    assert tab.side_settings() == main_before
+
+    tab_dialog = tab.open_side_dialog()
+    tab_combo = tab_dialog.mode_combo["left"]
+    tab_combo.setCurrentIndex(tab_combo.findData("opposite"))
+    assert tab.side_settings().left.mode == "opposite"
+    assert win.side_settings() == main_before
+
+    combo.setCurrentIndex(combo.findData("shield"))
+    assert tab.side_settings().left.mode == "opposite"
+
+
+def test_a_side_edit_is_a_draft_edit(win):
+    tab = win.sweep_tab
+    configure(tab)
+    before = tab.revision
+
+    tab.side_check.setChecked(True)
+    assert tab.revision != before
+
+    dialog = tab.open_side_dialog()
+    dialog.period_spin.setValue(9.0)
+    assert tab.revision != before
+
+
+def test_study_file_round_trip_through_the_tab(win, tmp_path):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    dialog = tab.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    dialog.phase_spin["left"].setValue(45.0)
+    tab.side_check.setChecked(True)
+    saved = tab.spec().sides
+    path = tmp_path / "sweep.toml"
+    tab.save_to(path)
+
+    combo.setCurrentIndex(combo.findData("shield"))
+    tab.side_check.setChecked(False)
+    tab.load_from(path)
+    assert tab.spec().sides == saved
 
 
 def test_a_file_with_an_unknown_key_leaves_the_tab_unchanged(win, tmp_path, monkeypatch):

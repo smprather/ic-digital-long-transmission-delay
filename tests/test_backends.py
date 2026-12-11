@@ -1,7 +1,9 @@
 """The wire-RC and transient backend contracts, and the paths that use them."""
 
+import math
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from helpers import (
@@ -143,9 +145,53 @@ def test_wire_from_backend_forwards_geometry_pvt_and_cancel(pdk):
     assert backend.seen["spacing_um"] == pytest.approx(spacing)
     assert backend.seen["pvt"] is pdk.pvt
     assert backend.seen["cancel"] is token
-    assert backend.seen["cap_multiplier"] == route.cap_multiplier
+    assert backend.seen["cap_multiplier"] == 1.0
     assert backend.seen["ground_plane"] is None and backend.seen["over_plane"] is None
     assert (model.width_um, model.spacing_um, model.cuts) == (width, spacing, cuts)
+
+
+def test_backend_sees_no_multiplier_and_the_model_scales(pdk):
+    backend = RecordingWireRCBackend()
+    route = replace(make_route(pdk), ground_plane="FOX", over_layer="none",
+                    cap_multiplier=1.5)
+    model = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
+                              backend, route)
+    assert backend.seen["cap_multiplier"] == 1.0
+    width, spacing, _cuts = wire_geometry(pdk.stack, route)
+    rc = backend.rc_per_um(
+        cfg=pdk.cfg, pvt=pdk.pvt, layer=route.layer, width_um=width, spacing_um=spacing,
+        ground_plane=None, over_plane=None, cap_multiplier=1.0,
+        rules=pdk.rules, stack=pdk.stack)
+    assert model.c_couple_unscaled_f_per_um == pytest.approx(rc.c_couple_f_per_um)
+    assert model.c_couple_f_per_um == pytest.approx(1.5 * rc.c_couple_f_per_um)
+    assert model.c_ground_f_per_um == pytest.approx(1.5 * rc.c_ground_f_per_um)
+    assert model.c_f_per_um == pytest.approx(
+        1.5 * (rc.c_ground_f_per_um + rc.c_couple_f_per_um))
+
+
+def test_wire_model_carries_the_unscaled_coupling(pdk):
+    route = replace(make_route(pdk), cap_multiplier=1.1)
+    model = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
+    assert model.c_couple_unscaled_f_per_um == pytest.approx(500e-18)
+    assert model.c_couple_f_per_um == pytest.approx(1.1 * 500e-18)
+
+
+def test_extraction_uses_the_snapped_gap(pdk):
+    backend = RecordingWireRCBackend()
+    route = replace(make_route(pdk), layer="Metal1", width_factor=1.0, spacing_factor=1.0,
+                    ground_plane="FOX", over_layer="none")
+    wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules, backend, route)
+    assert backend.seen["spacing_um"] == pytest.approx(0.26)  # not the 0.18 minimum
+
+
+def test_analytical_backend_reports_both_neighbors(pdk):
+    backend = AnalyticalWireRCBackend()
+    rc = backend.rc_per_um(
+        cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal1", width_um=0.2, spacing_um=0.5,
+        ground_plane=None, over_plane=None, cap_multiplier=1.0)
+    pair = 8.854e-12 * 1.0 * math.pi / math.log1p(2 * 0.5 / 0.5) * 1e-6
+    assert rc.c_couple_f_per_um == pytest.approx(2 * pair, rel=1e-12)
+    assert "neighbors=2" in backend.identity
 
 
 def _values(deck):
@@ -425,9 +471,9 @@ def test_optimizer_refuses_planes_the_backend_cannot_model(pdk, tmp_path):
 
     tech = fake_tech(pdk, tmp_path)
     tech.wire_rc_backend = AnalyticalWireRCBackend()
-    base = {"name": "t", "free": {},
-            "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
-            "max_tran_ns": 0.5}
+    base: dict[str, Any] = {"name": "t", "free": {},
+                            "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
+                            "max_tran_ns": 0.5}
     bad = Problem(locked={"ground_plane": "Metal3", "over_layer": "none"}, **base)
     with pytest.raises(PlanError, match="ground_plane"):
         check_problem(bad, tech)

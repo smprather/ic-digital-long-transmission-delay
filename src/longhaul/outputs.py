@@ -163,6 +163,10 @@ def _probe_field(name: str) -> Callable[["SolveResult"], Any]:
     return lambda result: None if result.probe is None else getattr(result.probe, name)
 
 
+def _geometry_field(name: str) -> Callable[[SolveResult], Any]:
+    return lambda result: None if result.geometry is None else getattr(result.geometry, name)
+
+
 REGISTRY: tuple[Output, ...] = (
     # Timing. The nominal worst-of-edges delay stays available, but the primary
     # base measurement is the variation summary's critical-edge base delay below.
@@ -224,6 +228,12 @@ REGISTRY: tuple[Output, ...] = (
     Output("r_total_ohm", "Total wire R", "ohm", "wire", _fact("r_total_ohm"),
            plottable=False),
     Output("c_total_f", "Total wire C", "F", "wire", _fact("c_total_f"), plottable=False),
+    Output("min_gap_um", "Requested min gap", "um", "wire",
+           _geometry_field("min_gap_um"), display=("um", 1.0), plottable=False),
+    Output("gap_um", "Actual gap", "um", "wire",
+           _geometry_field("gap_um"), display=("um", 1.0)),
+    Output("track_pitch_um", "Track pitch", "um", "wire",
+           _geometry_field("pitch_um"), display=("um", 1.0), plottable=False),
     # Polarity
     Output("polarity_fix", "Polarity fix", "", "polarity", _polarity_fix, kind="text",
            plottable=False),
@@ -248,6 +258,23 @@ def plottable_names() -> tuple[str, ...]:
 
 def by_name(name: str) -> Output:
     return _BY_NAME[name]
+
+
+# An active probe's energies are the victim rail's window charge, leakage
+# included, so the panel and the CLI say so instead of the lumped labels.
+_ACTIVE_LABELS = {
+    "energy_rise_j": "Victim E(0->1), incl. leakage",
+    "energy_fall_j": "Victim E(1->0), incl. leakage",
+    "energy_cycle_j": "Victim supply energy / cycle, incl. leakage",
+}
+
+
+def label(output: Output, result: "SolveResult") -> str:  # noqa: UP037
+    """The label `output` carries for `result`: active energies are renamed."""
+    probe = getattr(result, "probe", None)
+    if probe is not None and probe.mode == "active" and output.name in _ACTIVE_LABELS:
+        return _ACTIVE_LABELS[output.name]
+    return output.label
 
 
 def groups() -> tuple[str, ...]:

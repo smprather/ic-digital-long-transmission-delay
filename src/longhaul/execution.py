@@ -35,6 +35,7 @@ class ProbeJob:
     # edge, stop time (None = the deck's own estimate) -> deck
     make_deck: Callable[[str, float | None], Deck]
     retries: int | None = None  # None: the executor's own default
+    decks: tuple[str, ...] = ("rise", "fall")
     backend_identity: str = ""
     simulator_identity: str = ""
     timeout_s: float | None = None  # None: the executor's configured deadline
@@ -110,8 +111,8 @@ class LocalExecutor:
 
         outcomes: dict[str, EdgeOutcome] = {}
         errors: dict[str, SimulationFailed] = {}
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {edge: pool.submit(run, edge) for edge in ("rise", "fall")}
+        with ThreadPoolExecutor(max_workers=len(job.decks)) as pool:
+            futures = {edge: pool.submit(run, edge) for edge in job.decks}
         # The pool context waited for both futures.
         for edge, future in futures.items():
             try:
@@ -124,7 +125,7 @@ class LocalExecutor:
             if (cancel is not None and cancel.cancelled) or any(
                     isinstance(error, Cancelled) for error in errors.values()):
                 raise Cancelled("cancelled")
-            edge, error = next(iter(errors.items()))  # the rise deck's, when both failed
+            edge, error = next(iter(errors.items()))  # the first deck's, when both failed
             raise EdgeFailure(edge, error)
         return ProbeOutcome(outcomes)
 

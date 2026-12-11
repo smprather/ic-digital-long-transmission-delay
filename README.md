@@ -289,7 +289,11 @@ through ngspice; a non-empty list is refused, naming the key.
 subclass (anything else is refused, naming `rc.backend`) with:
 
 - `rc_per_um(...)` returning per-micron resistance (ohm/um) and
-  capacitances (F/um: total, to ground, and coupling) in SI units;
+  capacitances (F/um: total, to ground, and coupling) in SI units. The
+  coupling is the total to both same-layer neighbors, at the edge-to-edge
+  gap it is given. longhaul always passes `cap_multiplier=1.0` and scales
+  the result itself, so a backend should apply the argument as given and
+  never a multiplier of its own;
 - `via_cut_ohm(...)`, optional, defaulting to the tech LEF's per-cut
   `RESISTANCE` for the cut layer;
 - a `name`, used in every refusal message;
@@ -309,6 +313,16 @@ names the backend and, for RC, the geometry (layer, width, spacing, ground
 and over planes). A cut layer with no LEF `RESISTANCE` under a backend
 that supplies no `via_cut_ohm` is likewise refused at load, naming the cut
 layer, the LEF file and the backend.
+
+The `spacing_factor` input sets the requested minimum edge-to-edge gap to
+each same-layer neighbor: `spacing_factor` times the width-dependent LEF
+minimum spacing. The victim sits centered on a routing track, and each
+neighbor sits on the nearest tech-LEF track on its side (the pitch across
+the layer's preferred direction) whose gap meets that minimum, so the
+actual gap is the snapped track gap, which may be larger; an exact fit
+counts as meeting it. Extraction uses the actual snapped gap in both
+coupling modes. A layer with no preferred direction, or no positive pitch
+across its routes, is refused naming the layer.
 
 Every other `[rc]` key — `magicrc`, `magic_tech`, `magic_style`, `corner`,
 `tc_reference_c`, `magic_layers`, `magic_vias` and `tc1_ppm_per_k` — is
@@ -607,7 +621,8 @@ have its declared type, and every number that a solve divides by, counts with
 or measures against is range-checked and named in the error
 (`solve.max_stages`, `path.max_pi_segment_um`, `path.default_length_um`,
 `cells.default_drive`, `wire.via_cuts.default`, `experimental.pull_ohms`,
-`rc.tc_reference_c`, `measure.delay_target_swing_pct`). The delay swing target
+`side_routes.shield_tap_um`, `rc.tc_reference_c`,
+`measure.delay_target_swing_pct`). The delay swing target
 must be finite and strictly between 0 and 100. `[variation] sigma` must be
 finite and at least 0 (`0` disables variation).
 
@@ -639,7 +654,7 @@ opens the GUI on the same config.
 ### `longhaul solve`
 
 ```sh
-uv run longhaul solve --config X [--set KEY=VALUE ...] [--max-tran-ns T] [--json]
+uv run longhaul solve --config X [--solve FILE] [--set KEY=VALUE ...] [--max-tran-ns T] [--json]
 ```
 
 `--set` overrides any `RouteInputs` field: `vth`, `family`, `drive`,
@@ -654,6 +669,43 @@ are the output registry names below; the human summary then goes to stderr, so
 `json.loads(stdout)` always works. Exit code 0 for `met` or `cannot_meet`, 1 for
 a failed simulation, 2 for a bad input, 130 on Ctrl-C.
 
+### Solve file
+
+`--solve FILE` starts the route from a Solve file instead of the config
+defaults; `--set` and `--max-tran-ns` then override it. The GUI's Solve tab
+saves and loads the same file, and `longhaul gui --solve FILE` loads it at
+startup. A Solve file holds any subset of the route fields, `max_tran_ns` and
+`sigma` under `[solve]`, plus the neighbor settings under `[sides]` (see
+[Sweeps](#sweeps) for the table's keys):
+
+```toml
+[solve]
+length_um = 5000.0
+vth = "std"
+family = "buf"
+drive = 4
+layer = "Metal4"
+ground_plane = "Metal3"
+over_layer = "TopMetal1"
+width_factor = 1.0
+spacing_factor = 1.0
+cap_multiplier = 1.1
+via_cuts = 1
+supply_pin_ohms = 50.0
+end_load = true
+max_tran_ns = 0.5
+sigma = 3.0
+
+[sides]
+active = false
+period_ns = 20.0
+left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
+right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
+```
+
+Fields the file omits keep the config defaults. Neighbor settings cannot be
+set with `--set`; they come from a solve, sweep or optimize file.
+
 ### `longhaul sweep`
 
 ```sh
@@ -666,10 +718,12 @@ See [Sweeps](#sweeps).
 
 ```sh
 uv run longhaul gui --config X
-uv run longhaul gui --config X --sweep sweep.toml --opt optimize.toml
+uv run longhaul gui --config X --solve solve.toml --sweep sweep.toml --opt optimize.toml
 ```
 
-`--sweep` and `--opt` preload the Sweep and Optimize tabs, exactly as opening
+`--solve` loads a Solve file into the Solve tab at startup, before any
+`--sweep`/`--opt` file, so those tabs' first-open Import sees it. `--sweep`
+and `--opt` preload the Sweep and Optimize tabs, exactly as opening
 the tab and loading the file by hand would: the tab first copies the Solve
 route, then the file loads over it. The window opens on the last tab loaded,
 and nothing runs until you press Run. A file that does not parse, or that this
@@ -728,7 +782,10 @@ The results area has two tabs:
 - **End-of-line waveform**: both edges against time in ns, with the VDD/2 and
   `[measure] delay_target_swing_pct` levels marked and each delay annotated at
   the input's threshold crossing plus the delay, where its trace crosses the
-  swing level.
+  swing level. For an active side-geometry result the plot instead shows the
+  measured switching cycle over both windows, shaded and labelled: the victim
+  and each driven neighbor at both ends (a shield neighbor is not drawn),
+  with each window's delay bracket read from the probe's own delays.
 
   ![Both edges against time, with the delay markers](docs/images/waveform.png)
 
@@ -738,7 +795,9 @@ Per-stage measurements are no longer a chart: they stay in the result data, in
 
 **Copy text**, **Copy JSON** and **Copy previous result** put the current
 result's text rendering, its JSON, and the previous result (explicitly labelled)
-on the clipboard.
+on the clipboard. **Save...** and **Load...** beside them write and read the
+Solve file (see [Solve file](#solve-file)): every route field the tab shows,
+the transition limit, sigma and the neighbor settings as entered.
 
 The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 
@@ -759,6 +818,52 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
   `points.csv` and `sweep.toml` and writes a PNG per output and `index.html`.
 - The Solve tab pauses while a sweep runs, shows "sweep running", and solves
   any edit made meanwhile once the sweep ends.
+
+#### Side geometries
+
+All three tabs carry an **Active side geometries** checkbox and a gear button
+(**Side-route settings**) that opens the side-routes dialog. The dialog holds,
+for each neighbor wire beside the victim:
+
+- **Mode**: switch with the victim, switch against it, hold at 0, or act as a
+  grounded shield tied down every `shield_tap_um` of the config's
+  `[side_routes]` table.
+- **Phase lag** (degrees, 0 to 180): how far the neighbor's edges lag the
+  victim's; 180° is half a period behind.
+- **Stagger** (0 to 0.5, as a fraction of a stage): how far the neighbor's
+  repeaters shift toward B. Polarity is set at A, so in an inverter chain the
+  stretch before a shifted repeater switches with the victim's wire.
+
+and one shared field:
+
+- **Period (ns)**: the switching period of the victim and its neighbors. Half
+  of it must exceed the input ramp; a stage count that cannot settle inside
+  a half-period is reported infeasible (below).
+
+The Solve tab's dialog also draws the track plan to scale: the victim on its
+track between the two neighbor centerlines, with the wire width, the gap
+between the victim and a neighbor wire, and that gap against the requested
+minimum gap (`spacing_factor` times the LEF minimum spacing) —
+`0.26 µm ≥ 0.18 µm`, or `=` on an exact fit. A centerline distance of two
+pitches or more (the tracks between drawn dashed) means the nearer tracks
+were left empty to meet the requested gap. It redraws as the layer, width or
+spacing changes, without running anything.
+
+Neighbor settings are fixed inputs of a study: a sweep's axes and an optimize
+search's knobs never vary them, and in a file they live in the `[sides]`
+table. **Import Solve tab parameters** copies the Solve settings as entered
+into the Sweep and Optimize tabs; the copy is independent, so editing either
+tab's dialog afterwards does not change the other. With the checkbox off the
+entered values are still kept in the study (and in its file) for later.
+
+A stage count whose signals cannot settle inside the half-period windows is
+reported in the progress as `N=1: infeasible at 5 ns (...)` and skipped, not
+failed. If no count meets the limit the result warns
+`[sides] infeasible at the 5 ns period: N=...` with the counts that could not
+settle. Active energies are labelled **Victim E(0->1), incl. leakage** (and
+the fall and cycle forms): the whole window's victim charge, leakage
+included, so a per-edge victim energy can be negative when coupled charge
+returns to the supply rail.
 
 ## Sweeps
 
@@ -791,6 +896,27 @@ max_tran_ns = 0.5
 Any `RouteInputs` field, and `max_tran_ns`, can be the x axis or a group-by
 parameter, but not both. Output names are the field names of `longhaul solve
 --json`, so the CSV columns, the sweep file and the plots share one vocabulary.
+
+An optional `[sides]` table puts neighbor wires beside the victim wire and
+simulates them switching together with it:
+
+```toml
+[sides]
+active = true               # simulate the neighbors (default false)
+period_ns = 20.0            # switching period of victim and neighbors
+left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
+right = { mode = "same", phase_deg = 0.0, stagger = 0.0 }
+```
+
+`mode` is `same` (switches with the victim), `opposite` (switches against it),
+`static0` (held at 0) or `shield` (a grounded wire tied down every
+`shield_tap_um` of the config's `[side_routes]` table). `phase_deg` (0 to 180)
+delays a switching neighbor's waveform inside the period, and `stagger`
+(0 to 0.5) shifts its repeaters along the wire by that fraction of a stage.
+Every key is optional, and a file without the table is inactive, exactly as
+before. Half the period must exceed the input ramp, and a stage count whose
+signals cannot settle inside a half-period window is reported infeasible
+rather than solved.
 
 When `layer` varies, `ground_plane` and `over_layer` cannot be swept as well:
 they follow the layer through `plane` and `over`. `plane` is `one_below` (the
@@ -891,6 +1017,11 @@ layer = "all"
 drive = [1, 2, 4, 8, 16]
 width_factor = { min = 1.0, max = 4.0, step = 0.5 }
 ```
+
+An optional `[sides]` table — the same one the Sweep file documents above —
+puts neighbor wires beside the victim wire in every candidate the search
+solves; a file without it is inactive. Active side geometries need
+`experimental.pull_ohms = 0` in the config.
 
 ```sh
 uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \

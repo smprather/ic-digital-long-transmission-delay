@@ -15,6 +15,19 @@ def plan(pdk, catalog=None, **sweep):
                       pdk.stack, pdk.th)
 
 
+def test_sweep_routes_carry_the_sides(pdk):
+    spec = parse_sweep({
+        "sweep": {"x": {"param": "length_um", "values": [1000.0, 2000.0]}},
+        "sides": {"active": True, "period_ns": 5.0,
+                  "left": {"mode": "same", "phase_deg": 30.0, "stagger": 0.1}}})
+    planned = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+    assert planned.routes
+    assert all(route.sides.active for route in (r.route for r in planned.routes))
+    assert all(route.sides == spec.sides.effective()
+               for route in (r.route for r in planned.routes))
+
+
 LENGTH = {"param": "length_um", "from": 1000.0, "to": 20000.0}
 SIX_CURVES = [{"param": "drive", "values": [1, 4, 16]},
               {"param": "layer", "values": ["Metal3", "TopMetal1"]}]
@@ -390,3 +403,24 @@ def test_a_grouped_numeric_axis_accepts_a_step(pdk):
                         "step": 30.0}], max_points=200)
     grouped = sorted({pt.curve[0][1] for r in p.routes for pt in r.points})
     assert grouped == [10.0, 40.0, 70.0, 100.0]
+
+
+def test_fixed_defaults_and_planned_routes_carry_no_sides(pdk):
+    from longhaul.sides import SideRoutes
+    from longhaul.sweep import fixed_defaults
+
+    assert "sides" not in fixed_defaults(pdk.cfg, pdk.catalog, pdk.stack)
+    planned = plan(pdk, x={"param": "length_um", "values": [1000.0]})
+    assert all(r.route.sides == SideRoutes() for r in planned.routes)
+
+
+def test_sweep_skips_a_layer_without_track_data(pdk):
+    stack = replace(pdk.stack, routing=tuple(
+        replace(layer, pitch_y_um=None) if layer.name == "Metal1" else layer
+        for layer in pdk.stack.routing))
+    p = plan_sweep(
+        parse_sweep({"sweep": {"x": {"param": "layer",
+                                     "values": ["Metal1", "Metal2"]}}}),
+        pdk.cfg, pdk.catalog, stack, pdk.th)
+    assert [r.route.layer for r in p.routes] == ["Metal2"]
+    assert any("Metal1 has no track pitch" in reason for reason in p.skipped)

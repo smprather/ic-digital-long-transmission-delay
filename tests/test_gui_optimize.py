@@ -755,6 +755,125 @@ def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_
     assert tab.problem().locked["length_um"] == 5000.0
 
 
+def test_a_loaded_problem_keeps_its_sides(win):
+    from longhaul.optimize_spec import load_problem
+    from longhaul.sides import Aggressor, SideRoutes
+
+    tab = win.optimize_tab
+    sides = SideRoutes(active=True, period_ns=9.0, right=Aggressor("same"))
+    tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=sides))
+    assert tab.problem().sides == sides
+
+
+def test_the_tab_has_its_own_side_dialog(win):
+    tab = win.optimize_tab
+    assert tab.side_check.text() == "Active side geometries"
+    assert tab.side_button.toolTip() == "Side-route settings"
+    assert tab.side_button.accessibleName() == "Side-route settings"
+
+    dialog = tab.open_side_dialog()
+    assert dialog.plan_view is None
+    assert not dialog.isModal()
+    assert tab.open_side_dialog() is dialog
+
+
+def test_spec_carries_the_entered_settings(win):
+    from longhaul.sides import Aggressor, SideRoutes
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    dialog = tab.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    dialog.phase_spin["left"].setValue(45.0)
+
+    # The checkbox stays off: the entered values still land in the problem.
+    assert tab.problem().sides == SideRoutes(
+        active=False, left=Aggressor("same", 45.0, 0.0))
+
+
+def test_loading_a_study_sets_the_dialog(win):
+    from longhaul.optimize_spec import load_problem
+    from longhaul.sides import Aggressor, SideRoutes
+
+    tab = win.optimize_tab
+    sides = SideRoutes(active=True, period_ns=9.0, left=Aggressor("same", 45.0, 0.1))
+    tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=sides))
+
+    assert tab.side_check.isChecked()
+    dialog = tab.open_side_dialog()
+    assert dialog.settings().left == Aggressor("same", 45.0, 0.1)
+    assert dialog.period_spin.value() == 9.0
+
+
+def test_import_copies_the_solve_settings(win):
+    tab = win.optimize_tab
+    dialog = win.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    win.side_check.setChecked(True)
+
+    tab.copy_from_main()
+
+    assert tab.side_settings() == win.side_settings()
+    assert tab.side_check.isChecked()
+
+
+def test_edits_after_import_stay_in_their_tab(win):
+    tab = win.optimize_tab
+    main_dialog = win.open_side_dialog()
+    combo = main_dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    main_before = win.side_settings()
+    tab.copy_from_main()
+    assert tab.side_settings() == main_before
+
+    tab_dialog = tab.open_side_dialog()
+    tab_combo = tab_dialog.mode_combo["left"]
+    tab_combo.setCurrentIndex(tab_combo.findData("opposite"))
+    assert tab.side_settings().left.mode == "opposite"
+    assert win.side_settings() == main_before
+
+    combo.setCurrentIndex(combo.findData("shield"))
+    assert tab.side_settings().left.mode == "opposite"
+
+
+def test_a_side_edit_is_a_draft_edit(win):
+    from longhaul.optimize_spec import load_problem
+    from longhaul.sides import SideRoutes
+
+    tab = win.optimize_tab
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    assert tab.problem().sides == SideRoutes()
+
+    tab.side_check.setChecked(True)
+    assert tab.problem().sides.active is True
+
+    dialog = tab.open_side_dialog()
+    dialog.period_spin.setValue(9.0)
+    assert tab.problem().sides.period_ns == 9.0
+
+
+def test_study_file_round_trip_through_the_tab(win, tmp_path):
+    from longhaul.optimize_spec import dump_problem, load_problem
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    dialog = tab.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    dialog.phase_spin["left"].setValue(45.0)
+    tab.side_check.setChecked(True)
+    saved = tab.problem().sides
+    path = tmp_path / "optimize.toml"
+    path.write_text(dump_problem(tab.problem()))
+
+    combo.setCurrentIndex(combo.findData("shield"))
+    tab.side_check.setChecked(False)
+    tab.set_problem(load_problem(path))
+    assert tab.problem().sides == saved
+
+
 def test_use_solve_route_replaces_the_base_snapshot(win):
     from longhaul.optimize_spec import load_problem
 

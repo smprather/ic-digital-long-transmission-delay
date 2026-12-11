@@ -91,6 +91,94 @@ def test_json_carries_every_registry_name(capsys):
     assert set(outputs.names()) <= set(doc)
 
 
+def test_set_sides_names_the_solve_file():
+    from longhaul.cli import _parse_sets
+    from longhaul.errors import RouteError
+
+    with pytest.raises(RouteError, match="sides cannot be set with --set; neighbor "
+                                         "settings come from a solve, sweep or "
+                                         "optimize file"):
+        _parse_sets(["sides=x"])
+
+
+SOLVE_FILE = '''
+[solve]
+length_um = 1234.0
+layer = "Metal3"
+max_tran_ns = 0.4
+sigma = 2.5
+
+[sides]
+active = true
+period_ns = 5.0
+left = { mode = "same", phase_deg = 0.0, stagger = 0.0 }
+right = { mode = "shield", phase_deg = 0.0, stagger = 0.0 }
+'''
+
+
+@pytest.fixture
+def fake_solve_cli(pdk, tmp_path, monkeypatch):
+    from helpers import fake_tech
+
+    tech = fake_tech(pdk, tmp_path / "cache")
+    monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: tech)
+    calls = []
+
+    def fake(tech_, route_, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             sigma=None):
+        calls.append((route_, max_tran_ns, sigma))
+        return canned_result(route_, max_tran_ns, sweep_id=sweep_id)
+
+    monkeypatch.setattr("longhaul.cli.solve", fake)
+    solve_file = tmp_path / "solve.toml"
+    solve_file.write_text(SOLVE_FILE)
+    return SimpleNamespace(tech=tech, calls=calls, solve_file=solve_file)
+
+
+def test_cli_solve_reads_a_solve_file(fake_solve_cli):
+    assert main(["solve", "--config", str(CONFIG), "--solve",
+                 str(fake_solve_cli.solve_file)]) == 0
+    assert len(fake_solve_cli.calls) == 1
+    route_, max_tran_ns, sigma = fake_solve_cli.calls[0]
+    assert route_.layer == "Metal3"
+    assert route_.sides.active is True
+    assert max_tran_ns == 0.4
+    assert sigma == 2.5
+
+
+def test_cli_set_overrides_the_solve_file(fake_solve_cli):
+    assert main(["solve", "--config", str(CONFIG), "--solve",
+                 str(fake_solve_cli.solve_file),
+                 "--set", "length_um=4321", "--max-tran-ns", "0.9"]) == 0
+    route_, max_tran_ns, _sigma = fake_solve_cli.calls[0]
+    assert route_.length_um == 4321.0
+    assert max_tran_ns == 0.9
+
+
+def test_cli_refuses_a_bad_solve_file_before_loading_the_tech(monkeypatch, tmp_path,
+                                                              capsys):
+    monkeypatch.setattr("longhaul.cli.load_tech",
+                        lambda *a, **k: pytest.fail("loaded the tech"))
+    bad = tmp_path / "solve.toml"
+    bad.write_text('[solve]\ndrive = "x"\n')
+    assert main(["solve", "--config", str(CONFIG), "--solve", str(bad)]) == 2
+    assert "solve.drive" in capsys.readouterr().err
+
+
+def test_summary_prints_the_geometry_for_met_and_cannot_meet(result, pdk, capsys):
+    from longhaul.model import track_geometry
+
+    geometry = track_geometry(pdk.stack, result.route)
+    block = ("geometry:\n  Requested min gap: 0.210 um\n  Actual gap: 0.280 um\n"
+             "  Track pitch: 0.480 um\n")
+    _print_summary(replace(result, geometry=geometry))
+    assert block in capsys.readouterr().out
+    unmet = replace(result, geometry=geometry, status="cannot_meet", probe=None,
+                    n_stages=None)
+    _print_summary(unmet)
+    assert block in capsys.readouterr().out
+
+
 def test_summary_shows_the_polarity_fix_only_when_one_was_applied(result, capsys):
     # A buffer route, and an inverter whose smallest N was already even, carry no fix.
     _print_summary(result)
@@ -255,6 +343,15 @@ def test_cli_sweep_end_to_end(tmp_path):
         assert delays == sorted(delays)
     assert {p.stem for p in out.glob("*.png")} == set(outputs.plottable_names())
     assert (out / "index.html").exists()
+
+
+def test_cli_sweep_runs_an_active_file(fake_cli):
+    fake_cli.sweep.write_text(SWEEP + "\n[sides]\nactive = true\nperiod_ns = 5.0\n")
+
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--out", str(fake_cli.out)]) == 0
+    assert fake_cli.calls
+    assert all(route.sides.active for route in fake_cli.calls)
 
 
 def test_out_dot_names_the_sweep_after_the_directory(fake_cli, monkeypatch):

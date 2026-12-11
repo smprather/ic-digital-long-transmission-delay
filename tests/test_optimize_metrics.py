@@ -1,4 +1,5 @@
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from helpers import synthetic_route
@@ -23,9 +24,9 @@ from longhaul.optimize_spec import Problem
 
 
 def problem(**kw):
-    base = {"name": "t", "locked": {}, "free": {},
-            "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
-            "max_tran_ns": 0.5}
+    base: dict[str, Any] = {"name": "t", "locked": {}, "free": {},
+                            "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
+                            "max_tran_ns": 0.5}
     base.update(kw)
     return Problem(**base)
 

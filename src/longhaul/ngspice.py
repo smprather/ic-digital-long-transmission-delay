@@ -190,11 +190,13 @@ class RunOutput:
     runs: int = 1
 
 
-def parse_measurements(stdout: str, names: Sequence[str]) -> dict[str, float]:
+def parse_measurements(stdout: str, names: Sequence[str],
+                       optional: Sequence[str] = ()) -> dict[str, float]:
     """The named measurements in ngspice's output.
 
-    Raises MeasurementMissing if any is missing or not finite, and SimulationFailed if a
-    transition time (`tr_*`) is not positive.
+    Raises MeasurementMissing if any required name is missing or not finite, and
+    SimulationFailed if a transition time (`tr_*`) is not positive. Names in
+    `optional` may be absent and are then left out.
     """
     found: dict[str, float] = {}
     for m in _MEASURE.finditer(stdout):
@@ -204,7 +206,7 @@ def parse_measurements(stdout: str, names: Sequence[str]) -> dict[str, float]:
             continue
         if math.isfinite(value):
             found[m.group(1).lower()] = value
-    return check_measurements(found, names)
+    return check_measurements(found, names, optional)
 
 
 def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput:
@@ -232,7 +234,7 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
                                f"log {log}" + (f"; stderr: {excerpt}" if excerpt else ""),
                                [log])
     try:
-        values = parse_measurements(text, deck.names)
+        values = parse_measurements(text, deck.names, deck.optional)
     except SimulationFailed as e:
         raise type(e)(str(e), [log]) from None
     return RunOutput(values, text, out.seconds)

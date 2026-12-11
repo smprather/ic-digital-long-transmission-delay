@@ -29,6 +29,12 @@ def test_parse_is_case_insensitive_and_returns_only_requested():
     assert got == {"delay": 1e-10, "tr_1": 2e-10}
 
 
+def test_parse_measurements_skips_missing_optional():
+    assert parse_measurements("a = 1.0\n", ["a", "b"], optional=("b",)) == {"a": 1.0}
+    with pytest.raises(MeasurementMissing, match="b"):
+        parse_measurements("a = 1.0\n", ["a", "b"])
+
+
 def test_missing_meas_raises_even_on_clean_exit():
     text = OK + "Error: measure  tr_2  (TRIG) : out of interval\n"
     with pytest.raises(MeasurementMissing, match="tr_2"):

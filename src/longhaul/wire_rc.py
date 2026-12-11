@@ -98,13 +98,15 @@ class WireRCBackend(ABC):
             spacing_um: Wire spacing in microns
             ground_plane: Ground plane layer name, or None
             over_plane: Over plane layer name, or None
-            cap_multiplier: Capacitance multiplier from config
+            cap_multiplier: Capacitance multiplier to apply; longhaul always
+                passes 1.0 and scales the result itself
             rules: MagicRules for sheet/contact resistance (may be None)
             stack: LayerStack for via stack computation (may be None)
             cancel: Cancellation token checked before starting a tool
 
         Returns:
-            RCPerUm with resistance in ohm/um and capacitance in F/um.
+            RCPerUm with resistance in ohm/um and capacitance in F/um; the
+            coupling is the total to both same-layer neighbors.
         """
 
     def via_cut_ohm(
@@ -245,8 +247,11 @@ class MagicWireRCBackend(WireRCBackend):
 class AnalyticalWireRCBackend(WireRCBackend):
     """Analytical wire RC backend for tests and tool-free runs.
 
-    Uses a parallel-plate ground term and a coplanar fringe term. It models no
-    ground or over plane; selecting one is an error, never a silent no-op.
+    Uses a parallel-plate ground term and a coplanar fringe term. The
+    reported coupling is the total to both same-layer neighbors: each side
+    is the coplanar pair term, so the total is twice it, as with the Magic
+    backend's three-wire extraction. It models no ground or over plane;
+    selecting one is an error, never a silent no-op.
     """
 
     def __init__(
@@ -268,7 +273,7 @@ class AnalyticalWireRCBackend(WireRCBackend):
     @property
     def identity(self) -> str:
         return (f"analytical:sheet={self._sheet_ohm_per_sq}:eps_ox={self._eps_ox}:"
-                f"eps_air={self._eps_air}:thickness={self._thickness_um}")
+                f"eps_air={self._eps_air}:thickness={self._thickness_um}:neighbors=2")
 
     def supports_over_under_planes(self) -> bool:
         return False
@@ -298,9 +303,12 @@ class AnalyticalWireRCBackend(WireRCBackend):
         r_per_um = self._sheet_ohm_per_sq / width_um
         # Parallel plate: eps0 * eps_ox * w / t (F/m), converted to F/um.
         c_ground = (EPS0_F_PER_M * self._eps_ox * width_um / self._thickness_um) * 1e-6
-        # Coplanar fringe field between two wires, per unit length (F/m).
-        c_couple = (EPS0_F_PER_M * self._eps_air * math.pi
-                    / math.log1p(2 * spacing_um / self._thickness_um)) * 1e-6
+        # Coplanar fringe field between two wires, per unit length (F/m), for
+        # one neighbor pair; the reported coupling totals both same-layer
+        # neighbors, one pair on each side.
+        pair = (EPS0_F_PER_M * self._eps_air * math.pi
+                / math.log1p(2 * spacing_um / self._thickness_um)) * 1e-6
+        c_couple = 2 * pair
         ground = c_ground * cap_multiplier
         couple = c_couple * cap_multiplier
         return RCPerUm(

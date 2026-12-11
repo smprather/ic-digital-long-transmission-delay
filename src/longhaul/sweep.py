@@ -24,6 +24,7 @@ from longhaul.errors import (
 from longhaul.execution import ProbeExecutor, study_executor
 from longhaul.liberty import Thresholds
 from longhaul.model import (
+    ROUTE_SCALAR_FIELDS,
     RouteInputs,
     default_route,
     promote_via_cuts,
@@ -387,7 +388,8 @@ def _check_rules(spec: SweepSpec, stack: LayerStack,
 
 def fixed_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> dict:
     """Every fixed value a sweep file may leave out, as plan_sweep fills it."""
-    return {**asdict(default_route(cfg, catalog, stack)),
+    route = default_route(cfg, catalog, stack)
+    return {**{name: getattr(route, name) for name in ROUTE_SCALAR_FIELDS},
             "max_tran_ns": cfg.default_max_tran_ns}
 
 
@@ -494,7 +496,7 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             _check_fixed_number(cfg, param, fixed[param])
     fixed_tran = fixed.pop("max_tran_ns")
     fixed.pop("sigma")  # not a route field; points carry it (see Point.sigma)
-    base = RouteInputs(**fixed)
+    base = replace(RouteInputs(**fixed), sides=spec.sides)
 
     tran_group = next((v for p, v in group_vals if p == "max_tran_ns"), None)
     sigma_group = next((v for p, v in group_vals if p == "sigma"), None)
