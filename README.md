@@ -4,6 +4,8 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![python 3.14+](https://img.shields.io/badge/python-3.14%2B-blue.svg)](pyproject.toml)
 
+<img src="docs/images/longhaul-logo.svg" alt="Longhaul logo with a speeding eighteen-wheeler and a logic inverter" width="560">
+
 **How many repeaters does a long on-chip route need — and how fast is it?**
 
 longhaul builds an ngspice deck of an ASIC route on the IHP SG13CMOS5L

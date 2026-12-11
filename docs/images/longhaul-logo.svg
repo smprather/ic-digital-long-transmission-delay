@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 224" role="img" aria-labelledby="longhaul-title longhaul-description">
+    <title id="longhaul-title">Longhaul</title>
+    <desc id="longhaul-description">A speeding eighteen-wheeler leaning forward to the right, with a logic inverter on its blue trailer.</desc>
+
+    <defs>
+        <g id="wheel">
+            <ellipse rx="23" ry="24" fill="#172342"/>
+            <circle r="10" fill="#eef3ff"/>
+            <circle r="3.5" fill="#172342"/>
+        </g>
+    </defs>
+
+    <g id="artwork" transform="translate(27 0) skewX(-18)">
+        <g id="speed-lines" fill="#244de8">
+            <path d="M54 52H109V62H43Z"/>
+            <path d="M29 78H109V91H14Z"/>
+            <path d="M59 108H109V118H48Z"/>
+        </g>
+
+        <g id="trailer">
+            <path fill="#172342" d="M131 129H272L261 174H253C249 161 238 152 224 152S199 161 195 174H193C189 161 178 152 164 152S139 161 135 174H120Z"/>
+            <path fill="#172342" d="M414 133H448L443 153H402Z"/>
+            <path fill="#244de8" d="M133 25H479Q488.6 25 488 34L482 131Q481.4 140 472 140H133Q119 140 119 126V39Q119 25 133 25Z"/>
+            <path fill="#a8bdff" d="M128 121H182L179 126H126ZM388 121H439L437 126H386Z"/>
+
+            <g id="inverter" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M216 82H255M255 54V110L322 82Z M340 82H379"/>
+                <circle cx="331" cy="82" r="9"/>
+            </g>
+        </g>
+
+        <g id="tractor">
+            <path fill="#172342" d="M370 150H487L493 53C494 40 502 31 515 31H552C573 31 586 40 597 56L619 94L681 104C690 106 695 112 696 121L699 158C700 168 695 174 685 174H671C667 161 656 152 642 152S617 161 613 174H488C484 161 473 152 459 152S434 161 430 174H428C424 161 413 152 399 152S374 161 370 174H362Z"/>
+            <path fill="#3e5278" d="M509 61H524L521 99H506Z"/>
+            <path fill="#eef3ff" d="M551 59H574C581 59 586 63 590 70L606 97L552 106C548 107 545 104 545 100L547 64C547 61 548 59 551 59Z"/>
+            <path fill="#244de8" d="M504 120H573L561 131H503Z"/>
+            <path fill="#a8bdff" d="M511 151H581L574 158H550L544 165H505Z"/>
+            <path fill="none" stroke="#3e5278" stroke-width="4" stroke-linecap="round" d="M611 150C618 141 629 136 642 136C655 136 665 141 672 149"/>
+            <path fill="#eef3ff" d="M671 120L687 123L688 132H677Z"/>
+            <path fill="#a8bdff" d="M678 157H699V158C699 160 699 163 698 165H675Z"/>
+        </g>
+
+        <g id="wheels">
+            <use href="#wheel" x="164" y="181"/>
+            <use href="#wheel" x="224" y="181"/>
+            <use href="#wheel" x="399" y="181"/>
+            <use href="#wheel" x="459" y="181"/>
+            <use href="#wheel" x="642" y="181"/>
+        </g>
+    </g>
+</svg>
