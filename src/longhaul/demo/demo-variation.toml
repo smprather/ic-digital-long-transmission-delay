@@ -185,11 +185,15 @@ default_max_tran_ns = 0.5
 # marks every one.
 max_tran_step_ns = 0.05
 
-# Upper limit on the stage count search (an upward scan, so a limit the
-# cell cannot meet costs this many probes). Past it, the cell is reported as
-# unable to meet the max transition, with the best value reached.
+# Upper limit on the stage count search. A limit the cell cannot meet costs
+# every probe from the Liberty estimate up to here. Past it, the cell is
+# reported as unable to meet the max transition, with the best value reached.
 # (Placeholder.)
 max_stages = 64
+
+# Where the stage count search starts: "liberty" (the default) estimates N from
+# the cell's transition tables; "one" scans from N=1 as before.
+# scan_start = "liberty"
 
 # ngspice transient step; written as both tstep and tmax in `.tran`.
 # "auto" sizes it from the fastest stage's estimated transition:

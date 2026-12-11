@@ -15,6 +15,16 @@ from longhaul.liberty import LoadedLibrary, library_units
 
 
 @dataclass(frozen=True)
+class TransitionTable:
+    """One output transition table in SI: transition at each input slew and load."""
+
+    edge: str  # "rise" or "fall"
+    slews_s: tuple[float, ...]  # input_net_transition axis, seconds
+    loads_f: tuple[float, ...]  # total_output_net_capacitance axis, farads
+    values_s: tuple[tuple[float, ...], ...]  # values_s[i][j] at slews_s[i], loads_f[j]
+
+
+@dataclass(frozen=True)
 class Cell:
     name: str
     vth: str
@@ -38,6 +48,7 @@ class Cell:
     variation: CellVariation | None = None
     # Auxiliary .subckt ports tied to a primary rail: (pin, "power"|"ground").
     aux_rails: tuple[tuple[str, str], ...] = ()
+    transition_tables: tuple[TransitionTable, ...] = ()
 
 
 @dataclass
@@ -155,6 +166,38 @@ def _drive_ohms(cell_name: str, out_pin, input_pin: str, kinds: Sequence[str],
                       for j in range(len(loads))]
             slopes.append(statistics.linear_regression(loads, delays).slope)
     return max(slopes) * time_s / cap_f
+
+
+def _transition_tables(out_pin, input_pin: str,
+                       time_s: float, cap_f: float) -> tuple[TransitionTable, ...]:
+    """The arc's rise/fall transition tables in SI.
+
+    Only tables over exactly (input slew, output load) are kept; any other
+    shape is skipped silently, because this only feeds an estimate and must
+    never refuse a catalog.
+    """
+    tables = []
+    for arc in out_pin.timing_arcs(related_pin=input_pin):
+        for kind, edge in (("rise_transition", "rise"), ("fall_transition", "fall")):
+            table = arc.table(kind)
+            if table is None:
+                continue
+            roles = table.axis_roles()
+            if set(roles) != {"input_net_transition", "total_output_net_capacitance"}:
+                continue
+            by_slew = roles.index("input_net_transition") == 0
+            slews, loads = ((table.index_1, table.index_2) if by_slew
+                            else (table.index_2, table.index_1))
+            values = tuple(
+                tuple((table.value_at(i, j) if by_slew else table.value_at(j, i)) * time_s
+                      for j in range(len(loads)))
+                for i in range(len(slews)))
+            tables.append(TransitionTable(
+                edge=edge,
+                slews_s=tuple(s * time_s for s in slews),
+                loads_f=tuple(c * cap_f for c in loads),
+                values_s=values))
+    return tuple(tables)
 
 
 def _input_cap_f(cell_name: str, pin) -> float:
@@ -326,5 +369,6 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary]) -> Catalog:
                                        time_s, cap_f),
                 input_cap_f=_input_cap_f(name, inp),
                 variation=_cell_variation(name, out, inp.name, time_s, cap_f),
-                aux_rails=aux_rails)
+                aux_rails=aux_rails,
+                transition_tables=_transition_tables(out, inp.name, time_s, cap_f))
     return Catalog(cells, warnings)

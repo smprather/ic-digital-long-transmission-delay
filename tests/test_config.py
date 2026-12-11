@@ -474,6 +474,25 @@ def test_lsf_settings_do_not_enter_the_probe_identity(pdk, tmp_path):
 # --- the variation multiplier ------------------------------------------------
 
 
+def test_scan_start_defaults_to_liberty():
+    assert load_config(CONFIG).scan_start == "liberty"
+
+
+def test_scan_start_one_is_accepted(tmp_path):
+    path = tmp_path / "s.toml"
+    path.write_text(CONFIG.read_text().replace(
+        "[solve]\n", '[solve]\nscan_start = "one"\n', 1))
+    assert load_config(path).scan_start == "one"
+
+
+def test_scan_start_rejects_other_values(tmp_path):
+    path = tmp_path / "s.toml"
+    path.write_text(CONFIG.read_text().replace(
+        "[solve]\n", '[solve]\nscan_start = "middle"\n', 1))
+    with pytest.raises(ConfigError, match=r"solve\.scan_start.*liberty, one"):
+        load_config(path)
+
+
 def test_variation_sigma_defaults_to_three():
     assert load_config(CONFIG).variation_sigma == 3.0
 

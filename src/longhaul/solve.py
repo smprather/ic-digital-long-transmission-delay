@@ -1,4 +1,4 @@
-"""Stage-count solve: the smallest passing N, found by a batched upward scan."""
+"""Stage-count solve: the smallest passing N, from a Liberty-seeded batched scan."""
 
 import math
 import time
@@ -25,6 +25,7 @@ from longhaul.model import (
 from longhaul.execution import ProbeExecutor
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.probe import BudgetExhausted, ProbeLedger, ProbeResult, simulate
+from longhaul.stage_seed import StageSeed, stage_seed
 from longhaul.tech import Tech
 
 
@@ -57,6 +58,7 @@ class SolveResult:
     failed: tuple[dict, ...] = ()
     sigma_multiplier: float = 0.0  # how many sigmas the variation bounds report
     geometry: TrackGeometry | None = None  # the route's track-snapped neighbor geometry
+    start_n: int = 1  # where the upward scan started (the Liberty estimate, or 1)
 
     def to_json(self) -> dict:
         probe = None
@@ -90,6 +92,7 @@ class SolveResult:
             "sweep_id": self.sweep_id,
             "failed": list(self.failed),
             "sigma_multiplier": self.sigma_multiplier,
+            "start_n": self.start_n,
             "timestamp": datetime.now(UTC).isoformat(),
         }
         if self.probe is not None:
@@ -208,14 +211,15 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
 
 
 def _decide(done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
-            max_tran_s: float, max_stages: int):
+            max_tran_s: float, max_stages: int, floor: int = 1):
     """The scan's verdict from the outcomes so far, or None while it is still open.
 
-    A count is certified only once every smaller count has an outcome of its own: a
-    count whose probe failed blocks the answer, and a count nobody has resolved yet
-    leaves it open.
+    A count is certified only once every smaller count at or above `floor` has
+    an outcome of its own: a count whose probe failed blocks the answer, and a
+    count nobody has resolved yet leaves it open. Counts below the floor (the
+    seeded scan's admitted shortcut) are the down phase's business.
     """
-    for n in range(1, max_stages + 1):
+    for n in range(floor, max_stages + 1):
         if n in failures:
             return "failed", n
         probe = done.get(n)
@@ -413,6 +417,16 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     except Cancelled:
         pass  # the token is set, so the scan below stops before its first probe
 
+    if getattr(tech.cfg, "scan_start", "liberty") == "liberty":
+        seed = stage_seed(cell, wire, route, max_tran_ns, max_stages)
+        say(seed.note)
+        log.info(seed.note)
+    else:
+        seed = StageSeed(1, None, None, "")
+    # One count of slack for a wide batch: its first dispatch may still pass
+    # below the estimate, and a batch of one probes the estimate itself first.
+    floor = seed.n if batch == 1 else max(1, seed.n - 1)
+
     def note(n: int, failure: SimulationFailed, phase: str) -> None:
         failed.append({"n": n, "phase": phase, "error": str(failure),
                        "logs": [str(p) for p in failure.log_paths]})
@@ -429,7 +443,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                  "pass" if probe.worst_tran_s() <= max_tran_s else "over")
 
     def verdict_now():
-        return _decide(done, failures, max_tran_s, max_stages)
+        return _decide(done, failures, max_tran_s, max_stages, floor)
 
     def reuse_for_even(n: int) -> bool:
         if not cell.inverting or tech.cfg.polarity_policy not in ("auto", "even"):
@@ -438,7 +452,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         return kind == "met" and chosen_n % 2 == 1 and n > chosen_n and n % 2 == 0
 
     cancelled, spent, inflight = _dispatch(
-        tech, route, range(1, max_stages + 1), cancel, simulate_fn, scope, batch,
+        tech, route, range(floor, max_stages + 1), cancel, simulate_fn, scope, batch,
         done, failures, say=say, on_probe=on_probe,
         on_failure=lambda n, e: note(n, e, "scan"),
         stop=lambda: verdict_now() is not None, reuse=reuse_for_even,
@@ -457,6 +471,52 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         status = "budget"
     else:
         status = "cannot_meet"
+
+    if status == "met" and chosen is not None and chosen.n_stages == floor and floor > 1:
+        # The estimate may have overshot: search downward for the smallest
+        # passing count below the floor before certifying anything. Infeasible
+        # counts are non-passing here, exactly as in the up phase.
+        for future, token in inflight.values():
+            token.cancel()
+            future.cancel()
+        for future, _token in inflight.values():
+            if not future.cancelled():
+                future.exception()  # reap work before searching downward
+        inflight = {}
+        lo_fail, hi_pass, first_round = 0, floor, True
+        while hi_pass - lo_fail > 1:
+            if hi_pass - lo_fail <= batch:
+                candidates = list(range(lo_fail + 1, hi_pass))
+            elif first_round:
+                candidates = list(range(hi_pass - batch, hi_pass))
+            else:
+                candidates = sorted({lo_fail + round((hi_pass - lo_fail) * (i + 1)
+                                                     / (batch + 1))
+                                     for i in range(batch)})
+            first_round = False
+            down_cancelled, down_spent, _left = _dispatch(
+                tech, route, candidates, cancel, simulate_fn, scope, batch, done, failures,
+                say=say, on_probe=on_probe,
+                on_failure=lambda n, e: note(n, e, "scan"), max_tran_ns=max_tran_ns)
+            if down_cancelled:
+                status, chosen = "cancelled", None
+                break
+            if down_spent:
+                status, chosen = "budget", None
+                break
+            failed_here = [n for n in candidates if n in failures]
+            if failed_here:
+                n = min(failed_here)
+                status, error = "failed", str(failures[n])
+                error_logs = tuple(str(x) for x in failures[n].log_paths)
+                chosen = None
+                break
+            hi_pass = min(n for n in done if done[n].worst_tran_s() <= max_tran_s)
+            lo_fail = max([n for n in done
+                           if n < hi_pass and done[n].worst_tran_s() > max_tran_s],
+                          default=0)
+        else:
+            chosen = done[hi_pass]
 
     ordered = sorted(done)
     best_n = best = None
@@ -555,7 +615,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         facts=facts, polarity_fix=polarity_fix,
         polarity_delay_even_s=polarity_even, polarity_delay_restorer_s=polarity_restorer,
         warnings=tuple(warnings), sweep_id=sweep_id, failed=tuple(failed),
-        sigma_multiplier=sigma_multiplier, geometry=geometry)
+        sigma_multiplier=sigma_multiplier, geometry=geometry, start_n=seed.n)
     log.info("done: %s, N=%s, %.2f s, %d simulated, %d cached", status,
              result.n_stages, result.seconds, result.simulated, result.cached)
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())

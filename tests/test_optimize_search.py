@@ -712,6 +712,7 @@ def test_a_run_reports_the_probes_it_admitted(pdk, tmp_path, monkeypatch, jobs):
 def test_a_budget_exhausted_run_keeps_the_candidates_it_finished(pdk, tmp_path,
                                                                  monkeypatch):
     tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, scan_start="one")
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger(cap=2)

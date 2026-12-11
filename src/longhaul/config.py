@@ -159,6 +159,8 @@ class Config:
     simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
     rc_backend: str = "magic"  # rc.backend: "magic" or a "module:callable" site factory
     shield_tap_um: float = 50.0  # side_routes.shield_tap_um
+    # solve.scan_start: where the stage scan starts; not part of the probe key.
+    scan_start: str = "liberty"
 
 
 def _get(table: dict[str, Any], key: str, prefix: str) -> Any:
@@ -600,6 +602,17 @@ def _model_key_list(entry: dict, key: str, where: str) -> tuple[str, ...]:
         f"strings, got {value!r}")
 
 
+def _scan_start(root: dict) -> str:
+    """`solve.scan_start`: "liberty" estimates the start from the tables, "one" scans from N=1."""
+    value = _optional_scalar(root, "solve.scan_start", "str")
+    if value is None:
+        return "liberty"
+    if value not in ("liberty", "one"):
+        raise ConfigError(
+            f"config key solve.scan_start must be one of liberty, one, got {value!r}")
+    return value
+
+
 def _variation_sigma(root: dict) -> float:
     """The [variation] sigma multiplier: how many sigmas the bounds report.
 
@@ -765,6 +778,7 @@ def load_config(path: Path) -> Config:
         rc_backend=rc_backend,
         models=tuple(models),
         variation_sigma=_variation_sigma(root),
+        scan_start=_scan_start(root),
         execution_lsf=_lsf_settings(root, base),
         rail_pins=_rail_pins(root),
     )

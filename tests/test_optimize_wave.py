@@ -169,7 +169,7 @@ def test_cancel_before_the_wave_runs_nothing():
 @pytest.mark.slow
 def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
-    tech.cfg = replace(tech.cfg, max_stages=4)
+    tech.cfg = replace(tech.cfg, max_stages=4, scan_start="one")
 
     def measured(batch):
         state = {"now": 0, "max": 0}
@@ -249,6 +249,7 @@ def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jo
 @pytest.mark.slow
 def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, jobs):
     tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, scan_start="one")
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger()
@@ -263,6 +264,7 @@ def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, job
 @pytest.mark.slow
 def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, scan_start="one")
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     routes = four_routes(pdk)
@@ -283,6 +285,7 @@ def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypat
 @pytest.mark.slow
 def test_a_partial_wave_keeps_the_candidate_that_completed(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, scan_start="one")
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger(cap=1)

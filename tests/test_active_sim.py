@@ -83,7 +83,7 @@ def test_short_period_rejects_a_count_without_ending_solve(tech):
     # A 1 ns period admits the 0.2 ns-limit ramp (0.333 ns) in its 0.5 ns half,
     # but no count settles inside the half-period windows.
     limited = dataclasses.replace(
-        tech, cfg=dataclasses.replace(tech.cfg, max_stages=4))
+        tech, cfg=dataclasses.replace(tech.cfg, max_stages=4, scan_start="one"))
     route = _route(tech, _both("same", period_ns=1.0))
 
     probe = simulate(limited, route, 1, max_tran_ns=0.2)

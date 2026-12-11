@@ -23,7 +23,7 @@ from longhaul.solve import solve
 @pytest.fixture
 def tmp_tech(pdk, tmp_path):
     t = fake_tech(pdk, tmp_path)
-    t.cfg = dataclasses.replace(pdk.cfg, max_stages=8)
+    t.cfg = dataclasses.replace(pdk.cfg, max_stages=8, scan_start="one")
     t.workers = 4
     wire, netlists = t.wire, t.cell_netlists
     t.wire = lambda route, end_cell=None, cancel=None: wire(route, end_cell)
@@ -450,6 +450,183 @@ def test_an_infeasible_restorer_is_not_used(tmp_tech, inv_route):
         for w in r.warnings)
 
 
+CURVE_A = {n: 100 - 10 * n for n in range(1, 9)}  # answer 6 at a 0.045 ns limit
+CURVE_B = {1: 90}  # answer 2 at a 0.045 ns limit (default 20 ps elsewhere)
+
+
+def _seeded(monkeypatch, tech, k):
+    """The liberty seed stubbed to k, with the liberty scan selected."""
+    from longhaul.stage_seed import StageSeed
+
+    monkeypatch.setattr("longhaul.solve.stage_seed",
+                        lambda *a: StageSeed(k, None, None, f"starting at N={k}: test"))
+    return replace_tech(tech, scan_start="liberty")
+
+
+def _recording(base, seen, barrier=None):
+    def sim(tech, route, n, cancel=None, **extra):
+        seen.append(n)
+        if barrier is not None:  # no probe completes until the whole batch has started
+            barrier.wait()
+        return base(tech, route, n, cancel, **extra)
+
+    return sim
+
+
+def test_seed_below_the_answer_scans_up_from_it(tmp_tech, route, monkeypatch):
+    seen = []
+    sim = _recording(fake(CURVE_A), seen)
+    r = solve(_seeded(monkeypatch, tmp_tech, 4), route, 0.045, simulate_fn=sim, batch=4)
+
+    assert r.n_stages == 6 and r.start_n == 4
+    assert min(seen) == 3
+
+
+def test_seed_at_the_answer_certifies_in_the_first_batch(tmp_tech, route, monkeypatch):
+    seen = []
+    sim = _recording(fake(CURVE_A), seen, barrier=threading.Barrier(4, timeout=10))
+    r = solve(_seeded(monkeypatch, tmp_tech, 6), route, 0.045, simulate_fn=sim, batch=4)
+
+    assert r.n_stages == 6
+    assert sorted(seen) == [5, 6, 7, 8]
+
+
+def test_seed_above_the_answer_searches_down(tmp_tech, route, monkeypatch):
+    seen = []
+    sim = _recording(fake(CURVE_B), seen)
+    r = solve(_seeded(monkeypatch, tmp_tech, 8), route, 0.045, simulate_fn=sim, batch=4)
+
+    assert r.n_stages == 2
+    assert 1 in seen
+
+
+def test_batch_one_seed_at_the_answer(tmp_tech, route, monkeypatch):
+    seen = []
+    sim = _recording(fake(CURVE_A), seen)
+    r = solve(_seeded(monkeypatch, tmp_tech, 6), route, 0.045, simulate_fn=sim, batch=1)
+
+    assert seen == [6, 5] and r.n_stages == 6
+
+
+def test_batch_one_overshoot_bisects(tmp_tech, route, monkeypatch):
+    seen = []
+    sim = _recording(fake(CURVE_B), seen)
+    r = solve(_seeded(monkeypatch, tmp_tech, 6), route, 0.045, simulate_fn=sim, batch=1)
+
+    assert seen == [6, 5, 2, 1] and r.n_stages == 2
+
+
+def test_failure_in_the_downward_search_fails(tmp_tech, route, monkeypatch):
+    base = fake(CURVE_B, fail={5: "boom"})
+
+    def sim(tech, route, n, cancel=None, **extra):
+        if n == 5:
+            raise SimulationFailed("boom")
+        return base(tech, route, n, cancel, **extra)
+
+    r = solve(_seeded(monkeypatch, tmp_tech, 6), route, 0.045, simulate_fn=sim, batch=1)
+    assert (r.status, r.error) == ("failed", "boom")
+
+
+def test_cannot_meet_from_a_seed_probes_from_the_floor(tmp_tech, route, monkeypatch):
+    seen = []
+    sim = _recording(fake({}, default=50), seen)
+    r = solve(_seeded(monkeypatch, tmp_tech, 4), route, 0.045, simulate_fn=sim, batch=4)
+
+    assert r.status == "cannot_meet"
+    assert min(seen) == 3
+
+
+def test_estimate_above_max_stages_clamps_and_finds_the_answer(tmp_tech, route,
+                                                               monkeypatch):
+    seen = []
+    sim = _recording(fake(CURVE_B), seen)
+    r = solve(_seeded(monkeypatch, tmp_tech, 8), route, 0.045, simulate_fn=sim, batch=2)
+
+    assert r.n_stages == 2
+    assert r.start_n == 8
+
+
+def test_downward_search_cancels_kept_even_probes(tmp_tech, inv_route, monkeypatch):
+    from longhaul.stage_seed import StageSeed
+
+    monkeypatch.setattr("longhaul.solve.stage_seed",
+                        lambda *a: StageSeed(6, None, None, "starting at N=6: test"))
+    tech = replace_tech(tmp_tech, scan_start="liberty")
+    base = fake_polarity(CURVE_B, restorer={})
+    tokens: dict = {}
+    finished: list = []
+
+    def sim(tech_, route_, n, cancel=None, **extra):
+        tokens.setdefault(n, []).append(cancel)
+        probe = base(tech_, route_, n, cancel, **extra)
+        finished.append(n)
+        return probe
+
+    r = solve(tech, inv_route, 0.045, simulate_fn=sim, batch=4)
+
+    assert r.status == "met" and r.n_stages == 2 and r.polarity_fix is None
+    for n in (6, 8):
+        assert all(t.cancelled or n in finished for t in tokens.get(n, []))
+
+
+def test_cancel_during_downward_search(tmp_tech, route, monkeypatch):
+    token = CancelToken()
+    base = fake(CURVE_B)
+
+    def sim(tech_, route_, n, cancel=None, **extra):
+        if n == 5:
+            token.cancel()
+        return base(tech_, route_, n, cancel, **extra)
+
+    r = solve(_seeded(monkeypatch, tmp_tech, 6), route, 0.045, cancel=token,
+              simulate_fn=sim, batch=1)
+    assert r.status == "cancelled"
+
+
+def test_budget_during_downward_search(tmp_tech, route, monkeypatch):
+    from longhaul.probe import BudgetExhausted
+
+    base = fake(CURVE_B)
+
+    def sim(tech_, route_, n, cancel=None, **extra):
+        if n == 5:
+            raise BudgetExhausted("spent")
+        return base(tech_, route_, n, cancel, **extra)
+
+    r = solve(_seeded(monkeypatch, tmp_tech, 6), route, 0.045, simulate_fn=sim, batch=1)
+    assert r.status == "budget"
+
+
+def test_infeasible_counts_are_fails_for_the_seeded_scan(tmp_tech, route, monkeypatch):
+    sim = fake_with_infeasible({4: 18}, infeasible_at={1, 2, 3})
+    r = solve(_seeded(monkeypatch, tmp_tech, 6), route, 0.045, simulate_fn=sim, batch=1)
+    assert r.n_stages == 4
+    r = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.045, simulate_fn=sim, batch=4)
+    assert r.n_stages == 4
+
+
+def test_progress_reports_the_estimate(tmp_tech, route):
+    lines: list[str] = []
+    tech = replace_tech(tmp_tech, scan_start="liberty")
+    solve(tech, route, 0.045, simulate_fn=fake(CURVE_B), progress=lines.append)
+
+    prep = [i for i, line in enumerate(lines) if line.startswith("preparing:")]
+    assert lines[max(prep) + 1].startswith("starting at N=")
+
+
+def test_scan_start_one_keeps_todays_scan(tmp_tech, route):
+    seen = []
+    lines: list[str] = []
+    sim = _recording(fake(CURVE_A), seen)
+    tech = replace_tech(tmp_tech, scan_start="one")
+    r = solve(tech, route, 0.045, simulate_fn=sim, batch=4, progress=lines.append)
+
+    assert r.n_stages == 6 and r.start_n == 1
+    assert seen[0] == 1
+    assert not any(line.startswith("starting at") for line in lines)
+
+
 def test_a_buffer_route_needs_no_fix(tmp_tech, route):
     r = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 50, 2: 30, 3: 18}))
     assert (r.status, r.n_stages, r.polarity_fix, r.warnings) == ("met", 3, None, ())
@@ -765,6 +942,7 @@ def _boom_runner(make_deck, workdir, cancel, retries=3):
 
 def test_a_failing_probe_is_charged_to_the_solve(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
+    tech.cfg = dataclasses.replace(tech.cfg, scan_start="one")
     from helpers import patch_runner
     patch_runner(monkeypatch, tech, _boom_runner)
     ledger = probe_module.ProbeLedger()
