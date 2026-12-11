@@ -243,9 +243,7 @@ simulator = "ngspice"
 # Transistor netlists: the catalog's cells and their `.subckt` port order; decks
 # include the extracted netlists, never these. Every selectable cell needs a
 # .subckt here.
-netlists = [
-  "ihp-sg13cmos5l/spice/sg13cmos5l_stdcell.spice",
-]
+netlists = ["ihp-sg13cmos5l/spice/sg13cmos5l_stdcell.spice"]
 
 # Compiled Verilog-A compact models, loaded before the deck is read.
 osdi = [
@@ -288,7 +286,7 @@ section = "mos_{corner}"
 enabled = true
 queue = "normal"
 work_dir = "/tmp/longhaul-lsf-work"
-max_jobs = 4
+max_jobs = 20
 memory_mb = 1024
 timeout_s = 600
 poll_interval_s = 0.5
