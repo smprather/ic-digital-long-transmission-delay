@@ -485,6 +485,26 @@ def test_scan_start_one_is_accepted(tmp_path):
     assert load_config(path).scan_start == "one"
 
 
+def test_probe_window_defaults_to_2():
+    assert load_config(CONFIG).probe_window == 2
+
+
+def test_probe_window_reads_an_integer(tmp_path):
+    path = tmp_path / "s.toml"
+    path.write_text(CONFIG.read_text().replace(
+        "[solve]\n", '[solve]\nprobe_window = 4\n', 1))
+    assert load_config(path).probe_window == 4
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "2.5", '"2"'])
+def test_probe_window_rejects_zero_and_non_integers(tmp_path, value):
+    path = tmp_path / "s.toml"
+    path.write_text(CONFIG.read_text().replace(
+        "[solve]\n", f'[solve]\nprobe_window = {value}\n', 1))
+    with pytest.raises(ConfigError, match=r"solve\.probe_window"):
+        load_config(path)
+
+
 def test_scan_start_rejects_other_values(tmp_path):
     path = tmp_path / "s.toml"
     path.write_text(CONFIG.read_text().replace(

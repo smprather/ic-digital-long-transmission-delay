@@ -211,15 +211,14 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
 
 
 def _decide(done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
-            max_tran_s: float, max_stages: int, floor: int = 1):
+            max_tran_s: float, max_stages: int):
     """The scan's verdict from the outcomes so far, or None while it is still open.
 
-    A count is certified only once every smaller count at or above `floor` has
-    an outcome of its own: a count whose probe failed blocks the answer, and a
-    count nobody has resolved yet leaves it open. Counts below the floor (the
-    seeded scan's admitted shortcut) are the down phase's business.
+    A count is certified only once every smaller count has an outcome of its
+    own: a count whose probe failed blocks the answer, and a count nobody has
+    resolved yet leaves it open.
     """
-    for n in range(floor, max_stages + 1):
+    for n in range(1, max_stages + 1):
         if n in failures:
             return "failed", n
         probe = done.get(n)
@@ -228,6 +227,116 @@ def _decide(done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
         if probe.worst_tran_s() <= max_tran_s:
             return "met", n
     return None
+
+
+def _aimed_bounds(done: dict[int, ProbeResult], max_tran_s: float):
+    """(hi, lo) for the aimed search: the smallest passing count, and the
+    largest non-passing count below it (0 when there is none).
+
+    An infeasible probe never passes. While nothing passes, lo is the largest
+    non-passing count probed anywhere.
+    """
+    passing = [n for n, probe in done.items()
+               if probe.infeasible is None and probe.worst_tran_s() <= max_tran_s]
+    hi = min(passing) if passing else None
+    lo = max([n for n, probe in done.items()
+              if (probe.infeasible is not None or probe.worst_tran_s() > max_tran_s)
+              and (hi is None or n < hi)], default=0)
+    return hi, lo
+
+
+def _aimed_met(done: dict[int, ProbeResult], max_tran_s: float) -> bool:
+    hi, lo = _aimed_bounds(done, max_tran_s)
+    return hi is not None and (hi == 1 or hi - 1 == lo)
+
+
+def _aimed_candidate(done: dict[int, ProbeResult], lo: int, hi: int | None,
+                     max_tran_s: float, max_stages: int) -> int:
+    """The next count to probe, aimed from the measured transitions.
+
+    With two or more usable measurements, the secant in (1/N, transition)
+    through the two nearest the limit aims the next probe. One measurement
+    scales linearly. No usable measurement (or a flat secant) gallops while
+    nothing passes and bisects once something does.
+    """
+    usable = [(n, probe.worst_tran_s()) for n, probe in done.items()
+              if probe.infeasible is None and math.isfinite(probe.worst_tran_s())]
+    candidate = None
+    if len(usable) >= 2:
+        usable.sort(key=lambda item: (abs(item[1] - max_tran_s), item[0]))
+        (n1, s1), (n2, s2) = usable[0], usable[1]
+        if s1 != s2:
+            x1, x2 = 1.0 / n1, 1.0 / n2
+            x = x1 + (max_tran_s - s1) * (x2 - x1) / (s2 - s1)
+            if x > 0:
+                candidate = math.ceil(1.0 / x - 1e-9)
+    elif len(usable) == 1:
+        m, s = usable[0]
+        candidate = max(1, math.ceil(m * s / max_tran_s - 1e-9))
+    if candidate is None:
+        if hi is None:
+            candidate = min(2 * max(done, default=0), max_stages)
+        else:
+            candidate = (lo + hi + 1) // 2
+    top = hi if hi is not None else max_stages
+    return min(top, max(lo + 1, candidate))
+
+
+def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float,
+                  max_tran_ns: float, max_stages: int, width: int,
+                  cancel: CancelToken | None, simulate_fn, scope,
+                  done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
+                  note, on_probe, say):
+    """The aimed search: narrow rounds re-aimed from the measured transitions.
+
+    Each round probes the candidate and its neighbours within `width`, and
+    resolves at least one new count inside (lo, hi], so the search ends.
+    Returns (status, chosen, error, error_logs).
+    """
+    candidate = seed_n
+    while True:
+        resolved = done.keys() | failures.keys()
+        if width == 1:
+            counts = [candidate]
+        elif width == 2:
+            counts = [candidate - 1, candidate]
+        else:
+            counts = list(range(candidate - width + 2, candidate + 2))
+        counts = [n for n in counts if 1 <= n <= max_stages and n not in resolved]
+        if not counts:
+            hi, lo = _aimed_bounds(done, max_tran_s)
+            fallback = hi - 1 if hi is not None else lo + 1
+            if 1 <= fallback <= max_stages and fallback not in resolved:
+                counts = [fallback]
+        if not counts:  # unreachable while (lo, hi] holds an unresolved count
+            hi, _lo = _aimed_bounds(done, max_tran_s)
+            if hi is not None:
+                return "met", done[hi], None, ()
+            return "cannot_meet", None, None, ()
+        cancelled, spent, _kept = _dispatch(
+            tech, route, counts, cancel, simulate_fn, scope, len(counts), done,
+            failures, say=say, on_probe=on_probe,
+            on_failure=lambda n, e: note(n, e, "scan"),
+            stop=lambda: _aimed_met(done, max_tran_s), max_tran_ns=max_tran_ns)
+        if cancelled:
+            return "cancelled", None, None, ()
+        if spent:
+            return "budget", None, None, ()
+        hi, lo = _aimed_bounds(done, max_tran_s)
+        if hi is not None and (hi == 1 or hi - 1 == lo):
+            return "met", done[hi], None, ()
+        # A failure matters only inside (lo, hi): under monotonicity a count
+        # outside cannot change the answer. Failures are already recorded by
+        # `note`; the ones outside the range are simply ignored.
+        relevant = [n for n in counts if n in failures and n > lo
+                    and (hi is None or n < hi)]
+        if relevant:
+            n = min(relevant)
+            return ("failed", None, str(failures[n]),
+                    tuple(str(x) for x in failures[n].log_paths))
+        if hi is None and max_stages in done:
+            return "cannot_meet", None, None, ()
+        candidate = _aimed_candidate(done, lo, hi, max_tran_s, max_stages)
 
 
 def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s: float,
@@ -423,10 +532,6 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         log.info(seed.note)
     else:
         seed = StageSeed(1, None, None, "")
-    # One count of slack for a wide batch: its first dispatch may still pass
-    # below the estimate, and a batch of one probes the estimate itself first.
-    floor = seed.n if batch == 1 else max(1, seed.n - 1)
-
     def note(n: int, failure: SimulationFailed, phase: str) -> None:
         failed.append({"n": n, "phase": phase, "error": str(failure),
                        "logs": [str(p) for p in failure.log_paths]})
@@ -442,81 +547,42 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                  probe.worst_tran_s() * 1e9, max_tran_ns,
                  "pass" if probe.worst_tran_s() <= max_tran_s else "over")
 
-    def verdict_now():
-        return _decide(done, failures, max_tran_s, max_stages, floor)
-
-    def reuse_for_even(n: int) -> bool:
-        if not cell.inverting or tech.cfg.polarity_policy not in ("auto", "even"):
-            return False
-        kind, chosen_n = verdict_now()
-        return kind == "met" and chosen_n % 2 == 1 and n > chosen_n and n % 2 == 0
-
-    cancelled, spent, inflight = _dispatch(
-        tech, route, range(floor, max_stages + 1), cancel, simulate_fn, scope, batch,
-        done, failures, say=say, on_probe=on_probe,
-        on_failure=lambda n, e: note(n, e, "scan"),
-        stop=lambda: verdict_now() is not None, reuse=reuse_for_even,
-        max_tran_ns=max_tran_ns)
-    verdict = verdict_now()
-    if cancelled:
-        status = "cancelled"
-    elif verdict is not None:
-        kind, n = verdict
-        if kind == "failed":
-            status, error = "failed", str(failures[n])
-            error_logs = tuple(str(x) for x in failures[n].log_paths)
-        else:
-            status, chosen = "met", done[n]
-    elif spent:
-        status = "budget"
+    inflight = {}
+    if getattr(tech.cfg, "scan_start", "liberty") == "liberty":
+        status, chosen, error, error_logs = _aimed_search(
+            tech, route, seed.n, max_tran_s, max_tran_ns, max_stages,
+            min(batch, getattr(tech.cfg, "probe_window", 2)), cancel, simulate_fn,
+            scope, done, failures, note, on_probe, say)
     else:
-        status = "cannot_meet"
+        def verdict_now():
+            return _decide(done, failures, max_tran_s, max_stages)
 
-    if status == "met" and chosen is not None and chosen.n_stages == floor and floor > 1:
-        # The estimate may have overshot: search downward for the smallest
-        # passing count below the floor before certifying anything. Infeasible
-        # counts are non-passing here, exactly as in the up phase.
-        for future, token in inflight.values():
-            token.cancel()
-            future.cancel()
-        for future, _token in inflight.values():
-            if not future.cancelled():
-                future.exception()  # reap work before searching downward
-        inflight = {}
-        lo_fail, hi_pass, first_round = 0, floor, True
-        while hi_pass - lo_fail > 1:
-            if hi_pass - lo_fail <= batch:
-                candidates = list(range(lo_fail + 1, hi_pass))
-            elif first_round:
-                candidates = list(range(hi_pass - batch, hi_pass))
-            else:
-                candidates = sorted({lo_fail + round((hi_pass - lo_fail) * (i + 1)
-                                                     / (batch + 1))
-                                     for i in range(batch)})
-            first_round = False
-            down_cancelled, down_spent, _left = _dispatch(
-                tech, route, candidates, cancel, simulate_fn, scope, batch, done, failures,
-                say=say, on_probe=on_probe,
-                on_failure=lambda n, e: note(n, e, "scan"), max_tran_ns=max_tran_ns)
-            if down_cancelled:
-                status, chosen = "cancelled", None
-                break
-            if down_spent:
-                status, chosen = "budget", None
-                break
-            failed_here = [n for n in candidates if n in failures]
-            if failed_here:
-                n = min(failed_here)
+        def reuse_for_even(n: int) -> bool:
+            if not cell.inverting or tech.cfg.polarity_policy not in ("auto", "even"):
+                return False
+            kind, chosen_n = verdict_now()
+            return kind == "met" and chosen_n % 2 == 1 and n > chosen_n and n % 2 == 0
+
+        cancelled, spent, inflight = _dispatch(
+            tech, route, range(1, max_stages + 1), cancel, simulate_fn, scope, batch,
+            done, failures, say=say, on_probe=on_probe,
+            on_failure=lambda n, e: note(n, e, "scan"),
+            stop=lambda: verdict_now() is not None, reuse=reuse_for_even,
+            max_tran_ns=max_tran_ns)
+        verdict = verdict_now()
+        if cancelled:
+            status = "cancelled"
+        elif verdict is not None:
+            kind, n = verdict
+            if kind == "failed":
                 status, error = "failed", str(failures[n])
                 error_logs = tuple(str(x) for x in failures[n].log_paths)
-                chosen = None
-                break
-            hi_pass = min(n for n in done if done[n].worst_tran_s() <= max_tran_s)
-            lo_fail = max([n for n in done
-                           if n < hi_pass and done[n].worst_tran_s() > max_tran_s],
-                          default=0)
+            else:
+                status, chosen = "met", done[n]
+        elif spent:
+            status = "budget"
         else:
-            chosen = done[hi_pass]
+            status = "cannot_meet"
 
     ordered = sorted(done)
     best_n = best = None

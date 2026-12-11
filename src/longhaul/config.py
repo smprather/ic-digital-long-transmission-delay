@@ -161,6 +161,8 @@ class Config:
     shield_tap_um: float = 50.0  # side_routes.shield_tap_um
     # solve.scan_start: where the stage scan starts; not part of the probe key.
     scan_start: str = "liberty"
+    # solve.probe_window: counts probed per aimed round; also not in the probe key.
+    probe_window: int = 2
 
 
 def _get(table: dict[str, Any], key: str, prefix: str) -> Any:
@@ -613,6 +615,17 @@ def _scan_start(root: dict) -> str:
     return value
 
 
+def _probe_window(root: dict) -> int:
+    """`solve.probe_window`: counts probed per aimed round, at least 1."""
+    value = _optional_scalar(root, "solve.probe_window", "int")
+    if value is None:
+        return 2
+    if value < 1:
+        raise ConfigError(
+            f"config key solve.probe_window must be an integer of at least 1, got {value!r}")
+    return value
+
+
 def _variation_sigma(root: dict) -> float:
     """The [variation] sigma multiplier: how many sigmas the bounds report.
 
@@ -779,6 +792,7 @@ def load_config(path: Path) -> Config:
         models=tuple(models),
         variation_sigma=_variation_sigma(root),
         scan_start=_scan_start(root),
+        probe_window=_probe_window(root),
         execution_lsf=_lsf_settings(root, base),
         rail_pins=_rail_pins(root),
     )

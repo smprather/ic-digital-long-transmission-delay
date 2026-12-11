@@ -380,29 +380,33 @@ one PVT.
 
 ### The stage-count search
 
-The solver probes stage counts in batches and stops at the first `N` whose
+The solver probes stage counts in rounds and stops at the first `N` whose
 worst stage-end transition is within the limit. It stops at the first passing
 count, not the fastest one; a longer route needs more stages, and a shorter one
 needs fewer.
 
-By default the scan starts from an estimate instead of 1. The cell's Liberty
+By default the search starts at an estimate instead of 1: the cell's Liberty
 transition tables give the largest load at which a stage driven with a
-`max_tran` input still meets `max_tran`; spreading the route's capacitance over
-that load, less the next stage's input pin, gives the estimate `N0`. With
-active neighbors the coupling capacitance counts twice (Miller), whatever each
-neighbor's mode. A parallel scan's first batch starts at `N0 - 1`, so a pass
-at `N0` is certified at once; a batch of one (the optimizer) starts at `N0`.
-The scan then continues upward. If the lowest probed count already passes,
-the estimate overshot, and the search steps down below it, then bisects
-between the last failing count and the first passing one. An overshoot costs
-extra probes, not a different answer. Same-direction neighbors are where it
-happens: they cancel most of the coupling the estimate doubles.
+`max_tran` input still meets `max_tran`, and spreading the route's capacitance
+(with the coupling doubled when active neighbors are present) over that load
+gives the estimate `N0`, the first candidate. Each round probes a candidate
+and the count below it, and the search ends when a count passes and the count
+just below it fails. Until then each round aims the next candidate from the
+measured transitions: a line through the two measurements nearest the limit,
+in 1/`N` against transition, or with one measurement the count that would
+scale it down to the limit. A first round that misses, on either side, still
+puts the next one close. `solve.probe_window` caps how many counts a round
+probes, and the optimizer probes one count at a time.
 
-That rests on the worst transition never rising as `N` rises: more stages
-means less load per stage and faster inputs. Set `solve.scan_start = "one"`
-to scan from `N = 1` as before. Without a usable transition table or wire
-model the scan starts at 1 by itself. The solve record carries the estimate
-as `start_n` (1 when the scan started at 1).
+Narrow rounds matter because probes near and above the answer are the costly
+ones, and with active neighbors a probe's cost climbs steeply as `N` grows: a
+wide first batch spends its CPU on counts the verdict then discards.
+`probe_window = 4` finishes sooner on idle cores and spends more CPU to do it.
+
+That rests on the worst transition never rising as `N` rises. Set
+`solve.scan_start = "one"` for the old exhaustive scan from `N = 1`. Without a
+usable transition table or wire model the search starts at 1 by itself. The
+solve record carries the estimate as `start_n` (1 when the scan started at 1).
 
 `solve.max_stages` caps the search; when nothing passes, the result is
 `cannot_meet` with the best `N` found.

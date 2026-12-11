@@ -185,6 +185,10 @@ max_stages = 64
 # Where the stage count search starts: "liberty" (the default) estimates N from
 # the cell's transition tables; "one" scans from N=1 as before.
 # scan_start = "liberty"
+# Counts probed per round of the stage count search (at most half the
+# workers). 2 probes a candidate and the count below it; larger windows
+# finish sooner and use more CPU.
+# probe_window = 2
 
 # ngspice transient step; written as both tstep and tmax in `.tran`.
 # "auto" sizes it from the fastest stage's estimated transition:
