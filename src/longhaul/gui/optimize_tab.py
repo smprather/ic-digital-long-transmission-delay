@@ -1,17 +1,12 @@
 """The Optimize tab: knobs, objective, a batched simulation search, best design."""
 
+import html
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 
-import mplcursors
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.colors import LinearSegmentedColormap, Normalize
-from matplotlib.figure import Figure
-from matplotlib.lines import Line2D
-from matplotlib.patches import Rectangle
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
@@ -24,9 +19,11 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -41,8 +38,21 @@ from longhaul.errors import (
     RouteError,
     SimulationFailed,
 )
+from longhaul.execution import farm_max_jobs
 from longhaul.gui.jobs import OPTIMIZE, Job
-from longhaul.gui.theme import ACCENT_HOVER, BORDER, CONTROL, PLOT_STYLE
+from longhaul.gui.scatter import (
+    DOT_PX,
+    CategoryKey,
+    HeatKey,
+    ScatterView,
+    Scene,
+    category_colours,
+    dot_diameters,
+    front_indices,
+    heat_colours,
+    size_key,
+)
+from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
     GROUND_PLANE_HELP,
     LAYER_ABOVE_HELP,
@@ -77,6 +87,7 @@ from longhaul.optimize_spec import (
     dump_problem,
     format_spec,
     format_value,
+    knob_choices,
     load_problem,
     parse_free_spec,
     parse_number,
@@ -84,20 +95,12 @@ from longhaul.optimize_spec import (
     reference_limit,
     resolve_rules,
 )
-from longhaul.sweep_plot import PALETTE_LIGHT, apply_style
 
 LEFT_WIDTH = 470
-PLOT_HEIGHT = 300
-_METRIC_COLORS = LinearSegmentedColormap.from_list(
-    "longhaul_metric", ("#5263be", "#498dcb", "#55bfcf", ACCENT_HOVER))
 REFRESH_MS = 80  # the most often a burst of waves may rebuild the table and plot
+MAX_SHOWN_CHOICES = 6  # a list knob's choice box scrolls past this many rows
 FILTERS = ("Feasible", "Failed", "All")
-DOT_MIN_PT2 = 12.0  # the smallest scatter dot, so a tiny design stays visible
-DOT_MAX_PT2 = 160.0  # the largest, for the biggest design drawn
-RING_EXTRA_PT2 = 42.0  # a Pareto ring encloses its dot
-LEGEND_DOT_PT = 5.0  # the legend's dots, one size whatever the dots' areas are
-ZOOM_STEP = 1.25  # one wheel notch widens or narrows the view by this factor
-FIT_HEADROOM = 0.05  # fit leaves this much of the span above and right of the data
+RESIZE_ROWS = 200  # columns fit the widest text among this many rows, not every row
 
 MEASUREMENT_COLUMNS = ("Stages", "Base delay (ps)", "Late variation delay (ps)",
                        "Window (ps)", "Sigma early (ps)", "Sigma late (ps)",
@@ -117,18 +120,32 @@ def _delay_per_um(view: ScoredCandidate) -> float | None:
 class _Column:
     """One results column: its text, its sort key and, when numeric, its plot
     value. `heat` colours by a continuous scale; otherwise equal values share a
-    discrete colour. A column with no plot value is categorical."""
+    discrete colour. A column with no plot value is categorical. `lower_better`
+    marks a measurement a design wants small, so two of them have a front."""
 
     header: str
     text: Callable[[ScoredCandidate], str]
     sort: Callable[[ScoredCandidate], float] | None = None
     plot: Callable[[ScoredCandidate], float | None] | None = None
     heat: bool = False
+    lower_better: bool = False
 
     @property
     def menu(self) -> str:
         """The bare metric name for an axis menu, without its unit."""
         return self.header.split(" (", 1)[0]
+
+
+#: The size choice that draws every dot the same size. It heads the list and
+#: is the default, so size means nothing until the user asks it to.
+_SIZE_NOTHING = "Nothing"
+
+#: Dot size measures a physical magnitude of the design: the measurements,
+#: plus drive strength and route width when those knobs are free. Discrete
+#: knobs (Vth, family, layer), stage counts, variation spreads and the
+#: dimensionless objective do not belong here; they already have colour and axes.
+_SIZE_HEADERS = ("Area (um2)", "Energy (pJ)", "Late variation delay (ps)",
+                 "Base delay (ps)", "Window (ps)", "Drive", "Width (x min)")
 
 
 def _column_specs(problem: Problem | None) -> list[_Column]:
@@ -155,9 +172,10 @@ def _column_specs(problem: Problem | None) -> list[_Column]:
             specs.append(_Column("Limit (ns)", lambda v: f"{v.max_tran_ns:g}",
                                  lambda v: v.max_tran_ns, lambda v: v.max_tran_ns,
                                  heat=True))
-    specs.extend((
-        _Column("Stages", lambda v: "" if v.n_stages is None else str(v.n_stages),
-                lambda v: v.n_stages, lambda v: v.n_stages),
+    # Stages is a count with an order, so it colours by a scale like a measurement.
+    specs.append(_Column("Stages", lambda v: "" if v.n_stages is None else str(v.n_stages),
+                         lambda v: v.n_stages, lambda v: v.n_stages, heat=True))
+    specs.extend(replace(column, lower_better=True) for column in (
         _Column("Base delay (ps)",
                 lambda v: display_text("delay", v.delay_base_s, ".1f"),
                 lambda v: v.delay_base_s,
@@ -241,22 +259,28 @@ def _grid_default(knob: str, route: RouteInputs, cfg, main=None) -> str:
 
 
 class KnobEdit(QWidget):
-    """One knob: a Locked value, or a Search grid with an explicit list/range editor.
+    """One knob: a Locked value, or a Search grid.
 
     The mode is typed rather than implied by the cell's text, so a value that
     happens to contain a colon is still a value. A numeric grid has separate
     editors for a range (min/max/step) and a list, and switching modes clears the
     editor being left so a stale half cannot be read as the current grid.
+
+    A categorical knob (a name or a drive) searches the values ticked in a box of
+    its `choices`: all of them the first time it is searched, and after that
+    whatever was left ticked, through any number of Locked/Search toggles.
     """
 
     changed = pyqtSignal(str)
 
-    def __init__(self, knob: str, default_spec) -> None:
+    def __init__(self, knob: str, default_spec, choices: tuple = ()) -> None:
         super().__init__()
         self.knob = knob
         self.numeric = knob not in CATEGORICAL
         self._default_spec = default_spec
         self._sync = False
+        self._searched = False  # a categorical knob ticks everything only once
+        self._loaded: tuple | None = None  # a file's list, kept exactly while its ticks stand
 
         self.mode = QComboBox()
         self.mode.addItems(["Locked", "Search"])
@@ -270,7 +294,23 @@ class KnobEdit(QWidget):
         for edit in (self.lo, self.hi, self.step):
             edit.setFixedWidth(56)
         self.values = QLineEdit()
-        self.values.setPlaceholderText("a, b, c or all")
+        self.values.setPlaceholderText("a, b, c")
+        self.choices = QListWidget()
+        # Track the real pointer, as the Sweep tab's metric list does, so a
+        # checkbox shows its hover fill on hover and not only after a scroll.
+        self.choices.setMouseTracking(True)
+        self.choices.viewport().setMouseTracking(True)
+        self.choices.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        for value in choices:
+            item = QListWidgetItem(format_value(value))
+            item.setData(Qt.ItemDataRole.UserRole, value)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked)
+            self.choices.addItem(item)
+        if choices:
+            shown = min(len(choices), MAX_SHOWN_CHOICES)
+            self.choices.setFixedHeight(shown * self.choices.sizeHintForRow(0)
+                                        + 2 * self.choices.frameWidth())
 
         self.range_box = QWidget()
         range_row = QHBoxLayout(self.range_box)
@@ -290,6 +330,7 @@ class KnobEdit(QWidget):
         first_line.addWidget(self.values, 1)
         free_column.addLayout(first_line)
         free_column.addWidget(self.range_box)
+        free_column.addWidget(self.choices)
 
         name = QLabel(KNOB_LABELS.get(knob, knob))
         name.setMinimumWidth(108)
@@ -307,6 +348,7 @@ class KnobEdit(QWidget):
 
         self.mode.currentTextChanged.connect(self._on_mode)
         self.kind.currentTextChanged.connect(self._on_kind)
+        self.choices.itemChanged.connect(self._on_tick)
         self._show_mode()
 
     # -- state --------------------------------------------------------------------
@@ -350,14 +392,36 @@ class KnobEdit(QWidget):
         self._show_mode()
 
     def spec_text(self) -> str:
-        if self.numeric and self.kind.currentText() == "Range":
+        if not self.numeric:
+            return format_spec(self.chosen()) if self.ticked() else ""
+        if self.kind.currentText() == "Range":
             return f"{self.lo.text()}:{self.hi.text()}:{self.step.text()}"
         return self.values.text()
+
+    def ticked(self) -> list:
+        """A categorical knob's ticked values, in the choice box's order."""
+        return [self.choices.item(i).data(Qt.ItemDataRole.UserRole)
+                for i in range(self.choices.count())
+                if self.choices.item(i).checkState() == Qt.CheckState.Checked]
+
+    def chosen(self):
+        """The categorical grid the ticks spell: "all" when every choice is
+        ticked, otherwise the ticked values. A file's list comes back exactly,
+        order included, while its ticks stand."""
+        ticked = self.ticked()
+        if not ticked:
+            raise PlanError(f"free.{self.knob}: tick at least one value to search")
+        if self._loaded is not None and set(self._loaded) == set(ticked):
+            return self._loaded
+        return "all" if len(ticked) == self.choices.count() else tuple(ticked)
 
     # -- internals -----------------------------------------------------------------
 
     def _apply_spec(self, spec) -> None:
-        if self.numeric and isinstance(spec, KnobRange):
+        if not self.numeric:
+            self._tick(spec)
+            return
+        if isinstance(spec, KnobRange):
             self.kind.setCurrentText("Range")
             self.lo.setText(format_value(spec.min))
             self.hi.setText(format_value(spec.max))
@@ -367,20 +431,43 @@ class KnobEdit(QWidget):
                 self.kind.setCurrentText("List")
             self.values.setText(format_spec(spec))
 
+    def _tick(self, spec) -> None:
+        """Tick exactly the values of a categorical grid ("all" or a tuple)."""
+        wanted = None if spec == "all" else set(spec)
+        known = {self.choices.item(i).data(Qt.ItemDataRole.UserRole)
+                 for i in range(self.choices.count())}
+        if wanted is not None and not wanted <= known:
+            unknown = ", ".join(format_value(v) for v in spec if v not in known)
+            raise PlanError(f"free.{self.knob}: {unknown} is not one of "
+                            f"{', '.join(format_value(v) for v in known)}")
+        for i in range(self.choices.count()):
+            item = self.choices.item(i)
+            value = item.data(Qt.ItemDataRole.UserRole)
+            item.setCheckState(Qt.CheckState.Checked
+                               if wanted is None or value in wanted
+                               else Qt.CheckState.Unchecked)
+        self._loaded = None if spec == "all" else tuple(spec)
+        self._searched = True
+
     def _apply_text(self, text: str) -> None:
-        if self.numeric:
-            pieces = text.split(":")
-            if len(pieces) == 3:
-                self.kind.setCurrentText("Range")
-                self.lo.setText(pieces[0].strip())
-                self.hi.setText(pieces[1].strip())
-                self.step.setText(pieces[2].strip())
-                return
-            self.kind.setCurrentText("List")
+        if not self.numeric:
+            self._tick(parse_free_spec(self.knob, text))
+            return
+        pieces = text.split(":")
+        if len(pieces) == 3:
+            self.kind.setCurrentText("Range")
+            self.lo.setText(pieces[0].strip())
+            self.hi.setText(pieces[1].strip())
+            self.step.setText(pieces[2].strip())
+            return
+        self.kind.setCurrentText("List")
         self.values.setText(text.strip())
 
     def _on_mode(self, name: str) -> None:
-        if not self._sync and name == "Search":
+        # A numeric knob starts from its default grid on every Search; a
+        # categorical one ticks every choice the first time only, and keeps its
+        # ticks after that.
+        if not self._sync and name == "Search" and (self.numeric or not self._searched):
             self._sync = True
             try:
                 self._apply_text(self._default_spec(self.knob))
@@ -388,6 +475,10 @@ class KnobEdit(QWidget):
                 self._sync = False
         self._show_mode()
         self.changed.emit(self.knob)
+
+    def _on_tick(self, _item) -> None:
+        if not self._sync:
+            self.changed.emit(self.knob)
 
     def _on_kind(self, name: str) -> None:
         if self._sync:
@@ -410,8 +501,10 @@ class KnobEdit(QWidget):
         if not self.numeric:
             self.kind.setVisible(False)
             self.range_box.setVisible(False)
-            self.values.setVisible(True)
+            self.values.setVisible(False)
+            self.choices.setVisible(True)
             return
+        self.choices.setVisible(False)
         self.kind.setVisible(True)
         ranged = self.kind.currentText() == "Range"
         self.range_box.setVisible(ranged)
@@ -465,15 +558,7 @@ class OptimizeTab(QWidget):
         self.views: list[ScoredCandidate] = []  # the one scored view every widget reads
         self.result: OptimizeResult | None = None
         self._problem: Problem | None = None
-        self._cursors = None  # the scatter hover cursor, replaced on each redraw
-        self._leave_cid = None  # the canvas-leave handler, connected once
-        self._zoom = None  # the user's wheel zoom, ((x0, x1), (y0, y1)); None fits
-        self._fit_limits = None  # the zero-based view of every point, last drawn
-        self._plot_axes = None  # the x/y metric pair the saved view belongs to
-        self._pan = None  # (x, y, xlim, ylim) while the middle button is held
-        self._zoom_box = None  # the (x, y) pixel anchor of a right-button drag
-        self._box_patch = None  # the rubber band that drag draws
-        self._artists: dict[object, list[ScoredCandidate]] = {}  # artist -> its candidates
+        self._points: list[ScoredCandidate] = []  # what the scatter draws, in its order
         self._worker: OptimizeWorker | None = None
         self._refs: dict[str, float] = {}
         # The typed problem a file supplied: its seed cap and provenance have no
@@ -482,7 +567,6 @@ class OptimizeTab(QWidget):
         self._fixed: dict | None = None
         self._defaults: dict = {}
         self._base_source = "the Solve tab"
-        self.selection_mark = None  # the ring around the selected candidate
         self._filling = False
         self._user_sorted = False
         self._sort_section = 0
@@ -516,10 +600,12 @@ class OptimizeTab(QWidget):
         knob_box = QGroupBox("Knobs (Locked = one value; Search = free to optimize)")
         knob_layout = QVBoxLayout(knob_box)
         for name in KNOBS:
-            row = KnobEdit(name, self._default_spec)
+            choices = knob_choices(tech, name) if name in CATEGORICAL else ()
+            row = KnobEdit(name, self._default_spec, choices)
             self.knobs[name] = row
             knob_layout.addWidget(row)
-        tip = QLabel("Search accepts all, a comma list, or min:max:step.")
+        tip = QLabel("Search tries the ticked values of a list knob, or a comma list "
+                     "or min:max:step range of a number.")
         tip.setWordWrap(True)
         knob_layout.addWidget(tip)
 
@@ -596,7 +682,8 @@ class OptimizeTab(QWidget):
             "Names this problem when it is saved, and its run directory.")
         self.budget = self._entry(400)
         self.jobs = self._entry("")
-        self.jobs.setPlaceholderText(f"Auto ({max(1, getattr(tech, 'workers', 1) // 2)})")
+        auto = farm_max_jobs(tech) or max(1, getattr(tech, "workers", 1) // 2)
+        self.jobs.setPlaceholderText(f"Auto ({max(1, auto)})")
         self.tol = self._entry(0.1)
         self.restarts = self._entry(1)
         search_box = QGroupBox("Search")
@@ -679,35 +766,31 @@ class OptimizeTab(QWidget):
         self.x_combo = QComboBox()
         self.y_combo = QComboBox()
         self.color_combo = QComboBox()
-        for combo in (self.x_combo, self.y_combo, self.color_combo):
+        self.size_combo = QComboBox()
+        for combo in (self.x_combo, self.y_combo, self.color_combo, self.size_combo):
             combo.currentTextChanged.connect(self._on_plot_choice)
+        self.log_x = QCheckBox("log")
+        self.log_y = QCheckBox("log")
+        for box, axis in ((self.log_x, "X"), (self.log_y, "Y")):
+            box.setToolTip(f"Logarithmic {axis} axis; values at or below zero drop out")
+            box.toggled.connect(self._on_plot_choice)
         self.results = QTableWidget(0, len(MEASUREMENT_COLUMNS))
         self.results.setHorizontalHeaderLabels(MEASUREMENT_COLUMNS)
         self.results.setAlternatingRowColors(True)
         self.results.verticalHeader().setVisible(False)
         self.results.setSortingEnabled(True)
+        # Fit the columns once per fill: ResizeToContents re-measures every row on
+        # every inserted cell, which made a few hundred rows take seconds.
         self.results.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.ResizeToContents)
+            QHeaderView.ResizeMode.Interactive)
+        self.results.horizontalHeader().setResizeContentsPrecision(RESIZE_ROWS)
         self.results.horizontalHeader().sortIndicatorChanged.connect(
             self._on_sort_indicator)
         self.results.cellDoubleClicked.connect(self._apply_row)
         self.results.itemSelectionChanged.connect(self._on_selection_changed)
         self.results.currentItemChanged.connect(self._on_selection_changed)
-        self.figure = Figure(figsize=(8, 3.0), tight_layout=True)
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setMinimumHeight(PLOT_HEIGHT)
-        self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding,
-                                  QSizePolicy.Policy.Expanding)
-        self.canvas.setToolTip("Scroll to zoom; middle-drag to pan; right-drag for a "
-                               "zoom box; f or double-click to fit")
-        self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        for signal, handler in (
-                ("scroll_event", self._on_scroll),
-                ("button_press_event", self._on_plot_press),
-                ("motion_notify_event", self._on_plot_motion),
-                ("button_release_event", self._on_plot_release),
-                ("key_press_event", self._on_plot_key)):
-            self.canvas.mpl_connect(signal, handler)
+        self.plot = ScatterView(hover_html=self._hover_html)
+        self.plot.pointClicked.connect(self._on_point_clicked)
         result_actions = QHBoxLayout()
         result_actions.addWidget(QLabel("Show:"))
         result_actions.addWidget(self.filter_combo)
@@ -719,15 +802,31 @@ class OptimizeTab(QWidget):
         right_layout.addWidget(self.run_label)
         right_layout.addWidget(self.summary_label)
         right_layout.addLayout(result_actions)
-        right_layout.addWidget(self.results, 3)
         plot_actions = QHBoxLayout()
-        for label, combo in (("X:", self.x_combo), ("Y:", self.y_combo),
-                             ("Color by:", self.color_combo)):
+        plot_actions.setContentsMargins(0, 4, 0, 0)
+        for label, combo, log in (("X:", self.x_combo, self.log_x),
+                                  ("Y:", self.y_combo, self.log_y),
+                                  ("Color by:", self.color_combo, None),
+                                  ("Size by:", self.size_combo, None)):
             plot_actions.addWidget(QLabel(label))
             plot_actions.addWidget(combo)
+            if log is not None:
+                plot_actions.addWidget(log)
         plot_actions.addStretch(1)
-        right_layout.addLayout(plot_actions)
-        right_layout.addWidget(self.canvas, 2)
+        plot_panel = QWidget()
+        plot_layout = QVBoxLayout(plot_panel)
+        plot_layout.setContentsMargins(0, 0, 0, 0)
+        plot_layout.addLayout(plot_actions)
+        plot_layout.addWidget(self.plot, 1)
+        # The table and the plot share the height; drag the divider to trade them.
+        self.results_split = QSplitter(Qt.Orientation.Vertical)
+        self.results_split.addWidget(self.results)
+        self.results_split.addWidget(plot_panel)
+        self.results_split.setChildrenCollapsible(False)
+        self.results_split.setStretchFactor(0, 1)
+        self.results_split.setStretchFactor(1, 1)
+        self.results_split.setSizes([450, 550])  # proportions; the plot a little taller
+        right_layout.addWidget(self.results_split, 1)
 
         column = QHBoxLayout(self)
         column.setContentsMargins(8, 8, 8, 8)
@@ -955,7 +1054,9 @@ class OptimizeTab(QWidget):
             row = self.knobs[knob]
             if not row.free():
                 locked[knob] = parse_value(knob, row.locked.text(), number=locale_number)
-            elif row.numeric and row.kind.currentText() == "Range":
+            elif not row.numeric:
+                free[knob] = row.chosen()
+            elif row.kind.currentText() == "Range":
                 low = parse_number(row.lo.text(), f"free.{knob}.min",
                                    number=locale_number)
                 high = parse_number(row.hi.text(), f"free.{knob}.max",
@@ -1019,9 +1120,6 @@ class OptimizeTab(QWidget):
                 f"busy: {active.mode} is running" if active is not None else "closing")
             return
         self._refresh_timer.stop()
-        # A new run starts fitted: an old zoom belongs to the old data.
-        self._zoom = None
-        self._fit_limits = None
         self.rows = []
         self.views = []
         self.result = None
@@ -1031,6 +1129,7 @@ class OptimizeTab(QWidget):
         self._user_sorted = False
         self._fill_table([])
         self._draw([])
+        self.plot.fit()  # a new run starts fitted: an old zoom belongs to the old data
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
         self.summary_label.setText("running...")
@@ -1107,10 +1206,6 @@ class OptimizeTab(QWidget):
                 self._show_summary()
         self.run_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
-        # Flush the last redraw now: draw_idle can sit behind a busy event loop,
-        # leaving an empty-looking plot until the next mouse move repaints it.
-        if self.figure.axes:
-            self.canvas.draw()
 
     def _show_summary(self) -> None:
         result = self.result
@@ -1173,8 +1268,14 @@ class OptimizeTab(QWidget):
         selected = self.selected_candidate()
         identity = None if selected is None else selected.identity
         current_column = self.results.currentColumn()
-        headers = [spec.header for spec in specs]
+        headers = ["Rank"] + [spec.header for spec in specs]
+        # Rank mirrors the winner: eligible scored candidates by (score,
+        # identity), best first. Everyone else shows no rank.
+        ranked = sorted((v for v in views if v.eligible and v.score is not None),
+                        key=lambda v: (v.score, v.identity.key()))
+        ranks = {id(v): rank for rank, v in enumerate(ranked, start=1)}
         self._filling = True
+        self.results.setUpdatesEnabled(False)
         try:
             self.results.setSortingEnabled(False)
             if [self.results.horizontalHeaderItem(c).text()
@@ -1187,7 +1288,15 @@ class OptimizeTab(QWidget):
             for r, view in enumerate(shown):
                 reason = "" if view.feasible else (
                     "; ".join(view.rejections) or view.reason or view.status)
-                for c, column in enumerate(specs):
+                rank = ranks.get(id(view))
+                rank_item = _ResultItem("" if rank is None else str(rank), rank)
+                rank_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                rank_item.setToolTip(reason)
+                if view.pareto:
+                    rank_item.setFont(bold)
+                rank_item.setData(Qt.ItemDataRole.UserRole, view)
+                self.results.setItem(r, 0, rank_item)
+                for c, column in enumerate(specs, start=1):
                     item = _ResultItem(column.text(view),
                                        column.sort(view) if column.sort else None)
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
@@ -1208,7 +1317,9 @@ class OptimizeTab(QWidget):
                 order = Qt.SortOrder.AscendingOrder
             self.results.horizontalHeader().setSortIndicator(section, order)
             self.results.setSortingEnabled(True)
+            self.results.resizeColumnsToContents()
         finally:
+            self.results.setUpdatesEnabled(True)
             self._filling = False
         self._restore_selection(identity, current_column)
         self._update_selection_mark()
@@ -1249,10 +1360,14 @@ class OptimizeTab(QWidget):
         specs = _column_specs(self._problem)
         numeric = [c for c in specs if c.plot is not None]
         everything = specs
+        by_header = {c.header: c for c in specs}
+        sized = [_Column(_SIZE_NOTHING, lambda v: "")] + [
+            by_header[h] for h in _SIZE_HEADERS if h in by_header]
         for combo, columns, default in (
                 (self.x_combo, numeric, "Late variation delay (ps)"),
                 (self.y_combo, numeric, "Energy (pJ)"),
-                (self.color_combo, everything, "Stages")):
+                (self.color_combo, everything, "Stages"),
+                (self.size_combo, sized, _SIZE_NOTHING)):
             current = combo.currentData()
             combo.blockSignals(True)
             combo.clear()
@@ -1265,20 +1380,11 @@ class OptimizeTab(QWidget):
                 combo.setCurrentIndex(headers.index(default))
             combo.blockSignals(False)
 
-    def _on_plot_choice(self, _text: str = "") -> None:
-        xcol, ycol, _ = self._plot_columns()
-        axes = (xcol.header, ycol.header)
-        if self._plot_axes is not None and axes != self._plot_axes:
-            # Saved limits were in the old metric's units; a new x or y metric
-            # starts from its own fitted view. A colour-only change keeps them.
-            self._zoom = None
-        self._plot_axes = axes
+    def _on_plot_choice(self, *_args) -> None:
+        # The scatter keeps a user zoom across a colour or size change and drops
+        # it when an axis or its scale changes, since the old view is in old units.
         self._draw(self.views)
         self._update_selection_mark()
-        # A combo change is a complete redraw, not a queued one: draw_idle can
-        # wait for the next mouse event and make the choice look ignored.
-        if self.figure.axes:
-            self.canvas.draw()
 
     def _plot_columns(self) -> tuple[_Column, _Column, _Column]:
         specs = {c.header: c for c in _column_specs(self._problem)}
@@ -1291,306 +1397,91 @@ class OptimizeTab(QWidget):
         return (pick(self.x_combo, "Late variation delay (ps)"), pick(self.y_combo, "Energy (pJ)"),
                 pick(self.color_combo, "Stages"))
 
+    def _size_column(self) -> _Column | None:
+        """The chosen size column, or None when Size by is Nothing (uniform dots)."""
+        data = self.size_combo.currentData()
+        if data == _SIZE_NOTHING:
+            return None
+        specs = {c.header: c for c in _column_specs(self._problem)}
+        return (specs.get(data) or specs.get("Area (um2)")
+                or next(iter(specs.values())))
+
     def _on_selection_changed(self) -> None:
         if self._filling:
             return
-        self.apply_selected_button.setEnabled(self.selected_candidate() is not None)
         self._update_selection_mark()
-
-    def _clear_selection_mark(self) -> None:
-        if self.selection_mark is not None:
-            try:
-                self.selection_mark.remove()
-            except Exception:  # noqa: BLE001 - a redraw may already own the axes
-                pass
-            self.selection_mark = None
 
     def _update_selection_mark(self) -> None:
         """Ring the selected design on the scatter, so row and point agree."""
-        self._clear_selection_mark()
         view = self.selected_candidate()
-        if view is None:
-            self.apply_selected_button.setEnabled(False)
-            return
-        self.apply_selected_button.setEnabled(True)
-        if not (view.feasible and view.plottable()) or not self.figure.axes:
-            return
-        ax = self.figure.axes[0]
-        xcol, ycol, _ = self._plot_columns()
-        x, y = xcol.plot(view), ycol.plot(view)
-        if x is None or y is None:
-            return
-        self.selection_mark = ax.scatter(
-            [x], [y], s=150, facecolors="none", edgecolors=PLOT_STYLE.accent,
-            linewidths=2.0, zorder=6)
-        self.canvas.draw_idle()
+        self.apply_selected_button.setEnabled(view is not None)
+        self.plot.set_selected(None if view is None else view.identity)
+
+    def _on_point_clicked(self, view: ScoredCandidate) -> None:
+        """A click on a dot selects that design's row, keeping the current column."""
+        for row in range(self.results.rowCount()):
+            item = self.results.item(row, 0)
+            candidate = None if item is None else item.data(Qt.ItemDataRole.UserRole)
+            if candidate is not None and candidate.identity == view.identity:
+                column = max(0, self.results.currentColumn())
+                self.results.setCurrentCell(row, column)
+                self.results.scrollToItem(self.results.item(row, column))
+                return
+
+    def plotted(self) -> list[ScoredCandidate]:
+        """The candidates the scatter draws, in the scene's point order."""
+        return list(self._points)
 
     def _draw(self, views: list[ScoredCandidate]) -> None:
-        self.figure.clear()
-        self.selection_mark = None
-        self._box_patch = None  # the rubber band died with the axes
-        if self._cursors is not None:
-            self._cursors.remove()  # disconnect the old artists' hover callbacks
-        self._cursors = None
-        self._artists = {}
-        ax = self.figure.add_subplot()
-        style = PLOT_STYLE
-        apply_style(self.figure, ax, style)
+        """Describe the scatter for the current choices and hand it to the plot.
+
+        The plot follows the table's Show filter, so every dot has a row to select.
+        A design is drawn when it met its limit and has both plotted values."""
         xcol, ycol, colour = self._plot_columns()
-        self._plot_axes = (xcol.header, ycol.header)
-        points = [v for v in views if v.feasible and v.plottable()
+        log_x, log_y = self.log_x.isChecked(), self.log_y.isChecked()
+        points = [v for v in self._filtered(views) if v.feasible
                   and xcol.plot(v) is not None and ycol.plot(v) is not None]
-        if points:
-            xs = [xcol.plot(v) for v in points]
-            ys = [ycol.plot(v) for v in points]
-            # One scale over the whole plotted set, shared by every colour group
-            # and by the Pareto rings: size means the same in each group.
-            largest = max((v.area_um2 or 0.0) for v in points)
-            sizes = _dot_sizes(points, largest)
-            front = [v for v in points if v.pareto]
-            if colour.plot is not None and colour.heat:
-                values = [math.nan if (value := colour.plot(v)) is None else value
-                          for v in points]
-                known = [value for value in values if math.isfinite(value)]
-                if known:
-                    low, high = min(known), max(known)
-                    if low == high:
-                        low, high = low - 1.0, high + 1.0
-                    cmap = _METRIC_COLORS.with_extremes(bad=style.muted)
-                    scatter = ax.scatter(xs, ys, s=sizes, c=values, cmap=cmap,
-                                         norm=Normalize(low, high), plotnonfinite=True,
-                                         edgecolors="none", alpha=0.9, zorder=2)
-                    bar = self.figure.colorbar(scatter, ax=ax, pad=0.02, fraction=0.05)
-                    bar.set_label(colour.header, color=style.ink, fontsize=9)
-                    bar.ax.tick_params(labelsize=8, colors=style.ink)
-                    bar.outline.set_edgecolor(style.ink)
-                else:
-                    scatter = ax.scatter(xs, ys, s=sizes, color=style.muted,
-                                         edgecolors="none", alpha=0.9, zorder=2)
-                self._bind(scatter, points)
-            else:
-                categories = sorted({colour.text(v) for v in points})
-                colours = stage_colours(categories, style.series)
-                for value in categories:
-                    group = [v for v in points if colour.text(v) == value]
-                    self._bind(ax.scatter(
-                        [xcol.plot(v) for v in group], [ycol.plot(v) for v in group],
-                        s=_dot_sizes(group, largest), c=colours[value], edgecolors="none",
-                        alpha=0.9, label=value, zorder=2), group)
-                handles = [Line2D([], [], linestyle="none", marker="o",
-                                  markersize=LEGEND_DOT_PT,
-                                  markerfacecolor=colours[value], markeredgecolor="none",
-                                  label=value) for value in categories]
-                # Outside the axes on the right: the plot stays for the data, and
-                # the title is inked like the labels (titles ignore labelcolor).
-                legend = ax.legend(handles=handles, loc="upper left",
-                                   bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0,
-                                   frameon=False, fontsize=8, title=colour.header,
-                                   title_fontsize=8, labelcolor=style.ink)
-                legend.get_title().set_color(style.ink)
-            if front:  # Pareto designs keep their colour, ringed in the theme's ink
-                self._bind(ax.scatter(
-                    [xcol.plot(v) for v in front], [ycol.plot(v) for v in front],
-                    s=[_dot_size(v, largest) + RING_EXTRA_PT2 for v in front],
-                    facecolors="none", edgecolors=style.ink, linewidths=0.9,
-                    zorder=3), front)
+        hidden = 0
+        if log_x or log_y:
+            kept = [v for v in points if (not log_x or xcol.plot(v) > 0)
+                    and (not log_y or ycol.plot(v) > 0)]
+            hidden, points = len(points) - len(kept), kept
+        self._points = points
+        xs = tuple(float(xcol.plot(v)) for v in points)
+        ys = tuple(float(ycol.plot(v)) for v in points)
+        size_col = self._size_column()
+        if size_col is None or size_col.plot is None:
+            sizes, sizing = (DOT_PX,) * len(points), None
         else:
-            ax.text(0.5, 0.5, "no feasible candidate yet", ha="center", va="center",
-                    transform=ax.transAxes, color=style.muted)
-        ax.set_xlabel(xcol.header, fontsize=9, color=style.ink)
-        ax.set_ylabel(ycol.header, fontsize=9, color=style.ink)
-        ax.tick_params(labelsize=8)
+            values = [size_col.plot(v) for v in points]
+            sizes, sizing = tuple(dot_diameters(values)), size_key(size_col.header, values)
+        colours, colour_key = _colour_points(colour, points)
         best = (find_view(views, self.result.best)
                 if self.result is not None and self.result.best is not None else None)
-        if (best is not None and best.plottable() and xcol.plot(best) is not None
-                and ycol.plot(best) is not None):
-            self._bind(ax.scatter([xcol.plot(best)], [ycol.plot(best)],
-                                  s=170, facecolors="none", edgecolors=style.accent,
-                                  linewidths=1.8, zorder=4, label="best"), [best])
-        # Zero-based axes: a margin below the data hides how much of each metric a
-        # design spends. A negative datum still shows rather than being clipped.
-        # Matplotlib's own 5% margin would stack with the fit's headroom.
-        ax.margins(0)
-        ax.autoscale_view()
-        x0, x1 = ax.get_xlim()
-        y0, y1 = ax.get_ylim()
-        # Fit pads the top and right only, so the zero baseline stays the floor.
-        self._fit_limits = (
-            (min(0.0, x0), x1 + FIT_HEADROOM * (x1 - min(0.0, x0))),
-            (min(0.0, y0), y1 + FIT_HEADROOM * (y1 - min(0.0, y0))))
-        # A wheel zoom survives a wave's redraw; Fit drops it.
-        self._show_view(ax)
-        self._attach_hover()
-
-    def _bind(self, artist, views: list[ScoredCandidate]) -> None:
-        """Remember which candidates one artist drew, in its own point order."""
-        self._artists[artist] = list(views)
-
-    def _on_scroll(self, event) -> None:
-        """Zoom about the pointer: the data under the cursor stays under it."""
-        if event.inaxes is None or event.xdata is None or event.ydata is None:
-            return
-        if event.button == "up":
-            factor = 1 / ZOOM_STEP
-        elif event.button == "down":
-            factor = ZOOM_STEP
+        best_index = None if best is None else next(
+            (i for i, v in enumerate(points) if v.identity == best.identity), None)
+        both_minimized = xcol.lower_better and ycol.lower_better and xcol is not ycol
+        front = front_indices(xs, ys) if both_minimized and len(points) > 1 else ()
+        if points:
+            message = ""
+        elif not any(v.feasible for v in views):
+            message = "no feasible candidate yet"
+        elif hidden:
+            message = "no value above zero for the log axis"
         else:
-            return
-        x0, x1 = event.inaxes.get_xlim()
-        y0, y1 = event.inaxes.get_ylim()
-        fx = (event.xdata - x0) / (x1 - x0)
-        fy = (event.ydata - y0) / (y1 - y0)
-        width, height = (x1 - x0) * factor, (y1 - y0) * factor
-        self._set_zoom((event.xdata - fx * width, event.xdata + (1 - fx) * width),
-                       (event.ydata - fy * height, event.ydata + (1 - fy) * height))
+            message = "no feasible candidate under this Show filter"
+        self.plot.set_scene(Scene(
+            items=tuple(points), keys=tuple(v.identity for v in points), xs=xs, ys=ys,
+            colours=colours, sizes=sizes, x_label=xcol.header, y_label=ycol.header,
+            log_x=log_x, log_y=log_y, colour_key=colour_key, size_key=sizing,
+            best=best_index, front=front, hidden=hidden, message=message))
 
-    def _on_plot_press(self, event) -> None:
-        """Middle-drag pans, right-drag draws a zoom box, double-click fits."""
-        if event.inaxes is None or event.xdata is None or event.ydata is None:
-            return
-        if event.button == 2:
-            self._pan = (event.xdata, event.ydata,
-                         event.inaxes.get_xlim(), event.inaxes.get_ylim())
-            self.canvas.setCursor(Qt.CursorShape.ClosedHandCursor)
-        elif event.button == 3:
-            self._zoom_box = (event.x, event.y)
-            self.canvas.setCursor(Qt.CursorShape.CrossCursor)
-        elif event.dblclick:
-            self.fit_view()
-
-    def _on_plot_motion(self, event) -> None:
-        """Drag what a press started: pan the view, or stretch the zoom box."""
-        if not self.figure.axes:
-            return
-        ax = self.figure.axes[0]
-        if self._pan is not None:
-            if event.xdata is None or event.ydata is None:
-                return
-            x, y, (x0, x1), (y0, y1) = self._pan
-            self._set_zoom((x0 - (event.xdata - x), x1 - (event.xdata - x)),
-                           (y0 - (event.ydata - y), y1 - (event.ydata - y)),
-                           clamp=False)
-        elif self._zoom_box is not None and event.x is not None and event.y is not None:
-            from_axes = ax.transAxes.inverted()
-            start = from_axes.transform(self._zoom_box)
-            now = from_axes.transform((event.x, event.y))
-            bounds = (min(start[0], now[0]), min(start[1], now[1]),
-                      abs(now[0] - start[0]), abs(now[1] - start[1]))
-            if self._box_patch is None:
-                self._box_patch = Rectangle(
-                    bounds[:2], bounds[2], bounds[3], transform=ax.transAxes, fill=False,
-                    edgecolor=PLOT_STYLE.accent, linewidth=1.0)
-                ax.add_patch(self._box_patch)
-            else:
-                self._box_patch.set_bounds(*bounds)
-            self.canvas.draw_idle()
-
-    def _on_plot_release(self, event) -> None:
-        """End a pan, or apply the box a right-drag drew."""
-        self.canvas.unsetCursor()
-        self._pan = None
-        if self._zoom_box is None:
-            return
-        start, self._zoom_box = self._zoom_box, None
-        if self._box_patch is not None:
-            self._box_patch.remove()
-            self._box_patch = None
-        if event.x is None or event.y is None or event.inaxes is None:
-            self.canvas.draw_idle()
-            return
-        to_data = event.inaxes.transData.inverted()
-        x0, y0 = to_data.transform(start)
-        x1, y1 = to_data.transform((event.x, event.y))
-        if x0 != x1 and y0 != y1:
-            self._set_zoom((x0, x1), (y0, y1))
-        else:
-            self.canvas.draw_idle()
-
-    def _on_plot_key(self, event) -> None:
-        """`f` returns to the fitted view, like double-clicking."""
-        if event.key in ("f", "F"):
-            self.fit_view()
-
-    def _set_zoom(self, xs, ys, *, clamp: bool = True) -> None:
-        """Remember and show a view. A wheel zoom or box keeps the fitted floor;
-        a pan follows the pointer wherever it goes, as a pan should."""
-        if not clamp:
-            self._zoom = (tuple(sorted(xs)), tuple(sorted(ys)))
-        else:
-            (floor_x, _), (floor_y, _) = self._fit_limits or ((0.0, 0.0), (0.0, 0.0))
-            self._zoom = (_clamped(xs, floor_x), _clamped(ys, floor_y))
-        if self.figure.axes:
-            self._show_view(self.figure.axes[0])
-        self.canvas.draw_idle()
-
-    def fit_view(self) -> None:
-        """Drop any zoom and show every point again."""
-        self._zoom = None
-        if self.figure.axes:
-            self._show_view(self.figure.axes[0])
-            self.canvas.draw_idle()
-
-    def _show_view(self, ax) -> None:
-        """The zoomed view when there is one, else the fitted zero-based view."""
-        if self._fit_limits is None:
-            return
-        (x0, x1), (y0, y1) = self._zoom if self._zoom is not None else self._fit_limits
-        ax.set_xlim(x0, x1)
-        ax.set_ylim(y0, y1)
-
-    def artist_candidates(self) -> dict[object, list[ScoredCandidate]]:
-        """Every plot artist and the exact candidates its points stand for."""
-        return dict(self._artists)
-
-    def candidate_at(self, artist, index: int) -> ScoredCandidate | None:
-        """The candidate one point of one artist stands for."""
-        views = self._artists.get(artist)
-        if not views or not 0 <= index < len(views):
-            return None
-        return views[index]
-
-    def _attach_hover(self) -> None:
-        """Hover a dot to see that design's live parameters.
-
-        Each artist is bound to its own candidates, so a hovered (artist, index)
-        names exactly the design that was drawn there."""
-        if not self._artists:
-            return
-        try:
-            # Transient: the text goes away when the mouse leaves the dot. The
-            # default (hover=1, Persistent) leaves it on screen.
-            self._cursors = mplcursors.cursor(list(self._artists),
-                                              hover=mplcursors.HoverMode.Transient)
-        except Exception:  # noqa: BLE001  a headless backend must not break the tab
-            self._cursors = None
-            return
-        if self._leave_cid is None:
-            # The pointer leaving the canvas sends no motion event, so mplcursors
-            # cannot clear the hover text itself.
-            self._leave_cid = self.canvas.mpl_connect("figure_leave_event",
-                                                     self._hide_hover)
-        problem = self._problem
-
-        @self._cursors.connect("add")
-        def _(sel) -> None:
-            view = self.candidate_at(sel.artist, int(sel.index))
-            if view is None:
-                sel.annotation.set_text("")
-                return
-            is_best = (self.result is not None and self.result.best is not None
-                       and view.identity == self.result.best.identity)
-            sel.annotation.set_text(_hover_text(view, problem, is_best))
-            sel.annotation.set_color(PLOT_STYLE.ink)
-            sel.annotation.get_bbox_patch().set(facecolor=CONTROL, edgecolor=BORDER)
-            if sel.annotation.arrow_patch is not None:
-                sel.annotation.arrow_patch.set_color(PLOT_STYLE.muted)
-
-    def _hide_hover(self, _event=None) -> None:
-        """Drop the hover text when the pointer leaves the canvas."""
-        if self._cursors is None:
-            return
-        for sel in list(self._cursors.selections):
-            self._cursors.remove_selection(sel)
+    def _hover_html(self, view: ScoredCandidate) -> str:
+        """The hover card for one dot: the plotted pair first, then the rest."""
+        xcol, ycol, _ = self._plot_columns()
+        is_best = (self.result is not None and self.result.best is not None
+                   and view.identity == self.result.best.identity)
+        return hover_card(view, self._problem, is_best, (xcol.menu, ycol.menu)).html()
 
     def _apply_row(self, row: int, column: int) -> None:
         item = self.results.item(row, column) or self.results.item(row, 0)
@@ -1670,84 +1561,166 @@ class _ResultItem(QTableWidgetItem):
             return self.text() < other.text()
 
 
-def _hover_text(view: ScoredCandidate, problem, is_best: bool) -> str:
-    """Every live parameter of a design, for the scatter's hover label.
+LOCKED_LINE_CHARS = 54  # the hover card wraps its locked parameters at about this width
 
-    Values use the units the rest of the tool shows, and a locked knob is marked so
-    the reader knows why it never varies. The tested transition limit is always
-    named, because the same route at another limit is another design."""
-    def mark(knob: str) -> str:
-        return "" if knob in problem.free_knobs else "  (locked)"
 
+@dataclass(frozen=True)
+class HoverCard:
+    """What the scatter's hover card says about one design.
+
+    The plotted pair comes first, so the card answers "what is this dot" before
+    anything else; then the other measurements and the searched knobs; then the
+    locked parameters, small, because they are the same for every dot."""
+
+    title: str
+    tags: tuple[str, ...]
+    plotted: tuple[tuple[str, str], ...]
+    details: tuple[tuple[str, str], ...]
+    locked: tuple[tuple[str, str], ...]
+    rejections: tuple[str, ...]
+
+    def text(self) -> str:
+        """The card as plain lines: one parameter per line, locked ones marked."""
+        lines = [" ".join((self.title, *self.tags))]
+        lines += [f"{label} {value}" for label, value in self.plotted + self.details]
+        lines += [f"{label} {value} (locked)" for label, value in self.locked]
+        if self.rejections:
+            lines.append("rejected: " + "; ".join(self.rejections))
+        return "\n".join(lines)
+
+    def html(self) -> str:
+        """The card as Qt rich text: a title, two tables and a small locked line."""
+        e = html.escape
+        muted, accent = PLOT_STYLE.muted, PLOT_STYLE.accent
+        tags = "".join(f"&nbsp;&nbsp;<span style='color:{accent}'>{e(t)}</span>"
+                       for t in self.tags)
+        parts = [f"<div style='font-weight:600'>{e(self.title)}{tags}</div>"]
+
+        def table(rows: list[str]) -> str:
+            return ("<table cellspacing='0' cellpadding='1' style='margin-top:4px'>"
+                    + "".join(rows) + "</table>")
+
+        def cell(label: str, value: str, strong: bool = False) -> str:
+            weight = "font-weight:600;" if strong else ""
+            return (f"<td style='color:{muted}; padding-right:6px'>{e(label)}</td>"
+                    f"<td style='{weight} padding-right:14px'>{e(value)}</td>")
+
+        if self.plotted:
+            parts.append(table([f"<tr>{cell(label, value, True)}</tr>"
+                                for label, value in self.plotted]))
+        if self.details:
+            pairs = list(self.details)
+            parts.append(table([
+                "<tr>" + "".join(cell(label, value) for label, value in pairs[i:i + 2])
+                + "</tr>" for i in range(0, len(pairs), 2)]))
+        if self.locked:
+            lines = _wrap_items([f"{label} {value}" for label, value in self.locked],
+                                LOCKED_LINE_CHARS)
+            parts.append(f"<div style='color:{muted}; font-size:8pt; margin-top:5px'>"
+                         "Locked: " + "<br>".join(e(line) for line in lines) + "</div>")
+        if self.rejections:
+            parts.append(f"<div style='color:{PLOT_STYLE.failed}; margin-top:4px'>"
+                         f"rejected: {e('; '.join(self.rejections))}</div>")
+        return "".join(parts)
+
+
+def hover_card(view: ScoredCandidate, problem, is_best: bool,
+               plotted: tuple[str, ...] = ()) -> HoverCard:
+    """The hover card for one design, with the axes named in `plotted` (menu
+    names, such as "Energy") first.
+
+    Values use the units the rest of the tool shows. A searched knob sits with the
+    measurements; a locked one goes to the locked line, so the reader knows why it
+    never varies. The tested transition limit is always named, because the same
+    route at another limit is another design."""
     r = view.route
+    free = set(problem.free_knobs) if problem is not None else set()
     base = view.delay_worst_s if view.delay_base_s is None else view.delay_base_s
-    lines = [
-        f"{r.layer} \u00b7 {r.family}_{r.drive}" + ("   \u2605 best" if is_best else ""),
-        f"Late variation delay {_shown(view.delay_late_s, 'delay')}",
-        f"Base delay {_shown(base, 'delay')}",
-        f"Window {_shown(view.window_s, 'window')}",
-        f"Sigma early {_shown(view.sigma_early_s, 'delay')}",
-        f"Sigma late {_shown(view.sigma_late_s, 'delay')}",
-        f"Energy {_shown(view.energy_cycle_j, 'energy')}",
-        f"Area {_shown(view.area_um2, 'area')}",
-        f"Stages {view.n_stages}"
-        + ("" if view.polarity_fix is None else f"  ({view.polarity_fix})"),
-        f"Limit {view.max_tran_ns:g} ns{mark('max_tran_ns')}",
-        f"Width {r.width_factor:g} x min{mark('width_factor')}",
-        f"Spacing {r.spacing_factor:g} x min{mark('spacing_factor')}",
-        f"Plane {r.ground_plane} / over {r.over_layer}",
-        f"Vth {r.vth}, end load {r.end_load}",
-        f"Cap mult {r.cap_multiplier:g}, via cuts {r.via_cuts}",
-        f"Supply {r.supply_pin_ohms:g} ohm",
-        f"Length {r.length_um:g} um",
-        f"Objective {score_text(view.score)}",
+    per_um = _delay_per_um(view)
+    measured = [
+        ("Late variation delay", _shown(view.delay_late_s, "delay")),
+        ("Base delay", _shown(base, "delay")),
+        ("Window", _shown(view.window_s, "window")),
+        ("Sigma early", _shown(view.sigma_early_s, "delay")),
+        ("Sigma late", _shown(view.sigma_late_s, "delay")),
+        ("Delay / length", "n/a ps/um" if per_um is None else f"{per_um:.3f} ps/um"),
+        ("Energy", _shown(view.energy_cycle_j, "energy")),
+        ("Area", _shown(view.area_um2, "area")),
+        ("Stages", f"{view.n_stages}"
+         + ("" if view.polarity_fix is None else f" ({view.polarity_fix})")),
+        ("Objective", score_text(view.score)),
     ]
-    if view.rejections:
-        lines.append("rejected: " + "; ".join(view.rejections))
-    return "\n".join(lines)
+    knobs = [
+        ("layer", "Layer", r.layer),
+        ("drive", "Drive", str(r.drive)),
+        ("width_factor", "Width", f"{r.width_factor:g} x min"),
+        ("max_tran_ns", "Limit", f"{view.max_tran_ns:g} ns"),
+        ("vth", "Vth", r.vth),
+        ("family", "Family", r.family),
+        ("spacing_factor", "Spacing", f"{r.spacing_factor:g} x min"),
+    ]
+    fixed = [
+        ("Plane", f"{r.ground_plane} / over {r.over_layer}"),
+        ("End load", "on" if r.end_load else "off"),
+        ("Cap mult", f"{r.cap_multiplier:g}"),
+        ("Via cuts", f"{r.via_cuts}"),
+        ("Supply", f"{r.supply_pin_ohms:g} ohm"),
+        ("Length", f"{r.length_um:g} um"),
+    ]
+    live = measured + [(label, value) for knob, label, value in knobs if knob in free]
+    locked = [(label, value) for knob, label, value in knobs if knob not in free] + fixed
+    by_label = dict(live)
+    first = tuple(dict.fromkeys(name for name in plotted if name in by_label))
+    tags = (("\u2605 best",) if is_best else ()) + (("Pareto",) if view.pareto else ())
+    return HoverCard(
+        title=f"{r.layer} \u00b7 {r.family}_{r.drive}",
+        tags=tags,
+        plotted=tuple((name, by_label[name]) for name in first),
+        details=tuple((label, value) for label, value in live if label not in first),
+        locked=tuple(locked),
+        rejections=tuple(view.rejections))
 
 
-def stage_colours(counts: list[int], series=PALETTE_LIGHT) -> dict[int, str]:
-    """One colour per stage count, from the shared plot style's palette so the tools
-    agree. A count beyond the palette repeats it, darker, so neighbours differ."""
-    base = series
-    out = {}
-    for i, n in enumerate(counts):
-        colour = base[i % len(base)]
-        if i >= len(base):
-            shade = 0.75 ** (i // len(base))
-            rgb = tuple(round(int(colour[k:k + 2], 16) * shade) for k in (1, 3, 5))
-            colour = "#" + "".join(f"{c:02x}" for c in rgb)
-        out[n] = colour
-    return out
+def _wrap_items(items: list[str], width: int) -> list[str]:
+    """Join items with " \u00b7 " into lines of about `width` characters."""
+    lines: list[str] = []
+    for item in items:
+        if lines and len(lines[-1]) + 3 + len(item) <= width:
+            lines[-1] += " \u00b7 " + item
+        else:
+            lines.append(item)
+    return lines
 
 
-def _dot_sizes(points: list[ScoredCandidate], largest: float | None = None) -> list[float]:
-    if largest is None:
-        largest = max((v.area_um2 or 0.0) for v in points)
-    return [_dot_size(v, largest) for v in points]
+def _category_key(text) -> tuple[float, str]:
+    """Legend order: numeric labels by value (3 before 12), the rest by name."""
+    try:
+        return (float(text), str(text))
+    except (TypeError, ValueError):
+        return (math.inf, str(text))
 
 
-def _dot_size(view: ScoredCandidate, largest: float | None = None) -> float:
-    return dot_area_pt2(view.area_um2 or 0.0, largest or (view.area_um2 or 0.0))
+def _colour_points(colour: _Column, points: list[ScoredCandidate]):
+    """Each point's colour and the key that explains them.
 
-
-def dot_area_pt2(area_um2: float, largest_um2: float) -> float:
-    """One scatter dot's marker area (pt^2): proportional to the design's total
-    area, scaled so the largest design drawn is DOT_MAX_PT2 and every dot stays
-    at least DOT_MIN_PT2."""
-    if largest_um2 <= 0:
-        return DOT_MIN_PT2
-    return max(DOT_MIN_PT2, DOT_MAX_PT2 * area_um2 / largest_um2)
-
-
-def _clamped(limits: tuple[float, float], floor: float) -> tuple[float, float]:
-    """`limits` in order, never starting below `floor`: a view pushed past it
-    keeps its width."""
-    low, high = sorted(limits)
-    if high <= floor:
-        return floor, floor + (high - low)
-    return max(low, floor), high
+    A heat column, or a numeric one with more values than the palette has
+    colours, gets a continuous scale; anything else gets one colour per value."""
+    if not points:
+        return (), None
+    if colour.plot is not None:
+        values = [colour.plot(v) for v in points]
+        distinct = {value for value in values if value is not None}
+        if colour.heat or len(distinct) > len(PLOT_STYLE.series):
+            known = [value for value in values if value is not None and math.isfinite(value)]
+            if not known:  # e.g. scores before the reference design is in
+                return (PLOT_STYLE.muted,) * len(points), None
+            low, high = min(known), max(known)
+            return tuple(heat_colours(values, low, high)), HeatKey(colour.header, low, high)
+    labels = [colour.text(v) for v in points]
+    categories = sorted(set(labels), key=_category_key)
+    palette = category_colours(categories)
+    return (tuple(palette[label] for label in labels),
+            CategoryKey(colour.header, tuple((c, palette[c]) for c in categories)))
 
 
 def _shown(value: float | None, metric: str) -> str:

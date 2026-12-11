@@ -35,7 +35,7 @@ def _deck(edge: str, tstop_s: float = 1e-9) -> Deck:
 
 def _job(make_deck=None, retries: int = 6) -> ProbeJob:
     return ProbeJob(key="k", make_deck=make_deck or (lambda edge, tstop: _deck(edge, tstop or 1e-9)),
-                    retries=retries, backend_identity="backend", ngspice_identity="ngspice")
+                    retries=retries, backend_identity="backend", simulator_identity="ngspice")
 
 
 def _backend(run_with_retry):

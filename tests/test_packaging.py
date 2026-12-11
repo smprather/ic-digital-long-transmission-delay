@@ -14,7 +14,7 @@ from conftest import CONFIG
 
 ROOT = Path(__file__).parents[1]
 PYPROJECT = ROOT / "pyproject.toml"
-HEAVY = ("PyQt6", "matplotlib", "plotly", "mplcursors")
+HEAVY = ("PyQt6", "matplotlib", "plotly", "pyqtgraph")
 
 
 def test_cli_and_solve_stay_free_of_qt_and_plotting_imports():
@@ -41,7 +41,7 @@ def test_gui_and_plotting_are_optional_extras():
     extras = project["optional-dependencies"]
     assert any("pyqt6" in dep.lower() for dep in extras["gui"])
     assert any("matplotlib" in dep.lower() for dep in extras["gui"])
-    assert any("mplcursors" in dep.lower() for dep in extras["gui"])
+    assert any("pyqtgraph" in dep.lower() for dep in extras["gui"])
     assert any("matplotlib" in dep.lower() for dep in extras["plots"])
     assert any("plotly" in dep.lower() for dep in extras["plots"])
 
@@ -90,7 +90,7 @@ def _glibc_versions(binary: Path) -> set[tuple[int, int]]:
 def test_vendored_binaries_run_on_glibc_2_28():
     """EL8.10 is the floor: a binary built on a newer host would not start there."""
     binaries = []
-    for base in (ROOT / "vendor", ROOT / "src/longhaul/demo"):
+    for base in (ROOT / "vendor", ROOT / "src/longhaul/demo", ROOT / "src/longhaul/gui"):
         for path in base.rglob("*"):
             # target/ is local cargo output, never shipped (the sdist excludes it).
             if "target" in path.parts:
@@ -158,6 +158,9 @@ def test_the_built_wheel_carries_its_platform_tag_and_theme(tmp_path):
         assert "longhaul/gui/theme.py" in names
         assert any(name.endswith("demo/bin/spice-subckt-rc-reduce") for name in names)
         assert any(name.endswith(".osdi") for name in names)
+        # RHEL 8 has libxcb-cursor only in EPEL; the GUI carries its own.
+        assert "longhaul/gui/native/libxcb-cursor.so.0" in names
+        assert "longhaul/gui/native/COPYING.xcb-util-cursor" in names
 
 
 def _write_reducer_stub(path: Path, exit_code: int) -> None:

@@ -4,6 +4,7 @@ import math
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 
@@ -377,18 +378,24 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     error_logs: tuple[str, ...] = ()
     chosen: ProbeResult | None = None
     wire = None
+    # The extraction runs on this machine even when the probes go to a farm, so
+    # concurrent solves share the Tech's preparation slots. A stand-in without
+    # them prepares at once.
+    slots = getattr(tech, "preparation", None)
     try:
-        # Warm the Magic cache once; otherwise every first-batch probe misses and extracts
-        # at once.
-        raise_if_cancelled(cancel)
-        say("preparing: wire capacitance extraction")
-        wire = tech.wire(route, end_cell=None, **cancellable)
-        # Likewise extract the cells once; a cold batch would otherwise extract the same
-        # cell in every worker at once.
-        raise_if_cancelled(cancel)
-        say("preparing: cell extraction and reduction")
-        tech.cell_netlists(tech.cells_for(route, end_spec(tech.cfg, tech.catalog, route)),
-                           **cancellable)
+        with slots.hold(cancel) if slots is not None else nullcontext():
+            # Warm the Magic cache once; otherwise every first-batch probe misses and
+            # extracts at once.
+            raise_if_cancelled(cancel)
+            say("preparing: wire capacitance extraction")
+            wire = tech.wire(route, end_cell=None, **cancellable)
+            # Likewise extract the cells once; a cold batch would otherwise extract the
+            # same cell in every worker at once.
+            raise_if_cancelled(cancel)
+            say("preparing: cell extraction and reduction")
+            tech.cell_netlists(
+                tech.cells_for(route, end_spec(tech.cfg, tech.catalog, route)),
+                **cancellable)
     except Cancelled:
         pass  # the token is set, so the scan below stops before its first probe
 
@@ -491,7 +498,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             if end.cell.pin_layer != default_pin:
                 fact_wire = replace(
                     wire, via_down_end_ohm=via_stack_ohm(
-                        tech.cfg, tech.rules, tech.stack, end.cell.pin_layer,
+                        tech.via_cut_ohm, tech.stack, end.cell.pin_layer,
                         route.layer, wire.cuts))
         facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, fact_wire, end,
                             chosen.n_stages)

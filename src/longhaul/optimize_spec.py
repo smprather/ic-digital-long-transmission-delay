@@ -304,6 +304,14 @@ def _explicit(tech, knob: str, spec, where: str) -> tuple:
     return values
 
 
+def knob_choices(tech, knob: str) -> tuple:
+    """Every value a categorical knob can take with this technology, in grid
+    order: what "all" means for it."""
+    if knob not in CATEGORICAL:
+        raise PlanError(f"{knob}: not a categorical knob")
+    return _grid(tech, knob, "all", f"free.{knob}").values
+
+
 def _grid(tech, knob: str, spec, where: str) -> Grid:
     cfg, catalog, stack = tech.cfg, tech.catalog, tech.stack
     if knob in CATEGORICAL:

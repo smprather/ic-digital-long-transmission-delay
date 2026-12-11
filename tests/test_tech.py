@@ -1,3 +1,4 @@
+import math
 import re
 from dataclasses import replace
 
@@ -6,16 +7,20 @@ from conftest import CONFIG
 from helpers import (
     FakeWireRCBackend,
     FixedTransientBackend,
+    SiteWireRCBackend,
+    _demo_text,
     config_with_end_load_drive,
     config_with_key,
+    config_with_libraries,
     config_with_osdi,
     config_without_magic_layer,
+    demo_cell_library,
     patch_runner,
 )
 
 from longhaul.deck import build_deck
 from longhaul.errors import ConfigError
-from longhaul.model import default_route
+from longhaul.model import default_route, end_spec
 from longhaul.ngspice import run_with_retry
 from longhaul.tech import load_tech
 
@@ -550,3 +555,373 @@ def test_solve_accepts_spaced_paths_from_another_cwd(tmp_path, monkeypatch):
     assert result.status == "met", result.error
     assert result.probe is not None
     assert (tech.cache_dir / "probes" / result.probe.key).is_dir()
+
+
+def test_a_netlist_with_other_ports_names_the_file_and_both_port_lists(tmp_path):
+    from helpers import six_port_config
+
+    from longhaul.catalog import build_catalog
+    from longhaul.config import load_config
+    from longhaul.liberty import load_libraries
+    from longhaul.tech import _wired_netlist
+
+    cfg = load_config(six_port_config(tmp_path))
+    cell = build_catalog(cfg, load_libraries(cfg)[0]).get("std", "buf", 4)
+    path = tmp_path / "buf_4.spice"
+    path.write_text(".subckt sg13cmos5l_buf_4 X A VDD VSS\n.ends\n")
+    with pytest.raises(ConfigError) as excinfo:
+        _wired_netlist(path, cell)
+    message = str(excinfo.value)
+    assert str(path) in message
+    assert "('X', 'A', 'VDD', 'VSS')" in message
+    assert "('VPW', 'X', 'VDD', 'A', 'VNW', 'VSS')" in message
+    assert "stale" not in message
+
+
+def _six_port_cell(tmp_path):
+    from helpers import six_port_config
+
+    from longhaul.catalog import build_catalog
+    from longhaul.config import load_config
+    from longhaul.liberty import load_libraries
+
+    cfg = load_config(six_port_config(tmp_path))
+    return build_catalog(cfg, load_libraries(cfg)[0]).get("std", "buf", 4)
+
+
+def test_a_netlist_whose_ports_differ_only_in_case_is_accepted(tmp_path):
+    from longhaul.tech import _wired_netlist
+
+    cell = _six_port_cell(tmp_path)
+    path = tmp_path / "buf_4.spice"
+    path.write_text(".subckt sg13cmos5l_buf_4 vpw x vdd a vnw vss\n.ends\n")
+    assert _wired_netlist(path, cell) == path
+
+
+def test_a_netlist_with_a_port_spelled_two_ways_is_refused(tmp_path):
+    from longhaul.tech import _wired_netlist
+
+    cell = _six_port_cell(tmp_path)
+    path = tmp_path / "buf_4.spice"
+    path.write_text(".subckt sg13cmos5l_buf_4 VPW X VDD A VNW VSS vdd\n.ends\n")
+    with pytest.raises(ConfigError, match=r"sg13cmos5l_buf_4.*VDD.*vdd"):
+        _wired_netlist(path, cell)
+
+
+def test_load_refuses_a_catalog_vth_without_model_sections(pdk, tmp_path):
+    from pathlib import Path
+
+    from helpers import two_vth_catalog
+
+    from longhaul.config import ModelLib
+    from longhaul.tech import _check_models
+
+    path = Path("/m/x.lib")  # _check_models reads no file
+    models = (ModelLib(path, "Corner_SS", corners=("SS",)),
+              ModelLib(path, "STD_Devices", vths=("std",)))
+    with pytest.raises(ConfigError, match=r"Vth lvt at corner SS"):
+        _check_models(replace(pdk.cfg, models=models), pdk.pvt, two_vth_catalog(pdk.catalog))
+
+
+def test_load_accepts_a_fully_mapped_two_vth_catalog(pdk, tmp_path):
+    from helpers import two_vth_catalog, two_vth_models
+
+    from longhaul.tech import _check_models
+
+    _check_models(replace(pdk.cfg, models=two_vth_models(tmp_path)), pdk.pvt,
+                  two_vth_catalog(pdk.catalog))  # no error
+
+
+@pytest.mark.parametrize(("workers", "slots"), [(8, 4), (3, 1), (1, 1)])
+def test_a_tech_prepares_on_half_its_workers(tmp_path, workers, slots):
+    from conftest import DEMO_CONFIG
+
+    tech = load_tech(DEMO_CONFIG, cache_dir=tmp_path / "cache", workers=workers)
+    assert tech.preparation.count == slots
+    # A run shares its window's slots, so concurrent runs share the machine too.
+    assert tech.for_run().preparation is tech.preparation
+
+
+def test_a_multi_cell_library_supplies_every_cell(tmp_path):
+    path = config_with_libraries(tmp_path, [str(demo_cell_library(tmp_path))])
+    tech = load_tech(path, cache_dir=tmp_path / "cache", wire_rc_backend=FakeWireRCBackend())
+    cells = [tech.catalog.get("std", "buf", 4), tech.catalog.get("std", "inv", 2)]
+    nets = tech.cell_netlists(cells)
+    assert all(p.parent.name == "lpe_reduced" for p in nets.values())
+    # The reducer writes the directive in upper case; name and port order are kept.
+    header = next(line for line in nets["sg13cmos5l_buf_4"].read_text().splitlines()
+                  if line.lower().startswith(".subckt"))
+    assert header.split()[0].lower() == ".subckt"
+    assert header.split()[1:] == ["sg13cmos5l_buf_4", "X", "A", "VDD", "VSS"]
+
+
+def test_dspf_coordinate_tags_do_not_block_reduction(tmp_path):
+    # Every resistor carries DSPF's " $X=... $Y=... $layer=..." tags; the reducer
+    # must still read their values, so lump leaves no resistor behind.
+    lib = demo_cell_library(tmp_path)
+    lib.write_text("".join(
+        line.rstrip("\n") + " $X=1.0 $Y=2.0 $layer=Metal1\n" if line.startswith("R") else line
+        for line in lib.read_text().splitlines(keepends=True)))
+    tech = load_tech(config_with_libraries(tmp_path, [str(lib)]), cache_dir=tmp_path / "cache",
+                     wire_rc_backend=FakeWireRCBackend())
+    (net,) = tech.cell_netlists([tech.catalog.get("std", "buf", 4)]).values()
+    assert "$layer=Metal1" in lib.read_text()
+    assert not [line for line in net.read_text().splitlines() if line.startswith("R")]
+
+
+def test_a_library_include_survives_reduction(tmp_path):
+    lib = demo_cell_library(tmp_path, include=True)
+    tech = load_tech(config_with_libraries(tmp_path, [str(lib)]), cache_dir=tmp_path / "cache",
+                     wire_rc_backend=FakeWireRCBackend())
+    (net,) = tech.cell_netlists([tech.catalog.get("std", "buf", 4)]).values()
+    assert str((tmp_path / "extra.inc").resolve()) in net.read_text()
+
+
+def test_prebuilt_directories_come_before_libraries(tmp_path):
+    lpe = CONFIG.parent / "ihp-sg13cmos5l" / "lpe"
+    path = config_with_libraries(tmp_path, [str(demo_cell_library(tmp_path))],
+                                 prebuilt=[str(lpe)], algorithm="none")
+    tech = load_tech(path, cache_dir=tmp_path / "cache", wire_rc_backend=FakeWireRCBackend())
+    (net,) = tech.cell_netlists([tech.catalog.get("std", "buf", 4)]).values()
+    assert net == lpe / "sg13cmos5l_buf_4.spice"
+
+
+def test_libraries_count_as_lpe_coverage(tmp_path):
+    # prebuilt = [], no gds: loads with the library, refuses without it
+    with pytest.raises(ConfigError, match="LPE source GDS not found"):
+        load_tech(config_with_libraries(tmp_path, []), cache_dir=tmp_path / "c",
+                  wire_rc_backend=FakeWireRCBackend())
+
+
+def test_load_refuses_an_ambiguous_catalog_cell_at_startup(tmp_path):
+    lib = demo_cell_library(tmp_path)
+    lib.write_text(lib.read_text() + ".subckt SG13CMOS5L_BUF_4 X A VDD VSS\n.ends\n")
+    with pytest.raises(ConfigError, match=r"sg13cmos5l_buf_4.*defined 2 times"):
+        load_tech(config_with_libraries(tmp_path, [str(lib)]), cache_dir=tmp_path / "c",
+                  wire_rc_backend=FakeWireRCBackend())
+
+
+def test_an_edited_library_is_resplit_at_the_next_run(tmp_path):
+    lib = demo_cell_library(tmp_path)
+    tech = load_tech(config_with_libraries(tmp_path, [str(lib)], algorithm="none"),
+                     cache_dir=tmp_path / "cache", wire_rc_backend=FakeWireRCBackend())
+    buf = tech.catalog.get("std", "buf", 4)
+    (before,) = tech.cell_netlists([buf]).values()
+    lib.write_text(lib.read_text().replace("C21 a_111_82.t1 VSS 0.11856f",
+                                           "C21 a_111_82.t1 VSS 0.2f", 1))
+    run = tech.for_run()
+    (after,) = run.cell_netlists([buf]).values()
+    assert run.revision != tech.revision and after != before
+    assert "0.2f" in after.read_text()
+
+
+def _tools(monkeypatch, *names):
+    """`shutil.which` knows only `names`; the tool identities are fixed strings."""
+    import shutil
+
+    from longhaul import spectre as spectre_module
+    from longhaul import tech as tech_module
+
+    monkeypatch.setattr(shutil, "which",
+                        lambda name: f"/bin/{name}" if name in names else None)
+    monkeypatch.setattr(tech_module, "ngspice_identity", lambda cancel=None: "ngspice-test-id")
+    monkeypatch.setattr(tech_module, "magic_identity", lambda cancel=None: "magic-test-id")
+    monkeypatch.setattr(spectre_module, "spectre_identity",
+                        lambda cancel=None: "spectre-test-id")
+
+
+def _spectre_config(tmp_path, keep_osdi=False):
+    path = config_with_key(tmp_path, "spice.simulator", "spectre")
+    if keep_osdi:
+        return path
+    text, n = re.subn(r"^osdi = \[.*?\]$", "osdi = []", path.read_text(),
+                      count=1, flags=re.MULTILINE | re.DOTALL)
+    assert n == 1
+    path.write_text(text)
+    return path
+
+
+def test_a_spectre_config_needs_spectre_not_ngspice(tmp_path, monkeypatch):
+    _tools(monkeypatch, "spectre")
+    tech = load_tech(_spectre_config(tmp_path), cache_dir=tmp_path / "c",
+                     wire_rc_backend=FakeWireRCBackend())
+    assert tech.transient_backend.name == "spectre" and tech.ngspice_id == ""
+
+
+def test_a_spectre_config_without_spectre_names_it(tmp_path, monkeypatch):
+    _tools(monkeypatch)
+    with pytest.raises(ConfigError, match="spectre is not on the PATH"):
+        load_tech(_spectre_config(tmp_path), cache_dir=tmp_path / "c",
+                  wire_rc_backend=FakeWireRCBackend())
+
+
+def test_the_default_config_needs_ngspice_not_spectre(tmp_path, monkeypatch):
+    _tools(monkeypatch, "ngspice")
+    tech = load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=FakeWireRCBackend())
+    assert tech.transient_backend.name == "ngspice"
+
+
+def test_a_spectre_config_refuses_osdi_at_load(tmp_path, monkeypatch):
+    _tools(monkeypatch, "spectre")
+    with pytest.raises(ConfigError, match=r"spice\.osdi"):
+        load_tech(_spectre_config(tmp_path, keep_osdi=True), cache_dir=tmp_path / "c",
+                  wire_rc_backend=FakeWireRCBackend())
+
+
+def test_an_injected_spectre_backend_needs_no_ngspice(tmp_path, monkeypatch):
+    from longhaul.spectre import SpectreTransientBackend
+
+    _tools(monkeypatch, "spectre")
+    tech = load_tech(_spectre_config(tmp_path), cache_dir=tmp_path / "c",
+                     wire_rc_backend=FakeWireRCBackend(),
+                     transient_backend=SpectreTransientBackend("injected"))
+    assert tech.ngspice_id == ""
+    assert tech.transient_backend.identity == "spectre:injected"
+
+
+def test_begin_run_refreshes_the_spectre_identity(tmp_path, monkeypatch):
+    _tools(monkeypatch, "spectre")
+    tech = load_tech(_spectre_config(tmp_path), cache_dir=tmp_path / "c",
+                     wire_rc_backend=FakeWireRCBackend())
+    assert tech.transient_backend.identity == "spectre:spectre-test-id"
+    from longhaul import spectre as spectre_module
+
+    monkeypatch.setattr(spectre_module, "spectre_identity", lambda cancel=None: "v2")
+    run = tech.for_run()
+    run.begin_run()
+    assert run.transient_backend.identity == "spectre:v2"
+    assert run.ngspice_id == ""
+
+
+def test_a_cut_layer_without_lef_resistance_is_refused_at_load(tmp_path):
+    from helpers import _config_copy
+
+    source = CONFIG.parent / "ihp-sg13cmos5l" / "lef" / "sg13cmos5l_tech.lef"
+    lines = source.read_text().splitlines()
+    at = next(i for i, line in enumerate(lines) if line.strip() == "LAYER Via2")
+    for i in range(at, len(lines)):
+        if lines[i].strip().startswith("RESISTANCE"):
+            del lines[i]
+            break
+    broken = tmp_path / "tech-no-via2-resistance.lef"
+    broken.write_text("\n".join(lines) + "\n")
+    path = _config_copy(tmp_path, re.escape(str(source)), str(broken))
+    with pytest.raises(ConfigError) as excinfo:
+        load_tech(path, cache_dir=tmp_path / "c", wire_rc_backend=SiteWireRCBackend())
+    message = str(excinfo.value)
+    assert "Via2" in message and str(broken) in message and "site" in message
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, math.nan, math.inf])
+def test_a_backend_via_resistance_that_is_not_positive_and_finite_is_refused(
+        tmp_path, bad):
+    class Overlay(SiteWireRCBackend):
+        def via_cut_ohm(self, cfg, pvt, cut_layer, stack, rules=None):
+            return bad
+    with pytest.raises(ConfigError) as excinfo:
+        load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=Overlay(),
+                  transient_backend=FixedTransientBackend())
+    message = str(excinfo.value)
+    assert "Via1" in message and "site" in message
+    assert "not positive and finite" in message
+
+
+def _site_config(tmp_path, backend="helpers:site_wire_backend", simulator="ngspice",
+                 lpe_gds=False, magicrc=False):
+    """A demo config copy whose [rc] names only a site backend (plus magicrc if asked)."""
+    drop = {"magic_tech", "corner", "magic_style", "tc_reference_c", "backend"}
+    if not magicrc:
+        drop.add("magicrc")
+    lines = []
+    section = None
+    for line in _demo_text().splitlines():
+        header = re.match(r"\[([^\]]+)\]", line)
+        if header:
+            section = header.group(1)
+            if section in ("rc.magic_layers", "rc.magic_vias", "rc.tc1_ppm_per_k"):
+                continue
+            lines.append(line)
+            if section == "rc":
+                lines.append(f'backend = "{backend}"')
+            continue
+        if section in ("rc.magic_layers", "rc.magic_vias", "rc.tc1_ppm_per_k"):
+            continue
+        if section == "rc" and line.split("=")[0].strip() in drop:
+            continue
+        lines.append(line)
+    text = "\n".join(lines) + "\n"
+    text, n = re.subn(r"^simulator = .*$", f'simulator = "{simulator}"', text,
+                      count=1, flags=re.MULTILINE)
+    assert n == 1
+    if simulator == "spectre":
+        text, n = re.subn(r"^osdi = \[.*?\]$", "osdi = []", text, count=1,
+                          flags=re.MULTILINE | re.DOTALL)
+        assert n == 1
+    if lpe_gds:
+        gds = tmp_path / "empty.gds"
+        gds.write_bytes(b"")
+        text, n = re.subn(r"^prebuilt = \[.*?\]$", f'prebuilt = []\ngds = "{gds}"', text,
+                          count=1, flags=re.MULTILINE | re.DOTALL)
+        assert n == 1
+    path = tmp_path / "site.toml"
+    path.write_text(text)
+    return path
+
+
+def test_a_site_backend_needs_no_magic_and_no_magic_keys(tmp_path, monkeypatch):
+    _tools(monkeypatch, "ngspice")
+    tech = load_tech(_site_config(tmp_path), cache_dir=tmp_path / "c")
+    assert tech.magic_id == "" and tech.rules is None
+    assert tech.wire_rc_backend.name == "site"
+
+
+def test_spectre_with_a_site_backend_needs_neither_ngspice_nor_magic(tmp_path, monkeypatch):
+    _tools(monkeypatch, "spectre")
+    config_path = _site_config(tmp_path, simulator="spectre")
+    rc_keys = []
+    in_rc = False
+    for line in config_path.read_text().splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_rc = stripped == "[rc]"
+        elif in_rc and stripped and not stripped.startswith("#"):
+            rc_keys.append(stripped)
+    assert rc_keys == ['backend = "helpers:site_wire_backend"']
+    tech = load_tech(config_path, cache_dir=tmp_path / "c")
+    assert (tech.transient_backend.name, tech.wire_rc_backend.name) == ("spectre", "site")
+    route = default_route(tech.cfg, tech.catalog, tech.stack)
+    end = end_spec(tech.cfg, tech.catalog, route)
+    wire = tech.wire(route, end_cell=end.cell)
+    cells = [tech.catalog.get(route.vth, route.family, route.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    deck = tech.transient_backend.build_deck(
+        tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, 2, "rise", None, end,
+        {c.name: tech.cfg.netlists[0] for c in cells})
+    cuts = tech.stack.vias_between(
+        tech.catalog.get(route.vth, route.family, route.drive).pin_layer, route.layer)
+    # The demo tech LEF's per-cut RESISTANCE values, written out so the check does
+    # not reuse the code under test.
+    lef_ohms = {"Via1": 20.0, "Via2": 20.0, "Via3": 20.0, "TopVia1": 4.0}
+    assert cuts and wire.via_up_ohm == pytest.approx(
+        sum(lef_ohms[c] for c in cuts) / wire.cuts)
+    assert ".probe tran" in deck.text
+
+
+def test_gds_extraction_needs_magicrc_under_a_site_backend(tmp_path, monkeypatch):
+    _tools(monkeypatch, "ngspice", "magic")
+    with pytest.raises(ConfigError, match=r"rc\.magicrc"):
+        load_tech(_site_config(tmp_path, lpe_gds=True), cache_dir=tmp_path / "c")
+
+
+def test_gds_extraction_needs_magic_under_a_site_backend(tmp_path, monkeypatch):
+    _tools(monkeypatch, "ngspice")
+    with pytest.raises(ConfigError, match="magic is not on the PATH"):
+        load_tech(_site_config(tmp_path, lpe_gds=True, magicrc=True),
+                  cache_dir=tmp_path / "c")
+
+
+@pytest.mark.parametrize("spec", ["no_such_module:make", "helpers:no_such_name", "helpers:route"])
+def test_a_bad_site_backend_names_rc_backend(tmp_path, spec):
+    with pytest.raises(ConfigError, match=r"rc\.backend"):
+        load_tech(_site_config(tmp_path, backend=spec), cache_dir=tmp_path / "c")

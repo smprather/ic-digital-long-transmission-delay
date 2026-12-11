@@ -85,6 +85,12 @@ def test_plain_spacing_and_cut_between_layers(tmp_path):
     assert stack.layer("M2").min_spacing(0.5) == pytest.approx(0.7)
 
 
+def test_cut_resistance_comes_from_the_tech_lef():
+    stack = read_tech_lef(TECH_LEF)
+    assert {c: stack.cut_ohm(c) for c in stack.cuts} == {
+        "Via1": 20.0, "Via2": 20.0, "Via3": 20.0, "TopVia1": 4.0}
+
+
 def test_missing_cut_between_routing_layers_raises(tmp_path):
     lef = _write_lef(
         tmp_path,

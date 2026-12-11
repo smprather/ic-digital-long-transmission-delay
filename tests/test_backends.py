@@ -4,7 +4,13 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from helpers import FixedTransientBackend, fake_tech
+from helpers import (
+    FakeWireRCBackend,
+    FixedTransientBackend,
+    SiteWireRCBackend,
+    fake_cap,
+    fake_tech,
+)
 from helpers import route as make_route
 
 from longhaul.cache import probe_key, technology_revision
@@ -427,3 +433,56 @@ def test_optimizer_refuses_planes_the_backend_cannot_model(pdk, tmp_path):
         check_problem(bad, tech)
     ok = Problem(locked={"ground_plane": "FOX", "over_layer": "none"}, **base)
     check_problem(ok, tech)
+
+
+def test_a_non_magic_backend_takes_via_resistance_from_the_lef(pdk):
+    w = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, None,
+                          SiteWireRCBackend(), make_route(pdk))
+    cuts = pdk.stack.vias_between("Metal1", make_route(pdk).layer)
+    assert w.via_up_ohm == pytest.approx(sum(pdk.stack.cut_ohm(c) for c in cuts) / w.cuts)
+
+
+def test_the_magic_backend_keeps_its_contact_rules(pdk):
+    w = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
+                          FakeWireRCBackend(), make_route(pdk))
+    assert w.via_up_ohm == wire_model(*pdk.model_args, make_route(pdk), cap_fn=fake_cap).via_up_ohm
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf")])
+def test_a_backend_that_returns_unusable_rc_is_refused(pdk, bad):
+    from longhaul.wire_rc import RCPerUm
+
+    class BadBackend(SiteWireRCBackend):
+        def rc_per_um(self, *args, **kwargs):
+            return RCPerUm(bad, 1e-16, 1e-16, 0.0)
+
+    with pytest.raises(ConfigError, match=r"wire RC backend .* returned") as excinfo:
+        wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, None, BadBackend(),
+                          make_route(pdk))
+    route = make_route(pdk)
+    width, spacing, _cuts = wire_geometry(pdk.stack, route)
+    message = str(excinfo.value)
+    assert f"for {route.layer} w={width:g}um s={spacing:g}um" in message
+    assert f"ground={route.ground_plane} over={route.over_layer}" in message
+
+
+def test_a_backend_that_returns_zero_capacitance_is_refused(pdk):
+    from longhaul.wire_rc import RCPerUm
+
+    class ZeroCBackend(SiteWireRCBackend):
+        def rc_per_um(self, *args, **kwargs):
+            return RCPerUm(0.05, 0.0, 0.0, 0.0)
+
+    with pytest.raises(ConfigError, match=r"c=0\.0"):
+        wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, None, ZeroCBackend(),
+                          make_route(pdk))
+
+
+def test_a_backend_can_supply_its_own_via_resistance(pdk):
+    class Overlay(SiteWireRCBackend):
+        def via_cut_ohm(self, cfg, pvt, cut_layer, stack, rules=None):
+            return 7.0
+    w = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, None, Overlay(),
+                          make_route(pdk))
+    n = len(pdk.stack.vias_between("Metal1", make_route(pdk).layer))
+    assert w.via_up_ohm == pytest.approx(7.0 * n / w.cuts)

@@ -1,0 +1,215 @@
+"""Simulator-neutral measurement specifications and their evaluation.
+
+A deck builder records what to measure as `Measure` specs. ngspice renders
+them as `meas` lines; other backends evaluate the same specs in Python from
+the simulated waveforms, following ngspice `meas` semantics: crossings are
+found independently from t=0 and linearly interpolated, and avg/integ use
+the trapezoid rule with linearly interpolated end points.
+"""
+
+import bisect
+import itertools
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+from longhaul.errors import MeasurementMissing, SimulationFailed
+
+
+@dataclass(frozen=True)
+class Signal:
+    """A waveform a measure reads: a node voltage, or a source current.
+
+    `kind` is `"v"` for a node voltage or `"i"` for the current into a voltage
+    source's positive terminal. `name` is the node name, or the source's
+    element name exactly as the deck writes it (for example `"VSENSE"`).
+    """
+
+    kind: str
+    name: str
+
+
+@dataclass(frozen=True)
+class Crossing:
+    """The first crossing of `level` by `signal` in direction `edge`."""
+
+    signal: Signal
+    level: float
+    edge: str  # "rise" or "fall"
+
+
+@dataclass(frozen=True)
+class Measure:
+    """One named measurement. `when` uses `targ`; `integ` ends at `stop_at`."""
+
+    name: str
+    kind: str  # "trig_targ", "when", "avg" or "integ"
+    trig: Crossing | None = None
+    targ: Crossing | None = None
+    signal: Signal | None = None
+    start_s: float = 0.0
+    stop_s: float | None = None
+    stop_at: str | None = None
+
+
+def _crossing_time(time: Sequence[float], values: Sequence[float],
+                   crossing: Crossing) -> float | None:
+    level = crossing.level
+    for i in range(1, min(len(time), len(values))):
+        prev, curr = values[i - 1], values[i]
+        if crossing.edge == "rise":
+            hit = prev < level <= curr
+        else:
+            hit = prev > level >= curr
+        if hit:
+            span = curr - prev
+            if span == 0:
+                return None
+            return time[i - 1] + (level - prev) * (time[i] - time[i - 1]) / span
+    return None
+
+
+def _value_at(time: Sequence[float], values: Sequence[float], at: float) -> float:
+    """The piecewise-linear value at `at`, clamped to the end samples outside."""
+    if at <= time[0]:
+        return values[0]
+    if at >= time[-1]:
+        return values[-1]
+    i = bisect.bisect_right(time, at) - 1
+    t0, t1 = time[i], time[i + 1]
+    if t1 == t0:
+        return values[i]
+    return values[i] + (values[i + 1] - values[i]) * (at - t0) / (t1 - t0)
+
+
+def _integral(time: Sequence[float], values: Sequence[float],
+              start: float, stop: float) -> float:
+    knots = [start] + [t for t in time if start < t < stop] + [stop]
+    total = 0.0
+    for a, b in itertools.pairwise(knots):
+        total += 0.5 * (_value_at(time, values, a) + _value_at(time, values, b)) * (b - a)
+    return total
+
+
+def evaluate(measures: Sequence[Measure], time: Sequence[float],
+             signals: Mapping[Signal, Sequence[float]]) -> dict[str, float]:
+    """Evaluate the measures in order over the waveforms; omit any it cannot.
+
+    `stop_at` reads an earlier measure's result, so a missing earlier measure
+    leaves the later one out too.
+    """
+    times = list(time)
+    results: dict[str, float] = {}
+
+    def series(signal: Signal | None) -> Sequence[float] | None:
+        if signal is None or signal not in signals or not times:
+            return None
+        values = signals[signal]
+        return values if len(values) == len(times) else None
+
+    def crossing_time(crossing: Crossing | None) -> float | None:
+        if crossing is None:
+            return None
+        values = series(crossing.signal)
+        return None if values is None else _crossing_time(times, values, crossing)
+
+    for measure in measures:
+        value: float | None = None
+        if measure.kind == "trig_targ":
+            trig = crossing_time(measure.trig)
+            targ = crossing_time(measure.targ)
+            value = None if trig is None or targ is None else targ - trig
+        elif measure.kind == "when":
+            value = crossing_time(measure.targ)
+        elif measure.kind in ("avg", "integ"):
+            values = series(measure.signal)
+            stop = measure.stop_s
+            if measure.kind == "integ":
+                stop = results.get(measure.stop_at) if measure.stop_at else None
+            if values is not None and stop is not None and stop > measure.start_s:
+                area = _integral(times, values, measure.start_s, stop)
+                value = area if measure.kind == "integ" else area / (stop - measure.start_s)
+        if value is not None and math.isfinite(value):
+            results[measure.name] = value
+    return results
+
+
+def check_measurements(found: Mapping[str, float], names: Sequence[str]) -> dict[str, float]:
+    """The named measurements from `found`, raising as ngspice parsing always has.
+
+    Missing or non-finite values raise MeasurementMissing; a non-positive
+    `tr_*` raises SimulationFailed. Name lookup is case-insensitive, as
+    simulator output casing is not consistent.
+    """
+    lowered = {name.lower(): value for name, value in found.items()}
+    missing = [n for n in names if n.lower() not in lowered
+               or not math.isfinite(lowered[n.lower()])]
+    if missing:
+        raise MeasurementMissing(f"measurement missing or not finite: {', '.join(missing)}")
+    values = {n: float(lowered[n.lower()]) for n in names}
+    bad = [n for n, v in values.items() if n.lower().startswith("tr_") and not v > 0]
+    if bad:
+        raise SimulationFailed(f"transition time not positive: {', '.join(bad)}")
+    return values
+
+
+def signal_to_json(signal: Signal) -> dict:
+    """One signal as a JSON-ready dict; `signal_from_json` is its inverse."""
+    return {"kind": signal.kind, "name": signal.name}
+
+
+def signal_from_json(doc: Mapping) -> Signal:
+    return Signal(kind=doc["kind"], name=doc["name"])
+
+
+def _crossing_to_json(crossing: Crossing | None) -> dict | None:
+    if crossing is None:
+        return None
+    return {"signal": signal_to_json(crossing.signal), "level": crossing.level,
+            "edge": crossing.edge}
+
+
+def _crossing_from_json(doc: Mapping | None) -> Crossing | None:
+    if doc is None:
+        return None
+    return Crossing(signal=signal_from_json(doc["signal"]), level=doc["level"],
+                    edge=doc["edge"])
+
+
+def measure_to_json(measure: Measure) -> dict:
+    """One measure as a JSON-ready dict; `measure_from_json` is its inverse."""
+    return {"name": measure.name, "kind": measure.kind,
+            "trig": _crossing_to_json(measure.trig), "targ": _crossing_to_json(measure.targ),
+            "signal": signal_to_json(measure.signal) if measure.signal is not None else None,
+            "start_s": measure.start_s, "stop_s": measure.stop_s,
+            "stop_at": measure.stop_at}
+
+
+def measure_from_json(doc: Mapping) -> Measure:
+    signal = doc.get("signal")
+    return Measure(name=doc["name"], kind=doc["kind"],
+                   trig=_crossing_from_json(doc.get("trig")),
+                   targ=_crossing_from_json(doc.get("targ")),
+                   signal=signal_from_json(signal) if signal is not None else None,
+                   start_s=doc["start_s"], stop_s=doc.get("stop_s"),
+                   stop_at=doc.get("stop_at"))
+
+
+def saved_signals(measures: Sequence[Measure],
+                  waveform: Sequence[Signal]) -> tuple[Signal, ...]:
+    """Every signal the measures and the waveform read, in first-use order."""
+    seen: list[Signal] = []
+
+    def add(signal: Signal) -> None:
+        if signal not in seen:
+            seen.append(signal)
+
+    for measure in measures:
+        for crossing in (measure.trig, measure.targ):
+            if crossing is not None:
+                add(crossing.signal)
+        if measure.signal is not None:
+            add(measure.signal)
+    for signal in waveform:
+        add(signal)
+    return tuple(seen)

@@ -156,6 +156,25 @@ def test_stage_inputs_copies_the_include_tree_and_osdi_modules(tmp_path):
     assert staged_osdi.read_bytes() == osdi.read_bytes()
 
 
+def test_stage_inputs_stages_every_model_section_file(tmp_path):
+    from longhaul.lsf import stage_inputs
+
+    corner = tmp_path / "corner.lib"
+    corner.write_text(".lib Corner_SS\n.param longhaul_corner=1\n.endl Corner_SS\n")
+    devices = tmp_path / "devices.lib"
+    devices.write_text(".lib LVT_Devices\n.endl LVT_Devices\n")
+    staging = tmp_path / "staging"
+
+    text = stage_inputs(f".lib {corner} Corner_SS\n.lib {devices} LVT_Devices\n", staging)
+
+    staged_corner = staging / str(corner).lstrip("/")
+    staged_devices = staging / str(devices).lstrip("/")
+    assert staged_corner.is_file() and staged_devices.is_file()
+    # Each line points into staging and still ends with its exact section name.
+    assert f".lib {staged_corner} Corner_SS" in text
+    assert f".lib {staged_devices} LVT_Devices" in text
+
+
 def test_stage_inputs_resolves_a_relative_include_beside_its_file(tmp_path):
     from longhaul.lsf import stage_inputs
 
@@ -210,7 +229,7 @@ def probe_job(key="k") -> ProbeJob:
         return Deck(text=f"{edge} deck {tstop_s}", edge=edge, n_stages=1,
                     tstop_s=tstop_s or 1e-9, names=("delay", "tr_1"), derate=1.0)
     return ProbeJob(key=key, make_deck=make_deck, backend_identity="ngspice:test",
-                    ngspice_identity="ngspice-test")
+                    simulator_identity="ngspice-test")
 
 
 class FakeScheduler:
@@ -261,7 +280,7 @@ class FakeScheduler:
                      if job_name == name), None)
 
 
-def write_response(job_dir: Path, *, key=None, backend=None, ngspice=None) -> None:
+def write_response(job_dir: Path, *, key=None, backend=None, simulator=None) -> None:
     """A valid worker response for the request in `job_dir`, plus its artifacts."""
     request = json.loads((job_dir / "request.json").read_text())
     (job_dir / "result").mkdir(exist_ok=True)
@@ -277,16 +296,16 @@ def write_response(job_dir: Path, *, key=None, backend=None, ngspice=None) -> No
         (job_dir / "result" / f"{edge}.sp").write_text(attempt["text"])
         (job_dir / "result" / f"{edge}.log").write_text("ok")
         (job_dir / "result" / f"{edge}_wave_full.dat").write_text("time v(x)\n")
-    response = {"version": 1, "key": key or request["key"],
+    response = {"version": 2, "key": key or request["key"],
                 "backend": backend or request["backend"],
-                "ngspice": ngspice or request["ngspice"], "edges": edges}
+                "simulator": simulator or request["simulator"], "edges": edges}
     tmp = job_dir / "response.tmp"
     tmp.write_text(json.dumps(response))
     tmp.replace(job_dir / "response.json")
 
 
 def executor(tmp_path, scheduler, **changes) -> LsfExecutor:
-    return LsfExecutor(settings(tmp_path, **changes), ngspice_id="ngspice-test",
+    return LsfExecutor(settings(tmp_path, **changes), simulator_id="ngspice-test",
                        backend_identity="ngspice:test", scheduler=scheduler,
                        study_id="study1")
 
@@ -460,7 +479,7 @@ def test_a_delayed_response_is_waited_for(tmp_path):
 @pytest.mark.parametrize("change, message", [
     ({"key": "other"}, "does not answer"),
     ({"backend": "other"}, "backend"),
-    ({"ngspice": "other"}, "simulator"),
+    ({"simulator": "other"}, "simulator"),
 ])
 def test_a_mismatched_response_is_rejected_and_nothing_is_copied(tmp_path, change,
                                                                  message):
@@ -470,6 +489,19 @@ def test_a_mismatched_response_is_rejected_and_nothing_is_copied(tmp_path, chang
     with pytest.raises(SimulationFailed, match=message):
         executor(tmp_path, sched).run_probe(probe_job(), work)
     assert not list(work.glob("*.sp"))
+
+
+def test_a_response_from_another_simulator_build_is_refused(tmp_path):
+    sched = FakeScheduler(["done"])
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd),
+                                                          simulator="spectre-B")
+    exec_ = LsfExecutor(settings(tmp_path), simulator_id="spectre-A",
+                        backend_identity="spectre:test", scheduler=sched,
+                        study_id="study1")
+    job = ProbeJob(key="k", make_deck=probe_job().make_deck,
+                   backend_identity="spectre:test", simulator_identity="spectre-A")
+    with pytest.raises(SimulationFailed, match="another simulator"):
+        exec_.run_probe(job, work_dir(tmp_path))
 
 
 def test_a_purged_job_still_gets_its_visibility_grace(tmp_path):
@@ -596,7 +628,7 @@ def test_a_probe_job_deadline_overrides_the_settings(tmp_path):
     job = probe_job()
     job = type(job)(key=job.key, make_deck=job.make_deck, timeout_s=0.08,
                     backend_identity=job.backend_identity,
-                    ngspice_identity=job.ngspice_identity)
+                    simulator_identity=job.simulator_identity)
     with pytest.raises(SimulationFailed, match="timed out"):
         executor(tmp_path, sched, timeout_s=30.0).run_probe(job, work_dir(tmp_path))
     assert sched.cancelled == ["100"]
@@ -642,8 +674,7 @@ class LocalFakeScheduler(FakeScheduler):
 
         def work():
             run_request(job_dir / "request.json", job_dir / "response.json",
-                        run_deck_fn=self.run_deck_fn,
-                        identity_fn=lambda: "ngspice-test")
+                        backends={"ngspice": (self.run_deck_fn, lambda: "ngspice-test")})
 
         threading.Thread(target=work, daemon=True).start()
         return job_id
@@ -671,7 +702,7 @@ def test_farm_and_local_execution_publish_the_same_probe(pdk, tmp_path, monkeypa
 
     farm_tech = fake_tech(pdk, tmp_path / "farm")
     sched = LocalFakeScheduler(fake_run)
-    farm_executor = LsfExecutor(settings(tmp_path), ngspice_id="ngspice-test",
+    farm_executor = LsfExecutor(settings(tmp_path), simulator_id="ngspice-test",
                                 backend_identity="ngspice:test", scheduler=sched)
     farm = simulate(farm_tech, r, 2, executor=farm_executor)
 
@@ -689,7 +720,7 @@ def test_concurrent_duplicate_probes_submit_one_farm_job(pdk, tmp_path):
 
     tech = fake_tech(pdk, tmp_path)
     sched = LocalFakeScheduler(fake_run)
-    farm_executor = LsfExecutor(settings(tmp_path), ngspice_id="ngspice-test",
+    farm_executor = LsfExecutor(settings(tmp_path), simulator_id="ngspice-test",
                                 backend_identity="ngspice:test", scheduler=sched)
     ledger = ProbeLedger()
     r = route(pdk, length_um=2000.0)
@@ -716,7 +747,7 @@ def test_a_failed_farm_probe_is_charged_once(pdk, tmp_path):
 
     tech = fake_tech(pdk, tmp_path)
     sched = FakeScheduler(["failed"])
-    farm_executor = LsfExecutor(settings(tmp_path), ngspice_id="ngspice-test",
+    farm_executor = LsfExecutor(settings(tmp_path), simulator_id="ngspice-test",
                                 backend_identity="ngspice:test", scheduler=sched)
     ledger = ProbeLedger(cap=1)
     with pytest.raises(SimulationFailed):
@@ -733,7 +764,7 @@ def test_a_failed_farm_probe_keeps_its_scheduler_log(pdk, tmp_path):
     sched = FakeScheduler(["failed"])
     sched.on_submit = lambda spec, job_id: (
         Path(spec.cwd) / "scheduler.log").write_text("Job <100>: exited\n")
-    farm_executor = LsfExecutor(settings(tmp_path), ngspice_id="ngspice-test",
+    farm_executor = LsfExecutor(settings(tmp_path), simulator_id="ngspice-test",
                                 backend_identity="ngspice:test", scheduler=sched)
     with pytest.raises(SimulationFailed) as caught:
         simulate(tech, route(pdk), 1, executor=farm_executor)

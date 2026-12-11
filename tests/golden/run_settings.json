@@ -1,0 +1,70 @@
+{
+  "delay_target_swing_pct": 50.0,
+  "end_load": {
+    "drive": 4,
+    "family": "buf"
+  },
+  "lpe_gds": "None",
+  "lpe_prebuilt": [
+    "<ROOT>/src/longhaul/demo/ihp-sg13cmos5l/lpe"
+  ],
+  "lpe_prebuilt_libraries": [],
+  "magic_id": "magic-test",
+  "magic_layers": {
+    "FOX": "substrate",
+    "Metal1": "metal1",
+    "Metal2": "metal2",
+    "Metal3": "metal3",
+    "Metal4": "metal4",
+    "TopMetal1": "metal5"
+  },
+  "magic_style": "ngspice",
+  "magic_vias": {
+    "TopVia1": "via4",
+    "Via1": "via1",
+    "Via2": "via2",
+    "Via3": "via3"
+  },
+  "max_pi_segment_um": 50.0,
+  "models": [
+    {
+      "corners": [],
+      "path": "<ROOT>/src/longhaul/demo/ihp-sg13cmos5l/ngspice/models/cornerMOSlv.lib",
+      "section": "mos_{corner}",
+      "vths": []
+    }
+  ],
+  "ngspice_id": "ngspice-test",
+  "polarity": {
+    "drive": 2,
+    "family": "inv",
+    "fanout": 3,
+    "policy": "auto"
+  },
+  "pull_ohms": 0.0,
+  "pvt": {
+    "corner": "SS",
+    "temperature": 125.0,
+    "voltage": 1.08
+  },
+  "rc_corner": "hrhc",
+  "reduce": {
+    "algorithm": "lump",
+    "binary": "<ROOT>/src/longhaul/demo/bin/spice-subckt-rc-reduce",
+    "max_fill": 6,
+    "r_threshold": 0.0,
+    "short_body_to_rail": true,
+    "tau": 1e-14
+  },
+  "tc1_ppm_per_k": {
+    "Metal1": 3400.0,
+    "Metal2": 3500.0,
+    "Metal3": 3500.0,
+    "Metal4": 3500.0,
+    "TopMetal1": 3700.0
+  },
+  "tc_reference_c": 26.85,
+  "tran_step_auto": true,
+  "tran_step_ps": null,
+  "tran_step_scale": 1.0
+}

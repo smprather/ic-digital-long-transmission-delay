@@ -47,6 +47,15 @@ class TransientSimBackend(ABC):
     """
 
     requires_tools = False
+    tool: str | None = None  # the external simulator executable, when there is one
+
+    @property
+    def simulator_identity(self) -> str:
+        """The simulator tool's own version identity (`""` when it has none)."""
+        return ""
+
+    def refresh_identity(self, cancel: CancelToken | None = None) -> None:
+        """Re-read the tool identity into this backend; the default keeps it."""
 
     @property
     @abstractmethod
@@ -134,6 +143,7 @@ class NgspiceTransientBackend(TransientSimBackend):
     """The default transient backend: build and run ngspice decks."""
 
     requires_tools = True
+    tool = "ngspice"
 
     def __init__(self, ngspice_id: str) -> None:
         self.ngspice_id = ngspice_id
@@ -145,6 +155,16 @@ class NgspiceTransientBackend(TransientSimBackend):
     @property
     def identity(self) -> str:
         return f"ngspice:{self.ngspice_id}"
+
+    @property
+    def simulator_identity(self) -> str:
+        return self.ngspice_id
+
+    def refresh_identity(self, cancel: CancelToken | None = None) -> None:
+        # Resolved through tech, which owns the identity lookup load_tech uses.
+        from longhaul.tech import ngspice_identity
+
+        self.ngspice_id = ngspice_identity(cancel)
 
     def build_deck(
         self,

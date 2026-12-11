@@ -1,0 +1,258 @@
+"""Spectre decks and the Spectre transient backend"""
+
+import os
+from dataclasses import replace
+
+import pytest
+from helpers import fake_cap, route
+
+from longhaul.deck import build_circuit, render_ngspice, render_shared, spice_signal
+from longhaul.errors import ConfigError, MeasurementMissing, SimulationFailed
+from longhaul.measure import saved_signals
+from longhaul.model import end_spec, wire_model
+from longhaul.psf import write_psf_ascii
+from longhaul.spectre import (
+    SpectreTransientBackend,
+    build_spectre_deck,
+    render_spectre,
+    spectre_identity,
+)
+
+
+def _circuit(pdk):
+    cfg = replace(pdk.cfg, osdi=())
+    r = route(pdk, family="buf", drive=4)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    end = end_spec(cfg, pdk.catalog, r)
+    cells = [pdk.catalog.get(r.vth, r.family, r.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    return build_circuit(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "rise", end=end,
+                         netlists={c.name: cfg.netlists[0] for c in cells})
+
+
+def test_both_decks_carry_the_shared_cards_unchanged(pdk):
+    circuit = _circuit(pdk)
+    shared = render_shared(circuit)
+    assert shared[0].startswith(".option TEMP=") and shared[-1].startswith(".tran ")
+    for text in (render_ngspice(circuit, pdk.cfg.osdi), render_spectre(circuit)):
+        lines = text.splitlines()
+        at = lines.index(shared[0])
+        assert lines[at:at + len(shared)] == shared
+
+
+def test_ngspice_runs_the_shared_tran_card(pdk):
+    circuit = _circuit(pdk)
+    lines = render_ngspice(circuit, pdk.cfg.osdi).splitlines()
+    after = lines.index(render_shared(circuit)[-1]) + 1
+    assert lines[after:after + 2] == [".control", "run"]
+    assert not any(line.startswith("tran ") for line in lines)
+
+
+def test_spectre_adds_only_its_own_lines_after_the_shared_cards(pdk):
+    circuit = _circuit(pdk)
+    lines = render_spectre(circuit).splitlines()
+    assert lines[0].startswith("* longhaul ")
+    assert lines[1:1 + len(render_shared(circuit))] == render_shared(circuit)
+    probe = " ".join(spice_signal(s) for s in saved_signals(circuit.measures, circuit.waveform))
+    assert lines[1 + len(render_shared(circuit)):] == [
+        ".option probe", f".probe tran {probe}", "simulator lang=spectre",
+        'lhopts options precision="%.12g"', "simulator lang=spice", ".end"]
+    assert "i(vsense)" in probe and "v(in)" in probe
+
+
+def test_osdi_modules_are_refused_under_spectre(pdk):
+    cfg = pdk.cfg  # its own osdi
+    r = route(pdk, family="buf", drive=4)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    end = end_spec(cfg, pdk.catalog, r)
+    cells = [pdk.catalog.get(r.vth, r.family, r.drive), end.cell]
+    with pytest.raises(ConfigError, match=r"spice\.osdi"):
+        build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "rise", end=end,
+                           netlists={c.name: cfg.netlists[0] for c in cells if c is not None})
+
+
+_FAKE_SPECTRE = """#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "-W" ]; then echo "sub-version 23.1.0.063.isr8 64bit (fake)"; exit 0; fi
+done
+last=""; raw=""; prev=""
+for a in "$@"; do
+  if [ "$prev" = "-raw" ]; then raw="$a"; fi
+  prev="$a"; last="$a"
+done
+case "$last" in *.sp) ;; *) exit 2 ;; esac
+mkdir -p "$raw"
+cp "{psf}" "$raw/{out_name}"
+echo "spectre completes with 0 errors"
+exit {code}
+"""
+
+
+def _fake_spectre(tmp_path, monkeypatch, psf, code=0, out_name="timeSweep.tran"):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "spectre"
+    script.write_text(_FAKE_SPECTRE.format(psf=psf, out_name=out_name, code=code))
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    return script
+
+
+def _spectre_deck(pdk, r=None):
+    cfg = replace(pdk.cfg, osdi=())
+    r = r or route(pdk, family="buf", drive=4)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    end = end_spec(cfg, pdk.catalog, r)
+    cells = [pdk.catalog.get(r.vth, r.family, r.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    return build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "rise", end=end,
+                              netlists={c.name: cfg.netlists[0] for c in cells})
+
+
+def _ideal_psf(pdk, tmp_path, held=False):
+    """Ideal ramps: v(in) 0->VDD over [100 ps, 150 ps], stage k delayed 10k ps."""
+    vdd = pdk.pvt.voltage
+    times = [i * 1e-12 for i in range(301)]
+
+    def ramp(delay_ps):
+        start = (100 + delay_ps) * 1e-12
+        stop = start + 50e-12
+        return [0.0 if t <= start else vdd if t >= stop
+                else vdd * (t - start) / (50e-12) for t in times]
+
+    traces = {"in": ramp(0), "p1": ramp(10), "p2": ramp(20), "p3": ramp(30),
+              "eo": ramp(40), "vsense:p": [1e-6] * len(times)}
+    if held:
+        for name in ("p1", "p2", "p3", "eo"):
+            traces[name] = [0.0] * len(times)
+    path = tmp_path / "ideal.tran"
+    write_psf_ascii(path, times, traces)
+    return path
+
+
+def _run_ideal(pdk, tmp_path, monkeypatch, out_name="timeSweep.tran", held=False):
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path, held), out_name=out_name)
+    work = tmp_path / "work"
+    out = SpectreTransientBackend("fake").run_deck(_spectre_deck(pdk), work, None)
+    return out, work
+
+
+def test_a_spectre_run_measures_from_the_psf_waveforms(pdk, tmp_path, monkeypatch):
+    out, work = _run_ideal(pdk, tmp_path, monkeypatch)
+    assert out.values["d_1"] == pytest.approx(10e-12, rel=1e-6)
+    assert out.values["i_init"] == pytest.approx(1e-6)
+    assert (work / "rise_wave_full.dat").read_text().splitlines()[0].split()[0] == "time"
+
+
+def test_the_newer_output_name_is_read_too(pdk, tmp_path, monkeypatch):
+    out, _work = _run_ideal(pdk, tmp_path, monkeypatch, out_name="timeSweep.tran.tran")
+    assert out.values["d_1"] == pytest.approx(10e-12, rel=1e-6)
+    assert out.values["i_init"] == pytest.approx(1e-6)
+
+
+def test_an_earlier_attempts_output_is_never_measured(pdk, tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    stale = work / "rise.raw" / "timeSweep.tran.tran"
+    stale.parent.mkdir(parents=True)
+    write_psf_ascii(stale, [0.0, 1e-12], {"in": [0.0, 1.0], "p1": [0.0, 0.0],
+                                          "p2": [0.0, 0.0], "p3": [0.0, 0.0],
+                                          "eo": [0.0, 0.0], "vsense:p": [0.0, 0.0]})
+    out, _work = _run_ideal(pdk, tmp_path, monkeypatch)
+    assert out.values["d_1"] == pytest.approx(10e-12, rel=1e-6)
+    assert not stale.exists()
+
+
+def test_a_missing_output_file_lists_the_raw_directory(pdk, tmp_path, monkeypatch):
+    with pytest.raises(SimulationFailed, match="other.tran"):
+        _run_ideal(pdk, tmp_path, monkeypatch, out_name="other.tran")
+
+
+def test_a_missing_crossing_retries_with_a_longer_stop_time(pdk, tmp_path, monkeypatch):
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path, held=True))
+    backend = SpectreTransientBackend("fake")
+    deck = _spectre_deck(pdk)
+    with pytest.raises(MeasurementMissing, match=r"after 2 runs"):
+        backend.run_with_retry(lambda t: replace(deck, tstop_s=t) if t else deck,
+                               tmp_path / "work", None, retries=1)
+
+
+def test_a_failing_spectre_names_its_log(pdk, tmp_path, monkeypatch):
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path), code=3)
+    with pytest.raises(SimulationFailed, match=r"spectre exited with status 3.*rise\.log"):
+        SpectreTransientBackend("fake").run_deck(_spectre_deck(pdk), tmp_path / "work", None)
+
+
+def test_the_spectre_identity_is_its_subversion_and_hash(tmp_path, monkeypatch):
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(_PdkStub, tmp_path))
+    ident = spectre_identity()
+    assert ident.startswith("sub-version 23.1.0.063.isr8 64bit (fake)") and "sha256=" in ident
+
+
+@pytest.mark.parametrize("var", ["spectre_DEFAULTS", "SPECTRE_DEFAULTS"])
+def test_site_default_options_are_part_of_the_spectre_identity(tmp_path, monkeypatch, var):
+    # Spectre prepends these options to every run, so they can change any result.
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(_PdkStub, tmp_path))
+    for name in ("spectre_DEFAULTS", "SPECTRE_DEFAULTS"):
+        monkeypatch.delenv(name, raising=False)
+    plain = spectre_identity()
+    monkeypatch.setenv(var, "+aps")
+    with_defaults = spectre_identity()
+    assert with_defaults != plain and with_defaults.endswith(f"{var}=+aps")
+
+
+class _PdkStub:
+    class pvt:
+        voltage = 1.08
+
+
+@pytest.mark.slow
+def test_spectre_output_built_from_ngspice_waveforms_measures_like_ngspice(pdk, tmp_path,
+                                                                           monkeypatch):
+    from longhaul.deck import build_deck
+    from longhaul.ngspice import run_with_retry as ng_run_with_retry
+
+    cfg = pdk.cfg
+    r = route(pdk, length_um=2000.0, family="buf", drive=4, supply_pin_ohms=10.0,
+              end_load=True)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    end = end_spec(cfg, pdk.catalog, r)
+    cells = [pdk.catalog.get(r.vth, r.family, r.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    netlists = {c.name: cfg.netlists[0] for c in cells}
+    ng_deck = build_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "rise", end=end,
+                         netlists=netlists)
+    signals = saved_signals(ng_deck.measures, ng_deck.waveform)
+    lines = ng_deck.text.replace("set wr_singlescale",
+                                 "set wr_singlescale\nset numdgt=12").splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("wrdata "))
+    lines.insert(at + 1, "wrdata all.dat " + " ".join(spice_signal(s) for s in signals))
+    ng_deck = replace(ng_deck, text="\n".join(lines) + "\n")
+
+    ng_work = tmp_path / "ng"
+    ng_work.mkdir()
+    # The extra wrdata is spliced into this one text, so a longer stop time would
+    # need a rebuilt deck: a missing measurement must fail here, not rerun the same text.
+    _used, ng_out = ng_run_with_retry(lambda _: ng_deck, ng_work, None, retries=0)
+    rows = []
+    for line in (ng_work / "all.dat").read_text().splitlines():
+        try:
+            rows.append([float(part) for part in line.split()])
+        except ValueError:
+            continue
+    times = [row[0] for row in rows]
+    traces = {}
+    for i, signal in enumerate(signals):
+        name = signal.name if signal.kind == "v" else f"{signal.name.lower()}:p"
+        traces[name] = [row[i + 1] for row in rows]
+    psf_path = tmp_path / "ng.tran"
+    write_psf_ascii(psf_path, times, traces)
+    _fake_spectre(tmp_path, monkeypatch, psf_path)
+
+    sp_deck = _spectre_deck(pdk, r)
+    sp_out = SpectreTransientBackend("fake").run_deck(sp_deck, tmp_path / "sp", None)
+    for name in ng_out.values:
+        rel = 1e-2 if name in ("i_init", "q_route") else 1e-3
+        assert sp_out.values[name] == pytest.approx(ng_out.values[name], rel=rel, abs=0.0), name

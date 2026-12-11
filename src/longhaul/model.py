@@ -12,6 +12,7 @@ from longhaul.liberty import Pvt, Thresholds
 from longhaul.magic_cap import CapGeometry, CapPerUm
 from longhaul.magic_rules import MagicRules
 from longhaul.techlef import LayerStack
+from longhaul.wire_rc import magic_via_cut_ohm
 
 
 @dataclass(frozen=True)
@@ -263,12 +264,10 @@ def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, 
     return width, spacing, max(route.via_cuts, required_via_cuts(stack, route))
 
 
-def via_stack_ohm(cfg: Config, rules: MagicRules, stack: LayerStack,
+def via_stack_ohm(cut_ohm: Callable[[str], float], stack: LayerStack,
                   pin_layer: str, layer: str, cuts: int) -> float:
     """The resistance of the vias between a cell's pin layer and `layer`, per cut."""
-    total_mohm = sum(rules.contact(cfg.rc_corner, cfg.magic_vias[via])
-                     for via in stack.vias_between(pin_layer, layer))
-    return total_mohm / 1000.0 / cuts
+    return sum(cut_ohm(via) for via in stack.vias_between(pin_layer, layer)) / cuts
 
 
 def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules: MagicRules,
@@ -279,6 +278,10 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
     `end_cell` overrides which cell's pin layer the last stage's down-via uses,
     for a restorer end; it defaults to the configured end-load cell.
     """
+    if cfg.rc_corner is None:
+        raise ConfigError("rc.corner is required for the Magic wire model")
+    if cfg.tc_reference_c is None:
+        raise ConfigError("rc.tc_reference_c is required for the Magic wire model")
     cell = catalog.get(route.vth, route.family, route.drive)
     end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
     width, spacing, cuts = wire_geometry(stack, route)
@@ -293,7 +296,8 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
     cap = cap_fn(geometry)
 
     def via(pin_layer: str) -> float:
-        return via_stack_ohm(cfg, rules, stack, pin_layer, route.layer, cuts)
+        return via_stack_ohm(lambda cut: magic_via_cut_ohm(cfg, cut, rules), stack,
+                             pin_layer, route.layer, cuts)
 
     return WireModel(
         width_um=width, spacing_um=spacing, cuts=cuts,
@@ -305,13 +309,13 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
 
 
 def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack,
-                      rules: MagicRules, wire_rc_backend, route: RouteInputs,
+                      rules: MagicRules | None, wire_rc_backend, route: RouteInputs,
                       end_cell: Cell | None = None,
                       cancel=None) -> WireModel:
     """Electrical model of one route through a wire-RC backend.
 
-    The geometry and the via resistances are shared with `wire_model`; only the
-    per-micron RC comes from the backend, in the SI units `RCPerUm` declares.
+    The geometry is shared with `wire_model`; the per-micron RC and the via
+    resistances come from the backend.
     """
     from longhaul.ngspice import raise_if_cancelled
 
@@ -324,13 +328,31 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
         ground_plane=None if route.ground_plane in ("FOX", "none") else route.ground_plane,
         over_plane=None if route.over_layer == "none" else route.over_layer,
         cap_multiplier=route.cap_multiplier, rules=rules, stack=stack, cancel=cancel)
+    bad = []
+    if not (math.isfinite(rc.r_ohm_per_um) and rc.r_ohm_per_um > 0):
+        bad.append(f"r={rc.r_ohm_per_um!r}")
+    if not (math.isfinite(rc.c_f_per_um) and rc.c_f_per_um > 0):
+        bad.append(f"c={rc.c_f_per_um!r}")
+    for label, value in (("c_ground", rc.c_ground_f_per_um),
+                         ("c_couple", rc.c_couple_f_per_um)):
+        if not (math.isfinite(value) and value >= 0):
+            bad.append(f"{label}={value!r}")
+    if bad:
+        raise ConfigError(
+            f"wire RC backend {wire_rc_backend.name} returned unusable RC per um "
+            f"for {route.layer} w={width:g}um s={spacing:g}um "
+            f"ground={route.ground_plane} over={route.over_layer}: {', '.join(bad)}")
     raise_if_cancelled(cancel)
+
+    def via(pin_layer: str) -> float:
+        return via_stack_ohm(
+            lambda cut: wire_rc_backend.via_cut_ohm(cfg, pvt, cut, stack, rules),
+            stack, pin_layer, route.layer, cuts)
+
     return WireModel(
         width_um=width, spacing_um=spacing, cuts=cuts,
         r_ohm_per_um=rc.r_ohm_per_um, c_f_per_um=rc.c_f_per_um,
         c_ground_f_per_um=rc.c_ground_f_per_um,
         c_couple_f_per_um=rc.c_couple_f_per_um, cap=None,
-        via_up_ohm=via_stack_ohm(cfg, rules, stack, cell.pin_layer, route.layer, cuts),
-        via_down_ohm=via_stack_ohm(cfg, rules, stack, cell.pin_layer, route.layer, cuts),
-        via_down_end_ohm=via_stack_ohm(cfg, rules, stack, end_cell.pin_layer, route.layer,
-                                       cuts))
+        via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
+        via_down_end_ohm=via(end_cell.pin_layer))

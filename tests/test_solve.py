@@ -475,11 +475,11 @@ def test_restorer_facts_use_the_selected_receivers_pin_layer(tmp_tech, inv_route
     r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
     assert r.polarity_fix == "restorer" and r.facts is not None
     cuts = wire_geometry(tmp_tech.stack, inv_route)[2]
-    chosen = via_stack_ohm(tmp_tech.cfg, tmp_tech.rules, tmp_tech.stack, "Metal3",
+    chosen = via_stack_ohm(tmp_tech.via_cut_ohm, tmp_tech.stack, "Metal3",
                            inv_route.layer, cuts)
     load = tmp_tech.catalog.get(inv_route.vth, tmp_tech.cfg.end_load_family,
                                 tmp_tech.cfg.end_load_drive)
-    default = via_stack_ohm(tmp_tech.cfg, tmp_tech.rules, tmp_tech.stack,
+    default = via_stack_ohm(tmp_tech.via_cut_ohm, tmp_tech.stack,
                             load.pin_layer, inv_route.layer, cuts)
     assert chosen != default
     assert r.facts.via_down_end_ohm == pytest.approx(chosen, rel=1e-9, abs=0.0)
@@ -750,3 +750,56 @@ def test_auto_polarity_compares_late_delay(tmp_tech, inv_route):
     at_zero = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim, sigma=0.0)
     assert (at_zero.n_stages, at_zero.polarity_fix) == (3, "restorer")
 
+
+
+def test_concurrent_solves_prepare_on_half_the_workers(tmp_tech, route):
+    # A farm study runs far more solves at once than the machine has cores, and
+    # each one extracts its wire and cells locally before any probe.
+    from concurrent.futures import ThreadPoolExecutor
+
+    from longhaul.tech import PreparationSlots
+
+    tmp_tech.preparation = PreparationSlots(tmp_tech.workers)
+    lock = threading.Lock()
+    active = peak = 0
+    real_wire = tmp_tech.wire
+
+    def wire(r, end_cell=None, cancel=None):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.05)
+        with lock:
+            active -= 1
+        return real_wire(r, end_cell)
+
+    tmp_tech.wire = wire
+    sim = fake({n: 10 for n in range(1, 9)})
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(
+            lambda _: solve(tmp_tech, route, 0.05, simulate_fn=sim, batch=1), range(8)))
+    assert all(r.status == "met" for r in results)
+    assert peak == tmp_tech.workers // 2
+
+
+def test_a_solve_waiting_for_a_preparation_slot_can_be_cancelled(tmp_tech, route):
+    from longhaul.tech import PreparationSlots
+
+    tmp_tech.preparation = PreparationSlots(2)  # one slot, held below
+    prepared = []
+    real_wire = tmp_tech.wire
+    tmp_tech.wire = lambda r, end_cell=None, cancel=None: prepared.append(r) or real_wire(r)
+    cancel = CancelToken()
+    out = []
+    with tmp_tech.preparation.hold():
+        worker = threading.Thread(target=lambda: out.append(solve(
+            tmp_tech, route, 0.05, cancel=cancel,
+            simulate_fn=fake({n: 10 for n in range(1, 9)}))))
+        worker.start()
+        time.sleep(0.1)
+        assert worker.is_alive() and not prepared  # waiting for the slot
+        cancel.cancel()
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert out[0].status == "cancelled" and not prepared

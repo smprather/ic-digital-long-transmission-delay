@@ -78,8 +78,11 @@ def count_elements(text: str) -> tuple[int, int, tuple[str, ...]]:
 def reorder_subckt_ports(text: str, cell: str, ports: Sequence[str]) -> str:
     """Rewrite the `.subckt <cell>` line to `ports` in order, extra ports last.
 
-    Safe because the body refers to internal nets by name. Raises ConfigError
-    when the subckt is absent or a required port is missing from it.
+    Ports match regardless of case, and the rewritten header keeps the
+    netlist's own spelling of each port. Safe because the body refers to
+    internal nets by name. Raises ConfigError when the subckt is absent, a
+    required port is missing from it, or a required port matches two of its
+    ports (names differing only in case).
     """
     canonical = [p for p in ports]
     lines = text.splitlines()
@@ -89,12 +92,26 @@ def reorder_subckt_ports(text: str, cell: str, ports: Sequence[str]) -> str:
             if len(tokens) < 2 or tokens[1].lower() != cell.lower():
                 continue
             present = tokens[2:]
-            missing = [p for p in canonical if p not in present]
+            lowered = [t.lower() for t in present]
+            matched: list[str] = []
+            missing: list[str] = []
+            used: set[int] = set()
+            for p in canonical:
+                hits = [j for j, low in enumerate(lowered) if low == p.lower()]
+                if len(hits) > 1:
+                    raise ConfigError(
+                        f"LPE netlist for {cell} is ambiguous: catalog port {p} matches "
+                        f"both {present[hits[0]]} and {present[hits[1]]}")
+                if hits:
+                    matched.append(present[hits[0]])
+                    used.add(hits[0])
+                else:
+                    missing.append(p)
             if missing:
                 raise ConfigError(
                     f"LPE netlist for {cell} is missing ports {missing}; it has {present}")
-            extra = [p for p in present if p not in canonical]
-            lines[i] = ".subckt " + " ".join([tokens[1], *canonical, *extra])
+            extra = [t for j, t in enumerate(present) if j not in used]
+            lines[i] = ".subckt " + " ".join([tokens[1], *matched, *extra])
             return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
     raise ConfigError(f"LPE netlist has no .subckt {cell}")
 

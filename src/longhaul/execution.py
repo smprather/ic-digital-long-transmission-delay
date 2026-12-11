@@ -36,7 +36,7 @@ class ProbeJob:
     make_deck: Callable[[str, float | None], Deck]
     retries: int | None = None  # None: the executor's own default
     backend_identity: str = ""
-    ngspice_identity: str = ""
+    simulator_identity: str = ""
     timeout_s: float | None = None  # None: the executor's configured deadline
 
     def retry_count(self, default: int = DEFAULT_RETRIES) -> int:
@@ -135,8 +135,16 @@ class LocalExecutor:
 def _lsf_executor(settings: "LsfSettings", tech: "Tech") -> ProbeExecutor:
     from longhaul.lsf import LsfExecutor
 
-    return LsfExecutor(settings, ngspice_id=getattr(tech, "ngspice_id", ""),
+    return LsfExecutor(settings, simulator_id=tech.transient_backend.simulator_identity,
                        backend_identity=tech.transient_backend.identity)
+
+
+def farm_max_jobs(tech: "Tech") -> int | None:
+    """The farm cap on pending plus running jobs for one study, or None when local."""
+    settings = getattr(tech.cfg, "execution_lsf", None)
+    if settings is None or not settings.enabled:
+        return None
+    return settings.max_jobs
 
 
 def study_executor(tech: "Tech") -> ProbeExecutor | None:

@@ -6,7 +6,8 @@ import os
 import re
 import tempfile
 import tomllib
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,44 @@ class LibertySource:
 class ModelLib:
     path: Path
     section: str  # keeps the {corner} template
+    corners: tuple[str, ...] = ()  # empty: applies at every corner
+    vths: tuple[str, ...] = ()  # empty: applies to every Vth (a common include)
+
+
+@dataclass(frozen=True)
+class ModelInclude:
+    path: Path
+    section: str  # already resolved for this run; spelling kept exactly
+
+
+def resolve_models(models: Sequence[ModelLib], corner: str,
+                   vths: Iterable[str]) -> tuple[ModelInclude, ...]:
+    """The ordered model includes for one deck: the run corner and these Vths.
+
+    Config order is kept; when two chosen entries resolve to the same
+    (path, section) the first stays and later ones are dropped. Corner and
+    Vth matching is exact and case-sensitive. The one substitution is the
+    {corner} template in the section, lowered as before.
+    """
+    requested = tuple(vths)
+    cornered = [m for m in models if m.corners]
+    if cornered and not any(corner in m.corners for m in cornered):
+        named = list(dict.fromkeys(c for m in cornered for c in m.corners))
+        raise ConfigError(
+            f"no [[spice.models]] entry for corner {corner}; "
+            f"entries name corners {named}")
+    at_corner = [m for m in models if not m.corners or corner in m.corners]
+    if any(m.vths for m in models):
+        mapped = {v for m in at_corner for v in m.vths}
+        for vth in requested:
+            if vth not in mapped:
+                raise ConfigError(
+                    f'no [[spice.models]] entry for Vth {vth} at corner {corner}; '
+                    f'add one with vth = "{vth}"')
+    wanted = set(requested)
+    chosen = [ModelInclude(m.path, m.section.format(corner=corner.lower()))
+              for m in at_corner if not m.vths or wanted.intersection(m.vths)]
+    return tuple(dict.fromkeys(chosen))
 
 
 @dataclass(frozen=True)
@@ -78,11 +117,11 @@ class Config:
     spacing_factor: Range
     cap_multiplier: Range
     pull_ohms: float
-    magic_tech: Path
-    magicrc: Path
-    magic_style: str
-    rc_corner: str
-    tc_reference_c: float
+    magic_tech: Path | None
+    magicrc: Path | None
+    magic_style: str | None
+    rc_corner: str | None
+    tc_reference_c: float | None
     magic_layers: dict[str, str]
     magic_vias: dict[str, str]
     tc1_ppm_per_k: dict[str, float]
@@ -115,6 +154,10 @@ class Config:
     models: tuple[ModelLib, ...]
     variation_sigma: float
     execution_lsf: LsfSettings | None
+    rail_pins: dict[str, str] = field(default_factory=dict)
+    lpe_prebuilt_libraries: tuple[Path, ...] = ()
+    simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
+    rc_backend: str = "magic"  # rc.backend: "magic" or a "module:callable" site factory
 
 
 def _get(table: dict[str, Any], key: str, prefix: str) -> Any:
@@ -476,6 +519,86 @@ def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
         env=tuple(env))
 
 
+def _rail_pins(root: dict) -> dict[str, str]:
+    """The [cells.rail_pins] table: auxiliary pin name -> "power" or "ground".
+
+    Absent means no auxiliary pins; every cell then keeps its plain
+    input, output and two primary rails.
+    """
+    table = _optional_table(root, "cells.rail_pins")
+    if table is None:
+        return {}
+    pins = {}
+    for pin, role in table.items():
+        role = _typed(role, "str", f"cells.rail_pins.{pin}")
+        if role not in ("power", "ground"):
+            raise ConfigError(
+                f"config key cells.rail_pins.{pin} must be one of power, ground, "
+                f"got {role!r}")
+        pins[pin] = role
+    return pins
+
+
+def _optional_scalar(root: dict, dotted: str, kind: str) -> Any:
+    """A scalar key that may be omitted: an absent table or key means None."""
+    table = root
+    *parents, key = dotted.split(".")
+    for part in parents:
+        table = table.get(part)
+        if not isinstance(table, dict):
+            return None
+    if key not in table:
+        return None
+    return _typed(table[key], kind, dotted)
+
+
+def _optional_str_map(root: dict, dotted: str, kind: str) -> dict:
+    """A map key that may be omitted: an absent table or key means {}."""
+    table = root
+    *parents, key = dotted.split(".")
+    for part in parents:
+        table = table.get(part)
+        if not isinstance(table, dict):
+            return {}
+    if key not in table:
+        return {}
+    return _str_map(root, dotted, kind)
+
+
+def _rc_backend(root: dict) -> str:
+    """`rc.backend`: "magic", or a "module:callable" site factory; absent means magic."""
+    rc = root.get("rc")
+    if not isinstance(rc, dict) or "backend" not in rc:
+        return "magic"
+    value = _typed(rc["backend"], "str", "rc.backend")
+    if value == "magic" or ":" in value:
+        return value
+    raise ConfigError(
+        f'config key rc.backend must be "magic" or "module:callable", got {value!r}')
+
+
+def _simulator(root: dict) -> str:
+    """`spice.simulator`, defaulting to ngspice when the key is absent."""
+    spice = root.get("spice")
+    if not isinstance(spice, dict) or "simulator" not in spice:
+        return "ngspice"
+    return _enum(root, "spice.simulator", ("ngspice", "spectre"))
+
+
+def _model_key_list(entry: dict, key: str, where: str) -> tuple[str, ...]:
+    """A model entry's corner/vth key: absent (), a string, or a non-empty list."""
+    if key not in entry:
+        return ()
+    value = entry[key]
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list) and value:
+        return tuple(_typed(item, "str", f"{where}.{key}") for item in value)
+    raise ConfigError(
+        f"config key {where}.{key} must be a string or a non-empty list of "
+        f"strings, got {value!r}")
+
+
 def _variation_sigma(root: dict) -> float:
     """The [variation] sigma multiplier: how many sigmas the bounds report.
 
@@ -509,7 +632,7 @@ def _check_values(cfg: Config) -> None:
     if not (math.isfinite(cfg.pull_ohms) and cfg.pull_ohms >= 0):
         raise ConfigError(f"config key experimental.pull_ohms must be finite and at least 0, "
                           f"got {cfg.pull_ohms}")
-    if not math.isfinite(cfg.tc_reference_c):
+    if cfg.tc_reference_c is not None and not math.isfinite(cfg.tc_reference_c):
         raise ConfigError(f"config key rc.tc_reference_c must be finite, "
                           f"got {cfg.tc_reference_c}")
     # A percentage of the supply: 0 never crosses and 100 is the rail, so neither
@@ -548,14 +671,25 @@ def load_config(path: Path) -> Config:
     models = []
     for i, entry in enumerate(_list(root, "spice.models")):
         where = f"spice.models[{i}]"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"config key {where} must be a table, got {entry!r}")
+        for key in entry:
+            if key not in ("corner", "path", "section", "vth"):
+                raise ConfigError(
+                    f"config key {where} has unknown key {key!r}; "
+                    f"allowed keys are corner, path, section, vth")
         models.append(ModelLib(
             _asset(_typed(_get(entry, "path", where), "str", f"{where}.path"), base),
             _typed(_get(entry, "section", where), "str", f"{where}.section"),
+            corners=_model_key_list(entry, "corner", where),
+            vths=_model_key_list(entry, "vth", where),
         ))
     cuts = _list(root, "wire.via_cuts.choices")
     for c in cuts:
         _typed(c, "int", "wire.via_cuts.choices")
     tran_step_ps, tran_step_auto = _step_policy(root, "solve.tran_step")
+    rc_backend = _rc_backend(root)
+    magic_keys = rc_backend == "magic"
 
     cfg = Config(
         path=path,
@@ -578,14 +712,22 @@ def load_config(path: Path) -> Config:
         spacing_factor=_range(root, "wire.spacing_factor"),
         cap_multiplier=_range(root, "wire.cap_multiplier"),
         pull_ohms=_scalar(root, "experimental.pull_ohms", "float"),
-        magic_tech=_asset(_scalar(root, "rc.magic_tech", "str"), base),
-        magicrc=_asset(_scalar(root, "rc.magicrc", "str"), base),
-        magic_style=_scalar(root, "rc.magic_style", "str"),
-        rc_corner=_scalar(root, "rc.corner", "str"),
-        tc_reference_c=_scalar(root, "rc.tc_reference_c", "float"),
-        magic_layers=_str_map(root, "rc.magic_layers", "str"),
-        magic_vias=_str_map(root, "rc.magic_vias", "str"),
-        tc1_ppm_per_k=_str_map(root, "rc.tc1_ppm_per_k", "float"),
+        magic_tech=(_asset(_scalar(root, "rc.magic_tech", "str"), base) if magic_keys
+                    else _optional_asset(root, "rc.magic_tech", base)),
+        magicrc=(_asset(_scalar(root, "rc.magicrc", "str"), base) if magic_keys
+                 else _optional_asset(root, "rc.magicrc", base)),
+        magic_style=(_scalar(root, "rc.magic_style", "str") if magic_keys
+                     else _optional_scalar(root, "rc.magic_style", "str")),
+        rc_corner=(_scalar(root, "rc.corner", "str") if magic_keys
+                   else _optional_scalar(root, "rc.corner", "str")),
+        tc_reference_c=(_scalar(root, "rc.tc_reference_c", "float") if magic_keys
+                        else _optional_scalar(root, "rc.tc_reference_c", "float")),
+        magic_layers=(_str_map(root, "rc.magic_layers", "str") if magic_keys
+                      else _optional_str_map(root, "rc.magic_layers", "str")),
+        magic_vias=(_str_map(root, "rc.magic_vias", "str") if magic_keys
+                    else _optional_str_map(root, "rc.magic_vias", "str")),
+        tc1_ppm_per_k=(_str_map(root, "rc.tc1_ppm_per_k", "float") if magic_keys
+                       else _optional_str_map(root, "rc.tc1_ppm_per_k", "float")),
         supply_pin_ohms=_range(root, "supply.pin_ohms"),
         default_max_tran_ns=_positive(root, "solve.default_max_tran_ns"),
         max_tran_step_ns=_positive(root, "solve.max_tran_step_ns"),
@@ -606,6 +748,8 @@ def load_config(path: Path) -> Config:
         netlists=_paths(root, "spice.netlists", base),
         lpe_gds=_optional_asset(root, "spice.lpe.gds", base),
         lpe_prebuilt=_optional_paths(root, "spice.lpe.prebuilt", base),
+        lpe_prebuilt_libraries=_optional_paths(
+            root, "spice.lpe.prebuilt_libraries", base),
         reduce_algorithm=_enum(
             root, "spice.lpe.reduce.algorithm", ("none", "ticer", "merge", "lump")),
         reduce_tau=_positive(root, "spice.lpe.reduce.tau"),
@@ -615,9 +759,12 @@ def load_config(path: Path) -> Config:
             root, "spice.lpe.reduce.short_body_to_rail", "bool"),
         reduce_binary=_reducer(root, base),
         osdi=_paths(root, "spice.osdi", base),
+        simulator=_simulator(root),
+        rc_backend=rc_backend,
         models=tuple(models),
         variation_sigma=_variation_sigma(root),
         execution_lsf=_lsf_settings(root, base),
+        rail_pins=_rail_pins(root),
     )
     _check_values(cfg)
     return cfg

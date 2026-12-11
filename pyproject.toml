@@ -18,7 +18,9 @@ dependencies = [
 gui = [
     "PyQt6>=6.9,<6.10",
     "matplotlib>=3.10",
-    "mplcursors>=0.7.1",
+    # The Optimize scatter. Pure Python, so it adds nothing to the glibc floor.
+    "pyqtgraph>=0.14,<0.15",
+    "numpy>=1.25",
 ]
 plots = [
     "matplotlib>=3.10",
@@ -28,7 +30,8 @@ all = [
     "PyQt6>=6.9,<6.10",
     "matplotlib>=3.10",
     "plotly>=7.2.0",
-    "mplcursors>=0.7.1",
+    "pyqtgraph>=0.14,<0.15",
+    "numpy>=1.25",
 ]
 
 [project.scripts]
@@ -41,7 +44,8 @@ dev = [
     "PyQt6>=6.9,<6.10",
     "matplotlib>=3.10",
     "plotly>=7.2.0",
-    "mplcursors>=0.7.1",
+    "pyqtgraph>=0.14,<0.15",
+    "numpy>=1.25",
     # Real-daemon LSF client tests (slow); the fake scheduler covers the rest.
     "lsf-emulator==0.2.0",
 ]

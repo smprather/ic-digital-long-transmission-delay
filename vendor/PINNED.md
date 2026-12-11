@@ -37,3 +37,31 @@ only glibc 2.28:
 - It imports at most `GLIBC_2.28` (the local cargo build needed 2.34).
 - License: MIT, the same as the subtree; the source is here, so the binary can
   be rebuilt rather than trusted.
+
+# Bundled: libxcb-cursor (xcb-util-cursor)
+
+Qt 6.5 and later link their X11 platform plugin against `libxcb-cursor.so.0`.
+RHEL 8 ships it only in EPEL (`xcb-util-cursor`), so without EPEL the GUI
+aborts at start on a real X display. The wheel carries the EPEL 8 build at
+`src/longhaul/gui/native/libxcb-cursor.so.0`; `longhaul/gui/xcb.py` loads it
+when the GUI is imported, unless the system has its own copy, and the dynamic
+loader then hands it to Qt's plugin by soname.
+
+- **Package:** `xcb-util-cursor-0.1.3-9.el8.x86_64` from EPEL 8 (vendor
+  Fedora Project, built 2019-10-25, source `xcb-util-cursor-0.1.3-9.el8.src.rpm`).
+  Its signature checked against the EPEL 8 key (`rpm -K`).
+- **RPM sha256:** `0f24f2646e3b33c46d3c19d0d31c2246f1ca45352e7f1ea80d3c3563874bb369`
+- **Library:** `/usr/lib64/libxcb-cursor.so.0.0.0` from that RPM, stored under
+  its soname.
+  - sha256: `283f9e71cf0f8ed788a939384dca9333dbe455e8d87956b6529e6a1205cb9bca`
+  - BuildID: `38dd3f31596249633f9f09c718bce5a9ffb15bba`
+  - Imports at most `GLIBC_2.8`; no RPATH or RUNPATH.
+  - Needs `libxcb`, `libxcb-render`, `libxcb-shm`, `libxcb-image` and
+    `libxcb-render-util`, all in the RHEL 8 base repos (`libxcb`,
+    `xcb-util-image`, `xcb-util-renderutil`) and all needed by Qt's xcb plugin
+    anyway.
+- **License:** MIT, Copyright 2013 Michael Stapelberg; the RPM's `COPYING`
+  ships beside the library as `COPYING.xcb-util-cursor`.
+
+`scripts/fetch_xcb_cursor.sh` downloads and unpacks the same RPM in an
+`almalinux:8.10` container, checks both hashes and writes the two files back.

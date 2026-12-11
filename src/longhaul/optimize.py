@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from longhaul import outputs
 from longhaul.errors import Cancelled, ConfigError, RouteError, SimulationFailed
-from longhaul.execution import ProbeExecutor, study_executor
+from longhaul.execution import ProbeExecutor, farm_max_jobs, study_executor
 from longhaul.grid import spaced
 from longhaul.logging_setup import logger
 from longhaul.model import RouteInputs, validate_route
@@ -128,7 +128,13 @@ class Schedule:
 
     def __init__(self, tech, jobs: int | None = None):
         self.tech = tech
-        self.jobs = max(1, jobs if jobs is not None else tech.workers // 2)
+        # A farm study defaults to its job cap: one in-flight candidate per
+        # farm slot. Local runs default to half the workers. Either way each
+        # candidate's local extraction waits for one of the Tech's preparation
+        # slots, so a large farm never starts that many Magic runs here.
+        if jobs is None:
+            jobs = farm_max_jobs(tech) or tech.workers // 2
+        self.jobs = max(1, jobs)
         self._pool = ThreadPoolExecutor(max_workers=self.jobs)
 
     def submit(self, fn, *args, **kwargs):
@@ -1123,6 +1129,13 @@ def _search(schedule: Schedule, problem: Problem, *,
         stopped = "budget"
     else:
         stopped = "converged"
+    # Only met rows are plotted or shown under the default filter, so say how many
+    # of the evaluated candidates were rejected, and why the search ended.
+    met = sum(1 for row in run.rows if row.feasible)
+    logger("optimize").info(
+        "search done: %s after %d waves, %d candidates (%d met, %d rejected), "
+        "%d new probes, %d cached", stopped, run.wave, len(run.rows), met,
+        len(run.rows) - met, run.simulated, run.cached)
     return OptimizeResult(run.rows, best, run.refs, run.wave, run.simulated, run.cached,
                           stopped, reference_simulated=run.reference_simulated,
                           reference_cached=run.reference_cached)

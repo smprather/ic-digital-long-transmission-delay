@@ -14,7 +14,9 @@ from PyQt6.QtCore import QPoint, Qt, QTimer
 from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QLineEdit
 
-from helpers import canned, fake_solve, fake_tech, keep_alive, route as make_route
+from helpers import (
+    FakeWireRCBackend, canned, fake_solve, fake_tech, keep_alive, route as make_route,
+)
 from longhaul.config import Range
 from longhaul.errors import ConfigError
 from longhaul.grid import value_at
@@ -31,8 +33,9 @@ from longhaul.solve import solve
 
 @pytest.fixture
 def gui_tech(pdk):
+    # The Sweep tab plans through the wire backend, as with a real Tech.
     return SimpleNamespace(cfg=pdk.cfg, catalog=pdk.catalog, stack=pdk.stack, pvt=pdk.pvt,
-                           th=pdk.th)
+                           th=pdk.th, wire_rc_backend=FakeWireRCBackend())
 
 
 def make_fake(calls=None, status="met"):
@@ -1763,7 +1766,10 @@ def test_each_tab_has_its_own_sigma(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     w.sigma_slider.setValue(1.0)
     w.main_tabs.setCurrentIndex(1)
-    w.sweep_tab.sigma_slider.setValue(2.0)
+    w.sweep_tab.set_fixed({"sigma": 2.0})  # N sigma is a Parameters-table row
+    # Let the tab plan the change now, so no planning timer outlives the test.
+    qtbot.waitUntil(lambda: w.sweep_tab.point_count_label.text() != "planning…",
+                    timeout=3000)
     w.main_tabs.setCurrentIndex(2)
     w.optimize_tab.sigma_slider.setValue(1.5)
     assert (w.sigma(), w.sweep_tab.sigma(), w.optimize_tab.sigma()) == (1.0, 2.0, 1.5)
@@ -1836,3 +1842,127 @@ def test_a_hovered_list_checkbox_uses_the_hover_fill():
                         option, painter, None)
     painter.end()
     assert image.pixelColor(8, 8).name() == HOVER
+
+
+PRELOAD_SWEEP = '''
+[sweep]
+name = "preloaded"
+max_points = 3
+x = { param = "length_um", from = 1000.0, to = 3000.0 }
+outputs = ["delay_base_s", "n_stages"]
+'''
+
+PRELOAD_PROBLEM = """
+[optimize]
+name = "preloaded"
+budget_sims = 37
+
+[objective]
+delay = 1.0
+
+[lock]
+length_um = 5000.0
+max_tran_ns = 0.5
+spacing_factor = 1.0
+ground_plane = "one_below"
+over_layer = "one_above"
+family = "buf"
+end_load = true
+supply_pin_ohms = 50.0
+cap_multiplier = 1.1
+via_cuts = 1
+
+[free]
+layer = "all"
+drive = [1, 2]
+width_factor = { min = 1.0, max = 2.0, step = 0.5 }
+"""
+
+
+@pytest.fixture
+def launch(pdk, tmp_path, monkeypatch, qtbot, qapp):
+    """`longhaul gui` without its event loop: the windows it built, the startup
+    errors it showed, and the theme it installed undone afterwards."""
+    from PyQt6.QtWidgets import QApplication
+
+    import longhaul.gui
+    from conftest import CONFIG
+    from longhaul.cli import main
+
+    tech = fake_tech(pdk, tmp_path / "cache")
+    monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: tech)
+    monkeypatch.setattr(QApplication, "exec", lambda self: 0)
+    windows, errors = [], []
+
+    class Launched(MainWindow):
+        def __init__(self, tech_):
+            super().__init__(tech_, solve_fn=fake_solve, debounce_ms=0)
+            qtbot.addWidget(keep_alive(self))
+            windows.append(self)
+
+    monkeypatch.setattr("longhaul.gui.main_window.MainWindow", Launched)
+    monkeypatch.setattr(longhaul.gui, "show_startup_error", errors.append)
+
+    def write(name, text):
+        path = tmp_path / name
+        path.write_text(text)
+        return str(path)
+
+    original, stylesheet = qapp.palette(), qapp.styleSheet()
+    original_style = qapp.style().objectName()
+    native_dialogs = qapp.testAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
+    try:
+        yield SimpleNamespace(
+            run=lambda *extra: main(["gui", "--config", str(CONFIG), *extra]),
+            write=write, windows=windows, errors=errors)
+    finally:
+        qapp.setStyleSheet(stylesheet)
+        qapp.styleHints().unsetColorScheme()
+        qapp.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs, native_dialogs)
+        qapp.setStyle(original_style)
+        qapp.setPalette(original)
+
+
+def test_gui_opens_on_the_preloaded_studies(launch):
+    sweep = launch.write("s.toml", PRELOAD_SWEEP)
+    problem = launch.write("o.toml", PRELOAD_PROBLEM)
+    assert launch.run("--sweep", sweep, "--opt", problem) == 0
+    (w,) = launch.windows
+
+    def loaded():
+        spec, study = w.sweep_tab.spec(), w.optimize_tab.problem()
+        return (spec.name, spec.x.param, study.name, study.budget_sims)
+
+    assert loaded() == ("preloaded", "length_um", "preloaded", 37)
+    assert w.main_tabs.currentWidget() is w.optimize_tab  # the last study loaded
+    # Opening the tabs again must not copy the Solve route over the files.
+    for tab in (w.sweep_tab, w.optimize_tab):
+        w.main_tabs.setCurrentIndex(0)
+        w.main_tabs.setCurrentWidget(tab)
+        assert loaded() == ("preloaded", "length_um", "preloaded", 37)
+
+
+def test_gui_opens_on_a_preloaded_sweep_alone(launch):
+    assert launch.run("--sweep", launch.write("s.toml", PRELOAD_SWEEP)) == 0
+    (w,) = launch.windows
+    assert w.main_tabs.currentWidget() is w.sweep_tab
+    assert w.sweep_tab.spec().name == "preloaded"
+
+
+@pytest.mark.parametrize("flag", ["--sweep", "--opt"])
+def test_a_bad_preload_file_stops_the_gui_before_the_tools_load(launch, monkeypatch,
+                                                                  capsys, flag):
+    monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: pytest.fail("loaded"))
+    bad = launch.write("bad.toml", "not = [toml")
+    assert launch.run(flag, bad) == 2
+    assert not launch.windows
+    assert len(launch.errors) == 1 and "bad.toml" in launch.errors[0]
+    assert capsys.readouterr().err.startswith("error:")
+
+
+def test_a_problem_the_tech_refuses_stops_the_gui(launch, capsys):
+    refused = PRELOAD_PROBLEM.replace('layer = "all"', 'layer = ["NoSuchLayer"]')
+    assert launch.run("--opt", launch.write("o.toml", refused)) == 2
+    assert len(launch.errors) == 1 and "NoSuchLayer" in launch.errors[0]
+    assert not any(w.isVisible() for w in launch.windows)
+    assert capsys.readouterr().err.startswith("error:")

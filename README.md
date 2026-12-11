@@ -80,12 +80,23 @@ designs in batches to find the best layer, width and driver for a route.
 - Rust and cargo, to build `open-eda-file-tools` from its pinned git source
   and to rebuild the RC reducer (a prebuilt reducer binary ships)
 
-**GUI on RHEL 8.10.** Qt's X11 plugin needs `libxcb-cursor.so.0`, which ships in
-the `xcb-util-cursor` package:
+**GUI on RHEL 8.10.** Qt's X11 plugin needs `libxcb-cursor.so.0`, which RHEL 8
+ships only in EPEL (`xcb-util-cursor`). Longhaul carries the EPEL 8 build of that
+one library in the wheel and loads it when the GUI starts, so no EPEL, wrapper
+script or `LD_LIBRARY_PATH` is needed; a system copy, when installed, is used
+instead. The rest of what Qt needs is in the base repos (BaseOS and AppStream),
+and a desktop install already has it; on a minimal one:
 
 ```sh
-sudo dnf install xcb-util-cursor
+sudo dnf install mesa-libGL mesa-libEGL fontconfig freetype dbus-libs glib2 \
+    libxkbcommon-x11 libX11-xcb libXrender xcb-util-image xcb-util-keysyms \
+    xcb-util-renderutil xcb-util-wm
 ```
+
+The GUI never uses OpenGL (it runs on VMs with no graphics card), but Qt links
+libGL and libEGL, so Mesa's software libraries must be present. Where the
+bundled library came from, and how to re-fetch and check it, is in
+`vendor/PINNED.md` (`scripts/fetch_xcb_cursor.sh`).
 
 That is enough for a desktop session (X11 or XWayland). Headless CI should set
 `QT_QPA_PLATFORM=offscreen`, which never loads the xcb plugin and therefore does
@@ -134,7 +145,7 @@ names native OSDI modules for your host. Then run
 `PYTHONPATH=src python -m longhaul.cli solve --config X` from the source tree.
 
 The command-line core, `check` and `solve` never import Qt, matplotlib, plotly
-or mplcursors. Install the optional extras when you need the rest:
+or pyqtgraph. Install the optional extras when you need the rest:
 
 | Install | Adds |
 |---|---|
@@ -252,6 +263,107 @@ The first stage starts from the run's max transition limit (`max_tran_ns`), not
 from the cell's minimum slew: the input is the worst edge the limit allows. A
 probe is therefore limit-specific, and the limit is part of its cache key.
 
+### Simulators, wire RC and vias
+
+`[spice] simulator` selects the transient backend: `ngspice` (the default)
+or `spectre`. Both read the same SPICE deck cards — `.option`, `.lib`,
+`.include`, the elements, `.nodeset` and `.tran` — and ngspice additionally
+gets its control block (`run`, `meas`, `wrdata`). A Spectre deck instead
+adds `.option probe` and a `.probe tran` line and one Spectre-language
+`options` line, and its measurements are computed in Python from the PSF
+waveforms Spectre writes (`psfascii` output, read by longhaul itself). The
+Spectre path is written from the Spectre 19.1 documentation and is **not
+yet run against a real Spectre**; `docs/spectre-bringup.md` is the
+first-run checklist for a site that has one.
+
+Only the tool a configuration actually uses is required: ngspice only when
+the transient backend is ngspice, and `spectre` only when it is Spectre;
+a missing one is refused by name (`"<tool> is not on the PATH"`).
+`spice.osdi` must be empty under Spectre, because OSDI modules load only
+through ngspice; a non-empty list is refused, naming the key.
+
+`[rc] backend` selects where wire RC and via resistance come from:
+`"magic"` (the default; Magic extraction, as in the demo config) or
+`"<module>:<callable>"`, a site factory on `PYTHONPATH` that takes the
+`Config` and returns an instance of a `longhaul.wire_rc.WireRCBackend`
+subclass (anything else is refused, naming `rc.backend`) with:
+
+- `rc_per_um(...)` returning per-micron resistance (ohm/um) and
+  capacitances (F/um: total, to ground, and coupling) in SI units;
+- `via_cut_ohm(...)`, optional, defaulting to the tech LEF's per-cut
+  `RESISTANCE` for the cut layer;
+- a `name`, used in every refusal message;
+- an `identity` string that changes whenever the backend's data does;
+- `supports_over_under_planes()`: True when `rc_per_um` honours the ground
+  and over planes it is given; when False, routes, sweeps and the optimizer
+  are kept to the default planes;
+- `requires_tools = False` (the inherited default), because it runs no
+  external tool.
+
+Every value a backend returns is checked before it can reach a deck:
+`r_ohm_per_um` and `c_f_per_um` must be positive and finite, the ground and
+coupling capacitances non-negative and finite, and every via cut
+resistance positive and finite. Via resistances are checked over the LEF
+cut layers at load, and an unusable RC is refused at first use; a refusal
+names the backend and, for RC, the geometry (layer, width, spacing, ground
+and over planes). A cut layer with no LEF `RESISTANCE` under a backend
+that supplies no `via_cut_ohm` is likewise refused at load, naming the cut
+layer, the LEF file and the backend.
+
+Every other `[rc]` key — `magicrc`, `magic_tech`, `magic_style`, `corner`,
+`tc_reference_c`, `magic_layers`, `magic_vias` and `tc1_ppm_per_k` — is
+Magic's, and is needed only when Magic runs: the magic wire backend, or
+GDS extraction from `[spice.lpe] gds`, which additionally needs
+`rc.magicrc` and `magic` on PATH. A site-backend config needs none of
+them, and a key a run does need is refused by name when it is missing.
+
+Farm workers run either simulator: the request's backend prefix
+(`ngspice:` or `spectre:`) selects the runner on the worker, and the
+response carries the worker's own simulator identity, which the submitter
+compares exactly. A worker running a different simulator build — for
+Spectre, one whose `SPECTRE_DEFAULTS` environment differs — is refused
+rather than mixed in.
+
+### Device model sections
+
+Each `[[spice.models]]` entry names a model file and one section in it. An
+entry can also carry optional `corner` and `vth` keys (each a string or a
+list of strings) selecting the run corner and the cell Vth flavor it applies
+to. An entry without them is a common include at every corner and Vth. For a
+library that separates corner parameters from device definitions:
+
+```toml
+[[spice.models]]
+path = "models.lib"
+section = "Corner_SS"
+corner = "SS"
+
+[[spice.models]]
+path = "models.lib"
+section = "Corner_TT"
+corner = "TT"
+
+[[spice.models]]
+path = "devices.lib"
+section = "LVT_Devices"
+vth = "lvt"
+
+[[spice.models]]
+path = "devices.lib"
+section = "SVT_Devices"
+vth = "svt"
+```
+
+Each deck includes, in config order, the sections for the run corner and the
+Vths of the cells it instantiates (route cells plus the receiver or
+restorer); a section chosen twice appears once, at its first place. Section
+names are kept exactly as written, and corner and Vth matching is exact and
+case-sensitive. The one substitution is the `{corner}` template, lowered as
+before, so a corner-only configuration such as the demo's `mos_{corner}` is
+unchanged. Every Vth in the catalog must resolve at startup; a missing
+corner or Vth mapping is refused then, not at the first probe. One run keeps
+one PVT.
+
 ### The stage-count search
 
 The solver probes `N = 1, 2, …` in batches and stops at the first `N` whose
@@ -320,11 +432,42 @@ search. When no fix is available the result stays `met` with
 
 ### One netlist source per cell
 
-Every cell has one netlist source: longhaul extracts it at runtime with Magic
-from `[spice.lpe] gds`, reorders the `.subckt` ports to the schematic order,
-and caches it under `lpe/`. The PDK ships no LPE netlists. `[spice] netlists`
-only supplies the catalog's cells and their port order; decks never include it.
-The old `[spice] netlist_source` key was removed in 0.4.0 and is refused.
+Every cell's netlist comes from the first source that has it, in this order:
+the `[spice.lpe] prebuilt` directories (one `<cell>.spice` per cell), then
+the `[spice.lpe] prebuilt_libraries` multi-cell files, then runtime Magic
+extraction from `[spice.lpe] gds`. Extracted netlists have their `.subckt`
+ports reordered to the schematic order and are cached under `lpe/`.
+`[spice] netlists` only supplies the catalog's cells and their port order;
+decks never include it. The old `[spice] netlist_source` key was removed in
+0.4.0 and is refused.
+
+A prebuilt library is one DSPF or SPICE file holding many `.subckt`
+definitions. Longhaul splits a per-cell view from it: the library's top-level
+`.include`/`.inc`, `.lib <file> <section>`, `.param`, `.global` and `.model`
+cards (file paths made absolute against the library), the cell (header joined
+onto one line, reordered to the catalog's port order when needed), and every
+helper subcircuit from the same library the cell instantiates, directly or
+transitively. `X` instances of subcircuits the library does not define, such
+as PDK device subcircuits, pass through untouched. Names match
+case-insensitively, and port names match the same way: a reordered header
+keeps the netlist's own spelling of each port, while a catalog port spelled
+two ways in one header is refused as ambiguous. A closing `.end` ends the
+library, and `;` or `$` starts an inline comment only at the start of a line
+or after whitespace, so an
+extracted node such as `n$1` keeps its name. Other top-level cards (`.option`, `.temp`, analysis
+cards, a `.lib <name>` section header), top-level elements, nested
+`.subckt`s and a `.subckt` without `.ends` are refused, as are a missing
+cell, a needed cell or helper defined twice, a cell defined in two
+libraries, and a missing catalog port:
+
+```toml
+[spice.lpe]
+prebuilt_libraries = ["cells.dspf"]
+```
+
+Views are cached under `lpe_views/`, keyed by their content, and re-split
+whenever a library or anything it includes changes: libraries and their
+includes are part of the technology revision.
 
 `[spice.lpe.reduce] algorithm` then reduces each extracted netlist before the
 deck includes it:
@@ -341,6 +484,30 @@ deck includes it:
 The [netlist sensitivity study](docs/superpowers/reports/2026-12-05-netlist-sensitivity.md)
 found `lump` within about 1.5% of the unreduced extraction on delay, with
 the same stage count, and about 1.8× faster.
+
+### Auxiliary rail pins
+
+A cell can carry extra well-tap or body pins beside its input, output and
+primary power and ground pins. `[cells.rail_pins]` maps each such pin name
+to the primary rail it ties to:
+
+```toml
+[cells.rail_pins]
+VNW = "power"
+VPW = "ground"
+```
+
+A mapped pin connects to the cell's own primary rail node, after
+`supply.pin_ohms`, wherever the cell is instantiated: the repeaters, the end
+load, the restorer and its fanout. Only `"power"` and `"ground"` exist; there
+is no bias rail and no separate supply, and a pin the table does not map is
+refused rather than guessed. The primary power and ground pins stay out of
+the table: mapping every LEF power (or ground) pin leaves no primary rail
+and is refused. Pin names match exactly (case-sensitive), as the catalog
+already matches Liberty, LEF and `.subckt` names.
+
+Leaving the table out changes nothing. Adding it changes only the decks of
+cells that have mapped ports, so only those probes re-simulate.
 
 ### Energy
 
@@ -499,7 +666,14 @@ See [Sweeps](#sweeps).
 
 ```sh
 uv run longhaul gui --config X
+uv run longhaul gui --config X --sweep sweep.toml --opt optimize.toml
 ```
+
+`--sweep` and `--opt` preload the Sweep and Optimize tabs, exactly as opening
+the tab and loading the file by hand would: the tab first copies the Solve
+route, then the file loads over it. The window opens on the last tab loaded,
+and nothing runs until you press Run. A file that does not parse, or that this
+config cannot satisfy, stops the GUI with the error before the window opens.
 
 The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
@@ -850,11 +1024,22 @@ The GUI's third tab does the same search:
 - **Apply selected** uses the row currently selected; **Apply best** and a
   double-click use the winning candidate. Both set the Solve tab to that exact
   route and transition limit and re-solve it.
-- Selecting a row rings the matching point on the late-delay-vs-energy scatter
-  by candidate identity. Waves are coalesced at a bounded rate, so a burst of
-  updates does not rebuild the table and plot per wave; selection and sort order
-  survive a newer batch. Editing the draft leaves the accepted run and its
-  summary on screen until the next run.
+- The scatter under the table (drag the divider between them to trade height)
+  plots any two numeric columns, late variation delay against energy by default,
+  each axis linear or **log**. **Color by** takes any column (an ordered one,
+  such as stages, as a scale) and **Size by** an optional physical magnitude; the
+  key beside the plot explains the colours, the sizes and the marks, so nothing
+  covers the data. Hovering a dot shows a card with the plotted pair first, then
+  the other measurements and the searched knobs, then the locked parameters.
+- Selecting a row rings its dot and clicking a dot selects its row, both by
+  candidate identity; the best design is a star, and when both axes are
+  measurements a dashed staircase traces their two-axis front. The plot follows
+  **Show**. Scroll zooms about the pointer, a drag pans, a right-drag zooms to a
+  box, and a double-click, `F` or **Fit** shows every point again; a zoom
+  survives new waves until an axis changes. Waves are coalesced at a bounded
+  rate, so a burst of updates does not rebuild the table and plot per wave;
+  selection and sort order survive a newer batch. Editing the draft leaves the
+  accepted run and its summary on screen until the next run.
 - **N sigma** is in the fixed parameters group and applies to this study; it is
   saved in the problem file, re-derives from cached probe sigmas, and is not an
   optimizer knob. The Solve and Sweep tabs each have their own N sigma control.
@@ -906,6 +1091,11 @@ for the current point to end. Cached probes submit nothing, and cancelling
 stops new submissions, kills only this study's queued and running jobs, and
 keeps the points that already finished. Sweeps without LSF, and standalone
 Solve, keep their one-at-a-time local behavior.
+
+An LSF Optimize likewise keeps up to `max_jobs` candidates in flight. Before its
+first probe, each point or candidate extracts its wire and cells on the submit
+host (Magic, then the reducer); that local work is capped at half the machine's
+workers however large `max_jobs` is, and only the probes scale with the farm.
 
 The farm needs `bsub`, `bjobs` and `bkill` on the submit host and the same
 Python environment, simulator and shared `work_dir` on the execution hosts.

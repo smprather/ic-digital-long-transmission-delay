@@ -1,0 +1,218 @@
+"""Spectre decks: the shared SPICE cards plus Spectre's probe and options lines.
+
+Everything after the shared cards is SPICE-mode too (`.option probe` and
+`.probe tran` select the saved signals); only the `lhopts` line needs
+Spectre language, so language mode switches there and back. No deck from
+this module has yet been run against a real Spectre installation; see
+`docs/spectre-bringup.md` for the first-run checklist.
+"""
+
+import hashlib
+import os
+import shutil
+from collections.abc import Mapping
+from pathlib import Path
+
+from longhaul.catalog import Catalog
+from longhaul.config import Config
+from longhaul.deck import (
+    Circuit,
+    Deck,
+    build_circuit,
+    deck_from_circuit,
+    render_shared,
+    spice_signal,
+)
+from longhaul.errors import Cancelled, ConfigError, SimulationFailed
+from longhaul.liberty import Pvt, Thresholds
+from longhaul.measure import check_measurements, evaluate, saved_signals
+from longhaul.model import EndSpec, RouteInputs, WireModel
+from longhaul.ngspice import (
+    DECK_TIMEOUT_S,
+    CancelToken,
+    RunOutput,
+    raise_if_cancelled,
+    run_tool,
+    stderr_excerpt,
+    tool_version,
+)
+from longhaul.psf import Waveforms, read_psf_ascii
+from longhaul.transient import SimulationOutput, TransientSimBackend
+
+
+def render_spectre(circuit: Circuit) -> str:
+    """The Spectre deck text for a circuit: shared cards, probe, options, `.end`."""
+    probe = " ".join(spice_signal(s) for s in saved_signals(circuit.measures,
+                                                            circuit.waveform))
+    lines = [circuit.title, *render_shared(circuit),
+             ".option probe",
+             f".probe tran {probe}",
+             "simulator lang=spectre",
+             'lhopts options precision="%.12g"',
+             "simulator lang=spice",
+             ".end"]
+    return "\n".join(lines) + "\n"
+
+
+def build_spectre_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog,
+                       route: RouteInputs, wire: WireModel, n_stages: int, edge: str,
+                       tstop_s: float | None = None,
+                       end: EndSpec | None = None,
+                       *, netlists: Mapping[str, Path],
+                       max_tran_ns: float | None = None) -> Deck:
+    """The Spectre deck for a route, from the same circuit `build_deck` builds.
+
+    OSDI modules are ngspice's, so a config that lists any is refused rather
+    than silently dropped.
+    """
+    if cfg.osdi:
+        raise ConfigError(
+            "spice.osdi must be empty under Spectre: OSDI modules load only "
+            "through ngspice's pre_osdi")
+    circuit = build_circuit(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
+                            end=end, netlists=netlists, max_tran_ns=max_tran_ns)
+    return deck_from_circuit(circuit, render_spectre(circuit))
+
+
+def spectre_identity(cancel: CancelToken | None = None) -> str:
+    """Spectre's `-W` output, the sha256 of the PATH executable and the site defaults,
+    for the revision.
+
+    Spectre prepends default command-line options to every run from `%S_DEFAULTS`
+    (`%S` being the name it runs as, here `spectre`) or else `SPECTRE_DEFAULTS`.
+    Those options (`+aps`, `+param` limits, ...) can change results, so they belong
+    to the identity as ngspice's spinit does.
+
+    Not yet confirmed against a real Spectre installation; see
+    `docs/spectre-bringup.md`.
+    """
+    exe = shutil.which("spectre")
+    if exe is None:
+        raise ConfigError("spectre is not on the PATH")
+    version = tool_version(exe, "spectre", cancel=cancel, args=("-W",))
+    digest = hashlib.sha256(Path(exe).read_bytes()).hexdigest()
+    parts = [version, f"sha256={digest}"]
+    parts += [f"{var}={os.environ[var]}" for var in ("spectre_DEFAULTS", "SPECTRE_DEFAULTS")
+              if var in os.environ]
+    return " ".join(parts)
+
+
+def _psf_file(workdir: Path, edge: str, log: Path) -> Path:
+    """The PSF output of a run: newer Spectre's `.tran.tran` wins over `.tran`."""
+    raw_dir = workdir / f"{edge}.raw"
+    for name in ("timeSweep.tran.tran", "timeSweep.tran"):
+        candidate = raw_dir / name
+        if candidate.is_file():
+            return candidate
+    found = ", ".join(sorted(p.name for p in raw_dir.iterdir())) if raw_dir.is_dir() else ""
+    raise SimulationFailed(
+        f"spectre left no timeSweep.tran output in {raw_dir} "
+        f"(found: {found or 'nothing'}); log {log}", [log])
+
+
+def _values(deck: Deck, waveforms: Waveforms) -> dict[str, float]:
+    signals = {s: waveforms.signal(s) for s in saved_signals(deck.measures, deck.waveform)}
+    return check_measurements(evaluate(deck.measures, waveforms.time, signals), deck.names)
+
+
+def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = None) -> RunOutput:
+    """Run `spectre -format psfascii` on a deck and measure the PSF waveforms.
+
+    Not yet run against a real Spectre installation; see `docs/spectre-bringup.md`.
+    """
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    sp = workdir / f"{deck.edge}.sp"
+    log = workdir / f"{deck.edge}.log"
+    sp.write_text(deck.text)
+    raw_dir = workdir / f"{deck.edge}.raw"
+    if raw_dir.exists():
+        shutil.rmtree(raw_dir)  # a retry must never measure an earlier attempt's output
+    raise_if_cancelled(cancel)
+    phase = f"the {deck.edge} deck"
+    try:
+        out = run_tool(
+            ["spectre", "-format", "psfascii", "-raw", f"{deck.edge}.raw",
+             "+log", f"{deck.edge}.spectre.log", sp.name],
+            cwd=workdir, timeout_s=DECK_TIMEOUT_S, cancel=cancel, tool="spectre",
+            phase=phase, log=log)
+    except SimulationFailed as e:
+        if isinstance(e, Cancelled):
+            raise
+        raise type(e)(str(e), [log]) from None
+    if out.code != 0:
+        excerpt = stderr_excerpt(out.stderr or out.stdout)
+        raise SimulationFailed(
+            f"spectre exited with status {out.code} in {phase}; log {log}"
+            + (f"; stderr: {excerpt}" if excerpt else ""), [log])
+    try:
+        waveforms = read_psf_ascii(_psf_file(workdir, deck.edge, log))
+        values = _values(deck, waveforms)
+    except SimulationFailed as e:
+        raise type(e)(str(e), [log]) from None
+    vin = waveforms.signal(deck.waveform[0])
+    vt = waveforms.signal(deck.waveform[1])
+    rows = "\n".join(f"{t:.9e} {a:.9e} {b:.9e}"
+                     for t, a, b in zip(waveforms.time, vin, vt))
+    (workdir / f"{deck.edge}_wave_full.dat").write_text(
+        f"time v(in) v({deck.waveform[1].name})\n{rows}\n")
+    return RunOutput(values, out.stdout + out.stderr, out.seconds)
+
+
+class SpectreTransientBackend(TransientSimBackend):
+    """The Spectre transient backend: PSF ASCII in, Python-evaluated measures out."""
+
+    requires_tools = True
+    tool = "spectre"
+
+    def __init__(self, spectre_id: str) -> None:
+        self.spectre_id = spectre_id
+
+    @property
+    def name(self) -> str:
+        return "spectre"
+
+    @property
+    def identity(self) -> str:
+        return f"spectre:{self.spectre_id}"
+
+    @property
+    def simulator_identity(self) -> str:
+        return self.spectre_id
+
+    def refresh_identity(self, cancel: CancelToken | None = None) -> None:
+        self.spectre_id = spectre_identity(cancel)
+
+    def build_deck(
+        self,
+        cfg: Config,
+        pvt: Pvt,
+        th: Thresholds,
+        catalog: Catalog,
+        route: RouteInputs,
+        wire: WireModel,
+        n_stages: int,
+        edge: str,
+        tstop_s: float | None,
+        end: EndSpec | None,
+        netlists: Mapping[str, Path] | None,
+        max_tran_ns: float | None = None,
+    ) -> Deck:
+        return build_spectre_deck(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
+                                  end=end, netlists=netlists or {},
+                                  max_tran_ns=max_tran_ns)
+
+    def run_deck(
+        self,
+        deck: Deck,
+        work_dir: Path,
+        cancel: CancelToken | None,
+    ) -> SimulationOutput:
+        out = run_spectre_deck(deck, work_dir, cancel)
+        return SimulationOutput(out.values, out.stdout, out.seconds, out.runs)
+
+    def parse_output(self, work_dir: Path, deck: Deck) -> SimulationOutput:
+        log = work_dir / f"{deck.edge}.log"
+        waveforms = read_psf_ascii(_psf_file(work_dir, deck.edge, log))
+        text = log.read_text(errors="replace") if log.is_file() else ""
+        return SimulationOutput(_values(deck, waveforms), text)

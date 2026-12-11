@@ -2,6 +2,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from helpers import (
@@ -36,6 +37,20 @@ def a_fake_solve(state, delay=0.02):
         return canned_result(route, limit)
 
     return fake
+
+
+def test_schedule_defaults_to_half_the_workers_when_local():
+    tech = SimpleNamespace(workers=24, cfg=SimpleNamespace(execution_lsf=None))
+    with Schedule(tech) as schedule:
+        assert schedule.jobs == 12
+
+
+def test_schedule_defaults_to_the_farm_cap_when_lsf_is_enabled():
+    tech = SimpleNamespace(
+        workers=24,
+        cfg=SimpleNamespace(execution_lsf=SimpleNamespace(enabled=True, max_jobs=200)))
+    with Schedule(tech) as schedule:
+        assert schedule.jobs == 200
 
 
 def test_a_wave_runs_every_candidate_and_bounds_concurrency():

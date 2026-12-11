@@ -4,7 +4,14 @@ from pathlib import Path
 
 import pytest
 from conftest import CONFIG, REFERENCE_CONFIG
-from helpers import config_with_key, config_with_tran_step
+from helpers import (
+    _config_copy,
+    _demo_text,
+    config_with_key,
+    config_with_libraries,
+    config_with_tran_step,
+    demo_cell_library,
+)
 
 import longhaul
 from longhaul.config import LsfSettings, Range, load_config
@@ -477,3 +484,110 @@ def test_variation_sigma_does_not_enter_the_probe_identity(pdk, tmp_path):
     before = run_settings(tech)
     tech.cfg = replace(tech.cfg, variation_sigma=1.0)
     assert run_settings(tech) == before
+
+
+def _with_rail_pins(tmp_path, mapping):
+    body = "".join(f'{pin} = "{role}"\n' for pin, role in mapping.items())
+    path = tmp_path / "rail_pins.toml"
+    path.write_text(_demo_text() + f"\n[cells.rail_pins]\n{body}")
+    return path
+
+
+def test_rail_pins_default_to_empty():
+    assert load_config(CONFIG).rail_pins == {}
+
+
+def test_rail_pins_map_auxiliary_pins_to_rails(tmp_path):
+    cfg = load_config(_with_rail_pins(tmp_path, {"VNW": "power", "VPW": "ground"}))
+    assert cfg.rail_pins == {"VNW": "power", "VPW": "ground"}
+
+
+def test_a_rail_pin_role_must_be_power_or_ground(tmp_path):
+    with pytest.raises(ConfigError, match=r"cells\.rail_pins\.VNW must be one of power, ground"):
+        load_config(_with_rail_pins(tmp_path, {"VNW": "bias"}))
+
+
+def test_rail_pins_must_be_a_table(tmp_path):
+    with pytest.raises(ConfigError, match=r"cells\.rail_pins must be a table"):
+        load_config(_config_copy(tmp_path, r"^(default_drive = 4\n)", 'rail_pins = "VNW"\n'))
+
+
+def _with_models(tmp_path, entries: str) -> Path:
+    text, n = re.subn(r"^\[\[spice\.models\]\]\npath = .*\nsection = .*\n",
+                      lambda m: entries, _demo_text(), count=1, flags=re.MULTILINE)
+    assert n == 1
+    path = tmp_path / "models.toml"
+    path.write_text(text)
+    return path
+
+
+def test_a_model_entry_without_keys_applies_everywhere():
+    (m,) = load_config(CONFIG).models
+    assert (m.corners, m.vths) == ((), ())
+
+
+def test_model_entries_take_a_corner_and_vth_string_or_list(tmp_path):
+    cfg = load_config(_with_models(tmp_path,
+        '[[spice.models]]\npath = "/m/a.lib"\nsection = "Corner_SS"\ncorner = "SS"\n'
+        '[[spice.models]]\npath = "/m/b.lib"\nsection = "Dev"\nvth = ["lvt", "svt"]\n'))
+    assert [(m.section, m.corners, m.vths) for m in cfg.models] == [
+        ("Corner_SS", ("SS",), ()), ("Dev", (), ("lvt", "svt"))]
+
+
+def test_an_empty_model_key_list_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match=r"spice\.models\[0\]\.vth"):
+        load_config(_with_models(tmp_path,
+            '[[spice.models]]\npath = "/m/a.lib"\nsection = "x"\nvth = []\n'))
+
+
+def test_an_unknown_model_entry_key_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match=r"spice\.models\[0\].*vt.*corner, path, section, vth"):
+        load_config(_with_models(tmp_path,
+            '[[spice.models]]\npath = "/m/a.lib"\nsection = "x"\nvt = "lvt"\n'))
+
+
+def test_prebuilt_libraries_default_to_none():
+    assert load_config(CONFIG).lpe_prebuilt_libraries == ()
+
+
+def test_prebuilt_libraries_resolve_beside_the_config(tmp_path):
+    lib = demo_cell_library(tmp_path)
+    cfg = load_config(config_with_libraries(tmp_path, ["cells.dspf"]))  # relative
+    assert cfg.lpe_prebuilt_libraries == (lib.resolve(),)
+
+
+def test_simulator_defaults_to_ngspice(tmp_path):
+    assert load_config(CONFIG).simulator == "ngspice"
+    absent = _config_copy(tmp_path, r'^simulator = "ngspice"\n', "", re.MULTILINE)
+    assert load_config(absent).simulator == "ngspice"
+
+
+def test_an_unknown_simulator_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match=r"spice\.simulator must be one of ngspice, spectre"):
+        load_config(config_with_key(tmp_path, "spice.simulator", "hspice"))
+
+
+def _config_without(tmp_path, key):
+    text = _demo_text()
+    if key in ("magic_layers", "magic_vias", "tc1_ppm_per_k"):
+        text, n = re.subn(rf"^\[rc\.{key}\].*?(?=^\[|\Z)", "", text, count=1,
+                          flags=re.MULTILINE | re.DOTALL)
+    else:
+        text, n = re.subn(rf"^{key} = .*\n", "", text, count=1, flags=re.MULTILINE)
+    assert n == 1, key
+    path = tmp_path / "without.toml"
+    path.write_text(text)
+    return path
+
+
+@pytest.mark.parametrize("key", ["magicrc", "magic_tech", "magic_style", "corner",
+                                 "tc_reference_c", "magic_layers", "magic_vias",
+                                 "tc1_ppm_per_k"])
+def test_the_magic_backend_requires_each_magic_key(tmp_path, key):
+    with pytest.raises(ConfigError, match=rf"rc\.{key}"):
+        load_config(_config_without(tmp_path, key))
+
+
+def test_an_rc_backend_that_is_neither_form_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match=r"rc\.backend.*magic.*module:callable"):
+        load_config(config_with_key(tmp_path, "rc.backend", "analytical"))

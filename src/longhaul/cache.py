@@ -92,14 +92,18 @@ def _file_digest(path: Path, stamp: tuple[int, ...]) -> str:
 def configured_file_keys(cfg: Config) -> list[tuple[Path, str]]:
     """Every file the config names that a simulation or extraction reads, with
     the config key that named it, so a missing file can say where it came from."""
-    return [
+    keys = [
         *((p, "lef.files") for p in cfg.lef_files),
         *((p, "spice.netlists") for p in cfg.netlists),
         *((m.path, f"spice.models[{i}].path") for i, m in enumerate(cfg.models)),
+        *((p, "spice.lpe.prebuilt_libraries") for p in cfg.lpe_prebuilt_libraries),
         *((p, "spice.osdi") for p in cfg.osdi),
-        (cfg.magic_tech, "rc.magic_tech"),
-        (cfg.magicrc, "rc.magicrc"),
     ]
+    if cfg.magic_tech is not None:
+        keys.append((cfg.magic_tech, "rc.magic_tech"))
+    if cfg.magicrc is not None:
+        keys.append((cfg.magicrc, "rc.magicrc"))
+    return keys
 
 
 def configured_files(cfg: Config) -> list[Path]:
@@ -133,12 +137,16 @@ def input_file_hashes(cfg: Config) -> dict[str, str]:
     """
     check_configured_files(cfg)
     files = [p for p, _vth in find_libraries(cfg)]
-    files += cfg.lef_files + cfg.osdi + (cfg.magic_tech,)
+    files += cfg.lef_files + cfg.osdi
+    if cfg.magic_tech is not None:
+        files.append(cfg.magic_tech)
     files += [p for p in (cfg.lpe_gds,) if p is not None]
-    files += technology_files(cfg.magicrc)
+    if cfg.magicrc is not None:
+        files += technology_files(cfg.magicrc)
     if cfg.reduce_algorithm != "none" and cfg.reduce_binary is not None:
         files.append(cfg.reduce_binary)
-    sources = file_closure([*cfg.netlists, *(m.path for m in cfg.models), *prebuilt_sources(cfg)])
+    sources = file_closure([*cfg.netlists, *(m.path for m in cfg.models),
+                            *prebuilt_sources(cfg), *cfg.lpe_prebuilt_libraries])
     inputs = {Path(file).resolve() for file in files} | set(sources)
     return {str(p): _sha256(p) for p in sorted(inputs)}
 
@@ -169,11 +177,14 @@ def _config_settings(tech: "Tech") -> dict:
                      "drive": cfg.restore_drive, "fanout": cfg.restore_fanout},
         "lpe_gds": str(cfg.lpe_gds),
         "lpe_prebuilt": [str(Path(d).resolve()) for d in cfg.lpe_prebuilt],
+        "lpe_prebuilt_libraries": [str(p) for p in cfg.lpe_prebuilt_libraries],
         "reduce": {"algorithm": cfg.reduce_algorithm, "tau": cfg.reduce_tau,
                    "max_fill": cfg.reduce_max_fill, "r_threshold": cfg.reduce_r_threshold,
                    "short_body_to_rail": cfg.reduce_short_body_to_rail,
                    "binary": str(cfg.reduce_binary)},
-        "models": [{"path": str(m.path), "section": m.section} for m in cfg.models],
+        # Resolved sections reach the key via the deck text; contents via file_hashes.
+        "models": [{"path": str(m.path), "section": m.section,
+                    "corners": list(m.corners), "vths": list(m.vths)} for m in cfg.models],
         "pvt": dataclasses.asdict(tech.pvt),
         "ngspice_id": tech.ngspice_id,
         "magic_id": tech.magic_id,
@@ -191,7 +202,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 4  # bumped for prebuilt sources and their directory order
+TECH_REVISION_VERSION = 5  # bumped for prebuilt libraries
 
 
 def technology_revision(tech: "Tech") -> str:

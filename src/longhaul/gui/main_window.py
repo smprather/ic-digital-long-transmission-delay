@@ -78,8 +78,10 @@ from longhaul.model import (
     validate_route,
 )
 from longhaul.optimize import search
+from longhaul.optimize_spec import Problem
 from longhaul.solve import SolveResult, solve
 from longhaul.sweep_plot import apply_style
+from longhaul.sweep_spec import SweepSpec
 from longhaul.tech import Tech
 
 # The Results panel: groups flow down one column then the next, so a label and
@@ -612,6 +614,19 @@ class MainWindow(QMainWindow):
         self._panel_pairs: list[tuple[str, str, str]] = []
         self._building = False
         self._schedule()
+
+    def preload(self, sweep: SweepSpec | None = None,
+                problem: Problem | None = None) -> None:
+        """Open the Sweep and Optimize tabs on these studies as a user would: a
+        tab's first opening copies the Solve route, then the study loads over it.
+        The window is left on the last tab loaded. A study its tab refuses raises
+        PlanError or RouteError."""
+        if sweep is not None:
+            self.main_tabs.setCurrentWidget(self.sweep_tab)
+            self.sweep_tab.set_spec(sweep)
+        if problem is not None:
+            self.main_tabs.setCurrentWidget(self.optimize_tab)
+            self.optimize_tab.set_problem(problem)
 
     def _on_main_tab_changed(self, index: int) -> None:
         if index == 1 and not self._sweep_opened:

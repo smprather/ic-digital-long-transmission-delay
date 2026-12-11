@@ -7,19 +7,28 @@ from pathlib import Path
 from longhaul.deck import Deck
 from longhaul.errors import MeasurementMissing, SimulationFailed
 from longhaul.farm_worker import run_request
+from longhaul.measure import (
+    Crossing,
+    Measure,
+    Signal,
+    measure_to_json,
+    signal_to_json,
+)
 from longhaul.ngspice import RunOutput
 
 
-def _attempt(edge: str, tstop_s: float) -> dict:
+def _attempt(edge: str, tstop_s: float, measures=(), waveform=()) -> dict:
     deck = Deck(text=f"{edge} deck {tstop_s}", edge=edge, n_stages=1, tstop_s=tstop_s,
                 names=("delay", "tr_1"), derate=1.0)
     return {"text": deck.text, "n_stages": deck.n_stages, "tstop_s": deck.tstop_s,
             "names": list(deck.names), "derate": deck.derate, "tran_step_ps": None,
+            "measures": [measure_to_json(m) for m in measures],
+            "waveform": [signal_to_json(s) for s in waveform],
             "sha256": hashlib.sha256(deck.text.encode()).hexdigest()}
 
 
 def _request(path: Path) -> Path:
-    doc = {"version": 1, "key": "k", "backend": "ngspice:test", "ngspice": "ngspice-test",
+    doc = {"version": 2, "key": "k", "backend": "ngspice:test", "simulator": "ngspice-test",
            "edges": [
                {"edge": "rise", "attempts": [_attempt("rise", 1e-9),
                                              _attempt("rise", 2e-9)]},
@@ -42,12 +51,12 @@ def test_a_missing_measurement_retries_with_a_longer_stop_time(tmp_path):
     request = _request(tmp_path / "request.json")
     response = tmp_path / "response.json"
 
-    assert run_request(request, response, run_deck_fn=retrying_run,
-                       identity_fn=lambda: "ngspice-test") == 0
+    assert run_request(request, response,
+                       backends={"ngspice": (retrying_run, lambda: "ngspice-test")}) == 0
 
     doc = json.loads(response.read_text())
     assert doc["key"] == "k" and doc["backend"] == "ngspice:test"
-    assert doc["ngspice"] == "ngspice-test"
+    assert doc["simulator"] == "ngspice-test"
     assert doc["edges"]["rise"]["attempt"] == 1
     assert doc["edges"]["rise"]["tstop_s"] == 2e-9
     assert doc["edges"]["rise"]["values"] == {"delay": 1.5, "tr_1": 1.5}
@@ -75,7 +84,8 @@ def test_a_failed_edge_writes_no_response(tmp_path):
     request = _request(tmp_path / "request.json")
     response = tmp_path / "response.json"
 
-    assert run_request(request, response, run_deck_fn=failing_run) == 1
+    assert run_request(request, response,
+                       backends={"ngspice": (failing_run, lambda: "ngspice-test")}) == 1
 
     assert not response.exists()
     assert not list(tmp_path.glob(".*response*"))
@@ -86,7 +96,8 @@ def test_an_unreadable_request_fails_without_a_response(tmp_path):
     request.write_text("{not json")
     response = tmp_path / "response.json"
 
-    assert run_request(request, response, run_deck_fn=retrying_run) == 2
+    assert run_request(request, response,
+                       backends={"ngspice": (retrying_run, lambda: "ngspice-test")}) == 2
     assert not response.exists()
 
 
@@ -97,7 +108,52 @@ def test_an_unsupported_backend_is_refused(tmp_path):
     request.write_text(json.dumps(doc))
     response = tmp_path / "response.json"
 
-    assert run_request(request, response, run_deck_fn=retrying_run) == 2
+    assert run_request(request, response,
+                       backends={"ngspice": (retrying_run, lambda: "ngspice-test")}) == 2
+    assert not response.exists()
+
+
+def test_a_spectre_request_runs_on_the_spectre_backend(tmp_path):
+    measures = [Measure("delay", "trig_targ",
+                        trig=Crossing(Signal("v", "in"), 0.5, "rise"),
+                        targ=Crossing(Signal("v", "x"), 0.5, "rise"))]
+    waveform = [Signal("v", "in"), Signal("v", "x")]
+    seen = {}
+
+    def fake_run(deck, workdir, cancel):
+        seen[deck.edge] = deck
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+        return RunOutput({name: 1.5 for name in deck.names}, "ok", 0.1, runs=1)
+
+    request = tmp_path / "request.json"
+    doc = {"version": 2, "key": "k", "backend": "spectre:fake", "simulator": "fake",
+           "edges": [{"edge": "rise", "attempts": [_attempt("rise", 1e-9, measures, waveform)]},
+                     {"edge": "fall", "attempts": [_attempt("fall", 1e-9, measures, waveform)]}]}
+    request.write_text(json.dumps(doc))
+    response = tmp_path / "response.json"
+
+    assert run_request(request, response,
+                       backends={"spectre": (fake_run, lambda: "fake")}) == 0
+
+    assert seen["rise"].measures == tuple(measures)
+    assert seen["rise"].waveform == tuple(waveform)
+    out = json.loads(response.read_text())
+    assert out["backend"] == "spectre:fake" and out["simulator"] == "fake"
+
+
+def test_an_unknown_backend_is_still_refused(tmp_path, capsys):
+    request = _request(tmp_path / "request.json")
+    doc = json.loads(request.read_text())
+    doc["backend"] = "hspice:x"
+    request.write_text(json.dumps(doc))
+    response = tmp_path / "response.json"
+
+    assert run_request(request, response) == 2
+
+    err = capsys.readouterr().err
+    assert "ngspice" in err and "spectre" in err
     assert not response.exists()
 
 
@@ -108,5 +164,6 @@ def test_a_deck_that_does_not_match_its_digest_is_refused(tmp_path):
     request.write_text(json.dumps(doc))
     response = tmp_path / "response.json"
 
-    assert run_request(request, response, run_deck_fn=retrying_run) == 1
+    assert run_request(request, response,
+                       backends={"ngspice": (retrying_run, lambda: "ngspice-test")}) == 1
     assert not response.exists()

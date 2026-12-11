@@ -7,13 +7,15 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from helpers import config_with_libraries, demo_cell_library, route
 from helpers import fake_tech as make_fake_tech
-from helpers import route
 
 import longhaul
 from longhaul import deck
 from longhaul.cache import (
+    _config_settings,
     append_jsonl,
+    check_configured_files,
     default_cache_dir,
     file_closure,
     input_file_hashes,
@@ -22,6 +24,7 @@ from longhaul.cache import (
     remove_stale_staging,
     run_settings,
 )
+from longhaul.config import load_config
 from longhaul.errors import ConfigError
 from longhaul.magic_cap import CapPerUm
 from longhaul.model import wire_model
@@ -117,6 +120,19 @@ def test_input_file_hashes_missing_include_and_missing_config_file(pdk, tmp_path
     cfg = replace(pdk.cfg, lef_files=(tmp_path / "nope.lef",))
     with pytest.raises(ConfigError, match="nope.lef"):
         input_file_hashes(cfg)
+
+
+def test_run_settings_record_model_corners_and_vths(pdk, fake_tech):
+    (entry,) = _config_settings(fake_tech)["models"]
+    assert entry["corners"] == [] and entry["vths"] == []
+
+
+def test_probe_key_follows_the_resolved_model_sections(pdk, fake_tech, tmp_path):
+    r = route(pdk)
+    before = probe_key(fake_tech, r, 3)
+    (m,) = fake_tech.cfg.models
+    fake_tech.cfg = replace(fake_tech.cfg, models=(replace(m, section="MOS_{corner}"),))
+    assert probe_key(fake_tech, r, 3) != before  # exact spelling reaches the key
 
 
 def test_probe_key_tracks_inputs(pdk, fake_tech):
@@ -438,3 +454,39 @@ def test_extraction_assets_are_part_of_the_input_revision(pdk, tmp_path):
     for asset in (gds, reducer, supporting_rules):
         asset.write_bytes(b"replacement")
         assert input_file_hashes(cfg)[str(asset)] != frozen[str(asset)]
+
+
+def test_run_settings_record_the_prebuilt_libraries(pdk, fake_tech):
+    assert _config_settings(fake_tech)["lpe_prebuilt_libraries"] == []
+
+
+def test_a_missing_prebuilt_library_names_its_config_key(tmp_path):
+    cfg = load_config(config_with_libraries(tmp_path, [str(tmp_path / "absent.dspf")]))
+    with pytest.raises(ConfigError, match=r"spice\.lpe\.prebuilt_libraries"):
+        check_configured_files(cfg)
+
+
+def test_input_file_hashes_cover_libraries_and_their_includes(tmp_path):
+    lib = demo_cell_library(tmp_path, include=True)
+    hashes = input_file_hashes(load_config(config_with_libraries(tmp_path, [str(lib)])))
+    assert str(lib.resolve()) in hashes and str((tmp_path / "extra.inc").resolve()) in hashes
+
+
+def test_the_simulator_reaches_the_probe_key_and_the_revision(pdk, fake_tech, tmp_path):
+    from longhaul.cache import technology_revision
+    from longhaul.spectre import SpectreTransientBackend
+
+    def spectre_tech(identity):
+        tech = make_fake_tech(pdk, tmp_path)
+        tech.file_hashes = {"/a": "1"}
+        tech.transient_backend = SpectreTransientBackend(identity)
+        tech.cfg = replace(tech.cfg, osdi=())
+        tech.ngspice_id = ""
+        return tech
+
+    r = route(pdk)
+    sp1 = spectre_tech("v1")
+    sp2 = spectre_tech("v2")
+    assert probe_key(sp1, r, 3) != probe_key(fake_tech, r, 3)
+    assert technology_revision(sp1) != technology_revision(fake_tech)  # ngspice
+    assert probe_key(sp2, r, 3) != probe_key(sp1, r, 3)

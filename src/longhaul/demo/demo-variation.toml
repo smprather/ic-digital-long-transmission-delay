@@ -120,6 +120,10 @@ pull_ohms = 0.0
 # the slow corner.
 magic_tech = "ihp-sg13cmos5l/magic/ihp-sg13cmos5l-extract.tech"
 corner = "hrhc"
+# backend: "magic" (the default) takes wire RC and via resistance from Magic, as
+# below. "<module>:<callable>" instead names a site factory that takes the Config
+# and returns a WireRCBackend; then none of the Magic keys below are needed.
+backend = "magic"
 
 # Wire capacitance per um comes from running Magic's own extraction on a
 # test structure, once per geometry (cached). Magic starts with this rc
@@ -270,8 +274,10 @@ r_threshold = 0.0
 short_body_to_rail = true
 binary = "bin/spice-subckt-rc-reduce"
 
-# Loaded as `.lib <path> <section>`. {corner} is the libraries' corner in
-# lower case: SS -> mos_ss.
+# Loaded as `.lib <path> <section>`, in config order. Optional `corner` and
+# `vth` keys (a string or list) select an entry by run corner and cell Vth;
+# an entry without them is a common include. Section names are kept exactly
+# as written. {corner} is the libraries' corner in lower case: SS -> mos_ss.
 [[spice.models]]
 path = "ihp-sg13cmos5l/ngspice/models/cornerMOSlv.lib"
 section = "mos_{corner}"

@@ -35,11 +35,12 @@ from longhaul.execution import (
     ProbeOutcome,
 )
 from longhaul.logging_setup import logger
+from longhaul.measure import measure_to_json, signal_to_json
 from longhaul.ngspice import CancelToken, ToolOutput, raise_if_cancelled, run_tool
 from longhaul.transient import SimulationOutput
 
-REQUEST_VERSION = 1
-RESPONSE_VERSION = 1
+REQUEST_VERSION = 2
+RESPONSE_VERSION = 2
 # LSF job names are short identifiers, not paths.
 _PREFIX = "longhaul-"
 _PRE_OSDI = re.compile(r"^(\s*pre_osdi\s+)(\S+)(.*)$", re.I)
@@ -323,13 +324,13 @@ class LsfExecutor(ProbeExecutor):
     their artifacts back. Scheduler metadata stays in `FarmStats`.
     """
 
-    def __init__(self, settings: LsfSettings, *, ngspice_id: str = "",
+    def __init__(self, settings: LsfSettings, *, simulator_id: str = "",
                  backend_identity: str = "", scheduler: Scheduler | None = None,
                  study_id: str | None = None,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.settings = settings
-        self.ngspice_id = ngspice_id
+        self.simulator_id = simulator_id
         self.backend_identity = backend_identity
         self.scheduler = scheduler if scheduler is not None else LsfScheduler()
         self.study_id = study_id or uuid.uuid4().hex[:8]
@@ -537,12 +538,14 @@ class LsfExecutor(ProbeExecutor):
                     "text": text, "n_stages": deck.n_stages, "tstop_s": deck.tstop_s,
                     "names": list(deck.names), "derate": deck.derate,
                     "tran_step_ps": deck.tran_step_ps,
+                    "measures": [measure_to_json(m) for m in deck.measures],
+                    "waveform": [signal_to_json(s) for s in deck.waveform],
                     "sha256": hashlib.sha256(text.encode()).hexdigest()})
                 tstop = deck.tstop_s * 2
             edges.append({"edge": edge, "attempts": attempts})
         request = {"version": REQUEST_VERSION, "key": job.key,
                    "backend": job.backend_identity or self.backend_identity,
-                   "ngspice": job.ngspice_identity or self.ngspice_id,
+                   "simulator": job.simulator_identity or self.simulator_id,
                    "edges": edges}
         _write_atomic(directory / "request.json", json.dumps(request, indent=2))
         self._write_environment(directory)
@@ -586,14 +589,14 @@ class LsfExecutor(ProbeExecutor):
                 f"the LSF response does not answer probe {job.key}: "
                 f"{response.get('key')!r}")
         backend = job.backend_identity or self.backend_identity
-        ngspice = job.ngspice_identity or self.ngspice_id
+        simulator = job.simulator_identity or self.simulator_id
         if backend and response.get("backend") != backend:
             raise SimulationFailed(
                 f"the LSF response came from another backend: {response.get('backend')!r}")
-        if ngspice and response.get("ngspice") != ngspice:
+        if simulator and response.get("simulator") != simulator:
             raise SimulationFailed(
                 f"the LSF response came from another simulator: "
-                f"{response.get('ngspice')!r}")
+                f"{response.get('simulator')!r}")
         edges: dict[str, EdgeOutcome] = {}
         for wanted in request["edges"]:
             edge = wanted["edge"]

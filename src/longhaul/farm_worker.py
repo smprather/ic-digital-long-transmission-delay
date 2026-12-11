@@ -19,19 +19,20 @@ from pathlib import Path
 
 from longhaul.deck import Deck
 from longhaul.errors import MeasurementMissing, SimulationFailed
+from longhaul.measure import measure_from_json, signal_from_json
 from longhaul.ngspice import ngspice_identity, run_deck
+from longhaul.spectre import run_spectre_deck, spectre_identity
 
-REQUEST_VERSION = 1
-RESPONSE_VERSION = 1
-# The worker runs ngspice decks; a request from another backend is refused rather
-# than silently executed with the wrong simulator.
-_WORKER_BACKENDS = ("ngspice",)
+REQUEST_VERSION = 2
+RESPONSE_VERSION = 2
 
 
 def _deck(edge: str, attempt: dict) -> Deck:
     return Deck(text=attempt["text"], edge=edge, n_stages=attempt["n_stages"],
                 tstop_s=attempt["tstop_s"], names=tuple(attempt["names"]),
-                derate=attempt["derate"], tran_step_ps=attempt["tran_step_ps"])
+                derate=attempt["derate"], tran_step_ps=attempt["tran_step_ps"],
+                measures=tuple(measure_from_json(m) for m in attempt["measures"]),
+                waveform=tuple(signal_from_json(s) for s in attempt["waveform"]))
 
 
 def _copy(source: Path, destination: Path) -> None:
@@ -64,13 +65,19 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn) -> dict:
     raise SimulationFailed(f"{edge}: every attempt missed a measurement")
 
 
-def run_request(request_path: Path, response_path: Path, *,
-                run_deck_fn=run_deck, identity_fn=ngspice_identity) -> int:
+def run_request(request_path: Path, response_path: Path, *, backends=None) -> int:
     """Run one request and write its response; returns a process exit code.
 
-    The response carries this host's own simulator identity, never the one the
-    request hoped for, so the coordinator can refuse a mismatched worker.
+    `backends` maps a backend name to its `(run_deck_fn, identity_fn)` pair;
+    the request's `"backend"` prefix (before `:`) selects the pair, so a
+    request for a simulator this worker does not run is refused rather than
+    silently executed with the wrong one. The response carries this host's
+    own simulator identity, never the one the request hoped for, so the
+    coordinator can refuse a mismatched worker.
     """
+    if backends is None:
+        backends = {"ngspice": (run_deck, ngspice_identity),
+                    "spectre": (run_spectre_deck, spectre_identity)}
     try:
         request = json.loads(request_path.read_text())
     except (OSError, ValueError) as error:
@@ -80,10 +87,12 @@ def run_request(request_path: Path, response_path: Path, *,
     if not isinstance(request, dict) or request.get("version") != REQUEST_VERSION:
         print("longhaul farm worker: unknown request version", file=sys.stderr)
         return 2
-    if str(request.get("backend", "")).split(":", 1)[0] not in _WORKER_BACKENDS:
+    prefix = str(request.get("backend", "")).split(":", 1)[0]
+    if prefix not in backends:
         print(f"longhaul farm worker: unsupported backend {request.get('backend')!r}; "
-              f"this worker runs {', '.join(_WORKER_BACKENDS)}", file=sys.stderr)
+              f"this worker runs {', '.join(backends)}", file=sys.stderr)
         return 2
+    run_deck_fn, identity_fn = backends[prefix]
     result_dir = request_path.parent / "result"
     result_dir.mkdir(exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="longhaul-probe-"))
@@ -101,7 +110,7 @@ def run_request(request_path: Path, response_path: Path, *,
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     response = {"version": RESPONSE_VERSION, "key": request["key"],
-                "backend": request["backend"], "ngspice": identity, "edges": edges}
+                "backend": request["backend"], "simulator": identity, "edges": edges}
     tmp = response_path.with_name(f".{response_path.name}.tmp")
     tmp.write_text(json.dumps(response))
     os.replace(tmp, response_path)

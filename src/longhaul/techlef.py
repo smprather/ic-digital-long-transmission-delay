@@ -32,6 +32,7 @@ class RoutingLayer:
 class LayerStack:
     routing: tuple[RoutingLayer, ...]
     cuts: tuple[str, ...]
+    cut_ohms: tuple[float | None, ...] = ()  # per-cut RESISTANCE from the LEF, parallel to cuts
 
     def layer(self, name: str) -> RoutingLayer:
         return self.routing[self.index(name)]
@@ -52,6 +53,14 @@ class LayerStack:
         lo, hi = sorted((self.index(a), self.index(b)))
         return self.cuts[lo:hi]
 
+    def cut_ohm(self, cut: str) -> float | None:
+        """One cut layer's LEF RESISTANCE in ohms, or None when the LEF gives none."""
+        try:
+            at = self.cuts.index(cut)
+        except ValueError:
+            return None
+        return self.cut_ohms[at] if at < len(self.cut_ohms) else None
+
 
 def _routing_layer(lef_layer) -> RoutingLayer:
     min_width = lef_layer.min_width_um
@@ -68,15 +77,19 @@ def read_tech_lef(path: Path) -> LayerStack:
         key=lambda layer: layer.routing_order,
     )
     cuts: list[str] = []
+    cut_ohms: list[float | None] = []
     for lower, upper in zip(lef_routing, lef_routing[1:]):
         between = [
-            layer.name
+            layer
             for layer in layers
             if layer.kind == "CUT" and lower.stack_index < layer.stack_index < upper.stack_index
         ]
         if len(between) != 1:
             raise ValueError(
-                f"expected one cut layer between {lower.name} and {upper.name}, found {between}"
+                f"expected one cut layer between {lower.name} and {upper.name}, "
+                f"found {[layer.name for layer in between]}"
             )
-        cuts.append(between[0])
-    return LayerStack(tuple(_routing_layer(layer) for layer in lef_routing), tuple(cuts))
+        cuts.append(between[0].name)
+        cut_ohms.append(between[0].cut_resistance)
+    return LayerStack(tuple(_routing_layer(layer) for layer in lef_routing), tuple(cuts),
+                      tuple(cut_ohms))

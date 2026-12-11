@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from longhaul.errors import ConfigError
+
 if TYPE_CHECKING:
     from longhaul.config import Config
     from longhaul.liberty import Pvt
@@ -105,6 +107,45 @@ class WireRCBackend(ABC):
             RCPerUm with resistance in ohm/um and capacitance in F/um.
         """
 
+    def via_cut_ohm(
+        self,
+        cfg: Config,
+        pvt: Pvt,
+        cut_layer: str,
+        stack: LayerStack,
+        rules: MagicRules | None = None,
+    ) -> float:
+        """The resistance of one cut, in ohms.
+
+        The default reads the tech LEF's per-cut RESISTANCE; a backend whose
+        stack carries none (and which supplies no values of its own) is
+        refused by name. A site backend overrides this to supply its own.
+        """
+        ohm = stack.cut_ohm(cut_layer)
+        if ohm is None:
+            raise ConfigError(
+                f"the tech LEF {cfg.lef_files[0]} gives cut layer {cut_layer} no "
+                f"RESISTANCE, and wire RC backend {self.name} supplies none")
+        return ohm
+
+
+def _magic_keys(cfg: Config) -> tuple[Path, str, str]:
+    """(magic_tech, magic_style, rc_corner), each refused by name when unset."""
+    if cfg.magic_tech is None:
+        raise ConfigError("rc.magic_tech is required for the magic wire RC backend")
+    if cfg.magic_style is None:
+        raise ConfigError("rc.magic_style is required for the magic wire RC backend")
+    if cfg.rc_corner is None:
+        raise ConfigError("rc.corner is required for the magic wire RC backend")
+    return cfg.magic_tech, cfg.magic_style, cfg.rc_corner
+
+
+def magic_via_cut_ohm(cfg: Config, cut_layer: str, rules: MagicRules) -> float:
+    """One cut's resistance in ohms, from Magic rules contact resistance (mohm)."""
+    if cfg.rc_corner is None:
+        raise ConfigError("rc.corner is required for the magic wire RC backend")
+    return rules.contact(cfg.rc_corner, cfg.magic_vias[cut_layer]) / 1000.0
+
 
 class MagicWireRCBackend(WireRCBackend):
     """Wire RC backend using Magic extraction."""
@@ -134,13 +175,14 @@ class MagicWireRCBackend(WireRCBackend):
                     cancel: CancelToken | None) -> CapPerUm:
         from longhaul.magic_cap import CapGeometry, extract_cap_per_um
 
+        _tech, _style, corner = _magic_keys(cfg)
         geometry = CapGeometry(
             layer=cfg.magic_layers[layer],
             width_um=width_um,
             spacing_um=spacing_um,
             below=None if ground_plane in (None, "FOX", "none") else cfg.magic_layers[ground_plane],
             above=None if over_plane in (None, "none") else cfg.magic_layers[over_plane],
-            variant=cfg.rc_corner,
+            variant=corner,
         )
         return extract_cap_per_um(geometry, self.magicrc, self.magic_style, self.cache_dir,
                                   self.magic_id, cancel=cancel)
@@ -162,11 +204,14 @@ class MagicWireRCBackend(WireRCBackend):
         from longhaul.ngspice import raise_if_cancelled
 
         raise_if_cancelled(cancel)
+        magic_tech, magic_style, corner = _magic_keys(cfg)
+        if cfg.tc_reference_c is None:
+            raise ConfigError("rc.tc_reference_c is required for the magic wire RC backend")
         if rules is None:
             from longhaul.magic_rules import read_magic_rules
-            rules = read_magic_rules(cfg.magic_tech, self.magic_style)
+            rules = read_magic_rules(magic_tech, magic_style)
 
-        sheet_ohm = rules.sheet(cfg.rc_corner, cfg.magic_layers[layer]) / 1000.0
+        sheet_ohm = rules.sheet(corner, cfg.magic_layers[layer]) / 1000.0
         tc = cfg.tc1_ppm_per_k[layer] * 1e-6 * (pvt.temperature - cfg.tc_reference_c)
         r_per_um = sheet_ohm * (1.0 + tc) / width_um
 
@@ -181,6 +226,20 @@ class MagicWireRCBackend(WireRCBackend):
             c_ground_f_per_um=ground,
             c_couple_f_per_um=couple,
         )
+
+    def via_cut_ohm(
+        self,
+        cfg: Config,
+        pvt: Pvt,
+        cut_layer: str,
+        stack: LayerStack,
+        rules: MagicRules | None = None,
+    ) -> float:
+        if rules is None:
+            from longhaul.magic_rules import read_magic_rules
+            magic_tech, magic_style, _corner = _magic_keys(cfg)
+            rules = read_magic_rules(magic_tech, magic_style)
+        return magic_via_cut_ohm(cfg, cut_layer, rules)
 
 
 class AnalyticalWireRCBackend(WireRCBackend):

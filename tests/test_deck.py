@@ -10,7 +10,9 @@ from longhaul.deck import (
 )
 from longhaul.model import end_spec, wire_model
 
-from helpers import fake_cap, route
+from helpers import (
+    demo_cell_library, fake_cap, route, six_port_config, two_vth_catalog, two_vth_models,
+)
 
 SUFFIX = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3}
 
@@ -131,7 +133,7 @@ def test_two_stage_buf_structure(ctx):
     assert len(re.findall(r"^Rv[pg]\d+ ", t, re.M)) == 4
     assert re.search(r"^RvpL vddl_r vpL ", t, re.M) and re.search(r"^RvgL vgL 0 ", t, re.M)
     assert "pre_osdi" in t and "mos_ss" in t
-    assert re.search(rf"^tran {d.tran_step_ps:g}p \S+ 0 {d.tran_step_ps:g}p$", t, re.M)
+    assert re.search(rf"^\.tran {d.tran_step_ps:g}p \S+ 0 {d.tran_step_ps:g}p$", t, re.M)
     assert "\t" not in t and t.endswith(".end\n")
     assert t.index("set num_threads=1") < t.index("pre_osdi")
     assert t.index(".control") < t.index("set num_threads=1")
@@ -313,11 +315,11 @@ def test_auto_step_short_and_long(ctx):
     short = ctx.deck(ctx.route(length_um=50.0, family="inv", drive=4), 1)
     assert 1.0 <= short.tran_step_ps <= 3.0
     ps = short.tran_step_ps
-    assert re.search(rf"^tran {ps:g}p \S+ 0 {ps:g}p$", short.text, re.M)
+    assert re.search(rf"^\.tran {ps:g}p \S+ 0 {ps:g}p$", short.text, re.M)
     # A 10 mm route clamps at the cap.
     long = ctx.deck(ctx.route(length_um=10000.0), 20)
     assert long.tran_step_ps == exact(10.0)
-    assert "tran 10p" in long.text
+    assert ".tran 10p" in long.text
     # The default 5 mm route sits just under it.
     mid = ctx.deck(ctx.route(length_um=5000.0), 20)
     assert 9.0 <= mid.tran_step_ps <= 10.0
@@ -327,13 +329,13 @@ def test_auto_step_scale_halves_after_the_clamp(ctx):
     cfg = replace(ctx.cfg, tran_step_scale=0.5)
     d = ctx.deck(ctx.route(length_um=10000.0), 20, cfg=cfg)
     assert d.tran_step_ps == exact(5.0)
-    assert "tran 5p" in d.text
+    assert ".tran 5p" in d.text
 
 
 def test_fixed_step_reproduces_today(ctx):
     cfg = replace(ctx.cfg, tran_step_auto=False, tran_step_ps=10.0)
     d = ctx.deck(ctx.route(), 2, cfg=cfg)
-    assert "tran 10p" in d.text and d.tran_step_ps == exact(10.0)
+    assert ".tran 10p" in d.text and d.tran_step_ps == exact(10.0)
 
 
 def test_auto_step_matches_the_estimate(ctx):
@@ -542,10 +544,10 @@ def test_hint_lines_precede_the_tran_line_and_follow_the_elements(ctx):
         r = ctx.route(family="inv")
         d = ctx.deck(r, 2, "fall", end=end_spec(ctx.cfg, ctx.catalog, r, end))
         lines = d.text.splitlines()
-        tran = next(i for i, line in enumerate(lines) if line.startswith("tran "))
+        tran = next(i for i, line in enumerate(lines) if line.startswith(".tran "))
         hints = [i for i, line in enumerate(lines) if line.startswith((".ic ", ".nodeset "))]
         assert hints and max(hints) < tran
-        assert lines[tran - 1].startswith(".control") and max(hints) == tran - 2
+        assert max(hints) == tran - 1 and lines[tran + 1] == ".control"
         last_element = max(i for i, line in enumerate(lines) if line[:1] in "XRCV")
         assert last_element < min(hints)
         assert "uic" not in lines[tran].lower()
@@ -623,3 +625,178 @@ def test_a_non_inverting_restorer_keeps_the_edge(ctx):
     d = ctx.deck(r, 2, end=EndSpec("restorer", restorer, 3))
     line = next(line for line in d.text.splitlines() if line.startswith("meas tran tr_3"))
     assert "rise=1" in line and "fall=1" not in line
+
+
+# --- auxiliary rail pins -------------------------------------------------------
+
+
+def _x(deck, tag):
+    line = next(line for line in deck.text.splitlines() if line.startswith(f"X{tag} "))
+    return line.split()
+
+
+def _six_deck(pdk, tmp_path, route, n, kind=None, edge="rise"):
+    from longhaul.catalog import build_catalog
+    from longhaul.config import load_config
+    from longhaul.liberty import load_libraries
+
+    cfg6 = load_config(six_port_config(tmp_path))
+    cat6 = build_catalog(cfg6, load_libraries(cfg6)[0])
+    wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
+    end = end_spec(cfg6, cat6, route, kind)
+    cells = [cat6.get(route.vth, route.family, route.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    netlists = {c.name: cfg6.netlists[0] for c in cells}
+    return build_deck(cfg6, pdk.pvt, pdk.th, cat6, route, wire, n, edge,
+                      end=end, netlists=netlists)
+
+
+def test_port_nodes_follow_the_four_port_order(ctx):
+    from longhaul.deck import port_nodes
+
+    buf = ctx.catalog.get("std", "buf", 4)  # X A VDD VSS
+    assert port_nodes(buf, "i", "o", "p", "g") == ("o", "i", "p", "g")
+
+
+def test_six_port_repeaters_and_end_load_tie_taps_to_their_rails(pdk, tmp_path):
+    r = route(pdk, family="buf", drive=4, supply_pin_ohms=10.0, end_load=True)
+    deck = _six_deck(pdk, tmp_path, r, 2)
+    x1 = _x(deck, "1")  # ports VPW X VDD A VNW VSS
+    assert x1[1] == x1[6] == "vg1" and x1[3] == x1[5] == "vp1" and x1[4] == "in"
+    assert x1[2] in ("o1", "w1_0") and x1[7] == "sg13cmos5l_buf_4"
+    xl = _x(deck, "L")
+    assert xl[1] == xl[6] == "vgL" and xl[3] == xl[5] == "vpL" and xl[2] == "eo"
+
+
+def test_a_six_port_restorer_and_its_fanout_tie_taps_to_their_rails(pdk, tmp_path):
+    r = route(pdk, family="inv", drive=4, supply_pin_ohms=10.0)
+    deck = _six_deck(pdk, tmp_path, r, 1, kind="restorer")
+    x1 = _x(deck, "1")  # inv_4 unchanged: Y A VDD VSS
+    assert x1[3:5] == ["vp1", "vg1"] and x1[2] == "in"
+    xr, xf = _x(deck, "R"), _x(deck, "F")
+    assert xr[1] == xr[6] == "vgR" and xr[3] == xr[5] == "vpR" and xr[2] == "ro"
+    assert xf[1] == xf[6] == "vgF" and xf[3] == xf[5] == "vpF" and xf[4] == "ro"
+    assert xf[2] == "eo" and xf[-2:] == ["sg13cmos5l_inv_2", "m=3"]
+
+
+def test_zero_supply_ohms_ties_taps_to_the_rail_nodes(pdk, tmp_path):
+    r = route(pdk, family="buf", drive=4, supply_pin_ohms=0.0, end_load=True)
+    deck = _six_deck(pdk, tmp_path, r, 2)
+    x1, xl = _x(deck, "1"), _x(deck, "L")
+    assert x1[1] == x1[6] == "0" and x1[3] == x1[5] == "vdd_r"
+    assert xl[1] == xl[6] == "0" and xl[3] == xl[5] == "vddl_r"
+
+
+@pytest.mark.slow
+def test_a_six_port_cell_simulates_like_its_four_port_original(ctx, pdk, tmp_path):
+    from longhaul.ngspice import run_with_retry
+
+    r = route(pdk, length_um=1000.0, family="buf", drive=4, supply_pin_ohms=10.0,
+              end_load=True)
+    four = ctx.deck(r, 2)
+    six = _six_deck(pdk, tmp_path, r, 2)
+    results = {}
+    for name, deck in (("four", four), ("six", six)):
+        work = tmp_path / name
+        work.mkdir()
+        _, out = run_with_retry(lambda t, d=deck: replace(d, tstop_s=t) if t else d,
+                                work, None)
+        results[name] = out
+    for name in ("delay", "tr_1", "q_route"):
+        assert results["six"].values[name] == pytest.approx(
+            results["four"].values[name], rel=1e-4)
+
+
+# --- device model sections by corner and Vth -----------------------------------
+
+
+def _libs(deck):
+    return [line for line in deck.text.splitlines() if line.startswith(".lib ")]
+
+
+def _vth_deck(pdk, tmp_path, route, n, end=None, edge="rise"):
+    cfg = replace(pdk.cfg, models=two_vth_models(tmp_path))
+    cat = two_vth_catalog(pdk.catalog)
+    wire = wire_model(pdk.cfg, pdk.pvt, cat, pdk.stack, pdk.rules, route, cap_fn=fake_cap)
+    resolved = end if end is not None else end_spec(cfg, cat, route)
+    cells = [cat.get(route.vth, route.family, route.drive)]
+    if resolved.cell is not None:
+        cells.append(resolved.cell)
+    netlists = {c.name: pdk.cfg.netlists[0] for c in cells}
+    return build_deck(cfg, pdk.pvt, pdk.th, cat, route, wire, n, edge,
+                      end=resolved, netlists=netlists)
+
+
+def test_a_deck_includes_the_sections_of_its_cells_vth(pdk, tmp_path):
+    deck = _vth_deck(pdk, tmp_path, route(pdk, vth="lvt"), 2)
+    assert [line.split()[-1] for line in _libs(deck)] == ["Corner_SS", "LVT_Devices"]
+    assert [m.section for m in deck.models] == ["Corner_SS", "LVT_Devices"]
+
+
+def test_a_restorer_of_another_vth_brings_its_sections(pdk, tmp_path):
+    from longhaul.model import EndSpec
+
+    cat = two_vth_catalog(pdk.catalog)
+    end = EndSpec("restorer", cat.get("std", "inv", 2), 3)
+    deck = _vth_deck(pdk, tmp_path, route(pdk, vth="lvt"), 1, end=end)
+    assert [line.split()[-1] for line in _libs(deck)] == [
+        "Corner_SS", "STD_Devices", "LVT_Devices"]
+
+
+def test_corner_only_models_keep_todays_lib_line(ctx):
+    (line,) = _libs(ctx.deck(ctx.route(), 2))
+    assert line.endswith(" mos_ss")
+
+
+@pytest.mark.slow
+def test_a_two_section_vth_library_runs_in_ngspice(pdk, ctx, tmp_path):
+    from longhaul.ngspice import run_with_retry
+
+    r_std = route(pdk, length_um=1000.0, family="buf", drive=4, supply_pin_ohms=10.0)
+    std = ctx.deck(r_std, 2)
+    lvt = _vth_deck(pdk, tmp_path, replace(r_std, vth="lvt"), 2)
+    results = {}
+    for name, deck in (("std", std), ("lvt", lvt)):
+        work = tmp_path / name
+        work.mkdir()
+        _, out = run_with_retry(lambda t, d=deck: replace(d, tstop_s=t) if t else d,
+                                work, None)
+        results[name] = out
+    assert results["lvt"].values["delay"] == pytest.approx(
+        results["std"].values["delay"], rel=1e-4)
+
+
+@pytest.mark.slow
+def test_a_library_view_simulates_like_its_per_cell_file(ctx, tmp_path):
+    from longhaul.lpe_library import read_library, write_view
+    from longhaul.ngspice import run_with_retry
+
+    r = ctx.route(length_um=1000.0, family="buf", drive=4, supply_pin_ohms=10.0,
+                  end_load=True)
+    cell = ctx.catalog.get("std", "buf", 4)
+    per_cell = ctx.cfg.lpe_prebuilt[0] / "sg13cmos5l_buf_4.spice"
+    dir_deck = ctx.deck(r, 2, netlists={cell.name: per_cell})
+    library = read_library(demo_cell_library(tmp_path))
+    view = write_view(library, cell.name, cell.subckt_ports, tmp_path / "cache")
+    lib_deck = ctx.deck(r, 2, netlists={cell.name: view})
+    results = {}
+    for name, deck in (("dir", dir_deck), ("lib", lib_deck)):
+        work = tmp_path / name
+        work.mkdir()
+        _, out = run_with_retry(lambda t, d=deck: replace(d, tstop_s=t) if t else d,
+                                work, None)
+        results[name] = out
+    assert results["lib"].values["delay"] == pytest.approx(
+        results["dir"].values["delay"], rel=1e-6)
+
+
+def test_the_ngspice_meas_lines_are_rendered_from_the_measures(ctx):
+    from longhaul.deck import ngspice_meas_line
+    from longhaul.measure import Signal
+
+    d = ctx.deck(ctx.route(), 3)
+    rendered = [ngspice_meas_line(m) for m in d.measures]
+    assert rendered == [line for line in d.text.splitlines() if line.startswith("meas tran ")]
+    assert {m.name for m in d.measures} == set(d.names)
+    assert d.waveform[0] == Signal("v", "in")

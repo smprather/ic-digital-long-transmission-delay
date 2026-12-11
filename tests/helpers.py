@@ -1,6 +1,7 @@
 """Shared test helpers."""
 
 import re
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,11 +17,11 @@ def _demo_text() -> str:
     return text
 
 from longhaul.catalog import Catalog
-from longhaul.config import Config, load_config
+from longhaul.config import Config, ModelLib, load_config
 from longhaul.magic_cap import CapGeometry, CapPerUm
 from longhaul.model import RouteInputs, default_route, wire_from_backend
 from longhaul.transient import NgspiceTransientBackend
-from longhaul.wire_rc import MagicWireRCBackend
+from longhaul.wire_rc import MagicWireRCBackend, RCPerUm, WireRCBackend
 
 
 def config_with(tmp_path: Path, search_paths=None, source_regex=None) -> Config:
@@ -30,13 +31,13 @@ def config_with(tmp_path: Path, search_paths=None, source_regex=None) -> Config:
         arr = ", ".join(f'"{p}"' for p in search_paths)
         text, n = re.subn(
             r"^search_paths = .*$", lambda m: f"search_paths = [{arr}]",
-            text, count=1, flags=re.M)
+            text, count=1, flags=re.MULTILINE)
         assert n == 1
     if source_regex is not None:
         text, n = re.subn(
             r"(\[\[liberty\.sources\]\]\nregex = ).*$",
             lambda m: f"{m.group(1)}'{source_regex}'",
-            text, count=1, flags=re.M)
+            text, count=1, flags=re.MULTILINE)
         assert n == 1
     copy = tmp_path / "config_copy.toml"
     copy.write_text(text)
@@ -101,7 +102,7 @@ def config_with_cell_regex(tmp_path: Path, regex: str) -> Config:
     text = _demo_text()
     text, n = re.subn(
         r"^(\[cells\].*?^regex = )[^\n]*$", lambda m: f"{m.group(1)}'{regex}'",
-        text, count=1, flags=re.M | re.S)
+        text, count=1, flags=re.MULTILINE | re.DOTALL)
     assert n == 1
     copy = tmp_path / "config_copy.toml"
     copy.write_text(text)
@@ -114,7 +115,7 @@ def config_with_netlists(tmp_path: Path, netlists) -> Config:
     arr = ", ".join(f'"{p}"' for p in netlists)
     text, n = re.subn(
         r"^netlists = \[.*?\]$", lambda m: f"netlists = [{arr}]",
-        text, count=1, flags=re.M | re.S)
+        text, count=1, flags=re.MULTILINE | re.DOTALL)
     assert n == 1
     copy = tmp_path / "config_copy.toml"
     copy.write_text(text)
@@ -143,6 +144,32 @@ class FakeWireRCBackend(MagicWireRCBackend):
                     cancel=None):
         return self.cap_fn(CapGeometry(layer, width_um, spacing_um, ground_plane,
                                        over_plane, cfg.rc_corner))
+
+
+class SiteWireRCBackend(WireRCBackend):
+    """A plain (non-Magic) backend with fixed RC; via resistance comes from the LEF."""
+
+    requires_tools = False
+
+    @property
+    def name(self) -> str:
+        return "site"
+
+    @property
+    def identity(self) -> str:
+        return "site:test"
+
+    def supports_over_under_planes(self) -> bool:
+        return True
+
+    def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, ground_plane, over_plane,
+                  cap_multiplier, rules=None, stack=None, cancel=None):
+        return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16)
+
+
+def site_wire_backend(cfg) -> SiteWireRCBackend:
+    """The factory `helpers:site_wire_backend` in test configs names."""
+    return SiteWireRCBackend()
 
 
 class FixedTransientBackend(NgspiceTransientBackend):
@@ -232,7 +259,7 @@ def synthetic_tech(workers=2):
         stack=_SyntheticStack(), workers=workers)
 
 
-def _config_copy(tmp_path: Path, pattern: str, repl: str, flags: int = re.M) -> Path:
+def _config_copy(tmp_path: Path, pattern: str, repl: str, flags: int = re.MULTILINE) -> Path:
     """Write a copy of the reference config with one regex substitution; return its path."""
     text, n = re.subn(pattern, lambda m: m.group(1) + repl if m.groups() else repl,
                       _demo_text(), count=1, flags=flags)
@@ -244,7 +271,7 @@ def _config_copy(tmp_path: Path, pattern: str, repl: str, flags: int = re.M) -> 
 
 def config_with_osdi(tmp_path: Path, osdi_path: str) -> Path:
     """Config file whose osdi list is the single given path."""
-    return _config_copy(tmp_path, r"^(osdi = )\[.*?\]$", f'["{osdi_path}"]', re.M | re.S)
+    return _config_copy(tmp_path, r"^(osdi = )\[.*?\]$", f'["{osdi_path}"]', re.MULTILINE | re.DOTALL)
 
 
 def config_without_magic_layer(tmp_path: Path, layer: str) -> Path:
@@ -254,7 +281,135 @@ def config_without_magic_layer(tmp_path: Path, layer: str) -> Path:
 
 def config_with_end_load_drive(tmp_path: Path, drive: int) -> Path:
     """Config file with [end_load] drive replaced."""
-    return _config_copy(tmp_path, r"(\[end_load\].*?^drive = )\d+", str(drive), re.M | re.S)
+    return _config_copy(tmp_path, r"(\[end_load\].*?^drive = )\d+", str(drive), re.MULTILINE | re.DOTALL)
+
+
+def six_port_config(tmp_path: Path, rail_pins=None, lef_uses=("POWER", "GROUND"),
+                    cells=("sg13cmos5l_buf_4", "sg13cmos5l_inv_2"), subckt_cells=None) -> Path:
+    """A config copy whose named cells have six .subckt ports: VPW OUT VDD IN VNW VSS.
+
+    The body is unchanged, so the two new ports connect to nothing inside the
+    cell. `lef_uses` gives the LEF USE of (VNW, VPW), or None for no LEF taps.
+    `rail_pins` defaults to {"VNW": "power", "VPW": "ground"}; {} appends no table.
+    """
+    if subckt_cells is None:
+        subckt_cells = cells
+    demo = load_config(CONFIG)
+    net_text = demo.netlists[0].read_text()
+    for cell in subckt_cells:
+        net_text, n = re.subn(
+            rf"^\.subckt {re.escape(cell)} (\S+) (\S+) VDD VSS\s*$",
+            rf".subckt {cell} VPW \1 VDD \2 VNW VSS",
+            net_text, count=1, flags=re.MULTILINE)
+        assert n == 1, cell
+    net_copy = tmp_path / "sixport.spice"
+    net_copy.write_text(net_text)
+    lef_text = demo.lef_files[1].read_text()
+    if lef_uses is not None:
+        pins = ""
+        for pin, use in (("VNW", lef_uses[0]), ("VPW", lef_uses[1])):
+            pins += (f"  PIN {pin}\n    DIRECTION INOUT ;\n    USE {use} ;\n"
+                     "    PORT\n      LAYER Metal1 ;\n        RECT 0 0 0.1 0.1 ;\n    END\n"
+                     f"  END {pin}\n")
+        for cell in cells:
+            lef_text, n = re.subn(rf"^END {re.escape(cell)}$",
+                                  lambda m: pins + m.group(0),
+                                  lef_text, count=1, flags=re.MULTILINE)
+            assert n == 1, cell
+    lef_copy = tmp_path / "sixport.lef"
+    lef_copy.write_text(lef_text)
+    text = _demo_text()
+    text, n = re.subn(r"^files = \[.*?\]$",
+                      lambda m: f'files = ["{demo.lef_files[0]}", "{lef_copy}"]',
+                      text, count=1, flags=re.MULTILINE | re.DOTALL)
+    assert n == 1
+    text, n = re.subn(r"^netlists = \[.*?\]$",
+                      lambda m: f'netlists = ["{net_copy}"]',
+                      text, count=1, flags=re.MULTILINE | re.DOTALL)
+    assert n == 1
+    if rail_pins is None:
+        rail_pins = {"VNW": "power", "VPW": "ground"}
+    if rail_pins:
+        body = "".join(f'{pin} = "{role}"\n' for pin, role in rail_pins.items())
+        text += f"\n[cells.rail_pins]\n{body}"
+    path = tmp_path / "sixport.toml"
+    path.write_text(text)
+    return path
+
+
+def two_vth_catalog(catalog: Catalog) -> Catalog:
+    """The catalog plus a copy of every cell under Vth "lvt" (same devices)."""
+    cells = dict(catalog.cells)
+    for (vth, family, drive), cell in catalog.cells.items():
+        cells[("lvt", family, drive)] = replace(cell, vth="lvt")
+    return Catalog(cells, list(catalog.warnings))
+
+
+def two_vth_models(tmp_path: Path) -> tuple[ModelLib, ...]:
+    """A four-section model file and its corner/Vth-keyed entries.
+
+    Corner sections hold a harmless .param; each device section nests the
+    demo's own model library at mos_ss, so decks run the same devices.
+    """
+    demo_lib = load_config(CONFIG).models[0].path
+    path = tmp_path / "models.lib"
+    path.write_text(
+        ".lib Corner_SS\n.param longhaul_corner=1\n.endl Corner_SS\n"
+        ".lib Corner_TT\n.param longhaul_corner=2\n.endl Corner_TT\n"
+        f".lib STD_Devices\n.lib {demo_lib} mos_ss\n.endl STD_Devices\n"
+        f".lib LVT_Devices\n.lib {demo_lib} mos_ss\n.endl LVT_Devices\n")
+    return (ModelLib(path, "Corner_SS", corners=("SS",)),
+            ModelLib(path, "Corner_TT", corners=("TT",)),
+            ModelLib(path, "STD_Devices", vths=("std",)),
+            ModelLib(path, "LVT_Devices", vths=("lvt",)))
+
+
+def demo_cell_library(tmp_path: Path, include: bool = False) -> Path:
+    """The ten demo LPE files concatenated as one multi-cell library.
+
+    The .subckt/.ends directives are upper-cased (the ends gain the cell
+    name); ports and bodies are verbatim. With `include`, an `extra.inc`
+    holding one .param sits beside the library and is included at the top.
+    """
+    lpe_dir = CONFIG.parent / "ihp-sg13cmos5l" / "lpe"
+    parts = ["*|DSPF 1.0\n"]
+    if include:
+        (tmp_path / "extra.inc").write_text(".param lh_extra = 1\n")
+        parts.append('.include "extra.inc"\n')
+    for source in sorted(lpe_dir.glob("*.spice")):
+        lines = source.read_text().splitlines()
+        name = source.stem
+        for i, line in enumerate(lines):
+            tokens = line.split()
+            if len(tokens) >= 2 and tokens[0].lower() == ".subckt":
+                name = tokens[1]
+                lines[i] = ".SUBCKT " + " ".join(tokens[1:])
+            elif tokens and tokens[0].lower() == ".ends":
+                lines[i] = f".ENDS {name}"
+        parts.append("\n".join(lines) + "\n")
+    path = tmp_path / "cells.dspf"
+    path.write_text("".join(parts))
+    return path
+
+
+def config_with_libraries(tmp_path: Path, libraries, prebuilt=(), algorithm=None) -> Path:
+    """Config copy with [spice.lpe] prebuilt/prebuilt_libraries (and algorithm)."""
+    text = _demo_text()
+    def listed(name, values):
+        return f"{name} = [" + ", ".join(f'"{v}"' for v in values) + "]"
+    text, n = re.subn(r"^prebuilt = \[.*?\]$",
+                      lambda m: listed("prebuilt", prebuilt) + "\n"
+                      + listed("prebuilt_libraries", libraries),
+                      text, count=1, flags=re.MULTILINE | re.DOTALL)
+    assert n == 1
+    if algorithm is not None:
+        text, n = re.subn(r"^algorithm = .*$",
+                          lambda m: f'algorithm = "{algorithm}"',
+                          text, count=1, flags=re.MULTILINE)
+        assert n == 1
+    path = tmp_path / "libraries.toml"
+    path.write_text(text)
+    return path
 
 
 def _toml_literal(value) -> str:
@@ -325,6 +480,8 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
                                  wire_rc_backend, route, end_cell=end_cell, cancel=cancel)
 
     tech.wire = wire
+    tech.via_cut_ohm = lambda cut: wire_rc_backend.via_cut_ohm(
+        tech.cfg, tech.pvt, cut, tech.stack, tech.rules)
     # Stands in for the extraction, which needs Magic: every cell maps to the first
     # PDK netlist, so a fake deck includes a real file with the cells' subckts.
     tech.cell_netlists = lambda cells, cancel=None: {c.name: pdk.cfg.netlists[0] for c in cells}
@@ -460,3 +617,122 @@ def canned(route, max_tran_ns, status="met"):
 def fake_solve(tech, route, max_tran_ns, cancel=None, progress=None):
     """A stand-in for the main tab's solve."""
     return canned(route, max_tran_ns)
+
+
+# -- driving the Optimize scatter with real Qt events ----------------------------
+#
+# The scatter is a pyqtgraph scene: these send the same QMouseEvent/QWheelEvent/
+# QKeyEvent a user would, to the plot's viewport, so pyqtgraph's own hover, click,
+# drag and wheel handling runs. Positions are viewport (= scene) pixels.
+
+
+DRAG_STEP_S = 0.012  # just past pyqtgraph's 100 Hz mouse-move rate limit
+
+
+def _mouse(view, kind, pos, button, buttons):
+    from PyQt6.QtCore import QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+    from PyQt6.QtWidgets import QApplication
+
+    viewport = view.plot.viewport()
+    pos = QPointF(pos)
+    event = QMouseEvent(kind, pos, QPointF(viewport.mapToGlobal(pos.toPoint())),
+                        button, buttons, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(viewport, event)
+
+
+def plot_hover(view, pos):
+    """Move the pointer, no button held, to `pos`."""
+    from PyQt6.QtCore import QEvent, Qt
+
+    _mouse(view, QEvent.Type.MouseMove, pos, Qt.MouseButton.NoButton,
+           Qt.MouseButton.NoButton)
+
+
+def plot_click(view, pos, button=None):
+    from PyQt6.QtCore import QEvent, Qt
+
+    button = button or Qt.MouseButton.LeftButton
+    _mouse(view, QEvent.Type.MouseButtonPress, pos, button, button)
+    _mouse(view, QEvent.Type.MouseButtonRelease, pos, button, Qt.MouseButton.NoButton)
+
+
+def plot_double_click(view, pos):
+    from PyQt6.QtCore import QEvent, Qt
+
+    left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+    _mouse(view, QEvent.Type.MouseButtonPress, pos, left, left)
+    _mouse(view, QEvent.Type.MouseButtonRelease, pos, left, none)
+    _mouse(view, QEvent.Type.MouseButtonDblClick, pos, left, left)
+    _mouse(view, QEvent.Type.MouseButtonRelease, pos, left, none)
+
+
+def plot_drag(view, start, end, button, steps=6, check=None):
+    """Press at `start`, move to `end` in `steps`, release. `check()` runs after
+    the last move, before the release (e.g. to see a zoom box being drawn)."""
+    from PyQt6.QtCore import QEvent, QPointF, Qt
+
+    start, end = QPointF(start), QPointF(end)
+    _mouse(view, QEvent.Type.MouseButtonPress, start, button, button)
+    for i in range(1, steps + 1):
+        # pyqtgraph drops scene moves under 10 ms apart (its mouseRateLimit), and a
+        # drag only starts on a move it keeps; a hand never moves this fast.
+        time.sleep(DRAG_STEP_S)
+        _mouse(view, QEvent.Type.MouseMove, start + (end - start) * (i / steps),
+               Qt.MouseButton.NoButton, button)
+    if check is not None:
+        check()
+    _mouse(view, QEvent.Type.MouseButtonRelease, end, button, Qt.MouseButton.NoButton)
+
+
+def plot_wheel(view, pos, notches=1):
+    """Turn the wheel `notches` clicks (positive zooms in) with the pointer at `pos`."""
+    from PyQt6.QtCore import QPoint, QPointF, Qt
+    from PyQt6.QtGui import QWheelEvent
+    from PyQt6.QtWidgets import QApplication
+
+    viewport = view.plot.viewport()
+    pos = QPointF(pos)
+    event = QWheelEvent(pos, QPointF(viewport.mapToGlobal(pos.toPoint())), QPoint(0, 0),
+                        QPoint(0, 120 * notches), Qt.MouseButton.NoButton,
+                        Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(viewport, event)
+
+
+def plot_key(view, key, text=""):
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtWidgets import QApplication
+
+    QApplication.sendEvent(view.plot, QKeyEvent(QEvent.Type.KeyPress, key,
+                                                Qt.KeyboardModifier.NoModifier, text))
+
+
+def plot_leave(view):
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtWidgets import QApplication
+
+    QApplication.sendEvent(view.plot.viewport(), QEvent(QEvent.Type.Leave))
+
+
+def plot_area_point(view, fx, fy):
+    """The viewport pixel at fractions (fx, fy) of the data area, from its top left."""
+    from PyQt6.QtCore import QPointF
+
+    rect = view.vb.sceneBoundingRect()
+    return QPointF(rect.left() + fx * rect.width(), rect.top() + fy * rect.height())
+
+
+def settle_layout(view, turns=50):
+    """Run the event loop until the plot's layout stops moving. pyqtgraph lays
+    out its axes and view on posted events, so right after a show or a resize
+    its pixel mapping can still be the old one."""
+    from PyQt6.QtWidgets import QApplication
+
+    last = None
+    for _ in range(turns):
+        QApplication.processEvents()
+        now = (view.vb.sceneBoundingRect(), view.plot.viewport().size())
+        if now == last:
+            return
+        last = now

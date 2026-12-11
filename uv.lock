@@ -352,14 +352,16 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "matplotlib" },
-    { name = "mplcursors" },
+    { name = "numpy" },
     { name = "plotly" },
     { name = "pyqt6" },
+    { name = "pyqtgraph" },
 ]
 gui = [
     { name = "matplotlib" },
-    { name = "mplcursors" },
+    { name = "numpy" },
     { name = "pyqt6" },
+    { name = "pyqtgraph" },
 ]
 plots = [
     { name = "matplotlib" },
@@ -370,9 +372,10 @@ plots = [
 dev = [
     { name = "lsf-emulator" },
     { name = "matplotlib" },
-    { name = "mplcursors" },
+    { name = "numpy" },
     { name = "plotly" },
     { name = "pyqt6" },
+    { name = "pyqtgraph" },
     { name = "pytest" },
     { name = "pytest-qt" },
 ]
@@ -382,13 +385,15 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'all'", specifier = ">=3.10" },
     { name = "matplotlib", marker = "extra == 'gui'", specifier = ">=3.10" },
     { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.10" },
-    { name = "mplcursors", marker = "extra == 'all'", specifier = ">=0.7.1" },
-    { name = "mplcursors", marker = "extra == 'gui'", specifier = ">=0.7.1" },
+    { name = "numpy", marker = "extra == 'all'", specifier = ">=1.25" },
+    { name = "numpy", marker = "extra == 'gui'", specifier = ">=1.25" },
     { name = "open-eda-file-tools", git = "https://github.com/smprather/open-eda-file-tools?rev=f711ecb5a7351bc66b0dfc5c8aa7ace612df197c" },
     { name = "plotly", marker = "extra == 'all'", specifier = ">=7.2.0" },
     { name = "plotly", marker = "extra == 'plots'", specifier = ">=7.2.0" },
     { name = "pyqt6", marker = "extra == 'all'", specifier = ">=6.9,<6.10" },
     { name = "pyqt6", marker = "extra == 'gui'", specifier = ">=6.9,<6.10" },
+    { name = "pyqtgraph", marker = "extra == 'all'", specifier = ">=0.14,<0.15" },
+    { name = "pyqtgraph", marker = "extra == 'gui'", specifier = ">=0.14,<0.15" },
 ]
 provides-extras = ["gui", "plots", "all"]
 
@@ -396,9 +401,10 @@ provides-extras = ["gui", "plots", "all"]
 dev = [
     { name = "lsf-emulator", specifier = "==0.2.0" },
     { name = "matplotlib", specifier = ">=3.10" },
-    { name = "mplcursors", specifier = ">=0.7.1" },
+    { name = "numpy", specifier = ">=1.25" },
     { name = "plotly", specifier = ">=7.2.0" },
     { name = "pyqt6", specifier = ">=6.9,<6.10" },
+    { name = "pyqtgraph", specifier = ">=0.14,<0.15" },
     { name = "pytest" },
     { name = "pytest-qt" },
 ]
@@ -478,18 +484,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/d6/54/cfe61301667036ec958cb99bd3efefba235e65cdeb9c84d24a8293ba1d90/mdurl-0.1.2.tar.gz", hash = "sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba", size = 8729, upload-time = "2022-08-14T12:40:10.846Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl", hash = "sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8", size = 9979, upload-time = "2022-08-14T12:40:09.779Z" },
-]
-
-[[package]]
-name = "mplcursors"
-version = "0.7.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "matplotlib" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/76/e1/434939d426b967e86312f9b53913a96a0ec195e42392d9fdfcb20a2298cd/mplcursors-0.7.1.tar.gz", hash = "sha256:b567d7380415f4c7c2c23825809be6fa597ff32f2f5299886b14a473e46da7dd", size = 89014, upload-time = "2026-03-18T19:23:01.228Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/e9/4b/3a89414c611e6effbf4666d2102737a310cc03c8a38aab36f4ad24de87f5/mplcursors-0.7.1-py3-none-any.whl", hash = "sha256:eb38f23c90d15c37693a1db1ab64e9b81d1939aabc5a519e1261613ab488508f", size = 20595, upload-time = "2026-03-18T19:22:59.879Z" },
 ]
 
 [[package]]
@@ -836,6 +830,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/98/a7/017fa22df33f130d9b3c2b407f471a3673a3f567b6708bd2eafc14750af1/pyqt6_sip-13.13.1-cp315-cp315-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:439404e590625a20fc64377ce07d441ae44e40b75e09570f64cc4387e665b50a", size = 328287, upload-time = "2026-11-11T12:33:25.709Z" },
     { url = "https://files.pythonhosted.org/packages/13/3c/bce908f711be068c6cdc4b8b1d500276d2e859e4568f0107a65d14f16e29/pyqt6_sip-13.13.1-cp315-cp315-win_amd64.whl", hash = "sha256:70feff48f32a860ca41303ee9afd0a193ac0a970f5c508e052c91c6de2192583", size = 55571, upload-time = "2026-11-11T12:33:28.176Z" },
     { url = "https://files.pythonhosted.org/packages/8a/5a/2336cb72ad8bd035d22b9697985cd8b21a725b8335b03bc6b2ddb571ae1a/pyqt6_sip-13.13.1-cp315-cp315-win_arm64.whl", hash = "sha256:fa8342720a6239112ca6e57316d5e988d6b6342424fe863b392597d68a3848ef", size = 49967, upload-time = "2026-11-11T12:33:31.492Z" },
+]
+
+[[package]]
+name = "pyqtgraph"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "colorama" },
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/32/36/4c242f81fdcbfa4fb62a5645f6af79191f4097a0577bd5460c24f19cc4ef/pyqtgraph-0.14.0-py3-none-any.whl", hash = "sha256:7abb7c3e17362add64f8711b474dffac5e7b0e9245abdf992e9a44119b7aa4f5", size = 1924755, upload-time = "2025-11-16T19:43:22.251Z" },
 ]
 
 [[package]]

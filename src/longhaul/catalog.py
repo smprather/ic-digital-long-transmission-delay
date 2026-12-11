@@ -2,7 +2,7 @@
 
 import re
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,6 +36,8 @@ class Cell:
     input_cap_f: float  # input pin capacitance
     # LVF early/late 1σ delay spread, None when the library has no sigma tables.
     variation: CellVariation | None = None
+    # Auxiliary .subckt ports tied to a primary rail: (pin, "power"|"ground").
+    aux_rails: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -193,13 +195,32 @@ def _attributes(cfg: Config, lib: LoadedLibrary, name: str, cell, m) -> tuple[st
     return vth, family, int(drive_text)
 
 
-def _lef_details(name: str, macro, in_pin: str, out_pin: str):
-    power = [p.name for p in macro.pins() if p.use == "power"]
-    ground = [p.name for p in macro.pins() if p.use == "ground"]
-    if len(power) != 1 or len(ground) != 1:
-        raise ConfigError(
-            f"{name}: LEF needs exactly one power and one ground pin, "
-            f"found power={power} ground={ground}")
+def _lef_details(name: str, macro, in_pin: str, out_pin: str,
+                 rail_pins: Mapping[str, str]):
+    pins = [(p.name, p.use) for p in macro.pins()]
+    for pin_name, use in pins:
+        if use in ("power", "ground") and rail_pins.get(pin_name, use) != use:
+            raise ConfigError(
+                f"{name}: LEF pin {pin_name} has USE {use.upper()} but "
+                f"cells.rail_pins maps it to {rail_pins[pin_name]!r}")
+    primary = {}
+    for use in ("power", "ground"):
+        all_pins = [pin_name for pin_name, pin_use in pins if pin_use == use]
+        if not all_pins:
+            raise ConfigError(f"{name}: LEF has no {use} pin")
+        remaining = [pin_name for pin_name in all_pins if pin_name not in rail_pins]
+        if not remaining:
+            raise ConfigError(
+                f"{name}: cells.rail_pins leaves no primary {use} pin "
+                f"(LEF {use} pins {all_pins}); leave the primary {use} pin "
+                f"out of cells.rail_pins")
+        if len(remaining) > 1:
+            raise ConfigError(
+                f"{name}: LEF has several unmapped {use} pins {remaining}; "
+                f"map the auxiliary {use} pins in cells.rail_pins, "
+                f"leaving one primary {use} pin")
+        primary[use] = remaining[0]
+    power, ground = primary["power"], primary["ground"]
     layers = set()
     for pin_name in (in_pin, out_pin):
         try:
@@ -212,7 +233,7 @@ def _lef_details(name: str, macro, in_pin: str, out_pin: str):
         raise ConfigError(
             f"{name}: input and output pin rects must share one layer, "
             f"found {sorted(layers)}")
-    return power[0], ground[0], layers.pop()
+    return power, ground, layers.pop()
 
 
 def build_catalog(cfg: Config, libraries: list[LoadedLibrary]) -> Catalog:
@@ -262,13 +283,31 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary]) -> Catalog:
                 raise ConfigError(f"{name}: no LEF macro in {[str(p) for p in cfg.lef_files]}") from None
             if name in dup_macros:
                 raise ConfigError(f"{name}: LEF macro is defined more than once")
-            power, ground, layer = _lef_details(name, macro, inp.name, out.name)
+            for signal_pin, role_name in ((inp.name, "input"), (out.name, "output")):
+                if signal_pin in cfg.rail_pins:
+                    raise ConfigError(
+                        f"cells.rail_pins maps {signal_pin}, the {role_name} of {name}; "
+                        f"a signal pin cannot tie to a rail")
+            power, ground, layer = _lef_details(name, macro, inp.name, out.name,
+                                                cfg.rail_pins)
             if name.lower() in dup_subckts:
                 raise ConfigError(f"{name}: .subckt is defined more than once")
             ports = subckts.get(name.lower())
             if ports is None:
                 raise ConfigError(
                     f"{name}: no .subckt in {[str(p) for p in cfg.netlists]}")
+            for required in (inp.name, out.name, power, ground):
+                if required not in ports:
+                    raise ConfigError(f"{name}: .subckt has no port {required}")
+            known = {inp.name, out.name, power, ground}
+            for port in ports:
+                if port not in known and port not in cfg.rail_pins:
+                    raise ConfigError(
+                        f"{name}: .subckt port {port} is not the input, output or a "
+                        f"rail; map it to \"power\" or \"ground\" in [cells.rail_pins] "
+                        f"if it ties to a primary rail")
+            aux_rails = tuple((port, cfg.rail_pins[port]) for port in ports
+                              if port in cfg.rail_pins)
 
             rise_kind, fall_kind = (
                 ("cell_fall", "cell_rise") if inverting else ("cell_rise", "cell_fall"))
@@ -286,5 +325,6 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary]) -> Catalog:
                 drive_ohms=_drive_ohms(name, out, inp.name, (rise_kind, fall_kind),
                                        time_s, cap_f),
                 input_cap_f=_input_cap_f(name, inp),
-                variation=_cell_variation(name, out, inp.name, time_s, cap_f))
+                variation=_cell_variation(name, out, inp.name, time_s, cap_f),
+                aux_rails=aux_rails)
     return Catalog(cells, warnings)

@@ -462,7 +462,7 @@ def _optimize(args) -> int:
 
 def _gui(args) -> int:
     # Qt is imported here so check and solve never load it.
-    _require_extra("gui", "gui", "PyQt6", "matplotlib", "mplcursors")
+    _require_extra("gui", "gui", "PyQt6", "matplotlib", "pyqtgraph")
     from PyQt6.QtWidgets import QApplication
 
     import longhaul.gui as gui
@@ -472,11 +472,16 @@ def _gui(args) -> int:
     app = QApplication.instance() or QApplication([sys.argv[0]])
     install_theme(app)
     try:
+        # The study files first: a bad one needs no tools. `demo --gui` has none.
+        sweep_path, opt_path = getattr(args, "sweep", None), getattr(args, "opt", None)
+        sweep = load_sweep(sweep_path) if sweep_path is not None else None
+        problem = load_problem(opt_path) if opt_path is not None else None
         tech = load_tech(args.config)
-    except ConfigError as e:
+        window = MainWindow(tech)
+        window.preload(sweep=sweep, problem=problem)
+    except (ConfigError, PlanError, RouteError) as e:
         gui.show_startup_error(str(e))
         return _fail(str(e))
-    window = MainWindow(tech)
     window.show()
     return app.exec()
 
@@ -527,7 +532,7 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--opt", type=Path, required=True,
                            help="path to the optimizer problem TOML")
             p.add_argument("--jobs", type=int, default=None,
-                           help="candidates in flight (default: half the workers)")
+                           help="candidates in flight (default: half the workers, or the farm job cap)")
             p.add_argument("--budget-sims", type=int, default=None,
                            help="newly simulated probes allowed (overrides the file)")
             p.add_argument("--out", type=Path, default=None,
@@ -536,6 +541,11 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--strict", action="store_true",
                            help="refuse a replay whose settings changed")
             p.add_argument("--json", action="store_true", help="print the best design as JSON")
+        if name == "gui":
+            p.add_argument("--sweep", type=Path, default=None,
+                           help="open the Sweep tab on this sweep TOML")
+            p.add_argument("--opt", type=Path, default=None,
+                           help="open the Optimize tab on this optimizer problem TOML")
     p = sub.add_parser("demo", help="solve the packaged demo route, offline")
     p.add_argument("--config", type=Path, default=DEMO_CONFIG,
                    help="path to the TOML config (default: the packaged demo)")

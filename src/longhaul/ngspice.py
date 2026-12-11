@@ -15,8 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from longhaul.deck import Deck
-from longhaul.logging_setup import logger
 from longhaul.errors import Cancelled, ConfigError, MeasurementMissing, SimulationFailed
+from longhaul.logging_setup import logger
+from longhaul.measure import check_measurements
 
 _MEASURE = re.compile(r"^\s*(\w+)\s*=\s*(\S+)", re.I | re.M)
 # A hung deck must not hold a probe open forever; the stop-time retries get one each.
@@ -109,21 +110,23 @@ def stderr_excerpt(text: str, limit: int = STDERR_EXCERPT_CHARS) -> str:
     return text if len(text) <= limit else "..." + text[-limit:]
 
 
-def tool_version(exe: str, tool: str, cancel: CancelToken | None = None) -> str:
-    """`exe --version`, as a typed failure when the tool cannot be started, exits
-    non-zero or does not answer in time.
+def tool_version(exe: str, tool: str, cancel: CancelToken | None = None,
+                 args: Sequence[str] = ("--version",)) -> str:
+    """`exe <args>` (a version probe), as a typed failure when the tool cannot be
+    started, exits non-zero or does not answer in time.
 
     A run token kills the identity subprocess like any other tool run, so a
     cancelled startup never leaves a version probe behind."""
+    joined = " ".join(args)
     try:
-        out = run_tool([exe, "--version"], timeout_s=IDENTITY_TIMEOUT_S, tool=tool,
-                       phase="startup (--version)", cancel=cancel)
+        out = run_tool([exe, *args], timeout_s=IDENTITY_TIMEOUT_S, tool=tool,
+                       phase=f"startup ({joined})", cancel=cancel)
     except Cancelled:
         raise
     except SimulationFailed as e:
         raise ConfigError(str(e)) from None
     if out.code != 0:
-        raise ConfigError(f"{tool} --version exited with status {out.code}: "
+        raise ConfigError(f"{tool} {joined} exited with status {out.code}: "
                           f"{stderr_excerpt(out.stderr or out.stdout)}; "
                           f"check the {tool} installation on PATH")
     return out.stdout.strip()
@@ -201,14 +204,7 @@ def parse_measurements(stdout: str, names: Sequence[str]) -> dict[str, float]:
             continue
         if math.isfinite(value):
             found[m.group(1).lower()] = value
-    missing = [n for n in names if n.lower() not in found]
-    if missing:
-        raise MeasurementMissing(f"measurement missing or not finite: {', '.join(missing)}")
-    values = {n: found[n.lower()] for n in names}
-    bad = [n for n, v in values.items() if n.lower().startswith("tr_") and not v > 0]
-    if bad:
-        raise SimulationFailed(f"transition time not positive: {', '.join(bad)}")
-    return values
+    return check_measurements(found, names)
 
 
 def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput:

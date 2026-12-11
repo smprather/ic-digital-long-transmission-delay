@@ -866,3 +866,33 @@ def test_a_streamed_wave_keeps_submission_order_and_cancellation(pdk, tmp_path):
     assert wave.rows[1].status == "met"
     # The observer saw the completed row before the cancelled one.
     assert [r.route.length_um for r in seen] == [2000.0, 1000.0]
+
+
+def test_the_log_ends_with_why_the_search_stopped_and_what_it_rejected(pdk, tmp_path):
+    import logging
+
+    tech = fake_tech(pdk, tmp_path)
+    smooth = landscape(tech)
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        return unmet(route, limit) if route.drive == 1 else smooth(tech_, route, limit)
+
+    messages = []
+    handler = logging.Handler()
+    handler.emit = lambda record: messages.append(record.getMessage())
+    log = logging.getLogger("longhaul.optimize")
+    level = log.level
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        with Schedule(tech, jobs=2) as schedule:
+            found = search(schedule, problem(), solve_fn=fake)
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(level)
+    rejected = sum(1 for row in found.rows if not row.feasible)
+    assert rejected and found.stopped == "converged"
+    assert messages[-1] == (
+        f"search done: converged after {found.waves} waves, {len(found.rows)} candidates"
+        f" ({len(found.rows) - rejected} met, {rejected} rejected),"
+        f" {found.simulated} new probes, {found.cached} cached")

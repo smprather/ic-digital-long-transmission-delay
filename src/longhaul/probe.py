@@ -563,7 +563,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
 
     job = ProbeJob(key=key, make_deck=make_deck,
                    backend_identity=tech.transient_backend.identity,
-                   ngspice_identity=getattr(tech, "ngspice_id", ""))
+                   simulator_identity=tech.transient_backend.simulator_identity)
     try:
         outcome = executor.run_probe(job, staging, progress=progress, cancel=cancel)
     except EdgeFailure as failure:

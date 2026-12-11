@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from conftest import CONFIG
-from helpers import config_with, config_with_cell_regex, config_with_netlists
+from helpers import config_with, config_with_cell_regex, config_with_netlists, six_port_config
 from longhaul.catalog import build_catalog, read_subckts
 from longhaul.config import load_config
 from longhaul.errors import ConfigError
@@ -171,3 +171,68 @@ def test_duplicate_catalog_key_is_error(tmp_path):
     assert len(libs) == 2
     with pytest.raises(ConfigError, match="duplicate"):
         build_catalog(cfg, libs)
+
+
+def _catalog(path):
+    cfg = load_config(path)
+    return build_catalog(cfg, load_libraries(cfg)[0])
+
+
+def test_four_port_cells_have_no_aux_rails(catalog):
+    assert all(c.aux_rails == () for c in catalog.cells.values())
+
+
+def test_a_six_port_cell_keeps_its_port_order_and_maps_its_taps(tmp_path):
+    cat = _catalog(six_port_config(tmp_path))
+    buf = cat.get("std", "buf", 4)
+    assert buf.subckt_ports == ("VPW", "X", "VDD", "A", "VNW", "VSS")
+    assert (buf.power_pin, buf.ground_pin) == ("VDD", "VSS")
+    assert buf.aux_rails == (("VPW", "ground"), ("VNW", "power"))
+    assert cat.get("std", "inv", 4).aux_rails == ()  # an unmodified cell
+
+
+BUF4 = ("sg13cmos5l_buf_4",)
+
+
+def test_an_unmapped_lef_rail_pin_points_to_rail_pins(tmp_path):
+    with pytest.raises(ConfigError, match=r"sg13cmos5l_buf_4.*VNW.*cells\.rail_pins"):
+        _catalog(six_port_config(tmp_path, rail_pins={}, cells=BUF4))
+
+
+def test_an_unmapped_subckt_port_names_the_pin_and_the_key(tmp_path):
+    with pytest.raises(ConfigError, match=r"sg13cmos5l_buf_4.*VPW.*cells\.rail_pins"):
+        _catalog(six_port_config(tmp_path, rail_pins={}, lef_uses=None, cells=BUF4))
+
+
+def test_a_mapping_that_contradicts_the_lef_use_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match=r"VNW.*USE POWER.*ground"):
+        _catalog(six_port_config(tmp_path, rail_pins={"VNW": "ground", "VPW": "ground"},
+                                 cells=BUF4))
+
+
+def test_a_mapped_signal_pin_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match=r"cells\.rail_pins maps A.*input"):
+        _catalog(six_port_config(
+            tmp_path, rail_pins={"VNW": "power", "VPW": "ground", "A": "power"}))
+
+
+def test_mapping_every_lef_power_pin_leaves_no_primary_rail(tmp_path):
+    with pytest.raises(ConfigError, match=r"primary.*VDD"):
+        _catalog(six_port_config(
+            tmp_path, rail_pins={"VNW": "power", "VPW": "ground", "VDD": "power"}))
+
+
+def test_a_mapped_pin_absent_from_the_subckt_is_ignored(tmp_path):
+    # The LEF has the taps; the .subckt does not.
+    cat = _catalog(six_port_config(tmp_path, cells=BUF4, subckt_cells=()))
+    assert cat.get("std", "buf", 4).aux_rails == ()
+
+
+def test_a_subckt_missing_its_input_port_is_refused(tmp_path):
+    path = six_port_config(tmp_path, cells=BUF4)
+    net = load_config(path).netlists[0]
+    net.write_text(net.read_text().replace(
+        ".subckt sg13cmos5l_buf_4 VPW X VDD A VNW VSS",
+        ".subckt sg13cmos5l_buf_4 VPW X VDD VNW VSS"))
+    with pytest.raises(ConfigError, match=r"sg13cmos5l_buf_4.*no port A"):
+        _catalog(path)

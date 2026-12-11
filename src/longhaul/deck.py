@@ -1,19 +1,24 @@
 """Build ngspice decks for N repeated stages with a rising or falling input."""
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from longhaul.catalog import Catalog, Cell
-from longhaul.config import Config, spice_include, spice_token
+from longhaul.config import (
+    Config,
+    ModelInclude,
+    resolve_models,
+    spice_include,
+    spice_token,
+)
+from longhaul.errors import ConfigError
 from longhaul.liberty import Pvt, Thresholds
+from longhaul.measure import Crossing, Measure, Signal
 from longhaul.model import EndSpec, RouteInputs, WireModel, end_spec
 
 QUIET_S = 100e-12
-# How `q_route` refers to the settle time measured just above it: ngspice's
-# control language substitutes `$&vector` before the integ command runs.
-SETTLE_REF = "$&t_settle"
 
 
 @dataclass(frozen=True)
@@ -27,6 +32,38 @@ class Deck:
     includes: tuple[Path, ...] = ()  # the netlist files the deck includes
     tran_step_ps: float | None = None  # the step written into the .tran line
     end: EndSpec | None = None  # the structure at point B
+    models: tuple[ModelInclude, ...] = ()  # resolved model includes, in deck order
+    measures: tuple[Measure, ...] = ()  # simulator-neutral specs, in meas-line order
+    waveform: tuple[Signal, ...] = ()  # (v(in), v(target)) written by wrdata
+
+
+@dataclass(frozen=True)
+class Circuit:
+    """A deck's simulator-neutral circuit: shared by every dialect renderer."""
+
+    title: str
+    temperature_c: float
+    models: tuple[ModelInclude, ...]
+    includes: tuple[Path, ...]
+    elements: tuple[str, ...]  # the V, R, C and X lines, exactly as written today
+    nodesets: tuple[tuple[str, float], ...]
+    step_ps: float
+    tstop_s: float
+    measures: tuple[Measure, ...]
+    waveform: tuple[Signal, ...]
+    edge: str
+    n_stages: int
+    names: tuple[str, ...]
+    derate: float
+    end: EndSpec
+
+
+def deck_from_circuit(circuit: Circuit, text: str) -> Deck:
+    """A Deck carrying `text` (one dialect's rendering) and the circuit's identity."""
+    return Deck(text, circuit.edge, circuit.n_stages, circuit.tstop_s, circuit.names,
+                circuit.derate, circuit.includes, circuit.step_ps, circuit.end,
+                models=circuit.models, measures=circuit.measures,
+                waveform=circuit.waveform)
 
 
 def _check_edge(edge: str) -> None:
@@ -184,6 +221,35 @@ def initial_tstop(wire: WireModel, route: RouteInputs, n_stages: int, ramp_s: fl
             + cell.drive_ohms * driven + settle)
 
 
+def port_nodes(cell: Cell, inp: str, out: str, power: str, ground: str) -> tuple[str, ...]:
+    """One node per `.subckt` port, in the subckt's own order.
+
+    An auxiliary rail pin gets the same node as the primary pin of its rail:
+    the cell's own supply node, after its supply resistor, so the sense
+    source sees the tap current.
+    """
+    aux = dict(cell.aux_rails)
+    nodes = []
+    for port in cell.subckt_ports:
+        if port == cell.input_pin:
+            nodes.append(inp)
+        elif port == cell.output_pin:
+            nodes.append(out)
+        elif port == cell.power_pin:
+            nodes.append(power)
+        elif port == cell.ground_pin:
+            nodes.append(ground)
+        elif aux.get(port) == "power":
+            nodes.append(power)
+        elif aux.get(port) == "ground":
+            nodes.append(ground)
+        else:
+            raise ConfigError(
+                f"{cell.name}: .subckt port {port} has no rail mapping in "
+                f"[cells.rail_pins]")
+    return tuple(nodes)
+
+
 def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
                 rail: str, m: int | None = None) -> list[str]:
     """One cell instance, its supply resistors and its pin mapping.
@@ -199,20 +265,55 @@ def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
         lines.append(f"Rvg{tag} {vg} 0 {supply_ohms:.6g}")
     else:
         vp, vg = rail, "0"
-    nodes = {cell.input_pin: inp, cell.output_pin: out, cell.power_pin: vp, cell.ground_pin: vg}
-    line = f"X{tag} " + " ".join(nodes[p] for p in cell.subckt_ports) + f" {cell.name}"
+    nodes = port_nodes(cell, inp, out, vp, vg)
+    line = f"X{tag} " + " ".join(nodes) + f" {cell.name}"
     if m is not None:
         line += f" m={m}"
     lines.append(line)
     return lines
 
 
-def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: RouteInputs,
-               wire: WireModel, n_stages: int, edge: str,
-               tstop_s: float | None = None,
-               end: EndSpec | None = None,
-               *, netlists: Mapping[str, Path],
-               max_tran_ns: float | None = None) -> Deck:
+def spice_signal(signal: Signal) -> str:
+    """The SPICE spelling of a signal: `v(<node>)`, or `i(<name lower-cased>)`."""
+    return f"v({signal.name})" if signal.kind == "v" else f"i({signal.name.lower()})"
+
+
+def ngspice_meas_line(measure: Measure) -> str:
+    """One ngspice `meas tran` line for a simulator-neutral Measure.
+
+    An `integ` end written `$&<stop_at>` refers to the settle time measured
+    just above it: ngspice's control language substitutes `$&vector` before
+    the integ command runs.
+    """
+    def crossing_text(crossing: Crossing) -> str:
+        return f"{spice_signal(crossing.signal)} val={crossing.level:.6g} {crossing.edge}=1"
+
+    def time_text(seconds: float) -> str:
+        return "0" if seconds == 0 else f"{seconds * 1e12:g}p"
+
+    trig, targ, signal = measure.trig, measure.targ, measure.signal
+    if measure.kind == "trig_targ" and trig is not None and targ is not None:
+        return (f"meas tran {measure.name} trig {crossing_text(trig)} "
+                f"targ {crossing_text(targ)}")
+    if measure.kind == "when" and targ is not None:
+        return (f"meas tran {measure.name} when {spice_signal(targ.signal)}="
+                f"{targ.level:.6g} {targ.edge}=1")
+    if measure.kind == "avg" and signal is not None and measure.stop_s is not None:
+        return (f"meas tran {measure.name} avg {spice_signal(signal)} "
+                f"from={time_text(measure.start_s)} to={time_text(measure.stop_s)}")
+    if measure.kind == "integ" and signal is not None and measure.stop_at is not None:
+        return (f"meas tran {measure.name} integ {spice_signal(signal)} "
+                f"from={time_text(measure.start_s)} to=$&{measure.stop_at}")
+    raise ValueError(f"measure {measure.name}: kind {measure.kind!r} is unknown "
+                     f"or lacks the fields it needs")
+
+
+def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: RouteInputs,
+                  wire: WireModel, n_stages: int, edge: str,
+                  tstop_s: float | None = None,
+                  end: EndSpec | None = None,
+                  *, netlists: Mapping[str, Path],
+                  max_tran_ns: float | None = None) -> Circuit:
     _check_edge(edge)
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")
@@ -243,54 +344,48 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
             raise ValueError(f"no netlist for cell {c.name}")
     includes = tuple(dict.fromkeys(netlists[c.name] for c in cells))
 
-    L = [f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um {edge} input"]
-    # Parallelism is across ngspice processes, but the installed spinit asks for 8 OpenMP
-    # threads per process (OMP_NUM_THREADS is overridden), so concurrent runs thrash.
-    L += [".control", "set num_threads=1"] + [f"pre_osdi {spice_token(p)}" for p in cfg.osdi] \
-        + [".endc"]
-    L.append(f".option TEMP={pvt.temperature:g}")
-    for lib in cfg.models:
-        L.append(f".lib {spice_token(lib.path)} "
-                 f"{lib.section.format(corner=pvt.corner.lower())}")
-    L += [f".include {spice_include(n)}" for n in includes]
+    title = f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um {edge} input"
+    models = resolve_models(cfg.models, pvt.corner, [c.vth for c in cells])
+    elements: list[str] = []
     # Two ideal supplies, each with a 0 V sense source: the route rail feeds the
     # drive cell, the repeaters and the restorer; the load rail feeds the end-load
     # cell or the restorer's fanout load, which belong to the receiver.
-    L.append(f"VDD vdd 0 {vdd:.6g}")
-    L.append("VSENSE vdd vdd_r 0")
-    L.append(f"VDDL vddl 0 {vdd:.6g}")
-    L.append("VSENSEL vddl vddl_r 0")
+    elements.append(f"VDD vdd 0 {vdd:.6g}")
+    elements.append("VSENSE vdd vdd_r 0")
+    elements.append(f"VDDL vddl 0 {vdd:.6g}")
+    elements.append("VSENSEL vddl vddl_r 0")
     v0, v1 = (0.0, vdd) if edge == "rise" else (vdd, 0.0)
-    L.append(f"VIN in 0 PWL(0 {v0:.6g} {QUIET_S:.6g} {v0:.6g} {QUIET_S + ramp:.6g} {v1:.6g})")
+    elements.append(
+        f"VIN in 0 PWL(0 {v0:.6g} {QUIET_S:.6g} {v0:.6g} {QUIET_S + ramp:.6g} {v1:.6g})")
 
-    ends = []
+    ends: list[str] = []
     drivers = []  # each route stage's cell output node
     node_in = "in"
     for k in range(1, n_stages + 1):
         last = k == n_stages
         # without an up-via the cell output node is w{k}_0 itself
         out = f"o{k}" if wire.via_up_ohm > 0 else f"w{k}_0"
-        L += _cell_lines(cell, str(k), node_in, out, route.supply_pin_ohms, "vdd_r")
+        elements += _cell_lines(cell, str(k), node_in, out, route.supply_pin_ohms, "vdd_r")
         drivers.append(out)
         gnd = f"g{k}" if cfg.pull_ohms > 0 else "0"
         if wire.via_up_ohm > 0:
-            L.append(f"Rup{k} o{k} w{k}_0 {wire.via_up_ohm:.6g}")
+            elements.append(f"Rup{k} o{k} w{k}_0 {wire.via_up_ohm:.6g}")
         names = [f"w{k}_{i}" for i in range(m + 1)]
         for i in range(m):
-            L.append(f"Ca{k}_{i} {names[i]} {gnd} {c_half:.6e}")
-            L.append(f"Cb{k}_{i} {names[i + 1]} {gnd} {c_half:.6e}")
-            L.append(f"R{k}_{i} {names[i]} {names[i + 1]} {r_seg:.6g}")
+            elements.append(f"Ca{k}_{i} {names[i]} {gnd} {c_half:.6e}")
+            elements.append(f"Cb{k}_{i} {names[i + 1]} {gnd} {c_half:.6e}")
+            elements.append(f"R{k}_{i} {names[i]} {names[i + 1]} {r_seg:.6g}")
         wend = names[-1]
         via = wire.via_down_end_ohm if last else wire.via_down_ohm
         if (not last or resolved_end.kind != "open") and via > 0:
-            L.append(f"Rdn{k} {wend} p{k} {via:.6g}")
-            end = f"p{k}"
+            elements.append(f"Rdn{k} {wend} p{k} {via:.6g}")
+            stage_end = f"p{k}"
         else:
-            end = wend
+            stage_end = wend
         if cfg.pull_ohms > 0:
-            L.append(f"Rpull{k} g{k} 0 {cfg.pull_ohms:.6g}")
-        ends.append(end)
-        node_in = end
+            elements.append(f"Rpull{k} g{k} 0 {cfg.pull_ohms:.6g}")
+        ends.append(stage_end)
+        node_in = stage_end
 
     # The restorer is a route cell, so it draws from the route rail; its fanout
     # load is the receiver's, so it draws from the load rail. The delay and the
@@ -301,12 +396,12 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
     # operating point converge: (node, arrival edge).
     nodeset_nodes = list(zip(drivers, arrivals))
     if load is not None:
-        L += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms, "vddl_r")
+        elements += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms, "vddl_r")
         nodeset_nodes.append(("eo", _flip(arrivals[-1]) if load.inverting else arrivals[-1]))
     elif restorer is not None:
-        L += _cell_lines(restorer, "R", ends[-1], "ro", route.supply_pin_ohms, "vdd_r")
-        L += _cell_lines(restorer, "F", "ro", "eo", route.supply_pin_ohms, "vddl_r",
-                         m=resolved_end.fanout)
+        elements += _cell_lines(restorer, "R", ends[-1], "ro", route.supply_pin_ohms, "vdd_r")
+        elements += _cell_lines(restorer, "F", "ro", "eo", route.supply_pin_ohms, "vddl_r",
+                                m=resolved_end.fanout)
         target = "ro"
         arrivals = list(measured_arrivals(cell, n_stages, edge, restorer))
         nodeset_nodes.append(("ro", arrivals[-1]))
@@ -314,51 +409,97 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
 
     # `.nodeset` only guides the operating-point solve and leaves its solution
     # unbiased; `.ic` would hold the nodes through it and bias i_init. No `uic`.
-    L += [f".nodeset v({node})={initial_level(arr, vdd):.6g}" for node, arr in nodeset_nodes]
+    nodesets = tuple((node, initial_level(arr, vdd)) for node, arr in nodeset_nodes)
     step = tran_step_ps(cfg, wire, route, n_stages, cell, last_cap)
-    L += [".control", f"tran {step:g}p {tstop_s:.6g} 0 {step:g}p"]
     measured = list(zip(ends, arrivals))
     if restorer is not None:
         measured.append((target, arrivals[-1]))
+    measures: list[Measure] = []
     for k, (node, arr) in enumerate(measured, start=1):
         lo, hi = (x / 100 * vdd for x in _slew_pcts(th, arr))
-        if arr == "rise":
-            L.append(f"meas tran tr_{k} trig v({node}) val={lo:.6g} rise=1 "
-                     f"targ v({node}) val={hi:.6g} rise=1")
-        else:
-            L.append(f"meas tran tr_{k} trig v({node}) val={hi:.6g} fall=1 "
-                     f"targ v({node}) val={lo:.6g} fall=1")
+        trig_level, targ_level = (lo, hi) if arr == "rise" else (hi, lo)
+        node_signal = Signal("v", node)
+        measures.append(Measure(
+            f"tr_{k}", "trig_targ",
+            trig=Crossing(node_signal, trig_level, arr),
+            targ=Crossing(node_signal, targ_level, arr)))
     in_pct = th.input_rise if edge == "rise" else th.input_fall
     final = arrivals[-1]
-    L.append(f"meas tran delay trig v(in) val={in_pct / 100 * vdd:.6g} {edge}=1 "
-             f"targ v({target}) val={delay_target_level(cfg, vdd, final):.6g} {final}=1")
+    delay_trig = Crossing(Signal("v", "in"), in_pct / 100 * vdd, edge)
+    measures.append(Measure(
+        "delay", "trig_targ", trig=delay_trig,
+        targ=Crossing(Signal("v", target), delay_target_level(cfg, vdd, final), final)))
     # Each stage's own delay: d_1 from the input threshold, d_k from stage end k-1,
     # each end read at the delay-target level for its own arrival edge. They share
     # delay's trig, its targ and every intermediate crossing, so they sum to delay.
-    trig = f"v(in) val={in_pct / 100 * vdd:.6g} {edge}=1"
+    trig = delay_trig
     for k, (node, arr) in enumerate(measured, start=1):
-        targ = f"v({node}) val={delay_target_level(cfg, vdd, arr):.6g} {arr}=1"
-        L.append(f"meas tran d_{k} trig {trig} targ {targ}")
+        targ = Crossing(Signal("v", node), delay_target_level(cfg, vdd, arr), arr)
+        measures.append(Measure(f"d_{k}", "trig_targ", trig=trig, targ=targ))
         trig = targ
 
     # Energy: settle time at 99% of the swing, the route supply's mean current
     # over the quiet interval before the edge (the DC operating point), and the
-    # charge it delivers from the edge to settle. `$&t_settle` resolves the
-    # earlier measurement inside the control block.
+    # charge it delivers from the edge to settle.
     settle = (0.99 if final == "rise" else 0.01) * vdd
-    quiet_ps = QUIET_S * 1e12
-    L.append(f"meas tran t_settle when v({target})={settle:.6g} {final}=1")
-    L.append(f"meas tran i_init avg i(vsense) from=0 to={quiet_ps:g}p")
-    L.append(f"meas tran q_route integ i(vsense) from={quiet_ps:g}p to={SETTLE_REF}")
-
-    # The waveform is written undecimated: probe reads it and writes the
-    # decimated copy, so decimation can never affect a measurement.
-    L += ["set wr_singlescale", "set wr_vecnames"]
-    L.append(f"wrdata {edge}_wave_full.dat v(in) v({target})")
-    L += [".endc", ".end"]
-
+    sense = Signal("i", "VSENSE")
+    measures.append(Measure(
+        "t_settle", "when", targ=Crossing(Signal("v", target), settle, final)))
+    measures.append(Measure("i_init", "avg", signal=sense, start_s=0.0, stop_s=QUIET_S))
+    measures.append(Measure("q_route", "integ", signal=sense, start_s=QUIET_S,
+                            stop_at="t_settle"))
     names = ("delay",) + tuple(f"tr_{k}" for k in range(1, len(measured) + 1))
     names += tuple(f"d_{k}" for k in range(1, len(measured) + 1))
     names += ("t_settle", "i_init", "q_route")
-    return Deck("\n".join(L) + "\n", edge, n_stages, tstop_s, names, th.slew_derate,
-                includes, step, resolved_end)
+    return Circuit(
+        title=title, temperature_c=pvt.temperature, models=models, includes=includes,
+        elements=tuple(elements), nodesets=nodesets, step_ps=step, tstop_s=tstop_s,
+        measures=tuple(measures),
+        waveform=(Signal("v", "in"), Signal("v", target)),
+        edge=edge, n_stages=n_stages, names=names, derate=th.slew_derate, end=resolved_end)
+
+
+def render_shared(circuit: Circuit) -> list[str]:
+    """The SPICE cards both simulators read, in deck order, `.tran` card last."""
+    lines = [f".option TEMP={circuit.temperature_c:g}"]
+    for model in circuit.models:
+        lines.append(f".lib {spice_token(model.path)} {model.section}")
+    lines += [f".include {spice_include(n)}" for n in circuit.includes]
+    lines += circuit.elements
+    lines += [f".nodeset v({node})={level:.6g}" for node, level in circuit.nodesets]
+    lines.append(f".tran {circuit.step_ps:g}p {circuit.tstop_s:.6g} 0 {circuit.step_ps:g}p")
+    return lines
+
+
+def render_ngspice(circuit: Circuit, osdi: Sequence[Path]) -> str:
+    """The ngspice deck text for a circuit.
+
+    The shared `.tran` card is executed by `run` at the head of the second
+    control block; everything else is as before the circuit split.
+    """
+    lines = [circuit.title]
+    # Parallelism is across ngspice processes, but the installed spinit asks for 8 OpenMP
+    # threads per process (OMP_NUM_THREADS is overridden), so concurrent runs thrash.
+    lines += [".control", "set num_threads=1"] + [f"pre_osdi {spice_token(p)}" for p in osdi] \
+        + [".endc"]
+    lines += render_shared(circuit)
+    lines += [".control", "run"]
+    lines += [ngspice_meas_line(measure) for measure in circuit.measures]
+    # The waveform is written undecimated: probe reads it and writes the
+    # decimated copy, so decimation can never affect a measurement.
+    lines += ["set wr_singlescale", "set wr_vecnames",
+              f"wrdata {circuit.edge}_wave_full.dat v(in) v({circuit.waveform[1].name})",
+              ".endc", ".end"]
+    return "\n".join(lines) + "\n"
+
+
+def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: RouteInputs,
+               wire: WireModel, n_stages: int, edge: str,
+               tstop_s: float | None = None,
+               end: EndSpec | None = None,
+               *, netlists: Mapping[str, Path],
+               max_tran_ns: float | None = None) -> Deck:
+    """The ngspice deck for a route: `render_ngspice` over `build_circuit`."""
+    circuit = build_circuit(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
+                            end=end, netlists=netlists, max_tran_ns=max_tran_ns)
+    return deck_from_circuit(circuit, render_ngspice(circuit, cfg.osdi))

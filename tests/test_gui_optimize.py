@@ -6,13 +6,35 @@ from dataclasses import replace
 
 import pytest
 from conftest import REFERENCE_CONFIG
-from helpers import canned_result, fake_tech, keep_alive
+from helpers import (
+    canned_result,
+    fake_tech,
+    keep_alive,
+    plot_area_point,
+    plot_click,
+    plot_double_click,
+    plot_drag,
+    plot_hover,
+    plot_key,
+    plot_leave,
+    plot_wheel,
+    settle_layout,
+)
 from PyQt6.QtCore import QItemSelectionModel, QPoint, Qt, QTimer
 from test_gui import make_fake
 from test_gui_sweep import configure
 
+from longhaul.errors import PlanError
 from longhaul.gui.jobs import Job
 from longhaul.gui.main_window import MainWindow
+from longhaul.gui.scatter import (
+    DOT_MAX_PX,
+    DOT_MIN_PX,
+    DOT_PX,
+    CategoryKey,
+    HeatKey,
+    Scene,
+)
 from longhaul.optimize import CandidateRow, OptimizeResult
 from longhaul.optimize import apply as apply_knob
 from longhaul.optimize_spec import KnobRange
@@ -89,7 +111,7 @@ def test_freeing_a_knob_fills_a_sensible_grid(win):
     width = tab.knobs["width_factor"]
     assert (width.lo.text(), width.hi.text(), width.step.text()) == ("1", "10", "0.5")
     tab._set_free("layer", True)
-    assert tab.knobs["layer"].values.text() == "all"
+    assert tab.knobs["layer"].spec_text() == "all"  # every choice ticked
 
 
 def test_the_problem_round_trips_through_the_controls(win):
@@ -200,30 +222,39 @@ def test_cancel_stops_the_run(win, qtbot):
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
 
 
-def test_the_scatter_colours_by_stage_count_and_has_a_legend(win, qtbot):
+def test_the_scatter_colours_by_stage_count_on_a_scale(win, qtbot):
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    ax = tab.figure.axes[0]
-    labels = [t.get_text() for t in ax.get_legend().get_texts()]
-    stages = sorted({r.n_stages for r in tab.rows if r.feasible})
-    assert labels == [str(n) for n in stages]
-    # One distinct colour per stage count, among the filled (non-ring) scatters.
-    colours = set()
-    for collection in ax.collections:
-        faces = collection.get_facecolor()
-        if len(faces) and faces[0][3] > 0 and len(collection.get_offsets()):
-            colours.add(tuple(faces[0]))
-    assert len(colours) >= len(stages)
+    key = tab.plot.scene.colour_key
+    stages = [v.n_stages for v in tab.plotted()]
+    # Stage count has an order, so it is a scale rather than unrelated hues.
+    assert isinstance(key, HeatKey) and key.title == "Stages"
+    assert (key.low, key.high) == (min(stages), max(stages))
+    assert tab.plot.key.texts()[0] == "Stages"
+
+def _shown_plot(tab, qtbot):
+    """Show the tab's window so the plot is laid out, and return the scatter."""
+    window = tab.window()
+    window.resize(1400, 900)
+    window.show()
+    qtbot.waitExposed(window)
+    settle_layout(tab.plot)
+    return tab.plot
+
+
+def flat(view_range):
+    """((x0, x1), (y0, y1)) as one tuple, for pytest.approx."""
+    return tuple(value for pair in view_range for value in pair)
 
 
 def test_the_scatter_axes_start_at_zero(qtbot, pdk, tmp_path):
     tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
-    ax = tab.figure.axes[0]
-    # Every point is positive, so autoscaling alone would leave a margin below it.
-    assert ax.get_xlim()[0] == 0
-    assert ax.get_ylim()[0] == 0
+    (x0, _x1), (y0, _y1) = tab.plot.view_range()
+    # Every point is positive, so a data-hugging fit would leave a margin below it.
+    assert x0 == 0
+    assert y0 == 0
 
 
 def test_a_scatter_dot_area_follows_the_total_area_metric(qtbot, pdk, tmp_path):
@@ -240,14 +271,56 @@ def test_a_scatter_dot_area_follows_the_total_area_metric(qtbot, pdk, tmp_path):
                               simulated=2, cached=0, stopped="converged")
 
     tab = a_window(qtbot, pdk, tmp_path, search)
-    groups = [(artist, views) for artist, views in tab.artist_candidates().items()
-              if len(artist.get_facecolor()) and artist.get_facecolor()[0][3] > 0
-              and len(views) == 2]
-    assert groups, "no filled artist draws both candidates"
-    artist, views = groups[0]
-    by_area = sorted(zip((v.area_um2 for v in views), artist.get_sizes(), strict=True))
-    # Four times the area metric, four times the marker area.
-    assert by_area[1][1] / by_area[0][1] == pytest.approx(4.0)
+    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Area (um2)"))
+    scene = tab.plot.scene
+    by_area = sorted(zip((v.area_um2 for v in scene.items), scene.sizes, strict=True))
+    # Four times the area metric, four times the dot's area.
+    assert (by_area[1][1] / by_area[0][1]) ** 2 == pytest.approx(4.0)
+
+
+def test_refresh_updates_the_scatter_at_once(qtbot, pdk, tmp_path):
+    tab = _plot_window(qtbot, pdk, tmp_path)
+    tab.plot.set_scene(Scene())
+    tab._refresh()
+    # No event-loop turn: the plot already holds the rebuilt points.
+    assert len(tab.plot.scene.items) == 2
+    assert len(tab.plot._dots.data) == 2
+
+
+def test_size_by_nothing_draws_every_dot_the_same_size(qtbot, pdk, tmp_path):
+    tab = _plot_window(qtbot, pdk, tmp_path)
+    assert tab.size_combo.currentData() == "Nothing"
+    assert set(tab.plot.scene.sizes) == {DOT_PX}
+    assert tab.plot.scene.size_key is None
+
+
+def test_size_by_offers_only_physical_magnitudes(qtbot, pdk, tmp_path):
+    tab = _plot_window(qtbot, pdk, tmp_path, free=("drive", "width_factor"))
+    items = [tab.size_combo.itemData(i) for i in range(tab.size_combo.count())]
+    assert items == ["Nothing", "Area (um2)", "Energy (pJ)", "Late variation delay (ps)",
+                     "Base delay (ps)", "Window (ps)", "Drive", "Width (x min)"]
+    assert tab.size_combo.currentData() == "Nothing"
+
+
+def test_size_by_energy_scales_the_dots_by_energy(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, length_um=1000.0), energy=1e-12, area=100.0),
+                a_row(replace(base, length_um=2000.0), energy=4e-12, area=100.0)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Energy (pJ)"))
+    scene = tab.plot.scene
+    by_energy = sorted(zip((v.energy_cycle_j for v in scene.items), scene.sizes, strict=True))
+    assert (by_energy[1][1] / by_energy[0][1]) ** 2 == pytest.approx(4.0)
+    assert scene.size_key.title == "Energy (pJ)"
 
 
 def test_filtering_out_selection_disables_apply_selected(qtbot, pdk, tmp_path):
@@ -284,7 +357,7 @@ def test_filtering_out_selection_disables_apply_selected(qtbot, pdk, tmp_path):
     tab.filter_combo.setCurrentText("Feasible")
     assert tab.results.rowCount() == 1
     assert tab.selected_candidate() is None
-    assert tab.selection_mark is None
+    assert tab.plot.selected_point() is None
     assert not tab.apply_selected_button.isEnabled()
 
     # A visible row still applies its own exact identity.
@@ -295,51 +368,23 @@ def test_filtering_out_selection_disables_apply_selected(qtbot, pdk, tmp_path):
     assert w.max_tran_ns() == chosen.max_tran_ns
 
 
-def test_categorical_plot_sizes_points_against_the_whole_plot(qtbot, pdk, tmp_path):
-    from longhaul.gui.optimize_tab import DOT_MAX_PT2, RING_EXTRA_PT2
+def test_dot_sizes_share_one_scale_in_every_colour_mode(qtbot, pdk, tmp_path):
+    tab = _plot_window(qtbot, pdk, tmp_path)  # Metal1 50 um2, Metal3 150 um2
+    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Area (um2)"))
+    tab.color_combo.setCurrentText("Layer")
 
-    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, on_row=None, refs=None):
-        tech = schedule.tech
-        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-        rows = [a_row(replace(base, length_um=1000.0), delay=1e-9, energy=2e-12,
-                      area=100.0, n_stages=3),
-                a_row(replace(base, length_um=2000.0), delay=4e-9, energy=1e-12,
-                      area=400.0, n_stages=6)]
-        if refs is not None:
-            refs.update({"delay": 2e-9})
-        _emit(rows, on_row)
-        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
-                              simulated=2, cached=0, stopped="converged")
+    def sizes():
+        scene = tab.plot.scene
+        return {v.area_um2: size for v, size in zip(scene.items, scene.sizes, strict=True)}
 
-    tab = a_window(qtbot, pdk, tmp_path, search)
-
-    def filled_sizes():
-        return {views[0].area_um2: artist.get_sizes()[0]
-                for artist, views in tab.artist_candidates().items()
-                if len(views) == 1 and len(artist.get_facecolor())
-                and artist.get_facecolor()[0][3] > 0}
-
-    # Different stage groups share one size scale: 400 um2 is the largest dot.
-    assert filled_sizes()[100.0] == pytest.approx(40.0)
-    assert filled_sizes()[400.0] == pytest.approx(DOT_MAX_PT2)
-    ring_artist, ring_views = next(
-        (artist, views) for artist, views in tab.artist_candidates().items()
-        if len(views) == 2 and all(v.pareto for v in views)
-        and artist.get_label() != "best" and artist.get_facecolor().shape == (0, 4))
-    rings = dict(zip((v.area_um2 for v in ring_views),
-                     ring_artist.get_sizes().tolist(), strict=True))
-    assert rings[100.0] == pytest.approx(40.0 + RING_EXTRA_PT2)
-    assert rings[400.0] == pytest.approx(DOT_MAX_PT2 + RING_EXTRA_PT2)
-
-    # The numeric heat mode uses the same whole-plot scale.
-    tab.color_combo.setCurrentIndex(tab.color_combo.findData("Area (um2)"))
-    heat = [(artist, views) for artist, views in tab.artist_candidates().items()
-            if len(views) == 2]
-    assert heat
-    artist, views = heat[0]
-    sizes = sorted(zip((v.area_um2 for v in views), artist.get_sizes(), strict=True))
-    assert [size for _area, size in sizes] == pytest.approx([40.0, DOT_MAX_PT2])
+    by_layer = sizes()
+    assert isinstance(tab.plot.scene.colour_key, CategoryKey)
+    assert by_layer[150.0] == pytest.approx(DOT_MAX_PX)
+    assert (by_layer[150.0] / by_layer[50.0]) ** 2 == pytest.approx(3.0)
+    # A heat colouring keeps the same whole-plot size scale.
+    tab.color_combo.setCurrentText("Energy")
+    assert isinstance(tab.plot.scene.colour_key, HeatKey)
+    assert sizes() == pytest.approx(by_layer)
 
 
 def test_changing_numeric_axis_refits_in_new_units(qtbot, pdk, tmp_path):
@@ -356,185 +401,158 @@ def test_changing_numeric_axis_refits_in_new_units(qtbot, pdk, tmp_path):
                               simulated=2, cached=0, stopped="converged")
 
     tab = a_window(qtbot, pdk, tmp_path, search)
-    tab._set_zoom((1500.0, 3000.0), (0.0, 10.0))
+    tab.plot.set_view((1500.0, 3000.0), (0.0, 10.0))
     tab.x_combo.setCurrentIndex(tab.x_combo.findData("Area (um2)"))
-    xlim = tab.figure.axes[0].get_xlim()
-    assert xlim[0] <= 100.0 <= xlim[1]
-    assert xlim[0] <= 400.0 <= xlim[1]
+    (x0, x1), _ = tab.plot.view_range()
+    assert x0 <= 100.0 <= x1
+    assert x0 <= 400.0 <= x1
 
-    # A color-only change and a streaming redraw keep a valid zoom.
-    tab._set_zoom((0.0, 1000.0), (0.0, 10.0))
-    tab.color_combo.setCurrentText("Stages")
-    assert tab.figure.axes[0].get_xlim() == pytest.approx((0.0, 1000.0))
+    # A colour-only change and a streaming redraw keep a valid zoom.
+    tab.plot.set_view((0.0, 1000.0), (0.0, 10.0))
+    tab.color_combo.setCurrentText("Area")
+    assert tab.plot.view_range()[0] == pytest.approx((0.0, 1000.0))
     tab._draw(tab.views)
-    assert tab.figure.axes[0].get_xlim() == pytest.approx((0.0, 1000.0))
+    assert tab.plot.view_range()[0] == pytest.approx((0.0, 1000.0))
 
 
-def test_the_stages_legend_stays_in_the_upper_right_corner(qtbot, pdk, tmp_path):
+def test_the_key_sits_beside_the_plot_not_over_it(qtbot, pdk, tmp_path):
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    view = _shown_plot(tab, qtbot)
+    assert view.key.isVisible()
+    assert view.key.geometry().left() >= view.plot.geometry().right()
+
+
+def test_the_legend_dots_are_one_size_whatever_size_encodes(qtbot, pdk, tmp_path):
+    from longhaul.gui.scatter import _Swatch
+
+    tab = _plot_window(qtbot, pdk, tmp_path)
+    tab.color_combo.setCurrentText("Layer")
+    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Area (um2)"))
+    colours = {colour for _label, colour in tab.plot.scene.colour_key.entries}
+    legend = [w for w in tab.plot.key.findChildren(_Swatch)
+              if w.kind == "dot" and w.colour in colours]
+    assert len(legend) == 2
+    assert {w.diameter for w in legend} == {DOT_PX}
+
+
+def test_a_numeric_legend_sorts_by_value_not_by_text(qtbot, pdk, tmp_path):
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
                on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-        rows = [a_row(replace(base, length_um=1000.0), delay=1e-9, energy=1e-12),
-                a_row(replace(base, length_um=2000.0), delay=10e-9, energy=10e-12)]
-        if refs is not None:
-            refs.update({"delay": 2e-9})
-        _emit(rows, on_row)
-        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
-                              simulated=2, cached=0, stopped="converged")
-
-    tab = a_window(qtbot, pdk, tmp_path, search)
-    ax = tab.figure.axes[0]
-    tab.canvas.draw()
-    legend = ax.get_legend()
-    box = legend.get_window_extent().transformed(ax.transAxes.inverted())
-    # Outside the axes on the right, so points never run under it.
-    assert box.x0 >= 1.0 - 0.01
-    # The title follows the theme's ink; legend titles ignore labelcolor.
-    assert legend.get_title().get_color() == ax.xaxis.label.get_color()
-
-
-def test_the_stages_legend_dots_are_all_one_size(qtbot, pdk, tmp_path):
-    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, on_row=None, refs=None):
-        tech = schedule.tech
-        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-        rows = [a_row(replace(base, length_um=1000.0), area=50.0, n_stages=3),
-                a_row(replace(base, length_um=2000.0), area=400.0, n_stages=3),
-                a_row(replace(base, length_um=3000.0), area=100.0, n_stages=12)]
+        rows = [a_row(replace(base, drive=d, length_um=1000.0 + d)) for d in (16, 2, 4)]
         if refs is not None:
             refs.update({"delay": 2e-9})
         _emit(rows, on_row)
         return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
                               simulated=3, cached=0, stopped="converged")
 
-    tab = a_window(qtbot, pdk, tmp_path, search)
-    sizes = set()
-    for handle in tab.figure.axes[0].get_legend().legend_handles:
-        # A PathCollection handle carries marker areas; a Line2D proxy a markersize.
-        if hasattr(handle, "get_sizes"):
-            sizes.update(handle.get_sizes())
-        else:
-            sizes.add(handle.get_markersize())
-    assert len(sizes) == 1, f"legend dots differ in size: {sorted(sizes)}"
+    tab = _window_with(qtbot, pdk, tmp_path, search, free=("drive",))
+    tab.color_combo.setCurrentText("Drive")
+    key = tab.plot.scene.colour_key
+    assert isinstance(key, CategoryKey)
+    assert [label for label, _colour in key.entries] == ["2", "4", "16"]
 
 
 def test_the_scatter_zooms_about_the_pointer_and_fits_back(qtbot, pdk, tmp_path):
-    from matplotlib.backend_bases import MouseEvent
-
     tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
-    tab.canvas.draw()
-    ax = tab.figure.axes[0]
-    fitted = (ax.get_xlim(), ax.get_ylim())
-    box = ax.get_window_extent()
-    px, py = box.x0 + box.width * 0.7, box.y0 + box.height * 0.3
-    anchor = ax.transData.inverted().transform((px, py))
-    tab.canvas.callbacks.process(
-        "scroll_event", MouseEvent("scroll_event", tab.canvas, px, py, button="up"))
-    x0, x1 = ax.get_xlim()
-    y0, y1 = ax.get_ylim()
+    view = _shown_plot(tab, qtbot)
+    fitted = view.view_range()
+    at = plot_area_point(view, 0.7, 0.3)
+    anchor = view.vb.mapSceneToView(at)
+    plot_wheel(view, at)
+    (x0, x1), (y0, y1) = view.view_range()
     assert (x1 - x0) < 0.95 * (fitted[0][1] - fitted[0][0])
     # The data under the pointer keeps its place in the view.
-    assert (anchor[0] - x0) / (x1 - x0) == pytest.approx(0.7, abs=0.02)
-    assert (anchor[1] - y0) / (y1 - y0) == pytest.approx(0.3, abs=0.02)
+    assert (anchor.x() - x0) / (x1 - x0) == pytest.approx(0.7, abs=0.02)
+    assert (y1 - anchor.y()) / (y1 - y0) == pytest.approx(0.3, abs=0.02)
     # A wave's redraw keeps the zoom...
     tab._refresh()
-    ax = tab.figure.axes[0]
-    assert ax.get_xlim() == pytest.approx((x0, x1))
-    assert ax.get_ylim() == pytest.approx((y0, y1))
+    assert flat(view.view_range()) == pytest.approx((x0, x1, y0, y1))
     # ...and a double-click fits it back.
-    box = ax.get_window_extent()
-    tab.canvas.callbacks.process(
-        "button_press_event",
-        MouseEvent("button_press_event", tab.canvas, box.x0 + 5, box.y0 + 5,
-                   button=1, dblclick=True))
-    assert ax.get_xlim() == pytest.approx(fitted[0])
-    assert ax.get_ylim() == pytest.approx(fitted[1])
+    plot_double_click(view, plot_area_point(view, 0.05, 0.95))
+    assert flat(view.view_range()) == pytest.approx(flat(fitted))
 
 
-def test_the_scatter_pans_with_the_middle_button_and_f_fits(qtbot, pdk, tmp_path):
-    from matplotlib.backend_bases import KeyEvent, MouseEvent
-
+def test_the_scatter_pans_with_a_drag_and_f_fits(qtbot, pdk, tmp_path):
     tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
-    tab.canvas.draw()
-    ax = tab.figure.axes[0]
-    fitted = (ax.get_xlim(), ax.get_ylim())
-    box = ax.get_window_extent()
-    start = (box.x0 + box.width * 0.5, box.y0 + box.height * 0.5)
-    end = (start[0] + 40, start[1] + 20)
-    for name, point in (("button_press_event", start),
-                        ("motion_notify_event", end),
-                        ("button_release_event", end)):
-        tab.canvas.callbacks.process(
-            name, MouseEvent(name, tab.canvas, *point, button=2))
-    # Both axes translate with the pointer and keep their width: a pan, not a zoom.
-    x0, x1 = ax.get_xlim()
-    y0, y1 = ax.get_ylim()
-    assert x0 < fitted[0][0] and x1 < fitted[0][1]
-    assert y0 < fitted[1][0] and y1 < fitted[1][1]
-    assert (x1 - x0) == pytest.approx(fitted[0][1] - fitted[0][0])
-    assert (y1 - y0) == pytest.approx(fitted[1][1] - fitted[1][0])
-    tab.canvas.callbacks.process(
-        "key_press_event", KeyEvent("key_press_event", tab.canvas, "f"))
-    assert ax.get_xlim() == pytest.approx(fitted[0])
-    assert ax.get_ylim() == pytest.approx(fitted[1])
+    view = _shown_plot(tab, qtbot)
+    fitted = view.view_range()
+    for button in (Qt.MouseButton.MiddleButton, Qt.MouseButton.LeftButton):
+        # Left and down: the data follows the pointer, so the view moves right and up.
+        plot_drag(view, plot_area_point(view, 0.5, 0.5), plot_area_point(view, 0.4, 0.6),
+                  button)
+        (x0, x1), (y0, y1) = view.view_range()
+        assert x0 > fitted[0][0] and y0 > fitted[1][0]
+        # Both axes keep their width: a pan, not a zoom.
+        assert (x1 - x0) == pytest.approx(fitted[0][1] - fitted[0][0])
+        assert (y1 - y0) == pytest.approx(fitted[1][1] - fitted[1][0])
+        plot_key(view, Qt.Key.Key_F, "f")
+        assert flat(view.view_range()) == pytest.approx(flat(fitted))
 
 
 def test_a_right_drag_draws_a_zoom_box(qtbot, pdk, tmp_path):
-    from matplotlib.backend_bases import MouseEvent
-
     tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
-    tab.canvas.draw()
-    ax = tab.figure.axes[0]
-    fitted = (ax.get_xlim(), ax.get_ylim())
-    box = ax.get_window_extent()
-    start = (box.x0 + box.width * 0.2, box.y0 + box.height * 0.2)
-    end = (box.x0 + box.width * 0.8, box.y0 + box.height * 0.7)
-    tab.canvas.callbacks.process(
-        "button_press_event", MouseEvent("button_press_event", tab.canvas, *start, button=3))
-    tab.canvas.callbacks.process(
-        "motion_notify_event", MouseEvent("motion_notify_event", tab.canvas, *end))
-    assert tab._box_patch is not None
-    tab.canvas.callbacks.process(
-        "button_release_event", MouseEvent("button_release_event", tab.canvas, *end, button=3))
-    assert tab._box_patch is None
-    x0, x1 = ax.get_xlim()
-    y0, y1 = ax.get_ylim()
+    view = _shown_plot(tab, qtbot)
+    fitted = view.view_range()
+    drawn = []
+    plot_drag(view, plot_area_point(view, 0.2, 0.3), plot_area_point(view, 0.8, 0.8),
+              Qt.MouseButton.RightButton,
+              check=lambda: drawn.append(view.vb.rbScaleBox.isVisible()))
+    assert drawn == [True]
+    assert not view.vb.rbScaleBox.isVisible()
+    (x0, x1), (y0, y1) = view.view_range()
     assert (x1 - x0) == pytest.approx(0.6 * (fitted[0][1] - fitted[0][0]), rel=0.05)
     assert (y1 - y0) == pytest.approx(0.5 * (fitted[1][1] - fitted[1][0]), rel=0.05)
     assert x0 >= 0 and y0 >= 0
 
 
 def test_hover_text_goes_away_when_the_mouse_leaves_the_dot(qtbot, pdk, tmp_path):
-    from matplotlib.backend_bases import MouseEvent
-
     tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
-    tab.canvas.draw()
-    ax = tab.figure.axes[0]
-    artist = next(a for a in tab.artist_candidates() if len(a.get_offsets()))
-    x, y = artist.get_offsets()[0]
-    px, py = ax.transData.transform((x, y))
+    view = _shown_plot(tab, qtbot)
+    dot = view.scene_position(0)
+    plot_hover(view, dot)
+    assert view.card.isVisible(), "hovering a dot must show it"
+    assert "Late variation delay" in view.card.text()
+    plot_hover(view, plot_area_point(view, 0.98, 0.02))
+    assert not view.card.isVisible(), "the hover card must go when the mouse leaves"
+    # Leaving the plot entirely sends no move over it, only a Qt Leave.
+    plot_hover(view, dot)
+    assert view.card.isVisible()
+    plot_leave(view)
+    assert not view.card.isVisible(), "leaving the plot must hide the hover card"
 
-    def move(x, y):
-        event = MouseEvent("motion_notify_event", tab.canvas, x, y, button=None)
-        tab.canvas.callbacks.process("motion_notify_event", event)
-        tab.canvas.draw()
 
-    move(px, py)
-    assert tab._cursors.selections, "hovering a dot must select it"
-    move(tab.canvas.width() - 5, tab.canvas.height() - 5)
-    assert not tab._cursors.selections, "the hover text must go when the mouse leaves"
-    # Leaving the canvas entirely sends no motion event, only a Qt Leave.
-    from PyQt6.QtCore import QEvent
+def test_hovering_never_moves_the_table_or_the_plot(qtbot, pdk, tmp_path):
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    view = _shown_plot(tab, qtbot)
+    before = (tab.results.geometry(), view.geometry(), view.plot.geometry())
+    plot_hover(view, view.scene_position(0))
+    qtbot.wait(1)
+    assert view.card.isVisible()
+    # The card floats: the layout under it is exactly where it was.
+    assert (tab.results.geometry(), view.geometry(), view.plot.geometry()) == before
 
-    move(px, py)
-    assert tab._cursors.selections
-    tab.canvas.leaveEvent(QEvent(QEvent.Type.Leave))
-    assert not tab._cursors.selections, "leaving the canvas must hide the hover text"
+
+def test_hover_sticks_to_a_dot_until_the_pointer_really_leaves(qtbot, pdk, tmp_path):
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    view = _shown_plot(tab, qtbot)
+    first, second = view.scene_position(0), view.scene_position(1)
+    plot_hover(view, first)
+    shown = view.hovered_item()
+    assert shown is not None
+    first.setX(first.x() + 3)  # jitter at the dot's edge must not flash the card out
+    plot_hover(view, first)
+    assert view.hovered_item() is shown
+    plot_hover(view, second)
+    assert view.hovered_item() is not shown, "hovering another dot must take over"
+    assert view.card.isVisible()
+    plot_hover(view, plot_area_point(view, 0.98, 0.02))
+    assert not view.card.isVisible()
 
 
 def test_hover_text_lists_every_live_parameter(win):
-    from longhaul.gui.optimize_tab import _hover_text
+    from longhaul.gui.optimize_tab import hover_card
     from longhaul.optimize import scored_view
 
     tab = win.optimize_tab
@@ -544,18 +562,25 @@ def test_hover_text_lists_every_live_parameter(win):
     tab._set_cell("layer", "all")
     problem = tab.problem()
     view = scored_view(problem, [a_row(tab._route())], {"delay": 2e-9})[0]
-    text = _hover_text(view, problem, True)
+    card = hover_card(view, problem, True, ("Late variation delay", "Energy"))
+    text = card.text()
     for field in ("Late variation delay", "Base delay", "Window", "Sigma early", "Sigma late",
                   "Energy", "Area", "Stages", "Limit", "Width", "Spacing",
                   "Plane", "Vth", "Cap mult", "Supply", "Length", "Objective"):
         assert field in text, f"{field} missing from hover text"
-    # A locked knob says so, a free one does not.
-    assert "Limit" in text and "(locked)" in text
-    assert "Width 1 x min" in text
+    # The plotted pair leads the card.
+    assert [label for label, _value in card.plotted] == ["Late variation delay", "Energy"]
+    # A searched knob sits with the measurements; a locked one says so.
+    assert "Layer" in dict(card.details)
+    assert dict(card.locked)["Width"] == "1 x min"
+    assert "Limit" in dict(card.locked)
+    assert "Width 1 x min (locked)" in text
+    assert "\u2605 best" in card.tags
+    assert "Locked:" in card.html()
 
 
 def test_hover_text_never_shows_an_unavailable_score_as_a_zero(win):
-    from longhaul.gui.optimize_tab import _hover_text
+    from longhaul.gui.optimize_tab import hover_card
     from longhaul.optimize import scored_view
 
     tab = win.optimize_tab
@@ -563,7 +588,7 @@ def test_hover_text_never_shows_an_unavailable_score_as_a_zero(win):
     problem = tab.problem()
     view = scored_view(problem, [a_row(tab._route())], {})[0]
     assert view.score is None
-    assert "Objective n/a" in _hover_text(view, problem, False)
+    assert "Objective n/a" in hover_card(view, problem, False).text()
 
 
 def test_sorting_by_delay_orders_numerically(win, qtbot):
@@ -869,7 +894,7 @@ def test_a_new_run_clears_the_previous_scatter_before_the_first_wave(win, qtbot,
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running)
-    assert tab.artist_candidates()
+    assert tab.plotted()
 
     release = threading.Event()
 
@@ -882,8 +907,8 @@ def test_a_new_run_clears_the_previous_scatter_before_the_first_wave(win, qtbot,
         tab.run_button.click()
         assert tab.running
         assert tab.results.rowCount() == 0
-        assert not tab.artist_candidates()
-        assert not tab.figure.axes[0].collections
+        assert not tab.plotted()
+        assert not tab.plot.scene.items
     finally:
         release.set()
         qtbot.waitUntil(lambda: not tab.running)
@@ -1033,36 +1058,38 @@ def test_the_result_cells_show_numbers_and_sort_numerically(qtbot, pdk, tmp_path
         assert shown.data(Qt.ItemDataRole.UserRole).n_stages == int(shown.text())
 
 
-def test_every_plot_artist_is_bound_to_its_own_candidates(qtbot, pdk, tmp_path):
+def test_the_table_ranks_candidates_by_score_best_first(qtbot, pdk, tmp_path):
     tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
-    bound = tab.artist_candidates()
-    assert bound, "no plot artist carries its candidates"
-    seen = set()
-    for artist, views in bound.items():
-        offsets = artist.get_offsets()
-        assert len(offsets) == len(views)
-        for index, ((x, y), view) in enumerate(zip(offsets, views, strict=True)):
-            # Hover and selection resolve to the exact candidate that was plotted.
-            assert tab.candidate_at(artist, index) is view
-            assert x == pytest.approx(view.delay_worst_s * 1e12)
-            assert y == pytest.approx(view.energy_cycle_j * 1e12)
-            seen.add(view.identity)
-    assert len(seen) == 4, "the grouped, ringed and best-point artists lost a candidate"
-    groups = [{v.n_stages for v in views} for views in bound.values()]
-    assert {3} in groups and {12} in groups
-    # The best point is an artist of its own, bound to exactly the winner.
-    best = tab.result.best
-    assert any(len(views) == 1 and views[0].identity == best.identity
-               for views in bound.values())
+    assert tab.results.horizontalHeaderItem(0).text() == "Rank"
+    ranks = {}
+    for r in range(tab.results.rowCount()):
+        item = tab.results.item(r, 0)
+        if item.text():
+            ranks[item.data(Qt.ItemDataRole.UserRole).identity] = int(item.text())
+    assert ranks[tab.result.best.identity] == 1
+    assert sorted(ranks.values()) == list(range(1, len(ranks) + 1))
+
+
+def test_every_dot_is_bound_to_its_own_candidate(qtbot, pdk, tmp_path):
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    scene = tab.plot.scene
+    assert len(scene.items) == len(scene.keys) == len(scene.xs) == len(scene.ys) == 4
+    for view, key, x, y in zip(scene.items, scene.keys, scene.xs, scene.ys, strict=True):
+        # Hover, click and selection resolve to the exact candidate that was plotted.
+        assert key == view.identity
+        assert x == pytest.approx(view.delay_late_s * 1e12)
+        assert y == pytest.approx(view.energy_cycle_j * 1e12)
+    assert len(set(scene.keys)) == 4
+    # The best mark is bound to exactly the winner.
+    assert scene.items[scene.best].identity == tab.result.best.identity
 
 
 def test_the_scatter_uses_pj_for_the_energy_axis(qtbot, pdk, tmp_path):
     tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
-    ax = tab.figure.axes[0]
-    assert "pJ" in ax.get_ylabel()
-    assert "ps" in ax.get_xlabel()
-    ys = [y for collection in ax.collections for _x, y in collection.get_offsets()]
-    assert 1.0 in [pytest.approx(y) for y in ys], "1e-12 J must plot at 1 pJ"
+    scene = tab.plot.scene
+    assert "pJ" in scene.y_label
+    assert "ps" in scene.x_label
+    assert 1.0 in [pytest.approx(y) for y in scene.ys], "1e-12 J must plot at 1 pJ"
 
 
 # --- Task 12: the Optimize tab from setup through applying a result ------------
@@ -1122,10 +1149,11 @@ def test_every_knob_offers_locked_search_and_list_range_editors(win):
     assert width.range_box.isHidden() is True and width.values.isHidden() is False
     width.values.setText("1.25, 2.5")
     assert tab.problem().free["width_factor"] == (1.25, 2.5)
-    # A categorical knob has only a typed list, and "all" stays "all".
+    # A categorical knob has a box of choices instead, and every tick is "all".
     layer = tab.knobs["layer"]
     layer.set_mode("Search")
-    layer.values.setText("all")
+    assert layer.kind.isHidden() and layer.values.isHidden()
+    assert not layer.choices.isHidden()
     assert tab.problem().free["layer"] == "all"
 
 
@@ -1166,10 +1194,9 @@ def test_plot_choices_keep_the_selected_candidate_ring(win, qtbot):
     tab.results.setCurrentCell(0, 0)
     chosen = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
     tab.color_combo.setCurrentIndex(tab.color_combo.findData("Area (um2)"))
-    assert tab.selection_mark is not None
+    assert tab.plot.selected_point() is not None
     tab.x_combo.setCurrentIndex(tab.x_combo.findData("Area (um2)"))
-    assert tab.selection_mark is not None
-    (x, y), = tab.selection_mark.get_offsets()
+    x, y = tab.plot.selected_point()
     assert x == chosen.area_um2
     assert y == pytest.approx(chosen.energy_cycle_j * 1e12)
 
@@ -1196,14 +1223,15 @@ def test_objective_plot_keeps_feasible_rows_while_scores_are_pending(qtbot, pdk,
     try:
         qtbot.waitUntil(lambda: tab.results.rowCount() == 1, timeout=5000)
         assert tab.running and tab.views[0].score is None
-        assert any(tab.views[0] in group for group in tab.artist_candidates().values())
-        assert len(tab.figure.axes) == 1
+        assert tab.views[0] in tab.plotted()
+        # The dot is drawn, but no scale explains a colour nobody has yet.
+        assert tab.plot.scene.colour_key is None
     finally:
         release.set()
 
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.views[0].score == 1.0
-    assert len(tab.figure.axes) == 2
+    assert isinstance(tab.plot.scene.colour_key, HeatKey)
 
 
 def test_failed_rows_expose_their_reason_under_a_filter(qtbot, pdk, tmp_path):
@@ -1369,19 +1397,18 @@ def test_selecting_a_row_highlights_that_candidate_on_the_plot(win, qtbot):
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     tab.results.setCurrentCell(0, 0)
     chosen = tab.selected_candidate()
-    assert tab.selection_mark is not None
-    (x, y), = tab.selection_mark.get_offsets()
+    x, y = tab.plot.selected_point()
     assert x == pytest.approx(chosen.delay_worst_s * 1e12)
     assert y == pytest.approx(chosen.energy_cycle_j * 1e12)
     tab.results.setCurrentCell(1, 0)
     other = tab.selected_candidate()
     assert other.identity != chosen.identity
-    (x, y), = tab.selection_mark.get_offsets()
+    x, y = tab.plot.selected_point()
     assert x == pytest.approx(other.delay_worst_s * 1e12)
     assert y == pytest.approx(other.energy_cycle_j * 1e12)
 
 
-def _plot_window(qtbot, pdk, tmp_path):
+def _plot_window(qtbot, pdk, tmp_path, free=()):
     """A window whose run frees layer, so the table offers a categorical column."""
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
                on_wave=None, on_row=None, refs=None):
@@ -1403,6 +1430,8 @@ def _plot_window(qtbot, pdk, tmp_path):
     w.main_tabs.setCurrentIndex(2)
     tab = w.optimize_tab
     tab._set_free("layer", True)
+    for knob in free:
+        tab._set_free(knob, True)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     return tab
@@ -1417,36 +1446,35 @@ def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
 
     tab.x_combo.setCurrentText("Delay / length")
     tab.y_combo.setCurrentText("Area")
-    ax = tab.figure.axes[0]
-    assert ax.get_xlabel() == "Delay / length (ps/um)"
-    assert ax.get_ylabel() == "Area (um2)"
+    scene = tab.plot.scene
+    assert scene.x_label == "Delay / length (ps/um)"
+    assert scene.y_label == "Area (um2)"
     view = tab.views[0]
-    xs = [x for artist in tab.artist_candidates() for x, _y in artist.get_offsets()
-          if len(artist.get_offsets())]
     assert view.delay_worst_s / view.route.length_um * 1e12 in [
-        pytest.approx(x) for x in xs]
+        pytest.approx(x) for x in scene.xs]
 
 
 def test_colour_by_a_category_gives_a_legend(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
     assert "Layer" in [tab.color_combo.itemText(i) for i in range(tab.color_combo.count())]
     tab.color_combo.setCurrentText("Layer")
-    legend = tab.figure.axes[0].get_legend()
-    assert legend is not None and legend.get_title().get_text() == "Layer"
-    assert sorted(t.get_text() for t in legend.get_texts()) == ["Metal1", "Metal3"]
+    key = tab.plot.scene.colour_key
+    assert isinstance(key, CategoryKey) and key.title == "Layer"
+    assert sorted(label for label, _colour in key.entries) == ["Metal1", "Metal3"]
+    assert tab.plot.key.texts()[:3] == ["Layer", "Metal1", "Metal3"]
 
 
 def test_colour_by_a_float_gives_a_heat_scale(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
     tab.color_combo.setCurrentText("Energy")
-    # One axes for the scatter and one for the colour bar; no categorical legend.
-    assert len(tab.figure.axes) == 2
-    assert tab.figure.axes[0].get_legend() is None
-    bar = tab.figure.axes[1]
-    assert bar.get_ylabel() == "Energy (pJ)"
+    key = tab.plot.scene.colour_key
+    # A colour bar, not a categorical legend.
+    assert isinstance(key, HeatKey) and key.title == "Energy (pJ)"
+    assert (key.low, key.high) == pytest.approx((2.0, 4.0))
+    assert tab.plot.key.texts()[0] == "Energy (pJ)"
 
 
-def test_a_finished_run_flushes_the_final_plot_draw(qtbot, pdk, tmp_path):
+def test_a_finished_run_shows_its_final_points(qtbot, pdk, tmp_path):
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
                on_wave=None, on_row=None, refs=None):
         tech = schedule.tech
@@ -1458,26 +1486,15 @@ def test_a_finished_run_flushes_the_final_plot_draw(qtbot, pdk, tmp_path):
         return OptimizeResult(rows=[row], best=row, refs={"delay": 2e-9}, waves=1,
                               simulated=1, cached=0, stopped="converged")
 
-    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
-                   optimize_search_fn=search)
-    qtbot.addWidget(keep_alive(w))
-    w.main_tabs.setCurrentIndex(2)
-    tab = w.optimize_tab
-    draws = []
-    real_draw = tab.canvas.draw
-    tab.canvas.draw = lambda: (draws.append(1), real_draw())[1]
-    tab.run_button.click()
-    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    # Not just a queued draw_idle: the finish paints once, so the points are
-    # visible without waiting for a mouse move to trigger a repaint.
-    assert draws
-    assert tab.figure.axes[0].collections
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    assert len(tab.plot.scene.items) == 1
+    assert len(tab.plot._dots.data) == 1
+    assert tab.plot.scene.best == 0
 
 
 def test_fit_leaves_five_percent_headroom_above_and_right(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)  # delays 1 and 3 ns, areas 50 and 150
-    x0, x1 = tab.figure.axes[0].get_xlim()
-    y0, y1 = tab.figure.axes[0].get_ylim()
+    (x0, x1), (y0, _y1) = tab.plot.view_range()
     assert x0 == 0 and y0 == 0
     # Data max 3000 ps -> fitted axis 3150 ps; a 4.0 max would become 4.2.
     assert x1 == pytest.approx(3150.0, rel=0.01)
@@ -1544,7 +1561,7 @@ def test_sigma_is_not_an_optimizer_knob(win):
 
 
 def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
-    from longhaul.gui.optimize_tab import _delay_per_um, _hover_text
+    from longhaul.gui.optimize_tab import _delay_per_um, hover_card
     from longhaul.optimize import CandidateRow, scored_view
 
     win.optimize_tab.copy_from_main()
@@ -1556,11 +1573,11 @@ def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
         delay_late_s=1.02e-9, window_s=0.15e-9, sigma_early_s=0.01e-9,
         sigma_late_s=0.04e-9, energy_cycle_j=1e-12, area_um2=50.0)
     view = scored_view(problem, [row], {"delay": 1.02e-9})[0]
-    text = _hover_text(view, problem, True)
+    text = hover_card(view, problem, True).text()
     assert "Base delay 900 ps" in text
     assert "Late variation delay 1020 ps" in text
+    assert "Delay / length 0.500 ps/um" in text
     assert _delay_per_um(view) == pytest.approx(1.0e-9 / 2000.0 * 1e12)
-
 
 
 def test_every_fixed_parameter_is_editable_in_one_place(win):
@@ -1586,3 +1603,231 @@ def test_every_fixed_parameter_is_editable_in_one_place(win):
     tab.spacing_slider.setValue(1.0)
     tab.copy_from_main()
     assert tab.problem().locked["spacing_factor"] == win.route().spacing_factor
+
+
+# --- the scatter: selection both ways, the filter, the front, log axes ----------
+
+
+def _window_with(qtbot, pdk, tmp_path, search, free=()):
+    """A window whose run, with `free` knobs searched, returns `search`'s rows."""
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    for knob in free:
+        tab._set_free(knob, True)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    return tab
+
+
+def test_clicking_a_dot_selects_its_row(qtbot, pdk, tmp_path):
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    view = _shown_plot(tab, qtbot)
+    for index in (2, 0):
+        plot_click(view, view.scene_position(index))
+        chosen = view.scene.items[index]
+        assert tab.selected_candidate().identity == chosen.identity
+        # ...and the ring marks the dot that was clicked.
+        assert view.selected_point() == (view.scene.xs[index], view.scene.ys[index])
+    assert tab.apply_selected_button.isEnabled()
+
+
+def test_the_plot_follows_the_show_filter(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, length_um=1000.0)),
+                CandidateRow(route=replace(base, length_um=2000.0), status="cannot_meet",
+                             max_tran_ns=problem.max_tran_ns, reason="no stage count met",
+                             wave=1)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    assert len(tab.plot.scene.items) == 1
+    tab.filter_combo.setCurrentText("Failed")
+    # Every dot has a row to select, so a filter that hides the rows hides the dots.
+    assert tab.plot.scene.items == ()
+    assert tab.plot.scene.message == "no feasible candidate under this Show filter"
+    tab.filter_combo.setCurrentText("All")
+    assert len(tab.plot.scene.items) == 1
+
+
+def test_two_measurement_axes_draw_their_front_and_a_count_does_not(qtbot, pdk, tmp_path):
+    tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
+    scene = tab.plot.scene  # late delay vs energy: (1000, 1) and (1500, 1.5) ...
+    front = [(scene.xs[i], scene.ys[i]) for i in scene.front]
+    assert front == [(pytest.approx(1000.0), pytest.approx(1.0))]
+    assert "front of these two axes" in tab.plot.key.texts()
+    tab.x_combo.setCurrentText("Stages")  # a count is not something to minimize
+    assert tab.plot.scene.front == ()
+    assert "front of these two axes" not in tab.plot.key.texts()
+
+
+def test_a_log_axis_leaves_out_values_at_or_below_zero(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [replace(a_row(replace(base, length_um=1000.0 + i)), window_s=w)
+                for i, w in enumerate((0.0, 1e-11, 1e-10))]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=3, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    tab.x_combo.setCurrentText("Window")
+    assert len(tab.plot.scene.items) == 3
+    tab.log_x.setChecked(True)
+    scene = tab.plot.scene
+    assert scene.log_x and len(scene.items) == 2 and scene.hidden == 1
+    assert any("not on the log axis" in text for text in tab.plot.key.texts())
+    tab.log_x.setChecked(False)
+    assert len(tab.plot.scene.items) == 3 and tab.plot.scene.hidden == 0
+
+
+def test_size_by_a_missing_value_draws_the_smallest_dot(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [replace(a_row(replace(base, length_um=1000.0)), window_s=None),
+                replace(a_row(replace(base, length_um=2000.0)), window_s=2e-10)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Window (ps)"))
+    scene = tab.plot.scene
+    sizes = {v.window_s: size for v, size in zip(scene.items, scene.sizes, strict=True)}
+    assert sizes == {None: DOT_MIN_PX, 2e-10: pytest.approx(DOT_MAX_PX)}
+
+
+def test_a_numeric_colour_with_more_values_than_the_palette_becomes_a_scale():
+    from longhaul.gui.optimize_tab import _colour_points, _Column
+    from longhaul.gui.theme import PLOT_STYLE
+
+    drive = _Column("Drive", lambda v: str(v), plot=lambda v: v)
+    few = list(range(len(PLOT_STYLE.series)))
+    many = list(range(len(PLOT_STYLE.series) + 1))
+    assert isinstance(_colour_points(drive, few)[1], CategoryKey)
+    assert isinstance(_colour_points(drive, many)[1], HeatKey)
+
+
+def test_the_results_table_fills_a_large_run_quickly(qtbot, pdk, tmp_path):
+    from PyQt6.QtWidgets import QHeaderView
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [a_row(replace(base, length_um=1000.0 + i), delay=(1 + i / 300) * 1e-9)
+                for i in range(300)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=300, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    header = tab.results.horizontalHeader()
+    # Resize-to-contents re-measured every row on every inserted cell: seconds per fill.
+    assert header.sectionResizeMode(0) == QHeaderView.ResizeMode.Interactive
+    started = time.monotonic()
+    tab._fill_table(tab.views)
+    assert time.monotonic() - started < 2.0
+    assert tab.results.rowCount() == 300
+
+
+def _ticked(row):
+    """The values a list knob's choice box has ticked, in the box's order."""
+    return [row.choices.item(i).data(Qt.ItemDataRole.UserRole)
+            for i in range(row.choices.count())
+            if row.choices.item(i).checkState() == Qt.CheckState.Checked]
+
+
+def _tick(row, values):
+    for i in range(row.choices.count()):
+        item = row.choices.item(i)
+        item.setCheckState(Qt.CheckState.Checked
+                           if item.data(Qt.ItemDataRole.UserRole) in values
+                           else Qt.CheckState.Unchecked)
+
+
+@pytest.mark.parametrize("knob", ["vth", "family", "drive", "layer"])
+def test_searching_a_list_knob_ticks_every_choice_the_first_time(win, knob):
+    from longhaul.optimize_spec import knob_choices
+
+    win.optimize_tab.copy_from_main()
+    row = win.optimize_tab.knobs[knob]
+    row.set_mode("Search")
+    choices = knob_choices(win.optimize_tab.tech, knob)
+    assert not row.choices.isHidden() and row.values.isHidden() and row.kind.isHidden()
+    assert _ticked(row) == list(choices) and len(choices) >= 1
+    assert win.optimize_tab.problem().free[knob] == "all"
+
+
+def test_a_float_knob_has_no_choice_box(win):
+    row = win.optimize_tab.knobs["width_factor"]
+    row.set_mode("Search")
+    assert row.choices.isHidden() and not row.range_box.isHidden()
+
+
+def test_a_list_knob_keeps_its_ticks_through_locked_and_back(win):
+    tab = win.optimize_tab
+    tab.copy_from_main()
+    drive = tab.knobs["drive"]
+    drive.set_mode("Search")
+    _tick(drive, {2, 4, 8})
+    drive.set_mode("Locked")
+    assert "drive" not in tab.problem().free
+    drive.set_mode("Search")
+    assert _ticked(drive) == [2, 4, 8]
+    assert tab.problem().free["drive"] == (2, 4, 8)
+
+
+def test_a_list_knob_with_nothing_ticked_is_refused(win):
+    tab = win.optimize_tab
+    tab.copy_from_main()
+    layer = tab.knobs["layer"]
+    layer.set_mode("Search")
+    _tick(layer, set())
+    with pytest.raises(PlanError, match="free.layer"):
+        tab.problem()
+
+
+def test_a_loaded_list_shows_as_ticks_and_saves_unchanged(win):
+    tab = win.optimize_tab
+    tab.copy_from_main()
+    tab.knobs["drive"].set_mode("Search")
+    loaded = replace(tab.problem(), free={"drive": (16, 1)})
+    tab.set_problem(loaded)
+    drive = tab.knobs["drive"]
+    assert drive.free() and _ticked(drive) == [1, 16]
+    assert tab.problem().free["drive"] == (16, 1)  # the file's own order
+    drive.set_mode("Locked")
+    drive.set_mode("Search")
+    assert _ticked(drive) == [1, 16]
+    _tick(drive, {1, 2, 16})
+    assert tab.problem().free["drive"] == (1, 2, 16)
+
+
+def test_a_list_knob_a_file_locked_still_starts_fully_ticked(win):
+    tab = win.optimize_tab
+    tab.copy_from_main()
+    tab.set_problem(replace(tab.problem(), free={}))
+    family = tab.knobs["family"]
+    assert not family.free()
+    family.set_mode("Search")
+    assert tab.problem().free["family"] == "all"

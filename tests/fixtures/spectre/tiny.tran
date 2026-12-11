@@ -1,0 +1,24 @@
+HEADER
+"PSFversion" "1.00"
+"simulator" "spectre"
+TYPE
+"V" FLOAT DOUBLE PROP( "key" "node" )
+"I" FLOAT DOUBLE PROP( "key" "branch" )
+SWEEP
+"time" "sweep" PROP( "key" "sweep" )
+TRACE
+"in" "V"
+"grp" GROUP 2
+"ro" "V"
+"vsense:p" "I" PROP( "units" "A" )
+VALUE
+"time" 0
+"in" 0
+"grp" ( 1.2 -1e-06 )
+"time" 1e-12
+"in" "V" 0.6
+"grp" ( 0.6 -2e-06 )
+"time" 2e-12
+"in" 1.2
+"grp" ( 0 -1e-06 )
+END
