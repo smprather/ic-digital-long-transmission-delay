@@ -673,7 +673,7 @@ def apply(problem: Problem, stack, route: RouteInputs, rules: dict | None = None
     out = replace(route, **changes)
     if "layer" in changes:
         source = problem.locked if rules is None else rules
-        for knob in ("ground_plane", "over_layer"):
+        for knob in ("below_layer", "above_layer"):
             if knob in source:
                 out = replace(out, **{knob: source[knob]})
     return resolve_rules(out, stack)

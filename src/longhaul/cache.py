@@ -261,7 +261,7 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
 
 # Bumped when what a run fingerprint covers changes, so a fingerprint taken by an
 # older longhaul is never compared with one taken by a newer one.
-RUN_FINGERPRINT_VERSION = 3
+RUN_FINGERPRINT_VERSION = 4
 
 
 def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
@@ -290,8 +290,8 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
             "default_family": cfg.default_family,
             "default_drive": cfg.default_drive,
             "layer": cfg.layer,
-            "ground_plane": cfg.ground_plane,
-            "over_layer": cfg.over_layer,
+            "below_layer": cfg.below_layer,
+            "above_layer": cfg.above_layer,
             "via_cuts_default": cfg.via_cuts_default,
             "end_load_enabled": cfg.end_load_enabled,
         },
@@ -301,6 +301,8 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
             "width_factor": dataclasses.asdict(cfg.width_factor),
             "spacing_factor": dataclasses.asdict(cfg.spacing_factor),
             "cap_multiplier": dataclasses.asdict(cfg.cap_multiplier),
+            "below_density": dataclasses.asdict(cfg.below_density),
+            "above_density": dataclasses.asdict(cfg.above_density),
             "supply_pin_ohms": dataclasses.asdict(cfg.supply_pin_ohms),
         },
     })

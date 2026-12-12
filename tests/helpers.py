@@ -140,10 +140,11 @@ class FakeWireRCBackend(MagicWireRCBackend):
     def identity(self) -> str:
         return getattr(self, "identity_value", "magic:test")
 
-    def _cap_per_um(self, cfg, layer, width_um, spacing_um, ground_plane, over_plane,
-                    cancel=None):
-        return self.cap_fn(CapGeometry(layer, width_um, spacing_um, ground_plane,
-                                       over_plane, cfg.rc_corner))
+    def _cap_per_um(self, cfg, layer, width_um, spacing_um, below_layer, above_layer,
+                    below_density=1.0, above_density=1.0, stack=None, cancel=None):
+        return self.cap_fn(CapGeometry(
+            layer, width_um, spacing_um, below_layer, above_layer, cfg.rc_corner,
+            below_density=below_density, above_density=above_density))
 
 
 class SiteWireRCBackend(WireRCBackend):
@@ -162,8 +163,9 @@ class SiteWireRCBackend(WireRCBackend):
     def supports_over_under_planes(self) -> bool:
         return True
 
-    def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, ground_plane, over_plane,
-                  cap_multiplier, rules=None, stack=None, cancel=None):
+    def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, below_layer, above_layer,
+                  cap_multiplier, below_density=1.0, above_density=1.0,
+                  rules=None, stack=None, cancel=None):
         return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16)
 
 
@@ -203,7 +205,7 @@ def synthetic_route(**changes):
     """
     base = RouteInputs(
         vth="std", family="buf", drive=1, length_um=1000.0,
-        layer="Metal3", ground_plane="Metal2", over_layer="Metal4",
+        layer="Metal3", below_layer="Metal2", above_layer="Metal4",
         width_factor=1.0, spacing_factor=1.0, cap_multiplier=1.0,
         via_cuts=1, supply_pin_ohms=0.0, end_load=False)
     return replace(base, **changes)
@@ -256,6 +258,8 @@ def synthetic_tech(workers=2):
         width_factor=SimpleNamespace(min=0.1),
         spacing_factor=SimpleNamespace(min=0.1),
         cap_multiplier=SimpleNamespace(min=0.1),
+        below_density=SimpleNamespace(min=0.1, max=1.0),
+        above_density=SimpleNamespace(min=0.1, max=1.0),
         supply_pin_ohms=SimpleNamespace(min=0.0),
         via_cut_choices=(1, 2))
     cell = SimpleNamespace(name="synthetic_buf_1", inverting=False)

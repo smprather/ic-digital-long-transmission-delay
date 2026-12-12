@@ -155,7 +155,7 @@ def test_a_swept_parameter_is_not_also_fixed(win):
     configure(tab, max_points=200)
     choose(tab.group_rows[1].param, "layer")
     fixed = tab.spec().fixed
-    assert not {"length_um", "drive", "layer", "ground_plane", "over_layer"} & set(fixed)
+    assert not {"length_um", "drive", "layer", "below_layer", "above_layer"} & set(fixed)
     tab.plan_button.click()
     assert "routes" in tab.preview_label.text()
 
@@ -182,15 +182,15 @@ def test_round_trip_of_every_control_with_a_varying_layer(win, tmp_path):
     tab.group_rows[1].stop.setText("1.2")
     tab.group_rows[1].count.setValue(3)
     tab.set_max_points(77)
-    tab.plane_combo.setCurrentText("fox")
-    tab.over_combo.setCurrentText("none")
+    tab.below_combo.setCurrentText("fox")
+    tab.above_combo.setCurrentText("none")
     tab.outputs_list.item(1).setCheckState(Qt.CheckState.Checked)
     tab.set_fixed({"drive": 2, "supply_pin_ohms": 123.5, "end_load": True})
     saved = tab.spec()
-    assert saved.plane == "fox" and saved.over == "none" and saved.fixed["drive"] == 2
+    assert saved.below == "fox" and saved.above == "none" and saved.fixed["drive"] == 2
     tab.save_to(tmp_path / "s.toml")
     tab.set_spec(replace(
-        saved, max_points=5, plane="one_below", over="top", fixed={"drive": 4},
+        saved, max_points=5, below="one_below", above="one_above", fixed={"drive": 4},
         x=Axis("length_um"), group_by=(), outputs=saved.outputs[:1]))
     tab.load_from(tmp_path / "s.toml")
     assert tab.spec() == saved
@@ -339,10 +339,10 @@ def test_a_file_with_a_bad_plane_leaves_the_tab_unchanged(win, tmp_path, monkeyp
     before = tab.spec()
     other = tmp_path / "other.toml"
     other.write_text(tab_text(tab).replace('param = "length_um"', 'param = "width_factor"')
-                     .replace('plane = "one_below"', 'plane = "nowhere"')
+                     .replace('below = "one_below"', 'below = "nowhere"')
                      .replace("max_points = 6", "max_points = 9"))
     _load_via_dialog(tab, monkeypatch, other)
-    assert "plane" in tab.preview_label.text()
+    assert "below" in tab.preview_label.text()
     assert tab.spec() == before and tab.x_combo.currentData() == "length_um"
 
 
@@ -728,7 +728,7 @@ def test_many_skips_do_not_squeeze_the_controls(win, qtbot):
     choose(tab.x_combo, "length_um")
     tab.x_from.setText("1000")
     tab.x_to.setText("3000")
-    choose(tab.group_rows[0].param, "ground_plane")
+    choose(tab.group_rows[0].param, "below_layer")
     tab.set_max_points(500)
     tab.plan_button.click()
     assert tab.plan is not None and len(tab.plan.skipped) > 20
@@ -856,19 +856,19 @@ def test_the_parameter_table_shows_fixed_values_and_swept_rows(win):
     assert tab.fixed_values()["length_um"] == 5000.0
 
 
-def test_the_plan_shows_the_actual_plane_and_over_of_every_layer(win, qtbot):
+def test_the_plan_shows_the_actual_below_and_above_of_every_layer(win, qtbot):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
     choose(tab.x_combo, "layer")
     tab._x.values.setText("Metal2, Metal1, Metal3")
-    tab.plane_combo.setCurrentText("Metal1")
+    tab.below_combo.setCurrentText("Metal1")
     tab.plan_button.click()
     text = tab.geometry_label.text()
-    assert "Metal2: ground plane Metal1" in text
-    assert "Metal1: skipped" in text and "ground_plane" in text
+    assert "Metal2: layer below Metal1" in text
+    assert "Metal1: skipped" in text and "below_layer" in text
 
 
-def test_a_fixed_layer_shows_its_actual_plane_and_over(win):
+def test_a_fixed_layer_shows_its_actual_below_and_above(win):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
     choose(tab.x_combo, "length_um")
@@ -876,8 +876,8 @@ def test_a_fixed_layer_shows_its_actual_plane_and_over(win):
     tab.x_to.setText("3000")
     tab.plan_button.click()
     route = tab.plan.routes[0].route
-    assert route.ground_plane in tab.geometry_label.text()
-    assert route.over_layer in tab.geometry_label.text()
+    assert route.below_layer in tab.geometry_label.text()
+    assert route.above_layer in tab.geometry_label.text()
 
 
 def test_the_run_summary_sits_beside_run_sweep(win, qtbot):
@@ -1047,7 +1047,7 @@ def test_importing_solve_invalidates_sweep_preview_and_revision(win, qtbot, tmp_
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
     configure(tab)
-    tab.set_fixed({"layer": "Metal3", "ground_plane": "Metal2"})
+    tab.set_fixed({"layer": "Metal3", "below_layer": "Metal2", "above_layer": "Metal4"})
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     good = tab.last_run
@@ -1138,8 +1138,8 @@ def test_run_shows_the_geometry_and_estimate_of_its_plan(win, qtbot):
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     route = tab.last_run.plan.routes[0].route
-    assert route.ground_plane in tab.geometry_label.text()
-    assert route.over_layer in tab.geometry_label.text()
+    assert route.below_layer in tab.geometry_label.text()
+    assert route.above_layer in tab.geometry_label.text()
     assert "6 points" in tab.preview_label.text()
     assert "about 12 s" in tab.preview_label.text()
     assert "about 12 s" in tab.summary_label.text()

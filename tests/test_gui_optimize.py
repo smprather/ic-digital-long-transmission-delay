@@ -97,7 +97,8 @@ def test_opening_the_optimize_tab_locks_the_main_controls(win):
     tab = win.optimize_tab
     # The anchored knobs have no Locked/Search row; spacing is always locked.
     assert "length_um" not in tab.knobs and "via_cuts" not in tab.knobs
-    assert "ground_plane" not in tab.knobs and "end_load" not in tab.knobs
+    assert "below_layer" not in tab.knobs and "end_load" not in tab.knobs
+    assert "below_density" not in tab.knobs and "above_density" not in tab.knobs
     assert "spacing_factor" not in tab.knobs
     # The searched knobs are all present, each with a Locked/Search field.
     for knob in ("layer", "drive", "width_factor", "max_tran_ns"):
@@ -194,8 +195,9 @@ def test_new_results_start_sorted_by_the_run_objective(
 
 def test_apply_best_sets_the_solve_tab(win, qtbot):
     tab = win.optimize_tab
-    win.plane_combo.setCurrentText("Metal2")
     win.main_tabs.setCurrentIndex(2)
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     tab.apply_button.click()
@@ -566,7 +568,7 @@ def test_hover_text_lists_every_live_parameter(win):
     text = card.text()
     for field in ("Late variation delay", "Base delay", "Window", "Sigma early", "Sigma late",
                   "Energy", "Area", "Stages", "Limit", "Width", "Spacing",
-                  "Plane", "Vth", "Cap mult", "Supply", "Length", "Objective"):
+                  "Below / above", "Vth", "Cap mult", "Supply", "Length", "Objective"):
         assert field in text, f"{field} missing from hover text"
     # The plotted pair leads the card.
     assert [label for label, _value in card.plotted] == ["Late variation delay", "Energy"]
@@ -915,52 +917,67 @@ def test_use_solve_route_replaces_the_base_snapshot(win):
 
 
 def test_use_solve_route_preserves_concrete_reference_layers(win):
-    win.plane_combo.setCurrentText("Metal1")
-    win.over_combo.setCurrentText("none")
+    win.layer_slider.setValue("Metal2")
+    win.below_combo.setCurrentText("Metal1")
+    win.above_combo.setCurrentText("none")
     route = win.route()
     tab = win.optimize_tab
     tab.copy_button.click()
     problem = tab.problem()
-    assert problem.locked["ground_plane"] == route.ground_plane == "Metal1"
-    assert problem.locked["over_layer"] == route.over_layer == "none"
+    assert problem.locked["below_layer"] == route.below_layer == "Metal1"
+    assert problem.locked["above_layer"] == route.above_layer == "none"
 
 
 def test_fixed_geometry_is_settable_but_not_searchable(win):
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
     # Anchored fields have no Locked/Search knob: they are always locked.
-    assert "length_um" not in tab.knobs and "ground_plane" not in tab.knobs
+    assert "length_um" not in tab.knobs and "below_layer" not in tab.knobs
+    assert "below_density" not in tab.knobs and "above_density" not in tab.knobs
     tab.length_edit.setText("4200")
     tab.length_edit.editingFinished.emit()
-    tab.plane_combo.setCurrentText("one_below")
-    tab.over_combo.setCurrentText("one_above")
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
+    tab.below_density_slider.setValue(0.6)
+    tab.above_density_slider.setValue(0.4)
     problem = tab.problem()
     assert problem.locked["length_um"] == 4200.0
-    assert problem.locked["ground_plane"] == "one_below"
-    assert problem.locked["over_layer"] == "one_above"
-    assert not {"length_um", "ground_plane", "over_layer"} & set(problem.free)
+    assert problem.locked["below_layer"] == "one_below"
+    assert problem.locked["above_layer"] == "one_above"
+    assert problem.locked["below_density"] == pytest.approx(0.6)
+    assert problem.locked["above_density"] == pytest.approx(0.4)
+    assert not {"length_um", "below_layer", "above_layer",
+                "below_density", "above_density"} & set(problem.free)
     # A length that does not parse changes nothing.
     tab.length_edit.setText("nonsense")
     tab.length_edit.editingFinished.emit()
     assert tab.problem().locked["length_um"] == 4200.0
 
 
-def test_explicit_top_over_lock_round_trips_through_the_gui(win, tmp_path):
+def test_explicit_one_above_lock_round_trips_through_the_gui(win, tmp_path):
     from dataclasses import replace as dataclass_replace
 
     from longhaul.optimize_spec import dump_problem, load_problem
 
     original = load_problem(SHIPPED_PROBLEM)
     problem = dataclass_replace(
-        original, locked={**original.locked, "over_layer": "top"})
+        original, locked={**original.locked, "above_layer": "one_above",
+                          "below_density": 0.5, "above_density": 0.7})
     tab = win.optimize_tab
     tab.set_problem(problem)
-    assert tab.over_combo.currentText() == "top"
+    assert tab.above_combo.currentText() == "one_above"
+    assert tab.below_density_slider.value() == pytest.approx(0.5)
+    assert tab.above_density_slider.value() == pytest.approx(0.7)
     out = tab.problem()
-    assert out.locked["over_layer"] == "top"
-    saved = tmp_path / "top.toml"
+    assert out.locked["above_layer"] == "one_above"
+    assert out.locked["below_density"] == pytest.approx(0.5)
+    assert out.locked["above_density"] == pytest.approx(0.7)
+    saved = tmp_path / "opt.toml"
     saved.write_text(dump_problem(out))
-    assert load_problem(saved).locked["over_layer"] == "top"
+    loaded = load_problem(saved)
+    assert loaded.locked["above_layer"] == "one_above"
+    assert loaded.locked["below_density"] == pytest.approx(0.5)
+    assert loaded.locked["above_density"] == pytest.approx(0.7)
 
 
 @pytest.mark.parametrize("bad_length", ["oops", "0", "-1"])
@@ -1317,8 +1334,9 @@ def test_apply_selected_uses_the_sorted_selected_row(win, qtbot):
 
 def test_apply_selected_uses_the_current_selected_row(win, qtbot):
     tab = win.optimize_tab
-    win.plane_combo.setCurrentText("Metal2")
     win.main_tabs.setCurrentIndex(2)
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     tab.results.setCurrentCell(0, 0)

@@ -23,13 +23,31 @@ NAME_WIDTH = 80
 VALUE_WIDTH = 104
 MAX_BOX_WIDTH = 64
 
-GROUND_PLANE_HELP = (
-    "Reference plane below the routing layer, used to calculate wire capacitance. "
-    "FOX uses the substrate without a metal plane below the route."
+LAYER_BELOW_HELP = (
+    "Layer below the route, used to calculate wire capacitance. "
+    "Choose the adjacent routing layer below or FOX (continuous conductive substrate)."
 )
 LAYER_ABOVE_HELP = (
-    "Metal layer above the routing layer, used to calculate wire capacitance. "
-    "Choose none to omit the metal above the route."
+    "Adjacent routing layer above the route, used to calculate wire capacitance. "
+    "Choose none to omit metal above the route."
+)
+BELOW_DENSITY_HELP = (
+    "Normalized track occupancy on the routing layer below (0.1 to 1.0). "
+    "1.0 populates every min-width track on pitch; FOX substrate is always 100% solid."
+)
+ABOVE_DENSITY_HELP = (
+    "Normalized track occupancy on the routing layer above (0.1 to 1.0). "
+    "1.0 populates every min-width track on pitch."
+)
+DENSITY_UNSUPPORTED_HELP = (
+    "Metal density is disabled because the active RC backend does not model "
+    "partial-density routing layers."
+)
+FOX_DENSITY_HELP = (
+    "FOX (substrate) is always a continuous 100% conductive reference layer."
+)
+NONE_ABOVE_DENSITY_HELP = (
+    "No metal layer is selected above the route."
 )
 
 # Grid columns shared by every slider row of a window.
@@ -440,6 +458,7 @@ class _Row:
         grid.addWidget(name, row, COL_NAME, alignment=top)
         grid.addWidget(track, row, COL_TRACK)
         grid.addWidget(readout, row, COL_VALUE, alignment=top)
+        self._name_label = name
         return grid
 
 
@@ -454,7 +473,8 @@ class FloatSlider(_Row, QWidget):
     valueChanged = pyqtSignal(float)
 
     def __init__(self, label: str, unit: str, rng: Range,
-                 grid: QGridLayout | None = None, row: int = 0) -> None:
+                 grid: QGridLayout | None = None, row: int = 0, *,
+                 editable_max: bool = True) -> None:
         super().__init__()
         self._unit = unit
         self._step = rng.step
@@ -464,6 +484,7 @@ class FloatSlider(_Row, QWidget):
         self._hi = self._index(rng.max)
         self._idx = min(max(self._index(rng.default), self._lo), self._hi)
         self._exact: float | None = None  # a delivered value that is off the grid
+        self._editable_max = editable_max
 
         self.track = _Track()
         self._track = self.track  # kept for the tests that reach into it
@@ -476,15 +497,29 @@ class FloatSlider(_Row, QWidget):
         self._max_box.setObjectName("max")
         self._max_box.setFixedWidth(MAX_BOX_WIDTH)
         grid = self._build_row(grid, row, label, self._track, self._readout)
-        max_label = QLabel("Max")
-        max_label.setFixedHeight(self._slider.sizeHint().height())
-        top = Qt.AlignmentFlag.AlignTop
-        grid.addWidget(max_label, row, COL_MAX_LABEL, alignment=top)
-        grid.addWidget(self._max_box, row, COL_MAX_BOX, alignment=top)
+        self._row_widgets: list[QWidget] = [self._name_label, self._track, self._readout]
+        if editable_max:
+            max_label = QLabel("Max")
+            max_label.setFixedHeight(self._slider.sizeHint().height())
+            top = Qt.AlignmentFlag.AlignTop
+            grid.addWidget(max_label, row, COL_MAX_LABEL, alignment=top)
+            grid.addWidget(self._max_box, row, COL_MAX_BOX, alignment=top)
+            self._row_widgets.extend([max_label, self._max_box])
 
         self._slider.valueChanged.connect(self._on_slider)
         self._max_box.editingFinished.connect(self._on_max_edited)
         self._refresh()
+
+    def setEnabled(self, enabled: bool) -> None:
+        super().setEnabled(enabled)
+        for widget in self._row_widgets:
+            widget.setEnabled(enabled)
+        self._track.strip.update()
+
+    def setToolTip(self, text: str) -> None:
+        super().setToolTip(text)
+        for widget in self._row_widgets:
+            widget.setToolTip(text)
 
     # -- grid arithmetic ----------------------------------------------------------
 

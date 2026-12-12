@@ -6,8 +6,9 @@ from helpers import fake_cap, route
 from longhaul.errors import RouteError
 from longhaul.magic_cap import CapPerUm
 from longhaul.model import (
-    RouteInputs, WireModel, default_route, end_spec, resolve_over, route_facts,
-    tran_bounds_ns, validate_route, wire_model,
+    RouteInputs, WireModel, above_choices, below_choices, default_route, end_spec,
+    resolve_above, resolve_below, route_facts, tran_bounds_ns, validate_route,
+    wire_model,
 )
 
 
@@ -106,9 +107,9 @@ def test_two_cuts_and_wide_wire(pdk):
 
 
 def test_topmetal_and_metal1_vias(pdk):
-    top = route(pdk, layer="TopMetal1", ground_plane="Metal4", over_layer="none")
+    top = route(pdk, layer="TopMetal1", below_layer="Metal4", above_layer="none")
     assert wire_model(*pdk.model_args, top, cap_fn=fake_cap).via_up_ohm == pytest.approx(64.0)
-    m1 = route(pdk, layer="Metal1", ground_plane="FOX", over_layer="TopMetal1")
+    m1 = route(pdk, layer="Metal1", below_layer="FOX", above_layer="Metal2")
     w = wire_model(*pdk.model_args, m1, cap_fn=fake_cap)
     assert (w.via_up_ohm, w.via_down_ohm, w.via_down_end_ohm) == (0.0, 0.0, 0.0)
 
@@ -124,24 +125,34 @@ def test_cap_geometry_for_default_route(pdk):
     (g,) = seen
     assert (g.layer, g.width_um, g.spacing_um, g.below, g.above, g.variant) == (
         "metal4", 0.2, 0.28, "metal3", "metal5", "hrhc")
+    assert (g.below_density, g.above_density) == (pytest.approx(0.3), pytest.approx(0.3))
+    assert (g.below_width_um, g.below_pitch_um) == (pytest.approx(0.20), pytest.approx(0.42))
+    assert (g.above_width_um, g.above_pitch_um) == (pytest.approx(1.64), pytest.approx(3.28))
 
 
 def test_cap_geometry_fox_and_none(pdk):
     seen = []
-    wire_model(*pdk.model_args, route(pdk, ground_plane="FOX", over_layer="none"),
+    wire_model(*pdk.model_args, route(pdk, below_layer="FOX", above_layer="none"),
                cap_fn=lambda g: seen.append(g) or CapPerUm(1.0, 1.0, 0.0, 0.0))
     assert (seen[0].below, seen[0].above) == (None, None)
+    assert (seen[0].below_density, seen[0].above_density) == (1.0, 1.0)
 
 
-def test_resolve_over_and_default_route(pdk):
+def test_resolve_below_above_and_default_route(pdk):
     cfg, catalog, stack = pdk.cfg, pdk.catalog, pdk.stack
-    assert resolve_over(stack, "Metal4", "top") == "TopMetal1"
-    assert resolve_over(stack, "TopMetal1", "top") == "none"
-    assert resolve_over(stack, "Metal4", "Metal5") == "Metal5"
+    assert below_choices(stack, "Metal1") == ("FOX",)
+    assert below_choices(stack, "Metal4") == ("FOX", "Metal3")
+    assert above_choices(stack, "Metal4") == ("TopMetal1", "none")
+    assert above_choices(stack, "TopMetal1") == ("none",)
+    assert resolve_below(stack, "Metal1", "one_below") == "FOX"
+    assert resolve_below(stack, "Metal4", "one_below") == "Metal3"
+    assert resolve_above(stack, "Metal4", "one_above") == "TopMetal1"
+    assert resolve_above(stack, "TopMetal1", "one_above") == "none"
     r = default_route(cfg, catalog, stack)
     assert isinstance(r, RouteInputs)
-    assert (r.family, r.drive, r.layer, r.over_layer, r.length_um, r.end_load) == (
-        "buf", 4, "Metal4", "TopMetal1", 5000.0, True)
+    assert (r.family, r.drive, r.layer, r.below_layer, r.above_layer, r.length_um, r.end_load) == (
+        "buf", 4, "Metal4", "Metal3", "TopMetal1", 5000.0, True)
+    assert (r.below_density, r.above_density) == (pytest.approx(0.3), pytest.approx(0.3))
     assert r.vth == catalog.vths()[0]
     validate_route(cfg, catalog, stack, r)
 
@@ -150,7 +161,13 @@ def test_resolve_over_and_default_route(pdk):
     ({"length_um": 0}, "length_um"), ({"width_factor": 0.5}, "width_factor"),
     ({"spacing_factor": 0.5}, "spacing_factor"), ({"cap_multiplier": 0.0}, "cap_multiplier"),
     ({"supply_pin_ohms": -1.0}, "supply_pin_ohms"),
-    ({"ground_plane": "Metal4"}, "ground_plane"), ({"over_layer": "Metal3"}, "over_layer"),
+    ({"below_layer": "Metal4"}, "below_layer"), ({"below_layer": "Metal2"}, "below_layer"),
+    ({"above_layer": "Metal3"}, "above_layer"),
+    ({"layer": "Metal1", "below_layer": "Metal1", "above_layer": "Metal2"}, "below_layer"),
+    ({"layer": "Metal1", "below_layer": "FOX", "above_layer": "TopMetal1"}, "above_layer"),
+    ({"layer": "TopMetal1", "below_layer": "Metal4", "above_layer": "TopMetal1"}, "above_layer"),
+    ({"below_density": 0.0}, "below_density"), ({"below_density": 1.1}, "below_density"),
+    ({"above_density": 0.05}, "above_density"), ({"above_density": 1.5}, "above_density"),
     ({"via_cuts": 3}, "via_cuts"), ({"drive": 3}, "drive"),
     ({"vth": "nope"}, "vth")])
 def test_validate_route_rejects(pdk, change, field):

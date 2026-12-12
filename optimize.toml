@@ -16,8 +16,10 @@ via_cuts = 1
 supply_pin_ohms = 50.0
 cap_multiplier = 1.1
 end_load = true
-ground_plane = "Metal3"
-over_layer = "TopMetal1"
+below_layer = "Metal3"
+above_layer = "TopMetal1"
+below_density = 0.3
+above_density = 0.3
 
 [free]
 vth = "all"

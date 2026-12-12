@@ -109,8 +109,10 @@ class Config:
     max_pi_segment_um: float
     length_step_um: float
     layer: str
-    ground_plane: str
-    over_layer: str
+    below_layer: str
+    above_layer: str
+    below_density: Range
+    above_density: Range
     via_cut_choices: tuple[int, ...]
     via_cuts_default: int
     width_factor: Range
@@ -462,6 +464,29 @@ def _optional_table(root: dict, dotted: str) -> dict | None:
     return table
 
 
+DEFAULT_DENSITY_RANGE = Range(default=0.3, min=0.1, max=1.0, step=0.1)
+
+
+def _optional_density_range(root: dict, dotted: str) -> Range:
+    table = _optional_table(root, dotted)
+    if table is None:
+        return DEFAULT_DENSITY_RANGE
+    rng = _range(root, dotted)
+    if not (0.0 < rng.min < rng.max <= 1.0):
+        raise ConfigError(
+            f"config key {dotted}: density bounds must lie in (0, 1], "
+            f"got {rng.min!r}..{rng.max!r}")
+    return rng
+
+
+def _wire_neighbor_layer(root: dict, key: str, old_key: str) -> str:
+    wire = _table(root, "wire")
+    if key not in wire and old_key in wire:
+        raise ConfigError(
+            f"wire.{old_key} was renamed wire.{key}: update [wire] to set {key}")
+    return _scalar(root, f"wire.{key}", "str")
+
+
 def _count(table: dict, key: str, prefix: str, low: int) -> int:
     value = _typed(_get(table, key, prefix), "int", f"{prefix}.{key}")
     if value < low:
@@ -731,8 +756,10 @@ def load_config(path: Path) -> Config:
         max_pi_segment_um=_scalar(root, "path.max_pi_segment_um", "float"),
         length_step_um=_positive(root, "path.length_step_um"),
         layer=_scalar(root, "wire.layer", "str"),
-        ground_plane=_scalar(root, "wire.ground_plane", "str"),
-        over_layer=_scalar(root, "wire.over_layer", "str"),
+        below_layer=_wire_neighbor_layer(root, "below_layer", "ground_plane"),
+        above_layer=_wire_neighbor_layer(root, "above_layer", "over_layer"),
+        below_density=_optional_density_range(root, "wire.below_density"),
+        above_density=_optional_density_range(root, "wire.above_density"),
         via_cut_choices=tuple(cuts),
         via_cuts_default=_scalar(root, "wire.via_cuts.default", "int"),
         width_factor=_range(root, "wire.width_factor"),

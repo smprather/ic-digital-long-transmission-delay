@@ -13,7 +13,7 @@ from longhaul.magic_cap import CapGeometry, CapPerUm
 from longhaul.magic_rules import MagicRules
 from longhaul.sides import SideRoutes, validate_sides
 from longhaul.techlef import LayerStack
-from longhaul.wire_rc import magic_via_cut_ohm
+from longhaul.wire_rc import layer_track_dims, magic_via_cut_ohm
 
 
 @dataclass(frozen=True)
@@ -23,14 +23,16 @@ class RouteInputs:
     drive: int
     length_um: float
     layer: str
-    ground_plane: str
-    over_layer: str
+    below_layer: str
+    above_layer: str
     width_factor: float
     spacing_factor: float
     cap_multiplier: float
     via_cuts: int
     supply_pin_ohms: float
     end_load: bool
+    below_density: float = 0.3
+    above_density: float = 0.3
     sides: SideRoutes = field(default_factory=SideRoutes)
 
     def __post_init__(self) -> None:
@@ -157,12 +159,40 @@ def tran_bounds_ns(cfg: Config, th: Thresholds, cell: Cell) -> tuple[float, floa
             grid.value_at(0.0, step, math.floor(high / step + 1e-9)))
 
 
-def resolve_over(stack: LayerStack, layer: str, value: str) -> str:
-    """Turn "top" into the top routing layer, or "none" when `layer` is the top."""
-    if value != "top":
-        return value
-    top = stack.top()
-    return "none" if layer == top else top
+def below_choices(stack: LayerStack, layer: str) -> tuple[str, ...]:
+    """Valid below_layer choices for `layer`: FOX, plus the adjacent layer below if any."""
+    names = stack.names()
+    index = stack.index(layer)
+    return ("FOX", names[index - 1]) if index > 0 else ("FOX",)
+
+
+def above_choices(stack: LayerStack, layer: str) -> tuple[str, ...]:
+    """Valid above_layer choices for `layer`: the adjacent layer above if any, plus none."""
+    names = stack.names()
+    index = stack.index(layer)
+    return (names[index + 1], "none") if index + 1 < len(names) else ("none",)
+
+
+def resolve_below(stack: LayerStack, layer: str, value: str) -> str:
+    """Resolve a relative below_layer value ("one_below", "fox") against `layer`."""
+    if value in ("fox", "FOX"):
+        return "FOX"
+    if value == "one_below":
+        names = stack.names()
+        index = stack.index(layer)
+        return names[index - 1] if index > 0 else "FOX"
+    return value
+
+
+def resolve_above(stack: LayerStack, layer: str, value: str) -> str:
+    """Resolve a relative above_layer value ("one_above", "none") against `layer`."""
+    if value == "none":
+        return "none"
+    if value == "one_above":
+        names = stack.names()
+        index = stack.index(layer)
+        return names[index + 1] if index + 1 < len(names) else "none"
+    return value
 
 
 def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInputs:
@@ -173,14 +203,16 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
         drive=catalog.nearest_drive(vth, cfg.default_family, cfg.default_drive),
         length_um=cfg.default_length_um,
         layer=cfg.layer,
-        ground_plane=cfg.ground_plane,
-        over_layer=resolve_over(stack, cfg.layer, cfg.over_layer),
+        below_layer=resolve_below(stack, cfg.layer, cfg.below_layer),
+        above_layer=resolve_above(stack, cfg.layer, cfg.above_layer),
         width_factor=cfg.width_factor.default,
         spacing_factor=cfg.spacing_factor.default,
         cap_multiplier=cfg.cap_multiplier.default,
         via_cuts=cfg.via_cuts_default,
         supply_pin_ohms=cfg.supply_pin_ohms.default,
         end_load=cfg.end_load_enabled,
+        below_density=cfg.below_density.default,
+        above_density=cfg.above_density.default,
     )
     # The config's default width is an automatic choice, so its LEF floor is
     # promoted here; an explicit route value is still validated, not promoted.
@@ -305,6 +337,11 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         low = getattr(cfg, name).min
         if getattr(route, name) < low:
             raise RouteError(f"{name}: {getattr(route, name)} is below the minimum {low}")
+    for name in ("below_density", "above_density"):
+        rng = getattr(cfg, name)
+        val = getattr(route, name)
+        if not (rng.min <= val <= rng.max):
+            raise RouteError(f"{name}: {val} lies outside [{rng.min}, {rng.max}]")
     if route.via_cuts not in cfg.via_cut_choices:
         raise RouteError(f"via_cuts: {route.via_cuts} is not one of {list(cfg.via_cut_choices)}")
     if route.layer not in stack.names():
@@ -317,24 +354,31 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         raise RouteError(
             f"via_cuts: {route.via_cuts} is below the {needed} needed for a "
             f"{width:g} um wire on {route.layer}")
-    if route.ground_plane != "FOX" and (
-            route.ground_plane not in stack.names() or stack.index(route.ground_plane) >= index):
+    names = stack.names()
+    if route.below_layer not in below_choices(stack, route.layer):
+        if index == 0:
+            raise RouteError(
+                f"below_layer: {route.below_layer!r} must be FOX for bottom layer {route.layer}")
         raise RouteError(
-            f"ground_plane: {route.ground_plane!r} must be FOX or a layer below {route.layer}")
-    if route.over_layer != "none" and (
-            route.over_layer not in stack.names() or stack.index(route.over_layer) <= index):
+            f"below_layer: {route.below_layer!r} must be FOX or {names[index - 1]} "
+            f"(the layer below {route.layer})")
+    if route.above_layer not in above_choices(stack, route.layer):
+        if index + 1 >= len(names):
+            raise RouteError(
+                f"above_layer: {route.above_layer!r} must be none for top layer {route.layer}")
         raise RouteError(
-            f"over_layer: {route.over_layer!r} must be none or a layer above {route.layer}")
+            f"above_layer: {route.above_layer!r} must be none or {names[index + 1]} "
+            f"(the layer above {route.layer})")
     if (wire_rc_backend is not None
             and not wire_rc_backend.supports_over_under_planes()):
-        if route.ground_plane != "FOX":
+        if route.below_layer != "FOX":
             raise RouteError(
-                f"ground_plane: the {wire_rc_backend.name} backend models no ground "
-                f"plane; select FOX")
-        if route.over_layer != "none":
+                f"below_layer: the {wire_rc_backend.name} backend models no metal layer "
+                f"below; select FOX")
+        if route.above_layer != "none":
             raise RouteError(
-                f"over_layer: the {wire_rc_backend.name} backend models no over layer; "
-                f"select none")
+                f"above_layer: the {wire_rc_backend.name} backend models no metal layer "
+                f"above; select none")
 
 
 def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, int]:
@@ -374,11 +418,19 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
     sheet_ohm = rules.sheet(cfg.rc_corner, cfg.magic_layers[route.layer]) / 1000.0
     tc = cfg.tc1_ppm_per_k[route.layer] * 1e-6 * (pvt.temperature - cfg.tc_reference_c)
     r_per_um = sheet_ohm * (1.0 + tc) / width
+    below_name = None if route.below_layer == "FOX" else route.below_layer
+    above_name = None if route.above_layer == "none" else route.above_layer
+    below_w, below_p = layer_track_dims(stack, below_name)
+    above_w, above_p = layer_track_dims(stack, above_name)
     geometry = CapGeometry(
         cfg.magic_layers[route.layer], width, spacing,
-        None if route.ground_plane == "FOX" else cfg.magic_layers[route.ground_plane],
-        None if route.over_layer == "none" else cfg.magic_layers[route.over_layer],
-        cfg.rc_corner)
+        None if below_name is None else cfg.magic_layers[below_name],
+        None if above_name is None else cfg.magic_layers[above_name],
+        cfg.rc_corner,
+        below_width_um=below_w, below_pitch_um=below_p,
+        below_density=1.0 if below_name is None else route.below_density,
+        above_width_um=above_w, above_pitch_um=above_p,
+        above_density=1.0 if above_name is None else route.above_density)
     cap = cap_fn(geometry)
 
     def via(pin_layer: str) -> float:
@@ -412,11 +464,19 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
     width, spacing, cuts = wire_geometry(stack, route)
     # The backend sees no multiplier; this function scales ground and coupling
     # itself, so an active side route can scale only the ground-referenced part.
+    below_arg = None if route.below_layer in ("FOX", "none") else route.below_layer
+    above_arg = None if route.above_layer == "none" else route.above_layer
+    density_kwargs: dict[str, float] = {}
+    if wire_rc_backend.supports_layer_density():
+        density_kwargs = {
+            "below_density": 1.0 if below_arg is None else route.below_density,
+            "above_density": 1.0 if above_arg is None else route.above_density,
+        }
     rc = wire_rc_backend.rc_per_um(
         cfg=cfg, pvt=pvt, layer=route.layer, width_um=width, spacing_um=spacing,
-        ground_plane=None if route.ground_plane in ("FOX", "none") else route.ground_plane,
-        over_plane=None if route.over_layer == "none" else route.over_layer,
-        cap_multiplier=1.0, rules=rules, stack=stack, cancel=cancel)
+        below_layer=below_arg, above_layer=above_arg,
+        cap_multiplier=1.0, rules=rules, stack=stack, cancel=cancel,
+        **density_kwargs)
     bad = []
     if not (math.isfinite(rc.r_ohm_per_um) and rc.r_ohm_per_um > 0):
         bad.append(f"r={rc.r_ohm_per_um!r}")
@@ -430,7 +490,7 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
         raise ConfigError(
             f"wire RC backend {wire_rc_backend.name} returned unusable RC per um "
             f"for {route.layer} w={width:g}um s={spacing:g}um "
-            f"ground={route.ground_plane} over={route.over_layer}: {', '.join(bad)}")
+            f"below={route.below_layer} above={route.above_layer}: {', '.join(bad)}")
     raise_if_cancelled(cancel)
 
     def via(pin_layer: str) -> float:

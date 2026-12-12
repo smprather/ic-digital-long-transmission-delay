@@ -13,6 +13,8 @@ from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RouteInputs,
     default_route,
+    resolve_above,
+    resolve_below,
     validate_route,
 )
 from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
@@ -26,10 +28,13 @@ from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 #   supply_pin_ohms  more pin resistance is always more delay and energy
 #   cap_multiplier   more capacitance is always more delay, energy and spread
 #   end_load         the endpoint is part of the problem statement; a load is worse
-#   ground_plane     a farther plane only lowers total capacitance (measured)
-#   over_layer       a farther over layer only lowers total capacitance (measured)
+#   below_layer      removing the adjacent metal below only lowers capacitance
+#   above_layer      removing the adjacent metal above only lowers capacitance
+#   below_density    lower metal density below only lowers capacitance
+#   above_density    lower metal density above only lowers capacitance
 FIXED_FIELDS = ("length_um", "spacing_factor", "via_cuts", "supply_pin_ohms",
-                "cap_multiplier", "end_load", "ground_plane", "over_layer")
+                "cap_multiplier", "end_load", "below_layer", "above_layer",
+                "below_density", "above_density")
 KNOBS = tuple(name for name in ROUTE_SCALAR_FIELDS if name not in FIXED_FIELDS) \
     + ("max_tran_ns",)
 # Every field a [lock] may name: the searched knobs plus the anchored geometry.
@@ -112,20 +117,20 @@ class Problem:
         return "max_tran_ns" in self.free
 
     def rules(self, cfg) -> dict[str, str]:
-        """The effective plane and over rules, still unresolved.
+        """The effective below and above layer rules, still unresolved.
 
         An explicit lock wins over the config's raw default. Keeping the rule
         (rather than a layer resolved against today's layer) is what lets it
         follow every candidate layer the search tries."""
         return {knob: self.locked.get(knob, getattr(cfg, knob))
-                for knob in ("ground_plane", "over_layer")}
+                for knob in ("below_layer", "above_layer")}
 
     def base_route(self, cfg, catalog, stack) -> RouteInputs:
         route = default_route(cfg, catalog, stack)
         route = replace(route, **{k: v for k, v in self.locked.items()
                                   if k != "max_tran_ns"})
-        # default_route may already have resolved the config's over rule against
-        # the config's layer; put the raw rule back before resolving it here.
+        # default_route may already have resolved the config's below/above rule
+        # against the config's layer; put the raw rule back before resolving it here.
         route = replace(route, **self.rules(cfg))
         route = replace(route, sides=self.sides)
         return resolve_rules(route, stack)
@@ -145,74 +150,52 @@ class Problem:
             raise PlanError(f"{knob} is not free")
         grid = _grid(tech, knob, self.free[knob], f"free.{knob}")
         if knob == "layer":
-            grid = self._layers_clear_of_planes(tech, grid)
+            grid = self._layers_matching_neighbors(tech, grid)
         if not grid.values:
             raise PlanError(f"free.{knob}: the grid is empty")
         return grid
 
-    def _layers_clear_of_planes(self, tech, grid: Grid) -> Grid:
-        """Drop layers at or below a concrete ground plane, or at or above a
-        concrete over layer.
+    def _layers_matching_neighbors(self, tech, grid: Grid) -> Grid:
+        """Keep only layers whose adjacent below/above layer matches any concrete lock.
 
-        A relative plane follows the candidate layer, so it bounds nothing; nor
-        do FOX and none. This keeps the search from generating candidates the
-        route validation would only skip."""
+        Relative rules (`one_below`, `fox`, `FOX`, `one_above`, `none`) follow
+        every candidate layer cleanly, including bottom-most (`FOX`) and
+        top-most (`none`), so they drop nothing. A concrete metal layer only
+        matches the single routing layer directly adjacent to it."""
         stack = tech.stack
         names = stack.names()
         rules = self.rules(tech.cfg)
-        ground, over = rules["ground_plane"], rules["over_layer"]
-        low = stack.index(ground) + 1 if ground in names else 0
-        high = stack.index(over) if over in names else len(names)
-        values = tuple(n for n in grid.values if low <= stack.index(n) < high)
+        below, above = rules["below_layer"], rules["above_layer"]
+        values = list(grid.values)
+        if below in names:
+            idx = stack.index(below)
+            only = names[idx + 1] if idx + 1 < len(names) else None
+            values = [n for n in values if n == only]
+        if above in names:
+            idx = stack.index(above)
+            only = names[idx - 1] if idx > 0 else None
+            values = [n for n in values if n == only]
         if not values:
             raise PlanError(
-                f"free.layer: no layer between ground plane {ground!r} and over "
-                f"layer {over!r}")
-        return Grid(values, grid.quantum, grid.rule)
+                f"free.layer: no layer matches below_layer {below!r} and "
+                f"above_layer {above!r}")
+        return Grid(tuple(values), grid.quantum, grid.rule)
 
 
 def resolve_rules(route: RouteInputs, stack) -> RouteInputs:
-    """Resolve the plane/over rule values against the route's layer.
+    """Resolve relative below/above layer rules against the route's layer.
 
-    The rules are relative so that a *fixed* plane or over layer keeps its meaning
-    when the layer is the thing being varied: "one_below" is the adjacent lower
-    metal for every candidate, whereas a concrete layer name would be below some
-    candidates and above others. `N_below` / `N_above` generalise this to N steps,
-    and clamp at the bottom of the stack ("FOX") or the top ("none").
-
-      ground_plane  one_below (default), two_below, ... , fox, or a layer name
-      over_layer    one_above, two_above, ... , top, none, or a layer name
+    Relative rules follow every candidate layer across the full stack and clamp
+    cleanly at the ends:
+      below_layer   one_below (clamps to FOX at bottom layer), fox/FOX, or layer name
+      above_layer   one_above (clamps to none at top layer), none, or layer name
     """
     names = stack.names()
     if route.layer not in names:
         raise RouteError(f"layer: unknown routing layer {route.layer!r}")
-    index = stack.index(route.layer)
-    plane, over = route.ground_plane, route.over_layer
-    below = _steps(plane, "below")
-    if below is not None:
-        plane = names[index - below] if index - below >= 0 else "FOX"
-    elif plane == "fox":
-        plane = "FOX"
-    if over == "top":
-        # The topmost routing layer, not the next one up: Metal1 sees TopMetal1.
-        top = names[-1]
-        over = "none" if route.layer == top else top
-    else:
-        above = _steps(over, "above")
-        if above is not None:
-            over = names[index + above] if index + above < len(names) else "none"
-    return replace(route, ground_plane=plane, over_layer=over)
-
-
-_STEP_WORDS = {1: "one", 2: "two", 3: "three", 4: "four"}
-
-
-def _steps(rule: str, direction: str) -> int | None:
-    """`two_below` -> 2, in `direction`; None when the rule is not a step rule."""
-    for n, word in _STEP_WORDS.items():
-        if rule == f"{word}_{direction}":
-            return n
-    return None
+    below = resolve_below(stack, route.layer, route.below_layer)
+    above = resolve_above(stack, route.layer, route.above_layer)
+    return replace(route, below_layer=below, above_layer=above)
 
 
 def _values_quantum(values: tuple) -> float:
@@ -270,22 +253,22 @@ def _domain_check(tech, knob: str, value, where: str) -> None:
         if value not in known:
             raise PlanError(f"{where}: unknown drive {value!r}, expected one of {known}")
         return
-    if knob in ("ground_plane", "over_layer"):
-        if knob == "ground_plane":
+    if knob in ("below_layer", "above_layer"):
+        if knob == "below_layer":
             allowed = (*stack.names(), "FOX", "fox", "one_below")
             hint = "a layer, FOX or one_below"
         else:
-            allowed = (*stack.names(), "none", "one_above", "top")
-            hint = "a layer, none, one_above or top"
+            allowed = (*stack.names(), "none", "one_above")
+            hint = "a layer, none or one_above"
         if value not in allowed:
             raise PlanError(f"{where}: {value!r} is not {hint}")
         backend = getattr(tech, "wire_rc_backend", None)
         if backend is not None and not backend.supports_over_under_planes():
-            no_plane = ("FOX", "fox") if knob == "ground_plane" else ("none",)
-            if value not in no_plane:
+            no_layer = ("FOX", "fox") if knob == "below_layer" else ("none",)
+            if value not in no_layer:
                 raise PlanError(
-                    f"{where}: the {backend.name} backend models no planes; "
-                    f"use {no_plane[0]}")
+                    f"{where}: the {backend.name} backend models no metal layers "
+                    f"above or below; use {no_layer[0]}")
         return
     if knob == "via_cuts":
         if value not in cfg.via_cut_choices:
@@ -326,13 +309,13 @@ def _grid(tech, knob: str, spec, where: str) -> Grid:
         if knob == "layer":
             return Grid(tuple(stack.names())) if spec == "all" \
                 else Grid(_explicit(tech, knob, spec, where))
-        if knob == "ground_plane":
+        if knob == "below_layer":
             supports = (getattr(tech, "wire_rc_backend", None) is None
                         or tech.wire_rc_backend.supports_over_under_planes())
             if spec == "all":
                 return Grid(("FOX", "one_below") if supports else ("FOX",), rule=True)
             return Grid(_explicit(tech, knob, spec, where), rule=True)
-        if knob == "over_layer":
+        if knob == "above_layer":
             supports = (getattr(tech, "wire_rc_backend", None) is None
                         or tech.wire_rc_backend.supports_over_under_planes())
             if spec == "all":
@@ -679,14 +662,27 @@ def load_problem(path: Path) -> Problem:
     _check_weights(weights)
 
     lock = _table(doc, "lock")
+    if "ground_plane" in lock:
+        raise PlanError("lock.ground_plane was renamed lock.below_layer")
+    if "over_layer" in lock:
+        raise PlanError("lock.over_layer was renamed lock.above_layer")
     _only(lock, LOCKABLE, "lock")
     locked = {k: _typed(k, v, f"lock.{k}") for k, v in lock.items()}
 
     free = _table(doc, "free")
+    if "ground_plane" in free:
+        raise PlanError("free.ground_plane was renamed below_layer (and is always locked)")
+    if "over_layer" in free:
+        raise PlanError("free.over_layer was renamed above_layer (and is always locked)")
     if "spacing_factor" in free:
         raise PlanError(
             "free.spacing_factor: spacing is always locked; more spacing lowers "
             "delay, energy and spread")
+    for density_knob in ("below_density", "above_density"):
+        if density_knob in free:
+            raise PlanError(
+                f"free.{density_knob}: density is always locked; lower metal density "
+                "monotonically lowers capacitance")
     _only(free, KNOBS, "free")
     both = sorted(set(lock) & set(free))
     if both:
@@ -744,7 +740,7 @@ def load_problem(path: Path) -> Problem:
 # Which free knob can change the outcome of a route error, by the field the error
 # names. A combination a free knob could avoid is a candidate-level skip.
 _ROUTE_FIELD_KNOBS = {"family": ("vth",), "drive": ("vth", "family"),
-                      "ground_plane": ("layer",), "over_layer": ("layer",),
+                      "below_layer": ("layer",), "above_layer": ("layer",),
                       "end_load": ("vth",)}
 
 

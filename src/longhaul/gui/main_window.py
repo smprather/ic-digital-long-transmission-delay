@@ -63,11 +63,16 @@ from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
+    ABOVE_DENSITY_HELP,
+    BELOW_DENSITY_HELP,
     COL_NAME,
     COL_TRACK,
+    DENSITY_UNSUPPORTED_HELP,
+    FOX_DENSITY_HELP,
     GRID_COLUMNS,
-    GROUND_PLANE_HELP,
     LAYER_ABOVE_HELP,
+    LAYER_BELOW_HELP,
+    NONE_ABOVE_DENSITY_HELP,
     ChoiceSlider,
     FloatSlider,
     LengthValidator,
@@ -78,8 +83,9 @@ from longhaul.liberty import find_libraries
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RouteInputs,
+    above_choices,
+    below_choices,
     default_route,
-    resolve_over,
     track_geometry,
     tran_bounds_ns,
     validate_route,
@@ -440,18 +446,27 @@ class MainWindow(QMainWindow):
 
         # Every input is visible; there is no collapsed "Advanced" drawer.
         self._section(primary, "Geometry")
-        self.plane_combo = QComboBox()
-        self.plane_combo.setAccessibleName("Ground plane below the route")
-        self.plane_combo.setToolTip(GROUND_PLANE_HELP)
-        self.over_combo = QComboBox()
-        self.over_combo.setToolTip(LAYER_ABOVE_HELP)
+        self.below_combo = QComboBox()
+        self.below_combo.setAccessibleName("Layer below the route")
+        self.below_combo.setToolTip(LAYER_BELOW_HELP)
+        self.above_combo = QComboBox()
+        self.above_combo.setAccessibleName("Layer above the route")
+        self.above_combo.setToolTip(LAYER_ABOVE_HELP)
         above = QLabel("Layer above")
-        above.setBuddy(self.over_combo)
-        planes = QHBoxLayout()
-        planes.addWidget(self.plane_combo)
-        planes.addWidget(above)
-        planes.addWidget(self.over_combo)
-        self._labelled_row(primary, "Ground plane", planes)
+        above.setBuddy(self.above_combo)
+        neighbors = QHBoxLayout()
+        neighbors.addWidget(self.below_combo)
+        neighbors.addWidget(above)
+        neighbors.addWidget(self.above_combo)
+        self._labelled_row(primary, "Layer below", neighbors)
+        self.below_density_slider = FloatSlider(
+            "Below density", "", cfg.below_density, grid, primary.take(),
+            editable_max=False)
+        self.below_density_slider.setToolTip(BELOW_DENSITY_HELP)
+        self.above_density_slider = FloatSlider(
+            "Above density", "", cfg.above_density, grid, primary.take(),
+            editable_max=False)
+        self.above_density_slider.setToolTip(ABOVE_DENSITY_HELP)
         self.width_slider = FloatSlider("Width", "x min", cfg.width_factor,
                                         grid, primary.take())
         self.spacing_slider = FloatSlider("Spacing", "x min", cfg.spacing_factor,
@@ -647,7 +662,8 @@ class MainWindow(QMainWindow):
 
         self._refresh_family_buttons()
         self._refresh_drives(start.drive)
-        self._refresh_layer_choices(start.ground_plane, start.over_layer)
+        self._refresh_layer_choices(start.below_layer, start.above_layer)
+        self._refresh_density_enabled()
         self._refresh_cuts()
 
         self.vth_combo.currentTextChanged.connect(self._on_cell_changed)
@@ -657,8 +673,10 @@ class MainWindow(QMainWindow):
         self.length_edit.textChanged.connect(self._schedule)
         self.tran_slider.valueChanged.connect(self._schedule)
         self.sigma_slider.valueChanged.connect(self._schedule)
-        self.plane_combo.currentTextChanged.connect(self._schedule)
-        self.over_combo.currentTextChanged.connect(self._schedule)
+        self.below_combo.currentTextChanged.connect(self._on_neighbor_changed)
+        self.above_combo.currentTextChanged.connect(self._on_neighbor_changed)
+        self.below_density_slider.valueChanged.connect(self._schedule)
+        self.above_density_slider.valueChanged.connect(self._schedule)
         self.width_slider.valueChanged.connect(self._on_width_changed)
         self.spacing_slider.valueChanged.connect(self._schedule)
         self.cap_slider.valueChanged.connect(self._schedule)
@@ -740,11 +758,13 @@ class MainWindow(QMainWindow):
         return RouteInputs(
             vth=self.vth_combo.currentText(), family=family,
             drive=int(self.drive_slider.value()), length_um=length,
-            layer=self.layer_slider.value(), ground_plane=self.plane_combo.currentText(),
-            over_layer=self.over_combo.currentText(),
+            layer=self.layer_slider.value(), below_layer=self.below_combo.currentText(),
+            above_layer=self.above_combo.currentText(),
             width_factor=self.width_slider.value(), spacing_factor=self.spacing_slider.value(),
             cap_multiplier=self.cap_slider.value(), via_cuts=cuts,
             supply_pin_ohms=self.supply_slider.value(), end_load=self.end_load_check.isChecked(),
+            below_density=self.below_density_slider.value(),
+            above_density=self.above_density_slider.value(),
             sides=self.side_settings())
 
     def max_tran_ns(self) -> float:
@@ -838,9 +858,12 @@ class MainWindow(QMainWindow):
             self.drive_slider.setValue(str(route.drive))
             self.length_edit.setText(format_length(route.length_um))
             self.layer_slider.setValue(route.layer)
-            self._refresh_layer_choices(route.ground_plane, route.over_layer)
-            self.plane_combo.setCurrentText(route.ground_plane)
-            self.over_combo.setCurrentText(route.over_layer)
+            self._refresh_layer_choices(route.below_layer, route.above_layer)
+            self.below_combo.setCurrentText(route.below_layer)
+            self.above_combo.setCurrentText(route.above_layer)
+            self.below_density_slider.setValue(route.below_density, preserve_exact=True)
+            self.above_density_slider.setValue(route.above_density, preserve_exact=True)
+            self._refresh_density_enabled()
             self.width_slider.setValue(route.width_factor, preserve_exact=True)
             self.spacing_slider.setValue(route.spacing_factor, preserve_exact=True)
             self.cap_slider.setValue(route.cap_multiplier, preserve_exact=True)
@@ -986,24 +1009,49 @@ class MainWindow(QMainWindow):
             self.vth_combo.currentText(), self._selected_family(),
             int(self.drive_slider.value())))
 
-    def _refresh_layer_choices(self, plane: str, over: str) -> None:
+    def _supports_planes(self) -> bool:
+        backend = getattr(self.tech, "wire_rc_backend", None)
+        return backend is None or backend.supports_over_under_planes()
+
+    def _supports_density(self) -> bool:
+        backend = getattr(self.tech, "wire_rc_backend", None)
+        return backend is None or backend.supports_layer_density()
+
+    def _refresh_layer_choices(self, below: str, above: str) -> None:
         stack = self.tech.stack
-        names = stack.names()
         layer = self.layer_slider.value()
-        index = stack.index(layer)
-        planes = ["FOX", *names[:index]]
-        overs = [*names[index + 1:], "none"]
-        if plane not in planes:
-            plane = names[index - 1] if index > 0 else "FOX"
-        if over not in overs:
-            over = resolve_over(stack, layer, "top")
-        for combo, choices, value in ((self.plane_combo, planes, plane),
-                                      (self.over_combo, overs, over)):
+        if self._supports_planes():
+            belows = list(below_choices(stack, layer))
+            aboves = list(above_choices(stack, layer))
+        else:
+            belows = ["FOX"]
+            aboves = ["none"]
+        if below not in belows:
+            below = belows[-1] if below != "FOX" else "FOX"
+        if above not in aboves:
+            above = aboves[0] if above != "none" else "none"
+        for combo, choices, value in ((self.below_combo, belows, below),
+                                      (self.above_combo, aboves, above)):
             combo.blockSignals(True)
             combo.clear()
             combo.addItems(choices)
             combo.setCurrentText(value)
             combo.blockSignals(False)
+
+    def _refresh_density_enabled(self) -> None:
+        supports = self._supports_density()
+        below_is_metal = self.below_combo.currentText() != "FOX"
+        above_is_metal = self.above_combo.currentText() != "none"
+        self.below_density_slider.setEnabled(supports and below_is_metal)
+        self.above_density_slider.setEnabled(supports and above_is_metal)
+        if not supports:
+            self.below_density_slider.setToolTip(DENSITY_UNSUPPORTED_HELP)
+            self.above_density_slider.setToolTip(DENSITY_UNSUPPORTED_HELP)
+        else:
+            self.below_density_slider.setToolTip(
+                BELOW_DENSITY_HELP if below_is_metal else FOX_DENSITY_HELP)
+            self.above_density_slider.setToolTip(
+                ABOVE_DENSITY_HELP if above_is_metal else NONE_ABOVE_DENSITY_HELP)
 
     def _refresh_cuts(self) -> None:
         """Disable cut counts below MINIMUMCUT. Return an error message if none is feasible."""
@@ -1040,9 +1088,14 @@ class MainWindow(QMainWindow):
         self._refresh_tran_bounds()
         self._schedule()
 
+    def _on_neighbor_changed(self, _value: str) -> None:
+        self._refresh_density_enabled()
+        self._schedule()
+
     def _on_layer_changed(self, _value: str) -> None:
-        self._refresh_layer_choices(self.plane_combo.currentText(),
-                                    self.over_combo.currentText())
+        self._refresh_layer_choices(self.below_combo.currentText(),
+                                    self.above_combo.currentText())
+        self._refresh_density_enabled()
         self._refresh_cuts()
         self._schedule()
 

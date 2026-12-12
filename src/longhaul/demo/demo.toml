@@ -57,14 +57,27 @@ max_pi_segment_um = 50.0
 
 [wire]
 # Dropdown defaults. `layer` is a routing layer from the tech LEF;
-# `ground_plane` is a layer below it, or "FOX" for the substrate;
-# `over_layer` is a layer above it (external net loading from above), or
-# "none". "top" means the topmost routing layer, and becomes "none" when
-# `layer` is itself the top layer. (layer and ground_plane defaults are
-# placeholders.)
+# `below_layer` is the adjacent routing layer below it ("one_below"), or "FOX"
+# for the continuous substrate; `above_layer` is the adjacent routing layer
+# above it ("one_above"), or "none".
 layer = "Metal4"
-ground_plane = "Metal3"
-over_layer = "top"
+below_layer = "Metal3"
+above_layer = "one_above"
+
+# Normalized track occupancy on the adjacent routing layer below/above (1.0 =
+# every track populated at min width on track pitch). Has no effect when
+# below_layer is "FOX" (continuous substrate) or above_layer is "none".
+[wire.below_density]
+default = 0.3
+min = 0.1
+max = 1.0
+step = 0.1
+
+[wire.above_density]
+default = 0.3
+min = 0.1
+max = 1.0
+step = 0.1
 
 # Cuts per via in the stacks that take every driver output up from its pin
 # layer to `layer`, and every receiving input pin back down. All
@@ -97,9 +110,9 @@ max = 10.0
 # Sliders snap to step, and a tick marks every step.
 step = 0.5
 
-# All wire capacitance (to the neighbors, the ground plane and the over
-# layer) goes straight to ground and is scaled by this factor. (min and max
-# are placeholders.)
+# All wire capacitance (to the neighbors and the layers below and above) goes
+# straight to ground and is scaled by this factor. (min and max are
+# placeholders.)
 [wire.cap_multiplier]
 default = 1.1
 min = 1.0

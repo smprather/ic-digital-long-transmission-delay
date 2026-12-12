@@ -25,11 +25,13 @@ area = 0.0
 length_um = 5000.0
 max_tran_ns = 0.4
 spacing_factor = 1.0
-# Relative rules: the plane follows one layer below and the over layer one
-# above, so every candidate layer is compared like for like (FOX / none at the
-# stack's ends).
-ground_plane = "one_below"
-over_layer = "one_above"
+# Relative rules: the layer below follows one layer down and the layer above
+# one layer up, so every candidate layer is compared like for like (FOX / none
+# at the stack's ends).
+below_layer = "one_below"
+above_layer = "one_above"
+below_density = 0.3
+above_density = 0.3
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0

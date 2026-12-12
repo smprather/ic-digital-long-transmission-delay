@@ -429,8 +429,8 @@ def test_width_sweep_crosses_a_track_boundary(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     plan = plan_sweep(parse_sweep({"sweep": {
         "name": "t", "x": {"param": "width_factor", "values": [1.5, 2.0]},
-        "fixed": {"layer": "Metal1", "ground_plane": "FOX",
-                  "over_layer": "TopMetal1"}}}),
+        "fixed": {"layer": "Metal1", "below_layer": "FOX",
+                  "above_layer": "Metal2"}}}),
         pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
 
     def fake_sim(tech_, route, n, cancel=None, end=None, netlists=None, ledger=None,

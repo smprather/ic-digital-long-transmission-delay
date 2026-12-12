@@ -90,6 +90,6 @@ def test_validate_route_reports_missing_track_data(tmp_path, pdk):
     stack = _lef_stack(tmp_path, (
         "LAYER M2\n  TYPE ROUTING ;\n  DIRECTION VERTICAL ;\n"
         "  WIDTH 0.2 ;\n  SPACING 0.21 ;\nEND M2\n"))
-    route = replace(_route(pdk, "M2"), ground_plane="FOX", over_layer="none")
+    route = replace(_route(pdk, "M2"), below_layer="FOX", above_layer="none")
     with pytest.raises(RouteError, match="layer: M2 has no track pitch"):
         validate_route(pdk.cfg, pdk.catalog, stack, route)

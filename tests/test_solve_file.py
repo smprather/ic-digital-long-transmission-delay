@@ -10,9 +10,10 @@ from longhaul.sweep_spec import PARAMS
 
 FULL_VALUES = {
     "length_um": 5000.0, "width_factor": 1.0, "spacing_factor": 1.0,
-    "cap_multiplier": 1.1, "supply_pin_ohms": 50.0, "max_tran_ns": 0.5,
+    "cap_multiplier": 1.1, "below_density": 0.3, "above_density": 0.3,
+    "supply_pin_ohms": 50.0, "max_tran_ns": 0.5,
     "sigma": 3.0, "vth": "std", "family": "buf", "drive": 4, "layer": "Metal4",
-    "ground_plane": "Metal3", "over_layer": "TopMetal1", "via_cuts": 1,
+    "below_layer": "Metal3", "above_layer": "TopMetal1", "via_cuts": 1,
     "end_load": True,
 }
 

@@ -102,14 +102,14 @@ def test_sweep_values_are_the_slider_grid(pdk):
       "group_by": [{"param": "drive"}], "max_points": 9}, r"at least 2"),
     ({"x": {"param": "layer"}, "group_by": [{"param": "drive"}], "max_points": 20},
      r"max_points = 20"),
-    ({"x": {"param": "layer"}, "group_by": [{"param": "ground_plane"}]}, r"ground_plane"),
+    ({"x": {"param": "layer"}, "group_by": [{"param": "below_layer"}]}, r"below_layer"),
     ({"x": {"param": "drive"}, "group_by": [{"param": "layer"}, {"param": "vth"},
       {"param": "max_tran_ns", "values": [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]}],
       "max_points": 10000}, r"32"),
     ({"x": {"param": "length_um"}}, r"sweep\.x.*from and to"),
     ({"x": {"param": "length_um", "from": 2000.0, "to": 1000.0}}, r"sweep\.x"),
     ({"x": {"param": "layer", "values": ["Metal9"]}}, r"Metal9"),
-    ({"x": {"param": "layer"}, "plane": "Metal9"}, r"sweep\.plane"),
+    ({"x": {"param": "layer"}, "below": "Metal9"}, r"sweep\.below"),
     ({"x": {"param": "drive"}, "fixed": {"layer": "Metal9"}}, r"no valid points.*Metal9"),
 ])
 def test_refusals(pdk, sweep, match):
@@ -146,16 +146,20 @@ def test_missing_cells_are_skipped_and_listed(pdk):
     assert len(p.skipped) == 1 and "family=inv" in p.skipped[0] and "no such cell" in p.skipped[0]
 
 
-def test_plane_and_over_rules_follow_the_layer(pdk):
+def test_below_and_above_rules_follow_the_layer(pdk):
     p = plan(pdk, x={"param": "layer"})
-    assert [(r.route.layer, r.route.ground_plane, r.route.over_layer) for r in p.routes] == [
-        ("Metal1", "FOX", "TopMetal1"), ("Metal2", "Metal1", "TopMetal1"),
-        ("Metal3", "Metal2", "TopMetal1"), ("Metal4", "Metal3", "TopMetal1"),
+    assert [(r.route.layer, r.route.below_layer, r.route.above_layer) for r in p.routes] == [
+        ("Metal1", "FOX", "Metal2"), ("Metal2", "Metal1", "Metal3"),
+        ("Metal3", "Metal2", "Metal4"), ("Metal4", "Metal3", "TopMetal1"),
         ("TopMetal1", "Metal4", "none")]
-    p = plan(pdk, x={"param": "layer"}, plane="fox", over="one_above")
-    assert [(r.route.ground_plane, r.route.over_layer) for r in p.routes] == [
+    p = plan(pdk, x={"param": "layer"}, below="fox", above="one_above")
+    assert [(r.route.below_layer, r.route.above_layer) for r in p.routes] == [
         ("FOX", "Metal2"), ("FOX", "Metal3"), ("FOX", "Metal4"),
         ("FOX", "TopMetal1"), ("FOX", "none")]
+    p = plan(pdk, x={"param": "layer"}, below="one_below", above="none")
+    assert [(r.route.below_layer, r.route.above_layer) for r in p.routes] == [
+        ("FOX", "none"), ("Metal1", "none"), ("Metal2", "none"),
+        ("Metal3", "none"), ("Metal4", "none")]
 
 
 # --- Task 11: a concrete layer rule is skipped, never silently replaced --------
@@ -163,32 +167,34 @@ def test_plane_and_over_rules_follow_the_layer(pdk):
 LAYER_X = {"param": "layer", "values": ["Metal2", "Metal1", "Metal3"]}
 
 
-def test_a_concrete_ground_plane_that_cannot_apply_is_skipped_with_a_reason(pdk):
-    p = plan(pdk, x=LAYER_X, plane="Metal1")
-    assert [(r.route.layer, r.route.ground_plane) for r in p.routes] == [
-        ("Metal2", "Metal1"), ("Metal3", "Metal1")]
-    assert len(p.skipped) == 1
-    assert "ground_plane" in p.skipped[0] and "Metal1" in p.skipped[0]
+def test_a_concrete_below_layer_that_cannot_apply_is_skipped_with_a_reason(pdk):
+    p = plan(pdk, x=LAYER_X, below="Metal1")
+    # Only Metal2 has Metal1 immediately below it; Metal1 and Metal3 are skipped.
+    assert [(r.route.layer, r.route.below_layer) for r in p.routes] == [
+        ("Metal2", "Metal1")]
+    assert len(p.skipped) == 2
+    assert all("below_layer" in s for s in p.skipped)
     by_layer = {rule.layer: rule for rule in p.layer_rules}
-    assert by_layer["Metal1"].plane is None and not by_layer["Metal1"].usable
-    assert "ground_plane" in by_layer["Metal1"].reason
-    assert by_layer["Metal2"].plane == "Metal1" and by_layer["Metal3"].plane == "Metal1"
+    assert by_layer["Metal1"].below is None and not by_layer["Metal1"].usable
+    assert "below_layer" in by_layer["Metal1"].reason
+    assert by_layer["Metal2"].below == "Metal1"
+    assert by_layer["Metal3"].below is None
 
 
-def test_a_concrete_over_layer_that_cannot_apply_is_skipped_with_a_reason(pdk):
-    p = plan(pdk, x=LAYER_X, over="Metal2")
-    assert [(r.route.layer, r.route.over_layer) for r in p.routes] == [("Metal1", "Metal2")]
-    assert len(p.skipped) == 2 and all("over_layer" in s for s in p.skipped)
+def test_a_concrete_above_layer_that_cannot_apply_is_skipped_with_a_reason(pdk):
+    p = plan(pdk, x=LAYER_X, above="Metal2")
+    assert [(r.route.layer, r.route.above_layer) for r in p.routes] == [("Metal1", "Metal2")]
+    assert len(p.skipped) == 2 and all("above_layer" in s for s in p.skipped)
     by_layer = {rule.layer: rule for rule in p.layer_rules}
-    assert by_layer["Metal2"].over is None and by_layer["Metal3"].over is None
-    assert "over_layer" in by_layer["Metal3"].reason
+    assert by_layer["Metal2"].above is None and by_layer["Metal3"].above is None
+    assert "above_layer" in by_layer["Metal3"].reason
 
 
-def test_the_plan_records_the_resolved_plane_and_over_of_every_layer(pdk):
+def test_the_plan_records_the_resolved_below_and_above_of_every_layer(pdk):
     p = plan(pdk, x={"param": "layer", "values": ["Metal2", "Metal3"]})
-    assert [(r.layer, r.plane_rule, r.plane, r.over_rule, r.over) for r in p.layer_rules] == [
-        ("Metal2", "one_below", "Metal1", "top", "TopMetal1"),
-        ("Metal3", "one_below", "Metal2", "top", "TopMetal1")]
+    assert [(r.layer, r.below_rule, r.below, r.above_rule, r.above) for r in p.layer_rules] == [
+        ("Metal2", "one_below", "Metal1", "one_above", "Metal3"),
+        ("Metal3", "one_below", "Metal2", "one_above", "Metal4")]
     assert p.skipped == ()
 
 
@@ -196,28 +202,15 @@ def test_a_fixed_layer_has_no_layer_rules(pdk):
     assert plan(pdk, x={"param": "drive", "values": [1, 4]}).layer_rules == ()
 
 
-def test_an_explicit_fallback_rule_is_offered_and_shown(pdk, tmp_path):
+def test_the_described_plan_names_the_actual_below_and_above(pdk, tmp_path):
     from helpers import fake_tech
 
     from longhaul.sweep import describe, preview
-    p = plan(pdk, x=LAYER_X, plane="nearest_below", over="nearest_above")
-    assert [(r.route.layer, r.route.ground_plane, r.route.over_layer) for r in p.routes] == [
-        ("Metal2", "Metal1", "TopMetal1"), ("Metal1", "FOX", "TopMetal1"),
-        ("Metal3", "Metal2", "TopMetal1")]
-    assert p.skipped == ()
-    text = "\n".join(describe(p, preview(fake_tech(pdk, tmp_path), p)))
-    assert "nearest_below" in text and "nearest_above" in text
-
-
-def test_the_described_plan_names_the_actual_plane_and_over(pdk, tmp_path):
-    from helpers import fake_tech
-
-    from longhaul.sweep import describe, preview
-    p = plan(pdk, x=LAYER_X, plane="Metal1")
+    p = plan(pdk, x=LAYER_X, below="Metal1")
     lines = describe(p, preview(fake_tech(pdk, tmp_path), p))
     text = "\n".join(lines)
-    assert "Metal2: ground plane Metal1" in text
-    assert "Metal1: skipped" in text and "ground_plane" in text
+    assert "Metal2: layer below Metal1" in text
+    assert "Metal1: skipped" in text and "below_layer" in text
 
 
 def test_wide_wires_take_the_smallest_feasible_via_cut_count(pdk):
@@ -264,14 +257,14 @@ def test_max_tran_group_orders_routes_by_the_rest_of_the_curve_then_x(pdk):
     assert curve_label(p.curves[0]) == "max_tran_ns=0.3, drive=4"
 
 
-@pytest.mark.parametrize("key, rule", [("ground_plane", "sweep.plane"), ("over_layer", "sweep.over")])
-def test_fixed_plane_or_over_is_refused_while_layer_varies(pdk, key, rule):
-    value = "FOX" if key == "ground_plane" else "none"
+@pytest.mark.parametrize("key, rule", [("below_layer", "sweep.below"), ("above_layer", "sweep.above")])
+def test_fixed_below_or_above_is_refused_while_layer_varies(pdk, key, rule):
+    value = "FOX" if key == "below_layer" else "none"
     with pytest.raises(PlanError, match=rf"fixed\.{key}.*layer varies.*{rule}"):
         plan(pdk, x={"param": "layer"}, fixed={key: value})
 
 
-GROUND_PLANE = {"param": "ground_plane"}
+BELOW_LAYER = {"param": "below_layer"}
 
 
 def test_the_same_parameter_as_x_and_group_by_is_refused(pdk):
@@ -294,7 +287,7 @@ def test_skips_collapse_to_one_line_per_curve_and_reason(pdk, tmp_path):
 
     from longhaul.sweep import describe, preview
     p = plan(pdk, x={"param": "length_um", "from": 1000.0, "to": 3000.0},
-             group_by=[GROUND_PLANE], max_points=500)
+             group_by=[BELOW_LAYER], max_points=500)
     assert len(p.skipped) > 20  # every skipped point stays recorded
     pv = preview(fake_tech(pdk, tmp_path), p)
     lines = describe(p, pv)

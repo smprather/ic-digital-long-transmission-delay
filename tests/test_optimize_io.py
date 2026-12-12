@@ -59,7 +59,8 @@ def test_the_published_csv_scores_from_frozen_references(pdk, tmp_path):
     path = tmp_path / "candidates.csv"
     publish_candidates(path, views)
     rows = list(csv.DictReader(path.open()))
-    assert list(rows[0])[:13] == [f.name for f in fields(RouteInputs) if f.name != "sides"]
+    scalar_fields = [f.name for f in fields(RouteInputs) if f.name != "sides"]
+    assert list(rows[0])[:len(scalar_fields)] == scalar_fields
     assert rows[0]["layer"] == route.layer
     # Delay 1.0 and energy 0.5 at the reference's own values: the sum of the weights.
     assert float(rows[0]["objective"]) == 1.5

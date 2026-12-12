@@ -44,7 +44,7 @@ class WireRCBackend(ABC):
     """Abstract base for wire RC backends.
 
     A backend computes R and C per micron for a routing layer at a specific
-    width and spacing, with optional ground and coupling planes.
+    width and spacing, with optional adjacent below and above routing layers.
     """
 
     # True for backends whose identity and extracted values depend on an external
@@ -67,11 +67,21 @@ class WireRCBackend(ABC):
 
     @abstractmethod
     def supports_over_under_planes(self) -> bool:
-        """Whether the backend supports selecting ground/coupling planes.
+        """Whether the backend supports selecting below/above metal layers.
 
-        If False, the sweep/optimizer must not offer over/under plane choices
-        for this backend, and route validation refuses a non-default plane.
+        If False, the sweep/optimizer must not offer below/above layer choices
+        for this backend, and route validation refuses non-default choices
+        (other than FOX below and none above).
         """
+
+    def supports_layer_density(self) -> bool:
+        """Whether the backend models metal density on below/above routing layers.
+
+        Defaults to False so lookup-table or analytical backends that do not
+        synthesize layer geometry automatically gray out density controls unless
+        they explicitly opt in.
+        """
+        return False
 
     @abstractmethod
     def rc_per_um(
@@ -81,9 +91,11 @@ class WireRCBackend(ABC):
         layer: str,
         width_um: float,
         spacing_um: float,
-        ground_plane: str | None,
-        over_plane: str | None,
+        below_layer: str | None,
+        above_layer: str | None,
         cap_multiplier: float,
+        below_density: float = 1.0,
+        above_density: float = 1.0,
         rules: MagicRules | None = None,
         stack: LayerStack | None = None,
         cancel: CancelToken | None = None,
@@ -96,12 +108,14 @@ class WireRCBackend(ABC):
             layer: Routing layer name (e.g., "Metal4")
             width_um: Wire width in microns
             spacing_um: Wire spacing in microns
-            ground_plane: Ground plane layer name, or None
-            over_plane: Over plane layer name, or None
+            below_layer: Metal layer below the route, or None for FOX/substrate
+            above_layer: Metal layer above the route, or None for no layer above
             cap_multiplier: Capacitance multiplier to apply; longhaul always
                 passes 1.0 and scales the result itself
+            below_density: Normalized track occupancy (0, 1] on below_layer
+            above_density: Normalized track occupancy (0, 1] on above_layer
             rules: MagicRules for sheet/contact resistance (may be None)
-            stack: LayerStack for via stack computation (may be None)
+            stack: LayerStack for via stack and neighbor track geometry (may be None)
             cancel: Cancellation token checked before starting a tool
 
         Returns:
@@ -149,6 +163,24 @@ def magic_via_cut_ohm(cfg: Config, cut_layer: str, rules: MagicRules) -> float:
     return rules.contact(cfg.rc_corner, cfg.magic_vias[cut_layer]) / 1000.0
 
 
+def layer_track_dims(stack: LayerStack | None, layer_name: str | None) -> tuple[float | None, float | None]:
+    """(min_width_um, track_pitch_um) for a routing layer, or (None, None).
+
+    Uses the tech LEF pitch across the layer's preferred routing direction,
+    falling back to `min_width + min_spacing` when the LEF omits pitch.
+    """
+    if stack is None or layer_name is None:
+        return None, None
+    lyr = stack.layer(layer_name)
+    w = lyr.min_width_um
+    pitch = (lyr.pitch_y_um if lyr.direction == "HORIZONTAL"
+             else lyr.pitch_x_um if lyr.direction == "VERTICAL"
+             else None)
+    if pitch is None or not math.isfinite(pitch) or pitch <= 0:
+        pitch = w + lyr.min_spacing(w)
+    return w, pitch
+
+
 class MagicWireRCBackend(WireRCBackend):
     """Wire RC backend using Magic extraction."""
 
@@ -172,19 +204,34 @@ class MagicWireRCBackend(WireRCBackend):
     def supports_over_under_planes(self) -> bool:
         return True
 
+    def supports_layer_density(self) -> bool:
+        return True
+
     def _cap_per_um(self, cfg: Config, layer: str, width_um: float, spacing_um: float,
-                    ground_plane: str | None, over_plane: str | None,
+                    below_layer: str | None, above_layer: str | None,
+                    below_density: float, above_density: float,
+                    stack: LayerStack | None,
                     cancel: CancelToken | None) -> CapPerUm:
         from longhaul.magic_cap import CapGeometry, extract_cap_per_um
 
         _tech, _style, corner = _magic_keys(cfg)
+        below_name = None if below_layer in (None, "FOX", "none") else below_layer
+        above_name = None if above_layer in (None, "none") else above_layer
+        below_w, below_p = layer_track_dims(stack, below_name)
+        above_w, above_p = layer_track_dims(stack, above_name)
         geometry = CapGeometry(
             layer=cfg.magic_layers[layer],
             width_um=width_um,
             spacing_um=spacing_um,
-            below=None if ground_plane in (None, "FOX", "none") else cfg.magic_layers[ground_plane],
-            above=None if over_plane in (None, "none") else cfg.magic_layers[over_plane],
+            below=None if below_name is None else cfg.magic_layers[below_name],
+            above=None if above_name is None else cfg.magic_layers[above_name],
             variant=corner,
+            below_width_um=below_w,
+            below_pitch_um=below_p,
+            below_density=1.0 if below_name is None else below_density,
+            above_width_um=above_w,
+            above_pitch_um=above_p,
+            above_density=1.0 if above_name is None else above_density,
         )
         return extract_cap_per_um(geometry, self.magicrc, self.magic_style, self.cache_dir,
                                   self.magic_id, cancel=cancel)
@@ -196,9 +243,11 @@ class MagicWireRCBackend(WireRCBackend):
         layer: str,
         width_um: float,
         spacing_um: float,
-        ground_plane: str | None,
-        over_plane: str | None,
+        below_layer: str | None,
+        above_layer: str | None,
         cap_multiplier: float,
+        below_density: float = 1.0,
+        above_density: float = 1.0,
         rules: MagicRules | None = None,
         stack: LayerStack | None = None,
         cancel: CancelToken | None = None,
@@ -217,8 +266,9 @@ class MagicWireRCBackend(WireRCBackend):
         tc = cfg.tc1_ppm_per_k[layer] * 1e-6 * (pvt.temperature - cfg.tc_reference_c)
         r_per_um = sheet_ohm * (1.0 + tc) / width_um
 
-        cap = self._cap_per_um(cfg, layer, width_um, spacing_um, ground_plane,
-                               over_plane, cancel=cancel)
+        cap = self._cap_per_um(cfg, layer, width_um, spacing_um, below_layer,
+                               above_layer, below_density, above_density,
+                               stack, cancel=cancel)
         scale = 1e-18 * cap_multiplier
         ground = (cap.down_af + cap.up_af + cap.sub_af) * scale
         couple = cap.couple_af * scale
@@ -247,10 +297,10 @@ class MagicWireRCBackend(WireRCBackend):
 class AnalyticalWireRCBackend(WireRCBackend):
     """Analytical wire RC backend for tests and tool-free runs.
 
-    Uses a parallel-plate ground term and a coplanar fringe term. The
+    Uses a parallel-plate substrate term and a coplanar fringe term. The
     reported coupling is the total to both same-layer neighbors: each side
     is the coplanar pair term, so the total is twice it, as with the Magic
-    backend's three-wire extraction. It models no ground or over plane;
+    backend's three-wire extraction. It models no below or above metal layers;
     selecting one is an error, never a silent no-op.
     """
 
@@ -285,9 +335,11 @@ class AnalyticalWireRCBackend(WireRCBackend):
         layer: str,
         width_um: float,
         spacing_um: float,
-        ground_plane: str | None,
-        over_plane: str | None,
+        below_layer: str | None,
+        above_layer: str | None,
         cap_multiplier: float,
+        below_density: float = 1.0,
+        above_density: float = 1.0,
         rules: MagicRules | None = None,
         stack: LayerStack | None = None,
         cancel: CancelToken | None = None,
@@ -295,10 +347,10 @@ class AnalyticalWireRCBackend(WireRCBackend):
         from longhaul.ngspice import raise_if_cancelled
 
         raise_if_cancelled(cancel)
-        if ground_plane not in (None, "FOX", "none") or over_plane not in (None, "none"):
+        if below_layer not in (None, "FOX", "none") or above_layer not in (None, "none"):
             raise ValueError(
-                f"the {self.name} backend does not model ground or over planes; "
-                f"select ground_plane = FOX and over_layer = none")
+                f"the {self.name} backend does not model below or above metal layers; "
+                f"select below_layer = FOX and above_layer = none")
 
         r_per_um = self._sheet_ohm_per_sq / width_um
         # Parallel plate: eps0 * eps_ox * w / t (F/m), converted to F/um.

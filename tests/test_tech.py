@@ -82,7 +82,7 @@ def test_one_stage_deck_runs(tech, tmp_path):
     assert out.values["q_route"] > 0 and out.values["i_init"] > 0
 
 
-@pytest.mark.parametrize("field,value", [("layer", "Metal9"), ("ground_plane", "Metal4")])
+@pytest.mark.parametrize("field,value", [("layer", "Metal9"), ("below_layer", "Metal4")])
 def test_bad_default_wire_named(tmp_path, field, value):
     import re
 

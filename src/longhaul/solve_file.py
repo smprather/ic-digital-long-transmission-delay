@@ -41,7 +41,13 @@ def parse_solve(doc: dict) -> SolveFile:
     doc = _table(doc, "<file>", ("solve", "sides"))
     if "solve" not in doc:
         raise PlanError("solve: the file needs a [solve] table")
-    raw = _table(doc["solve"], "solve", PARAMS)
+    raw_solve = doc["solve"]
+    if isinstance(raw_solve, dict):
+        if "ground_plane" in raw_solve:
+            raise PlanError("solve.ground_plane was renamed solve.below_layer")
+        if "over_layer" in raw_solve:
+            raise PlanError("solve.over_layer was renamed solve.above_layer")
+    raw = _table(raw_solve, "solve", PARAMS)
     values = {k: _coerce(k, v, f"solve.{k}") for k, v in raw.items()}
     return SolveFile(values, sides=parse_sides_table(doc.get("sides")))
 

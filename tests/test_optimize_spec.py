@@ -31,8 +31,8 @@ delay = 1.0
 length_um = 5000.0
 max_tran_ns = 0.5
 spacing_factor = 1.0
-ground_plane = "one_below"
-over_layer = "one_above"
+below_layer = "one_below"
+above_layer = "one_above"
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
@@ -199,40 +199,35 @@ def test_round_trip_writes_a_runnable_file(pdk, tmp_path):
     check_problem(again, tech)
 
 
-def test_the_plane_and_over_rules_follow_the_layer(pdk):
+def test_the_below_and_above_rules_follow_the_layer(pdk):
     stack = pdk.stack
     names = stack.names()
     route = replace(default_route(pdk.cfg, pdk.catalog, stack), layer=names[2],
-                    ground_plane="one_below", over_layer="top")
+                    below_layer="one_below", above_layer="one_above")
     resolved = resolve_rules(route, stack)
-    assert resolved.ground_plane == names[1]
-    # "top" is the topmost routing layer, not the next one up.
-    assert resolved.over_layer == names[-1]
-    assert resolve_rules(replace(route, layer=names[0]), stack).ground_plane == "FOX"
-    assert resolve_rules(replace(route, layer=names[-1]), stack).over_layer == "none"
-    assert resolve_rules(replace(route, ground_plane="two_below"), stack).ground_plane \
-        == names[0]
-    assert resolve_rules(replace(route, over_layer="two_above"), stack).over_layer \
-        == names[4]
+    assert resolved.below_layer == names[1]
+    assert resolved.above_layer == names[3]
+    assert resolve_rules(replace(route, layer=names[0]), stack).below_layer == "FOX"
+    assert resolve_rules(replace(route, layer=names[-1]), stack).above_layer == "none"
 
 
 def test_the_rules_clip_at_both_ends_of_the_stack(pdk):
     stack = pdk.stack
     names = stack.names()
     base = replace(default_route(pdk.cfg, pdk.catalog, stack), layer=names[0])
-    # Anything below Metal1 is the substrate; anything above the top is open.
-    for rule in ("two_below", "three_below", "four_below"):
-        assert resolve_rules(replace(base, ground_plane=rule), stack).ground_plane == "FOX"
+    # Bottom-most layer clamps to FOX; top-most layer clamps to none.
+    assert resolve_rules(replace(base, below_layer="one_below"), stack).below_layer == "FOX"
+    assert resolve_rules(replace(base, below_layer="fox"), stack).below_layer == "FOX"
     top = replace(base, layer=names[-1])
-    for rule in ("one_above", "two_above", "three_above", "four_above"):
-        assert resolve_rules(replace(top, over_layer=rule), stack).over_layer == "none"
-    # And every resolved value is a legal RouteInputs value for that layer.
+    assert resolve_rules(replace(top, above_layer="one_above"), stack).above_layer == "none"
+    assert resolve_rules(replace(top, above_layer="none"), stack).above_layer == "none"
+    # Every resolved relative combination across the whole stack is valid.
     from longhaul.model import validate_route
     for layer in names:
-        for plane in ("one_below", "two_below", "three_below", "fox"):
-            for over in ("one_above", "two_above", "top", "none"):
-                route = resolve_rules(replace(base, layer=layer, ground_plane=plane,
-                                              over_layer=over), stack)
+        for below in ("one_below", "fox"):
+            for above in ("one_above", "none"):
+                route = resolve_rules(replace(base, layer=layer, below_layer=below,
+                                              above_layer=above), stack)
                 validate_route(pdk.cfg, pdk.catalog, stack, route)
 
 
@@ -390,16 +385,16 @@ def test_an_invalid_domain_value_names_its_field_and_value(pdk, tmp_path):
         check_problem(unknown, tech)
 
 
-def test_a_plane_only_some_free_layers_can_serve_is_not_a_problem_error(pdk, tmp_path):
+def test_a_neighbor_only_some_free_layers_can_serve_is_not_a_problem_error(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     # Metal2 is a real layer, so it is a valid lock; it is only unusable as an
-    # over layer for the default Metal4 route, which the free layer can avoid.
-    text = BASE.replace('over_layer = "one_above"', 'over_layer = "Metal2"')
+    # above layer for the default Metal4 route, which the free layer can avoid.
+    text = BASE.replace('above_layer = "one_above"', 'above_layer = "Metal2"')
     check_problem(load_problem(write(tmp_path, text, "plane.toml")), tech)
     # With the layer locked too, nothing can avoid it: that is a real problem.
     locked = text.replace('layer = "all"\n', "").replace(
         "max_tran_ns = 0.5\n", 'max_tran_ns = 0.5\nlayer = "Metal4"\n')
-    with pytest.raises(RouteError, match="over_layer"):
+    with pytest.raises(RouteError, match="above_layer"):
         check_problem(load_problem(write(tmp_path, locked, "locked.toml")), tech)
 
 
@@ -419,52 +414,47 @@ def test_a_free_cell_knob_can_make_a_locked_drive_available(pdk, tmp_path, free)
         check_problem(load_problem(write(tmp_path, text.replace(free, ""))), tech)
 
 
-def test_relative_planes_accept_one_step_and_top(pdk, tmp_path):
+def test_relative_neighbors_accept_adjacent_only(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     check_problem(load_problem(write(tmp_path, BASE)), tech)  # one_below / one_above
-    with pytest.raises(PlanError, match="ground_plane"):
+    with pytest.raises(PlanError, match="below_layer"):
         check_problem(load_problem(write(
-            tmp_path, BASE.replace('ground_plane = "one_below"',
-                                   'ground_plane = "two_below"'))), tech)
-    with pytest.raises(PlanError, match="over_layer"):
+            tmp_path, BASE.replace('below_layer = "one_below"',
+                                   'below_layer = "two_below"'))), tech)
+    with pytest.raises(PlanError, match="above_layer"):
         check_problem(load_problem(write(
-            tmp_path, BASE.replace('over_layer = "one_above"',
-                                   'over_layer = "two_above"'))), tech)
-    # `top` is the documented explicit rule: it resolves to the stack's top
-    # layer (or none when the candidate already is that layer).
-    top = load_problem(write(tmp_path, BASE.replace(
-        'over_layer = "one_above"', 'over_layer = "top"')))
-    check_problem(top, tech)
-    assert top.locked["over_layer"] == "top"
-    dumped = write(tmp_path, dump_problem(top), "top.toml")
-    assert load_problem(dumped).locked["over_layer"] == "top"
+            tmp_path, BASE.replace('above_layer = "one_above"',
+                                   'above_layer = "two_above"'))), tech)
+    with pytest.raises(PlanError, match="above_layer"):
+        check_problem(load_problem(write(
+            tmp_path, BASE.replace('above_layer = "one_above"',
+                                   'above_layer = "top"'))), tech)
 
 
 def test_inherited_rules_survive_until_the_candidate_layer_is_known(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
-    # No explicit plane locks: the config's raw rules are inherited.
-    text = BASE.replace('ground_plane = "one_below"\n', "").replace(
-        'over_layer = "one_above"\n', "")
+    # No explicit below/above locks: the config's raw rules are inherited.
+    text = BASE.replace('below_layer = "one_below"\n', "").replace(
+        'above_layer = "one_above"\n', "")
     problem = load_problem(write(tmp_path, text))
     assert problem.rules(tech.cfg) == {
-        "ground_plane": tech.cfg.ground_plane,
-        "over_layer": tech.cfg.over_layer}
+        "below_layer": tech.cfg.below_layer,
+        "above_layer": tech.cfg.above_layer}
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-    assert (base.layer, base.over_layer) == ("Metal4", "TopMetal1")
-    # The concrete ground plane still bounds the searchable layers, while the
-    # "top" over rule itself bounds nothing: every layer has a valid over layer.
-    assert problem.grid(tech, "layer").values == ("Metal4", "TopMetal1")
+    assert (base.layer, base.below_layer, base.above_layer) == ("Metal4", "Metal3", "TopMetal1")
+    # The concrete below_layer (Metal3) matches only its immediately adjacent
+    # layer above (Metal4).
+    assert problem.grid(tech, "layer").values == ("Metal4",)
 
 
-def test_a_backend_without_plane_support_refuses_top(pdk, tmp_path):
+def test_a_backend_without_plane_support_refuses_one_above(pdk, tmp_path):
     from longhaul.wire_rc import AnalyticalWireRCBackend
 
     tech = fake_tech(pdk, tmp_path)
     tech.wire_rc_backend = AnalyticalWireRCBackend()
     problem = load_problem(write(tmp_path, BASE.replace(
-        'ground_plane = "one_below"', 'ground_plane = "FOX"').replace(
-        'over_layer = "one_above"', 'over_layer = "top"')))
-    with pytest.raises(PlanError, match=r"over_layer.*models no planes"):
+        'below_layer = "one_below"', 'below_layer = "FOX"')))
+    with pytest.raises(PlanError, match=r"above_layer.*models no metal layers"):
         check_problem(problem, tech)
 
 
@@ -492,25 +482,25 @@ def test_a_step_wider_than_its_span_uses_the_same_tolerance_at_any_scale(text):
         parse_free_spec("max_tran_ns", text)
 
 
-def test_a_concrete_plane_bounds_the_layer_grid(pdk, tmp_path):
+def test_a_concrete_neighbor_bounds_the_layer_grid(pdk, tmp_path):
     from longhaul.optimize_spec import Problem
 
     tech = fake_tech(pdk, tmp_path)
     names = tech.stack.names()
     base: dict[str, Any] = dict(name="t", free={"layer": "all"}, weights={"delay": 1.0},
                                 max_tran_ns=0.5)
-    concrete = Problem(locked={"ground_plane": names[1], "over_layer": names[3]},
+    concrete = Problem(locked={"below_layer": names[1], "above_layer": names[3]},
                        **base)
     assert concrete.grid(tech, "layer").values == names[2:3]
-    # A relative plane follows the layer, so it bounds nothing; nor do FOX/none.
-    relative = Problem(locked={"ground_plane": "one_below", "over_layer": "one_above"},
+    # Relative rules follow every layer (clamping at bottom/top), so none drop.
+    relative = Problem(locked={"below_layer": "one_below", "above_layer": "one_above"},
                        **base)
     assert relative.grid(tech, "layer").values == names
-    unbounded = Problem(locked={"ground_plane": "FOX", "over_layer": "none"}, **base)
+    unbounded = Problem(locked={"below_layer": "FOX", "above_layer": "none"}, **base)
     assert unbounded.grid(tech, "layer").values == names
-    # A plane above every layer leaves nothing to search.
-    empty = Problem(locked={"ground_plane": names[-1], "over_layer": "none"}, **base)
-    with pytest.raises(PlanError, match="no layer between"):
+    # A below_layer at the top of the stack leaves nothing to search.
+    empty = Problem(locked={"below_layer": names[-1], "above_layer": "none"}, **base)
+    with pytest.raises(PlanError, match="no layer matches"):
         empty.grid(tech, "layer")
 
 

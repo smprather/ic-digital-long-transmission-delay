@@ -302,9 +302,13 @@ subclass (anything else is refused, naming `rc.backend`) with:
   `RESISTANCE` for the cut layer;
 - a `name`, used in every refusal message;
 - an `identity` string that changes whenever the backend's data does;
-- `supports_over_under_planes()`: True when `rc_per_um` honours the ground
-  and over planes it is given; when False, routes, sweeps and the optimizer
-  are kept to the default planes;
+- `supports_over_under_planes()`: True when `rc_per_um` honours the below
+  and above layers it is given; when False, routes, sweeps and the optimizer
+  are kept to `FOX` below and `none` above;
+- `supports_layer_density()`: optional, defaulting to False; True when
+  `rc_per_um` models normalized metal density (`below_density`, `above_density`)
+  on adjacent routing layers. When False, density controls are disabled in the
+  GUI and density cannot be swept;
 - `requires_tools = False` (the inherited default), because it runs no
   external tool.
 
@@ -313,8 +317,8 @@ Every value a backend returns is checked before it can reach a deck:
 coupling capacitances non-negative and finite, and every via cut
 resistance positive and finite. Via resistances are checked over the LEF
 cut layers at load, and an unusable RC is refused at first use; a refusal
-names the backend and, for RC, the geometry (layer, width, spacing, ground
-and over planes). A cut layer with no LEF `RESISTANCE` under a backend
+names the backend and, for RC, the geometry (layer, width, spacing, below
+and above layers). A cut layer with no LEF `RESISTANCE` under a backend
 that supplies no `via_cut_ohm` is likewise refused at load, naming the cut
 layer, the LEF file and the backend.
 
@@ -689,8 +693,9 @@ uv run longhaul solve --config X [--solve FILE] [--set KEY=VALUE ...] [--max-tra
 ```
 
 `--set` overrides any `RouteInputs` field: `vth`, `family`, `drive`,
-`length_um`, `layer`, `ground_plane`, `over_layer`, `width_factor`,
-`spacing_factor`, `cap_multiplier`, `via_cuts`, `supply_pin_ohms`, `end_load`.
+`length_um`, `layer`, `below_layer`, `above_layer`, `below_density`,
+`above_density`, `width_factor`, `spacing_factor`, `cap_multiplier`,
+`via_cuts`, `supply_pin_ohms`, `end_load`.
 Values are read with the same typed parsers the GUI uses, so a non-finite number
 is refused here too. When you omit `via_cuts`, Solve can raise the configured
 default to the smallest available count allowed for the wire width. The result
@@ -716,8 +721,10 @@ vth = "std"
 family = "buf"
 drive = 4
 layer = "Metal4"
-ground_plane = "Metal3"
-over_layer = "TopMetal1"
+below_layer = "Metal3"
+above_layer = "TopMetal1"
+below_density = 0.3
+above_density = 0.3
 width_factor = 1.0
 spacing_factor = 1.0
 cap_multiplier = 1.1
@@ -919,8 +926,8 @@ group_by = [               # one curve per combination
   { param = "drive", values = [1, 4, 16] },
   { param = "layer", values = ["Metal3", "TopMetal1"] },
 ]
-plane = "one_below"        # ground plane rule, used when layer varies
-over = "top"               # over-layer rule, used when layer varies
+below = "one_below"        # layer-below rule, used when layer varies
+above = "one_above"        # layer-above rule, used when layer varies
 outputs = "all"            # or a list of output names, e.g. ["delay_base_s", "n_stages"]
 
 [sweep.fixed]              # anything omitted takes the config default
@@ -953,10 +960,14 @@ before. Half the period must exceed the input ramp, and a stage count whose
 signals cannot settle inside a half-period window is reported infeasible
 rather than solved.
 
-When `layer` varies, `ground_plane` and `over_layer` cannot be swept as well:
-they follow the layer through `plane` and `over`. `plane` is `one_below` (the
-highest layer below), `fox`, or a layer name that applies where it is valid.
-`over` is `top`, `none`, `one_above`, or a layer name. A `(vth, family, drive)`
+When `layer` varies, `below_layer` and `above_layer` cannot be swept as well:
+they follow the layer through `below` and `above`. `below` is `one_below` (the
+adjacent routing layer below, clamping to `FOX` on the bottom-most layer), `fox`,
+or a layer name that applies where it is adjacent. `above` is `one_above` (the
+adjacent routing layer above, clamping to `none` on the top-most layer), `none`,
+or a layer name. `below_density` and `above_density` (0.1 to 1.0, normalized to
+1.0 = every track populated at min width on pitch) can be swept when the RC
+backend supports layer density; `FOX` (substrate) is always 100% solid. A `(vth, family, drive)`
 combination missing from the catalog is skipped and listed under `skipped:`.
 
 ### Budget
@@ -1039,8 +1050,10 @@ window = 0.0
 length_um = 5000.0
 max_tran_ns = 0.4
 spacing_factor = 1.0
-ground_plane = "one_below"
-over_layer = "one_above"
+below_layer = "one_below"
+above_layer = "one_above"
+below_density = 0.3
+above_density = 0.3
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
@@ -1083,14 +1096,17 @@ strictly inside the scanned range for 16% of them, by a median of 21% over the
 loosest limit. The limit is part of the probe cache key, so each limit's probes
 are distinct; changing it never reuses another limit's answer.
 
-Anchoring the plane and the over layer to `one_below` and `top` is deliberate:
-they then follow the layer, so every candidate is compared like for like. A
-concrete layer in those keys narrows the layers they are valid for, and the run
-reports the combinations it skipped. `[lock] over_layer = "top"` is accepted
-explicitly; when a lock omits either rule, the config's raw default is inherited
-and keeps following each candidate layer instead of freezing where the base
-happened to resolve it. The same rules apply in the GUI's fixed geometry, in a
-saved problem file, and in a Run.
+Anchoring `below_layer` and `above_layer` to `one_below` and `one_above` is
+deliberate: they then follow each candidate layer across the whole stack
+(clamping cleanly to `FOX` on the bottom-most layer and `none` on the top-most
+layer), so every candidate is compared like for like. A concrete layer in those
+keys narrows the search to the single adjacent layer it matches, and the run
+reports any skipped combinations. When a lock omits either rule, the config's
+raw default is inherited and keeps following each candidate layer instead of
+freezing where the base happened to resolve it. `below_density` and
+`above_density` are locked-only (never searched) because capacitance is monotonic
+in metal density. The same rules apply in the GUI's fixed geometry, in a saved
+problem file, and in a Run.
 
 ### How the search spends its budget
 
@@ -1167,8 +1183,8 @@ The GUI's third tab does the same search:
   replace the snapshot explicitly. The settings scroll; **Run**, **Cancel**,
   progress and the activity line stay pinned.
 - **Fixed parameters** is a collapsible group with every anchored field:
-  length, spacing, ground plane, over layer, via cuts, supply-pin resistance,
-  cap multiplier, active side routes, end load and N sigma. They are editable
+  length, spacing, layer below, layer above, below/above density, via cuts,
+  supply-pin resistance, cap multiplier, active side routes, end load and N sigma. They are editable
   but never searched; Import replaces the route snapshot, and the line above
   the settings confirms it, side routes on or off included.
 - **Objective** is one weight list: late variation delay starts at 1.0, and the

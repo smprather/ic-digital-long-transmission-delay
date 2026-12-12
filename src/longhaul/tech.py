@@ -353,8 +353,8 @@ def _check_mappings(cfg: Config, stack: LayerStack) -> None:
             raise ConfigError(f"magic_layers has no entry for {name}")
         if name not in cfg.tc1_ppm_per_k:
             raise ConfigError(f"tc1_ppm_per_k has no entry for {name}")
-    if "FOX" not in cfg.magic_layers:
-        raise ConfigError("magic_layers has no entry for FOX")
+    if "FOX" in cfg.magic_layers:
+        pass  # FOX is a built-in sentinel; an optional mapping is harmlessly accepted
     for cut in stack.cuts:
         if cut not in cfg.magic_vias:
             raise ConfigError(f"magic_vias has no entry for {cut}")

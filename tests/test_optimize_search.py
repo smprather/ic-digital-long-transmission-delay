@@ -27,7 +27,7 @@ def problem(**kw):
     base: dict[str, Any] = dict(  # noqa: C408  keyword form keeps the long literal readable
         name="t",
         locked={"length_um": 5000.0, "max_tran_ns": 0.5, "spacing_factor": 1.0,
-                "ground_plane": "one_below", "over_layer": "one_above", "family": "buf",
+                "below_layer": "one_below", "above_layer": "one_above", "family": "buf",
                 "end_load": True, "supply_pin_ohms": 50.0, "cap_multiplier": 1.1,
                 "via_cuts": 1},
         free={"layer": "all", "drive": [1, 2, 4, 8, 16], "width_factor": WIDTH},
@@ -278,57 +278,53 @@ def test_a_concrete_plane_keeps_only_the_layers_it_can_serve(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     # A concrete over layer must sit above the route's own layer, so the layer
     # grid holds only the layers below it: never a candidate that is skipped.
-    p = problem(locked={**problem().locked, "over_layer": "Metal2"},
+    p = problem(locked={**problem().locked, "above_layer": "Metal2"},
                 free={"layer": "all"})
     check_problem(p, tech)
     assert p.grid(tech, "layer").values == ("Metal1",)
     with Schedule(tech, jobs=2) as schedule:
         found = search(schedule, p, solve_fn=landscape(tech))
     usable = set(p.grid(tech, "layer").values)
-    # Every searched layer is one the plane serves; only the raw reference route
+    # Every searched layer is one the neighbor serves; only the raw reference route
     # (the default Metal4, outside the domain) may be skipped.
     assert all(r.status != "skipped" for r in found.rows if r.route.layer in usable)
     assert found.best is not None and found.best.route.layer == "Metal1"
-    assert found.best.route.over_layer == "Metal2"
+    assert found.best.route.above_layer == "Metal2"
 
 
-def test_all_layers_reapplies_inherited_top_rule(pdk, tmp_path):
+def test_all_layers_reapplies_inherited_relative_rules(pdk, tmp_path):
     locked = {k: v for k, v in problem().locked.items()
-              if k not in ("ground_plane", "over_layer")}
+              if k not in ("below_layer", "above_layer")}
 
     def recorder(seen):
         def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
-            seen.add((route.layer, route.ground_plane, route.over_layer))
+            seen.add((route.layer, route.below_layer, route.above_layer))
             return result(route, limit, 1e-9)
         return fake
 
-    # Start at the config layer (Metal4) and move up to the top layer.
-    tech = fake_tech(pdk, tmp_path)
-    seen = set()
-    p = problem(locked=locked, free={"layer": "all"})
-    with Schedule(tech, jobs=2) as schedule:
-        search(schedule, p, solve_fn=recorder(seen))
-    assert ("Metal4", "Metal3", "TopMetal1") in seen
-    assert ("TopMetal1", "Metal3", "none") in seen
-
-    # Start at the top layer and move back down; the inherited relative ground
-    # rule follows each candidate too.
+    # Start at the top layer with relative below/above rules and search across
+    # every layer, including bottom-most (FOX) and top-most (none).
     top_tech = fake_tech(pdk, tmp_path)
-    top_tech.cfg = replace(top_tech.cfg, layer="TopMetal1", ground_plane="one_below")
+    top_tech.cfg = replace(top_tech.cfg, layer="TopMetal1",
+                           below_layer="one_below", above_layer="one_above")
     seen = set()
     p = problem(locked=locked, free={"layer": "all"})
     with Schedule(top_tech, jobs=2) as schedule:
         search(schedule, p, solve_fn=recorder(seen))
     assert ("TopMetal1", "Metal4", "none") in seen
     assert ("Metal4", "Metal3", "TopMetal1") in seen
+    assert ("Metal1", "FOX", "Metal2") in seen
 
-    # An explicit `top` lock builds the same concrete candidates.
-    explicit = problem(locked={**locked, "over_layer": "top"},
+    # An explicit `one_above` lock clamps to `none` at the top layer and
+    # `one_below` clamps to `FOX` at the bottom layer.
+    explicit = problem(locked={**locked, "below_layer": "one_below", "above_layer": "one_above"},
                        free={"layer": "all"})
-    base = explicit.base_route(tech.cfg, tech.catalog, tech.stack)
-    seeds = seed_candidates(explicit, tech, base, rules=explicit.rules(tech.cfg))
+    base = explicit.base_route(top_tech.cfg, top_tech.catalog, top_tech.stack)
+    seeds = seed_candidates(explicit, top_tech, base, rules=explicit.rules(top_tech.cfg))
     top = next(c for c in seeds if c.route.layer == "TopMetal1")
-    assert top.route.over_layer == "none"
+    bottom = next(c for c in seeds if c.route.layer == "Metal1")
+    assert (top.route.below_layer, top.route.above_layer) == ("Metal4", "none")
+    assert (bottom.route.below_layer, bottom.route.above_layer) == ("FOX", "Metal2")
 
 
 def test_restarts_that_differ_only_in_the_transition_limit(pdk, tmp_path):
@@ -448,7 +444,7 @@ def test_duplicate_values_do_not_hide_exhausted_domain(pdk, tmp_path):
 def test_a_reference_outside_the_filtered_grid_does_not_count_toward_exhaustion(
         pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
-    p = problem(locked={**problem().locked, "over_layer": "Metal2"}, free={"layer": "all"})
+    p = problem(locked={**problem().locked, "above_layer": "Metal2"}, free={"layer": "all"})
     assert p.grid(tech, "layer").values == ("Metal1",)
 
     def fail(*args, **kwargs):

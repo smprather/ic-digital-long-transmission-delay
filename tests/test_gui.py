@@ -82,8 +82,9 @@ def scaled_solver(status_of):
 def test_builds_with_defaults(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     r = w.route()
-    assert (r.family, r.drive, r.layer, r.ground_plane, r.over_layer) == (
+    assert (r.family, r.drive, r.layer, r.below_layer, r.above_layer) == (
         "buf", 4, "Metal4", "Metal3", "TopMetal1")
+    assert (r.below_density, r.above_density) == (pytest.approx(0.3), pytest.approx(0.3))
     assert w.windowTitle() == "Long-haul delay · sg13cmos5l_stdcell · SS 1.08 V 125.0 C"
 
 
@@ -110,14 +111,18 @@ def test_startup_solve_shows_result(qtbot, gui_tech):
     assert "stale" not in w.result_text()
 
 
-def test_layer_change_moves_plane_and_over(qtbot, gui_tech):
+def test_layer_change_moves_below_and_above(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     w.layer_slider.setValue("Metal2")
-    assert w.route().ground_plane == "Metal1" and w.route().over_layer == "TopMetal1"
+    assert w.route().below_layer == "Metal1" and w.route().above_layer == "Metal3"
+    assert w.below_density_slider.isEnabled() and w.above_density_slider.isEnabled()
     w.layer_slider.setValue("Metal1")
-    assert w.route().ground_plane == "FOX"
+    assert w.route().below_layer == "FOX"
+    assert not w.below_density_slider.isEnabled()
+    assert w.above_density_slider.isEnabled()
     w.layer_slider.setValue("TopMetal1")
-    assert w.route().over_layer == "none"
+    assert w.route().above_layer == "none"
+    assert not w.above_density_slider.isEnabled()
 
 
 def test_solve_names_the_three_layers_in_relation_to_the_route(qtbot, gui_tech):
@@ -127,12 +132,12 @@ def test_solve_names_the_three_layers_in_relation_to_the_route(qtbot, gui_tech):
     w.resize(1280, 840)
     w.show()
     labels = {label.text(): label for label in w.findChildren(QLabel) if label.isVisible()}
-    assert {"Routing layer", "Ground plane", "Layer above"} <= labels.keys()
+    assert {"Routing layer", "Layer below", "Layer above"} <= labels.keys()
     above = labels["Layer above"]
-    assert above.x() - w.plane_combo.geometry().right() >= 5
-    assert w.over_combo.x() - above.geometry().right() >= 5
-    assert "below" in w.plane_combo.toolTip() and "FOX" in w.plane_combo.toolTip()
-    assert "above" in w.over_combo.toolTip() and "none" in w.over_combo.toolTip()
+    assert above.x() - w.below_combo.geometry().right() >= 5
+    assert w.above_combo.x() - above.geometry().right() >= 5
+    assert "below" in w.below_combo.toolTip() and "FOX" in w.below_combo.toolTip()
+    assert "above" in w.above_combo.toolTip() and "none" in w.above_combo.toolTip()
 
 
 def test_drive_snaps_on_family_change(qtbot, gui_tech):
@@ -1391,7 +1396,7 @@ def test_route_diagram_end_load_boundary(pdk):
     assert data.facts == (
         "Metal4 · 416.7 µm / span",
         "0.20 µm width · 0.28 µm spacing",
-        "Metal3 below · TopMetal1 above · 1 via cut")
+        "Metal3 (0.3) below · TopMetal1 (0.3) above · 1 via cut")
     assert data.title == "5.00 mm route"
     assert data.subtitle == "12 stages"
     assert data.notes == ()
@@ -1588,7 +1593,8 @@ def test_every_input_is_shown_without_an_advanced_drawer(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     # Every control is visible at once; nothing hides behind a collapsed group.
     for widget in (w.length_edit, w.vth_combo, w.drive_slider, w.layer_slider,
-                   w.tran_slider, w.plane_combo, w.over_combo, w.width_slider,
+                   w.tran_slider, w.below_combo, w.above_combo,
+                   w.below_density_slider, w.above_density_slider, w.width_slider,
                    w.spacing_slider, w.cap_slider, w.supply_slider,
                    w.end_load_check, w.run_button, w.auto_update_check):
         # A slider's own widget is never laid out: its track is what the pane holds.
@@ -1864,8 +1870,8 @@ delay = 1.0
 length_um = 5000.0
 max_tran_ns = 0.5
 spacing_factor = 1.0
-ground_plane = "one_below"
-over_layer = "one_above"
+below_layer = "one_below"
+above_layer = "one_above"
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0

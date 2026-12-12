@@ -24,8 +24,8 @@ group_by = [
   { param = "drive", values = [1, 4, 16] },
   { param = "layer", values = ["Metal3", "TopMetal1"] },
 ]
-plane = "one_below"
-over = "top"
+below = "one_below"
+above = "one_above"
 outputs = "all"
 
 [sweep.fixed]
@@ -68,15 +68,15 @@ def test_parses_the_spec_example():
     assert spec.x == Axis("length_um", start=1000.0, stop=20000.0)
     assert spec.group_by == (Axis("drive", values=(1, 4, 16)),
                              Axis("layer", values=("Metal3", "TopMetal1")))
-    assert (spec.plane, spec.over) == ("one_below", "top")
+    assert (spec.below, spec.above) == ("one_below", "one_above")
     assert spec.outputs == outputs.plottable_names()
     assert spec.fixed == {"family": "buf", "max_tran_ns": 0.5}
 
 
 def test_defaults():
     spec = parse_sweep({"sweep": {"x": {"param": "drive"}}})
-    assert (spec.name, spec.max_points, spec.plane, spec.over, spec.group_by, spec.fixed) == (
-        "sweep", 200, "one_below", "top", (), {})
+    assert (spec.name, spec.max_points, spec.below, spec.above, spec.group_by, spec.fixed) == (
+        "sweep", 200, "one_below", "one_above", (), {})
 
 
 def test_a_numeric_group_by_range_takes_five_values_by_default():

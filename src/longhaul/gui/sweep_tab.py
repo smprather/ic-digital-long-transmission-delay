@@ -48,7 +48,13 @@ from longhaul.errors import (
 from longhaul.gui.jobs import SWEEP, Job
 from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.theme import PLOT_STYLE
-from longhaul.gui.widgets import GROUND_PLANE_HELP, LAYER_ABOVE_HELP
+from longhaul.gui.widgets import (
+    DENSITY_UNSUPPORTED_HELP,
+    FOX_DENSITY_HELP,
+    LAYER_ABOVE_HELP,
+    LAYER_BELOW_HELP,
+    NONE_ABOVE_DENSITY_HELP,
+)
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.sides import SideRoutes
 from longhaul.sweep import (
@@ -233,10 +239,11 @@ class PreviewWorker(QThread):
 PARAM_LABELS = {
     "length_um": "Length (um)", "width_factor": "Width factor",
     "spacing_factor": "Spacing factor", "cap_multiplier": "Cap multiplier",
+    "below_density": "Below density", "above_density": "Above density",
     "supply_pin_ohms": "Supply R (ohm)", "max_tran_ns": "Max transition (ns)",
     "sigma": "N sigma",
     "vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Layer",
-    "ground_plane": "Ground plane", "over_layer": "Layer above",
+    "below_layer": "Layer below", "above_layer": "Layer above",
     "via_cuts": "Via cuts", "end_load": "End load",
 }
 
@@ -495,12 +502,13 @@ class AxisEdit(QWidget):
 class GroupRow(QGroupBox):
     """One grouping axis, revealed by **Add grouping**."""
 
-    def __init__(self, number: int, choices_of, step_of=None) -> None:
+    def __init__(self, number: int, choices_of, step_of=None,
+                 allowed_params: tuple[str, ...] = PARAMS) -> None:
         super().__init__(f"Group by {number}")
         self._choices_of = choices_of
         self.param = QComboBox()
         self.param.addItem("(None)", NONE_ITEM)
-        for name in PARAMS:
+        for name in allowed_params:
             self.param.addItem(param_label(name), name)
         self.remove_button = QPushButton("Remove")
         self._axis = AxisEdit(with_count=True, step_of=step_of)
@@ -596,9 +604,16 @@ class SweepTab(QWidget):
             return full_values(param, tech.cfg, tech.catalog, tech.stack,
                                tech.wire_rc_backend)
 
+        backend = getattr(tech, "wire_rc_backend", None)
+        supports_planes = backend is None or backend.supports_over_under_planes()
+        supports_density = backend is None or backend.supports_layer_density()
+        sweepable_params = tuple(
+            p for p in PARAMS
+            if supports_density or p not in ("below_density", "above_density"))
+
         # the primary axis
         self.x_combo = QComboBox()
-        for name in PARAMS:
+        for name in sweepable_params:
             self.x_combo.addItem(param_label(name), name)
         self._x = AxisEdit(with_count=False, step_of=self._param_step)
         self.x_values, self.x_from, self.x_to = self._x.values, self._x.start, self._x.stop
@@ -611,28 +626,31 @@ class SweepTab(QWidget):
 
         # grouping sits behind the first axis until it is asked for
         self.add_group_button = QPushButton("Add grouping")
-        self.group_rows = [GroupRow(i + 1, choices_of, step_of=self._param_step)
+        self.group_rows = [GroupRow(i + 1, choices_of, step_of=self._param_step,
+                                    allowed_params=sweepable_params)
                            for i in range(MAX_GROUP_BY)]
         for row in self.group_rows:
             row.hide()
 
         # layer rules
-        self.plane_combo = QComboBox()
-        self.plane_combo.addItems(["one_below", "fox", "nearest_below", *names])
-        self.plane_combo.setToolTip(GROUND_PLANE_HELP)
-        self.over_combo = QComboBox()
-        self.over_combo.addItems(["top", "none", "one_above", "nearest_above", *names])
-        self.over_combo.setToolTip(LAYER_ABOVE_HELP)
+        self.below_combo = QComboBox()
+        self.below_combo.addItems(
+            ["one_below", "fox", *names] if supports_planes else ["fox"])
+        self.below_combo.setToolTip(LAYER_BELOW_HELP)
+        self.above_combo = QComboBox()
+        self.above_combo.addItems(
+            ["one_above", "none", *names] if supports_planes else ["none"])
+        self.above_combo.setToolTip(LAYER_ABOVE_HELP)
         self.rules_row = QGroupBox("While layer varies")
         rules = QGridLayout(self.rules_row)
-        ground = QLabel("Ground plane")
-        ground.setBuddy(self.plane_combo)
-        rules.addWidget(ground, 0, 0)
-        rules.addWidget(self.plane_combo, 0, 1)
+        below = QLabel("Layer below")
+        below.setBuddy(self.below_combo)
+        rules.addWidget(below, 0, 0)
+        rules.addWidget(self.below_combo, 0, 1)
         above = QLabel("Layer above")
-        above.setBuddy(self.over_combo)
+        above.setBuddy(self.above_combo)
         rules.addWidget(above, 1, 0)
-        rules.addWidget(self.over_combo, 1, 1)
+        rules.addWidget(self.above_combo, 1, 1)
         rules.setColumnStretch(1, 1)
         self.geometry_label = QLabel()
         self.geometry_label.setWordWrap(True)
@@ -818,8 +836,8 @@ class SweepTab(QWidget):
             row.changed.connect(self._refresh_params_table)
             row.remove_button.clicked.connect(lambda _=False, r=row: self._remove_group(r))
         self.add_group_button.clicked.connect(self.add_grouping)
-        self.plane_combo.currentTextChanged.connect(self._mark_changed)
-        self.over_combo.currentTextChanged.connect(self._mark_changed)
+        self.below_combo.currentTextChanged.connect(self._on_rules_changed)
+        self.above_combo.currentTextChanged.connect(self._on_rules_changed)
         self.outputs_list.itemChanged.connect(self._on_metric_changed)
         self.fixed_table.itemChanged.connect(self._on_fixed_changed)
         self.plan_button.clicked.connect(self.make_plan)
@@ -987,6 +1005,33 @@ class SweepTab(QWidget):
         rng = getattr(cfg, param, None)
         return getattr(rng, "step", None)
 
+    def _on_rules_changed(self, *_args) -> None:
+        self._refresh_params_table()
+        self._mark_changed()
+
+    def _supports_density(self) -> bool:
+        backend = getattr(self.tech, "wire_rc_backend", None)
+        return backend is None or backend.supports_layer_density()
+
+    def _density_disabled_reason(self, name: str, swept: set[str]) -> str | None:
+        if name not in ("below_density", "above_density"):
+            return None
+        if not self._supports_density():
+            return DENSITY_UNSUPPORTED_HELP
+        if name == "below_density":
+            if "layer" in swept:
+                if self.below_combo.currentText() in ("fox", "FOX"):
+                    return FOX_DENSITY_HELP
+            elif "below_layer" not in swept and self._fixed_text.get("below_layer", "") == "FOX":
+                return FOX_DENSITY_HELP
+        if name == "above_density":
+            if "layer" in swept:
+                if self.above_combo.currentText() == "none":
+                    return NONE_ABOVE_DENSITY_HELP
+            elif "above_layer" not in swept and self._fixed_text.get("above_layer", "") == "none":
+                return NONE_ABOVE_DENSITY_HELP
+        return None
+
     def _refresh_params_table(self, keep=()) -> None:
         """Show fixed values in editable cells; swept rows become grey read-only
         summaries of what the axis will try."""
@@ -994,17 +1039,24 @@ class SweepTab(QWidget):
         for row in self.group_rows:
             if row.chosen() in PARAMS:
                 axes[row.chosen()] = (row._axis, True)
+        swept = set(axes)
         muted = self.palette().color(QPalette.ColorRole.PlaceholderText)
         self.fixed_table.blockSignals(True)
         try:
             for name in PARAMS:
                 item = self.fixed_table.item(self._fixed_row[name], 1)
+                disabled_reason = self._density_disabled_reason(name, swept)
                 if name in axes:
                     edit, with_count = axes[name]
                     item.setText(self._edit_text(name, edit, with_count))
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                     item.setForeground(muted)
                     item.setToolTip("swept by the plan")
+                elif disabled_reason is not None:
+                    item.setText(self._fixed_text.get(name, ""))
+                    item.setFlags(Qt.ItemFlag.NoItemFlags)
+                    item.setForeground(muted)
+                    item.setToolTip(disabled_reason)
                 else:
                     item.setText(self._fixed_text.get(name, ""))
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled
@@ -1020,6 +1072,8 @@ class SweepTab(QWidget):
         name = self.fixed_table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
         if name not in self._swept():
             self._fixed_text[name] = item.text()
+        if name in ("below_layer", "above_layer"):
+            self._refresh_params_table()
         self._mark_changed()
 
     def side_settings(self) -> SideRoutes:
@@ -1103,9 +1157,10 @@ class SweepTab(QWidget):
             if axis is not None:
                 groups.append(axis)
         swept = {x_param, *(a.param for a in groups)}
-        # A swept parameter has no fixed value, and a varying layer sets its own planes.
-        # Their rows are not read, so an empty or bad row there cannot block planning.
-        drop = swept | ({"ground_plane", "over_layer"} if "layer" in swept else set())
+        # A swept parameter has no fixed value, and a varying layer sets its own
+        # below/above layers. Their rows are not read, so an empty or bad row
+        # there cannot block planning.
+        drop = swept | ({"below_layer", "above_layer"} if "layer" in swept else set())
         fixed = self._fixed([k for k in PARAMS if k not in drop])
         self.sigma()  # a bad N-sigma cell fails planning here, not mid-run
         chosen = self.chosen_metrics()
@@ -1113,17 +1168,23 @@ class SweepTab(QWidget):
             raise PlanError("outputs: tick at least one output to plot")
         return SweepSpec(
             name=self._name, max_points=self._max_points, x=x,
-            group_by=tuple(groups), plane=self.plane_combo.currentText(),
-            over=self.over_combo.currentText(), outputs=chosen, fixed=fixed,
+            group_by=tuple(groups), below=self.below_combo.currentText(),
+            above=self.above_combo.currentText(), outputs=chosen, fixed=fixed,
             sides=self.side_settings())
 
     def set_spec(self, spec: SweepSpec) -> None:
         # Check everything first: a failure must leave the controls as they were.
-        for combo, value, key in ((self.plane_combo, spec.plane, "plane"),
-                                  (self.over_combo, spec.over, "over")):
+        for combo, value, key in ((self.below_combo, spec.below, "below"),
+                                  (self.above_combo, spec.above, "above")):
             if combo.findText(value) < 0:
                 raise PlanError(f"sweep.{key}: {value!r} is not one of "
                                 f"{', '.join(combo.itemText(i) for i in range(combo.count()))}")
+        if self.x_combo.findData(spec.x.param) < 0:
+            raise PlanError(f"sweep.x.param: {spec.x.param!r} is not supported by this backend")
+        for i, axis in enumerate(spec.group_by):
+            if self.group_rows[i].param.findData(axis.param) < 0:
+                raise PlanError(
+                    f"sweep.group_by[{i}].param: {axis.param!r} is not supported by this backend")
         if spec.x.count is not None and spec.x.count > self._x.count.maximum():
             raise PlanError(f"sweep.x.count: at most {self._x.count.maximum()}")
         for i, axis in enumerate(spec.group_by):
@@ -1142,8 +1203,8 @@ class SweepTab(QWidget):
                 row.set_axis(axis)
                 row.setVisible(axis is not None)
             self._max_points = spec.max_points
-            self.plane_combo.setCurrentText(spec.plane)
-            self.over_combo.setCurrentText(spec.over)
+            self.below_combo.setCurrentText(spec.below)
+            self.above_combo.setCurrentText(spec.above)
             wanted = set(spec.outputs)
             for i in range(self.outputs_list.count()):
                 item = self.outputs_list.item(i)
@@ -1215,8 +1276,8 @@ class SweepTab(QWidget):
         elif plan.routes:
             route = plan.routes[0].route
             self.geometry_label.setText(
-                f"{route.layer}: ground plane {route.ground_plane} (fixed) · "
-                f"over layer {route.over_layer} (fixed)")
+                f"{route.layer}: layer below {route.below_layer} (fixed) · "
+                f"layer above {route.above_layer} (fixed)")
         else:
             self.geometry_label.setText("")
 

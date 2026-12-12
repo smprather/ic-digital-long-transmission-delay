@@ -109,8 +109,8 @@ def test_width_candidates_cross_a_track_boundary(pdk, tmp_path):
         return solve(tech_, route, limit, cancel=cancel, batch=1, ledger=ledger,
                      simulate_fn=fake_sim)
 
-    routes = [replace(make_route(pdk), layer="Metal1", ground_plane="FOX",
-                      over_layer="TopMetal1", width_factor=w)
+    routes = [replace(make_route(pdk), layer="Metal1", below_layer="FOX",
+                      above_layer="Metal2", width_factor=w)
               for w in (1.5, 2.0)]
     with Schedule(tech, jobs=2) as schedule:
         wave = run_wave(schedule, [(r, 0.5) for r in routes], solve_fn=real_solve)
@@ -121,12 +121,12 @@ def test_width_candidates_cross_a_track_boundary(pdk, tmp_path):
 
 def test_a_route_rejected_before_the_solve_is_skipped():
     tech = synthetic_tech()
-    bad = replace(synthetic_route(), layer="Metal2", ground_plane="Metal4")
+    bad = replace(synthetic_route(), layer="Metal2", below_layer="Metal4")
     with Schedule(tech, jobs=1) as schedule:
         wave = run_wave(schedule, [(bad, 0.5)],
                         solve_fn=lambda *a, **k: pytest.fail("should not solve"))
     assert wave.rows[0].status == "skipped"
-    assert "ground_plane" in wave.rows[0].reason
+    assert "below_layer" in wave.rows[0].reason
 
 
 def test_optimizer_refuses_width_that_needs_more_locked_via_cuts(pdk, tmp_path):
@@ -159,7 +159,7 @@ def test_a_route_the_wire_backend_refuses_is_skipped():
         wave = run_wave(schedule, [(synthetic_route(), 0.5)],
                         solve_fn=lambda *a, **k: pytest.fail("should not solve"))
     assert wave.rows[0].status == "skipped"
-    assert "ground_plane" in wave.rows[0].reason
+    assert "below_layer" in wave.rows[0].reason
 
 
 def test_cancel_before_the_wave_runs_nothing():

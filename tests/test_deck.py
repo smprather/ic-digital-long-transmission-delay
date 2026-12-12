@@ -165,7 +165,7 @@ def test_pull_ohms_adds_stage_nodes(ctx):
 
 
 def test_zero_vias_chain_directly(ctx):
-    r = ctx.route(layer="Metal1", ground_plane="FOX", over_layer="TopMetal1",
+    r = ctx.route(layer="Metal1", below_layer="FOX", above_layer="Metal2",
                   length_um=1000, end_load=True)
     t = ctx.deck(r, 2).text
     assert "Rup" not in t and "Rdn" not in t
@@ -531,7 +531,7 @@ def test_hint_at_a_restorer_end_includes_ro_and_its_fanout(ctx):
 
 
 def test_hint_names_w_k_0_when_there_is_no_up_via(ctx):
-    r = ctx.route(layer="Metal1", ground_plane="FOX", over_layer="TopMetal1",
+    r = ctx.route(layer="Metal1", below_layer="FOX", above_layer="Metal2",
                   length_um=1000, end_load=True)
     d = ctx.deck(r, 2, "rise")
     assert "Rup" not in d.text

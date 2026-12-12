@@ -46,13 +46,14 @@ class FakeMagicBackend(MagicWireRCBackend):
         sample = self._fake_cap_fn(CapGeometry("sample", 0.2, 0.2, None, None, "slow"))
         return f"fake-magic:{sample}"
 
-    def _cap_per_um(self, cfg, layer, width_um, spacing_um, ground_plane, over_plane,
-                    cancel=None):
+    def _cap_per_um(self, cfg, layer, width_um, spacing_um, below_layer, above_layer,
+                    below_density=1.0, above_density=1.0, stack=None, cancel=None):
         return self._fake_cap_fn(CapGeometry(
             layer=cfg.magic_layers[layer], width_um=width_um, spacing_um=spacing_um,
-            below=None if ground_plane in (None, "FOX", "none") else cfg.magic_layers[ground_plane],
-            above=None if over_plane in (None, "none") else cfg.magic_layers[over_plane],
-            variant=cfg.rc_corner))
+            below=None if below_layer in (None, "FOX", "none") else cfg.magic_layers[below_layer],
+            above=None if above_layer in (None, "none") else cfg.magic_layers[above_layer],
+            variant=cfg.rc_corner,
+            below_density=below_density, above_density=above_density))
 
 
 def test_magic_backend_matches_the_temperature_aware_wire_model(pdk):
@@ -61,8 +62,9 @@ def test_magic_backend_matches_the_temperature_aware_wire_model(pdk):
     expected = wire_model(*pdk.model_args, r, lambda g: CapPerUm(500.0, 40.0, 0.0, 0.0))
     got = backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer=r.layer, width_um=expected.width_um,
-        spacing_um=expected.spacing_um, ground_plane=r.ground_plane,
-        over_plane=r.over_layer, cap_multiplier=r.cap_multiplier,
+        spacing_um=expected.spacing_um, below_layer=r.below_layer,
+        above_layer=r.above_layer, cap_multiplier=r.cap_multiplier,
+        below_density=r.below_density, above_density=r.above_density,
         rules=pdk.rules, stack=pdk.stack)
     assert got.r_ohm_per_um == pytest.approx(expected.r_ohm_per_um, rel=1e-12, abs=0.0)
     assert got.c_f_per_um == pytest.approx(expected.c_f_per_um, rel=1e-12, abs=0.0)
@@ -73,11 +75,11 @@ def test_magic_backend_scales_resistance_with_temperature(pdk):
     r = make_route(pdk)
     hot = backend.rc_per_um(
         cfg=pdk.cfg, pvt=replace(pdk.pvt, temperature=125.0), layer=r.layer,
-        width_um=0.2, spacing_um=0.2, ground_plane="FOX", over_plane="none",
+        width_um=0.2, spacing_um=0.2, below_layer="FOX", above_layer="none",
         cap_multiplier=1.0, rules=pdk.rules, stack=pdk.stack)
     cold = backend.rc_per_um(
         cfg=pdk.cfg, pvt=replace(pdk.pvt, temperature=25.0), layer=r.layer,
-        width_um=0.2, spacing_um=0.2, ground_plane="FOX", over_plane="none",
+        width_um=0.2, spacing_um=0.2, below_layer="FOX", above_layer="none",
         cap_multiplier=1.0, rules=pdk.rules, stack=pdk.stack)
     tc = pdk.cfg.tc1_ppm_per_k[r.layer] * 1e-6
     assert hot.r_ohm_per_um / cold.r_ohm_per_um == pytest.approx(
@@ -89,7 +91,7 @@ def test_analytical_backend_returns_per_micron_capacitance(pdk):
     backend = AnalyticalWireRCBackend(eps_ox=3.9, eps_air=1.0, thickness_um=0.5)
     rc = backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.2, spacing_um=0.5,
-        ground_plane=None, over_plane=None, cap_multiplier=1.0)
+        below_layer=None, above_layer=None, cap_multiplier=1.0)
     # 3.9 * eps0 * 0.2 / 0.5 F/m = 13.8 aF/um; the fringe term is tens of aF/um.
     expected_ground = 3.9 * 8.854e-12 * 0.2 / 0.5 * 1e-6
     assert rc.c_ground_f_per_um == pytest.approx(expected_ground, rel=1e-12)
@@ -110,14 +112,14 @@ def test_analytical_backend_identity_covers_every_output_input():
 
 def test_analytical_backend_refuses_planes_it_does_not_model(pdk):
     backend = AnalyticalWireRCBackend()
-    with pytest.raises(ValueError, match="plane"):
+    with pytest.raises(ValueError, match="below or above"):
         backend.rc_per_um(
             cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.2, spacing_um=0.5,
-            ground_plane="Metal3", over_plane=None, cap_multiplier=1.0)
+            below_layer="Metal3", above_layer=None, cap_multiplier=1.0)
 
 
 def test_validate_route_rejects_planes_a_backend_cannot_model(pdk):
-    with pytest.raises(RouteError, match="ground_plane"):
+    with pytest.raises(RouteError, match="below_layer"):
         validate_route(pdk.cfg, pdk.catalog, pdk.stack, make_route(pdk),
                        wire_rc_backend=AnalyticalWireRCBackend())
 
@@ -136,7 +138,7 @@ class RecordingWireRCBackend(AnalyticalWireRCBackend):
 
 def test_wire_from_backend_forwards_geometry_pvt_and_cancel(pdk):
     backend = RecordingWireRCBackend()
-    route = replace(make_route(pdk), ground_plane="FOX", over_layer="none")
+    route = replace(make_route(pdk), below_layer="FOX", above_layer="none")
     token = CancelToken()
     model = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
                               backend, route, cancel=token)
@@ -146,13 +148,14 @@ def test_wire_from_backend_forwards_geometry_pvt_and_cancel(pdk):
     assert backend.seen["pvt"] is pdk.pvt
     assert backend.seen["cancel"] is token
     assert backend.seen["cap_multiplier"] == 1.0
-    assert backend.seen["ground_plane"] is None and backend.seen["over_plane"] is None
+    assert backend.seen["below_layer"] is None and backend.seen["above_layer"] is None
+    assert "below_density" not in backend.seen and "above_density" not in backend.seen
     assert (model.width_um, model.spacing_um, model.cuts) == (width, spacing, cuts)
 
 
 def test_backend_sees_no_multiplier_and_the_model_scales(pdk):
     backend = RecordingWireRCBackend()
-    route = replace(make_route(pdk), ground_plane="FOX", over_layer="none",
+    route = replace(make_route(pdk), below_layer="FOX", above_layer="none",
                     cap_multiplier=1.5)
     model = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
                               backend, route)
@@ -160,7 +163,7 @@ def test_backend_sees_no_multiplier_and_the_model_scales(pdk):
     width, spacing, _cuts = wire_geometry(pdk.stack, route)
     rc = backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer=route.layer, width_um=width, spacing_um=spacing,
-        ground_plane=None, over_plane=None, cap_multiplier=1.0,
+        below_layer=None, above_layer=None, cap_multiplier=1.0,
         rules=pdk.rules, stack=pdk.stack)
     assert model.c_couple_unscaled_f_per_um == pytest.approx(rc.c_couple_f_per_um)
     assert model.c_couple_f_per_um == pytest.approx(1.5 * rc.c_couple_f_per_um)
@@ -179,7 +182,7 @@ def test_wire_model_carries_the_unscaled_coupling(pdk):
 def test_extraction_uses_the_snapped_gap(pdk):
     backend = RecordingWireRCBackend()
     route = replace(make_route(pdk), layer="Metal1", width_factor=1.0, spacing_factor=1.0,
-                    ground_plane="FOX", over_layer="none")
+                    below_layer="FOX", above_layer="none")
     wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules, backend, route)
     assert backend.seen["spacing_um"] == pytest.approx(0.26)  # not the 0.18 minimum
 
@@ -188,7 +191,7 @@ def test_analytical_backend_reports_both_neighbors(pdk):
     backend = AnalyticalWireRCBackend()
     rc = backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal1", width_um=0.2, spacing_um=0.5,
-        ground_plane=None, over_plane=None, cap_multiplier=1.0)
+        below_layer=None, above_layer=None, cap_multiplier=1.0)
     pair = 8.854e-12 * 1.0 * math.pi / math.log1p(2 * 0.5 / 0.5) * 1e-6
     assert rc.c_couple_f_per_um == pytest.approx(2 * pair, rel=1e-12)
     assert "neighbors=2" in backend.identity
@@ -239,7 +242,7 @@ def test_solve_rejects_a_plane_the_backend_cannot_model(pdk, tmp_path):
 
     tech = fake_tech(pdk, tmp_path)
     tech.wire_rc_backend = AnalyticalWireRCBackend()
-    with pytest.raises(RouteError, match="ground_plane"):
+    with pytest.raises(RouteError, match="below_layer"):
         solve(tech, make_route(pdk), 0.5)
 
 
@@ -425,7 +428,7 @@ def test_the_magic_backend_receives_the_cancel_token(pdk):
     token = CancelToken()
     backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.2, spacing_um=0.2,
-        ground_plane="FOX", over_plane=None, cap_multiplier=1.0,
+        below_layer="FOX", above_layer=None, cap_multiplier=1.0,
         rules=pdk.rules, stack=pdk.stack, cancel=token)
     assert seen == [token]
 
@@ -446,21 +449,21 @@ def test_sweep_omits_planes_the_backend_cannot_model(pdk):
     from longhaul.sweep_spec import parse_sweep
 
     backend = AnalyticalWireRCBackend()
-    assert full_values("ground_plane", pdk.cfg, pdk.catalog, pdk.stack, backend) == ("FOX",)
-    assert full_values("over_layer", pdk.cfg, pdk.catalog, pdk.stack, backend) == ("none",)
+    assert full_values("below_layer", pdk.cfg, pdk.catalog, pdk.stack, backend) == ("FOX",)
+    assert full_values("above_layer", pdk.cfg, pdk.catalog, pdk.stack, backend) == ("none",)
 
     spec = parse_sweep({"sweep": {
         "x": {"param": "length_um", "from": 1000.0, "to": 2000.0}, "max_points": 4}})
     plan = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th,
                       wire_rc_backend=backend)
     assert plan.routes
-    assert all(r.route.ground_plane == "FOX" and r.route.over_layer == "none"
+    assert all(r.route.below_layer == "FOX" and r.route.above_layer == "none"
                for r in plan.routes)
 
     explicit = parse_sweep({"sweep": {
         "x": {"param": "length_um", "from": 1000.0, "to": 2000.0}, "max_points": 4,
-        "plane": "Metal3"}})
-    with pytest.raises(PlanError, match="models no ground plane"):
+        "below": "Metal3"}})
+    with pytest.raises(PlanError, match="models no metal layer below"):
         plan_sweep(explicit, pdk.cfg, pdk.catalog, pdk.stack, pdk.th,
                    wire_rc_backend=backend)
 
@@ -474,10 +477,10 @@ def test_optimizer_refuses_planes_the_backend_cannot_model(pdk, tmp_path):
     base: dict[str, Any] = {"name": "t", "free": {},
                             "weights": {"delay": 1.0, "energy": 0.0, "area": 0.0},
                             "max_tran_ns": 0.5}
-    bad = Problem(locked={"ground_plane": "Metal3", "over_layer": "none"}, **base)
-    with pytest.raises(PlanError, match="ground_plane"):
+    bad = Problem(locked={"below_layer": "Metal3", "above_layer": "none"}, **base)
+    with pytest.raises(PlanError, match="below_layer"):
         check_problem(bad, tech)
-    ok = Problem(locked={"ground_plane": "FOX", "over_layer": "none"}, **base)
+    ok = Problem(locked={"below_layer": "FOX", "above_layer": "none"}, **base)
     check_problem(ok, tech)
 
 
@@ -509,7 +512,7 @@ def test_a_backend_that_returns_unusable_rc_is_refused(pdk, bad):
     width, spacing, _cuts = wire_geometry(pdk.stack, route)
     message = str(excinfo.value)
     assert f"for {route.layer} w={width:g}um s={spacing:g}um" in message
-    assert f"ground={route.ground_plane} over={route.over_layer}" in message
+    assert f"below={route.below_layer} above={route.above_layer}" in message
 
 
 def test_a_backend_that_returns_zero_capacitance_is_refused(pdk):

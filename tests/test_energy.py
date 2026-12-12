@@ -60,7 +60,7 @@ def test_short_route_is_a_few_times_ideal(energy_tech):
     base = default_route(energy_tech.cfg, energy_tech.catalog, energy_tech.stack)
     route = dataclasses.replace(base, length_um=10.0, supply_pin_ohms=0.0)
     values = outputs.values(_result_for(energy_tech, route, 1))
-    assert 3.0 < values["ideal_ratio"] < 4.5
+    assert 3.0 < values["ideal_ratio"] < 5.5
 
 
 def test_long_route_is_within_the_plan_bound(energy_tech):

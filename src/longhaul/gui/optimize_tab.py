@@ -59,8 +59,13 @@ from longhaul.gui.scatter import (
 from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
-    GROUND_PLANE_HELP,
+    ABOVE_DENSITY_HELP,
+    BELOW_DENSITY_HELP,
+    DENSITY_UNSUPPORTED_HELP,
+    FOX_DENSITY_HELP,
     LAYER_ABOVE_HELP,
+    LAYER_BELOW_HELP,
+    NONE_ABOVE_DENSITY_HELP,
     ChoiceSlider,
     FloatSlider,
     LengthValidator,
@@ -689,12 +694,22 @@ class OptimizeTab(QWidget):
         self.length_edit = self._entry(5000.0)
         self.length_edit.setText(format_length(5000.0))
         self.length_edit.setValidator(LengthValidator(self.length_edit))
-        self.plane_combo = QComboBox()
-        self.plane_combo.addItems(("FOX", "one_below", *tech.stack.names()))
-        self.plane_combo.setToolTip(GROUND_PLANE_HELP)
-        self.over_combo = QComboBox()
-        self.over_combo.addItems(("none", "one_above", "top", *tech.stack.names()))
-        self.over_combo.setToolTip(LAYER_ABOVE_HELP)
+        backend = getattr(tech, "wire_rc_backend", None)
+        supports_planes = backend is None or backend.supports_over_under_planes()
+        self.below_combo = QComboBox()
+        self.below_combo.addItems(
+            ("FOX", "one_below", *tech.stack.names()) if supports_planes else ("FOX",))
+        self.below_combo.setToolTip(LAYER_BELOW_HELP)
+        self.above_combo = QComboBox()
+        self.above_combo.addItems(
+            ("none", "one_above", *tech.stack.names()) if supports_planes else ("none",))
+        self.above_combo.setToolTip(LAYER_ABOVE_HELP)
+        self.below_density_slider = FloatSlider(
+            "Below density", "", tech.cfg.below_density, editable_max=False)
+        self.below_density_slider.setToolTip(BELOW_DENSITY_HELP)
+        self.above_density_slider = FloatSlider(
+            "Above density", "", tech.cfg.above_density, editable_max=False)
+        self.above_density_slider.setToolTip(ABOVE_DENSITY_HELP)
         self.spacing_slider = FloatSlider("Spacing", "x min", tech.cfg.spacing_factor)
         self.via_slider = ChoiceSlider(
             "Via cuts", [str(cut) for cut in tech.cfg.via_cut_choices])
@@ -725,14 +740,16 @@ class OptimizeTab(QWidget):
         content_layout = QVBoxLayout(fixed_content)
         content_layout.setContentsMargins(0, 0, 0, 0)
         for label, widget in (("Length (um)", self.length_edit),
-                              ("Ground plane", self.plane_combo),
-                              ("Layer above", self.over_combo)):
+                              ("Layer below", self.below_combo),
+                              ("Layer above", self.above_combo)):
             row = QHBoxLayout()
             name = QLabel(label)
             name.setBuddy(widget)
             row.addWidget(name)
             row.addWidget(widget, 1)
             content_layout.addLayout(row)
+        content_layout.addWidget(self.below_density_slider)
+        content_layout.addWidget(self.above_density_slider)
         content_layout.addWidget(self.spacing_slider)
         content_layout.addWidget(self.via_slider)
         content_layout.addWidget(self.supply_slider)
@@ -746,10 +763,12 @@ class OptimizeTab(QWidget):
         self.fixed_box = fixed_box
         self.fixed_content = fixed_content
         self.length_edit.editingFinished.connect(self._on_length_edited)
-        self.plane_combo.currentTextChanged.connect(
-            lambda text: self._set_fixed("ground_plane", text))
-        self.over_combo.currentTextChanged.connect(
-            lambda text: self._set_fixed("over_layer", text))
+        self.below_combo.currentTextChanged.connect(self._on_below_changed)
+        self.above_combo.currentTextChanged.connect(self._on_above_changed)
+        self.below_density_slider.valueChanged.connect(
+            lambda value: self._set_fixed("below_density", value))
+        self.above_density_slider.valueChanged.connect(
+            lambda value: self._set_fixed("above_density", value))
         self.spacing_slider.valueChanged.connect(
             lambda value: self._set_fixed("spacing_factor", value))
         self.via_slider.changed.connect(
@@ -1046,18 +1065,48 @@ class OptimizeTab(QWidget):
     def _on_length_edited(self) -> None:
         self._commit_length()
 
+    def _supports_density(self) -> bool:
+        backend = getattr(self.tech, "wire_rc_backend", None)
+        return backend is None or backend.supports_layer_density()
+
+    def _on_below_changed(self, text: str) -> None:
+        self._set_fixed("below_layer", text)
+        self._refresh_density_enabled()
+
+    def _on_above_changed(self, text: str) -> None:
+        self._set_fixed("above_layer", text)
+        self._refresh_density_enabled()
+
+    def _refresh_density_enabled(self) -> None:
+        supports = self._supports_density()
+        below_is_metal = self.below_combo.currentText() not in ("FOX", "fox")
+        above_is_metal = self.above_combo.currentText() != "none"
+        self.below_density_slider.setEnabled(supports and below_is_metal)
+        self.above_density_slider.setEnabled(supports and above_is_metal)
+        if not supports:
+            self.below_density_slider.setToolTip(DENSITY_UNSUPPORTED_HELP)
+            self.above_density_slider.setToolTip(DENSITY_UNSUPPORTED_HELP)
+        else:
+            self.below_density_slider.setToolTip(
+                BELOW_DENSITY_HELP if below_is_metal else FOX_DENSITY_HELP)
+            self.above_density_slider.setToolTip(
+                ABOVE_DENSITY_HELP if above_is_metal else NONE_ABOVE_DENSITY_HELP)
+
     def _sync_fixed_editors(self) -> None:
         """Show the stored fixed geometry; writing it must not look like an edit."""
         fixed = self._fixed_fields()
-        widgets = (self.length_edit, self.plane_combo, self.over_combo,
+        widgets = (self.length_edit, self.below_combo, self.above_combo,
+                   self.below_density_slider, self.above_density_slider,
                    self.spacing_slider, self.via_slider, self.supply_slider,
                    self.cap_slider, self.end_load_check)
         for widget in widgets:
             widget.blockSignals(True)
         self.length_edit.setText(format_length(fixed["length_um"]))
-        self.plane_combo.setCurrentText(
-            "FOX" if fixed["ground_plane"] == "fox" else fixed["ground_plane"])
-        self.over_combo.setCurrentText(fixed["over_layer"])
+        self.below_combo.setCurrentText(
+            "FOX" if fixed["below_layer"] == "fox" else fixed["below_layer"])
+        self.above_combo.setCurrentText(fixed["above_layer"])
+        self.below_density_slider.setValue(fixed["below_density"], preserve_exact=True)
+        self.above_density_slider.setValue(fixed["above_density"], preserve_exact=True)
         self.spacing_slider.setValue(fixed["spacing_factor"], preserve_exact=True)
         self.via_slider.setValue(str(fixed["via_cuts"]))
         self.supply_slider.setValue(fixed["supply_pin_ohms"], preserve_exact=True)
@@ -1065,6 +1114,7 @@ class OptimizeTab(QWidget):
         self.end_load_check.setChecked(fixed["end_load"])
         for widget in widgets:
             widget.blockSignals(False)
+        self._refresh_density_enabled()
 
     def sigma(self) -> float:
         """The N-sigma value this study runs with."""
@@ -1082,9 +1132,13 @@ class OptimizeTab(QWidget):
 
     def _show_base(self) -> None:
         fixed = self._fixed_fields()
+        below_txt = (f"below {fixed['below_layer']}" if fixed["below_layer"] in ("FOX", "fox")
+                     else f"below {fixed['below_layer']} ({format_value(fixed['below_density'])})")
+        above_txt = (f"above {fixed['above_layer']}" if fixed["above_layer"] == "none"
+                     else f"above {fixed['above_layer']} ({format_value(fixed['above_density'])})")
         parts = [f"length {format_value(fixed['length_um'])} um",
                  f"spacing x{format_value(fixed['spacing_factor'])}",
-                 f"plane {fixed['ground_plane']}", f"over {fixed['over_layer']}",
+                 below_txt, above_txt,
                  f"{fixed['via_cuts']} cut(s)",
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
                  f"cap x{format_value(fixed['cap_multiplier'])}",
@@ -1951,8 +2005,12 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         ("family", "Family", r.family),
         ("spacing_factor", "Spacing", f"{r.spacing_factor:g} x min"),
     ]
+    below_desc = (r.below_layer if r.below_layer == "FOX"
+                  else f"{r.below_layer} ({r.below_density:g})")
+    above_desc = (r.above_layer if r.above_layer == "none"
+                  else f"{r.above_layer} ({r.above_density:g})")
     fixed = [
-        ("Plane", f"{r.ground_plane} / over {r.over_layer}"),
+        ("Below / above", f"{below_desc} / {above_desc}"),
         ("End load", "on" if r.end_load else "off"),
         ("Cap mult", f"{r.cap_multiplier:g}"),
         ("Via cuts", f"{r.via_cuts}"),

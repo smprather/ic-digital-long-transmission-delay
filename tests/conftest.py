@@ -118,7 +118,7 @@ def result():
         t_settle_rise_s=4.0e-10, t_settle_fall_s=4.2e-10, tran_step_ps=10e-12)
     route = RouteInputs(
         vth="std", family="buf", drive=4, length_um=3000.0, layer="Metal4",
-        ground_plane="Metal3", over_layer="TopMetal1", width_factor=1.0,
+        below_layer="Metal3", above_layer="TopMetal1", width_factor=1.0,
         spacing_factor=1.0, cap_multiplier=1.1, via_cuts=1, supply_pin_ohms=50.0,
         end_load=True)
     facts = RouteFacts(

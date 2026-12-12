@@ -12,8 +12,9 @@ from longhaul.errors import PlanError
 from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 
 NUMERIC = ("length_um", "width_factor", "spacing_factor", "cap_multiplier",
+           "below_density", "above_density",
            "supply_pin_ohms", "max_tran_ns", "sigma")
-CATEGORICAL = ("vth", "family", "drive", "layer", "ground_plane", "over_layer",
+CATEGORICAL = ("vth", "family", "drive", "layer", "below_layer", "above_layer",
                "via_cuts", "end_load")
 PARAMS = NUMERIC + CATEGORICAL
 
@@ -52,8 +53,8 @@ class SweepSpec:
     max_points: int
     x: Axis
     group_by: tuple[Axis, ...]
-    plane: str
-    over: str
+    below: str
+    above: str
     outputs: tuple[str, ...]
     fixed: dict[str, Any]
     provenance: Provenance | None = None
@@ -132,6 +133,10 @@ def _number(value: Any, key: str) -> float:
 def _parse_axis(raw: Any, key: str, *, default_count: bool) -> Axis:
     raw = _table(raw, key, ("param", "values", "from", "to", "count", "step"))
     param = raw.get("param")
+    if param == "ground_plane":
+        raise PlanError(f"{key}.param: 'ground_plane' was renamed 'below_layer'")
+    if param == "over_layer":
+        raise PlanError(f"{key}.param: 'over_layer' was renamed 'above_layer'")
     if param not in PARAMS:
         raise PlanError(f"{key}.param: {param!r} is not one of {', '.join(PARAMS)}")
     has_range = "from" in raw or "to" in raw
@@ -198,8 +203,14 @@ def parse_sweep(doc: dict) -> SweepSpec:
     doc = _table(doc, "<file>", ("sweep", "provenance", "sides"))
     if "sweep" not in doc:
         raise PlanError("sweep: the file needs a [sweep] table")
-    sw = _table(doc["sweep"], "sweep",
-                ("name", "max_points", "x", "group_by", "plane", "over",
+    raw_sw = doc["sweep"]
+    if isinstance(raw_sw, dict):
+        if "plane" in raw_sw:
+            raise PlanError("sweep.plane was renamed sweep.below")
+        if "over" in raw_sw:
+            raise PlanError("sweep.over was renamed sweep.above")
+    sw = _table(raw_sw, "sweep",
+                ("name", "max_points", "x", "group_by", "below", "above",
                  "outputs", "fixed"))
     if "x" not in sw:
         raise PlanError("sweep.x: the x axis is required")
@@ -227,9 +238,9 @@ def parse_sweep(doc: dict) -> SweepSpec:
     max_points = sw.get("max_points", DEFAULT_MAX_POINTS)
     if isinstance(max_points, bool) or not isinstance(max_points, int) or max_points < 1:
         raise PlanError("sweep.max_points: must be a positive integer")
-    plane = sw.get("plane", "one_below")
-    over = sw.get("over", "top")
-    for k, v in (("plane", plane), ("over", over)):
+    below = sw.get("below", "one_below")
+    above = sw.get("above", "one_above")
+    for k, v in (("below", below), ("above", above)):
         if not isinstance(v, str):
             raise PlanError(f"sweep.{k}: must be text")
 
@@ -252,12 +263,16 @@ def parse_sweep(doc: dict) -> SweepSpec:
         raise PlanError("sweep.fixed: must be a table")
     fixed = {}
     for k, v in raw_fixed.items():
+        if k == "ground_plane":
+            raise PlanError("sweep.fixed.ground_plane was renamed sweep.fixed.below_layer")
+        if k == "over_layer":
+            raise PlanError("sweep.fixed.over_layer was renamed sweep.fixed.above_layer")
         if k not in PARAMS:
             raise PlanError(f"sweep.fixed.{k}: not one of {', '.join(PARAMS)}")
         fixed[k] = _coerce(k, v, f"sweep.fixed.{k}")
 
     prov = _parse_provenance(doc["provenance"]) if "provenance" in doc else None
-    return SweepSpec(name, max_points, x, tuple(groups), plane, over,
+    return SweepSpec(name, max_points, x, tuple(groups), below, above,
                      tuple(outs), fixed, prov,
                      sides=parse_sides_table(doc.get("sides")))
 
@@ -315,8 +330,8 @@ def dump_sweep(spec: SweepSpec) -> str:
         lines.append("]")
     else:
         lines.append("group_by = []")
-    lines += [f"plane = {_scalar(spec.plane)}",
-              f"over = {_scalar(spec.over)}",
+    lines += [f"below = {_scalar(spec.below)}",
+              f"above = {_scalar(spec.above)}",
               f"outputs = {_array(spec.outputs)}",
               "",
               "[sweep.fixed]"]

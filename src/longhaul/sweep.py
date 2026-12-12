@@ -29,7 +29,6 @@ from longhaul.model import (
     default_route,
     promote_via_cuts,
     required_via_cuts,
-    resolve_over,
     tran_bounds_ns,
     validate_route,
 )
@@ -41,14 +40,11 @@ from longhaul.techlef import LayerStack
 MAX_CURVES = 32
 MAX_TRANSITION_POINTS = 1_000_000
 
-# The rules that name a concrete layer and cannot be resolved for every layer. The
-# explicit fallback keeps the nearest valid layer; anything else is skipped.
-PLANE_FALLBACK = "nearest_below"
-OVER_FALLBACK = "nearest_above"
-PLANE_RULES = ("one_below", "fox", PLANE_FALLBACK)
-OVER_RULES = ("top", "none", "one_above", OVER_FALLBACK)
+BELOW_RULES = ("one_below", "fox")
+ABOVE_RULES = ("one_above", "none")
 
-_RANGE_PARAMS = ("width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms")
+_RANGE_PARAMS = ("width_factor", "spacing_factor", "cap_multiplier",
+                 "below_density", "above_density", "supply_pin_ohms")
 _CURVE = tuple[tuple[str, Any], ...]
 
 
@@ -71,35 +67,36 @@ class PlannedRoute:
 
 @dataclass(frozen=True)
 class LayerRules:
-    """How the ground-plane and over-layer rules resolved for one swept layer.
+    """How the below-layer and above-layer rules resolved for one swept layer.
 
-    A rule that names a concrete layer either applies or does not: `plane` and
-    `over` are None when it cannot, and `reason` says why the combination is
-    skipped. A relative rule always resolves, and the resolved value is recorded
-    here so the plan can show what the routes actually use.
+    A rule that names a concrete layer either matches the layer's adjacent
+    neighbor or does not: `below` and `above` are None when it cannot, and
+    `reason` says why the combination is skipped. A relative rule always
+    resolves cleanly across the whole stack (clamping to FOX at the bottom
+    layer and none at the top layer).
     """
 
     layer: str
-    plane_rule: str
-    plane: str | None
-    plane_reason: str | None
-    over_rule: str
-    over: str | None
-    over_reason: str | None
+    below_rule: str
+    below: str | None
+    below_reason: str | None
+    above_rule: str
+    above: str | None
+    above_reason: str | None
 
     @property
     def usable(self) -> bool:
-        return self.plane is not None and self.over is not None
+        return self.below is not None and self.above is not None
 
     @property
     def reason(self) -> str | None:
-        return self.plane_reason or self.over_reason
+        return self.below_reason or self.above_reason
 
     def text(self) -> str:
         if not self.usable:
             return f"{self.layer}: skipped: {self.reason}"
-        return (f"{self.layer}: ground plane {self.plane} ({self.plane_rule}) · "
-                f"over layer {self.over} ({self.over_rule})")
+        return (f"{self.layer}: layer below {self.below} ({self.below_rule}) · "
+                f"layer above {self.above} ({self.above_rule})")
 
 
 @dataclass(frozen=True)
@@ -191,9 +188,9 @@ def _full_list(param: str, cfg: Config, catalog: Catalog, stack: LayerStack,
         return tuple(sorted({d for v, f, d in catalog.cells}))
     if param == "layer":
         return stack.names()
-    if param == "ground_plane":
+    if param == "below_layer":
         return ("FOX", *stack.names()) if supports_planes else ("FOX",)
-    if param == "over_layer":
+    if param == "above_layer":
         return (*stack.names(), "none") if supports_planes else ("none",)
     if param == "via_cuts":
         return tuple(cfg.via_cut_choices)
@@ -312,18 +309,20 @@ def _check_route_budget(xp: str, axis: Axis, size: int, curves: int,
         "budget or sample fewer values")
 
 
-def _plane(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
-    """(ground plane, why it cannot be used) for `layer` under `rule`."""
+def _below(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
+    """(below layer, why it cannot be used) for `layer` under `rule`."""
     names = stack.names()
     i = stack.index(layer)
-    below = names[i - 1] if i > 0 else "FOX"
-    if rule in ("one_below", PLANE_FALLBACK):
-        return below, None
-    if rule == "fox":
+    adj = names[i - 1] if i > 0 else "FOX"
+    if rule == "one_below":
+        return adj, None
+    if rule in ("fox", "FOX"):
         return "FOX", None
-    if rule in names[:i]:
+    if i > 0 and rule == names[i - 1]:
         return rule, None
-    return None, f"ground_plane: {rule!r} must be FOX or a layer below {layer}"
+    if i == 0:
+        return None, f"below_layer: {rule!r} must be FOX for bottom layer {layer}"
+    return None, f"below_layer: {rule!r} must be FOX or {names[i - 1]} (the layer below {layer})"
 
 
 def _sample_indices(cfg: Config, param: str, i0: int, i1: int, *,
@@ -343,47 +342,48 @@ def _sample_indices(cfg: Config, param: str, i0: int, i1: int, *,
     return grid.spaced(i0, i1, count or DEFAULT_COUNT)
 
 
-def _over(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
-    """(over layer, why it cannot be used) for `layer` under `rule`."""
+def _above(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
+    """(above layer, why it cannot be used) for `layer` under `rule`."""
     names = stack.names()
     i = stack.index(layer)
-    if rule in ("top", OVER_FALLBACK):
-        return resolve_over(stack, layer, "top"), None
+    adj = names[i + 1] if i + 1 < len(names) else "none"
+    if rule == "one_above":
+        return adj, None
     if rule == "none":
         return "none", None
-    if rule == "one_above":
-        return (names[i + 1] if i + 1 < len(names) else "none"), None
-    if rule in names[i + 1:]:
+    if i + 1 < len(names) and rule == names[i + 1]:
         return rule, None
-    return None, f"over_layer: {rule!r} must be none or a layer above {layer}"
+    if i + 1 >= len(names):
+        return None, f"above_layer: {rule!r} must be none for top layer {layer}"
+    return None, f"above_layer: {rule!r} must be none or {names[i + 1]} (the layer above {layer})"
 
 
 def layer_rules(spec: SweepSpec, layer: str, stack: LayerStack,
                 supports_planes: bool = True) -> LayerRules:
     """How both rules resolve for one layer, whether or not they can apply."""
     if not supports_planes:
-        return LayerRules(layer, spec.plane, "FOX", None, spec.over, "none", None)
-    plane, plane_reason = _plane(spec.plane, layer, stack)
-    over, over_reason = _over(spec.over, layer, stack)
-    return LayerRules(layer, spec.plane, plane, plane_reason, spec.over, over, over_reason)
+        return LayerRules(layer, spec.below, "FOX", None, spec.above, "none", None)
+    below, below_reason = _below(spec.below, layer, stack)
+    above, above_reason = _above(spec.above, layer, stack)
+    return LayerRules(layer, spec.below, below, below_reason, spec.above, above, above_reason)
 
 
 def _check_rules(spec: SweepSpec, stack: LayerStack,
                  supports_planes: bool = True) -> None:
     names = stack.names()
-    if spec.plane not in (*PLANE_RULES, *names):
-        raise PlanError(f"sweep.plane: {spec.plane!r} is not "
-                        f"{', '.join(PLANE_RULES)} or a layer name")
-    if spec.over not in (*OVER_RULES, *names):
-        raise PlanError(f"sweep.over: {spec.over!r} is not "
-                        f"{', '.join(OVER_RULES)} or a layer name")
+    if spec.below not in (*BELOW_RULES, "FOX", *names):
+        raise PlanError(f"sweep.below: {spec.below!r} is not "
+                        f"{', '.join(BELOW_RULES)} or a layer name")
+    if spec.above not in (*ABOVE_RULES, *names):
+        raise PlanError(f"sweep.above: {spec.above!r} is not "
+                        f"{', '.join(ABOVE_RULES)} or a layer name")
     if not supports_planes:
-        if spec.plane not in ("fox", "FOX"):
-            raise PlanError("sweep.plane: the backend models no ground plane; "
-                            "use plane = \"fox\"")
-        if spec.over != "none":
-            raise PlanError("sweep.over: the backend models no over layer; "
-                            "use over = \"none\"")
+        if spec.below not in ("fox", "FOX"):
+            raise PlanError("sweep.below: the backend models no metal layer below; "
+                            "use below = \"fox\"")
+        if spec.above != "none":
+            raise PlanError("sweep.above: the backend models no metal layer above; "
+                            "use above = \"none\"")
 
 
 def fixed_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> dict:
@@ -397,18 +397,21 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                th: Thresholds, wire_rc_backend=None) -> SweepPlan:
     supports_planes = (wire_rc_backend is None
                        or wire_rc_backend.supports_over_under_planes())
+    supports_density = (wire_rc_backend is None
+                        or wire_rc_backend.supports_layer_density())
     if not supports_planes:
-        if spec.plane not in (*PLANE_RULES, "fox", "FOX"):
-            raise PlanError(f"sweep.plane: the {wire_rc_backend.name} backend models "
-                            f"no ground plane; use plane = \"fox\"")
-        if spec.over not in (*OVER_RULES, "none"):
-            raise PlanError(f"sweep.over: the {wire_rc_backend.name} backend models "
-                            f"no over layer; use over = \"none\"")
-        for key, allowed in (("ground_plane", ("FOX",)), ("over_layer", ("none",))):
+        if spec.below not in (*BELOW_RULES, "fox", "FOX"):
+            raise PlanError(f"sweep.below: the {wire_rc_backend.name} backend models "
+                            f"no metal layer below; use below = \"fox\"")
+        if spec.above not in (*ABOVE_RULES, "none"):
+            raise PlanError(f"sweep.above: the {wire_rc_backend.name} backend models "
+                            f"no metal layer above; use above = \"none\"")
+        for key, allowed in (("below_layer", ("FOX",)), ("above_layer", ("none",))):
             if key in spec.fixed and spec.fixed[key] not in allowed:
+                side = key.split("_")[0]
                 raise PlanError(f"fixed.{key}: the {wire_rc_backend.name} backend "
-                                f"models no {key.split('_')[0]} plane; use {allowed[0]}")
-        spec = replace(spec, plane="fox", over="none")
+                                f"models no metal layer {side}; use {allowed[0]}")
+        spec = replace(spec, below="fox", above="none")
     x_axis = spec.x
     xp = x_axis.param
     axes = [(a, f"sweep.group_by[{i}]") for i, a in enumerate(spec.group_by)]
@@ -419,18 +422,33 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
         seen.add(a.param)
     swept = seen
 
+    if not supports_density:
+        for p in ("below_density", "above_density"):
+            if p in swept:
+                where = "sweep.x" if xp == p else "sweep.group_by"
+                raise PlanError(
+                    f"{where}: the {wire_rc_backend.name} backend does not model "
+                    f"layer density; {p} cannot be swept")
+
     if "layer" in swept:
-        for p in ("ground_plane", "over_layer"):
+        for p in ("below_layer", "above_layer"):
             if p in swept:
                 raise PlanError(f"sweep.{'x' if xp == p else 'group_by'}: {p} cannot be "
                                 "swept together with layer; its value follows the layer "
-                                "(see sweep.plane and sweep.over)")
+                                "(see sweep.below and sweep.above)")
         _check_rules(spec, stack, supports_planes)
-        for key, rule, kinds in (("ground_plane", "sweep.plane", ", ".join(PLANE_RULES)),
-                                 ("over_layer", "sweep.over", ", ".join(OVER_RULES))):
+        for key, rule, kinds in (("below_layer", "sweep.below", ", ".join(BELOW_RULES)),
+                                 ("above_layer", "sweep.above", ", ".join(ABOVE_RULES))):
             if key in spec.fixed:
                 raise PlanError(f"fixed.{key} cannot be used while layer varies: "
                                 f"set {rule} ({kinds}) instead")
+        if "below_density" in swept and spec.below in ("fox", "FOX"):
+            raise PlanError(
+                "sweep: below_density cannot be swept when sweep.below is \"fox\" "
+                "(FOX substrate is always 100% solid)")
+        if "above_density" in swept and spec.above == "none":
+            raise PlanError(
+                "sweep: above_density cannot be swept when sweep.above is \"none\"")
 
     # Cardinalities first: a range's values are not materialized until its size
     # and every product have passed the route and plot budgets.
@@ -489,7 +507,15 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
     # Fixed inputs keep their precision. Only axes are sampled on the grid.
     fixed = fixed_defaults(cfg, catalog, stack) | spec.fixed
     if not supports_planes:
-        fixed["ground_plane"], fixed["over_layer"] = "FOX", "none"
+        fixed["below_layer"], fixed["above_layer"] = "FOX", "none"
+    if "layer" not in swept:
+        if "below_density" in swept and "below_layer" not in swept and fixed["below_layer"] == "FOX":
+            raise PlanError(
+                "sweep: below_density cannot be swept when below_layer is FOX "
+                "(FOX substrate is always 100% solid)")
+        if "above_density" in swept and "above_layer" not in swept and fixed["above_layer"] == "none":
+            raise PlanError(
+                "sweep: above_density cannot be swept when above_layer is none")
     fixed.setdefault("sigma", cfg.variation_sigma)
     for param in NUMERIC:
         if param not in swept:
@@ -559,8 +585,8 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                     skip(prefix_curve, shown_x, rule.reason)
                     continue
                 route = replace(route, **{
-                    **({} if "ground_plane" in swept else {"ground_plane": rule.plane}),
-                    **({} if "over_layer" in swept else {"over_layer": rule.over})})
+                    **({} if "below_layer" in swept else {"below_layer": rule.below}),
+                    **({} if "above_layer" in swept else {"above_layer": rule.above})})
 
             if (route.vth, route.family, route.drive) not in catalog.cells:
                 skip(prefix_curve, shown_x, "no such cell")

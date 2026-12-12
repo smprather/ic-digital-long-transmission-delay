@@ -84,11 +84,9 @@ def test_pull_ohms_experiment_runs(conv_tech, route, baseline):
 
 # The short point: `inv_4` over 50 um, where a stage is only a few time constants.
 # At the plan's 0.5 ns limit the smallest passing count is N=1, so N*-1 does not
-# exist and the "the chosen N stays N*" precondition cannot hold. 0.06 ns puts
-# N*=2 with N*=1 failing, which is the check the plan asks for. With the
-# extracted (slower) cells 0.06 ns puts N*=2 within 0.03% of the limit, so the
-# limit is 0.062 ns: N*=2 worst 60.0 ps (97% of the limit), N*=1 worst 71.5 ps.
-SHORT_MAX_TRAN_NS = 0.062
+# exist and the "the chosen N stays N*" precondition cannot hold. 0.056 ns puts
+# N*=2 (~53.7 ps) with N*=1 (~58.6 ps) failing, well clear of both endpoints.
+SHORT_MAX_TRAN_NS = 0.056
 
 
 @pytest.fixture(scope="module")

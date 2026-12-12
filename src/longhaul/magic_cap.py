@@ -28,8 +28,44 @@ _SUFFIX_TO_FF = {"f": 1.0, "a": 1e-3, "p": 1e3, "": 1e15}
 _CAP_LINE = re.compile(r"^C\d+\s+(\S+)\s+(\S+)\s+([-+0-9.eE]+)([fap]?)\s*(?:\*\*.*)?$")
 # In the cache key: a parser fix must re-extract what the old parser misread.
 # 2: "**FLOATING" capacitors are counted (version 1 read such a wire as 0 F/um).
-PARSER_VERSION = 2
+# 3: below/above metal layers use on-track orthogonal stripes with density pattern.
+PARSER_VERSION = 3
+MAX_PATTERN_PERIOD = 20
+PATTERN_REL_TOL = 0.05
 _RECORD_FIELDS = ("couple_af", "down_af", "up_af", "sub_af")
+
+
+def density_pattern(density: float, *, rel_tol: float = PATTERN_REL_TOL,
+                    max_period: int = MAX_PATTERN_PERIOD) -> tuple[int, ...]:
+    """Periodic binary on-track occupancy pattern (1=drawn, 0=skipped) for `density`.
+
+    `density` is normalized to 1.0 = every track populated at min width on track
+    pitch. Chooses the shortest period `q <= max_period` whose fraction `p / q`
+    lands within `rel_tol` (default 5% relative) of `density`, then distributes
+    the `p` populated tracks as evenly as possible across the `q` slots.
+    """
+    if not math.isfinite(density) or density <= 0.0 or density > 1.0:
+        raise ValueError(f"density must be in (0, 1], got {density!r}")
+    if density >= 1.0 - 1e-12:
+        return (1,)
+    best: tuple[float, int, int] | None = None
+    chosen: tuple[int, int] | None = None
+    for q in range(1, max_period + 1):
+        p = max(1, min(q, round(density * q)))
+        err = abs(p / q - density)
+        if err <= 1e-9:
+            chosen = (p, q)
+            break
+        if best is None or err < best[0] - 1e-12:
+            best = (err, q, p)
+    if chosen is None:
+        for q in range(1, max_period + 1):
+            p = max(1, min(q, round(density * q)))
+            if abs(p / q - density) <= rel_tol * density + 1e-12:
+                chosen = (p, q)
+                break
+    p, q = chosen if chosen is not None else (best[2], best[1])
+    return tuple(((k + 1) * p + q - 1) // q - (k * p + q - 1) // q for k in range(q))
 
 
 @dataclass(frozen=True)
@@ -40,6 +76,12 @@ class CapGeometry:
     below: str | None
     above: str | None
     variant: str
+    below_width_um: float | None = None
+    below_pitch_um: float | None = None
+    below_density: float = 1.0
+    above_width_um: float | None = None
+    above_pitch_um: float | None = None
+    above_density: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -122,8 +164,34 @@ def _read_cached(path: Path) -> CapPerUm | None:
 
 
 def _rounded(geom: CapGeometry) -> CapGeometry:
-    return CapGeometry(geom.layer, round(geom.width_um, 3), round(geom.spacing_um, 3),
-                       geom.below, geom.above, geom.variant)
+    below_w = None if geom.below is None or geom.below_width_um is None else round(geom.below_width_um, 4)
+    below_p = None if geom.below is None or geom.below_pitch_um is None else round(geom.below_pitch_um, 4)
+    below_d = 1.0 if geom.below is None else round(geom.below_density, 4)
+    above_w = None if geom.above is None or geom.above_width_um is None else round(geom.above_width_um, 4)
+    above_p = None if geom.above is None or geom.above_pitch_um is None else round(geom.above_pitch_um, 4)
+    above_d = 1.0 if geom.above is None else round(geom.above_density, 4)
+    return CapGeometry(
+        geom.layer, round(geom.width_um, 3), round(geom.spacing_um, 3),
+        geom.below, geom.above, geom.variant,
+        below_width_um=below_w, below_pitch_um=below_p, below_density=below_d,
+        above_width_um=above_w, above_pitch_um=above_p, above_density=above_d,
+    )
+
+
+def _extraction_lengths(geom: CapGeometry) -> tuple[float, float]:
+    """(L1, L2) for differential extraction, snapped to the coarser stripe period."""
+    l1 = float(LENGTHS_UM[0])
+    base_span = float(LENGTHS_UM[1] - LENGTHS_UM[0])
+    periods: list[float] = []
+    for lyr, pitch, density in ((geom.below, geom.below_pitch_um, geom.below_density),
+                                (geom.above, geom.above_pitch_um, geom.above_density)):
+        if lyr is not None and pitch is not None and pitch > 0:
+            periods.append(len(density_pattern(density)) * pitch)
+    if not periods:
+        return l1, float(LENGTHS_UM[1])
+    max_period = max(periods)
+    span = math.ceil(base_span / max_period - 1e-9) * max_period
+    return l1, round(l1 + span, 4)
 
 
 def _cache_key(geom: CapGeometry, magicrc: Path, style: str, magic_id: str) -> str:
@@ -132,7 +200,7 @@ def _cache_key(geom: CapGeometry, magicrc: Path, style: str, magic_id: str) -> s
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _script(geom: CapGeometry, length_um: int, style: str) -> str:
+def _script(geom: CapGeometry, length_um: float, style: str) -> str:
     w, s, layer = geom.width_um, geom.spacing_um, geom.layer
     lines = ["drc off", "load capt -silent"]
 
@@ -146,10 +214,40 @@ def _script(geom: CapGeometry, length_um: int, style: str) -> str:
     for name, x0, x1 in wires:
         rect(x0, 0, x1, length_um, layer)
         label(x0, 0, x1, length_um, name, layer)
-    for name, lyr in (("gp", geom.below), ("op", geom.above)):
-        if lyr is not None:
-            rect(-20 - s - w, -20, 20 + 2 * w + s, length_um + 20, lyr)
+    x0 = -20.0 - s - w
+    x1 = 20.0 + 2 * w + s
+    y_lo, y_hi = -20.0, length_um + 20.0
+    neighbors = (
+        ("gp", geom.below, geom.below_width_um, geom.below_pitch_um, geom.below_density),
+        ("op", geom.above, geom.above_width_um, geom.above_pitch_um, geom.above_density),
+    )
+    for name, lyr, track_w, track_p, density in neighbors:
+        if lyr is None:
+            continue
+        if track_w is None or track_p is None:
+            rect(x0, y_lo, x1, y_hi, lyr)
             label(-20, -20, -19, -19, name, lyr)
+            continue
+        pat = density_pattern(density)
+        q = len(pat)
+        k_start = math.floor(y_lo / track_p)
+        k_end = math.ceil(y_hi / track_p)
+        first_y0: float | None = None
+        last_y1: float | None = None
+        for k in range(k_start, k_end + 1):
+            if pat[k % q]:
+                sy0 = k * track_p
+                sy1 = sy0 + track_w
+                rect(x0, sy0, x1, sy1, lyr)
+                if first_y0 is None:
+                    first_y0 = sy0
+                last_y1 = sy1
+        if first_y0 is not None and last_y1 is not None:
+            # Tie all orthogonal stripes into one connected net via a busbar at
+            # the far edge (20 um outside the outer neighbor wire, beyond fringe).
+            spine_w = max(track_w, 1.0)
+            rect(x0, first_y0, x0 + spine_w, last_y1, lyr)
+            label(x0, first_y0, x0 + spine_w, first_y0 + track_w, name, lyr)
     lines += ["save capt", f"extract style {style}({geom.variant})", "extract all",
               "ext2spice cthresh 0", "ext2spice rthresh 0", "ext2spice", "quit -noprompt"]
     return "\n".join(lines) + "\n"
@@ -182,7 +280,7 @@ def _parse_spice(text: str) -> dict[str, float]:
     return buckets
 
 
-def _run_magic(geom: CapGeometry, length_um: int, magicrc: Path, style: str,
+def _run_magic(geom: CapGeometry, length_um: float, magicrc: Path, style: str,
                cancel: CancelToken | None = None) -> dict[str, float]:
     from longhaul.ngspice import run_tool, stderr_excerpt
 
@@ -227,10 +325,11 @@ def extract_cap_per_um(geom: CapGeometry, magicrc: Path, style: str, cache_dir: 
     if cached is not None:
         return cached
     raise_if_cancelled(cancel)
-    short = _run_magic(geom, LENGTHS_UM[0], magicrc, style, cancel)
+    l1, l2 = _extraction_lengths(geom)
+    short = _run_magic(geom, l1, magicrc, style, cancel)
     raise_if_cancelled(cancel)  # the second length is a separate Magic run
-    long = _run_magic(geom, LENGTHS_UM[1], magicrc, style, cancel)
-    span = LENGTHS_UM[1] - LENGTHS_UM[0]
+    long = _run_magic(geom, l2, magicrc, style, cancel)
+    span = l2 - l1
     # fF/um -> aF/um is a factor of 1000.
     values = {key: (long[key] - short[key]) / span * 1000.0 for key in short}
     cap = CapPerUm(couple_af=values["couple"], down_af=values["down"], up_af=values["up"],
