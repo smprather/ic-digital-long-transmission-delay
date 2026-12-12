@@ -8,6 +8,33 @@ import pytest
 # Must be set before Qt is imported.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+SYSFS_CPU = Path("/sys/devices/system/cpu")
+
+
+def physical_cores(cpus, sysfs: Path = SYSFS_CPU) -> int:
+    """The physical cores behind the logical CPUs `cpus`: SMT siblings share one
+    `thread_siblings_list`, and a CPU whose topology cannot be read counts alone."""
+    cores = set()
+    for cpu in cpus:
+        try:
+            cores.add((sysfs / f"cpu{cpu}" / "topology" / "thread_siblings_list")
+                      .read_text().strip())
+        except OSError:
+            cores.add(f"cpu{cpu}")
+    return max(1, len(cores))
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_auto_num_workers(config):
+    """`-n auto` (the default in pyproject): one worker per physical core this
+    process may run on. SMT siblings bought nothing on a 12-core, 24-thread host
+    (12 workers ran the suite as fast as 16, while 24 failed a timing test), and
+    the affinity mask keeps an LSF slot or taskset from being oversubscribed."""
+    cpus = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") \
+        else range(os.cpu_count() or 1)
+    return physical_cores(cpus)
+
+
 ROOT = Path(__file__).parents[1]
 # The tests run on the self-contained config: every PDK file it reads is
 # vendored beside it, so no installed IHP PDK is needed.

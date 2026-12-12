@@ -48,6 +48,7 @@ dev = [
     "numpy>=1.25",
     # Real-daemon LSF client tests (slow); the fake scheduler covers the rest.
     "lsf-emulator==0.2.0",
+    "pytest-xdist>=3.9.0",
 ]
 
 [build-system]
@@ -92,6 +93,9 @@ exclude = [
 [tool.pytest.ini_options]
 markers = ["slow: needs ngspice or Magic"]
 testpaths = ["tests"]
+# Parallel by default (pytest-xdist): one worker per physical core, as counted in
+# tests/conftest.py. `-n0` runs serially, e.g. with --pdb.
+addopts = "-n auto --dist worksteal"
 # tests/test_variation_lib.py imports scripts.make_variation_lib, so the repo
 # root must be importable without relying on shell PYTHONPATH.
 pythonpath = ["."]

@@ -1402,7 +1402,12 @@ identity.
 ```sh
 uv run pytest -m "not slow"   # needs no ngspice, Magic, cargo or PDK
 uv run pytest                 # adds the tests that run ngspice and Magic
+uv run pytest -n0 --pdb       # serially, to debug one failure
 ```
+
+The suite runs in parallel (pytest-xdist), one worker per physical core the
+process may use (`tests/conftest.py`); on a 12-core desktop the whole suite takes
+about half a minute.
 
 Every fixture reads the vendored demo subset under `src/longhaul/demo/`, not
 `~/pdk`, so the fast suite runs on a machine with no IHP PDK installed. Slow

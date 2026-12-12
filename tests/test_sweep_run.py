@@ -351,8 +351,9 @@ def test_farm_sweep_second_point_starts_before_the_first_finishes(pdk, tmp_path)
     thread = _run_in_thread(tech, plan, _tracking_solve(entered, exited), farm,
                             got, errors)
     assert _wait_for(lambda: len(entered) >= 2), "second point never started"
+    # A point enters the solve before it submits; under load the submit lags.
+    assert _wait_for(lambda: len(farm.submitted) >= 2), "second point never submitted"
     assert exited == [], "a point finished while every probe was gated"
-    assert len(farm.submitted) >= 2
     farm.gate.set()
     thread.join(30)
     assert not thread.is_alive() and not errors
