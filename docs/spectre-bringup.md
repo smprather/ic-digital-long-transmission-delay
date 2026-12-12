@@ -37,7 +37,7 @@ Foundry models, site wire RC and via data stay in the overlay.
 ## 1. The executable and its identity
 
 - **Check:** run `spectre -W` and `spectre -V`. Find out whether the `spectre` on the PATH is a wrapper script.
-- **Expect:** `-W` prints a stable line that changes with every release and ISR. It returns quickly and checks out no license.
+- **Expect:** `-W` prints a stable line that changes with every release and ISR. It returns quickly and checks out no license. Spectre 24.1.0.078 prints that line on stderr and nothing on stdout; `tool_version` reads stderr when stdout is empty.
 - **If not:** change `spectre_identity`.
   - If `-W` is slow or takes a license, that is acceptable, because it already runs only once per run, in `Tech.begin_run`. Say so in its docstring.
   - If the wrapper's sha256 never changes between versions, that is fine as long as the `-W` text does.

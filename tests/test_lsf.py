@@ -669,7 +669,10 @@ def test_stale_job_directories_are_removed(tmp_path):
     other.mkdir()
     os.utime(other, (past, past))
 
-    executor(tmp_path, FakeScheduler())._prepare(probe_job())
+    # The default clock is time.monotonic, seconds since boot: a submit host
+    # booted a minute ago still cleans up on its first job.
+    ex = LsfExecutor(settings(tmp_path), scheduler=FakeScheduler(), clock=lambda: 60.0)
+    ex._prepare(probe_job())
 
     assert not old.exists() and fresh.exists() and other.exists()
 

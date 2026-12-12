@@ -339,7 +339,9 @@ class LsfExecutor(ProbeExecutor):
         self._prefix = f"{_PREFIX}{self.study_id}-"
         self._slots = threading.BoundedSemaphore(settings.max_jobs)
         self._closed = False
-        self._last_cleanup = 0.0
+        # Not 0.0: time.monotonic counts from boot, so the first job must clean up
+        # even on a host booted less than CLEANUP_INTERVAL_S ago.
+        self._last_cleanup = -math.inf
 
     # A study may run several sweep points against this one executor at once;
     # the semaphore above is what keeps pending plus running jobs at max_jobs.

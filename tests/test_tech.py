@@ -426,6 +426,16 @@ def test_cancel_during_tool_identity_stops_before_magic(pdk, tmp_path, monkeypat
     quick.write_text('#!/bin/sh\necho "ngspice-9"\n')
     quick.chmod(0o755)
     assert tool_version(str(quick), "ngspice") == "ngspice-9"
+    # A successful probe that answers only on stderr (Spectre 24.1's -W) keeps its
+    # version; one that answers on both streams is read from stdout.
+    on_stderr = bin_dir / "stderr-tool"
+    on_stderr.write_text('#!/bin/sh\necho "sub-version 24.1.0.078" >&2\n')
+    on_stderr.chmod(0o755)
+    assert tool_version(str(on_stderr), "spectre", args=("-W",)) == "sub-version 24.1.0.078"
+    on_both = bin_dir / "both-tool"
+    on_both.write_text('#!/bin/sh\necho "ngspice-9"\necho "warning: no spinit" >&2\n')
+    on_both.chmod(0o755)
+    assert tool_version(str(on_both), "ngspice") == "ngspice-9"
     bad = bin_dir / "bad-ngspice"
     bad.write_text("#!/bin/sh\necho broken >&2\nexit 42\n")
     bad.chmod(0o755)

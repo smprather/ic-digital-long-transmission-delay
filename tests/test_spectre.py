@@ -74,7 +74,7 @@ def test_osdi_modules_are_refused_under_spectre(pdk):
 
 _FAKE_SPECTRE = """#!/bin/sh
 for a in "$@"; do
-  if [ "$a" = "-W" ]; then echo "sub-version 23.1.0.063.isr8 64bit (fake)"; exit 0; fi
+  if [ "$a" = "-W" ]; then echo "{banner}" {banner_to}; exit 0; fi
 done
 last=""; raw=""; prev=""
 for a in "$@"; do
@@ -89,11 +89,13 @@ exit {code}
 """
 
 
-def _fake_spectre(tmp_path, monkeypatch, psf, code=0, out_name="timeSweep.tran"):
+def _fake_spectre(tmp_path, monkeypatch, psf, code=0, out_name="timeSweep.tran",
+                  banner="sub-version 23.1.0.063.isr8 64bit (fake)", banner_to=""):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     script = bin_dir / "spectre"
-    script.write_text(_FAKE_SPECTRE.format(psf=psf, out_name=out_name, code=code))
+    script.write_text(_FAKE_SPECTRE.format(psf=psf, out_name=out_name, code=code,
+                                           banner=banner, banner_to=banner_to))
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     return script
@@ -201,6 +203,14 @@ def test_the_spectre_identity_is_its_subversion_and_hash(tmp_path, monkeypatch):
     _fake_spectre(tmp_path, monkeypatch, _ideal_psf(_PdkStub, tmp_path))
     ident = spectre_identity()
     assert ident.startswith("sub-version 23.1.0.063.isr8 64bit (fake)") and "sha256=" in ident
+
+
+def test_the_spectre_identity_takes_the_subversion_from_stderr(tmp_path, monkeypatch):
+    # Spectre 24.1.0.078: `spectre -W` exits 0, prints nothing on stdout and the
+    # banner on stderr.
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(_PdkStub, tmp_path),
+                  banner="sub-version 24.1.0.078", banner_to=">&2")
+    assert spectre_identity().startswith("sub-version 24.1.0.078 sha256=")
 
 
 @pytest.mark.parametrize("var", ["spectre_DEFAULTS", "SPECTRE_DEFAULTS"])

@@ -115,6 +115,9 @@ def tool_version(exe: str, tool: str, cancel: CancelToken | None = None,
     """`exe <args>` (a version probe), as a typed failure when the tool cannot be
     started, exits non-zero or does not answer in time.
 
+    A successful probe that prints nothing on stdout is read from stderr, where
+    Spectre 24.1 writes its `-W` line.
+
     A run token kills the identity subprocess like any other tool run, so a
     cancelled startup never leaves a version probe behind."""
     joined = " ".join(args)
@@ -129,7 +132,7 @@ def tool_version(exe: str, tool: str, cancel: CancelToken | None = None,
         raise ConfigError(f"{tool} {joined} exited with status {out.code}: "
                           f"{stderr_excerpt(out.stderr or out.stdout)}; "
                           f"check the {tool} installation on PATH")
-    return out.stdout.strip()
+    return out.stdout.strip() or out.stderr.strip()
 
 
 def run_tool(argv: Sequence[str], *, cwd: Path | None = None,

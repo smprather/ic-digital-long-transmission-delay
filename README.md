@@ -109,11 +109,11 @@ inherited `QT_QPA_PLATFORM_PLUGIN_PATH` first: it can point Qt at another
 install's plugins. `scripts/smoke_install.sh` checks both modes and asserts that
 Qt really selected `xcb` under `xvfb-run`.
 
-The checkout pins Python 3.14 in `.python-version`. To use an already-installed
-3.15, override it per command:
+The checkout pins Python 3.15 in `.python-version`. To check the 3.14 floor,
+override it per command:
 
 ```sh
-uv run --python 3.15 pytest
+uv run --python 3.14 pytest
 ```
 
 ### Install for development
