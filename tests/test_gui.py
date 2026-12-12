@@ -2214,3 +2214,38 @@ def test_plan_view_shows_a_route_error(qtbot, gui_tech):
     w.length_edit.setText("")
     w.width_slider.setValue(1.5)  # a refresh trigger with the length now invalid
     assert view.texts()[0].startswith("length_um:")
+
+
+def test_progress_reports_update_only_the_activity_line(qtbot, gui_tech):
+    from longhaul.gui.jobs import OPTIMIZE
+
+    w = window(qtbot, gui_tech, debounce_ms=5000)
+    job = w.jobs.acquire(OPTIMIZE)
+    assert job is not None
+    renders = []
+    original_render = w._render
+
+    def counting_render():
+        renders.append(1)
+        original_render()
+
+    w._render = counting_render
+    changed, progress = [], []
+    w.jobs.changed.connect(lambda: changed.append(1))
+    w.jobs.progress_changed.connect(lambda: progress.append(1))
+    assert w.jobs.report(job.id, "wave 1 · 3 candidates") is True
+    # A progress-only tick must not re-run the full Solve-tab render.
+    assert progress == [1] and changed == []
+    assert renders == []
+    assert w.activity_label.text() == "optimize running · wave 1 · 3 candidates"
+    assert w.jobs.cancel(job.id) is True
+    assert w.jobs.active.progress == "optimize cancelling…"
+    assert w.activity_text == "optimize cancelling…"
+    assert w.activity_label.text() == "optimize cancelling…"
+    assert w.cancel_button.text() == "Cancelling…"
+    assert not w.cancel_button.isEnabled()
+    # Once cancelling, further progress reports are ignored.
+    assert w.jobs.report(job.id, "wave 2 · 4 candidates") is False
+    assert w.jobs.active.progress == "optimize cancelling…"
+    w.jobs.release(job.id)
+    assert w.cancel_button.text() == "Cancel"

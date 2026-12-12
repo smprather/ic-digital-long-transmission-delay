@@ -935,3 +935,132 @@ def test_gds_extraction_needs_magic_under_a_site_backend(tmp_path, monkeypatch):
 def test_a_bad_site_backend_names_rc_backend(tmp_path, spec):
     with pytest.raises(ConfigError, match=r"rc\.backend"):
         load_tech(_site_config(tmp_path, backend=spec), cache_dir=tmp_path / "c")
+
+
+def test_concurrent_cell_netlists_build_the_same_cell_once(pdk, tmp_path, monkeypatch):
+    import shutil
+    import threading
+    import time
+
+    from longhaul import tech as tech_module
+
+    cell = pdk.catalog.get("std", "buf", 4)
+    prebuilt = tmp_path / "prebuilt"
+    prebuilt.mkdir()
+    shutil.copy2(_shipped_netlist(cell), prebuilt / f"{cell.name}.spice")
+    tech = _bare_tech(pdk, tmp_path, [prebuilt])
+    calls = []
+    lock = threading.Lock()
+
+    def fake_reduce(cfg, cache, src, cancel=None):
+        with lock:
+            calls.append(src)
+        time.sleep(0.1)  # hold the build open so the other threads pile up
+        return src
+
+    monkeypatch.setattr(tech_module, "reduced_cell_netlist", fake_reduce)
+    results, errors = [], []
+
+    def one():
+        try:
+            results.append(tech.cell_netlists([cell]))
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    threads = [threading.Thread(target=one) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert not errors and len(results) == 4
+    assert calls == [prebuilt / f"{cell.name}.spice"]
+    assert all(result == results[0] for result in results)
+
+
+def test_concurrent_cell_libraries_are_parsed_once(pdk, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from longhaul import tech as tech_module
+    from longhaul.tech import Tech
+
+    libs = (tmp_path / "a.lib", tmp_path / "b.lib")
+    cfg = replace(pdk.cfg, lpe_prebuilt_libraries=libs)
+    tech = Tech(cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules, {},
+                "ngspice-test", "magic-test", tmp_path / "cache", 1,
+                FakeWireRCBackend(), FixedTransientBackend())
+    calls = []
+    lock = threading.Lock()
+
+    def fake_read(path):
+        with lock:
+            calls.append(path)
+        time.sleep(0.05)
+        return object()
+
+    monkeypatch.setattr(tech_module, "read_library", fake_read)
+    results, errors = [], []
+
+    def one():
+        try:
+            results.append(tech._cell_libraries())
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    threads = [threading.Thread(target=one) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert not errors and len(results) == 4
+    assert calls == list(libs)
+    assert all(result is results[0] for result in results)
+
+
+def test_a_build_finishing_after_a_revision_clear_is_not_memoised(
+        pdk, tmp_path, monkeypatch):
+    import shutil
+    import threading
+
+    from longhaul import tech as tech_module
+
+    cell = pdk.catalog.get("std", "buf", 4)
+    prebuilt = tmp_path / "prebuilt"
+    prebuilt.mkdir()
+    shutil.copy2(_shipped_netlist(cell), prebuilt / f"{cell.name}.spice")
+    tech = _bare_tech(pdk, tmp_path, [prebuilt])
+    entered, release_build = threading.Event(), threading.Event()
+
+    def fake_reduce(cfg, cache, src, cancel=None):
+        entered.set()
+        release_build.wait(10)
+        return src
+
+    monkeypatch.setattr(tech_module, "reduced_cell_netlist", fake_reduce)
+    results, errors = [], []
+
+    def build():
+        try:
+            results.append(tech.cell_netlists([cell]))
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    thread = threading.Thread(target=build, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(5), "the build never started"
+        # A new logical run opens while the build is still in flight: the
+        # revision moves, and the memo is cleared under it.
+        monkeypatch.setattr(tech_module, "technology_revision", lambda _tech: "v2")
+        monkeypatch.setattr(tech_module, "_metadata",
+                            lambda cfg, workers=None: (
+                                pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules))
+        tech.begin_run()
+    finally:
+        release_build.set()
+    thread.join(10)
+    assert not errors and len(results) == 1
+    # The in-flight caller still gets its netlist, but the new revision
+    # must not serve a netlist built from the old run's inputs.
+    assert results[0] == {cell.name: prebuilt / f"{cell.name}.spice"}
+    assert cell.name not in tech._netlists

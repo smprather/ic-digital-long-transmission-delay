@@ -1005,3 +1005,116 @@ def test_scheduler_client_against_the_real_emulator(tmp_path, monkeypatch):
                            capture_output=True, timeout=10, check=False)
         except (OSError, subprocess.TimeoutExpired):
             pass
+
+
+# -- Phase 2: interruptible scheduler calls, poll wakes and prep bounds --------
+
+
+class RecordingRunner:
+    """A run_tool stand-in that records its keyword arguments."""
+
+    def __init__(self, *outputs):
+        self.outputs = list(outputs)
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((list(argv), kwargs))
+        return self.outputs.pop(0)
+
+
+def test_scheduler_forwards_cancel_to_the_runner():
+    token = CancelToken()
+    runner = RecordingRunner(
+        ToolOutput(0, "Job <123> is submitted.\n", "", 0.1),
+        ToolOutput(0, "JOBID STAT JOB_NAME\n123 RUN longhaul-x\n", "", 0.1),
+        ToolOutput(0, "123\n", "", 0.1))
+    scheduler = LsfScheduler(runner)
+    assert scheduler.submit(spec(), cancel=token) == "123"
+    assert scheduler.status("123", cancel=token) == ("running", "longhaul-x")
+    assert scheduler.find("longhaul-x", cancel=token) == "123"
+    assert [kwargs.get("cancel") for _argv, kwargs in runner.calls] == [token] * 3
+    # Without a token the runner sees exactly the old call shape.
+    runner2 = RecordingRunner(ToolOutput(0, "Job <9> is submitted.\n", "", 0.1))
+    LsfScheduler(runner2).submit(spec())
+    assert "cancel" not in runner2.calls[0][1]
+
+
+def test_scheduler_cancel_is_bounded_and_uncancellable():
+    runner = RecordingRunner(ToolOutput(0, "", "", 0.1))
+    LsfScheduler(runner).cancel("123")
+    [(argv, kwargs)] = runner.calls
+    assert argv == ["bkill", "123"]
+    assert kwargs["timeout_s"] == 15.0
+    assert "cancel" not in kwargs
+
+
+def test_executor_poll_wakes_immediately_on_cancel(tmp_path):
+    sched = FakeScheduler(["running"] * 1000)
+    token = CancelToken()
+    errors = []
+
+    def run():
+        try:
+            executor(tmp_path, sched, poll_interval_s=30.0).run_probe(
+                probe_job(), work_dir(tmp_path), cancel=token)
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while not sched.submitted and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sched.submitted
+    token.cancel()
+    thread.join(5)
+    assert not thread.is_alive(), "the poll interval did not wake on cancel"
+    assert [type(error) for error in errors] == [Cancelled]
+    assert sched.cancelled == ["100"]
+
+
+def test_prepare_aborts_before_submit_when_cancelled_during_prepare(tmp_path):
+    from dataclasses import replace
+
+    sched = FakeScheduler()
+    token = CancelToken()
+    job = probe_job()
+    original_make_deck = job.make_deck
+
+    def cancelling_make_deck(edge, tstop_s):
+        token.cancel()
+        return original_make_deck(edge, tstop_s)
+
+    job = replace(job, make_deck=cancelling_make_deck)
+    with pytest.raises(Cancelled):
+        executor(tmp_path, sched).run_probe(job, work_dir(tmp_path), cancel=token)
+    assert sched.submitted == []
+
+
+def test_prep_slot_wait_wakes_on_cancel(tmp_path, monkeypatch):
+    import longhaul.lsf as lsf_module
+
+    monkeypatch.setattr(lsf_module.os, "cpu_count", lambda: 2)
+    exec_ = executor(tmp_path, FakeScheduler())
+    token = CancelToken()
+    errors = []
+
+    def prepare():
+        try:
+            exec_._prepare(probe_job(), cancel=token)
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    assert exec_._prep_slots.acquire(timeout=1)  # the one prep slot is taken
+    thread = threading.Thread(target=prepare, daemon=True)
+    try:
+        thread.start()
+        time.sleep(0.2)
+        assert thread.is_alive()
+        token.cancel()
+        thread.join(5)
+        assert not thread.is_alive(), "the prep-slot wait did not wake on cancel"
+        assert [type(error) for error in errors] == [Cancelled]
+    finally:
+        exec_._prep_slots.release()
+        thread.join(5)

@@ -643,6 +643,7 @@ class MainWindow(QMainWindow):
         root_column.addLayout(activity)
         self.setCentralWidget(root)
         self.jobs.changed.connect(self._on_jobs_changed)
+        self.jobs.progress_changed.connect(self._on_job_progress)
 
         self._refresh_family_buttons()
         self._refresh_drives(start.drive)
@@ -1068,6 +1069,8 @@ class MainWindow(QMainWindow):
         active = self.jobs.active
         if active is None:
             return "idle"
+        if active.cancelling or active.token.cancelled:
+            return f"{active.mode} cancelling…"
         detail = f" · {active.progress}" if active.progress else ""
         return f"{active.mode} running{detail}"
 
@@ -1084,6 +1087,10 @@ class MainWindow(QMainWindow):
             self._solve_job = None
             if self._state == "running":
                 self._state = "cancelled"
+        # Immediate feedback, before the changed signal re-renders.
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setText("Cancelling…")
+        self.activity_label.setText(f"{active.mode} cancelling…")
         self.jobs.cancel(active.id)
 
     def _on_jobs_changed(self) -> None:
@@ -1106,6 +1113,17 @@ class MainWindow(QMainWindow):
             elif self.auto_update_check.isChecked():
                 self._timer.start(self._debounce_ms)
         self._render()
+
+    def _on_job_progress(self) -> None:
+        """A progress-only tick: refresh the activity line (and the Solve
+        status while a solve is the active job), never the whole render."""
+        if self._building:
+            return
+        self.activity_label.setText(self.activity_text)
+        active = self.jobs.active
+        if active is not None and active.mode == SOLVE and self._state == "running":
+            text, rich = self._status()
+            self._set_status(text, rich)
 
     def _schedule(self, *_) -> None:
         if self._building or self._closing:
@@ -1194,10 +1212,13 @@ class MainWindow(QMainWindow):
 
     def _on_progress(self, message: str) -> None:
         worker = self.sender()
+        if worker.token.cancelled:
+            return  # a cancelling solve reports nothing more
         if self.jobs.owns(worker.job.id):
             self._progress = message
+            # Emits progress_changed: the activity line and this tab's
+            # status update without a full render.
             self.jobs.report(worker.job.id, message)
-            self._render()
 
     def _on_finished(self) -> None:
         worker = self.sender()
@@ -1293,8 +1314,11 @@ class MainWindow(QMainWindow):
         self.copy_text_button.setEnabled(has_current)
         self.copy_json_button.setEnabled(has_current)
         self.activity_label.setText(self.activity_text)
+        active = self.jobs.active
+        cancelling = active is not None and (active.cancelling or active.token.cancelled)
         self.cancel_button.setVisible(self.jobs.busy)
-        self.cancel_button.setEnabled(self.jobs.busy)
+        self.cancel_button.setEnabled(self.jobs.busy and not cancelling)
+        self.cancel_button.setText("Cancelling…" if cancelling else "Cancel")
         text, rich = self._status()
         self._set_status(text, rich)
 

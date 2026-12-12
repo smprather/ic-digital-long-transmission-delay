@@ -9,7 +9,7 @@ classifiers = [
 ]
 dependencies = [
     # Unpublished; the exact commit is the pin (see vendor-style note in README).
-    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@f711ecb5a7351bc66b0dfc5c8aa7ace612df197c",
+    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@06a9b204a815b380ba2c4f09568a9212906e592a",
 ]
 
 [project.optional-dependencies]

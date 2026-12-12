@@ -400,3 +400,18 @@ def test_the_card_goes_when_the_pointer_leaves_the_only_nearby_dot(view):
     plot_hover(view, QPointF(dot.x() + 150, dot.y() + 100))
     assert view.hovered_item() is None
     assert not view.card.isVisible()
+
+
+def test_the_key_is_not_rebuilt_for_an_unchanged_signature(view):
+    view.set_scene(a_scene(best=0, front=(0, 1, 2, 3)))
+    built = list(view.key._dynamic)
+    assert built
+    # New data, same key signature: the legend widgets survive untouched.
+    view.set_scene(a_scene(xs=(10.0, 20.0, 30.0, 40.0), best=2, front=(0, 2)))
+    assert len(view.key._dynamic) == len(built)
+    assert all(new is old for new, old in zip(view.key._dynamic, built, strict=True))
+    # A different key is a different signature and rebuilds the panel.
+    view.set_scene(a_scene(colour_key=sc.CategoryKey(
+        "Layer", (("Metal1", "#111111"), ("Metal3", "#333333")))))
+    assert view.key.texts()[:3] == ["Layer", "Metal1", "Metal3"]
+    assert not any(new is old for new in view.key._dynamic for old in built)

@@ -69,8 +69,10 @@ class PreparationSlots:
     @contextmanager
     def hold(self, cancel: CancelToken | None = None) -> Iterator[None]:
         """Wait for a slot and keep it for the block. A cancelled wait raises
-        `Cancelled` without taking one."""
+        `Cancelled` without taking one, and wakes at once when it fires."""
         while not self._free.acquire(timeout=PREPARATION_POLL_S):
+            if cancel is not None:
+                cancel.wait(PREPARATION_POLL_S)
             raise_if_cancelled(cancel)
         try:
             yield
@@ -107,10 +109,24 @@ class Tech:
     def __post_init__(self) -> None:
         self.revision = technology_revision(self)
         self.preparation = PreparationSlots(self.workers)
+        # Guards for the memoised cell work below; `for_run` shares them, so
+        # copies of one technology still single-flight the same cell.
+        self._libraries_lock = threading.Lock()
+        self._netlists_lock = threading.Lock()
+        self._cell_locks_guard = threading.Lock()
+        self._cell_locks: dict[str, threading.Lock] = {}
+        self._netlists_generation = 0
 
     revision: str = field(init=False, repr=False, default="")
     # The machine's local extraction width, shared by every run of this window.
     preparation: PreparationSlots = field(init=False, repr=False)
+    _libraries_lock: threading.Lock = field(init=False, repr=False)
+    _netlists_lock: threading.Lock = field(init=False, repr=False)
+    _cell_locks_guard: threading.Lock = field(init=False, repr=False)
+    _cell_locks: dict[str, threading.Lock] = field(init=False, repr=False)
+    # Bumped whenever the memo is cleared for a new revision, so a build
+    # that started under the old revision cannot memoise into the new one.
+    _netlists_generation: int = field(init=False, repr=False)
 
     def for_run(self, cancel: CancelToken | None = None) -> "Tech":
         """Refresh a worker's technology without changing the open window's metadata."""
@@ -118,6 +134,10 @@ class Tech:
         revision._netlists.update(self._netlists)
         revision._libraries = self._libraries
         revision.preparation = self.preparation
+        revision._libraries_lock = self._libraries_lock
+        revision._netlists_lock = self._netlists_lock
+        revision._cell_locks_guard = self._cell_locks_guard
+        revision._cell_locks = self._cell_locks
         revision.begin_run(cancel)
         return revision
 
@@ -145,9 +165,13 @@ class Tech:
         raise_if_cancelled(cancel)
         revision = technology_revision(self)
         if revision != previous:
-            self._netlists.clear()
-            self._libraries = None
-            self.pvt, self.th, self.catalog, self.stack, self.rules = _metadata(self.cfg)
+            with self._netlists_lock:
+                self._netlists.clear()
+                self._netlists_generation += 1
+            with self._libraries_lock:
+                self._libraries = None
+            self.pvt, self.th, self.catalog, self.stack, self.rules = _metadata(
+                self.cfg, workers=self.workers)
             revision = technology_revision(self)
         _check_vias(self.cfg, self.pvt, self.stack, self.rules, self.wire_rc_backend)
         self.revision = revision
@@ -187,10 +211,66 @@ class Tech:
         return tuple(cells)
 
     def _cell_libraries(self) -> list[CellLibrary]:
-        """The configured multi-cell libraries, parsed once per revision."""
+        """The configured multi-cell libraries, parsed once per revision.
+
+        Concurrent first callers share one parse: the lock is held only
+        while the (unparsed) libraries are built, never across a build
+        for some other cell.
+        """
         if self._libraries is None:
-            self._libraries = [read_library(p) for p in self.cfg.lpe_prebuilt_libraries]
+            with self._libraries_lock:
+                if self._libraries is None:
+                    self._libraries = [read_library(p)
+                                       for p in self.cfg.lpe_prebuilt_libraries]
+                return self._libraries
         return self._libraries
+
+    def _cell_lock(self, name: str) -> threading.Lock:
+        """The lock that single-flights one cell's build across threads."""
+        with self._cell_locks_guard:
+            lock = self._cell_locks.get(name)
+            if lock is None:
+                lock = threading.Lock()
+                self._cell_locks[name] = lock
+            return lock
+
+    def _build_cell_netlist(self, name: str, cell: Cell,
+                            cancel: CancelToken | None = None) -> Path:
+        """Extract (or pick up) and reduce one cell's netlist. Caller holds
+        the cell's lock, so this runs once per cell however many workers
+        asked for it at the same time."""
+        raise_if_cancelled(cancel)
+        prebuilt = next((d / f"{name}.spice" for d in self.cfg.lpe_prebuilt
+                         if (d / f"{name}.spice").is_file()), None)
+        if prebuilt is not None:
+            # Vendored netlists are full-accuracy extractions; reduction
+            # (when configured) still runs, and is cached like any other.
+            return _wired_netlist(
+                reduced_cell_netlist(self.cfg, self.cache_dir, prebuilt,
+                                     cancel=cancel),
+                cell)
+        library = find_cell(self._cell_libraries(), name)
+        if library is not None:
+            view = write_view(library, name, cell.subckt_ports, self.cache_dir)
+            return _wired_netlist(
+                reduced_cell_netlist(self.cfg, self.cache_dir, view,
+                                     cancel=cancel),
+                cell)
+        if self.cfg.lpe_gds is None:
+            raise ConfigError(
+                f"{name}: no prebuilt netlist and no spice.lpe.gds to extract it")
+        if self.cfg.magicrc is None:
+            raise ConfigError(
+                "rc.magicrc is required for GDS extraction (spice.lpe.gds)")
+        generated = extract_cell_lpe(
+            name, self.cfg.lpe_gds, self.cfg.magicrc, self.cache_dir,
+            self.magic_id, cell.subckt_ports, cancel=cancel)
+        # A cancelled extraction must not start the reduction.
+        raise_if_cancelled(cancel)
+        return _wired_netlist(
+            reduced_cell_netlist(self.cfg, self.cache_dir, generated,
+                                 cancel=cancel),
+            cell)
 
     def cell_netlists(self, cells: Iterable[Cell],
                       cancel: CancelToken | None = None) -> dict[str, Path]:
@@ -199,48 +279,35 @@ class Tech:
         Lookup order per cell: the prebuilt directories, then the multi-cell
         prebuilt libraries (split into a per-cell view), then GDS extraction.
         The work is memoised per cell name, so a solve touches Magic (or the
-        library parser) once per cell.
+        library parser) once per cell. Concurrent requests for the same
+        cell share one build under that cell's lock (waking at once on
+        cancel); different cells still prepare in parallel.
         """
+        cells = list(cells)
         names = list(dict.fromkeys(cell.name for cell in cells))
         out = {}
         for name in names:
-            if name not in self._netlists:
-                cell = next(c for c in cells if c.name == name)
+            lock = self._cell_lock(name)
+            while not lock.acquire(timeout=0.05):
+                if cancel is not None:
+                    cancel.wait(0.05)
                 raise_if_cancelled(cancel)
-                prebuilt = next((d / f"{name}.spice" for d in self.cfg.lpe_prebuilt
-                                 if (d / f"{name}.spice").is_file()), None)
-                if prebuilt is not None:
-                    # Vendored netlists are full-accuracy extractions; reduction
-                    # (when configured) still runs, and is cached like any other.
-                    self._netlists[name] = _wired_netlist(
-                        reduced_cell_netlist(self.cfg, self.cache_dir, prebuilt,
-                                             cancel=cancel),
-                        cell)
-                else:
-                    library = find_cell(self._cell_libraries(), name)
-                    if library is not None:
-                        view = write_view(library, name, cell.subckt_ports, self.cache_dir)
-                        self._netlists[name] = _wired_netlist(
-                            reduced_cell_netlist(self.cfg, self.cache_dir, view,
-                                                 cancel=cancel),
-                            cell)
-                    elif self.cfg.lpe_gds is None:
-                        raise ConfigError(
-                            f"{name}: no prebuilt netlist and no spice.lpe.gds to extract it")
-                    else:
-                        if self.cfg.magicrc is None:
-                            raise ConfigError(
-                                "rc.magicrc is required for GDS extraction (spice.lpe.gds)")
-                        generated = extract_cell_lpe(
-                            name, self.cfg.lpe_gds, self.cfg.magicrc, self.cache_dir,
-                            self.magic_id, cell.subckt_ports, cancel=cancel)
-                        # A cancelled extraction must not start the reduction.
-                        raise_if_cancelled(cancel)
-                        self._netlists[name] = _wired_netlist(
-                            reduced_cell_netlist(self.cfg, self.cache_dir, generated,
-                                                 cancel=cancel),
-                            cell)
-            out[name] = self._netlists[name]
+            try:
+                built = self._netlists.get(name)
+                if built is None:
+                    with self._netlists_lock:
+                        generation = self._netlists_generation
+                    cell = next(c for c in cells if c.name == name)
+                    built = self._build_cell_netlist(name, cell, cancel)
+                    with self._netlists_lock:
+                        # A revision clear while this build ran must not be
+                        # undone by storing its (now stale) result; the
+                        # in-flight caller still receives the path.
+                        if generation == self._netlists_generation:
+                            self._netlists[name] = built
+                out[name] = built
+            finally:
+                lock.release()
         return out
 
     _netlists: dict[str, Path] = field(default_factory=dict, init=False, repr=False)
@@ -391,9 +458,11 @@ def _check_models(cfg: Config, pvt: Pvt, catalog: Catalog) -> None:
         resolve_models(cfg.models, pvt.corner, [vth])
 
 
-def _metadata(cfg: Config) -> tuple[Pvt, Thresholds, Catalog, LayerStack, MagicRules | None]:
+def _metadata(
+    cfg: Config, workers: int | None = None
+) -> tuple[Pvt, Thresholds, Catalog, LayerStack, MagicRules | None]:
     """Everything read from the config's files, checked against the config."""
-    libs, pvt, th = load_libraries(cfg)
+    libs, pvt, th = load_libraries(cfg, workers=workers)
     catalog = build_catalog(cfg, libs)
     stack = read_tech_lef(cfg.lef_files[0])
     rules = None
@@ -449,7 +518,8 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
         raise ConfigError(
             "spice.osdi must be empty under Spectre: OSDI modules load only "
             "through ngspice's pre_osdi")
-    pvt, th, catalog, stack, rules = _metadata(cfg)
+    resolved_workers = workers or os.cpu_count() or 1
+    pvt, th, catalog, stack, rules = _metadata(cfg, workers=resolved_workers)
     cache_dir = default_cache_dir() if cache_dir is None else Path(cache_dir).resolve()
     remove_stale_staging(cache_dir / "probes")
 
@@ -485,5 +555,5 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
     file_hashes = input_file_hashes(cfg)
 
     return Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,
-                cache_dir, workers or os.cpu_count() or 1,
+                cache_dir, resolved_workers,
                 wire_rc_backend, transient_backend)

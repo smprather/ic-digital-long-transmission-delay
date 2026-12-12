@@ -130,12 +130,20 @@ class ProbeLedger:
         flight.done.set()
 
     def join(self, flight: _Flight, cancel: CancelToken | None = None) -> "ProbeResult":
-        """Wait for another request's probe and take its outcome, or give up on a cancel."""
+        """Wait for another request's probe and take its outcome, or give up on a cancel.
+
+        The wait slices on the cancel token when there is one, so a cancel
+        wakes the waiter at once instead of at the next poll; completion
+        still surfaces within one slice.
+        """
         if cancel is not None and cancel.cancelled:
             raise Cancelled("cancelled")
-        while not flight.done.wait(WAIT_POLL_S):
-            if cancel is not None and cancel.cancelled:
-                raise Cancelled("cancelled")
+        while not flight.done.is_set():
+            if cancel is not None:
+                if cancel.wait(WAIT_POLL_S):
+                    raise Cancelled("cancelled")
+            else:
+                flight.done.wait(WAIT_POLL_S)
         if flight.error is not None:
             raise flight.error
         return flight.result
@@ -456,36 +464,52 @@ def _failed(edge: str, message: str, staging: Path, probes: Path,
     return SimulationFailed(f"{edge}-input deck: {message}", sorted(failed.glob("*.log")))
 
 
-def _wave_rows(path: Path) -> list[tuple[float, *tuple[str, ...]]] | None:
-    """The numeric samples of a `wrdata` file, or None when it is missing/unusable.
+def _wave_head_and_rows(
+        path: Path) -> tuple[list[str], list[tuple[float, *tuple[str, ...]]]] | None:
+    """One pass over a `wrdata` file: its header lines and its numeric samples.
 
     Each row is the time as a float followed by the remaining column texts,
-    however many waveform signals the deck wrote. `wr_vecnames` writes a
-    header line per vector, so rows whose first token is not a number are
-    skipped.
+    however many waveform signals the deck wrote. A line is a sample when
+    its first token is a number (and it has a second token); it is header
+    when it is not all-numeric, `wr_vecnames` headers included. Returns
+    None when the file is missing or unreadable.
     """
     try:
         text = path.read_text()
     except OSError:
         return None
+    head: list[str] = []
     rows: list[tuple[float, *tuple[str, ...]]] = []
     for line in text.splitlines():
+        if not line.strip():
+            continue
         parts = line.split()
         if len(parts) < 2:
+            try:
+                float(parts[0])
+            except ValueError:
+                head.append(line)
             continue
         try:
-            rows.append((float(parts[0]), *parts[1:]))
+            first = float(parts[0])
         except ValueError:
+            head.append(line)
             continue
+        rows.append((first, *parts[1:]))
+        try:
+            [float(x) for x in parts[1:]]
+        except ValueError:
+            head.append(line)
+    return head, rows
+
+
+def _wave_rows(path: Path) -> list[tuple[float, *tuple[str, ...]]] | None:
+    """The numeric samples of a `wrdata` file, or None when it is missing/unusable."""
+    parsed = _wave_head_and_rows(path)
+    if parsed is None:
+        return None
+    _head, rows = parsed
     return rows or None
-
-
-def _numeric(line: str) -> bool:
-    try:
-        [float(x) for x in line.split()]
-    except ValueError:
-        return False
-    return True
 
 
 def _decimate_waveforms(staging: Path) -> None:
@@ -497,16 +521,17 @@ def _decimate_waveforms(staging: Path) -> None:
     """
     for full in sorted(staging.glob("*_wave_full.dat")):
         edge = full.name.removesuffix("_wave_full.dat")
-        rows = _wave_rows(full)
-        if rows is None:
+        parsed = _wave_head_and_rows(full)
+        if parsed is None:
+            full.unlink(missing_ok=True)
+            continue
+        head, rows = parsed
+        if not rows:
             full.unlink(missing_ok=True)
             continue
         if len(rows) > MAX_WAVE_POINTS:
             step = (len(rows) - 1) / (MAX_WAVE_POINTS - 1)
             rows = [rows[round(i * step)] for i in range(MAX_WAVE_POINTS)]
-        # Every line that is not a sample, wr_vecnames' header included.
-        head = [line for line in full.read_text().splitlines()
-                if line.strip() and not _numeric(line)]
         body = [f"{row[0]:.6e} " + " ".join(row[1:]) for row in rows]
         (staging / f"{edge}_wave.dat").write_text("\n".join(head + body) + "\n")
         full.unlink()

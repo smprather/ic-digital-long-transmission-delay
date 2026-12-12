@@ -1975,3 +1975,223 @@ def test_a_list_knob_a_file_locked_still_starts_fully_ticked(win):
     assert not family.free()
     family.set_mode("Search")
     assert tab.problem().free["family"] == "all"
+
+
+# --- Phase 1: coalesced mailbox, adaptive pacing, immediate cancel ------------
+
+
+def _burst_window(qtbot, pdk, tmp_path, captured, started, release):
+    """A window whose search emits two rows, then blocks until released."""
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        moved = apply_knob(problem, tech.stack, base, layer="Metal3")
+        rows = [a_row(base, max_tran_ns=problem.max_tran_ns),
+                a_row(moved, delay=1.5e-9, max_tran_ns=problem.max_tran_ns)]
+        captured["row"] = rows[0]
+        _emit(rows, on_row)
+        started.set()
+        release.wait(5)
+        stopped = "cancelled" if (cancel is not None and cancel.cancelled) else "converged"
+        return OptimizeResult(rows=rows, best=rows[1], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped=stopped)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    w.optimize_tab.run_button.click()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    qtbot.waitUntil(lambda: w.optimize_tab.results.rowCount() == 2, timeout=5000)
+    return w
+
+
+def test_worker_coalesces_a_burst_of_rows_into_one_updated(qtbot, pdk, tmp_path):
+    captured, started, release = {}, threading.Event(), threading.Event()
+    w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
+    tab = w.optimize_tab
+    worker = tab.worker
+    assert worker is not None
+    emissions = []
+    worker.updated.connect(lambda: emissions.append(1))
+    burst_row = replace(captured["row"], wave=3, simulated=1)
+    for _ in range(50):
+        worker.on_row(burst_row)
+    qtbot.waitUntil(lambda: len(tab.rows) == 52, timeout=5000)
+    # One producer notification for the whole burst: the row signal no longer
+    # fires per row, and the tab drains them all in one batch.
+    assert emissions == [1]
+    assert tab._max_wave == 3
+    assert tab._simulated_total == 50
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert len(tab.rows) == 52
+
+
+def test_a_slow_refresh_backs_off_the_refresh_pacing(qtbot, pdk, tmp_path):
+    from longhaul.gui.optimize_tab import MAX_REFRESH_MS, REFRESH_MS
+
+    captured, started, release = {}, threading.Event(), threading.Event()
+    w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
+    tab = w.optimize_tab
+    worker = tab.worker
+    assert worker is not None
+    assert REFRESH_MS >= 120 and MAX_REFRESH_MS == 2000
+    tab._last_refresh_ms = 400.0  # pretend the last rebuild took 400 ms
+    worker.on_row(captured["row"])
+    qtbot.waitUntil(lambda: len(tab.rows) == 3, timeout=5000)
+    assert tab._refresh_timer.isActive()
+    assert tab._refresh_timer.interval() == min(MAX_REFRESH_MS, max(REFRESH_MS, 1600))
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+
+def test_live_refresh_does_not_resize_columns(qtbot, pdk, tmp_path, monkeypatch):
+    captured, started, release = {}, threading.Event(), threading.Event()
+    w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
+    tab = w.optimize_tab
+    worker = tab.worker
+    assert worker is not None
+    resizes = []
+    monkeypatch.setattr(type(tab.results), "resizeColumnsToContents",
+                        lambda _self: resizes.append(1))
+    worker.on_row(captured["row"])
+    qtbot.waitUntil(lambda: tab.results.rowCount() == 3, timeout=5000)
+    assert resizes == [], "a live refresh tick resized the columns"
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert resizes, "the finished run should fit the columns once"
+
+
+def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
+    captured, started, release = {}, threading.Event(), threading.Event()
+    w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
+    tab = w.optimize_tab
+    tab.cancel_button.click()
+    # Feedback is synchronous with the click, while the worker still drains.
+    assert not tab.cancel_button.isEnabled()
+    assert tab.cancel_button.text() == "Cancelling…"
+    assert tab.status_label.text().startswith("cancelling")
+    assert not tab._refresh_timer.isActive()
+    assert not w.cancel_button.isEnabled()
+    assert w.cancel_button.text() == "Cancelling…"
+    assert w.activity_text == "optimize cancelling…"
+    # Later progress from the dying worker must not overwrite any of that.
+    job_id = w.jobs.active_id
+    assert job_id is not None
+    assert w.jobs.report(job_id, "wave 9 · 99 candidates") is False
+    worker = tab.worker
+    assert worker is not None
+    worker.on_progress("wave 9")
+    qtbot.wait(100)
+    assert tab.status_label.text().startswith("cancelling")
+    assert w.activity_text == "optimize cancelling…"
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()
+    assert w.cancel_button.text() == "Cancel" and not w.cancel_button.isEnabled()
+    assert tab.status_label.text().startswith("cancelled:")
+    assert "2 candidates kept" in tab.status_label.text()
+    assert len(tab.rows) == 2 and tab.results.rowCount() == 2
+
+
+def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
+    captured, started, release = {}, threading.Event(), threading.Event()
+    w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
+    tab = w.optimize_tab
+    w.cancel_button.click()
+    # The tab owned by the cancelled job hears about it too, synchronously.
+    assert not tab.cancel_button.isEnabled()
+    assert tab.cancel_button.text() == "Cancelling…"
+    assert tab.status_label.text().startswith("cancelling")
+    assert not tab._refresh_timer.isActive()
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()
+
+
+def test_a_progress_only_tick_does_not_schedule_a_rebuild(qtbot, pdk, tmp_path):
+    captured, started, release = {}, threading.Event(), threading.Event()
+    w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
+    tab = w.optimize_tab
+    worker = tab.worker
+    assert worker is not None
+    worker.on_progress("queueing on the farm")
+    qtbot.waitUntil(
+        lambda: tab.status_label.text() == "running: queueing on the farm",
+        timeout=5000)
+    # No new rows: the label changed, but no table rebuild was scheduled.
+    assert not tab._refresh_timer.isActive()
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+
+# -- Phase 3: cell reuse and the live sorting policy ----------------------------
+
+
+def test_refilling_the_table_reuses_existing_cells(win, qtbot):
+    from longhaul.optimize import scored_view
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    before = {(r, c): tab.results.item(r, c)
+              for r in range(tab.results.rowCount())
+              for c in range(tab.results.columnCount())}
+    assert before
+    # A refill with freshly scored view objects (as every live tick makes)
+    # reuses the same cell items and points their data at the new views.
+    fresh = scored_view(tab._problem, tab.rows, tab._refs)
+    fresh_ids = {id(v) for v in fresh}
+    tab._fill_table(fresh)
+    after = {(r, c): tab.results.item(r, c)
+             for r in range(tab.results.rowCount())
+             for c in range(tab.results.columnCount())}
+    assert after.keys() == before.keys()
+    assert all(after[key] is before[key] for key in before), \
+        "a refill recreated cell items instead of reusing them"
+    assert all(id(after[(r, 0)].data(Qt.ItemDataRole.UserRole)) in fresh_ids
+               for r in range(tab.results.rowCount()))
+
+
+def test_live_sorting_stays_off_and_header_clicks_resort(qtbot, pdk, tmp_path):
+    from PyQt6.QtTest import QTest
+
+    captured, started, release = {}, threading.Event(), threading.Event()
+    w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
+    tab = w.optimize_tab
+    window = tab.window()
+    window.show()
+    qtbot.waitExposed(window)
+    # While the search runs, Qt sorting is off: rows arrive pre-sorted.
+    assert not tab.results.isSortingEnabled()
+    delay_column = _column(tab, "Base delay (ps)")
+    header = tab.results.horizontalHeader()
+
+    def click(section):
+        x = header.sectionViewportPosition(section) + header.sectionSize(section) // 2
+        y = header.viewport().height() // 2
+        QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+
+    click(delay_column)
+    assert header.sortIndicatorSection() == delay_column
+    assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(1500.0)
+    click(delay_column)
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(2000.0)
+    # A programmatic sectionClicked (no Qt toggle behind it) toggles too.
+    header.sectionClicked.emit(delay_column)
+    assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(1500.0)
+    click(delay_column)
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    # When the run finishes, Qt sorting is live again.
+    assert tab.results.isSortingEnabled()
+    assert header.sortIndicatorSection() == delay_column
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder

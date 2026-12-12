@@ -10,6 +10,7 @@ import signal
 import subprocess
 import threading
 import time
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,24 +30,58 @@ STDERR_EXCERPT_CHARS = 2000
 
 
 class CancelToken:
-    """Cancels the ngspice processes it tracks."""
+    """Cancels the ngspice processes it tracks, and wakes waiters at once.
+
+    A token registers itself weakly with its parent, so cancelling an
+    ancestor sets every live descendant's event (and, through them, their
+    own descendants') without the parent keeping children alive.
+    """
 
     def __init__(self, parent: "CancelToken | None" = None) -> None:
         self._parent = parent
         self._lock = threading.Lock()
         self._cancelled = False
+        self._event = threading.Event()
         self._procs: set[subprocess.Popen] = set()
+        self._children: weakref.WeakSet[CancelToken] = weakref.WeakSet()
+        if parent is not None:
+            with parent._lock:
+                parent._children.add(self)
+                parent_cancelled = parent._cancelled
+            if parent_cancelled or self.cancelled:
+                self._event.set()
 
     @property
     def cancelled(self) -> bool:
         return self._cancelled or (self._parent is not None and self._parent.cancelled)
 
+    def wait(self, timeout: float | None = None) -> bool:
+        """Wait until this token (or an ancestor) is cancelled.
+
+        Returns True immediately when already cancelled, and wakes at once
+        when an ancestor cancels; False when `timeout` expires first.
+        """
+        if self.cancelled:
+            return True
+        return self._event.wait(timeout) or self.cancelled
+
     def cancel(self) -> None:
         with self._lock:
             self._cancelled = True
+            self._event.set()
             procs = list(self._procs)
+            children = list(self._children)
         for proc in procs:
             _kill(proc)
+        for child in children:
+            child._parent_cancelled()
+
+    def _parent_cancelled(self) -> None:
+        with self._lock:
+            self._event.set()
+            children = list(self._children)
+        for child in children:
+            child._parent_cancelled()
 
     def track(self, proc: subprocess.Popen) -> None:
         with self._lock:
@@ -94,6 +129,33 @@ class ToolOutput:
     stdout: str
     stderr: str
     seconds: float
+
+
+def _lower_priority(proc: subprocess.Popen) -> None:
+    """Nice the child's whole process group to 10, best effort.
+
+    Called after `Popen` (never via `preexec_fn`, which is unsafe beside
+    threads): on a small VM the scheduler then preempts ngspice, spectre or
+    magic in favour of the GUI and window server instead of the other way
+    round. A process already gone, or one we may not renice, is left alone.
+    """
+    if os.name != "posix" or not hasattr(os, "setpriority"):
+        return
+    try:
+        pid = proc.pid
+    except AttributeError:
+        return
+    if not isinstance(pid, int) or pid < 0:
+        return
+    try:
+        os.setpriority(os.PRIO_PGRP, pid, 10)
+        return
+    except (OSError, OverflowError, TypeError, ValueError):
+        pass
+    try:
+        os.setpriority(os.PRIO_PROCESS, pid, 10)
+    except (OSError, OverflowError, TypeError, ValueError):
+        pass
 
 
 def _write_log(log: Path | None, stdout: str, stderr: str) -> None:
@@ -153,6 +215,7 @@ def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
                                 start_new_session=True)
     except OSError as e:
         raise ConfigError(f"cannot start {tool or argv[0]}: {e}") from None
+    _lower_priority(proc)
     if cancel is not None:
         cancel.track(proc)
     try:

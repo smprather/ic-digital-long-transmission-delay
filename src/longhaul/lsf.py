@@ -8,6 +8,7 @@ plugs in its own queue, resources and filesystem settings through
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -51,6 +52,8 @@ CLEANUP_INTERVAL_S = 3600.0
 
 # Every scheduler call is bounded: a hung bsub or bjobs must not hold a probe.
 SCHED_CALL_TIMEOUT_S = 60.0
+# Killing owned farm jobs must not wait out a full scheduler timeout.
+BKILL_TIMEOUT_S = 15.0
 
 PENDING, RUNNING, DONE, FAILED, GONE, UNKNOWN = (
     "pending", "running", "done", "failed", "gone", "unknown")
@@ -78,16 +81,34 @@ class JobSpec:
     env_names: tuple[str, ...] = ()  # forwarded names; never their values
 
 
+def _accepts_keyword(fn, keyword: str) -> bool:
+    """Whether `fn` can be called with `keyword=...` (a parameter or **kwargs).
+
+    Site schedulers and test doubles predate the cancel token: those that
+    cannot take it keep being called exactly as before.
+    """
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    named = parameters.get(keyword)
+    if named is not None and named.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD
+               for parameter in parameters.values())
+
+
 class Scheduler(Protocol):
     """What the executor needs from a batch system."""
 
-    def submit(self, spec: JobSpec) -> str: ...
+    def submit(self, spec: JobSpec, cancel: CancelToken | None = None) -> str: ...
 
-    def status(self, job_id: str) -> tuple[str, str]: ...
+    def status(self, job_id: str,
+               cancel: CancelToken | None = None) -> tuple[str, str]: ...
 
     def cancel(self, job_id: str) -> None: ...
 
-    def find(self, name: str) -> str | None: ...
+    def find(self, name: str, cancel: CancelToken | None = None) -> str | None: ...
 
 
 _SUBMITTED = re.compile(r"Job <(\d+)> is submitted")
@@ -141,11 +162,15 @@ class LsfScheduler:
     def __init__(self, runner=run_tool) -> None:
         self.runner = runner
 
-    def _call(self, argv: list[str], phase: str) -> ToolOutput:
-        return self.runner(argv, timeout_s=SCHED_CALL_TIMEOUT_S, tool="LSF", phase=phase)
+    def _call(self, argv: list[str], phase: str, cancel: CancelToken | None = None,
+              timeout_s: float = SCHED_CALL_TIMEOUT_S) -> ToolOutput:
+        kwargs = dict(timeout_s=timeout_s, tool="LSF", phase=phase)
+        if cancel is not None and _accepts_keyword(self.runner, "cancel"):
+            kwargs["cancel"] = cancel
+        return self.runner(argv, **kwargs)
 
-    def submit(self, spec: JobSpec) -> str:
-        out = self._call(submit_argv(spec), "submission")
+    def submit(self, spec: JobSpec, cancel: CancelToken | None = None) -> str:
+        out = self._call(submit_argv(spec), "submission", cancel=cancel)
         job_id = parse_submitted(out.stdout + out.stderr)
         if out.code != 0 or job_id is None:
             detail = (out.stderr or out.stdout).strip()
@@ -154,8 +179,10 @@ class LsfScheduler:
                 + (f": {detail}" if detail else f" (exit {out.code})"))
         return job_id
 
-    def status(self, job_id: str) -> tuple[str, str]:
-        out = self._call(["bjobs", "-a", "-o", "JOBID STAT JOB_NAME", job_id], "status")
+    def status(self, job_id: str,
+               cancel: CancelToken | None = None) -> tuple[str, str]:
+        out = self._call(["bjobs", "-a", "-o", "JOBID STAT JOB_NAME", job_id], "status",
+                         cancel=cancel)
         text = out.stdout + out.stderr
         if _NOT_FOUND.search(text):
             return GONE, ""
@@ -166,20 +193,22 @@ class LsfScheduler:
             return parsed
         # A scheduler without usable -o fields still answers the plain table;
         # its status word is readable even though its name column is not.
-        plain = self._call(["bjobs", "-a", job_id], "status")
+        plain = self._call(["bjobs", "-a", job_id], "status", cancel=cancel)
         parsed = parse_status(plain.stdout, job_id)
         if parsed is None:
             raise SimulationFailed(f"bjobs {job_id} gave no job line: {text.strip()}")
         return parsed
 
     def cancel(self, job_id: str) -> None:
-        out = self._call(["bkill", job_id], "cancellation")
+        # Uncancellable on purpose: owned jobs must still be killed, within
+        # a shorter bound than a hung status call may take.
+        out = self._call(["bkill", job_id], "cancellation", timeout_s=BKILL_TIMEOUT_S)
         text = out.stdout + out.stderr
         if out.code != 0 and not _NOT_FOUND.search(text):
             raise SimulationFailed(f"bkill {job_id} failed: {text.strip() or out.code}")
 
-    def find(self, name: str) -> str | None:
-        out = self._call(["bjobs", "-a", "-J", name], "lookup")
+    def find(self, name: str, cancel: CancelToken | None = None) -> str | None:
+        out = self._call(["bjobs", "-a", "-J", name], "lookup", cancel=cancel)
         text = out.stdout + out.stderr
         if _NOT_FOUND.search(text):
             return None
@@ -338,6 +367,11 @@ class LsfExecutor(ProbeExecutor):
         self.clock = clock
         self._prefix = f"{_PREFIX}{self.study_id}-"
         self._slots = threading.BoundedSemaphore(settings.max_jobs)
+        # Local preparation (deck building, staging, hashing) is CPU work on
+        # this machine: bound it to all but one core however wide the farm
+        # cap is, so a 32-job study cannot stampede a small VM's GIL.
+        self._prep_slots = threading.BoundedSemaphore(
+            max(1, (os.cpu_count() or 1) - 1))
         self._closed = False
         # Not 0.0: time.monotonic counts from boot, so the first job must clean up
         # even on a host booted less than CLEANUP_INTERVAL_S ago.
@@ -376,7 +410,7 @@ class LsfExecutor(ProbeExecutor):
              progress: Callable[[str], None] | None,
              cancel: CancelToken | None) -> ProbeOutcome:
         try:
-            directory, name, request = self._prepare(job)
+            directory, name, request = self._prepare(job, cancel)
         except OSError as error:
             raise SimulationFailed(f"cannot prepare the LSF job: {error}") from None
         try:
@@ -400,7 +434,8 @@ class LsfExecutor(ProbeExecutor):
             env_names=self.settings.env)
         timeout_s = job.timeout_s or self.settings.timeout_s
         submitted = self.clock()
-        job_id = self._submit(spec, name)
+        raise_if_cancelled(cancel)
+        job_id = self._submit(spec, name, cancel)
         self._say(progress, f"LSF job {job_id}: submitted as {name}")
         reported_name = name
         run_start = done_at = None
@@ -412,14 +447,14 @@ class LsfExecutor(ProbeExecutor):
                 self._kill_owned(job_id, name)
                 raise Cancelled("cancelled")
             try:
-                status, reported = self.scheduler.status(job_id)
+                status, reported = self._status(job_id, cancel)
             except SimulationFailed as error:
                 if self.clock() >= deadline:
                     self._kill_owned(job_id, name)
                     raise SimulationFailed(
                         f"LSF job {job_id}: status could not be read before the "
                         f"deadline: {error}") from None
-                self.sleep(self.settings.poll_interval_s)
+                self._wait_poll(cancel)
                 continue
             if reported:
                 reported_name = reported
@@ -451,7 +486,7 @@ class LsfExecutor(ProbeExecutor):
                 raise SimulationFailed(
                     f"LSF job {job_id} timed out after {timeout_s:g} s "
                     f"(queue wait included); see {directory / 'scheduler.log'}")
-            self.sleep(self.settings.poll_interval_s)
+            self._wait_poll(cancel)
 
         # A scheduler DONE is not a result: wait for the response to become
         # visible on the shared filesystem, whether the job finished or was purged.
@@ -466,7 +501,7 @@ class LsfExecutor(ProbeExecutor):
                 raise SimulationFailed(
                     f"LSF job {job_id} {how} after {self.settings.grace_s:g} s; "
                     f"see {directory / 'scheduler.log'}")
-            self.sleep(self.settings.poll_interval_s)
+            self._wait_poll(cancel)
         edges = self._validate(job, request, response_path)
         try:
             self._copy_back(directory / "result", work_dir)
@@ -485,14 +520,39 @@ class LsfExecutor(ProbeExecutor):
         shutil.rmtree(directory, ignore_errors=True)
         return ProbeOutcome(edges, farm=stats)
 
-    def _submit(self, spec: JobSpec, name: str) -> str:
+    def _wait_poll(self, cancel: CancelToken | None) -> None:
+        """Sleep one poll interval, waking at once when `cancel` fires.
+
+        Only the real clock sleeps this way: a test-injected `sleep` keeps
+        being called, so scripted tests observe the same pauses as before.
+        """
+        if cancel is not None and self.sleep is time.sleep:
+            cancel.wait(self.settings.poll_interval_s)
+        else:
+            self.sleep(self.settings.poll_interval_s)
+
+    def _status(self, job_id: str,
+                cancel: CancelToken | None = None) -> tuple[str, str]:
+        if cancel is not None and _accepts_keyword(self.scheduler.status, "cancel"):
+            return self.scheduler.status(job_id, cancel=cancel)
+        return self.scheduler.status(job_id)
+
+    def _find(self, name: str, cancel: CancelToken | None = None) -> str | None:
+        if cancel is not None and _accepts_keyword(self.scheduler.find, "cancel"):
+            return self.scheduler.find(name, cancel=cancel)
+        return self.scheduler.find(name)
+
+    def _submit(self, spec: JobSpec, name: str,
+                cancel: CancelToken | None = None) -> str:
         try:
+            if cancel is not None and _accepts_keyword(self.scheduler.submit, "cancel"):
+                return self.scheduler.submit(spec, cancel=cancel)
             return self.scheduler.submit(spec)
         except SimulationFailed:
             # bsub may have reached LSF before the call failed: adopt the job
             # instead of submitting it twice.
             try:
-                found = self.scheduler.find(name)
+                found = self._find(name, cancel)
             except SimulationFailed:
                 found = None
             if found is not None:
@@ -517,8 +577,24 @@ class LsfExecutor(ProbeExecutor):
 
     # -- the handoff ----------------------------------------------------------
 
-    def _prepare(self, job: ProbeJob) -> tuple[Path, str, dict]:
-        """Write the request, the staged inputs and the job script."""
+    def _prepare(self, job: ProbeJob,
+                 cancel: CancelToken | None = None) -> tuple[Path, str, dict]:
+        """Write the request, the staged inputs and the job script.
+
+        Runs under the bounded prep semaphore, so local CPU work stays
+        within the machine; the wait for a slot wakes at once on cancel.
+        """
+        while not self._prep_slots.acquire(timeout=0.05):
+            if cancel is not None and cancel.wait(0.05):
+                raise Cancelled("cancelled")
+            raise_if_cancelled(cancel)
+        try:
+            return self._prepare_job(job, cancel)
+        finally:
+            self._prep_slots.release()
+
+    def _prepare_job(self, job: ProbeJob,
+                     cancel: CancelToken | None = None) -> tuple[Path, str, dict]:
         now = self.clock()
         if now - self._last_cleanup > CLEANUP_INTERVAL_S:
             self._last_cleanup = now
@@ -532,8 +608,10 @@ class LsfExecutor(ProbeExecutor):
         staged: dict[Path, Path] = {}
         edges = []
         for edge in job.decks:
+            raise_if_cancelled(cancel)
             attempts, tstop = [], None
             for _ in range(job.retry_count() + 1):
+                raise_if_cancelled(cancel)
                 deck = job.make_deck(edge, tstop)
                 text = stage_inputs(deck.text, staging, staged)
                 attempts.append({

@@ -2,12 +2,15 @@
 
 import html
 import math
+import threading
+import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QMetaObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -100,7 +103,8 @@ from longhaul.optimize_spec import (
 from longhaul.sides import SideRoutes
 
 LEFT_WIDTH = 470
-REFRESH_MS = 80  # the most often a burst of waves may rebuild the table and plot
+REFRESH_MS = 120  # the baseline pace at which a burst of waves rebuilds the table and plot
+MAX_REFRESH_MS = 2000  # the slowest adaptive pace on a loaded machine
 MAX_SHOWN_CHOICES = 6  # a list knob's choice box scrolls past this many rows
 FILTERS = ("Feasible", "Failed", "All")
 RESIZE_ROWS = 200  # columns fit the widest text among this many rows, not every row
@@ -515,8 +519,17 @@ class KnobEdit(QWidget):
 
 
 class OptimizeWorker(QThread):
-    """Run `search` off the GUI thread; emit each candidate as it finishes."""
+    """Run `search` off the GUI thread, coalescing its output into a mailbox.
 
+    A fast burst (cached rows, LSF status lines) must not post one Qt event
+    per item: `on_row` buffers into a deque, `on_progress` keeps only the
+    latest string, and `updated` fires once when the mailbox goes from empty
+    to dirty. The GUI thread drains the mailbox (`drain`) in one batch.
+    The legacy `row`/`progress` signals stay defined for compatibility and
+    are no longer emitted per item.
+    """
+
+    updated = pyqtSignal()
     row = pyqtSignal(object)
     progress = pyqtSignal(str)
 
@@ -532,6 +545,52 @@ class OptimizeWorker(QThread):
         self.refs: dict[str, float] = {}
         self.result: OptimizeResult | None = None
         self.error: str | None = None
+        self._lock = threading.Lock()
+        self._mailbox: deque = deque()
+        self._latest_progress: str | None = None
+        self._dirty = False  # an `updated` emission is pending its drain
+
+    def on_row(self, row: CandidateRow) -> None:
+        """Buffer one finished candidate; wake the GUI only when going dirty."""
+        with self._lock:
+            self._mailbox.append(row)
+            notify = not self._dirty
+            self._dirty = True
+        if notify:
+            self._notify_updated()
+
+    def on_progress(self, message: str) -> None:
+        """Keep only the latest progress string; wake the GUI when going dirty."""
+        with self._lock:
+            self._latest_progress = message
+            notify = not self._dirty
+            self._dirty = True
+        if notify:
+            self._notify_updated()
+
+    def _notify_updated(self) -> None:
+        # Queued, so the burst that follows this first item cannot deliver
+        # (and drain) mid-burst however the producer was called: only here,
+        # on the GUI thread, does `updated` fire and the dirty flag clear.
+        QMetaObject.invokeMethod(self, "_emit_updated", Qt.ConnectionType.QueuedConnection)
+
+    @pyqtSlot()
+    def _emit_updated(self) -> None:
+        self.updated.emit()
+
+    def drain(self) -> tuple[list, str | None]:
+        """Take every buffered row and the latest progress, clearing the mailbox."""
+        with self._lock:
+            rows = list(self._mailbox)
+            self._mailbox.clear()
+            progress = self._latest_progress
+            self._latest_progress = None
+            self._dirty = False
+        return rows, progress
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return bool(self._mailbox) or self._latest_progress is not None
 
     def run(self) -> None:
         try:
@@ -542,7 +601,7 @@ class OptimizeWorker(QThread):
                 extra = {"sigma": self.sigma} if self.sigma is not None else {}
                 self.result = self.search_fn(
                     schedule, self.problem, cancel=self.token,
-                    on_row=self.row.emit, progress=self.progress.emit, refs=self.refs,
+                    on_row=self.on_row, progress=self.on_progress, refs=self.refs,
                     **extra)
         except Cancelled:
             self.token.cancel()
@@ -564,6 +623,12 @@ class OptimizeTab(QWidget):
         self._points: list[ScoredCandidate] = []  # what the scatter draws, in its order
         self._worker: OptimizeWorker | None = None
         self._refs: dict[str, float] = {}
+        # Running counters, maintained in O(1) per drained row so a status
+        # tick never rescans every row seen so far.
+        self._max_wave = 0
+        self._simulated_total = 0
+        self._last_refresh_ms = 0.0  # wall time of the last table+plot rebuild
+        self._columns_fitted = False  # live ticks skip the costly column fit
         # The typed problem a file supplied: its seed cap and provenance have no
         # editor, and its geometry is the source of truth for the fixed fields.
         self._study: Problem | None = None
@@ -576,6 +641,9 @@ class OptimizeTab(QWidget):
         self._user_sorted = False
         self._sort_section = 0
         self._sort_order = Qt.SortOrder.AscendingOrder
+        # Set by _on_sort_indicator when the header itself toggles for a
+        # click, so _on_section_clicked does not toggle a second time.
+        self._sort_from_header = False
 
         # -- objective -------------------------------------------------------------
         self.weight_delay = self._entry(1.0)
@@ -781,7 +849,8 @@ class OptimizeTab(QWidget):
         self.run_label.setWordWrap(True)
         self.filter_combo = QComboBox()
         self.filter_combo.addItems(FILTERS)
-        self.filter_combo.currentTextChanged.connect(self._refresh)
+        self.filter_combo.currentTextChanged.connect(
+            lambda _text: self._refresh(resize_columns=True))
         self.x_combo = QComboBox()
         self.y_combo = QComboBox()
         self.color_combo = QComboBox()
@@ -803,8 +872,14 @@ class OptimizeTab(QWidget):
         self.results.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Interactive)
         self.results.horizontalHeader().setResizeContentsPrecision(RESIZE_ROWS)
+        self.results.horizontalHeader().setSortIndicatorShown(True)
         self.results.horizontalHeader().sortIndicatorChanged.connect(
             self._on_sort_indicator)
+        self.results.horizontalHeader().sectionClicked.connect(
+            self._on_section_clicked)
+        # Built once, shared by every bold (pareto) cell of every fill.
+        self._bold_font = QFont()
+        self._bold_font.setBold(True)
         self.results.cellDoubleClicked.connect(self._apply_row)
         self.results.itemSelectionChanged.connect(self._on_selection_changed)
         self.results.currentItemChanged.connect(self._on_selection_changed)
@@ -855,6 +930,7 @@ class OptimizeTab(QWidget):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(REFRESH_MS)
         self._refresh_timer.timeout.connect(self._refresh)
+        self.main.jobs.changed.connect(self._on_jobs_changed)
         self._sync_plot_choices()
         self._refresh()
 
@@ -891,6 +967,33 @@ class OptimizeTab(QWidget):
         self._user_sorted = True
         self._sort_section = section
         self._sort_order = order
+        self._sort_from_header = True
+
+    def _on_section_clicked(self, section: int) -> None:
+        """A header click while Qt sorting is off (a run is live).
+
+        A real click toggles the indicator in QHeaderView first (recorded
+        by `_on_sort_indicator`, flagged there): trust that order and just
+        refill pre-sorted. A click with no header toggle behind it
+        toggles here. While cancelling, the choice is only recorded; the
+        finish fill applies it without a rebuild now.
+        """
+        if self._filling or self.results.isSortingEnabled():
+            return
+        if self._sort_from_header:
+            self._sort_from_header = False
+        elif self._user_sorted and section == self._sort_section:
+            self._sort_order = (Qt.SortOrder.DescendingOrder
+                                if self._sort_order == Qt.SortOrder.AscendingOrder
+                                else Qt.SortOrder.AscendingOrder)
+        else:
+            self._user_sorted = True
+            self._sort_section = section
+            self._sort_order = Qt.SortOrder.AscendingOrder
+        worker = self._worker
+        if worker is not None and worker.token.cancelled:
+            return
+        self._refresh()
 
     def _route(self) -> RouteInputs:
         try:
@@ -1176,9 +1279,14 @@ class OptimizeTab(QWidget):
         self.views = []
         self.result = None
         self._refs = {}
+        self._max_wave = 0
+        self._simulated_total = 0
+        self._last_refresh_ms = 0.0
+        self._columns_fitted = False
         self._problem = problem
         self._sync_plot_choices()
         self._user_sorted = False
+        self._sort_from_header = False
         self._fill_table([])
         self._draw([])
         self.plot.fit()  # a new run starts fitted: an old zoom belongs to the old data
@@ -1189,11 +1297,11 @@ class OptimizeTab(QWidget):
         worker = OptimizeWorker(self.search_fn, self.tech, problem, job,
                                 sigma=self.sigma_override())
         job.worker = worker
-        worker.row.connect(self._on_row)
-        worker.progress.connect(self._on_progress)
+        worker.updated.connect(self._on_updated)
         worker.finished.connect(self._on_finished)
         self._worker = worker
         self.run_button.setEnabled(False)
+        self.cancel_button.setText("Cancel")
         self.cancel_button.setEnabled(True)
         self.status_label.setText("running: wave 0")
         worker.start()
@@ -1202,33 +1310,88 @@ class OptimizeTab(QWidget):
         worker = self._worker
         if worker is not None and self.main.jobs.owns(worker.job.id):
             self.main.cancel_active_job()
+            self._show_cancelling()
 
-    def _on_row(self, row: CandidateRow) -> None:
+    def _show_cancelling(self) -> None:
+        """Immediate feedback while the worker drains: stop spending the main
+        thread on intermediate redraws, and let no later "running" tick
+        overwrite the cancelling state."""
+        self._refresh_timer.stop()
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setText("Cancelling…")
+        self.status_label.setText(
+            f"cancelling: {len(self.rows)} candidates so far")
+
+    def _on_jobs_changed(self) -> None:
+        # Cancelling from the window's own button (or the coordinator)
+        # reaches this tab through the same signal as the tab's button.
+        worker = self._worker
+        if worker is not None and worker.token.cancelled:
+            self._show_cancelling()
+
+    def _next_refresh_delay(self) -> int:
+        """Adaptive pace: a rebuild that took T ms earns 4T ms of calm after it,
+        so the main thread keeps most of its time for mouse input."""
+        return min(MAX_REFRESH_MS, max(REFRESH_MS, int(self._last_refresh_ms * 4)))
+
+    def _on_updated(self) -> None:
         worker = self.sender()
         if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
-            return  # a late row from a finished run
-        self.rows.append(row)
-        self._refs = self._worker.refs if self._worker is not None else {}
-        # A burst of completed candidates rebuilds the table and plot once per
-        # interval, not once per row; the finish flushes the last one.
-        if not self._refresh_timer.isActive():
-            self._refresh_timer.start()
-        self._update_running_status()
+            return  # a late wake from a finished run
+        self.drain()
+
+    def drain(self, worker: OptimizeWorker | None = None, *, arm: bool = True) -> list:
+        """Empty the worker mailbox on the GUI thread, in one batch.
+
+        Appends rows, maintains the O(1) counters and refreshes the running
+        status once per batch. While cancelling, rows are kept silently:
+        no status update and no timer, so the finish flush draws them once.
+        """
+        worker = self._worker if worker is None else worker
+        if worker is None:
+            return []
+        new_rows, progress = worker.drain()
+        if new_rows:
+            self.rows.extend(new_rows)
+            for row in new_rows:
+                if row.wave > self._max_wave:
+                    self._max_wave = row.wave
+                self._simulated_total += row.simulated
+            self._refs = worker.refs
+        if worker.token.cancelled:
+            return new_rows
+        if new_rows:
+            self._update_running_status()
+        elif progress is not None:
+            self.status_label.setText(f"running: {progress}")
+        if arm and new_rows and not self._refresh_timer.isActive():
+            # A burst rebuilds the table and plot once per paced interval,
+            # not once per row; the finish flushes the last one.
+            self._refresh_timer.start(self._next_refresh_delay())
+        return new_rows
+
+    # Kept for callers that drove the tab row-by-row: they now feed the
+    # worker mailbox exactly as `search` itself does.
+    def _on_row(self, row: CandidateRow) -> None:
+        worker = self._worker
+        if worker is not None and self.main.jobs.owns(worker.job.id):
+            worker.on_row(row)
+            self.drain()
 
     def _on_progress(self, message: str) -> None:
-        worker = self.sender()
-        if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
-            return
-        self.status_label.setText(f"running: {message}")
+        worker = self._worker
+        if worker is not None and self.main.jobs.owns(worker.job.id):
+            worker.on_progress(message)
+            self.drain()
 
     def _update_running_status(self) -> None:
-        wave = max((r.wave for r in self.rows), default=0)
         self.status_label.setText(
-            f"running: wave {wave} · {len(self.rows)} candidates · "
-            f"{sum(r.simulated for r in self.rows)} new probes")
+            f"running: wave {self._max_wave} · {len(self.rows)} candidates · "
+            f"{self._simulated_total} new probes")
         if self._worker is not None:
             self.main.jobs.report(
-                self._worker.job.id, f"wave {wave} · {len(self.rows)} candidates")
+                self._worker.job.id,
+                f"wave {self._max_wave} · {len(self.rows)} candidates")
 
     def _on_finished(self) -> None:
         worker = self.sender()
@@ -1236,6 +1399,9 @@ class OptimizeTab(QWidget):
             return  # a late finish from a run this tab has already left behind
         self._refresh_timer.stop()
         worker.wait()
+        # Flush anything still buffered: the last coalesced `updated` may
+        # not have been delivered yet, and its rows are kept either way.
+        self.drain(worker, arm=False)
         self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
         self._worker = None
         if worker.error is not None:
@@ -1257,6 +1423,7 @@ class OptimizeTab(QWidget):
                 self._refresh()
                 self._show_summary()
         self.run_button.setEnabled(True)
+        self.cancel_button.setText("Cancel")
         self.cancel_button.setEnabled(False)
 
     def _show_summary(self) -> None:
@@ -1297,14 +1464,31 @@ class OptimizeTab(QWidget):
 
     # -- the table and the plot ----------------------------------------------------
 
-    def _refresh(self) -> None:
+    def _refresh(self, *_args, resize_columns: bool = False) -> None:
         """One scored view per displayed update: the table and the scatter both read
-        it, so they cannot disagree about a candidate."""
+        it, so they cannot disagree about a candidate.
+
+        The rebuild is timed so the next wake can back off adaptively: if
+        rows arrived while this one ran, the timer re-arms at a pace that
+        leaves the main thread mostly free for mouse input.
+        """
+        started = time.monotonic()
+        self.drain(arm=False)
         self.views = (scored_view(self._problem, self.rows, self._refs)
                       if self._problem is not None else [])
-        self._fill_table(self.views)
+        # The plain call keeps one-argument fill replacements (test spies)
+        # working; only an explicit resize request passes the keyword.
+        if resize_columns:
+            self._fill_table(self.views, resize_columns=True)
+        else:
+            self._fill_table(self.views)
         self._draw(self.views)
         self._update_selection_mark()
+        self._last_refresh_ms = (time.monotonic() - started) * 1000.0
+        worker = self._worker
+        if worker is not None and not worker.token.cancelled \
+                and worker.has_pending() and not self._refresh_timer.isActive():
+            self._refresh_timer.start(self._next_refresh_delay())
 
     def _filtered(self, views: list[ScoredCandidate]) -> list[ScoredCandidate]:
         mode = self.filter_combo.currentText()
@@ -1314,7 +1498,8 @@ class OptimizeTab(QWidget):
             return [v for v in views if v.feasible]
         return [v for v in views if not v.transition_met]
 
-    def _fill_table(self, views: list[ScoredCandidate]) -> None:
+    def _fill_table(self, views: list[ScoredCandidate], *,
+                    resize_columns: bool = False) -> None:
         shown = self._filtered(views)
         specs = _column_specs(self._problem)
         selected = self.selected_candidate()
@@ -1326,50 +1511,105 @@ class OptimizeTab(QWidget):
         ranked = sorted((v for v in views if v.eligible and v.score is not None),
                         key=lambda v: (v.score, v.identity.key()))
         ranks = {id(v): rank for rank, v in enumerate(ranked, start=1)}
+        if self._user_sorted and 0 <= self._sort_section < len(headers):
+            section, order = self._sort_section, self._sort_order
+        else:
+            weights = self._problem.weights if self._problem is not None else {"delay": 1.0}
+            active = {metric for metric, weight in weights.items() if weight > 0}
+            section = headers.index(
+                "Late variation delay (ps)" if active == {"delay"} else "Objective")
+            order = Qt.SortOrder.AscendingOrder
+
+        def sort_key(view: ScoredCandidate):
+            # Mirrors _ResultItem ordering: a missing value sorts after
+            # every real one, and a text-only column compares by text.
+            if section == 0:
+                value = ranks.get(id(view))
+                text = "" if value is None else str(value)
+            else:
+                column = specs[section - 1]
+                value = column.sort(view) if column.sort else None
+                text = column.text(view)
+            # Text breaks ties only where there is no value to compare;
+            # equal values keep stable order, as _ResultItem.__lt__ does.
+            return (value is None, value if value is not None else 0,
+                    text if value is None else "")
+
+        # Rows are populated in indicator order, so Qt never has to sort
+        # a freshly filled table (least of all on every live tick).
+        shown = sorted(shown, key=sort_key,
+                       reverse=(order == Qt.SortOrder.DescendingOrder))
+        flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         self._filling = True
         self.results.setUpdatesEnabled(False)
         try:
             self.results.setSortingEnabled(False)
-            if [self.results.horizontalHeaderItem(c).text()
-                    for c in range(self.results.columnCount())] != headers:
+            columns_changed = [self.results.horizontalHeaderItem(c).text()
+                               for c in range(self.results.columnCount())] != headers
+            if columns_changed:
+                self._columns_fitted = False
                 self.results.setColumnCount(len(headers))
                 self.results.setHorizontalHeaderLabels(headers)
             self.results.setRowCount(len(shown))
-            bold = QFont()
-            bold.setBold(True)
+
+            def place(r: int, c: int, text: str, sort_value, reason: str,
+                      pareto: bool, view: ScoredCandidate) -> None:
+                # Reuse the cell already at (r, c): only newly added rows
+                # (or a changed column layout) allocate an item and call
+                # setItem; reused items take only what actually changed.
+                # Every cell still remembers its candidate, so sorting
+                # cannot pair a row with another design when Apply reads it.
+                item = None if columns_changed else self.results.item(r, c)
+                if item is None or not isinstance(item, _ResultItem):
+                    item = _ResultItem(text, sort_value)
+                    item.setFlags(flags)
+                    item.setToolTip(reason)
+                    if pareto:
+                        item.setFont(self._bold_font)
+                    item.setData(Qt.ItemDataRole.UserRole, view)
+                    self.results.setItem(r, c, item)
+                    return
+                if item.text() != text:
+                    item.setText(text)
+                if item._sort_value != sort_value:
+                    item._sort_value = sort_value
+                if item.toolTip() != reason:
+                    item.setToolTip(reason)
+                if item.font().bold() != pareto:
+                    # Bold is the shared prebuilt font; non-bold returns to
+                    # a fresh default font (built only on this transition).
+                    item.setFont(self._bold_font if pareto else QFont())
+                if item.data(Qt.ItemDataRole.UserRole) is not view:
+                    item.setData(Qt.ItemDataRole.UserRole, view)
+
             for r, view in enumerate(shown):
                 reason = "" if view.feasible else (
                     "; ".join(view.rejections) or view.reason or view.status)
                 rank = ranks.get(id(view))
-                rank_item = _ResultItem("" if rank is None else str(rank), rank)
-                rank_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                rank_item.setToolTip(reason)
-                if view.pareto:
-                    rank_item.setFont(bold)
-                rank_item.setData(Qt.ItemDataRole.UserRole, view)
-                self.results.setItem(r, 0, rank_item)
+                place(r, 0, "" if rank is None else str(rank), rank,
+                      reason, view.pareto, view)
                 for c, column in enumerate(specs, start=1):
-                    item = _ResultItem(column.text(view),
-                                       column.sort(view) if column.sort else None)
-                    item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-                    item.setToolTip(reason)
-                    if view.pareto:
-                        item.setFont(bold)
-                    # Every cell remembers its candidate, so sorting cannot pair a
-                    # row with another candidate's design when Apply reads it.
-                    item.setData(Qt.ItemDataRole.UserRole, view)
-                    self.results.setItem(r, c, item)
-            if self._user_sorted and 0 <= self._sort_section < len(headers):
-                section, order = self._sort_section, self._sort_order
-            else:
-                weights = self._problem.weights if self._problem is not None else {"delay": 1.0}
-                active = {metric for metric, weight in weights.items() if weight > 0}
-                section = headers.index(
-                    "Late variation delay (ps)" if active == {"delay"} else "Objective")
-                order = Qt.SortOrder.AscendingOrder
-            self.results.horizontalHeader().setSortIndicator(section, order)
-            self.results.setSortingEnabled(True)
-            self.results.resizeColumnsToContents()
+                    place(r, c, column.text(view),
+                          column.sort(view) if column.sort else None,
+                          reason, view.pareto, view)
+            header = self.results.horizontalHeader()
+            header.setSortIndicatorShown(True)
+            header.setSortIndicator(section, order)
+            if self._worker is None:
+                # The run is over (or never started): Qt sorting takes over
+                # from the pre-sorted rows. While live it stays off, so a
+                # tick never pays a redundant Qt sort on top of ours.
+                self.results.setSortingEnabled(True)
+            self._sort_from_header = False
+            # Fitting columns re-measures text: pay it when the columns
+            # change, on the first non-empty populate, when the user asks
+            # (a filter change), and when the run is over -- never on every
+            # live tick while a search is still running.
+            if resize_columns or columns_changed or self._worker is None \
+                    or (shown and not self._columns_fitted):
+                self.results.resizeColumnsToContents()
+                if shown:
+                    self._columns_fitted = True
         finally:
             self.results.setUpdatesEnabled(True)
             self._filling = False

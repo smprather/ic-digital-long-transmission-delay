@@ -413,6 +413,7 @@ class _KeyPanel(QScrollArea):
         self.help.setStyleSheet(f"color: {PLOT_STYLE.muted}; font-size: 8pt;")
         self._texts: list[str] = []
         self._dynamic: list[QWidget] = []
+        self._signature: tuple | None = None  # what the shown key displays
         self._layout.addStretch(1)
         self._layout.addWidget(self.fit_button)
         self._layout.addWidget(self.help)
@@ -422,6 +423,14 @@ class _KeyPanel(QScrollArea):
         return list(self._texts)
 
     def show_scene(self, scene: Scene) -> None:
+        # A live refresh arrives many times with the same key: only the
+        # keys, the marks' presence and the hidden count decide what is
+        # drawn, so an unchanged signature keeps the existing widgets.
+        signature = (scene.colour_key, scene.size_key, bool(scene.items),
+                     scene.best is not None, bool(scene.front), scene.hidden)
+        if signature == self._signature:
+            return
+        self._signature = signature
         for widget in self._dynamic:
             # Hide and detach now: deleteLater alone leaves the old key painted
             # under the new one until the event loop gets round to it.

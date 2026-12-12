@@ -397,7 +397,7 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.10" },
     { name = "numpy", marker = "extra == 'all'", specifier = ">=1.25" },
     { name = "numpy", marker = "extra == 'gui'", specifier = ">=1.25" },
-    { name = "open-eda-file-tools", git = "https://github.com/smprather/open-eda-file-tools?rev=f711ecb5a7351bc66b0dfc5c8aa7ace612df197c" },
+    { name = "open-eda-file-tools", git = "https://github.com/smprather/open-eda-file-tools?rev=06a9b204a815b380ba2c4f09568a9212906e592a" },
     { name = "plotly", marker = "extra == 'all'", specifier = ">=7.2.0" },
     { name = "plotly", marker = "extra == 'plots'", specifier = ">=7.2.0" },
     { name = "pyqt6", marker = "extra == 'all'", specifier = ">=6.9,<6.10" },
@@ -560,7 +560,7 @@ wheels = [
 [[package]]
 name = "open-eda-file-tools"
 version = "2026.11.20"
-source = { git = "https://github.com/smprather/open-eda-file-tools?rev=f711ecb5a7351bc66b0dfc5c8aa7ace612df197c#f711ecb5a7351bc66b0dfc5c8aa7ace612df197c" }
+source = { git = "https://github.com/smprather/open-eda-file-tools?rev=06a9b204a815b380ba2c4f09568a9212906e592a#06a9b204a815b380ba2c4f09568a9212906e592a" }
 dependencies = [
     { name = "click" },
     { name = "fastapi" },

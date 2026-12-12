@@ -1,6 +1,8 @@
 """Find and load Liberty sources; check PVT and threshold agreement."""
 
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -135,17 +137,33 @@ def _pvt(cfg: Config, path: Path, doc) -> Pvt:
     return Pvt(cfg.corner_names[corner], voltage, temperature)
 
 
-def load_libraries(cfg: Config) -> tuple[list[LoadedLibrary], Pvt, Thresholds]:
+def _parse_files(
+    paths: list[Path], workers: int | None
+) -> list[liberty_tools.LibertyDocument]:
+    # liberty_tools.parse_file releases the GIL and shares a bounded native
+    # thread pool across concurrent calls, so a thread pool overlaps file I/O,
+    # decompression, and header scans across multiple libraries without
+    # oversubscribing cores.
+    limit = min(len(paths), max(1, workers) if workers else (os.cpu_count() or 1))
+    if limit <= 1:
+        return [liberty_tools.parse_file(path) for path in paths]
+    with ThreadPoolExecutor(max_workers=limit) as pool:
+        return list(pool.map(liberty_tools.parse_file, paths))
+
+
+def load_libraries(
+    cfg: Config, workers: int | None = None
+) -> tuple[list[LoadedLibrary], Pvt, Thresholds]:
     found = find_libraries(cfg)
     if not found:
         raise ConfigError(
             "no Liberty file matches liberty.sources under "
             + ", ".join(str(p) for p in cfg.liberty_search_paths))
+    docs = _parse_files([path for path, _ in found], workers)
     libs: list[LoadedLibrary] = []
     pvts: list[Pvt] = []
     ths: list[Thresholds] = []
-    for path, vth in found:
-        doc = liberty_tools.parse_file(path)
+    for (path, vth), doc in zip(found, docs):
         libs.append(LoadedLibrary(path, vth, doc))
         pvts.append(_pvt(cfg, path, doc))
         ths.append(_thresholds(path, doc))

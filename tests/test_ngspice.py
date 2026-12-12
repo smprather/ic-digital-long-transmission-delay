@@ -364,3 +364,93 @@ def test_retry_with_real_ngspice_and_tiny_first_tstop(pdk, tmp_path):
     assert deck.tstop_s > 0.3e-9
     assert set(out.values) == {"delay", "tr_1", "d_1", "t_settle", "i_init", "q_route"}
     assert all(math.isfinite(v) and v > 0 for v in out.values.values())
+
+
+# -- Phase 2: interruptible tokens and child priority ---------------------------
+
+
+def test_cancel_token_wait_times_out_when_not_cancelled():
+    token = CancelToken()
+    started = time.monotonic()
+    assert token.wait(timeout=0.05) is False
+    assert time.monotonic() - started >= 0.04
+    assert token.wait(timeout=0) is False
+
+
+def test_cancel_token_wait_wakes_on_direct_cancel():
+    import threading
+
+    token = CancelToken()
+    threading.Timer(0.05, token.cancel).start()
+    started = time.monotonic()
+    assert token.wait(timeout=5) is True
+    assert time.monotonic() - started < 2
+    assert token.wait(timeout=0) is True
+
+
+def test_cancel_token_wait_wakes_on_parent_cancel():
+    import threading
+
+    parent = CancelToken()
+    child = CancelToken(parent)
+    grandchild = CancelToken(child)
+    threading.Timer(0.05, parent.cancel).start()
+    assert child.wait(timeout=5) is True
+    assert grandchild.wait(timeout=5) is True
+    assert child.cancelled and grandchild.cancelled
+
+
+def test_cancel_token_wait_sees_a_parent_cancelled_before_it_existed():
+    parent = CancelToken()
+    parent.cancel()
+    child = CancelToken(parent)
+    assert child.wait(timeout=5) is True
+
+
+def test_run_tool_lowers_child_priority_and_tolerates_failures(monkeypatch):
+    from longhaul.ngspice import run_tool
+
+    class FakeProc:
+        pid = 424242
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ("out\n", "")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: FakeProc())
+    calls = []
+    monkeypatch.setattr(ngspice.os, "setpriority",
+                        lambda which, pid, prio: calls.append((which, pid, prio)))
+    out = run_tool(["tool"], timeout_s=5)
+    assert out.stdout == "out\n"
+    assert calls == [(os.PRIO_PGRP, 424242, 10)]
+
+    calls.clear()
+
+    def denying(which, pid, prio):
+        calls.append((which, pid, prio))
+        raise PermissionError("not permitted")
+
+    monkeypatch.setattr(ngspice.os, "setpriority", denying)
+    out = run_tool(["tool"], timeout_s=5)
+    assert out.stdout == "out\n"
+    assert calls == [(os.PRIO_PGRP, 424242, 10), (os.PRIO_PROCESS, 424242, 10)]
+
+
+def test_run_tool_tolerates_a_proc_without_a_usable_pid(monkeypatch):
+    from longhaul.ngspice import run_tool
+
+    class PidlessProc:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ("out\n", "")
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: PidlessProc())
+    assert run_tool(["tool"], timeout_s=5).stdout == "out\n"
+
+    class HugePidProc(PidlessProc):
+        pid = 2**70
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: HugePidProc())
+    assert run_tool(["tool"], timeout_s=5).stdout == "out\n"

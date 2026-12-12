@@ -1,3 +1,5 @@
+import threading
+
 import liberty_tools
 import pytest
 from conftest import CONFIG
@@ -109,3 +111,88 @@ def test_library_units_missing_or_unknown_cap_unit(tmp_path, unit):
     path = write_synthetic_lib(tmp_path, "a_slow_1p08V_125C", capacitive_load_unit=unit)
     with pytest.raises(ConfigError, match="capacitive_load_unit"):
         _units(path)
+
+
+def test_multiple_libraries_parsed_in_parallel_preserving_order(tmp_path, monkeypatch):
+    cfg = _two_libs_config(tmp_path)
+    real_parse = liberty_tools.parse_file
+    both_entered = threading.Barrier(2, timeout=5)
+    second_done = threading.Event()
+
+    def tracked_parse(path):
+        both_entered.wait()
+        doc = real_parse(path)
+        if path.name.startswith("a_"):
+            assert second_done.wait(timeout=5)
+        else:
+            second_done.set()
+        return doc
+
+    monkeypatch.setattr(liberty_tools, "parse_file", tracked_parse)
+    libs, pvt, _ = load_libraries(cfg, workers=2)
+    assert [lib.path.name for lib in libs] == [
+        "a_slow_1p08V_125C.lib",
+        "b_slow_1p08V_125C.lib",
+    ]
+    assert pvt == Pvt("SS", 1.08, 125.0)
+
+
+def test_single_worker_or_single_library_parses_inline(tmp_path, monkeypatch):
+    real_parse = liberty_tools.parse_file
+    caller = threading.current_thread()
+    seen_threads = []
+
+    def tracked_parse(path):
+        seen_threads.append(threading.current_thread())
+        return real_parse(path)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", tracked_parse)
+
+    # Single library stays on the calling thread even when workers > 1.
+    one_dir = tmp_path / "one"
+    one_dir.mkdir()
+    write_synthetic_lib(one_dir, "a_slow_1p08V_125C")
+    cfg_one = config_with(tmp_path, search_paths=[one_dir], source_regex=r"\.lib$")
+    load_libraries(cfg_one, workers=4)
+    assert seen_threads == [caller]
+
+    # Multiple libraries with workers=1 stay on the calling thread.
+    seen_threads.clear()
+    two_dir = tmp_path / "two"
+    two_dir.mkdir()
+    cfg_two = _two_libs_config(two_dir)
+    load_libraries(cfg_two, workers=1)
+    assert seen_threads == [caller, caller]
+
+
+def test_parallel_parse_error_propagates_first_in_order(tmp_path, monkeypatch):
+    cfg = _two_libs_config(tmp_path)
+    both_entered = threading.Barrier(2, timeout=5)
+    second_failed = threading.Event()
+
+    def failing_parse(path):
+        both_entered.wait()
+        if path.name.startswith("a_"):
+            assert second_failed.wait(timeout=5)
+            raise RuntimeError("boom-a")
+        second_failed.set()
+        raise RuntimeError("boom-b")
+
+    monkeypatch.setattr(liberty_tools, "parse_file", failing_parse)
+    with pytest.raises(RuntimeError, match="boom-a"):
+        load_libraries(cfg, workers=2)
+
+
+def test_metadata_forwards_workers_to_load_libraries(monkeypatch):
+    from longhaul import tech
+
+    seen = []
+    real_load = tech.load_libraries
+
+    def spy(cfg, workers=None):
+        seen.append(workers)
+        return real_load(cfg, workers=workers)
+
+    monkeypatch.setattr(tech, "load_libraries", spy)
+    tech._metadata(load_config(CONFIG), workers=3)
+    assert seen == [3]

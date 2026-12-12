@@ -230,12 +230,18 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
             return True
         return stop is not None and stop()
 
+    def guarded_progress(message: str) -> None:
+        # Once cancelled, draining the remaining futures reports nothing,
+        # wave ticks and forwarded executor ticks alike: nobody is
+        # listening for progress any more, only for the end.
+        if on_progress is not None and not (cancel is not None and cancel.cancelled):
+            on_progress(message)
+
     def store(i: int, row: CandidateRow) -> None:
         by_index[i] = row
         if on_row is not None:
             on_row(row)
-        if on_progress is not None:
-            on_progress(f"wave {wave}: {len(by_index)} done, {len(pending)} running")
+        guarded_progress(f"wave {wave}: {len(by_index)} done, {len(pending)} running")
 
     def fill() -> None:
         nonlocal index, ended
@@ -263,7 +269,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
             if executor is not None:
                 extra["executor"] = executor
                 if on_progress is not None:
-                    extra["progress"] = on_progress
+                    extra["progress"] = guarded_progress
             if sigma is not None:
                 extra["sigma"] = sigma
             future = schedule.submit(solve_fn, tech, route, limit,
@@ -358,6 +364,40 @@ def domain_values(problem: Problem, knob: str) -> tuple | None:
     return tuple(spec)
 
 
+def _domains(problem: Problem) -> dict[str, frozenset | tuple]:
+    """Every explicit free-knob domain, materialised once as a frozenset.
+
+    A `KnobRange` domain can hold hundreds of values; expanding it (and
+    linearly scanning it) per row per knob is the waste this removes from
+    a scored view. Knobs named "all" have no explicit domain and are
+    absent from the dict. A hand-built problem with unhashable values
+    keeps its tuple domain, scanned linearly as before.
+    """
+    domains = {}
+    for knob in problem.free_knobs:
+        vals = domain_values(problem, knob)
+        if vals is None:
+            continue
+        try:
+            domains[knob] = frozenset(vals)
+        except TypeError:
+            domains[knob] = tuple(vals)
+    return domains
+
+
+def _in_domain(problem: Problem, route: RouteInputs, limit: float,
+               domains: dict[str, frozenset | tuple]) -> bool:
+    for knob, values in domains.items():
+        current = limit if knob == "max_tran_ns" else getattr(route, knob)
+        try:
+            present = current in values
+        except TypeError:  # an unhashable current against a frozenset domain
+            present = any(current == value for value in values)
+        if not present:
+            return False
+    return True
+
+
 def in_domain(problem: Problem, route: RouteInputs, limit: float) -> bool:
     """Whether a candidate lies inside the problem's search domain: every free
     knob holds a value the study named.
@@ -365,14 +405,7 @@ def in_domain(problem: Problem, route: RouteInputs, limit: float) -> bool:
     This is what keeps a design the user excluded - the config default of a knob
     they listed otherwise - out of the running. Such a design may still be solved
     to normalise the scores; it can never be the answer."""
-    for knob in problem.free_knobs:
-        values = domain_values(problem, knob)
-        if values is None:
-            continue
-        current = limit if knob == "max_tran_ns" else getattr(route, knob)
-        if current not in values:
-            return False
-    return True
+    return _in_domain(problem, route, limit, _domains(problem))
 
 
 def eligible(problem: Problem, row: CandidateRow) -> bool:
@@ -381,9 +414,8 @@ def eligible(problem: Problem, row: CandidateRow) -> bool:
     return in_domain(problem, row.route, row.max_tran_ns) and row.feasible
 
 
-def _front(entries: Sequence[tuple | None]) -> list[bool]:
-    """The one non-dominance pass: `None` marks an entry that can never be on the
-    front."""
+def _front_naive(entries: Sequence[tuple | None]) -> list[bool]:
+    """The all-pairs dominance check `_front` is equivalent to."""
     chosen = [i for i, entry in enumerate(entries) if entry is not None]
     flags = [False] * len(entries)
     for i in chosen:
@@ -393,6 +425,48 @@ def _front(entries: Sequence[tuple | None]) -> list[bool]:
             and all(a <= b for a, b in zip(entries[j], v))
             and any(a < b for a, b in zip(entries[j], v))
             for j in chosen)
+    return flags
+
+
+def _front(entries: Sequence[tuple | None]) -> list[bool]:
+    """The one non-dominance pass: `None` marks an entry that can never be on the
+    front.
+
+    Sorted-skyline form of the naive all-pairs check, exactly equivalent
+    to it: processing entries in ascending lexicographic order, an earlier
+    frontier tuple `f` that differs from `v` is already strictly smaller
+    at the first differing coordinate, so `f <= v` componentwise is
+    sufficient for strict dominance; an exact repeat of a frontier tuple
+    stays on the front, and no later entry can dominate an earlier one.
+
+    Two shapes fall outside that proof and keep the naive check: mixed
+    tuple dimensions (where `zip` truncation changes dominance), in
+    practice never produced by `_triple`'s fixed-width entries. Entries
+    containing NaN stay on the front and never dominate, exactly as
+    every NaN comparison being false makes them behave naively.
+    """
+    chosen = [i for i, entry in enumerate(entries) if entry is not None]
+    if len({len(entries[i]) for i in chosen}) > 1:
+        return _front_naive(entries)
+    flags = [False] * len(entries)
+    finite = []
+    for i in chosen:
+        if any(isinstance(x, float) and math.isnan(x) for x in entries[i]):
+            flags[i] = True
+        else:
+            finite.append(i)
+    finite.sort(key=lambda i: entries[i])
+    frontier: list[tuple] = []
+    frontier_set: set[tuple] = set()
+    for i in finite:
+        v = entries[i]
+        if v in frontier_set:
+            flags[i] = True
+            continue
+        if not any(all(a <= b for a, b in zip(f, v)) for f in frontier):
+            flags[i] = True
+            frontier.append(v)
+            frontier_set.add(v)
     return flags
 
 
@@ -525,13 +599,18 @@ class ScoredCandidate:
 
 
 def _score_one(problem: Problem, row: CandidateRow,
-               refs: dict[str, float]) -> ScoredCandidate:
+               refs: dict[str, float], *,
+               domains: dict[str, frozenset | tuple] | None = None) -> ScoredCandidate:
     transition_met = row.feasible
     rejections = ((row.reason or f"status {row.status}",) if not transition_met else ())
+    if domains is None:
+        domains = _domains(problem)
     return ScoredCandidate(
         row=row, transition_met=transition_met,
         feasible=transition_met,
-        eligible=eligible(problem, row), rejections=rejections,
+        eligible=_in_domain(problem, row.route, row.max_tran_ns, domains)
+        and row.feasible,
+        rejections=rejections,
         score=objective(problem, row, refs))
 
 
@@ -539,7 +618,8 @@ def scored_view(problem: Problem, rows: Iterable[CandidateRow],
                 refs: dict[str, float]) -> list[ScoredCandidate]:
     """The one scored view of `rows` under the frozen `refs`: every candidate, its
     outcomes, its optional score, its exact metrics and its place on the front."""
-    views = [_score_one(problem, row, refs) for row in rows]
+    domains = _domains(problem)
+    views = [_score_one(problem, row, refs, domains=domains) for row in rows]
     flags = _front([_triple(v) if v.eligible else None for v in views])
     return [replace(view, pareto=flag) for view, flag in zip(views, flags, strict=True)]
 

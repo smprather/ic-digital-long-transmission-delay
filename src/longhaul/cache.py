@@ -42,13 +42,36 @@ def spice_file_reference(line: str) -> tuple[str, Path, tuple[int, int]] | None:
     return match["directive"].lower(), Path(filename), match.span("path")
 
 
-def _includes(path: Path) -> list[Path]:
+def _stamp(path: Path) -> tuple[int, ...]:
+    """The identity a cached read is keyed on: any edit, replacement or
+    metadata touch changes at least one field, so nothing stale survives."""
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _parse_includes(path: Path) -> list[Path]:
     found = []
     for line in path.read_text(errors="replace").splitlines():
         ref = spice_file_reference(line)
         if ref is not None:
             found.append(path.parent / ref[1])
     return found
+
+
+@functools.lru_cache(maxsize=8192)
+def _file_includes(path: Path, stamp: tuple[int, ...]) -> tuple[Path, ...]:
+    """The files `path` includes, memoised by (path, stat stamp)."""
+    return tuple(_parse_includes(path))
+
+
+def _includes(path: Path) -> list[Path]:
+    try:
+        stamp = _stamp(path)
+    except OSError:
+        # No stamp, no cache entry: read uncached (raising as it always
+        # did for a missing file) rather than memoise under a None stamp.
+        return _parse_includes(path)
+    return list(_file_includes(path, stamp))
 
 
 def file_closure(paths: Iterable[Path]) -> list[Path]:
@@ -79,11 +102,11 @@ def _sha256(path: Path) -> str:
         return "missing"
     if not stat.S_ISREG(info.st_mode):
         return "missing"
-    stamp = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    stamp = _stamp(path)
     return _file_digest(path, stamp)
 
 
-@functools.lru_cache(maxsize=256)
+@functools.lru_cache(maxsize=8192)
 def _file_digest(path: Path, stamp: tuple[int, ...]) -> str:
     """Memoize file content by identity so a run can recheck assets cheaply."""
     return hashlib.sha256(path.read_bytes()).hexdigest()

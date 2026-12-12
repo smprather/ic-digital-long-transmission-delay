@@ -548,3 +548,46 @@ def test_the_simulator_reaches_the_probe_key_and_the_revision(pdk, fake_tech, tm
     assert probe_key(sp1, r, 3) != probe_key(fake_tech, r, 3)
     assert technology_revision(sp1) != technology_revision(fake_tech)  # ngspice
     assert probe_key(sp2, r, 3) != probe_key(sp1, r, 3)
+
+
+def test_includes_are_stat_cached_and_invalidate_on_edit(tmp_path):
+    from longhaul import cache as cache_module
+
+    (tmp_path / "top.lib").write_text('.LIB tt\n.include "sub.lib"\n.ENDL tt\n')
+    (tmp_path / "sub.lib").write_text("* v1\n")
+    cache_module._file_includes.cache_clear()
+    cache_module._file_digest.cache_clear()
+    first = file_closure([tmp_path / "top.lib"])
+    hits_before = cache_module._file_includes.cache_info().hits
+    second = file_closure([tmp_path / "top.lib"])
+    assert first == second
+    # The unchanged files were answered from the stat cache, not re-read.
+    assert cache_module._file_includes.cache_info().hits > hits_before
+    assert cache_module._file_includes.cache_info().maxsize == 8192
+    assert cache_module._file_digest.cache_info().maxsize == 8192
+    # An edit changes the stamp, so the new include is seen at once.
+    (tmp_path / "top.lib").write_text('.LIB tt\n.include "other.lib"\n.ENDL tt\n')
+    (tmp_path / "other.lib").write_text("* x\n")
+    names = {p.name for p in file_closure([tmp_path / "top.lib"])}
+    assert names == {"top.lib", "other.lib"}
+
+
+def test_includes_never_cache_an_unstatable_file(tmp_path, monkeypatch):
+    from longhaul import cache as cache_module
+
+    top = tmp_path / "top.lib"
+    top.write_text('.LIB tt\n.include "sub.lib"\n.ENDL tt\n')
+    (tmp_path / "sub.lib").write_text("* x\n")
+    cache_module._file_includes.cache_clear()
+
+    def no_stat(path):
+        raise OSError("gone")
+
+    # A failed stat must not poison the cache under a None stamp: the file
+    # is read uncached this once, and a later missing file still raises.
+    monkeypatch.setattr(cache_module, "_stamp", no_stat)
+    assert [p.name for p in cache_module._includes(top)] == ["sub.lib"]
+    monkeypatch.undo()
+    top.unlink()
+    with pytest.raises(OSError):
+        cache_module._includes(top)

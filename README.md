@@ -73,7 +73,7 @@ designs in batches to find the best layer, width and driver for a route.
 - Nothing extra for
   [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools):
   it is not published on PyPI, so `pyproject.toml` pins it by exact git
-  commit (`f711ecb5a7351bc66b0dfc5c8aa7ace612df197c`) and both the
+  commit (`06a9b204a815b380ba2c4f09568a9212906e592a`) and both the
   development install and the wheel install fetch and build it from GitHub.
   That first build needs network access and Rust/cargo on `PATH`.
 - ngspice 46 and Magic 8.3

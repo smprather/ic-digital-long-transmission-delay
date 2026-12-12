@@ -1,12 +1,14 @@
 """The Sweep tab: plan, geometry, run and plots in one view."""
 
+import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QMetaObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -86,7 +88,8 @@ from longhaul.sweep_spec import (
 
 NONE_ITEM = "(none)"
 LEFT_WIDTH = 400
-REDRAW_MS = 200  # live plots redraw at most this often
+REDRAW_MS = 200  # live plots redraw at most this often, on an unloaded machine
+MAX_REDRAW_MS = 2000  # the slowest adaptive redraw pace on a loaded machine
 PLOT_MIN_HEIGHT = 240
 DIALOG_SIZE = (900, 600)
 PREVIEW_SKIPS = 8  # skip lines the preview shows before "... and N more"
@@ -118,8 +121,16 @@ def _estimate(tech, plan: SweepPlan, token: CancelToken) -> PlanPreview | str:
 
 
 class SweepWorker(QThread):
-    """Runs a sweep into `directory`. Every exception is captured in `error`."""
+    """Runs a sweep into `directory`. Every exception is captured in `error`.
 
+    Finished points are coalesced into a mailbox, exactly as the Optimize
+    worker does: `on_point` buffers, `updated` fires once when the mailbox
+    goes from empty to dirty, and the GUI thread drains it in one batch.
+    The legacy `point` signal stays defined for compatibility and is no
+    longer emitted per point.
+    """
+
+    updated = pyqtSignal()
     point = pyqtSignal(object)
     estimated = pyqtSignal(object)
 
@@ -133,6 +144,40 @@ class SweepWorker(QThread):
         self.directory = directory
         self.sigma = sigma
         self._solve_fn, self._tech, self._plan = solve_fn, tech, plan
+        self._lock = threading.Lock()
+        self._mailbox: deque = deque()
+        self._dirty = False  # an `updated` emission is pending its drain
+
+    def on_point(self, result: PointResult) -> None:
+        """Buffer one finished point; wake the GUI only when going dirty."""
+        with self._lock:
+            self._mailbox.append(result)
+            notify = not self._dirty
+            self._dirty = True
+        if notify:
+            self._notify_updated()
+
+    def _notify_updated(self) -> None:
+        # Queued, so the burst that follows this first point cannot deliver
+        # (and drain) mid-burst however the producer was called: only here,
+        # on the GUI thread, does `updated` fire and the dirty flag clear.
+        QMetaObject.invokeMethod(self, "_emit_updated", Qt.ConnectionType.QueuedConnection)
+
+    @pyqtSlot()
+    def _emit_updated(self) -> None:
+        self.updated.emit()
+
+    def drain(self) -> list:
+        """Take every buffered point, clearing the mailbox."""
+        with self._lock:
+            points = list(self._mailbox)
+            self._mailbox.clear()
+            self._dirty = False
+        return points
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return bool(self._mailbox)
 
     def run(self) -> None:
         sweep_id = self.directory.name
@@ -157,7 +202,7 @@ class SweepWorker(QThread):
                                         cancel=self.token, solve_fn=self._solve_fn,
                                         sigma=self.sigma):
                     csv_out.write(result, sweep_id)
-                    self.point.emit(result)
+                    self.on_point(result)
         except Cancelled:
             self.token.cancel()
         except Exception as e:  # noqa: BLE001 - an exception escaping QThread.run is fatal
@@ -731,11 +776,13 @@ class SweepTab(QWidget):
         self._preview_worker: PreviewWorker | None = None
         self._preview_workers: set[PreviewWorker] = set()
         self._total = 0
+        self._last_redraw_ms = 0.0  # wall time of the last plot redraw
         self._dialogs: list[tuple[QDialog, Figure, str]] = []
         self._redraw_timer = QTimer(self)
         self._redraw_timer.setSingleShot(True)
         self._redraw_timer.setInterval(REDRAW_MS)
         self._redraw_timer.timeout.connect(self._redraw)
+        self.main.jobs.changed.connect(self._on_jobs_changed)
         self._count_timer = QTimer(self)
         self._count_timer.setSingleShot(True)
         self._count_timer.setInterval(COUNT_MS)
@@ -1314,16 +1361,18 @@ class SweepTab(QWidget):
         self._run = self._shown = snapshot
         self._display_plan(plan)
         self._total = plan.point_count
+        self._last_redraw_ms = 0.0
         self._build_plots(plan.spec.outputs)
         self._redraw()
         worker = SweepWorker(self.solve_fn, self.tech, plan, directory, job,
                              sigma=self.sigma_override())
         job.worker = worker
         worker.estimated.connect(self._on_run_preview)
-        worker.point.connect(self._on_point)
+        worker.updated.connect(self._on_updated)
         worker.finished.connect(self._on_finished)
         self._worker = worker
         self.run_button.setEnabled(False)
+        self.cancel_button.setText("Cancel")
         self.cancel_button.setEnabled(True)
         self.export_button.setEnabled(False)
         self.enlarge_button.setEnabled(False)
@@ -1335,30 +1384,80 @@ class SweepTab(QWidget):
         worker = self._worker
         if worker is not None and self.main.jobs.owns(worker.job.id):
             self.main.cancel_active_job()
+            self._show_cancelling()
+
+    def _show_cancelling(self) -> None:
+        """Immediate feedback while the worker drains: stop burning the main
+        thread on intermediate redraws, and let no later "running" tick
+        overwrite the cancelling state."""
+        self._redraw_timer.stop()
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.setText("Cancelling…")
+        self.status_label.setText(
+            f"cancelling: {self._finished_count()} of {self._total} points so far")
+
+    def _on_jobs_changed(self) -> None:
+        # Cancelling from the window's own button (or the coordinator)
+        # reaches this tab through the same signal as the tab's button.
+        worker = self._worker
+        if worker is not None and worker.token.cancelled:
+            self._show_cancelling()
 
     def _finished_count(self) -> int:
         return sum(p.status != "cancelled" for p in self.points)
 
     def _set_running_status(self) -> None:
+        worker = self._worker
+        if worker is not None and worker.token.cancelled:
+            return  # draining after Cancel: the cancelling text stands
         self.status_label.setText(
             f"running: {self._finished_count()} of {self._total} points")
         run = self._run
         if run is not None:
             run.elapsed = time.monotonic() - run.started
         self._refresh_summary()
-        worker = self._worker
         if worker is not None:
             self.main.jobs.report(worker.job.id,
                                   f"{self._finished_count()} of {self._total} points")
 
-    def _on_point(self, result: PointResult) -> None:
+    def _next_redraw_delay(self) -> int:
+        """Adaptive pace: a redraw that took T ms earns 4T ms of calm after it."""
+        return min(MAX_REDRAW_MS, max(REDRAW_MS, int(self._last_redraw_ms * 4)))
+
+    def _on_updated(self) -> None:
         worker = self.sender()
         if worker is not self._worker or not self.main.jobs.owns(worker.job.id):
-            return  # a late point from a finished run
-        self._run.points.append(result)
-        self._set_running_status()
-        if not self._redraw_timer.isActive():
-            self._redraw_timer.start()
+            return  # a late wake from a finished run
+        self.drain()
+
+    def drain(self, worker: SweepWorker | None = None, *, arm: bool = True) -> list:
+        """Empty the worker mailbox on the GUI thread, in one batch.
+
+        Appends points and refreshes the running status (and the job's
+        progress line) once per batch, not once per point. While
+        cancelling, points are kept silently and no timer is armed.
+        """
+        worker = self._worker if worker is None else worker
+        if worker is None or self._run is None:
+            return []
+        points = worker.drain()
+        if points:
+            self._run.points.extend(points)
+        if worker.token.cancelled:
+            return points
+        if points:
+            self._set_running_status()
+            if arm and not self._redraw_timer.isActive():
+                self._redraw_timer.start(self._next_redraw_delay())
+        return points
+
+    # Kept for callers that drove the tab point-by-point: they now feed the
+    # worker mailbox exactly as the sweep itself does.
+    def _on_point(self, result: PointResult) -> None:
+        worker = self._worker
+        if worker is not None and self.main.jobs.owns(worker.job.id):
+            worker.on_point(result)
+            self.drain()
 
     def _on_run_preview(self, payload: PlanPreview | str) -> None:
         worker = self.sender()
@@ -1378,7 +1477,13 @@ class SweepTab(QWidget):
         self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
         self._end_run(worker)
 
-    def _end_run(self, worker: SweepWorker) -> None:
+    def _end_run(self, worker: SweepWorker, *, flush: bool = True) -> None:
+        if flush:
+            # Points still buffered when the thread exited are kept: the
+            # last coalesced `updated` may not have been delivered yet.
+            self.drain(worker, arm=False)
+        else:
+            worker.drain()  # shutdown: points still queued must not land
         self._worker = None
         self._redraw_timer.stop()
         run = self._run
@@ -1411,6 +1516,7 @@ class SweepTab(QWidget):
                 self._shown = self._export_run
                 self.refresh_plots()
         self.run_button.setEnabled(True)
+        self.cancel_button.setText("Cancel")
         self.cancel_button.setEnabled(False)
         self.export_button.setEnabled(self._export_run is not None)
         self.enlarge_button.setEnabled(bool(self.plot_canvases))
@@ -1426,12 +1532,12 @@ class SweepTab(QWidget):
         if worker is None:
             return
         worker.finished.disconnect(self._on_finished)
-        worker.point.disconnect(self._on_point)  # points still queued must not land
+        worker.updated.disconnect(self._on_updated)  # points still queued must not land
         worker.estimated.disconnect(self._on_run_preview)
         self.main.jobs.cancel(worker.job.id)
         worker.wait()
         self.main.jobs.release(worker.job.id)
-        self._end_run(worker)
+        self._end_run(worker, flush=False)
 
     # -- plots --------------------------------------------------------------------
 
@@ -1504,9 +1610,11 @@ class SweepTab(QWidget):
         fig.set_layout_engine("constrained")
 
     def _redraw(self) -> None:
+        started = time.monotonic()
         run = self._shown
         if run is None:
             self.legend_canvas.setVisible(False)
+            self._last_redraw_ms = (time.monotonic() - started) * 1000.0
             return
         for name, canvas in self.plot_canvases.items():
             self._paint(canvas.figure, name, legend=False)
@@ -1525,6 +1633,13 @@ class SweepTab(QWidget):
         for _dialog, dfig, name in self._dialogs:
             self._paint(dfig, name, legend=True)
             dfig.canvas.draw_idle()
+        self._last_redraw_ms = (time.monotonic() - started) * 1000.0
+        # Points that landed while this redraw ran earn an adaptively paced
+        # next one, so a slow paint cannot saturate the main thread.
+        worker = self._worker
+        if worker is not None and not worker.token.cancelled \
+                and worker.has_pending() and not self._redraw_timer.isActive():
+            self._redraw_timer.start(self._next_redraw_delay())
 
     def enlarge(self, name: str) -> QDialog:
         """A non-modal window with one output and its legend."""

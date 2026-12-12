@@ -1411,3 +1411,86 @@ def test_a_ten_thousand_point_request_is_planned_in_full(win, qtbot):
     qtbot.waitUntil(
         lambda: "10,000 points" in tab.point_count_label.text(), timeout=30000)
     assert "10,000 routes" in tab.point_count_label.text()
+
+
+# --- Phase 1: coalesced mailbox, adaptive pacing, immediate cancel ------------
+
+
+def _blocking_sweep_window(qtbot, pdk, tmp_path):
+    release = threading.Event()
+    fake, _ = blocking_solve(release, after=2)
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=fake)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: len(w.sweep_tab.points) == 2, timeout=5000)
+    return w, release
+
+
+def test_worker_coalesces_a_burst_of_points(qtbot, pdk, tmp_path):
+    w, release = _blocking_sweep_window(qtbot, pdk, tmp_path)
+    tab = w.sweep_tab
+    worker = tab.worker
+    assert worker is not None
+    emissions = []
+    worker.updated.connect(lambda: emissions.append(1))
+    point = tab.points[0]
+    for _ in range(50):
+        worker.on_point(point)
+    qtbot.waitUntil(lambda: len(tab.points) == 52, timeout=5000)
+    assert emissions == [1]
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+
+def test_a_slow_redraw_backs_off_the_redraw_pacing(qtbot, pdk, tmp_path):
+    from longhaul.gui.sweep_tab import MAX_REDRAW_MS, REDRAW_MS
+
+    w, release = _blocking_sweep_window(qtbot, pdk, tmp_path)
+    tab = w.sweep_tab
+    worker = tab.worker
+    assert worker is not None
+    assert REDRAW_MS >= 200 and MAX_REDRAW_MS == 2000
+    qtbot.waitUntil(lambda: not tab._redraw_timer.isActive(), timeout=5000)
+    tab._last_redraw_ms = 400.0  # pretend the last redraw took 400 ms
+    worker.on_point(tab.points[0])
+    qtbot.waitUntil(lambda: len(tab.points) == 3, timeout=5000)
+    assert tab._redraw_timer.isActive()
+    assert tab._redraw_timer.interval() == min(MAX_REDRAW_MS, max(REDRAW_MS, 1600))
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+
+def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
+    w, release = _blocking_sweep_window(qtbot, pdk, tmp_path)
+    tab = w.sweep_tab
+    tab.cancel_button.click()
+    # Feedback is synchronous with the click, while the worker still drains.
+    assert not tab.cancel_button.isEnabled()
+    assert tab.cancel_button.text() == "Cancelling…"
+    assert tab.status_label.text().startswith("cancelling")
+    assert not tab._redraw_timer.isActive()
+    assert not w.cancel_button.isEnabled()
+    assert w.cancel_button.text() == "Cancelling…"
+    assert w.activity_text == "sweep cancelling…"
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()
+    assert tab.status_label.text() == "cancelled after 2 of 6 points"
+
+
+def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
+    w, release = _blocking_sweep_window(qtbot, pdk, tmp_path)
+    tab = w.sweep_tab
+    w.cancel_button.click()
+    # The tab owned by the cancelled job hears about it too, synchronously.
+    assert not tab.cancel_button.isEnabled()
+    assert tab.cancel_button.text() == "Cancelling…"
+    assert tab.status_label.text().startswith("cancelling")
+    assert not tab._redraw_timer.isActive()
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()
+    assert tab.status_label.text() == "cancelled after 2 of 6 points"

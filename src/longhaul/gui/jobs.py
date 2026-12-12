@@ -23,6 +23,7 @@ class Job:
     token: CancelToken = field(default_factory=CancelToken)
     worker: QThread | None = None
     progress: str = ""
+    cancelling: bool = False
     predecessor: QThread | None = None
 
     def technology(self, tech):
@@ -38,6 +39,8 @@ class JobCoordinator(QObject):
     """The single job slot of the window, and the one place that owns busy."""
 
     changed = pyqtSignal()
+    # Progress-only ticks: listeners refresh the activity line, not every tab.
+    progress_changed = pyqtSignal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -71,6 +74,7 @@ class JobCoordinator(QObject):
             if active.mode not in INTERRUPTIBLE:
                 return None
             active.token.cancel()
+            active.cancelling = True
         predecessor = active.worker if active is not None else None
         self._active = Job(next(self._ids), mode, predecessor=predecessor)
         if predecessor is not None and predecessor.isRunning():
@@ -82,17 +86,25 @@ class JobCoordinator(QObject):
         return self._active is not None and job_id is not None and self._active.id == job_id
 
     def report(self, job_id: int, message: str) -> bool:
-        """Record what the owning job is doing; a late report from another ID is dropped."""
+        """Record what the owning job is doing; a late report from another ID is dropped.
+
+        A job the user has cancelled reports nothing more: its worker is only
+        draining, and a "running" tick would overwrite the cancelling state.
+        """
         if not self.owns(job_id):
             return False
+        if self._active.cancelling or self._active.token.cancelled:
+            return False
         self._active.progress = message
-        self.changed.emit()
+        self.progress_changed.emit()
         return True
 
     def cancel(self, job_id: int | None) -> bool:
         if not self.owns(job_id):
             return False
         self._active.token.cancel()
+        self._active.cancelling = True
+        self._active.progress = f"{self._active.mode} cancelling…"
         self.changed.emit()
         return True
 
@@ -110,4 +122,5 @@ class JobCoordinator(QObject):
         self._closing = True
         if self._active is not None:
             self._active.token.cancel()
+            self._active.cancelling = True
         self.changed.emit()

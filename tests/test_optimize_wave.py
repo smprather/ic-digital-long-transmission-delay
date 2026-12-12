@@ -313,3 +313,130 @@ def test_a_partial_wave_keeps_the_candidate_that_completed(pdk, tmp_path, monkey
     assert done[0].delay_worst_s is not None and done[0].energy_cycle_j is not None
     assert [r.status for r in wave.rows].count("budget") == 3
     assert len(calls) == 2 * ledger.launched == 2
+
+
+def test_a_wave_stops_reporting_progress_once_cancelled():
+    tech = synthetic_tech()
+    token = CancelToken()
+    messages = []
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None, max_tran_ns=None):
+        token.cancel()  # the user cancels while this candidate is running
+        return canned_result(route, limit)
+
+    routes = [replace(synthetic_route(), length_um=100.0 * (i + 1)) for i in range(3)]
+    with Schedule(tech, jobs=1) as schedule:
+        wave = run_wave(schedule, [(r, 0.5) for r in routes], cancel=token,
+                        solve_fn=fake, on_progress=messages.append)
+    # The completed candidate is kept, but no progress tick is reported for
+    # it (or anything after it) once the token is cancelled.
+    assert messages == []
+    assert len(wave.rows) == 1
+
+
+def test_a_wave_stops_forwarding_executor_progress_once_cancelled():
+    tech = synthetic_tech()
+    token = CancelToken()
+    messages = []
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None,
+             max_tran_ns=None, executor=None, progress=None):
+        token.cancel()
+        if progress is not None:
+            progress("LSF job running")  # an executor status tick, forwarded
+        return canned_result(route, limit)
+
+    routes = [replace(synthetic_route(), length_um=100.0 * (i + 1)) for i in range(3)]
+    with Schedule(tech, jobs=1) as schedule:
+        wave = run_wave(schedule, [(r, 0.5) for r in routes], cancel=token,
+                        solve_fn=fake, executor=object(),
+                        on_progress=messages.append)
+    assert messages == []
+    assert len(wave.rows) == 1
+
+
+# -- Phase 3: skyline front equivalence and scored_view scale -------------------
+
+
+def test_the_skyline_front_matches_the_naive_reference():
+    import random
+
+    from longhaul.optimize import _front
+
+    def naive(entries):
+        flags = []
+        for i, v in enumerate(entries):
+            if v is None:
+                flags.append(False)
+                continue
+            dominated = any(
+                j != i and e is not None
+                and all(a <= b for a, b in zip(e, v))
+                and any(a < b for a, b in zip(e, v))
+                for j, e in enumerate(entries))
+            flags.append(not dominated)
+        return flags
+
+    rng = random.Random(1234)
+    for dims in (2, 3, 4):
+        for _trial in range(60):
+            entries = []
+            for _index in range(rng.randrange(0, 40)):
+                if rng.random() < 0.15:
+                    entries.append(None)
+                else:
+                    # A tiny value range forces exact duplicates and partial ties.
+                    entries.append(tuple(rng.randrange(4) for _ in range(dims)))
+            assert _front(entries) == naive(entries), entries
+    # Mixed dimensions and NaN values, in the same list at once.
+    for _trial in range(60):
+        entries = []
+        for _index in range(rng.randrange(0, 40)):
+            if rng.random() < 0.15:
+                entries.append(None)
+            else:
+                entries.append(tuple(
+                    rng.choice((0, 1, 2, 3, float("nan")))
+                    for _ in range(rng.randrange(1, 5))))
+        assert _front(entries) == naive(entries), entries
+
+
+def test_scored_view_at_n1000_stays_fast():
+    import random
+
+    from longhaul.optimize import CandidateRow, references, scored_view
+    from longhaul.optimize_spec import KnobRange, Problem
+
+    problem = Problem(
+        name="bench", locked={},
+        free={"width_factor": KnobRange(1.0, 10.0, 0.01),
+              "drive": (1, 2, 4, 8, 16),
+              "layer": ("Metal1", "Metal2", "Metal3", "Metal4"),
+              "max_tran_ns": KnobRange(0.1, 1.0, 0.01)},
+        weights={"delay": 1.0, "energy": 0.0, "area": 0.0},
+        max_tran_ns=0.5)
+    rng = random.Random(42)
+    rows = []
+    for i in range(1000):
+        route = replace(
+            synthetic_route(),
+            length_um=500.0 + rng.random() * 9000.0,
+            width_factor=1.0 + (i % 900) * 0.01,
+            drive=(1, 2, 4, 8, 16)[i % 5],
+            layer=("Metal1", "Metal2", "Metal3", "Metal4")[i % 4])
+        delay = (0.8 + rng.random() * 2.0) * 1e-9
+        rows.append(CandidateRow(
+            route=route, status="met", n_stages=1 + i % 7,
+            delay_worst_s=delay, delay_base_s=delay * 0.9, delay_late_s=delay,
+            window_s=delay * 0.1, worst_tran_s=1e-10,
+            energy_cycle_j=(0.5 + rng.random() * 3.0) * 1e-12,
+            area_um2=50.0 + rng.random() * 400.0, wave=1 + i // 100,
+            max_tran_ns=0.1 + (i % 90) * 0.01))
+    refs = references(problem, rows[0])
+    timings = []
+    for _rep in range(3):
+        started = time.monotonic()
+        views = scored_view(problem, rows, refs)
+        timings.append(time.monotonic() - started)
+    assert len(views) == 1000
+    assert min(timings) < 0.75, f"scored_view at N=1000 took {min(timings):.2f} s"

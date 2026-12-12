@@ -1105,3 +1105,24 @@ def test_the_first_stage_slew_is_the_limit_in_table_units(pdk, tmp_path, monkeyp
     ramp = max_tran_ramp_seconds(tech.th, "rise", 0.25)
     assert ramp == pytest.approx(0.5e-9 / 0.6, rel=1e-9, abs=0.0)
     assert len(p.stage_sigma_rise_late_s) == 1
+
+
+def test_decimate_waveforms_reads_each_full_file_once(tmp_path, monkeypatch):
+    from longhaul.probe import _decimate_waveforms
+
+    full = tmp_path / "cycle_wave_full.dat"
+    rows = ["time v(x)"] + [f"{i * 1e-12:.6e} 1.0" for i in range(5)]
+    full.write_text("\n".join(rows) + "\n")
+    reads = []
+    original = Path.read_text
+
+    def counting(self, *args, **kwargs):
+        if self == full:
+            reads.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    _decimate_waveforms(tmp_path)
+    assert reads == [1]
+    assert (tmp_path / "cycle_wave.dat").exists()
+    assert not full.exists()
