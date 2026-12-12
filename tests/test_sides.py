@@ -113,7 +113,7 @@ def test_pull_resistor_is_refused_in_active_mode(pdk):
     cfg = replace(pdk.cfg, pull_ohms=100.0)
     route = replace(default_route(pdk.cfg, pdk.catalog, pdk.stack),
                     sides=SideRoutes(active=True))
-    with pytest.raises(RouteError, match=r"^sides: active side geometries need "
+    with pytest.raises(RouteError, match=r"^sides: active side routes need "
                                          r"experimental\.pull_ohms = 0$"):
         validate_route(cfg, pdk.catalog, pdk.stack, route)
 

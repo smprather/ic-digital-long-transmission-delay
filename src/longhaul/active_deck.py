@@ -142,7 +142,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
 
     if cfg.pull_ohms > 0:
         raise ValueError(
-            "experimental.pull_ohms has no meaning for an active side geometry; "
+            "experimental.pull_ohms has no meaning for an active side route; "
             "refusing it in the active circuit builder")
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")

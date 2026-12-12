@@ -618,7 +618,7 @@ class SweepTab(QWidget):
                                else Qt.CheckState.Unchecked)
             self.outputs_list.addItem(item)
         self.copy_button = QPushButton("Import Solve tab parameters")
-        self.side_check = QCheckBox("Active side geometries")
+        self.side_check = QCheckBox("Active side routes")
         self.side_button = QToolButton()
         self.side_button.setText("⚙")
         self.side_button.setToolTip("Side-route settings")

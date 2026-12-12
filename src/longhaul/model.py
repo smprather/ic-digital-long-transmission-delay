@@ -298,7 +298,7 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
             raise RouteError(f"{f.name}: must be finite, got {value}")
     validate_sides(route.sides)
     if route.sides.active and cfg.pull_ohms > 0:
-        raise RouteError("sides: active side geometries need experimental.pull_ohms = 0")
+        raise RouteError("sides: active side routes need experimental.pull_ohms = 0")
     if not route.length_um > 0:
         raise RouteError(f"length_um: must be positive, got {route.length_um}")
     for name in ("width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms"):
@@ -411,7 +411,7 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
     end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
     width, spacing, cuts = wire_geometry(stack, route)
     # The backend sees no multiplier; this function scales ground and coupling
-    # itself, so an active side geometry can scale only the ground-referenced part.
+    # itself, so an active side route can scale only the ground-referenced part.
     rc = wire_rc_backend.rc_per_um(
         cfg=cfg, pvt=pvt, layer=route.layer, width_um=width, spacing_um=spacing,
         ground_plane=None if route.ground_plane in ("FOX", "none") else route.ground_plane,

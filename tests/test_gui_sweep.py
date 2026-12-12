@@ -209,7 +209,7 @@ def test_a_loaded_sweep_keeps_its_sides(win):
 
 def test_the_tab_has_its_own_side_dialog(win):
     tab = win.sweep_tab
-    assert tab.side_check.text() == "Active side geometries"
+    assert tab.side_check.text() == "Active side routes"
     assert tab.side_button.toolTip() == "Side-route settings"
     assert tab.side_button.accessibleName() == "Side-route settings"
 

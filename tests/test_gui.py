@@ -1972,6 +1972,7 @@ def test_side_toggle_reaches_the_route(qtbot, gui_tech):
     from longhaul.sides import SideRoutes
 
     w = window(qtbot, gui_tech)
+    assert w.side_check.text() == "Active side routes"
     assert w.route().sides == SideRoutes()
     w.side_check.setChecked(True)
     assert w.route().sides.active is True

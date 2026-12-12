@@ -848,11 +848,14 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 - The Solve tab pauses while a sweep runs, shows "sweep running", and solves
   any edit made meanwhile once the sweep ends.
 
-#### Side geometries
+#### Side routes
 
-All three tabs carry an **Active side geometries** checkbox and a gear button
-(**Side-route settings**) that opens the side-routes dialog. The dialog holds,
-for each neighbor wire beside the victim:
+All three tabs carry an **Active side routes** checkbox and a gear button
+(**Side-route settings**) that opens the side-routes dialog. It sits under the
+cap multiplier: in the Solve tab's Coupling section and in the Optimize tab's
+**Fixed parameters**. In the Sweep tab it sits just above the parameter table,
+since that table lists only what a sweep can vary. The dialog holds, for each
+neighbor wire beside the victim:
 
 - **Mode**: switch with the victim, switch against it, hold at 0, or act as a
   grounded shield tied down every `shield_tap_um` of the config's
@@ -1049,7 +1052,7 @@ width_factor = { min = 1.0, max = 4.0, step = 0.5 }
 
 An optional `[sides]` table — the same one the Sweep file documents above —
 puts neighbor wires beside the victim wire in every candidate the search
-solves; a file without it is inactive. Active side geometries need
+solves; a file without it is inactive. Active side routes need
 `experimental.pull_ohms = 0` in the config.
 
 ```sh
@@ -1162,9 +1165,9 @@ The GUI's third tab does the same search:
   progress and the activity line stay pinned.
 - **Fixed parameters** is a collapsible group with every anchored field:
   length, spacing, ground plane, over layer, via cuts, supply-pin resistance,
-  cap multiplier, end load and N sigma. They are editable but never searched;
-  Import replaces the route snapshot, and the line above the settings confirms
-  it.
+  cap multiplier, active side routes, end load and N sigma. They are editable
+  but never searched; Import replaces the route snapshot, and the line above
+  the settings confirms it, side routes on or off included.
 - **Objective** is one weight list: late variation delay starts at 1.0, and the
   arrival window, energy and area at 0.0. Raise any term to trade it against the
   others.

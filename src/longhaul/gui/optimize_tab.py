@@ -638,6 +638,17 @@ class OptimizeTab(QWidget):
                                  sigma_high, 0.5))
         self.sigma_slider.setValue(tech.cfg.variation_sigma, preserve_exact=True)
         self.end_load_check = QCheckBox("End load")
+        # Fixed study inputs like the rest of this group, under the cap multiplier
+        # as in the Solve tab.
+        self.side_check = QCheckBox("Active side routes")
+        self.side_button = QToolButton()
+        self.side_button.setText("⚙")
+        self.side_button.setToolTip("Side-route settings")
+        self.side_button.setAccessibleName("Side-route settings")
+        sides_row = QHBoxLayout()
+        sides_row.addWidget(self.side_check)
+        sides_row.addWidget(self.side_button)
+        sides_row.addStretch(1)
         fixed_box = QGroupBox("Fixed parameters (set once, never searched)")
         fixed_box.setCheckable(True)
         fixed_box.setChecked(False)
@@ -658,6 +669,7 @@ class OptimizeTab(QWidget):
         content_layout.addWidget(self.via_slider)
         content_layout.addWidget(self.supply_slider)
         content_layout.addWidget(self.cap_slider)
+        content_layout.addLayout(sides_row)
         content_layout.addWidget(self.sigma_slider)
         content_layout.addWidget(self.end_load_check)
         fixed_layout.addWidget(fixed_content)
@@ -680,6 +692,7 @@ class OptimizeTab(QWidget):
             lambda value: self._set_fixed("cap_multiplier", value))
         self.end_load_check.toggled.connect(
             lambda checked: self._set_fixed("end_load", bool(checked)))
+        self.side_check.toggled.connect(lambda _checked: self._show_base())
 
         # -- search ----------------------------------------------------------------
         self.name_edit = QLineEdit("optimize")
@@ -708,15 +721,6 @@ class OptimizeTab(QWidget):
         self.run_button.setProperty("primary", True)
         self.cancel_button = QPushButton("Cancel")
         self.copy_button = QPushButton("Import Solve tab parameters")
-        self.side_check = QCheckBox("Active side geometries")
-        self.side_button = QToolButton()
-        self.side_button.setText("⚙")
-        self.side_button.setToolTip("Side-route settings")
-        self.side_button.setAccessibleName("Side-route settings")
-        sides_row = QHBoxLayout()
-        sides_row.addWidget(self.side_check)
-        sides_row.addWidget(self.side_button)
-        sides_row.addStretch(1)
         self.apply_button = QPushButton("Apply best")
         self.apply_selected_button = QPushButton("Apply selected")
         self.save_button = QPushButton("Save...")
@@ -763,7 +767,6 @@ class OptimizeTab(QWidget):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.addWidget(self.base_label)
         left_layout.addWidget(self.copy_button)
-        left_layout.addLayout(sides_row)
         left_layout.addWidget(self.settings_scroll, 1)
         left_layout.addWidget(self.progress_label)
         actions = QHBoxLayout()
@@ -982,6 +985,7 @@ class OptimizeTab(QWidget):
                  f"{fixed['via_cuts']} cut(s)",
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
                  f"cap x{format_value(fixed['cap_multiplier'])}",
+                 f"side routes {'on' if self.side_check.isChecked() else 'off'}",
                  f"end load {'on' if fixed['end_load'] else 'off'}"]
         self.base_label.setText(f"Fixed geometry from {self._base_source}: " + ", ".join(parts))
 

@@ -470,7 +470,7 @@ class MainWindow(QMainWindow):
         self._section(primary, "Coupling")
         self.cap_slider = FloatSlider("Cap mult", "", cfg.cap_multiplier,
                                       grid, primary.take())
-        self.side_check = QCheckBox("Active side geometries")
+        self.side_check = QCheckBox("Active side routes")
         self.side_button = QToolButton()
         self.side_button.setText("⚙")
         self.side_button.setToolTip("Side-route settings")

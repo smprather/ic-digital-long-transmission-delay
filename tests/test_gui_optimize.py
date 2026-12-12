@@ -767,7 +767,7 @@ def test_a_loaded_problem_keeps_its_sides(win):
 
 def test_the_tab_has_its_own_side_dialog(win):
     tab = win.optimize_tab
-    assert tab.side_check.text() == "Active side geometries"
+    assert tab.side_check.text() == "Active side routes"
     assert tab.side_button.toolTip() == "Side-route settings"
     assert tab.side_button.accessibleName() == "Side-route settings"
 
@@ -775,6 +775,31 @@ def test_the_tab_has_its_own_side_dialog(win):
     assert dialog.plan_view is None
     assert not dialog.isModal()
     assert tab.open_side_dialog() is dialog
+
+
+def test_side_routes_sit_under_the_cap_multiplier(win):
+    # As in the Solve tab: a fixed input, directly below the cap multiplier.
+    tab = win.optimize_tab
+    layout = tab.fixed_content.layout()
+    row = layout.itemAt(layout.indexOf(tab.cap_slider) + 1).layout()
+    assert row is not None
+    assert row.indexOf(tab.side_check) == 0 and row.indexOf(tab.side_button) == 1
+
+
+def test_the_fixed_line_shows_the_side_routes_state(win):
+    # Fixed parameters starts collapsed, so the line above it carries the state.
+    from longhaul.optimize_spec import load_problem
+    from longhaul.sides import SideRoutes
+
+    win.main_tabs.setCurrentIndex(2)  # the first open imports the Solve tab
+    tab = win.optimize_tab
+    assert "side routes off" in tab.base_label.text()
+    tab.side_check.setChecked(True)
+    assert "side routes on" in tab.base_label.text()
+    tab.side_check.setChecked(False)
+    assert "side routes off" in tab.base_label.text()
+    tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=SideRoutes(active=True)))
+    assert "side routes on" in tab.base_label.text()
 
 
 def test_spec_carries_the_entered_settings(win):
