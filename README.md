@@ -392,8 +392,10 @@ needs fewer.
 By default the search starts at an estimate instead of 1: the cell's Liberty
 transition tables give the largest load at which a stage driven with a
 `max_tran` input still meets `max_tran`, and spreading the route's capacitance
-(with the coupling doubled when active neighbors are present) over that load
-gives the estimate `N0`, the first candidate. Each round probes a candidate
+over that load gives the estimate `N0`, the first candidate. With active
+neighbors, each neighbor's half of the coupling cap counts double, except for a
+neighbor that switches the same way with no stagger and no phase lag: it moves
+with the victim, so its half counts zero. Each round probes a candidate
 and the count below it, and the search ends when a count passes and the count
 just below it fails. Until then each round aims the next candidate from the
 measured transitions: a line through the two measurements nearest the limit,

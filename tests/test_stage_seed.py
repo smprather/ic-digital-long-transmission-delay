@@ -7,7 +7,7 @@ from helpers import route
 
 from longhaul.catalog import TransitionTable
 from longhaul.model import WireModel
-from longhaul.sides import SideRoutes
+from longhaul.sides import Aggressor, SideRoutes
 from longhaul.stage_seed import load_at_transition, load_limit_f, stage_seed
 
 TABLE = TransitionTable(
@@ -79,7 +79,41 @@ def test_seed_doubles_coupling_for_active_sides(pdk):
     seed = stage_seed(_seed_cell(pdk), _wire(), route(pdk, length_um=5000.0,
                                                       sides=sides), 0.5, 64)
     assert seed.n == 15
-    assert "coupling doubled" in seed.note
+    assert seed.note.endswith(" (neighbor coupling x2)")
+
+
+def _active(pdk, left, right):
+    sides = SideRoutes(active=True, left=left, right=right)
+    return stage_seed(_seed_cell(pdk), _wire(), route(pdk, length_um=5000.0, sides=sides),
+                      0.5, 64)
+
+
+def test_aligned_same_direction_neighbors_add_no_coupling(pdk):
+    # Both neighbors switch with the victim, edge for edge and stage for stage: the
+    # coupling cap carries no charge, so the estimate sees the ground cap alone.
+    seed = _active(pdk, Aggressor("same"), Aggressor("same"))
+    assert seed.c_per_um_f == pytest.approx(70.5e-18)
+    assert seed.n == 2
+    assert seed.note.endswith(" (neighbor coupling x0)")
+
+
+def test_each_side_carries_its_own_coupling_factor(pdk):
+    seed = _active(pdk, Aggressor("same"), Aggressor("opposite"))
+    assert seed.c_per_um_f == pytest.approx(70.5e-18 + 2 * 403.6e-18 / 2)
+    assert seed.n == 8
+    assert seed.note.endswith(" (neighbor coupling x0 left, x2 right)")
+
+
+@pytest.mark.parametrize("same", [Aggressor("same", stagger=0.25),
+                                  Aggressor("same", phase_deg=45.0)])
+def test_a_staggered_or_lagging_same_neighbor_keeps_double_coupling(pdk, same):
+    # Shifted repeaters or a phase lag mean it no longer switches with the victim.
+    assert _active(pdk, same, same).n == 15
+
+
+@pytest.mark.parametrize("mode", ["opposite", "static0", "shield"])
+def test_other_modes_keep_double_coupling(pdk, mode):
+    assert _active(pdk, Aggressor(mode), Aggressor(mode)).n == 15
 
 
 def test_seed_clamps_to_max_stages(pdk):
