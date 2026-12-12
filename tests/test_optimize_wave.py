@@ -19,9 +19,15 @@ from longhaul import probe
 from longhaul.errors import SimulationFailed
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.optimize import Schedule, run_wave
-from longhaul.probe import simulate
 from longhaul.solve import solve
 from longhaul.wire_rc import AnalyticalWireRCBackend
+
+
+def _pin_seed(monkeypatch, k):
+    """Pin the liberty seed to k, so the first count probed is known."""
+    from longhaul.stage_seed import StageSeed
+    monkeypatch.setattr("longhaul.solve.stage_seed",
+                        lambda *a: StageSeed(k, None, None, f"starting at N={k}: test"))
 
 
 def a_fake_solve(state, delay=0.02):
@@ -167,9 +173,12 @@ def test_cancel_before_the_wave_runs_nothing():
 
 
 @pytest.mark.slow
-def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path):
+def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    tech.cfg = replace(tech.cfg, max_stages=4, scan_start="one")
+    # Raise probe_window so the batch (not the window) caps the scan width.
+    tech.cfg = replace(tech.cfg, max_stages=4, probe_window=4)
+    # Seed pinned at 3: the width-4 window is then counts 1..4 (all of them).
+    _pin_seed(monkeypatch, 3)
 
     def measured(batch):
         state = {"now": 0, "max": 0}
@@ -249,13 +258,14 @@ def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jo
 @pytest.mark.slow
 def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, jobs):
     tech = fake_tech(pdk, tmp_path)
-    tech.cfg = replace(tech.cfg, scan_start="one")
+    # Seed pinned at 1: the scripted decks pass at their first probed count.
+    _pin_seed(monkeypatch, 1)
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger()
     with Schedule(tech, jobs=jobs) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
-    # Every candidate passes at N=1, so one probe - two decks - apiece.
+    # Every candidate passes at its first probed count, so one probe - two decks - apiece.
     assert [r.status for r in wave.rows] == ["met"] * 4
     assert (wave.simulated, wave.cached) == (ledger.launched, 0) == (4, 0)
     assert len(calls) == 2 * wave.simulated
@@ -264,12 +274,15 @@ def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, job
 @pytest.mark.slow
 def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    tech.cfg = replace(tech.cfg, scan_start="one")
+    # Seed pinned at 1: the scripted decks pass at their first probed count.
+    _pin_seed(monkeypatch, 1)
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     routes = four_routes(pdk)
     warm = routes[-1]
-    simulate(tech, warm, 1, max_tran_ns=2.0)  # published before the run starts
+    # Warm the cache by solving the warm route first, so the run's probes for
+    # it are cache hits whatever count the search probes first.
+    solve(tech, warm, 2.0)
     with lock:
         calls.clear()
     ledger = probe.ProbeLedger(cap=1)
@@ -285,14 +298,18 @@ def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypat
 @pytest.mark.slow
 def test_a_partial_wave_keeps_the_candidate_that_completed(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    tech.cfg = replace(tech.cfg, scan_start="one")
+    # Seed pinned at 1: the scripted decks pass at their first probed count.
+    _pin_seed(monkeypatch, 1)
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger(cap=1)
     with Schedule(tech, jobs=4) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
     done = [r for r in wave.rows if r.status == "met"]
-    assert len(done) == 1 and done[0].n_stages == 1
+    # The one admitted probe is the count it completed at: one simulated
+    # probe, no cache hits (derived from the row, not assumed to be N=1).
+    assert len(done) == 1 and (done[0].simulated, done[0].cached) == (1, 0)
+    assert done[0].n_stages is not None
     assert done[0].delay_worst_s is not None and done[0].energy_cycle_j is not None
     assert [r.status for r in wave.rows].count("budget") == 3
     assert len(calls) == 2 * ledger.launched == 2

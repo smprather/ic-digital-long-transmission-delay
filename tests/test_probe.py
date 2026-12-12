@@ -866,11 +866,18 @@ def test_a_failing_probe_is_still_charged_at_admission(pdk, tmp_path, monkeypatc
     assert ledger.hits == 0
 
 
+def _seed_one(monkeypatch):
+    """Pin the liberty seed to 1, so the first count probed is N=1."""
+    from longhaul.stage_seed import StageSeed
+    monkeypatch.setattr("longhaul.solve.stage_seed",
+                        lambda *a: StageSeed(1, None, None, "starting at N=1: test"))
+
+
 @pytest.mark.parametrize("outcome", ["met", "failed"])
 def test_concurrent_requests_at_one_limit_share_a_cold_probe(pdk, tmp_path, monkeypatch,
                                                              outcome):
     tech = fake_tech(pdk, tmp_path)
-    tech.cfg = dataclasses.replace(tech.cfg, scan_start="one")
+    _seed_one(monkeypatch)
     calls, lock = [], threading.Lock()
     started, release = threading.Event(), threading.Event()
     patch_runner(monkeypatch, tech,
@@ -905,7 +912,7 @@ def test_concurrent_requests_at_one_limit_share_a_cold_probe(pdk, tmp_path, monk
 def test_two_limits_do_not_share_a_probe(pdk, tmp_path, monkeypatch):
     # The first stage starts from the limit, so the probe answers one limit only.
     tech = fake_tech(pdk, tmp_path)
-    tech.cfg = dataclasses.replace(tech.cfg, scan_start="one")
+    _seed_one(monkeypatch)
     patch_runner(monkeypatch, tech, good_runner())
     ledger = probe.ProbeLedger()
     r = route(pdk)
@@ -945,7 +952,7 @@ def test_farm_provenance_is_recorded_beside_the_probe_not_in_it(pdk, tmp_path, m
 
 def test_a_cancelled_waiter_leaves_the_shared_probe_alone(pdk, tmp_path, monkeypatch):
     tech = cancellable(fake_tech(pdk, tmp_path))
-    tech.cfg = dataclasses.replace(tech.cfg, scan_start="one")
+    _seed_one(monkeypatch)
     calls, lock = [], threading.Lock()
     started, release = threading.Event(), threading.Event()
     patch_runner(monkeypatch, tech, held_runner(calls, lock, started, release))

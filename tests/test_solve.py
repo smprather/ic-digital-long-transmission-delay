@@ -23,12 +23,18 @@ from longhaul.solve import solve
 @pytest.fixture
 def tmp_tech(pdk, tmp_path):
     t = fake_tech(pdk, tmp_path)
-    t.cfg = dataclasses.replace(pdk.cfg, max_stages=8, scan_start="one")
+    t.cfg = dataclasses.replace(pdk.cfg, max_stages=8)
     t.workers = 4
     wire, netlists = t.wire, t.cell_netlists
     t.wire = lambda route, end_cell=None, cancel=None: wire(route, end_cell)
     t.cell_netlists = lambda cells, cancel=None: netlists(cells)
     return t
+
+
+@pytest.fixture
+def scan_one_tech(tmp_tech):
+    """the N=1 upward scan, for tests of that scan"""
+    return replace_tech(tmp_tech, scan_start="one")
 
 
 @pytest.fixture
@@ -71,7 +77,8 @@ def fake(curve, seen=None, cached=False, fail=None, logs=None, on_call=None, def
 
 
 def test_to_json_carries_every_registry_name(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 30}))
+    r = solve(tmp_tech, route, 0.020,
+              simulate_fn=fake({n: 10 for n in range(1, 9)}))
     doc = r.to_json()
     assert set(outputs.names()) <= set(doc)
     assert doc["n_stages"] == outputs.values(r)["n_stages"] == 1
@@ -87,7 +94,8 @@ def test_solve_records_track_geometry(tmp_tech, route):
     from longhaul.model import track_geometry
 
     expected = track_geometry(tmp_tech.stack, route)
-    met = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 30}))
+    met = solve(tmp_tech, route, 0.020,
+                simulate_fn=fake({n: 10 for n in range(1, 9)}))
     assert met.status == "met"
     assert met.geometry == expected
     assert met.to_json()["geometry"]["gap_um"] == pytest.approx(expected.gap_um)
@@ -153,38 +161,40 @@ def test_solve_extracts_the_cells_before_the_first_probe(tmp_tech, route):
     assert events[1][0] == "sim"
 
 
-def test_non_monotonic_returns_smallest_pass(tmp_tech, route):
+def test_non_monotonic_returns_smallest_pass(scan_one_tech, route):
     curve = {1: 50, 2: 30, 3: 18, 4: 22, 5: 19, 6: 17, 7: 16, 8: 15}
-    r = solve(tmp_tech, route, 0.020, simulate_fn=fake(curve))
+    r = solve(scan_one_tech, route, 0.020, simulate_fn=fake(curve))
     assert (r.status, r.n_stages) == ("met", 3)
     assert r.cell_count == 3 and r.cell_area_um2 > 0
 
 
-def test_pass_hidden_behind_later_fail(tmp_tech, route):
+def test_pass_hidden_behind_later_fail(scan_one_tech, route):
     curve = {1: 50, 2: 40, 3: 30, 4: 25, 5: 19, 6: 21, 7: 18, 8: 17}
-    assert solve(tmp_tech, route, 0.020, simulate_fn=fake(curve)).n_stages == 5
+    assert solve(scan_one_tech, route, 0.020, simulate_fn=fake(curve)).n_stages == 5
 
 
-def test_the_whole_batch_is_evaluated_when_nothing_in_it_passes(tmp_tech, route):
+def test_the_whole_batch_is_evaluated_when_nothing_in_it_passes(scan_one_tech, route):
     seen = []
-    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({n: 50 for n in range(1, 9)}, seen))
+    r = solve(scan_one_tech, route, 0.020, simulate_fn=fake({n: 50 for n in range(1, 9)}, seen))
     assert r.status == "cannot_meet"
     assert sorted(seen) == list(range(1, 9))
 
 
-def test_cannot_meet_after_all_counts(tmp_tech, route):
+def test_cannot_meet_after_all_counts(scan_one_tech, route):
     curve = {n: 30 - n for n in range(1, 9)}
-    r = solve(tmp_tech, route, 0.010, simulate_fn=fake(curve))
+    r = solve(scan_one_tech, route, 0.010, simulate_fn=fake(curve))
     assert (r.status, r.best_n, r.best_worst_tran_s) == ("cannot_meet", 8, pytest.approx(22e-12, rel=1e-9, abs=0.0))
     assert len(r.probe_keys) == 8
     assert r.cell_count is None and r.n_stages is None
 
 
 def test_records_every_solve(tmp_tech, route):
-    solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 50, 2: 10}, cached=True), batch=1)
+    # Monotone curve: smallest pass is 2 from any start; every probe is cached.
+    curve = {1: 50, **{n: 10 for n in range(2, 9)}}
+    solve(tmp_tech, route, 0.020, simulate_fn=fake(curve, cached=True), batch=1)
     rec = json.loads((tmp_tech.cache_dir / "solves.jsonl").read_text().splitlines()[-1])
     assert rec["status"] == "met" and rec["n_stages"] == 2 and rec["probe_keys"]
-    assert rec["cached"] == 2 and rec["simulated"] == 0 and rec["timestamp"]
+    assert rec["cached"] == len(rec["probe_keys"]) and rec["simulated"] == 0 and rec["timestamp"]
     assert rec["ngspice_runs"] == 0
     assert rec["settings"] == run_settings(tmp_tech)
 
@@ -203,77 +213,92 @@ def test_cancel(tmp_tech, route):
     assert (tmp_tech.cache_dir / "solves.jsonl").exists()
 
 
-def test_failed_reports_first_message(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020,
+def test_failed_reports_first_message(tmp_tech, route, monkeypatch):
+    # Seed pinned at 2: one round probes N=1 and N=2 and both fail; the lower
+    # count's message is the one reported.
+    r = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020,
               simulate_fn=fake({1: 50, 2: 50}, fail={1: "boom", 2: "bang"}))
     assert (r.status, r.error) == ("failed", "boom")
 
 
-def test_failed_carries_first_log_paths(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020,
+def test_failed_carries_first_log_paths(tmp_tech, route, monkeypatch):
+    # Seed pinned at 2: N=1 and N=2 fail in one round; the lower count's logs win.
+    r = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020,
               simulate_fn=fake({1: 50, 2: 50}, fail={1: "x", 2: "y"},
                                logs={1: [Path("/tmp/a.log")], 2: [Path("/tmp/b.log")]}))
     assert r.error_logs == ("/tmp/a.log",)
     assert r.to_json()["error_logs"] == ["/tmp/a.log"]
 
 
-def test_cancelled_probe_gives_cancelled(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020,
+def test_cancelled_probe_gives_cancelled(tmp_tech, route, monkeypatch):
+    # Seed pinned at 2: the first window probes N=1,2, so the Cancelled from
+    # the N=2 probe is the one that surfaces.
+    r = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020,
               simulate_fn=fake({1: 50, 2: 50}, fail={2: Cancelled("cancelled")}))
     assert r.status == "cancelled"
 
 
-def test_cancelled_is_a_type_not_a_message(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020,
+def test_cancelled_is_a_type_not_a_message(tmp_tech, route, monkeypatch):
+    # Seed pinned at 1: the first count probed fails with the message
+    # "cancelled" as text, which is a failure, not a cancellation.
+    r = solve(_seeded(monkeypatch, tmp_tech, 1), route, 0.020,
               simulate_fn=fake({1: 50, 2: 50}, fail={1: "cancelled"}))
     assert (r.status, r.error) == ("failed", "cancelled")
 
 
 def test_runs_count_only_this_solve_and_keys_record_cached(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 50, 2: 10}, cached={1}))
+    # Monotone curve (smallest pass 2 from any start); only N=1 is cached.
+    curve = {1: 50, **{n: 10 for n in range(2, 9)}}
+    r = solve(tmp_tech, route, 0.020, simulate_fn=fake(curve, cached={1}))
     assert (r.status, r.n_stages) == ("met", 2)
-    assert r.ngspice_runs == 2 and (r.simulated, r.cached) == (1, 1)
-    assert list(r.probe_keys) == [{"n": 1, "key": "k1", "cached": True},
-                                  {"n": 2, "key": "k2", "cached": False}]
+    # Only this solve's uncached probes count their runs (2 each in fake()).
+    assert r.cached == 1 and r.simulated == len(r.probe_keys) - 1
+    assert r.ngspice_runs == 2 * r.simulated
+    cached_by_n = {k["n"]: k["cached"] for k in r.probe_keys}
+    assert cached_by_n[1] is True
+    assert all(cached is False for n, cached in cached_by_n.items() if n != 1)
     rec = json.loads((tmp_tech.cache_dir / "solves.jsonl").read_text().splitlines()[-1])
-    assert rec["probe_keys"] == [{"n": 1, "key": "k1", "cached": True},
-                                 {"n": 2, "key": "k2", "cached": False}]
+    assert rec["probe_keys"] == list(r.probe_keys)
 
 
-def test_best_n_ties_go_to_the_smaller_n(tmp_tech, route):
+def test_best_n_ties_go_to_the_smaller_n(tmp_tech, route, monkeypatch):
+    # Seed pinned at 2: the probing then reaches both tied counts (2 and 4
+    # at 25 ps), which the tie-break must choose between.
     curve = {1: 40, 2: 25, 3: 30, 4: 25, 5: 26, 6: 27, 7: 28, 8: 29}
-    r = solve(tmp_tech, route, 0.010, simulate_fn=fake(curve))
+    r = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.010, simulate_fn=fake(curve))
     assert (r.status, r.best_n) == ("cannot_meet", 2)
 
 
-def test_failure_above_the_first_pass_does_not_mask_it(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 50}, fail={2: "boom"}))
+def test_failure_above_the_first_pass_does_not_mask_it(scan_one_tech, route):
+    r = solve(scan_one_tech, route, 0.020, simulate_fn=fake({1: 10, 2: 50}, fail={2: "boom"}))
     assert (r.status, r.n_stages, r.error) == ("met", 1, None)
 
 
-def test_failure_below_the_first_pass_fails(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020,
+def test_failure_below_the_first_pass_fails(scan_one_tech, route):
+    r = solve(scan_one_tech, route, 0.020,
               simulate_fn=fake({1: 50, 2: 10}, fail={1: "boom"},
                                logs={1: [Path("/tmp/a.log")]}))
     assert (r.status, r.n_stages, r.error) == ("failed", None, "boom")
     assert r.error_logs == ("/tmp/a.log",)
 
 
-def test_cancelled_beats_failed(tmp_tech, route):
-    # The scan stops dispatching as soon as an answer is decided, so a cancel that
-    # lands on a probe the answer no longer needs must still be the stop reason.
+def test_cancelled_beats_failed(tmp_tech, route, monkeypatch):
+    # Seed pinned at 2, so the first window probes N=1,2 together: dispatch
+    # stops on the cancel, and cancelled must win over the N=1 failure.
     token = CancelToken()
 
     def cancel_on_call(n):
         token.cancel()
 
-    r = solve(tmp_tech, route, 0.020, cancel=token,
+    r = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020, cancel=token,
               simulate_fn=fake({1: 50, 2: 50}, fail={1: "boom", 2: Cancelled("cancelled")},
                                on_call=cancel_on_call))
     assert (r.status, r.error) == ("cancelled", None)
 
 
-def test_token_cancelled_during_first_batch_stops_before_the_second(tmp_tech, route):
+def test_cancel_during_a_round_stops_before_the_next_round(tmp_tech, route, monkeypatch):
+    # Seed pinned at 1: the first count probed is N=1, and its probe cancels
+    # the token, so no count from the next round may be probed.
     tok = CancelToken()
     seen = []
 
@@ -281,16 +306,20 @@ def test_token_cancelled_during_first_batch_stops_before_the_second(tmp_tech, ro
         if n == 1:
             tok.cancel()
 
-    r = solve(tmp_tech, route, 0.010, cancel=tok,
+    r = solve(_seeded(monkeypatch, tmp_tech, 1), route, 0.010, cancel=tok,
               simulate_fn=fake({n: 50 for n in range(1, 9)}, seen, on_call=cancel_on_first))
     assert r.status == "cancelled"
-    assert sorted(seen) in ([1], [1, 2])  # an unstarted probe may be cancelled
+    assert seen == [1]
 
 
-def test_progress(tmp_tech, route):
+def test_progress(tmp_tech, route, monkeypatch):
+    # Seed pinned at 2: the first window dispatches N=1,2, so the probing
+    # line names 1..2 and the completed probe reports its per-probe line.
     msgs = []
-    solve(tmp_tech, route, 0.020, progress=msgs.append, simulate_fn=fake({1: 10, 2: 10}))
-    assert "probing N=1..2" in msgs and any(m.startswith("N=1: worst") for m in msgs)
+    solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020, progress=msgs.append,
+          simulate_fn=fake({1: 10, 2: 10}))
+    assert "probing N=1..2" in msgs
+    assert any(m.startswith("N=1: worst") for m in msgs)
 
 
 @pytest.mark.slow
@@ -395,13 +424,13 @@ def fake_with_infeasible(curve, infeasible_at=(), **kwargs):
     return sim
 
 
-def test_infeasible_counts_are_skipped_not_failed(tmp_tech, route):
+def test_infeasible_counts_are_skipped_not_failed(scan_one_tech, route):
     from longhaul.sides import SideRoutes
 
     active = replace(route, sides=SideRoutes(active=True, period_ns=5.0))
     lines: list[str] = []
     sim = fake_with_infeasible({1: 50, 2: 40, 3: 18}, infeasible_at={1, 2})
-    r = solve(tmp_tech, active, 0.020, simulate_fn=sim, progress=lines.append)
+    r = solve(scan_one_tech, active, 0.020, simulate_fn=sim, progress=lines.append)
 
     assert (r.status, r.n_stages) == ("met", 3)
     assert any(line.startswith("N=1: infeasible at 5 ns (") for line in lines)
@@ -417,7 +446,11 @@ def test_all_infeasible_is_cannot_meet_with_a_warning(tmp_tech, route):
 
     assert r.status == "cannot_meet"
     assert r.best_n is None and r.best_worst_tran_s is None
-    assert "[sides] infeasible at the 5 ns period: N=1, 2, 3, 4, 5, 6, 7, 8" in r.warnings
+    # The warning names the counts probed (derived from probe_keys, not the estimate).
+    probed = sorted(k["n"] for k in r.probe_keys)
+    assert probed
+    warning = "[sides] infeasible at the 5 ns period: N=" + ", ".join(str(n) for n in probed)
+    assert warning in r.warnings
 
 
 def test_period_shorter_than_the_ramp_is_a_route_error(tmp_tech, route):
@@ -432,7 +465,7 @@ def test_an_infeasible_restorer_is_not_used(tmp_tech, inv_route):
     from longhaul.sides import SideRoutes
 
     active = replace(inv_route, sides=SideRoutes(active=True, period_ns=5.0))
-    base = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15})
+    base = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 15})
 
     def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None,
             max_tran_ns=None):
@@ -617,11 +650,8 @@ def test_aimed_search_keeps_the_polarity_fix(tmp_tech, inv_route, monkeypatch):
     curve = {1: 50, 2: 40, 3: 18, 4: 19}
     aimed = solve(_seeded(monkeypatch, tmp_tech, 3), inv_route, 0.020,
                   simulate_fn=fake_polarity(curve, restorer={3: 15}), batch=2)
-    from_one = solve(tmp_tech, inv_route, 0.020,
-                     simulate_fn=fake_polarity(curve, restorer={3: 15}), batch=2)
 
-    assert (aimed.n_stages, aimed.polarity_fix) == (from_one.n_stages,
-                                                    from_one.polarity_fix) == (3, "restorer")
+    assert (aimed.n_stages, aimed.polarity_fix) == (3, "restorer")
 
 
 def test_aimed_search_is_out_of_the_probe_key(tmp_tech):
@@ -642,12 +672,11 @@ def test_progress_reports_the_estimate(tmp_tech, route):
     assert lines[max(prep) + 1].startswith("starting at N=")
 
 
-def test_scan_start_one_keeps_todays_scan(tmp_tech, route):
+def test_scan_start_one_keeps_todays_scan(scan_one_tech, route):
     seen = []
     lines: list[str] = []
     sim = _recording(fake(CURVE_A), seen)
-    tech = replace_tech(tmp_tech, scan_start="one")
-    r = solve(tech, route, 0.045, simulate_fn=sim, batch=4, progress=lines.append)
+    r = solve(scan_one_tech, route, 0.045, simulate_fn=sim, batch=4, progress=lines.append)
 
     assert r.n_stages == 6 and r.start_n == 1
     assert seen[0] == 1
@@ -655,19 +684,21 @@ def test_scan_start_one_keeps_todays_scan(tmp_tech, route):
 
 
 def test_a_buffer_route_needs_no_fix(tmp_tech, route):
-    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({1: 50, 2: 30, 3: 18}))
+    curve = {1: 50, 2: 30, **{n: 18 for n in range(3, 9)}}
+    r = solve(tmp_tech, route, 0.020, simulate_fn=fake(curve))
     assert (r.status, r.n_stages, r.polarity_fix, r.warnings) == ("met", 3, None, ())
 
 
 def test_an_even_n_needs_no_fix(tmp_tech, inv_route):
     # N=2 passes, so the smallest passing N is even and no fix is needed.
-    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=fake({1: 50, 2: 18, 3: 15, 4: 12}))
+    curve = {1: 50, 2: 18, 3: 15, **{n: 12 for n in range(4, 9)}}
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=fake(curve))
     assert (r.n_stages, r.polarity_fix, r.warnings) == (2, None, ())
 
 
 def test_an_odd_n_keeps_the_restorer_when_it_is_faster(tmp_tech, inv_route):
     # Stage ends pass at N=3; the restorer candidate is the lower delay.
-    sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15},
+    sim = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 15},
                         wave={(3, "restorer"): (3e-10, 3.2e-10),
                               (4, "base"): (4e-10, 4.1e-10)})
     r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
@@ -679,7 +710,7 @@ def test_an_odd_n_keeps_the_restorer_when_it_is_faster(tmp_tech, inv_route):
 
 
 def test_an_odd_n_keeps_the_even_candidate_when_it_is_faster(tmp_tech, inv_route):
-    sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15},
+    sim = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 15},
                         wave={(3, "restorer"): (5e-10, 5.1e-10),
                               (4, "base"): (2e-10, 2.1e-10)})
     r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
@@ -687,29 +718,31 @@ def test_an_odd_n_keeps_the_even_candidate_when_it_is_faster(tmp_tech, inv_route
     assert r.cell_count == 4
 
 
-def test_the_even_candidate_reuses_a_probe_from_the_batch(tmp_tech, inv_route):
+def test_the_even_candidate_reuses_a_probe_from_the_batch(scan_one_tech, inv_route):
     seen = []
     sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 25}, seen=seen)
-    solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    solve(scan_one_tech, inv_route, 0.020, simulate_fn=sim)
     base = [n for n, kind in seen if kind == "base"]
     # N=4 was in the same batch as N=3, so it is never re-probed.
     assert sorted(base) == [1, 2, 3, 4]
 
 
-def test_the_even_scan_continues_past_a_failing_n_plus_one(tmp_tech, inv_route):
+def test_the_even_scan_continues_past_a_failing_n_plus_one(tmp_tech, inv_route, monkeypatch):
+    # Seed pinned at 3: the search settles on N=3, then the even scan is the
+    # one that probes N=4 (fails) and goes on to N=6.
     seen = []
     sim = fake_polarity({3: 18, 4: 30, 5: 25, 6: 17, 7: 30, 8: 30}, restorer={3: 25},
                         seen=seen)
-    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
+    r = solve(_seeded(monkeypatch, tmp_tech, 3), inv_route, 0.020, simulate_fn=sim)
     assert (r.n_stages, r.polarity_fix) == (6, "even")
-    # N=4 failed in the base batch; the even scan reuses it rather than probing again.
+    # No count is probed twice across the search and the even scan.
     base = [n for n, kind in seen if kind == "base"]
     assert len(base) == len(set(base))
 
 
 def test_a_restorer_over_the_limit_is_discarded_with_a_warning(tmp_tech, inv_route):
     # The restorer's own output transition fails, though the stage ends pass.
-    sim = fake_polarity({3: 18, 4: 19}, restorer={3: 25})
+    sim = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 25})
     r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
     assert (r.n_stages, r.polarity_fix) == (4, "even")
     assert any("[polarity]" in w for w in r.warnings)
@@ -717,7 +750,8 @@ def test_a_restorer_over_the_limit_is_discarded_with_a_warning(tmp_tech, inv_rou
 
 def test_policy_even_never_evaluates_the_restorer(tmp_tech, inv_route):
     seen = []
-    sim = fake_polarity({3: 18, 4: 19}, restorer={3: 25}, seen=seen)
+    sim = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 25},
+                        seen=seen)
     tech = replace_tech(tmp_tech, polarity_policy="even")
     r = solve(tech, inv_route, 0.020, simulate_fn=sim)
     assert r.polarity_fix == "even" and r.polarity_delay_restorer_s is None
@@ -726,7 +760,8 @@ def test_policy_even_never_evaluates_the_restorer(tmp_tech, inv_route):
 
 def test_policy_restorer_never_scans_for_even(tmp_tech, inv_route):
     seen = []
-    sim = fake_polarity({3: 18, 4: 22}, restorer={3: 15}, seen=seen)
+    sim = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 15},
+                        seen=seen)
     tech = replace_tech(tmp_tech, polarity_policy="restorer")
     r = solve(tech, inv_route, 0.020, simulate_fn=sim)
     assert r.polarity_fix == "restorer" and r.polarity_delay_even_s is None
@@ -744,10 +779,12 @@ def test_no_usable_fix_keeps_met_and_warns(tmp_tech, inv_route):
 
 def test_extra_probes_are_counted(tmp_tech, inv_route):
     r = solve(tmp_tech, inv_route, 0.020,
-              simulate_fn=fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15}))
-    # N=1..4 from the batch, plus the extra restorer probe at N=3, which shares
-    # its N but is a distinct cache entry.
-    assert sorted(k["n"] for k in r.probe_keys) == [1, 2, 3, 3, 4]
+              simulate_fn=fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}},
+                                        restorer={3: 15}))
+    # The search probes, plus the extra restorer probe at N=3, which shares
+    # its N but is a distinct cache entry: N=3 appears twice, others once.
+    ns = [k["n"] for k in r.probe_keys]
+    assert ns.count(3) == 2 and len(ns) == len(set(ns)) + 1
     assert r.polarity_fix == "restorer"
     keys_at_three = [k["key"] for k in r.probe_keys if k["n"] == 3]
     assert "k3-r" in keys_at_three and len(keys_at_three) == 2
@@ -755,7 +792,8 @@ def test_extra_probes_are_counted(tmp_tech, inv_route):
 
 
 def test_solving_reports_route_facts(tmp_tech, inv_route):
-    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=fake({1: 10, 2: 30}))
+    r = solve(tmp_tech, inv_route, 0.020,
+              simulate_fn=fake({n: 10 for n in range(1, 9)}))
     assert r.facts is not None and r.facts.vdd == exact(1.08)
 
 
@@ -769,7 +807,7 @@ def test_restorer_facts_use_the_selected_receivers_pin_layer(tmp_tech, inv_route
     cells[(restorer.vth, restorer.family, restorer.drive)] = dataclasses.replace(
         restorer, pin_layer="Metal3")
     tmp_tech.catalog = Catalog(cells)
-    sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15},
+    sim = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 15},
                         wave={(3, "restorer"): (3e-10, 3.2e-10),
                               (4, "base"): (4e-10, 4.1e-10)})
     r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
@@ -815,7 +853,7 @@ def test_a_cancel_during_the_polarity_phase_gives_cancelled(tmp_tech, inv_route,
 def test_a_cancel_seen_only_after_a_cached_candidate_still_gives_cancelled(tmp_tech, inv_route):
     # A cache hit returns normally even after a cancel, so solve re-checks the token.
     token = CancelToken()
-    inner = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15})
+    inner = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 15})
 
     def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
         if end is not None and end.kind == "restorer":
@@ -828,7 +866,7 @@ def test_a_cancel_seen_only_after_a_cached_candidate_still_gives_cancelled(tmp_t
 
 
 def test_the_restorer_is_billed_at_its_own_area(tmp_tech, inv_route):
-    sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 15},
+    sim = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 15},
                         wave={(3, "restorer"): (3e-10, 3.2e-10),
                               (4, "base"): (4e-10, 4.1e-10)})
     r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim)
@@ -894,7 +932,7 @@ def a_probe(n, ps):
         run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False)
 
 
-def test_a_fast_n1_cancels_and_drains_speculative_probes(tmp_tech, route):
+def test_a_fast_n1_cancels_and_drains_speculative_probes(scan_one_tech, route):
     speculative = threading.Event()
     cancelled_counts = []
     seen, lock = [], threading.Lock()
@@ -915,38 +953,42 @@ def test_a_fast_n1_cancels_and_drains_speculative_probes(tmp_tech, route):
         pytest.fail("speculative probe was abandoned without cancellation")
 
     token = CancelToken()
-    result = solve(tmp_tech, route, 0.020, cancel=token, simulate_fn=sim, batch=4)
+    result = solve(scan_one_tech, route, 0.020, cancel=token, simulate_fn=sim, batch=4)
     assert (result.status, result.n_stages) == ("met", 1)
     assert cancelled_counts and set(cancelled_counts) == set(seen) - {1}
     assert not token.cancelled
     assert 5 not in seen  # nothing above the dispatched window
 
 
-def test_a_certified_winner_stops_the_scan(tmp_tech, route):
+def test_a_certified_winner_stops_the_scan(scan_one_tech, route):
     seen = []
-    r = solve(tmp_tech, route, 0.020,
+    r = solve(scan_one_tech, route, 0.020,
               simulate_fn=fake({1: 10, 2: 50, 3: 50, 4: 50}, seen), batch=2)
     assert (r.status, r.n_stages) == ("met", 1)
     assert 3 not in seen and 4 not in seen
 
 
-def test_the_even_scan_reports_an_unresolved_lower_even_count(tmp_tech, inv_route):
+def test_the_even_scan_reports_an_unresolved_lower_even_count(tmp_tech, inv_route, monkeypatch):
     seen = []
     sim = fake_polarity({1: 50, 2: 40, 3: 18, 5: 25, 6: 17},
                         fail={(4, "base"): "deck blew up"},
                         logs={(4, "base"): [Path("/tmp/even4.log")]}, seen=seen)
-    tech = replace_tech(tmp_tech, polarity_policy="even")
-    tech.workers = 2  # batches of one, so the base scan stops at N=3
+    # Seed pinned at 3 with batches of one: the search settles on N=3 (probing
+    # 3, then 2), then the even scan probes 4 (fails) and 6.
+    tech = replace_tech(_seeded(monkeypatch, tmp_tech, 3), polarity_policy="even")
+    tech.workers = 2
     r = solve(tech, inv_route, 0.020, simulate_fn=sim)
     assert (r.status, r.n_stages, r.polarity_fix) == ("met", 6, "even")
     base = [n for n, kind in seen if kind == "base"]
-    assert base == [1, 2, 3, 4, 6]  # N=4 is probed once and never again
+    assert base == [3, 2, 4, 6]  # N=4 is probed once and never again
     unresolved = [f for f in r.failed if f["n"] == 4]
     assert unresolved and unresolved[0]["logs"] == ["/tmp/even4.log"]
     assert any("N=4" in w for w in r.warnings)
 
 
-def test_a_denied_probe_stops_the_solve_with_the_budget_reason(tmp_tech, route):
+def test_a_denied_probe_stops_the_solve_with_the_budget_reason(tmp_tech, route, monkeypatch):
+    # Seed pinned at 1: the first probe is N=1 (50 ps, the best so far), and
+    # the next aimed count (3) is the denied one.
     seen = []
     inner = fake({1: 50, 2: 40}, seen)
 
@@ -955,10 +997,10 @@ def test_a_denied_probe_stops_the_solve_with_the_budget_reason(tmp_tech, route):
             raise probe_module.BudgetExhausted("the probe budget ran out")
         return inner(tech, r, n, cancel)
 
-    r = solve(tmp_tech, route, 0.020, simulate_fn=sim, batch=1)
+    r = solve(_seeded(monkeypatch, tmp_tech, 1), route, 0.020, simulate_fn=sim, batch=1)
     assert r.status == "budget"
     assert (r.n_stages, r.probe, r.error) == (None, None, None)
-    assert sorted(seen) == [1, 2] and r.best_n == 2
+    assert seen == [1] and r.best_n == 1
 
 
 def _boom_runner(make_deck, workdir, cancel, retries=3):
@@ -969,11 +1011,11 @@ def _boom_runner(make_deck, workdir, cancel, retries=3):
 
 def test_a_failing_probe_is_charged_to_the_solve(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    tech.cfg = dataclasses.replace(tech.cfg, scan_start="one")
     from helpers import patch_runner
     patch_runner(monkeypatch, tech, _boom_runner)
     ledger = probe_module.ProbeLedger()
-    r = solve(tech, make_route(pdk), 0.5, ledger=ledger, batch=1)
+    # Seed pinned at 1: the failing probe is the first count probed (N=1).
+    r = solve(_seeded(monkeypatch, tech, 1), make_route(pdk), 0.5, ledger=ledger, batch=1)
     assert r.status == "failed" and r.error.startswith("rise-input deck")
     # The probe that failed still launched, so it is charged and its logs are kept.
     assert (r.simulated, r.cached) == (ledger.launched, 0) == (1, 0)

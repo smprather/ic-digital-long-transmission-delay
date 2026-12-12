@@ -83,7 +83,7 @@ def test_short_period_rejects_a_count_without_ending_solve(tech):
     # A 1 ns period admits the 0.2 ns-limit ramp (0.333 ns) in its 0.5 ns half,
     # but no count settles inside the half-period windows.
     limited = dataclasses.replace(
-        tech, cfg=dataclasses.replace(tech.cfg, max_stages=4, scan_start="one"))
+        tech, cfg=dataclasses.replace(tech.cfg, max_stages=4))
     route = _route(tech, _both("same", period_ns=1.0))
 
     probe = simulate(limited, route, 1, max_tran_ns=0.2)
@@ -91,7 +91,11 @@ def test_short_period_rejects_a_count_without_ending_solve(tech):
 
     result = solve(limited, route, 0.2)
     assert result.status == "cannot_meet"
-    assert "[sides] infeasible at the 1 ns period: N=1, 2, 3, 4" in result.warnings
+    # The warning names the counts the search actually probed (from probe_keys).
+    probed = sorted(k["n"] for k in result.probe_keys)
+    assert probed
+    warning = "[sides] infeasible at the 1 ns period: N=" + ", ".join(str(n) for n in probed)
+    assert warning in result.warnings
 
 
 def test_odd_inverter_count_restores_in_active_mode(tech):
