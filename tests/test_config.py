@@ -173,10 +173,10 @@ def test_netlist_source_key_was_removed(tmp_path):
         load_config(bad)
 
 
-def test_version_is_0_7_0():
-    # 0.7.0: the version is part of every probe key, so records from 0.6.0 miss
+def test_version_is_0_8_0():
+    # 0.8.0: the version is part of every probe key, so records from 0.7.0 miss
     # and are simulated again.
-    assert longhaul.__version__ == "0.7.0"
+    assert longhaul.__version__ == "0.8.0"
     pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     assert pyproject["project"]["version"] == longhaul.__version__
 
