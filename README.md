@@ -102,6 +102,18 @@ libGL and libEGL, so Mesa's software libraries must be present. Where the
 bundled library came from, and how to re-fetch and check it, is in
 `vendor/PINNED.md` (`scripts/fetch_xcb_cursor.sh`).
 
+The GUI does not talk to the desktop session. Before Qt starts, it gives Qt a
+session D-Bus address that libdbus refuses, and it tells Qt to ignore the
+desktop's theme. Qt then does no portal or settings traffic, no accessibility
+(AT-SPI) traffic, and does not load GTK. A slow or missing session bus on a VM
+costs nothing, and the window looks the same on every desktop: the fixed dark
+theme at 9 pt in the first installed font of Noto Sans, DejaVu Sans, Liberation
+Sans, else fontconfig's sans-serif (Noto Sans Mono, DejaVu Sans Mono, Liberation
+Mono, monospace for the route diagram's labels). A RHEL 8 desktop install has
+DejaVu; `google-noto-sans-fonts` (AppStream) gives it the screenshots' Noto.
+Screen readers cannot see the window. `dbus-libs` stays on the list above because
+Qt links it.
+
 That is enough for a desktop session (X11 or XWayland). Headless CI should set
 `QT_QPA_PLATFORM=offscreen`, which never loads the xcb plugin and therefore does
 not need the library. If a window fails to start with a plugin error, unset any

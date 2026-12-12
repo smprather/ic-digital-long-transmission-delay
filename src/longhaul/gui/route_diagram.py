@@ -15,6 +15,7 @@ from PyQt6.QtGui import QFont, QFontMetrics, QPainter, QPainterPath, QPalette, Q
 from PyQt6.QtWidgets import QSizePolicy, QWidget
 
 from longhaul import outputs
+from longhaul.gui.theme import MONO_FONTS
 from longhaul.model import wire_geometry
 
 # Layout constants, in pixels.
@@ -293,7 +294,7 @@ class RouteDiagramWidget(QWidget):
     def _name_font(self, scale: float | None = None) -> QFont:
         font = QFont(self.font())
         font.setStyleHint(QFont.StyleHint.Monospace)
-        font.setFamily("monospace")
+        font.setFamilies(list(MONO_FONTS))
         font.setPointSizeF(max(6.0, font.pointSizeF() * 0.85 * (
             self._name_scale if scale is None else scale)))
         return font

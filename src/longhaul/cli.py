@@ -498,10 +498,14 @@ def _gui(args) -> int:
     from PyQt6.QtWidgets import QApplication
 
     import longhaul.gui as gui
+    from longhaul.gui.desktop import isolate_from_desktop
     from longhaul.gui.main_window import MainWindow
     from longhaul.gui.theme import install_theme
 
-    app = QApplication.instance() or QApplication([sys.argv[0]])
+    app = QApplication.instance()
+    if app is None:
+        isolate_from_desktop()
+        app = QApplication([sys.argv[0]])
     install_theme(app)
     try:
         # The study files first: a bad one needs no tools. `demo --gui` has none.

@@ -1,7 +1,7 @@
 """Longhaul's fixed desktop palette, widget styling, and plot colors."""
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPalette, QPen
+from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPalette, QPen
 from PyQt6.QtWidgets import QApplication, QProxyStyle
 
 from longhaul.sweep_plot import PlotStyle
@@ -25,6 +25,15 @@ SELECTION = "#28536e"
 WARNING = "#f4c474"
 ERROR = "#ff8c9e"
 
+# Font fallback chains: Qt takes the first family installed, and for a glyph the
+# chosen font lacks it tries the rest in order. Noto is what the README
+# screenshots show. RHEL 8's desktop "Fonts" group installs DejaVu (BaseOS); Noto
+# Sans is in AppStream but not in that group. Liberation (BaseOS) comes next. The
+# fontconfig alias at the end hands a host with none of them to its own default.
+UI_FONTS = ("Noto Sans", "DejaVu Sans", "Liberation Sans", "Sans Serif")
+MONO_FONTS = ("Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "monospace")
+UI_POINT_SIZE = 9.0
+
 PLOT_STYLE = PlotStyle(
     figure=WINDOW, surface=BASE, ink=INK, muted=MUTED, grid=GRID,
     accent=ACCENT, series=("#62d9f4", WARNING, "#b7a2ff", ACCENT, "#fa99be",
@@ -37,6 +46,11 @@ def install_theme(app: QApplication) -> None:
     app.setStyle(_LonghaulStyle("Fusion"))
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
     app.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
+    font = QFont()
+    font.setFamilies(list(UI_FONTS))
+    font.setStyleHint(QFont.StyleHint.SansSerif)
+    font.setPointSizeF(UI_POINT_SIZE)
+    app.setFont(font)
 
     role = QPalette.ColorRole
     palette = QPalette()
