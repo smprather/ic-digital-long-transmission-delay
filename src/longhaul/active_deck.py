@@ -134,6 +134,10 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                          max_tran_ns: float | None = None):
     """The cycle circuit: victim plus both neighbor wires on one common mesh.
 
+    A same/opposite neighbor also carries an outer route the shields never
+    see: a copy of the victim chain (repeaters, vias, end) on its own mesh,
+    driven from `in` and laterally coupled to the neighbor.
+
     Returns a `Circuit` with `edge == CYCLE`; every crossing measure is
     optional and windowed to the second cycle, so a missing crossing comes
     back absent instead of failing the run.
@@ -188,6 +192,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                  for k in range(n_stages)]
         repeater_order[prefix] = order
         repeater_at[prefix] = set(order)
+    outer_sides = {side for side, a in driven.items() if a.mode in ("same", "opposite")}
+    for side in outer_sides:
+        repeater_at[f"{side}xw"] = set(victim_repeaters)
     tap_at: dict[str, set[int]] = {}
     for side, aggressor in (("l", sides.left), ("r", sides.right)):
         if aggressor.mode == "shield":
@@ -217,6 +224,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             # can save; give its waveform signals constant-zero nodes instead.
             elements.append(f"V{side}src {side}src 0 0")
             elements.append(f"V{side}far {side}far 0 0")
+            elements.append(f"V{side}xfar {side}xfar 0 0")
             continue
         # A staggered source drives the lead-in mesh node at A directly.
         source_node = prefix + "0" if aggressor.stagger > 0 else f"{side}src"
@@ -228,6 +236,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                 _square_wave_points(timing.t0_s, timing.period_s, delay,
                                     aggressor.mode == "opposite",
                                     ramp_rise, ramp_fall, vdd)))
+        if side not in outer_sides:
+            elements.append(f"V{side}xfar {side}xfar 0 0")
 
     def boundary_index(k: int) -> int:
         return index_of[grid(k * stage_um)]
@@ -277,14 +287,22 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     # The common mesh: series R and pi ground caps per wire, lateral caps to
     # each neighbor at corresponding nodes.
     couple_half = wire.c_couple_unscaled_f_per_um / 2
+    mesh_prefixes = ("vw", "lw", "rw") + tuple(
+        f"{side}xw" for side in ("l", "r") if side in outer_sides)
     for j in range(len(positions) - 1):
         piece_um = positions[j + 1] - positions[j]
-        for prefix in ("vw", "lw", "rw"):
+        for prefix in mesh_prefixes:
             a, b = start_node(prefix, j), end_node(prefix, j + 1)
             if not (a == "0" and b == "0"):
                 elements.append(f"R{prefix}{j} {a} {b} {wire.r_ohm_per_um * piece_um:.6g}")
-            ground = (wire.c_ground_f_per_um if prefix == "vw"
-                      else wire.c_ground_f_per_um + couple_half)
+            if prefix == "vw":
+                ground = wire.c_ground_f_per_um
+            elif prefix.endswith("xw"):
+                ground = wire.c_ground_f_per_um + couple_half
+            elif prefix[0] in outer_sides:
+                ground = wire.c_ground_f_per_um
+            else:
+                ground = wire.c_ground_f_per_um + couple_half
             half = ground * piece_um / 2
             if a != "0":
                 elements.append(f"Cg{prefix}{j}a {a} 0 {half:.6g}")
@@ -296,6 +314,12 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                             f"{start_node(prefix, j)} {lateral:.6g}")
             elements.append(f"Cl{prefix}{j}b {end_node('vw', j + 1)} "
                             f"{end_node(prefix, j + 1)} {lateral:.6g}")
+        for side in ("l", "r"):
+            if side in outer_sides:
+                elements.append(f"Cl{side}xw{j}a {start_node(f'{side}w', j)} "
+                                f"{start_node(f'{side}xw', j)} {lateral:.6g}")
+                elements.append(f"Cl{side}xw{j}b {end_node(f'{side}w', j + 1)} "
+                                f"{end_node(f'{side}xw', j + 1)} {lateral:.6g}")
 
     # Driven aggressor repeaters on the neighbor rail.
     for side, aggressor in driven.items():
@@ -319,6 +343,46 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             if wire.via_up_ohm > 0:
                 elements.append(f"Rup{side}{k + 1} {out} {start_node(prefix, j)} "
                                 f"{wire.via_up_ohm:.6g}")
+
+    # Outer routes: a copy of the victim chain on the neighbor rail, driven
+    # from `in` and coupled only to its neighbor.
+    for side in ("l", "r"):
+        if side not in outer_sides:
+            continue
+        prefix = f"{side}xw"
+        outer_in = outer_end = "in"
+        for k in range(1, n_stages + 1):
+            last = k == n_stages
+            start = start_node(prefix, boundary_index(k - 1))
+            out = f"{side}x{k}o" if wire.via_up_ohm > 0 else start
+            elements += _cell_lines(cell, f"{side}x{k}", outer_in, out,
+                                    route.supply_pin_ohms, "vddn")
+            nodeset_nodes.append((out, arrivals_rise[k - 1]))
+            if wire.via_up_ohm > 0:
+                elements.append(f"Rup{side}x{k} {out} {start} {wire.via_up_ohm:.6g}")
+            arrive = end_node(prefix, boundary_index(k))
+            via = wire.via_down_end_ohm if last else wire.via_down_ohm
+            if (not last or resolved_end.kind != "open") and via > 0:
+                elements.append(f"Rdn{side}x{k} {arrive} {side}xp{k} {via:.6g}")
+                outer_end = f"{side}xp{k}"
+            else:
+                outer_end = arrive
+            outer_in = outer_end
+        # The end cell sits behind the last via, as the victim's does.
+        if load is not None:
+            elements += _cell_lines(load, f"{side}xL", outer_end, f"{side}xeo",
+                                    route.supply_pin_ohms, "vddn")
+            nodeset_nodes.append((f"{side}xeo", _flip(arrivals_rise[-1])
+                                  if load.inverting else arrivals_rise[-1]))
+        elif restorer is not None:
+            elements += _cell_lines(restorer, f"{side}xR", outer_end, f"{side}xro",
+                                    route.supply_pin_ohms, "vddn")
+            elements += _cell_lines(restorer, f"{side}xF", f"{side}xro",
+                                    f"{side}xeo", route.supply_pin_ohms, "vddn",
+                                    m=resolved_end.fanout)
+            nodeset_nodes.append((f"{side}xro", arrivals_rise[-1]))
+            nodeset_nodes.append((f"{side}xeo", _flip(arrivals_rise[-1])
+                                  if restorer.inverting else arrivals_rise[-1]))
     nodesets = tuple((node, initial_level(arr, vdd)) for node, arr in nodeset_nodes)
 
     measured_nodes = list(ends) + ([target] if restorer is not None else [])
@@ -364,6 +428,11 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             return Signal("v", f"{side}far")
         return Signal("v", f"{side}w{len(positions) - 1}")
 
+    def outer_far_signal(side: str) -> Signal:
+        if side in outer_sides:
+            return Signal("v", f"{side}xw{len(positions) - 1}")
+        return Signal("v", f"{side}xfar")
+
     title = f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um cycle input"
     return Circuit(
         title=title, temperature_c=pvt.temperature, models=resolve_models(
@@ -373,7 +442,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         tstop_s=timing.tstop_s, measures=tuple(measures),
         waveform=(Signal("v", "in"), Signal("v", target),
                   source_signal("l", sides.left), far_signal("l", sides.left),
-                  source_signal("r", sides.right), far_signal("r", sides.right)),
+                  source_signal("r", sides.right), far_signal("r", sides.right),
+                  outer_far_signal("l"), outer_far_signal("r")),
         edge=CYCLE, n_stages=n_stages, names=names, derate=th.slew_derate,
         end=resolved_end, optional=tuple(crossing_names))
 

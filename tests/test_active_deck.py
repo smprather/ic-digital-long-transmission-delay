@@ -16,6 +16,7 @@ from longhaul.active_deck import (
     mesh_positions,
 )
 from longhaul.deck import QUIET_S, build_circuit
+from longhaul.measure import Signal
 from longhaul.model import end_spec, wire_model
 from longhaul.sides import Aggressor, SideRoutes
 
@@ -78,36 +79,121 @@ def test_capacitance_totals(pdk):
     sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
     circuit, wire = _circuit(pdk, sides)
     length = 300.0
+    couple_half = wire.c_couple_unscaled_f_per_um / 2
     assert _cap_sum(circuit, "Cgvw") == pytest.approx(
         wire.c_ground_f_per_um * length, rel=1e-9)
-    assert _cap_sum(circuit, "Cllw") == pytest.approx(
-        wire.c_couple_unscaled_f_per_um / 2 * length, rel=1e-9)
-    assert _cap_sum(circuit, "Clrw") == pytest.approx(
-        wire.c_couple_unscaled_f_per_um / 2 * length, rel=1e-9)
+    assert _cap_sum(circuit, "Cllw") == pytest.approx(couple_half * length, rel=1e-9)
+    assert _cap_sum(circuit, "Clrw") == pytest.approx(couple_half * length, rel=1e-9)
+    # abs=0: these sums are far below pytest.approx's default absolute
+    # tolerance, and the element values are formatted to 6 significant figures.
+    assert _cap_sum(circuit, "Cllxw") == pytest.approx(
+        couple_half * length, rel=1e-6, abs=0.0)
+    # The neighbor with an outer route drops the +couple_half ground term its
+    # outer side used to carry; the outer route carries it instead.
     assert _cap_sum(circuit, "Cglw") == pytest.approx(
-        (wire.c_ground_f_per_um + wire.c_couple_unscaled_f_per_um / 2) * length, rel=1e-9)
+        wire.c_ground_f_per_um * length, rel=1e-6, abs=0.0)
+    assert _cap_sum(circuit, "Cglxw") == pytest.approx(
+        (wire.c_ground_f_per_um + couple_half) * length, rel=1e-6, abs=0.0)
 
 
 def test_multiplier_scales_only_ground_terms(pdk):
     sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
     plain, _w1 = _circuit(pdk, sides, cap_multiplier=1.0)
     scaled, _w2 = _circuit(pdk, sides, cap_multiplier=1.5)
-    for prefix in ("Cllw", "Clrw"):
+    for prefix in ("Cllw", "Clrw", "Cllxw"):
         assert _cap_sum(scaled, prefix) == pytest.approx(_cap_sum(plain, prefix), rel=1e-12)
     assert _cap_sum(scaled, "Cgvw") == pytest.approx(1.5 * _cap_sum(plain, "Cgvw"), rel=1e-12)
+
+
+def test_outer_routes_follow_same_and_opposite_neighbors(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("same"))
+    circuit, _wire = _circuit(pdk, sides)
+    assert any("lxw" in line for line in circuit.elements)
+    assert any("rxw" in line for line in circuit.elements)
+
+    quiet = SideRoutes(True, 20.0, Aggressor("static0"), Aggressor("shield"))
+    circuit, _wire = _circuit(pdk, quiet)
+    assert not any("xw" in line for line in circuit.elements)
+
+
+def test_an_outer_route_copies_the_victim_chain(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite", stagger=0.5),
+                       Aggressor("shield"))
+    circuit, _wire = _circuit(pdk, sides)
+    first = next(line.split() for line in circuit.elements
+                 if line.split()[0] == "Xlx1")
+    assert "in" in first[1:-1]
+
+    positions = mesh_positions(300.0, 100.0, (0.5,), (), pdk.cfg.max_pi_segment_um)
+    victim_at = [next(i for i, p in enumerate(positions) if abs(p - k * 100.0) < 1e-9)
+                 for k in range(3)]
+    ups = _parts(circuit, "Ruplx")
+    assert len(ups) == 3
+    assert [p[2] for p in ups] == [f"lxw{j}b" for j in victim_at]
+
+    supply = [line.split() for line in circuit.elements
+              if line.split()[0] in ("Rvplx1", "Rvplx2", "Rvplx3")]
+    assert len(supply) == 3 and all(p[1] == "vddn" for p in supply)
+
+
+def _outer_cell_lines(circuit, side):
+    return [line.split() for line in circuit.elements
+            if line.split()[0].startswith((f"X{side}x", f"Rvp{side}x", f"Rvg{side}x"))]
+
+
+def test_outer_route_copies_the_victim_end(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
+    loaded, _wire = _circuit(pdk, sides, kind="end_load")
+    lines = _outer_cell_lines(loaded, "l")
+    assert any(p[0] == "XlxL" for p in lines)
+    assert any(p[0] == "RvplxL" and p[1] == "vddn" for p in lines)
+    assert not any("vdd_r" in p or "vddl_r" in p for p in lines)
+
+    restored, _wire = _circuit(pdk, sides, kind="restorer")
+    lines = _outer_cell_lines(restored, "l")
+    assert any(p[0] == "XlxR" and p[1] == "vddn" or p[0] == "RvplxR" and p[1] == "vddn"
+               for p in lines)
+    fanout = next(line for line in restored.elements if line.split()[0] == "XlxF")
+    assert fanout.split()[-1].startswith("m=")
+    assert any(p[0] == "RvplxF" and p[1] == "vddn" for p in lines)
+    assert not any("vdd_r" in p or "vddl_r" in p for p in lines)
+
+
+def test_the_outer_end_cell_sits_behind_the_last_via_like_the_victims(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
+    for kind, tag in (("end_load", "L"), ("restorer", "R")):
+        circuit, wire = _circuit(pdk, sides, kind=kind)
+        assert wire.via_down_end_ohm > 0
+        victim = next(line.split() for line in circuit.elements
+                      if line.split()[0] == f"X{tag}")
+        outer = next(line.split() for line in circuit.elements
+                     if line.split()[0] == f"Xlx{tag}")
+        assert "p3" in victim
+        assert "lxp3" in outer
+
+
+def test_the_cycle_waveform_saves_both_outer_far_ends(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
+    circuit, _wire = _circuit(pdk, sides)
+    positions = mesh_positions(300.0, 100.0, (0.0,), (), pdk.cfg.max_pi_segment_um)
+    last = len(positions) - 1
+    assert circuit.waveform[6] == Signal("v", f"lxw{last}")
+    assert circuit.waveform[7] == Signal("v", "rxfar")
+    assert "Vrxfar rxfar 0 0" in circuit.elements
 
 
 def test_aggressor_repeater_positions(pdk):
     sides = SideRoutes(True, 20.0, Aggressor("opposite", 0.0, 0.5), Aggressor("shield"))
     circuit, _wire = _circuit(pdk, sides)
     positions = mesh_positions(300.0, 100.0, (0.5,), (), pdk.cfg.max_pi_segment_um)
-    ups = _parts(circuit, "Rupl")
+    ups = [p for p in _parts(circuit, "Rupl") if p[0] in ("Rupl1", "Rupl2", "Rupl3")]
     assert len(ups) == 3
     landed = [positions[int(p[2][2:].removesuffix("b"))] for p in ups]
     assert landed == pytest.approx([50.0, 150.0, 250.0])
     aligned, _w = _circuit(pdk, SideRoutes(True, 20.0, Aggressor("opposite"),
                                            Aggressor("shield")))
-    assert len(_parts(aligned, "Rupl")) == 3
+    assert len([p for p in _parts(aligned, "Rupl")
+                if p[0] in ("Rupl1", "Rupl2", "Rupl3")]) == 3
     assert not _parts(aligned, "Rdnl1")
     first = next(line.split() for line in aligned.elements
                  if line.split()[0] == "Xl1")

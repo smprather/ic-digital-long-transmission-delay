@@ -841,9 +841,12 @@ The results area has two tabs:
   panels on one time axis. The upper panel is the victim at both ends, with
   each window's delay bracket read from the probe's own delays. The lower
   panel is each driven neighbor at both ends (a shield neighbor is not
-  drawn) beside the victim's end of line. Its title gives, for each window,
-  how far each neighbor's far end leads or trails the victim's at VDD/2,
-  next to the victim's end-of-line transition: a neighbor that leads by
+  drawn) beside the victim's end of line, with each same- or
+  opposite-polarity neighbor's outer route far end drawn in the neighbor's
+  colour, dash-dot. Its title gives, for each window,
+  how far each neighbor's far end (and each outer route's far end) leads
+  or trails the victim's at VDD/2, next to the victim's end-of-line
+  transition: a neighbor that leads by
   about a transition has finished switching before the victim does, so it
   no longer couples into the victim's edge. The leads are read from the
   stored waveform, which keeps at most 2000 samples per cycle file.
@@ -982,6 +985,16 @@ Every key is optional, and a file without the table is inactive, exactly as
 before. Half the period must exceed the input ramp, and a stage count whose
 signals cannot settle inside a half-period window is reported infeasible
 rather than solved.
+
+Each same- or opposite-polarity neighbor also gets an outer route beyond
+it: a copy of the victim chain (same stimulus, repeater placement and end)
+on its own wire, laterally coupled to the neighbor. The neighbor is then
+aggressed on both sides, like the victim is, instead of seeing a quiet
+wire on its outer side. Only one outer route per side is simulated and
+coupling stays nearest-neighbor only. Measured leads showed a victim's
+neighbors switching well ahead of the victim, so a quiet outer side
+understated the load; the outer copy, being a victim copy, keeps pace
+with the victim by construction.
 
 When `layer` varies, `below_layer` and `above_layer` cannot be swept as well:
 they follow the layer through `below` and `above`. `below` is `one_below` (the

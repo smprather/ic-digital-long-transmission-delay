@@ -222,15 +222,25 @@ def _log_links(logs) -> str:
 
 
 def _read_cycle_wave(path: Path) -> list[tuple[float, ...]]:
-    """The numeric samples of a decimated cycle waveform (7 columns), or empty."""
+    """The numeric samples of a decimated cycle waveform, or empty.
+
+    Seven columns (time, victim at A and B, each neighbor's source and far
+    end), or nine with both outer far ends appended. One width per file:
+    the first numeric row sets it and rows of the other width are skipped.
+    """
     try:
         text = path.read_text()
     except OSError:
         return []
     rows = []
+    width: int | None = None
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) != 7:
+        if len(parts) not in (7, 9):
+            continue
+        if width is None:
+            width = len(parts)
+        elif len(parts) != width:
             continue
         try:
             rows.append(tuple(float(part) for part in parts))
@@ -1750,8 +1760,9 @@ class MainWindow(QMainWindow):
         neighbors on `side_ax`, with the victim's end of line for reference.
 
         Columns of `cycle_wave.dat`: time, victim at A, victim end of line,
-        then each neighbor's source and far end. A shield side is not drawn:
-        its columns are the deck's constant-zero placeholders.
+        then each neighbor's source and far end and, on a 9-column file, each
+        outer far end. A shield side is not drawn: its columns are the deck's
+        constant-zero placeholders.
         """
         timing = CycleTiming(QUIET_S, result.route.sides.period_ns * 1e-9)
         rows = _read_cycle_wave(probe.run_dir / "cycle_wave.dat")
@@ -1763,7 +1774,7 @@ class MainWindow(QMainWindow):
             return
         apply_style(self.wave_figure, side_ax, style)
         times = [row[0] * 1e9 for row in rows]
-        columns = [[row[i] for row in rows] for i in range(7)]
+        columns = [[row[i] for row in rows] for i in range(len(rows[0]))]
         traces: list[_EdgeTrace] = []
         notes: list[str] = []
         for edge in ("rise", "fall"):
@@ -1800,6 +1811,16 @@ class MainWindow(QMainWindow):
                          label=f"{side} neighbor at A", gid=f"trace:{side}:A", zorder=2)
             side_ax.plot(times, far, color=colour, linewidth=1.6,
                          label=f"{side} neighbor at B", gid=f"trace:{side}:B", zorder=3)
+        for side, column, colour in (("left", 7, style.series[1]),
+                                     ("right", 8, style.series[2])):
+            if len(columns) <= column:
+                continue
+            if getattr(result.route.sides, side).mode not in ("same", "opposite"):
+                continue
+            letter = side[0]
+            side_ax.plot(times, columns[column], color=colour, linestyle="-.",
+                         linewidth=1.0, label=f"outer {side} route at B",
+                         gid=f"trace:{letter}x:B", zorder=3)
         top = blended_transform_factory(ax.transData, ax.transAxes)
         for edge, colour in (("rise", style.series[0]), ("fall", style.series[1])):
             start_s, end_s = timing.window(edge)
@@ -1847,7 +1868,7 @@ class MainWindow(QMainWindow):
             window_times = [times[i] for i in inside]
             crossing = {column: _first_crossing(window_times,
                                                 [columns[column][i] for i in inside], half)
-                        for column in (2, 4, 6)}
+                        for column in range(len(columns)) if column >= 2}
             t_victim = crossing[2]
             parts: list[str] = []
             for side, column, colour in (("left", 4, style.series[1]),
@@ -1862,6 +1883,20 @@ class MainWindow(QMainWindow):
                 lead_ps = (t_victim - t_far) * 1e3
                 word = "leads" if lead_ps >= 0 else "trails"
                 parts.append(f"{side} {word} by {abs(lead_ps):.0f} ps")
+            for side, column, colour in (("left", 7, style.series[1]),
+                                         ("right", 8, style.series[2])):
+                if len(columns) <= column:
+                    continue
+                if getattr(result.route.sides, side).mode not in ("same", "opposite"):
+                    continue
+                t_outer = crossing[column]
+                if t_victim is None or t_outer is None:
+                    continue
+                ax.plot([t_outer], [half], marker="o", linestyle="none", color=colour,
+                        gid=f"lead:{side[0]}x:{edge}", zorder=4)
+                lead_ps = (t_victim - t_outer) * 1e3
+                word = "leads" if lead_ps >= 0 else "trails"
+                parts.append(f"outer {side} {word} by {abs(lead_ps):.0f} ps")
             if not parts:
                 continue
             ax.plot([t_victim], [half], marker="o", linestyle="none", color=style.muted,

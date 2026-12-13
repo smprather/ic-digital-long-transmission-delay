@@ -99,10 +99,12 @@ def test_short_period_rejects_a_count_without_ending_solve(tech):
 
 
 def test_odd_inverter_count_restores_in_active_mode(tech):
-    # At 4000 um and a 0.5 ns limit the smallest passing count is the odd N=3,
-    # which inverts; the polarity fix must answer in active mode too.
+    # At 4000 um and a 0.3 ns limit the passing counts invert without a fix;
+    # the polarity fix must answer in active mode too. (With outer routes the
+    # neighbor loads the victim less, so at 0.5 ns the even N=2 already
+    # passes and needs no fix.)
     route = _route(tech, _both("same"), length_um=4000.0, family="inv", drive=4)
-    result = solve(tech, route, 0.5)
+    result = solve(tech, route, 0.3)
 
     assert result.status == "met"
     assert result.polarity_fix in ("restorer", "even")

@@ -2116,9 +2116,11 @@ def test_gui_preloads_a_solve_file(launch):
     assert w.side_settings().left.mode == "same"
 
 
-def _cycle_wave_text(amplitude=None, vdd=1.08):
+def _cycle_wave_text(amplitude=None, vdd=1.08, outer=False):
     """A canned cycle_wave.dat: the input crosses in the first cycle too, then
-    rises in the rise window (20.1-30.1 ns) and falls in the fall window."""
+    rises in the rise window (20.1-30.1 ns) and falls in the fall window. With
+    `outer`, two more columns: the left outer far end (the victim's polarity,
+    50 ps behind the victim's end) and a right outer held at 0."""
     amp = vdd if amplitude is None else amplitude
 
     def ramp(t, a, b):
@@ -2129,21 +2131,26 @@ def _cycle_wave_text(amplitude=None, vdd=1.08):
                       + ramp(t, 20.1, 21.1) - ramp(t, 35.1, 36.1))
 
     lines = ["time v(in) v(target) v(lsrc) v(lfar) v(rsrc) v(rfar)"]
+    if outer:
+        lines[0] += " v(lxfar) v(rxfar)"
     t = 0.1
     while t <= 40.1 + 1e-9:
-        lines.append(f"{t * 1e-9:.10e} {vin(t):.10g} {vin(t - 0.3):.10g} "
-                     f"{amp - vin(t):.10g} {amp - vin(t - 0.4):.10g} 0 0")
+        line = (f"{t * 1e-9:.10e} {vin(t):.10g} {vin(t - 0.3):.10g} "
+                f"{amp - vin(t):.10g} {amp - vin(t - 0.4):.10g} 0 0")
+        if outer:
+            line += f" {vin(t - 0.35):.10g} 0"
+        lines.append(line)
         t += 0.25
     return "\n".join(lines) + "\n"
 
 
-def _active_result(result, run_dir, amplitude=None):
+def _active_result(result, run_dir, amplitude=None, outer=False):
     from longhaul.sides import Aggressor, SideRoutes
 
     sides = SideRoutes(active=True, period_ns=20.0, left=Aggressor("opposite"),
                        right=Aggressor("shield"))
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "cycle_wave.dat").write_text(_cycle_wave_text(amplitude))
+    (run_dir / "cycle_wave.dat").write_text(_cycle_wave_text(amplitude, outer=outer))
     return dataclasses.replace(
         result,
         route=dataclasses.replace(result.route, sides=sides),
@@ -2192,6 +2199,36 @@ def test_the_side_panel_names_how_far_each_neighbor_runs_ahead(qtbot, gui_tech,
              if str(line.get_gid()).startswith("lead:")}
     assert marks["lead:left:rise"] - marks["lead:victim:rise"] == pytest.approx(0.1)
     assert marks["lead:left:fall"] == pytest.approx(36.0)
+
+
+def test_the_side_panel_draws_the_outer_route(qtbot, gui_tech, tmp_path, result):
+    active = _active_result(result, tmp_path, outer=True)
+    w = window(qtbot, gui_tech)
+
+    w._draw_waveform(active, gui_tech)
+
+    lines = {line.get_gid(): line for line in w.side_axes.get_lines()}
+    assert "trace:lx:B" in lines
+    assert lines["trace:lx:B"].get_label() == "outer left route at B"
+    assert lines["trace:lx:B"].get_linestyle() == "-."
+    assert not any("outer right" in line.get_label()
+                   for line in w.side_axes.get_lines())
+
+
+def test_the_side_panel_names_the_outer_lead(qtbot, gui_tech, tmp_path, result):
+    """The canned outer far end reaches B 0.35 ns after A, 50 ps behind the
+    victim's end, in both windows."""
+    active = _active_result(result, tmp_path, outer=True)
+    w = window(qtbot, gui_tech)
+
+    w._draw_waveform(active, gui_tech)
+
+    title = w.side_axes.get_title(loc="left")
+    tran_ps = {"rise": active.probe.tran_rise_s[-1] * 1e12,
+               "fall": active.probe.tran_fall_s[-1] * 1e12}
+    for edge in ("rise", "fall"):
+        assert (f"{edge} window: left trails by 100 ps, outer left trails by 50 ps, "
+                f"victim tran {tran_ps[edge]:.0f} ps") in title
 
 
 def test_a_lumped_waveform_has_no_side_panel(qtbot, gui_tech, tmp_path):
