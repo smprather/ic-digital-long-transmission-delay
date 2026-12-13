@@ -834,18 +834,28 @@ def _lines(ax, gid):
     return [line for line in ax.lines if line.get_gid() == gid]
 
 
-def canned_with(tmp_path, *, warn=None, wave=True, facts=True, flat_input=False):
+def canned_with(tmp_path, *, warn=None, wave=True, facts=True, flat_input=False,
+                delays=None):
     """A canned result whose probe points at `tmp_path`, optionally with waveforms.
 
     Each deck ramps node A between 0.1 and 0.13 ns and node B across its own arrival
     edge, so that B crosses the midpoint at the input crossing plus the canned delay.
-    `flat_input` leaves A at its starting level, so it never crosses its threshold."""
+    `flat_input` leaves A at its starting level, so it never crosses its threshold.
+    `delays` (rise, fall in s) replaces the canned delays before the waves are drawn."""
     from longhaul.model import RouteFacts
 
     def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
         result = canned(route, max_tran_ns)
+        if delays is not None:
+            result = dataclasses.replace(result, probe=dataclasses.replace(
+                result.probe, delay_rise_s=delays[0], delay_fall_s=delays[1]))
         wave_dir = tmp_path if wave else tmp_path / "missing"
         wave_dir.mkdir(parents=True, exist_ok=True)
+        settle = {}  # s: B reaches 99% of its 0.2 ns linear swing
+        for edge in ("rise", "fall"):
+            delay_ns = (result.probe.delay_rise_s if edge == "rise"
+                        else result.probe.delay_fall_s) * 1e9
+            settle[edge] = (0.115 + delay_ns - 0.1 + 0.198) * 1e-9
         if wave:
             vdd = 1.08
             for edge in ("rise", "fall"):
@@ -864,7 +874,8 @@ def canned_with(tmp_path, *, warn=None, wave=True, facts=True, flat_input=False)
             result.probe, run_dir=wave_dir, end_kind="end_load",
             energy_rise_j=2.0e-14, energy_fall_j=1.8e-14,
             i_init_rise_a=1e-6, i_init_fall_a=3e-6,
-            t_settle_rise_s=4e-9, t_settle_fall_s=4.2e-9, tran_step_ps=10.0)
+            t_settle_rise_s=settle["rise"], t_settle_fall_s=settle["fall"],
+            tran_step_ps=10.0)
         route_facts = RouteFacts(
             vdd=1.08, r_ohm_per_um=0.69, c_f_per_um=5.9e-16, c_ground_f_per_um=3e-16,
             c_couple_f_per_um=2.9e-16, r_total_ohm=2070.0, c_total_f=1.8e-12,
@@ -1055,12 +1066,44 @@ def test_the_waveform_merges_coincident_thresholds_into_one_entry(qtbot, gui_tec
     assert levels == pytest.approx([0.2 * 1.08, 0.54, 0.8 * 1.08])
 
 
-def test_the_wave_axis_shows_twice_the_measured_delay(qtbot, gui_tech, tmp_path):
+def _settled_right(probe):
+    """The axis edge the waveform should show: node B's later 99% settle, padded 5%."""
+    return 1.05 * max(probe.t_settle_rise_s, probe.t_settle_fall_s) * 1e9
+
+
+def test_the_wave_axis_runs_until_node_b_settles(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     probe = w.accepted_result.probe
-    expected = 2.0 * max(probe.delay_rise_s, probe.delay_fall_s) * 1e9
-    assert w.wave_axes.get_xlim() == pytest.approx((0.0, expected))
+    assert w.wave_axes.get_xlim() == pytest.approx((0.0, _settled_right(probe)))
+
+
+def test_the_wave_axis_keeps_a_fast_arrival_in_view(qtbot, gui_tech, tmp_path):
+    """Issue #14: a delay shorter than node A's own crossing time put B's crossing
+    past 2 * delay. Running the axis to B's settle keeps the arrival, both delay
+    brackets and the end of B's transition in view."""
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, delays=(5e-11, 6e-11)))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    probe = w.accepted_result.probe
+    ax = w.wave_axes
+    left, right = ax.get_xlim()
+    assert (left, right) == pytest.approx((0.0, _settled_right(probe)))
+    for edge in ("rise", "fall"):
+        assert _lines(ax, f"point:{edge}:B")[0].get_xdata()[0] < right
+
+
+def test_the_wave_axis_shows_the_whole_trace_without_a_settle_time(qtbot, gui_tech,
+                                                                    tmp_path):
+    canned_fn = canned_with(tmp_path)
+
+    def solve_fn(*args, **kwargs):
+        result = canned_fn(*args, **kwargs)
+        return dataclasses.replace(result, probe=dataclasses.replace(
+            result.probe, t_settle_rise_s=None, t_settle_fall_s=None))
+
+    w = window(qtbot, gui_tech, solve_fn=solve_fn)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert w.wave_axes.get_xlim() == pytest.approx((0.0, 4.0))  # the canned trace end
 
 
 def test_the_waveform_tags_node_b_on_an_inverted_arrival(qtbot, gui_tech, tmp_path):

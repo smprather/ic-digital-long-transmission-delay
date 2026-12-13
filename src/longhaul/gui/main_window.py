@@ -299,6 +299,30 @@ class _EdgeTrace:
     delay_s: float
 
 
+WAVE_PAD = 0.05  # the axis runs this fraction past node B's settle
+
+
+def _wave_right_ns(probe, traces: list[_EdgeTrace]) -> float | None:
+    """The waveform's right edge in ns: just past where node B finishes its
+    transition, so the plot shows the whole of both edges.
+
+    Each deck's settle is where node B reaches 99% of its swing (the deck's
+    t_settle measure). The later of the two, padded by WAVE_PAD, sets the edge,
+    never beyond the simulated trace. A probe without settle times shows each
+    trace to its end.
+    """
+    settles = {"rise": probe.t_settle_rise_s, "fall": probe.t_settle_fall_s}
+    right = None
+    for trace in traces:
+        if not trace.times:
+            continue
+        settle = settles[trace.edge]
+        end = trace.times[-1]
+        reach = end if settle is None else min((1.0 + WAVE_PAD) * settle * 1e9, end)
+        right = reach if right is None else max(right, reach)
+    return right
+
+
 class SolveWorker(QThread):
     """Runs one solve. Every exception is captured in `error`, never raised."""
 
@@ -1698,9 +1722,9 @@ class MainWindow(QMainWindow):
                            gid="threshold", zorder=1,
                            label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
             self._mark_crossings(ax, traces, style, bool(notes))
-            delays = [d for d in (probe.delay_rise_s, probe.delay_fall_s) if d]
-            if delays:
-                ax.set_xlim(0.0, 2.0 * max(delays) * 1e9)
+            right = _wave_right_ns(probe, traces)
+            if right is not None:
+                ax.set_xlim(0.0, right)
             ax.set_xlabel("time (ns)")
             ax.set_ylabel("voltage (V)")
             # The legend sits outside the axes, so it can never cover a trace.
