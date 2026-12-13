@@ -73,7 +73,7 @@ designs in batches to find the best layer, width and driver for a route.
 - Nothing extra for
   [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools):
   it is not published on PyPI, so `pyproject.toml` pins it by exact git
-  commit (`06a9b204a815b380ba2c4f09568a9212906e592a`) and both the
+  commit (`49ddd02361e927952f41e4df50e161091a92a49c`) and both the
   development install and the wheel install fetch and build it from GitHub.
   That first build needs network access and Rust/cargo on `PATH`.
 - ngspice 46 and Magic 8.3
@@ -926,6 +926,8 @@ The results area has two tabs:
 
   ![Both edges against time, with the delay markers](docs/images/waveform.png)
 
+  ![A 2 mm route between two opposite-switching neighbors: the victim's rise and fall windows above, the neighbors and their outer routes below, with each one's lead over the victim in the panel title](docs/images/waveform-sides.png)
+
 Per-stage measurements are no longer a chart: they stay in the result data, in
 `longhaul solve --json` (`probe.tran_rise_s`, `probe.tran_fall_s`,
 `probe.stage_delay_rise_s`, `probe.stage_delay_fall_s`) and in the CLI exports.
@@ -938,7 +940,7 @@ the transition limit, sigma and the neighbor settings as entered.
 
 The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 
-![A layer sweep with four metrics and an incompatible reference-plane case](docs/images/sweep-tab.png)
+![A layer sweep with four metrics, each layer over its adjacent layers below and above](docs/images/sweep-tab.png)
 
 - Pick the x axis and up to three group-by parameters, each with values or a
   range. The fixed-values table holds every parameter the sweep does not vary;

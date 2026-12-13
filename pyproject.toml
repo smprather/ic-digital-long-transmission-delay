@@ -1,6 +1,6 @@
 [project]
 name = "longhaul"
-version = "0.8.0"
+version = "0.9.0"
 description = "Repeater count and delay for long ASIC routes, simulated with ngspice"
 requires-python = ">=3.14"
 classifiers = [
@@ -9,7 +9,7 @@ classifiers = [
 ]
 dependencies = [
     # Unpublished; the exact commit is the pin (see vendor-style note in README).
-    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@06a9b204a815b380ba2c4f09568a9212906e592a",
+    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@49ddd02361e927952f41e4df50e161091a92a49c",
 ]
 
 [project.optional-dependencies]
