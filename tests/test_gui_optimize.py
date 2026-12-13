@@ -623,7 +623,7 @@ def test_apply_uses_the_row_after_sorting(win, qtbot):
 # --- Task 2: one active job shared by every mode -------------------------------
 
 
-def test_optimize_and_sweep_share_one_active_job(qtbot, pdk, tmp_path):
+def test_optimize_and_sweep_run_at_once(qtbot, pdk, tmp_path):
     started, release = threading.Event(), threading.Event()
     sweep_started, sweep_release = threading.Event(), threading.Event()
 
@@ -646,29 +646,51 @@ def test_optimize_and_sweep_share_one_active_job(qtbot, pdk, tmp_path):
     w.optimize_tab.run_button.click()
     qtbot.waitUntil(started.is_set, timeout=5000)
 
-    # A second job cannot start while the optimizer owns the slot.
+    # A sweep now starts beside the still-running optimizer.
     w.main_tabs.setCurrentIndex(1)
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
-    assert not w.sweep_tab.running, "a sweep started while the optimizer was active"
-    assert not sweep_started.is_set()
-    # The optimizer's job still owns the busy state and the activity line.
-    job_id = w.jobs.active_id
-    assert job_id is not None and w.jobs.active.mode == "optimize"
-    assert "optimize" in w.activity_text
+    qtbot.waitUntil(sweep_started.is_set, timeout=5000)
+    assert w.sweep_tab.running and w.optimize_tab.running
+    assert w.jobs.job("optimize") is not None and w.jobs.job("sweep") is not None
+    assert [job.mode for job in w.jobs.jobs()] == ["sweep", "optimize"]
 
     release.set()
     qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
-    assert w.jobs.active is None or w.jobs.active.mode != "optimize"
-    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
-    # With the slot free the same sweep starts, and then owns it.
-    w.sweep_tab.run_button.click()
-    qtbot.waitUntil(sweep_started.is_set, timeout=5000)
-    assert w.jobs.active is not None and w.jobs.active.mode == "sweep"
-    w.optimize_tab.run_button.click()
-    assert not w.optimize_tab.running
+    assert w.jobs.job("optimize") is None
+    assert w.sweep_tab.running
     sweep_release.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+
+
+def test_a_solve_runs_and_finishes_during_an_optimize(qtbot, pdk, tmp_path):
+    release = threading.Event()
+    main_calls = []
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        release.wait(5)
+        return fake_search(schedule, problem, cancel=cancel, progress=progress,
+                           solve_fn=solve_fn, on_wave=on_wave, on_row=on_row, refs=refs)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(main_calls),
+                   debounce_ms=0, optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: len(main_calls) == 1 and w.solve_state == "met",
+                    timeout=5000)
+    w.main_tabs.setCurrentIndex(2)
+    w.optimize_tab.run_button.click()
+    qtbot.waitUntil(lambda: w.optimize_tab.running, timeout=5000)
+
+    w.length_edit.setText("4321")
+    qtbot.waitUntil(lambda: len(main_calls) == 2 and w.solve_state == "met",
+                    timeout=5000)
+    assert main_calls[-1].length_um == 4321.0
+    assert w.optimize_tab.running and w.jobs.job("optimize") is not None
+
+    release.set()
+    qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
 
 
 def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path):
@@ -2097,9 +2119,9 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     assert w.cancel_button.text() == "Cancelling…"
     assert w.activity_text == "optimize cancelling…"
     # Later progress from the dying worker must not overwrite any of that.
-    job_id = w.jobs.active_id
-    assert job_id is not None
-    assert w.jobs.report(job_id, "wave 9 · 99 candidates") is False
+    job = w.jobs.job("optimize")
+    assert job is not None
+    assert w.jobs.report(job.id, "wave 9 · 99 candidates") is False
     worker = tab.worker
     assert worker is not None
     worker.on_progress("wave 9")

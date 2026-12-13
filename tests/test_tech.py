@@ -646,10 +646,80 @@ def test_load_accepts_a_fully_mapped_two_vth_catalog(pdk, tmp_path):
 def test_a_tech_prepares_on_half_its_workers(tmp_path, workers, slots):
     from conftest import DEMO_CONFIG
 
+    from longhaul.compute import LOCAL, PREPARATION
+
     tech = load_tech(DEMO_CONFIG, cache_dir=tmp_path / "cache", workers=workers)
-    assert tech.preparation.count == slots
-    # A run shares its window's slots, so concurrent runs share the machine too.
-    assert tech.for_run().preparation is tech.preparation
+    assert tech.compute.capacity(PREPARATION) == slots
+    assert tech.compute.capacity(LOCAL) is None
+    # A run shares its window's budget, so concurrent runs share the machine too.
+    assert tech.for_run().compute is tech.compute
+
+
+def test_for_run_shares_the_budget_and_carries_the_client(tmp_path):
+    from conftest import DEMO_CONFIG
+
+    tech = load_tech(DEMO_CONFIG, cache_dir=tmp_path / "cache", workers=2)
+    client = tech.compute.client("study", interactive=False)
+    run = tech.for_run(client=client)
+    assert run.compute is tech.compute
+    assert run.client() is client
+    assert tech.for_run().client() is tech.compute.default_client
+    assert tech.client() is tech.compute.default_client
+
+
+def test_concurrent_for_run_does_not_interleave_identity_refresh(tmp_path):
+    import threading
+    import time
+
+    tech = load_tech(CONFIG, cache_dir=tmp_path / "c",
+                     wire_rc_backend=FakeWireRCBackend(),
+                     transient_backend=FixedTransientBackend())
+
+    class BlockingBackend(FixedTransientBackend):
+        requires_tools = True
+
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self._lock = threading.Lock()
+            self._current = 0
+            self.peak = 0
+
+        def refresh_identity(self, cancel=None):
+            with self._lock:
+                self._current += 1
+                self.peak = max(self.peak, self._current)
+            self.entered.set()
+            self.release.wait(timeout=5)
+            with self._lock:
+                self._current -= 1
+
+    backend = BlockingBackend()
+    tech.transient_backend = backend
+    errors = []
+
+    def run():
+        try:
+            tech.for_run()
+        except BaseException as exc:  # noqa: BLE001 - reported to the asserting thread
+            errors.append(exc)
+
+    first = threading.Thread(target=run, daemon=True)
+    second = threading.Thread(target=run, daemon=True)
+    first.start()
+    assert backend.entered.wait(timeout=2)
+    second.start()
+    deadline = time.monotonic() + 0.05
+    while time.monotonic() < deadline:
+        assert backend.peak == 1 and second.is_alive()
+        time.sleep(0.005)
+    backend.release.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+    assert errors == []
+    assert backend.peak == 1
 
 
 def test_a_multi_cell_library_supplies_every_cell(tmp_path):

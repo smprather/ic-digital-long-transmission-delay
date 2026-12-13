@@ -10,16 +10,19 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from longhaul.compute import LOCAL
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.transient import SimulationOutput, TransientSimBackend
 
 if TYPE_CHECKING:
+    from longhaul.compute import ComputeClient
     from longhaul.config import LsfSettings
     from longhaul.tech import Tech
 
@@ -95,9 +98,11 @@ class ProbeExecutor(Protocol):
 class LocalExecutor:
     """Run both edges in this process, exactly as Longhaul always has."""
 
-    def __init__(self, backend: TransientSimBackend, retries: int = 6) -> None:
+    def __init__(self, backend: TransientSimBackend, retries: int = 6,
+                 client: ComputeClient | None = None) -> None:
         self.backend = backend
         self.retries = retries
+        self.client = client
 
     def run_probe(self, job: ProbeJob, work_dir: Path, *,
                   progress: Callable[[str], None] | None = None,
@@ -105,9 +110,13 @@ class LocalExecutor:
         raise_if_cancelled(cancel)
 
         def run(edge: str):
-            return self.backend.run_with_retry(
-                lambda tstop_s: job.make_deck(edge, tstop_s), work_dir, cancel,
-                retries=job.retry_count(self.retries))
+            # One local slot per edge deck, held across its stop-time
+            # retries; with no client the deck simply runs.
+            slot = self.client.slot(LOCAL, cancel) if self.client is not None else nullcontext()
+            with slot:
+                return self.backend.run_with_retry(
+                    lambda tstop_s: job.make_deck(edge, tstop_s), work_dir, cancel,
+                    retries=job.retry_count(self.retries))
 
         outcomes: dict[str, EdgeOutcome] = {}
         errors: dict[str, SimulationFailed] = {}
@@ -136,12 +145,17 @@ class LocalExecutor:
 def _lsf_executor(settings: "LsfSettings", tech: "Tech") -> ProbeExecutor:
     from longhaul.lsf import LsfExecutor
 
+    client_of = getattr(tech, "client", None)
     return LsfExecutor(settings, simulator_id=tech.transient_backend.simulator_identity,
-                       backend_identity=tech.transient_backend.identity)
+                       backend_identity=tech.transient_backend.identity,
+                       client=client_of() if client_of is not None else None)
 
 
 def farm_max_jobs(tech: "Tech") -> int | None:
-    """The farm cap on pending plus running jobs for one study, or None when local."""
+    """The farm cap on pending plus running jobs, or None when local.
+
+    In the GUI this is the window's total, split between the running studies;
+    in the CLI it caps the one study."""
     settings = getattr(tech.cfg, "execution_lsf", None)
     if settings is None or not settings.enabled:
         return None

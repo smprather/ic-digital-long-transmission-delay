@@ -35,7 +35,8 @@ from longhaul.solve import solve
 def gui_tech(pdk):
     # The Sweep tab plans through the wire backend, as with a real Tech.
     return SimpleNamespace(cfg=pdk.cfg, catalog=pdk.catalog, stack=pdk.stack, pvt=pdk.pvt,
-                           th=pdk.th, wire_rc_backend=FakeWireRCBackend())
+                           th=pdk.th, workers=2,
+                           wire_rc_backend=FakeWireRCBackend())
 
 
 def make_fake(calls=None, status="met"):
@@ -1298,12 +1299,16 @@ def test_the_activity_and_cancel_live_outside_the_tabs(qtbot, pdk, tmp_path):
     w.main_tabs.setCurrentIndex(2)
     w.optimize_tab.run_button.click()
     qtbot.waitUntil(started.is_set, timeout=5000)
+    qtbot.waitUntil(lambda: w.jobs.job("solve") is None, timeout=5000)
     w.main_tabs.setCurrentIndex(0)  # the activity bar stays visible on another tab
     assert "optimize" in w.activity_text
-    assert w.cancel_button.isEnabled()
+    assert w.cancel_button.isHidden()  # the footer Cancel follows the front tab
     # The controls sit outside the tab stack, so every tab sees them.
     assert not w.main_tabs.isAncestorOf(w.cancel_button)
     assert not w.main_tabs.isAncestorOf(w.activity_label)
+    w.main_tabs.setCurrentIndex(2)
+    assert not w.cancel_button.isHidden()
+    assert w.cancel_button.text() == "Cancel optimize"
     w.cancel_button.click()
     release.set()
     qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
@@ -1668,7 +1673,7 @@ def test_stale_solve_failure_cannot_overwrite_new_input_status(qtbot, gui_tech, 
     qtbot.waitUntil(lambda: len(calls) == 3, timeout=3000)
     w.length_edit.setText("3500")
     qtbot.wait(100)
-    w.cancel_active_job()
+    w.cancel_front_job()
     release.set()
     qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
     assert w.solve_state == "pending"
@@ -1683,7 +1688,7 @@ def test_waveform_and_diagram_use_worker_technology_snapshot(qtbot, gui_tech, tm
         if layer.name == "Metal4" else layer
         for layer in gui_tech.stack.routing)
     run_tech.stack = dataclasses.replace(gui_tech.stack, routing=routing)
-    gui_tech.for_run = lambda cancel=None: run_tech
+    gui_tech.for_run = lambda cancel=None, client=None: run_tech
 
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
@@ -2228,6 +2233,7 @@ def test_progress_reports_update_only_the_activity_line(qtbot, gui_tech):
     w = window(qtbot, gui_tech, debounce_ms=5000)
     job = w.jobs.acquire(OPTIMIZE)
     assert job is not None
+    w.main_tabs.setCurrentIndex(2)  # the footer Cancel follows the front tab
     renders = []
     original_render = w._render
 
@@ -2245,13 +2251,13 @@ def test_progress_reports_update_only_the_activity_line(qtbot, gui_tech):
     assert renders == []
     assert w.activity_label.text() == "optimize running · wave 1 · 3 candidates"
     assert w.jobs.cancel(job.id) is True
-    assert w.jobs.active.progress == "optimize cancelling…"
+    assert job.progress == "optimize cancelling…"
     assert w.activity_text == "optimize cancelling…"
     assert w.activity_label.text() == "optimize cancelling…"
     assert w.cancel_button.text() == "Cancelling…"
     assert not w.cancel_button.isEnabled()
     # Once cancelling, further progress reports are ignored.
     assert w.jobs.report(job.id, "wave 2 · 4 candidates") is False
-    assert w.jobs.active.progress == "optimize cancelling…"
+    assert job.progress == "optimize cancelling…"
     w.jobs.release(job.id)
     assert w.cancel_button.text() == "Cancel"

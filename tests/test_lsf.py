@@ -359,6 +359,69 @@ def test_max_jobs_caps_concurrent_farm_jobs(tmp_path):
     assert len(sched.submitted) == 4
 
 
+def test_two_lsf_studies_share_the_farm_cap(tmp_path):
+    from typing import cast
+
+    from longhaul.compute import FARM, ComputeBudget
+    from longhaul.lsf import Scheduler
+
+    sched = FakeScheduler()
+    sched.release.clear()
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    budget = ComputeBudget(farm=4)
+    clients = {label: budget.client(label, interactive=False)
+               for label in ("studyA", "studyB")}
+    executors = {
+        label: LsfExecutor(settings(tmp_path, max_jobs=4, timeout_s=30.0),
+                           simulator_id="ngspice-test",
+                           backend_identity="ngspice:test", scheduler=cast(Scheduler, sched),
+                           study_id=label, client=clients[label])
+        for label in ("studyA", "studyB")}
+    errors = []
+    threads = []
+
+    def one(label, index):
+        try:
+            executors[label].run_probe(probe_job(key=f"{label}{index}"),
+                                       work_dir(tmp_path, f"{label}{index}"))
+        except BaseException as error:  # noqa: BLE001 - reported below
+            errors.append(error)
+
+    def start(label, index):
+        thread = threading.Thread(target=one, args=(label, index), daemon=True)
+        thread.start()
+        threads.append(thread)
+
+    def wait_until(predicate):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.005)
+        raise AssertionError("timed out waiting for the farm cap to settle")
+
+    try:
+        for label in ("studyA", "studyB"):
+            start(label, 0)
+            start(label, 1)
+        wait_until(lambda: len(sched.submitted) == 4)
+        for label in ("studyA", "studyB"):
+            start(label, 2)
+            start(label, 3)
+        wait_until(lambda: len(budget._waiters[FARM]) == 4)
+        counts = {label: sum(1 for spec in sched.submitted if label in spec.name)
+                  for label in ("studyA", "studyB")}
+        assert counts == {"studyA": 2, "studyB": 2}
+        assert sched.high_water == 4
+    finally:
+        sched.release.set()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert not errors
+    assert len(sched.submitted) == 8 and sched.high_water <= 4
+
+
 def test_lsf_sweep_points_overlap_within_max_jobs(pdk, tmp_path):
     """Issue #7: a second sweep point submits while the first is still queued."""
     from dataclasses import replace

@@ -442,7 +442,7 @@ def test_cancel_keeps_the_finished_points(qtbot, pdk, tmp_path):
     assert w.sweep_tab.status_label.text() == "cancelled after 2 of 6 points"
 
 
-def test_the_main_tab_pauses_during_a_sweep_and_solves_the_edits_after(qtbot, pdk, tmp_path):
+def test_the_main_tab_solves_during_a_sweep(qtbot, pdk, tmp_path):
     release, main_calls = threading.Event(), []
     fake, _ = blocking_solve(release, after=0)
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(main_calls), debounce_ms=0,
@@ -452,19 +452,19 @@ def test_the_main_tab_pauses_during_a_sweep_and_solves_the_edits_after(qtbot, pd
     w.main_tabs.setCurrentIndex(1)
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
-    assert "sweep running" in w.status_text()
+    qtbot.waitUntil(lambda: w.sweep_tab.running, timeout=5000)
+    # An edit now solves at once, beside the still-running sweep.
     w.length_edit.setText("4321")
-    qtbot.wait(100)
-    assert len(main_calls) == 1
+    qtbot.waitUntil(lambda: len(main_calls) == 2, timeout=5000)
+    assert main_calls[-1].length_um == 4321.0
+    assert w.sweep_tab.running
     release.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
-    qtbot.waitUntil(lambda: len(main_calls) == 2, timeout=5000)
-    qtbot.wait(100)
     assert len(main_calls) == 2 and main_calls[-1].length_um == 4321.0
 
 
 @pytest.mark.parametrize("cancel_first", [False, True])
-def test_manual_solve_interrupted_by_study_restarts_with_auto_off(
+def test_a_manual_solve_keeps_running_during_a_study_with_auto_off(
         qtbot, pdk, tmp_path, cancel_first):
     release_solve = threading.Event()
     release_study = threading.Event()
@@ -499,27 +499,75 @@ def test_manual_solve_interrupted_by_study_restarts_with_auto_off(
     w.main_tabs.setCurrentIndex(1)
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
-    qtbot.waitUntil(lambda: w._paused, timeout=5000)
-    # Editing while the study holds the slot keeps only the latest request.
+    qtbot.waitUntil(lambda: w.sweep_tab.running, timeout=5000)
+    # The study neither cancels nor pauses the running manual solve.
+    solve_job = w.jobs.job("solve")
+    assert solve_job is not None and solve_job.token.cancelled is cancel_first
+    # With Auto update off, editing still does not start a solve by itself.
     w.length_edit.setText("4321")
     qtbot.wait(100)
     assert len(solve_calls) == 2
 
+    # The solve finishes beside the still-blocked study; the edit made
+    # during it superseded its snapshot, and Auto update off leaves the
+    # new inputs pending rather than restarting.
     release_solve.set()
+    qtbot.waitUntil(lambda: w.jobs.job("solve") is None, timeout=5000)
+    assert w.sweep_tab.running
     release_study.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
-    if cancel_first:
-        qtbot.wait(150)
-        assert len(solve_calls) == 2
-        assert w.solve_state == "pending" and not w.jobs.busy
-        return
-    qtbot.waitUntil(lambda: len(solve_calls) == 3, timeout=5000)
-    qtbot.wait(150)
-    assert len(solve_calls) == 3 and solve_calls[-1].length_um == 4321.0
-    assert w.solve_state == "met" and not w.jobs.busy
+    qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
+    assert len(solve_calls) == 2
+    assert w.solve_state == "pending"
 
 
-def test_closing_or_cancelling_drops_the_pending_solve(qtbot, pdk, tmp_path):
+def test_the_sweep_tab_cancel_cancels_only_the_sweep_with_solve_in_front(
+        qtbot, pdk, tmp_path):
+    release_solve = threading.Event()
+    release_study = threading.Event()
+    solve_calls = []
+
+    def manual(tech, route, max_tran_ns, cancel=None, progress=None):
+        solve_calls.append(route)
+        if len(solve_calls) == 2:
+            release_solve.wait(5)
+            if cancel is not None and cancel.cancelled:
+                return canned_result(route, max_tran_ns, status="cancelled")
+        return canned_result(route, max_tran_ns)
+
+    def study(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        release_study.wait(5)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=manual, debounce_ms=0,
+                   sweep_solve_fn=study)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: len(solve_calls) == 1 and w.solve_state == "met",
+                    timeout=5000)
+    w.length_edit.setText("4000")
+    w.run_button.click()
+    qtbot.waitUntil(lambda: len(solve_calls) == 2 and w.solve_state == "running",
+                    timeout=5000)
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: w.sweep_tab.running, timeout=5000)
+
+    # The Sweep tab's own Cancel names its mode, even from the Solve tab.
+    w.main_tabs.setCurrentIndex(0)
+    w.sweep_tab.cancel()
+    sweep_job = w.jobs.job("sweep")
+    solve_job = w.jobs.job("solve")
+    assert sweep_job is not None and sweep_job.token.cancelled
+    assert solve_job is not None and not solve_job.token.cancelled
+
+    release_solve.set()
+    qtbot.waitUntil(lambda: w.jobs.job("solve") is None, timeout=5000)
+    release_study.set()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+
+
+def test_closing_cancels_both_but_cancelling_the_study_spares_the_solve(qtbot, pdk, tmp_path):
     def interrupted_window():
         release_solve = threading.Event()
         release_study = threading.Event()
@@ -550,23 +598,25 @@ def test_closing_or_cancelling_drops_the_pending_solve(qtbot, pdk, tmp_path):
         w.main_tabs.setCurrentIndex(1)
         configure(w.sweep_tab)
         w.sweep_tab.run_button.click()
-        qtbot.waitUntil(lambda: w._paused, timeout=5000)
+        qtbot.waitUntil(lambda: w.sweep_tab.running, timeout=5000)
         return w, release_solve, release_study, solve_calls
 
-    # Closing while the study holds the slot never restarts the queued solve.
+    # Closing the window cancels the solve running beside the study too.
     w, release_solve, release_study, solve_calls = interrupted_window()
+    solve_job = w.jobs.job("solve")
+    assert solve_job is not None and not solve_job.token.cancelled
     threading.Timer(0.05, lambda: (release_solve.set(), release_study.set())).start()
     w.close()
     qtbot.wait(200)
-    assert len(solve_calls) == 2
+    assert len(solve_calls) == 2 and solve_job.token.cancelled
 
-    # An explicit Cancel of the study drops the queued solve too.
+    # Cancelling the study (the front tab) leaves the solve to finish.
     w, release_solve, release_study, solve_calls = interrupted_window()
-    w.cancel_active_job()
+    w.cancel_front_job()
     release_solve.set()
     release_study.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
-    qtbot.wait(200)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=5000)
     assert len(solve_calls) == 2
 
 
@@ -664,7 +714,7 @@ def test_an_error_while_finishing_still_resumes_the_main_tab(win, qtbot, monkeyp
         tab.run_button.click()
         qtbot.waitUntil(lambda: not tab.running, timeout=5000)
         qtbot.wait(50)
-    assert not win._paused
+    assert not win.jobs.busy
 
 
 def test_shutdown_drops_queued_points_and_resumes_the_main_tab(qtbot, pdk, tmp_path):
@@ -681,7 +731,7 @@ def test_shutdown_drops_queued_points_and_resumes_the_main_tab(qtbot, pdk, tmp_p
     w.sweep_tab.shutdown()
     text, count = w.sweep_tab.status_label.text(), len(w.sweep_tab.points)
     qtbot.wait(100)
-    assert not w._paused
+    assert not w.jobs.busy
     assert (w.sweep_tab.status_label.text(), len(w.sweep_tab.points)) == (text, count)
 
 
@@ -1474,7 +1524,7 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     assert not tab._redraw_timer.isActive()
     assert not w.cancel_button.isEnabled()
     assert w.cancel_button.text() == "Cancelling…"
-    assert w.activity_text == "sweep cancelling…"
+    assert "sweep cancelling…" in w.activity_text
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()

@@ -433,6 +433,36 @@ def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
     assert len((tmp_path / "probes.jsonl").read_text().splitlines()) == 1
 
 
+def test_simulate_runs_decks_inside_the_run_client_slot(pdk, tmp_path, monkeypatch):
+    from longhaul.compute import LOCAL, ComputeBudget
+
+    tech, _source = _prebuilt_tech(pdk, tmp_path)
+    budget = ComputeBudget(local=4)
+    client = budget.client("study", interactive=False)
+    tech.compute = budget
+    tech.compute_client = client
+    entered: list[str] = []
+    held_seen: list[int] = []
+    both_in = threading.Event()
+    base = good_runner()
+
+    def runner(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        entered.append(deck.edge)
+        held_seen.append(client.held(LOCAL))
+        if len(entered) == 2:
+            both_in.set()
+        both_in.wait(timeout=5)
+        return base(make_deck, workdir, cancel, retries)
+
+    patch_runner(monkeypatch, tech, runner)
+    result = simulate(tech, route(pdk, length_um=2000.0), 2)
+
+    assert not result.cached
+    assert sorted(held_seen) == [1, 2]
+    assert client.held(LOCAL) == 0
+
+
 def test_the_first_stage_starts_from_max_tran(pdk, tmp_path, monkeypatch):
     from longhaul.deck import QUIET_S, max_tran_ramp_seconds
 

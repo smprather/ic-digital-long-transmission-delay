@@ -581,7 +581,9 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         if not owner:
             return ledger.join(flight, cancel)
     if executor is None:
-        executor = LocalExecutor(tech.transient_backend)
+        client_of = getattr(tech, "client", None)
+        executor = (LocalExecutor(tech.transient_backend, client=client_of())
+                    if client_of is not None else LocalExecutor(tech.transient_backend))
     try:
         result = _probe(tech, route, n_stages, resolved_end, wire, netlists, key, final,
                         probes, cancel, log, executor=executor, progress=progress,

@@ -5,6 +5,7 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from typing import cast
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
@@ -1413,7 +1414,7 @@ class SweepTab(QWidget):
             return
         job = self.main.jobs.acquire(SWEEP)
         if job is None:
-            active = self.main.jobs.active
+            active = self.main.jobs.job(SWEEP)
             self.status_label.setText(
                 f"busy: {active.mode} is running" if active is not None else "closing")
             return
@@ -1444,7 +1445,7 @@ class SweepTab(QWidget):
     def cancel(self) -> None:
         worker = self._worker
         if worker is not None and self.main.jobs.owns(worker.job.id):
-            self.main.cancel_active_job()
+            self.main.cancel_job(SWEEP)
             self._show_cancelling()
 
     def _show_cancelling(self) -> None:
@@ -1531,10 +1532,11 @@ class SweepTab(QWidget):
         self._refresh_summary()
 
     def _on_finished(self) -> None:
-        worker = self.sender()
+        worker = cast(SweepWorker, self.sender())
+        worker.wait()
+        worker.job.finish()  # every finished worker closes its client, owner or not
         if worker is not self._worker:
             return  # a late finish from a run this tab has already left behind
-        worker.wait()
         self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
         self._end_run(worker)
 
@@ -1597,6 +1599,7 @@ class SweepTab(QWidget):
         worker.estimated.disconnect(self._on_run_preview)
         self.main.jobs.cancel(worker.job.id)
         worker.wait()
+        worker.job.finish()
         self.main.jobs.release(worker.job.id)
         self._end_run(worker, flush=False)
 

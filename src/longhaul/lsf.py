@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Protocol
 
 from longhaul.cache import spice_file_reference
+from longhaul.compute import FARM, ComputeBudget, ComputeClient
 from longhaul.config import LsfSettings
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
@@ -355,7 +356,7 @@ class LsfExecutor(ProbeExecutor):
 
     def __init__(self, settings: LsfSettings, *, simulator_id: str = "",
                  backend_identity: str = "", scheduler: Scheduler | None = None,
-                 study_id: str | None = None,
+                 study_id: str | None = None, client: ComputeClient | None = None,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.settings = settings
@@ -366,7 +367,12 @@ class LsfExecutor(ProbeExecutor):
         self.sleep = sleep
         self.clock = clock
         self._prefix = f"{_PREFIX}{self.study_id}-"
-        self._slots = threading.BoundedSemaphore(settings.max_jobs)
+        # The farm cap is a slot in the run's compute budget. With no shared
+        # client (a direct construction) this executor keeps today's private
+        # cap of `settings.max_jobs` out of the same rule.
+        self._client = (client if client is not None else
+                        ComputeBudget(farm=settings.max_jobs).client(
+                            "lsf", interactive=False))
         # Local preparation (deck building, staging, hashing) is CPU work on
         # this machine: bound it to all but one core however wide the farm
         # cap is, so a 32-job study cannot stampede a small VM's GIL.
@@ -378,7 +384,7 @@ class LsfExecutor(ProbeExecutor):
         self._last_cleanup = -math.inf
 
     # A study may run several sweep points against this one executor at once;
-    # the semaphore above is what keeps pending plus running jobs at max_jobs.
+    # the farm slot is what keeps pending plus running jobs at the cap.
     allows_concurrent_points = True
 
     @property
@@ -393,13 +399,8 @@ class LsfExecutor(ProbeExecutor):
         if self._closed:
             raise RuntimeError("the LSF executor is closed")
         raise_if_cancelled(cancel)
-        while not self._slots.acquire(timeout=0.05):
-            if cancel is not None and cancel.cancelled:
-                raise Cancelled("cancelled")
-        try:
+        with self._client.slot(FARM, cancel):
             return self._run(job, work_dir, progress, cancel)
-        finally:
-            self._slots.release()
 
     def close(self) -> None:
         self._closed = True

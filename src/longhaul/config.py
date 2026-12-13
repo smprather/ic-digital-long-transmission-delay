@@ -85,7 +85,7 @@ class LsfSettings:
     queue: str
     project: str | None
     work_dir: Path  # shared by the submit and execution hosts
-    max_jobs: int  # pending plus running probe jobs for one study
+    max_jobs: int  # pending plus running probe jobs: the window's total in the GUI, one study's in the CLI
     memory_mb: int
     timeout_s: float  # per job, queue wait included
     slots: int = 2  # edge processes, one host

@@ -257,8 +257,12 @@ The desktop entry point needs the `gui` extra (`uv sync` has it through the dev
 group). Cell controls, grid-snapping sliders, a results panel, a route schematic,
 per-stage measurements, the end-of-line waveform, a Sweep tab that runs the same
 sweeps as the CLI with live plots, and an Optimize tab that runs the same search
-as `longhaul optimize`. Each edit cancels the running solve and starts a new one
-after a short debounce, so dragging a slider never queues simulations.
+as `longhaul optimize`. The three tabs can run at once on one shared compute
+budget: Solve gets priority and skips the queue, while Sweep and Optimize
+equal-share what is left. Each edit cancels the running solve and starts a
+new one after a short debounce, so dragging a slider never queues
+simulations. The footer lists every running job, and its Cancel button acts
+on the tab in front.
 
 ## How it works
 
@@ -1256,7 +1260,7 @@ enabled = true
 queue = "example-batch"
 project = "example-project"       # optional
 work_dir = "./shared-study-work"  # must be shared by submit and execution hosts
-max_jobs = 50                    # pending plus running probe jobs for one study
+max_jobs = 50                    # pending plus running probe jobs: the window's total in the GUI, one study's in the CLI
 memory_mb = 1024                 # rusage[mem=...] reservation
 timeout_s = 900                  # per job, queue wait included
 # slots = 2                      # edge processes on one host (default 2)
@@ -1281,7 +1285,9 @@ In a Sweep, every planned point is eligible from the start: point solves run
 concurrently through the one study executor, and each point is reported as it
 finishes. `max_jobs` caps pending plus running probe jobs across the whole
 sweep, so freed slots refill from the next point's probes instead of waiting
-for the current point to end. Cached probes submit nothing, and cancelling
+for the current point to end. (In the GUI the cap is the window's total,
+split between the running studies; in the CLI it caps the one study.)
+Cached probes submit nothing, and cancelling
 stops new submissions, kills only this study's queued and running jobs, and
 keeps the points that already finished. Sweeps without LSF, and standalone
 Solve, keep their one-at-a-time local behavior.

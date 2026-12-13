@@ -5,8 +5,7 @@ import math
 import os
 import shutil
 import threading
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -20,6 +19,7 @@ from longhaul.cache import (
     technology_revision,
 )
 from longhaul.catalog import Catalog, Cell, build_catalog
+from longhaul.compute import ComputeBudget, ComputeClient
 from longhaul.config import Config, load_config, resolve_models
 from longhaul.errors import ConfigError, RouteError
 from longhaul.liberty import Pvt, Thresholds, load_libraries
@@ -48,36 +48,6 @@ from longhaul.spectre import SpectreTransientBackend
 from longhaul.techlef import LayerStack, read_tech_lef
 from longhaul.transient import NgspiceTransientBackend, TransientSimBackend
 from longhaul.wire_rc import MagicWireRCBackend, WireRCBackend
-
-PREPARATION_POLL_S = 0.05  # how often a solve waiting for a slot checks its cancel token
-
-
-class PreparationSlots:
-    """How many solves may prepare at once: extract their wire and cells on this
-    machine.
-
-    A farm study runs one candidate or point per farm job, many more than the
-    machine has cores, and each of those solves extracts locally before its first
-    probe. The slots keep that local work at half the workers, the width a local
-    study runs at; the farm's own job cap bounds the probes.
-    """
-
-    def __init__(self, workers: int) -> None:
-        self.count = max(1, workers // 2)
-        self._free = threading.BoundedSemaphore(self.count)
-
-    @contextmanager
-    def hold(self, cancel: CancelToken | None = None) -> Iterator[None]:
-        """Wait for a slot and keep it for the block. A cancelled wait raises
-        `Cancelled` without taking one, and wakes at once when it fires."""
-        while not self._free.acquire(timeout=PREPARATION_POLL_S):
-            if cancel is not None:
-                cancel.wait(PREPARATION_POLL_S)
-            raise_if_cancelled(cancel)
-        try:
-            yield
-        finally:
-            self._free.release()
 
 
 @dataclass(eq=False)
@@ -108,7 +78,13 @@ class Tech:
 
     def __post_init__(self) -> None:
         self.revision = technology_revision(self)
-        self.preparation = PreparationSlots(self.workers)
+        # The CLI default budget: local simulators unlimited, the farm capped
+        # at the study's `max_jobs`, preparation (local extraction before a
+        # solve's first probe) at half the workers, which is the width a
+        # local study runs at, and every child at nice 10 (`study_nice=None`).
+        settings = getattr(self.cfg, "execution_lsf", None)
+        farm = settings.max_jobs if settings is not None and settings.enabled else None
+        self.compute = ComputeBudget(preparation=max(1, self.workers // 2), farm=farm)
         # Guards for the memoised cell work below; `for_run` shares them, so
         # copies of one technology still single-flight the same cell.
         self._libraries_lock = threading.Lock()
@@ -116,10 +92,13 @@ class Tech:
         self._cell_locks_guard = threading.Lock()
         self._cell_locks: dict[str, threading.Lock] = {}
         self._netlists_generation = 0
+        self._begin_run_lock = threading.Lock()
 
     revision: str = field(init=False, repr=False, default="")
-    # The machine's local extraction width, shared by every run of this window.
-    preparation: PreparationSlots = field(init=False, repr=False)
+    # The window's shared compute budget, carried by every run copy.
+    compute: ComputeBudget = field(init=False, repr=False)
+    compute_client: ComputeClient | None = field(init=False, repr=False, default=None)
+    _begin_run_lock: threading.Lock = field(init=False, repr=False)
     _libraries_lock: threading.Lock = field(init=False, repr=False)
     _netlists_lock: threading.Lock = field(init=False, repr=False)
     _cell_locks_guard: threading.Lock = field(init=False, repr=False)
@@ -128,12 +107,21 @@ class Tech:
     # that started under the old revision cannot memoise into the new one.
     _netlists_generation: int = field(init=False, repr=False)
 
-    def for_run(self, cancel: CancelToken | None = None) -> "Tech":
+    def client(self) -> ComputeClient:
+        """This run's compute client, or the budget's shared default."""
+        if self.compute_client is not None:
+            return self.compute_client
+        return self.compute.default_client
+
+    def for_run(self, cancel: CancelToken | None = None,
+                client: ComputeClient | None = None) -> Tech:
         """Refresh a worker's technology without changing the open window's metadata."""
         revision = replace(self)
         revision._netlists.update(self._netlists)
         revision._libraries = self._libraries
-        revision.preparation = self.preparation
+        revision.compute = self.compute
+        revision.compute_client = client
+        revision._begin_run_lock = self._begin_run_lock
         revision._libraries_lock = self._libraries_lock
         revision._netlists_lock = self._netlists_lock
         revision._cell_locks_guard = self._cell_locks_guard
@@ -149,7 +137,15 @@ class Tech:
         moved, the metadata read from those files is rebuilt and the memoised
         cell netlists are dropped, so the new run extracts and reduces them
         again under its own identity. Returns the revision.
+
+        Serialized on a lock shared by every copy of one technology, so two
+        tabs opening runs at the same moment cannot interleave the shared
+        backends' identity refresh.
         """
+        with self._begin_run_lock:
+            return self._begin_run(cancel)
+
+    def _begin_run(self, cancel: CancelToken | None = None) -> str:
         raise_if_cancelled(cancel)
         previous = self.revision
         self.file_hashes = input_file_hashes(self.cfg)

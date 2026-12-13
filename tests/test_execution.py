@@ -6,9 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from longhaul.compute import LOCAL, ComputeBudget
 from longhaul.config import LsfSettings
 from longhaul.deck import Deck
-from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.errors import Cancelled, MeasurementMissing, SimulationFailed
 from longhaul.execution import (
     EdgeFailure,
     LocalExecutor,
@@ -165,6 +166,69 @@ def test_standalone_solve_never_selects_a_study_executor(pdk, tmp_path, monkeypa
     assert result.status == "met"
 
 
+def test_local_executor_takes_one_slot_per_edge_deck():
+    budget = ComputeBudget(local=4)
+    client = budget.client("study", interactive=False)
+    entered: list[str] = []
+    held_seen: list[int] = []
+    both_in = threading.Event()
+
+    def run_with_retry(make_deck, work_dir, cancel, retries=6):
+        deck = make_deck(None)
+        entered.append(deck.edge)
+        held_seen.append(client.held(LOCAL))
+        if len(entered) == 2:
+            both_in.set()
+        both_in.wait(timeout=5)
+        return deck, SimulationOutput({name: 1.0 for name in deck.names}, "log", 0.1, 1)
+
+    outcome = LocalExecutor(_backend(run_with_retry), client=client).run_probe(
+        _job(), Path("/tmp"))
+
+    assert set(outcome.edges) == {"rise", "fall"}
+    assert sorted(held_seen) == [1, 2]
+    assert client.held(LOCAL) == 0 and budget.in_use(LOCAL) == 0
+
+
+def test_local_executor_retries_inside_one_slot():
+    budget = ComputeBudget(local=4)
+    client = budget.client("study", interactive=False)
+    attempts: list[int] = []
+
+    def run_with_retry(make_deck, work_dir, cancel, retries=6):
+        deck = make_deck(None)
+        for attempt in range(2):
+            attempts.append(client.held(LOCAL))
+            if attempt == 0:
+                try:
+                    raise MeasurementMissing("short")
+                except MeasurementMissing:
+                    continue
+        return deck, SimulationOutput({name: 1.0 for name in deck.names}, "log", 0.1, 2)
+
+    job = ProbeJob(key="k", make_deck=lambda edge, tstop: _deck(edge, tstop or 1e-9),
+                   decks=("rise",))
+    outcome = LocalExecutor(_backend(run_with_retry), client=client).run_probe(
+        job, Path("/tmp"))
+
+    assert attempts == [1, 1]
+    assert outcome.edges["rise"].output.runs == 2
+    assert client.held(LOCAL) == 0
+
+
+def test_local_executor_releases_its_slot_when_the_deck_fails():
+    budget = ComputeBudget(local=4)
+    client = budget.client("study", interactive=False)
+
+    def run_with_retry(make_deck, work_dir, cancel, retries=6):
+        raise SimulationFailed("boom")
+
+    with pytest.raises(EdgeFailure):
+        LocalExecutor(_backend(run_with_retry), client=client).run_probe(
+            _job(), Path("/tmp"))
+    assert client.held(LOCAL) == 0 and budget.in_use(LOCAL) == 0
+
+
 def test_local_executor_turns_a_cancel_into_cancelled():
     token = CancelToken()
     started = threading.Event()
@@ -178,3 +242,65 @@ def test_local_executor_turns_a_cancel_into_cancelled():
         LocalExecutor(_backend(run_with_retry)).run_probe(
             _job(), Path("/tmp"), cancel=token)
     assert started.is_set()
+
+
+def test_study_executor_passes_the_run_client(monkeypatch):
+    from typing import cast
+
+    from longhaul.tech import Tech
+
+    captured = {}
+
+    class FakeLsfExecutor:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("longhaul.lsf.LsfExecutor", FakeLsfExecutor)
+    backend = SimpleNamespace(simulator_identity="sim", identity="id")
+    client = object()
+    tech = SimpleNamespace(
+        cfg=SimpleNamespace(execution_lsf=_settings()),
+        transient_backend=backend, client=lambda: client)
+    study_executor(cast(Tech, tech))
+    assert captured["client"] is client
+
+    captured.clear()
+    bare = SimpleNamespace(cfg=SimpleNamespace(execution_lsf=_settings()),
+                           transient_backend=backend)
+    study_executor(cast(Tech, bare))
+    assert captured["client"] is None
+
+
+def test_solve_stays_local_with_lsf_enabled(pdk, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from helpers import fake_tech, route
+
+    from longhaul.compute import FARM
+    from longhaul.probe import ProbeResult
+    from longhaul.solve import solve
+
+    monkeypatch.setattr("longhaul.execution.study_executor",
+                        lambda tech: pytest.fail("Solve selected a study executor"))
+    monkeypatch.setattr("longhaul.lsf.LsfExecutor",
+                        lambda *a, **k: pytest.fail("Solve built an LSF executor"))
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(pdk.cfg, execution_lsf=_settings(enabled=True))
+    budget = ComputeBudget(farm=4, preparation=1)
+    client = budget.client("solve", interactive=True)
+    tech.compute = budget
+    tech.compute_client = client
+    tech.client = lambda: client
+
+    def fake_simulate(tech_, route_, n, cancel=None, **extra):
+        assert "executor" not in extra
+        assert client.held(FARM) == 0
+        return ProbeResult(
+            key=f"k{n}", n_stages=n, stage_length_um=route_.length_um / n,
+            delay_rise_s=1e-10, delay_fall_s=1e-10, tran_rise_s=(1e-11,) * n,
+            tran_fall_s=(1e-11,) * n, run_dir=tmp_path, seconds=0.1,
+            ngspice_runs=1, cached=False)
+
+    result = solve(tech, route(pdk), 1.0, simulate_fn=fake_simulate, batch=1)
+    assert result.status == "met"
+    assert client.held(FARM) == 0

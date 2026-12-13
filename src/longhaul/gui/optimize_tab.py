@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
+from typing import cast
 
 from PyQt6.QtCore import QMetaObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont
@@ -1324,7 +1325,7 @@ class OptimizeTab(QWidget):
             return
         job = self.main.jobs.acquire(OPTIMIZE)
         if job is None:
-            active = self.main.jobs.active
+            active = self.main.jobs.job(OPTIMIZE)
             self.status_label.setText(
                 f"busy: {active.mode} is running" if active is not None else "closing")
             return
@@ -1363,7 +1364,7 @@ class OptimizeTab(QWidget):
     def cancel(self) -> None:
         worker = self._worker
         if worker is not None and self.main.jobs.owns(worker.job.id):
-            self.main.cancel_active_job()
+            self.main.cancel_job(OPTIMIZE)
             self._show_cancelling()
 
     def _show_cancelling(self) -> None:
@@ -1448,11 +1449,12 @@ class OptimizeTab(QWidget):
                 f"wave {self._max_wave} · {len(self.rows)} candidates")
 
     def _on_finished(self) -> None:
-        worker = self.sender()
+        worker = cast(OptimizeWorker, self.sender())
+        worker.wait()
+        worker.job.finish()  # every finished worker closes its client, owner or not
         if worker is not self._worker:
             return  # a late finish from a run this tab has already left behind
         self._refresh_timer.stop()
-        worker.wait()
         # Flush anything still buffered: the last coalesced `updated` may
         # not have been delivered yet, and its rows are kept either way.
         self.drain(worker, arm=False)

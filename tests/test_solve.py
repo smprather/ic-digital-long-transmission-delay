@@ -1100,9 +1100,13 @@ def test_concurrent_solves_prepare_on_half_the_workers(tmp_tech, route):
     # each one extracts its wire and cells locally before any probe.
     from concurrent.futures import ThreadPoolExecutor
 
-    from longhaul.tech import PreparationSlots
+    from longhaul.compute import ComputeBudget
 
-    tmp_tech.preparation = PreparationSlots(tmp_tech.workers)
+    budget = ComputeBudget(preparation=max(1, tmp_tech.workers // 2))
+    study = budget.client("study", interactive=False)
+    tmp_tech.compute = budget
+    tmp_tech.compute_client = study
+    tmp_tech.client = lambda: study
     lock = threading.Lock()
     active = peak = 0
     real_wire = tmp_tech.wire
@@ -1127,22 +1131,66 @@ def test_concurrent_solves_prepare_on_half_the_workers(tmp_tech, route):
 
 
 def test_a_solve_waiting_for_a_preparation_slot_can_be_cancelled(tmp_tech, route):
-    from longhaul.tech import PreparationSlots
+    from longhaul.compute import PREPARATION, ComputeBudget
 
-    tmp_tech.preparation = PreparationSlots(2)  # one slot, held below
+    budget = ComputeBudget(preparation=1)  # one slot, held below
+    holder = budget.client("holder", interactive=False)
+    study = budget.client("study", interactive=False)
+    tmp_tech.compute = budget
+    tmp_tech.compute_client = study
+    tmp_tech.client = lambda: study
     prepared = []
     real_wire = tmp_tech.wire
     tmp_tech.wire = lambda r, end_cell=None, cancel=None: prepared.append(r) or real_wire(r)
     cancel = CancelToken()
     out = []
-    with tmp_tech.preparation.hold():
+    with holder.slot(PREPARATION):
         worker = threading.Thread(target=lambda: out.append(solve(
             tmp_tech, route, 0.05, cancel=cancel,
-            simulate_fn=fake({n: 10 for n in range(1, 9)}))))
+            simulate_fn=fake({n: 10 for n in range(1, 9)}))), daemon=True)
         worker.start()
-        time.sleep(0.1)
+        deadline = time.monotonic() + 2
+        while not budget._waiters[PREPARATION] and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert budget._waiters[PREPARATION]  # queued for the slot
         assert worker.is_alive() and not prepared  # waiting for the slot
         cancel.cancel()
         worker.join(timeout=2)
     assert not worker.is_alive()
     assert out[0].status == "cancelled" and not prepared
+
+
+def test_a_solve_skips_the_preparation_queue(tmp_tech, route):
+    from longhaul.compute import PREPARATION, ComputeBudget
+
+    budget = ComputeBudget(preparation=1)
+    holder = budget.client("holder", interactive=False)
+    interactive = budget.client("solve", interactive=True)
+    tmp_tech.compute = budget
+    tmp_tech.compute_client = interactive
+    tmp_tech.client = lambda: interactive
+    held_during_wire = []
+    real_wire = tmp_tech.wire
+
+    def wire(r, end_cell=None, cancel=None):
+        held_during_wire.append(budget.in_use(PREPARATION))
+        return real_wire(r, end_cell)
+
+    tmp_tech.wire = wire
+    out, errors = [], []
+
+    def run():
+        try:
+            out.append(solve(tmp_tech, route, 0.05,
+                             simulate_fn=fake({n: 10 for n in range(1, 9)})))
+        except BaseException as exc:  # noqa: BLE001 - reported to the asserting thread
+            errors.append(exc)
+
+    with holder.slot(PREPARATION):  # the pool is full with a study hold
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()  # the interactive solve never queued
+    assert errors == []
+    assert out[0].status == "met"
+    assert held_during_wire == [2]  # its preparation ran over the full pool

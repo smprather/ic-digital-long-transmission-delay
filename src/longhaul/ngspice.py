@@ -11,7 +11,8 @@ import subprocess
 import threading
 import time
 import weakref
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -131,13 +132,41 @@ class ToolOutput:
     seconds: float
 
 
-def _lower_priority(proc: subprocess.Popen) -> None:
-    """Nice the child's whole process group to 10, best effort.
+_child_nice_local = threading.local()
 
-    Called after `Popen` (never via `preexec_fn`, which is unsafe beside
-    threads): on a small VM the scheduler then preempts ngspice, spectre or
-    magic in favour of the GUI and window server instead of the other way
-    round. A process already gone, or one we may not renice, is left alone.
+
+def _current_child_nice() -> int:
+    stack = getattr(_child_nice_local, "stack", None)
+    return stack[-1] if stack else 10
+
+
+@contextmanager
+def child_nice(level: int) -> Generator[None]:
+    """Run the block with this thread's children niced to `level`.
+
+    Thread-local and nestable: the innermost active level wins, and 10
+    (today's level for every child) applies when no override is active.
+    """
+    stack = getattr(_child_nice_local, "stack", None)
+    if stack is None:
+        stack = []
+        _child_nice_local.stack = stack
+    stack.append(level)
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def _lower_priority(proc: subprocess.Popen) -> None:
+    """Nice the child's whole process group to the thread's child level, best effort.
+
+    The level is 10 unless a `child_nice` override is active on this thread
+    (a compute slot enters one with its client's level). Called after `Popen`
+    (never via `preexec_fn`, which is unsafe beside threads): on a small VM
+    the scheduler then preempts ngspice, spectre or magic in favour of the
+    GUI and window server instead of the other way round. A process already
+    gone, or one we may not renice, is left alone.
     """
     if os.name != "posix" or not hasattr(os, "setpriority"):
         return
@@ -147,13 +176,14 @@ def _lower_priority(proc: subprocess.Popen) -> None:
         return
     if not isinstance(pid, int) or pid < 0:
         return
+    level = _current_child_nice()
     try:
-        os.setpriority(os.PRIO_PGRP, pid, 10)
+        os.setpriority(os.PRIO_PGRP, pid, level)
         return
     except (OSError, OverflowError, TypeError, ValueError):
         pass
     try:
-        os.setpriority(os.PRIO_PROCESS, pid, 10)
+        os.setpriority(os.PRIO_PROCESS, pid, level)
     except (OSError, OverflowError, TypeError, ValueError):
         pass
 

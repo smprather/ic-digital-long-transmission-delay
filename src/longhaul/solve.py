@@ -10,7 +10,9 @@ from datetime import UTC, datetime
 
 from longhaul import outputs, variation
 from longhaul.cache import append_jsonl, run_settings
+from longhaul.compute import PREPARATION
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
+from longhaul.execution import ProbeExecutor
 from longhaul.logging_setup import logger
 from longhaul.model import (
     RouteFacts,
@@ -22,7 +24,6 @@ from longhaul.model import (
     validate_route,
     via_stack_ohm,
 )
-from longhaul.execution import ProbeExecutor
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.probe import BudgetExhausted, ProbeLedger, ProbeResult, simulate
 from longhaul.stage_seed import StageSeed, stage_seed
@@ -506,11 +507,11 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     chosen: ProbeResult | None = None
     wire = None
     # The extraction runs on this machine even when the probes go to a farm, so
-    # concurrent solves share the Tech's preparation slots. A stand-in without
-    # them prepares at once.
-    slots = getattr(tech, "preparation", None)
+    # concurrent solves share the window's preparation pool through the run's
+    # compute client. A stand-in without a client prepares at once.
+    client_of = getattr(tech, "client", None)
     try:
-        with slots.hold(cancel) if slots is not None else nullcontext():
+        with client_of().slot(PREPARATION, cancel) if client_of is not None else nullcontext():
             # Warm the Magic cache once; otherwise every first-batch probe misses and
             # extracts at once.
             raise_if_cancelled(cancel)

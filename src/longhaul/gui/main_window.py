@@ -8,6 +8,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import cast
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
@@ -53,10 +54,12 @@ from PyQt6.QtWidgets import (
 
 from longhaul import outputs
 from longhaul.active_deck import CycleTiming
+from longhaul.compute import FARM, LOCAL, window_budget
 from longhaul.config import Range
 from longhaul.deck import QUIET_S, delay_target_level, stage_edges
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
-from longhaul.gui.jobs import SOLVE, Job, JobCoordinator
+from longhaul.execution import farm_max_jobs
+from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
 from longhaul.gui.side_routes import SideRoutesDialog
@@ -347,6 +350,9 @@ class MainWindow(QMainWindow):
                  sweep_solve_fn=None, optimize_search_fn=None) -> None:
         super().__init__()
         self.tech = tech
+        # The window's one compute budget, installed before any tab exists:
+        # Solve, Sweep and Optimize draw their slots from it at once.
+        tech.compute = window_budget(tech.workers, farm_max_jobs(tech))
         self._solve_fn = solve_fn
         self._debounce_ms = debounce_ms
         # The submitted input snapshot and the result accepted for the revision
@@ -370,9 +376,6 @@ class MainWindow(QMainWindow):
         self._building = True
         self._closing = False
         self._cut_error: str | None = None
-        self._pending = False  # a solve was wanted while a study owned the slot
-        self._pending_manual = False
-        self._solve_manual = False  # the running solve was submitted by Run solve
         self.jobs = JobCoordinator(self)
         self.setWindowTitle(_title(tech))
         # The default launch size: room for the inputs and both results columns.
@@ -647,7 +650,7 @@ class MainWindow(QMainWindow):
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
         self.cancel_button.setVisible(False)  # only while there is something to cancel
-        self.cancel_button.clicked.connect(self.cancel_active_job)
+        self.cancel_button.clicked.connect(self.cancel_front_job)
         root = QWidget()
         root_column = QVBoxLayout(root)
         root_column.setContentsMargins(10, 9, 10, 6)
@@ -716,6 +719,8 @@ class MainWindow(QMainWindow):
         if index == 2 and not self._optimize_opened:
             self._optimize_opened = True
             self.optimize_tab.copy_from_main()
+        if not self._building:
+            self._render()  # the footer Cancel follows the front tab
 
     # -- layout helpers -----------------------------------------------------------
 
@@ -884,7 +889,6 @@ class MainWindow(QMainWindow):
         finally:
             self._building = False
         self._mark_stale()
-        self._pending_manual = True
         self._timer.start(0)
 
     def solve_file(self) -> SolveFile:
@@ -1105,76 +1109,61 @@ class MainWindow(QMainWindow):
 
     # -- solving ------------------------------------------------------------------
 
-    @property
-    def _paused(self) -> bool:
-        """A study owns the slot: no solves start."""
-        active = self.jobs.active
-        return active is not None and active.mode != SOLVE
-
-    @property
-    def _pause_text(self) -> str:
-        active = self.jobs.active
-        return f"{active.mode} running" if active is not None else ""
+    def _front_mode(self) -> str:
+        """The mode of the tab in front, from the mode tab widget's index."""
+        modes = (SOLVE, SWEEP, OPTIMIZE)
+        index = self.main_tabs.currentIndex()
+        return modes[index] if 0 <= index < len(modes) else SOLVE
 
     @property
     def activity_text(self) -> str:
-        """What the persistent activity line shows, whatever tab is in front."""
-        active = self.jobs.active
-        if active is None:
-            return "idle"
-        if active.cancelling or active.token.cancelled:
-            return f"{active.mode} cancelling…"
-        detail = f" · {active.progress}" if active.progress else ""
-        return f"{active.mode} running{detail}"
+        """What the persistent activity line shows, whatever tab is in front:
+        every running job, Solve first, with the slots it holds."""
+        items = []
+        for job in self.jobs.jobs():
+            if job.cancelling or job.token.cancelled:
+                items.append(f"{job.mode} cancelling…")
+                continue
+            detail = f" · {job.progress}" if job.progress else ""
+            held = (job.client.held(LOCAL) + job.client.held(FARM)
+                    if job.client is not None else 0)
+            sims = f" ({held} sim{'' if held == 1 else 's'})" if held else ""
+            items.append(f"{job.mode} running{detail}{sims}")
+        return " | ".join(items) if items else "idle"
 
-    def cancel_active_job(self) -> None:
-        active = self.jobs.active
+    def cancel_job(self, mode: str) -> None:
+        """Cancel the named mode's job. Every caller names its mode (the tabs
+        pass their own, the footer passes the front tab's), so cancelling one
+        job never depends on which tab happens to be in front."""
+        active = self.jobs.job(mode)
         if active is None:
             return
-        self._timer.stop()
-        self._pending = False
-        self._pending_manual = False
-        if self._solve_job is active:
-            # No study should resume a solve the user cancelled while its worker
-            # was still draining.
-            self._solve_job = None
-            if self._state == "running":
-                self._state = "cancelled"
-        # Immediate feedback, before the changed signal re-renders.
-        self.cancel_button.setEnabled(False)
-        self.cancel_button.setText("Cancelling…")
-        self.activity_label.setText(f"{active.mode} cancelling…")
+        if mode == SOLVE:
+            self._timer.stop()
+            if self._solve_job is active:
+                # No study should resume a solve the user cancelled while its
+                # worker was still draining.
+                self._solve_job = None
+                if self._state == "running":
+                    self._state = "cancelled"
         self.jobs.cancel(active.id)
+
+    def cancel_front_job(self) -> None:
+        """Cancel the job of the tab in front (the footer Cancel button)."""
+        self.cancel_job(self._front_mode())
 
     def _on_jobs_changed(self) -> None:
         if self._building:
             return
-        active = self.jobs.active
-        if active is not None and active.mode != SOLVE and self._solve_job is not None:
-            # A study took the slot from a running solve: the inputs still want one.
-            # Keep whether it was manual so Run solve's request resumes even with
-            # Auto update off; a study is not an input edit, so enter pending.
-            self._pending = True
-            self._pending_manual = self._pending_manual or self._solve_manual
-            self._solve_job = None
-            if self._state == "running":
-                self._state = "pending"
-        if active is None and self._pending and not self._closing:
-            self._pending = False
-            if self._pending_manual:
-                self._timer.start(0)
-            elif self.auto_update_check.isChecked():
-                self._timer.start(self._debounce_ms)
         self._render()
 
     def _on_job_progress(self) -> None:
         """A progress-only tick: refresh the activity line (and the Solve
-        status while a solve is the active job), never the whole render."""
+        status while a solve is running), never the whole render."""
         if self._building:
             return
         self.activity_label.setText(self.activity_text)
-        active = self.jobs.active
-        if active is not None and active.mode == SOLVE and self._state == "running":
+        if self.jobs.job(SOLVE) is not None and self._state == "running":
             text, rich = self._status()
             self._set_status(text, rich)
 
@@ -1182,9 +1171,6 @@ class MainWindow(QMainWindow):
         if self._building or self._closing:
             return
         self._mark_stale()
-        if self._paused:
-            self._pending = True
-            return
         if not self.auto_update_check.isChecked():
             return  # the snapshot waits for Run solve
         self._timer.start(self._debounce_ms)
@@ -1194,7 +1180,6 @@ class MainWindow(QMainWindow):
         if self._building or self._closing:
             return
         self._timer.stop()
-        self._pending_manual = True
         self._start_solve()
 
     def _on_auto_update_changed(self, enabled: bool) -> None:
@@ -1234,14 +1219,7 @@ class MainWindow(QMainWindow):
             return
         job = self.jobs.acquire(SOLVE)
         if job is None:
-            # Keep the latest request while a study owns the slot; remember
-            # whether Run solve submitted it, so it resumes with Auto update off.
-            self._pending = True
             return
-        manual = self._pending_manual
-        self._pending_manual = False
-        self._pending = False
-        self._solve_manual = manual
         self._progress = None
         request = SolveRequest(self._revision, route, self.max_tran_ns(),
                                self.sigma_override())
@@ -1274,12 +1252,14 @@ class MainWindow(QMainWindow):
             self.jobs.report(worker.job.id, message)
 
     def _on_finished(self) -> None:
-        worker = self.sender()
+        worker = cast(SolveWorker, self.sender())
         worker.wait()
+        worker.job.finish()  # every finished worker closes its client, owner or not
         if worker in self._workers:
             self._workers.remove(worker)
-        # Only the job that still owns the slot may settle the busy state and the
-        # presentation; a superseded job's late finish is ignored by ID.
+        # Only the job that still owns its mode's slot may settle the busy
+        # state and the presentation; a superseded job's late finish is
+        # ignored by ID.
         owned = self.jobs.owns(worker.job.id)
         if owned:
             self.jobs.release(worker.job.id)
@@ -1367,11 +1347,13 @@ class MainWindow(QMainWindow):
         self.copy_text_button.setEnabled(has_current)
         self.copy_json_button.setEnabled(has_current)
         self.activity_label.setText(self.activity_text)
-        active = self.jobs.active
-        cancelling = active is not None and (active.cancelling or active.token.cancelled)
-        self.cancel_button.setVisible(self.jobs.busy)
-        self.cancel_button.setEnabled(self.jobs.busy and not cancelling)
-        self.cancel_button.setText("Cancelling…" if cancelling else "Cancel")
+        front = self.jobs.job(self._front_mode())
+        cancelling = front is not None and (front.cancelling or front.token.cancelled)
+        self.cancel_button.setVisible(front is not None)
+        self.cancel_button.setEnabled(front is not None and not cancelling)
+        self.cancel_button.setText(
+            "Cancelling…" if cancelling
+            else f"Cancel {front.mode}" if front is not None else "Cancel")
         text, rich = self._status()
         self._set_status(text, rich)
 
@@ -1431,8 +1413,6 @@ class MainWindow(QMainWindow):
         return "No current result"
 
     def _status(self) -> tuple[str, bool]:
-        if self._paused:
-            return self._pause_text, False
         state, result = self._state, self._accepted
         if state == "running":
             return (f"solving: {self._progress}" if self._progress else "solving …"), False
@@ -1912,14 +1892,14 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
         self._timer.stop()
-        self.jobs.close()  # cancels the active job and refuses new ones
+        self.jobs.close()  # cancels every job and refuses new ones
         for worker in list(self._workers):
             worker.token.cancel()
         pending = list(self._workers)
         pending.extend(self.sweep_tab.stop_previews())
-        active = self.jobs.active
-        if active is not None and active.worker is not None:
-            pending.append(active.worker)
+        for job in self.jobs.jobs():
+            if job.worker is not None and job.worker not in pending:
+                pending.append(job.worker)
         if not self._drain(pending):
             event.ignore()
             QTimer.singleShot(100, self.close)
