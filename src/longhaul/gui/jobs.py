@@ -8,8 +8,8 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from longhaul.compute import ComputeClient
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 
-SOLVE, SWEEP, OPTIMIZE = "solve", "sweep", "optimize"
-_MODES = (SOLVE, SWEEP, OPTIMIZE)
+SOLVE, SWEEP, OPTIMIZE, CALIBRATE = "solve", "sweep", "optimize", "calibrate"
+_MODES = (SOLVE, SWEEP, OPTIMIZE, CALIBRATE)
 # An interactive solve is a preview: a new solve supersedes the running one.
 # A study owns its mode's slot until its worker has exited.
 INTERRUPTIBLE = frozenset({SOLVE})

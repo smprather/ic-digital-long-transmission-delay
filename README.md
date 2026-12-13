@@ -760,6 +760,38 @@ right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
 Fields the file omits keep the config defaults. Neighbor settings cannot be
 set with `--set`; they come from a solve, sweep or optimize file.
 
+### Calibrating the π count
+
+`path.pi_per_span` sets how finely each wire span between repeaters is
+modelled. `longhaul calibrate` measures the count a percent accuracy target
+needs on this technology, against a fine golden:
+
+```sh
+uv run longhaul calibrate --config X [--solve F] [--max-tran-ns X] \
+  [--target-pct 1.0] [--golden-um W] [--json]
+```
+
+The route is the config default's, or the Solve file's with `--solve`. One
+stage over its full length is simulated at 1, 2, 4, ... pi segments,
+bisected to the fewest count whose delay and transition errors (both edges,
+worst stage) stay within `--target-pct` percent of the golden. The golden
+uses `ceil(length / golden_um)` pi segments; `--golden-um` defaults to the
+smallest cell width in the catalog, so it scales with the node. Both the
+route's drive and its family's strongest drive are measured (the strongest
+span is the most wire-dominated, hence the worst transition error), and the
+answer is the larger count. An active route's cycle period is raised for
+the calibration runs only — at least ten times the lumped golden's slower
+delay — so the one long stage settles inside its windows. The printed
+answer line goes in the config's `[path]` table:
+
+```toml
+[path]
+pi_per_span = 8
+```
+
+`--json` prints the full record: target, golden length and count, the
+golden delays and transitions and every step per drive, and the answer.
+
 ### `longhaul sweep`
 
 ```sh
@@ -782,6 +814,10 @@ the tab and loading the file by hand would: the tab first copies the Solve
 route, then the file loads over it. The window opens on the last tab loaded,
 and nothing runs until you press Run. A file that does not parse, or that this
 config cannot satisfy, stops the GUI with the error before the window opens.
+
+The menu bar holds **File** (Load solve…, Save solve…, Quit), **Tools**
+(Calibrate π segments…, below) and **Help** (About longhaul). The footer
+Load…/Save… buttons do the same as the File menu's items.
 
 The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
@@ -883,6 +919,24 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
   `points.csv` and `sweep.toml` and writes a PNG per output and `index.html`.
 - The Solve tab pauses while a sweep runs, shows "sweep running", and solves
   any edit made meanwhile once the sweep ends.
+
+#### The calibrate dialog
+
+**Tools → Calibrate π segments…** opens a modeless dialog (re-opening it just
+brings it forward) that runs the same measurement as the
+`longhaul calibrate` command in the window: the Solve
+tab's current route is summarized read-only, the accuracy target defaults
+to 1%, and the golden π length is prefilled with the smallest cell width in
+the catalog (the cell is named beside the field). **Start** runs the
+calibration as a background job — a solve can run alongside it, and the
+footer's shared compute budget still gives the solve priority. Each
+measured step fills the table (drive, π count, delay and transition error,
+pass) as it lands; **Cancel** stops the run, and the dialog takes no answer
+from a cancelled run. When the run finishes, the answer line
+(`pi_per_span = N`) is shown: **Apply to this window** adopts the count for
+every tab's future solves and re-solves, and **Copy config line** puts the
+line on the clipboard for the config file. Applying only changes this
+window's solves; the shipped config keeps its value until you edit it.
 
 #### Side routes
 

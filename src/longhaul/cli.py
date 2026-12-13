@@ -14,6 +14,7 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from longhaul import outputs
+from longhaul.calibrate import calibrate_pi, smallest_cell_width_um
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import configure
@@ -257,6 +258,48 @@ def _solve(args) -> int:
     if interrupted:
         return 130
     return 0 if result.status in ("met", "cannot_meet") else 1
+
+
+def _calibrate(args) -> int:
+    # Validate before load_tech so a typo needs no tools, as in _solve.
+    if not (math.isfinite(args.target_pct) and args.target_pct > 0):
+        return _fail(f"--target-pct must be a finite number above 0, got {args.target_pct}")
+    if args.golden_um is not None \
+            and not (math.isfinite(args.golden_um) and args.golden_um > 0):
+        return _fail(f"--golden-um must be a finite number above 0, got {args.golden_um}")
+    if args.max_tran_ns is not None and not (math.isfinite(args.max_tran_ns)
+                                             and args.max_tran_ns > 0):
+        return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
+    solve_file = load_solve(args.solve) if args.solve is not None else None
+    tech = load_tech(args.config)
+    _begin_run(tech)
+    route = default_route(tech.cfg, tech.catalog, tech.stack)
+    max_tran_ns = args.max_tran_ns if args.max_tran_ns is not None else tech.cfg.default_max_tran_ns
+    if solve_file is not None:
+        route = solve_file.route(route)
+        if args.max_tran_ns is None and "max_tran_ns" in solve_file.values:
+            max_tran_ns = solve_file.values["max_tran_ns"]
+    golden_um = args.golden_um if args.golden_um is not None \
+        else smallest_cell_width_um(tech.catalog)
+    result = calibrate_pi(tech, route, max_tran_ns,
+                          target_pct=args.target_pct, golden_um=golden_um)
+    if args.json:
+        print(json.dumps(result.to_json(), indent=2))
+    else:
+        smallest = min(tech.catalog.cells.values(), key=lambda c: c.width_um)
+        golden_of = f" ({smallest.name})" if golden_um == smallest.width_um else ""
+        print(f"route: {route.length_um:g} um, {route.layer}, "
+              f"{route.family}_{route.drive}, max tran {max_tran_ns:g} ns")
+        print(f"target {args.target_pct:g}%, golden pi {golden_um:g} um{golden_of}, "
+              f"golden count {result.golden_count}")
+        for drive in result.drives:
+            print(f"drive {drive.drive} (golden pi_per_span = {result.golden_count}):")
+            print(f"  {'m':>4}  {'delay err %':>12}  {'tran err %':>12}  pass")
+            for s in drive.steps:
+                verdict = "yes" if s.passed else "no"
+                print(f"  {s.m:>4}  {s.delay_err_pct:>12.3f}  {s.tran_err_pct:>12.3f}  {verdict}")
+        print(f"answer: {result.config_line()}")
+    return 0
 
 
 def _point_line(k: int, total: int, pr: PointResult, x_param: str) -> str:
@@ -540,6 +583,7 @@ def _parser() -> argparse.ArgumentParser:
     for name, handler, help_text in (
         ("check", _check, "validate the config and list the catalog"),
         ("solve", _solve, "find the repeater count for a route"),
+        ("calibrate", _calibrate, "measure the pi segments per span for a target accuracy"),
         ("sweep", _sweep, "sweep route parameters and plot the results"),
         ("optimize", _optimize, "search route designs by simulation"),
         ("gui", _gui, "open the GUI"),
@@ -558,6 +602,16 @@ def _parser() -> argparse.ArgumentParser:
                            help="override a RouteInputs field (repeatable)")
             p.add_argument("--max-tran-ns", type=float, default=None,
                            help="maximum stage transition in ns (default: from config)")
+            p.add_argument("--json", action="store_true", help="print the full result as JSON")
+        if name == "calibrate":
+            p.add_argument("--solve", type=Path, default=None,
+                           help="start from this Solve TOML file (see README)")
+            p.add_argument("--max-tran-ns", type=float, default=None,
+                           help="maximum stage transition in ns (default: from config)")
+            p.add_argument("--target-pct", type=float, default=1.0,
+                           help="delay and transition accuracy target in percent (default 1.0)")
+            p.add_argument("--golden-um", type=float, default=None,
+                           help="golden pi segment length in um (default: smallest cell width)")
             p.add_argument("--json", action="store_true", help="print the full result as JSON")
         if name == "sweep":
             p.add_argument("--sweep", type=Path, required=True, help="path to the sweep TOML")

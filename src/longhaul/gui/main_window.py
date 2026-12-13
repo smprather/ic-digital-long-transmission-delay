@@ -39,6 +39,8 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenuBar,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -54,11 +56,13 @@ from PyQt6.QtWidgets import (
 
 from longhaul import outputs
 from longhaul.active_deck import CycleTiming
+from longhaul.calibrate import calibrate_pi
 from longhaul.compute import FARM, LOCAL, window_budget
 from longhaul.config import Range
 from longhaul.deck import QUIET_S, delay_target_level, stage_edges
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
+from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
@@ -381,13 +385,15 @@ def _title(tech) -> str:
 
 class MainWindow(QMainWindow):
     def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300,
-                 sweep_solve_fn=None, optimize_search_fn=None) -> None:
+                 sweep_solve_fn=None, optimize_search_fn=None,
+                 calibrate_fn=calibrate_pi) -> None:
         super().__init__()
         self.tech = tech
         # The window's one compute budget, installed before any tab exists:
         # Solve, Sweep and Optimize draw their slots from it at once.
         tech.compute = window_budget(tech.workers, farm_max_jobs(tech))
         self._solve_fn = solve_fn
+        self._calibrate_fn = calibrate_fn
         self._debounce_ms = debounce_ms
         # The submitted input snapshot and the result accepted for the revision
         # the inputs still hold. Nothing is shown while a new solve runs.
@@ -403,6 +409,7 @@ class MainWindow(QMainWindow):
         self._drawn: tuple[int, bool] | None = None  # what the panel and plots show
         self._drawn_diagram: SolveResult | None = None
         self._side_dialog: SideRoutesDialog | None = None
+        self._calibrate_dialog: CalibrateDialog | None = None
         self._side_settings = SideRoutes()
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
@@ -412,6 +419,7 @@ class MainWindow(QMainWindow):
         self._cut_error: str | None = None
         self.jobs = JobCoordinator(self)
         self.setWindowTitle(_title(tech))
+        self._build_menu_bar()
         # The default launch size: room for the inputs and both results columns.
         self.resize(1700, 1300)
 
@@ -838,6 +846,49 @@ class MainWindow(QMainWindow):
         self._side_dialog.raise_()
         self._refresh_side_plan()
         return self._side_dialog
+
+    def _build_menu_bar(self) -> None:
+        menu_bar = QMenuBar(self)
+        self.setMenuBar(menu_bar)
+        file_menu = menu_bar.addMenu("File")
+        assert file_menu is not None
+        file_menu.addAction("Load solve…", self._load_dialog)
+        file_menu.addAction("Save solve…", self._save_dialog)
+        file_menu.addAction("Quit", self.close)
+        tools_menu = menu_bar.addMenu("Tools")
+        assert tools_menu is not None
+        tools_menu.addAction("Calibrate π segments…", self.open_calibrate_dialog)
+        help_menu = menu_bar.addMenu("Help")
+        assert help_menu is not None
+        help_menu.addAction("About longhaul", self._about)
+
+    def _about(self) -> None:
+        QMessageBox.about(
+            self, "About longhaul",
+            "longhaul - long-route delay, transition and energy estimation "
+            "with repeaters, side routes, sweeps and optimization.")
+
+    def open_calibrate_dialog(self) -> CalibrateDialog:
+        """Show the one modeless calibration dialog, creating it on first use."""
+        if self._calibrate_dialog is None:
+            self._calibrate_dialog = CalibrateDialog(
+                self, tech=self.tech, jobs=self.jobs,
+                calibrate_fn=self._calibrate_fn,
+                route_supplier=self.route, max_tran_supplier=self.max_tran_ns)
+            self._calibrate_dialog.apply_requested.connect(self.apply_pi_per_span)
+        self._calibrate_dialog.refresh_route()
+        self._calibrate_dialog.show()
+        self._calibrate_dialog.raise_()
+        return self._calibrate_dialog
+
+    def apply_pi_per_span(self, n: int) -> None:
+        """Use a calibrated pi count for every tab's future solves, and re-solve."""
+        adopted = replace(self.tech.cfg, pi_per_span=n)
+        self.tech.cfg = adopted
+        for tab in (self.sweep_tab, self.optimize_tab):
+            if tab.tech is not self.tech:
+                tab.tech.cfg = adopted
+        self._schedule()
 
     def _on_side_toggled(self, *_args) -> None:
         self._schedule()

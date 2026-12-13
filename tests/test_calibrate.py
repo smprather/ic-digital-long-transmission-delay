@@ -1,0 +1,247 @@
+"""Pi-count calibration: the search, the golden cap, cancel, the CLI.
+
+The fake simulator's delay and transition errors fall as e1/m^2 and t1/m^2
+against fixed golden values, so the fewest passing m is known exactly.
+"""
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from longhaul.calibrate import (
+    DriveCalibration,
+    PiCalibration,
+    PiStep,
+    calibrate_pi,
+    smallest_cell_width_um,
+)
+from longhaul.errors import Cancelled
+from longhaul.model import default_route
+from longhaul.ngspice import CancelToken
+from longhaul.sides import Aggressor, SideRoutes
+
+GOLDEN_DELAY_RISE = 2e-9
+GOLDEN_DELAY_FALL = 1.6e-9
+GOLDEN_TRAN = 0.3e-9
+
+
+def _fake_simulate(errors_by_drive, calls=None, *, delay_rise=GOLDEN_DELAY_RISE,
+                   cancel_on_call=None, token=None):
+    def fake(tech, route, n_stages, cancel=None, max_tran_ns=None):
+        if calls is not None:
+            calls.append(SimpleNamespace(
+                drive=route.drive, m=tech.cfg.pi_per_span, n_stages=n_stages,
+                length_um=route.length_um, period_ns=route.sides.period_ns,
+                active=route.sides.active))
+        if cancel_on_call is not None and calls is not None and token is not None \
+                and len(calls) == cancel_on_call:
+            token.cancel()
+        delay_err, tran_err = errors_by_drive[route.drive]
+        m = tech.cfg.pi_per_span
+        return SimpleNamespace(
+            infeasible=None,
+            delay_rise_s=delay_rise * (1 + delay_err / 100 / m**2),
+            delay_fall_s=GOLDEN_DELAY_FALL * (1 + delay_err / 100 / m**2),
+            tran_rise_s=(GOLDEN_TRAN * (1 + tran_err / 100 / m**2),),
+            tran_fall_s=(GOLDEN_TRAN * (1 + tran_err / 100 / m**2),))
+
+    return fake
+
+
+def _route(pdk, **changes):
+    route = default_route(pdk.cfg, pdk.catalog, pdk.stack)
+    return replace(route, length_um=changes.pop("length_um", 1000.0), **changes)
+
+
+def _calibrate(pdk, fake, route=None, **kwargs):
+    kwargs.setdefault("target_pct", 1.0)
+    kwargs.setdefault("golden_um", 1.0)
+    return calibrate_pi(pdk, route or _route(pdk), 0.5,
+                        simulate_fn=fake, **kwargs)
+
+
+def _drive(result, drive):
+    return next(d for d in result.drives if d.drive == drive)
+
+
+def test_one_pi_meeting_the_target_answers_one(pdk):
+    fake = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)})
+    result = _calibrate(pdk, fake)
+    assert result.answer == 1
+    for drive in result.drives:
+        assert [s.m for s in drive.steps] == [1]
+        assert drive.answer == 1
+        assert drive.steps[0].passed
+
+
+def test_gallop_then_bisect_finds_the_fewest_pi(pdk):
+    fake = _fake_simulate({4: (6.0, 0.5), 16: (6.0, 0.5)})
+    result = _calibrate(pdk, fake)
+    drive = _drive(result, 4)
+    assert [s.m for s in drive.steps] == [1, 2, 4, 3]
+    assert drive.answer == 3
+    assert result.answer == 3
+    by_m = {s.m: s for s in drive.steps}
+    assert by_m[2].delay_err_pct == pytest.approx(1.5, rel=1e-3)
+    assert not by_m[2].passed
+    assert by_m[3].delay_err_pct == pytest.approx(0.667, rel=1e-3)
+    assert by_m[3].passed
+
+
+def test_transition_error_also_counts(pdk):
+    fake = _fake_simulate({4: (0.1, 17.0), 16: (0.1, 17.0)})
+    result = _calibrate(pdk, fake)
+    drive = _drive(result, 4)
+    assert [s.m for s in drive.steps] == [1, 2, 4, 8, 6, 5]
+    assert drive.answer == 5
+    assert result.answer == 5
+
+
+def test_the_strongest_drive_is_also_run(pdk):
+    fake = _fake_simulate({4: (0.5, 0.5), 16: (6.0, 6.0)})
+    route = _route(pdk)  # buf_4
+    assert route.drive == 4
+    result = _calibrate(pdk, fake, route)
+    assert [d.drive for d in result.drives] == [4, 16]
+    assert [_drive(result, 4).answer, _drive(result, 16).answer] == [1, 3]
+    assert result.answer == 3
+    assert result.config_line() == "pi_per_span = 3"
+
+
+def test_golden_count_caps_the_search(pdk):
+    calls = []
+    fake = _fake_simulate({4: (90.0, 90.0), 16: (90.0, 90.0)}, calls)
+    result = _calibrate(pdk, fake, golden_um=500.0)  # golden count 2 at 1000 um
+    assert result.golden_count == 2
+    assert result.answer == 2
+    drive = _drive(result, 4)
+    assert [s.m for s in drive.steps] == [1, 2]
+    golden_step = drive.steps[-1]
+    assert (golden_step.delay_err_pct, golden_step.tran_err_pct) == (0.0, 0.0)
+    assert golden_step.passed
+    # The golden count itself was simulated once (for the golden values),
+    # never re-simulated as a search step.
+    assert len([c for c in calls if c.drive == 4 and c.m == 2]) == 1
+
+
+def test_cancel_stops_without_an_answer(pdk):
+    calls = []
+    token = CancelToken()
+    fake = _fake_simulate({4: (6.0, 6.0), 16: (6.0, 6.0)}, calls,
+                          cancel_on_call=3, token=token)
+    with pytest.raises(Cancelled):
+        _calibrate(pdk, fake, cancel=token)
+
+
+def test_calibration_uses_one_stage_over_the_full_length(pdk):
+    calls = []
+    fake = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)}, calls)
+    _calibrate(pdk, fake, _route(pdk, length_um=4321.0))
+    assert calls
+    assert all(c.n_stages == 1 and c.length_um == 4321.0 for c in calls)
+
+
+def test_period_is_raised_for_active_routes(pdk):
+    calls = []
+    fake = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)}, calls,
+                          delay_rise=3e-9)
+    sides = SideRoutes(active=True, period_ns=20.0, left=Aggressor("opposite"))
+    _calibrate(pdk, fake, _route(pdk, sides=sides))
+    # One lumped golden sizes the period: 10 x its 3 ns slower delay.
+    assert calls[0].active is False
+    assert all(c.period_ns == pytest.approx(30.0) for c in calls if c.active)
+
+
+def test_cli_calibrate_prints_the_record(pdk, tmp_path, monkeypatch, capsys):
+    from helpers import fake_tech
+
+    from longhaul.cli import main
+
+    tech = fake_tech(pdk, tmp_path / "cache")
+    monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: tech)
+    seen = {}
+
+    def fake_calibrate(tech_, route, max_tran_ns, **kwargs):
+        seen.update(kwargs)
+        return PiCalibration(
+            target_pct=kwargs["target_pct"], golden_um=kwargs["golden_um"],
+            golden_count=100,
+            drives=(DriveCalibration(
+                drive=route.drive, golden_delay_rise_s=2e-9,
+                golden_delay_fall_s=1.6e-9, golden_tran_rise_s=(0.3e-9,),
+                golden_tran_fall_s=(0.3e-9,),
+                steps=(PiStep(1, 6.0, 6.0, False), PiStep(3, 0.5, 0.5, True)),
+                answer=3),),
+            answer=3)
+
+    monkeypatch.setattr("longhaul.cli.calibrate_pi", fake_calibrate)
+    assert main(["calibrate", "--config", "cfg.toml",
+                     "--target-pct", "5", "--json"]) == 0
+    import json
+
+    record = json.loads(capsys.readouterr().out)
+    assert record["answer"] == 3
+    assert record["config_line"] == "pi_per_span = 3"
+    assert seen["target_pct"] == 5.0
+    assert seen["golden_um"] == pytest.approx(smallest_cell_width_um(tech.catalog))
+
+
+def test_inf_step_errors_serialize_as_null():
+    import json
+    import math
+
+    step = PiStep(1, math.inf, math.inf, False)
+    record = step.to_json()
+    assert record["delay_err_pct"] is None
+    assert record["tran_err_pct"] is None
+    # Strict JSON (no Infinity/NaN tokens) round-trips.
+    assert json.loads(json.dumps(record, allow_nan=False))["delay_err_pct"] is None
+
+
+def test_cli_calibrate_table_has_a_header_and_aligned_columns(pdk, tmp_path,
+                                                            monkeypatch, capsys):
+    import re
+
+    from helpers import fake_tech
+
+    from longhaul.cli import main
+
+    tech = fake_tech(pdk, tmp_path / "cache")
+    monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: tech)
+
+    def fake_calibrate(tech_, route, max_tran_ns, **kwargs):
+        return PiCalibration(
+            target_pct=kwargs["target_pct"], golden_um=kwargs["golden_um"],
+            golden_count=100,
+            drives=(DriveCalibration(
+                drive=route.drive, golden_delay_rise_s=2e-9,
+                golden_delay_fall_s=1.6e-9, golden_tran_rise_s=(0.3e-9,),
+                golden_tran_fall_s=(0.3e-9,),
+                steps=(PiStep(1, 6.0, 17.0, False), PiStep(3, 0.5, 0.25, True)),
+                answer=3),),
+            answer=3)
+
+    monkeypatch.setattr("longhaul.cli.calibrate_pi", fake_calibrate)
+    assert main(["calibrate", "--config", "cfg.toml"]) == 0
+    out = capsys.readouterr().out
+    smallest = min(tech.catalog.cells.values(), key=lambda c: c.width_um)
+    assert "Metal4" in out and "buf" in out and "5000" in out
+    assert "max tran" in out
+    assert "target" in out and "golden" in out and smallest.name in out
+    assert re.search(r"(?m)^\s+3\s+0\.500\s+0\.250\s+yes$", out)
+    assert "answer: pi_per_span = 3" in out
+
+
+@pytest.mark.slow
+def test_real_demo_route_calibration(tech):
+    route = _route(tech, length_um=1000.0)  # Metal4 by config default
+    result = calibrate_pi(
+        tech, route, 0.5, target_pct=1.0,
+        golden_um=smallest_cell_width_um(tech.catalog))
+    assert 2 <= result.answer <= 8
+    for drive in result.drives:
+        step = next(s for s in drive.steps if s.m == drive.answer)
+        assert step.delay_err_pct <= 1.0
+        assert step.tran_err_pct <= 1.0
+        assert step.passed
