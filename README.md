@@ -902,11 +902,23 @@ neighbor wire beside the victim:
   repeaters shift toward B. Polarity is set at A, so in an inverter chain the
   stretch before a shifted repeater switches with the victim's wire.
 
-and one shared field:
+and two shared fields:
 
 - **Period (ns)**: the switching period of the victim and its neighbors. Half
   of it must exceed the input ramp; a stage count that cannot settle inside
   a half-period is reported infeasible (below).
+- **Neighbor timing**: **Launched together** (the default) starts every route
+  at A at the same time and lets the simulation decide where the edges meet —
+  the real answer for a bus whose bits launch together. **Re-aligned at every
+  stage** triggers each neighbor and outer-route repeater from a copy of the
+  victim's signal at the same stage (inverted for an opposite neighbor), so
+  the aggressor edges meet the victim's at every stage, as STA assumes when
+  timing windows overlap. That is not physical — a launched neighbor's edges
+  drift away from the victim's as rise and fall delays differ — but it shows
+  why STA reports more crosstalk delay than SPICE. Aligned timing needs phase
+  and stagger at 0 on every switching side; choosing it disables and zeroes
+  those fields, and choosing launched again restores the values typed before.
+  A static0 or shield side is untouched either way.
 
 The Solve tab's dialog also draws the track plan to scale: the victim on its
 track between the two neighbor centerlines, with the wire width, the gap
@@ -972,6 +984,7 @@ simulates them switching together with it:
 [sides]
 active = true               # simulate the neighbors (default false)
 period_ns = 20.0            # switching period of victim and neighbors
+timing = "launched"         # launched together, or "aligned" (below)
 left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
 right = { mode = "same", phase_deg = 0.0, stagger = 0.0 }
 ```
@@ -981,6 +994,11 @@ right = { mode = "same", phase_deg = 0.0, stagger = 0.0 }
 `shield_tap_um` of the config's `[side_routes]` table). `phase_deg` (0 to 180)
 delays a switching neighbor's waveform inside the period, and `stagger`
 (0 to 0.5) shifts its repeaters along the wire by that fraction of a stage.
+`timing` is `launched` (the default) or `aligned`; aligned re-triggers every
+neighbor and outer-route repeater from the victim's same-stage signal instead
+of launching it at A, and needs `phase_deg` and `stagger` at 0 on every
+same/opposite side — see the GUI's Side routes section above for what each
+mode means and why aligned exists.
 Every key is optional, and a file without the table is inactive, exactly as
 before. Half the period must exceed the input ramp, and a stage count whose
 signals cannot settle inside a half-period window is reported infeasible

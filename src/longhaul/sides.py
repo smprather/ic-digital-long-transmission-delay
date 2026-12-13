@@ -12,6 +12,11 @@ MODES = ("same", "opposite", "static0", "shield")
 MODE_LABELS = {"same": "Same polarity", "opposite": "Opposite polarity",
                "static0": "Static 0", "shield": "Grounded shield"}
 
+TIMINGS = ("launched", "aligned")
+
+TIMING_LABELS = {"launched": "Launched together",
+                 "aligned": "Re-aligned at every stage"}
+
 
 @dataclass(frozen=True)
 class Aggressor:
@@ -34,17 +39,25 @@ class SideRoutes:
     period_ns: float = 20.0
     left: Aggressor = field(default_factory=Aggressor)
     right: Aggressor = field(default_factory=Aggressor)
+    timing: str = "launched"
 
     def effective(self) -> SideRoutes:
         """The settings that can matter: inactive routes collapse to the default,
-        and fields a mode ignores read 0.0, so they cannot split a probe key."""
+        and fields a mode ignores read 0.0, so they cannot split a probe key.
+        Aligned timing likewise reads launched when no side switches."""
         if not self.active:
             return SideRoutes()
-        return replace(self, left=_effective_aggressor(self.left),
+        timing = self.timing
+        if timing == "aligned" and self.left.mode not in ("same", "opposite") \
+                and self.right.mode not in ("same", "opposite"):
+            timing = "launched"
+        return replace(self, timing=timing,
+                       left=_effective_aggressor(self.left),
                        right=_effective_aggressor(self.right))
 
     def to_json(self) -> dict:
         return {"active": self.active, "period_ns": self.period_ns,
+                "timing": self.timing,
                 "left": {"mode": self.left.mode, "phase_deg": self.left.phase_deg,
                          "stagger": self.left.stagger},
                 "right": {"mode": self.right.mode, "phase_deg": self.right.phase_deg,
@@ -61,14 +74,18 @@ class SideRoutes:
             return cls()
         if not isinstance(doc, Mapping):
             raise ValueError(f"sides record must be a mapping, got {doc!r}")  # noqa: TRY004
-        unknown = set(doc) - {"active", "period_ns", "left", "right"}
+        unknown = set(doc) - {"active", "period_ns", "timing", "left", "right"}
         if unknown:
             raise ValueError(f"unknown sides keys: {', '.join(sorted(unknown))}")
         active = doc.get("active", False)
         if not isinstance(active, bool):
             raise ValueError(f"sides.active must be a boolean, got {active!r}")  # noqa: TRY004
+        timing = doc.get("timing", "launched")
+        if timing not in TIMINGS:
+            raise ValueError(f"sides.timing: unknown timing {timing!r}")
         return cls(active=active,
                    period_ns=_number(doc.get("period_ns", 20.0), "period_ns"),
+                   timing=timing,
                    left=_aggressor_from_json(doc.get("left"), "left"),
                    right=_aggressor_from_json(doc.get("right"), "right"))
 
@@ -140,14 +157,19 @@ def parse_sides_table(raw: object, where: str = "sides") -> SideRoutes:
     if not isinstance(raw, Mapping):
         raise PlanError(f"{where}: must be a table")
     for key in raw:
-        if key not in ("active", "period_ns", "left", "right"):
+        if key not in ("active", "period_ns", "timing", "left", "right"):
             raise PlanError(f"{where}.{key}: unknown key")
     active = raw.get("active", False)
     if not isinstance(active, bool):
         raise PlanError(f"{where}.active: must be true or false, not {active!r}")
+    timing = raw.get("timing", "launched")
+    if not isinstance(timing, str) or timing not in TIMINGS:
+        raise PlanError(
+            f"{where}.timing: {timing!r} is not one of {', '.join(TIMINGS)}")
     return SideRoutes(
         active=active,
         period_ns=_table_number(raw.get("period_ns", 20.0), f"{where}.period_ns"),
+        timing=timing,
         left=_parse_aggressor_table(raw.get("left"), f"{where}.left"),
         right=_parse_aggressor_table(raw.get("right"), f"{where}.right"))
 
@@ -168,6 +190,7 @@ def dump_sides_table(sides: SideRoutes) -> str:
         "[sides]",
         f"active = {'true' if sides.active else 'false'}",
         f"period_ns = {float(sides.period_ns)!r}",
+        f"timing = {_toml_text(sides.timing)}",
         f"left = {_aggressor_table(sides.left)}",
         f"right = {_aggressor_table(sides.right)}",
     ]) + "\n"
@@ -180,6 +203,10 @@ def validate_sides(sides: SideRoutes) -> None:
     if not _finite_in_range(sides.period_ns, 0.0, math.inf) or sides.period_ns <= 0:
         raise RouteError(
             f"sides.period_ns: must be positive and finite, got {sides.period_ns!r}")
+    if sides.timing not in TIMINGS:
+        raise RouteError(
+            f"sides.timing: unknown timing {sides.timing!r}; "
+            f"expected one of {', '.join(TIMINGS)}")
     for side, aggressor in (("left", sides.left), ("right", sides.right)):
         if aggressor.mode not in MODES:
             raise RouteError(
@@ -193,3 +220,12 @@ def validate_sides(sides: SideRoutes) -> None:
             raise RouteError(
                 f"sides.{side}.stagger: must be between 0 and 0.5, "
                 f"got {aggressor.stagger!r}")
+        if sides.timing == "aligned" and aggressor.mode in ("same", "opposite"):
+            if aggressor.phase_deg != 0.0:
+                raise RouteError(
+                    f"sides.{side}.phase_deg: must be 0 when sides.timing is "
+                    f"aligned, got {aggressor.phase_deg!r}")
+            if aggressor.stagger != 0.0:
+                raise RouteError(
+                    f"sides.{side}.stagger: must be 0 when sides.timing is "
+                    f"aligned, got {aggressor.stagger!r}")

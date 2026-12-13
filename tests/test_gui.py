@@ -2088,6 +2088,28 @@ def test_loading_keeps_entered_settings_while_inactive(qtbot, gui_tech, tmp_path
     assert w.route().sides.left == Aggressor("same", 45.0, 0.0)
 
 
+def test_a_solve_file_with_aligned_timing_preloads_and_saves(qtbot, gui_tech, tmp_path):
+    from longhaul.solve_file import load_solve
+
+    path = tmp_path / "solve.toml"
+    path.write_text(
+        "[solve]\nlength_um = 4000.0\n\n[sides]\nactive = true\n"
+        'timing = "aligned"\nperiod_ns = 20.0\n'
+        'left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }\n'
+        'right = { mode = "same", phase_deg = 0.0, stagger = 0.0 }\n')
+    w = window(qtbot, gui_tech)
+
+    w.load_from(path)
+
+    dialog = w.open_side_dialog()
+    assert dialog.timing_combo.currentData() == "aligned"
+    assert w.side_settings().timing == "aligned"
+    out = tmp_path / "out.toml"
+    w.save_to(out)
+    assert 'timing = "aligned"' in out.read_text()
+    assert load_solve(out).sides.timing == "aligned"
+
+
 def test_a_file_the_tab_cannot_show_changes_nothing(qtbot, gui_tech, tmp_path):
     from longhaul.errors import RouteError
     from longhaul.solve_file import SolveFile, dump_solve

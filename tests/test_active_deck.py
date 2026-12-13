@@ -364,6 +364,106 @@ def test_edge_view_names_match_the_lumped_deck(pdk):
     assert view.optional == ()
 
 
+def _element(circuit, name):
+    return next(line.split() for line in circuit.elements if line.split()[0] == name)
+
+
+def test_aligned_neighbor_repeaters_copy_the_victim_stage_inputs(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("same"),
+                       timing="aligned")
+    circuit, _wire = _circuit(pdk, sides, kind="end_load")
+    # The victim's stage ends 1 and 2: the nodes its X2/X3 repeaters read.
+    end1 = _element(circuit, "Rdn1")[2]
+    end2 = _element(circuit, "Rdn2")[2]
+    assert end1 in _element(circuit, "X2")[1:-1]
+    assert end2 in _element(circuit, "X3")[1:-1]
+    # Left (opposite): each repeater input is the inverted victim stage input.
+    for k in (1, 2, 3):
+        assert f"la{k}" in _element(circuit, f"Xl{k}")[1:-1]
+    assert _element(circuit, "Ela1") == ["Ela1", "la1", "0", "vddn", "in", "1"]
+    assert _element(circuit, "Ela2") == ["Ela2", "la2", "0", "vddn", end1, "1"]
+    assert _element(circuit, "Ela3") == ["Ela3", "la3", "0", "vddn", end2, "1"]
+    # Right (same): uninverted copies.
+    for k in (1, 2, 3):
+        assert f"ra{k}" in _element(circuit, f"Xr{k}")[1:-1]
+    assert _element(circuit, "Era1") == ["Era1", "ra1", "0", "in", "0", "1"]
+    assert _element(circuit, "Era2") == ["Era2", "ra2", "0", end1, "0", "1"]
+    assert _element(circuit, "Era3") == ["Era3", "ra3", "0", end2, "0", "1"]
+    # No launched sources remain, and the at-A waveform signals are the copies.
+    names = [line.split()[0] for line in circuit.elements]
+    assert "Vlsrc" not in names and "Vrsrc" not in names
+    assert circuit.waveform[2] == Signal("v", "la1")
+    assert circuit.waveform[4] == Signal("v", "ra1")
+    # At a restorer end the copies still read the victim's stage ends,
+    # never the restorer output.
+    restored, _w = _circuit(pdk, sides, kind="restorer")
+    rend2 = _element(restored, "Rdn2")[2]
+    assert _element(restored, "Ela3") == ["Ela3", "la3", "0", "vddn", rend2, "1"]
+    assert not any(" ro " in f" {line} " for line in restored.elements
+                   if line.split()[0].startswith("E"))
+
+
+def test_aligned_builder_refuses_phase_and_stagger(pdk):
+    phased = SideRoutes(True, 20.0, Aggressor("opposite", phase_deg=45.0),
+                        Aggressor("shield"), timing="aligned")
+    with pytest.raises(ValueError, match=r"sides\.left\.phase_deg"):
+        _circuit(pdk, phased)
+    staggered = SideRoutes(True, 20.0, Aggressor("opposite", stagger=0.5),
+                           Aggressor("shield"), timing="aligned")
+    with pytest.raises(ValueError, match=r"sides\.left\.stagger"):
+        _circuit(pdk, staggered)
+
+
+def test_aligned_leaves_a_static0_side_launched(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("static0"),
+                       timing="aligned")
+    circuit, _wire = _circuit(pdk, sides, kind="end_load")
+    names = [line.split()[0] for line in circuit.elements]
+    assert "Vlsrc" not in names  # aligned side: E copies, no launched source
+    assert "Vrsrc" in names  # static0 side: untouched
+    assert "rsrc" in _element(circuit, "Xr1")[1:-1]
+    assert not any(name.startswith("Era") for name in names)
+    assert not any(name.startswith("Cpinr") for name in names)
+    assert circuit.waveform[2] == Signal("v", "la1")
+    assert circuit.waveform[4] == Signal("v", "rsrc")
+
+
+def test_aligned_stage_ends_keep_the_pin_load(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("same"),
+                       timing="aligned")
+    circuit, _wire = _circuit(pdk, sides, kind="end_load")
+    route = make_route(pdk)
+    cell = pdk.catalog.get(route.vth, route.family, route.drive)
+    # Neighbor stage ends 1 and 2 (feeding repeaters 2 and 3) keep a pin cap
+    # behind their via-down resistor; the far end stays open.
+    for side in ("l", "r"):
+        for k in (2, 3):
+            pin = _element(circuit, f"Cpin{side}{k}")
+            assert pin[2] == "0"
+            assert float(pin[3]) == pytest.approx(cell.input_cap_f, rel=1e-6)
+            assert pin[1] == _element(circuit, f"Rdn{side}{k}")[2]
+        assert not any(line.split()[0] == f"Cpin{side}4" for line in circuit.elements)
+        # Outer route likewise, indexed by its stage ends.
+        for k in (1, 2):
+            pin = _element(circuit, f"Cpin{side}x{k}")
+            assert pin[2] == "0"
+            assert float(pin[3]) == pytest.approx(cell.input_cap_f, rel=1e-6)
+            assert pin[1] == _element(circuit, f"Rdn{side}x{k}")[2]
+    # The outer end cell is unchanged: behind the last via, no pin cap there.
+    assert "lxp3" in _element(circuit, "XlxL")[1:-1]
+    assert not any(line.split()[0] == "Cpinlx3" for line in circuit.elements)
+
+
+def test_launched_decks_are_unchanged(pdk):
+    sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("same"))
+    circuit, _wire = _circuit(pdk, sides, kind="end_load")
+    names = [line.split()[0] for line in circuit.elements]
+    assert "Vlsrc" in names and "Vrsrc" in names
+    assert not any(name.startswith(("E", "Cpin")) for name in names)
+    assert circuit.waveform[2] == Signal("v", "lsrc")
+    assert circuit.waveform[4] == Signal("v", "rsrc")
+
+
 def test_lumped_circuit_unchanged_when_inactive(pdk):
     route = make_route(pdk)
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)

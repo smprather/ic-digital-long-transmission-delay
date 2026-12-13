@@ -16,7 +16,25 @@ from PyQt6.QtWidgets import (
 
 from longhaul.gui import theme
 from longhaul.model import TrackGeometry
-from longhaul.sides import MODE_LABELS, MODES, Aggressor, SideRoutes
+from longhaul.sides import (
+    MODE_LABELS,
+    MODES,
+    TIMING_LABELS,
+    TIMINGS,
+    Aggressor,
+    SideRoutes,
+)
+
+TIMING_TOOLTIP = (
+    "Launched together: every route starts at A at the same time and the "
+    "simulation decides where the edges meet. This is the real answer for a "
+    "bus whose bits launch together.\n\n"
+    "Re-aligned at every stage: each neighbor repeater is triggered by a "
+    "copy of the victim's signal at the same stage (inverted for opposite "
+    "polarity), so the aggressor edges meet the victim's at every stage, as "
+    "STA assumes when timing windows overlap. Not physical: use it to see "
+    "why STA reports more crosstalk delay than SPICE. Needs phase and "
+    "stagger at 0.")
 
 
 def format_um(value: float) -> str:
@@ -196,6 +214,15 @@ class SideRoutesDialog(QDialog):
         self.mode_combo: dict[str, QComboBox] = {}
         self.phase_spin: dict[str, QDoubleSpinBox] = {}
         self.stagger_spin: dict[str, QDoubleSpinBox] = {}
+        # Phase/stagger values typed before aligned timing zeroed them, kept
+        # so switching back to launched restores them.
+        self._saved_phase_stagger: dict[str, tuple[float, float]] = {}
+        self.timing_combo = QComboBox(self)
+        self.timing_combo.setToolTip(TIMING_TOOLTIP)
+        for timing in TIMINGS:
+            self.timing_combo.addItem(TIMING_LABELS[timing], timing)
+        self.timing_combo.currentIndexChanged.connect(
+            lambda _i: self._timing_changed())
         layout = QVBoxLayout(self)
         for side, title in (("left", "Left neighbor"), ("right", "Right neighbor")):
             group = QGroupBox(title)
@@ -237,6 +264,9 @@ class SideRoutesDialog(QDialog):
             stagger.valueChanged.connect(lambda _v: self.changed.emit())
             layout.addWidget(group)
             self._update_fields(side)
+        timing_form = QFormLayout()
+        timing_form.addRow("Neighbor timing", self.timing_combo)
+        layout.addLayout(timing_form)
         period_form = QFormLayout()
         self.period_spin = QDoubleSpinBox(self)
         self.period_spin.setToolTip(
@@ -256,26 +286,59 @@ class SideRoutesDialog(QDialog):
         self.set_settings(SideRoutes())
 
     def _mode_changed(self, side: str) -> None:
-        self._update_fields(side)
+        self._sync_timing_fields()
         self.changed.emit()
+
+    def _timing_changed(self) -> None:
+        self._sync_timing_fields()
+        self.changed.emit()
+
+    def _sync_timing_fields(self) -> None:
+        """Zero a switching side's phase/stagger under aligned timing,
+        keeping the typed values to restore when launched timing (or a
+        non-switching mode) returns; then refresh which fields are enabled."""
+        aligned = self.timing_combo.currentData() == "aligned"
+        for side in ("left", "right"):
+            switching = self.mode_combo[side].currentData() in ("same", "opposite")
+            if aligned and switching:
+                if side not in self._saved_phase_stagger:
+                    self._saved_phase_stagger[side] = (
+                        self.phase_spin[side].value(), self.stagger_spin[side].value())
+                self.phase_spin[side].setValue(0.0)
+                self.stagger_spin[side].setValue(0.0)
+            elif side in self._saved_phase_stagger:
+                phase, stagger = self._saved_phase_stagger.pop(side)
+                self.phase_spin[side].setValue(phase)
+                self.stagger_spin[side].setValue(stagger)
+        self._update_fields("left")
+        self._update_fields("right")
 
     def _update_fields(self, side: str) -> None:
         mode = self.mode_combo[side].currentData()
-        self.phase_spin[side].setEnabled(mode in ("same", "opposite"))
-        self.stagger_spin[side].setEnabled(mode in ("same", "opposite", "static0"))
+        switching = mode in ("same", "opposite")
+        aligned_switching = switching and self.timing_combo.currentData() == "aligned"
+        self.phase_spin[side].setEnabled(switching and not aligned_switching)
+        self.stagger_spin[side].setEnabled(
+            mode in ("same", "opposite", "static0") and not aligned_switching)
 
     def settings(self) -> SideRoutes:
+        timing = self.timing_combo.currentData()
+
         def aggressor(side: str) -> Aggressor:
-            return Aggressor(mode=self.mode_combo[side].currentData(),
+            mode = self.mode_combo[side].currentData()
+            if timing == "aligned" and mode in ("same", "opposite"):
+                return Aggressor(mode=mode, phase_deg=0.0, stagger=0.0)
+            return Aggressor(mode=mode,
                              phase_deg=self.phase_spin[side].value(),
                              stagger=self.stagger_spin[side].value())
 
         return SideRoutes(active=False, period_ns=self.period_spin.value(),
+                          timing=timing,
                           left=aggressor("left"), right=aggressor("right"))
 
     def set_settings(self, sides: SideRoutes) -> None:
         """Fill the controls without emitting `changed`."""
-        widgets: list[QWidget] = [self.period_spin,
+        widgets: list[QWidget] = [self.period_spin, self.timing_combo,
                                   *self.mode_combo.values(),
                                   *self.phase_spin.values(),
                                   *self.stagger_spin.values()]
@@ -283,14 +346,17 @@ class SideRoutesDialog(QDialog):
             widget.blockSignals(True)
         try:
             self.period_spin.setValue(sides.period_ns)
+            timing_index = self.timing_combo.findData(sides.timing)
+            if timing_index >= 0:
+                self.timing_combo.setCurrentIndex(timing_index)
             for side, aggressor in (("left", sides.left), ("right", sides.right)):
                 index = self.mode_combo[side].findData(aggressor.mode)
                 if index >= 0:
                     self.mode_combo[side].setCurrentIndex(index)
                 self.phase_spin[side].setValue(aggressor.phase_deg)
                 self.stagger_spin[side].setValue(aggressor.stagger)
+            self._saved_phase_stagger.clear()
+            self._sync_timing_fields()
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
-        self._update_fields("left")
-        self._update_fields("right")

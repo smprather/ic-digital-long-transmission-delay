@@ -5,6 +5,7 @@ The demo PDK route is buf_4 on Metal4 at the default width and spacing,
 """
 
 import dataclasses
+import itertools
 
 import pytest
 
@@ -133,6 +134,56 @@ def test_multiplier_moves_only_ground_capacitance(tech):
     ground_plain = _deck_caps(tech, _route(tech, sides, cap_multiplier=1.0), "Cg")
     ground_scaled = _deck_caps(tech, _route(tech, sides, cap_multiplier=1.5), "Cg")
     assert ground_plain != ground_scaled
+
+
+def test_aligned_neighbors_stay_with_the_victim(tech):
+    from longhaul.active_deck import CycleTiming
+    from longhaul.deck import QUIET_S
+
+    # 2 mm at the default 20 ns period. Launched neighbors drift about
+    # 0.83 ns from the victim at the far end at this length (measured by hand
+    # at the same N=8), over three times the ~0.25 ns end-of-line transition;
+    # aligned neighbors stay within one transition. (At 5 mm the aligned
+    # delay misses the 20 ns windows entirely, and the solve takes minutes.)
+    sides = SideRoutes(active=True, period_ns=20.0, timing="aligned",
+                       left=Aggressor("opposite"), right=Aggressor("opposite"))
+    result = solve(tech, _route(tech, sides, length_um=2000.0), 0.5, batch=2)
+
+    assert result.status == "met"
+    probe = result.probe
+    assert probe is not None and probe.infeasible is None
+    rows = []
+    for line in (probe.run_dir / "cycle_wave.dat").read_text().splitlines():
+        parts = line.split()
+        if len(parts) != 9:
+            continue
+        try:
+            rows.append(tuple(float(part) for part in parts))
+        except ValueError:
+            continue
+    assert rows
+
+    def crossing(column, window):
+        level = tech.pvt.voltage / 2
+        inside = [(row[0], row[column]) for row in rows
+                  if window[0] <= row[0] <= window[1]]
+        for (t0, v0), (t1, v1) in itertools.pairwise(inside):
+            if v0 == v1 or (v0 - level) * (v1 - level) > 0:
+                continue
+            return t0 + (level - v0) * (t1 - t0) / (v1 - v0)
+        return None
+
+    timing = CycleTiming(QUIET_S, 20e-9)
+    # Columns: 2 victim end of line, 4 left far end, 6 right far end.
+    for edge, tran in (("rise", probe.tran_rise_s[-1]),
+                       ("fall", probe.tran_fall_s[-1])):
+        window = timing.window(edge)
+        victim = crossing(2, window)
+        assert victim is not None
+        for column in (4, 6):
+            neighbor = crossing(column, window)
+            assert neighbor is not None
+            assert abs(neighbor - victim) <= tran
 
 
 def test_lumped_mode_still_matches(tech):

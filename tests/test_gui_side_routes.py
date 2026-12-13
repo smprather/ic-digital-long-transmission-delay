@@ -10,7 +10,7 @@ from longhaul.gui.side_routes import (
     plan_text,
 )
 from longhaul.model import default_route, track_geometry
-from longhaul.sides import Aggressor, SideRoutes
+from longhaul.sides import TIMING_LABELS, TIMINGS, Aggressor, SideRoutes
 
 
 def route(pdk, layer, width_factor=1.0):
@@ -125,6 +125,52 @@ def test_dialog_tooltips(qtbot):
         "Switching period of the victim and its neighbors. Half of it must "
         "exceed the input ramp; a stage count that cannot settle inside a "
         "half-period is reported infeasible.")
+
+
+def test_the_side_dialog_offers_neighbor_timing(qtbot):
+    from PyQt6.QtWidgets import QLabel
+
+    dialog = SideRoutesDialog()
+    qtbot.addWidget(dialog)
+    assert [dialog.timing_combo.itemText(i)
+            for i in range(dialog.timing_combo.count())] == \
+        [TIMING_LABELS[t] for t in TIMINGS]
+    assert [dialog.timing_combo.itemData(i)
+            for i in range(dialog.timing_combo.count())] == list(TIMINGS)
+    assert "Neighbor timing" in [w.text() for w in dialog.findChildren(QLabel)]
+    assert dialog.timing_combo.toolTip() == (
+        "Launched together: every route starts at A at the same time and the "
+        "simulation decides where the edges meet. This is the real answer for a "
+        "bus whose bits launch together.\n\n"
+        "Re-aligned at every stage: each neighbor repeater is triggered by a "
+        "copy of the victim's signal at the same stage (inverted for opposite "
+        "polarity), so the aggressor edges meet the victim's at every stage, as "
+        "STA assumes when timing windows overlap. Not physical: use it to see "
+        "why STA reports more crosstalk delay than SPICE. Needs phase and "
+        "stagger at 0.")
+    # Typed phase/stagger on switching sides, and a static0 right side.
+    dialog.phase_spin["left"].setValue(45.0)
+    dialog.stagger_spin["left"].setValue(0.3)
+    right_mode = dialog.mode_combo["right"]
+    right_mode.setCurrentIndex(right_mode.findData("static0"))
+    dialog.stagger_spin["right"].setValue(0.25)
+
+    dialog.timing_combo.setCurrentIndex(dialog.timing_combo.findData("aligned"))
+    assert dialog.settings().timing == "aligned"
+    assert dialog.settings().left.phase_deg == 0.0
+    assert dialog.settings().left.stagger == 0.0
+    assert not dialog.phase_spin["left"].isEnabled()
+    assert not dialog.stagger_spin["left"].isEnabled()
+    assert dialog.stagger_spin["right"].isEnabled()  # static0 side untouched
+    assert dialog.settings().right.stagger == 0.25
+
+    dialog.timing_combo.setCurrentIndex(dialog.timing_combo.findData("launched"))
+    assert dialog.settings().timing == "launched"
+    assert dialog.phase_spin["left"].isEnabled()
+    assert dialog.stagger_spin["left"].isEnabled()
+    assert dialog.phase_spin["left"].value() == 45.0
+    assert dialog.stagger_spin["left"].value() == 0.3
+    assert dialog.settings().left == Aggressor("opposite", 45.0, 0.3)
 
 
 def test_plan_view_only_when_asked(qtbot):

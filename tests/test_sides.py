@@ -118,6 +118,67 @@ def test_pull_resistor_is_refused_in_active_mode(pdk):
         validate_route(cfg, pdk.catalog, pdk.stack, route)
 
 
+def test_timing_defaults_to_launched_and_round_trips():
+    from longhaul.errors import PlanError
+    from longhaul.sides import TIMING_LABELS, TIMINGS, parse_sides_table
+
+    assert TIMINGS == ("launched", "aligned")
+    assert TIMING_LABELS == {"launched": "Launched together",
+                             "aligned": "Re-aligned at every stage"}
+    assert SideRoutes().timing == "launched"
+    assert SideRoutes(active=True).timing == "launched"
+    # An old record without timing reads launched.
+    old = {"active": True, "period_ns": 20.0,
+           "left": {"mode": "opposite", "phase_deg": 0.0, "stagger": 0.0},
+           "right": {"mode": "same", "phase_deg": 0.0, "stagger": 0.0}}
+    assert SideRoutes.from_json(old).timing == "launched"
+    # A table's timing is carried as entered and round-trips through JSON.
+    entered = parse_sides_table({"active": True, "timing": "aligned",
+                                 "left": {"mode": "opposite"},
+                                 "right": {"mode": "same"}})
+    assert entered.timing == "aligned"
+    assert SideRoutes.from_json(entered.to_json()) == entered
+    # Unknown timing names timing, as a PlanError from a table and a
+    # ValueError from a JSON record.
+    with pytest.raises(PlanError, match=r"sides\.timing"):
+        parse_sides_table({"timing": "whenever"})
+    with pytest.raises(ValueError, match="timing"):
+        SideRoutes.from_json({"timing": "whenever"})
+
+
+def test_effective_drops_timing_without_a_switching_side():
+    quiet = SideRoutes(active=True, timing="aligned",
+                       left=Aggressor("static0"), right=Aggressor("shield"))
+    assert quiet.effective().timing == "launched"
+    switching = SideRoutes(active=True, timing="aligned",
+                           left=Aggressor("opposite"), right=Aggressor("shield"))
+    assert switching.effective().timing == "aligned"
+    assert switching.effective().right == Aggressor("shield")
+    assert SideRoutes(active=False, timing="aligned").effective() == SideRoutes()
+
+
+def test_aligned_refuses_phase_and_stagger():
+    phased = SideRoutes(active=True, timing="aligned",
+                        left=Aggressor("opposite", phase_deg=45.0))
+    with pytest.raises(RouteError, match=r"sides\.left\.phase_deg"):
+        validate_sides(phased)
+    staggered = SideRoutes(active=True, timing="aligned",
+                           left=Aggressor("opposite", stagger=0.5))
+    with pytest.raises(RouteError, match=r"sides\.left\.stagger"):
+        validate_sides(staggered)
+    right = SideRoutes(active=True, timing="aligned",
+                       right=Aggressor("same", phase_deg=10.0))
+    with pytest.raises(RouteError, match=r"sides\.right\.phase_deg"):
+        validate_sides(right)
+    # A static0 side is untouched by aligned timing: its stagger stays legal.
+    validate_sides(SideRoutes(active=True, timing="aligned",
+                              left=Aggressor("opposite"),
+                              right=Aggressor("static0", stagger=0.25)))
+    # Launched timing keeps both knobs.
+    validate_sides(SideRoutes(active=True,
+                              left=Aggressor("opposite", phase_deg=45.0, stagger=0.5)))
+
+
 def test_sides_is_not_a_scalar_route_field():
     from longhaul.optimize_io import ROUTE_COLUMNS
     from longhaul.optimize_spec import KNOBS, LOCKABLE

@@ -138,6 +138,10 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     see: a copy of the victim chain (repeaters, vias, end) on its own mesh,
     driven from `in` and laterally coupled to the neighbor.
 
+    With aligned timing, each same/opposite neighbor and outer repeater is
+    instead triggered by an E-source copy of the victim's same-stage input
+    (inverted for an opposite neighbor); a static0 or shield side is untouched.
+
     Returns a `Circuit` with `edge == CYCLE`; every crossing measure is
     optional and windowed to the second cycle, so a missing crossing comes
     back absent instead of failing the run.
@@ -151,6 +155,19 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     if n_stages < 1:
         raise ValueError("n_stages must be at least 1")
     sides = route.sides
+    if sides.timing == "aligned":
+        # Validation refuses these too; a direct call must not build a deck
+        # whose copies read stage inputs its repeaters do not sit on.
+        for side, aggressor in (("left", sides.left), ("right", sides.right)):
+            if aggressor.mode in ("same", "opposite"):
+                if aggressor.phase_deg != 0.0:
+                    raise ValueError(
+                        f"sides.{side}.phase_deg: must be 0 when sides.timing "
+                        f"is aligned, got {aggressor.phase_deg!r}")
+                if aggressor.stagger != 0.0:
+                    raise ValueError(
+                        f"sides.{side}.stagger: must be 0 when sides.timing "
+                        f"is aligned, got {aggressor.stagger!r}")
     timing = CycleTiming(QUIET_S, sides.period_ns * 1e-9)
     cell = catalog.get(route.vth, route.family, route.drive)
     resolved_end = end if end is not None else end_spec(cfg, catalog, route)
@@ -225,6 +242,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             elements.append(f"V{side}src {side}src 0 0")
             elements.append(f"V{side}far {side}far 0 0")
             elements.append(f"V{side}xfar {side}xfar 0 0")
+            continue
+        if sides.timing == "aligned" and aggressor.mode in ("same", "opposite"):
+            # Driven by E copies of the victim's stage inputs; no launched source.
             continue
         # A staggered source drives the lead-in mesh node at A directly.
         source_node = prefix + "0" if aggressor.stagger > 0 else f"{side}src"
@@ -321,14 +341,36 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                 elements.append(f"Cl{side}xw{j}b {end_node(f'{side}w', j + 1)} "
                                 f"{end_node(f'{side}xw', j + 1)} {lateral:.6g}")
 
+    # The victim's own stage inputs: `in`, then each stage end but the last.
+    # Aligned copies read these, never a restorer output.
+    victim_inputs = ["in", *ends[:-1]]
+
     # Driven aggressor repeaters on the neighbor rail.
     for side, aggressor in driven.items():
         prefix = f"{side}w"
         first_edge = "fall" if aggressor.mode == "opposite" else "rise"
         arrivals = measured_arrivals(cell, n_stages, first_edge)
+        aligned_side = sides.timing == "aligned" and aggressor.mode in ("same", "opposite")
         for k in range(n_stages):
             j = repeater_order[prefix][k]
-            if k == 0 and aggressor.stagger == 0:
+            if aligned_side:
+                victim_in = victim_inputs[k]
+                if aggressor.mode == "opposite":
+                    elements.append(f"E{side}a{k + 1} {side}a{k + 1} 0 vddn {victim_in} 1")
+                else:
+                    elements.append(f"E{side}a{k + 1} {side}a{k + 1} 0 {victim_in} 0 1")
+                node_in = f"{side}a{k + 1}"
+                if k > 0:
+                    # The stage end that fed this repeater keeps its pin load.
+                    if wire.via_down_ohm > 0:
+                        i_node = f"{side}{k + 1}i"
+                        elements.append(f"Rdn{side}{k + 1} {end_node(prefix, j)} {i_node} "
+                                        f"{wire.via_down_ohm:.6g}")
+                        elements.append(f"Cpin{side}{k + 1} {i_node} 0 {cell.input_cap_f:.6g}")
+                    else:
+                        elements.append(f"Cpin{side}{k + 1} {end_node(prefix, j)} 0 "
+                                        f"{cell.input_cap_f:.6g}")
+            elif k == 0 and aggressor.stagger == 0:
                 node_in = f"{side}src"
             elif wire.via_down_ohm > 0:
                 node_in = f"{side}{k + 1}i"
@@ -351,11 +393,18 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             continue
         prefix = f"{side}xw"
         outer_in = outer_end = "in"
+        aligned_outer = sides.timing == "aligned"
         for k in range(1, n_stages + 1):
             last = k == n_stages
             start = start_node(prefix, boundary_index(k - 1))
             out = f"{side}x{k}o" if wire.via_up_ohm > 0 else start
-            elements += _cell_lines(cell, f"{side}x{k}", outer_in, out,
+            if aligned_outer:
+                victim_in = victim_inputs[k - 1]
+                elements.append(f"E{side}xa{k} {side}xa{k} 0 {victim_in} 0 1")
+                cell_in = f"{side}xa{k}"
+            else:
+                cell_in = outer_in
+            elements += _cell_lines(cell, f"{side}x{k}", cell_in, out,
                                     route.supply_pin_ohms, "vddn")
             nodeset_nodes.append((out, arrivals_rise[k - 1]))
             if wire.via_up_ohm > 0:
@@ -367,6 +416,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                 outer_end = f"{side}xp{k}"
             else:
                 outer_end = arrive
+            if aligned_outer and not last:
+                # The stage end that fed the next repeater keeps its pin load.
+                elements.append(f"Cpin{side}x{k} {outer_end} 0 {cell.input_cap_f:.6g}")
             outer_in = outer_end
         # The end cell sits behind the last via, as the victim's does.
         if load is not None:
@@ -419,6 +471,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     def source_signal(side: str, aggressor: Aggressor) -> Signal:
         if aggressor.mode == "shield":
             return Signal("v", f"{side}src")
+        if sides.timing == "aligned" and aggressor.mode in ("same", "opposite"):
+            return Signal("v", f"{side}a1")
         if aggressor.stagger > 0:
             return Signal("v", f"{side}w0")
         return Signal("v", f"{side}src")
