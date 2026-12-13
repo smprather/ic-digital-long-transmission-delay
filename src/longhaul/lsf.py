@@ -55,6 +55,8 @@ CLEANUP_INTERVAL_S = 3600.0
 SCHED_CALL_TIMEOUT_S = 60.0
 # Killing owned farm jobs must not wait out a full scheduler timeout.
 BKILL_TIMEOUT_S = 15.0
+# How often an explaining executor may ask why a job is still pending.
+PENDING_REASON_INTERVAL_S = 10.0
 
 PENDING, RUNNING, DONE, FAILED, GONE, UNKNOWN = (
     "pending", "running", "done", "failed", "gone", "unknown")
@@ -200,6 +202,33 @@ class LsfScheduler:
         if parsed is None:
             raise SimulationFailed(f"bjobs {job_id} gave no job line: {text.strip()}")
         return parsed
+
+    def pending_reason(self, job_id: str,
+                       cancel: CancelToken | None = None) -> str | None:
+        """Why a job is pending, or None when the scheduler gives no reason.
+
+        Best-effort diagnostics for the doctor: a failed call is None, never
+        an exception (cancellation still propagates from the call itself).
+        """
+        for headerless in (True, False):
+            # Real LSF takes -noheader; a scheduler without it rejects the
+            # option outright, so fall back to the headed form and skip the
+            # header line.
+            argv = ["bjobs", "-o", "pend_reason"]
+            if headerless:
+                argv.append("-noheader")
+            argv.append(job_id)
+            try:
+                out = self._call(argv, "pending reason", cancel=cancel)
+            except SimulationFailed:
+                continue
+            if out.code != 0:
+                continue
+            lines = [line.strip() for line in out.stdout.splitlines() if line.strip()]
+            if lines and lines[0].upper() == "PEND_REASON":
+                lines = lines[1:]
+            return lines[0] if lines else None
+        return None
 
     def cancel(self, job_id: str) -> None:
         # Uncancellable on purpose: owned jobs must still be killed, within
@@ -402,9 +431,13 @@ class LsfExecutor(ProbeExecutor):
     def __init__(self, settings: LsfSettings, *, simulator_id: str = "",
                  backend_identity: str = "", scheduler: Scheduler | None = None,
                  study_id: str | None = None, client: ComputeClient | None = None,
+                 explain_pending: bool = False,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.settings = settings
+        # Only the doctor turns this on: studies never pay for the extra
+        # bjobs calls a pending explanation needs.
+        self.explain_pending = explain_pending
         self.simulator_id = simulator_id
         self.backend_identity = backend_identity
         self.scheduler = scheduler if scheduler is not None else LsfScheduler()
@@ -483,6 +516,8 @@ class LsfExecutor(ProbeExecutor):
         deadline = submitted + timeout_s
         last_status = None
         purged = False
+        pending_reason_text = None
+        pending_asked_at = None
         while True:
             if cancel is not None and cancel.cancelled:
                 self._kill_owned(job_id, name)
@@ -506,8 +541,19 @@ class LsfExecutor(ProbeExecutor):
             if status == RUNNING and run_start is None:
                 run_start = self.clock()
                 self._say(progress, f"LSF job {job_id}: running")
-            elif status == PENDING and last_status != PENDING:
-                self._say(progress, f"LSF job {job_id}: queued")
+            elif status == PENDING:
+                if last_status != PENDING:
+                    self._say(progress, f"LSF job {job_id}: queued")
+                if self.explain_pending:
+                    now = self.clock()
+                    if (pending_asked_at is None
+                            or now - pending_asked_at >= PENDING_REASON_INTERVAL_S):
+                        pending_asked_at = now
+                        reason = self._pending_reason(job_id, cancel)
+                        if reason and reason != pending_reason_text:
+                            pending_reason_text = reason
+                            self._say(progress,
+                                      f"LSF job {job_id}: pending: {reason}")
             last_status = status
             if status in (DONE, GONE):
                 # Finished LSF jobs are commonly purged at once; either way, the
@@ -524,9 +570,13 @@ class LsfExecutor(ProbeExecutor):
                     f"see {directory / 'scheduler.log'}")
             if self.clock() >= deadline:
                 self._kill_owned(job_id, name)
+                still_pending = (
+                    f" still pending: {pending_reason_text}"
+                    if last_status == PENDING and pending_reason_text else "")
                 raise SimulationFailed(
                     f"LSF job {job_id} timed out after {timeout_s:g} s "
-                    f"(queue wait included); see {directory / 'scheduler.log'}")
+                    f"(queue wait included){still_pending}; "
+                    f"see {directory / 'scheduler.log'}")
             self._wait_poll(cancel)
 
         # A scheduler DONE is not a result: wait for the response to become
@@ -571,6 +621,20 @@ class LsfExecutor(ProbeExecutor):
             cancel.wait(self.settings.poll_interval_s)
         else:
             self.sleep(self.settings.poll_interval_s)
+
+    def _pending_reason(self, job_id: str,
+                        cancel: CancelToken | None = None) -> str | None:
+        """The scheduler's pending reason when it can give one, else None.
+
+        Site schedulers and test doubles predate the query; one without it
+        simply explains nothing.
+        """
+        fn = getattr(self.scheduler, "pending_reason", None)
+        if fn is None:
+            return None
+        if cancel is not None and _accepts_keyword(fn, "cancel"):
+            return fn(job_id, cancel=cancel)
+        return fn(job_id)
 
     def _status(self, job_id: str,
                 cancel: CancelToken | None = None) -> tuple[str, str]:

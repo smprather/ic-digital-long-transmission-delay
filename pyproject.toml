@@ -47,9 +47,12 @@ dev = [
     "pyqtgraph>=0.14,<0.15",
     "numpy>=1.25",
     # Real-daemon LSF client tests (slow); the fake scheduler covers the rest.
-    "lsf-emulator==0.2.0",
+    "lsf-emulator",
     "pytest-xdist>=3.9.0",
 ]
+
+[tool.uv.sources]
+lsf-emulator = { git = "https://github.com/smprather/lsf-emulator", rev = "43f390380b9a12b06cf6082b97e506382f60cfa0" }
 
 [build-system]
 requires = ["hatchling"]

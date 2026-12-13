@@ -322,7 +322,7 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
                      directory=(farm.work_dir or Path(".")) / JOB_NAME_PLACEHOLDER,
                      timeout_s=settings.timeout_s)
     emit(f"bsub command: {shlex.join(submit_argv(shown))}")
-    executor = _lsf_executor(settings, tech)
+    executor = _lsf_executor(settings, tech, explain_pending=True)
     before = set(farm.work_dir.iterdir()) if farm.work_dir is not None \
         and farm.work_dir.is_dir() else set()
     try:
@@ -338,10 +338,12 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
                  + ([f"(kept in {kept})"] if kept is not None else [])
                  + ([f"scheduler log:\n{tail}"] if tail else []))
         message = str(e)
-        if "simulator" in message or "backend" in message:
-            hint = "a different simulator install on the execution host?"
+        if "pending" in message:
+            hint = "the job never started: check queue, project and select"
         else:
-            hint = ("work_dir may not be shared with the execution hosts, "
+            hint = ("a different simulator install on the execution host?"
+                    if "simulator" in message or "backend" in message else
+                    "work_dir may not be shared with the execution hosts, "
                     "or this Python may be missing there")
             if not settings.stage_inputs:
                 hint += (", or an input is not at the same path there "

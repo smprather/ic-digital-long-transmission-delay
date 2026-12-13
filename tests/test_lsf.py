@@ -125,6 +125,29 @@ def test_parse_status_short_row_has_no_name_column():
     assert parse_status("123 mylesp RUN\n", "123") == ("running", "")
 
 
+def test_pending_reason_parses_bjobs():
+    runner = Runner(ToolOutput(0, "No eligible hosts\n", "", 0.1))
+    assert LsfScheduler(runner).pending_reason("123") == "No eligible hosts"
+    assert runner.calls == [["bjobs", "-o", "pend_reason", "-noheader", "123"]]
+
+
+def test_pending_reason_falls_back_without_noheader():
+    # A scheduler that rejects -noheader (the lsf-emulator) still answers the
+    # headed form; the PEND_REASON header line is not the reason.
+    runner = Runner(ToolOutput(255, "", "Option <-noheader> is not supported.\n", 0.1),
+                    ToolOutput(0, "PEND_REASON\nNo eligible hosts\n", "", 0.1))
+    assert LsfScheduler(runner).pending_reason("123") == "No eligible hosts"
+    assert runner.calls[1] == ["bjobs", "-o", "pend_reason", "123"]
+
+
+def test_pending_reason_none_on_failure():
+    runner = Runner(ToolOutput(255, "", "Job <123> is not found\n", 0.1),
+                    ToolOutput(255, "", "Job <123> is not found\n", 0.1))
+    assert LsfScheduler(runner).pending_reason("123") is None
+    runner = Runner(ToolOutput(0, "\n", "", 0.1))
+    assert LsfScheduler(runner).pending_reason("123") is None
+
+
 def test_a_missing_job_is_gone():
     runner = Runner(ToolOutput(255, "", "Job <123> is not found\n", 0.1))
     assert LsfScheduler(runner).status("123") == ("gone", "")
@@ -269,8 +292,11 @@ def probe_job(key="k", decks=("rise", "fall"), retries=None, optional=()) -> Pro
 class FakeScheduler:
     """A scripted scheduler: one status per poll, then done."""
 
-    def __init__(self, statuses=None):
+    def __init__(self, statuses=None, reasons=()):
         self.statuses = list(statuses or [])
+        self.reasons = list(reasons)
+        self.reason_calls = 0
+        self.on_status = None
         self.submitted = []
         self.cancelled = []
         self.names = {}
@@ -282,6 +308,10 @@ class FakeScheduler:
         self.high_water = 0
         self.release = threading.Event()
         self.release.set()
+
+    def pending_reason(self, job_id, cancel=None):
+        self.reason_calls += 1
+        return self.reasons.pop(0) if self.reasons else None
 
     def submit(self, spec):
         with self.lock:
@@ -304,6 +334,8 @@ class FakeScheduler:
             scripted = self.statuses.pop(0) if self.statuses else "done"
             if scripted in ("done", "failed", "gone"):
                 self.active -= 1
+        if self.on_status is not None:
+            self.on_status()
         return scripted, self.names[job_id]
 
     def cancel(self, job_id):
@@ -383,10 +415,48 @@ def test_job_spec_matches_the_executors_submission(tmp_path):
     assert recorded.select == "type==X86_64"
 
 
-def executor(tmp_path, scheduler, **changes) -> LsfExecutor:
+def test_executor_explains_pending_once_per_change(tmp_path):
+    now = [0.0]
+    sched = FakeScheduler(["pending"] * 5 + ["done"], reasons=["r1", "r1", "r2"])
+    sched.on_status = lambda: now.__setitem__(0, now[0] + 6.0)
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    ex = executor(tmp_path, sched, explain_pending=True, timeout_s=3600.0,
+                  clock=lambda: now[0], sleep=lambda s: None)
+    said = []
+    ex.run_probe(probe_job(), work_dir(tmp_path), progress=said.append)
+    pending = [m for m in said if ": pending:" in m]
+    assert pending == ["LSF job 100: pending: r1", "LSF job 100: pending: r2"]
+    assert sched.reason_calls == 3
+
+
+def test_studies_do_not_query_pending_reasons(tmp_path):
+    sched = FakeScheduler(["pending", "done"], reasons=["r1"])
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+    assert sched.reason_calls == 0
+
+
+def test_pending_deadline_names_the_reason(tmp_path):
+    sched = FakeScheduler(["pending"] * 200, reasons=["No eligible hosts"])
+    sched.on_submit = lambda spec, job_id: None
+    with pytest.raises(SimulationFailed) as caught:
+        executor(tmp_path, sched, explain_pending=True).run_probe(
+            probe_job(), work_dir(tmp_path))
+    message = str(caught.value)
+    assert "pending" in message and "No eligible hosts" in message
+    assert sched.cancelled == ["100"]
+
+
+def executor(tmp_path, scheduler, *, explain_pending=False, clock=None, sleep=None,
+             **changes) -> LsfExecutor:
+    extra = {}
+    if clock is not None:
+        extra["clock"] = clock
+    if sleep is not None:
+        extra["sleep"] = sleep
     return LsfExecutor(settings(tmp_path, **changes), simulator_id="ngspice-test",
                        backend_identity="ngspice:test", scheduler=scheduler,
-                       study_id="study1")
+                       study_id="study1", explain_pending=explain_pending, **extra)
 
 
 def work_dir(tmp_path, name="work") -> Path:

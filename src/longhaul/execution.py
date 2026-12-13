@@ -144,12 +144,14 @@ class LocalExecutor:
         pass
 
 
-def _lsf_executor(settings: "LsfSettings", tech: "Tech") -> ProbeExecutor:
+def _lsf_executor(settings: "LsfSettings", tech: "Tech",
+                  explain_pending: bool = False) -> ProbeExecutor:
     from longhaul.lsf import LsfExecutor
 
     client_of = getattr(tech, "client", None)
     return LsfExecutor(settings, simulator_id=tech.transient_backend.simulator_identity,
                        backend_identity=tech.transient_backend.identity,
+                       explain_pending=explain_pending,
                        client=client_of() if client_of is not None else None)
 
 

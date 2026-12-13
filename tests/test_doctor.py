@@ -214,7 +214,7 @@ def test_missing_bsub_fails(pdk, tmp_path, monkeypatch):
     monkeypatch.setattr("longhaul.doctor.shutil.which",
                         lambda name: None if name == "bsub" else f"/usr/bin/{name}")
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech: FakeFarm(tech.transient_backend))
+                        lambda settings, tech, **k: FakeFarm(tech.transient_backend))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 1
     assert any("bsub" in c.text for c in _checks(lines, "FAIL"))
@@ -225,7 +225,7 @@ def test_unwritable_work_dir_fails(pdk, tmp_path, monkeypatch):
     blocker.write_text("x")
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(blocker))
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech: FakeFarm(tech.transient_backend))
+                        lambda settings, tech, **k: FakeFarm(tech.transient_backend))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 1
     assert any("work_dir" in c.text for c in _checks(lines, "FAIL"))
@@ -237,7 +237,7 @@ def test_unset_env_name_warns(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path,
                 lsf=_lsf_settings(tmp_path / "work", env=(name,)))
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech: FakeFarm(tech.transient_backend))
+                        lambda settings, tech, **k: FakeFarm(tech.transient_backend))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 0
     assert any(name in c.text for c in _checks(lines, "warn"))
@@ -250,7 +250,7 @@ def test_local_filesystem_warns(pdk, tmp_path, monkeypatch):
         "longhaul.doctor._mounts_text",
         lambda: f"proc /proc proc rw 0 0\n/dev/sda1 {tmp_path} ext4 rw 0 0\n")
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech: FakeFarm(tech.transient_backend))
+                        lambda settings, tech, **k: FakeFarm(tech.transient_backend))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 0
     assert any("ext4" in c.text for c in _checks(lines, "warn"))
@@ -259,7 +259,7 @@ def test_local_filesystem_warns(pdk, tmp_path, monkeypatch):
 def test_farm_sample_matches_local(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech_: FakeFarm(tech_.transient_backend))
+                        lambda settings, tech_, **k: FakeFarm(tech_.transient_backend))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 0
     farm_line = next(c.text for c in _checks(lines, "ok") if "job 77" in c.text)
@@ -270,7 +270,7 @@ def test_farm_sample_mismatch_warns(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
     monkeypatch.setattr(
         "longhaul.doctor._lsf_executor",
-        lambda settings, tech: FakeFarm(tech.transient_backend, scale=1.01))
+        lambda settings, tech, **k: FakeFarm(tech.transient_backend, scale=1.01))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 0
     warned = next(c.text for c in _checks(lines, "warn") if "job 77" in c.text)
@@ -281,7 +281,7 @@ def test_farm_sample_failure_shows_job_dir_and_log_tail(pdk, tmp_path, monkeypat
     work = tmp_path / "work"
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(work))
 
-    def fail(settings, tech):
+    def fail(settings, tech, **kwargs):
         def on_run(cancel):
             job_dir = work / "longhaul-doctor-kept"
             job_dir.mkdir(parents=True, exist_ok=True)
@@ -333,7 +333,7 @@ def _patch_farm(monkeypatch, pdk, tmp_path, settings, **farm_kwargs):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=settings)
     monkeypatch.setattr(
         "longhaul.doctor._lsf_executor",
-        lambda s, tech: FakeFarm(tech.transient_backend, **farm_kwargs))
+        lambda s, tech, **k: FakeFarm(tech.transient_backend, **farm_kwargs))
 
 
 def test_doctor_shows_the_bsub_command(pdk, tmp_path, monkeypatch):
@@ -435,7 +435,7 @@ def test_bkill_check_runs_after_a_failed_sample(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_kill_settings(tmp_path))
     monkeypatch.setattr(
         "longhaul.doctor._lsf_executor",
-        lambda s, tech: FakeFarm(tech.transient_backend,
+        lambda s, tech, **k: FakeFarm(tech.transient_backend,
                                  error=SimulationFailed("the farm job produced no response")))
     sched = FakeKillScheduler(["failed"])
     _patch_kill(monkeypatch, sched)
@@ -453,6 +453,20 @@ def test_bkill_check_skipped_without_bkill(pdk, tmp_path, monkeypatch):
     assert not any(c.text.startswith("bkill:") for c in lines if isinstance(c, Check))
 
 
+def test_doctor_turns_pending_explanations_on(pdk, tmp_path, monkeypatch):
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
+    seen = []
+
+    def make(settings, tech, explain_pending=False):
+        seen.append(explain_pending)
+        return FakeFarm(tech.transient_backend)
+
+    monkeypatch.setattr("longhaul.doctor._lsf_executor", make)
+    code, _lines, _r = _run(_demo_copy(tmp_path))
+    assert code == 0
+    assert seen == [True]
+
+
 def test_doctor_cancel_kills_only_its_job(pdk, tmp_path, monkeypatch):
     import threading
 
@@ -464,7 +478,7 @@ def test_doctor_cancel_kills_only_its_job(pdk, tmp_path, monkeypatch):
         if cancel.wait(10):
             raise Cancelled("cancelled")
 
-    def make(settings, tech):
+    def make(settings, tech, **kwargs):
         farm.backend = tech.transient_backend
         farm.on_run = on_run
         return farm
@@ -566,6 +580,205 @@ def test_doctor_end_to_end_on_the_emulator(tmp_path, monkeypatch):
                            capture_output=True, timeout=10, check=False)
         except (OSError, subprocess.TimeoutExpired):
             pass
+
+
+def _emulated_env(tmp_path, monkeypatch, *, hidden=()):
+    """A private emulator instance: queue normal on emulated host exec01.
+
+    Probe-submits one trivial job so an environment whose daemon refuses
+    emulated hosts (no unshare/namespaces) skips instead of failing. The
+    caller stops the daemon with _stop_emulator in a finally block.
+    """
+    import os
+    import shutil
+    import sys
+    import time
+
+    from longhaul.lsf import JobSpec, LsfScheduler
+
+    bindir = Path(sys.executable).parent
+    if not (bindir / "bsub").exists():
+        found = shutil.which("bsub")
+        if found is None:
+            pytest.skip("lsf-emulator binaries not installed (dev dependency)")
+        bindir = Path(found).parent
+    root = tmp_path / "lsfem-root"
+    conf = root / "conf"
+    conf.mkdir(parents=True)
+    hidden_text = "(" + " ".join(str(p) for p in hidden) + ")" if hidden else "()"
+    (conf / "lsb.hosts").write_text(
+        "Begin Host\n"
+        "HOST_NAME MXJ EMULATED TYPE NCPUS MAXMEM RESOURCES HIDDEN_PATHS\n"
+        f"exec01 4 Y X86_64 4 8192 () {hidden_text}\n"
+        "End Host\n")
+    (conf / "lsb.queues").write_text(
+        "Begin Queue\nQUEUE_NAME = normal\nHOSTS = exec01\nEnd Queue\n")
+    monkeypatch.setenv("LSF_EMULATOR_ROOT", str(root))
+    monkeypatch.setenv("PATH", str(bindir) + ":" + os.environ["PATH"])
+
+    sched = LsfScheduler()
+    try:
+        job_id = sched.submit(JobSpec(
+            name="longhaul-doctor-emulator-probe", command=("/bin/sh", "-c", "true"),
+            queue="normal", project=None, slots=1, memory_mb=1024,
+            memory_limit_mb=None, wall_minutes=1,
+            log_path=tmp_path / "probe.log", cwd=tmp_path))
+    except SimulationFailed as error:
+        _stop_emulator(bindir)
+        pytest.skip(f"emulator refuses emulated hosts here: {error}")
+    deadline = time.monotonic() + 30
+    status = ""
+    while time.monotonic() < deadline:
+        status, _name = sched.status(job_id)
+        if status in ("done", "failed", "gone"):
+            break
+        time.sleep(0.1)
+    if status != "done":
+        _stop_emulator(bindir)
+        pytest.skip(f"emulated probe job did not complete: {status}")
+    return bindir
+
+
+def _stop_emulator(bindir):
+    import subprocess
+
+    try:
+        subprocess.run([str(bindir / "lsf-emulator"), "daemon", "stop"],
+                       capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _assert_no_pending_jobs(bindir):
+    import subprocess
+
+    out = subprocess.run([str(bindir / "bjobs"), "-a", "-o", "JOBID STAT JOB_NAME",
+                          "-noheader"],
+                         capture_output=True, text=True, timeout=30, check=False)
+    if out.returncode != 0:  # -noheader unsupported: headed form
+        out = subprocess.run([str(bindir / "bjobs"), "-a", "-o", "JOBID STAT JOB_NAME"],
+                             capture_output=True, text=True, timeout=30, check=False)
+    stuck = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] in ("PEND", "RUN") and "longhaul" in line:
+            stuck.append(line)
+    assert not stuck, stuck
+
+
+def _emulated_cfg(tmp_path, work, *extra):
+    return _demo_copy(
+        tmp_path,
+        ('work_dir = "/tmp/longhaul-lsf-work"', f'work_dir = "{work}"'),
+        *extra, source="lsf.toml")
+
+
+def _farm_ok_line(lines):
+    return next(c.text for c in _checks(lines, "ok") if "job " in c.text
+                and "queue" in c.text)
+
+
+@pytest.mark.slow
+def test_doctor_emulated_host_runs_elsewhere(tmp_path, monkeypatch):
+    bindir = _emulated_env(tmp_path, monkeypatch)
+    try:
+        code, lines, _r = _run(_emulated_cfg(tmp_path, tmp_path / "work"))
+        assert code == 0
+        farm_line = _farm_ok_line(lines)
+        assert "on exec01" in farm_line and "match" in farm_line
+    finally:
+        _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_doctor_select_satisfied(tmp_path, monkeypatch):
+    bindir = _emulated_env(tmp_path, monkeypatch)
+    try:
+        cfg = _emulated_cfg(tmp_path, tmp_path / "work",
+                            ("poll_interval_s = 0.5",
+                             'poll_interval_s = 0.5\nselect = "type==X86_64"'))
+        code, lines, _r = _run(cfg)
+        assert code == 0
+        assert "match" in _farm_ok_line(lines)
+        assert any(isinstance(ln, str) and "bsub command:" in ln
+                   and "select[type==X86_64]" in ln for ln in lines)
+    finally:
+        _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_doctor_select_unsatisfiable(tmp_path, monkeypatch):
+    bindir = _emulated_env(tmp_path, monkeypatch)
+    try:
+        cfg = _emulated_cfg(tmp_path, tmp_path / "work",
+                            ("timeout_s = 600", "timeout_s = 20"),
+                            ("poll_interval_s = 0.5",
+                             'poll_interval_s = 0.5\nselect = "type==SPARC"'))
+        code, lines, _r = _run(cfg)
+        assert code == 1
+        pending = [ln for ln in lines if isinstance(ln, str) and ": pending:" in ln]
+        assert pending, lines
+        reason = pending[0].split(": pending: ", 1)[1]
+        failed = next(c for c in _checks(lines, "FAIL") if "timed out" in c.text)
+        assert reason in failed.text
+        assert failed.hint == "the job never started: check queue, project and select"
+        assert any(c.text.startswith("bkill: job") and "ended after kill" in c.text
+                   for c in _checks(lines, "ok"))
+        _assert_no_pending_jobs(bindir)
+    finally:
+        _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_doctor_hidden_work_dir(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir(parents=True)
+    bindir = _emulated_env(tmp_path, monkeypatch, hidden=(work,))
+    try:
+        code, lines, rendered = _run(_emulated_cfg(tmp_path, work))
+        assert code == 1
+        failed = next(c for c in _checks(lines, "FAIL")
+                      if "farm sample job failed" in c.text)
+        assert "work_dir" in failed.hint
+        assert not any("Traceback" in r for r in rendered)
+        _assert_no_pending_jobs(bindir)
+    finally:
+        _stop_emulator(bindir)
+
+
+def _vendored_pdk():
+    demo = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"
+    return (demo / "ihp-sg13cmos5l").resolve()
+
+
+@pytest.mark.slow
+def test_doctor_hidden_pdk_staged_passes(tmp_path, monkeypatch):
+    bindir = _emulated_env(tmp_path, monkeypatch, hidden=(_vendored_pdk(),))
+    try:
+        cfg = _emulated_cfg(tmp_path, tmp_path / "work",
+                            ("poll_interval_s = 0.5",
+                             "poll_interval_s = 0.5\nstage_inputs = true"))
+        code, lines, _r = _run(cfg)
+        assert code == 0
+        assert "match" in _farm_ok_line(lines)
+    finally:
+        _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_doctor_hidden_pdk_unstaged_fails(tmp_path, monkeypatch):
+    bindir = _emulated_env(tmp_path, monkeypatch, hidden=(_vendored_pdk(),))
+    try:
+        cfg = _emulated_cfg(tmp_path, tmp_path / "work",
+                            ("poll_interval_s = 0.5",
+                             "poll_interval_s = 0.5\nstage_inputs = false"))
+        code, lines, _r = _run(cfg)
+        assert code == 1
+        failed = next(c for c in _checks(lines, "FAIL")
+                      if "farm sample job failed" in c.text)
+        assert "stage_inputs" in failed.hint
+    finally:
+        _stop_emulator(bindir)
 
 
 def test_cli_doctor_exit_status(pdk, tmp_path, monkeypatch, capsys):

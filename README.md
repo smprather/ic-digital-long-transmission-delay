@@ -729,8 +729,11 @@ which needs the same absolute paths on the execution hosts), reports how
 long the response took to become visible after the scheduler said DONE
 (a warning, with a hint to raise `grace_s`, when that lag passes half the
 grace period), and finally proves `bkill` works by submitting a sleeping
-job of its own and killing it. A failed farm job reports the kept job
-directory and the scheduler log tail instead of a traceback. Every line is `ok`, `warn` or `FAIL` (each
+job of its own and killing it. While the farm job waits in the queue the
+doctor also explains why it is pending (at most one explanation per 10 s),
+and a job that never starts fails naming that reason. A failed farm job
+reports the kept job directory and the scheduler log tail instead of a
+traceback. Every line is `ok`, `warn` or `FAIL` (each
 FAIL with a one-line hint); the exit status is 0 with no FAIL, 1 with any
 FAIL and 130 on Ctrl-C. `--local` skips the farm section. Without an
 enabled `[execution.lsf]` the farm section is one "not configured" line and
