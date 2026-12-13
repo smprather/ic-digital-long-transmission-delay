@@ -194,7 +194,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             if any(a.mode == "shield" for a in (sides.left, sides.right)) else [])
     positions = mesh_positions(length, stage_um,
                                [a.stagger for a in driven.values()], taps,
-                               cfg.max_pi_segment_um)
+                               stage_um / cfg.pi_per_span)
 
     def grid(um: float) -> int:
         return round(um * GRID_PER_UM)

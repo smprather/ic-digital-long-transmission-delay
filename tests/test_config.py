@@ -21,7 +21,7 @@ from longhaul.errors import ConfigError
 def test_loads_reference_config():
     cfg = load_config(REFERENCE_CONFIG)
     assert cfg.default_length_um == 5000.0
-    assert cfg.max_pi_segment_um == 50.0
+    assert cfg.pi_per_span == 8
     assert cfg.length_step_um == 100.0
     assert cfg.via_cut_choices == (1, 2) and cfg.via_cuts_default == 1
     assert cfg.cap_multiplier == Range(1.1, 1.0, 2.0, 0.05)
@@ -217,6 +217,14 @@ def test_bad_step_names_key(tmp_path, old, new, key):
         load_config(_edited(tmp_path, old, new))
 
 
+def test_max_pi_segment_um_was_replaced(tmp_path):
+    bad = _edited(tmp_path, "pi_per_span = 8",
+                  "pi_per_span = 8\nmax_pi_segment_um = 50.0")
+    with pytest.raises(ConfigError, match=r"path\.max_pi_segment_um was replaced "
+                                          r"by path\.pi_per_span"):
+        load_config(bad)
+
+
 def test_missing_max_tran_step_raises(tmp_path):
     bad = _edited(tmp_path, "max_tran_step_ns = 0.05\n", "")
     with pytest.raises(ConfigError, match=r"solve\.max_tran_step_ns"):
@@ -225,11 +233,11 @@ def test_missing_max_tran_step_raises(tmp_path):
 
 @pytest.mark.parametrize("line,value,key", [
     ("max_stages = 64", "0", r"solve\.max_stages"),
-    ("max_pi_segment_um = 50.0", "0.0", r"path\.max_pi_segment_um"),
+    ("pi_per_span = 8", "0", r"path\.pi_per_span"),
     ("length_step_um = 100.0", "0.0", r"path\.length_step_um"),
-    ("max_pi_segment_um = 50.0", "-5.0", r"path\.max_pi_segment_um"),
-    ("max_pi_segment_um = 50.0", "nan", r"path\.max_pi_segment_um"),
-    ("max_pi_segment_um = 50.0", "inf", r"path\.max_pi_segment_um"),
+    ("pi_per_span = 8", "-1", r"path\.pi_per_span"),
+    ("pi_per_span = 8", "2.5", r"path\.pi_per_span"),
+    ("pi_per_span = 8", "true", r"path\.pi_per_span"),
     ('tran_step = "auto"', "0.0", r"solve\.tran_step"),
     ('tran_step = "auto"', "inf", r"solve\.tran_step"),
     ('tran_step = "auto"', '"auto2"', r"solve\.tran_step"),

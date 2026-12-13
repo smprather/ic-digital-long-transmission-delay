@@ -270,7 +270,7 @@ on the tab in front.
 
 Each solve writes two ngspice decks (a rising and a falling input) for `N`
 stages. A stage is one standard-cell instance driving one wire run of
-`length_um / N`, modelled as `ceil((L/N) / max_pi_segment_um)` equal π
+`length_um / N`, modelled as `path.pi_per_span` equal π
 sections. The deck also carries via resistance, the supply-pin resistance and
 the end structure: an open wire end, a load cell, or a restorer.
 
@@ -670,7 +670,7 @@ A config is validated as a whole before anything runs: a key that must be a
 table has to be a table (`spice = 3` is refused naming `spice`), a value has to
 have its declared type, and every number that a solve divides by, counts with
 or measures against is range-checked and named in the error
-(`solve.max_stages`, `path.max_pi_segment_um`, `path.default_length_um`,
+(`solve.max_stages`, `path.pi_per_span`, `path.default_length_um`,
 `cells.default_drive`, `wire.via_cuts.default`, `experimental.pull_ohms`,
 `side_routes.shield_tap_um`, `rc.tc_reference_c`,
 `measure.delay_target_swing_pct`). The delay swing target

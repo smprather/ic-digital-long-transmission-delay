@@ -106,7 +106,7 @@ class Config:
     default_family: str
     default_drive: int
     default_length_um: float
-    max_pi_segment_um: float
+    pi_per_span: int
     length_step_um: float
     layer: str
     below_layer: str
@@ -667,10 +667,10 @@ def _check_values(cfg: Config) -> None:
     """Range checks on values the solve and the deck divide by or count with."""
     if cfg.max_stages < 1:
         raise ConfigError(f"config key solve.max_stages must be at least 1, got {cfg.max_stages}")
-    if not (math.isfinite(cfg.max_pi_segment_um) and cfg.max_pi_segment_um > 0):
+    if cfg.pi_per_span < 1:
         raise ConfigError(
-            f"config key path.max_pi_segment_um must be finite and above 0, "
-            f"got {cfg.max_pi_segment_um}")
+            f"config key path.pi_per_span must be at least 1, "
+            f"got {cfg.pi_per_span}")
     if not (math.isfinite(cfg.default_length_um) and cfg.default_length_um > 0):
         raise ConfigError(
             f"config key path.default_length_um must be finite and above 0, "
@@ -712,6 +712,10 @@ def load_config(path: Path) -> Config:
             "spice.netlist_source was removed in 0.4.0: every cell netlist is extracted from "
             '[spice.lpe] gds; vary [spice.lpe.reduce] algorithm instead ("lump" is the most '
             "reduced)")
+    if isinstance(root.get("path"), dict) and "max_pi_segment_um" in root["path"]:
+        raise ConfigError(
+            "path.max_pi_segment_um was replaced by path.pi_per_span "
+            "(π segments per span)")
     base = path.parent
     sources = []
     for i, entry in enumerate(_list(root, "liberty.sources")):
@@ -753,7 +757,7 @@ def load_config(path: Path) -> Config:
         default_family=_scalar(root, "cells.default_family", "str"),
         default_drive=_scalar(root, "cells.default_drive", "int"),
         default_length_um=_scalar(root, "path.default_length_um", "float"),
-        max_pi_segment_um=_scalar(root, "path.max_pi_segment_um", "float"),
+        pi_per_span=_scalar(root, "path.pi_per_span", "int"),
         length_step_um=_positive(root, "path.length_step_um"),
         layer=_scalar(root, "wire.layer", "str"),
         below_layer=_wire_neighbor_layer(root, "below_layer", "ground_plane"),

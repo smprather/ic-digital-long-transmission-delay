@@ -186,7 +186,7 @@ def _config_settings(tech: "Tech") -> dict:
         "pull_ohms": cfg.pull_ohms,
         "shield_tap_um": cfg.shield_tap_um,
         "delay_target_swing_pct": cfg.delay_target_swing_pct,
-        "max_pi_segment_um": cfg.max_pi_segment_um,
+        "pi_per_span": cfg.pi_per_span,
         "tran_step_ps": cfg.tran_step_ps,
         "tran_step_auto": cfg.tran_step_auto,
         "tran_step_scale": cfg.tran_step_scale,

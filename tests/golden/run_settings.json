@@ -25,7 +25,6 @@
     "Via2": "via2",
     "Via3": "via3"
   },
-  "max_pi_segment_um": 50.0,
   "models": [
     {
       "corners": [],
@@ -35,6 +34,7 @@
     }
   ],
   "ngspice_id": "ngspice-test",
+  "pi_per_span": 8,
   "polarity": {
     "drive": 2,
     "family": "inv",

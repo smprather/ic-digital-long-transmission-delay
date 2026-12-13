@@ -58,9 +58,9 @@ def baseline(conv_tech, route):
 
 
 @pytest.mark.parametrize("changes", [
-    {"max_pi_segment_um": 25.0},
+    {"pi_per_span": 16},
     {"tran_step_scale": 0.5},
-], ids=["pi_segment_25um", "tran_step_half"])
+], ids=["pi_per_span_16", "tran_step_half"])
 def test_variant_matches_baseline(conv_tech, route, baseline, changes):
     n, base_n, _ = baseline
     var = _variant(conv_tech, **changes)

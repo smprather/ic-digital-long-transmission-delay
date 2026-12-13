@@ -51,9 +51,9 @@ default_length_um = 5000.0
 # Sweeps snap route lengths to multiples of this (um)
 length_step_um = 100.0
 
-# Longest pi segment in the wire model. Each wire run between cells is split
-# into the fewest equal pieces that keep every piece at or below this length.
-max_pi_segment_um = 50.0
+# Pi segments per wire span between cells. 8 keeps delay and transition
+# within 1% of a fine golden on the demo; `longhaul calibrate` measures it.
+pi_per_span = 8
 
 [wire]
 # Dropdown defaults. `layer` is a routing layer from the tech LEF;

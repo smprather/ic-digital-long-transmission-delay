@@ -118,17 +118,18 @@ def test_two_stage_buf_structure(ctx):
     assert isinstance(d, Deck)
     assert d.names == ("delay", "tr_1", "tr_2", "d_1", "d_2", "t_settle", "i_init", "q_route")
     assert d.n_stages == 2
-    assert len(re.findall(r"^R1_\d+ ", t, re.M)) == 50
-    assert len(re.findall(r"^R2_\d+ ", t, re.M)) == 50
-    # The deck writes each value at ~6 significant digits, so a sum of 50 of
-    # them carries text-rounding noise; rel=1e-6 is the precision of the text,
-    # not a floor that would hide a wrong value.
+    assert len(re.findall(r"^R1_\d+ ", t, re.M)) == 8
+    assert len(re.findall(r"^R2_\d+ ", t, re.M)) == 8
+    # The deck writes each value at ~6 significant digits, so a sum of 8 of
+    # them carries text-rounding noise (each value's last digit is a few
+    # 1e-6 relative); rel=1e-5 is the precision of the text, not a floor
+    # that would hide a wrong value.
     assert sum_values(t, r"^R1_\d+ ") == pytest.approx(
-        w.r_ohm_per_um * 2500, rel=1e-6, abs=0.0)
+        w.r_ohm_per_um * 2500, rel=1e-5, abs=0.0)
     assert sum_values(t, r"^C[ab]1_\d+ ") == pytest.approx(
-        w.c_f_per_um * 2500, rel=1e-6, abs=0.0)
+        w.c_f_per_um * 2500, rel=1e-5, abs=0.0)
     assert re.search(r"^Rup1 o1 w1_0 60", t, re.M)
-    assert re.search(r"^Rdn2 w2_50 p2 60", t, re.M)
+    assert re.search(r"^Rdn2 w2_8 p2 60", t, re.M)
     # Four route-cell supply resistors (two per stage) and the end load's two.
     assert len(re.findall(r"^Rv[pg]\d+ ", t, re.M)) == 4
     assert re.search(r"^RvpL vddl_r vpL ", t, re.M) and re.search(r"^RvgL vgL 0 ", t, re.M)
@@ -138,6 +139,13 @@ def test_two_stage_buf_structure(ctx):
     assert t.index("set num_threads=1") < t.index("pre_osdi")
     assert t.index(".control") < t.index("set num_threads=1")
     assert re.search(r"^XL .*\beo\b", t, re.M) and "p2" in re.search(r"^XL .*$", t, re.M).group()
+
+
+def test_pi_per_span_gives_four_segments_per_span(ctx):
+    cfg = replace(ctx.cfg, pi_per_span=4)
+    t = ctx.deck(ctx.route(length_um=3000.0), 3, cfg=cfg).text
+    for k in (1, 2, 3):
+        assert len(re.findall(rf"^R{k}_\d+ ", t, re.MULTILINE)) == 4
 
 
 def test_zero_supply_ohms_connects_directly(ctx):
@@ -155,7 +163,7 @@ def test_delay_target_swing(ctx):
 def test_no_end_load_ends_open(ctx):
     r = ctx.route(length_um=5000, end_load=False)
     d = ctx.deck(r, 1)
-    assert "Rdn1" not in d.text and "v(w1_100)" in d.text and "XL" not in d.text
+    assert "Rdn1" not in d.text and "v(w1_8)" in d.text and "XL" not in d.text
 
 
 def test_pull_ohms_adds_stage_nodes(ctx):
@@ -272,7 +280,7 @@ def test_explicit_open_end_overrides_the_route_flag(ctx):
     end = end_spec(ctx.cfg, ctx.catalog, r, "open")
     d = ctx.deck(r, 1, end=end)
     assert d.end.kind == "open" and "XL" not in d.text and "Rdn1" not in d.text
-    assert "v(w1_100)" in d.text
+    assert "v(w1_8)" in d.text
 
 
 def test_a_deck_includes_exactly_its_cells_netlists(ctx):
@@ -405,7 +413,7 @@ def test_settle_targets_the_end_of_line_node(ctx):
     # The restorer output is the end-of-line node there.
     assert "meas tran t_settle when v(ro)=" in t
     open_end = ctx.deck(ctx.route(end_load=False), 1).text
-    assert "meas tran t_settle when v(w1_100)=" in open_end
+    assert "meas tran t_settle when v(w1_8)=" in open_end
 
 
 def test_energy_names_are_required(ctx):

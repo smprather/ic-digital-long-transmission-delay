@@ -616,7 +616,10 @@ def test_spent_budget_can_find_a_cached_alternative(pdk, tmp_path, monkeypatch):
         values = _deck_values(deck)
         cap = float(re.search(r"^Ca1_0 \S+ \S+ ([\d.eE+-]+)$",
                               deck.text, re.M).group(1))
-        if cap < 1e-14:  # the narrow width: its transition misses the limit
+        # The narrow width: its transition misses the limit. Its first
+        # segment cap is 8.25e-14 (pi_per_span=8 over one 5000 um stage);
+        # the wide width's is 1.5e-13.
+        if cap < 1.1e-13:
             for name in (n for n in deck.names if n.startswith("tr_")):
                 values[name] = 9e-10 * deck.derate
         return deck, RunOutput(values, "ok", 0.1, runs=1)

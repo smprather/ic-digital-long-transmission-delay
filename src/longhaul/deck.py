@@ -346,7 +346,7 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
         tstop_s = initial_tstop(wire, route, n_stages, ramp, cell, last_cap)
 
     seg_total = route.length_um / n_stages
-    m = max(1, math.ceil(seg_total / cfg.max_pi_segment_um - 1e-9))
+    m = cfg.pi_per_span
     seg = seg_total / m
     r_seg = wire.r_ohm_per_um * seg
     c_half = wire.c_f_per_um * seg / 2
