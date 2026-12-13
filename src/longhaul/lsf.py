@@ -503,7 +503,7 @@ class LsfExecutor(ProbeExecutor):
                     f"LSF job {job_id} {how} after {self.settings.grace_s:g} s; "
                     f"see {directory / 'scheduler.log'}")
             self._wait_poll(cancel)
-        edges = self._validate(job, request, response_path)
+        edges, host = self._validate(job, request, response_path)
         try:
             self._copy_back(directory / "result", work_dir)
         except OSError as error:
@@ -516,7 +516,7 @@ class LsfExecutor(ProbeExecutor):
         stats = FarmStats(
             job_id=job_id, submit_name=name,
             queue_wait_s=started - submitted, runtime_s=done_at - started,
-            transfer_s=received - done_at)
+            transfer_s=received - done_at, host=host)
         self._say(progress, f"LSF {stats.text()}")
         shutil.rmtree(directory, ignore_errors=True)
         return ProbeOutcome(edges, farm=stats)
@@ -658,8 +658,8 @@ class LsfExecutor(ProbeExecutor):
         path.chmod(0o600)
 
     def _validate(self, job: ProbeJob, request: dict,
-                  path: Path) -> dict[str, EdgeOutcome]:
-        """The response's edges, after checking it answers this exact request."""
+                  path: Path) -> tuple[dict[str, EdgeOutcome], str]:
+        """The response's edges and host, after checking it answers this request."""
         try:
             response = json.loads(path.read_text())
         except (OSError, ValueError) as error:
@@ -721,7 +721,8 @@ class LsfExecutor(ProbeExecutor):
                     f"the LSF response's {edge} runtime is not a finite number")
             edges[edge] = EdgeOutcome(deck, SimulationOutput(
                 values, "", float(seconds), runs))
-        return edges
+        host = response.get("host")
+        return edges, host if isinstance(host, str) else ""
 
     @staticmethod
     def _copy_back(source: Path, work_dir: Path) -> None:

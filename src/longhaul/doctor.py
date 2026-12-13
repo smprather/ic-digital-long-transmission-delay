@@ -1,0 +1,346 @@
+"""Diagnose a config: its paths, the full load, a local sample probe, and
+when LSF is enabled the same probe as a real farm job beside the local one.
+
+Every finding is a `Check` (`ok`, `warn` or `FAIL`, FAILs with a hint) or a
+plain section/progress string, handed to `emit` in order. The sample probe
+never touches the probe cache: it is built with `probe_job` and run through
+an executor into a temporary staging directory, so a second doctor run
+simulates again.
+"""
+
+import dataclasses
+import os
+import shutil
+import tempfile
+import time
+import tomllib
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from longhaul.config import ConfigError, load_config
+from longhaul.errors import Cancelled, RouteError, SimulationFailed
+from longhaul.execution import LocalExecutor, ProbeOutcome, _lsf_executor
+from longhaul.model import default_route
+from longhaul.ngspice import CancelToken
+from longhaul.outputs import format_si
+from longhaul.probe import probe_job
+from longhaul.tech import load_tech
+
+# Filesystem types an execution host can usually see. A work_dir on anything
+# else is probably a local disk the farm cannot reach.
+NETWORK_FS = {"nfs", "nfs4", "cifs", "smb", "smb3", "glusterfs", "ceph",
+              "lustre", "gpfs", "beegfs", "ocfs2", "gfs2", "autofs"}
+
+SCHEDULER_COMMANDS = ("bsub", "bjobs", "bkill")
+
+MATCH_TOLERANCE_PCT = 0.1
+
+
+@dataclass(frozen=True)
+class Check:
+    """One doctor finding: `ok`, `warn` or `FAIL`, with a hint for failures."""
+
+    status: str
+    text: str
+    hint: str = ""
+
+
+def _named_paths(value: object, prefix: str = "") -> Iterator[tuple[str, Path]]:
+    """Every `Path` in a config value, with its dotted field key."""
+    if isinstance(value, Path):
+        yield prefix, value
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for f in dataclasses.fields(value):
+            key = f"{prefix}.{f.name}" if prefix else f.name
+            yield from _named_paths(getattr(value, f.name), key)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _named_paths(item, f"{prefix}.{key}")
+    elif isinstance(value, (tuple, list)):
+        for i, item in enumerate(value):
+            yield from _named_paths(item, f"{prefix}[{i}]")
+
+
+def _identity_line(identity: str) -> str:
+    """One line of a tool identity: a banner's first real line, plus its
+    `sha256=...` token when the identity carries one."""
+    first = next((line.strip(" *") for line in identity.splitlines()
+                  if line.strip(" *")), identity.strip())
+    if "sha256=" in identity and "sha256=" not in first:
+        digest = identity.split("sha256=", 1)[1].split()[0]
+        return f"{first} (sha256={digest})"
+    return first
+
+
+def _mounts_text() -> str:
+    try:
+        return Path("/proc/mounts").read_text()
+    except OSError:
+        return ""
+
+
+def _fs_type(path: Path, mounts_text: str) -> str | None:
+    """The filesystem type of the longest mount prefix covering `path`."""
+    best: str | None = None
+    best_len = -1
+    for line in mounts_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount = parts[1].replace("\\040", " ")
+        if (mount == "/" or str(path) == mount
+                or str(path).startswith(mount.rstrip("/") + "/")) and len(mount) > best_len:
+            best_len = len(mount)
+            best = parts[2]
+    return best
+
+
+@dataclass(frozen=True)
+class _Farm:
+    enabled: bool
+    work_dir: Path | None
+    env: tuple[str, ...]
+
+
+def _farm_settings(cfg, tech, config: Path) -> _Farm | None:
+    """The farm's static-check inputs: the loaded tech's settings when the
+    load succeeded, else the raw `[execution.lsf]` table (the static checks
+    still run after a load failure)."""
+    if tech is not None:
+        settings = tech.cfg.execution_lsf
+        if settings is None:
+            return None
+        return _Farm(settings.enabled, settings.work_dir, settings.env)
+    try:
+        root = tomllib.loads(Path(config).read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    table = root.get("execution", {}).get("lsf") if isinstance(root.get("execution"), dict) else None
+    if not isinstance(table, dict):
+        return None
+    work = table.get("work_dir")
+    work_dir = None
+    if work is not None:
+        work_dir = Path(os.path.expandvars(str(work))).expanduser()
+        if not work_dir.is_absolute():
+            work_dir = Path(config).parent / work_dir
+    env = table.get("env", ())
+    return _Farm(bool(table.get("enabled", False)), work_dir,
+                 tuple(str(name) for name in env) if isinstance(env, (list, tuple)) else ())
+
+
+def _measure(outcome: ProbeOutcome) -> tuple[float, float, float]:
+    """Rise delay, fall delay and worst transition of one probe outcome."""
+    rise = outcome.edges["rise"]
+    fall = outcome.edges["fall"]
+    worst = max(value / edge.deck.derate
+                for edge in outcome.edges.values()
+                for name, value in edge.output.values.items()
+                if name.startswith("tr_"))
+    return rise.output.values["delay"], fall.output.values["delay"], worst
+
+
+def _kept_job_dir(work_dir: Path | None, before: set[Path]) -> Path | None:
+    if work_dir is None or not work_dir.is_dir():
+        return None
+    new = [p for p in work_dir.iterdir() if p.is_dir() and p not in before]
+    return max(new, key=lambda p: p.stat().st_mtime) if new else None
+
+
+def _log_tail(directory: Path | None, lines: int = 20) -> str:
+    if directory is None:
+        return ""
+    log = directory / "scheduler.log"
+    if not log.is_file():
+        return ""
+    return "\n".join(log.read_text(errors="replace").splitlines()[-lines:])
+
+
+def run_doctor(config: Path, *, local_only: bool = False,
+               emit: Callable[[Check | str], None],
+               cancel: CancelToken | None = None) -> int:
+    """Diagnose `config`, emitting checks and section lines; the exit status.
+
+    0 with no FAIL, 1 with any FAIL, 130 when cancelled.
+    """
+    failed = False
+
+    def ok(text: str) -> None:
+        emit(Check("ok", text))
+
+    def warn(text: str, hint: str = "") -> None:
+        emit(Check("warn", text, hint))
+
+    def fail(text: str, hint: str = "") -> None:
+        nonlocal failed
+        failed = True
+        emit(Check("FAIL", text, hint))
+
+    try:
+        cfg = None
+        tech = None
+        emit("config")
+        try:
+            cfg = load_config(config)
+        except ConfigError as e:
+            fail(str(e), "fix the config and rerun doctor")
+        if cfg is not None:
+            for key, path in _named_paths(cfg):
+                if key == "execution_lsf.work_dir":
+                    continue  # created by the farm section, not required to exist
+                if not path.exists():
+                    fail(f"{key}: {path} does not exist",
+                         "create the file or fix the path in the config")
+            try:
+                tech = load_tech(config)
+                begin = getattr(tech, "begin_run", None)
+                if begin is not None:
+                    begin()
+            except (ConfigError, OSError) as e:
+                fail(str(e), "fix the config and rerun doctor")
+        if tech is not None:
+            pvt = tech.pvt
+            ok(f"PVT {pvt.corner} {pvt.voltage:g} V {pvt.temperature:g} C")
+            ok(f"catalog: {len(tech.catalog.cells)} cells "
+               f"({', '.join(tech.catalog.vths())})")
+            for warning in tech.catalog.warnings:
+                warn(warning)
+            ok(f"simulator: {_identity_line(tech.transient_backend.simulator_identity)}")
+            if tech.magic_id:
+                ok(f"magic: {_identity_line(tech.magic_id)}")
+            try:
+                tech.cache_dir.mkdir(parents=True, exist_ok=True)
+                probe = tech.cache_dir / ".doctor-write-test"
+                probe.write_text("")
+                probe.unlink()
+                ok(f"cache: {tech.cache_dir} writable")
+            except OSError as e:
+                fail(f"cache: {tech.cache_dir} is not writable ({e})",
+                     "make the cache directory writable")
+
+        emit("local simulation")
+        local_values = None
+        job = None
+        if tech is None:
+            emit("skipped (config failed to load)")
+        else:
+            assert cfg is not None  # a loaded tech implies a loaded config
+            try:
+                route = replace(
+                    default_route(cfg, tech.catalog, tech.stack),
+                    length_um=min(cfg.default_length_um, 1000.0))
+                emit(f"sample route: {format_si(route.length_um, 'um')} {route.layer}, "
+                     f"{route.vth} {route.family} drive {route.drive}, 1 stage, "
+                     f"max tran {cfg.default_max_tran_ns:g} ns")
+                job = probe_job(tech, route, 1,
+                                max_tran_ns=cfg.default_max_tran_ns, cancel=cancel)
+                with tempfile.TemporaryDirectory(prefix="longhaul-doctor-") as staging:
+                    started = time.monotonic()
+                    outcome = LocalExecutor(tech.transient_backend).run_probe(
+                        job, Path(staging), cancel=cancel)
+                    wall = time.monotonic() - started
+                local_values = _measure(outcome)
+                rise, fall, worst = local_values
+                ok(f"rise {rise * 1e9:.4g} ns, fall {fall * 1e9:.4g} ns, "
+                   f"worst transition {worst * 1e9:.4g} ns in {wall:.3g} s")
+            except Cancelled:
+                raise
+            except (SimulationFailed, RouteError, ValueError, OSError) as e:
+                fail(f"local sample failed: {e}",
+                     "the message names the failing tool or file")
+
+        emit("farm")
+        if local_only:
+            emit("skipped (--local)")
+            return 1 if failed else 0
+        farm = _farm_settings(cfg, tech, config)
+        if farm is None or not farm.enabled:
+            emit("not configured")
+            return 1 if failed else 0
+        for command in SCHEDULER_COMMANDS:
+            found = shutil.which(command)
+            if found is None:
+                fail(f"{command} not on PATH",
+                     f"install LSF (or the emulator) and put {command} on PATH")
+            else:
+                ok(f"{command}: {found}")
+        if farm.work_dir is not None:
+            try:
+                farm.work_dir.mkdir(parents=True, exist_ok=True)
+                probe = farm.work_dir / ".doctor-write-test"
+                probe.write_text("")
+                probe.unlink()
+                ok(f"work_dir {farm.work_dir} writable")
+            except OSError as e:
+                fail(f"work_dir {farm.work_dir} is not writable ({e})",
+                     "point work_dir at a directory shared with the execution hosts")
+            fstype = _fs_type(farm.work_dir, _mounts_text())
+            if fstype is not None and fstype not in NETWORK_FS:
+                warn(f"work_dir is on a local filesystem ({fstype}); "
+                     "execution hosts usually cannot see it",
+                     "use a shared filesystem for work_dir")
+        for name in farm.env:
+            if name not in os.environ:
+                warn(f"environment variable {name} is unset here; "
+                     "the job will not get it")
+        if tech is None:
+            emit("skipped (config failed to load)")
+            return 1 if failed else 0
+        if job is None:
+            emit("skipped (local sample failed)")
+            return 1 if failed else 0
+        _farm_sample(tech, job, local_values, farm, emit, ok, warn, fail, cancel)
+    except Cancelled:
+        emit("cancelled")
+        return 130
+    return 1 if failed else 0
+
+
+def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
+                 cancel) -> None:
+    """Run the sample probe on the farm and compare it with the local one."""
+    settings = tech.cfg.execution_lsf
+    assert settings is not None
+    executor = _lsf_executor(settings, tech)
+    before = set(farm.work_dir.iterdir()) if farm.work_dir is not None \
+        and farm.work_dir.is_dir() else set()
+    try:
+        with tempfile.TemporaryDirectory(prefix="longhaul-doctor-") as staging:
+            outcome = executor.run_probe(job, Path(staging),
+                                         progress=lambda m: emit(m), cancel=cancel)
+    except Cancelled:
+        raise
+    except SimulationFailed as e:
+        kept = _kept_job_dir(farm.work_dir, before)
+        tail = _log_tail(kept)
+        named = ([f"farm sample job failed: {e}"]
+                 + ([f"(kept in {kept})"] if kept is not None else [])
+                 + ([f"scheduler log:\n{tail}"] if tail else []))
+        message = str(e)
+        if "simulator" in message or "backend" in message:
+            hint = "a different simulator install on the execution host?"
+        else:
+            hint = ("work_dir may not be shared with the execution hosts, "
+                    "or this Python may be missing there")
+        fail(" ".join(named), hint)
+        return
+    stats = outcome.farm
+    assert stats is not None
+    values = _measure(outcome)
+    rise, fall, worst = values
+    text = (f"job {stats.job_id} on {stats.host}: queue {stats.queue_wait_s:.3g} s, "
+            f"run {stats.runtime_s:.3g} s, rise {rise * 1e9:.4g} ns, "
+            f"fall {fall * 1e9:.4g} ns, worst transition {worst * 1e9:.4g} ns")
+    if local_values is None:
+        ok(text)
+        return
+    diffs = [(value - local) / local * 100.0
+             for value, local in zip(values, local_values)]
+    if all(abs(d) <= MATCH_TOLERANCE_PCT for d in diffs):
+        ok(f"{text} - match")
+    else:
+        names = ("rise", "fall", "worst transition")
+        differs = ", ".join(f"{name} {d:+.3g}%" for name, d in zip(names, diffs))
+        warn(f"{text} - differs from local: {differs}",
+             "a different simulator or models on the execution host")

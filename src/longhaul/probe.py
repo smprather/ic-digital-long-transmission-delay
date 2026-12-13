@@ -537,6 +537,56 @@ def _decimate_waveforms(staging: Path) -> None:
         full.unlink()
 
 
+def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
+                 max_tran_ns: float | None, cancel: CancelToken | None,
+                 end: EndSpec | None, netlists: Mapping[str, Path] | None):
+    """Resolve the end, netlists, wire and probe key one probe needs.
+
+    Shared by `simulate` and `probe_job`, so both derive the identical key.
+    """
+    _refuse_stale_inputs(tech)
+    resolved_end = end if end is not None else end_spec(tech.cfg, tech.catalog, route)
+    cancellable = {"cancel": cancel} if cancel is not None else {}
+    if netlists is None:
+        # The deck includes each cell's extracted, reduced netlist.
+        netlists = tech.cell_netlists(tech.cells_for(route, resolved_end), **cancellable)
+    raise_if_cancelled(cancel)
+    wire = tech.wire(route, end_cell=resolved_end.cell, **cancellable)
+    raise_if_cancelled(cancel)
+    key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists,
+                    max_tran_ns=max_tran_ns)
+    return resolved_end, wire, netlists, key
+
+
+def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
+              max_tran_ns: float | None = None,
+              cancel: CancelToken | None = None) -> ProbeJob:
+    """The lumped probe job `simulate` would run, with no cache access.
+
+    The key, end, netlists and wire are exactly `simulate`'s; handing the
+    job to an executor runs the decks without reading or writing the probe
+    cache. Active-sides routes have no lumped job and are refused.
+    """
+    if route.sides.active:
+        raise ValueError(
+            "probe_job runs lumped routes only; an active side route has no "
+            "cache-free probe job")
+    raise_if_cancelled(cancel)
+    resolved_end, wire, netlists, key = _probe_setup(
+        tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
+        end=None, netlists=None)
+
+    def make_deck(edge: str, tstop_s: float | None):
+        return tech.transient_backend.build_deck(
+            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+            tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
+
+    return ProbeJob(
+        key=key, make_deck=make_deck,
+        backend_identity=tech.transient_backend.identity,
+        simulator_identity=tech.transient_backend.simulator_identity)
+
+
 def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              cancel: CancelToken | None = None,
              end: EndSpec | None = None,
@@ -554,17 +604,9 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     default); it never sees cache hits.
     """
     raise_if_cancelled(cancel)
-    _refuse_stale_inputs(tech)
-    resolved_end = end if end is not None else end_spec(tech.cfg, tech.catalog, route)
-    cancellable = {"cancel": cancel} if cancel is not None else {}
-    if netlists is None:
-        # The deck includes each cell's extracted, reduced netlist.
-        netlists = tech.cell_netlists(tech.cells_for(route, resolved_end), **cancellable)
-    raise_if_cancelled(cancel)
-    wire = tech.wire(route, end_cell=resolved_end.cell, **cancellable)
-    raise_if_cancelled(cancel)
-    key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists,
-                    max_tran_ns=max_tran_ns)
+    resolved_end, wire, netlists, key = _probe_setup(
+        tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
+        end=end, netlists=netlists)
     probes = tech.cache_dir / "probes"
     final = probes / key
     cached = _read_cached(final, key=key, n_stages=n_stages, end=resolved_end)

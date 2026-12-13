@@ -15,6 +15,7 @@ from pathlib import Path
 
 from longhaul import outputs
 from longhaul.calibrate import calibrate_pi, smallest_cell_width_um
+from longhaul.doctor import Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import configure
@@ -160,6 +161,17 @@ def _check(args) -> int:
         spacing = layer.min_spacing(layer.min_width_um)
         print(f"  {layer.name} min_width={layer.min_width_um:g} min_spacing={spacing:g}")
     return 0
+
+
+def _doctor(args) -> int:
+    def emit(item) -> None:
+        if isinstance(item, Check):
+            hint = f" (hint: {item.hint})" if item.hint else ""
+            print(f"{item.status:<4} {item.text}{hint}")
+        else:
+            print(item)
+
+    return run_doctor(args.config, local_only=args.local, emit=emit)
 
 
 def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
@@ -584,6 +596,7 @@ def _parser() -> argparse.ArgumentParser:
         ("check", _check, "validate the config and list the catalog"),
         ("solve", _solve, "find the repeater count for a route"),
         ("calibrate", _calibrate, "measure the pi segments per span for a target accuracy"),
+        ("doctor", _doctor, "diagnose a config: paths, a local sample probe, and the farm"),
         ("sweep", _sweep, "sweep route parameters and plot the results"),
         ("optimize", _optimize, "search route designs by simulation"),
         ("gui", _gui, "open the GUI"),
@@ -613,6 +626,9 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--golden-um", type=float, default=None,
                            help="golden pi segment length in um (default: smallest cell width)")
             p.add_argument("--json", action="store_true", help="print the full result as JSON")
+        if name == "doctor":
+            p.add_argument("--local", action="store_true",
+                           help="skip the farm section (no LSF job)")
         if name == "sweep":
             p.add_argument("--sweep", type=Path, required=True, help="path to the sweep TOML")
             p.add_argument("--max-points", type=int, default=None,

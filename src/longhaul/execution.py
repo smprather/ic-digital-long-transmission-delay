@@ -64,9 +64,11 @@ class FarmStats:
     queue_wait_s: float
     runtime_s: float
     transfer_s: float
+    host: str = ""
 
     def text(self) -> str:
-        return (f"job {self.job_id}: queue {self.queue_wait_s:.3g} s, "
+        where = f" on {self.host}" if self.host else ""
+        return (f"job {self.job_id}{where}: queue {self.queue_wait_s:.3g} s, "
                 f"run {self.runtime_s:.3g} s, transfer {self.transfer_s:.3g} s")
 
 

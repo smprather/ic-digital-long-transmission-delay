@@ -282,7 +282,8 @@ class FakeScheduler:
                      if job_name == name), None)
 
 
-def write_response(job_dir: Path, *, key=None, backend=None, simulator=None) -> None:
+def write_response(job_dir: Path, *, key=None, backend=None, simulator=None,
+                   host=None) -> None:
     """A valid worker response for the request in `job_dir`, plus its artifacts."""
     request = json.loads((job_dir / "request.json").read_text())
     (job_dir / "result").mkdir(exist_ok=True)
@@ -301,6 +302,8 @@ def write_response(job_dir: Path, *, key=None, backend=None, simulator=None) -> 
     response = {"version": 3, "key": key or request["key"],
                 "backend": backend or request["backend"],
                 "simulator": simulator or request["simulator"], "edges": edges}
+    if host is not None:
+        response["host"] = host
     tmp = job_dir / "response.tmp"
     tmp.write_text(json.dumps(response))
     tmp.replace(job_dir / "response.json")
@@ -331,6 +334,20 @@ def test_lsf_executor_publishes_a_completed_job(tmp_path):
     assert out.farm.queue_wait_s >= 0 and out.farm.transfer_s >= 0
     assert (work_dir(tmp_path) / "rise.sp").exists()
     assert (work_dir(tmp_path) / "fall_wave_full.dat").exists()
+
+
+def test_farm_stats_host_from_response(tmp_path):
+    sched = FakeScheduler(["done"])
+    sched.on_submit = lambda spec, job_id: write_response(
+        Path(spec.cwd), host="exec42")
+    out = executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+    assert out.farm.host == "exec42"
+    assert "exec42" in out.farm.text()
+
+    sched = FakeScheduler(["done"])
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    out = executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+    assert out.farm.host == ""
 
 
 def test_max_jobs_caps_concurrent_farm_jobs(tmp_path):

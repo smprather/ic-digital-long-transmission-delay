@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -110,7 +111,7 @@ def run_request(request_path: Path, response_path: Path, *, backends=None) -> in
         return 1
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    response = {"version": RESPONSE_VERSION, "key": request["key"],
+    response = {"version": RESPONSE_VERSION, "key": request["key"], "host": socket.gethostname(),
                 "backend": request["backend"], "simulator": identity, "edges": edges}
     tmp = response_path.with_name(f".{response_path.name}.tmp")
     tmp.write_text(json.dumps(response))

@@ -691,6 +691,7 @@ carries the same excerpt beside its log path.
 |---|---|
 | `longhaul demo` | Solve the packaged demo route; needs no PDK install. |
 | `longhaul check` | Validate the config, tools, PDK and catalog. |
+| `longhaul doctor` | Diagnose a config: every missing path, the full load, a local sample probe, and (when enabled) the same probe on the farm. |
 | `longhaul solve` | Find the repeater count and the delay for one route. |
 | `longhaul sweep` | Solve a grid of routes and plot the outputs. |
 | `longhaul optimize` | Search designs by simulation: layer, width, driver, N. |
@@ -701,6 +702,33 @@ carries the same excerpt beside its log path.
 extracted cell netlists), reduces the netlists to one lump at runtime and
 solves. It needs ngspice and Magic but no PDK checkout; `longhaul demo --gui`
 opens the GUI on the same config.
+
+### Diagnosing a config
+
+```sh
+uv run longhaul doctor --config X [--local]
+```
+
+`longhaul doctor` prints a checklist in three sections. **config** names
+every file the config references that does not exist (in one pass, where
+`check` stops at the first load error), then runs the full load and reports
+the PVT, the catalog, the simulator and Magic identities and a writable
+cache directory. **local simulation** runs one sample probe — the default
+route at 1 mm or less, one stage — and prints its rise and fall delay and
+worst transition; it never reads or writes the probe cache, so a second
+doctor run simulates again. **farm**, when `[execution.lsf]` is enabled,
+checks `bsub`/`bjobs`/`bkill` on the PATH, that `work_dir` is writable (with
+a warning when its filesystem looks local, which execution hosts usually
+cannot see), and that every configured `env` name is set here, then runs
+the same sample probe as a real LSF job and prints its job id, execution
+host, queue wait and run time beside the local values: `match` when every
+value is within 0.1% of local, otherwise a warning with the differences.
+A failed farm job reports the kept job directory and the scheduler log
+tail instead of a traceback. Every line is `ok`, `warn` or `FAIL` (each
+FAIL with a one-line hint); the exit status is 0 with no FAIL, 1 with any
+FAIL and 130 on Ctrl-C. `--local` skips the farm section. Without an
+enabled `[execution.lsf]` the farm section is one "not configured" line and
+the exit status is decided by the other sections.
 
 ### `longhaul solve`
 
@@ -1344,7 +1372,9 @@ by default: without an `[execution.lsf]` table (or with `enabled = false`) every
 operation stays local. Standalone Solve and the GUI's Solve tab always stay
 local, even when they open the same config, because submission and queue
 latency can dominate a short interactive solve; the solves inside a Sweep or
-Optimize inherit that study's executor.
+Optimize inherit that study's executor. Run `longhaul doctor --config X`
+(see [Diagnosing a config](#diagnosing-a-config)) to check this setup end to
+end, including a real sample job, before a study does.
 
 ```toml
 [execution.lsf]

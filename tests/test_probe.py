@@ -970,7 +970,7 @@ def test_farm_provenance_is_recorded_beside_the_probe_not_in_it(pdk, tmp_path, m
                (tech.cache_dir / "probes.jsonl").read_text().splitlines()]
     assert records[-1]["execution"] == {
         "job_id": "42", "submit_name": "longhaul-test-42",
-        "queue_wait_s": 1.5, "runtime_s": 2.5, "transfer_s": 0.25}
+        "queue_wait_s": 1.5, "runtime_s": 2.5, "transfer_s": 0.25, "host": ""}
     # The published numerical record carries none of it.
     published = json.loads((result.run_dir / "result.json").read_text())
     assert "execution" not in published
