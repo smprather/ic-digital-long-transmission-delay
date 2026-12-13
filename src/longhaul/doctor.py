@@ -8,12 +8,15 @@ an executor into a temporary staging directory, so a second doctor run
 simulates again.
 """
 
+import contextlib
 import dataclasses
 import os
+import shlex
 import shutil
 import tempfile
 import time
 import tomllib
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -21,11 +24,16 @@ from pathlib import Path
 from longhaul.config import ConfigError, load_config
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.execution import LocalExecutor, ProbeOutcome, _lsf_executor
+from longhaul.lsf import DONE, FAILED, GONE, LsfScheduler, job_spec, submit_argv
 from longhaul.model import default_route
 from longhaul.ngspice import CancelToken
 from longhaul.outputs import format_si
 from longhaul.probe import probe_job
 from longhaul.tech import load_tech
+
+JOB_NAME_PLACEHOLDER = "<job name>"
+# How a killed job reads in the bkill check: LSF's own words.
+KILLED_STATES = {"failed": "EXIT", "done": "DONE", "gone": "no longer listed"}
 
 # Filesystem types an execution host can usually see. A work_dir on anything
 # else is probably a local disk the farm cannot reach.
@@ -302,6 +310,18 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
     """Run the sample probe on the farm and compare it with the local one."""
     settings = tech.cfg.execution_lsf
     assert settings is not None
+    if settings.stage_inputs:
+        ok("inputs staged into each job")
+    else:
+        ok("inputs read in place (stage_inputs = false): every input must be at the "
+           "same absolute path on the execution hosts")
+    # Shown before the run, so a bsub refusal (queue, project, select) has it
+    # beside the error. The name and directory are generated per job.
+    shown = job_spec(settings, name=JOB_NAME_PLACEHOLDER,
+                     command=("/bin/sh", "<job script>"),
+                     directory=(farm.work_dir or Path(".")) / JOB_NAME_PLACEHOLDER,
+                     timeout_s=settings.timeout_s)
+    emit(f"bsub command: {shlex.join(submit_argv(shown))}")
     executor = _lsf_executor(settings, tech)
     before = set(farm.work_dir.iterdir()) if farm.work_dir is not None \
         and farm.work_dir.is_dir() else set()
@@ -323,10 +343,20 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
         else:
             hint = ("work_dir may not be shared with the execution hosts, "
                     "or this Python may be missing there")
+            if not settings.stage_inputs:
+                hint += (", or an input is not at the same path there "
+                         "(stage_inputs = false)")
         fail(" ".join(named), hint)
+        _bkill_check(settings, ok, fail, cancel)
         return
     stats = outcome.farm
     assert stats is not None
+    if stats.transfer_s > settings.grace_s / 2:
+        warn(f"response visible {stats.transfer_s:.3g} s after DONE",
+             f"raise grace_s (now {settings.grace_s:.3g} s): the shared filesystem "
+             "can lag the scheduler's DONE by more than half the grace period")
+    else:
+        ok(f"response visible {stats.transfer_s:.3g} s after DONE")
     values = _measure(outcome)
     rise, fall, worst = values
     text = (f"job {stats.job_id} on {stats.host}: queue {stats.queue_wait_s:.3g} s, "
@@ -334,13 +364,81 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
             f"fall {fall * 1e9:.4g} ns, worst transition {worst * 1e9:.4g} ns")
     if local_values is None:
         ok(text)
-        return
-    diffs = [(value - local) / local * 100.0
-             for value, local in zip(values, local_values)]
-    if all(abs(d) <= MATCH_TOLERANCE_PCT for d in diffs):
-        ok(f"{text} - match")
     else:
-        names = ("rise", "fall", "worst transition")
-        differs = ", ".join(f"{name} {d:+.3g}%" for name, d in zip(names, diffs))
-        warn(f"{text} - differs from local: {differs}",
-             "a different simulator or models on the execution host")
+        diffs = [(value - local) / local * 100.0
+                 for value, local in zip(values, local_values)]
+        if all(abs(d) <= MATCH_TOLERANCE_PCT for d in diffs):
+            ok(f"{text} - match")
+        else:
+            names = ("rise", "fall", "worst transition")
+            differs = ", ".join(f"{name} {d:+.3g}%" for name, d in zip(names, diffs))
+            warn(f"{text} - differs from local: {differs}",
+                 "a different simulator or models on the execution host")
+    _bkill_check(settings, ok, fail, cancel)
+
+
+def _bkill_check(settings, ok, fail, cancel) -> None:
+    """Submit a sleeping job and prove bkill ends it.
+
+    Runs after the sample job, pass or fail, when all three scheduler
+    commands are on PATH. The job is ours alone: its name is generated here
+    and only its own id is ever killed; on cancellation it is still killed
+    before the Cancelled propagates.
+    """
+    if any(shutil.which(command) is None for command in SCHEDULER_COMMANDS):
+        return
+    try:
+        directory = Path(tempfile.mkdtemp(prefix="longhaul-doctor-kill-",
+                                          dir=settings.work_dir))
+    except OSError as e:
+        fail(f"bkill check: cannot create a job directory under {settings.work_dir} ({e})",
+             "point work_dir at a directory shared with the execution hosts")
+        return
+    scheduler = LsfScheduler()
+    job_id = None
+    killed = ended = False
+    state = "unknown"
+    try:
+        spec = job_spec(settings, name=f"longhaul-doctor-kill-{uuid.uuid4().hex[:8]}",
+                        command=("/bin/sh", "-c", "sleep 600"), directory=directory,
+                        timeout_s=settings.timeout_s)
+        try:
+            job_id = scheduler.submit(spec, cancel)
+        except SimulationFailed as e:
+            fail(f"bkill check: bsub failed: {e}",
+                 "check bsub, the queue and your LSF permissions")
+            return
+        try:
+            scheduler.cancel(job_id)  # bkill right after bsub answers
+            killed = True
+        except SimulationFailed:
+            killed = False  # the poll below reports the surviving job
+        deadline = time.monotonic() + max(30.0, 3 * settings.poll_interval_s)
+        while True:
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+            try:
+                state, _name = scheduler.status(job_id, cancel)
+            except SimulationFailed:
+                state = "unknown"
+            if state in (FAILED, GONE, DONE):
+                ended = True
+                break
+            if time.monotonic() >= deadline:
+                break
+            if cancel is not None:
+                if cancel.wait(settings.poll_interval_s):
+                    raise Cancelled("cancelled")
+            else:
+                time.sleep(settings.poll_interval_s)
+        if ended:
+            ok(f"bkill: job {job_id} ended after kill "
+               f"({KILLED_STATES.get(state, state)})")
+        else:
+            fail(f"bkill: job {job_id} still {state} after kill",
+                 f"bkill {job_id} by hand; check your LSF permissions")
+    finally:
+        if job_id is not None and not ended and not killed:
+            with contextlib.suppress(SimulationFailed):
+                scheduler.cancel(job_id)
+        shutil.rmtree(directory, ignore_errors=True)

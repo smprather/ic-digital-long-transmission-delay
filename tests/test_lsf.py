@@ -56,6 +56,38 @@ def test_submit_omits_unset_project_and_memory_limit():
         "/bin/sh", "/shared/j/job.sh"]
 
 
+def test_select_goes_first_in_the_resource_string():
+    runner = Runner(ToolOutput(0, "Job <7> is submitted.\n", "", 0.1))
+    LsfScheduler(runner).submit(spec(select="type==X86_64"))
+    assert runner.calls[0] == [
+        "bsub", "-q", "batch", "-P", "proj", "-J", "longhaul-abc-1", "-n", "2",
+        "-R", "select[type==X86_64] span[hosts=1] rusage[mem=1024M]", "-M", "2048M",
+        "-W", "15", "-o", "/shared/j/scheduler.log", "-e", "/shared/j/scheduler.log",
+        "/bin/sh", "/shared/j/job.sh"]
+
+
+def test_no_select_keeps_todays_resource_string():
+    from longhaul.lsf import submit_argv
+
+    argv = submit_argv(spec())
+    assert argv[argv.index("-R") + 1] == "span[hosts=1] rusage[mem=1024M]"
+
+
+def test_absolute_inputs_rewrites_without_copying(tmp_path):
+    from longhaul.lsf import absolute_inputs
+
+    base = tmp_path / "base"
+    base.mkdir()
+    text = ('.include sub/rel.lib\n.lib "sub/quoted.lib" TT\n'
+            "pre_osdi /abs/mod.osdi\n.include /abs/already.lib\n")
+    out = absolute_inputs(text, base)
+    assert f".include {base}/sub/rel.lib" in out
+    assert f'.lib "{base}/sub/quoted.lib" TT' in out
+    assert "pre_osdi /abs/mod.osdi" in out
+    assert ".include /abs/already.lib" in out
+    assert [p for p in tmp_path.rglob("*") if p.is_file()] == []
+
+
 def test_a_single_slot_job_asks_for_no_host_span():
     runner = Runner(ToolOutput(0, "Job <7> is submitted.\n", "", 0.1))
     LsfScheduler(runner).submit(spec(slots=1))
@@ -307,6 +339,48 @@ def write_response(job_dir: Path, *, key=None, backend=None, simulator=None,
     tmp = job_dir / "response.tmp"
     tmp.write_text(json.dumps(response))
     tmp.replace(job_dir / "response.json")
+
+
+def test_unstaged_job_has_no_inputs_tree(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sched = FakeScheduler(["done"])
+    seen = {}
+
+    def on_submit(spec, job_id):
+        job_dir = Path(spec.cwd)
+        seen["text"] = json.loads((job_dir / "request.json").read_text())[
+            "edges"][0]["attempts"][0]["text"]
+        seen["has_inputs"] = (job_dir / "inputs").exists()
+        write_response(job_dir)
+
+    sched.on_submit = on_submit
+    ex = executor(tmp_path, sched, stage_inputs=False)
+
+    def make_deck(edge, tstop_s):
+        return Deck(text=f".include rel.lib\n{edge} deck", edge=edge, n_stages=1,
+                    tstop_s=1e-9, names=("delay", "tr_1"), derate=1.0)
+    job = ProbeJob(key="k", make_deck=make_deck, backend_identity="ngspice:test",
+                   simulator_identity="ngspice-test", decks=("rise", "fall"))
+    ex.run_probe(job, work_dir(tmp_path))
+
+    assert f".include {tmp_path}/rel.lib" in seen["text"]
+    assert seen["has_inputs"] is False
+
+
+def test_job_spec_matches_the_executors_submission(tmp_path):
+    from longhaul.lsf import job_spec
+
+    sched = FakeScheduler(["done"])
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    have = executor(tmp_path, sched, select="type==X86_64")
+    have.run_probe(probe_job(), work_dir(tmp_path))
+
+    recorded = sched.submitted[0]
+    expect = job_spec(settings(tmp_path, select="type==X86_64"),
+                      name=recorded.name, command=recorded.command,
+                      directory=recorded.cwd, timeout_s=1.0)
+    assert recorded == expect
+    assert recorded.select == "type==X86_64"
 
 
 def executor(tmp_path, scheduler, **changes) -> LsfExecutor:

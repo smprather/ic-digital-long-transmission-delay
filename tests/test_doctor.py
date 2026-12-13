@@ -110,6 +110,11 @@ def _patch_tech(monkeypatch, pdk, tmp_path, *, lsf=None):
     if lsf is not None:
         tech.cfg = replace(tech.cfg, execution_lsf=lsf)
     monkeypatch.setattr("longhaul.doctor.load_tech", lambda *a, **k: tech)
+    # Hermetic farm commands: the bkill round-trip gets a fake scheduler that
+    # ends its job at once (bkill tests substitute their own scripted one).
+    monkeypatch.setattr("longhaul.doctor.shutil.which", lambda c: f"/fake/{c}")
+    monkeypatch.setattr("longhaul.doctor.LsfScheduler",
+                        lambda *a, **k: FakeKillScheduler(["failed"]))
     return tech
 
 
@@ -128,11 +133,12 @@ def _checks(lines, status):
 class FakeFarm:
     """An LsfExecutor stand-in delegating to the local backend."""
 
-    def __init__(self, backend, *, scale=1.0, error=None, on_run=None):
+    def __init__(self, backend, *, scale=1.0, error=None, on_run=None, transfer_s=0.25):
         self.backend = backend
         self.scale = scale
         self.error = error
         self.on_run = on_run
+        self.transfer_s = transfer_s
         self.seen_cancel = None
 
     def run_probe(self, job, work_dir, *, progress=None, cancel=None):
@@ -153,7 +159,7 @@ class FakeFarm:
             out = ProbeOutcome(scaled)
         return ProbeOutcome(out.edges, farm=FarmStats(
             job_id="77", submit_name="longhaul-doctor-77", queue_wait_s=1.5,
-            runtime_s=2.5, transfer_s=0.25, host="exec9"))
+            runtime_s=2.5, transfer_s=self.transfer_s, host="exec9"))
 
     def close(self):
         pass
@@ -294,6 +300,159 @@ def test_farm_sample_failure_shows_job_dir_and_log_tail(pdk, tmp_path, monkeypat
     assert "log line 1\n" not in failed
 
 
+class FakeKillScheduler:
+    """A scripted LsfScheduler for the bkill round-trip: job 55, canned states."""
+
+    def __init__(self, statuses=(), on_submit=None):
+        self.statuses = list(statuses)
+        self.on_submit = on_submit
+        self.submitted = []
+        self.cancelled = []
+
+    def submit(self, spec, cancel=None):
+        self.submitted.append(spec)
+        if self.on_submit is not None:
+            self.on_submit(spec)
+        return "55"
+
+    def status(self, job_id, cancel=None):
+        state = self.statuses.pop(0) if self.statuses else "running"
+        return state, self.submitted[0].name
+
+    def cancel(self, job_id):
+        self.cancelled.append(job_id)
+
+
+def _patch_kill(monkeypatch, sched, present=("bsub", "bjobs", "bkill")):
+    monkeypatch.setattr("longhaul.doctor.shutil.which",
+                        lambda c: f"/fake/{c}" if c in present else None)
+    monkeypatch.setattr("longhaul.doctor.LsfScheduler", lambda *a, **k: sched)
+
+
+def _patch_farm(monkeypatch, pdk, tmp_path, settings, **farm_kwargs):
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=settings)
+    monkeypatch.setattr(
+        "longhaul.doctor._lsf_executor",
+        lambda s, tech: FakeFarm(tech.transient_backend, **farm_kwargs))
+
+
+def test_doctor_shows_the_bsub_command(pdk, tmp_path, monkeypatch):
+    import shlex
+
+    from longhaul.lsf import job_spec, submit_argv
+
+    work = tmp_path / "work"
+    settings = _lsf_settings(work, select="type==X86_64")
+    _patch_farm(monkeypatch, pdk, tmp_path, settings)
+    code, lines, _rendered = _run(_demo_copy(tmp_path))
+    assert code == 0
+    expected = shlex.join(submit_argv(job_spec(
+        settings, name="<job name>", command=("/bin/sh", "<job script>"),
+        directory=work / "<job name>", timeout_s=600)))
+    assert f"bsub command: {expected}" in lines
+    assert "select[type==X86_64]" in expected
+
+
+def test_doctor_reports_the_staging_mode(pdk, tmp_path, monkeypatch):
+    cfg = _demo_copy(tmp_path)
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(tmp_path / "work"))
+    code, lines, _r = _run(cfg)
+    assert code == 0
+    assert any(c.text == "inputs staged into each job" for c in _checks(lines, "ok"))
+
+    _patch_farm(monkeypatch, pdk, tmp_path,
+                _lsf_settings(tmp_path / "work", stage_inputs=False))
+    code, lines, _r = _run(cfg)
+    assert code == 0
+    shown = next(c for c in _checks(lines, "ok")
+                 if c.text.startswith("inputs read in place (stage_inputs = false)"))
+    assert "same absolute path" in shown.text
+
+
+def test_sample_line_reports_filesystem_lag(pdk, tmp_path, monkeypatch):
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(tmp_path / "work"))
+    code, lines, _r = _run(_demo_copy(tmp_path))
+    assert code == 0
+    assert any(c.text == "response visible 0.25 s after DONE" for c in _checks(lines, "ok"))
+
+
+def test_slow_filesystem_warns(pdk, tmp_path, monkeypatch):
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(tmp_path / "work", grace_s=60.0),
+                transfer_s=40.0)
+    code, lines, _r = _run(_demo_copy(tmp_path))
+    assert code == 0
+    warned = next(c for c in _checks(lines, "warn") if "response visible" in c.text)
+    assert "40 s after DONE" in warned.text and "grace_s" in warned.hint
+
+
+def _kill_settings(tmp_path, **changes):
+    return _lsf_settings(tmp_path / "work", poll_interval_s=0.01, **changes)
+
+
+def test_bkill_check_kills_its_job(pdk, tmp_path, monkeypatch):
+    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings(tmp_path))
+    sched = FakeKillScheduler(["running", "failed"])
+    _patch_kill(monkeypatch, sched)
+    code, lines, _r = _run(_demo_copy(tmp_path))
+    assert code == 0
+    assert any(c.text == "bkill: job 55 ended after kill (EXIT)"
+               for c in _checks(lines, "ok"))
+    assert sched.cancelled == ["55"]
+    submitted = sched.submitted[0]
+    assert submitted.name.startswith("longhaul-doctor-kill-")
+    assert "sleep 600" in " ".join(submitted.command)
+
+
+def test_bkill_check_fails_when_the_job_survives(pdk, tmp_path, monkeypatch):
+    import types
+
+    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings(tmp_path))
+    sched = FakeKillScheduler()  # running forever
+    _patch_kill(monkeypatch, sched)
+    ticks = iter(range(0, 10_000, 10))
+    monkeypatch.setattr("longhaul.doctor.time",
+                        types.SimpleNamespace(monotonic=lambda: next(ticks),
+                                              sleep=lambda s: None))
+    code, lines, _r = _run(_demo_copy(tmp_path))
+    assert code == 1
+    failed = next(c for c in _checks(lines, "FAIL") if c.text.startswith("bkill: job 55"))
+    assert failed.hint == "bkill 55 by hand; check your LSF permissions"
+
+
+def test_bkill_check_cancel_still_kills(pdk, tmp_path, monkeypatch):
+    import threading
+
+    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings(tmp_path))
+    token = CancelToken()
+    sched = FakeKillScheduler(on_submit=lambda spec: threading.Timer(0.05, token.cancel).start())
+    _patch_kill(monkeypatch, sched)
+    code, _lines, _r = _run(_demo_copy(tmp_path), cancel=token)
+    assert code == 130
+    assert sched.cancelled == ["55"]
+
+
+def test_bkill_check_runs_after_a_failed_sample(pdk, tmp_path, monkeypatch):
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_kill_settings(tmp_path))
+    monkeypatch.setattr(
+        "longhaul.doctor._lsf_executor",
+        lambda s, tech: FakeFarm(tech.transient_backend,
+                                 error=SimulationFailed("the farm job produced no response")))
+    sched = FakeKillScheduler(["failed"])
+    _patch_kill(monkeypatch, sched)
+    code, lines, _r = _run(_demo_copy(tmp_path))
+    assert code == 1
+    assert any(c.text.startswith("bkill: job 55") for c in _checks(lines, "ok"))
+
+
+def test_bkill_check_skipped_without_bkill(pdk, tmp_path, monkeypatch):
+    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings(tmp_path))
+    sched = FakeKillScheduler(["failed"])
+    _patch_kill(monkeypatch, sched, present=("bsub", "bjobs"))
+    _code, lines, _r = _run(_demo_copy(tmp_path))
+    assert sched.submitted == []
+    assert not any(c.text.startswith("bkill:") for c in lines if isinstance(c, Check))
+
+
 def test_doctor_cancel_kills_only_its_job(pdk, tmp_path, monkeypatch):
     import threading
 
@@ -381,6 +540,25 @@ def test_doctor_end_to_end_on_the_emulator(tmp_path, monkeypatch):
         farm_line = next(c.text for c in _checks(lines, "ok") if "job " in c.text
                          and "queue" in c.text)
         assert "match" in farm_line
+        assert probe_cache_snapshot() == before
+        assert any(c.text.startswith("bkill: job") and "ended after kill" in c.text
+                   for c in _checks(lines, "ok"))
+
+        # The unstaged variant: jobs read the vendored files in place.
+        demo_dir = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"
+        text = (demo_dir / "lsf.toml").read_text()
+        text = text.replace('work_dir = "/tmp/longhaul-lsf-work"', f'work_dir = "{work}"')
+        text = text.replace("poll_interval_s = 0.5",
+                            "poll_interval_s = 0.5\nstage_inputs = false")
+        unstaged = tmp_path / "doctor-unstaged.toml"
+        unstaged.write_text(text)
+        code, lines, _rendered = _run(unstaged)
+        assert code == 0
+        farm_line = next(c.text for c in _checks(lines, "ok") if "job " in c.text
+                         and "queue" in c.text)
+        assert "match" in farm_line
+        assert any(c.text.startswith("inputs read in place (stage_inputs = false)")
+                   for c in _checks(lines, "ok"))
         assert probe_cache_snapshot() == before
     finally:
         try:

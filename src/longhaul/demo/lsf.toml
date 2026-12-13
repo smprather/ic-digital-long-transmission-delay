@@ -315,3 +315,5 @@ max_jobs = 20
 memory_mb = 1024
 timeout_s = 600
 poll_interval_s = 0.5
+# select = "type==X86_64"  # bare expression; becomes select[type==X86_64], first in -R
+# stage_inputs = false     # jobs read the vendored files in place (same absolute paths)

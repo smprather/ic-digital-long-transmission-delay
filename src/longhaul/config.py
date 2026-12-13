@@ -93,6 +93,8 @@ class LsfSettings:
     poll_interval_s: float = 5.0
     grace_s: float = 60.0  # shared-filesystem visibility after a job reports DONE
     env: tuple[str, ...] = ()  # names forwarded to the job; never their values
+    select: str | None = None  # bare LSF resource expression, e.g. type==X86_64
+    stage_inputs: bool = True  # false: jobs read the original files in place
 
 
 @dataclass(frozen=True)
@@ -536,6 +538,14 @@ def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
             raise ConfigError(
                 f"config key {prefix}.env must hold environment variable names, got {item!r}")
         env.append(item)
+    select = table.get("select")
+    if select is not None:
+        select = _typed(select, "str", f"{prefix}.select").strip() or None
+        if select is not None and (select.startswith("select[") or "]" in select):
+            raise ConfigError(
+                f"config key {prefix}.select takes the bare expression "
+                f"(no select[...] wrapper), e.g. 'type==X86_64', got {select!r}")
+    stage_inputs = _typed(table.get("stage_inputs", True), "bool", f"{prefix}.stage_inputs")
     return LsfSettings(
         enabled=enabled, queue=queue, project=project, work_dir=work_dir,
         max_jobs=_count(table, "max_jobs", prefix, 1),
@@ -546,7 +556,7 @@ def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
                          if "memory_limit_mb" in table else None),
         poll_interval_s=_positive_float(table, "poll_interval_s", prefix, 5.0),
         grace_s=_positive_float(table, "grace_s", prefix, 60.0, allow_zero=True),
-        env=tuple(env))
+        env=tuple(env), select=select, stage_inputs=stage_inputs)
 
 
 def _rail_pins(root: dict) -> dict[str, str]:

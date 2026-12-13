@@ -723,8 +723,14 @@ cannot see), and that every configured `env` name is set here, then runs
 the same sample probe as a real LSF job and prints its job id, execution
 host, queue wait and run time beside the local values: `match` when every
 value is within 0.1% of local, otherwise a warning with the differences.
-A failed farm job reports the kept job directory and the scheduler log
-tail instead of a traceback. Every line is `ok`, `warn` or `FAIL` (each
+It also prints the exact `bsub` line a probe job would use, says whether
+inputs are staged into each job or read in place (`stage_inputs = false`,
+which needs the same absolute paths on the execution hosts), reports how
+long the response took to become visible after the scheduler said DONE
+(a warning, with a hint to raise `grace_s`, when that lag passes half the
+grace period), and finally proves `bkill` works by submitting a sleeping
+job of its own and killing it. A failed farm job reports the kept job
+directory and the scheduler log tail instead of a traceback. Every line is `ok`, `warn` or `FAIL` (each
 FAIL with a one-line hint); the exit status is 0 with no FAIL, 1 with any
 FAIL and 130 on Ctrl-C. `--local` skips the farm section. Without an
 enabled `[execution.lsf]` the farm section is one "not configured" line and
@@ -1390,6 +1396,8 @@ timeout_s = 900                  # per job, queue wait included
 # poll_interval_s = 5.0
 # grace_s = 60.0                 # shared-filesystem visibility after DONE
 # env = ["SPICE_LIB_DIR"]        # names forwarded to the job, never their values
+# select = "type==X86_64"        # bare expression; select[...] comes first in -R
+# stage_inputs = false           # false: jobs read the original files in place
 ```
 
 Memory values are sent with an explicit `M` suffix, so the cluster's
@@ -1422,7 +1430,14 @@ workers however large `max_jobs` is, and only the probes scale with the farm.
 The farm needs `bsub`, `bjobs` and `bkill` on the submit host and the same
 Python environment, simulator and shared `work_dir` on the execution hosts.
 `work_dir` must be mounted at the same absolute path on both: the request
-points the worker at staged input files by their absolute paths. Each job lives
+points the worker at staged input files by their absolute paths. Staging
+copies every file a deck references into the job directory; with
+`stage_inputs = false` nothing is copied and decks point at the originals by
+absolute path instead, so every model file (and anything it includes) must be
+visible at the same absolute path on the execution hosts — `longhaul doctor`
+checks exactly that with its sample job. `select` adds a host requirement as
+the first term of the `-R` resource string, e.g. `type==X86_64` for hosts of
+one architecture. Each job lives
 in a private (`0700`) directory there; failed directories are kept for their
 scheduler logs and pruned after seven days, and successful ones are removed as
 soon as the result is back.

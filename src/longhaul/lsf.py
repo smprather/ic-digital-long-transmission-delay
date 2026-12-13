@@ -80,6 +80,7 @@ class JobSpec:
     log_path: Path
     cwd: Path
     env_names: tuple[str, ...] = ()  # forwarded names; never their values
+    select: str | None = None  # bare resource expression: the -R select[...] term
 
 
 def _accepts_keyword(fn, keyword: str) -> bool:
@@ -230,6 +231,8 @@ def submit_argv(spec: JobSpec) -> list[str]:
     reservation into a fraction of a megabyte.
     """
     resource = []
+    if spec.select:
+        resource.append(f"select[{spec.select}]")
     if spec.slots > 1:
         resource.append("span[hosts=1]")
     resource.append(f"rusage[mem={spec.memory_mb}M]")
@@ -248,6 +251,22 @@ def submit_argv(spec: JobSpec) -> list[str]:
 def wall_minutes(timeout_s: float) -> int:
     """LSF's wall-time limit in whole minutes, rounded up and never zero."""
     return max(1, math.ceil(timeout_s / 60.0))
+
+
+def job_spec(settings: LsfSettings, *, name: str, command: tuple[str, ...],
+             directory: Path, timeout_s: float) -> JobSpec:
+    """The one JobSpec construction, shared by the executor and the doctor.
+
+    The doctor prints `submit_argv` of this spec for a sample job, so the
+    bsub line it shows is the line a real submission would use.
+    """
+    return JobSpec(
+        name=name, command=command, queue=settings.queue, project=settings.project,
+        slots=settings.slots, memory_mb=settings.memory_mb,
+        memory_limit_mb=settings.memory_limit_mb,
+        wall_minutes=wall_minutes(timeout_s),
+        log_path=directory / "scheduler.log", cwd=directory,
+        env_names=settings.env, select=settings.select)
 
 
 def _remove_stale_jobs(work_dir: Path, max_age_s: float = STALE_JOB_S) -> None:
@@ -315,6 +334,13 @@ def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool,
     return target
 
 
+def _replacement(token: str, target: Path) -> str:
+    """`target` spelled with the original token's quotes, if it had any."""
+    if len(token) >= 2 and token[0] in "\"'" and token[-1] == token[0]:
+        return f"{token[0]}{target}{token[-1]}"
+    return str(target)
+
+
 def _rewrite_text(text: str, staging: Path, staged: dict[Path, Path],
                   base: Path) -> str:
     lines = []
@@ -322,11 +348,8 @@ def _rewrite_text(text: str, staging: Path, staged: dict[Path, Path],
         pieces, cursor = [], 0
         for start, end, path, follow in _references(line):
             target = _stage(path, staging, staged, follow, base)
-            token = line[start:end]
-            quoted = len(token) >= 2 and token[0] in "\"'" and token[-1] == token[0]
-            replacement = f"{token[0]}{target}{token[-1]}" if quoted else str(target)
             pieces.append(line[cursor:start])
-            pieces.append(replacement)
+            pieces.append(_replacement(line[start:end], target))
             cursor = end
         pieces.append(line[cursor:])
         lines.append("".join(pieces))
@@ -344,6 +367,28 @@ def stage_inputs(text: str, staging: Path,
     """
     return _rewrite_text(text, staging, {} if staged is None else staged,
                          Path.cwd() if base is None else base)
+
+
+def absolute_inputs(text: str, base: Path | None = None) -> str:
+    """Point every referenced file at its absolute path, copying nothing.
+
+    The unstaged alternative to `stage_inputs`: a relative reference resolves
+    against `base` (the submit host's working directory by default, exactly
+    as staging resolves it), quotes are kept, and the files stay where they
+    are. The worker must see the same absolute paths, and a model file's own
+    includes resolve beside the original.
+    """
+    base = Path.cwd() if base is None else base
+    lines = []
+    for line in text.splitlines(keepends=True):
+        pieces, cursor = [], 0
+        for start, end, path, _follow in _references(line):
+            pieces.append(line[cursor:start])
+            pieces.append(_replacement(line[start:end], _resolve(path, base)))
+            cursor = end
+        pieces.append(line[cursor:])
+        lines.append("".join(pieces))
+    return "".join(lines)
 
 
 class LsfExecutor(ProbeExecutor):
@@ -425,15 +470,10 @@ class LsfExecutor(ProbeExecutor):
     def _run_job(self, job: ProbeJob, work_dir: Path,
                  progress: Callable[[str], None] | None, cancel: CancelToken | None,
                  directory: Path, name: str, request: dict) -> ProbeOutcome:
-        spec = JobSpec(
-            name=name, command=("/bin/sh", str(directory / "job.sh")),
-            queue=self.settings.queue, project=self.settings.project,
-            slots=self.settings.slots, memory_mb=self.settings.memory_mb,
-            memory_limit_mb=self.settings.memory_limit_mb,
-            wall_minutes=wall_minutes(job.timeout_s or self.settings.timeout_s),
-            log_path=directory / "scheduler.log", cwd=directory,
-            env_names=self.settings.env)
         timeout_s = job.timeout_s or self.settings.timeout_s
+        spec = job_spec(self.settings, name=name,
+                        command=("/bin/sh", str(directory / "job.sh")),
+                        directory=directory, timeout_s=timeout_s)
         submitted = self.clock()
         raise_if_cancelled(cancel)
         job_id = self._submit(spec, name, cancel)
@@ -604,6 +644,9 @@ class LsfExecutor(ProbeExecutor):
         directory = self.settings.work_dir / name
         directory.mkdir(parents=True, exist_ok=True)
         # A private job directory: request, inputs and response are the study's.
+        # Unstaged jobs reference the original files by absolute path instead
+        # and need no inputs tree; the originals' own includes resolve beside
+        # them on the worker.
         directory.chmod(0o700)
         staging = directory / "inputs" / "root"
         staged: dict[Path, Path] = {}
@@ -614,7 +657,8 @@ class LsfExecutor(ProbeExecutor):
             for _ in range(job.retry_count() + 1):
                 raise_if_cancelled(cancel)
                 deck = job.make_deck(edge, tstop)
-                text = stage_inputs(deck.text, staging, staged)
+                text = (stage_inputs(deck.text, staging, staged)
+                        if self.settings.stage_inputs else absolute_inputs(deck.text))
                 attempts.append({
                     "text": text, "n_stages": deck.n_stages, "tstop_s": deck.tstop_s,
                     "names": list(deck.names), "optional": list(deck.optional),

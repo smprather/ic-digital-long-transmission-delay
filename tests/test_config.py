@@ -420,6 +420,30 @@ def test_lsf_optional_settings_parse(tmp_path):
     assert lsf.env == ("SPICE_LIB_DIR", "LD_LIBRARY_PATH")
 
 
+def test_lsf_select_and_staging_defaults(tmp_path):
+    lsf = load_config(_config_with_lsf(tmp_path, _lsf_body())).execution_lsf
+    assert lsf is not None
+    assert lsf.select is None and lsf.stage_inputs is True
+
+
+def test_lsf_select_parses(tmp_path):
+    body = _lsf_body(select='"type==X86_64"')
+    lsf = load_config(_config_with_lsf(tmp_path, body)).execution_lsf
+    assert lsf is not None and lsf.select == "type==X86_64"
+
+
+def test_select_refuses_a_wrapped_value(tmp_path):
+    body = _lsf_body(select=chr(39) + "select[type==X86_64]" + chr(39))
+    with pytest.raises(ConfigError, match=r"execution\.lsf\.select"):
+        load_config(_config_with_lsf(tmp_path, body))
+
+
+def test_stage_inputs_must_be_a_bool(tmp_path):
+    body = _lsf_body(stage_inputs='"yes"')
+    with pytest.raises(ConfigError, match=r"execution\.lsf\.stage_inputs"):
+        load_config(_config_with_lsf(tmp_path, body))
+
+
 def test_a_disabled_lsf_table_still_parses(tmp_path):
     lsf = load_config(_config_with_lsf(tmp_path, _lsf_body(enabled="false"))).execution_lsf
     assert lsf is not None and lsf.enabled is False
