@@ -1505,6 +1505,7 @@ class MainWindow(QMainWindow):
                 color=style.muted)
         apply_style(self.wave_figure, ax, style)
         self.wave_axes = ax
+        self.side_axes = None
         self.wave_figure.set_layout_engine("constrained")
         self.wave_canvas.draw_idle()
 
@@ -1668,14 +1669,19 @@ class MainWindow(QMainWindow):
         probe = result.probe
         style = PLOT_STYLE
         self.wave_figure.clear()
-        ax = self.wave_figure.add_subplot()
-        self.wave_axes = ax
+        self.side_axes = None
         vdd = result.facts.vdd if result.facts is not None else tech.pvt.voltage
         if probe is not None and probe.mode == "active":
-            self._draw_active_waveform(result, tech, probe, ax, style, vdd)
+            # The victim above, its side routes below, on one time axis.
+            ax, side_ax = self.wave_figure.subplots(2, 1, sharex=True,
+                                                    height_ratios=(3, 2))
+            self.wave_axes, self.side_axes = ax, side_ax
+            self._draw_active_waveform(result, tech, probe, ax, side_ax, style, vdd)
             self.wave_figure.set_layout_engine("constrained")
             self.wave_canvas.draw_idle()
             return
+        ax = self.wave_figure.add_subplot()
+        self.wave_axes = ax
         if probe is None:
             apply_style(self.wave_figure, ax, style)
             _blank_wave(ax, style)
@@ -1737,10 +1743,11 @@ class MainWindow(QMainWindow):
         self.wave_figure.set_layout_engine("constrained")
         self.wave_canvas.draw_idle()
 
-    def _draw_active_waveform(self, result: SolveResult, tech, probe, ax, style,
-                              vdd: float) -> None:
-        """The measured cycle: the victim and its driven neighbors over both
-        windows, each window's delay bracket read from the probe's own delays.
+    def _draw_active_waveform(self, result: SolveResult, tech, probe, ax, side_ax,
+                              style, vdd: float) -> None:
+        """The measured cycle over both windows: the victim on `ax`, with each
+        window's delay bracket read from the probe's own delays, and its driven
+        neighbors on `side_ax`, with the victim's end of line for reference.
 
         Columns of `cycle_wave.dat`: time, victim at A, victim end of line,
         then each neighbor's source and far end. A shield side is not drawn:
@@ -1750,8 +1757,11 @@ class MainWindow(QMainWindow):
         rows = _read_cycle_wave(probe.run_dir / "cycle_wave.dat")
         apply_style(self.wave_figure, ax, style)
         if not rows:
+            side_ax.remove()
+            self.side_axes = None
             _blank_wave(ax, style)
             return
+        apply_style(self.wave_figure, side_ax, style)
         times = [row[0] * 1e9 for row in rows]
         columns = [[row[i] for row in rows] for i in range(7)]
         traces: list[_EdgeTrace] = []
@@ -1778,36 +1788,90 @@ class MainWindow(QMainWindow):
                 label="victim at A", gid="trace:victim:A", zorder=2)
         ax.plot(times, columns[2], color=victim_colour, linestyle="-", linewidth=1.6,
                 label="victim end of line", gid="trace:victim:B", zorder=3)
+        side_ax.plot(times, columns[2], color=style.muted, linewidth=1.0,
+                     label="victim end of line, for reference", gid="trace:victim:ref",
+                     zorder=2)
         for side, source, far, colour in (
                 ("left", columns[3], columns[4], style.series[1]),
                 ("right", columns[5], columns[6], style.series[2])):
             if getattr(result.route.sides, side).mode == "shield":
                 continue
-            ax.plot(times, source, color=colour, linewidth=0.9,
-                    label=f"{side} neighbor at A", gid=f"trace:{side}:A", zorder=2)
-            ax.plot(times, far, color=colour, linewidth=0.9,
-                    label=f"{side} neighbor at B", gid=f"trace:{side}:B", zorder=2)
+            side_ax.plot(times, source, color=colour, linestyle="--", linewidth=1.0,
+                         label=f"{side} neighbor at A", gid=f"trace:{side}:A", zorder=2)
+            side_ax.plot(times, far, color=colour, linewidth=1.6,
+                         label=f"{side} neighbor at B", gid=f"trace:{side}:B", zorder=3)
         top = blended_transform_factory(ax.transData, ax.transAxes)
         for edge, colour in (("rise", style.series[0]), ("fall", style.series[1])):
             start_s, end_s = timing.window(edge)
-            ax.axvspan(start_s * 1e9, end_s * 1e9, color=colour, alpha=0.08, zorder=0)
-            ax.text((start_s + end_s) / 2 * 1e9, 0.97, f"{edge} window",
-                    ha="center", va="top", transform=top, color=style.muted,
-                    fontsize="small")
+            for panel in (ax, side_ax):
+                panel.axvspan(start_s * 1e9, end_s * 1e9, color=colour, alpha=0.08,
+                              zorder=0)
+            # Above the frame, so the delay brackets inside never meet it.
+            ax.text((start_s + end_s) / 2 * 1e9, 1.01, f"{edge} window",
+                    ha="center", va="bottom", transform=top, color=style.muted,
+                    fontsize="small", clip_on=False)
+        side_ax.axhline(vdd / 2, color=style.muted, linestyle=":", linewidth=0.8,
+                        gid="threshold", zorder=1)
+        self._mark_leads(side_ax, times, columns, result, probe, timing, style, vdd)
         for level, roles in self._thresholds(tech, result, vdd):
             ax.axhline(level, color=style.muted, linestyle=":", linewidth=0.8,
                        gid="threshold", zorder=1,
                        label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
         self._mark_crossings(ax, traces, style, bool(notes))
         ax.set_xlim(timing.window("rise")[0] * 1e9, timing.window("fall")[1] * 1e9)
-        ax.set_xlabel("time (ns)")
-        ax.set_ylabel("voltage (V)")
+        ax.set_ylabel("victim (V)")
+        side_ax.set_xlabel("time (ns)")
+        side_ax.set_ylabel("side routes (V)")
         handles, labels = ax.get_legend_handles_labels()
+        side_handles, side_labels = side_ax.get_legend_handles_labels()
+        handles, labels = handles + side_handles, labels + side_labels
         self.wave_figure.legend(handles, labels, loc="outside lower center", ncols=2,
                                 frameon=False, fontsize="small", labelcolor=style.ink)
         if notes:
             ax.text(0.01, 0.01, "\n".join(notes), transform=ax.transAxes, ha="left",
                     va="bottom", color=style.muted, fontsize="small")
+
+    def _mark_leads(self, ax, times: list[float], columns: list[list[float]],
+                    result: SolveResult, probe, timing: CycleTiming, style,
+                    vdd: float) -> None:
+        """How far each switching neighbor's far end runs ahead of the victim's,
+        both read at VDD/2 inside each window, named in the panel title beside the
+        victim's own end-of-line transition. A neighbor that leads by about that
+        transition has finished switching before the victim does, so it no longer
+        couples into the victim's edge."""
+        half = vdd / 2
+        rows: list[str] = []
+        for edge in ("rise", "fall"):
+            start_s, end_s = timing.window(edge)
+            inside = [i for i, t in enumerate(times) if start_s * 1e9 <= t <= end_s * 1e9]
+            window_times = [times[i] for i in inside]
+            crossing = {column: _first_crossing(window_times,
+                                                [columns[column][i] for i in inside], half)
+                        for column in (2, 4, 6)}
+            t_victim = crossing[2]
+            parts: list[str] = []
+            for side, column, colour in (("left", 4, style.series[1]),
+                                         ("right", 6, style.series[2])):
+                if getattr(result.route.sides, side).mode == "shield":
+                    continue
+                t_far = crossing[column]
+                if t_victim is None or t_far is None:
+                    continue
+                ax.plot([t_far], [half], marker="o", linestyle="none", color=colour,
+                        gid=f"lead:{side}:{edge}", zorder=4)
+                lead_ps = (t_victim - t_far) * 1e3
+                word = "leads" if lead_ps >= 0 else "trails"
+                parts.append(f"{side} {word} by {abs(lead_ps):.0f} ps")
+            if not parts:
+                continue
+            ax.plot([t_victim], [half], marker="o", linestyle="none", color=style.muted,
+                    gid=f"lead:victim:{edge}", zorder=4)
+            trans = probe.tran_rise_s if edge == "rise" else probe.tran_fall_s
+            if trans:
+                parts.append(f"victim tran {trans[-1] * 1e12:.0f} ps")
+            rows.append(f"{edge} window: " + ", ".join(parts))
+        if rows:
+            ax.set_title("\n".join(rows), loc="left", color=style.ink, fontsize="small")
 
     def _mark_crossings(self, ax, traces: list[_EdgeTrace], style, noted: bool) -> None:
         """The input and arrival crossings, the tags naming the node and the edge that

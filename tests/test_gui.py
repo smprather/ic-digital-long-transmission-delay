@@ -2158,15 +2158,47 @@ def test_active_waveform_plots_victim_and_driven_neighbors(qtbot, gui_tech, tmp_
 
     w._draw_waveform(active, gui_tech)
 
-    ax = w.wave_axes
-    labels = [line.get_label() for line in ax.get_lines()]
-    for expected in ("victim at A", "victim end of line",
-                     "left neighbor at A", "left neighbor at B"):
-        assert expected in labels
-    assert not any("right neighbor" in label for label in labels)
+    ax, side_ax = w.wave_axes, w.side_axes
+    victim = [line.get_label() for line in ax.get_lines()]
+    assert "victim at A" in victim and "victim end of line" in victim
+    assert not any("neighbor" in label for label in victim)
+    sides = [line.get_label() for line in side_ax.get_lines()]
+    for expected in ("left neighbor at A", "left neighbor at B",
+                     "victim end of line, for reference"):
+        assert expected in sides
+    assert not any("right neighbor" in label for label in sides)
     texts = [text.get_text() for text in ax.texts]
     assert "rise window" in texts and "fall window" in texts
     assert ax.get_xlim() == pytest.approx((20.1, 40.1))
+    assert side_ax.get_xlim() == pytest.approx((20.1, 40.1))
+
+
+def test_the_side_panel_names_how_far_each_neighbor_runs_ahead(qtbot, gui_tech,
+                                                              tmp_path, result):
+    """The canned victim reaches B 0.3 ns after A and the left neighbor 0.4 ns
+    after it, so the neighbor trails the victim by 100 ps in both windows."""
+    active = _active_result(result, tmp_path)
+    w = window(qtbot, gui_tech)
+
+    w._draw_waveform(active, gui_tech)
+
+    title = w.side_axes.get_title(loc="left")
+    tran_ps = {"rise": active.probe.tran_rise_s[-1] * 1e12,
+               "fall": active.probe.tran_fall_s[-1] * 1e12}
+    for edge in ("rise", "fall"):
+        assert (f"{edge} window: left trails by 100 ps, "
+                f"victim tran {tran_ps[edge]:.0f} ps") in title
+    marks = {line.get_gid(): line.get_xdata()[0] for line in w.side_axes.get_lines()
+             if str(line.get_gid()).startswith("lead:")}
+    assert marks["lead:left:rise"] - marks["lead:victim:rise"] == pytest.approx(0.1)
+    assert marks["lead:left:fall"] == pytest.approx(36.0)
+
+
+def test_a_lumped_waveform_has_no_side_panel(qtbot, gui_tech, tmp_path):
+    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    assert w.side_axes is None
+    assert len(w.wave_figure.axes) == 1
 
 
 def test_active_delay_brackets_start_in_their_windows(qtbot, gui_tech, tmp_path, result):
@@ -2208,6 +2240,7 @@ def test_no_probe_leaves_the_waveform_blank(qtbot, gui_tech, tmp_path, result):
     (tmp_path / "empty" / "cycle_wave.dat").unlink()
     w._draw_waveform(active, gui_tech)
     assert "no waveform recorded" in w.wave_axes.texts[0].get_text()
+    assert w.side_axes is None and len(w.wave_figure.axes) == 1
 
 
 def test_side_dialog_is_modeless_and_reused(qtbot, gui_tech):

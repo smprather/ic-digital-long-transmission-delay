@@ -837,9 +837,16 @@ The results area has two tabs:
   `[measure] delay_target_swing_pct` levels marked and each delay annotated at
   the input's threshold crossing plus the delay, where its trace crosses the
   swing level. For an active side-routes result the plot instead shows the
-  measured switching cycle over both windows, shaded and labelled: the victim
-  and each driven neighbor at both ends (a shield neighbor is not drawn),
-  with each window's delay bracket read from the probe's own delays.
+  measured switching cycle over both windows, shaded and labelled, in two
+  panels on one time axis. The upper panel is the victim at both ends, with
+  each window's delay bracket read from the probe's own delays. The lower
+  panel is each driven neighbor at both ends (a shield neighbor is not
+  drawn) beside the victim's end of line. Its title gives, for each window,
+  how far each neighbor's far end leads or trails the victim's at VDD/2,
+  next to the victim's end-of-line transition: a neighbor that leads by
+  about a transition has finished switching before the victim does, so it
+  no longer couples into the victim's edge. The leads are read from the
+  stored waveform, which keeps at most 2000 samples per cycle file.
 
   ![Both edges against time, with the delay markers](docs/images/waveform.png)
 
