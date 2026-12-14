@@ -46,6 +46,9 @@ class FakeMagicBackend(MagicWireRCBackend):
         sample = self._fake_cap_fn(CapGeometry("sample", 0.2, 0.2, None, None, "slow"))
         return f"fake-magic:{sample}"
 
+    def input_files(self):
+        return ()  # the fake magicrc path does not exist and is never read
+
     def _cap_per_um(self, cfg, layer, width_um, spacing_um, below_layer, above_layer,
                     below_density=1.0, above_density=1.0, stack=None, cancel=None):
         return self._fake_cap_fn(CapGeometry(
@@ -397,8 +400,10 @@ def test_begin_run_refreshes_tool_backend_identities(pdk, tmp_path, monkeypatch)
         calls["magic"] += 1
         return f"magic-{calls['magic']}"
 
+    from longhaul import magic_cap as magic_cap_module
+
     monkeypatch.setattr(tech_module, "ngspice_identity", fake_ngspice)
-    monkeypatch.setattr(tech_module, "magic_identity", fake_magic)
+    monkeypatch.setattr(magic_cap_module, "magic_identity", fake_magic)
 
     class ToolWireBackend(FakeMagicBackend):
         requires_tools = True
@@ -415,6 +420,46 @@ def test_begin_run_refreshes_tool_backend_identities(pdk, tmp_path, monkeypatch)
     assert tech.wire_rc_backend.magic_id == "magic-1"
     assert tech.transient_backend.ngspice_id == "ng-1"
     assert tech.revision != before
+
+
+def test_wire_rc_backend_summary_defaults_to_none(pdk):
+    assert SiteWireRCBackend().summary(pdk.cfg) is None
+    magic = MagicWireRCBackend(Path("/x/y.magicrc"), "ngspice", "id", Path("/cache"))
+    summary = magic.summary(pdk.cfg)
+    assert summary is not None and "ngspice" in summary and "/x/y.magicrc" in summary
+
+
+def test_wire_rc_backend_defaults_have_no_files_and_no_refresh():
+    backend = SiteWireRCBackend()
+    assert backend.input_files() == ()
+    assert backend.refresh() is None
+    assert backend.refresh(CancelToken()) is None
+
+
+def test_magic_backend_declares_its_input_files_and_refreshes_its_identity(
+        tmp_path, monkeypatch):
+    from longhaul import magic_cap
+
+    tech_file = tmp_path / "x.tech"
+    magicrc = tmp_path / "x.magicrc"
+    tech_file.write_text("* tech\n")
+    magicrc.write_text("# rc\n")
+    backend = MagicWireRCBackend(magicrc, "ngspice", "old-id", tmp_path / "cache",
+                                 magic_tech=tech_file)
+    assert backend.input_files() == [(tech_file, "rc.magic_tech"),
+                                     (magicrc, "rc.magicrc")]
+    unstored = MagicWireRCBackend(magicrc, "ngspice", "old-id", tmp_path / "cache")
+    assert unstored.input_files() == [(magicrc, "rc.magicrc")]
+
+    calls = []
+    monkeypatch.setattr(magic_cap, "reset_magic_identity",
+                        lambda: calls.append("reset"))
+    monkeypatch.setattr(magic_cap, "magic_identity",
+                        lambda cancel=None: calls.append(("identity", cancel)) or "new-id")
+    token = CancelToken()
+    backend.refresh(token)
+    assert backend.magic_id == "new-id"
+    assert calls == ["reset", ("identity", token)]
 
 
 def test_the_magic_backend_receives_the_cancel_token(pdk):

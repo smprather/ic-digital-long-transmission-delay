@@ -89,6 +89,8 @@ COVERAGE: dict[str, str] = {
     "shield_tap_um": "deck",
     "scan_start": "run",
     "probe_window": "run",
+    "lef_ignore_layers": "post",
+    "rc_options": "post",
 }
 
 _RESTORER_FIELDS = {"restore_family", "restore_drive", "restore_fanout"}
@@ -130,7 +132,9 @@ EXCUSED: dict[str, str] = {
     "magicrc": "read by Magic extraction at load; its effect on wire RC is keyed in post.wire",
     "magic_style": "only the Magic capacitance extraction reads it; the test backend supplies fixed C",
     "lef_files": "read into the layer/cell stack at load; its effect on pins and wire is keyed in post/deck",
+    "lef_ignore_layers": "drops layers from the tech-LEF stack at load; the loaded stack's effect on pins and wire is keyed in post/deck",
     "rc_backend": "selects the wire-RC backend at load; the demo uses Magic, not a site factory",
+    "rc_options": "backend-owned options; the demo uses Magic, which reads none of them; a site backend's options reach wire values keyed in post.wire",
     "simulator": "selects the transient backend at load; the demo uses ngspice (Spectre needs an install); its backend identity is the simulator part",
     "rail_pins": "only changes catalog cells' auxiliary rail pins at load; the demo cells have none",
     "netlists": "read at load for cell port order; the loaded catalog reaches the deck text",

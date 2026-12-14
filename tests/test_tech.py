@@ -101,6 +101,57 @@ def test_load_tech_refuses_an_above_choice_that_pairs_with_nothing(tmp_path):
     assert "no below plane pairs" in message
 
 
+def test_a_default_route_with_backend_only_planes_now_loads(tmp_path):
+    from helpers import config_with_key
+
+    backend = PlaneChoiceBackend(
+        below={"Metal4": ("Metal1", "Metal3", "FOX")},
+        above={"Metal4": ("TopMetal1", "none")})
+    path = config_with_key(tmp_path, "wire.below_layer", "Metal1")
+    tech = load_tech(path, cache_dir=tmp_path / "c", wire_rc_backend=backend,
+                     transient_backend=FixedTransientBackend())
+    assert default_route(tech.cfg, tech.catalog, tech.stack).below_layer == "Metal1"
+
+
+def test_a_default_fox_the_backend_does_not_offer_is_refused_at_load(tmp_path):
+    from helpers import config_with_key
+
+    backend = PlaneChoiceBackend(below={"Metal4": ("Metal3", "Metal1")})
+    path = config_with_key(tmp_path, "wire.below_layer", "FOX")
+    with pytest.raises(ConfigError, match=r"below_layer.*FOX.*not offered"):
+        load_tech(path, cache_dir=tmp_path / "c", wire_rc_backend=backend,
+                  transient_backend=FixedTransientBackend())
+
+
+def test_begin_run_refreshes_any_wire_rc_backend(tmp_path):
+    class RecordingBackend(SiteWireRCBackend):
+        def __init__(self):
+            self.refreshed = []
+
+        def refresh(self, cancel=None):
+            self.refreshed.append(cancel)
+
+    backend = RecordingBackend()
+    tech = load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=backend,
+                     transient_backend=FixedTransientBackend())
+    tech.begin_run()
+    assert backend.refreshed == [None]
+
+
+@pytest.mark.parametrize("ignored", ["Metal4", "Metal3", "TopMetal1"])
+def test_ignoring_a_layer_the_default_route_uses_is_refused_at_load(tmp_path, ignored):
+    from helpers import _config_copy
+
+    path = _config_copy(
+        tmp_path, r"^(\[lef\].*?^files = \[.*?\]\n)",
+        f'ignore_layers = ["{ignored}"]\n', re.MULTILINE | re.DOTALL)
+    with pytest.raises(ConfigError) as caught:
+        load_tech(path, cache_dir=tmp_path / "c",
+                  wire_rc_backend=FakeWireRCBackend())
+    message = str(caught.value)
+    assert ignored in message and "ignore_layers" in message
+
+
 @pytest.mark.slow
 def test_tech_loads_with_identities(tech):
     assert "ngspice-" in tech.ngspice_id and tech.magic_id
@@ -1027,6 +1078,43 @@ def test_a_site_backend_needs_no_magic_and_no_magic_keys(tmp_path, monkeypatch):
     tech = load_tech(_site_config(tmp_path), cache_dir=tmp_path / "c")
     assert tech.magic_id == "" and tech.rules is None
     assert tech.wire_rc_backend.name == "site"
+
+
+def test_a_site_backend_needs_no_core_patch(tmp_path, monkeypatch, capsys):
+    from longhaul.cache import check_configured_files
+    from longhaul.cli import main
+
+    _tools(monkeypatch, "ngspice")
+    data = tmp_path / "site.csv"
+    data.write_text("0.05\n")
+    path = _site_config(tmp_path, backend="rc_seams_site_backend:make_backend")
+    path.write_text(path.read_text() + '\n[rc.options]\ndata = "site.csv"\n')
+
+    tech = load_tech(path, cache_dir=tmp_path / "c")
+    assert tech.wire_rc_backend.name == "seams-site"
+    assert tech.file_hashes[str(data.resolve())].startswith("sha256:")
+    route = default_route(tech.cfg, tech.catalog, tech.stack)
+    wire = tech.wire(route)
+    assert wire.r_ohm_per_um == pytest.approx(0.05 / wire.width_um)
+
+    away = tmp_path / "away.csv"
+    data.rename(away)
+    try:
+        with pytest.raises(ConfigError, match=r"rc\.options\.data"):
+            check_configured_files(tech.cfg, tech.wire_rc_backend)
+    finally:
+        away.rename(data)
+
+    before = tech.revision
+    data.write_text("0.06\n")
+    touched = load_tech(path, cache_dir=tmp_path / "c2")
+    assert touched.revision != before
+    assert touched.file_hashes[str(data.resolve())] != tech.file_hashes[
+        str(data.resolve())]
+
+    assert main(["check", "--config", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "Wire RC: seams-site" in out and f"data={data}" in out
 
 
 def test_spectre_with_a_site_backend_needs_neither_ngspice_nor_magic(tmp_path, monkeypatch):

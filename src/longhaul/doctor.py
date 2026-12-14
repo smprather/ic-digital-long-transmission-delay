@@ -215,6 +215,10 @@ def run_doctor(config: Path, *, local_only: bool = False,
             for warning in tech.catalog.warnings:
                 warn(warning)
             ok(f"simulator: {_identity_line(tech.transient_backend.simulator_identity)}")
+            backend = tech.wire_rc_backend
+            backend_summary = backend.summary(tech.cfg)
+            ok(f"Wire RC: {backend.name} — {backend_summary}"
+               if backend_summary is not None else f"Wire RC: {backend.name}")
             if tech.magic_id:
                 ok(f"magic: {_identity_line(tech.magic_id)}")
             try:

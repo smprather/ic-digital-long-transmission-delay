@@ -1,3 +1,4 @@
+import copy
 import dataclasses
 import hashlib
 import json
@@ -457,6 +458,25 @@ def test_run_settings_is_the_key_payload_without_route_and_n(pdk, fake_tech):
     assert run_settings(other)["files_sha256"] != s["files_sha256"]
 
 
+def test_run_settings_record_rc_backend_and_options(pdk, fake_tech):
+    import datetime
+
+    from longhaul.cache import technology_revision
+
+    changed = copy.copy(fake_tech)
+    changed.cfg = replace(
+        fake_tech.cfg, rc_backend="helpers:site_wire_backend",
+        rc_options={"data": "site.csv", "limits": {"max": 2},
+                    "when": datetime.date(2026, 1, 1)})
+    s = run_settings(changed)
+    assert s["rc_backend"] == "helpers:site_wire_backend"
+    assert s["wire_rc_backend_identity"] == fake_tech.wire_rc_backend.identity
+    assert s["rc_options"] == {"data": "site.csv", "limits": {"max": 2},
+                                "when": "2026-01-01"}
+    json.dumps(s)
+    assert technology_revision(changed) != technology_revision(fake_tech)
+
+
 def test_concurrent_publish_leaves_one_complete_dir(tmp_path):
     def worker(i):
         s = tmp_path / f".staging-{i}"
@@ -580,6 +600,33 @@ def test_run_settings_carry_the_technology_revision_and_the_probe_key_does_not(
     assert run_settings(other)["technology_revision"] == "rev-2"
     # A stand-in that declares no revision is still usable.
     assert run_settings(fake_tech)["technology_revision"] is None
+
+
+def test_backend_input_files_are_checked_and_hashed(pdk, tmp_path):
+    from helpers import SiteWireRCBackend
+
+    from longhaul.cache import configured_file_keys
+
+    data = tmp_path / "site.csv"
+    data.write_text("1.0\n")
+
+    class Backend(SiteWireRCBackend):
+        def input_files(self):
+            return [(pdk.cfg.magicrc, "rc.magicrc"), (data, "rc.options.data"),
+                    (data, "dup.key")]
+
+    backend = Backend()
+    keys = configured_file_keys(pdk.cfg, wire_rc_backend=backend)
+    assert [key for path, key in keys if path == pdk.cfg.magicrc] == ["rc.magicrc"]
+    assert [key for path, key in keys if Path(path) == data] == ["rc.options.data"]
+    hashes = input_file_hashes(pdk.cfg, wire_rc_backend=backend)
+    assert hashes[str(data.resolve())].startswith("sha256:")
+    data.write_text("22.0\n")
+    assert input_file_hashes(pdk.cfg, wire_rc_backend=backend)[
+        str(data.resolve())] != hashes[str(data.resolve())]
+    data.unlink()
+    with pytest.raises(ConfigError, match=r"rc\.options\.data"):
+        check_configured_files(pdk.cfg, wire_rc_backend=backend)
 
 
 def test_a_missing_configured_file_names_its_config_key(pdk, tmp_path):

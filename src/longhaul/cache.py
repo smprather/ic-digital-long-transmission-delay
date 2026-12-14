@@ -1,6 +1,7 @@
 """Cache keys, input file closure, atomic publish and append-only stores."""
 
 import dataclasses
+import datetime
 import errno
 import fcntl
 import functools
@@ -98,9 +99,13 @@ def _file_digest(path: Path, stamp: tuple[int, ...]) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def configured_file_keys(cfg: Config) -> list[tuple[Path, str]]:
+def configured_file_keys(cfg: Config, wire_rc_backend=None) -> list[tuple[Path, str]]:
     """Every file the config names that a simulation or extraction reads, with
-    the config key that named it, so a missing file can say where it came from."""
+    the config key that named it, so a missing file can say where it came from.
+
+    The active wire-RC backend's `input_files()` join them, deduplicated by
+    resolved path with the first role winning; no backend is built just to
+    ask when `wire_rc_backend` is None."""
     keys = [
         *((p, "lef.files") for p in cfg.lef_files),
         *((p, "spice.netlists") for p in cfg.netlists),
@@ -112,16 +117,24 @@ def configured_file_keys(cfg: Config) -> list[tuple[Path, str]]:
         keys.append((cfg.magic_tech, "rc.magic_tech"))
     if cfg.magicrc is not None:
         keys.append((cfg.magicrc, "rc.magicrc"))
+    if wire_rc_backend is not None:
+        seen = {Path(p).resolve() for p, _key in keys}
+        for path, key in wire_rc_backend.input_files():
+            identity = Path(path).resolve()
+            if identity in seen:
+                continue
+            seen.add(identity)
+            keys.append((Path(path), key))
     return keys
 
 
-def configured_files(cfg: Config) -> list[Path]:
+def configured_files(cfg: Config, wire_rc_backend=None) -> list[Path]:
     """Every file the config names that a simulation or extraction reads."""
-    return [path for path, _key in configured_file_keys(cfg)]
+    return [path for path, _key in configured_file_keys(cfg, wire_rc_backend)]
 
 
-def check_configured_files(cfg: Config) -> None:
-    for path, key in configured_file_keys(cfg):
+def check_configured_files(cfg: Config, wire_rc_backend=None) -> None:
+    for path, key in configured_file_keys(cfg, wire_rc_backend):
         if not path.is_file():
             raise ConfigError(f"configured file does not exist: {path} ({key})")
 
@@ -139,7 +152,8 @@ def prebuilt_sources(cfg: Config) -> list[Path]:
 
 
 def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
-                      workers: int | None = None) -> dict[str, str]:
+                      workers: int | None = None,
+                      wire_rc_backend=None) -> dict[str, str]:
     """Content digest of every file a simulation reads, keyed by absolute path.
 
     Liberty, LEF and SPICE collateral come from their parsers' BLAKE3 digests;
@@ -148,7 +162,7 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
     of the snapshot: they replace an extraction, so changing one changes what a
     cell simulates.
     """
-    check_configured_files(cfg)
+    check_configured_files(cfg, wire_rc_backend)
     cache = LibertyCache() if liberty_cache is None else liberty_cache
     found = find_libraries(cfg)
     liberty_paths = [path for path, _vth in found]
@@ -180,6 +194,8 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
         raw_files += technology_files(cfg.magicrc)
     if cfg.reduce_algorithm != "none" and cfg.reduce_binary is not None:
         raw_files.append(cfg.reduce_binary)
+    if wire_rc_backend is not None:
+        raw_files += [path for path, _key in wire_rc_backend.input_files()]
     for path in raw_files:
         resolved = Path(path).resolve()
         add(resolved, _raw_digest(resolved))
@@ -189,6 +205,20 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
 def _digest(value) -> str:
     text = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _plain(value):
+    """A JSON-ready copy of a TOML value: tables and lists recursively,
+    dates/times as ISO text, paths as strings."""
+    if isinstance(value, Mapping):
+        return {str(key): _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, Path):
+        return str(value)
+    return value
 
 
 def _config_settings(tech: "Tech") -> dict:
@@ -203,6 +233,8 @@ def _config_settings(tech: "Tech") -> dict:
         "tran_step_auto": cfg.tran_step_auto,
         "tran_step_scale": cfg.tran_step_scale,
         "rc_corner": cfg.rc_corner,
+        "rc_backend": cfg.rc_backend,
+        "rc_options": _plain(cfg.rc_options),
         "magic_style": cfg.magic_style,
         "tc_reference_c": cfg.tc_reference_c,
         "tc1_ppm_per_k": dict(cfg.tc1_ppm_per_k),
@@ -231,14 +263,16 @@ def _config_settings(tech: "Tech") -> dict:
 def run_settings(tech: "Tech") -> dict:
     """The probe key's inputs other than the route, N and the deck digests, with the file
     hashes reduced to one digest, plus the config path. Recorded with every probe and solve."""
+    backend = getattr(tech, "wire_rc_backend", None)
     return {**_config_settings(tech), "files_sha256": _digest(tech.file_hashes),
             "config": str(Path(tech.cfg.path).resolve()),
+            "wire_rc_backend_identity": getattr(backend, "identity", None),
             "technology_revision": getattr(tech, "revision", None)}
 
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 6  # bumped when file digests moved to the parsers' BLAKE3
+TECH_REVISION_VERSION = 8  # bumped when backend input files joined the file hashes
 
 
 def technology_revision(tech: "Tech") -> str:
@@ -266,7 +300,8 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
     inside the closure counts as changed; so does one that left it."""
     live = input_file_hashes(
         tech.cfg, liberty_cache=getattr(tech, "liberty_cache", None),
-        workers=getattr(tech, "workers", None))
+        workers=getattr(tech, "workers", None),
+        wire_rc_backend=getattr(tech, "wire_rc_backend", None))
     frozen = tech.file_hashes
     changed = {path for path, digest in live.items() if frozen.get(path) != digest}
     changed |= {path for path in frozen if path not in live}

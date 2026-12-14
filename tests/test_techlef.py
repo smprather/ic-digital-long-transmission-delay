@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from longhaul.errors import ConfigError
 from longhaul.techlef import read_tech_lef
 
 TECH_LEF = (Path(__file__).parents[1] / "src/longhaul/demo/ihp-sg13cmos5l/lef" /
@@ -90,6 +91,65 @@ def test_cut_resistance_comes_from_the_tech_lef():
     stack = read_tech_lef(TECH_LEF)
     assert {c: stack.cut_ohm(c) for c in stack.cuts} == {
         "Via1": 20.0, "Via2": 20.0, "Via3": 20.0, "TopVia1": 4.0}
+
+
+def test_cut_size_uses_the_smallest_cutclass(tmp_path):
+    lef = _write_lef(
+        tmp_path,
+        "LAYER M1\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND M1\n"
+        "LAYER V1\n  TYPE CUT ;\n  WIDTH 0.2 ;\n"
+        '  PROPERTY LEF58_CUTCLASS "CUTCLASS V1_b WIDTH 0.15 LENGTH 0.15 CUTS 1 ; '
+        'CUTCLASS V1_a WIDTH 0.1 LENGTH 0.3 CUTS 1 ; '
+        'CUTCLASS V1_sq WIDTH 0.12 ;" ;\n'
+        "END V1\n"
+        "LAYER M2\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND M2\n",
+    )
+    stack = read_tech_lef(lef)
+    # Areas: V1_b 0.0225, V1_a 0.03, V1_sq 0.0144 (no LENGTH: square).
+    assert stack.cut_size("V1") == (pytest.approx(0.12), pytest.approx(0.12))
+    assert stack.cut_size("Nope") is None
+
+
+def test_cut_size_falls_back_to_the_square_width(tmp_path):
+    lef = _write_lef(
+        tmp_path,
+        "LAYER M1\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND M1\n"
+        "LAYER V1\n  TYPE CUT ;\n  WIDTH 0.2 ;\nEND V1\n"
+        "LAYER M2\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND M2\n",
+    )
+    assert read_tech_lef(lef).cut_size("V1") == (
+        pytest.approx(0.2), pytest.approx(0.2))
+
+
+def test_cut_sizes_from_the_demo_lef():
+    assert STACK.cut_size("Via2") == (pytest.approx(0.19), pytest.approx(0.19))
+    assert STACK.cut_size("TopVia1") == (pytest.approx(0.42), pytest.approx(0.42))
+    assert STACK.cut_size("Via1") is None  # no CUTCLASS and no WIDTH in the LEF
+    assert STACK.cut_size("Nope") is None
+
+
+_AUX_LEF = (
+    "LAYER M1\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND M1\n"
+    "LAYER V1\n  TYPE CUT ;\n  WIDTH 0.2 ;\nEND V1\n"
+    "LAYER M2\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND M2\n"
+    "LAYER AUX\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.7 ;\nEND AUX\n")
+
+
+def test_ignore_layers_drops_an_auxiliary_routing_layer(tmp_path):
+    lef = _write_lef(tmp_path, _AUX_LEF)
+    with pytest.raises(ValueError, match=r"expected one cut layer between M2 and AUX"
+                                         r".*if AUX is not a signal layer, "
+                                         r"list it under \[lef\] ignore_layers"):
+        read_tech_lef(lef)
+    stack = read_tech_lef(lef, ignore_layers=("AUX",))
+    assert stack.names() == ("M1", "M2")
+    assert stack.cuts == ("V1",)
+
+
+def test_an_unknown_ignore_layer_is_refused(tmp_path):
+    lef = _write_lef(tmp_path, _AUX_LEF)
+    with pytest.raises(ConfigError, match=r"ignore_layers.*Nope"):
+        read_tech_lef(lef, ignore_layers=("Nope",))
 
 
 def test_missing_cut_between_routing_layers_raises(tmp_path):

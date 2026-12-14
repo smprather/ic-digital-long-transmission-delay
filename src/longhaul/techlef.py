@@ -10,6 +10,8 @@ from pathlib import Path
 
 import lef_tools
 
+from longhaul.errors import ConfigError
+
 
 @dataclass(frozen=True)
 class RoutingLayer:
@@ -38,6 +40,7 @@ class LayerStack:
     routing: tuple[RoutingLayer, ...]
     cuts: tuple[str, ...]
     cut_ohms: tuple[float | None, ...] = ()  # per-cut RESISTANCE from the LEF, parallel to cuts
+    cut_sizes: tuple[tuple[float, float] | None, ...] = ()  # per-cut (width, length) um, parallel to cuts
 
     def layer(self, name: str) -> RoutingLayer:
         return self.routing[self.index(name)]
@@ -66,6 +69,15 @@ class LayerStack:
             return None
         return self.cut_ohms[at] if at < len(self.cut_ohms) else None
 
+    def cut_size(self, cut: str) -> tuple[float, float] | None:
+        """One cut layer's smallest LEF cut size (width, length) in microns, or
+        None when the LEF gives it no cut class and no WIDTH."""
+        try:
+            at = self.cuts.index(cut)
+        except ValueError:
+            return None
+        return self.cut_sizes[at] if at < len(self.cut_sizes) else None
+
 
 def _routing_layer(lef_layer) -> RoutingLayer:
     min_width = lef_layer.min_width_um
@@ -76,14 +88,36 @@ def _routing_layer(lef_layer) -> RoutingLayer:
                         lef_layer.offset_x_um, lef_layer.offset_y_um, lef_layer)
 
 
-def layer_stack(library: lef_tools.LefLibrary) -> LayerStack:
+def _cut_size(lef_layer) -> tuple[float, float] | None:
+    classes = []
+    for cls in lef_layer.cut_classes or []:
+        length = cls.length_um if cls.length_um is not None else cls.width_um
+        classes.append((cls.width_um, length))
+    if classes:
+        return min(classes, key=lambda size: size[0] * size[1])
+    if lef_layer.width_um is not None:
+        return (lef_layer.width_um, lef_layer.width_um)
+    return None
+
+
+def layer_stack(library: lef_tools.LefLibrary,
+                ignore_layers: tuple[str, ...] = ()) -> LayerStack:
     layers = list(library.layers())
+    if ignore_layers:
+        present = {layer.name for layer in layers}
+        unknown = [name for name in ignore_layers if name not in present]
+        if unknown:
+            raise ConfigError(
+                f"[lef] ignore_layers names layers not in the tech LEF: {unknown}")
+        ignored = set(ignore_layers)
+        layers = [layer for layer in layers if layer.name not in ignored]
     lef_routing = sorted(
         (layer for layer in layers if layer.kind == "ROUTING"),
         key=lambda layer: layer.routing_order,
     )
     cuts: list[str] = []
     cut_ohms: list[float | None] = []
+    cut_sizes: list[tuple[float, float] | None] = []
     for lower, upper in zip(lef_routing, lef_routing[1:]):
         between = [
             layer
@@ -94,12 +128,16 @@ def layer_stack(library: lef_tools.LefLibrary) -> LayerStack:
             raise ValueError(
                 f"expected one cut layer between {lower.name} and {upper.name}, "
                 f"found {[layer.name for layer in between]}"
+                f"; if {upper.name} is not a signal layer, "
+                f"list it under [lef] ignore_layers"
             )
         cuts.append(between[0].name)
         cut_ohms.append(between[0].cut_resistance)
+        cut_sizes.append(_cut_size(between[0]))
     return LayerStack(tuple(_routing_layer(layer) for layer in lef_routing), tuple(cuts),
-                      tuple(cut_ohms))
+                      tuple(cut_ohms), tuple(cut_sizes))
 
 
-def read_tech_lef(path: Path) -> LayerStack:
-    return layer_stack(lef_tools.parse_lef([Path(path)], macros=[]))
+def read_tech_lef(path: Path, ignore_layers: tuple[str, ...] = ()) -> LayerStack:
+    return layer_stack(lef_tools.parse_lef([Path(path)], macros=[]),
+                       ignore_layers=ignore_layers)

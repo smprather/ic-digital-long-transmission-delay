@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -77,6 +78,17 @@ class WireRCBackend(ABC):
         for this backend, and route validation refuses non-default choices
         (other than FOX below and none above).
         """
+
+    def input_files(self) -> Sequence[tuple[Path, str]]:
+        """(path, config_key) pairs to check, hash and track; default ()."""
+        return ()
+
+    def refresh(self, cancel: CancelToken | None = None) -> None:
+        """Re-identify external tools and drop stale caches at begin_run; default no-op."""
+
+    def summary(self, cfg: Config) -> str | None:
+        """One-line description for `longhaul check` and doctor, or None."""
+        return None
 
     def supports_layer_density(self) -> bool:
         """Whether the backend models metal density on below/above routing layers.
@@ -229,11 +241,13 @@ class MagicWireRCBackend(WireRCBackend):
 
     requires_tools = True
 
-    def __init__(self, magicrc: Path, magic_style: str, magic_id: str, cache_dir: Path) -> None:
+    def __init__(self, magicrc: Path, magic_style: str, magic_id: str, cache_dir: Path,
+                 magic_tech: Path | None = None) -> None:
         self.magicrc = magicrc
         self.magic_style = magic_style
         self.magic_id = magic_id
         self.cache_dir = cache_dir
+        self.magic_tech = magic_tech
 
     @property
     def name(self) -> str:
@@ -246,6 +260,23 @@ class MagicWireRCBackend(WireRCBackend):
 
     def supports_over_under_planes(self) -> bool:
         return True
+
+    def input_files(self) -> Sequence[tuple[Path, str]]:
+        files = []
+        if self.magic_tech is not None:
+            files.append((Path(self.magic_tech), "rc.magic_tech"))
+        if self.magicrc is not None:
+            files.append((Path(self.magicrc), "rc.magicrc"))
+        return files
+
+    def refresh(self, cancel: CancelToken | None = None) -> None:
+        from longhaul.magic_cap import magic_identity, reset_magic_identity
+
+        reset_magic_identity()
+        self.magic_id = magic_identity(cancel)
+
+    def summary(self, cfg: Config) -> str | None:
+        return f"style={self.magic_style}, magicrc={self.magicrc}"
 
     def supports_layer_density(self) -> bool:
         return True

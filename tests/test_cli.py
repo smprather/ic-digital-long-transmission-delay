@@ -33,6 +33,7 @@ def test_check_lists_catalog(capsys):
     assert main(["check", "--config", str(CONFIG)]) == 0
     out = capsys.readouterr().out
     assert "PVT: SS 1.08 V 125.0 C" in out and "std buf 4 sg13cmos5l_buf_4" in out and "TopMetal1" in out
+    assert "Wire RC: magic" in out and "ngspice" in out and "magicrc" in out
 
 
 def test_unknown_set_key(capsys):

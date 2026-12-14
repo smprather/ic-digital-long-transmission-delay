@@ -167,6 +167,10 @@ def _check(args) -> int:
     tech = _load(args.config, update=False)
     pvt = tech.pvt
     print(f"PVT: {pvt.corner} {pvt.voltage:g} V {pvt.temperature:.1f} C")
+    backend = tech.wire_rc_backend
+    summary = backend.summary(tech.cfg)
+    print(f"Wire RC: {backend.name} — {summary}" if summary is not None
+          else f"Wire RC: {backend.name}")
     print("libraries:")
     for path, _vth in find_libraries(tech.cfg):
         print(f"  {path}")

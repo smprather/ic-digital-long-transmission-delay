@@ -37,6 +37,78 @@ def test_loads_reference_config():
     assert "~" not in str(cfg.magicrc)
 
 
+def _config_with_ignore_layers(tmp_path, value_line):
+    return _config_copy(
+        tmp_path, r"^(\[lef\].*?^files = \[.*?\]\n)", value_line + "\n",
+        re.MULTILINE | re.DOTALL)
+
+
+def test_lef_ignore_layers_parsed_and_defaulted(tmp_path):
+    assert load_config(CONFIG).lef_ignore_layers == ()
+    path = _config_with_ignore_layers(tmp_path, 'ignore_layers = ["AUX", "PAD"]')
+    assert load_config(path).lef_ignore_layers == ("AUX", "PAD")
+
+
+def test_lef_ignore_layers_must_be_strings(tmp_path):
+    path = _config_with_ignore_layers(tmp_path, "ignore_layers = [1]")
+    with pytest.raises(ConfigError, match="lef.ignore_layers"):
+        load_config(path)
+
+
+def _config_with_rc_options(tmp_path, table_text):
+    copy = tmp_path / "config_copy.toml"
+    copy.write_text(_demo_text() + table_text)
+    return copy
+
+
+def test_rc_options_default_empty_and_backend_still_magic(tmp_path):
+    assert load_config(CONFIG).rc_options == {}
+    path = _config_with_rc_options(tmp_path, "\n[rc.options]\ndata = \"data.txt\"\n")
+    cfg = load_config(path)
+    assert cfg.rc_backend == "magic"  # [rc] with only options still means Magic
+    assert cfg.rc_options["data"] == "data.txt"
+
+
+def test_rc_options_keep_their_toml_values(tmp_path):
+    path = _config_with_rc_options(tmp_path, (
+        "\n[rc.options]\n"
+        'data = "data.txt"\n'
+        "count = 3\n"
+        "scale = 1.5\n"
+        "enabled = true\n"
+        'choices = ["a", "b"]\n'
+        "\n[rc.options.limits]\n"
+        "max_v = 2\n"))
+    cfg = load_config(path)
+    assert cfg.rc_options["data"] == "data.txt"
+    assert cfg.rc_options["count"] == 3
+    assert cfg.rc_options["scale"] == pytest.approx(1.5)
+    assert cfg.rc_options["enabled"] is True
+    assert cfg.rc_options["choices"] == ["a", "b"]
+    assert cfg.rc_options["limits"] == {"max_v": 2}
+    import operator
+    from typing import Any
+
+    options: Any = cfg.rc_options
+    with pytest.raises(TypeError):
+        operator.setitem(options, "new", 1)
+
+
+def test_rc_options_must_be_a_table(tmp_path):
+    path = _config_copy(tmp_path, r"^(\[rc\]\n)", "options = 3\n")
+    with pytest.raises(ConfigError, match="rc.options"):
+        load_config(path)
+
+
+def test_config_dir_and_resolve_path():
+    cfg = load_config(CONFIG)
+    assert cfg.config_dir == cfg.path.parent
+    assert cfg.resolve_path("data.txt") == cfg.config_dir / "data.txt"
+    assert cfg.resolve_path(Path("sub/data.txt")) == cfg.config_dir / "sub/data.txt"
+    assert cfg.resolve_path("/abs/data.txt") == Path("/abs/data.txt")
+    assert cfg.resolve_path("~/data.txt") == Path.home() / "data.txt"
+
+
 def test_shield_tap_defaults_to_50_um(tmp_path):
     path = _config_copy(tmp_path, r"\[side_routes\]\n(?:#[^\n]*\n)?shield_tap_um = 50\.0\n", "")
     assert load_config(path).shield_tap_um == 50.0

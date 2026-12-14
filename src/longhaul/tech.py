@@ -5,7 +5,7 @@ import math
 import os
 import shutil
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -32,7 +32,6 @@ from longhaul.magic_cap import (
     CapPerUm,
     extract_cap_per_um,
     magic_identity,
-    reset_magic_identity,
 )
 from longhaul.magic_rules import MagicRules, read_magic_rules
 from longhaul.meas_dialect import check_dialect
@@ -169,16 +168,16 @@ class Tech:
         raise_if_cancelled(cancel)
         previous = self.revision
         self.file_hashes = input_file_hashes(
-            self.cfg, liberty_cache=self.liberty_cache, workers=self.workers)
+            self.cfg, liberty_cache=self.liberty_cache, workers=self.workers,
+            wire_rc_backend=self.wire_rc_backend)
         if getattr(self.transient_backend, "requires_tools", False):
             self.transient_backend.refresh_identity(cancel)
             self.ngspice_id = getattr(self.transient_backend, "ngspice_id", "")
         raise_if_cancelled(cancel)
-        if getattr(self.wire_rc_backend, "requires_tools", False):
-            reset_magic_identity()
-            self.magic_id = magic_identity(cancel)
-            if hasattr(self.wire_rc_backend, "magic_id"):
-                self.wire_rc_backend.magic_id = self.magic_id
+        self.wire_rc_backend.refresh(cancel)
+        if isinstance(self.wire_rc_backend, MagicWireRCBackend):
+            # LPE/GDS extraction keys on Tech.magic_id, not the backend's copy.
+            self.magic_id = self.wire_rc_backend.magic_id
         raise_if_cancelled(cancel)
         revision = technology_revision(self)
         if revision != previous:
@@ -190,6 +189,7 @@ class Tech:
                 self._libraries = None
             self.pvt, self.th, self.catalog, self.stack, self.rules = _metadata(
                 self.cfg, workers=self.workers, liberty_cache=self.liberty_cache)
+            _check_defaults(self.cfg, self.catalog, self.stack, self.wire_rc_backend)
             revision = technology_revision(self)
         _check_vias(self.cfg, self.pvt, self.stack, self.rules, self.wire_rc_backend)
         _check_planes(self.stack, self.wire_rc_backend)
@@ -391,11 +391,38 @@ def _check_mappings(cfg: Config, stack: LayerStack) -> None:
             raise ConfigError(f"magic_vias has no entry for {cut}")
 
 
-def _check_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> None:
+def _check_ignored_layers(cfg: Config, routing_names: Sequence[str]) -> None:
+    """Refuse ignoring a layer the configured default route uses.
+
+    Resolved against the full routing order, before `ignore_layers` drops
+    anything: a relative rule (`one_below`/`one_above`) counts as using the
+    layer it resolves to there.
+    """
+    below = cfg.below_layer
+    if below in ("fox", "FOX"):
+        below = "FOX"
+    elif below == "one_below" and cfg.layer in routing_names:
+        at = routing_names.index(cfg.layer)
+        below = routing_names[at - 1] if at > 0 else "FOX"
+    above = cfg.above_layer
+    if above == "one_above" and cfg.layer in routing_names:
+        at = routing_names.index(cfg.layer)
+        above = routing_names[at + 1] if at + 1 < len(routing_names) else "none"
+    for role, name in (("wire.layer", cfg.layer), ("wire.below_layer", below),
+                       ("wire.above_layer", above)):
+        if name in cfg.lef_ignore_layers:
+            raise ConfigError(
+                f"[lef] ignore_layers lists {name!r}, but {role} uses it "
+                f"in the default route")
+
+
+def _check_defaults(cfg: Config, catalog: Catalog, stack: LayerStack,
+                    wire_rc_backend=None) -> None:
     try:
         route = default_route(cfg, catalog, stack)
         # The end-load cell is checked for every Vth afterwards.
-        validate_route(cfg, catalog, stack, replace(route, end_load=False))
+        validate_route(cfg, catalog, stack, replace(route, end_load=False),
+                       wire_rc_backend=wire_rc_backend)
     except RouteError as e:
         raise ConfigError(f"wire.{e}") from None
     except KeyError:
@@ -534,14 +561,17 @@ def _metadata(
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Reading the tech LEF")
-    stack = layer_stack(lef)
+    routing_names = [layer.name for layer in sorted(
+        (layer for layer in lef.layers() if layer.kind == "ROUTING"),
+        key=lambda layer: (layer.routing_order is None, layer.routing_order or 0))]
+    _check_ignored_layers(cfg, routing_names)
+    stack = layer_stack(lef, ignore_layers=cfg.lef_ignore_layers)
     rules = None
     if cfg.magic_tech is not None:
         if cfg.magic_style is None:
             raise ConfigError("rc.magic_style is required with rc.magic_tech")
         rules = read_magic_rules(cfg.magic_tech, cfg.magic_style)
         _check_mappings(cfg, stack)
-    _check_defaults(cfg, catalog, stack)
     _check_end_load(cfg, catalog)
     _check_restorer(cfg, catalog)
     _check_lpe(cfg, catalog)
@@ -631,14 +661,18 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
             raise ConfigError("rc.magicrc is required for the magic wire RC backend")
         if cfg.magic_style is None:
             raise ConfigError("rc.magic_style is required for the magic wire RC backend")
-        wire_rc_backend = MagicWireRCBackend(cfg.magicrc, cfg.magic_style, magic_id, cache_dir)
+        wire_rc_backend = MagicWireRCBackend(cfg.magicrc, cfg.magic_style, magic_id, cache_dir,
+                                             magic_tech=cfg.magic_tech)
+    check_configured_files(cfg, wire_rc_backend)
+    _check_defaults(cfg, catalog, stack, wire_rc_backend)
     _check_vias(cfg, pvt, stack, rules, wire_rc_backend)
     _check_planes(stack, wire_rc_backend)
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Hashing input files")
     file_hashes = input_file_hashes(cfg, liberty_cache=cache,
-                                    workers=resolved_workers)
+                                    workers=resolved_workers,
+                                    wire_rc_backend=wire_rc_backend)
 
     tech = Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,
                 cache_dir, resolved_workers,

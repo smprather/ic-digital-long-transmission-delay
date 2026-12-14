@@ -141,6 +141,14 @@ class FakeWireRCBackend(MagicWireRCBackend):
     def identity(self) -> str:
         return getattr(self, "identity_value", "magic:test")
 
+    def input_files(self):
+        return ()  # the fake magicrc path does not exist and is never read
+
+    def refresh(self, cancel=None):
+        # Tool-free fake: no identity to re-probe (the inherited Magic
+        # refresh would look for the real magic binary).
+        pass
+
     def _cap_per_um(self, cfg, layer, width_um, spacing_um, below_layer, above_layer,
                     below_density=1.0, above_density=1.0, stack=None, cancel=None):
         return self.cap_fn(CapGeometry(

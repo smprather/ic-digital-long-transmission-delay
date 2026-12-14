@@ -336,6 +336,23 @@ through ngspice; a non-empty list is refused, naming the key.
 `Config` and returns an instance of a `longhaul.wire_rc.WireRCBackend`
 subclass (anything else is refused, naming `rc.backend`) with:
 
+A site backend's own settings live in an optional `[rc.options]` table
+(any TOML values), read through `Config.rc_options` (a read-only mapping,
+empty when the table is absent) and recorded in the technology revision.
+Paths inside it resolve relative to the config file with
+`Config.resolve_path(value)` (`~` and `$VARS` expanded), so a backend
+module needs no knowledge of where it was launched from. An `[rc]` table
+holding only `options` still means the `magic` backend.
+
+`[lef] ignore_layers = [...]` drops named layers from the tech LEF before
+the routing/cut order is built — for auxiliary backside, pad or bump
+`TYPE ROUTING` layers that have no single inter-metal cut connecting them
+to the signal stack (the `expected one cut layer between …` error hints
+at this). A name that is not in the LEF, or a layer the default route
+uses (`wire.layer`/`wire.below_layer`/`wire.above_layer`, resolved rules
+included), is refused naming both. No layer is ever dropped automatically
+by its LEF58 type.
+
 - `rc_per_um(...)` returning per-micron resistance (ohm/um) and
   capacitances (F/um: total, to ground, and coupling) in SI units. The
   coupling is the total to both same-layer neighbors, at the edge-to-edge
@@ -375,7 +392,25 @@ subclass (anything else is refused, naming `rc.backend`) with:
   on adjacent routing layers. When False, density controls are disabled in the
   GUI and density cannot be swept;
 - `requires_tools = False` (the inherited default), because it runs no
-  external tool.
+  external tool;
+- `input_files()`: optional, default `()`; `(path, config_key)` pairs the
+  backend reads. They are checked at load (a missing file is refused
+  naming its key), hashed raw into the technology revision and the input
+  hashes, and deduplicated against the config's own files by resolved
+  path, the first role winning;
+- `refresh(cancel=None)`: optional, default no-op; called at every
+  `begin_run` to re-identify external tools and drop stale caches when
+  the backend's files or tools may have changed;
+- `summary(cfg)`: optional, default `None`; a one-line description
+  printed by `longhaul check` and `doctor` as
+  `Wire RC: <name> — <summary>` (just the name when it returns `None`).
+  The Magic backend summarises its style and magicrc path.
+
+Backends that tabulate via resistance by cut size can read the sizes from
+`LayerStack.cut_size(cut)`: the smallest `LEF58_CUTCLASS` cut
+`(width_um, length_um)` on the cut layer (a class without `LENGTH` is
+square), else a square `(width_um, width_um)` from the layer's `WIDTH`,
+else `None` — from the already-parsed tech LEF, never a re-parse.
 
 Every value a backend returns is checked before it can reach a deck:
 `r_ohm_per_um` and `c_f_per_um` must be positive and finite, the ground and

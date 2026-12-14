@@ -47,7 +47,9 @@
     "temperature": 125.0,
     "voltage": 1.08
   },
+  "rc_backend": "magic",
   "rc_corner": "hrhc",
+  "rc_options": {},
   "reduce": {
     "algorithm": "lump",
     "binary": "<ROOT>/src/longhaul/demo/bin/spice-subckt-rc-reduce",

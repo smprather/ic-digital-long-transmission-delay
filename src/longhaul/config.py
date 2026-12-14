@@ -6,9 +6,11 @@ import os
 import re
 import tempfile
 import tomllib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from longhaul.errors import ConfigError
@@ -171,6 +173,20 @@ class Config:
     scan_start: str = "liberty"
     # solve.probe_window: counts probed per aimed round; also not in the probe key.
     probe_window: int = 2
+    lef_ignore_layers: tuple[str, ...] = ()  # lef.ignore_layers: tech-LEF layers to drop
+    # rc.options: backend-owned settings, read-only; {} when the table is absent.
+    rc_options: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({}))
+
+    @property
+    def config_dir(self) -> Path:
+        """The directory holding the config file."""
+        return self.path.parent
+
+    def resolve_path(self, value: str | Path) -> Path:
+        """`value` as an absolute path: `~`/$VARS expanded, relative paths
+        resolved against the config file's directory."""
+        return _asset(str(value), self.config_dir)
 
 
 def _get(table: dict[str, Any], key: str, prefix: str) -> Any:
@@ -627,6 +643,26 @@ def _rc_backend(root: dict) -> str:
         f'config key rc.backend must be "magic" or "module:callable", got {value!r}')
 
 
+def _rc_options(root: dict) -> Mapping[str, Any]:
+    """`rc.options`: the wire-RC backend's own table, stored read-only."""
+    rc = root.get("rc")
+    if not isinstance(rc, dict) or "options" not in rc:
+        return MappingProxyType({})
+    options = rc["options"]
+    if not isinstance(options, dict):
+        raise ConfigError(f"config key rc.options must be a table, got {options!r}")
+    return MappingProxyType(deepcopy(options))
+
+
+def _lef_ignore_layers(root: dict) -> tuple[str, ...]:
+    """`lef.ignore_layers`: tech-LEF layer names to drop; absent means none."""
+    lef = root.get("lef")
+    if not isinstance(lef, dict) or "ignore_layers" not in lef:
+        return ()
+    return tuple(_typed(item, "str", "lef.ignore_layers")
+                 for item in _list(root, "lef.ignore_layers"))
+
+
 def _simulator(root: dict) -> str:
     """`spice.simulator`, defaulting to ngspice when the key is absent."""
     spice = root.get("spice")
@@ -862,6 +898,8 @@ def load_config(path: Path) -> Config:
         prompt_before_overwrite=bool(_optional_scalar(
             root, "config.prompt_before_overwrite", "bool")),
         rail_pins=_rail_pins(root),
+        lef_ignore_layers=_lef_ignore_layers(root),
+        rc_options=_rc_options(root),
     )
     _check_values(cfg)
     return cfg

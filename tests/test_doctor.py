@@ -186,6 +186,13 @@ def test_load_failure_skips_sims_keeps_farm_static_checks(tmp_path):
     assert len([r for r in rendered if "skipped" in r]) >= 2
 
 
+def test_doctor_prints_the_wire_rc_line(pdk, tmp_path, monkeypatch):
+    _patch_tech(monkeypatch, pdk, tmp_path)
+    code, _lines, rendered = _run(_demo_copy(tmp_path), local_only=True)
+    assert code == 0
+    assert any("Wire RC:" in r for r in rendered)
+
+
 def test_local_sample_prints_delays(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path)
     code, _lines, rendered = _run(_demo_copy(tmp_path), local_only=True)
