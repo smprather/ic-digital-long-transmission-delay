@@ -1491,10 +1491,13 @@ class OptimizeTab(QWidget):
                 f"cancelled: {len(result.rows)} candidates kept · "
                 f"{result.simulated} new probes · {result.cached} cached")
         else:
-            self.status_label.setText(
-                f"{result.stopped} · {len(result.rows)} candidates · "
-                f"{result.simulated} new probes · {result.cached} cached · "
-                f"{result.waves} waves")
+            text = (f"{result.stopped} · {len(result.rows)} candidates · "
+                    f"{result.simulated} new probes · {result.cached} cached · "
+                    f"{result.waves} waves")
+            if result.stopped == "aborted" and result.aborted_by is not None \
+                    and result.aborted_by.reason:
+                text += f" · {result.aborted_by.reason}"
+            self.status_label.setText(text)
         name = self._problem.name if self._problem is not None else "run"
         self.run_label.setText(
             f"run {name!r}: {len(result.rows)} candidates · {result.stopped}")

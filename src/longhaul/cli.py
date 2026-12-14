@@ -49,6 +49,7 @@ from longhaul.sweep import (
     curve_label,
     describe,
     plan_sweep,
+    point_error,
     preview,
     run_sweep,
 )
@@ -348,8 +349,12 @@ def _point_line(k: int, total: int, pr: PointResult, x_param: str) -> str:
         outcome = f"failed: {res.error}"
     else:
         outcome = "cancelled"
-    return (f"[{k}/{total}] {curve_label(pr.point.curve)} | {x_param}={pr.point.x} | "
-            f"max_tran {pr.point.max_tran_ns:g} ns: {outcome}")
+    return f"[{k}/{total}] {_point_label(pr, x_param)}: {outcome}"
+
+
+def _point_label(pr: PointResult, x_param: str) -> str:
+    return (f"{curve_label(pr.point.curve)} | {x_param}={pr.point.x} | "
+            f"max_tran {pr.point.max_tran_ns:g} ns")
 
 
 def _run_points(tech: Tech, plan, sweep_id: str, csv_out: PointsCsv) -> tuple[list[PointResult], bool]:
@@ -432,11 +437,19 @@ def _sweep(args) -> int:
              for status in ("met", "cannot_meet", "failed", "cancelled")}
     print(f"points: met {count['met']}, cannot meet {count['cannot_meet']}, "
           f"failed {count['failed']}, cancelled {count['cancelled']}")
+    aborted_point = next((p for p in points if p.aborted), None)
     if interrupted:
         print(f"cancelled after {len(points) - count['cancelled']} of {plan.point_count} points")
+    elif aborted_point is not None:
+        done = points.index(aborted_point) + 1
+        error = point_error(aborted_point) or "the solve failed"
+        print(f"aborted at the first failure, after {done} of {plan.point_count} "
+              f"points: {_point_label(aborted_point, plan.x_param)}: {error}")
     print(f"wrote {directory}")
     if interrupted:
         return 130
+    if aborted_point is not None:
+        return 1
     return 1 if count["failed"] else 0
 
 
@@ -453,6 +466,7 @@ STOP_REASONS = {
     "cancelled": "the run was cancelled",
     "no_feasible": "no feasible design was found before the search stopped",
     "infeasible": "every candidate in the domain was evaluated and none is feasible",
+    "aborted": "a candidate failed and [execution] abort_on_failure is set",
 }
 
 
@@ -527,6 +541,7 @@ def _optimize(args) -> int:
     if interrupted:
         print("cancelled", file=sys.stderr)
         return 130
+    assert result is not None
     write_problem(directory, problem, tech, candidates=len(result.rows))
     best = find_view(views, result.best) if result.best is not None else None
     if best is not None:
@@ -552,6 +567,10 @@ def _optimize(args) -> int:
     say(f"rows: {len(result.rows)}, new probes: {result.simulated}, "
         f"cached: {result.cached}, waves: {result.waves}, stopped: {result.stopped}")
     say(f"stop reason: {STOP_REASONS.get(result.stopped, result.stopped)}")
+    if result.aborted_by is not None:
+        say(f"aborted by: {_summary_row(result.aborted_by)}")
+        if result.aborted_by.reason:
+            say(f"reason: {result.aborted_by.reason}")
     say(f"pareto: {front} designs")
     say(f"wrote {directory}")
     cancelled = result.stopped == "cancelled"
@@ -563,6 +582,8 @@ def _optimize(args) -> int:
         print(json.dumps(best_document(best, problem, stopped=result.stopped), indent=2))
     if cancelled:
         return 130
+    if result.stopped == "aborted":
+        return 1
     return 0 if result.best is not None else 1
 
 

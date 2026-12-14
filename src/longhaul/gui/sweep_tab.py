@@ -70,6 +70,7 @@ from longhaul.sweep import (
     full_values,
     pending_preview,
     plan_sweep,
+    point_error,
     preview,
     run_sweep,
 )
@@ -1555,8 +1556,13 @@ class SweepTab(QWidget):
         self._redraw_timer.stop()
         run = self._run
         done = self._finished_count()
+        aborted = next((p for p in self.points if p.aborted), None)
         if worker.error is not None:
             text = f"error: {worker.error}"
+        elif aborted is not None:
+            reason = point_error(aborted) or "the solve failed"
+            text = (f"aborted at the first failure after {done} of {self._total} "
+                    f"points: {reason}")
         elif worker.token.cancelled and done < self._total:
             text = f"cancelled after {done} of {self._total} points"
         else:

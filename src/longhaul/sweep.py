@@ -734,10 +734,25 @@ class PointResult:
     point: Point
     result: SolveResult | None  # None when solve raised
     error: str | None = None
+    aborted: bool = False  # the point whose failure ended an aborting run
 
     @property
     def status(self) -> str:
         return "failed" if self.result is None else self.result.status
+
+
+def point_error(point: PointResult) -> str | None:
+    """The failure message a PointResult carries, if any."""
+    if point.error:
+        return point.error
+    result = point.result
+    if result is None:
+        return "the solve failed"
+    if result.error:
+        return result.error
+    if result.failed:
+        return str(result.failed[0].get("error"))
+    return None
 
 
 def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None = None,
@@ -760,6 +775,8 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
     """
     owned = executor is None
     executor = study_executor(tech) if owned else executor
+    abort_on_failure = bool(getattr(tech.cfg, "abort_on_failure", False))
+    run_token = CancelToken(cancel) if abort_on_failure else cancel
 
     def route_refusal(route: RouteInputs) -> str | None:
         refuse = getattr(tech, "rc_refusal", None)
@@ -772,8 +789,14 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
     points = [(planned.route, point, route_refusal(planned.route))
               for planned in plan.routes for point in planned.points]
 
+    def point_failed(point_result: PointResult) -> bool:
+        if point_result.result is None:
+            return point_result.error is not None
+        return (point_result.result.status == "failed"
+                or bool(point_result.result.failed))
+
     def solve_point(route, point) -> PointResult:
-        extra = {"executor": executor} if executor is not None else {}
+        extra: dict[str, Any] = {"executor": executor} if executor is not None else {}
         # Precedence: the point's own sigma (swept), then the spec's fixed
         # sigma, then the study sigma this run was asked for.
         point_sigma = point.sigma
@@ -785,14 +808,24 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
         # solve functions that predate the sigma parameter never see it.
         if point_sigma is not None and point_sigma != tech.cfg.variation_sigma:
             extra["sigma"] = point_sigma
+        if abort_on_failure:
+            extra["stop_on_failure"] = True
         try:
-            result = solve_fn(tech, route, point.max_tran_ns, cancel=cancel,
+            result = solve_fn(tech, route, point.max_tran_ns, cancel=run_token,
                               progress=progress, sweep_id=sweep_id, **extra)
         except (ConfigError, RouteError, SimulationFailed) as e:
             return PointResult(route, point, None, str(e))
         return PointResult(route, point, result)
 
     try:
+        if abort_on_failure:
+            refused = next(((route, point, why) for route, point, why in points
+                            if why is not None), None)
+            if refused is not None:
+                # Refused before anything is simulated: the run ends at once.
+                route, point, why = refused
+                yield PointResult(route, point, None, why, aborted=True)
+                return
         concurrent = (executor is not None and len(points) > 1
                       and getattr(executor, "allows_concurrent_points", False))
         if not concurrent:
@@ -803,6 +836,10 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                 if cancel is not None and cancel.cancelled:
                     return
                 done = solve_point(route, point)
+                if (abort_on_failure and point_failed(done)
+                        and not (cancel is not None and cancel.cancelled)):
+                    yield replace(done, aborted=True)
+                    return
                 yield done
                 if done.result is not None and done.result.status == "cancelled":
                     return
@@ -825,6 +862,15 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                         pass
                     continue
                 done = future.result()
+                if (abort_on_failure and point_failed(done)
+                        and not (cancel is not None and cancel.cancelled)):
+                    if run_token is not None:
+                        run_token.cancel()
+                    yield replace(done, aborted=True)
+                    stopping = True
+                    for other in futures:
+                        other.cancel()
+                    continue
                 yield done
                 if (done.result is not None and done.result.status == "cancelled"
                         or cancel is not None and cancel.cancelled):

@@ -7,7 +7,7 @@ import pytest
 from helpers import fake_tech, patch_runner
 
 from longhaul import probe
-from longhaul.errors import PlanError, SimulationFailed
+from longhaul.errors import Cancelled, PlanError, SimulationFailed
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.optimize import (
     Grid,
@@ -1103,3 +1103,83 @@ def test_the_log_ends_with_why_the_search_stopped_and_what_it_rejected(pdk, tmp_
         f"search done: converged after {found.waves} waves, {len(found.rows)} candidates"
         f" ({len(found.rows) - rejected} met, {rejected} rejected),"
         f" {found.simulated} new probes, {found.cached} cached")
+
+
+# --- abort on failure ---------------------------------------------------------
+
+
+def _abort_tech(pdk, tmp_path):
+    from dataclasses import replace as dc_replace
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = dc_replace(tech.cfg, abort_on_failure=True)
+    return tech
+
+
+def test_abort_on_failure_stops_the_search(pdk, tmp_path):
+    import itertools
+
+    from longhaul.errors import SimulationFailed
+
+    tech = _abort_tech(pdk, tmp_path)
+    p = problem(budget_sims=50)
+    lock = threading.Lock()
+    counter, extras, waves = itertools.count(), [], []
+
+    def fake(tech_, route_, limit, cancel=None, batch=None, ledger=None, **extra):
+        with lock:
+            index = next(counter)
+            extras.append((cancel, extra))
+        if index == 1:  # the reference is call 0; fail one seed candidate
+            raise SimulationFailed("boom")
+        return result(route_, limit, 1e-9)
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake,
+                       on_wave=lambda rows: waves.append(rows))
+    assert found.stopped == "aborted"
+    assert found.aborted_by is not None
+    assert found.aborted_by.status == "failed"
+    assert found.aborted_by.reason == "boom"
+    assert found.waves == 2 and len(waves) == 2  # reference and seed only
+    assert all(extra.get("stop_on_failure") is True for _cancel, extra in extras)
+    assert extras[0][0] is not None  # solves ran under the run-local token
+    assert extras[0][0].cancelled  # the first failure cancelled it
+
+
+def test_a_failed_reference_aborts_before_the_first_wave(pdk, tmp_path):
+    from longhaul.errors import SimulationFailed
+
+    tech = _abort_tech(pdk, tmp_path)
+    waves = []
+
+    def fake(tech_, route_, limit, cancel=None, batch=None, ledger=None, **extra):
+        raise SimulationFailed("ref boom")
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, problem(budget_sims=20), solve_fn=fake,
+                       on_wave=lambda rows: waves.append(rows))
+    assert found.stopped == "aborted"
+    assert found.aborted_by is not None and found.aborted_by.reason == "ref boom"
+    assert found.waves == 1 and len(waves) == 1
+    assert len(found.rows) == 1
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "failed"])
+def test_a_user_cancel_is_not_an_abort(pdk, tmp_path, outcome):
+    from longhaul.errors import SimulationFailed
+
+    tech = _abort_tech(pdk, tmp_path)
+    token = CancelToken()
+
+    def fake(tech_, route_, limit, cancel=None, batch=None, ledger=None, **extra):
+        token.cancel()
+        if outcome == "cancelled":
+            raise Cancelled("cancelled")
+        raise SimulationFailed("boom")
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, problem(budget_sims=20), cancel=token, solve_fn=fake)
+    assert found.stopped == "cancelled"
+    if outcome == "cancelled":
+        assert found.aborted_by is None

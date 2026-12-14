@@ -119,9 +119,11 @@ class OptimizeResult:
     waves: int
     simulated: int  # every new probe of the run, the external reference included
     cached: int
-    stopped: str  # "converged", "budget", "cancelled", "no_feasible" or "infeasible"
+    # "converged", "budget", "cancelled", "aborted", "no_feasible" or "infeasible"
+    stopped: str
     reference_simulated: int = 0  # the external reference's share of `simulated`
     reference_cached: int = 0
+    aborted_by: CandidateRow | None = None  # the failing row that ended an aborting run
 
 
 class Schedule:
@@ -199,7 +201,8 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
              stop: Callable[[], bool] | None = None,
              on_progress: Callable[[str], None] | None = None,
              executor: ProbeExecutor | None = None,
-             sigma: float | None = None) -> WaveResult:
+             sigma: float | None = None,
+             stop_on_failure: bool = False) -> WaveResult:
     """Evaluate a wave of candidates with a full pool of `schedule.jobs`.
 
     A finished candidate frees its slot for the next one, and `on_row` receives
@@ -279,6 +282,8 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
                     extra["progress"] = guarded_progress
             if sigma is not None:
                 extra["sigma"] = sigma
+            if stop_on_failure:
+                extra["stop_on_failure"] = True
             future = schedule.submit(solve_fn, tech, route, limit,
                                      cancel=cancel, batch=1, ledger=scope, **extra)
             pending[future] = (i, route, limit)
@@ -908,8 +913,17 @@ class _Run:
     reference_cached: int = 0
     executor: ProbeExecutor | None = None
     sigma: float | None = None
+    abort_on_failure: bool = False
+    abort_token: CancelToken | None = None
+    aborted_by: CandidateRow | None = None
     _live_simulated: int = 0
     _live_cached: int = 0
+
+    def __post_init__(self) -> None:
+        # With abort_on_failure every solve runs under a child of the user's
+        # token: cancelling it stops the run without cancelling the user's own.
+        self.abort_token = (CancelToken(self.cancel) if self.abort_on_failure
+                            else self.cancel)
 
     @property
     def tech(self):
@@ -929,7 +943,7 @@ class _Run:
         return self.ledger.exhausted or spent >= self.problem.budget_sims
 
     def cancelled(self) -> bool:
-        return self.cancel is not None and self.cancel.cancelled
+        return self.abort_token is not None and self.abort_token.cancelled
 
     def wave_run(self, candidates: Iterable[Candidate], label: str, *,
                  reference: bool = False,
@@ -974,6 +988,14 @@ class _Run:
             self.rows.append(row)  # completion order until the barrier
             if self.on_row is not None:
                 self.on_row(row)
+            if (self.abort_on_failure and row.status == "failed"
+                    and self.aborted_by is None
+                    and not (self.cancel is not None and self.cancel.cancelled)):
+                # The first failing row ends the run: cancel work in flight so
+                # the rest of the wave and every later wave stop.
+                self.aborted_by = row
+                if self.abort_token is not None:
+                    self.abort_token.cancel()
 
         def stop() -> bool:
             if self.cancelled():
@@ -986,11 +1008,12 @@ class _Run:
         base_reference_simulated = self.reference_simulated
         base_reference_cached = self.reference_cached
         result = run_wave(
-            self.schedule, wave_candidates(), cancel=self.cancel, solve_fn=self.solve_fn,
-            wave=self.wave, ledger=self.ledger, charge=not reference,
-            on_row=stream_row, stop=stop,
+            self.schedule, wave_candidates(), cancel=self.abort_token,
+            solve_fn=self.solve_fn, wave=self.wave, ledger=self.ledger,
+            charge=not reference, on_row=stream_row, stop=stop,
             on_progress=self.progress if self.progress is not None else None,
-            executor=self.executor, sigma=self.sigma)
+            executor=self.executor, sigma=self.sigma,
+            stop_on_failure=self.abort_on_failure)
         # Restore submission order for the barrier; the streamed prefix is replaced.
         self.rows[base_rows:] = result.rows
         for row in result.rows:
@@ -1173,7 +1196,8 @@ def _search(schedule: Schedule, problem: Problem, *,
     rules = problem.rules(tech.cfg)
     run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave, ledger,
                on_row, refs if refs is not None else {}, rules, executor=executor,
-               sigma=sigma)
+               sigma=sigma,
+               abort_on_failure=bool(getattr(tech.cfg, "abort_on_failure", False)))
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns,
                             rules=rules)
@@ -1212,8 +1236,10 @@ def _search(schedule: Schedule, problem: Problem, *,
     # The winner is the best eligible row that was actually evaluated, whether or
     # not the tolerance was large enough to call it a move.
     best = best_row(problem, run.rows, run.refs)
-    if run.cancelled():
-        stopped = "cancelled"
+    if cancel is not None and cancel.cancelled:
+        stopped = "cancelled"  # the user's own cancel beats an abort
+    elif run.aborted_by is not None:
+        stopped = "aborted"
     elif best is None:
         stopped = "infeasible" if run.domain_exhausted() else "no_feasible"
     elif run.exhausted():
@@ -1229,4 +1255,5 @@ def _search(schedule: Schedule, problem: Problem, *,
         len(run.rows) - met, run.simulated, run.cached)
     return OptimizeResult(run.rows, best, run.refs, run.wave, run.simulated, run.cached,
                           stopped, reference_simulated=run.reference_simulated,
-                          reference_cached=run.reference_cached)
+                          reference_cached=run.reference_cached,
+                          aborted_by=run.aborted_by)

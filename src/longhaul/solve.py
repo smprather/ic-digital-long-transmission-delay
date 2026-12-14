@@ -211,6 +211,13 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
     return cancelled, spent, kept
 
 
+def _first_failure(failures: dict[int, SimulationFailed]
+                   ) -> tuple[str, tuple[str, ...]]:
+    """The lowest-N failure's message and log paths (the first recorded)."""
+    failure = failures[min(failures)]
+    return str(failure), tuple(str(p) for p in failure.log_paths)
+
+
 def _decide(done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
             max_tran_s: float, max_stages: int):
     """The scan's verdict from the outcomes so far, or None while it is still open.
@@ -287,7 +294,7 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
                   max_tran_ns: float, max_stages: int, width: int,
                   cancel: CancelToken | None, simulate_fn, scope,
                   done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
-                  note, on_probe, say):
+                  note, on_probe, say, stop_on_failure: bool = False):
     """The aimed search: narrow rounds re-aimed from the measured transitions.
 
     Each round probes the candidate and its neighbours within `width`, and
@@ -318,9 +325,14 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
             tech, route, counts, cancel, simulate_fn, scope, len(counts), done,
             failures, say=say, on_probe=on_probe,
             on_failure=lambda n, e: note(n, e, "scan"),
-            stop=lambda: _aimed_met(done, max_tran_s), max_tran_ns=max_tran_ns)
+            stop=lambda: (_aimed_met(done, max_tran_s)
+                          or (stop_on_failure and bool(failures))),
+            max_tran_ns=max_tran_ns)
         if cancelled:
             return "cancelled", None, None, ()
+        if stop_on_failure and failures:
+            message, logs = _first_failure(failures)
+            return "failed", None, message, logs
         if spent:
             return "budget", None, None, ()
         hi, lo = _aimed_bounds(done, max_tran_s)
@@ -344,7 +356,8 @@ def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s:
                     cancel: CancelToken | None, say, simulate_fn,
                     done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
                     ledger: ProbeLedger | None, batch: int, note,
-                    inflight: dict[int, Future], max_tran_ns: float | None = None):
+                    inflight: dict[int, Future], max_tran_ns: float | None = None,
+                    stop_on_failure: bool = False):
     """The smallest passing even N above the odd one, reusing probes already made.
 
     Returns the probe, the even counts below it whose probe failed - the fix is
@@ -367,9 +380,13 @@ def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s:
     cancelled, spent, _left = _dispatch(
         tech, route, missing, cancel, simulate_fn, ledger, batch, done, failures,
         say=say, on_failure=lambda n, e: note(n, e, "even"),
-        stop=lambda: decided() is not None, inflight=inflight, max_tran_ns=max_tran_ns)
+        stop=lambda: (decided() is not None
+                      or (stop_on_failure and bool(failures))),
+        inflight=inflight, max_tran_ns=max_tran_ns)
     if cancelled:
         return None, [], "cancelled"
+    if stop_on_failure and failures:
+        return None, [], "failed"
     chosen = decided()
     if chosen is None:
         return None, [], "budget" if spent else None
@@ -382,7 +399,7 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
                   done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
                   ledger: ProbeLedger | None, batch: int, note,
                   inflight: dict[int, Future], max_tran_ns: float | None = None,
-                  sigma_multiplier: float = 0.0):
+                  sigma_multiplier: float = 0.0, stop_on_failure: bool = False):
     """Choose between the restorer and the next even N by late variation delay. Returns the
     fix, the probe to report, both candidate delays, any warnings, the extra probes
     and why the phase stopped early ("cancelled" or "budget") when it did."""
@@ -398,7 +415,8 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
     if policy in ("auto", "even"):
         even_probe, unresolved, interrupted = _even_candidate(
             tech, route, n + 1, max_tran_s, cancel, say, simulate_fn, done, failures,
-            ledger, batch, note, inflight, max_tran_ns=max_tran_ns)
+            ledger, batch, note, inflight, max_tran_ns=max_tran_ns,
+            stop_on_failure=stop_on_failure)
         if even_probe is not None:
             even_delay = _worst_delay(even_probe, sigma_multiplier)
             for k in unresolved:
@@ -418,7 +436,10 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
             interrupted = "budget"
         except SimulationFailed as e:
             note(n, e, "restorer")
-            warnings.append(f"[polarity] the restorer probe at N={n} failed: {e}")
+            if stop_on_failure:
+                interrupted = "failed"
+            else:
+                warnings.append(f"[polarity] the restorer probe at N={n} failed: {e}")
             restorer_probe = None
         if restorer_probe is not None:
             extras.append(restorer_probe)
@@ -457,14 +478,17 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           batch: int | None = None,
           ledger: ProbeLedger | None = None,
           executor: ProbeExecutor | None = None,
-          sigma: float | None = None) -> SolveResult:
+          sigma: float | None = None,
+          stop_on_failure: bool = False) -> SolveResult:
     """Return the smallest N whose worst stage-end transition is within the limit.
 
     `batch` is how many N values are probed at once; the default is half the
     machine's workers. The optimizer runs many candidates at once and passes 1,
     so its width goes to the candidate wave instead. A `ledger` charges every new
     probe when it is admitted and shares one launch between concurrent requests for
-    the same key."""
+    the same key. With `stop_on_failure`, the first failed probe ends the solve at
+    once as `"failed"`, cancelling the probes in flight; a user cancel still
+    reports `"cancelled"`."""
     validate_route(tech.cfg, tech.catalog, tech.stack, route,
                    wire_rc_backend=getattr(tech, "wire_rc_backend", None))
     if route.sides.active:
@@ -553,7 +577,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         status, chosen, error, error_logs = _aimed_search(
             tech, route, seed.n, max_tran_s, max_tran_ns, max_stages,
             min(batch, getattr(tech.cfg, "probe_window", 2)), cancel, simulate_fn,
-            scope, done, failures, note, on_probe, say)
+            scope, done, failures, note, on_probe, say,
+            stop_on_failure=stop_on_failure)
     else:
         def verdict_now():
             return _decide(done, failures, max_tran_s, max_stages)
@@ -561,18 +586,25 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         def reuse_for_even(n: int) -> bool:
             if not cell.inverting or tech.cfg.polarity_policy not in ("auto", "even"):
                 return False
-            kind, chosen_n = verdict_now()
+            verdict = verdict_now()
+            if verdict is None:
+                return False  # stopped by a failure before any verdict
+            kind, chosen_n = verdict
             return kind == "met" and chosen_n % 2 == 1 and n > chosen_n and n % 2 == 0
 
         cancelled, spent, inflight = _dispatch(
             tech, route, range(1, max_stages + 1), cancel, simulate_fn, scope, batch,
             done, failures, say=say, on_probe=on_probe,
             on_failure=lambda n, e: note(n, e, "scan"),
-            stop=lambda: verdict_now() is not None, reuse=reuse_for_even,
-            max_tran_ns=max_tran_ns)
+            stop=lambda: (verdict_now() is not None
+                          or (stop_on_failure and bool(failures))),
+            reuse=reuse_for_even, max_tran_ns=max_tran_ns)
         verdict = verdict_now()
         if cancelled:
             status = "cancelled"
+        elif stop_on_failure and failures:
+            status = "failed"
+            error, error_logs = _first_failure(failures)
         elif verdict is not None:
             kind, n = verdict
             if kind == "failed":
@@ -608,7 +640,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
              extra_probes, interrupted) = _fix_polarity(
                 tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done,
                 failures, scope, batch, note, inflight, max_tran_ns=max_tran_ns,
-                sigma_multiplier=sigma_multiplier)
+                sigma_multiplier=sigma_multiplier, stop_on_failure=stop_on_failure)
         except Cancelled:
             interrupted = "cancelled"
         # A cancel can also land while a cached candidate returns normally, so
@@ -619,6 +651,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             status, chosen = interrupted, None
             polarity_fix = polarity_even = polarity_restorer = None
             warnings, extra_probes = [], []
+            if interrupted == "failed" and failures:
+                error, error_logs = _first_failure(failures)
             if interrupted == "budget":
                 warnings = ["[polarity] the polarity fix was not evaluated: the probe "
                             "budget ran out"]

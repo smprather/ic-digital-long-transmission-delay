@@ -778,6 +778,30 @@ extracted cell netlists), reduces the netlists to one lump at runtime and
 solves. It needs ngspice and Magic but no PDK checkout; `longhaul demo --gui`
 opens the GUI on the same config.
 
+### Abort on the first failure
+
+By default a sweep or an optimizer run carries on past a failure and reports
+it with the rest. To stop at the first one instead:
+
+```toml
+[execution]
+abort_on_failure = true
+```
+
+A failure is any simulation that fails, even one the stage search could have
+worked around, and any point or candidate whose solve fails. In a sweep, a
+point the wire-RC backend refuses when the run starts is one too, and the run
+stops before simulating anything. Not failures: a route that cannot meet the
+limit, an infeasible design, a spent probe budget, the points the sweep
+preview already lists as skipped, and the candidates the optimizer skips for
+breaking a rule.
+
+On the first failure the run cancels the work still in flight, farm jobs
+included, and keeps the results so far: the sweep's CSV and plots, or the
+optimizer's rows and best design. It names the point or candidate that failed
+and its error, and the CLI exits 1. The setting is read when each run starts,
+so reloading the config in the GUI applies it to the next run.
+
 ### Diagnosing a config
 
 ```sh
@@ -1115,7 +1139,9 @@ returns to the supply rail.
 
 ## Sweeps
 
-`longhaul sweep` solves a grid of routes and draws one plot per output.
+`longhaul sweep` solves a grid of routes and draws one plot per output. With
+`[execution] abort_on_failure = true` the run stops at the first failed point,
+cancelling work in flight and keeping the points finished so far.
 
 ```sh
 uv run longhaul sweep --config configs/sg13cmos5l_slow.toml --sweep my-sweep.toml
@@ -1253,7 +1279,10 @@ refuses it.
 Anchoring the things you cannot change and searching the rest is a different
 question from a sweep: instead of "what does each point do", it is "which design
 is best". `longhaul optimize` answers it by simulating candidates, in batches,
-with no surrogate model — every number it reports is a real SPICE solve.
+with no surrogate model — every number it reports is a real SPICE solve. With
+`[execution] abort_on_failure = true` the run stops at the first failed
+candidate (the reference solve included), cancels the work in flight, and
+keeps the rows and best design evaluated so far.
 
 Say the length, the transition limit, the spacing and the plane/over rules are
 fixed, and the layer, the driver and the wire width are yours to choose. Then:

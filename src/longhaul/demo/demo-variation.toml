@@ -188,6 +188,11 @@ max = 200.0
 # Sliders snap to step, and a tick marks every step.
 step = 10.0
 
+# Run policy for sweeps and optimizations. Uncommented, the first failed point
+# or candidate stops the run (results so far are kept) instead of continuing.
+# [execution]
+# abort_on_failure = true
+
 [solve]
 # Max-transition slider default, in ns. The slider's range runs from the
 # smallest to the largest input-slew index of the selected cell's Liberty

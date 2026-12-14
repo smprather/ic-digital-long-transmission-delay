@@ -721,3 +721,29 @@ def test_ir_window_defaults_and_validation(tmp_path):
     for start, end in ((75.0, 75.0), (-1.0, 75.0), (10.0, 101.0), (80.0, 20.0)):
         with pytest.raises(ConfigError, match="measure.ir_drop"):
             load_config(_config_with_ir_window(tmp_path, start, end))
+
+
+def _config_with_execution(tmp_path, body: str, lsf_body: str | None = None) -> Path:
+    path = tmp_path / "execution.toml"
+    text = CONFIG.read_text() + f"\n[execution]\n{body}\n"
+    if lsf_body is not None:
+        text += f"\n[execution.lsf]\n{lsf_body}\n"
+    path.write_text(text)
+    return path
+
+
+def test_abort_on_failure_defaults_off():
+    assert load_config(CONFIG).abort_on_failure is False
+
+
+def test_abort_on_failure_is_read_from_execution(tmp_path):
+    alone = load_config(_config_with_execution(tmp_path, "abort_on_failure = true"))
+    assert alone.abort_on_failure is True
+    both = load_config(_config_with_execution(
+        tmp_path, "abort_on_failure = true", _lsf_body()))
+    assert both.abort_on_failure is True and both.execution_lsf is not None
+
+
+def test_abort_on_failure_must_be_a_bool(tmp_path):
+    with pytest.raises(ConfigError, match=r"execution\.abort_on_failure"):
+        load_config(_config_with_execution(tmp_path, 'abort_on_failure = "yes"'))

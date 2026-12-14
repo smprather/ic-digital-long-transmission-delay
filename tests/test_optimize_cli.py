@@ -361,3 +361,35 @@ def test_the_cli_uses_the_problems_sigma(pdk, tmp_path, run_under, monkeypatch):
     assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path, text)),
                  "--out", str(tmp_path / "run")]) == 0
     assert seen == [1.5]
+
+
+def _aborted_result(pdk):
+    good = a_result(pdk)
+    failed = CandidateRow(route=make_route(pdk, drive=2), status="failed",
+                          max_tran_ns=0.5, wave=2, reason="probe boom")
+    return OptimizeResult(rows=[good.rows[0], failed], best=good.best, refs=good.refs,
+                          waves=2, simulated=4, cached=1, stopped="aborted",
+                          aborted_by=failed)
+
+
+def test_an_aborted_run_exits_1_and_names_the_failing_row(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "search", lambda *a, **k: _aborted_result(pdk))
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir)]) == 1
+    out = capsys.readouterr().out
+    assert "a candidate failed and [execution] abort_on_failure is set" in out
+    assert "aborted by:" in out
+    assert "probe boom" in out
+    assert "best: N=3" in out  # the best evaluated so far is still reported
+    assert (out_dir / "candidates.csv").exists()
+
+
+def test_an_aborted_json_run_prints_the_best_with_stopped_aborted(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "search", lambda *a, **k: _aborted_result(pdk))
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(tmp_path / "run"), "--json"]) == 1
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["stopped"] == "aborted" and doc["n_stages"] == 3

@@ -459,3 +459,127 @@ def test_width_sweep_crosses_a_track_boundary(pdk, tmp_path):
             writer.write(pt, "s-going")
     rows = list(csv.DictReader(path.open()))
     assert [float(r["gap_um"]) for r in rows] == pytest.approx([0.18, 0.52])
+
+
+# --- abort on failure -------------------------------------------------------
+
+
+def _four_point_plan(pdk):
+    from longhaul.sweep import plan_sweep
+    from longhaul.sweep_spec import parse_sweep
+
+    return plan_sweep(parse_sweep({"sweep": {
+        "x": {"param": "length_um", "values": [1000.0, 2000.0, 3000.0, 4000.0]}}}),
+        pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+
+def _abort_tech(pdk, tmp_path):
+    from dataclasses import replace as dc_replace
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = dc_replace(tech.cfg, abort_on_failure=True)
+    return tech
+
+
+def test_abort_on_failure_stops_a_sequential_sweep(pdk, tmp_path):
+    tech, plan = _abort_tech(pdk, tmp_path), _four_point_plan(pdk)
+    calls = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             **extra):
+        calls.append((extra, cancel))
+        if len(calls) == 2:
+            return canned_result(route, max_tran_ns, status="failed")
+        return canned_result(route, max_tran_ns)
+
+    got = list(run_sweep(tech, plan, "s", solve_fn=fake))
+    assert len(got) == 2 and len(calls) == 2
+    assert [g.aborted for g in got] == [False, True]
+    assert got[1].result is not None and got[1].result.error == "boom"
+    assert all(extra.get("stop_on_failure") is True for extra, _cancel in calls)
+
+
+class _Concurrent:
+    allows_concurrent_points = True
+    max_jobs = 2
+
+    def run_probe(self, job, work_dir, *, progress=None, cancel=None):
+        raise AssertionError("the stand-in solve never runs a probe")
+
+    def close(self):
+        pass
+
+
+def test_abort_on_failure_cancels_concurrent_points(pdk, tmp_path):
+    import itertools
+
+    tech, plan = _abort_tech(pdk, tmp_path), _four_point_plan(pdk)
+    entered, lock = threading.Event(), threading.Lock()
+    counter, calls = itertools.count(), []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             **extra):
+        with lock:
+            index = next(counter)
+            calls.append(cancel)
+        if index == 0:
+            assert entered.wait(5), "a sibling point never started"
+            return canned_result(route, max_tran_ns, status="failed")
+        entered.set()
+        assert cancel is not None and cancel.wait(5), "the sibling was not cancelled"
+        return canned_result(route, max_tran_ns, status="cancelled")
+
+    got = list(run_sweep(tech, plan, "s", solve_fn=fake, executor=_Concurrent()))
+    assert len(got) == 1 and got[0].aborted
+    assert sum(g.aborted for g in got) == 1
+    assert all(c.cancelled for c in calls[1:])
+
+
+def test_a_tolerated_probe_failure_aborts_the_sweep(pdk, tmp_path):
+    from dataclasses import replace as dc_replace
+
+    tech, plan = _abort_tech(pdk, tmp_path), _four_point_plan(pdk)
+    calls = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             **extra):
+        calls.append(1)
+        result = canned_result(route, max_tran_ns)
+        return dc_replace(result, failed=(
+            {"n": 2, "phase": "scan", "error": "probe boom", "logs": []},))
+
+    got = list(run_sweep(tech, plan, "s", solve_fn=fake))
+    assert len(calls) == 1 and len(got) == 1 and got[0].aborted
+    assert got[0].result is not None
+    assert got[0].result.failed[0]["error"] == "probe boom"
+
+
+def test_a_refused_point_aborts_before_any_solve(pdk, tmp_path):
+    tech, plan = _abort_tech(pdk, tmp_path), _four_point_plan(pdk)
+    tech.rc_refusal = lambda route: "wire RC: planes: KeyError: nope"
+    calls = []
+
+    def fake(*args, **kwargs):
+        calls.append(1)
+        raise AssertionError("a solve ran after a run-time refusal")
+
+    got = list(run_sweep(tech, plan, "s", solve_fn=fake))
+    assert calls == []
+    assert len(got) == 1 and got[0].aborted
+    assert got[0].error == "wire RC: planes: KeyError: nope"
+
+
+def test_abort_off_runs_every_point(pdk, tmp_path):
+    tech, plan = fake_tech(pdk, tmp_path), small_plan(pdk)
+    extras = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             **extra):
+        extras.append(extra)
+        status = "failed" if len(extras) == 2 else "met"
+        return canned_result(route, max_tran_ns, status=status)
+
+    got = list(run_sweep(tech, plan, "s", solve_fn=fake))
+    assert len(got) == plan.point_count
+    assert all("stop_on_failure" not in extra for extra in extras)
+    assert not any(g.aborted for g in got)

@@ -543,3 +543,25 @@ def test_cli_summary_lists_supply(result, capsys):
     assert "IR drop, output fall: 1.67 %" in out
     assert "IR drop worst stage: 2" in out
     assert "IR drop worst edge: rise" in out
+
+
+def test_an_aborted_sweep_exits_1_and_names_the_point(fake_cli, monkeypatch, capsys):
+    fake_cli.tech.cfg = replace(fake_cli.tech.cfg, abort_on_failure=True)
+    seen = []
+
+    def fake(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             **extra):
+        seen.append(route)
+        if len(seen) == 2:
+            return canned_result(route, max_tran_ns, status="failed")
+        return canned_result(route, max_tran_ns)
+
+    monkeypatch.setattr("longhaul.cli.solve", fake)
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
+                 "--out", str(fake_cli.out)]) == 1
+    out = capsys.readouterr().out
+    assert "aborted at the first failure, after 2 of 3 points" in out
+    assert "length_um=2000" in out
+    assert "boom" in out
+    rows = list(csv.DictReader((fake_cli.out / "points.csv").open()))
+    assert len(rows) == 2

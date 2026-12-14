@@ -2235,3 +2235,34 @@ def test_live_sorting_stays_off_and_header_clicks_resort(qtbot, pdk, tmp_path):
     assert tab.results.isSortingEnabled()
     assert header.sortIndicatorSection() == delay_column
     assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+
+
+def _aborted_search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+                    on_wave=None, on_row=None, refs=None):
+    tech = schedule.tech
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    met = a_row(base, max_tran_ns=problem.max_tran_ns)
+    failed = CandidateRow(route=base, status="failed",
+                          max_tran_ns=problem.max_tran_ns, wave=2,
+                          reason="probe boom")
+    rows = [met, failed]
+    if refs is not None:
+        refs.update({"delay": 2e-9})
+    _emit(rows, on_row)
+    return OptimizeResult(rows=rows, best=met, refs={"delay": 2e-9}, waves=2,
+                          simulated=2, cached=0, stopped="aborted",
+                          aborted_by=failed)
+
+
+def test_an_aborted_run_shows_the_reason(qtbot, pdk, tmp_path):
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=_aborted_search)
+    qtbot.addWidget(keep_alive(w))
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    text = tab.status_label.text()
+    assert text.startswith("aborted")
+    assert "probe boom" in text
+    assert tab.run_label.text().endswith("aborted")

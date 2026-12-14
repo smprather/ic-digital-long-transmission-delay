@@ -1544,3 +1544,27 @@ def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()
     assert tab.status_label.text() == "cancelled after 2 of 6 points"
+
+
+def test_abort_on_failure_shows_the_status(qtbot, pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, abort_on_failure=True)
+    seen = []
+
+    def fake(tech_, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             **extra):
+        seen.append(route)
+        if len(seen) == 2:
+            return canned_result(route, max_tran_ns, status="failed")
+        return canned_result(route, max_tran_ns)
+
+    w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0, sweep_solve_fn=fake)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    text = w.sweep_tab.status_label.text()
+    assert text.startswith("aborted at the first failure after 2 of 6 points:")
+    assert "boom" in text
+    assert len(w.sweep_tab.points) == 2

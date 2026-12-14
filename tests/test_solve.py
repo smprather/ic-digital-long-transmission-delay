@@ -1194,3 +1194,69 @@ def test_a_solve_skips_the_preparation_queue(tmp_tech, route):
     assert errors == []
     assert out[0].status == "met"
     assert held_during_wire == [2]  # its preparation ran over the full pool
+
+
+def test_stop_on_failure_ends_the_solve_at_the_first_failed_probe(
+        tmp_tech, route, monkeypatch):
+    # Seed pinned at 2: the first window probes N=1 and N=2. N=1 fails although
+    # N=4 would meet the limit.
+    seen = []
+    curve = {1: 50, 2: 50, 3: 30, 4: 10}
+    r = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020,
+              simulate_fn=fake(curve, seen=seen, fail={1: "boom"}),
+              stop_on_failure=True)
+    assert (r.status, r.n_stages, r.error) == ("failed", None, "boom")
+    assert 1 in seen and max(seen) <= 2  # nothing above the in-flight window
+    assert r.failed and r.failed[0]["n"] == 1 and r.failed[0]["error"] == "boom"
+
+
+def test_a_failure_the_search_routes_around_still_fails_with_stop_on_failure(
+        tmp_tech, route, monkeypatch):
+    curve = {1: 50, 2: 50, 3: 30, 4: 10}
+    off = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020,
+                simulate_fn=fake(curve, fail={1: "boom"}))
+    assert (off.status, off.n_stages) == ("met", 4)
+    on = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020,
+               simulate_fn=fake(curve, fail={1: "boom"}), stop_on_failure=True)
+    assert (on.status, on.error) == ("failed", "boom")
+
+
+def test_stop_on_failure_cancels_probes_in_flight(tmp_tech, route, monkeypatch):
+    started = threading.Event()
+    released = threading.Event()
+
+    def sim(tech, route_, n, cancel=None, end=None, netlists=None, ledger=None,
+            max_tran_ns=None):
+        if n == 1:
+            assert started.wait(5)
+            raise SimulationFailed("boom")
+        started.set()
+        if cancel is not None and cancel.wait(5):
+            released.set()
+        raise Cancelled("cancelled")
+
+    t0 = time.monotonic()
+    r = solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020,
+              simulate_fn=sim, stop_on_failure=True)
+    assert (r.status, r.error) == ("failed", "boom")
+    assert released.is_set()
+    assert time.monotonic() - t0 < 5
+
+
+def test_stop_on_failure_with_the_n1_scan_and_an_inverting_cell(scan_one_tech, inv_route):
+    # N=3 fails while N=1 is still running, so the scan has no verdict yet: the
+    # failure alone stops it, and the even-N reuse must not ask for a verdict.
+    quick = fake({n: 30 for n in range(1, 9)}, fail={3: "boom"})
+
+    def sim(tech, route_, n, cancel=None, **kwargs):
+        if n == 1:
+            if cancel is not None:
+                cancel.wait(5)
+            raise Cancelled("cancelled")
+        return quick(tech, route_, n, cancel, **kwargs)
+
+    t0 = time.monotonic()
+    r = solve(scan_one_tech, inv_route, 0.020, simulate_fn=sim, batch=4,
+              stop_on_failure=True)
+    assert (r.status, r.error) == ("failed", "boom")
+    assert time.monotonic() - t0 < 5
