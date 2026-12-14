@@ -123,7 +123,8 @@ class LoadProgressPanel(QWidget):
         if self._files:
             self.bar.setValue(int(100 * shown_bytes / self._total_bytes)
                               if self._total_bytes else 100)
-            text = (f"{self._done_files}/{len(self._files)} files · "
+            noun = "file" if len(self._files) == 1 else "files"
+            text = (f"{self._done_files}/{len(self._files)} {noun} · "
                     f"{human_size(shown_bytes)}/{human_size(self._total_bytes)}"
                     f" · {elapsed:.0f} s")
         else:

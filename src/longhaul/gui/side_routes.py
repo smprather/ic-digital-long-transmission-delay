@@ -279,7 +279,7 @@ class SideRoutesDialog(QDialog):
         self.period_spin.setSingleStep(1.0)
         self.period_spin.setSuffix(" ns")
         self.period_spin.valueChanged.connect(lambda _v: self.changed.emit())
-        period_form.addRow("Period (ns)", self.period_spin)
+        period_form.addRow("Period", self.period_spin)
         layout.addLayout(period_form)
         self.plan_view: TrackPlanView | None = TrackPlanView(self) if plan else None
         if self.plan_view is not None:

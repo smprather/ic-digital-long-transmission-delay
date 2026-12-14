@@ -266,10 +266,10 @@ uv run longhaul gui --config configs/sg13cmos5l_slow.toml
 ```
 
 The desktop entry point needs the `gui` extra (`uv sync` has it through the dev
-group). Cell controls, grid-snapping sliders, a results panel, a route schematic,
-per-stage measurements, the end-of-line waveform, a Sweep tab that runs the same
-sweeps as the CLI with live plots, and an Optimize tab that runs the same search
-as `longhaul optimize`. The three tabs can run at once on one shared compute
+group). Vth and Family controls, grid-snapping sliders, a results panel, a route
+schematic, per-stage measurements, the end-of-line waveform, a Sweep tab that
+runs the same sweeps as the CLI with live plots, and an Optimize tab that runs
+the same search as `longhaul optimize`. The three tabs can run at once on one shared compute
 budget: Solve gets priority and skips the queue, while Sweep and Optimize
 equal-share what is left. Each edit cancels the running solve and starts a
 new one after a short debounce, so dragging a slider never queues
@@ -1003,12 +1003,20 @@ Save, Save as... and Load... buttons.
 
 The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
-input pane leads with Length, Cell, Drive, Layer, the transition limit and
-**N sigma**; geometry, coupling, load and supply settings sit under
-**Advanced**. Every slider moves one defined step per wheel notch: one grid
-step for a numeric slider, one choice for a discrete one. **Run solve** submits
-the snapshot the controls hold, and **Auto update** (on by default) debounces
-and submits the latest valid snapshot as the inputs settle.
+input pane is grouped by teal section headings: **Inputs**, **Geometry**,
+**Coupling**, **Load** and **Supply**. **Inputs** leads with **Length**, **Vth**,
+**Family**, **Drive**, **Routing layer**, **Max transition** and **N sigma**.
+Every slider moves one defined step per wheel notch: one grid step for a numeric
+slider, one choice for a discrete one. **Run solve** submits the snapshot the
+controls hold, and **Auto update** (on by default) debounces and submits the
+latest valid snapshot as the inputs settle.
+
+GUI values use one display format: `µm`, `µm²` and `×` for length, area and
+multipliers, auto-scaled times (`6.46 ns`, `451 ps`), and one unit per table
+column or plot axis chosen from its largest value. Controls show the unit beside
+the value; labels, column headers and metric choices use one name per setting
+across all three tabs. The CLI text, JSON, CSV and TOML keys keep their ASCII
+names and units.
 
 A route schematic sits at the top of the results pane, above the result views,
 so it stays visible in both. It is derived from the accepted result only:
@@ -1031,8 +1039,11 @@ so it stays visible in both. It is derived from the accepted result only:
   end-load symbol is omitted. With an open end, the path ends at B with no
   receiver symbol.
 - A result with no selected probe has no confirmed stage count or topology, so
-  the previous schematic stays on screen labelled as previous, or the pane shows
-  an awaiting-result state. A polarity repair is never inferred from the config.
+  the pane shows an honest empty state. A polarity repair is never inferred from
+  the config. When the solve cannot meet its limit, the schematic shows the best
+  attempt under **best attempt · N stages · misses the limit**, or says
+  **no design meets the limit** when no stage count was tried; it never reads
+  awaiting after a result has arrived.
 
 The Sweep tab shows the plan's total point count as the draft changes; it does
 not expose a planning budget, so nothing is thinned silently. A large plan is
@@ -1042,15 +1053,20 @@ set `max_points` for the CLI or a replay.
 
 The results area has two tabs:
 
-- **Results**: the summary groups base delay, late variation delay, the arrival window,
-  worst transition (with its limit, worst stage and edge), repeater count,
-  energy per cycle and area. Every remaining
-  registry value (timing, variation, repeaters, energy, wire, polarity) is under
-  **Details**, formatted through the output registry; a value the result does not
-  carry is left out, and the polarity group appears only when the solve applied,
-  or tried to apply, a polarity fix. A result belonging to an older route is
-  marked **Previous result** in the results and schematic headings. The
-  waveform also labels the older snapshot.
+- **Results**: the top line names the current result snapshot and state. When
+  the limit cannot be met it adds the block
+  `Cannot meet max transition 0.05 ns. Best attempt: 64 stages, worst transition 97.3 ps.`
+  (or just the first sentence when no stage count was tried), and the empty
+  result tables stay hidden. Reachable results lead with base delay, late
+  variation delay, arrival window, base delay / length, stages, energy per cycle
+  and area, followed by grouped tables for the remaining registry values
+  (timing, variation, structure, energy, supply, RC), formatted through the
+  output registry; a value the result does not carry is left out, and the
+  polarity group appears only when the solve applied, or tried to apply, a
+  polarity fix. Summary labels match the table labels; in particular **Base
+  delay** is the late-critical edge's nominal delay while **Worst nominal
+  delay** is the larger nominal edge delay. The two worst IR-drop rows are
+  **Worst IR drop** (mV) and **Worst IR drop / VDD** (%).
 - **End-of-line waveform**: both edges against time in ns, with the VDD/2 and
   `[measure] delay_target_swing_pct` levels marked and each delay annotated at
   the input's threshold crossing plus the delay, where its trace crosses the
@@ -1077,11 +1093,10 @@ Per-stage measurements are no longer a chart: they stay in the result data, in
 `longhaul solve --json` (`probe.tran_rise_s`, `probe.tran_fall_s`,
 `probe.stage_delay_rise_s`, `probe.stage_delay_fall_s`) and in the CLI exports.
 
-**Copy text**, **Copy JSON** and **Copy previous result** put the current
-result's text rendering, its JSON, and the previous result (explicitly labelled)
-on the clipboard. **Save**, **Save as...** and **Load...** write and read the
-Solve file (see [Solve file](#solve-file)): every route field the tab shows,
-the transition limit, sigma and the neighbor settings as entered. **Save**
+**Copy text** and **Copy JSON** put the current result's text rendering and its
+JSON on the clipboard. **Save**, **Save as...** and **Load...** write and read
+the Solve file (see [Solve file](#solve-file)): every route field the tab shows,
+Max transition, sigma and the neighbor settings as entered. **Save**
 writes the tab's current file, overwriting it without asking, and is grayed out
 until there is one (from Load, Save as..., or a file opened with the window).
 **Save as...** writes to a chosen file and makes it current; **Load...** reads
@@ -1110,17 +1125,21 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 
 ![A layer sweep with four metrics, each layer over its adjacent layers below and above](docs/images/sweep-tab.png)
 
-- Pick the x axis and up to three group-by parameters, each with values or a
-  range. The fixed-values table holds every parameter the sweep does not vary;
-  **Import Solve tab parameters** fills it from the Solve tab (it also fills
-  when the tab is first opened).
-- **Plan** previews the routes, points, cache hits and time. **Run sweep** starts
-  the sweep on a worker thread and the footer **Cancel** stops it, keeping the finished points.
-  The status line reads `running: k of M points`, then `done`, `cancelled after
-  k of M points` or `error`.
-- One plot per ticked output fills in live (redrawn at most every 200 ms), with
-  one legend above. Click a plot, or pick it beside **Enlarge**, to open it
-  enlarged in its own window.
+- Pick the x axis under **Primary axis** and up to three **Group by**
+  parameters, each with values or a range; **While layer varies** sets the
+  adjacent-layer rules. The fixed-values table holds every parameter the sweep
+  does not vary; **Import Solve tab parameters** fills it from the Solve tab
+  (it also fills when the tab is first opened). The metrics list and parameter
+  table size to their content, and the preview collapses when empty.
+- **Plan** previews the routes, points, cache hits and time, while the
+  per-layer geometry stays in the settings pane. **Run sweep** starts the sweep
+  on a worker thread and the footer **Cancel** stops it, keeping the finished
+  points. The status line reads `running: k of M points`, then `done`,
+  `cancelled after k of M points` or `error`; counts of one use the singular.
+- One plot per ticked output fills in live (redrawn at most every 200 ms). A
+  legend sits above the plots when there is more than one series. Click a plot,
+  or pick it beside **Enlarge**, to open it enlarged in its own window; the
+  Enlarge picker is disabled with the placeholder **Plot** until plots exist.
 - The run is recorded under the cache directory's `sweeps` folder, like the CLI.
 - **Save**, **Save as...** and **Load...** write and read a sweep file;
   **Export** copies `points.csv` and `sweep.toml` and writes a PNG per output
@@ -1135,11 +1154,12 @@ brings it forward) that runs the same measurement as the
 `longhaul calibrate` command in the window: the Solve
 tab's current route is summarized read-only, the accuracy target defaults
 to 1%, and the golden π length is prefilled with the smallest cell width in
-the catalog (the cell is named beside the field). **Start** runs the
+the catalog (the cell is named beside the field). **Run calibration** runs the
 calibration as a background job — a solve can run alongside it, and the
 footer's shared compute budget still gives the solve priority. Each
-measured step fills the table (drive, π count, delay and transition error,
-pass) as it lands; **Cancel** stops the run, and the dialog takes no answer
+measured step fills the table (drive, **π count** with a tooltip naming
+`path.pi_per_span`, delay and transition error, pass) as it lands; **Cancel**
+stops the run, and the dialog takes no answer
 from a cancelled run. When the run finishes, the answer line
 (`pi_per_span = N`) is shown: **Apply to this window** adopts the count for
 every tab's future solves and re-solves, and **Copy config line** puts the
@@ -1166,9 +1186,9 @@ neighbor wire beside the victim:
 
 and two shared fields:
 
-- **Period (ns)**: the switching period of the victim and its neighbors. Half
-  of it must exceed the input ramp; a stage count that cannot settle inside
-  a half-period is reported infeasible (below).
+- **Period**: the switching period of the victim and its neighbors (the value
+  shows `ns`). Half of it must exceed the input ramp; a stage count that cannot
+  settle inside a half-period is reported infeasible (below).
 - **Neighbor timing**: **Launched together** (the default) starts every route
   at A at the same time and lets the simulation decide where the edges meet —
   the real answer for a bus whose bits launch together. **Re-aligned at every
@@ -1505,30 +1525,33 @@ The GUI's third tab does the same search:
   stays pinned under them, and the file buttons and status line share the bottom
   bar with **Apply selected** and **Apply best**. The shared footer **Cancel**
   stops the run.
-- **Fixed parameters** is a collapsible group with every anchored field:
+- **Fixed parameters** is a heading with a checkbox and every anchored field:
   length, spacing, layer below, layer above, below/above density, via cuts,
   supply-pin resistance, cap multiplier, active side routes, end load and N sigma. They are editable
   but never searched; Import replaces the route snapshot, and the line above
   the settings confirms it, side routes on or off included.
-- **Objective** is one weight list: late variation delay starts at 1.0, and the
-  arrival window, energy and area at 0.0. Raise any term to trade it against the
-  others.
-- Each non-monotonic knob has a typed **Locked / Search** field, including the
-  transition limit; spacing is always locked because more spacing only helps.
+- **Objective** has the hint `Weights; delay defaults to 1. Each term is divided
+  by the fixed reference design's value.` Late variation delay starts at 1.0,
+  and the arrival window, energy and area at 0.0. Raise any term to trade it
+  against the others.
+- **Knobs** has the hint `Locked = one value; Search = free to optimize.` Each
+  non-monotonic knob has a typed **Locked / Search** field, including
+  **Max transition**; spacing is always locked because more spacing only helps.
   A numeric search knob has an explicit **Range** (`min`, `max`, `step`)
   or **List** editor; categorical knobs take a comma list or `all`. Search
   tuning (candidates in flight, convergence criteria, restarts) is behind its
   own collapsible control, next to the search name and new-probe budget.
-- The summary above the table carries units and the percentage change against
-  the locked base design, and says how many candidates were rejected.
+- The summary above the table carries the best design with units and says how
+  many candidates were rejected; the run name and state appear once in the
+  header, and the bottom bar carries live progress.
 - The sortable results table keeps Pareto rows in bold and shows base delay,
-  late variation delay, arrival window and both whole-route sigmas alongside stages,
+  late variation delay, window and both whole-route sigmas alongside stages,
   energy and area. **Show** filters **Feasible**, **Failed** or
   **All** rows, and a **Reason** column names the cap or failure for the rows
   that have one.
 - **Apply selected** uses the row currently selected; **Apply best** and a
   double-click use the winning candidate. Both set the Solve tab to that exact
-  route and transition limit and re-solve it.
+  route and **Max transition** and re-solve it.
 - The scatter under the table (drag the divider between them to trade height)
   plots any two numeric columns, late variation delay against energy by default,
   each axis linear or **log**. **Color by** takes any column (an ordered one,
@@ -1559,8 +1582,10 @@ the rows that pass: ranks and the bold front rows are recomputed over them, the
 best design (the summary, the scatter star and **Apply best shown**) is the
 best of them, and the summary says when the run's own winner is filtered out;
 the scatter refits and draws only them, and the status line under the table reads
-`showing 37 of 412 · 2 filters (Layer, Energy (pJ))` (or `412 candidates` with
-no filter). A candidate's score never changes with a filter: objectives stay
+`showing 37 of 412 · 2 filters (Layer, Energy (pJ)) · bold = Pareto front over
+late variation delay, window, energy and area (eligible designs)` (or
+`412 candidates` followed by the same bold note, with no filter). A candidate's
+score never changes with a filter: objectives stay
 normalised by the run's reference design. **Remove filters** clears every
 column filter at once and leaves the **Show** combo as it is; a popup's own
 **Clear** removes just that column.

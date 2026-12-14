@@ -22,6 +22,7 @@ MAX_STEPS = 10_000  # a max box that would make more steps than this is rejected
 NAME_WIDTH = 80
 VALUE_WIDTH = 104
 MAX_BOX_WIDTH = 64
+MAX_TRACK_TICKS = 10  # at most about ten tick marks, major and minor, per track
 
 LAYER_BELOW_HELP = (
     "Layer below the route, used to calculate wire capacitance. "
@@ -369,16 +370,27 @@ class _TickStrip(QWidget):
 
     def _label_indices(self, stride: int) -> list[int]:
         """The label indices a given stride would produce. O(n / stride)."""
-        return even_labels(len(self._texts) - 1, stride, self._phase)
+        phase = 0 if self._phase is None else self._phase
+        return even_labels(len(self._texts) - 1, stride, phase)
 
     def minor_ticks(self) -> list[int]:
-        """The unlabelled positions that get a short tick, at a stride that keeps
-        them MIN_DRAWN_TICK_PX apart: O(width / MIN_DRAWN_TICK_PX), not O(steps)."""
-        tick_stride = self._tick_stride()
-        if tick_stride == 0:
+        """Unlabelled short ticks on a finer grid, keeping the total tick marks
+        on the track to about MAX_TRACK_TICKS and the spacing drawable."""
+        n = len(self._texts) - 1
+        if n < 1:
             return []
+        budget = MAX_TRACK_TICKS - len(self._labels)
+        base = self._tick_stride()
+        if budget <= 0 or base <= 0:
+            return []
+        stride = max(base, math.ceil(n / max(1, budget)))
         labelled = set(self._labels)
-        return [k for k in range(0, len(self._texts), tick_stride) if k not in labelled]
+        while stride < n:
+            out = [k for k in range(stride, n, stride) if k not in labelled]
+            if len(out) <= budget:
+                return out
+            stride += 1
+        return []
 
     def _tick_stride(self) -> int:
         """Minor-tick spacing in steps, or 0 when ticks would smear into a bar."""
@@ -406,9 +418,12 @@ class _TickStrip(QWidget):
         return [QRectF(left, MAJOR_TICK_PX, right - left, height)
                 for _k, left, right in self._rects()]
 
+    @staticmethod
+    def _overlaps_rects(rects) -> bool:
+        return any(b[1] - a[2] < LABEL_GAP_PX / 2 for a, b in itertools.pairwise(rects))
+
     def _overlaps(self, stride: int) -> bool:
-        rects = self._rects(stride)
-        return any(b[1] - a[2] < LABEL_GAP_PX / 2 for a, b in zip(rects, rects[1:]))
+        return self._overlaps_rects(self._rects(stride))
 
     def _px_per_step(self) -> float:
         n = len(self._texts) - 1
@@ -424,16 +439,27 @@ class _TickStrip(QWidget):
         metrics = QFontMetrics(self.font())
         widest = max((metrics.horizontalAdvance(t) for t in self._texts), default=0)
         start = label_stride(n, self._px_per_step(), widest + LABEL_GAP_PX)
-        # Walk the candidate strides upwards until the labels would not overlap.
-        # Clamping an end label into the strip shifts it off its tick, so the
-        # first stride that fits is the one to use.
-        stride, labels = n, [0, n]
-        for candidate in _label_strides(n):
-            if candidate < start:
-                continue
-            if not self._overlaps(candidate):
-                stride, labels = candidate, even_labels(n, candidate, self._phase)
+        # Walk the strides upwards until the labels do not overlap, and cap the
+        # count to about MAX_TRACK_TICKS. Clamping an end label into the strip
+        # shifts it off its tick, so the first stride that fits is the one to use.
+        cap_stride = max(1, math.ceil(n / (MAX_TRACK_TICKS - 1)))
+        stride = max(start, cap_stride)
+        phase = 0 if self._phase is None else self._phase
+        while True:
+            labels = even_labels(n, stride, phase)
+            rects = []
+            for k in labels:
+                text = self._texts[k]
+                width = metrics.horizontalAdvance(text)
+                x = self._slider.tick_x(k)
+                left = min(max(x - width / 2, 0), max(self.width() - width, 0))
+                rects.append((k, left, left + width))
+            if (len(labels) <= MAX_TRACK_TICKS
+                    and not self._overlaps_rects(rects)) or stride >= n:
                 break
+            stride += 1
+        if stride >= n:
+            stride, labels = n, [0, n]
         self._labels = labels
         if stride != self._stride:
             self._stride = stride
@@ -502,17 +528,26 @@ class _Row:
         grid.setColumnStretch(COL_TRACK, 1)
         name = QLabel(label)
         name.setMinimumWidth(NAME_WIDTH)
-        readout.setFixedWidth(VALUE_WIDTH)
-        readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        readout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        readout.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         height = track.slider.sizeHint().height()
         name.setFixedHeight(height)
         top = Qt.AlignmentFlag.AlignTop
         grid.addWidget(name, row, COL_NAME, alignment=top)
         grid.addWidget(track, row, COL_TRACK)
-        grid.addWidget(readout, row, COL_VALUE, alignment=top)
+        grid.addWidget(readout, row, COL_VALUE,
+                       alignment=Qt.AlignmentFlag.AlignLeft | top)
         self._name_label = name
+        self._fit_readout(readout, readout.text())
         return grid
+
+    @staticmethod
+    def _fit_readout(readout: QLabel | QLineEdit, text: str) -> None:
+        """Size the value box to its text, not a fixed column width."""
+        metrics = QFontMetrics(readout.font())
+        padding = 14 if isinstance(readout, QLineEdit) else 4
+        readout.setFixedWidth(max(metrics.horizontalAdvance(text) + padding, 12))
 
 
 class FloatSlider(_Row, QWidget):
@@ -645,6 +680,7 @@ class FloatSlider(_Row, QWidget):
             else f"{self.value():.{self._d}f}"
         self._readout.setText(f"{shown}{unit}")
         self._readout.setToolTip(f"{shown}{unit}")
+        self._fit_readout(self._readout, f"{shown}{unit}")
         self._max_box.setText(f"{self.maximum():.{self._d}f}")
         texts = [f"{self._at(self._lo + k):.{self._d}f}" for k in range(n + 1)]
         # Interior labels sit on absolute multiples of the label spacing (0.25,
@@ -740,10 +776,14 @@ class ChoiceSlider(_Row, QWidget):
         self._slider.setRange(0, max(len(self._choices) - 1, 0))
         self._slider.setValue(index)
         self._slider.blockSignals(False)
-        self._readout.setText(self._choices[index] if self._choices else "")
+        text = self._choices[index] if self._choices else ""
+        self._readout.setText(text)
+        self._fit_readout(self._readout, text)
         self.track.strip.set_model(list(self._choices), 0)
         self._slider.set_page_positions(self.track.strip.labelled())
 
     def _on_slider(self, index: int) -> None:
-        self._readout.setText(self._choices[index])
-        self.changed.emit(self._choices[index])
+        text = self._choices[index]
+        self._readout.setText(text)
+        self._fit_readout(self._readout, text)
+        self.changed.emit(text)

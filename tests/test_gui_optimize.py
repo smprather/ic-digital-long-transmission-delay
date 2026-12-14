@@ -2456,13 +2456,16 @@ def test_remove_filters_is_grey_without_filters_and_restores_everything(
 def test_the_status_line_counts_rows_and_names_filters(qtbot, pdk, tmp_path):
     from longhaul.gui.table_filter import Excluded, Range
 
+    note = ("bold = Pareto front over late variation delay, window, energy "
+            "and area (eligible designs)")
     _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
-    assert tab.filter_status.text() == "4 candidates"
+    assert tab.filter_status.text() == f"4 candidates · {note}"
     tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1", "Metal2"})))
-    assert tab.filter_status.text() == "showing 2 of 4 · 1 filter (Routing layer)"
+    assert tab.filter_status.text() == (
+        f"showing 2 of 4 · 1 filter (Routing layer) · {note}")
     tab.set_column_filter("Energy (pJ)", Range(lo=0.0, hi=3.5))
     assert tab.filter_status.text() == (
-        "showing 1 of 4 · 2 filters (Routing layer, Energy (pJ))")
+        f"showing 1 of 4 · 2 filters (Routing layer, Energy (pJ)) · {note}")
 
 
 def test_filters_survive_a_live_refresh_and_new_values_show(qtbot, pdk, tmp_path):
@@ -2516,7 +2519,9 @@ def test_filters_survive_a_live_refresh_and_new_values_show(qtbot, pdk, tmp_path
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.column_filters() == {"Routing layer": Excluded(frozenset({"Metal2"}))}
     assert {view.route.layer for view in _visible(tab)} == {"Metal1", "Metal4"}
-    assert tab.filter_status.text() == "showing 2 of 4 · 1 filter (Routing layer)"
+    assert tab.filter_status.text() == (
+        "showing 2 of 4 · 1 filter (Routing layer) · bold = Pareto front over "
+        "late variation delay, window, energy and area (eligible designs)")
 
 
 def test_filters_on_vanished_columns_are_dropped(qtbot, pdk, tmp_path):

@@ -112,7 +112,8 @@ def _end_cell(tech, result):
 
 def _aria_label(result, cell, end_cell, n: int, span: float, route) -> str:
     probe = result.probe
-    lead = (f"Input A drives {n} {cell.name} stages, each followed by "
+    stage_word = "stage" if n == 1 else "stages"
+    lead = (f"Input A drives {n} {cell.name} {stage_word}, each followed by "
             f"{span:.4g} micrometers of {route.layer}.")
     if probe.end_kind == "restorer" and end_cell is not None:
         return (f"{lead} A {end_cell.name} restorer replaces the normal end load. "
@@ -192,7 +193,7 @@ class RouteDiagramData:
                 parts[i] = DiagramSpan("route", part.layer, part.length_um, labelled=True)
                 break
 
-        subtitle = f"{n} stages"
+        subtitle = gui_format.count_noun(n, "stage")
         word = _POLARITY_WORDS.get(result.polarity_fix)
         if word is not None:
             subtitle = f"{subtitle} \u00b7 {word}"
@@ -242,13 +243,14 @@ class RouteDiagramData:
             " \u00b7 ".join([below, above,
                              "1 via cut" if cuts == 1 else f"{cuts} via cuts"]),
         )
-        aria = (f"Best attempt: input A drives {n} {cell.name} stages over "
+        stage_word = "stage" if n == 1 else "stages"
+        aria = (f"Best attempt: input A drives {n} {cell.name} {stage_word} over "
                 f"{route.length_um:.4g} micrometers of {route.layer}.")
         return cls(
             parts=tuple(parts), n_stages=n, end_kind="best",
             route_length_um=route.length_um,
             title=f"{gui_format.format_si(route.length_um, 'um')} route",
-            subtitle=f"{n} stages", facts=facts, notes=(),
+            subtitle=gui_format.count_noun(n, "stage"), facts=facts, notes=(),
             aria_label=aria)
 
     @property

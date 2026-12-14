@@ -127,7 +127,10 @@ class CalibrateDialog(QDialog):
 
         self.table = QTableWidget(0, 5, self)
         self.table.setHorizontalHeaderLabels(
-            ["Drive", "m", "Delay err %", "Tran err %", "Pass"])
+            ["Drive", "π count", "Delay err %", "Tran err %", "Pass"])
+        count_header = self.table.horizontalHeaderItem(1)
+        if count_header is not None:
+            count_header.setToolTip("Number of π segments per span (path.pi_per_span)")
         header = self.table.horizontalHeader()
         assert header is not None
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -148,7 +151,7 @@ class CalibrateDialog(QDialog):
         layout.addWidget(self.answer_label)
 
         buttons = QHBoxLayout()
-        self.start_button = QPushButton("Start")
+        self.start_button = QPushButton("Run calibration")
         self.start_button.clicked.connect(self._start)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setEnabled(False)

@@ -402,9 +402,9 @@ def test_paint_is_not_linear_in_steps(qtbot):
     assert 0 < len(strip.minor_ticks()) <= strip.width() / MIN_DRAWN_TICK_PX + 1
 
 
-def test_minor_ticks_fill_the_unlabelled_positions(qtbot):
-    # 41 positions at 15 px a step: every position gets a tick, a labelled one
-    # or a minor one, and no position gets both.
+def test_tick_marks_stay_about_ten_and_keep_both_ends(qtbot):
+    # 41 positions at 15 px a step: labels and minor ticks together stay near ten,
+    # every mark is distinct, and the two ends are always labelled.
     s = FloatSlider("Spacing", "x min", Range(1.0, 1.0, 5.0, 0.1))
     qtbot.addWidget(s)
     s.resize(600, 60)
@@ -412,9 +412,10 @@ def test_minor_ticks_fill_the_unlabelled_positions(qtbot):
     qtbot.waitExposed(s)
     strip = s.track.strip
     assert strip._px_per_step() >= MIN_DRAWN_TICK_PX
-    labelled, minor = set(strip.labelled()), set(strip.minor_ticks())
-    assert minor and not labelled & minor
-    assert labelled | minor == set(range(len(strip._texts)))
+    labelled, minor = strip.labelled(), strip.minor_ticks()
+    assert 0 < len(labelled) + len(minor) <= 10
+    assert not set(labelled) & set(minor)
+    assert labelled[0] == 0 and labelled[-1] == len(strip._texts) - 1
 
 
 def test_integer_ticks_and_label_multiples(qtbot):
@@ -967,7 +968,7 @@ def test_the_waveform_tab_plots_both_edges(qtbot, gui_tech, tmp_path):
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     ax = w.wave_axes
     assert len(ax.lines) >= 2
-    assert ax.get_xlabel() == "time (ns)" and ax.get_ylabel() == "voltage (V)"
+    assert ax.get_xlabel() == "Time (ns)" and ax.get_ylabel() == "Voltage (V)"
     # Node A and node B are told apart by line style as well as by colour.
     assert _lines(ax, "trace:rise:A")[0].get_linestyle() == "--"
     assert _lines(ax, "trace:rise:B")[0].get_linestyle() == "-"
@@ -984,7 +985,7 @@ def test_a_missing_waveform_does_not_raise(qtbot, gui_tech, tmp_path):
     ax = w.wave_axes
     assert "no waveform recorded" in ax.texts[0].get_text()
     # Missing samples are reported, never turned into a crossing at t = 0.
-    assert ax.get_xlabel() == "time (ns)" and ax.get_ylabel() == "voltage (V)"
+    assert ax.get_xlabel() == "Time (ns)" and ax.get_ylabel() == "Voltage (V)"
     assert not [line for line in ax.lines
                 if (line.get_gid() or "").startswith(("crossing", "bracket", "point"))]
 
@@ -1085,7 +1086,7 @@ def test_a_missing_waveform_crossing_is_reported_and_never_invented_at_zero(qtbo
     assert any("never crosses" in label for label in labels)
     # The traces and the axes still say what was measured.
     assert _lines(ax, "trace:rise:B") and _lines(ax, "trace:fall:B")
-    assert ax.get_xlabel() == "time (ns)" and ax.get_ylabel() == "voltage (V)"
+    assert ax.get_xlabel() == "Time (ns)" and ax.get_ylabel() == "Voltage (V)"
 
 
 def test_the_waveform_merges_coincident_thresholds_into_one_entry(qtbot, gui_tech, tmp_path):
@@ -1229,7 +1230,7 @@ def _lightness(colour):
 def test_the_empty_and_pending_waveform_states_stay_informative(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path), debounce_ms=5000)
     ax = w.wave_axes
-    assert ax.get_xlabel() == "time (ns)" and ax.get_ylabel() == "voltage (V)"
+    assert ax.get_xlabel() == "Time (ns)" and ax.get_ylabel() == "Voltage (V)"
     assert "no result yet" in " ".join(t.get_text() for t in ax.texts)
     assert not _lines(ax, "trace:rise:B")
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
@@ -1840,7 +1841,7 @@ def test_a_changed_sigma_reaches_the_solve_and_the_panel(qtbot, gui_tech):
     for label in ("Early variation delay", "Early sigma", "Late sigma"):
         assert label in cells, cells
     summary = w.summary_metrics_text()
-    for label in ("Late variation delay", "Window"):
+    for label in ("Late variation delay", "Arrival window"):
         assert label in summary
     w.sigma_slider.setValue(1.0)
     qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)
@@ -1864,7 +1865,8 @@ def test_copy_text_includes_headline_variation_metrics(qtbot, gui_tech):
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     w.copy_text_button.click()
     copied = QGuiApplication.clipboard().text()
-    for label in ("Base delay:", "Late variation delay:", "Window:", "Early variation delay:"):
+    for label in ("Base delay:", "Late variation delay:", "Arrival window:",
+                  "Early variation delay:"):
         assert label in copied
 
 
@@ -2467,11 +2469,10 @@ def test_panel_shows_supply_group_with_tooltip(qtbot, gui_tech, result):
                      for row in range(table.rowCount()))]
     assert tables, "no Supply group heading"
     table = tables[0]
-    worst = [row for row in range(table.rowCount())
-             if table.item(row, 0) is not None
-             and table.item(row, 0).text() == "IR drop (worst)"]
-    assert worst, "no IR drop (worst) row"
-    tooltip = table.item(worst[0], 1).toolTip()
+    labels = {table.item(row, 0).text(): row for row in range(table.rowCount())
+              if table.item(row, 0) is not None}
+    assert "Worst IR drop" in labels and "Worst IR drop / VDD" in labels
+    tooltip = table.item(labels["Worst IR drop / VDD"], 1).toolTip()
     assert "stage 1: rise 0.83 %, fall 1.67 %" in tooltip
     assert "stage 2: rise 2.50 %, fall \u2014" in tooltip
 

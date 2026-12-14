@@ -136,7 +136,7 @@ _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
 SHUTDOWN_TIMEOUT_S = 30.0
 # The headline numbers the Solve pane leads with; every other registry entry is Details.
 SUMMARY_METRICS = (("Base delay", "delay_base_s"), ("Late variation delay", "delay_late_s"),
-                   ("Window", "window_s"),
+                   ("Arrival window", "window_s"),
                    ("Base delay / length", "delay_per_um_s"), ("Stages", "n_stages"),
                    ("Energy / cycle", "energy_cycle_j"), ("Area", "area_um2"))
 SUMMARY_NAMES = frozenset(name for _label, name in SUMMARY_METRICS)
@@ -269,8 +269,8 @@ def _blank_wave(ax, style) -> None:
     """The empty waveform state: no ticks, the one muted sentence."""
     ax.set_xticks([])
     ax.set_yticks([])
-    ax.set_xlabel("time (ns)")
-    ax.set_ylabel("voltage (V)")
+    ax.set_xlabel("Time (ns)")
+    ax.set_ylabel("Voltage (V)")
     ax.text(0.5, 0.5, "no waveform recorded", ha="center", va="center",
             transform=ax.transAxes, color=style.muted)
 
@@ -1274,8 +1274,8 @@ class MainWindow(QMainWindow):
             self.cut_buttons[above[0] if above else allowed[-1]].setChecked(True)
         self._cut_group.blockSignals(False)
         self._cut_error = None if allowed else (
-            f"{setting_label('via_cuts')}: {width:g} µm on {name} needs {needed} cuts; "
-            f"choices are {choices}")
+            f"{setting_label('via_cuts')}: {width:g} µm on {name} needs "
+            f"{gui_format.count_noun(needed, 'cut')}; choices are {choices}")
 
     def _on_cell_changed(self, *_) -> None:
         if self._building:
@@ -1590,8 +1590,10 @@ class MainWindow(QMainWindow):
             self.diagram_facts.hide()
             self.diagram_note.hide()
             return
-        if state == "best_attempt" and shown is not None:
-            heading = (f"best attempt · {shown.best_n} stages · "
+        if (state == "best_attempt" and shown is not None
+                and shown.best_n is not None):
+            heading = (f"best attempt · "
+                       f"{gui_format.count_noun(shown.best_n, 'stage')} · "
                        "misses the limit")
         else:
             heading = f"{diagram.title} · {diagram.subtitle}"
@@ -1609,16 +1611,13 @@ class MainWindow(QMainWindow):
     def _summary_rows(self, result: SolveResult) -> list[tuple[str, str]]:
         values = outputs.values(result)
         rows = []
-        for label, name in SUMMARY_METRICS:
+        for _label, name in SUMMARY_METRICS:
             value = values[name]
             if value is None:
                 continue
             output = outputs.by_name(name)
             shown = gui_format.format_output(output, value, result)
-            # The summary keeps its short labels, except an active result's
-            # energy, which carries the longer leakage-inclusive label.
-            rows.append((gui_format.output_label(output, result)
-                         if name == "energy_cycle_j" else label, shown))
+            rows.append((gui_format.output_label(output, result), shown))
         return rows
 
     def _cannot_meet_text(self, result: SolveResult) -> str:
@@ -1626,7 +1625,7 @@ class MainWindow(QMainWindow):
         text = f"Cannot meet max transition {limit}."
         if result.best_n is not None and result.best_worst_tran_s is not None:
             worst = gui_format.format_time(result.best_worst_tran_s)
-            text += (f" Best attempt: {result.best_n} stages, "
+            text += (f" Best attempt: {gui_format.count_noun(result.best_n, 'stage')}, "
                      f"worst transition {worst}.")
         return text
 
@@ -1683,7 +1682,8 @@ class MainWindow(QMainWindow):
         if state == "cannot_meet":
             if result.best_n is None:
                 return "cannot meet: no stage count was tried", False
-            return (f"cannot meet: best {result.best_n} stages, "
+            return (f"cannot meet: best "
+                    f"{gui_format.count_noun(result.best_n, 'stage')}, "
                     f"worst {gui_format.format_time(result.best_worst_tran_s)}"), False
         return "", False
 
@@ -1717,8 +1717,8 @@ class MainWindow(QMainWindow):
         ax.set_xticks([])
         ax.set_yticks([])
         # The axes keep saying what they would show, so an empty pane is still legible.
-        ax.set_xlabel("time (ns)")
-        ax.set_ylabel("voltage (V)")
+        ax.set_xlabel("Time (ns)")
+        ax.set_ylabel("Voltage (V)")
         ax.text(0.5, 0.5, note, ha="center", va="center", transform=ax.transAxes,
                 color=style.muted)
         apply_style(self.wave_figure, ax, style)
@@ -1958,8 +1958,8 @@ class MainWindow(QMainWindow):
             right = _wave_right_ns(probe, traces)
             if right is not None:
                 ax.set_xlim(0.0, right)
-            ax.set_xlabel("time (ns)")
-            ax.set_ylabel("voltage (V)")
+            ax.set_xlabel("Time (ns)")
+            ax.set_ylabel("Voltage (V)")
             # The legend sits outside the axes, so it can never cover a trace.
             handles, labels = ax.get_legend_handles_labels()
             self.wave_figure.legend(handles, labels, loc="outside lower center", ncols=2,
@@ -2057,9 +2057,9 @@ class MainWindow(QMainWindow):
                        label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
         self._mark_crossings(ax, traces, style, bool(notes))
         ax.set_xlim(timing.window("rise")[0] * 1e9, timing.window("fall")[1] * 1e9)
-        ax.set_ylabel("victim (V)")
-        side_ax.set_xlabel("time (ns)")
-        side_ax.set_ylabel("side routes (V)")
+        ax.set_ylabel("Victim (V)")
+        side_ax.set_xlabel("Time (ns)")
+        side_ax.set_ylabel("Side routes (V)")
         handles, labels = ax.get_legend_handles_labels()
         side_handles, side_labels = side_ax.get_legend_handles_labels()
         handles, labels = handles + side_handles, labels + side_labels

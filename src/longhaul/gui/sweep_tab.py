@@ -708,7 +708,8 @@ class SweepTab(QWidget):
         budget.addStretch(1)
 
         self.outputs_list = QListWidget()
-        self.outputs_list.setFixedHeight(130)
+        self.outputs_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.outputs_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         # Track the real pointer: without this, only a wheel repaint marks an item
         # hovered, so the checkbox fill appears on scroll and never on hover.
         self.outputs_list.setMouseTracking(True)
@@ -723,6 +724,12 @@ class SweepTab(QWidget):
             item.setCheckState(Qt.CheckState.Checked if name == DEFAULT_METRIC
                                else Qt.CheckState.Unchecked)
             self.outputs_list.addItem(item)
+        list_rows = self.outputs_list.count()
+        row_h = self.outputs_list.sizeHintForRow(0) if list_rows else 0
+        if row_h <= 0:
+            row_h = self.outputs_list.fontMetrics().height() + 4
+        self.outputs_list.setFixedHeight(
+            row_h * list_rows + 2 * self.outputs_list.frameWidth())
         self.copy_button = QPushButton("Import Solve tab parameters")
         self.side_check = QCheckBox("Active side routes")
         self.side_button = QToolButton()
@@ -744,6 +751,7 @@ class SweepTab(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         self.fixed_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.fixed_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._fixed_row = {name: r for r, name in enumerate(PARAMS)}
         self._fixed_text: dict[str, str] = {"sigma": _text(tech.cfg.variation_sigma)}
         for r, name in enumerate(PARAMS):
@@ -754,7 +762,8 @@ class SweepTab(QWidget):
             self.fixed_table.setItem(r, 1, QTableWidgetItem(""))
         self.fixed_table.setFixedHeight(
             header.sizeHint().height() + sum(
-                self.fixed_table.rowHeight(r) for r in range(self.fixed_table.rowCount())) + 6)
+                self.fixed_table.rowHeight(r) for r in range(self.fixed_table.rowCount()))
+            + 2 * self.fixed_table.frameWidth() + 2)
 
         self.plan_button = QPushButton("Plan")
         self.plan_button.setToolTip(
@@ -769,12 +778,16 @@ class SweepTab(QWidget):
         self.export_button = QPushButton("Export...")
         self.enlarge_button = QPushButton("Enlarge")
         self.enlarge_combo = QComboBox()
+        self.enlarge_combo.setPlaceholderText("Plot")
+        # Wide enough for the metric names it lists, never clipped to "Base de".
+        self.enlarge_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.enlarge_combo.setEnabled(False)
         for b in (self.export_button, self.enlarge_button):
             b.setEnabled(False)
         self.preview_label = QLabel()
         self.preview_label.setWordWrap(True)
         self.preview_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.preview_label.setMinimumHeight(70)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.status_label = QLabel("")
 
@@ -815,12 +828,14 @@ class SweepTab(QWidget):
         bottom.addLayout(actions)
         bottom.addWidget(self.summary_label)
         bottom.addWidget(self.draft_label)
-        preview_scroll = QScrollArea()
+        preview_scroll = self.preview_scroll = QScrollArea()
         preview_scroll.setWidget(self.preview_label)
         preview_scroll.setWidgetResizable(True)
         preview_scroll.setFrameShape(QFrame.Shape.NoFrame)
         preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         preview_scroll.setMaximumHeight(PREVIEW_HEIGHT)
+        preview_scroll.setVisible(False)
+        preview_scroll.setFixedHeight(0)
         bottom.addWidget(preview_scroll)
         left_column = QWidget()
         left_column.setFixedWidth(LEFT_WIDTH)
@@ -1005,7 +1020,7 @@ class SweepTab(QWidget):
         self._stop_preview()
         self._displayed_plan = None
         self.geometry_label.clear()
-        self.preview_label.clear()
+        self._set_preview_text("")
         self.point_count_label.setText("planning…")
         self._count_timer.start()
         self._refresh_draft()
@@ -1208,7 +1223,7 @@ class SweepTab(QWidget):
             values = asdict(self.main.route())
             values.pop("sides", None)  # copied as entered settings below, not a fixed row
         except RouteError as exc:
-            self.preview_label.setText(gui_error_text(str(exc)))
+            self._set_preview_text(gui_error_text(str(exc)))
             return
         values["max_tran_ns"] = self.main.max_tran_ns()
         old_ranges = dict(self._solve_ranges)
@@ -1370,7 +1385,7 @@ class SweepTab(QWidget):
         except PlanError as exc:
             self._displayed_plan = None
             self.geometry_label.clear()
-            self.preview_label.setText(gui_error_text(str(exc)))
+            self._set_preview_text(gui_error_text(str(exc)))
             self.point_count_label.setText("—")
             return None
 
@@ -1400,20 +1415,47 @@ class SweepTab(QWidget):
         self._show_preview(plan, pending_preview(plan))
         self._show_geometry(plan)
 
+    def _set_preview_text(self, text: str) -> None:
+        """Show the preview only when it has text; it takes no height when empty."""
+        self.preview_label.setText(text)
+        visible = bool(text.strip())
+        self.preview_scroll.setVisible(visible)
+        if not visible:
+            self.preview_scroll.setFixedHeight(0)
+            return
+        viewport = self.preview_scroll.viewport()
+        width = viewport.width() if viewport is not None else 0
+        if width <= 1:
+            width = LEFT_WIDTH - 4
+        height = self.preview_label.heightForWidth(width)
+        if height < 0:
+            height = self.preview_label.sizeHint().height()
+        self.preview_scroll.setFixedHeight(
+            min(PREVIEW_HEIGHT, max(height, self.preview_label.fontMetrics().height())))
+
     def _show_preview(self, plan: SweepPlan, payload: PlanPreview | str) -> None:
         estimate = pending_preview(plan) if isinstance(payload, str) else payload
         self.point_count_label.setText(
-            f"{plan.point_count:,} points · {len(plan.routes):,} routes")
-        lines = describe(plan, estimate, max_skip_lines=PREVIEW_SKIPS)
+            f"{gui_format.count_noun(plan.point_count, 'point')} · "
+            f"{gui_format.count_noun(len(plan.routes), 'route')}")
         if isinstance(payload, str):
-            lines[0] = lines[0].removesuffix("pending") + f"unavailable ({payload})"
-        lines[0] = lines[0].replace(f"x: {plan.x_param}",
-                                    f"x: {setting_label(plan.x_param)}", 1)
-        raw_geo = [rule.text() for rule in plan.layer_rules]
-        for raw, friendly in zip(raw_geo, self._geometry_lines(plan)):
-            lines = [friendly if line == raw else line for line in lines]
+            estimate_text = f"cache estimate unavailable ({payload})"
+        elif estimate.known:
+            estimate_text = f"{estimate.cached} cached · about {format_duration(estimate.seconds)}"
+        else:
+            estimate_text = "cache estimate pending"
+        head = (f"x: {setting_label(plan.x_param)}, "
+                f"{gui_format.count_noun(estimate.x_count, 'value')} · "
+                f"{gui_format.count_noun(estimate.curves, 'curve')} · "
+                f"{gui_format.count_noun(estimate.routes, 'route')} "
+                f"({gui_format.count_noun(estimate.points, 'point')}) · {estimate_text}")
+        lines = describe(plan, estimate, max_skip_lines=PREVIEW_SKIPS)
+        raw_geo = {rule.text() for rule in plan.layer_rules}
+        # Per-layer geometry lives in the settings pane; the preview keeps the
+        # plan's shape, x values and skipped samples.
+        lines = [head, *[line for line in lines[1:] if line not in raw_geo]]
         lines = [translate_text(gui_error_text(line)) for line in lines]
-        self.preview_label.setText("\n".join(lines))
+        self._set_preview_text("\n".join(lines))
 
     def _geometry_lines(self, plan: SweepPlan) -> list[str]:
         if plan.layer_rules:
@@ -1579,8 +1621,10 @@ class SweepTab(QWidget):
         else:
             estimate = "pending" if run.preview is None and not run.finished else "unavailable"
         self.summary_label.setText(
-            f"{len(plan.routes)} routes · {plotted} of {plan.point_count} points plotted · "
-            f"cache estimate {estimate} · {cached} cached solves · "
+            f"{gui_format.count_noun(len(plan.routes), 'route')} · "
+            f"{plotted} of {gui_format.count_noun(plan.point_count, 'point')} plotted · "
+            f"cache estimate {estimate} · "
+            f"{gui_format.count_noun(cached, 'cached solve')} · "
             f"{len(plan.skipped)} skipped · elapsed {run.elapsed:.1f} s")
 
     def run(self) -> None:
@@ -1635,7 +1679,8 @@ class SweepTab(QWidget):
         overwrite the cancelling state."""
         self._redraw_timer.stop()
         self.status_label.setText(
-            f"cancelling: {self._finished_count()} of {self._total} points so far")
+            f"cancelling: {self._finished_count()} of "
+            f"{gui_format.count_noun(self._total, 'point')} so far")
 
     def _on_jobs_changed(self) -> None:
         # Cancelling from the shared footer button reaches this tab through
@@ -1652,14 +1697,17 @@ class SweepTab(QWidget):
         if worker is not None and worker.token.cancelled:
             return  # draining after Cancel: the cancelling text stands
         self.status_label.setText(
-            f"running: {self._finished_count()} of {self._total} points")
+            f"running: {self._finished_count()} of "
+            f"{gui_format.count_noun(self._total, 'point')}")
         run = self._run
         if run is not None:
             run.elapsed = time.monotonic() - run.started
         self._refresh_summary()
         if worker is not None:
-            self.main.jobs.report(worker.job.id,
-                                  f"{self._finished_count()} of {self._total} points")
+            self.main.jobs.report(
+                worker.job.id,
+                f"{self._finished_count()} of "
+                f"{gui_format.count_noun(self._total, 'point')}")
 
     def _next_redraw_delay(self) -> int:
         """Adaptive pace: a redraw that took T ms earns 4T ms of calm after it."""
@@ -1735,18 +1783,20 @@ class SweepTab(QWidget):
             text = f"error: {worker.error}"
         elif aborted is not None:
             reason = point_error(aborted) or "the solve failed"
-            text = (f"aborted at the first failure after {done} of {self._total} "
-                    f"points: {reason}")
+            text = (f"aborted at the first failure after {done} of "
+                    f"{gui_format.count_noun(self._total, 'point')}: {reason}")
         elif worker.token.cancelled and done < self._total:
-            text = f"cancelled after {done} of {self._total} points"
+            text = (f"cancelled after {done} of "
+                    f"{gui_format.count_noun(self._total, 'point')}")
         else:
             results = [p.result for p in self.points if p.result is not None]
             # Count points, not probes: a point whose solve hit the cache entirely
             # is a cache hit, and the two counts add up to the points on screen.
             simulated = sum(1 for r in results if r.simulated)
             cached = len(results) - simulated
-            text = (f"done: {self._total} points ({simulated} simulated, "
-                    f"{cached} cache hits)")
+            text = (f"done: {gui_format.count_noun(self._total, 'point')} "
+                    f"({simulated} simulated, "
+                    f"{gui_format.count_noun(cached, 'cache hit')})")
         self.status_label.setText(text)
         if run is not None:
             run.error = worker.error
@@ -1765,6 +1815,9 @@ class SweepTab(QWidget):
         self.run_button.setEnabled(True)
         self.export_button.setEnabled(self._export_run is not None)
         self.enlarge_button.setEnabled(bool(self.plot_canvases))
+        self.enlarge_combo.setEnabled(bool(self.plot_canvases))
+        if not self.plot_canvases:
+            self.enlarge_combo.setCurrentIndex(-1)
         self._refresh_summary()
         self._refresh_draft()
         self._redraw()
@@ -1830,10 +1883,18 @@ class SweepTab(QWidget):
                                  k // self._columns, k % self._columns)
 
     def _fill_enlarge_combo(self) -> None:
+        previous = self.enlarge_combo.currentData()
         self.enlarge_combo.clear()
         for name in self.plot_canvases:
             self.enlarge_combo.addItem(
                 gui_format.output_label(outputs.by_name(name)), name)
+        if self.plot_canvases:
+            index = self.enlarge_combo.findData(previous)
+            self.enlarge_combo.setCurrentIndex(max(index, 0))
+            self.enlarge_combo.setEnabled(True)
+        else:
+            self.enlarge_combo.setCurrentIndex(-1)
+            self.enlarge_combo.setEnabled(False)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -1873,8 +1934,9 @@ class SweepTab(QWidget):
         fig.clear()
         fig.set_facecolor(style.figure)
         handles, labels = legend_handles(run.plan, run.points, style=style)
-        # Nothing to say yet: the strip takes no space at all.
-        self.legend_canvas.setVisible(bool(labels) and bool(run.points))
+        # Nothing to say yet, or only one series to name: the strip takes no space.
+        self.legend_canvas.setVisible(
+            bool(labels) and bool(run.points) and len(run.plan.curves) > 1)
         if handles:
             fig.legend(handles, labels, loc="center", ncols=max(1, min(len(labels), 4)),
                        frameon=False, labelcolor=style.ink)

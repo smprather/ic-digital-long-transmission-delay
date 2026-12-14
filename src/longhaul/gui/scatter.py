@@ -68,6 +68,7 @@ class HeatKey:
     title: str
     low: float
     high: float
+    integer: bool = False
 
 
 @dataclass(frozen=True)
@@ -299,7 +300,24 @@ class _Axis(pg.AxisItem):
     line, 2\u00b710\u00b2 3\u00b710\u00b2..., and they collide), and a zoom inside one
     decade still marked rather than blank. See log_ticks."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._blank = False
+
+    def set_blank(self, blank: bool) -> None:
+        if self._blank != blank:
+            self._blank = blank
+            self.picture = None
+            self.update()
+
+    def tickValues(self, minVal, maxVal, size):
+        if self._blank:
+            return []
+        return super().tickValues(minVal, maxVal, size)
+
     def logTickValues(self, minVal, maxVal, size, stdTicks):
+        if self._blank:
+            return []
         return log_ticks(minVal, maxVal, size)
 
     def logTickStrings(self, values, scale, spacing):
@@ -365,9 +383,29 @@ class _ColourBar(QWidget):
         self.key = key
         self.setFixedSize(QSize(KEY_WIDTH - 24, self.BAR_H + 12))
 
-    def labels(self) -> list[str]:
+    def _ticks(self) -> list[tuple[str, float]]:
         low, high = self.key.low, self.key.high
-        return [f"{high:.4g}", f"{(low + high) / 2:.4g}", f"{low:.4g}"]
+        integer = self.key.integer or (isinstance(low, int) and isinstance(high, int))
+        if low == high:
+            text = str(round(low)) if integer else f"{low:.4g}"
+            return [(text, 0.5)]
+        if integer:
+            lo, hi = round(low), round(high)
+            if lo == hi:
+                return [(str(lo), 0.5)]
+            span = hi - lo
+            count = min(span, 4)
+            values: list[int] = []
+            for i in range(count + 1):
+                value = round(hi - span * i / count)
+                if value not in values:
+                    values.append(value)
+            return [(str(value), (hi - value) / span) for value in values]
+        return [(f"{high:.4g}", 0.0), (f"{(low + high) / 2:.4g}", 0.5),
+                (f"{low:.4g}", 1.0)]
+
+    def labels(self) -> list[str]:
+        return [text for text, _frac in self._ticks()]
 
     def paintEvent(self, _event):
         painter = QPainter(self)
@@ -384,7 +422,7 @@ class _ColourBar(QWidget):
         font.setPointSizeF(max(7.0, font.pointSizeF() - 1))
         painter.setFont(font)
         metrics = painter.fontMetrics()
-        for text, frac in zip(self.labels(), (0.0, 0.5, 1.0), strict=True):
+        for text, frac in self._ticks():
             y = top + frac * self.BAR_H
             painter.drawLine(QPointF(x + self.BAR_W, y), QPointF(x + self.BAR_W + 4, y))
             painter.drawText(QPointF(x + self.BAR_W + 8, y + metrics.ascent() / 2 - 1), text)
@@ -488,8 +526,11 @@ class _KeyPanel(QScrollArea):
             if scene.front:
                 row(_Swatch("line", PLOT_STYLE.accent), "front of these two axes")
         if scene.hidden:
-            note = QLabel(f"{scene.hidden} point(s) at or below zero are not on "
-                          "the log axis.")
+            if scene.hidden == 1:
+                text = "1 point at or below zero is not on the log axis."
+            else:
+                text = f"{scene.hidden} points at or below zero are not on the log axis."
+            note = QLabel(text)
             note.setWordWrap(True)
             note.setStyleSheet(f"color: {PLOT_STYLE.muted}; font-size: 8pt;")
             self._texts.append(note.text())
@@ -580,6 +621,15 @@ class ScatterView(QWidget):
             # Major and minor ticks; the finest level crowds a small plot.
             axis.setStyle(tickFont=tick_font, maxTickLevel=1)
         self.plot_item.showGrid(x=True, y=True, alpha=1.0)
+        self._empty_grid_lines = []
+        for k in range(8):
+            line = pg.InfiniteLine(
+                angle=90 if k < 4 else 0, movable=False,
+                pen=pg.mkPen(PLOT_STYLE.grid, width=1))
+            line.setZValue(-10)
+            line.hide()
+            self.plot_item.addItem(line)
+            self._empty_grid_lines.append((k < 4, line))
 
         self._front = pg.PlotCurveItem(
             pen=pg.mkPen(PLOT_STYLE.accent, width=1.3, style=Qt.PenStyle.DashLine))
@@ -593,6 +643,7 @@ class ScatterView(QWidget):
                                         pen=pg.mkPen(PLOT_STYLE.ink, width=2.0))
         self._ring.setZValue(5)
         self._message = pg.TextItem(color=PLOT_STYLE.muted, anchor=(0.5, 0.5))
+        self._message.setZValue(10)
         for item in (self._front, self._dots, self._best, self._ring, self._message):
             self.plot_item.addItem(item)
 
@@ -627,8 +678,10 @@ class ScatterView(QWidget):
             self._user_view = False
             self._view_key = view_key
         label_style = {"color": PLOT_STYLE.ink, "font-size": "9pt"}
-        self.plot_item.setLabel("bottom", scene.x_label, **label_style)
-        self.plot_item.setLabel("left", scene.y_label, **label_style)
+        self.plot_item.setLabel("bottom", scene.x_label if scene.items else "",
+                                **label_style)
+        self.plot_item.setLabel("left", scene.y_label if scene.items else "",
+                                **label_style)
 
         brushes = _brushes(scene.colours)
         self._dots.setData(x=self._xs, y=self._ys, size=list(scene.sizes) or DOT_PX,
@@ -661,12 +714,30 @@ class ScatterView(QWidget):
         for axis, log in axes:
             if log:
                 axis.setLogMode(True)
-        if scene.items:
-            self._message.setText("")
-        else:
+        empty = not bool(scene.items)
+        for name in ("left", "bottom"):
+            axis = self.plot_item.getAxis(name)
+            if isinstance(axis, _Axis):
+                axis.set_blank(empty)
+            axis.setStyle(showValues=not empty)
+            if empty:
+                axis.hide()
+            else:
+                axis.show()
+        self.plot_item.showGrid(x=not empty, y=not empty, alpha=1.0)
+        for k, (vertical, line) in enumerate(self._empty_grid_lines):
+            if empty:
+                frac = (k % 4 + 1) / 5
+                (x0, x1), (y0, y1) = self._fit
+                line.setPos((x0 + (x1 - x0) * frac) if vertical
+                            else (y0 + (y1 - y0) * frac))
+            line.setVisible(empty)
+        if empty:
             self._message.setText(scene.message)
             (x0, x1), (y0, y1) = self._fit
             self._message.setPos((x0 + x1) / 2, (y0 + y1) / 2)
+        else:
+            self._message.setText("")
         self.key.show_scene(scene)
         self._selected = self._index_of(selected_key)
         self._draw_ring()

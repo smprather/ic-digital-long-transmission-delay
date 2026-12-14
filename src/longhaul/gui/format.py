@@ -53,10 +53,18 @@ def format_si(value: float | None, unit: str, *, zero_unit: str | None = None) -
     return unit_text(outputs.format_si(value, unit))
 
 
+_GUI_OUTPUT_LABELS = {
+    "ir_drop_v": "Worst IR drop",
+    "ir_drop_pct": "Worst IR drop / VDD",
+}
+
+
 def format_output(output: outputs.Output, value, result=None) -> str:
     """A registry value in GUI spelling. Zero times keep their kind's unit."""
     if value is None:
         return EM_DASH
+    if output.name == "ir_drop_pct":
+        return f"{value:.2f} %"
     if (output.unit == "s" and output.kind == "number" and output.template is None
             and output.display is None):
         return format_si(value, "s")
@@ -67,7 +75,13 @@ def format_output(output: outputs.Output, value, result=None) -> str:
 
 
 def output_label(output: outputs.Output, result: Any = None) -> str:
-    return unit_text(outputs.label(output, result))
+    return unit_text(_GUI_OUTPUT_LABELS.get(output.name, outputs.label(output, result)))
+
+
+def count_noun(count: int, singular: str, plural: str | None = None) -> str:
+    """A count and its correctly pluralised noun, with thousands separators."""
+    word = singular if count == 1 else (plural or f"{singular}s")
+    return f"{count:,} {word}"
 
 
 def format_time(seconds: float | None, *, zero_unit: str = "ps") -> str:

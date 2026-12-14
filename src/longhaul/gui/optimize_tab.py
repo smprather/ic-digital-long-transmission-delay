@@ -168,6 +168,7 @@ class _Column:
     heat: bool = False
     lower_better: bool = False
     discrete: bool = False
+    integer: bool = False
 
     @property
     def menu(self) -> str:
@@ -236,7 +237,7 @@ def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
     # Stages is a count with an order, so it colours by a scale like a measurement.
     specs.append(_Column("Stages", lambda v: "" if v.n_stages is None else str(v.n_stages),
                          lambda v: v.n_stages, lambda v: v.n_stages, heat=True,
-                         discrete=True))
+                         discrete=True, integer=True))
     specs.extend((
         _time_column("Base delay", lambda v: v.delay_base_s, views),
         _time_column("Late variation delay", lambda v: v.delay_late_s, views),
@@ -1003,6 +1004,7 @@ class OptimizeTab(QWidget):
         plot_layout.addLayout(plot_actions)
         plot_layout.addWidget(self.plot, 1)
         self.filter_status = QLabel("")
+        self.filter_status.setWordWrap(True)
         table_panel = QWidget()
         table_layout = QVBoxLayout(table_panel)
         table_layout.setContentsMargins(0, 0, 0, 0)
@@ -1263,7 +1265,7 @@ class OptimizeTab(QWidget):
         parts = [f"length {format_value(fixed['length_um'])} µm",
                  f"spacing ×{format_value(fixed['spacing_factor'])}",
                  below_txt, above_txt,
-                 f"{fixed['via_cuts']} cut(s)",
+                 gui_format.count_noun(fixed["via_cuts"], "cut"),
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
                  f"cap ×{format_value(fixed['cap_multiplier'])}",
                  f"side routes {'on' if self.side_check.isChecked() else 'off'}",
@@ -1475,7 +1477,7 @@ class OptimizeTab(QWidget):
         self.plot.fit()  # a new run starts fitted: an old zoom belongs to the old data
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
-        self.summary_label.setText("running...")
+        self.summary_label.setText("")
         self.run_label.setText(f"running {problem.name!r}...")
         worker = OptimizeWorker(self.search_fn, self.tech, problem, job,
                                 sigma=self.sigma_override())
@@ -1499,7 +1501,7 @@ class OptimizeTab(QWidget):
         overwrite the cancelling state."""
         self._refresh_timer.stop()
         self.status_label.setText(
-            f"cancelling: {len(self.rows)} candidates so far")
+            f"cancelling: {gui_format.count_noun(len(self.rows), 'candidate')} so far")
 
     def _on_jobs_changed(self) -> None:
         # Cancelling from the shared footer button reaches this tab through
@@ -1565,12 +1567,14 @@ class OptimizeTab(QWidget):
 
     def _update_running_status(self) -> None:
         self.status_label.setText(
-            f"running: wave {self._max_wave} · {len(self.rows)} candidates · "
-            f"{self._simulated_total} new probes")
+            f"running: wave {self._max_wave} · "
+            f"{gui_format.count_noun(len(self.rows), 'candidate')} · "
+            f"{gui_format.count_noun(self._simulated_total, 'new probe')}")
         if self._worker is not None:
             self.main.jobs.report(
                 self._worker.job.id,
-                f"wave {self._max_wave} · {len(self.rows)} candidates")
+                f"wave {self._max_wave} · "
+                f"{gui_format.count_noun(len(self.rows), 'candidate')}")
 
     def _on_finished(self) -> None:
         worker = cast(OptimizeWorker, self.sender())
@@ -1584,17 +1588,18 @@ class OptimizeTab(QWidget):
         self.drain(worker, arm=False)
         self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
         self._worker = None
+        name = self._problem.name if self._problem is not None else "run"
         if worker.error is not None:
             self.status_label.setText(f"error: {worker.error}")
             self.summary_label.setText(f"error: {worker.error}")
-            self.run_label.setText("run failed")
+            self.run_label.setText(f"run {name!r}: failed")
             self._refresh()
         elif worker.token.cancelled and worker.result is None:
             self.status_label.setText(
-                f"cancelled: {len(self.rows)} candidates kept" if self.rows
-                else "cancelled before the first wave")
-            self.summary_label.setText("cancelled")
-            self.run_label.setText("run cancelled")
+                f"cancelled: {gui_format.count_noun(len(self.rows), 'candidate')} kept"
+                if self.rows else "cancelled before the first wave")
+            self.summary_label.setText("")
+            self.run_label.setText(f"run {name!r}: cancelled")
             self._refresh()
         else:
             self.result = worker.result
@@ -1610,19 +1615,23 @@ class OptimizeTab(QWidget):
             return
         if result.stopped == "cancelled":
             self.status_label.setText(
-                f"cancelled: {len(result.rows)} candidates kept · "
-                f"{result.simulated} new probes · {result.cached} cached")
+                f"cancelled: {gui_format.count_noun(len(result.rows), 'candidate')} kept · "
+                f"{gui_format.count_noun(result.simulated, 'new probe')} · "
+                f"{result.cached} cached")
         else:
-            text = (f"{result.stopped} · {len(result.rows)} candidates · "
-                    f"{result.simulated} new probes · {result.cached} cached · "
-                    f"{result.waves} waves")
+            text = (f"{result.stopped} · "
+                    f"{gui_format.count_noun(len(result.rows), 'candidate')} · "
+                    f"{gui_format.count_noun(result.simulated, 'new probe')} · "
+                    f"{result.cached} cached · "
+                    f"{gui_format.count_noun(result.waves, 'wave')}")
             if result.stopped == "aborted" and result.aborted_by is not None \
                     and result.aborted_by.reason:
                 text += f" · {result.aborted_by.reason}"
             self.status_label.setText(text)
         name = self._problem.name if self._problem is not None else "run"
         self.run_label.setText(
-            f"run {name!r}: {len(result.rows)} candidates · {result.stopped}")
+            f"run {name!r}: {gui_format.count_noun(len(result.rows), 'candidate')} · "
+            f"{result.stopped}")
         filters = bool(self._column_filters)
         best = (self.shown_best if filters else
                 (find_view(self.views, result.best) if result.best is not None else None))
@@ -1749,12 +1758,16 @@ class OptimizeTab(QWidget):
 
     def _update_filter_status(self, listed: int) -> None:
         total = len(self.rows)
+        # The bold key only means something once there is a row to be bold.
+        note = (" · bold = Pareto front over late variation delay, window, energy "
+                "and area (eligible designs)") if total else ""
+        count = gui_format.count_noun(total, "candidate")
         if self._column_filters:
+            filters = summary(self._column_filters, self._filter_order())
             self.filter_status.setText(
-                f"showing {listed} of {total} · "
-                f"{summary(self._column_filters, self._filter_order())}")
+                f"showing {listed} of {total} · {filters}{note}")
         else:
-            self.filter_status.setText(f"{total} candidates")
+            self.filter_status.setText(f"{count}{note}")
 
     # -- the table and the plot ----------------------------------------------------
 
@@ -2393,7 +2406,8 @@ def _colour_points(colour: _Column, points: list[ScoredCandidate]):
             if not known:  # e.g. scores before the reference design is in
                 return (PLOT_STYLE.muted,) * len(points), None
             low, high = min(known), max(known)
-            return tuple(heat_colours(values, low, high)), HeatKey(colour.header, low, high)
+            return (tuple(heat_colours(values, low, high)),
+                    HeatKey(colour.header, low, high, integer=colour.integer))
     labels = [colour.text(v) for v in points]
     categories = sorted(set(labels), key=_category_key)
     palette = category_colours(categories)
