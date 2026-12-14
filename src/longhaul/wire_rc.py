@@ -34,6 +34,9 @@ class RCPerUm:
     c_f_per_um: float
     c_ground_f_per_um: float
     c_couple_f_per_um: float
+    c_below_f_per_um: float | None = None
+    c_above_f_per_um: float | None = None
+    c_sub_f_per_um: float | None = None
 
     @property
     def c_total_f_per_um(self) -> float:
@@ -310,6 +313,9 @@ class MagicWireRCBackend(WireRCBackend):
                                above_layer, below_density, above_density,
                                stack, cancel=cancel)
         scale = 1e-18 * cap_multiplier
+        below = cap.down_af * scale
+        above = cap.up_af * scale
+        sub = cap.sub_af * scale
         ground = (cap.down_af + cap.up_af + cap.sub_af) * scale
         couple = cap.couple_af * scale
         return RCPerUm(
@@ -317,6 +323,9 @@ class MagicWireRCBackend(WireRCBackend):
             c_f_per_um=cap.total_af * scale,
             c_ground_f_per_um=ground,
             c_couple_f_per_um=couple,
+            c_below_f_per_um=below,
+            c_above_f_per_um=above,
+            c_sub_f_per_um=sub,
         )
 
     def via_cut_ohm(
@@ -408,4 +417,7 @@ class AnalyticalWireRCBackend(WireRCBackend):
             c_f_per_um=ground + couple,
             c_ground_f_per_um=ground,
             c_couple_f_per_um=couple,
+            c_below_f_per_um=ground,
+            c_above_f_per_um=0.0,
+            c_sub_f_per_um=0.0,
         )

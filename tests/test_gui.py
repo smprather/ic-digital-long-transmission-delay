@@ -2470,3 +2470,22 @@ def test_panel_shows_supply_group_with_tooltip(qtbot, gui_tech, result):
     tooltip = table.item(worst[0], 1).toolTip()
     assert "stage 1: rise 0.83 %, fall 1.67 %" in tooltip
     assert "stage 2: rise 2.50 %, fall \u2014" in tooltip
+
+
+def test_panel_shows_rc_group_with_tooltip(qtbot, gui_tech, result):
+    w = window(qtbot, gui_tech, debounce_ms=5000)
+    w._build_panel(result)
+
+    tables = [table for table in w.panel_tables
+              if any(table.item(row, 0) is not None
+                     and table.item(row, 0).text() == "RC"
+                     for row in range(table.rowCount()))]
+    assert tables, "no RC group heading"
+    table = tables[0]
+    rows = [row for row in range(table.rowCount())
+            if table.item(row, 0) is not None
+            and table.item(row, 0).text() == "Effective C / stage"]
+    assert rows, "no Effective C / stage row"
+    tooltip = table.item(rows[0], 1).toolTip()
+    assert "  Under: Metal3 at 30%:" in tooltip
+    assert "x 1.1 cap multiplier on every component" in tooltip

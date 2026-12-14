@@ -1687,7 +1687,7 @@ class MainWindow(QMainWindow):
                      outputs.format_output(output, output.derive(result)),
                      output.detail(result) if output.detail is not None else None)
                     for output in entries]
-            blocks.append((group.capitalize(), rows))
+            blocks.append((outputs.group_title(group), rows))
         return blocks
 
     def _pairs_for(self, result: SolveResult) -> list[tuple[str, str, str]]:

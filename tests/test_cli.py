@@ -187,7 +187,7 @@ def test_summary_shows_the_polarity_fix_only_when_one_was_applied(result, capsys
                     polarity_delay_restorer_s=3.6e-10)
     _print_summary(fixed)
     out = capsys.readouterr().out
-    assert "\npolarity:\n  Polarity fix: even\n  Alternative fix delay: 360 ps\n" in out
+    assert "\nPolarity:\n  Polarity fix: even\n  Alternative fix delay: 360 ps\n" in out
 
 
 SWEEP = '''
@@ -538,11 +538,24 @@ def test_cli_summary_lists_supply(result, capsys):
                 facts=replace(result.facts, vdd=1.2))
     _print_summary(r)
     out = capsys.readouterr().out
-    assert "\nsupply:\n  IR drop (worst): 2.50 % of VDD\n  IR drop (worst): 30.0 mV\n" in out
+    assert "\nSupply:\n  IR drop (worst): 2.50 % of VDD\n  IR drop (worst): 30.0 mV\n" in out
     assert "IR drop, output rise: 2.50 %" in out
     assert "IR drop, output fall: 1.67 %" in out
     assert "IR drop worst stage: 2" in out
     assert "IR drop worst edge: rise" in out
+
+
+def test_cli_summary_lists_rc(result, capsys):
+    _print_summary(result)
+    out = capsys.readouterr().out
+    assert "\nRC:\n" in out
+    for label in ("Raw C, route:", "Effective C, route:",
+                  "Raw C / stage:", "Effective C / stage:",
+                  "  Coupling, both sides:", "  Under: Metal3 at 30%:",
+                  "  Over: TopMetal1 at 30%:", "  Substrate, through the gaps below:",
+                  "Load / stage:", "Wire R / stage:", "Via R / stage:"):
+        assert label in out, label
+    assert "Total wire R" not in out
 
 
 def test_an_aborted_sweep_exits_1_and_names_the_point(fake_cli, monkeypatch, capsys):

@@ -62,6 +62,10 @@ class WireModel:
     via_up_ohm: float
     via_down_ohm: float
     via_down_end_ohm: float
+    c_below_f_per_um: float | None = None
+    c_above_f_per_um: float | None = None
+    c_sub_f_per_um: float | None = None
+    cap_multiplier: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -93,6 +97,17 @@ class RouteFacts:
     cell_width_um: float
     cell_height_um: float
     restorer_cell: str | None
+    cap_multiplier: float = 1.0
+    c_couple_raw_f_per_um: float = 0.0
+    c_ground_raw_f_per_um: float = 0.0
+    c_below_raw_f_per_um: float | None = None
+    c_above_raw_f_per_um: float | None = None
+    c_sub_raw_f_per_um: float | None = None
+    via_down_ohm: float = 0.0
+    n_stages: int = 0
+    stage_input_cap_f: float = 0.0
+    end_kind: str = ""
+    temperature_c: float | None = None
 
 
 def end_spec(cfg: Config, catalog: Catalog, route: RouteInputs,
@@ -129,6 +144,11 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
     else:
         end_input_cap = 0.0
     c_sw = c_total + (n_stages - 1) * cell.input_cap_f + end_input_cap
+    multiplier = wire.cap_multiplier
+
+    def raw(scaled: float | None) -> float | None:
+        return None if scaled is None else scaled / multiplier
+
     return RouteFacts(
         vdd=pvt.voltage,
         r_ohm_per_um=wire.r_ohm_per_um,
@@ -147,6 +167,17 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
         cell_width_um=cell.width_um,
         cell_height_um=cell.height_um,
         restorer_cell=restorer_cell,
+        cap_multiplier=multiplier,
+        c_couple_raw_f_per_um=wire.c_couple_unscaled_f_per_um,
+        c_ground_raw_f_per_um=wire.c_ground_f_per_um / multiplier,
+        c_below_raw_f_per_um=raw(wire.c_below_f_per_um),
+        c_above_raw_f_per_um=raw(wire.c_above_f_per_um),
+        c_sub_raw_f_per_um=raw(wire.c_sub_f_per_um),
+        via_down_ohm=wire.via_down_ohm,
+        n_stages=n_stages,
+        stage_input_cap_f=cell.input_cap_f,
+        end_kind=end.kind,
+        temperature_c=pvt.temperature,
     )
 
 
@@ -566,6 +597,10 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
         c_ground_f_per_um=(cap.down_af + cap.up_af + cap.sub_af) * 1e-18 * route.cap_multiplier,
         c_couple_f_per_um=cap.couple_af * 1e-18 * route.cap_multiplier,
         c_couple_unscaled_f_per_um=cap.couple_af * 1e-18,
+        c_below_f_per_um=cap.down_af * 1e-18 * route.cap_multiplier,
+        c_above_f_per_um=cap.up_af * 1e-18 * route.cap_multiplier,
+        c_sub_f_per_um=cap.sub_af * 1e-18 * route.cap_multiplier,
+        cap_multiplier=route.cap_multiplier,
         cap=cap, via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))
 
@@ -628,6 +663,22 @@ def rc_geometry(stack: LayerStack, route: RouteInputs,
         above_density=route.above_density if density and above is not None else 1.0)
 
 
+def _split_parts(rc: RCPerUm, name: str) -> tuple[float, float, float] | None:
+    split = (rc.c_below_f_per_um, rc.c_above_f_per_um, rc.c_sub_f_per_um)
+    if all(value is None for value in split):
+        return None
+    message = (f"wire RC backend {name}: under + over + substrate cap must "
+               f"equal the ground cap")
+    if any(value is None for value in split):
+        raise ConfigError(message)
+    below, above, sub = split
+    assert below is not None and above is not None and sub is not None
+    if not math.isclose(below + above + sub, rc.c_ground_f_per_um,
+                        rel_tol=1e-6, abs_tol=0.0):
+        raise ConfigError(message)
+    return below, above, sub
+
+
 def _checked_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
                 rules: MagicRules | None, geometry: RcGeometry,
                 cancel=None) -> RCPerUm:
@@ -658,6 +709,7 @@ def _checked_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
             f"for {geometry.layer} w={geometry.width_um:g}um "
             f"s={geometry.spacing_um:g}um below={geometry.below_layer} "
             f"above={geometry.above_layer}: {', '.join(bad)}")
+    _split_parts(rc, wire_rc_backend.name)
     return rc
 
 
@@ -731,11 +783,17 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
             stack, pin_layer, route.layer, cuts)
 
     multiplier = route.cap_multiplier
+    split = _split_parts(rc, wire_rc_backend.name)
     return WireModel(
         width_um=width, spacing_um=spacing, cuts=cuts,
         r_ohm_per_um=rc.r_ohm_per_um, c_f_per_um=rc.c_f_per_um * multiplier,
         c_ground_f_per_um=rc.c_ground_f_per_um * multiplier,
         c_couple_f_per_um=rc.c_couple_f_per_um * multiplier,
-        c_couple_unscaled_f_per_um=rc.c_couple_f_per_um, cap=None,
+        c_couple_unscaled_f_per_um=rc.c_couple_f_per_um,
+        c_below_f_per_um=None if split is None else split[0] * multiplier,
+        c_above_f_per_um=None if split is None else split[1] * multiplier,
+        c_sub_f_per_um=None if split is None else split[2] * multiplier,
+        cap_multiplier=multiplier,
+        cap=None,
         via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))

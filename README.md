@@ -340,7 +340,12 @@ subclass (anything else is refused, naming `rc.backend`) with:
   coupling is the total to both same-layer neighbors, at the edge-to-edge
   gap it is given. longhaul always passes `cap_multiplier=1.0` and scales
   the result itself, so a backend should apply the argument as given and
-  never a multiplier of its own;
+  never a multiplier of its own. The ground cap may optionally be split into
+  three `RCPerUm` fields: `c_below_f_per_um`, `c_above_f_per_um` and
+  `c_sub_f_per_um` (under, over and substrate). Either all three are `None`,
+  or all three are set and sum to `c_ground_f_per_um` within 1e-6 relative; a
+  partial or inconsistent split is refused with
+  `wire RC backend <name>: under + over + substrate cap must equal the ground cap`;
 - `via_cut_ohm(...)`, optional, defaulting to the tech LEF's per-cut
   `RESISTANCE` for the cut layer;
 - a `name`, used in every refusal message;
@@ -1645,6 +1650,40 @@ solve --json`, so a script never parses the summary text. The panel-only
 entries (Elmore estimate, wire R/C, worst-transition stage and edge, polarity)
 are marked `plottable = False`.
 
+### RC
+
+The **RC** group says what the route's wire presents, in two forms:
+
+- **Raw C:** the wire capacitance as extracted at the route's geometry and
+  densities, before the cap multiplier: coupling + under + over + substrate.
+- **Effective C:** what the simulation uses. In a lumped probe that is the raw
+  value times the cap multiplier, on every component. In an active side-route
+  probe the ground components are scaled the same way, but the coupling stays
+  as extracted, because the deck simulates the neighbor wires themselves.
+
+It lists both for the whole route (`Raw C, route`, `Effective C, route`) and per
+stage (`Raw C / stage`, `Effective C / stage`), where a stage is the route over
+the solved N. The effective per-stage value is broken into its parts:
+
+- `Coupling, both sides`: to the two same-layer neighbors;
+- `Under: <layer> at <density>%`: to the stripes of the layer below; with FOX
+  below it reads `Under: FOX` and includes everything that reaches the substrate;
+- `Over: <layer> at <density>%`: to the stripes of the layer above; hidden when
+  there is no layer above and the backend reports nothing there;
+- `Substrate, through the gaps below`: what reaches the substrate between the
+  stripes of a metal layer below;
+- `Over + under`: shown instead of the three above when the wire-RC backend
+  reports ground cap without splitting it.
+
+`Load / stage` adds the next cell's input pin to the effective wire C per stage.
+`Wire R / stage` is the wire alone, at the corner temperature; `Via R / stage`
+is a middle stage's up-via plus down-via. Each row's tooltip gives its
+breakdown, and for the via row how the last stage differs. Total route R
+(`r_total_ohm`) stays in the JSON and the sweep CSV but is not listed.
+
+The panel's numbers come from the same wire model the deck is built from, and
+the tests check that the deck's own R and C elements add up to them.
+
 In JSON mode stdout carries one document and nothing else: progress, warnings,
 the human summary and the log path all go to stderr, for `solve` and for
 `optimize` alike. A command that has no result to report writes no document.
@@ -1659,7 +1698,8 @@ The names are:
 | variation | `delay_base_s`, `delay_early_s`, `delay_late_s`, `sigma_early_s`, `sigma_late_s`, `window_s`, `critical_edge` |
 | repeaters | `n_stages`, `repeaters`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2` |
 | energy | `energy_rise_j`, `energy_fall_j`, `energy_cycle_j`, `power_per_ghz_w`, `energy_per_mm_j`, `ideal_ratio`, `leakage_w` |
-| wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `c_total_f` |
+| rc | `c_raw_total_f`, `c_total_f`, `c_raw_stage_f`, `c_stage_f`, `c_couple_stage_f`, `c_below_stage_f`, `c_above_stage_f`, `c_sub_stage_f`, `c_ground_stage_f`, `load_stage_f`, `r_stage_ohm`, `via_r_stage_ohm` |
+| wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm` |
 | polarity | `polarity_fix`, `polarity_alt_delay_s` |
 
 ## Cache

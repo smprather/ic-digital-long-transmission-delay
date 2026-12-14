@@ -21,8 +21,10 @@ from longhaul.model import (
     route_facts,
     tran_bounds_ns,
     validate_route,
+    wire_from_backend,
     wire_model,
 )
+from longhaul.wire_rc import AnalyticalWireRCBackend, RCPerUm
 
 
 def exact(value):
@@ -88,6 +90,73 @@ def test_open_route_facts_have_no_final_down_via(pdk):
     assert wire.via_down_end_ohm > 0  # the default receiver's pin layer is wired
     f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 1)
     assert f.via_down_end_ohm == 0.0
+
+
+def test_magic_split_sums_to_ground(tech):
+    route_ = default_route(tech.cfg, tech.catalog, tech.stack)
+    wire = tech.wire(route_)
+    assert wire.cap_multiplier == route_.cap_multiplier
+    assert wire.c_below_f_per_um is not None
+    assert wire.c_above_f_per_um is not None
+    assert wire.c_sub_f_per_um is not None
+    assert wire.c_below_f_per_um > 0
+    assert (wire.c_below_f_per_um + wire.c_above_f_per_um + wire.c_sub_f_per_um
+            == exact(wire.c_ground_f_per_um))
+
+
+def test_analytic_split_is_all_under(pdk):
+    backend = AnalyticalWireRCBackend()
+    rc = backend.rc_per_um(pdk.cfg, pdk.pvt, "Metal4", 0.2, 0.28, None, None, 1.0)
+    assert rc.c_below_f_per_um == rc.c_ground_f_per_um
+    assert rc.c_above_f_per_um == 0.0
+    assert rc.c_sub_f_per_um == 0.0
+
+
+def test_a_partial_or_inconsistent_split_is_refused(pdk):
+    class SplitBackend(SiteWireRCBackend):
+        def __init__(self, split):
+            self.split = split
+
+        def rc_per_um(self, *args, **kwargs):
+            return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16, *self.split)
+
+    r = route(pdk)
+    message = ("wire RC backend site: under + over + substrate cap must equal "
+               "the ground cap")
+    for split in ((1.0e-16, None, None),
+                  (1.0e-16, 1.0e-16, 1.0e-16),
+                  (None, 1.0e-16, 1.0e-16)):
+        with pytest.raises(ConfigError, match=message.replace("+", r"\+")):
+            wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, None,
+                              SplitBackend(split), r)
+
+
+def test_a_backend_without_a_split_still_works(pdk):
+    cfg, catalog = pdk.cfg, pdk.catalog
+    r = route(pdk)
+    wire = wire_from_backend(cfg, pdk.pvt, catalog, pdk.stack, None,
+                             SiteWireRCBackend(), r)
+    assert wire.c_below_f_per_um is None
+    assert wire.c_above_f_per_um is None
+    assert wire.c_sub_f_per_um is None
+    assert wire.cap_multiplier == r.cap_multiplier
+    facts = route_facts(cfg, pdk.pvt, catalog, r, wire,
+                        end_spec(cfg, catalog, r), 3)
+    assert facts.c_below_raw_f_per_um is None
+    assert facts.c_above_raw_f_per_um is None
+    assert facts.c_sub_raw_f_per_um is None
+    assert facts.c_ground_raw_f_per_um == exact(
+        wire.c_ground_f_per_um / r.cap_multiplier)
+    assert facts.c_couple_raw_f_per_um == exact(wire.c_couple_unscaled_f_per_um)
+
+
+def test_wire_model_fills_the_split_from_the_cap_fn(pdk):
+    r = route(pdk)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    assert wire.cap_multiplier == r.cap_multiplier
+    assert wire.c_below_f_per_um == exact(40e-18 * r.cap_multiplier)
+    assert wire.c_above_f_per_um == 0.0
+    assert wire.c_sub_f_per_um == 0.0
 
 
 def test_wire_model_end_cell_override(pdk):

@@ -1,6 +1,9 @@
 """The output registry: names, derivations and SI formatting."""
 
+import re
 from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,13 +16,17 @@ SWEEP_NAMES = {
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
     "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
     "gap_um", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct",
+    "c_raw_total_f", "c_total_f", "c_raw_stage_f", "c_stage_f", "load_stage_f",
+    "r_stage_ohm",
 }
 
 PANEL_ONLY_NAMES = {
     "critical_edge", "delay_worst_s", "elmore_delay_s", "worst_tran_stage", "worst_tran_edge", "r_ohm_per_um",
     "c_f_per_um", "c_ground_f_per_um", "c_couple_f_per_um", "r_total_ohm",
-    "c_total_f", "polarity_fix", "polarity_alt_delay_s",
+    "polarity_fix", "polarity_alt_delay_s",
     "min_gap_um", "track_pitch_um", "ir_drop_v", "ir_drop_stage", "ir_drop_edge",
+    "c_couple_stage_f", "c_below_stage_f", "c_above_stage_f", "c_sub_stage_f",
+    "c_ground_stage_f", "via_r_stage_ohm",
 }
 
 
@@ -52,7 +59,7 @@ def test_plottable_names_match_the_sweep_design():
 
 def test_groups():
     assert outputs.groups() == ("timing", "variation", "structure", "energy",
-                                "supply", "wire", "polarity")
+                                "supply", "rc", "wire", "polarity")
 
 
 def test_active_energy_labels(result):
@@ -104,7 +111,7 @@ def test_wire_values_come_from_the_facts(result):
     assert v["c_ground_f_per_um"] == result.facts.c_ground_f_per_um
     assert v["c_couple_f_per_um"] == result.facts.c_couple_f_per_um
     assert v["r_total_ohm"] == result.facts.r_total_ohm
-    assert v["c_total_f"] == result.facts.c_total_f
+    assert v["c_total_f"] == exact(result.facts.c_total_f)
 
 
 def test_geometry_outputs(result):
@@ -318,3 +325,297 @@ def test_sweep_rows_carry_ir_columns(result):
     for name in ("ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct"):
         assert values[name] is not None
         assert name in outputs.plottable_names()
+
+
+# --- RC group -----------------------------------------------------------------
+
+
+def _rc_result():
+    from longhaul.model import RouteFacts, RouteInputs
+    from longhaul.probe import ProbeResult
+    from longhaul.solve import SolveResult
+
+    route = RouteInputs(
+        vth="std", family="buf", drive=4, length_um=4000.0, layer="Metal4",
+        below_layer="Metal3", above_layer="TopMetal1", width_factor=1.0,
+        spacing_factor=1.0, cap_multiplier=1.1, via_cuts=1, supply_pin_ohms=50.0,
+        end_load=True, below_density=0.3, above_density=0.3)
+    facts = RouteFacts(
+        vdd=1.08, r_ohm_per_um=0.7, c_f_per_um=0.5984e-15,
+        c_ground_f_per_um=0.044e-15 * 1.1, c_couple_f_per_um=0.5e-15 * 1.1,
+        r_total_ohm=2800.0, c_total_f=0.5984e-15 * 4000.0, c_sw_f=3.0e-12,
+        drive_ohms=1000.0, via_up_ohm=60.0, via_down_end_ohm=50.0,
+        end_input_cap_f=5.0e-15, cell_name="sg13cmos5l_buf_4",
+        cell_width_um=3.84, cell_height_um=3.5, restorer_cell=None,
+        cap_multiplier=1.1, c_couple_raw_f_per_um=0.5e-15,
+        c_ground_raw_f_per_um=0.044e-15, c_below_raw_f_per_um=0.03e-15,
+        c_above_raw_f_per_um=0.01e-15, c_sub_raw_f_per_um=0.004e-15,
+        via_down_ohm=60.0, n_stages=4, stage_input_cap_f=5.0e-15,
+        end_kind="end_load", temperature_c=125.0)
+    probe = ProbeResult(
+        key="k", n_stages=4, stage_length_um=1000.0,
+        delay_rise_s=1.0e-9, delay_fall_s=1.0e-9,
+        tran_rise_s=(1e-10,) * 4, tran_fall_s=(1e-10,) * 4,
+        run_dir=Path("/tmp"), seconds=1.0, ngspice_runs=1, cached=False,
+        end_kind="end_load", end_cell="sg13cmos5l_buf_4", end_fanout=1,
+        mode="lumped")
+    return SolveResult(
+        route=route, max_tran_s=0.5e-9, status="met", n_stages=4, probe=probe,
+        best_n=4, best_worst_tran_s=1e-10, probe_keys=(), simulated=1, cached=0,
+        ngspice_runs=1, seconds=1.0, cell_count=4, cell_area_um2=40.32,
+        error=None, facts=facts)
+
+
+def test_rc_totals_and_per_stage():
+    r = _rc_result()
+    v = outputs.values(r)
+    raw_route = 0.544e-15 * 4000.0
+    eff_route = raw_route * 1.1
+    assert v["c_raw_total_f"] == exact(raw_route)
+    assert v["c_total_f"] == exact(eff_route)
+    assert v["c_raw_stage_f"] == exact(raw_route / 4)
+    assert v["c_stage_f"] == exact(eff_route / 4)
+    assert v["load_stage_f"] == exact(eff_route / 4 + 5.0e-15)
+    assert v["r_stage_ohm"] == exact(0.7 * 1000.0)
+    assert v["via_r_stage_ohm"] == exact(120.0)
+
+
+def test_rc_components_sum_to_the_stage_total():
+    r = _rc_result()
+    v = outputs.values(r)
+    parts = ("c_couple_stage_f", "c_below_stage_f", "c_above_stage_f",
+             "c_sub_stage_f")
+    assert sum(v[name] for name in parts) == pytest.approx(
+        v["c_stage_f"], rel=1e-9, abs=0.0)
+    assert v["c_couple_stage_f"] == exact(0.55e-15 * 1000.0)
+    assert v["c_below_stage_f"] == exact(0.03e-15 * 1.1 * 1000.0)
+    assert v["c_above_stage_f"] == exact(0.01e-15 * 1.1 * 1000.0)
+    assert v["c_sub_stage_f"] == exact(0.004e-15 * 1.1 * 1000.0)
+    assert v["c_ground_stage_f"] is None
+    assert not outputs.shown(outputs.by_name("c_ground_stage_f"), r)
+
+
+def test_rc_labels_name_layers_and_densities():
+    r = _rc_result()
+    assert outputs.label(outputs.by_name("c_below_stage_f"), r) == \
+        "  Under: Metal3 at 30%"
+    assert outputs.label(outputs.by_name("c_above_stage_f"), r) == \
+        "  Over: TopMetal1 at 30%"
+    assert outputs.label(outputs.by_name("c_couple_stage_f"), r) == \
+        "  Coupling, both sides"
+    assert outputs.label(outputs.by_name("c_sub_stage_f"), r) == \
+        "  Substrate, through the gaps below"
+    assert outputs.by_name("c_below_stage_f").label == "  Under"
+    assert outputs.by_name("c_above_stage_f").label == "  Over"
+
+
+def test_rc_fox_below_folds_substrate_into_under():
+    r = _rc_result()
+    r = replace(r, route=replace(r.route, below_layer="FOX"))
+    v = outputs.values(r)
+    assert v["c_below_stage_f"] == exact((0.03e-15 + 0.004e-15) * 1.1 * 1000.0)
+    assert outputs.label(outputs.by_name("c_below_stage_f"), r) == "  Under: FOX"
+    assert v["c_sub_stage_f"] is None
+    assert not outputs.shown(outputs.by_name("c_sub_stage_f"), r)
+    assert sum(v[name] for name in ("c_couple_stage_f", "c_below_stage_f",
+                                    "c_above_stage_f")) == pytest.approx(
+        v["c_stage_f"], rel=1e-9, abs=0.0)
+
+
+def test_rc_without_a_split_shows_over_plus_under():
+    r = _rc_result()
+    facts = replace(r.facts, c_below_raw_f_per_um=None,
+                    c_above_raw_f_per_um=None, c_sub_raw_f_per_um=None)
+    r = replace(r, facts=facts)
+    v = outputs.values(r)
+    for name in ("c_below_stage_f", "c_above_stage_f", "c_sub_stage_f"):
+        assert v[name] is None
+        assert not outputs.shown(outputs.by_name(name), r)
+    assert v["c_ground_stage_f"] == exact(0.044e-15 * 1.1 * 1000.0)
+    ground = outputs.by_name("c_ground_stage_f")
+    assert outputs.shown(ground, r)
+    assert outputs.label(ground, r) == "  Over + under"
+    assert v["c_couple_stage_f"] + v["c_ground_stage_f"] == pytest.approx(
+        v["c_stage_f"], rel=1e-9, abs=0.0)
+
+
+def test_rc_active_effective_coupling_is_unscaled():
+    r = _rc_result()
+    r = replace(r, probe=replace(r.probe, mode="active"))
+    v = outputs.values(r)
+    assert v["c_couple_stage_f"] == exact(0.5e-15 * 1000.0)
+    assert v["c_below_stage_f"] == exact(0.03e-15 * 1.1 * 1000.0)
+    assert v["c_total_f"] == exact((0.5e-15 + 0.044e-15 * 1.1) * 4000.0)
+    detail_fn = outputs.by_name("c_stage_f").detail
+    assert detail_fn is not None
+    detail = detail_fn(r)
+    assert detail is not None
+    assert ("ground x 1.1 cap multiplier; coupling as extracted: the active "
+            "deck simulates the neighbors") in detail
+    lumped_fn = outputs.by_name("c_total_f").detail
+    assert lumped_fn is not None
+    lumped = lumped_fn(_rc_result())
+    assert lumped is not None
+    assert "x 1.1 cap multiplier on every component" in lumped
+
+
+def test_rc_via_detail_names_the_open_end():
+    r = _rc_result()
+    facts = replace(r.facts, end_kind="open", via_down_end_ohm=0.0)
+    r = replace(r, facts=facts)
+    detail_fn = outputs.by_name("via_r_stage_ohm").detail
+    assert detail_fn is not None
+    detail = detail_fn(r)
+    assert detail is not None
+    assert "up 60.0 ohm + down 60.0 ohm" in detail
+    assert "last stage: up 60.0 ohm only (open end)" in detail
+
+
+def test_total_wire_r_is_not_listed_but_stays_in_values():
+    r = _rc_result()
+    output = outputs.by_name("r_total_ohm")
+    assert output.name in outputs.names()
+    assert not outputs.shown(output, r)
+    assert outputs.values(r)["r_total_ohm"] == exact(r.facts.r_total_ohm)
+
+
+def test_rc_group_title_is_upper_case():
+    assert outputs.group_title("rc") == "RC"
+    assert outputs.group_title("timing") == "Timing"
+    groups = outputs.groups()
+    assert groups.index("rc") == groups.index("wire") - 1
+
+
+# --- the rows agree with the rendered deck -----------------------------------
+
+
+def _sum_elements(text: str, pattern: str) -> float:
+    rx = re.compile(pattern)
+    total = 0.0
+    for line in text.splitlines():
+        if rx.match(line):
+            total += float(line.split()[-1])
+    return total
+
+
+def _deck_result(route, facts, mode: str):
+    from longhaul.probe import ProbeResult
+    from longhaul.solve import SolveResult
+
+    probe = ProbeResult(
+        key="k", n_stages=facts.n_stages,
+        stage_length_um=route.length_um / facts.n_stages,
+        delay_rise_s=1.0e-9, delay_fall_s=1.0e-9,
+        tran_rise_s=(1.0e-10,), tran_fall_s=(1.0e-10,),
+        run_dir=Path("/tmp"), seconds=1.0, ngspice_runs=1, cached=False,
+        end_kind=facts.end_kind, end_cell=None, mode=mode)
+    return SolveResult(
+        route=route, max_tran_s=0.5e-9, status="met", n_stages=facts.n_stages,
+        probe=probe, best_n=facts.n_stages, best_worst_tran_s=1.0e-10,
+        probe_keys=(), simulated=1, cached=0, ngspice_runs=1, seconds=1.0,
+        cell_count=facts.n_stages, cell_area_um2=1.0, error=None, facts=facts)
+
+
+def test_lumped_deck_elements_sum_to_the_rc_rows(pdk):
+    from helpers import fake_cap
+
+    from longhaul.deck import build_deck
+    from longhaul.model import default_route, end_spec, route_facts, wire_model
+
+    cfg, catalog = pdk.cfg, pdk.catalog
+    r = replace(default_route(cfg, catalog, pdk.stack), length_um=2000.0)
+    end = end_spec(cfg, catalog, r)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    facts = route_facts(cfg, pdk.pvt, catalog, r, wire, end, 3)
+    cells = [catalog.get(r.vth, r.family, r.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    deck = build_deck(
+        cfg, pdk.pvt, pdk.th, catalog, r, wire, 3, "rise", end=end,
+        netlists={c.name: cfg.netlists[0] for c in cells})
+    values = outputs.values(_deck_result(r, facts, "lumped"))
+    assert _sum_elements(deck.text, r"^C[ab]\d+_\d+ ") == pytest.approx(
+        values["c_total_f"], rel=1e-9, abs=0.0)
+    for k in range(1, 4):
+        assert _sum_elements(deck.text, rf"^C[ab]{k}_\d+ ") == pytest.approx(
+            values["c_stage_f"], rel=1e-9, abs=0.0)
+        assert _sum_elements(deck.text, rf"^R{k}_\d+ ") == pytest.approx(
+            values["r_stage_ohm"], rel=1e-6, abs=0.0)
+    assert (_sum_elements(deck.text, r"^Rup1 ")
+            + _sum_elements(deck.text, r"^Rdn1 ")) == pytest.approx(
+        values["via_r_stage_ohm"], rel=1e-9, abs=0.0)
+
+
+def _variation_pdk():
+    from longhaul.catalog import build_catalog
+    from longhaul.config import load_config
+    from longhaul.liberty import load_libraries
+    from longhaul.magic_rules import read_magic_rules
+    from longhaul.techlef import read_tech_lef
+
+    path = (Path(__file__).parents[1] / "src/longhaul/demo/demo-variation.toml")
+    cfg = load_config(path)
+    libs, pvt, th = load_libraries(cfg)
+    catalog = build_catalog(cfg, libs)
+    stack = read_tech_lef(cfg.lef_files[0])
+    assert cfg.magic_tech is not None and cfg.magic_style is not None
+    rules = read_magic_rules(cfg.magic_tech, cfg.magic_style)
+    return SimpleNamespace(
+        cfg=cfg, pvt=pvt, th=th, catalog=catalog, stack=stack, rules=rules,
+        model_args=(cfg, pvt, catalog, stack, rules))
+
+
+def test_active_deck_victim_caps_sum_to_the_rc_rows():
+    from helpers import fake_cap
+
+    from longhaul.deck import build_deck
+    from longhaul.model import default_route, end_spec, route_facts, wire_model
+    from longhaul.sides import Aggressor, SideRoutes
+
+    pdk = _variation_pdk()
+    cfg, catalog = pdk.cfg, pdk.catalog
+    sides = SideRoutes(active=True, period_ns=20.0,
+                       left=Aggressor("same"), right=Aggressor("same"))
+    r = replace(default_route(cfg, catalog, pdk.stack), length_um=1000.0,
+                sides=sides)
+    end = end_spec(cfg, catalog, r)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    facts = route_facts(cfg, pdk.pvt, catalog, r, wire, end, 2)
+    cells = [catalog.get(r.vth, r.family, r.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    deck = build_deck(
+        cfg, pdk.pvt, pdk.th, catalog, r, wire, 2, "cycle", end=end,
+        netlists={c.name: cfg.netlists[0] for c in cells}, max_tran_ns=0.5)
+    values = outputs.values(_deck_result(r, facts, "active"))
+    ground = _sum_elements(deck.text, r"^Cgvw\d+[ab] ")
+    ground_row = (values["c_below_stage_f"] + values["c_above_stage_f"]
+                  + values["c_sub_stage_f"]) * 2
+    assert ground == pytest.approx(ground_row, rel=1e-9, abs=0.0)
+    lateral = _sum_elements(deck.text, r"^Cl(?:lw|rw)\d+[ab] ")
+    assert lateral == pytest.approx(values["c_couple_stage_f"] * 2,
+                                    rel=1e-9, abs=0.0)
+
+
+def test_rc_wire_r_detail_gives_the_corner_temperature_only_when_known():
+    r = _rc_result()
+    describe = outputs.by_name("r_stage_ohm").detail
+    assert describe is not None
+    known = describe(r)
+    assert known is not None and known.endswith(", at 125 C")
+    unknown = describe(replace(r, facts=replace(r.facts, temperature_c=None)))
+    assert unknown is not None and " at " not in unknown
+
+
+def test_rc_no_layer_above_keeps_a_reported_over_cap_in_the_total():
+    r = _rc_result()
+    r = replace(r, route=replace(r.route, above_layer="none"))
+    v = outputs.values(r)
+    # The backend reported 0.01 fF/um over: it stays in the totals and its row shows.
+    assert v["c_raw_total_f"] == pytest.approx(0.544e-15 * 4000.0)
+    assert v["c_above_stage_f"] == pytest.approx(0.01e-15 * 1.1 * 1000.0)
+    assert outputs.label(outputs.by_name("c_above_stage_f"), r) == "  Over"
+    zero = replace(r, facts=replace(
+        r.facts, c_above_raw_f_per_um=0.0, c_ground_raw_f_per_um=0.034e-15))
+    assert outputs.values(zero)["c_above_stage_f"] is None
+    assert outputs.values(zero)["c_raw_total_f"] == pytest.approx(0.534e-15 * 4000.0)

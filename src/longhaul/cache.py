@@ -439,13 +439,17 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     revision = getattr(tech, "revision", None)
     cells = {name: _cell_digest(cell_map[name], revision)
              for name in sorted(cell_map)}
+    wire_post = dataclasses.asdict(wire)
+    for name in ("c_below_f_per_um", "c_above_f_per_um", "c_sub_f_per_um",
+                 "cap_multiplier"):
+        wire_post.pop(name, None)
     post = {
         "route": dataclasses.asdict(route),
         "n_stages": n_stages,
         "max_tran_ns": max_tran_ns,
         "pvt": dataclasses.asdict(tech.pvt),
         "th": dataclasses.asdict(tech.th),
-        "wire": dataclasses.asdict(wire),
+        "wire": wire_post,
         "end": {
             "kind": end.kind,
             "cell": None if end.cell is None else end.cell.name,

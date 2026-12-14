@@ -146,7 +146,14 @@ def result():
         r_total_ohm=2070.0, c_total_f=1.782e-12, c_sw_f=1.9e-12,
         drive_ohms=1093.0, via_up_ohm=60.0, via_down_end_ohm=60.0,
         end_input_cap_f=5.0e-15, cell_name="sg13cmos5l_buf_4",
-        cell_width_um=3.84, cell_height_um=3.5, restorer_cell=None)
+        cell_width_um=3.84, cell_height_um=3.5, restorer_cell=None,
+        cap_multiplier=1.1, c_couple_raw_f_per_um=2.94e-16 / 1.1,
+        c_ground_raw_f_per_um=3.0e-16 / 1.1,
+        c_below_raw_f_per_um=1.5e-16 / 1.1,
+        c_above_raw_f_per_um=1.0e-16 / 1.1,
+        c_sub_raw_f_per_um=0.5e-16 / 1.1,
+        via_down_ohm=60.0, n_stages=3, stage_input_cap_f=5.0e-15,
+        end_kind="end_load")
     return SolveResult(
         route=route, max_tran_s=0.5e-9, status="met", n_stages=3, probe=probe,
         best_n=3, best_worst_tran_s=1.5e-11, probe_keys=(), simulated=1, cached=0,

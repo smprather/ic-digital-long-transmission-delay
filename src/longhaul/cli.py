@@ -240,11 +240,11 @@ def _print_summary(result: SolveResult, stream=None) -> None:
                 say(f"  {outputs.label(output, result)}: {outputs.format_output(output, output.derive(result))}")
     if result.status == "met":
         for group in ("timing", "variation", "structure", "energy", "supply",
-                      "polarity"):
+                      "rc", "polarity"):
             shown = [o for o in outputs.in_group(group) if outputs.shown(o, result)]
             if not shown:
                 continue
-            say(f"{group}:")
+            say(f"{outputs.group_title(group)}:")
             for output in shown:
                 say(f"  {outputs.label(output, result)}: {outputs.format_output(output, output.derive(result))}")
         say(f"simulated: {result.simulated}, cached: {result.cached}, seconds: {result.seconds:.4g}")

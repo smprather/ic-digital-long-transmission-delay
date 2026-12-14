@@ -36,6 +36,12 @@ _CANONICAL = {
 
 SIG_DIGITS = 3
 
+GROUP_TITLES = {"rc": "RC"}
+
+
+def group_title(group: str) -> str:
+    return GROUP_TITLES.get(group, group.capitalize())
+
 
 @dataclass(frozen=True)
 class Output:
@@ -50,6 +56,7 @@ class Output:
     plottable: bool = True
     # Extra text for the panel's value cell tooltip (per-stage IR drop).
     detail: Callable[[SolveResult], str | None] | None = None
+    listed: bool = True
 
 
 def _probe(result: "SolveResult"):
@@ -227,6 +234,211 @@ def _geometry_field(name: str) -> Callable[[SolveResult], Any]:
     return lambda result: None if result.geometry is None else getattr(result.geometry, name)
 
 
+def _rc_active(result: SolveResult) -> bool:
+    probe = getattr(result, "probe", None)
+    return probe is not None and probe.mode == "active"
+
+
+def _rc_split(f) -> tuple[float, float, float] | None:
+    if (f.c_below_raw_f_per_um is None or f.c_above_raw_f_per_um is None
+            or f.c_sub_raw_f_per_um is None):
+        return None
+    return (f.c_below_raw_f_per_um, f.c_above_raw_f_per_um, f.c_sub_raw_f_per_um)
+
+
+def _rc_values(result: SolveResult, *, effective: bool,
+               stage: bool) -> dict[str, float] | None:
+    f = result.facts
+    if f is None:
+        return None
+    n = f.n_stages
+    if stage and n <= 0:
+        return None
+    factor = result.route.length_um / n if stage else result.route.length_um
+    m = f.cap_multiplier
+    split = _rc_split(f)
+    couple = f.c_couple_raw_f_per_um
+    # The totals always use the whole ground cap, which the split sums to.
+    ground = f.c_ground_raw_f_per_um
+    if split is not None:
+        below, above, sub = split
+    if effective:
+        couple *= 1.0 if _rc_active(result) else m
+        if split is not None:
+            below *= m
+            above *= m
+            sub *= m
+        ground *= m
+    values = {"couple": couple * factor, "ground": ground * factor}
+    if split is not None:
+        values.update({"below": below * factor, "above": above * factor,
+                       "sub": sub * factor})
+    return values
+
+
+def _rc_total(result: SolveResult, *, effective: bool,
+              stage: bool) -> float | None:
+    values = _rc_values(result, effective=effective, stage=stage)
+    if values is None:
+        return None
+    return values["couple"] + values["ground"]
+
+
+def _rc_component(name: str) -> Callable[[SolveResult], float | None]:
+    def derive(result: SolveResult) -> float | None:
+        values = _rc_values(result, effective=True, stage=True)
+        if values is None:
+            return None
+        f = result.facts
+        split = _rc_split(f)
+        if name == "couple":
+            return values["couple"]
+        if name == "ground":
+            return None if split is not None else values["ground"]
+        if split is None:
+            return None
+        if name == "below":
+            if result.route.below_layer == "FOX":
+                return values["below"] + values["sub"]
+            return values["below"]
+        if name == "above":
+            # No layer above: hidden unless the backend still reports some cap there.
+            if result.route.above_layer == "none" and values["above"] == 0:
+                return None
+            return values["above"]
+        if name == "sub":
+            return None if result.route.below_layer == "FOX" else values["sub"]
+        raise ValueError(f"unknown RC component {name!r}")
+    return derive
+
+
+def _load_stage(result: SolveResult) -> float | None:
+    stage = _rc_total(result, effective=True, stage=True)
+    facts = result.facts
+    if stage is None or facts is None:
+        return None
+    return stage + facts.stage_input_cap_f
+
+
+def _r_stage(result: SolveResult) -> float | None:
+    f = result.facts
+    if f is None or f.n_stages <= 0:
+        return None
+    return f.r_ohm_per_um * result.route.length_um / f.n_stages
+
+
+def _via_r_stage(result: SolveResult) -> float | None:
+    f = result.facts
+    if f is None:
+        return None
+    return f.via_up_ohm + f.via_down_ohm
+
+
+def _rc_components_detail(result: SolveResult, *, effective: bool,
+                          stage: bool) -> str | None:
+    values = _rc_values(result, effective=effective, stage=stage)
+    if values is None:
+        return None
+    f = result.facts
+    if f is None:
+        return None
+    split = _rc_split(f)
+    lines = [(f"{label(by_name('c_couple_stage_f'), result)}: "
+              f"{format_si(values['couple'], 'F')}")]
+    if split is None:
+        lines.append(f"{label(by_name('c_ground_stage_f'), result)}: "
+                     f"{format_si(values['ground'], 'F')}")
+    else:
+        under = values["below"]
+        if result.route.below_layer == "FOX":
+            under += values["sub"]
+        lines.append(f"{label(by_name('c_below_stage_f'), result)}: "
+                     f"{format_si(under, 'F')}")
+        if result.route.above_layer != "none" or values["above"] != 0:
+            lines.append(f"{label(by_name('c_above_stage_f'), result)}: "
+                         f"{format_si(values['above'], 'F')}")
+        if result.route.below_layer != "FOX":
+            lines.append(f"{label(by_name('c_sub_stage_f'), result)}: "
+                         f"{format_si(values['sub'], 'F')}")
+    if effective:
+        m = f.cap_multiplier
+        if _rc_active(result):
+            lines.append(f"ground x {m:g} cap multiplier; coupling as extracted: "
+                         f"the active deck simulates the neighbors")
+        else:
+            lines.append(f"x {m:g} cap multiplier on every component")
+    return "\n".join(lines)
+
+
+def _rc_detail_raw_route(result: SolveResult) -> str | None:
+    return _rc_components_detail(result, effective=False, stage=False)
+
+
+def _rc_detail_eff_route(result: SolveResult) -> str | None:
+    return _rc_components_detail(result, effective=True, stage=False)
+
+
+def _rc_detail_raw_stage(result: SolveResult) -> str | None:
+    return _rc_components_detail(result, effective=False, stage=True)
+
+
+def _rc_detail_eff_stage(result: SolveResult) -> str | None:
+    return _rc_components_detail(result, effective=True, stage=True)
+
+
+def _end_cell(result: SolveResult) -> str | None:
+    probe = getattr(result, "probe", None)
+    if probe is not None and getattr(probe, "end_cell", None):
+        return probe.end_cell
+    facts = result.facts
+    return None if facts is None else facts.restorer_cell
+
+
+def _load_detail(result: SolveResult) -> str | None:
+    f = result.facts
+    stage = _rc_total(result, effective=True, stage=True)
+    if f is None or stage is None:
+        return None
+    if f.end_kind == "open":
+        end = "no pin"
+    elif f.end_kind == "restorer":
+        name = _end_cell(result)
+        end = (f"the restorer {name} and its fanout" if name
+               else "the restorer and its fanout")
+    else:
+        name = _end_cell(result)
+        end = f"the end load {name}" if name else "the end load"
+    return (f"wire {format_si(stage, 'F')} + next cell input pin "
+            f"{format_si(f.stage_input_cap_f, 'F')}; the last stage drives {end}")
+
+
+def _wire_r_detail(result: SolveResult) -> str | None:
+    f = result.facts
+    if f is None or f.n_stages <= 0:
+        return None
+    stage_um = result.route.length_um / f.n_stages
+    text = f"{format_si(f.r_ohm_per_um, 'ohm/um')} x {format_si(stage_um, 'um')}"
+    if f.temperature_c is not None:
+        text += f", at {f.temperature_c:g} C"
+    return text
+
+
+def _via_detail(result: SolveResult) -> str | None:
+    f = result.facts
+    if f is None:
+        return None
+    up = format_si(f.via_up_ohm, "ohm")
+    down = format_si(f.via_down_ohm, "ohm")
+    lines = [f"up {up} + down {down}"]
+    if f.end_kind == "open":
+        lines.append(f"last stage: up {up} only (open end)")
+    else:
+        target = _end_cell(result) or f.end_kind.replace("_", " ")
+        lines.append(f"last stage: up {up} + down "
+                     f"{format_si(f.via_down_end_ohm, 'ohm')} to the {target}")
+    return "\n".join(lines)
+
+
 REGISTRY: tuple[Output, ...] = (
     # Timing. The nominal worst-of-edges delay stays available, but the primary
     # base measurement is the variation summary's critical-edge base delay below.
@@ -289,18 +501,46 @@ REGISTRY: tuple[Output, ...] = (
            lambda r: _ir_worst(r)[1], kind="integer", plottable=False),
     Output("ir_drop_edge", "IR drop worst edge", "", "supply",
            lambda r: _ir_worst(r)[2], kind="text", plottable=False),
+    # RC
+    Output("c_raw_total_f", "Raw C, route", "F", "rc",
+           lambda r: _rc_total(r, effective=False, stage=False),
+           detail=_rc_detail_raw_route),
+    Output("c_total_f", "Effective C, route", "F", "rc",
+           lambda r: _rc_total(r, effective=True, stage=False),
+           detail=_rc_detail_eff_route),
+    Output("c_raw_stage_f", "Raw C / stage", "F", "rc",
+           lambda r: _rc_total(r, effective=False, stage=True),
+           detail=_rc_detail_raw_stage),
+    Output("c_stage_f", "Effective C / stage", "F", "rc",
+           lambda r: _rc_total(r, effective=True, stage=True),
+           detail=_rc_detail_eff_stage),
+    Output("c_couple_stage_f", "  Coupling, both sides", "F", "rc",
+           _rc_component("couple"), plottable=False),
+    Output("c_below_stage_f", "  Under", "F", "rc",
+           _rc_component("below"), plottable=False),
+    Output("c_above_stage_f", "  Over", "F", "rc",
+           _rc_component("above"), plottable=False),
+    Output("c_sub_stage_f", "  Substrate, through the gaps below", "F", "rc",
+           _rc_component("sub"), plottable=False),
+    Output("c_ground_stage_f", "  Over + under", "F", "rc",
+           _rc_component("ground"), plottable=False),
+    Output("load_stage_f", "Load / stage", "F", "rc", _load_stage,
+           detail=_load_detail),
+    Output("r_stage_ohm", "Wire R / stage", "ohm", "rc", _r_stage,
+           detail=_wire_r_detail),
+    Output("via_r_stage_ohm", "Via R / stage", "ohm", "rc", _via_r_stage,
+           plottable=False, detail=_via_detail),
     # Wire
     Output("r_ohm_per_um", "R / um", "ohm/um", "wire", _fact("r_ohm_per_um"),
            plottable=False),
-    Output("c_f_per_um", "Total C", "F/um", "wire", _fact("c_f_per_um"),
+    Output("c_f_per_um", "C / um (effective)", "F/um", "wire", _fact("c_f_per_um"),
            plottable=False),
-    Output("c_ground_f_per_um", "C to ground / um", "F/um", "wire",
+    Output("c_ground_f_per_um", "C to ground / um (effective)", "F/um", "wire",
            _fact("c_ground_f_per_um"), plottable=False),
-    Output("c_couple_f_per_um", "Coupling C / um", "F/um", "wire",
+    Output("c_couple_f_per_um", "Coupling C / um (effective)", "F/um", "wire",
            _fact("c_couple_f_per_um"), plottable=False),
     Output("r_total_ohm", "Total wire R", "ohm", "wire", _fact("r_total_ohm"),
-           plottable=False),
-    Output("c_total_f", "Total wire C", "F", "wire", _fact("c_total_f"), plottable=False),
+           plottable=False, listed=False),
     Output("min_gap_um", "Requested min gap", "um", "wire",
            _geometry_field("min_gap_um"), display=("um", 1.0), plottable=False),
     Output("gap_um", "Actual gap", "um", "wire",
@@ -347,6 +587,16 @@ def label(output: Output, result: "SolveResult") -> str:  # noqa: UP037
     probe = getattr(result, "probe", None)
     if probe is not None and probe.mode == "active" and output.name in _ACTIVE_LABELS:
         return _ACTIVE_LABELS[output.name]
+    route = getattr(result, "route", None)
+    if route is not None:
+        if output.name == "c_below_stage_f":
+            if route.below_layer == "FOX":
+                return "  Under: FOX"
+            return f"  Under: {route.below_layer} at {route.below_density * 100:g}%"
+        if output.name == "c_above_stage_f":
+            if route.above_layer == "none":
+                return "  Over"
+            return f"  Over: {route.above_layer} at {route.above_density * 100:g}%"
     return output.label
 
 
@@ -369,6 +619,8 @@ def shown(output: Output, result: "SolveResult") -> bool:
     appears exactly when the solve applied, or tried to apply, a polarity fix,
     so a buffer route and an inverter whose smallest N was already even omit it.
     """
+    if not output.listed:
+        return False
     if output.group == "polarity":
         return result.polarity_fix is not None
     return output.derive(result) is not None
