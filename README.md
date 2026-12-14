@@ -1656,23 +1656,13 @@ may go, the defaults and grids every route inherits, and the technology
 revision. The fingerprint decides whether a recorded study is still the same
 experiment; the probe key decides whether a probe is still valid.
 
-A probe's cache key hashes:
-
-- the route and N, the end structure (open, end load or restorer), and the max
-  transition limit, because each writes a different deck;
-- the rise and fall decks as generated, with the stop time left out, which
-  covers the config-only settings, the extracted wire capacitance, the sense
-  sources, the measurements, the waveform line and the auto transient step;
-- **the content of every netlist the deck includes**, so an LPE or reduced
-  netlist that changes invalidates the probe that used it;
-- the content of the Liberty, LEF, netlist, OSDI and Magic tech files, and of
-  the model libraries with everything they include;
-- the content of every prebuilt LPE source in `spice.lpe.prebuilt`, with
-  everything those sources include, and the ordered prebuilt directories
-  (a cell comes from the first directory that holds it);
-- the ngspice build with its spinit and `~/.spiceinit`, the Magic build, and
-  the longhaul version;
-- the technology revision of the run.
+A probe's cache key is the digest of four parts: the simulator's identity
+string; each deck's text and measurement/waveform metadata; the content of
+every file those decks read (the `.include`, `.lib` and `pre_osdi` closure,
+including files reached through a model library); and the post-processing
+inputs longhaul reads outside the simulator (route, N, max transition, PVT,
+thresholds, wire model, end structure and the cells used). See
+[Cache identity details](#cache-identity-details).
 
 The max-transition limit is part of the key (see above), so each limit's probes
 are distinct. The variation multiplier is not: changing `[variation] sigma`
@@ -1684,8 +1674,9 @@ re-derives the bounds from the sigma arrays already recorded in the probe.
 every configured file with everything those files include, including the
 prebuilt LPE sources and the order of their search directories, both tool
 builds, and the config-only settings that reach a simulation. It is a digest,
-taken when the `Tech` is loaded, and it is part of every probe key and of the
-settings recorded with a probe or a solve. `cache.TECH_REVISION_VERSION` records
+taken when the `Tech` is loaded; it is recorded with every probe and solve and
+gates publishing under one run, but it is not part of the probe key.
+`cache.TECH_REVISION_VERSION` records
 the revision format, so a revision taken by an older longhaul is never compared
 with one taken by a newer one; it was bumped when prebuilt sources joined the
 identity.
@@ -1705,6 +1696,18 @@ identity.
   rather than publishing a result under an identity its inputs no longer have.
 
 ### Cache identity details
+
+A probe's key covers only what determines its stored result. Each published
+probe writes its parts to `key.json` beside `result.json`, so two misses can be
+explained by diffing two files; a cached probe without `key.json` is still a
+hit, and nothing in longhaul reads it. The key deliberately leaves out the
+global file snapshot, the technology revision, the wire-RC backend identity,
+resolved track geometry, and config settings that do not reach a deck or the
+post-processing: a byte-identical simulation hits the cache however the rest
+of the technology moved. A simulator plugin's identity is an opaque string of
+its own choosing (for example a hash of the tool binary), compared and never
+parsed; longhaul adds its own version and a key-format version
+(`PROBE_KEY_VERSION`) to the key.
 
 - A cell with a prebuilt `<cell>.spice` is read from the first configured
   `spice.lpe.prebuilt` directory that holds it; a source appearing in an earlier

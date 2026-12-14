@@ -254,9 +254,11 @@ def test_backend_identity_changes_probe_key_and_revision(pdk, tmp_path):
     assert probe_key(tech, r, 1) != base_key
     assert technology_revision(tech) != base_rev
 
+    # The wire-RC backend identity is not part of a probe key; the wire model
+    # it produces is. The revision still records the backend identity.
     tech = fake_tech(pdk, tmp_path)
     tech.wire_rc_backend.identity_value = "other"
-    assert probe_key(tech, r, 1) != base_key
+    assert probe_key(tech, r, 1) == base_key
     assert technology_revision(tech) != base_rev
 
 

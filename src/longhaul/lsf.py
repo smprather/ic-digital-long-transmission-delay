@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from longhaul.cache import spice_file_reference
+from longhaul.cache import _PRE_OSDI, spice_file_reference
 from longhaul.compute import FARM, ComputeBudget, ComputeClient
 from longhaul.config import LsfSettings
 from longhaul.deck import Deck
@@ -46,7 +46,6 @@ REQUEST_VERSION = 3
 RESPONSE_VERSION = 3
 # LSF job names are short identifiers, not paths.
 _PREFIX = "longhaul-"
-_PRE_OSDI = re.compile(r"^(\s*pre_osdi\s+)(\S+)(.*)$", re.I)
 # Failed job directories are kept for their scheduler logs; this is how long.
 STALE_JOB_S = 7 * 24 * 3600.0
 # How often a study looks for other studies' abandoned directories.

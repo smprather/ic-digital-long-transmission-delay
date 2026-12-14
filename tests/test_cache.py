@@ -141,21 +141,23 @@ def test_probe_key_tracks_inputs(pdk, fake_tech):
     assert probe_key(fake_tech, r, 3) != probe_key(fake_tech, r, 4)
     assert probe_key(fake_tech, r, 3) != probe_key(fake_tech, replace(r, spacing_factor=2.0), 3)
     assert "max_tran" not in json.dumps(dataclasses.asdict(r))
+    # The global file snapshot and tool id are not part of the key; the
+    # simulator identity is, and the tran step reaches the deck text.
     other = types.SimpleNamespace(**{**vars(fake_tech), "file_hashes": {"/a": "2"}})
-    assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
+    assert probe_key(other, r, 3) == probe_key(fake_tech, r, 3)
     other = types.SimpleNamespace(**{**vars(fake_tech), "ngspice_id": "ng2"})
-    assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
+    assert probe_key(other, r, 3) == probe_key(fake_tech, r, 3)
     other = tech_with(pdk, fake_tech.cache_dir, tran_step_ps=5.0, tran_step_auto=False)
     assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
 
 
-def test_probe_key_covers_the_resolved_geometry(pdk, fake_tech):
+def test_probe_key_ignores_geometry_the_decks_do_not_read(pdk, fake_tech):
     r = route(pdk)
     stack = replace(pdk.stack, routing=tuple(
         replace(layer, pitch_x_um=0.96) if layer.name == r.layer else layer
         for layer in pdk.stack.routing))
     other = types.SimpleNamespace(**{**vars(fake_tech), "stack": stack})
-    assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)  # ty: ignore[invalid-argument-type]
+    assert probe_key(other, r, 3) == probe_key(fake_tech, r, 3)  # ty: ignore[invalid-argument-type]
 
 
 def _sides_route(pdk, sides):
@@ -226,11 +228,6 @@ CONFIG_ONLY = {
         "models": tuple(replace(m, section=m.section + "_x") for m in c.models)},
     "magic_layers": lambda c: {"magic_layers": {**c.magic_layers, "Metal4": "metal5"}},
     "magic_vias": lambda c: {"magic_vias": {**c.magic_vias, "Via1": "via4"}},
-    "polarity_policy": lambda c: {"polarity_policy": "even"},
-    "restore_drive": lambda c: {"restore_drive": 4},
-    "restore_fanout": lambda c: {"restore_fanout": 5},
-    "reduce_algorithm": lambda c: {"reduce_algorithm": "ticer"},
-    "reduce_short_body_to_rail": lambda c: {"reduce_short_body_to_rail": False},
     "tran_step_scale": lambda c: {"tran_step_scale": 0.5},
 }
 
@@ -409,11 +406,12 @@ def test_changed_inputs_names_a_transitive_include(pdk, tmp_path):
                                     str((models / "top.lib").resolve()))
 
 
-def test_probe_key_and_run_settings_carry_the_technology_revision(pdk, fake_tech):
+def test_run_settings_carry_the_technology_revision_and_the_probe_key_does_not(
+        pdk, fake_tech):
     r = route(pdk)
     base = probe_key(fake_tech, r, 3)
     other = types.SimpleNamespace(**{**vars(fake_tech), "revision": "rev-2"})
-    assert probe_key(other, r, 3) != base
+    assert probe_key(other, r, 3) == base
     assert run_settings(other)["technology_revision"] == "rev-2"
     # A stand-in that declares no revision is still usable.
     assert run_settings(fake_tech)["technology_revision"] is None
@@ -591,3 +589,238 @@ def test_includes_never_cache_an_unstatable_file(tmp_path, monkeypatch):
     top.unlink()
     with pytest.raises(OSError):
         cache_module._includes(top)
+
+
+# --- probe key parts ----------------------------------------------------------
+
+
+def _tech_copy(tech, **changes):
+    return types.SimpleNamespace(**{**vars(tech), **changes})
+
+
+def test_the_key_is_the_digest_of_its_parts(pdk, fake_tech):
+    from longhaul.cache import PROBE_KEY_VERSION, _digest, probe_key_parts
+
+    r = route(pdk)
+    parts = probe_key_parts(fake_tech, r, 3)
+    assert probe_key(fake_tech, r, 3) == _digest(parts)
+    assert set(parts) == {"key_version", "longhaul", "simulator", "decks", "files", "post"}
+    assert parts["key_version"] == PROBE_KEY_VERSION
+    assert parts["longhaul"] == longhaul.__version__
+    assert parts["simulator"] == fake_tech.transient_backend.identity
+    assert set(parts["decks"]) == {"rise", "fall"}
+    assert set(parts["decks"]["rise"]) == {
+        "sha256", "derate", "names", "optional", "tran_step_ps", "measures", "waveform"}
+    assert set(parts["post"]) >= {
+        "route", "n_stages", "max_tran_ns", "pvt", "th", "wire", "end", "cells"}
+    assert isinstance(parts["files"], dict)
+
+
+def test_a_change_outside_the_simulation_keeps_the_key(pdk, fake_tech, tmp_path):
+    import os
+
+    from longhaul.cache import probe_key_parts
+    from longhaul.catalog import Catalog
+
+    r = route(pdk)
+    base = probe_key(fake_tech, r, 3)
+
+    # A Liberty cell the route does not use changes; the route cell does not.
+    cells = dict(pdk.catalog.cells)
+    unused = next(key for key in cells if key != (r.vth, r.family, r.drive))
+    cells[unused] = replace(cells[unused], drive_ohms=cells[unused].drive_ohms * 1.5)
+    other = _tech_copy(fake_tech, catalog=Catalog(cells, list(pdk.catalog.warnings)))
+    assert probe_key(other, r, 3) == base
+
+    # A file the decks do not reach changes.
+    unused_model = tmp_path / "unreached.lib"
+    unused_model.write_text("* one\n")
+    assert probe_key(fake_tech, r, 3) == base
+    unused_model.write_text("* one\n* two\n")
+    assert probe_key(fake_tech, r, 3) == base
+
+    # An included file's mtime moves without its content changing.
+    net = tmp_path / "cell.spice"
+    net.write_text("* same\n")
+    from longhaul.model import end_spec
+
+    end = end_spec(fake_tech.cfg, fake_tech.catalog, r)
+    netlists = {cell.name: net for cell in fake_tech.cells_for(r, end)}
+    parts = probe_key_parts(fake_tech, r, 3, netlists=netlists)
+    included = next(Path(p) for p in parts["files"] if p.endswith("cell.spice"))
+    before = probe_key(fake_tech, r, 3, netlists=netlists)
+    stamp = included.stat()
+    os.utime(included, (stamp.st_atime + 100, stamp.st_mtime + 100))
+    assert probe_key(fake_tech, r, 3, netlists=netlists) == before
+
+
+def test_a_change_inside_the_simulation_changes_the_key(pdk, fake_tech, tmp_path):
+    from helpers import FixedTransientBackend
+
+    r = route(pdk)
+
+    # An included netlist's content.
+    net = tmp_path / "cell.spice"
+    net.write_text("* a\n")
+    from longhaul.model import end_spec
+
+    end = end_spec(fake_tech.cfg, fake_tech.catalog, r)
+    netlists = {cell.name: net for cell in fake_tech.cells_for(r, end)}
+    k1 = probe_key(fake_tech, r, 3, netlists=netlists)
+    net.write_text("* b\n")
+    assert probe_key(fake_tech, r, 3, netlists=netlists) != k1
+
+    # A file reached only through a `.lib` closure.
+    top = tmp_path / "top.lib"
+    inner = tmp_path / "inner.lib"
+    top.write_text('.LIB tt\n.include "inner.lib"\n.ENDL tt\n')
+    inner.write_text("* one\n")
+    (model,) = fake_tech.cfg.models
+    fake_tech.cfg = replace(fake_tech.cfg, models=(replace(model, path=top),))
+    k1 = probe_key(fake_tech, r, 3)
+    inner.write_text("* two\n")
+    assert probe_key(fake_tech, r, 3) != k1
+
+    # An OSDI binary's bytes.
+    osdi = tmp_path / "fake.osdi"
+    osdi.write_bytes(b"one")
+    fake_tech.cfg = replace(fake_tech.cfg, osdi=(osdi,))
+    k1 = probe_key(fake_tech, r, 3)
+    osdi.write_bytes(b"two")
+    assert probe_key(fake_tech, r, 3) != k1
+
+    # The simulator identity string.
+    fake_tech.cfg = replace(fake_tech.cfg, osdi=pdk.cfg.osdi)
+    backend = FixedTransientBackend()
+    backend.__dict__["identity_value"] = "ngspice:other"
+    other = _tech_copy(fake_tech, transient_backend=backend)
+    assert probe_key(other, r, 3) != probe_key(fake_tech, r, 3)
+
+
+def test_a_post_processing_input_changes_the_key(pdk, fake_tech):
+    from longhaul.catalog import Catalog
+    from longhaul.model import end_spec
+    from longhaul.variation import CellVariation, SigmaTable
+
+    r = route(pdk)
+    base = probe_key(fake_tech, r, 3)
+    assert probe_key(fake_tech, r, 4) != base
+    assert probe_key(fake_tech, replace(r, spacing_factor=2.0), 3) != base
+    assert probe_key(fake_tech, r, 3, max_tran_ns=0.2) != base
+    assert probe_key(
+        _tech_copy(fake_tech, pvt=replace(fake_tech.pvt, voltage=1.2)), r, 3) != base
+    assert probe_key(
+        _tech_copy(fake_tech, th=replace(
+            fake_tech.th, time_unit_s=fake_tech.th.time_unit_s * 2)), r, 3) != base
+    end = end_spec(fake_tech.cfg, fake_tech.catalog, r)
+    assert probe_key(fake_tech, r, 3, end=replace(end, fanout=2)) != base
+    wire = fake_tech.wire(r)
+    assert probe_key(
+        fake_tech, r, 3, wire=replace(wire, r_ohm_per_um=wire.r_ohm_per_um * 2)) != base
+
+    cells = dict(pdk.catalog.cells)
+    key = (r.vth, r.family, r.drive)
+    cells[key] = replace(cells[key], input_cap_f=cells[key].input_cap_f * 2)
+    assert probe_key(_tech_copy(fake_tech, catalog=Catalog(cells, [])), r, 3) != base
+
+    early = CellVariation(rise_early=SigmaTable((1e-10,), (1e-15,), (1e-11,)),
+                          rise_late=None, fall_early=None, fall_late=None)
+    cells[key] = replace(pdk.catalog.cells[key], variation=early)
+    v1 = probe_key(_tech_copy(fake_tech, catalog=Catalog(cells, [])), r, 3)
+    assert v1 != base
+    later = CellVariation(rise_early=SigmaTable((1e-10,), (1e-15,), (2e-11,)),
+                          rise_late=None, fall_early=None, fall_late=None)
+    cells[key] = replace(pdk.catalog.cells[key], variation=later)
+    assert probe_key(_tech_copy(fake_tech, catalog=Catalog(cells, [])), r, 3) != v1
+
+
+def test_a_spectre_measure_threshold_changes_the_key_with_the_text_unchanged(pdk, fake_tech):
+    from longhaul.cache import probe_key_parts
+    from longhaul.spectre import SpectreTransientBackend
+
+    r = route(pdk)
+    backend = SpectreTransientBackend("spectre-test")
+    tech = _tech_copy(fake_tech, cfg=replace(fake_tech.cfg, osdi=()),
+                      transient_backend=backend)
+
+    class _Edited:
+        identity = backend.identity
+
+        def build_deck(self, *args, **kwargs):
+            deck = backend.build_deck(*args, **kwargs)
+            measures = list(deck.measures)
+            for i, measure in enumerate(measures):
+                if measure.kind == "trig_targ" and measure.targ is not None:
+                    measures[i] = replace(
+                        measure, targ=replace(measure.targ, level=measure.targ.level + 0.01))
+                    break
+            else:
+                raise AssertionError("no trig_targ measure in the spectre deck")
+            return replace(deck, measures=tuple(measures))
+
+    edited = _tech_copy(tech, transient_backend=_Edited())
+    base_parts = probe_key_parts(tech, r, 3)
+    edited_parts = probe_key_parts(edited, r, 3)
+    assert edited_parts["decks"]["rise"]["sha256"] == base_parts["decks"]["rise"]["sha256"]
+    assert edited_parts["decks"]["rise"]["measures"] != base_parts["decks"]["rise"]["measures"]
+    assert probe_key(edited, r, 3) != probe_key(tech, r, 3)
+
+
+def test_a_route_toggled_away_and_back_keeps_its_key(pdk, fake_tech):
+    from longhaul.model import RcMemo
+
+    r = route(pdk)
+    one = replace(r, via_cuts=1)
+    two = replace(r, via_cuts=2)
+    first = probe_key(fake_tech, one, 3)
+    other = probe_key(fake_tech, two, 3)
+    assert other != first
+    assert probe_key(fake_tech, one, 3) == first
+    # A cold RC memo gives the same keys again.
+    fake_tech.rc_memo = RcMemo()
+    assert probe_key(fake_tech, one, 3) == first
+    assert probe_key(fake_tech, two, 3) == other
+    assert probe_key(fake_tech, one, 3) == first
+
+
+def test_the_key_is_the_same_in_two_processes(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).parents[1]
+    script = f"""
+import sys, tempfile
+from pathlib import Path
+root = Path({str(root)!r})
+sys.path.insert(0, str(root / "tests"))
+from conftest import Pdk
+from helpers import fake_tech, route
+from longhaul.cache import probe_key
+from longhaul.catalog import build_catalog
+from longhaul.config import load_config
+from longhaul.liberty import load_libraries
+from longhaul.magic_rules import read_magic_rules
+from longhaul.techlef import read_tech_lef
+cfg = load_config(root / "src/longhaul/demo/demo.toml")
+libs, pvt, th = load_libraries(cfg)
+pdk = Pdk(cfg, pvt, th, build_catalog(cfg, libs), read_tech_lef(cfg.lef_files[0]),
+          read_magic_rules(cfg.magic_tech, cfg.magic_style))
+tech = fake_tech(pdk, Path(tempfile.mkdtemp()))
+print(probe_key(tech, route(pdk), 3))
+"""
+    keys = []
+    for seed in ("1", "2"):
+        env = {**os.environ, "PYTHONHASHSEED": seed}
+        done = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                              text=True, cwd=root, env=env, check=True)
+        keys.append(done.stdout.strip())
+    assert keys[0] == keys[1] and len(keys[0]) == 64
+
+
+def test_a_cell_digest_is_independent_of_set_order_and_refuses_opaque_values():
+    from longhaul.cache import _jsonable
+
+    assert _jsonable(frozenset({"b", "a", "c"})) == ["a", "b", "c"]
+    with pytest.raises(TypeError, match="cannot key a cell field"):
+        _jsonable(object.__new__(type("Opaque", (), {"__slots__": ()})))

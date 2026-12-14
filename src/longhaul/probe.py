@@ -15,9 +15,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from longhaul.cache import (
+    _digest,
     append_jsonl,
     changed_inputs,
-    probe_key,
+    probe_key_parts,
     publish_atomic,
     run_settings,
 )
@@ -600,9 +601,10 @@ def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
     raise_if_cancelled(cancel)
     wire = tech.wire(route, end_cell=resolved_end.cell, **cancellable)
     raise_if_cancelled(cancel)
-    key = probe_key(tech, route, n_stages, wire, end=resolved_end, netlists=netlists,
-                    max_tran_ns=max_tran_ns)
-    return resolved_end, wire, netlists, key
+    parts = probe_key_parts(tech, route, n_stages, wire, end=resolved_end,
+                            netlists=netlists, max_tran_ns=max_tran_ns)
+    key = _digest(parts)
+    return resolved_end, wire, netlists, key, parts
 
 
 def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
@@ -619,7 +621,7 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
             "probe_job runs lumped routes only; an active side route has no "
             "cache-free probe job")
     raise_if_cancelled(cancel)
-    resolved_end, wire, netlists, key = _probe_setup(
+    resolved_end, wire, netlists, key, _parts = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
         end=None, netlists=None)
 
@@ -651,7 +653,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     default); it never sees cache hits.
     """
     raise_if_cancelled(cancel)
-    resolved_end, wire, netlists, key = _probe_setup(
+    resolved_end, wire, netlists, key, parts = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
         end=end, netlists=netlists)
     probes = tech.cache_dir / "probes"
@@ -676,7 +678,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     try:
         result = _probe(tech, route, n_stages, resolved_end, wire, netlists, key, final,
                         probes, cancel, log, executor=executor, progress=progress,
-                        max_tran_ns=max_tran_ns)
+                        max_tran_ns=max_tran_ns, parts=parts)
     except BaseException as e:
         if flight is not None:
             ledger.settle(flight, error=e)
@@ -688,7 +690,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
 
 def _publish(tech: Tech, route: RouteInputs, staging: Path, final: Path, probes: Path,
              key: str, n_stages: int, resolved_end: EndSpec, result: ProbeResult,
-             outcome) -> ProbeResult:
+             outcome, parts: dict) -> ProbeResult:
     """Journal and atomically publish one measured probe, lumped or active."""
     try:
         _refuse_stale_inputs(tech)  # nothing is published under a superseded identity
@@ -696,6 +698,7 @@ def _publish(tech: Tech, route: RouteInputs, staging: Path, final: Path, probes:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     _decimate_waveforms(staging)
+    _write_synced(staging / "key.json", json.dumps(parts, indent=2, sort_keys=True))
     record = {**result.to_json(), "route": dataclasses.asdict(route),
               "settings": run_settings(tech), "timestamp": datetime.now(UTC).isoformat()}
     _write_synced(staging / "result.json", json.dumps(record, indent=2, sort_keys=True))
@@ -728,7 +731,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
            wire, netlists: Mapping[str, Path], key: str, final: Path, probes: Path,
            cancel: CancelToken | None, log, *,
            executor: ProbeExecutor, progress: Callable[[str], None] | None = None,
-           max_tran_ns: float | None = None) -> ProbeResult:
+           max_tran_ns: float | None = None, parts: dict) -> ProbeResult:
     """Run both edge decks of an admitted probe and publish the measurements."""
     log.debug("N=%d %s/%s %s L=%g: simulating (key %s)", n_stages, route.vth,
               route.family, route.layer, route.length_um, key[:12])
@@ -742,7 +745,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         return _probe_active(tech, route, n_stages, resolved_end, wire, netlists, key,
                              final, probes, cancel, log, executor=executor,
                              progress=progress, max_tran_ns=max_tran_ns,
-                             staging=staging, start=start)
+                             staging=staging, start=start, parts=parts)
 
     def make_deck(edge: str, tstop_s: float | None):
         return tech.transient_backend.build_deck(
@@ -855,14 +858,15 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         stage_ir_out_rise_v=tuple(stage_rise),
         stage_ir_out_fall_v=tuple(stage_fall))
     return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
-                    result, outcome)
+                    result, outcome, parts)
 
 
 def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
                   wire, netlists: Mapping[str, Path], key: str, final: Path, probes: Path,
                   cancel: CancelToken | None, log, *,
                   executor: ProbeExecutor, progress: Callable[[str], None] | None = None,
-                  max_tran_ns: float | None = None, staging: Path, start: float) -> ProbeResult:
+                  max_tran_ns: float | None = None, staging: Path, start: float,
+                  parts: dict) -> ProbeResult:
     """Run the one cycle deck of an active probe and publish its measurements.
 
     Admission, staging and publication are shared with the lumped probe; only the
@@ -932,7 +936,7 @@ def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: E
             tran_step_ps=deck.tran_step_ps, mode="active",
             infeasible=derived.infeasible)
         return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
-                        result, outcome)
+                        result, outcome, parts)
     cell = tech.catalog.get(route.vth, route.family, route.drive)
     sigmas: dict[str, tuple] = {}
     trans: dict[str, tuple[float, ...]] = {}
@@ -972,4 +976,4 @@ def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: E
         stage_ir_out_rise_v=ir["rise"], stage_ir_out_fall_v=ir["fall"],
         mode="active")
     return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
-                    result, outcome)
+                    result, outcome, parts)

@@ -54,7 +54,14 @@ class TransientSimBackend(ABC):
 
     @property
     def simulator_identity(self) -> str:
-        """The simulator tool's own version identity (`""` when it has none)."""
+        """The simulator tool's own identity (`""` when it has none).
+
+        An opaque string, the plugin author's choice: a version banner, a hash
+        of the tool binary, or both. It must change whenever the tool could
+        produce different results, stay the same between calls on one install,
+        and be cheap: it is read once per run and once per farm job, where the
+        worker's own answer must equal the submit host's.
+        """
         return ""
 
     def refresh_identity(self, cancel: CancelToken | None = None) -> None:
@@ -68,10 +75,12 @@ class TransientSimBackend(ABC):
     @property
     @abstractmethod
     def identity(self) -> str:
-        """A string that uniquely identifies this backend version/configuration.
+        """An opaque string that identifies this backend and its tool.
 
-        Used in the technology revision and probe key so that changing the
-        backend invalidates cached results.
+        The plugin author's choice of content (for example `"<name>:<hash of
+        the binary>"`); longhaul only compares it. Used in the technology
+        revision and probe key so that changing the backend invalidates cached
+        results.
         """
 
     @abstractmethod

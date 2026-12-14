@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import stat
+import threading
 import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -20,7 +21,8 @@ from longhaul.config import Config
 from longhaul.errors import ConfigError
 from longhaul.liberty import find_libraries
 from longhaul.magic_cap import technology_files
-from longhaul.model import RouteInputs, WireModel, end_spec, track_geometry
+from longhaul.measure import measure_to_json, signal_to_json
+from longhaul.model import RouteInputs, WireModel, end_spec
 
 if TYPE_CHECKING:
     from longhaul.tech import Tech
@@ -29,6 +31,7 @@ _PATH = r"""(?P<path>"[^"]+"|'[^']+'|\S+)"""
 _INCLUDE = re.compile(rf"^\s*\.(?P<directive>include|inc)\s+{_PATH}", re.I)
 # `.lib <file> <section>` has two arguments; `.lib <name>` is a section header.
 _LIB = re.compile(rf"^\s*\.(?P<directive>lib)\s+{_PATH}\s+[^$;*\s]\S*", re.I)
+_PRE_OSDI = re.compile(r"^(\s*pre_osdi\s+)(\S+)(.*)$", re.I)
 
 
 def spice_file_reference(line: str) -> tuple[str, Path, tuple[int, int]] | None:
@@ -311,6 +314,140 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # The decks are hashed with this stop time in place of the estimate, so a better estimate
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
+# Bumped whenever what the probe key covers, or any post-processing code, changes.
+PROBE_KEY_VERSION = 1
+
+_CELL_DIGESTS: dict[tuple[str, str], str] = {}
+_CELL_DIGESTS_LOCK = threading.Lock()
+
+
+def _jsonable(value):
+    """A deterministic JSON-ready view of a cell field, dataclasses included."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _jsonable(getattr(value, f.name))
+                for f in dataclasses.fields(value)}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (set, frozenset)):
+        # Iteration order follows the hash seed; sorting keeps keys equal across processes.
+        return sorted((_jsonable(item) for item in value), key=repr)
+    if hasattr(value, "__dict__"):
+        return {"type": type(value).__name__,
+                **{key: _jsonable(item) for key, item in sorted(vars(value).items())}}
+    # A repr can carry a memory address, which would change the key per process.
+    raise TypeError(f"cannot key a cell field of type {type(value).__name__}")
+
+
+def _cell_digest(cell, revision: str | None) -> str:
+    """Digest of every field of a Cell, its variation tables included.
+
+    Memoised per (technology revision, cell name); a stand-in with no revision
+    computes it each time so a changed catalog is never hidden behind a stale
+    memo entry.
+    """
+    if revision is None:
+        return _digest(_jsonable(cell))
+    key = (revision, cell.name)
+    with _CELL_DIGESTS_LOCK:
+        cached = _CELL_DIGESTS.get(key)
+    if cached is not None:
+        return cached
+    digest = _digest(_jsonable(cell))
+    with _CELL_DIGESTS_LOCK:
+        _CELL_DIGESTS[key] = digest
+    return digest
+
+
+def _deck_file_paths(deck) -> list[Path]:
+    """Every file the deck text or its metadata names: includes, models, pre_osdi."""
+    paths = [Path(path) for path in deck.includes]
+    paths += [Path(model.path) for model in deck.models]
+    for line in deck.text.splitlines():
+        reference = spice_file_reference(line)
+        if reference is not None:
+            paths.append(reference[1])
+            continue
+        match = _PRE_OSDI.match(line)
+        if match is not None:
+            token = match.group(2)
+            if len(token) >= 2 and token[0] in "\"'" and token[-1] == token[0]:
+                token = token[1:-1]
+            paths.append(Path(token))
+    return paths
+
+
+def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
+                    wire: WireModel | None = None,
+                    end=None,
+                    netlists: Mapping[str, Path] | None = None,
+                    max_tran_ns: float | None = None) -> dict:
+    """The plain dict a probe key is the digest of.
+
+    Four parts cover exactly what determines a stored ProbeResult: the
+    simulator identity, each deck's text and measurement/waveform metadata, the
+    content closure of every file those decks read, and the inputs longhaul's
+    own post-processing reads outside the simulator.
+    """
+    from longhaul.probe import stage_sources  # probe imports cache at module load
+
+    if wire is None:
+        wire = tech.wire(route)
+    if end is None:
+        end = end_spec(tech.cfg, tech.catalog, route)
+    if netlists is None:
+        netlists = tech.cell_netlists(tech.cells_for(route, end))
+    decks: dict[str, dict] = {}
+    references: list[Path] = []
+    # An active route runs the one cycle deck; a lumped route runs both edges.
+    edges = ("cycle",) if route.sides.active else ("rise", "fall")
+    for edge in edges:
+        deck = tech.transient_backend.build_deck(
+            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+            _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns)
+        decks[edge] = {
+            "sha256": hashlib.sha256(deck.text.encode()).hexdigest(),
+            "derate": deck.derate,
+            "names": list(deck.names),
+            "optional": list(deck.optional),
+            "tran_step_ps": deck.tran_step_ps,
+            "measures": [measure_to_json(measure) for measure in deck.measures],
+            "waveform": [signal_to_json(signal) for signal in deck.waveform],
+        }
+        references += _deck_file_paths(deck)
+    files = {str(path): _sha256(path) for path in file_closure(references)}
+
+    cell_map = {cell.name: cell for cell in tech.cells_for(route, end)}
+    for cell, _load_f in stage_sources(tech, route, n_stages, wire, end):
+        cell_map.setdefault(cell.name, cell)
+    revision = getattr(tech, "revision", None)
+    cells = {name: _cell_digest(cell_map[name], revision)
+             for name in sorted(cell_map)}
+    post = {
+        "route": dataclasses.asdict(route),
+        "n_stages": n_stages,
+        "max_tran_ns": max_tran_ns,
+        "pvt": dataclasses.asdict(tech.pvt),
+        "th": dataclasses.asdict(tech.th),
+        "wire": dataclasses.asdict(wire),
+        "end": {
+            "kind": end.kind,
+            "cell": None if end.cell is None else end.cell.name,
+            "fanout": end.fanout,
+        },
+        "cells": cells,
+    }
+    return {
+        "key_version": PROBE_KEY_VERSION,
+        "longhaul": longhaul.__version__,
+        "simulator": tech.transient_backend.identity,
+        "decks": decks,
+        "files": files,
+        "post": post,
+    }
 
 
 def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
@@ -318,48 +455,9 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
               end=None,
               netlists: Mapping[str, Path] | None = None,
               max_tran_ns: float | None = None) -> str:
-    """Cache key of a probe. It answers one max-transition limit (or none).
-
-    It hashes the rise and fall deck text (with the stop time normalised), so every input
-    that reaches the simulation, from the config or from Magic's extraction, is covered.
-    The first stage starts from the max-transition limit, so the limit is part of the
-    key even before it changes the deck text.
-    The deck text does not cover the *content* of a file it includes, so the content hash
-    of every included netlist goes in too: a regenerated or reduced cell netlist must
-    invalidate the probe.
-    """
-    if wire is None:
-        wire = tech.wire(route)
-    if end is None:
-        end = end_spec(tech.cfg, tech.catalog, route)
-    if netlists is None:
-        netlists = tech.cell_netlists(tech.cells_for(route, end))
-    decks = {}
-    includes: dict[str, str] = {}
-    # An active route runs the one cycle deck; a lumped route runs both edges.
-    edges = ("cycle",) if route.sides.active else ("rise", "fall")
-    for edge in edges:
-        deck = tech.transient_backend.build_deck(
-            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-            _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns)
-        decks[edge] = hashlib.sha256(deck.text.encode()).hexdigest()
-        for path in deck.includes:
-            includes[str(path)] = _sha256(path)
-    return _digest({
-        "route": dataclasses.asdict(route),
-        "geometry": dataclasses.asdict(track_geometry(tech.stack, route)),
-        "n_stages": n_stages,
-        "max_tran_ns": max_tran_ns,
-        **_config_settings(tech),
-        "file_hashes": tech.file_hashes,
-        "technology_revision": getattr(tech, "revision", None),
-        "backends": {
-            "wire_rc": tech.wire_rc_backend.identity,
-            "transient": tech.transient_backend.identity,
-        },
-        "decks": decks,
-        "includes": includes,
-    })
+    """Cache key of a probe: the digest of `probe_key_parts(...)`."""
+    return _digest(probe_key_parts(tech, route, n_stages, wire, end=end,
+                                   netlists=netlists, max_tran_ns=max_tran_ns))
 
 
 def default_cache_dir() -> Path:

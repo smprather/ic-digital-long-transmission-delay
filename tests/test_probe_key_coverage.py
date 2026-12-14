@@ -1,0 +1,232 @@
+"""Every Config field is classified, and its effect on the probe key is tested."""
+
+import dataclasses
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from helpers import fake_tech, route
+
+from longhaul.cache import probe_key
+from longhaul.config import Config, LsfSettings, Range
+from longhaul.model import end_spec
+from longhaul.sides import Aggressor, SideRoutes
+
+# How each Config field can reach a probe key:
+#   deck  - the deck text, its measures/waveform metadata, or the content of a
+#           file a deck reads (directly or through the loaded catalog/stack);
+#   post  - probe_key_parts["post"] explicitly (route, wire, pvt, th, end, cells);
+#   run   - only run defaults, grids, search/execution policy or reporting;
+#   path  - a file location whose content is covered through the files part.
+COVERAGE: dict[str, str] = {
+    "path": "run",
+    "liberty_search_paths": "post",
+    "liberty_sources": "post",
+    "pvt_regex": "post",
+    "corner_names": "post",
+    "cell_regex": "post",
+    "default_family": "run",
+    "default_drive": "run",
+    "default_length_um": "run",
+    "pi_per_span": "deck",
+    "length_step_um": "run",
+    "layer": "run",
+    "below_layer": "run",
+    "above_layer": "run",
+    "below_density": "run",
+    "above_density": "run",
+    "via_cut_choices": "run",
+    "via_cuts_default": "run",
+    "width_factor": "run",
+    "spacing_factor": "run",
+    "cap_multiplier": "run",
+    "pull_ohms": "deck",
+    "magic_tech": "post",
+    "magicrc": "post",
+    "magic_style": "post",
+    "rc_corner": "post",
+    "tc_reference_c": "post",
+    "magic_layers": "post",
+    "magic_vias": "post",
+    "tc1_ppm_per_k": "post",
+    "supply_pin_ohms": "run",
+    "default_max_tran_ns": "run",
+    "max_tran_step_ns": "run",
+    "max_stages": "run",
+    "tran_step_ps": "deck",
+    "tran_step_auto": "deck",
+    "tran_step_scale": "deck",
+    "delay_target_swing_pct": "deck",
+    "ir_window_start_pct": "deck",
+    "ir_window_end_pct": "deck",
+    "end_load_enabled": "run",
+    "end_load_family": "post",
+    "end_load_drive": "post",
+    "polarity_policy": "run",
+    "restore_family": "post",
+    "restore_drive": "post",
+    "restore_fanout": "post",
+    "lef_files": "post",
+    "netlists": "deck",
+    "lpe_gds": "path",
+    "lpe_prebuilt": "path",
+    "reduce_algorithm": "deck",
+    "reduce_tau": "deck",
+    "reduce_max_fill": "deck",
+    "reduce_r_threshold": "deck",
+    "reduce_short_body_to_rail": "deck",
+    "reduce_binary": "deck",
+    "osdi": "deck",
+    "models": "deck",
+    "variation_sigma": "run",
+    "execution_lsf": "run",
+    "abort_on_failure": "run",
+    "prompt_before_overwrite": "run",
+    "rail_pins": "deck",
+    "lpe_prebuilt_libraries": "path",
+    "simulator": "deck",
+    "rc_backend": "post",
+    "shield_tap_um": "deck",
+    "scan_start": "run",
+    "probe_window": "run",
+}
+
+_RESTORER_FIELDS = {"restore_family", "restore_drive", "restore_fanout"}
+
+# Deck/post fields whose value on the demo technology changes the key.
+PERTURBATIONS: dict[str, object] = {
+    "pi_per_span": 4,
+    "pull_ohms": 100.0,
+    "shield_tap_um": 25.0,
+    "tran_step_auto": False,
+    "tran_step_ps": 5.0,
+    "tran_step_scale": 0.5,
+    "delay_target_swing_pct": 40.0,
+    "ir_window_start_pct": 20.0,
+    "ir_window_end_pct": 80.0,
+    "end_load_family": "inv",
+    "end_load_drive": 8,
+    "restore_family": "buf",
+    "restore_drive": 4,
+    "restore_fanout": 5,
+    "magic_layers": lambda cfg: {**cfg.magic_layers, "Metal4": "metal5"},
+    "magic_vias": lambda cfg: {**cfg.magic_vias, "Via1": "via4"},
+    "tc1_ppm_per_k": lambda cfg: {**cfg.tc1_ppm_per_k, "Metal4": 1234},
+    "tc_reference_c": 0.0,
+    "rc_corner": "lrlc",
+    "models": lambda cfg: (replace(cfg.models[0], section=cfg.models[0].section + "_x"),),
+    "osdi": lambda cfg: (cfg.osdi[1],),
+}
+
+# Deck/post fields a config-only perturbation of the fixed demo technology
+# cannot exercise; each reason says where the effect is keyed instead.
+EXCUSED: dict[str, str] = {
+    "liberty_search_paths": "selects the Liberty files at load; the loaded PVT/cells they yield are keyed in post",
+    "liberty_sources": "selects the Liberty files at load; the loaded PVT/cells they yield are keyed in post",
+    "pvt_regex": "parses the PVT at load; the loaded pvt is keyed in post",
+    "corner_names": "parses the PVT at load; the loaded pvt is keyed in post",
+    "cell_regex": "selects catalog cells at load; the used cells' digests are keyed in post",
+    "magic_tech": "read into Magic rules at load; its effect on wire RC is keyed in post.wire",
+    "magicrc": "read by Magic extraction at load; its effect on wire RC is keyed in post.wire",
+    "magic_style": "only the Magic capacitance extraction reads it; the test backend supplies fixed C",
+    "lef_files": "read into the layer/cell stack at load; its effect on pins and wire is keyed in post/deck",
+    "rc_backend": "selects the wire-RC backend at load; the demo uses Magic, not a site factory",
+    "simulator": "selects the transient backend at load; the demo uses ngspice (Spectre needs an install); its backend identity is the simulator part",
+    "rail_pins": "only changes catalog cells' auxiliary rail pins at load; the demo cells have none",
+    "netlists": "read at load for cell port order; the loaded catalog reaches the deck text",
+    "reduce_algorithm": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
+    "reduce_tau": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
+    "reduce_max_fill": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
+    "reduce_r_threshold": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
+    "reduce_short_body_to_rail": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
+    "reduce_binary": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
+}
+
+# Every run field with a valid perturbation; none may change the key.
+RUN_PERTURBATIONS: dict[str, object] = {
+    "path": Path("/other/config.toml"),
+    "default_family": "inv",
+    "default_drive": 8,
+    "default_length_um": 1234.0,
+    "length_step_um": 50.0,
+    "layer": "Metal2",
+    "below_layer": "Metal1",
+    "above_layer": "Metal3",
+    "below_density": Range(0.4, 0.1, 1.0, 0.1),
+    "above_density": Range(0.4, 0.1, 1.0, 0.1),
+    "via_cut_choices": (2,),
+    "via_cuts_default": 2,
+    "width_factor": Range(2.0, 1.0, 10.0, 0.5),
+    "spacing_factor": Range(2.0, 1.0, 10.0, 0.5),
+    "cap_multiplier": Range(1.5, 1.0, 2.0, 0.05),
+    "supply_pin_ohms": Range(20.0, 0.0, 200.0, 10.0),
+    "default_max_tran_ns": 0.9,
+    "max_tran_step_ns": 0.1,
+    "max_stages": 32,
+    "end_load_enabled": False,
+    "polarity_policy": "even",
+    "variation_sigma": 2.0,
+    "execution_lsf": LsfSettings(
+        enabled=True, queue="other", project=None, work_dir=Path("/tmp/other-work"),
+        max_jobs=2, memory_mb=64, timeout_s=10.0),
+    "abort_on_failure": True,
+    "prompt_before_overwrite": True,
+    "scan_start": "one",
+    "probe_window": 4,
+}
+
+
+def _key(tech, r, field):
+    if field in _RESTORER_FIELDS:
+        end = end_spec(tech.cfg, tech.catalog, r, "restorer")
+        wire = tech.wire(r, end_cell=end.cell)
+        return probe_key(tech, r, 3, wire=wire, end=end)
+    if field == "shield_tap_um":
+        active = replace(r, sides=SideRoutes(active=True, left=Aggressor("shield")))
+        return probe_key(tech, active, 3)
+    return probe_key(tech, r, 3)
+
+
+def _apply(tech, field, value):
+    value = value(tech.cfg) if callable(value) else value
+    if field == "tran_step_ps":
+        # The parser derives both fields from solve.tran_step; a fixed step
+        # only applies with tran_step_auto false.
+        tech.cfg = replace(tech.cfg, tran_step_ps=value, tran_step_auto=False)
+    elif field == "tran_step_auto":
+        tech.cfg = replace(tech.cfg, tran_step_auto=value,
+                           tran_step_ps=5.0 if value is False else None)
+    else:
+        tech.cfg = replace(tech.cfg, **{field: value})
+
+
+def test_every_config_field_is_classified():
+    fields = {field.name for field in dataclasses.fields(Config)}
+    assert set(COVERAGE) == fields
+    assert set(COVERAGE.values()) <= {"deck", "post", "run", "path"}
+    deck_post = {name for name, kind in COVERAGE.items() if kind in ("deck", "post")}
+    assert set(PERTURBATIONS) | set(EXCUSED) == deck_post
+    assert not set(PERTURBATIONS) & set(EXCUSED)
+    assert all(reason for reason in EXCUSED.values())
+    run = {name for name, kind in COVERAGE.items() if kind == "run"}
+    assert set(RUN_PERTURBATIONS) == run
+
+
+@pytest.mark.parametrize("field,value", sorted(PERTURBATIONS.items()))
+def test_a_deck_or_post_field_changes_the_key(pdk, tmp_path, field, value):
+    r = route(pdk)
+    base_tech = fake_tech(pdk, tmp_path)
+    base = _key(base_tech, r, field)
+    changed = fake_tech(pdk, tmp_path)
+    _apply(changed, field, value)
+    assert _key(changed, r, field) != base
+
+
+@pytest.mark.parametrize("field,value", sorted(RUN_PERTURBATIONS.items()))
+def test_a_run_field_keeps_the_key(pdk, tmp_path, field, value):
+    r = route(pdk)
+    base_tech = fake_tech(pdk, tmp_path)
+    base = probe_key(base_tech, r, 3)
+    changed = fake_tech(pdk, tmp_path)
+    changed.cfg = replace(pdk.cfg, **{field: value})
+    assert probe_key(changed, r, 3) == base

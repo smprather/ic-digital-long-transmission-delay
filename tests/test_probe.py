@@ -1246,3 +1246,19 @@ def test_validate_ir_lengths():
         stage_ir_out_fall_v=(0.02, 0.02), stage_ir_out_rise_v=(0.01,))
     with pytest.raises(ValueError, match="stage_ir_out_rise_v"):
         ProbeResult.from_json(p.to_json(), Path("/y"), expected_stages=2)
+
+
+def test_a_published_probe_has_its_key_parts(pdk, tmp_path, monkeypatch):
+    from longhaul.cache import _digest
+
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner())
+    r = route(pdk, length_um=2000.0)
+    p = simulate(tech, r, 2)
+    parts = json.loads((p.run_dir / "key.json").read_text())
+    assert _digest(parts) == p.key == p.run_dir.name
+    assert set(parts) == {"key_version", "longhaul", "simulator", "decks", "files", "post"}
+    # A probe published without key.json is still a cache hit.
+    (p.run_dir / "key.json").unlink()
+    patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))
+    assert simulate(tech, r, 2).cached
