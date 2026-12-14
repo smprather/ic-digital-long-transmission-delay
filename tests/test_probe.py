@@ -1262,3 +1262,49 @@ def test_a_published_probe_has_its_key_parts(pdk, tmp_path, monkeypatch):
     (p.run_dir / "key.json").unlink()
     patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))
     assert simulate(tech, r, 2).cached
+
+
+# --- probe decks for viewing --------------------------------------------------
+
+
+def test_probe_decks_match_what_a_probe_runs(pdk, tmp_path):
+    from longhaul.probe import probe_decks, probe_job
+
+    tech = fake_tech(pdk, tmp_path)
+    r = route(pdk, length_um=2000.0)
+    built = probe_decks(tech, r, 2, end_kind="end_load", max_tran_ns=0.25)
+    assert built.key == probe_key(tech, r, 2, max_tran_ns=0.25)
+    assert built.simulator == tech.transient_backend.identity
+    assert list(built.decks) == ["rise", "fall"]
+    job = probe_job(tech, r, 2, max_tran_ns=0.25)
+    for edge in ("rise", "fall"):
+        assert built.decks[edge].text == job.make_deck(edge, None).text
+        assert built.decks[edge].tstop_s == job.make_deck(edge, None).tstop_s
+
+
+def test_probe_decks_build_the_restorer_end(pdk, tmp_path):
+    from longhaul.model import end_spec
+    from longhaul.probe import probe_decks
+
+    tech = fake_tech(pdk, tmp_path)
+    r = route(pdk, family="inv", drive=2, length_um=2000.0)
+    end_load = probe_decks(tech, r, 2, end_kind="end_load", max_tran_ns=None)
+    restorer = probe_decks(tech, r, 2, end_kind="restorer", max_tran_ns=None)
+    assert restorer.key != end_load.key
+    cell = end_spec(tech.cfg, tech.catalog, r, "restorer").cell
+    assert cell is not None
+    for deck in restorer.decks.values():
+        assert cell.name in deck.text
+        assert "XR " in deck.text
+
+
+def test_probe_decks_build_one_cycle_deck_for_an_active_route(pdk, tmp_path):
+    from longhaul.probe import probe_decks
+    from longhaul.sides import SideRoutes
+
+    tech = fake_tech(pdk, tmp_path)
+    r = route(pdk, sides=SideRoutes(active=True, period_ns=20.0))
+    built = probe_decks(tech, r, 2, end_kind="end_load", max_tran_ns=None)
+    assert list(built.decks) == ["cycle"]
+    assert built.key == probe_key(tech, r, 2)
+    assert built.decks["cycle"].edge == "cycle"

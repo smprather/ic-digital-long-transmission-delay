@@ -1074,6 +1074,21 @@ on the clipboard. **Save...** and **Load...** beside them write and read the
 Solve file (see [Solve file](#solve-file)): every route field the tab shows,
 the transition limit, sigma and the neighbor settings as entered.
 
+**View netlist**, enabled once a solve meets its limit, opens a non-modal
+window with the top-level SPICE deck(s) the solved design's chosen probe
+simulates, rebuilt through the active simulator's
+own deck builder with the include/lib paths a real run uses (not read from the
+probe cache, whose farm staging paths may be gone). A lumped route has `rise`
+and `fall` tabs; an active side route has one `cycle` tab. The window is titled
+with the solved design — not the current controls — and shows the simulator,
+edge and probe key under the text; **Save As...** writes the visible tab's deck
+byte for byte. The stop time in a rebuilt deck is the first-attempt estimate,
+so a deck that needed a retry's longer stop time can miss a measurement when run
+by hand; the window says so. If the technology has changed since the solve (a
+reloaded config, or a result loaded from elsewhere), the window still shows the
+deck the current technology would simulate and warns that its probe key differs
+from the solved one.
+
 The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 
 ![A layer sweep with four metrics, each layer over its adjacent layers below and above](docs/images/sweep-tab.png)

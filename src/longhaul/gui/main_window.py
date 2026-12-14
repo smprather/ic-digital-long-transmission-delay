@@ -30,6 +30,7 @@ from PyQt6.QtGui import (
     QPalette,
 )
 from PyQt6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -67,6 +68,7 @@ from longhaul.execution import farm_max_jobs
 from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
 from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
+from longhaul.gui.netlist_window import NetlistWindow
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
 from longhaul.gui.session import LoadWorker
@@ -103,6 +105,7 @@ from longhaul.model import (
 )
 from longhaul.optimize import search
 from longhaul.optimize_spec import Problem
+from longhaul.probe import probe_decks
 from longhaul.sides import SideRoutes
 from longhaul.solve import SolveResult, solve
 from longhaul.solve_file import SolveFile, dump_solve, load_solve
@@ -400,6 +403,7 @@ class MainWindow(QMainWindow):
         self._reload_loaded = None
         self._reload_error = None
         self._reload_config_notice: str | None = None
+        self.netlist_windows: list[NetlistWindow] = []
         self._reload_panel: LoadProgressPanel | None = None
         self._reload_progress: QtLoadProgress | None = None
         # The window's one compute budget, installed before any tab exists:
@@ -631,6 +635,9 @@ class MainWindow(QMainWindow):
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button = QPushButton("Load...")
         self.load_button.clicked.connect(self._load_dialog)
+        self.netlist_button = QPushButton("View netlist")
+        self.netlist_button.setEnabled(False)
+        self.netlist_button.clicked.connect(self._view_netlist)
 
         panel = QWidget()
         self.panel = panel
@@ -689,6 +696,7 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.copy_json_button)
         bottom.addWidget(self.save_button)
         bottom.addWidget(self.load_button)
+        bottom.addWidget(self.netlist_button)
         bottom.addWidget(self.status_label, 1)
         central_column.addLayout(bottom)
         self.main_tabs = QTabWidget()
@@ -1466,6 +1474,9 @@ class MainWindow(QMainWindow):
         has_current = self._accepted is not None and self._accepted_request is not None
         self.copy_text_button.setEnabled(has_current)
         self.copy_json_button.setEnabled(has_current)
+        self.netlist_button.setEnabled(
+            result is not None and result.status == "met" and result.probe is not None
+            and self.jobs.job(SOLVE) is None)
         self.activity_label.setText(self.activity_text)
         front = self.jobs.job(self._front_mode())
         cancelling = front is not None and (front.cancelling or front.token.cancelled)
@@ -2104,6 +2115,34 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(
             json.dumps(self._accepted.to_json(), indent=2, sort_keys=True))
 
+    def _forget_netlist(self, window: NetlistWindow) -> None:
+        if window in self.netlist_windows:
+            self.netlist_windows.remove(window)
+
+    def _view_netlist(self) -> None:
+        result = self._accepted
+        request = self._accepted_request
+        if (result is None or request is None or result.status != "met"
+                or result.probe is None):
+            return
+        tech = self._accepted_tech or self.tech
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            built = probe_decks(
+                tech, request.route, result.probe.n_stages,
+                end_kind=result.probe.end_kind,
+                max_tran_ns=request.max_tran_ns)
+        except Exception as exc:  # noqa: BLE001 - any rebuild failure is reported
+            self.status_label.setText(f"cannot rebuild the netlist: {exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        window = NetlistWindow(result, request.route, built, self)
+        self.netlist_windows.append(window)
+        window.destroyed.connect(
+            lambda *_args, made=window: self._forget_netlist(made))
+        window.show()
+
     def _busy_for_reload(self) -> bool:
         """Anything a reload would stop: a running job, a live worker, a preview."""
         return (self.jobs.busy
@@ -2222,6 +2261,8 @@ class MainWindow(QMainWindow):
             event.ignore()
             QTimer.singleShot(100, self.close)
             return
+        for window in list(self.netlist_windows):
+            window.close()
         super().closeEvent(event)
 
     def _drain(self, workers: list[QThread]) -> bool:

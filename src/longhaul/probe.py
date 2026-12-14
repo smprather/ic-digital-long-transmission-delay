@@ -22,7 +22,7 @@ from longhaul.cache import (
     publish_atomic,
     run_settings,
 )
-from longhaul.deck import QUIET_S, ir_cells, measured_arrivals
+from longhaul.deck import QUIET_S, Deck, ir_cells, measured_arrivals
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import EdgeFailure, LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
@@ -605,6 +605,38 @@ def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
                             netlists=netlists, max_tran_ns=max_tran_ns)
     key = _digest(parts)
     return resolved_end, wire, netlists, key, parts
+
+
+@dataclass(frozen=True)
+class ProbeDecks:
+    """The rebuilt top-level decks of one probe, at the first attempt's stop time."""
+
+    key: str                    # the probe key these decks hash to
+    simulator: str              # tech.transient_backend.identity: opaque, may span lines
+    simulator_name: str         # the configured simulator (spice.simulator), for display
+    decks: dict[str, Deck]      # "rise"/"fall", or "cycle" for an active route, in that order
+
+
+def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
+                end_kind: str, max_tran_ns: float | None) -> ProbeDecks:
+    """Rebuild the decks a probe would simulate, as its first attempt builds them.
+
+    The setup is the probe's own (end, netlists, wire, key); each deck is built
+    with the backend at `tstop_s=None` (the first-attempt estimate), so a view
+    shows the same top-level deck text and include paths a real run uses.
+    """
+    end = end_spec(tech.cfg, tech.catalog, route, end_kind)
+    resolved_end, wire, netlists, key, _parts = _probe_setup(
+        tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=None,
+        end=end, netlists=None)
+    edges = ("cycle",) if route.sides.active else ("rise", "fall")
+    decks: dict[str, Deck] = {}
+    for edge in edges:
+        decks[edge] = tech.transient_backend.build_deck(
+            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+            None, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
+    return ProbeDecks(key=key, simulator=tech.transient_backend.identity,
+                      simulator_name=tech.cfg.simulator, decks=decks)
 
 
 def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
