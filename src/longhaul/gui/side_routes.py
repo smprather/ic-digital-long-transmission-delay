@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from longhaul.gui import format as gui_format
 from longhaul.gui import theme
 from longhaul.model import TrackGeometry
 from longhaul.sides import (
@@ -38,7 +39,7 @@ TIMING_TOOLTIP = (
 
 
 def format_um(value: float) -> str:
-    return f"{round(value, 4):g} µm"
+    return gui_format.format_um(value)
 
 
 @dataclass(frozen=True)

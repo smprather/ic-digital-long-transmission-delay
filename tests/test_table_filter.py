@@ -149,9 +149,9 @@ def test_drive_and_stages_are_discrete_and_measurements_are_not():
     columns = {column.header: column for column in _column_specs(problem)}
     assert is_discrete(columns["Drive"]) and columns["Drive"].discrete
     assert is_discrete(columns["Stages"]) and columns["Stages"].discrete
-    assert is_discrete(columns["Layer"]) and is_discrete(columns["Vth"])
+    assert is_discrete(columns["Routing layer"]) and is_discrete(columns["Vth"])
     assert not is_discrete(columns["Energy (pJ)"])
-    assert not is_discrete(columns["Width (x min)"]) if "Width (x min)" in columns \
+    assert not is_discrete(columns["Width (× min)"]) if "Width (× min)" in columns \
         else True
 
 

@@ -19,6 +19,8 @@ from matplotlib.ticker import MaxNLocator
 from matplotlib.transforms import blended_transform_factory
 
 from longhaul import outputs
+from longhaul.gui import format as gui_format
+from longhaul.gui.labels import setting_label
 from longhaul.sweep import PointResult, SweepPlan, curve_label
 from longhaul.sweep_spec import NUMERIC
 
@@ -34,7 +36,7 @@ GRID = {False: "#e7e7e7", True: "#303030"}
 
 _FIX_MARKER = {"none": "o", "even": "s", "restorer": "^"}
 _PLOTLY_DASH = {"-": "solid", "--": "dash", ":": "dot", "-.": "dashdot"}
-_X_LABELS = {"length_um": "Length (mm)", "max_tran_ns": "Max transition (ns)",
+_X_LABELS = {"length_um": "Length (µm)", "max_tran_ns": "Max transition (ns)",
              "supply_pin_ohms": "Supply R (ohm)"}
 _LINE_WIDTH = 1.5
 _MARKER_SIZE = 6
@@ -95,14 +97,14 @@ def curve_style(index: int, dark: bool = False, *,
 
 
 def x_position(plan: SweepPlan, x) -> float:
-    """Where `x` sits on the axis: its value (lengths in mm), or its index when categorical."""
+    """Where `x` sits on the axis: its value (lengths in µm), or its index when categorical."""
     if plan.x_param not in NUMERIC:
         return float(plan.x_values.index(x))
-    return float(x) / 1000.0 if plan.x_param == "length_um" else float(x)
+    return float(x)
 
 
 def x_axis_label(param: str) -> str:
-    return _X_LABELS.get(param, param.replace("_", " ").capitalize())
+    return _X_LABELS.get(param, setting_label(param))
 
 
 def _fix_key(pr: PointResult) -> str:
@@ -126,8 +128,16 @@ def _value(pr: PointResult, name: str) -> float | None:
 def _y_scale(output: outputs.Output, values: Sequence[float]) -> tuple[float, str]:
     if output.display is not None:
         symbol, scale = output.display
-        return scale, symbol
-    return outputs.si_prefix(max((abs(v) for v in values), default=0.0), output.unit)
+        return scale, gui_format.unit_text(symbol)
+    biggest = max((abs(v) for v in values), default=0.0)
+    if output.unit == "s" and biggest == 0:
+        return 1e12, "ps"
+    if output.unit == "um":
+        return 1.0, "µm"
+    if output.unit == "um2":
+        return 1.0, "µm²"
+    scale, unit = outputs.si_prefix(biggest, output.unit)
+    return scale, gui_format.unit_text(unit)
 
 
 def _all_values(plan: SweepPlan, points: Sequence[PointResult], name: str) -> list[float]:
@@ -181,7 +191,8 @@ def draw(ax, plan: SweepPlan, points: Sequence[PointResult], name: str,
             ax.set_ylim(math.floor(min(scaled)) - 1, math.ceil(max(scaled)) + 1)
     ax.set_xlabel(x_axis_label(plan.x_param), color=style.ink)
     # The metric names the axis; a title would repeat it above the plot.
-    ax.set_ylabel(f"{output.label} ({unit})" if unit else output.label,
+    ylabel = gui_format.unit_text(output.label)
+    ax.set_ylabel(f"{ylabel} ({unit})" if unit else ylabel,
                   color=style.ink)
     apply_style(ax.figure, ax, style)
 
@@ -280,7 +291,8 @@ def write_html(path: Path, plan: SweepPlan, points: Sequence[PointResult],
                 row=row, col=col)
             failed_shown = True
         fig.update_xaxes(title_text=xlabel, row=row, col=col)
-        fig.update_yaxes(title_text=f"{output.label} ({unit})" if unit else output.label,
+        ylabel = gui_format.unit_text(output.label)
+        fig.update_yaxes(title_text=f"{ylabel} ({unit})" if unit else ylabel,
                          row=row, col=col)
         if categorical:
             fig.update_xaxes(tickvals=list(range(len(plan.x_values))),

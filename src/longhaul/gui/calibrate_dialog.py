@@ -35,9 +35,10 @@ from longhaul.errors import (
     RouteError,
     SimulationFailed,
 )
+from longhaul.gui import format as gui_format
 from longhaul.gui.jobs import CALIBRATE, Job, JobCoordinator
+from longhaul.gui.labels import error_text as gui_error_text
 from longhaul.model import RouteInputs
-from longhaul.outputs import format_si
 from longhaul.tech import Tech
 
 
@@ -172,11 +173,11 @@ class CalibrateDialog(QDialog):
         """Redraw the read-only route summary from the Solve tab's route."""
         try:
             route = self._route_supplier()
-            text = (f"{format_si(route.length_um, 'um')} route · {route.layer} · "
-                    f"{route.family}_{route.drive} · "
-                    f"max tran {self._max_tran_supplier():g} ns")
+            text = (f"{gui_format.format_si(route.length_um, 'um')} route · "
+                    f"{route.layer} · {route.family}_{route.drive} · "
+                    f"Max transition {self._max_tran_supplier():g} ns")
         except RouteError as e:
-            text = str(e)
+            text = gui_error_text(str(e))
         self.summary_label.setText(text)
 
     def _start(self) -> None:

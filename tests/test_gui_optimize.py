@@ -156,8 +156,8 @@ def test_a_run_fills_the_table_and_marks_pareto_rows(win, qtbot):
 
 
 @pytest.mark.parametrize("energy_weight,header,delays", [
-    ("0", "Late variation delay (ps)", [1000.0, 2000.0]),
-    ("1", "Objective", [2000.0, 1000.0]),
+    ("0", "Late variation delay (ns)", [1.0, 2.0]),
+    ("1", "Objective", [2.0, 1.0]),
 ])
 def test_new_results_start_sorted_by_the_run_objective(
         win, qtbot, energy_weight, header, delays):
@@ -183,10 +183,10 @@ def test_new_results_start_sorted_by_the_run_objective(
     indicator = tab.results.horizontalHeader()
     assert indicator.sortIndicatorSection() == _column(tab, header)
     assert indicator.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
-    delay_column = _column(tab, "Base delay (ps)")
+    delay_column = _column(tab, "Base delay (ns)")
     assert [float(tab.results.item(r, delay_column).text()) for r in range(2)] == delays
 
-    area_column = _column(tab, "Area (um2)")
+    area_column = _column(tab, "Area (µm²)")
     tab.results.sortItems(area_column, Qt.SortOrder.DescendingOrder)
     tab.filter_combo.setCurrentText("All")
     assert indicator.sortIndicatorSection() == area_column
@@ -273,7 +273,7 @@ def test_a_scatter_dot_area_follows_the_total_area_metric(qtbot, pdk, tmp_path):
                               simulated=2, cached=0, stopped="converged")
 
     tab = a_window(qtbot, pdk, tmp_path, search)
-    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Area (um2)"))
+    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Area (µm²)"))
     scene = tab.plot.scene
     by_area = sorted(zip((v.area_um2 for v in scene.items), scene.sizes, strict=True))
     # Four times the area metric, four times the dot's area.
@@ -299,8 +299,8 @@ def test_size_by_nothing_draws_every_dot_the_same_size(qtbot, pdk, tmp_path):
 def test_size_by_offers_only_physical_magnitudes(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path, free=("drive", "width_factor"))
     items = [tab.size_combo.itemData(i) for i in range(tab.size_combo.count())]
-    assert items == ["Nothing", "Area (um2)", "Energy (pJ)", "Late variation delay (ps)",
-                     "Base delay (ps)", "Window (ps)", "Drive", "Width (x min)"]
+    assert items == ["Nothing", "Area (µm²)", "Energy (pJ)", "Late variation delay (ns)",
+                     "Base delay (ns)", "Window (ps)", "Drive", "Width (× min)"]
     assert tab.size_combo.currentData() == "Nothing"
 
 
@@ -372,8 +372,8 @@ def test_filtering_out_selection_disables_apply_selected(qtbot, pdk, tmp_path):
 
 def test_dot_sizes_share_one_scale_in_every_colour_mode(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)  # Metal1 50 um2, Metal3 150 um2
-    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Area (um2)"))
-    tab.color_combo.setCurrentText("Layer")
+    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Area (µm²)"))
+    tab.color_combo.setCurrentText("Routing layer")
 
     def sizes():
         scene = tab.plot.scene
@@ -384,7 +384,7 @@ def test_dot_sizes_share_one_scale_in_every_colour_mode(qtbot, pdk, tmp_path):
     assert by_layer[150.0] == pytest.approx(DOT_MAX_PX)
     assert (by_layer[150.0] / by_layer[50.0]) ** 2 == pytest.approx(3.0)
     # A heat colouring keeps the same whole-plot size scale.
-    tab.color_combo.setCurrentText("Energy")
+    tab.color_combo.setCurrentText("Energy (pJ)")
     assert isinstance(tab.plot.scene.colour_key, HeatKey)
     assert sizes() == pytest.approx(by_layer)
 
@@ -404,14 +404,14 @@ def test_changing_numeric_axis_refits_in_new_units(qtbot, pdk, tmp_path):
 
     tab = a_window(qtbot, pdk, tmp_path, search)
     tab.plot.set_view((1500.0, 3000.0), (0.0, 10.0))
-    tab.x_combo.setCurrentIndex(tab.x_combo.findData("Area (um2)"))
+    tab.x_combo.setCurrentIndex(tab.x_combo.findData("Area (µm²)"))
     (x0, x1), _ = tab.plot.view_range()
     assert x0 <= 100.0 <= x1
     assert x0 <= 400.0 <= x1
 
     # A colour-only change and a streaming redraw keep a valid zoom.
     tab.plot.set_view((0.0, 1000.0), (0.0, 10.0))
-    tab.color_combo.setCurrentText("Area")
+    tab.color_combo.setCurrentText("Area (µm²)")
     assert tab.plot.view_range()[0] == pytest.approx((0.0, 1000.0))
     tab._draw(tab.views)
     assert tab.plot.view_range()[0] == pytest.approx((0.0, 1000.0))
@@ -428,8 +428,8 @@ def test_the_legend_dots_are_one_size_whatever_size_encodes(qtbot, pdk, tmp_path
     from longhaul.gui.scatter import _Swatch
 
     tab = _plot_window(qtbot, pdk, tmp_path)
-    tab.color_combo.setCurrentText("Layer")
-    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Area (um2)"))
+    tab.color_combo.setCurrentText("Routing layer")
+    tab.size_combo.setCurrentIndex(tab.size_combo.findData("Area (µm²)"))
     colours = {colour for _label, colour in tab.plot.scene.colour_key.entries}
     legend = [w for w in tab.plot.key.findChildren(_Swatch)
               if w.kind == "dot" and w.colour in colours]
@@ -567,16 +567,16 @@ def test_hover_text_lists_every_live_parameter(win):
     card = hover_card(view, problem, True, ("Late variation delay", "Energy"))
     text = card.text()
     for field in ("Late variation delay", "Base delay", "Window", "Sigma early", "Sigma late",
-                  "Energy", "Area", "Stages", "Limit", "Width", "Spacing",
-                  "Below / above", "Vth", "Cap mult", "Supply", "Length", "Objective"):
+                  "Energy", "Area", "Stages", "Max transition", "Width", "Spacing",
+                  "Below / above", "Vth", "Cap mult", "Supply R", "Length", "Objective"):
         assert field in text, f"{field} missing from hover text"
     # The plotted pair leads the card.
     assert [label for label, _value in card.plotted] == ["Late variation delay", "Energy"]
     # A searched knob sits with the measurements; a locked one says so.
-    assert "Layer" in dict(card.details)
-    assert dict(card.locked)["Width"] == "1 x min"
-    assert "Limit" in dict(card.locked)
-    assert "Width 1 x min (locked)" in text
+    assert "Routing layer" in dict(card.details)
+    assert dict(card.locked)["Width"] == "1.0 × min"
+    assert "Max transition" in dict(card.locked)
+    assert "Width 1.0 × min (locked)" in text
     assert "\u2605 best" in card.tags
     assert "Locked:" in card.html()
 
@@ -600,7 +600,7 @@ def test_sorting_by_delay_orders_numerically(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    delay_column = _column(tab, "Base delay (ps)")
+    delay_column = _column(tab, "Base delay (ns)")
     tab.results.sortItems(delay_column, Qt.SortOrder.AscendingOrder)
     values = [float(tab.results.item(r, delay_column).text())
               for r in range(tab.results.rowCount())]
@@ -614,7 +614,7 @@ def test_apply_uses_the_row_after_sorting(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    tab.results.sortItems(_column(tab, "Base delay (ps)"), Qt.SortOrder.DescendingOrder)
+    tab.results.sortItems(_column(tab, "Base delay (ns)"), Qt.SortOrder.DescendingOrder)
     slowest = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
     tab._apply_row(0, 0)
     assert win.route().layer == slowest.route.layer
@@ -987,7 +987,7 @@ def test_explicit_one_above_lock_round_trips_through_the_gui(win, tmp_path):
                           "below_density": 0.5, "above_density": 0.7})
     tab = win.optimize_tab
     tab.set_problem(problem)
-    assert tab.above_combo.currentText() == "one_above"
+    assert tab.above_combo.currentText() == "One above"
     assert tab.below_density_slider.value() == pytest.approx(0.5)
     assert tab.above_density_slider.value() == pytest.approx(0.7)
     out = tab.problem()
@@ -1024,17 +1024,17 @@ def test_invalid_optimizer_length_blocks_run_and_save(
     tab.set_problem(load_problem(SHIPPED_PROBLEM))
     tab.length_edit.setText(bad_length)
     tab.length_edit.editingFinished.emit()
-    assert "length_um" in tab.status_label.text()
+    assert "Length" in tab.status_label.text()
     assert tab.problem().locked["length_um"] == 5000.0
 
     tab.run_button.click()
-    assert starts == [] and "length_um" in tab.status_label.text()
+    assert starts == [] and "Length" in tab.status_label.text()
 
     target = tmp_path / "saved.toml"
     monkeypatch.setattr(optimize_tab_module.QFileDialog, "getSaveFileName",
                         lambda *a, **k: (str(target), "Optimizer files (*.toml)"))
     tab.save_button.click()
-    assert not target.exists() and "length_um" in tab.status_label.text()
+    assert not target.exists() and "Length" in tab.status_label.text()
 
     # A valid edit is committed by Run, and the same exact value is saved.
     tab.length_edit.setText("3001.25")
@@ -1152,7 +1152,7 @@ def test_an_unusable_candidate_is_refused_before_the_route_changes(qtbot, pdk, t
     with pytest.raises(RouteError, match="layer"):
         w.show_route(replace(before, layer="NotALayer"), 0.5)
     assert w.route() == before
-    with pytest.raises(RouteError, match="max_tran_ns"):
+    with pytest.raises(RouteError, match="Max transition"):
         w.show_route(before, -1.0)
     assert w.route() == before and w.max_tran_ns() == 0.5
     # A wide wire needs two cuts: the locked one-cut candidate is refused before
@@ -1260,7 +1260,7 @@ def test_every_dot_is_bound_to_its_own_candidate(qtbot, pdk, tmp_path):
     for view, key, x, y in zip(scene.items, scene.keys, scene.xs, scene.ys, strict=True):
         # Hover, click and selection resolve to the exact candidate that was plotted.
         assert key == view.identity
-        assert x == pytest.approx(view.delay_late_s * 1e12)
+        assert x == pytest.approx(view.delay_late_s * 1e9)
         assert y == pytest.approx(view.energy_cycle_j * 1e12)
     assert len(set(scene.keys)) == 4
     # The best mark is bound to exactly the winner.
@@ -1271,7 +1271,7 @@ def test_the_scatter_uses_pj_for_the_energy_axis(qtbot, pdk, tmp_path):
     tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
     scene = tab.plot.scene
     assert "pJ" in scene.y_label
-    assert "ps" in scene.x_label
+    assert "(ns)" in scene.x_label
     assert 1.0 in [pytest.approx(y) for y in scene.ys], "1e-12 J must plot at 1 pJ"
 
 
@@ -1346,7 +1346,7 @@ def test_apply_selected_uses_the_sorted_selected_row(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    tab.results.sortItems(_column(tab, "Base delay (ps)"), Qt.SortOrder.DescendingOrder)
+    tab.results.sortItems(_column(tab, "Base delay (ns)"), Qt.SortOrder.DescendingOrder)
     tab.results.setCurrentCell(0, 0)
     chosen = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
     tab.apply_selected_button.click()
@@ -1378,9 +1378,9 @@ def test_plot_choices_keep_the_selected_candidate_ring(win, qtbot):
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     tab.results.setCurrentCell(0, 0)
     chosen = tab.results.item(0, 0).data(Qt.ItemDataRole.UserRole)
-    tab.color_combo.setCurrentIndex(tab.color_combo.findData("Area (um2)"))
+    tab.color_combo.setCurrentIndex(tab.color_combo.findData("Area (µm²)"))
     assert tab.plot.selected_point() is not None
-    tab.x_combo.setCurrentIndex(tab.x_combo.findData("Area (um2)"))
+    tab.x_combo.setCurrentIndex(tab.x_combo.findData("Area (µm²)"))
     x, y = tab.plot.selected_point()
     assert x == chosen.area_um2
     assert y == pytest.approx(chosen.energy_cycle_j * 1e12)
@@ -1583,13 +1583,13 @@ def test_selecting_a_row_highlights_that_candidate_on_the_plot(win, qtbot):
     tab.results.setCurrentCell(0, 0)
     chosen = tab.selected_candidate()
     x, y = tab.plot.selected_point()
-    assert x == pytest.approx(chosen.delay_worst_s * 1e12)
+    assert x == pytest.approx(chosen.delay_worst_s * 1e9)
     assert y == pytest.approx(chosen.energy_cycle_j * 1e12)
     tab.results.setCurrentCell(1, 0)
     other = tab.selected_candidate()
     assert other.identity != chosen.identity
     x, y = tab.plot.selected_point()
-    assert x == pytest.approx(other.delay_worst_s * 1e12)
+    assert x == pytest.approx(other.delay_worst_s * 1e9)
     assert y == pytest.approx(other.energy_cycle_j * 1e12)
 
 
@@ -1625,15 +1625,15 @@ def _plot_window(qtbot, pdk, tmp_path, free=()):
 def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
     options = {tab.x_combo.itemText(i) for i in range(tab.x_combo.count())}
-    assert {"Stages", "Base delay", "Late variation delay", "Window", "Sigma early",
-            "Sigma late", "Delay / length", "Energy", "Area", "Objective"} <= options
-    assert "Layer" not in options  # categorical columns are not axes
+    assert {"Stages", "Base delay (ns)", "Late variation delay (ns)", "Window (ps)", "Sigma early (ps)",
+            "Sigma late (ps)", "Delay / length (ps/µm)", "Energy (pJ)", "Area (µm²)", "Objective"} <= options
+    assert "Routing layer" not in options  # categorical columns are not axes
 
-    tab.x_combo.setCurrentText("Delay / length")
-    tab.y_combo.setCurrentText("Area")
+    tab.x_combo.setCurrentText("Delay / length (ps/µm)")
+    tab.y_combo.setCurrentText("Area (µm²)")
     scene = tab.plot.scene
-    assert scene.x_label == "Delay / length (ps/um)"
-    assert scene.y_label == "Area (um2)"
+    assert scene.x_label == "Delay / length (ps/µm)"
+    assert scene.y_label == "Area (µm²)"
     view = tab.views[0]
     assert view.delay_worst_s / view.route.length_um * 1e12 in [
         pytest.approx(x) for x in scene.xs]
@@ -1641,17 +1641,17 @@ def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
 
 def test_colour_by_a_category_gives_a_legend(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
-    assert "Layer" in [tab.color_combo.itemText(i) for i in range(tab.color_combo.count())]
-    tab.color_combo.setCurrentText("Layer")
+    assert "Routing layer" in [tab.color_combo.itemText(i) for i in range(tab.color_combo.count())]
+    tab.color_combo.setCurrentText("Routing layer")
     key = tab.plot.scene.colour_key
-    assert isinstance(key, CategoryKey) and key.title == "Layer"
+    assert isinstance(key, CategoryKey) and key.title == "Routing layer"
     assert sorted(label for label, _colour in key.entries) == ["Metal1", "Metal3"]
-    assert tab.plot.key.texts()[:3] == ["Layer", "Metal1", "Metal3"]
+    assert tab.plot.key.texts()[:3] == ["Routing layer", "Metal1", "Metal3"]
 
 
 def test_colour_by_a_float_gives_a_heat_scale(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
-    tab.color_combo.setCurrentText("Energy")
+    tab.color_combo.setCurrentText("Energy (pJ)")
     key = tab.plot.scene.colour_key
     # A colour bar, not a categorical legend.
     assert isinstance(key, HeatKey) and key.title == "Energy (pJ)"
@@ -1681,8 +1681,8 @@ def test_fit_leaves_five_percent_headroom_above_and_right(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)  # delays 1 and 3 ns, areas 50 and 150
     (x0, x1), (y0, _y1) = tab.plot.view_range()
     assert x0 == 0 and y0 == 0
-    # Data max 3000 ps -> fitted axis 3150 ps; a 4.0 max would become 4.2.
-    assert x1 == pytest.approx(3150.0, rel=0.01)
+    # Data max 3 ns -> fitted axis 3.15 ns; a 4.0 max would become 4.2.
+    assert x1 == pytest.approx(3.15, rel=0.01)
 
 
 # --- executor policy at the GUI entry points -----------------------------------
@@ -1760,8 +1760,8 @@ def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
     view = scored_view(problem, [row], {"delay": 1.02e-9})[0]
     text = hover_card(view, problem, True).text()
     assert "Base delay 900 ps" in text
-    assert "Late variation delay 1020 ps" in text
-    assert "Delay / length 0.500 ps/um" in text
+    assert "Late variation delay 1.02 ns" in text
+    assert "Delay / length 0.500 ps/µm" in text
     assert _delay_per_um(view) == pytest.approx(1.0e-9 / 2000.0 * 1e12)
 
 
@@ -1848,7 +1848,7 @@ def test_two_measurement_axes_draw_their_front_and_a_count_does_not(qtbot, pdk, 
     tab = a_window(qtbot, pdk, tmp_path, interleaved_search)
     scene = tab.plot.scene  # late delay vs energy: (1000, 1) and (1500, 1.5) ...
     front = [(scene.xs[i], scene.ys[i]) for i in scene.front]
-    assert front == [(pytest.approx(1000.0), pytest.approx(1.0))]
+    assert front == [(pytest.approx(1.0), pytest.approx(1.0))]
     assert "front of these two axes" in tab.plot.key.texts()
     tab.x_combo.setCurrentText("Stages")  # a count is not something to minimize
     assert tab.plot.scene.front == ()
@@ -1869,7 +1869,7 @@ def test_a_log_axis_leaves_out_values_at_or_below_zero(qtbot, pdk, tmp_path):
                               simulated=3, cached=0, stopped="converged")
 
     tab = a_window(qtbot, pdk, tmp_path, search)
-    tab.x_combo.setCurrentText("Window")
+    tab.x_combo.setCurrentText("Window (ps)")
     assert len(tab.plot.scene.items) == 3
     tab.log_x.setChecked(True)
     scene = tab.plot.scene
@@ -2204,7 +2204,7 @@ def test_live_sorting_stays_off_and_header_clicks_resort(qtbot, pdk, tmp_path):
     qtbot.waitExposed(window)
     # While the search runs, Qt sorting is off: rows arrive pre-sorted.
     assert not tab.results.isSortingEnabled()
-    delay_column = _column(tab, "Base delay (ps)")
+    delay_column = _column(tab, "Base delay (ns)")
     header = tab.results.horizontalHeader()
 
     def click(section):
@@ -2215,14 +2215,14 @@ def test_live_sorting_stays_off_and_header_clicks_resort(qtbot, pdk, tmp_path):
     click(delay_column)
     assert header.sortIndicatorSection() == delay_column
     assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
-    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(1500.0)
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(1.5)
     click(delay_column)
     assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
-    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(2000.0)
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(2.0)
     # A programmatic sectionClicked (no Qt toggle behind it) toggles too.
     header.sectionClicked.emit(delay_column)
     assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
-    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(1500.0)
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(1.5)
     click(delay_column)
     assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
     release.set()
@@ -2335,7 +2335,7 @@ def test_a_column_filter_hides_rows_and_reranks(qtbot, pdk, tmp_path):
 
     _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
     assert tab.results.rowCount() == 4
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1", "Metal2"})))
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1", "Metal2"})))
     assert tab.results.rowCount() == 2
     visible = _visible(tab)
     assert {view.route.layer for view in visible} == {"Metal3", "Metal4"}
@@ -2366,7 +2366,7 @@ def test_a_design_joins_the_front_when_its_dominator_is_filtered_out(qtbot, pdk,
         raise AssertionError("row not shown")
 
     assert bold(dominator) and not bold(dominated)
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal3"})))
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal3"})))
     assert [view.identity for view in _visible(tab)] == [dominated]
     assert bold(dominated)
 
@@ -2390,7 +2390,7 @@ def test_the_scatter_draws_only_matching_rows(qtbot, pdk, tmp_path):
 
     _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
     assert (tab.plot.scene.colour_key.low, tab.plot.scene.colour_key.high) == (2, 5)
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1", "Metal2"})))
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1", "Metal2"})))
     plotted = tab.plotted()
     assert {view.route.layer for view in plotted} == {"Metal3", "Metal4"}
     scene = tab.plot.scene
@@ -2405,7 +2405,7 @@ def test_the_star_and_apply_best_follow_the_pool_best(qtbot, pdk, tmp_path):
 
     w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
     assert tab.apply_button.text() == "Apply best"
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1"})))
     best = tab.shown_best
     assert best is not None and best.route.layer == "Metal3"
     scene = tab.plot.scene
@@ -2441,7 +2441,7 @@ def test_remove_filters_is_grey_without_filters_and_restores_everything(
 
     before = snapshot()
     summary = tab.summary_label.text()
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1"})))
     tab.set_column_filter("Energy (pJ)", Range(lo=0.0, hi=3.0))
     assert button.isEnabled()
     button.click()
@@ -2458,11 +2458,11 @@ def test_the_status_line_counts_rows_and_names_filters(qtbot, pdk, tmp_path):
 
     _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
     assert tab.filter_status.text() == "4 candidates"
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1", "Metal2"})))
-    assert tab.filter_status.text() == "showing 2 of 4 · 1 filter (Layer)"
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1", "Metal2"})))
+    assert tab.filter_status.text() == "showing 2 of 4 · 1 filter (Routing layer)"
     tab.set_column_filter("Energy (pJ)", Range(lo=0.0, hi=3.5))
     assert tab.filter_status.text() == (
-        "showing 1 of 4 · 2 filters (Layer, Energy (pJ))")
+        "showing 1 of 4 · 2 filters (Routing layer, Energy (pJ))")
 
 
 def test_filters_survive_a_live_refresh_and_new_values_show(qtbot, pdk, tmp_path):
@@ -2505,18 +2505,18 @@ def test_filters_survive_a_live_refresh_and_new_values_show(qtbot, pdk, tmp_path
     tab._set_free("layer", True)
     tab.run_button.click()
     qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal2"})))
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal2"})))
     assert tab.results.rowCount() == 1
     release.set()
     qtbot.waitUntil(lambda: second_shown.is_set(), timeout=5000)
     # Live refresh while the worker still runs: the new Metal4 value passes.
     qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
-    assert tab.column_filters() == {"Layer": Excluded(frozenset({"Metal2"}))}
+    assert tab.column_filters() == {"Routing layer": Excluded(frozenset({"Metal2"}))}
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.column_filters() == {"Layer": Excluded(frozenset({"Metal2"}))}
+    assert tab.column_filters() == {"Routing layer": Excluded(frozenset({"Metal2"}))}
     assert {view.route.layer for view in _visible(tab)} == {"Metal1", "Metal4"}
-    assert tab.filter_status.text() == "showing 2 of 4 · 1 filter (Layer)"
+    assert tab.filter_status.text() == "showing 2 of 4 · 1 filter (Routing layer)"
 
 
 def test_filters_on_vanished_columns_are_dropped(qtbot, pdk, tmp_path):
@@ -2524,14 +2524,14 @@ def test_filters_on_vanished_columns_are_dropped(qtbot, pdk, tmp_path):
 
     _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS, free=("layer", "drive"))
     layer_filter = Excluded(frozenset({"Metal1"}))
-    tab.set_column_filter("Layer", layer_filter)
+    tab.set_column_filter("Routing layer", layer_filter)
     tab.set_column_filter("Drive", Excluded(frozenset({"1"})))
-    assert set(tab.column_filters()) == {"Layer", "Drive"}
+    assert set(tab.column_filters()) == {"Routing layer", "Drive"}
     problem = tab.problem()
     new_problem = replace(problem, free={"layer": problem.free["layer"]},
                           locked={**problem.locked, "drive": 4})
     tab.set_problem(new_problem)
-    assert tab.column_filters() == {"Layer": layer_filter}
+    assert tab.column_filters() == {"Routing layer": layer_filter}
     # A new run with the layer locked as well drops the last filter.
     tab._set_free("layer", False)
     tab.run_button.click()
@@ -2550,7 +2550,7 @@ def test_a_hidden_selection_is_cleared(qtbot, pdk, tmp_path):
     assert tab.selected_candidate() is not None
     assert tab.apply_selected_button.isEnabled()
     assert tab.plot.selected_point() is not None
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1"})))
     assert tab.selected_candidate() is None
     assert not tab.apply_selected_button.isEnabled()
     assert tab.plot.selected_point() is None
@@ -2628,7 +2628,7 @@ def test_a_funnel_click_opens_a_popup_and_does_not_sort(qtbot, pdk, tmp_path):
     header = tab.results.horizontalHeader()
     assert isinstance(header, FilterHeader)
     before = (header.sortIndicatorSection(), header.sortIndicatorOrder())
-    _click_funnel(qtbot, tab, "Layer")
+    _click_funnel(qtbot, tab, "Routing layer")
     popup = tab.filter_popup
     assert isinstance(popup, DiscretePopup) and popup.isVisible()
     assert [item.text() for item in popup.items()] == [
@@ -2644,7 +2644,7 @@ def test_a_header_click_outside_the_funnel_still_sorts(qtbot, pdk, tmp_path):
     w.show()
     qtbot.waitExposed(w)
     header = tab.results.horizontalHeader()
-    delay_column = _column(tab, "Base delay (ps)")
+    delay_column = _column(tab, "Base delay (ns)")
 
     viewport = header.viewport()
     assert viewport is not None
@@ -2659,7 +2659,7 @@ def test_a_header_click_outside_the_funnel_still_sorts(qtbot, pdk, tmp_path):
     click_outside(delay_column)
     assert header.sortIndicatorSection() == delay_column
     assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
-    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(1500.0)
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(1.5)
     assert tab.filter_popup is None
 
     release.set()
@@ -2668,7 +2668,7 @@ def test_a_header_click_outside_the_funnel_still_sorts(qtbot, pdk, tmp_path):
     click_outside(delay_column)
     assert header.sortIndicatorSection() == delay_column
     assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
-    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(2000.0)
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(2.0)
 
 
 def test_the_discrete_popup_applies_the_unchecked_values(qtbot, pdk, tmp_path):
@@ -2677,17 +2677,17 @@ def test_the_discrete_popup_applies_the_unchecked_values(qtbot, pdk, tmp_path):
 
     w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
     _show_tab(qtbot, w)
-    _click_funnel(qtbot, tab, "Layer")
+    _click_funnel(qtbot, tab, "Routing layer")
     popup = tab.filter_popup
     assert isinstance(popup, DiscretePopup)
     metal1 = next(item for item in popup.items()
                   if item.data(Qt.ItemDataRole.UserRole) == "Metal1")
     metal1.setCheckState(Qt.CheckState.Unchecked)
     popup.apply_button.click()
-    assert tab.column_filters() == {"Layer": Excluded(frozenset({"Metal1"}))}
+    assert tab.column_filters() == {"Routing layer": Excluded(frozenset({"Metal1"}))}
     assert {view.route.layer for view in _visible(tab)} == {"Metal2", "Metal3", "Metal4"}
 
-    _click_funnel(qtbot, tab, "Layer")
+    _click_funnel(qtbot, tab, "Routing layer")
     popup = tab.filter_popup
     states = {item.data(Qt.ItemDataRole.UserRole): item.checkState()
               for item in popup.items()}
@@ -2700,14 +2700,14 @@ def test_the_discrete_popup_applies_the_unchecked_values(qtbot, pdk, tmp_path):
     popup.apply_button.click()  # nothing unchecked emits None, clearing the filter
     assert tab.column_filters() == {}
 
-    _click_funnel(qtbot, tab, "Layer")
+    _click_funnel(qtbot, tab, "Routing layer")
     popup = tab.filter_popup
     metal2 = next(item for item in popup.items()
                   if item.data(Qt.ItemDataRole.UserRole) == "Metal2")
     metal2.setCheckState(Qt.CheckState.Unchecked)
     popup.apply_button.click()
-    assert tab.column_filters() == {"Layer": Excluded(frozenset({"Metal2"}))}
-    _click_funnel(qtbot, tab, "Layer")
+    assert tab.column_filters() == {"Routing layer": Excluded(frozenset({"Metal2"}))}
+    _click_funnel(qtbot, tab, "Routing layer")
     tab.filter_popup.clear_button.click()
     assert tab.column_filters() == {}
 
@@ -2762,9 +2762,9 @@ def test_an_active_column_shows_a_solid_funnel(qtbot, pdk, tmp_path):
     assert header.filterable_sections() == set(range(1, tab.results.columnCount()))
     assert 0 not in header.filterable_sections()
     assert header.active_sections() == set()
-    layer_column = _column(tab, "Layer")
+    layer_column = _column(tab, "Routing layer")
     energy_column = _column(tab, "Energy (pJ)")
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1"})))
     assert header.active_sections() == {layer_column}
     tab.set_column_filter("Energy (pJ)", Range(lo=1.0))
     assert header.active_sections() == {layer_column, energy_column}
@@ -2898,11 +2898,11 @@ def test_an_exclusion_hidden_by_another_filter_survives_its_popup(qtbot, pdk, tm
 
     w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
     _show_tab(qtbot, w)
-    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1"})))
     tab.set_column_filter("Stages", Excluded(frozenset({"2"})))  # Metal1's only row
-    _click_funnel(qtbot, tab, "Layer")
+    _click_funnel(qtbot, tab, "Routing layer")
     popup = tab.filter_popup
     assert isinstance(popup, DiscretePopup)
     assert "Metal1 (0)" in [item.text() for item in popup.items()]
     popup.apply_button.click()
-    assert tab.column_filters()["Layer"] == Excluded(frozenset({"Metal1"}))
+    assert tab.column_filters()["Routing layer"] == Excluded(frozenset({"Metal1"}))

@@ -86,9 +86,9 @@ def test_curve_styles_go_round_the_palette_then_change_the_dash():
     assert curve_style(9, dark=True) == (PALETTE_DARK[1], "--")
 
 
-def test_lengths_plot_in_mm(pdk):
+def test_lengths_plot_in_um(pdk):
     plan, _ = line_plan(pdk, ["met"] * 3)
-    assert x_position(plan, 5000.0) == 5.0 and x_axis_label("length_um") == "Length (mm)"
+    assert x_position(plan, 5000.0) == 5000.0 and x_axis_label("length_um") == "Length (µm)"
 
 
 def test_write_pngs_writes_one_png_per_output(pdk, tmp_path):

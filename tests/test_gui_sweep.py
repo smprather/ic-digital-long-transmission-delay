@@ -80,6 +80,8 @@ def configure(tab, max_points=6):
     choose(tab.x_combo, "length_um")
     tab.x_from.setText("1000")
     tab.x_to.setText("3000")
+    tab._x.by_count.setChecked(True)
+    tab._x.count.setValue(3)
     choose(tab.group_rows[0].param, "drive")
     tab.group_rows[0].values.setText("1, 4")
     tab.set_max_points(max_points)
@@ -106,7 +108,7 @@ def test_a_bad_fixed_value_names_the_parameter(win):
     row = tab._fixed_row["supply_pin_ohms"]
     tab.fixed_table.item(row, 1).setText("lots")
     tab.plan_button.click()
-    assert "supply_pin_ohms" in tab.preview_label.text()
+    assert "Supply R" in tab.preview_label.text()
 
 
 def test_layer_rules_show_only_when_layer_varies(win):
@@ -145,7 +147,7 @@ def test_values_and_a_range_together_are_refused(win):
     tab = win.sweep_tab
     configure(tab)
     tab.x_values.setText("1000, 2000")
-    with pytest.raises(PlanError, match="sweep.x"):
+    with pytest.raises(PlanError, match="Primary axis"):
         tab.spec()
 
 
@@ -779,6 +781,7 @@ def test_many_skips_do_not_squeeze_the_controls(win, qtbot):
     tab.x_from.setText("1000")
     tab.x_to.setText("3000")
     choose(tab.group_rows[0].param, "below_layer")
+    tab._x.count.setValue(6)
     tab.set_max_points(500)
     tab.plan_button.click()
     assert tab.plan is not None and len(tab.plan.skipped) > 20
@@ -883,9 +886,8 @@ def test_the_parameter_table_shows_fixed_values_and_swept_rows(win):
     tab._x.changed.emit()
     length_value = tab.fixed_table.item(tab._fixed_row["length_um"], 1)
     assert not length_value.flags() & Qt.ItemFlag.ItemIsEditable
-    # Auto sampling shows the parameter's own step.
-    assert length_value.text() == "1000:3000:100"
-    # Number of points is one explicit mode...
+    # Number of points is the default sampling mode: five samples.
+    assert length_value.text() == "1000:3000:500"
     tab._x.by_count.setChecked(True)
     assert length_value.text() == "1000:3000:500"
     # ...and a step size is the other; both endpoints stay in range.
@@ -915,7 +917,7 @@ def test_the_plan_shows_the_actual_below_and_above_of_every_layer(win, qtbot):
     tab.plan_button.click()
     text = tab.geometry_label.text()
     assert "Metal2: layer below Metal1" in text
-    assert "Metal1: skipped" in text and "below_layer" in text
+    assert "Metal1: skipped" in text and "Layer below" in text
 
 
 def test_a_fixed_layer_shows_its_actual_below_and_above(win):
@@ -1285,6 +1287,7 @@ def test_the_preview_runs_off_the_ui_thread_and_indexes_history_once(win, qtbot,
     choose(tab.x_combo, "length_um")
     tab.x_from.setText("1000")
     tab.x_to.setText("60000")
+    tab._x.count.setValue(500)
     tab.set_max_points(500)
     route = default_route(win.tech.cfg, win.tech.catalog, win.tech.stack)
     _write_history(win.tech, 10_000, route)

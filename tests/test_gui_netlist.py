@@ -102,7 +102,7 @@ def test_the_window_shows_the_rebuilt_decks(qtbot, pdk, tmp_path):
     route = request.route
     assert window.windowTitle() == (
         f"Netlist: {route.layer} {route.family}_{route.drive}, "
-        f"{route.length_um:g} um, N={result.probe.n_stages}")
+        f"{route.length_um:g} µm, N={result.probe.n_stages}")
     assert window.tabs.count() == 2
     assert [window.tabs.tabText(i) for i in range(2)] == ["rise", "fall"]
     assert window.text("rise") == built.decks["rise"].text
@@ -176,7 +176,7 @@ def test_save_as_writes_the_visible_deck_exactly(qtbot, pdk, tmp_path, monkeypat
     assert request.route.length_um == 2000.0
     w.netlist_button.click()
     window = w.netlist_windows[0]
-    assert "2000 um" in window.windowTitle()
+    assert "2000 µm" in window.windowTitle()
     calls = []
     out = tmp_path / "saved.sp"
 
@@ -213,7 +213,7 @@ def test_the_window_shows_the_solved_design_after_the_controls_change(
     assert w.route().length_um == 2000.0
     w.netlist_button.click()
     window = w.netlist_windows[0]
-    assert f"{solved_length:g} um" in window.windowTitle()
+    assert f"{solved_length:g} µm" in window.windowTitle()
     assert window.text("rise") == records["built"].decks["rise"].text
     window.close()
 

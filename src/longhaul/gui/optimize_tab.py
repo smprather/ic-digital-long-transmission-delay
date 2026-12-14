@@ -18,7 +18,6 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -44,8 +43,18 @@ from longhaul.errors import (
     SimulationFailed,
 )
 from longhaul.execution import farm_max_jobs
+from longhaul.gui import format as gui_format
 from longhaul.gui.filter_popup import DiscretePopup, FilterHeader, RangePopup
 from longhaul.gui.jobs import OPTIMIZE, Job
+from longhaul.gui.labels import (
+    SETTING_UNITS,
+    layer_choice_label,
+    layer_rule_prose,
+    setting_label,
+)
+from longhaul.gui.labels import (
+    error_text as gui_error_text,
+)
 from longhaul.gui.scatter import (
     DOT_PX,
     CategoryKey,
@@ -83,6 +92,8 @@ from longhaul.gui.widgets import (
     ChoiceSlider,
     FloatSlider,
     LengthValidator,
+    SectionHeading,
+    TokenCombo,
     bottom_bar,
     format_length,
     locale_number,
@@ -132,9 +143,8 @@ RESIZE_ROWS = 200  # columns fit the widest text among this many rows, not every
 
 MEASUREMENT_COLUMNS = ("Stages", "Base delay (ps)", "Late variation delay (ps)",
                        "Window (ps)", "Sigma early (ps)", "Sigma late (ps)",
-                       "Delay / length (ps/um)", "Energy (pJ)", "Area (um2)", "Objective")
-KNOB_LABELS = {"vth": "Vth", "family": "Family", "drive": "Drive", "layer": "Layer",
-               "width_factor": "Width factor", "max_tran_ns": "Max transition (ns)"}
+                       "Delay / length (ps/µm)", "Energy (pJ)", "Area (µm²)",
+                       "Objective")
 
 
 def _delay_per_um(view: ScoredCandidate) -> float | None:
@@ -173,11 +183,30 @@ _SIZE_NOTHING = "Nothing"
 #: plus drive strength and route width when those knobs are free. Discrete
 #: knobs (Vth, family, layer), stage counts, variation spreads and the
 #: dimensionless objective do not belong here; they already have colour and axes.
-_SIZE_HEADERS = ("Area (um2)", "Energy (pJ)", "Late variation delay (ps)",
-                 "Base delay (ps)", "Window (ps)", "Drive", "Width (x min)")
+_SIZE_MENUS = ("Area", "Energy", "Late variation delay", "Base delay", "Window",
+               "Drive", "Width")
 
 
-def _column_specs(problem: Problem | None) -> list[_Column]:
+def _time_column(base: str, getter, views, *, heat: bool = True,
+                 lower_better: bool = True) -> _Column:
+    values = [getter(v) for v in (views or ()) if getter(v) is not None]
+    unit, scale = gui_format.time_column_unit(max(values, default=None))
+
+    # Four significant figures either way: 1620.3 ps reads 1.620 ns, so two
+    # designs 24 ps apart never show the same number.
+    decimals = 3 if unit == "ns" else 1
+
+    def text(view, g=getter, s=scale, d=decimals):
+        return gui_format.column_value(g(view), s, d)
+
+    def plot(view, g=getter, s=scale):
+        return None if g(view) is None else g(view) * s
+
+    return _Column(f"{base} ({unit})", text, getter, plot, heat=heat,
+                   lower_better=lower_better)
+
+
+def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
     """The free knobs (minus spacing) and the measurements, in table order.
 
     Only a live parameter earns a column; a locked knob stays in the base
@@ -185,61 +214,47 @@ def _column_specs(problem: Problem | None) -> list[_Column]:
     specs: list[_Column] = []
     for knob in (problem.free_knobs if problem is not None else ()):
         if knob == "vth":
-            specs.append(_Column("Vth", lambda v: v.route.vth))
+            specs.append(_Column(setting_label("vth"), lambda v: v.route.vth))
         elif knob == "family":
-            specs.append(_Column("Family", lambda v: v.route.family))
+            specs.append(_Column(setting_label("family"), lambda v: v.route.family))
         elif knob == "drive":
-            specs.append(_Column("Drive", lambda v: str(v.route.drive),
+            specs.append(_Column(setting_label("drive"), lambda v: str(v.route.drive),
                                  lambda v: v.route.drive, lambda v: v.route.drive,
                                  discrete=True))
         elif knob == "layer":
-            specs.append(_Column("Layer", lambda v: v.route.layer))
+            specs.append(_Column(setting_label("layer"), lambda v: v.route.layer))
         elif knob == "width_factor":
-            specs.append(_Column("Width (x min)", lambda v: f"{v.route.width_factor:g}",
+            specs.append(_Column("Width (× min)",
+                                 lambda v: f"{v.route.width_factor:.1f}",
                                  lambda v: v.route.width_factor,
                                  lambda v: v.route.width_factor, heat=True))
         elif knob == "max_tran_ns":
-            specs.append(_Column("Limit (ns)", lambda v: f"{v.max_tran_ns:g}",
+            specs.append(_Column("Max transition (ns)",
+                                 lambda v: f"{v.max_tran_ns:.1f}",
                                  lambda v: v.max_tran_ns, lambda v: v.max_tran_ns,
                                  heat=True))
     # Stages is a count with an order, so it colours by a scale like a measurement.
     specs.append(_Column("Stages", lambda v: "" if v.n_stages is None else str(v.n_stages),
                          lambda v: v.n_stages, lambda v: v.n_stages, heat=True,
                          discrete=True))
-    specs.extend(replace(column, lower_better=True) for column in (
-        _Column("Base delay (ps)",
-                lambda v: display_text("delay", v.delay_base_s, ".1f"),
-                lambda v: v.delay_base_s,
-                lambda v: None if v.delay_base_s is None else v.delay_base_s * 1e12,
-                heat=True),
-        _Column("Late variation delay (ps)",
-                lambda v: display_text("delay", v.delay_late_s, ".1f"),
-                lambda v: v.delay_late_s,
-                lambda v: None if v.delay_late_s is None else v.delay_late_s * 1e12,
-                heat=True),
-        _Column("Window (ps)", lambda v: display_text("window", v.window_s, ".1f"),
-                lambda v: v.window_s,
-                lambda v: None if v.window_s is None else v.window_s * 1e12,
-                heat=True),
-        _Column("Sigma early (ps)",
-                lambda v: display_text("delay", v.sigma_early_s, ".1f"),
-                lambda v: v.sigma_early_s,
-                lambda v: None if v.sigma_early_s is None else v.sigma_early_s * 1e12),
-        _Column("Sigma late (ps)",
-                lambda v: display_text("delay", v.sigma_late_s, ".1f"),
-                lambda v: v.sigma_late_s,
-                lambda v: None if v.sigma_late_s is None else v.sigma_late_s * 1e12),
-        _Column("Delay / length (ps/um)",
+    specs.extend((
+        _time_column("Base delay", lambda v: v.delay_base_s, views),
+        _time_column("Late variation delay", lambda v: v.delay_late_s, views),
+        _time_column("Window", lambda v: v.window_s, views),
+        _time_column("Sigma early", lambda v: v.sigma_early_s, views, heat=False),
+        _time_column("Sigma late", lambda v: v.sigma_late_s, views, heat=False),
+        _Column("Delay / length (ps/µm)",
                 lambda v: "" if _delay_per_um(v) is None else f"{_delay_per_um(v):.3f}",
-                _delay_per_um, _delay_per_um, heat=True),
+                _delay_per_um, _delay_per_um, heat=True, lower_better=True),
         _Column("Energy (pJ)", lambda v: display_text("energy", v.energy_cycle_j, ".3g"),
                 lambda v: v.energy_cycle_j,
                 lambda v: None if v.energy_cycle_j is None else v.energy_cycle_j * 1e12,
-                heat=True),
-        _Column("Area (um2)", lambda v: "" if v.area_um2 is None else f"{v.area_um2:.4g}",
-                lambda v: v.area_um2, lambda v: v.area_um2, heat=True),
+                heat=True, lower_better=True),
+        _Column("Area (µm²)", lambda v: "" if v.area_um2 is None else f"{v.area_um2:.4g}",
+                lambda v: v.area_um2, lambda v: v.area_um2, heat=True,
+                lower_better=True),
         _Column("Objective", lambda v: "" if v.score is None else score_text(v.score),
-                lambda v: v.score, lambda v: v.score, heat=True),
+                lambda v: v.score, lambda v: v.score, heat=True, lower_better=True),
     ))
     return specs
 
@@ -343,12 +358,17 @@ class KnobEdit(QWidget):
             self.choices.setFixedHeight(shown * self.choices.sizeHintForRow(0)
                                         + 2 * self.choices.frameWidth())
 
+        unit = SETTING_UNITS.get(knob, "")
         self.range_box = QWidget()
         range_row = QHBoxLayout(self.range_box)
         range_row.setContentsMargins(0, 0, 0, 0)
         for label, edit in (("Min", self.lo), ("Max", self.hi), ("Step", self.step)):
             range_row.addWidget(QLabel(label))
             range_row.addWidget(edit)
+        if unit:
+            self.range_unit = QLabel(unit)
+            self.range_unit.setProperty("role", "muted")
+            range_row.addWidget(self.range_unit)
         range_row.addStretch(1)
 
         self.free_box = QWidget()
@@ -363,13 +383,17 @@ class KnobEdit(QWidget):
         free_column.addWidget(self.range_box)
         free_column.addWidget(self.choices)
 
-        name = QLabel(KNOB_LABELS.get(knob, knob))
+        name = QLabel(setting_label(knob))
         name.setMinimumWidth(108)
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.addWidget(name)
         top.addWidget(self.mode)
         top.addWidget(self.locked, 1)
+        if unit:
+            self.unit_label = QLabel(unit)
+            self.unit_label.setProperty("role", "muted")
+            top.addWidget(self.unit_label)
 
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
@@ -673,6 +697,7 @@ class OptimizeTab(QWidget):
         # Set by _on_sort_indicator when the header itself toggles for a
         # click, so _on_section_clicked does not toggle a second time.
         self._sort_from_header = False
+        self._plot_headers: tuple[str, ...] = ()
 
         # -- objective -------------------------------------------------------------
         self.weight_delay = self._entry(1.0)
@@ -690,17 +715,22 @@ class OptimizeTab(QWidget):
             row.addWidget(QLabel(label))
             row.addWidget(spin, 1)
             weights.addLayout(row)
-        note = QLabel("Each term is divided by the fixed reference design's value.")
-        note.setWordWrap(True)
-        weights.addWidget(note)
-        objective_box = QGroupBox("Objective (weights; delay defaults to 1)")
+        objective_box = QWidget()
         objective_layout = QVBoxLayout(objective_box)
+        objective_layout.setContentsMargins(0, 0, 0, 0)
+        objective_layout.addWidget(SectionHeading(
+            "Objective",
+            "Weights; delay defaults to 1. Each term is divided by the fixed "
+            "reference design's value."))
         objective_layout.addWidget(self.weighted_box)
 
         # -- knobs -----------------------------------------------------------------
         self.knobs: dict[str, KnobEdit] = {}
-        knob_box = QGroupBox("Knobs (Locked = one value; Search = free to optimize)")
+        knob_box = QWidget()
         knob_layout = QVBoxLayout(knob_box)
+        knob_layout.setContentsMargins(0, 0, 0, 0)
+        knob_layout.addWidget(SectionHeading(
+            "Knobs", "Locked = one value; Search = free to optimize."))
         for name in KNOBS:
             choices = knob_choices(tech, name) if name in CATEGORICAL else ()
             row = KnobEdit(name, self._default_spec, choices)
@@ -709,6 +739,7 @@ class OptimizeTab(QWidget):
         tip = QLabel("Search tries the ticked values of a list knob, or a comma list "
                      "or min:max:step range of a number.")
         tip.setWordWrap(True)
+        tip.setProperty("role", "muted")
         knob_layout.addWidget(tip)
 
         # -- fixed geometry --------------------------------------------------------
@@ -720,24 +751,30 @@ class OptimizeTab(QWidget):
         self.length_edit.setValidator(LengthValidator(self.length_edit))
         backend = getattr(tech, "wire_rc_backend", None)
         supports_planes = backend is None or backend.supports_over_under_planes()
-        self.below_combo = QComboBox()
-        self.below_combo.addItems(
-            ("FOX", "one_below", *tech.stack.names()) if supports_planes else ("FOX",))
+        self.below_combo = TokenCombo()
+        for token in (["one_below", "FOX", *tech.stack.names()]
+                      if supports_planes else ["FOX"]):
+            self.below_combo.addItem(layer_choice_label(token), token)
         self.below_combo.setToolTip(LAYER_BELOW_HELP)
-        self.above_combo = QComboBox()
-        self.above_combo.addItems(
-            ("none", "one_above", *tech.stack.names()) if supports_planes else ("none",))
+        self.above_combo = TokenCombo()
+        for token in (["one_above", "none", *tech.stack.names()]
+                      if supports_planes else ["none"]):
+            self.above_combo.addItem(layer_choice_label(token), token)
         self.above_combo.setToolTip(LAYER_ABOVE_HELP)
         self.below_density_slider = FloatSlider(
-            "Below density", "", tech.cfg.below_density, editable_max=False)
+            setting_label("below_density"), "", tech.cfg.below_density,
+            editable_max=False)
         self.below_density_slider.setToolTip(BELOW_DENSITY_HELP)
         self.above_density_slider = FloatSlider(
-            "Above density", "", tech.cfg.above_density, editable_max=False)
+            setting_label("above_density"), "", tech.cfg.above_density,
+            editable_max=False)
         self.above_density_slider.setToolTip(ABOVE_DENSITY_HELP)
-        self.spacing_slider = FloatSlider("Spacing", "x min", tech.cfg.spacing_factor)
+        self.spacing_slider = FloatSlider(setting_label("spacing_factor"), "× min",
+                                          tech.cfg.spacing_factor)
         self.via_slider = ChoiceSlider(
-            "Via cuts", [str(cut) for cut in tech.cfg.via_cut_choices])
-        self.supply_slider = FloatSlider("Supply R", "ohm", tech.cfg.supply_pin_ohms)
+            setting_label("via_cuts"), [str(cut) for cut in tech.cfg.via_cut_choices])
+        self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
+                                         tech.cfg.supply_pin_ohms)
         self.cap_slider = FloatSlider("Cap multiplier", "x", tech.cfg.cap_multiplier)
         sigma_high = max(10.0, tech.cfg.variation_sigma)
         self.sigma_slider = FloatSlider(
@@ -756,21 +793,32 @@ class OptimizeTab(QWidget):
         sides_row.addWidget(self.side_check)
         sides_row.addWidget(self.side_button)
         sides_row.addStretch(1)
-        fixed_box = QGroupBox("Fixed parameters (set once, never searched)")
-        fixed_box.setCheckable(True)
-        fixed_box.setChecked(False)
+        fixed_box = QWidget()
         fixed_layout = QVBoxLayout(fixed_box)
+        fixed_layout.setContentsMargins(0, 0, 0, 0)
+        fixed_header = QHBoxLayout()
+        fixed_heading = SectionHeading("Fixed parameters")
+        self.fixed_box = QCheckBox("Show")
+        self.fixed_box.setChecked(False)
+        self.fixed_box.setAccessibleName("Fixed parameters")
+        fixed_header.addWidget(fixed_heading)
+        fixed_header.addStretch(1)
+        fixed_header.addWidget(self.fixed_box)
+        fixed_layout.addLayout(fixed_header)
         fixed_content = QWidget()
         content_layout = QVBoxLayout(fixed_content)
         content_layout.setContentsMargins(0, 0, 0, 0)
-        for label, widget in (("Length (um)", self.length_edit),
-                              ("Layer below", self.below_combo),
-                              ("Layer above", self.above_combo)):
+        for label, widget, unit in (
+                (setting_label("length_um"), self.length_edit, "µm"),
+                (setting_label("below_layer"), self.below_combo, ""),
+                (setting_label("above_layer"), self.above_combo, "")):
             row = QHBoxLayout()
             name = QLabel(label)
             name.setBuddy(widget)
             row.addWidget(name)
             row.addWidget(widget, 1)
+            if unit:
+                row.addWidget(QLabel(unit))
             content_layout.addLayout(row)
         content_layout.addWidget(self.below_density_slider)
         content_layout.addWidget(self.above_density_slider)
@@ -783,12 +831,11 @@ class OptimizeTab(QWidget):
         content_layout.addWidget(self.end_load_check)
         fixed_layout.addWidget(fixed_content)
         fixed_content.setVisible(False)
-        fixed_box.toggled.connect(fixed_content.setVisible)
-        self.fixed_box = fixed_box
+        self.fixed_box.toggled.connect(fixed_content.setVisible)
         self.fixed_content = fixed_content
         self.length_edit.editingFinished.connect(self._on_length_edited)
-        self.below_combo.currentTextChanged.connect(self._on_below_changed)
-        self.above_combo.currentTextChanged.connect(self._on_above_changed)
+        self.below_combo.currentIndexChanged.connect(self._on_below_changed)
+        self.above_combo.currentIndexChanged.connect(self._on_above_changed)
         self.below_density_slider.valueChanged.connect(
             lambda value: self._set_fixed("below_density", value))
         self.above_density_slider.valueChanged.connect(
@@ -815,8 +862,10 @@ class OptimizeTab(QWidget):
         self.jobs.setPlaceholderText(f"Auto ({max(1, auto)})")
         self.tol = self._entry(0.1)
         self.restarts = self._entry(1)
-        search_box = QGroupBox("Search")
+        search_box = QWidget()
         search_layout = QVBoxLayout(search_box)
+        search_layout.setContentsMargins(0, 0, 0, 0)
+        search_layout.addWidget(SectionHeading("Search"))
         for label, widget in (("Name", self.name_edit),
                               ("Max new sims (cache hits are free)", self.budget),
                               ("Candidates in flight", self.jobs),
@@ -985,6 +1034,7 @@ class OptimizeTab(QWidget):
         self._refresh_timer.setInterval(REFRESH_MS)
         self._refresh_timer.timeout.connect(self._refresh)
         self.main.jobs.changed.connect(self._on_jobs_changed)
+        self._refresh_density_enabled()
         self._sync_plot_choices()
         self._refresh()
 
@@ -1092,7 +1142,7 @@ class OptimizeTab(QWidget):
         try:
             value = read_length(self.length_edit.text())
         except ValueError as exc:
-            self.status_label.setText(f"length_um: {exc}")
+            self.status_label.setText(f"{setting_label('length_um')}: {exc}")
             return False
         self._set_fixed("length_um", value)
         return True
@@ -1104,18 +1154,22 @@ class OptimizeTab(QWidget):
         backend = getattr(self.tech, "wire_rc_backend", None)
         return backend is None or backend.supports_layer_density()
 
-    def _on_below_changed(self, text: str) -> None:
-        self._set_fixed("below_layer", text)
+    def _on_below_changed(self, _index: int = 0) -> None:
+        token = self.below_combo.currentData()
+        if token is not None:
+            self._set_fixed("below_layer", token)
         self._refresh_density_enabled()
 
-    def _on_above_changed(self, text: str) -> None:
-        self._set_fixed("above_layer", text)
+    def _on_above_changed(self, _index: int = 0) -> None:
+        token = self.above_combo.currentData()
+        if token is not None:
+            self._set_fixed("above_layer", token)
         self._refresh_density_enabled()
 
     def _refresh_density_enabled(self) -> None:
         supports = self._supports_density()
-        below_is_metal = self.below_combo.currentText() not in ("FOX", "fox")
-        above_is_metal = self.above_combo.currentText() != "none"
+        below_is_metal = str(self.below_combo.currentData()).lower() not in ("fox", "none")
+        above_is_metal = self.above_combo.currentData() != "none"
         self.below_density_slider.setEnabled(supports and below_is_metal)
         self.above_density_slider.setEnabled(supports and above_is_metal)
         if not supports:
@@ -1137,9 +1191,8 @@ class OptimizeTab(QWidget):
         for widget in widgets:
             widget.blockSignals(True)
         self.length_edit.setText(format_length(fixed["length_um"]))
-        self.below_combo.setCurrentText(
-            "FOX" if fixed["below_layer"] == "fox" else fixed["below_layer"])
-        self.above_combo.setCurrentText(fixed["above_layer"])
+        self._select_layer(self.below_combo, fixed["below_layer"])
+        self._select_layer(self.above_combo, fixed["above_layer"])
         self.below_density_slider.setValue(fixed["below_density"], preserve_exact=True)
         self.above_density_slider.setValue(fixed["above_density"], preserve_exact=True)
         self.spacing_slider.setValue(fixed["spacing_factor"], preserve_exact=True)
@@ -1165,18 +1218,54 @@ class OptimizeTab(QWidget):
         value = self.sigma()
         return None if value == self.tech.cfg.variation_sigma else value
 
+    @staticmethod
+    def _select_layer(combo: QComboBox, token: str) -> None:
+        index = combo.findData(token)
+        if index < 0 and isinstance(token, str):
+            index = combo.findData(token.lower())
+        if index < 0 and isinstance(token, str):
+            index = combo.findData(token.upper())
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
     def _show_base(self) -> None:
         fixed = self._fixed_fields()
-        below_txt = (f"below {fixed['below_layer']}" if fixed["below_layer"] in ("FOX", "fox")
-                     else f"below {fixed['below_layer']} ({format_value(fixed['below_density'])})")
-        above_txt = (f"above {fixed['above_layer']}" if fixed["above_layer"] == "none"
-                     else f"above {fixed['above_layer']} ({format_value(fixed['above_density'])})")
-        parts = [f"length {format_value(fixed['length_um'])} um",
-                 f"spacing x{format_value(fixed['spacing_factor'])}",
+        try:
+            base = self._base_route()
+            layer = base.layer
+        except RouteError:
+            layer = getattr(self._route(), "layer", "")
+        below_resolved = resolve_rules(
+            replace(default_route(self.tech.cfg, self.tech.catalog, self.tech.stack),
+                    layer=layer, below_layer=fixed["below_layer"],
+                    above_layer=fixed["above_layer"]),
+            self.tech.stack).below_layer
+        above_resolved = resolve_rules(
+            replace(default_route(self.tech.cfg, self.tech.catalog, self.tech.stack),
+                    layer=layer, below_layer=fixed["below_layer"],
+                    above_layer=fixed["above_layer"]),
+            self.tech.stack).above_layer
+
+        def side_text(side: str, rule: str, resolved: str, density) -> str:
+            if resolved == "FOX":
+                return f"{side} FOX"
+            if resolved == "none":
+                return f"{side} None"
+            if rule in ("one_below", "one_above"):
+                return (f"{side} {resolved} "
+                        f"({layer_rule_prose(rule)}, {format_value(density)})")
+            return f"{side} {resolved} ({format_value(density)})"
+
+        below_txt = side_text("below", fixed["below_layer"], below_resolved,
+                              fixed["below_density"])
+        above_txt = side_text("above", fixed["above_layer"], above_resolved,
+                              fixed["above_density"])
+        parts = [f"length {format_value(fixed['length_um'])} µm",
+                 f"spacing ×{format_value(fixed['spacing_factor'])}",
                  below_txt, above_txt,
                  f"{fixed['via_cuts']} cut(s)",
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
-                 f"cap x{format_value(fixed['cap_multiplier'])}",
+                 f"cap ×{format_value(fixed['cap_multiplier'])}",
                  f"side routes {'on' if self.side_check.isChecked() else 'off'}",
                  f"end load {'on' if fixed['end_load'] else 'off'}"]
         self.base_label.setText(f"Fixed geometry from {self._base_source}: " + ", ".join(parts))
@@ -1218,7 +1307,7 @@ class OptimizeTab(QWidget):
         try:
             route = self.main.route()
         except RouteError as exc:
-            self.status_label.setText(str(exc))
+            self.status_label.setText(gui_error_text(str(exc)))
             return
         self._fixed = {name: getattr(route, name) for name in FIXED_FIELDS}
         self._defaults = {knob: getattr(route, knob) for knob in KNOBS
@@ -1272,7 +1361,8 @@ class OptimizeTab(QWidget):
         self._sync_fixed_editors()
         self._set_sigma(problem.sigma if problem.sigma is not None
                         else self.tech.cfg.variation_sigma)
-        self._prune_filters({column.header for column in _column_specs(problem)})
+        self._prune_filters(
+            {column.header for column in _column_specs(problem, self.all_views)})
 
     def _weights(self) -> dict[str, float]:
         out = {}
@@ -1356,7 +1446,7 @@ class OptimizeTab(QWidget):
             problem = self.problem()
             check_problem(problem, self.tech)
         except (PlanError, RouteError) as exc:
-            self.status_label.setText(f"error: {exc}")
+            self.status_label.setText(f"error: {gui_error_text(str(exc))}")
             return
         job = self.main.jobs.acquire(OPTIMIZE)
         if job is None:
@@ -1374,7 +1464,7 @@ class OptimizeTab(QWidget):
         self._last_refresh_ms = 0.0
         self._columns_fitted = False
         self._problem = problem
-        self._prune_filters({column.header for column in _column_specs(problem)})
+        self._prune_filters({column.header for column in self._specs()})
         self.shown_best = None
         self._sync_plot_choices()
         self._user_sorted = False
@@ -1595,11 +1685,14 @@ class OptimizeTab(QWidget):
         self._refresh(resize_columns=True)
         self.plot.fit()
 
+    def _specs(self) -> list[_Column]:
+        return _column_specs(self._problem, self.all_views)
+
     def _filter_order(self) -> list[str]:
-        return [column.header for column in _column_specs(self._problem)]
+        return [column.header for column in self._specs()]
 
     def _open_filter_popup(self, section: int, global_pos: QPoint) -> None:
-        specs = _column_specs(self._problem)
+        specs = self._specs()
         index = section - 1
         if not 0 <= index < len(specs):
             return
@@ -1651,7 +1744,7 @@ class OptimizeTab(QWidget):
         if isinstance(header, FilterHeader):
             header.set_filterable(set(range(1, self.results.columnCount())))
             header.set_active({
-                1 + index for index, column in enumerate(_column_specs(self._problem))
+                1 + index for index, column in enumerate(self._specs())
                 if column.header in self._column_filters})
 
     def _update_filter_status(self, listed: int) -> None:
@@ -1679,11 +1772,13 @@ class OptimizeTab(QWidget):
         pruned = False
         if problem is not None:
             all_views = scored_view(problem, self.rows, self._refs)
-            columns = {column.header: column for column in _column_specs(problem)}
+            self.all_views = all_views
+            columns = {column.header: column for column in self._specs()}
             pruned = self._prune_filters(set(columns))
+            if tuple(column.header for column in self._specs()) != self._plot_headers:
+                self._sync_plot_choices()
             pool = [view.row for view in all_views
                     if passes(view, self._column_filters, columns)]
-            self.all_views = all_views
             self.views = scored_view(problem, pool, self._refs)
         else:
             self.all_views = []
@@ -1720,7 +1815,7 @@ class OptimizeTab(QWidget):
     def _fill_table(self, views: list[ScoredCandidate], *,
                     resize_columns: bool = False) -> None:
         shown = self._filtered(views)
-        specs = _column_specs(self._problem)
+        specs = self._specs()
         selected = self.selected_candidate()
         identity = None if selected is None else selected.identity
         current_column = self.results.currentColumn()
@@ -1735,8 +1830,10 @@ class OptimizeTab(QWidget):
         else:
             weights = self._problem.weights if self._problem is not None else {"delay": 1.0}
             active = {metric for metric, weight in weights.items() if weight > 0}
-            section = headers.index(
-                "Late variation delay (ps)" if active == {"delay"} else "Objective")
+            default_name = ("Late variation delay" if active == {"delay"} else "Objective")
+            section = next((i for i, header in enumerate(headers)
+                            if header.split(" (", 1)[0] == default_name),
+                           headers.index("Objective"))
             order = Qt.SortOrder.AscendingOrder
 
         def sort_key(view: ScoredCandidate):
@@ -1872,28 +1969,46 @@ class OptimizeTab(QWidget):
     def _sync_plot_choices(self) -> None:
         """Offer every table column; the numeric ones can be an axis, and any
         column can colour the points (a float gets a heat scale)."""
-        specs = _column_specs(self._problem)
+        specs = self._specs()
         numeric = [c for c in specs if c.plot is not None]
         everything = specs
-        by_header = {c.header: c for c in specs}
+        by_menu = {c.menu: c for c in specs}
         sized = [_Column(_SIZE_NOTHING, lambda v: "")] + [
-            by_header[h] for h in _SIZE_HEADERS if h in by_header]
-        for combo, columns, default in (
-                (self.x_combo, numeric, "Late variation delay (ps)"),
-                (self.y_combo, numeric, "Energy (pJ)"),
+            by_menu[menu] for menu in _SIZE_MENUS if menu in by_menu]
+        for combo, columns, default_menu in (
+                (self.x_combo, numeric, "Late variation delay"),
+                (self.y_combo, numeric, "Energy"),
                 (self.color_combo, everything, "Stages"),
-                (self.size_combo, sized, _SIZE_NOTHING)):
+                (self.size_combo, sized, None)):
             current = combo.currentData()
+            current_menu = current.split(" (", 1)[0] if isinstance(current, str) else None
             combo.blockSignals(True)
             combo.clear()
-            for column in columns or specs:
-                combo.addItem(column.menu, column.header)
-            headers = [column.header for column in (columns or specs)]
+            shown_columns = columns or specs
+            if shown_columns is sized:
+                for column in sized:
+                    combo.addItem(column.header, column.header)
+            else:
+                for column in shown_columns:
+                    combo.addItem(column.header, column.header)
+            headers = [column.header for column in shown_columns]
             if current in headers:
                 combo.setCurrentIndex(headers.index(current))
-            elif default in headers:
-                combo.setCurrentIndex(headers.index(default))
+            elif current_menu in [c.menu for c in shown_columns]:
+                combo.setCurrentIndex(
+                    next(i for i, c in enumerate(shown_columns) if c.menu == current_menu))
+            elif default_menu:
+                matches = [i for i, c in enumerate(shown_columns) if c.menu == default_menu]
+                if matches:
+                    combo.setCurrentIndex(matches[0])
+                elif _SIZE_NOTHING in headers:
+                    combo.setCurrentIndex(headers.index(_SIZE_NOTHING))
+            elif _SIZE_NOTHING in headers:
+                combo.setCurrentIndex(headers.index(_SIZE_NOTHING))
+            if combo.currentIndex() < 0 and shown_columns:
+                combo.setCurrentIndex(0)
             combo.blockSignals(False)
+        self._plot_headers = tuple(c.header for c in specs)
 
     def _on_plot_choice(self, *_args) -> None:
         # The scatter keeps a user zoom across a colour or size change and drops
@@ -1902,14 +2017,19 @@ class OptimizeTab(QWidget):
         self._update_selection_mark()
 
     def _plot_columns(self) -> tuple[_Column, _Column, _Column]:
-        specs = {c.header: c for c in _column_specs(self._problem)}
-        fallback = list(specs.values())
+        specs = self._specs()
+        by_header = {c.header: c for c in specs}
+        by_menu = {c.menu: c for c in specs}
+        fallback = specs
 
-        def pick(combo, default):
-            return specs.get(combo.currentData()) or next(
-                (c for c in fallback if c.header == default), fallback[-1])
+        def pick(combo, default_menu):
+            data = combo.currentData()
+            return (by_header.get(data)
+                    or by_menu.get(data.split(" (", 1)[0] if isinstance(data, str) else "")
+                    or by_menu.get(default_menu)
+                    or fallback[-1])
 
-        return (pick(self.x_combo, "Late variation delay (ps)"), pick(self.y_combo, "Energy (pJ)"),
+        return (pick(self.x_combo, "Late variation delay"), pick(self.y_combo, "Energy"),
                 pick(self.color_combo, "Stages"))
 
     def _size_column(self) -> _Column | None:
@@ -1917,9 +2037,13 @@ class OptimizeTab(QWidget):
         data = self.size_combo.currentData()
         if data == _SIZE_NOTHING:
             return None
-        specs = {c.header: c for c in _column_specs(self._problem)}
-        return (specs.get(data) or specs.get("Area (um2)")
-                or next(iter(specs.values())))
+        specs = self._specs()
+        by_header = {c.header: c for c in specs}
+        by_menu = {c.menu: c for c in specs}
+        return (by_header.get(data)
+                or by_menu.get(data.split(" (", 1)[0] if isinstance(data, str) else "")
+                or by_menu.get("Area")
+                or specs[0])
 
     def _on_selection_changed(self) -> None:
         if self._filling:
@@ -2021,7 +2145,7 @@ class OptimizeTab(QWidget):
         try:
             self.main.show_route(candidate.route, candidate.max_tran_ns)
         except RouteError as exc:
-            self.status_label.setText(f"error: {exc}")
+            self.status_label.setText(f"error: {gui_error_text(str(exc))}")
             return
         self.main.main_tabs.setCurrentIndex(0)
 
@@ -2055,7 +2179,7 @@ class OptimizeTab(QWidget):
         try:
             self.save_to(self.current_path)
         except (PlanError, OSError) as exc:
-            self.status_label.setText(f"error: {exc}")
+            self.status_label.setText(f"error: {gui_error_text(str(exc))}")
             return
         self.status_label.setText(f"Saved {self.current_path}")
 
@@ -2067,7 +2191,7 @@ class OptimizeTab(QWidget):
         try:
             self.save_to(path)
         except (PlanError, OSError) as exc:
-            self.status_label.setText(f"error: {exc}")
+            self.status_label.setText(f"error: {gui_error_text(str(exc))}")
             return
         self._set_current_path(path)
         self.status_label.setText(f"Saved {self.current_path}")
@@ -2080,7 +2204,7 @@ class OptimizeTab(QWidget):
         try:
             self.load_from(path)
         except (PlanError, RouteError, OSError) as exc:
-            self.status_label.setText(f"error: {exc}")
+            self.status_label.setText(f"error: {gui_error_text(str(exc))}")
             return
         self._set_current_path(path)
 
@@ -2191,7 +2315,7 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         ("Window", _shown(view.window_s, "window")),
         ("Sigma early", _shown(view.sigma_early_s, "delay")),
         ("Sigma late", _shown(view.sigma_late_s, "delay")),
-        ("Delay / length", "n/a ps/um" if per_um is None else f"{per_um:.3f} ps/um"),
+        ("Delay / length", "n/a ps/µm" if per_um is None else f"{per_um:.3f} ps/µm"),
         ("Energy", _shown(view.energy_cycle_j, "energy")),
         ("Area", _shown(view.area_um2, "area")),
         ("Stages", f"{view.n_stages}"
@@ -2199,25 +2323,27 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         ("Objective", score_text(view.score)),
     ]
     knobs = [
-        ("layer", "Layer", r.layer),
-        ("drive", "Drive", str(r.drive)),
-        ("width_factor", "Width", f"{r.width_factor:g} x min"),
-        ("max_tran_ns", "Limit", f"{view.max_tran_ns:g} ns"),
-        ("vth", "Vth", r.vth),
-        ("family", "Family", r.family),
-        ("spacing_factor", "Spacing", f"{r.spacing_factor:g} x min"),
+        ("layer", setting_label("layer"), r.layer),
+        ("drive", setting_label("drive"), str(r.drive)),
+        ("width_factor", setting_label("width_factor"),
+         gui_format.format_multiplier(r.width_factor)),
+        ("max_tran_ns", setting_label("max_tran_ns"), f"{view.max_tran_ns:g} ns"),
+        ("vth", setting_label("vth"), r.vth),
+        ("family", setting_label("family"), r.family),
+        ("spacing_factor", setting_label("spacing_factor"),
+         gui_format.format_multiplier(r.spacing_factor)),
     ]
     below_desc = (r.below_layer if r.below_layer == "FOX"
                   else f"{r.below_layer} ({r.below_density:g})")
-    above_desc = (r.above_layer if r.above_layer == "none"
+    above_desc = ("None" if r.above_layer == "none"
                   else f"{r.above_layer} ({r.above_density:g})")
     fixed = [
         ("Below / above", f"{below_desc} / {above_desc}"),
         ("End load", "on" if r.end_load else "off"),
         ("Cap mult", f"{r.cap_multiplier:g}"),
-        ("Via cuts", f"{r.via_cuts}"),
-        ("Supply", f"{r.supply_pin_ohms:g} ohm"),
-        ("Length", f"{r.length_um:g} um"),
+        (setting_label("via_cuts"), f"{r.via_cuts}"),
+        (setting_label("supply_pin_ohms"), f"{r.supply_pin_ohms:g} ohm"),
+        (setting_label("length_um"), gui_format.format_si(r.length_um, "um")),
     ]
     live = measured + [(label, value) for knob, label, value in knobs if knob in free]
     locked = [(label, value) for knob, label, value in knobs if knob not in free] + fixed
@@ -2276,6 +2402,12 @@ def _colour_points(colour: _Column, points: list[ScoredCandidate]):
 
 
 def _shown(value: float | None, metric: str) -> str:
-    """A metric with its unit, through the one display conversion; n/a stays n/a."""
-    shown, unit = display(metric, value)
-    return f"n/a {unit}" if shown is None else f"{display_text(metric, value)} {unit}"
+    """A metric with its unit, through the GUI formatter; n/a stays n/a."""
+    units = {"delay": "s", "window": "s", "energy": "J", "area": "um2"}
+    unit = units[metric]
+    if value is None:
+        _, display_unit = display(metric, value)
+        return f"n/a {gui_format.unit_text(display_unit)}"
+    if unit == "s":
+        return gui_format.format_time(value)
+    return gui_format.format_si(value, unit)

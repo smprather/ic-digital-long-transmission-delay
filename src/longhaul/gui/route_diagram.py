@@ -14,7 +14,7 @@ from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
 from PyQt6.QtGui import QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen
 from PyQt6.QtWidgets import QSizePolicy, QWidget
 
-from longhaul import outputs
+from longhaul.gui import format as gui_format
 from longhaul.gui.theme import MONO_FONTS
 from longhaul.model import wire_geometry
 
@@ -33,6 +33,13 @@ NAME_SCALES = (1.0, 0.9, 0.8, 0.7)
 
 _POLARITY_WORDS = {"restorer": "polarity restored", "even": "polarity preserved",
                    "none": "polarity not restored"}
+_STATE_MESSAGES = {
+    "awaiting": "awaiting a result \u2026",
+    "no_design": "no design meets the limit",
+    "failed": "the solve failed",
+    "cancelled": "the solve was cancelled",
+    "budget": "the probe budget ran out",
+}
 
 
 @dataclass(frozen=True)
@@ -136,9 +143,12 @@ class RouteDiagramData:
 
     @classmethod
     def from_result(cls, tech, result) -> "RouteDiagramData | None":
-        """The model of `result`, or None when the result has no selected probe."""
+        """The model of `result`: its selected probe, its best attempt, or None."""
         probe = result.probe
         if probe is None or result.n_stages is None:
+            if (result.status == "cannot_meet" and result.best_n is not None
+                    and result.best_n >= 1):
+                return cls._best_attempt(tech, result)
             return None
         route = result.route
         n = int(result.n_stages)
@@ -199,9 +209,47 @@ class RouteDiagramData:
         return cls(
             parts=tuple(parts), n_stages=n, end_kind=probe.end_kind,
             route_length_um=route.length_um,
-            title=f"{outputs.format_si(route.length_um, 'um')} route",
+            title=f"{gui_format.format_si(route.length_um, 'um')} route",
             subtitle=subtitle, facts=facts, notes=tuple(notes),
             aria_label=_aria_label(result, cell, end_cell, n, span, route))
+
+    @classmethod
+    def _best_attempt(cls, tech, result) -> RouteDiagramData:
+        """The best stage count a cannot-meet solve reached, without a probe."""
+        route = result.route
+        n = int(result.best_n)
+        cell = tech.catalog.get(route.vth, route.family, route.drive)
+        width, spacing, cuts = wire_geometry(tech.stack, route)
+        span = route.length_um / n
+        parts: list = [DiagramNode("A", "Input"), DiagramSpan("terminal")]
+        for stage in range(1, n + 1):
+            parts.append(DiagramCell(cell.name, cell.inverting, f"Stage {stage}",
+                                     "stage", stage))
+            parts.append(DiagramSpan("route", route.layer, span))
+        parts.append(DiagramNode("B", "Delay target"))
+        for i in range(len(parts) - 1, -1, -1):
+            part = parts[i]
+            if isinstance(part, DiagramSpan) and part.kind == "route":
+                parts[i] = DiagramSpan("route", part.layer, part.length_um, labelled=True)
+                break
+        below = ("FOX below" if route.below_layer == "FOX"
+                 else f"{route.below_layer} ({route.below_density:g}) below")
+        above = ("no layer above" if route.above_layer == "none"
+                 else f"{route.above_layer} ({route.above_density:g}) above")
+        facts = (
+            f"{route.layer} \u00b7 {_um(span)} / span",
+            f"{width:.2f} \u00b5m width \u00b7 {spacing:.2f} \u00b5m spacing",
+            " \u00b7 ".join([below, above,
+                             "1 via cut" if cuts == 1 else f"{cuts} via cuts"]),
+        )
+        aria = (f"Best attempt: input A drives {n} {cell.name} stages over "
+                f"{route.length_um:.4g} micrometers of {route.layer}.")
+        return cls(
+            parts=tuple(parts), n_stages=n, end_kind="best",
+            route_length_um=route.length_um,
+            title=f"{gui_format.format_si(route.length_um, 'um')} route",
+            subtitle=f"{n} stages", facts=facts, notes=(),
+            aria_label=aria)
 
     @property
     def cells(self) -> tuple:
@@ -266,7 +314,10 @@ class RouteDiagramWidget(QWidget):
     def set_data(self, data: RouteDiagramData | None, state: str = "current") -> None:
         """Show `data` as the current result or as the previous one, or nothing."""
         self._data = data
-        self._state = "awaiting" if data is None else state
+        if data is None:
+            self._state = "awaiting" if state == "current" else state
+        else:
+            self._state = state
         self._name_scale = NAME_SCALES[-1]
         minimum = 120 if data is None else ceil(self._needed(data.elided(2)))
         self.setMinimumWidth(minimum)
@@ -395,15 +446,20 @@ class RouteDiagramWidget(QWidget):
 
     def _sync(self) -> None:
         if self._data is None:
-            self.setAccessibleName("Route schematic: awaiting a result")
-            self.setAccessibleDescription("No confirmed stage count or end structure yet.")
-            self.setToolTip("")
+            message = _STATE_MESSAGES.get(self._state, "awaiting a result …")
+            self.setAccessibleName(f"Route schematic: {message.rstrip(' …')}")
+            self.setAccessibleDescription(message)
+            self.setToolTip("" if self._state == "awaiting" else message)
             return
-        word = ("current result" if self._state == "current"
-                else "previous result, not the current inputs")
+        if self._state == "best_attempt":
+            word = "best attempt"
+        elif self._state == "current":
+            word = "current result"
+        else:
+            word = "previous result, not the current inputs"
         self.setAccessibleName(f"Route schematic ({word}): {self._data.title}")
         description = self._data.aria_label
-        if self._state != "current":
+        if self._state not in ("current", "best_attempt"):
             description += " This is the previous result, not the current inputs."
         self.setAccessibleDescription(description)
         self.setToolTip(description)
@@ -425,7 +481,8 @@ class RouteDiagramWidget(QWidget):
         if self._shown is None:
             painter.setPen(muted)
             painter.drawText(QRectF(0, 0, self.width(), self.height()),
-                             Qt.AlignmentFlag.AlignCenter, "awaiting a result \u2026")
+                             Qt.AlignmentFlag.AlignCenter,
+                             _STATE_MESSAGES.get(self._state, "awaiting a result \u2026"))
             painter.end()
             return
         for part, (x, w) in zip(self._shown.parts, self._rects(self._shown.parts)):

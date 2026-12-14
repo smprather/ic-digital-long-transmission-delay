@@ -5,10 +5,10 @@ import math
 from collections.abc import Sequence
 
 from PyQt6.QtCore import QLocale, QPointF, QRectF, Qt, pyqtSignal
-from PyQt6.QtGui import QFontMetrics, QPainter, QPalette, QPen, QValidator
+from PyQt6.QtGui import QFont, QFontMetrics, QPainter, QPalette, QPen, QValidator
 from PyQt6.QtWidgets import (
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QSlider, QStyle,
-    QStyleOptionSlider, QVBoxLayout, QWidget,
+    QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QSlider,
+    QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
 from longhaul.grid import decimals, index_of, value_at
@@ -62,6 +62,50 @@ def bottom_bar(save, save_as, load, extras: Sequence[QWidget], status: QLabel) -
         bar.addWidget(widget)
     bar.addWidget(status, 1)
     return bar
+
+
+class SectionHeading(QWidget):
+    """The Solve tab's teal section heading, with an optional muted hint line."""
+
+    def __init__(self, title: str, hint: str | None = None,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(2)
+        self.title_label = QLabel(title)
+        self.title_label.setProperty("role", "heading")
+        font = QFont(self.title_label.font())
+        font.setBold(True)
+        self.title_label.setFont(font)
+        column.addWidget(self.title_label)
+        self.hint_label = QLabel(hint or "")
+        self.hint_label.setProperty("role", "muted")
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setVisible(bool(hint))
+        if hint:
+            column.addWidget(self.hint_label)
+
+    def text(self) -> str:
+        return self.title_label.text()
+
+    def hint_text(self) -> str:
+        return self.hint_label.text()
+
+
+class TokenCombo(QComboBox):
+    """A combo with display labels and file tokens; setCurrentText accepts both."""
+
+    def setCurrentText(self, text: str | None) -> None:
+        if text is None:
+            return
+        index = self.findText(text)
+        if index < 0:
+            index = self.findData(text)
+        if index < 0:
+            index = self.findData(text.lower())
+        if index >= 0:
+            self.setCurrentIndex(index)
 
 
 def locale_number(text: str) -> float:
@@ -485,7 +529,7 @@ class FloatSlider(_Row, QWidget):
                  grid: QGridLayout | None = None, row: int = 0, *,
                  editable_max: bool = True) -> None:
         super().__init__()
-        self._unit = unit
+        self._unit = "× min" if unit == "x min" else unit
         self._step = rng.step
         self._anchor = rng.min
         self._lo = 0  # absolute grid indices: value = anchor + index * step

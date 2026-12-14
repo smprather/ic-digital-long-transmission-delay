@@ -498,7 +498,7 @@ def test_bad_length_starts_no_solve(qtbot, gui_tech):
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     n = len(calls)
     w.length_edit.setText("")
-    qtbot.waitUntil(lambda: "length" in w.status_text(), timeout=3000)
+    qtbot.waitUntil(lambda: "Length" in w.status_text(), timeout=3000)
     assert len(calls) == n
 
 
@@ -527,7 +527,7 @@ def test_german_length_validator_and_route_agree(qtbot, gui_tech):
             w.length_edit.setText(grouped)
             assert w.length_edit.validator().validate(grouped, 0)[0] == (
                 QValidator.State.Invalid)
-            with pytest.raises(RouteError, match="length_um"):
+            with pytest.raises(RouteError, match="Length"):
                 w.route()
     finally:
         QLocale.setDefault(original)
@@ -579,14 +579,16 @@ def test_cannot_meet_clears_old_result(qtbot, gui_tech):
     # The visible table belongs to the 3 mm snapshot alone: the previous 7.98 ns is gone.
     assert visible_cells(w) == []
     assert "7.98 ns" not in visible_cells(w)
-    assert "3000 um" in w.summary_label.text()
-    assert "7.98 ns" not in w.summary_label.text()
+    assert w.summary_label.text().endswith(
+        "\n\nCannot meet max transition 0.5 ns. Best attempt: 8 stages, "
+        "worst transition 900 ps.")
+    assert not any(table.isVisibleTo(w) for table in w.panel_tables)
     # The old 5 mm answer is gone: nothing from it is kept or reachable.
     assert not hasattr(w, "previous_result") and not hasattr(w, "copy_previous_button")
     # The current-result copy actions describe the 3 mm snapshot, never the 5 mm one.
     w.copy_text_button.click()
     clip = QGuiApplication.clipboard().text()
-    assert "3000 um" in clip and "7.98 ns" not in clip and "previous" not in clip.lower()
+    assert "3000 µm" in clip and "7.98 ns" not in clip and "previous" not in clip.lower()
     w.copy_json_button.click()
     doc = json.loads(QGuiApplication.clipboard().text())
     assert doc["status"] == "cannot_meet" and doc["route"]["length_um"] == 3000.0
@@ -679,7 +681,7 @@ def test_cancelled_worker_does_not_update_result(qtbot, gui_tech):
     # The cancelled completion is discarded: only the new answer is kept.
     assert w.solve_state == "met" and not hasattr(w, "previous_result")
     assert w.accepted_result.route.length_um == 1234.0
-    assert "1234 um" in w.summary_label.text()
+    assert "1234 µm" in w.summary_label.text()
 
 
 @pytest.mark.slow
@@ -705,7 +707,7 @@ def test_infeasible_cuts_disable_all_and_block_solve(qtbot, gui_tech):
     n = len(calls)
     w.width_slider.setValue(7.5)
     assert not w.cut_buttons[1].isEnabled()
-    qtbot.waitUntil(lambda: w.status_text().startswith("via cuts:"), timeout=3000)
+    qtbot.waitUntil(lambda: w.status_text().startswith("Via cuts:"), timeout=3000)
     assert "needs 2 cuts" in w.status_text() and "[1]" in w.status_text()
     assert len(calls) == n
 
@@ -946,10 +948,10 @@ def test_the_panel_is_grouped_through_the_registry(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     values = w.panel_values()
-    for label in ("Rise delay", "Worst transition", "R / um", "Energy vs ideal"):
+    for label in ("Rise delay", "Worst transition", "R / µm", "Energy vs ideal"):
         assert label in values
     assert "Stages: 3" in w.summary_metrics_text()
-    assert values["Energy vs ideal"].endswith("x ideal")
+    assert values["Energy vs ideal"].endswith("× ideal")
     assert "Timing:" in w.result_text() and "Energy:" in w.result_text()
 
 
@@ -957,7 +959,7 @@ def test_a_missing_energy_value_is_an_em_dash(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, facts=False))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     # Without facts the energy group has no values, so it is not shown at all.
-    assert "R / um" not in w.panel_values()
+    assert "R / µm" not in w.panel_values()
 
 
 def test_the_waveform_tab_plots_both_edges(qtbot, gui_tech, tmp_path):
@@ -1494,7 +1496,7 @@ def test_route_diagram_end_load_boundary(pdk):
         "Metal4 · 416.7 µm / span",
         "0.20 µm width · 0.28 µm spacing",
         "Metal3 (0.3) below · TopMetal1 (0.3) above · 1 via cut")
-    assert data.title == "5.00 mm route"
+    assert data.title == "5000 µm route"
     assert data.subtitle == "12 stages"
     assert data.notes == ()
     assert "before the sg13cmos5l_buf_4 end load" in data.aria_label
@@ -1586,7 +1588,8 @@ def test_route_diagram_tracks_result_revision(qtbot, gui_tech, tmp_path):
     # A solve with no selected probe never shows a current schematic.
     w2 = window(qtbot, gui_tech, make_fake(status="failed"))
     qtbot.waitUntil(lambda: w2.solve_state == "failed", timeout=3000)
-    assert w2.diagram.state == "awaiting" and w2.diagram.data is None
+    assert w2.diagram.state == "failed" and w2.diagram.data is None
+    assert "awaiting" not in w2.diagram.accessibleName().lower()
 def test_route_context_is_visible_in_results_and_waveform(qtbot, gui_tech):
     w = window(qtbot, gui_tech, diagram_solver(
         5, end_kind="restorer", end_cell="sg13cmos5l_inv_2", end_fanout=3,
@@ -1682,7 +1685,7 @@ def test_the_remaining_metrics_are_always_shown(qtbot, gui_tech, tmp_path):
     # There is no Details toggle: the long table is part of the results pane.
     assert w.panel.isVisibleTo(w)
     values = w.panel_values()
-    for label in ("Rise delay", "Stage length", "R / um", "Energy vs ideal"):
+    for label in ("Rise delay", "Stage length", "R / µm", "Energy vs ideal"):
         assert label in values
 
 
@@ -1806,7 +1809,8 @@ def test_a_budget_stop_reports_its_reason_and_retained_logs(qtbot, gui_tech, tmp
     assert "budget" in w.summary_label.text().lower()
     assert w.error_logs == ("/tmp/n4.log",) and "file://" in w.logs_label.text()
     # No probe was selected, so no schematic may pass for the current result.
-    assert w.diagram.state == "awaiting" and w.diagram.data is None
+    assert w.diagram.state == "budget" and w.diagram.data is None
+    assert "awaiting" not in w.diagram.accessibleName().lower()
 
 
 # --- N-sigma ---------------------------------------------------------------
@@ -2408,7 +2412,7 @@ def test_plan_view_shows_a_route_error(qtbot, gui_tech):
     view = w.open_side_dialog().plan_view
     w.length_edit.setText("")
     w.width_slider.setValue(1.5)  # a refresh trigger with the length now invalid
-    assert view.texts()[0].startswith("length_um:")
+    assert view.texts()[0].startswith("Length:")
 
 
 def test_progress_reports_update_only_the_activity_line(qtbot, gui_tech):
@@ -2488,7 +2492,7 @@ def test_panel_shows_rc_group_with_tooltip(qtbot, gui_tech, result):
     assert rows, "no Effective C / stage row"
     tooltip = table.item(rows[0], 1).toolTip()
     assert "  Under: Metal3 at 30%:" in tooltip
-    assert "x 1.1 cap multiplier on every component" in tooltip
+    assert "×1.1 cap multiplier on every component" in tooltip
 
 
 def _write_solve_file(path, length=4000.0):

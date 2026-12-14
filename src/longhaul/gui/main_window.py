@@ -65,8 +65,11 @@ from longhaul.config import Range
 from longhaul.deck import QUIET_S, delay_target_level, stage_edges
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
+from longhaul.gui import format as gui_format
 from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
+from longhaul.gui.labels import error_text as gui_error_text
+from longhaul.gui.labels import setting_label
 from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
 from longhaul.gui.netlist_window import NetlistWindow
 from longhaul.gui.optimize_tab import OptimizeTab
@@ -89,6 +92,7 @@ from longhaul.gui.widgets import (
     ChoiceSlider,
     FloatSlider,
     LengthValidator,
+    SectionHeading,
     bottom_bar,
     format_length,
     read_length,
@@ -218,7 +222,7 @@ class _SummaryMetrics(QWidget):
 def _identity(request: SolveRequest) -> str:
     route = request.route
     return (f"{route.vth} {route.family} drive {route.drive} on {route.layer}, "
-            f"{route.length_um:g} um, limit {request.max_tran_ns:g} ns")
+            f"{route.length_um:g} µm, limit {request.max_tran_ns:g} ns")
 
 
 def _log_links(logs) -> str:
@@ -464,7 +468,7 @@ class MainWindow(QMainWindow):
         grid.setVerticalSpacing(4)
         primary = _Rows(grid)
 
-        # The primary inputs lead: Length, Cell, Drive, Layer, Transition limit.
+        # The primary inputs lead: Length, Vth, Family, Drive, Routing layer.
         self._section(primary, "Inputs")
         self.length_edit = QLineEdit(format_length(start.length_um))
         self.length_edit.setMaximumWidth(120)
@@ -472,32 +476,33 @@ class MainWindow(QMainWindow):
         length = QHBoxLayout()
         length.addWidget(self.length_edit)
         length.addWidget(QLabel("µm"))
-        self._labelled_row(primary, "Length", length)
+        self._labelled_row(primary, setting_label("length_um"), length)
 
         self.vth_combo = QComboBox()
         self.vth_combo.addItems(catalog.vths())
         self.vth_combo.setCurrentText(start.vth)
+        self._labelled_row(primary, setting_label("vth"), self.vth_combo)
         self.family_buttons: dict[str, QRadioButton] = {}
         self._family_group = QButtonGroup(self)
-        cell_row = QHBoxLayout()
-        cell_row.addWidget(QLabel("Vth"))
-        cell_row.addWidget(self.vth_combo)
+        family_row = QHBoxLayout()
         for family in sorted({f for v in catalog.vths() for f in catalog.families(v)}):
             button = QRadioButton(family)
             self.family_buttons[family] = button
             self._family_group.addButton(button)
-            cell_row.addWidget(button)
+            family_row.addWidget(button)
         self.family_buttons[start.family].setChecked(True)
-        self._labelled_row(primary, "Cell", cell_row)
+        self._labelled_row(primary, setting_label("family"), family_row)
 
-        self.drive_slider = ChoiceSlider("Drive", [], grid, primary.take())
-        self.layer_slider = ChoiceSlider("Routing layer", stack.names(), grid, primary.take())
+        self.drive_slider = ChoiceSlider(setting_label("drive"), [], grid, primary.take())
+        self.layer_slider = ChoiceSlider(setting_label("layer"), stack.names(), grid,
+                                         primary.take())
         self.layer_slider.setValue(start.layer)
         # Max transition; real bounds are set from the cell below.
         low, high = self._tran_bounds(start.vth, start.family, start.drive)
         step = cfg.max_tran_step_ns
         default = min(max(round(cfg.default_max_tran_ns / step) * step, low), high)
-        self.tran_slider = FloatSlider("Max tran", "ns", Range(default, low, high, step),
+        self.tran_slider = FloatSlider(setting_label("max_tran_ns"), "ns",
+                                       Range(default, low, high, step),
                                        grid, primary.take())
         # How many sigmas the variation bounds report; 0 disables variation. It is
         # a run setting, never an optimizer knob.
@@ -523,19 +528,19 @@ class MainWindow(QMainWindow):
         neighbors.addWidget(self.below_combo)
         neighbors.addWidget(above)
         neighbors.addWidget(self.above_combo)
-        self._labelled_row(primary, "Layer below", neighbors)
+        self._labelled_row(primary, setting_label("below_layer"), neighbors)
         self.below_density_slider = FloatSlider(
-            "Below density", "", cfg.below_density, grid, primary.take(),
-            editable_max=False)
+            setting_label("below_density"), "", cfg.below_density, grid,
+            primary.take(), editable_max=False)
         self.below_density_slider.setToolTip(BELOW_DENSITY_HELP)
         self.above_density_slider = FloatSlider(
-            "Above density", "", cfg.above_density, grid, primary.take(),
-            editable_max=False)
+            setting_label("above_density"), "", cfg.above_density, grid,
+            primary.take(), editable_max=False)
         self.above_density_slider.setToolTip(ABOVE_DENSITY_HELP)
-        self.width_slider = FloatSlider("Width", "x min", cfg.width_factor,
-                                        grid, primary.take())
-        self.spacing_slider = FloatSlider("Spacing", "x min", cfg.spacing_factor,
-                                          grid, primary.take())
+        self.width_slider = FloatSlider(setting_label("width_factor"), "× min",
+                                        cfg.width_factor, grid, primary.take())
+        self.spacing_slider = FloatSlider(setting_label("spacing_factor"), "× min",
+                                          cfg.spacing_factor, grid, primary.take())
         self.cut_buttons: dict[int, QRadioButton] = {}
         self._cut_group = QButtonGroup(self)
         cuts_row = QHBoxLayout()
@@ -545,7 +550,7 @@ class MainWindow(QMainWindow):
             self._cut_group.addButton(button)
             cuts_row.addWidget(button)
         self.cut_buttons[start.via_cuts].setChecked(True)
-        self._labelled_row(primary, "Via cuts", cuts_row)
+        self._labelled_row(primary, setting_label("via_cuts"), cuts_row)
 
         self._section(primary, "Coupling")
         self.cap_slider = FloatSlider("Cap mult", "", cfg.cap_multiplier,
@@ -569,8 +574,8 @@ class MainWindow(QMainWindow):
         self._labelled_row(primary, "", end_load)
 
         self._section(primary, "Supply")
-        self.supply_slider = FloatSlider("Supply R", "ohm", cfg.supply_pin_ohms,
-                                         grid, primary.take())
+        self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
+                                         cfg.supply_pin_ohms, grid, primary.take())
         grid.setRowStretch(primary.take(), 1)
 
         control_scroll = self.settings_scroll = QScrollArea()
@@ -609,6 +614,10 @@ class MainWindow(QMainWindow):
         self.result_label.setWordWrap(True)
         self.summary_label = QLabel("")  # which snapshot the shown values belong to
         self.summary_label.setWordWrap(True)
+        # With the tables hidden the label takes the column's height: keep its
+        # text at the top, where the result line always is.
+        self.summary_label.setAlignment(
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.logs_label = QLabel("")  # the simulator logs of the last failure
         self.logs_label.setOpenExternalLinks(True)
         self.logs_label.setWordWrap(True)
@@ -657,7 +666,7 @@ class MainWindow(QMainWindow):
             self.panel_columns.addWidget(table, 1, Qt.AlignmentFlag.AlignTop)
         panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.panel_columns.setSizeConstraint(QHBoxLayout.SizeConstraint.SetMinimumSize)
-        scroll = QScrollArea()
+        scroll = self.panel_scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
         results = QWidget()
@@ -802,16 +811,11 @@ class MainWindow(QMainWindow):
     # -- layout helpers -----------------------------------------------------------
 
     def _section(self, rows: _Rows, title: str) -> None:
-        header = QLabel(title)
-        header.setProperty("role", "heading")
-        font = QFont(header.font())
-        font.setBold(True)
-        header.setFont(font)
+        header = SectionHeading(title)
         row = rows.take()
         rows.grid.addWidget(header, row, 0, 1, GRID_COLUMNS)
         if row:
             rows.grid.setRowMinimumHeight(row, header.sizeHint().height() + 8)
-            header.setAlignment(Qt.AlignmentFlag.AlignBottom)
 
     def _labelled_row(self, rows: _Rows, label: str,
                       content: QHBoxLayout | QWidget) -> None:
@@ -834,7 +838,7 @@ class MainWindow(QMainWindow):
         try:
             length = read_length(self.length_edit.text())
         except ValueError as exc:
-            raise RouteError(f"length_um: {exc}") from None
+            raise RouteError(f"{setting_label('length_um')}: {exc}") from None
         cuts = next(c for c, b in self.cut_buttons.items() if b.isChecked())
         family = next(f for f, b in self.family_buttons.items() if b.isChecked())
         return RouteInputs(
@@ -985,7 +989,9 @@ class MainWindow(QMainWindow):
         validate_route(self.tech.cfg, self.tech.catalog, stack, route,
                        wire_rc_backend=getattr(self.tech, "wire_rc_backend", None))
         if not (math.isfinite(max_tran_ns) and max_tran_ns > 0):
-            raise RouteError(f"max_tran_ns: must be finite and above 0, got {max_tran_ns}")
+            raise RouteError(
+                f"{setting_label('max_tran_ns')}: must be finite and above 0, "
+                f"got {max_tran_ns}")
 
     def show_route(self, route: RouteInputs, max_tran_ns: float) -> None:
         """Set every control from a route, then solve. Used by Apply best.
@@ -1268,7 +1274,8 @@ class MainWindow(QMainWindow):
             self.cut_buttons[above[0] if above else allowed[-1]].setChecked(True)
         self._cut_group.blockSignals(False)
         self._cut_error = None if allowed else (
-            f"via cuts: {width:g} um on {name} needs {needed} cuts; choices are {choices}")
+            f"{setting_label('via_cuts')}: {width:g} µm on {name} needs {needed} cuts; "
+            f"choices are {choices}")
 
     def _on_cell_changed(self, *_) -> None:
         if self._building:
@@ -1415,7 +1422,7 @@ class MainWindow(QMainWindow):
             validate_route(self.tech.cfg, self.tech.catalog, self.tech.stack, route,
                            wire_rc_backend=getattr(self.tech, "wire_rc_backend", None))
         except RouteError as e:
-            self._state, self._notice = "idle", str(e)
+            self._state, self._notice = "idle", gui_error_text(str(e))
             self._render()
             return
         job = self.jobs.acquire(SOLVE)
@@ -1516,10 +1523,19 @@ class MainWindow(QMainWindow):
         return None, None, False
 
     def _diagram_view(self) -> tuple[SolveResult | None, str]:
-        """The current result's schematic, or an empty one while none exists."""
-        if self._accepted is not None and self._accepted.probe is not None:
-            return self._accepted, "current"
-        return None, "awaiting"
+        """The current result's schematic, its best attempt, or an empty state."""
+        result = self._accepted
+        if result is None:
+            return None, "awaiting"
+        if result.probe is not None and result.n_stages is not None:
+            return result, "current"
+        if result.status == "cannot_meet":
+            if result.best_n is not None:
+                return result, "best_attempt"
+            return None, "no_design"
+        if result.status in ("failed", "cancelled", "budget"):
+            return None, result.status
+        return None, "no_design"
 
     def _render(self) -> None:
         result, request, current = self._displayed()
@@ -1574,7 +1590,12 @@ class MainWindow(QMainWindow):
             self.diagram_facts.hide()
             self.diagram_note.hide()
             return
-        self.diagram_heading.setText(f"{diagram.title} · {diagram.subtitle}")
+        if state == "best_attempt" and shown is not None:
+            heading = (f"best attempt · {shown.best_n} stages · "
+                       "misses the limit")
+        else:
+            heading = f"{diagram.title} · {diagram.subtitle}"
+        self.diagram_heading.setText(heading)
         self.diagram_facts.setText(" · ".join(diagram.facts))
         self.diagram_note.setText(" · ".join(diagram.notes))
         self.diagram_heading.show()
@@ -1593,17 +1614,29 @@ class MainWindow(QMainWindow):
             if value is None:
                 continue
             output = outputs.by_name(name)
-            shown = outputs.format_output(output, value)
+            shown = gui_format.format_output(output, value, result)
             # The summary keeps its short labels, except an active result's
             # energy, which carries the longer leakage-inclusive label.
-            rows.append((outputs.label(output, result) if name == "energy_cycle_j"
-                         else label, shown))
+            rows.append((gui_format.output_label(output, result)
+                         if name == "energy_cycle_j" else label, shown))
         return rows
+
+    def _cannot_meet_text(self, result: SolveResult) -> str:
+        limit = gui_format.format_limit_ns(result.max_tran_s)
+        text = f"Cannot meet max transition {limit}."
+        if result.best_n is not None and result.best_worst_tran_s is not None:
+            worst = gui_format.format_time(result.best_worst_tran_s)
+            text += (f" Best attempt: {result.best_n} stages, "
+                     f"worst transition {worst}.")
+        return text
 
     def _summary_text(self) -> str:
         if self._accepted is not None and self._accepted_request is not None:
             word = _STATUS_WORDS.get(self._accepted.status, self._accepted.status)
-            return f"Current result — {_identity(self._accepted_request)}: {word}"
+            head = f"Current result — {_identity(self._accepted_request)}: {word}"
+            if self._accepted.status == "cannot_meet":
+                return f"{head}\n\n{self._cannot_meet_text(self._accepted)}"
+            return head
         if self._state == "running" and self._submitted is not None:
             return f"No current result yet — solving {_identity(self._submitted)}"
         if self._state == "pending":
@@ -1651,7 +1684,7 @@ class MainWindow(QMainWindow):
             if result.best_n is None:
                 return "cannot meet: no stage count was tried", False
             return (f"cannot meet: best {result.best_n} stages, "
-                    f"worst {result.best_worst_tran_s * 1e9:.4g} ns"), False
+                    f"worst {gui_format.format_time(result.best_worst_tran_s)}"), False
         return "", False
 
     def _text_for(self, request: SolveRequest | None, result: SolveResult) -> str:
@@ -1674,7 +1707,10 @@ class MainWindow(QMainWindow):
         self._panel_pairs = []
         for table in self.panel_tables:
             self._fill_table(table, [])
+            table.setVisible(False)
+        self.panel_scroll.setVisible(False)
         self.summary_metrics.set_rows([])
+        self.summary_metrics.setVisible(False)
         style = PLOT_STYLE
         self.wave_figure.clear()
         ax = self.wave_figure.add_subplot()
@@ -1756,10 +1792,12 @@ class MainWindow(QMainWindow):
                        if o.name not in SUMMARY_NAMES and outputs.shown(o, result)]
             if not entries:
                 continue
-            rows = [(outputs.label(output, result),
-                     outputs.format_output(output, output.derive(result)),
-                     output.detail(result) if output.detail is not None else None)
-                    for output in entries]
+            rows = []
+            for output in entries:
+                detail = output.detail(result) if output.detail is not None else None
+                rows.append((gui_format.output_label(output, result),
+                             gui_format.format_output(output, output.derive(result), result),
+                             gui_format.unit_text(detail) if detail else None))
             blocks.append((outputs.group_title(group), rows))
         return blocks
 
@@ -1777,8 +1815,11 @@ class MainWindow(QMainWindow):
         columns = self._balanced_columns(blocks)
         for table, column in zip(self.panel_tables, columns + [[]] * PANEL_COLUMNS):
             self._fill_table(table, column)
+            table.setVisible(bool(column))
+        self.panel_scroll.setVisible(any(columns))
         self._panel_pairs = self._pairs_for(result)
         self.summary_metrics.set_rows(self._summary_rows(result))
+        self.summary_metrics.setVisible(True)
         self.panel.adjustSize()
 
     @staticmethod

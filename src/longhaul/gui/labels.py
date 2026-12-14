@@ -1,0 +1,123 @@
+"""One vocabulary for GUI setting names, layer choices and error wording."""
+
+import re
+
+SETTING_LABELS = {
+    "length_um": "Length",
+    "vth": "Vth",
+    "family": "Family",
+    "drive": "Drive",
+    "layer": "Routing layer",
+    "max_tran_ns": "Max transition",
+    "width_factor": "Width",
+    "spacing_factor": "Spacing",
+    "below_layer": "Layer below",
+    "above_layer": "Layer above",
+    "below_density": "Below density",
+    "above_density": "Above density",
+    "via_cuts": "Via cuts",
+    "supply_pin_ohms": "Supply R",
+    "sigma": "N sigma",
+    "cap_multiplier": "Cap mult",
+    "end_load": "End load",
+}
+
+SETTING_UNITS = {
+    "length_um": "µm",
+    "max_tran_ns": "ns",
+    "width_factor": "× min",
+    "spacing_factor": "× min",
+    "supply_pin_ohms": "ohm",
+}
+
+_LAYER_RULE_LABELS = {
+    "one_below": "One below",
+    "one_above": "One above",
+    "fox": "FOX",
+    "FOX": "FOX",
+    "none": "None",
+}
+
+_LAYER_RULE_PROSE = {
+    "one_below": "one below",
+    "one_above": "one above",
+    "fox": "FOX",
+    "FOX": "FOX",
+    "none": "None",
+}
+
+
+def setting_label(name: str) -> str:
+    return SETTING_LABELS.get(name, name.replace("_", " ").capitalize())
+
+
+def setting_choice_label(name: str) -> str:
+    """A setting name with its unit, for axis and metric choice lists."""
+    unit = SETTING_UNITS.get(name)
+    label = setting_label(name)
+    return f"{label} ({unit})" if unit else label
+
+
+def param_label(name: str) -> str:
+    return setting_choice_label(name)
+
+
+def layer_choice_label(token: str) -> str:
+    return _LAYER_RULE_LABELS.get(token, token)
+
+
+def layer_rule_prose(token: str) -> str:
+    return _LAYER_RULE_PROSE.get(token, token)
+
+
+def _axis_title(key: str) -> str:
+    if key == "sweep.x":
+        return "Primary axis"
+    match = re.match(r"sweep\.group_by\[(\d+)\]", key)
+    if match:
+        return f"Group by {int(match.group(1)) + 1}"
+    return key
+
+
+def axis_error(key: str, param: str, message: str) -> str:
+    return f"{_axis_title(key)}: {setting_label(param)} {message}"
+
+
+_COMPOUND_KEYS = tuple(k for k in sorted(SETTING_LABELS, key=len, reverse=True)
+                       if "_" in k)
+_SIMPLE_KEYS = tuple(k for k in sorted(SETTING_LABELS, key=len, reverse=True)
+                     if "_" not in k)
+_COMPOUND_RE = re.compile(r"\b(" + "|".join(_COMPOUND_KEYS) + r")\b")
+_SIMPLE_RE = re.compile(r"\b(" + "|".join(_SIMPLE_KEYS) + r")(?==)")
+
+
+def translate_text(text: str) -> str:
+    """Replace internal parameter tokens in a GUI sentence with their labels."""
+    text = _COMPOUND_RE.sub(lambda m: setting_label(m.group(1)), text)
+    return _SIMPLE_RE.sub(lambda m: setting_label(m.group(1)), text)
+
+
+def error_text(message: str) -> str:
+    """Translate internal field tokens in a GUI error to the control labels."""
+    match = re.match(r"^sweep\.x:\s*([A-Za-z0-9_]+)\s+needs from and to$", message)
+    if match:
+        return f"Primary axis: {setting_label(match.group(1))} needs From and To"
+    match = re.match(r"^(sweep\.x)(?:\.([A-Za-z0-9_]+))?:\s*(.*)$", message)
+    if match:
+        rest = match.group(3)
+        if match.group(2) in SETTING_LABELS:
+            rest = rest.replace(match.group(2), setting_label(match.group(2)))
+        return f"Primary axis: {rest}"
+    match = re.match(r"^sweep\.group_by\[(\d+)\](?:\.([A-Za-z0-9_]+))?:\s*(.*)$", message)
+    if match:
+        rest = match.group(3)
+        if match.group(2) in SETTING_LABELS:
+            rest = rest.replace(match.group(2), setting_label(match.group(2)))
+        return f"Group by {int(match.group(1)) + 1}: {rest}"
+    match = re.match(r"^(?:sweep\.fixed\.|fixed\.)?([a-z][a-z0-9_]*):\s*(.*)$", message)
+    if match and match.group(1) in SETTING_LABELS:
+        return f"{setting_label(match.group(1))}: {match.group(2)}"
+    match = re.match(r"^free\.([a-z][a-z0-9_]*):\s*(.*)$", message)
+    if match:
+        return f"{setting_label(match.group(1))}: {match.group(2)}"
+    return message

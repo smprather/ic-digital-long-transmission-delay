@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from longhaul.gui import format as gui_format
 from longhaul.model import RouteInputs
 from longhaul.probe import ProbeDecks
 from longhaul.solve import SolveResult
@@ -45,7 +46,7 @@ class NetlistWindow(QWidget):
         self._edges = list(built.decks)
         self.setWindowTitle(
             f"Netlist: {route.layer} {route.family}_{route.drive}, "
-            f"{route.length_um:g} um, N={probe.n_stages}")
+            f"{gui_format.format_si(route.length_um, 'um')}, N={probe.n_stages}")
 
         self.tabs = QTabWidget()
         fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
