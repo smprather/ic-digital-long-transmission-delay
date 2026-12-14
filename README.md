@@ -1079,7 +1079,9 @@ window with the top-level SPICE deck(s) the solved design's chosen probe
 simulates, rebuilt through the active simulator's
 own deck builder with the include/lib paths a real run uses (not read from the
 probe cache, whose farm staging paths may be gone). A lumped route has `rise`
-and `fall` tabs; an active side route has one `cycle` tab. The window is titled
+and `fall` tabs; an active side route has one `cycle` tab. Each deck explains
+itself: comments give the route, corner, input ramp and stop time, what each
+block of elements is, and what every measurement means. The window is titled
 with the solved design — not the current controls — and shows the simulator,
 edge and probe key under the text; **Save As...** writes the visible tab's deck
 byte for byte. The stop time in a rebuilt deck is the first-attempt estimate,
@@ -1737,7 +1739,9 @@ post-processing: a byte-identical simulation hits the cache however the rest
 of the technology moved. A simulator plugin's identity is an opaque string of
 its own choosing (for example a hash of the tool binary), compared and never
 parsed; longhaul adds its own version and a key-format version
-(`PROBE_KEY_VERSION`) to the key.
+(`PROBE_KEY_VERSION`) to the key. A deck is hashed with its comment and blank
+lines removed, so adding or rewording comments never changes the key; an
+element, card or `$&` measurement line still does.
 
 - A cell with a prebuilt `<cell>.spice` is read from the first configured
   `spice.lpe.prebuilt` directory that holds it; a source appearing in an earlier

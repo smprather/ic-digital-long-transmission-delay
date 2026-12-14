@@ -16,6 +16,7 @@ from longhaul.cache import (
     _config_settings,
     append_jsonl,
     check_configured_files,
+    deck_digest,
     default_cache_dir,
     file_closure,
     input_file_hashes,
@@ -125,6 +126,103 @@ def test_input_file_hashes_missing_include_and_missing_config_file(pdk, tmp_path
 def test_run_settings_record_model_corners_and_vths(pdk, fake_tech):
     (entry,) = _config_settings(fake_tech)["models"]
     assert entry["corners"] == [] and entry["vths"] == []
+
+
+def _with_deck_text(tech, edit):
+    base = tech.transient_backend
+
+    def build_deck(*args, **kwargs):
+        built = base.build_deck(*args, **kwargs)
+        return replace(built, text=edit(built.text))
+
+    backend = types.SimpleNamespace(identity=base.identity, build_deck=build_deck)
+    return types.SimpleNamespace(**{**vars(tech), "transient_backend": backend})
+
+
+def test_a_comment_edit_keeps_the_key(pdk, fake_tech):
+    r = route(pdk)
+    base = probe_key(fake_tech, r, 2)
+
+    def comment_edit(text):
+        lines = text.splitlines()
+        out = ["* reworded title", "* added comment", "", "  * indented comment"]
+        out.extend(line for line in lines[1:]
+                   if line.strip() and not line.lstrip().startswith("*"))
+        out.append("")
+        return "\n".join(out) + "\n"
+
+    edited = _with_deck_text(fake_tech, comment_edit)
+    assert probe_key(edited, r, 2) == base
+
+
+def test_a_non_comment_edit_changes_the_key(pdk, fake_tech):
+    r = route(pdk)
+    base = probe_key(fake_tech, r, 2)
+
+    def value_edit(text):
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if line.startswith("VDD vdd 0 "):
+                lines[i] = line.rsplit(" ", 1)[0] + " 1.09"
+                break
+        return "\n".join(lines) + "\n"
+
+    edited = _with_deck_text(fake_tech, value_edit)
+    assert probe_key(edited, r, 2) != base
+
+
+def test_deck_digest_keeps_dollar_substitutions():
+    a = "* title\ntran\nmeas tran q_route integ i(vsense) from=100p to=$&t_settle\n"
+    b = "* title\ntran\nmeas tran q_route integ i(vsense) from=100p to=$&t_other\n"
+    assert deck_digest(a) != deck_digest(b)
+
+
+def test_uncommented_decks_are_unchanged(pdk, fake_tech):
+    from longhaul.model import end_spec
+    from longhaul.sides import Aggressor, SideRoutes
+    from longhaul.spectre import build_spectre_deck
+
+    root = Path(__file__).parents[1]
+
+    def portable(text):
+        return text.replace(str(root), "<ROOT>").replace(str(Path.home()), "<HOME>")
+
+    def uncommented(text):
+        return "\n".join(line for line in text.splitlines()
+                         if line.strip() and not line.lstrip().startswith("*"))
+
+    r = route(pdk)
+    wire = fake_tech.wire(r)
+    end = end_spec(pdk.cfg, pdk.catalog, r)
+    cells = [pdk.catalog.get(r.vth, r.family, r.drive), end.cell]
+    netlists = {c.name: pdk.cfg.netlists[0] for c in cells if c is not None}
+    lumped = deck.build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 2, "rise",
+                             end=end, netlists=netlists)
+    sides = SideRoutes(True, 20.0, Aggressor("opposite", 0.0, 0.25), Aggressor("shield"))
+    active_route = replace(r, sides=sides)
+    active_wire = fake_tech.wire(active_route)
+    active_end = end_spec(pdk.cfg, pdk.catalog, active_route)
+    active_cells = [pdk.catalog.get(active_route.vth, active_route.family,
+                                    active_route.drive), active_end.cell]
+    active_netlists = {c.name: pdk.cfg.netlists[0]
+                       for c in active_cells if c is not None}
+    active = deck.build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, active_route,
+                             active_wire, 2, "cycle", end=active_end,
+                             netlists=active_netlists, max_tran_ns=0.5)
+    spectre = build_spectre_deck(replace(pdk.cfg, osdi=()), pdk.pvt, pdk.th,
+                                 pdk.catalog, r, wire, 2, "rise", end=end,
+                                 netlists=netlists, max_tran_ns=0.5)
+    expected = {
+        "lumped": (101, "7335ce162be3e264fc43d064ce8bfc3b027cc325644484546f4baf5b89500b96"),
+        "active": (1641, "7191b511c41264a8ce46a67e2f8e985f0756dcab228891d7d6f43f44772c8d01"),
+        "spectre": (79, "0de90f291ae7024b4819ae2de50ba8e96bbe3215ca79e66c85c4c366795d157e"),
+    }
+    for name, built in (("lumped", lumped), ("active", active), ("spectre", spectre)):
+        text = uncommented(portable(built.text))
+        lines = text.splitlines()
+        count, digest = expected[name]
+        assert len(lines) == count
+        assert hashlib.sha256(text.encode()).hexdigest() == digest
 
 
 def test_probe_key_follows_the_resolved_model_sections(pdk, fake_tech, tmp_path):

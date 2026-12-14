@@ -34,11 +34,16 @@ def _circuit(pdk):
 def test_both_decks_carry_the_shared_cards_unchanged(pdk):
     circuit = _circuit(pdk)
     shared = render_shared(circuit)
-    assert shared[0].startswith(".option TEMP=") and shared[-1].startswith(".tran ")
+    header = list(circuit.header)
+    assert shared[:len(header)] == header
+    cards = shared[len(header):]
+    assert cards[0].startswith("* Temperature and transistor models:")
+    assert cards[1].startswith(".option TEMP=") and cards[-1].startswith(".tran ")
     for text in (render_ngspice(circuit, pdk.cfg.osdi), render_spectre(circuit)):
         lines = text.splitlines()
-        at = lines.index(shared[0])
-        assert lines[at:at + len(shared)] == shared
+        assert lines[1:1 + len(header)] == header
+        at = lines.index(cards[0])
+        assert lines[at:at + len(cards)] == cards
 
 
 def test_ngspice_runs_the_shared_tran_card(pdk):
@@ -55,9 +60,21 @@ def test_spectre_adds_only_its_own_lines_after_the_shared_cards(pdk):
     assert lines[0].startswith("* longhaul ")
     assert lines[1:1 + len(render_shared(circuit))] == render_shared(circuit)
     probe = " ".join(spice_signal(s) for s in saved_signals(circuit.measures, circuit.waveform))
-    assert lines[1 + len(render_shared(circuit)):] == [
-        ".option probe", f".probe tran {probe}", "simulator lang=spectre",
-        'lhopts options precision="%.12g"', "simulator lang=spice", ".end"]
+    from longhaul.meas_dialect import NGSPICE
+
+    tail = [
+        "* Saved signals: every node and current a measurement or the waveform reads.",
+        ".option probe", f".probe tran {probe}",
+        "* Measurements: longhaul evaluates these in Python from the saved waveforms (PSF);",
+        "* they are listed here in ngspice meas syntax for reference only:"]
+    notes = dict(circuit.measure_notes)
+    for measure in circuit.measures:
+        tail += list(notes.get(measure.name, ()))
+        tail.append("*   " + NGSPICE.render(measure))
+    tail += ["* Print 12 significant digits, so the Python measurements match ngspice's.",
+             "simulator lang=spectre", 'lhopts options precision="%.12g"',
+             "simulator lang=spice", ".end"]
+    assert lines[1 + len(render_shared(circuit)):] == tail
     assert "i(vsense)" in probe and "v(in)" in probe
 
 
@@ -349,3 +366,49 @@ def test_spectre_measures_an_active_cycle_like_ngspice(pdk, tmp_path, monkeypatc
         assert sp_out.values[name] == pytest.approx(
             ng_out.values[name], rel=rel, abs=5e-4 if rail else 0.0), name
     assert_ir_drops_match(sp_out.values, ng_out.values, pdk.pvt.voltage)
+
+
+# --- deck comments ------------------------------------------------------------
+
+
+def test_a_spectre_deck_lists_every_measurement_as_a_comment(pdk):
+    from longhaul.meas_dialect import NGSPICE
+
+    circuit = _circuit(pdk)
+    lines = render_spectre(circuit).splitlines()
+    assert "* Saved signals: every node and current a measurement or the waveform " \
+           "reads." in lines
+    assert "* Measurements: longhaul evaluates these in Python from the saved " \
+           "waveforms (PSF);" in lines
+    assert "* they are listed here in ngspice meas syntax for reference only:" in lines
+    assert "* Print 12 significant digits, so the Python measurements match ngspice's." \
+        in lines
+    for measure in circuit.measures:
+        expected = "*   " + NGSPICE.render(measure)
+        assert expected.startswith("*   meas tran ")
+        assert lines.count(expected) == 1, measure.name
+    assert any(line.startswith("* tr_k: transition at each stage end") for line in lines)
+    assert any(line.startswith("* delay: in at 50% to the target") for line in lines)
+    assert any(line.startswith("* IR self-drop of cell k:") for line in lines)
+    probe = next(i for i, line in enumerate(lines) if line.startswith(".option probe"))
+    assert lines.index("* Saved signals: every node and current a measurement or the "
+                       "waveform reads.") == probe - 1
+    precision = lines.index("* Print 12 significant digits, so the Python measurements "
+                            "match ngspice's.")
+    assert lines[precision + 1] == "simulator lang=spectre"
+    measurements = next(i for i, line in enumerate(lines)
+                        if line.startswith("* Measurements: longhaul"))
+    assert measurements < min(i for i, line in enumerate(lines)
+                              if line.startswith("*   meas tran "))
+
+
+def test_spectre_comments_stay_in_spice_language(pdk):
+    circuit = _circuit(pdk)
+    lines = render_spectre(circuit).splitlines()
+    at = lines.index("simulator lang=spectre")
+    assert not any(line.startswith("*") for line in lines[at:])
+    assert all(line.isascii() and len(line) <= 100
+               for line in lines if line.startswith("*"))
+    assert lines[at:] == ["simulator lang=spectre",
+                          'lhopts options precision="%.12g"',
+                          "simulator lang=spice", ".end"]

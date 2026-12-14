@@ -10,9 +10,31 @@ from longhaul.config import Config, resolve_models
 from longhaul.deck import (
     QUIET_S,
     Deck,
+    _active_input_header,
     _cell_lines,
+    _corner_header,
+    _end_header,
+    _end_section_comment,
     _flip,
+    _fmt_cap,
+    _fmt_g,
+    _fmt_res,
+    _fmt_time,
+    _header_block,
+    _include_notes,
+    _measure_header,
+    _model_note,
+    _node_block,
+    _nodeset_note,
+    _route_header,
     _slew_pcts,
+    _supply_header,
+    _supply_section_comments,
+    _top_header,
+    _tran_note,
+    _vias_header,
+    _wire_header,
+    _wrap_comment,
     delay_target_level,
     initial_level,
     ir_measures,
@@ -25,7 +47,7 @@ from longhaul.errors import RouteError
 from longhaul.liberty import Pvt, Thresholds
 from longhaul.measure import Crossing, Measure, Signal, check_measure_names
 from longhaul.model import GRID_PER_UM, EndSpec, RouteInputs, WireModel, end_spec
-from longhaul.sides import Aggressor
+from longhaul.sides import Aggressor, SideRoutes
 
 CYCLE = "cycle"
 
@@ -128,6 +150,77 @@ def _ramp(cell: Cell, th: Thresholds, edge: str, max_tran_ns: float | None) -> f
     return max_tran_ramp_seconds(th, edge, max_tran_ns)
 
 
+def _side_header_text(cfg: Config, aggressor: Aggressor) -> str:
+    if aggressor.mode == "shield":
+        return f"shield, tapped to ground every {_fmt_g(cfg.shield_tap_um)} um"
+    if aggressor.mode == "static0":
+        return f"static0, stagger {_fmt_g(aggressor.stagger)}"
+    return (f"{aggressor.mode}, phase {_fmt_g(aggressor.phase_deg)} deg, "
+            f"stagger {_fmt_g(aggressor.stagger)}")
+
+
+def _active_node_rows(cfg: Config, route: RouteInputs, wire: WireModel, end: EndSpec,
+                      sides: SideRoutes, driven: Mapping[str, Aggressor],
+                      outer_sides: set[str], has_p: bool) -> list[tuple[str, str]]:
+    rows = [("in", "drive cell input (the stimulus)")]
+    if wire.via_up_ohm > 0:
+        rows.append(("o<k>", "stage k cell output, before its up-via"))
+    rows.append(("vw<j>", "victim wire mesh node"))
+    if has_p:
+        rows.append(("p<k>", "stage k far end after its down-via: the next cell's input"))
+    rows.append(("lw<j> rw<j>", "left/right neighbor mesh nodes"))
+    for side in ("l", "r"):
+        if side in outer_sides:
+            rows.append((f"{side}xw<j>",
+                         f"{'left' if side == 'l' else 'right'} outer route mesh node"))
+    outputs = [f"{side}<k>o" for side in ("l", "r")
+               if wire.via_up_ohm > 0 and side in driven]
+    if outputs:
+        rows.append((" ".join(outputs), "neighbor repeater outputs"))
+    aligned = []
+    if sides.timing == "aligned":
+        for side in ("l", "r"):
+            aggressor = sides.left if side == "l" else sides.right
+            if aggressor.mode in ("same", "opposite"):
+                aligned.append(f"{side}a<k>")
+    if aligned:
+        rows.append((" ".join(aligned), "aligned copy inputs"))
+    if route.supply_pin_ohms > 0:
+        rows.append(("vp<k> vg<k>",
+                     "stage k cell power and ground pins, behind the supply resistors"))
+    if end.kind == "restorer":
+        rows.append(("ro eo", "restorer output, fanout load output"))
+    elif end.kind == "end_load":
+        rows.append(("eo", "end load output, unloaded"))
+    rows.append(("vddn", "the neighbors' own rail"))
+    rows.append(("vdd_r vddl_r", "route and load rails, behind their 0 V sense sources"))
+    return rows
+
+
+def _active_measure_notes(cfg: Config, th: Thresholds,
+                          has_ir: bool) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    lo, hi = _slew_pcts(th, "rise")
+    notes = [
+        ("a_rise", tuple(_wrap_comment(
+            f"a_<edge>: in at {_fmt_g(th.input_rise)}% in the measured window; "
+            f"lo/hi/at<k>_<edge>: stage end k at {_fmt_g(lo)}%, {_fmt_g(hi)}% and the "
+            f"delay level. Every crossing is optional: a missing one means the stage "
+            f"did not switch in the window."))),
+        ("q_rise", tuple(_wrap_comment(
+            "q_rise/q_fall: route supply charge over each half-cycle window"))),
+        ("i_init", tuple(_wrap_comment(
+            "i_init: mean route supply current over the quiet window (leakage), amps"))),
+    ]
+    if has_ir:
+        for edge in ("rise", "fall"):
+            notes.append((f"irs_1_{edge}", tuple(_wrap_comment(
+                f"IR self-drop of cell k: irp_k_{edge}/irg_k_{edge} are the mean "
+                f"power/ground pin voltages from its input at "
+                f"{_fmt_g(cfg.ir_window_start_pct)}% (irs_k_{edge}) to its output at "
+                f"{_fmt_g(cfg.ir_window_end_pct)}% (ire_k_{edge}) of the swing"))))
+    return tuple(notes)
+
+
 def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog,
                          route: RouteInputs, wire: WireModel, n_stages: int,
                          end: EndSpec | None = None, *,
@@ -184,6 +277,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         if c.name not in netlists:
             raise ValueError(f"no netlist for cell {c.name}")
     includes = tuple(dict.fromkeys(netlists[c.name] for c in cells))
+    include_notes = _include_notes(cells, netlists, includes)
+    model_note = _model_note(pvt)
 
     length = route.length_um
     stage_um = length / n_stages
@@ -193,9 +288,10 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     tap_um = cfg.shield_tap_um
     taps = ([i * tap_um for i in range(int(length // tap_um) + 1)] + [length]
             if any(a.mode == "shield" for a in (sides.left, sides.right)) else [])
+    max_piece_um = stage_um / cfg.pi_per_span
     positions = mesh_positions(length, stage_um,
                                [a.stagger for a in driven.values()], taps,
-                               stage_um / cfg.pi_per_span)
+                               max_piece_um)
 
     def grid(um: float) -> int:
         return round(um * GRID_PER_UM)
@@ -227,17 +323,28 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         return "0" if j in tap_at.get(prefix, set()) else f"{prefix}{j}"
 
     elements: list[str] = []
+    elements += _supply_section_comments(active=True,
+                                         receiver=resolved_end.kind != "open")
     elements.append(f"VDD vdd 0 {vdd:.6g}")
     elements.append("VSENSE vdd vdd_r 0")
     elements.append(f"VDDL vddl 0 {vdd:.6g}")
     elements.append("VSENSEL vddl vddl_r 0")
     elements.append(f"VDDN vddn 0 {vdd:.6g}")
+    stimulus = (f"Stimulus: in holds 0 V for the {_fmt_time(QUIET_S)} quiet window "
+                f"(i_init), then a 50% duty square wave between 0 V and {_fmt_g(vdd)} V, "
+                f"period {_fmt_g(sides.period_ns)} ns; rise ramp "
+                f"{_fmt_time(ramp_rise)}, fall ramp {_fmt_time(ramp_fall)}.")
+    elements += _wrap_comment(stimulus)
     elements.append("VIN in 0 " + _pwl_text(_square_wave_points(
         timing.t0_s, timing.period_s, 0.0, False, ramp_rise, ramp_fall, vdd)))
     for side in ("l", "r"):
         aggressor = sides.left if side == "l" else sides.right
         prefix = f"{side}w"
+        side_name = "Left" if side == "l" else "Right"
         if aggressor.mode == "shield":
+            elements.append(
+                f"* {side_name} side (shield): grounded at the taps; zero-volt nodes "
+                f"stand in for its waveform signals.")
             # A shield's terminals are ground itself, which neither simulator
             # can save; give its waveform signals constant-zero nodes instead.
             elements.append(f"V{side}src {side}src 0 0")
@@ -250,8 +357,13 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         # A staggered source drives the lead-in mesh node at A directly.
         source_node = prefix + "0" if aggressor.stagger > 0 else f"{side}src"
         if aggressor.mode == "static0":
+            elements.append(f"* {side_name} side source (static0): held at 0 V.")
             elements.append(f"V{side}src {source_node} 0 0")
         else:
+            elements.append(
+                f"* {side_name} side source ({aggressor.mode}, phase "
+                f"{_fmt_g(aggressor.phase_deg)} deg, stagger "
+                f"{_fmt_g(aggressor.stagger)}): square wave.")
             delay = aggressor.phase_deg / 360 * timing.period_s
             elements.append(f"V{side}src {source_node} 0 " + _pwl_text(
                 _square_wave_points(timing.t0_s, timing.period_s, delay,
@@ -268,25 +380,45 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     node_in = "in"
     for k in range(1, n_stages + 1):
         last = k == n_stages
-        start = start_node("vw", boundary_index(k - 1))
+        start_idx = boundary_index(k - 1)
+        end_idx = boundary_index(k)
+        start = start_node("vw", start_idx)
         out = f"o{k}" if wire.via_up_ohm > 0 else start
+        arrive = end_node("vw", end_idx)
+        via = wire.via_down_end_ohm if last else wire.via_down_ohm
+        has_down = (not last or resolved_end.kind != "open") and via > 0
+        stage_end = f"p{k}" if has_down else arrive
+        elements += _wrap_comment(
+            f"Stage {k} of {n_stages}: X{k} ({cell.name}) drives {_fmt_g(stage_um)} "
+            f"um of {route.layer} from {node_in}.")
+        if wire.via_up_ohm > 0:
+            via_part = f"up-via Rup{k} {_fmt_res(wire.via_up_ohm)}; "
+        else:
+            via_part = "no up-via; "
+        if last and resolved_end.kind == "open":
+            stage_via = "last stage ends at the open wire end"
+        elif has_down:
+            stage_via = f"down-via Rdn{k} {_fmt_res(via)} to {stage_end}"
+        else:
+            stage_via = f"no down-via; ends at {stage_end}"
+        elements += _wrap_comment(
+            f"mesh span vw{start_idx}..vw{end_idx} ({end_idx - start_idx} pieces); "
+            f"{via_part}span total R {_fmt_res(wire.r_ohm_per_um * stage_um)}, "
+            f"C {_fmt_cap(wire.c_f_per_um * stage_um)}; {stage_via}",
+            first="*   ", cont="*   ")
         elements += _cell_lines(cell, str(k), node_in, out,
                                 route.supply_pin_ohms, "vdd_r")
         drivers.append(out)
         if wire.via_up_ohm > 0:
             elements.append(f"Rup{k} {out} {start} {wire.via_up_ohm:.6g}")
-        arrive = end_node("vw", boundary_index(k))
-        via = wire.via_down_end_ohm if last else wire.via_down_ohm
-        if (not last or resolved_end.kind != "open") and via > 0:
+        if has_down:
             elements.append(f"Rdn{k} {arrive} p{k} {via:.6g}")
-            stage_end = f"p{k}"
-        else:
-            stage_end = arrive
         ends.append(stage_end)
         node_in = stage_end
 
     target = ends[-1]
     arrivals_rise = list(measured_arrivals(cell, n_stages, "rise"))
+    elements += _end_section_comment(resolved_end)
     nodeset_nodes: list[tuple[str, str]] = list(zip(drivers, arrivals_rise))
     if load is not None:
         elements += _cell_lines(load, "L", ends[-1], "eo",
@@ -308,6 +440,23 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     # The common mesh: series R and pi ground caps per wire, lateral caps to
     # each neighbor at corresponding nodes.
     couple_half = wire.c_couple_unscaled_f_per_um / 2
+    lateral_per_um = couple_half / 2
+    cg_plain = wire.c_ground_f_per_um
+    cg_both = wire.c_ground_f_per_um + couple_half
+    mesh_texts = [
+        "Mesh: one R/C chain per wire on the shared mesh breakpoints.",
+        (f"Piece of length L: R = {wire.r_ohm_per_um:.4g} ohm/um x L; node ground cap "
+         f"= cg x L / 2"),
+        (f"with cg = {cg_plain * 1e15:.4g} fF/um (victim and a side with an outer route) "
+         f"or {cg_both * 1e15:.4g} fF/um (an outer route, or a side without one)."),
+        (f"lateral cap to each neighbor at each mesh node = "
+         f"{wire.c_couple_unscaled_f_per_um * 1e15:.4g}/4 fF/um x L = "
+         f"{lateral_per_um * 1e15:.4g} fF/um x L;"),
+        ("the unscaled coupling is split between the two neighbors and the two ends "
+         "of the piece."),
+    ]
+    for text in mesh_texts:
+        elements += _wrap_comment(text)
     mesh_prefixes = ("vw", "lw", "rw") + tuple(
         f"{side}xw" for side in ("l", "r") if side in outer_sides)
     for j in range(len(positions) - 1):
@@ -352,6 +501,23 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         first_edge = "fall" if aggressor.mode == "opposite" else "rise"
         arrivals = measured_arrivals(cell, n_stages, first_edge)
         aligned_side = sides.timing == "aligned" and aggressor.mode in ("same", "opposite")
+        side_name = "Left" if side == "l" else "Right"
+        side_lower = "left" if side == "l" else "right"
+        if aligned_side:
+            inverted = ", inverted" if aggressor.mode == "opposite" else ""
+            text = (f"Neighbor repeaters {side_name} ({aggressor.mode}, aligned): "
+                    f"X{side}1..X{side}{n_stages} on vddn; each stage input "
+                    f"{side}a<k> is an E source copy of the victim stage input"
+                    f"{inverted}.")
+        elif aggressor.mode == "static0":
+            text = (f"Neighbor repeaters {side_name} (static0): X{side}1.."
+                    f"X{side}{n_stages} on vddn, driven from the {side_lower} side source "
+                    f"held at 0 V.")
+        else:
+            text = (f"Neighbor repeaters {side_name} ({aggressor.mode}, launched): "
+                    f"X{side}1..X{side}{n_stages} on vddn, driven by the {side_lower} side "
+                    f"source.")
+        elements += _wrap_comment(text)
         for k in range(n_stages):
             j = repeater_order[prefix][k]
             if aligned_side:
@@ -395,6 +561,18 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         prefix = f"{side}xw"
         outer_in = outer_end = "in"
         aligned_outer = sides.timing == "aligned"
+        side_name = "Left" if side == "l" else "Right"
+        outer_aggressor = sides.left if side == "l" else sides.right
+        if aligned_outer:
+            text = (f"Outer route {side_name} ({outer_aggressor.mode}, aligned): a copy "
+                    f"of the victim chain on vddn, each cell input {side}xa<k> an E "
+                    f"source copy of the victim stage input, coupled laterally to "
+                    f"{side}w through {side}xw mesh.")
+        else:
+            text = (f"Outer route {side_name} ({outer_aggressor.mode}): a copy of the "
+                    f"victim chain on vddn from in, coupled laterally to {side}w "
+                    f"through {side}xw mesh.")
+        elements += _wrap_comment(text)
         for k in range(1, n_stages + 1):
             last = k == n_stages
             start = start_node(prefix, boundary_index(k - 1))
@@ -509,18 +687,68 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         return Signal("v", f"{side}xfar")
 
     title = f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um cycle input"
+    step = tran_step_ps(cfg, wire, route, n_stages, cell, last_cap)
+    rise_window = timing.window("rise")
+    fall_window = timing.window("fall")
+    cycle_texts = [
+        (f"50% duty square wave, period {_fmt_g(sides.period_ns)} ns: two cycles, "
+         f"measured in the second"),
+        (f"(rise window {_fmt_g(rise_window[0] * 1e9)}-"
+         f"{_fmt_g(rise_window[1] * 1e9)} ns, fall window "
+         f"{_fmt_g(fall_window[0] * 1e9)}-{_fmt_g(fall_window[1] * 1e9)} ns)"),
+    ]
+    timing_text = (
+        "timing launched (neighbors driven by their own sources)"
+        if sides.timing == "launched"
+        else "timing aligned (each neighbor repeater copies the victim stage input "
+             "through an E source)")
+    sides_texts = [
+        (f"left: {_side_header_text(cfg, sides.left)}; "
+         f"right: {_side_header_text(cfg, sides.right)}"),
+        timing_text,
+    ]
+    mesh_header_texts = [
+        (f"victim and neighbor wires share {len(positions)} mesh points (pieces of at "
+         f"most {_fmt_g(max_piece_um)} um);"),
+        (f"coupling {wire.c_couple_unscaled_f_per_um * 1e15:.4g} fF/um as extracted "
+         f"(no cap multiplier: the neighbors are explicit), split between "
+         f"the two neighbors as lateral caps"),
+    ]
+    has_p = any(node.startswith("p") for node in ends)
+    header = [
+        *_top_header("cycle input"),
+        *_route_header(route, wire, cfg, cell, n_stages),
+        *_wire_header(route, wire),
+        *_vias_header(route, wire, resolved_end, n_stages),
+        *_supply_header(route),
+        *_end_header(resolved_end),
+        *_corner_header(pvt),
+        *_active_input_header(cell, th, ramp_rise, ramp_fall, max_tran_ns),
+        *_measure_header(cfg, th, target, active=True),
+        *_header_block("Cycle", cycle_texts),
+        *_header_block("Sides", sides_texts),
+        *_header_block("Mesh", mesh_header_texts),
+        "*",
+        *_node_block(_active_node_rows(
+            cfg, route, wire, resolved_end, sides, driven, outer_sides, has_p)),
+        "*",
+    ]
     return Circuit(
         title=title, temperature_c=pvt.temperature, models=resolve_models(
             cfg.models, pvt.corner, [c.vth for c in cells]),
         includes=includes, elements=tuple(elements), nodesets=nodesets,
-        step_ps=tran_step_ps(cfg, wire, route, n_stages, cell, last_cap),
+        step_ps=step,
         tstop_s=timing.tstop_s, measures=tuple(measures),
         waveform=(Signal("v", "in"), Signal("v", target),
                   source_signal("l", sides.left), far_signal("l", sides.left),
                   source_signal("r", sides.right), far_signal("r", sides.right),
                   outer_far_signal("l"), outer_far_signal("r")),
         edge=CYCLE, n_stages=n_stages, names=names, derate=th.slew_derate,
-        end=resolved_end, optional=tuple(optional_names))
+        end=resolved_end, optional=tuple(optional_names),
+        header=tuple(header), include_notes=include_notes, model_note=model_note,
+        nodeset_note=_nodeset_note(),
+        tran_note=_tran_note(cfg, step, timing.tstop_s, period_ns=sides.period_ns),
+        measure_notes=_active_measure_notes(cfg, th, route.supply_pin_ohms > 0))
 
 
 @dataclass(frozen=True)

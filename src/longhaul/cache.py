@@ -315,7 +315,20 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
 # Bumped whenever what the probe key covers, or any post-processing code, changes.
-PROBE_KEY_VERSION = 1
+PROBE_KEY_VERSION = 2
+
+
+def deck_digest(text: str) -> str:
+    """The sha256 of a deck with comment and blank lines removed.
+
+    The title is a comment line too, so a reworded header, added notes or
+    changed whitespace never changes the key; any element, card or `$&`
+    substitution line stays in the digest.
+    """
+    lines = [line for line in text.splitlines()
+             if line.strip() and not line.lstrip().startswith("*")]
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
 
 _CELL_DIGESTS: dict[tuple[str, str], str] = {}
 _CELL_DIGESTS_LOCK = threading.Lock()
@@ -409,7 +422,7 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
             tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
             _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns)
         decks[edge] = {
-            "sha256": hashlib.sha256(deck.text.encode()).hexdigest(),
+            "sha256": deck_digest(deck.text),
             "derate": deck.derate,
             "names": list(deck.names),
             "optional": list(deck.optional),

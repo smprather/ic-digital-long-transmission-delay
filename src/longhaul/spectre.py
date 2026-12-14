@@ -25,6 +25,7 @@ from longhaul.deck import (
 )
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.liberty import Pvt, Thresholds
+from longhaul.meas_dialect import NGSPICE
 from longhaul.measure import check_measurements, evaluate, saved_signals
 from longhaul.model import EndSpec, RouteInputs, WireModel
 from longhaul.ngspice import (
@@ -45,12 +46,23 @@ def render_spectre(circuit: Circuit) -> str:
     probe = " ".join(spice_signal(s) for s in saved_signals(circuit.measures,
                                                             circuit.waveform))
     lines = [circuit.title, *render_shared(circuit),
+             ("* Saved signals: every node and current a measurement or the waveform "
+              "reads."),
              ".option probe",
              f".probe tran {probe}",
-             "simulator lang=spectre",
-             'lhopts options precision="%.12g"',
-             "simulator lang=spice",
-             ".end"]
+             ("* Measurements: longhaul evaluates these in Python from the saved "
+              "waveforms (PSF);"),
+             "* they are listed here in ngspice meas syntax for reference only:"]
+    note_map = dict(circuit.measure_notes)
+    for measure in circuit.measures:
+        lines += list(note_map.get(measure.name, ()))
+        lines.append("*   " + NGSPICE.render(measure))
+    lines += [("* Print 12 significant digits, so the Python measurements match "
+               "ngspice's."),
+              "simulator lang=spectre",
+              'lhopts options precision="%.12g"',
+              "simulator lang=spice",
+              ".end"]
     return "\n".join(lines) + "\n"
 
 

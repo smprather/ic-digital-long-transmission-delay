@@ -15,7 +15,7 @@ from longhaul.active_deck import (
     edge_view,
     mesh_positions,
 )
-from longhaul.deck import QUIET_S, build_circuit
+from longhaul.deck import QUIET_S, build_circuit, render_ngspice
 from longhaul.measure import Signal
 from longhaul.model import end_spec, wire_model
 from longhaul.sides import Aggressor, SideRoutes
@@ -522,3 +522,172 @@ def test_active_deck_ir_measures_victim_only(pdk):
         if m.signal is not None:
             nodes.add(m.signal.name)
     assert nodes <= {"in", "o1", "p1", "o2", "p2", "vp1", "vg1", "vp2", "vg2"}
+
+
+# --- deck comments ------------------------------------------------------------
+
+
+_ACTIVE_CASES = [
+    ("launched-opposite-shield",
+     SideRoutes(True, 20.0, Aggressor("opposite", 45.0, 0.25), Aggressor("shield"))),
+    ("launched-same-static0",
+     SideRoutes(True, 20.0, Aggressor("same"), Aggressor("static0"))),
+    ("aligned-same-opposite",
+     SideRoutes(True, 20.0, Aggressor("same"), Aggressor("opposite"), timing="aligned")),
+    ("aligned-shield-static0",
+     SideRoutes(True, 20.0, Aggressor("shield"), Aggressor("static0"), timing="aligned")),
+]
+
+
+def _comment_text(text):
+    parts = []
+    for line in text.splitlines():
+        if line.startswith("*"):
+            parts.append(line.lstrip("*").strip())
+    return " ".join(" ".join(parts).split())
+
+
+def _active_deck(pdk, sides, *, n=2, length=300.0, kind=None, route_edit=None,
+                 wire_edit=None, cfg=None):
+    cfg = cfg or pdk.cfg
+    route = replace(make_route(pdk), length_um=length, sides=sides, **(route_edit or {}))
+    wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
+    if wire_edit:
+        wire = replace(wire, **wire_edit)
+    end = end_spec(cfg, pdk.catalog, route, kind)
+    cells = [pdk.catalog.get(route.vth, route.family, route.drive)]
+    if end.cell is not None:
+        cells.append(end.cell)
+    circuit = build_active_circuit(
+        cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, n, end=end,
+        netlists={c.name: cfg.netlists[0] for c in cells}, max_tran_ns=0.5)
+    return render_ngspice(circuit, ()), route, wire
+
+
+@pytest.mark.parametrize(("name", "sides"), _ACTIVE_CASES, ids=[c[0] for c in _ACTIVE_CASES])
+def test_an_active_deck_explains_its_sides_and_cycle(pdk, name, sides):
+    text, route, wire = _active_deck(pdk, sides, n=3)
+    eff = route.sides
+    flat = _comment_text(text)
+    low = flat.lower()
+    assert "one probe of a repeated route, cycle input." in flat
+    assert "50% duty square wave, period 20 ns: two cycles, measured in the second" in flat
+    assert "(rise window 20.1-30.1 ns, fall window 30.1-40.1 ns)" in flat
+    for side, aggressor in (("left", eff.left), ("right", eff.right)):
+        assert f"{side}: {aggressor.mode}" in flat
+        if aggressor.mode == "shield":
+            assert f"tapped to ground every {pdk.cfg.shield_tap_um:g} um" in flat
+        elif aggressor.mode in ("same", "opposite"):
+            assert f"phase {aggressor.phase_deg:g} deg" in flat
+            assert f"stagger {aggressor.stagger:g}" in flat
+        if aggressor.mode == "static0":
+            assert "held at 0 V" in flat
+        if aggressor.mode == "shield":
+            assert "grounded at the taps; zero-volt nodes stand in for its waveform signals" in low
+    assert f"timing {eff.timing}" in flat
+    assert "victim and neighbor wires share" in flat and "mesh points" in flat
+    assert "pieces of at most" in flat
+    assert f"coupling {wire.c_couple_unscaled_f_per_um * 1e15:.4g} fF/um as extracted " \
+           f"(no cap multiplier: the neighbors are explicit), split between the two " \
+           f"neighbors as lateral caps" in flat
+    assert "VDDN" in flat and "the neighbors' rail, kept out of the route's energy" in flat
+    assert "square wave" in flat
+    assert "Stage 1 of 3:" in flat and "mesh span vw" in flat
+    assert "End load: XL" in flat
+    assert "Mesh:" in flat and "Piece of length" in flat
+    assert "ground cap" in flat and "lateral cap" in flat
+    if any(a.mode in ("same", "opposite") for a in (eff.left, eff.right)):
+        assert "Neighbor repeaters" in flat
+        assert "Outer route" in flat
+    if eff.timing == "aligned" and any(
+            a.mode in ("same", "opposite") for a in (eff.left, eff.right)):
+        assert "E source" in flat
+    for side, aggressor in (("left", eff.left), ("right", eff.right)):
+        if aggressor.mode in ("same", "opposite") and eff.timing == "launched":
+            assert "side source" in low
+        if aggressor.mode == "static0":
+            assert "side source" in low
+
+
+@pytest.mark.parametrize(("name", "sides"), _ACTIVE_CASES, ids=[c[0] for c in _ACTIVE_CASES])
+def test_active_comment_lines_are_ascii_and_short(pdk, name, sides):
+    for kind in (None, "restorer", "open"):
+        text, _route, _wire = _active_deck(pdk, sides, kind=kind)
+        comments = [line for line in text.splitlines() if line.lstrip().startswith("*")]
+        assert comments
+        for line in comments:
+            assert line.startswith("*"), line
+            assert line.isascii(), line
+            assert len(line) <= 100, line
+
+
+def _active_rows(text):
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("* Nodes"))
+    rows = []
+    for line in lines[start:]:
+        if line == "*":
+            break
+        assert line.startswith("* ") and line[2:11].strip() in ("", "Nodes"), line
+        rows.append((line[11:24].strip(), line[24:]))
+    return rows
+
+
+def _active_element_nodes(text):
+    nodes = set()
+    for line in text.splitlines():
+        if not line.strip() or line.startswith(("*", ".")):
+            continue
+        for token in line.split()[1:]:
+            if token == "0" or token[0].isdigit() or "=" in token or "(" in token:
+                continue
+            nodes.add(token)
+    return nodes
+
+
+def _matches_family(token, nodes):
+    import re
+
+    pattern = re.escape(token)
+    pattern = pattern.replace(re.escape("<j>"), r"\d+[a-z]?")
+    pattern = pattern.replace(re.escape("<k>"), r"\d+")
+    return any(re.fullmatch(pattern, node) for node in nodes)
+
+
+def test_active_node_rows_list_only_nodes_in_the_deck(pdk):
+    def check(text, expect=(), forbid=()):
+        rows = _active_rows(text)
+        tokens = {token for field, _desc in rows for token in field.split()}
+        nodes = _active_element_nodes(text)
+        for field, _desc in rows:
+            for token in field.split():
+                assert _matches_family(token, nodes), (token, field)
+        for name in expect:
+            assert name in tokens, name
+        for name in forbid:
+            assert name not in tokens, name
+
+    _text, _route, _wire = _active_deck(pdk, _ACTIVE_CASES[0][1])
+    check(_text, expect=("in", "o<k>", "vw<j>", "lw<j>", "rw<j>", "lxw<j>", "eo",
+                         "vddn"),
+          forbid=("rxw<j>", "la<k>", "ra<k>", "ro"))
+
+    aligned = _active_deck(pdk, _ACTIVE_CASES[2][1])[0]
+    check(aligned, expect=("l<k>o", "r<k>o", "la<k>", "ra<k>", "lxw<j>", "rxw<j>",
+                           "eo"),
+          forbid=("ro",))
+
+    aligned_static = _active_deck(pdk, _ACTIVE_CASES[3][1])[0]
+    check(aligned_static, expect=("r<k>o",), forbid=("l<k>o", "la<k>", "ra<k>",
+                                                     "lxw<j>", "rxw<j>"))
+
+    open_deck = _active_deck(pdk, _ACTIVE_CASES[0][1], n=1, kind="open")[0]
+    check(open_deck, forbid=("p<k>", "ro", "eo"))
+    no_supply = _active_deck(
+        pdk, _ACTIVE_CASES[0][1], route_edit={"supply_pin_ohms": 0.0})[0]
+    check(no_supply, forbid=("vp<k>", "vg<k>"))
+    no_up = _active_deck(pdk, _ACTIVE_CASES[0][1],
+                         wire_edit={"via_up_ohm": 0.0})[0]
+    check(no_up, forbid=("o<k>", "l<k>o", "r<k>o"))
+    restorer = _active_deck(pdk, _ACTIVE_CASES[0][1], kind="restorer")[0]
+    check(restorer, expect=("ro", "eo"))
