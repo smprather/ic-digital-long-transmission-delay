@@ -10,6 +10,7 @@ import lef_tools
 
 from longhaul.config import Config
 from longhaul.errors import ConfigError
+from longhaul.spice_read import parse_spice
 from longhaul.variation import CellVariation, from_arc
 from longhaul.liberty import LoadedLibrary, library_units
 
@@ -87,19 +88,11 @@ def _scan_subckts(
     result: dict[str, tuple[str, ...]] = {}
     duplicates: set[str] = set()
     for path in paths:
-        logical: list[str] = []
-        for raw in Path(path).read_text().splitlines():
-            if raw.lstrip().startswith("+") and logical:
-                logical[-1] += " " + raw.lstrip()[1:]
-            else:
-                logical.append(raw)
-        for line in logical:
-            tokens = line.split()
-            if len(tokens) >= 2 and tokens[0].lower() == ".subckt":
-                key = tokens[1].lower()
-                if key in result:
-                    duplicates.add(key)
-                result[key] = tuple(t for t in tokens[2:] if "=" not in t)
+        for sub in parse_spice(path).subckts():
+            key = sub.name.lower()
+            if key in result:
+                duplicates.add(key)
+            result[key] = tuple(sub.ports)
     return result, duplicates
 
 
@@ -279,9 +272,11 @@ def _lef_details(name: str, macro, in_pin: str, out_pin: str,
     return power, ground, layers.pop()
 
 
-def build_catalog(cfg: Config, libraries: list[LoadedLibrary]) -> Catalog:
+def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
+                  lef: lef_tools.LefLibrary | None = None) -> Catalog:
     rx = re.compile(cfg.cell_regex)
-    lef = lef_tools.parse_lef(list(cfg.lef_files))
+    if lef is None:
+        lef = lef_tools.parse_lef(list(cfg.lef_files))
     subckts, dup_subckts = _scan_subckts(cfg.netlists)
     dup_macros = set(lef.duplicate_macro_names())
     cells: dict[tuple[str, str, int], Cell] = {}

@@ -665,6 +665,33 @@ def test_a_netlist_with_a_port_spelled_two_ways_is_refused(tmp_path):
         _wired_netlist(path, cell)
 
 
+def test_subckt_ports_join_continuations(tmp_path):
+    from longhaul.catalog import read_subckts
+    from longhaul.tech import _wired_netlist
+
+    cell = _six_port_cell(tmp_path)
+    path = tmp_path / "buf_4.spice"
+    path.write_text(
+        ".subckt sg13cmos5l_buf_4 VPW X VDD\n+ A VNW VSS\n.ends\n")
+    assert _wired_netlist(path, cell) == path
+    assert read_subckts([path]) == {
+        "sg13cmos5l_buf_4": ("VPW", "X", "VDD", "A", "VNW", "VSS")}
+
+
+def test_a_netlist_title_line_is_not_a_subckt(tmp_path):
+    from longhaul.catalog import read_subckts
+    from longhaul.tech import _wired_netlist
+
+    cell = _six_port_cell(tmp_path)
+    path = tmp_path / "buf_4.spice"
+    path.write_text(
+        "sg13cmos5l_buf_4 extracted netlist, ports follow on the card\n"
+        ".subckt sg13cmos5l_buf_4 VPW X VDD A VNW VSS\n.ends\n")
+    assert _wired_netlist(path, cell) == path
+    assert read_subckts([path]) == {
+        "sg13cmos5l_buf_4": ("VPW", "X", "VDD", "A", "VNW", "VSS")}
+
+
 def test_load_refuses_a_catalog_vth_without_model_sections(pdk, tmp_path):
     from pathlib import Path
 

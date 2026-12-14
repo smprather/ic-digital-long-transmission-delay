@@ -76,8 +76,7 @@ def _routing_layer(lef_layer) -> RoutingLayer:
                         lef_layer.offset_x_um, lef_layer.offset_y_um, lef_layer)
 
 
-def read_tech_lef(path: Path) -> LayerStack:
-    library = lef_tools.parse_lef([Path(path)], macros=[])
+def layer_stack(library: lef_tools.LefLibrary) -> LayerStack:
     layers = list(library.layers())
     lef_routing = sorted(
         (layer for layer in layers if layer.kind == "ROUTING"),
@@ -100,3 +99,7 @@ def read_tech_lef(path: Path) -> LayerStack:
         cut_ohms.append(between[0].cut_resistance)
     return LayerStack(tuple(_routing_layer(layer) for layer in lef_routing), tuple(cuts),
                       tuple(cut_ohms))
+
+
+def read_tech_lef(path: Path) -> LayerStack:
+    return layer_stack(lef_tools.parse_lef([Path(path)], macros=[]))

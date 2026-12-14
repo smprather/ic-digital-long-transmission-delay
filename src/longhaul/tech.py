@@ -9,6 +9,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+import lef_tools
+
 from longhaul import spectre as spectre_module
 from longhaul.cache import (
     changed_inputs,
@@ -54,7 +56,8 @@ from longhaul.model import (
 from longhaul.ngspice import CancelToken, ngspice_identity, raise_if_cancelled
 from longhaul.reduce import reduced_cell_netlist
 from longhaul.spectre import SpectreTransientBackend
-from longhaul.techlef import LayerStack, read_tech_lef
+from longhaul.spice_read import first_subckt, parse_spice
+from longhaul.techlef import LayerStack, layer_stack
 from longhaul.transient import NgspiceTransientBackend, TransientSimBackend
 from longhaul.wire_rc import MagicWireRCBackend, WireRCBackend
 
@@ -353,29 +356,25 @@ def _wired_netlist(path: Path, cell: Cell) -> Path:
     rather than in a simulation whose every pin is wired to the wrong net.
     """
     try:
-        text = path.read_text()
-    except OSError:
+        doc = parse_spice(path)
+    except FileNotFoundError:
         return path  # nothing to read; the deck reports the missing file
-    for line in text.splitlines():
-        if not line.lower().lstrip().startswith(".subckt"):
-            continue
-        tokens = line.split()
-        if len(tokens) < 2 or tokens[1].lower() != cell.name.lower():
-            continue
-        present = tokens[2:]
-        for p in cell.subckt_ports:
-            hits = [t for t in present if t.lower() == p.lower()]
-            if len(hits) > 1:
-                raise ConfigError(
-                    f"netlist {path} declares {cell.name} port {p} as both {hits[0]} "
-                    f"and {hits[1]}; names that differ only in case are ambiguous")
-        wired = tuple(present[:len(cell.subckt_ports)])
-        if [t.lower() for t in wired] != [p.lower() for p in cell.subckt_ports]:
-            raise ConfigError(
-                f"netlist {path} declares {cell.name} ports {wired}, but the catalog "
-                f"wires {cell.subckt_ports}; the netlist must declare the catalog's "
-                f"ports in the catalog's order")
+    sub = first_subckt(doc, cell.name)
+    if sub is None:
         return path
+    present = list(sub.ports)
+    for p in cell.subckt_ports:
+        hits = [t for t in present if t.lower() == p.lower()]
+        if len(hits) > 1:
+            raise ConfigError(
+                f"netlist {path} declares {cell.name} port {p} as both {hits[0]} "
+                f"and {hits[1]}; names that differ only in case are ambiguous")
+    wired = tuple(present[:len(cell.subckt_ports)])
+    if [t.lower() for t in wired] != [p.lower() for p in cell.subckt_ports]:
+        raise ConfigError(
+            f"netlist {path} declares {cell.name} ports {wired}, but the catalog "
+            f"wires {cell.subckt_ports}; the netlist must declare the catalog's "
+            f"ports in the catalog's order")
     return path
 
 
@@ -528,11 +527,14 @@ def _metadata(
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Building the cell catalog")
-    catalog = build_catalog(cfg, libs)
+    # Every LEF file is parsed once: the catalog reads its macros, the layer
+    # stack its routing and cut layers.
+    lef = lef_tools.parse_lef(list(cfg.lef_files))
+    catalog = build_catalog(cfg, libs, lef=lef)
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Reading the tech LEF")
-    stack = read_tech_lef(cfg.lef_files[0])
+    stack = layer_stack(lef)
     rules = None
     if cfg.magic_tech is not None:
         if cfg.magic_style is None:

@@ -99,3 +99,38 @@ def test_missing_cut_between_routing_layers_raises(tmp_path):
     )
     with pytest.raises(ValueError, match="M1.*M2"):
         read_tech_lef(lef)
+
+
+def test_one_lef_parse_gives_the_same_stack(tmp_path, monkeypatch):
+    from dataclasses import fields
+
+    import lef_tools
+    from conftest import DEMO_CONFIG
+
+    from longhaul.config import load_config
+    from longhaul.tech import load_tech
+    from longhaul.techlef import layer_stack
+
+    cfg = load_config(DEMO_CONFIG)
+    from_all = layer_stack(lef_tools.parse_lef(list(cfg.lef_files)))
+    from_first = read_tech_lef(cfg.lef_files[0])
+    assert from_all.names() == from_first.names()
+    assert from_all.cuts == from_first.cuts
+    assert from_all.cut_ohms == from_first.cut_ohms
+    assert len(from_all.routing) == len(from_first.routing)
+    for mine, theirs in zip(from_all.routing, from_first.routing, strict=True):
+        for f in fields(mine):
+            if f.compare:
+                assert getattr(mine, f.name) == getattr(theirs, f.name), f.name
+    assert from_all == from_first
+
+    calls = []
+    real = lef_tools.parse_lef
+
+    def counting(paths, *, macros=None):
+        calls.append(list(paths))
+        return real(paths, macros=macros)
+
+    monkeypatch.setattr(lef_tools, "parse_lef", counting)
+    load_tech(DEMO_CONFIG, cache_dir=tmp_path / "c")
+    assert len(calls) == 1
