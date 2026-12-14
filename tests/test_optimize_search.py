@@ -7,7 +7,7 @@ import pytest
 from helpers import fake_tech, patch_runner
 
 from longhaul import probe
-from longhaul.errors import SimulationFailed
+from longhaul.errors import PlanError, SimulationFailed
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.optimize import (
     Grid,
@@ -340,6 +340,153 @@ def _recorder(seen):
         seen.add((route.layer, route.below_layer, route.above_layer))
         return result(route, limit, 1e-9)
     return fake
+
+
+def _width_limit_tech(pdk, tmp_path, limit_layer, allowed):
+    """A fake Tech whose backend refuses widths above the narrowest `allowed`."""
+    from helpers import WidthLimitBackend
+    from helpers import route as make_route
+
+    from longhaul.model import wire_geometry
+
+    narrow = wire_geometry(pdk.stack,
+                           make_route(pdk, layer="Metal4", width_factor=allowed[0]))[0]
+    wide = wire_geometry(pdk.stack,
+                         make_route(pdk, layer="Metal4", width_factor=allowed[1]))[0]
+    return fake_tech(pdk, tmp_path,
+                     wire_rc_backend=WidthLimitBackend(limit_layer, (narrow + wide) / 2))
+
+
+def test_optimizer_prechecks_widths_before_the_search(pdk, tmp_path):
+    from longhaul.optimize_spec import check_problem
+
+    tech = _width_limit_tech(pdk, tmp_path, "Metal4", (1.0, 4.0))
+    backend = tech.wire_rc_backend
+    p = problem(locked={**problem().locked, "layer": "Metal4"},
+                free={"width_factor": [1.0, 4.0], "drive": [4]}, budget_sims=20)
+    check_problem(p, tech)
+    before = backend.calls
+    seen = set()
+
+    def fake(tech_, route_, limit, cancel=None, batch=None, ledger=None):
+        tech_.wire(route_)  # production path: the memo must answer
+        seen.add(route_.width_factor)
+        return result(route_, limit, 1e-9)
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake)
+    assert found.best is not None
+    assert 4.0 not in seen
+    assert backend.calls == before
+    refused = [row for row in found.rows
+               if row.status == "skipped" and "wire RC:" in (row.reason or "")]
+    assert refused and all(row.route.width_factor == 4.0 for row in refused)
+
+
+@pytest.mark.parametrize("mode", ["never", "cleared"])
+def test_a_run_without_a_warm_memo_still_skips_a_refused_geometry(
+        pdk, tmp_path, mode):
+    from longhaul.optimize_spec import check_problem
+
+    tech = _width_limit_tech(pdk, tmp_path, "Metal4", (1.0, 4.0))
+    backend = tech.wire_rc_backend
+    p = problem(locked={**problem().locked, "layer": "Metal4"},
+                free={"width_factor": [1.0, 4.0], "drive": [4]}, budget_sims=20)
+    if mode == "cleared":
+        check_problem(p, tech)  # warm, as a preview would
+        tech.rc_memo.clear()    # then a revision move empties it
+    assert len(tech.rc_memo) == 0
+    seen = set()
+    before = backend.calls
+
+    def fake(tech_, route_, limit, cancel=None, batch=None, ledger=None):
+        tech_.wire(route_)
+        seen.add(route_.width_factor)
+        return result(route_, limit, 1e-9)
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake)
+    assert found.best is not None
+    assert 4.0 not in seen
+    # The run itself evaluated each distinct geometry once; the solve used the memo.
+    assert backend.calls - before == 2
+    refused = [row for row in found.rows
+               if row.status == "skipped" and "wire RC:" in (row.reason or "")]
+    assert refused and all(row.route.width_factor == 4.0 for row in refused)
+
+
+def test_a_layer_with_no_usable_rc_is_dropped_from_the_layer_grid(pdk, tmp_path):
+    from longhaul.optimize_spec import check_problem
+
+    tech = _width_limit_tech(pdk, tmp_path, "Metal4", (1.0, 4.0))
+    tech.wire_rc_backend.limit_um = 0.0  # every width on Metal4 is refused
+    p = problem(free={"layer": "all", "drive": [4], "width_factor": [1.0]},
+                budget_sims=5)
+    check_problem(p, tech)
+    kept = p.grid(tech, "layer").values
+    assert "Metal4" not in kept and kept
+
+
+def test_a_locked_layer_with_no_usable_rc_is_refused(pdk, tmp_path):
+    from longhaul.optimize_spec import check_problem
+
+    tech = _width_limit_tech(pdk, tmp_path, None, (1.0, 4.0))
+    tech.wire_rc_backend.limit_um = 0.0  # every width on every layer is refused
+    p = problem(locked={**problem().locked, "layer": "Metal4"},
+                free={"width_factor": [1.0], "drive": [4]}, budget_sims=5)
+    with pytest.raises(PlanError) as caught:
+        check_problem(p, tech)
+    message = str(caught.value)
+    assert "no reachable geometry has usable wire RC" in message
+    assert "wire RC: planes: KeyError" in message
+
+
+def test_a_tool_needing_backend_is_not_prechecked(pdk, tmp_path):
+    from pathlib import Path as _Path
+
+    from longhaul.model import RcGeometry, rc_precheck
+    from longhaul.wire_rc import MagicWireRCBackend
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.wire_rc_backend = MagicWireRCBackend(
+        _Path("/nonexistent/magicrc"), "style", "magic-id", _Path("/nonexistent/cache"))
+    geometry = RcGeometry("Metal4", 0.2, 0.4, "Metal3", "TopMetal1")
+    assert rc_precheck(tech, [geometry]) == {}
+    assert len(tech.rc_memo) == 0
+
+
+def test_a_sparse_pair_drops_a_relative_rule_layer(pdk, tmp_path):
+    from longhaul.optimize_spec import check_problem
+
+    tech = _plane_tech(pdk, tmp_path,
+                      below={"Metal3": ("Metal2",)},
+                      above={"Metal3": ("Metal4", "TopMetal1")},
+                      pairs={"Metal3": {("Metal2", "TopMetal1")}})
+    p = problem(budget_sims=10)
+    check_problem(p, tech)
+    assert p.grid(tech, "layer").values == ("Metal1", "Metal2", "Metal4", "TopMetal1")
+
+    seen = set()
+    with Schedule(tech, jobs=2) as schedule:
+        search(schedule, p, solve_fn=_recorder(seen))
+    assert "Metal3" not in {layer for layer, _below, _above in seen}
+
+
+def test_an_all_dropped_layer_grid_names_the_rules_and_reasons(pdk, tmp_path):
+    from longhaul.optimize_spec import check_problem
+
+    tech = _plane_tech(pdk, tmp_path,
+                      below={"Metal3": ("Metal2",)},
+                      above={"Metal3": ("Metal4", "TopMetal1")},
+                      pairs={"Metal3": {("Metal2", "TopMetal1"), ("FOX", "Metal4")}})
+    p = problem(locked={**problem().locked, "below_layer": "Metal2",
+                        "above_layer": "Metal4"},
+                free={"layer": ["Metal3"], "drive": [4]}, budget_sims=10)
+    with pytest.raises(PlanError) as caught:
+        check_problem(p, tech)
+    message = str(caught.value)
+    assert "free.layer" in message and "'Metal2'" in message and "'Metal4'" in message
+    assert "Metal3" in message and "does not pair" in message
 
 
 def test_fox_rule_is_infeasible_on_layers_without_it(pdk, tmp_path):

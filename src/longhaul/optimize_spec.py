@@ -3,6 +3,7 @@
 import itertools
 import math
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -11,10 +12,15 @@ from longhaul.config import Range
 from longhaul.errors import PlanError, RouteError
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
+    RcGeometry,
     RouteInputs,
     above_choices,
     below_choices,
     default_route,
+    plane_pair_error,
+    plane_pair_supported,
+    rc_geometry,
+    rc_precheck,
     resolve_above,
     resolve_below,
     validate_route,
@@ -158,32 +164,84 @@ class Problem:
         return grid
 
     def _layers_matching_neighbors(self, tech, grid: Grid) -> Grid:
-        """Keep only layers that can serve any concrete below/above lock.
+        """Keep only layers whose resolved planes are offered and pair.
 
-        Relative rules (`one_below`, `fox`, `FOX`, `one_above`, `none`) follow
-        every candidate layer cleanly, including bottom-most (`FOX`) and
-        top-most (`none`), so they drop nothing. A concrete metal layer is
-        matched against each candidate layer's choices: with the default
-        adjacent choices that is exactly the single routing layer directly
-        adjacent to it; a backend offering the metal below further layers
-        keeps those layers too."""
+        Every rule is resolved per candidate layer, the way the route builder
+        resolves it: `one_below`/`fox` clamp to FOX at the bottom,
+        `one_above`/`none` to none at the top, and a concrete metal is used as
+        is. A layer survives only when its resolved below and above are both
+        among the layer's choices and the backend models that pair, so a
+        sparse backend drops the layers a relative rule would otherwise
+        nominate."""
         stack = tech.stack
-        names = stack.names()
         rules = self.rules(tech.cfg)
-        below, above = rules["below_layer"], rules["above_layer"]
-        values = list(grid.values)
+        below_rule, above_rule = rules["below_layer"], rules["above_layer"]
         backend = getattr(tech, "wire_rc_backend", None)
-        if below in names:
-            values = [n for n in values
-                      if below in below_choices(stack, n, backend)]
-        if above in names:
-            values = [n for n in values
-                      if above in above_choices(stack, n, backend)]
-        if not values:
+        kept, dropped = [], []
+        for name in grid.values:
+            below = resolve_below(stack, name, below_rule)
+            above = resolve_above(stack, name, above_rule)
+            belows = below_choices(stack, name, backend)
+            aboves = above_choices(stack, name, backend)
+            if below not in belows:
+                dropped.append((name, _not_offered("below", below, name, belows,
+                                                   backend)))
+            elif above not in aboves:
+                dropped.append((name, _not_offered("above", above, name, aboves,
+                                                   backend)))
+            elif not plane_pair_supported(stack, name, below, above, backend):
+                dropped.append((name, plane_pair_error(stack, name, below, above,
+                                                       backend)))
+            else:
+                kept.append((name, below, above))
+        if (kept and backend is not None
+                and not getattr(backend, "requires_tools", False)):
+            # A layer whose every reachable geometry the backend refuses is
+            # no more usable than one whose planes do not pair.
+            usable = []
+            for name, below, above in kept:
+                geometries = list(self._rc_geometries(tech, name, below, above,
+                                                      backend))
+                refusals = rc_precheck(tech, geometries) if geometries else {}
+                if geometries and len(refusals) == len(geometries):
+                    dropped.append((name, next(iter(refusals.values()))))
+                else:
+                    usable.append(name)
+            kept = [(name, None, None) for name in usable]
+        if not kept:
+            reasons = "; ".join(f"{name}: {why}" for name, why in dropped[:2])
             raise PlanError(
-                f"free.layer: no layer matches below_layer {below!r} and "
-                f"above_layer {above!r}")
-        return Grid(tuple(values), grid.quantum, grid.rule)
+                f"free.layer: no layer matches below_layer {below_rule!r} and "
+                f"above_layer {above_rule!r}: {reasons}")
+        return Grid(tuple(name for name, _below, _above in kept), grid.quantum,
+                    grid.rule)
+
+    def _rc_geometries(self, tech, layer: str, below: str, above: str,
+                       backend) -> Iterator[RcGeometry]:
+        """Every distinct wire geometry a search on `layer` can ask the backend.
+
+        Width is the only RC knob this codebase lets a search move; spacing
+        and both densities are anchored, so their locked (or config-default)
+        values are used. Densities still vary when the backend models them and
+        the plane is a metal.
+        """
+        base = self.base_route(tech.cfg, tech.catalog, tech.stack)
+
+        def values(knob: str) -> tuple:
+            if knob in self.free:
+                return self.grid(tech, knob).values
+            return (self.locked.get(knob, getattr(base, knob)),)
+
+        combos = itertools.product(values("width_factor"), values("spacing_factor"),
+                                   values("below_density"), values("above_density"))
+        for width, spacing, below_density, above_density in combos:
+            route = replace(base, layer=layer, below_layer=below, above_layer=above,
+                            width_factor=width, spacing_factor=spacing,
+                            below_density=below_density, above_density=above_density)
+            try:
+                yield rc_geometry(tech.stack, route, backend)
+            except RouteError:
+                continue  # a width the LEF cannot track; validate_route skips it too
 
 
 def resolve_rules(route: RouteInputs, stack) -> RouteInputs:
@@ -200,6 +258,45 @@ def resolve_rules(route: RouteInputs, stack) -> RouteInputs:
     below = resolve_below(stack, route.layer, route.below_layer)
     above = resolve_above(stack, route.layer, route.above_layer)
     return replace(route, below_layer=below, above_layer=above)
+
+
+def _precheck_rc(problem: Problem, tech) -> None:
+    """Warm the RC memo for every reachable geometry; refuse an all-dead problem.
+
+    The free layer grid has already dropped layers whose every geometry is
+    refused. A locked layer has no such escape hatch, so when nothing it can
+    reach is usable the problem is refused with the first reasons.
+    """
+    backend = getattr(tech, "wire_rc_backend", None)
+    if backend is None or getattr(backend, "requires_tools", False):
+        return
+    rules = problem.rules(tech.cfg)
+    if "layer" in problem.free:
+        layers = problem.grid(tech, "layer").values
+    else:
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        layers = (base.layer,)
+    reasons = []
+    for layer in layers:
+        below = resolve_below(tech.stack, layer, rules["below_layer"])
+        above = resolve_above(tech.stack, layer, rules["above_layer"])
+        geometries = list(problem._rc_geometries(tech, layer, below, above, backend))
+        refusals = rc_precheck(tech, geometries)
+        if geometries and len(refusals) == len(geometries):
+            reasons.append((layer, next(iter(refusals.values()))))
+    if len(reasons) == len(layers) and layers:
+        shown = "; ".join(f"{layer}: {why}" for layer, why in reasons[:2])
+        raise PlanError(f"no reachable geometry has usable wire RC: {shown}")
+
+
+def _not_offered(side: str, value: str, layer: str, choices: tuple[str, ...],
+                 backend) -> str:
+    """Why `value` is not one of `layer`'s choices on one side."""
+    word = "below" if side == "below" else "above"
+    by = (f" by the {backend.name} backend"
+          if backend is not None and backend.supports_over_under_planes() else "")
+    return (f"{side}_layer: {value!r} is not offered {word} {layer}{by}; "
+            f"choose one of {', '.join(choices)}")
 
 
 def _values_quantum(values: tuple) -> float:
@@ -762,6 +859,7 @@ def check_problem(problem: Problem, tech) -> None:
         _domain_check(tech, name, value, f"lock.{name}")
     for knob in problem.free:
         problem.grid(tech, knob)
+    _precheck_rc(problem, tech)
     try:
         validate_route(tech.cfg, tech.catalog, tech.stack,
                        problem.base_route(tech.cfg, tech.catalog, tech.stack),

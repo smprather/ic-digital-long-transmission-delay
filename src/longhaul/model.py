@@ -1,7 +1,8 @@
 """Route inputs and the wire and via electrical model."""
 
 import math
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields, replace
 
 from longhaul import grid
@@ -13,7 +14,7 @@ from longhaul.magic_cap import CapGeometry, CapPerUm
 from longhaul.magic_rules import MagicRules
 from longhaul.sides import SideRoutes, validate_sides
 from longhaul.techlef import LayerStack
-from longhaul.wire_rc import layer_track_dims, magic_via_cut_ohm
+from longhaul.wire_rc import RCPerUm, layer_track_dims, magic_via_cut_ohm
 
 
 @dataclass(frozen=True)
@@ -231,6 +232,49 @@ def above_choices(stack: LayerStack, layer: str,
     set (normalized into stack order); see `plane_choices`.
     """
     return plane_choices(stack, layer, wire_rc_backend, below=False)[0]
+
+
+def plane_pair_supported(stack: LayerStack, layer: str, below: str, above: str,
+                         wire_rc_backend=None) -> bool:
+    """Whether the backend models `below_layer` together with `above_layer`.
+
+    True without a backend, for a backend without plane hooks, and for a
+    backend whose hook table names no restriction for the layer.
+    """
+    if wire_rc_backend is None or not wire_rc_backend.supports_over_under_planes():
+        return True
+    return bool(wire_rc_backend.supports_plane_pair(stack, layer, below, above))
+
+
+def paired_above_choices(stack: LayerStack, layer: str, below: str,
+                         wire_rc_backend=None) -> tuple[str, ...]:
+    """The layer's above choices that pair with `below`, in `above_choices` order."""
+    return tuple(above for above in above_choices(stack, layer, wire_rc_backend)
+                 if plane_pair_supported(stack, layer, below, above, wire_rc_backend))
+
+
+def paired_below_choices(stack: LayerStack, layer: str,
+                         wire_rc_backend=None) -> tuple[str, ...]:
+    """The below choices that pair with at least one above choice, in order."""
+    aboves = above_choices(stack, layer, wire_rc_backend)
+    return tuple(below for below in below_choices(stack, layer, wire_rc_backend)
+                 if any(plane_pair_supported(stack, layer, below, above,
+                                             wire_rc_backend)
+                        for above in aboves))
+
+
+def plane_pair_error(stack: LayerStack, layer: str, below: str, above: str,
+                     wire_rc_backend) -> str | None:
+    """Why the backend cannot model `below` with `above` on `layer`, or None."""
+    if plane_pair_supported(stack, layer, below, above, wire_rc_backend):
+        return None
+    paired = paired_above_choices(stack, layer, below, wire_rc_backend)
+    if not paired:
+        return (f"below_layer: {below!r} pairs with no above plane on {layer} "
+                f"in the {wire_rc_backend.name} backend")
+    return (f"above_layer: {above!r} does not pair with below_layer {below!r} "
+            f"on {layer} in the {wire_rc_backend.name} backend; with {below} "
+            f"below it offers {', '.join(paired)}")
 
 
 def resolve_below(stack: LayerStack, layer: str, value: str) -> str:
@@ -453,6 +497,11 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
             raise RouteError(
                 f"above_layer: the {wire_rc_backend.name} backend models no metal layer "
                 f"above; select none")
+    if wire_rc_backend is not None:
+        pair_error = plane_pair_error(stack, route.layer, route.below_layer,
+                                      route.above_layer, wire_rc_backend)
+        if pair_error is not None:
+            raise RouteError(pair_error)
 
 
 def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, int]:
@@ -521,36 +570,79 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
         via_down_end_ohm=via(end_cell.pin_layer))
 
 
-def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack,
-                      rules: MagicRules | None, wire_rc_backend, route: RouteInputs,
-                      end_cell: Cell | None = None,
-                      cancel=None) -> WireModel:
-    """Electrical model of one route through a wire-RC backend.
+@dataclass(frozen=True)
+class RcGeometry:
+    """Everything a wire-RC backend's per-micron RC depends on.
 
-    The geometry is shared with `wire_model`; the per-micron RC and the via
-    resistances come from the backend.
+    PVT and the config are fixed for one Tech, so this is the whole key: the
+    layer, the wire's width and track-snapped spacing, the resolved reference
+    planes (None for FOX/none), and the densities the backend models (1.0
+    where the plane is absent or the backend has no density model).
     """
-    from longhaul.ngspice import raise_if_cancelled
 
-    raise_if_cancelled(cancel)
-    cell = catalog.get(route.vth, route.family, route.drive)
-    end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
-    width, spacing, cuts = wire_geometry(stack, route)
-    # The backend sees no multiplier; this function scales ground and coupling
-    # itself, so an active side route can scale only the ground-referenced part.
-    below_arg = None if route.below_layer in ("FOX", "none") else route.below_layer
-    above_arg = None if route.above_layer == "none" else route.above_layer
+    layer: str
+    width_um: float
+    spacing_um: float
+    below_layer: str | None
+    above_layer: str | None
+    below_density: float = 1.0
+    above_density: float = 1.0
+
+
+class RcMemo:
+    """Thread-safe geometry → `RCPerUm` or plan-time refusal message."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._items: dict[RcGeometry, RCPerUm | str] = {}
+
+    def get(self, geometry: RcGeometry) -> RCPerUm | str | None:
+        with self._lock:
+            return self._items.get(geometry)
+
+    def put(self, geometry: RcGeometry, value: RCPerUm | str) -> None:
+        with self._lock:
+            self._items[geometry] = value
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+
+def rc_geometry(stack: LayerStack, route: RouteInputs,
+                wire_rc_backend=None) -> RcGeometry:
+    """The backend-relevant key for `route`'s wire RC."""
+    width, spacing, _cuts = wire_geometry(stack, route)
+    below = None if route.below_layer in ("FOX", "none") else route.below_layer
+    above = None if route.above_layer == "none" else route.above_layer
+    density = (wire_rc_backend is not None
+               and wire_rc_backend.supports_layer_density())
+    return RcGeometry(
+        layer=route.layer, width_um=width, spacing_um=spacing,
+        below_layer=below, above_layer=above,
+        below_density=route.below_density if density and below is not None else 1.0,
+        above_density=route.above_density if density and above is not None else 1.0)
+
+
+def _checked_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
+                rules: MagicRules | None, geometry: RcGeometry,
+                cancel=None) -> RCPerUm:
+    """One backend evaluation, with the value checks every caller relies on."""
     density_kwargs: dict[str, float] = {}
     if wire_rc_backend.supports_layer_density():
         density_kwargs = {
-            "below_density": 1.0 if below_arg is None else route.below_density,
-            "above_density": 1.0 if above_arg is None else route.above_density,
+            "below_density": geometry.below_density,
+            "above_density": geometry.above_density,
         }
     rc = wire_rc_backend.rc_per_um(
-        cfg=cfg, pvt=pvt, layer=route.layer, width_um=width, spacing_um=spacing,
-        below_layer=below_arg, above_layer=above_arg,
-        cap_multiplier=1.0, rules=rules, stack=stack, cancel=cancel,
-        **density_kwargs)
+        cfg=cfg, pvt=pvt, layer=geometry.layer, width_um=geometry.width_um,
+        spacing_um=geometry.spacing_um, below_layer=geometry.below_layer,
+        above_layer=geometry.above_layer, cap_multiplier=1.0, rules=rules,
+        stack=stack, cancel=cancel, **density_kwargs)
     bad = []
     if not (math.isfinite(rc.r_ohm_per_um) and rc.r_ohm_per_um > 0):
         bad.append(f"r={rc.r_ohm_per_um!r}")
@@ -563,8 +655,74 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
     if bad:
         raise ConfigError(
             f"wire RC backend {wire_rc_backend.name} returned unusable RC per um "
-            f"for {route.layer} w={width:g}um s={spacing:g}um "
-            f"below={route.below_layer} above={route.above_layer}: {', '.join(bad)}")
+            f"for {geometry.layer} w={geometry.width_um:g}um "
+            f"s={geometry.spacing_um:g}um below={geometry.below_layer} "
+            f"above={geometry.above_layer}: {', '.join(bad)}")
+    return rc
+
+
+def rc_precheck(tech, geometries: Iterable[RcGeometry]) -> dict[RcGeometry, str]:
+    """Evaluate every geometry on a tool-free backend, memoized on `tech`.
+
+    Returns the refusals by geometry, each as the run-time reason
+    (`wire RC: <backend>: <exception type>: <message>`). A backend that needs
+    tools is not evaluated: Magic models any geometry that passed the LEF and
+    plane checks, and a check there would be an extraction.
+    """
+    backend = getattr(tech, "wire_rc_backend", None)
+    if backend is None or getattr(backend, "requires_tools", False):
+        return {}
+    refusals: dict[RcGeometry, str] = {}
+    for geometry in geometries:
+        outcome = tech.rc_memo.get(geometry)
+        if outcome is None:
+            try:
+                outcome = _checked_rc(tech.cfg, tech.pvt, backend, tech.stack,
+                                      getattr(tech, "rules", None), geometry)
+            except Exception as exc:  # noqa: BLE001 - any refusal is the backend's
+                # KeyError's str() wraps its argument in quotes; a skip list
+                # reads better with the bare message.
+                detail = (exc.args[0]
+                          if isinstance(exc, KeyError) and len(exc.args) == 1
+                          and isinstance(exc.args[0], str) else str(exc))
+                outcome = (f"wire RC: {backend.name}: {type(exc).__name__}: {detail}")
+            tech.rc_memo.put(geometry, outcome)
+        if isinstance(outcome, str):
+            refusals[geometry] = outcome
+    return refusals
+
+
+def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack,
+                      rules: MagicRules | None, wire_rc_backend, route: RouteInputs,
+                      end_cell: Cell | None = None,
+                      cancel=None, rc_memo: RcMemo | None = None) -> WireModel:
+    """Electrical model of one route through a wire-RC backend.
+
+    The geometry is shared with `wire_model`; the per-micron RC and the via
+    resistances come from the backend. With `rc_memo`, the per-micron RC is
+    the plan-time answer for this geometry (or its refusal), so a run never
+    calls a tool-free backend for a geometry the plan already checked.
+    """
+    from longhaul.ngspice import raise_if_cancelled
+
+    raise_if_cancelled(cancel)
+    cell = catalog.get(route.vth, route.family, route.drive)
+    end_cell = end_cell or catalog.get(route.vth, cfg.end_load_family, cfg.end_load_drive)
+    width, spacing, cuts = wire_geometry(stack, route)
+    # The backend sees no multiplier; this function scales ground and coupling
+    # itself, so an active side route can scale only the ground-referenced part.
+    geometry = rc_geometry(stack, route, wire_rc_backend)
+    rc = None
+    if rc_memo is not None:
+        cached = rc_memo.get(geometry)
+        if isinstance(cached, str):
+            raise ConfigError(cached)
+        rc = cached
+    if rc is None:
+        rc = _checked_rc(cfg, pvt, wire_rc_backend, stack, rules, geometry,
+                         cancel=cancel)
+        if rc_memo is not None:
+            rc_memo.put(geometry, rc)
     raise_if_cancelled(cancel)
 
     def via(pin_layer: str) -> float:

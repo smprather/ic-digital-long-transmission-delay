@@ -36,12 +36,17 @@ from longhaul.magic_cap import (
 from longhaul.magic_rules import MagicRules, read_magic_rules
 from longhaul.model import (
     EndSpec,
+    RcMemo,
     RouteInputs,
     WireModel,
     above_choices,
     below_choices,
     default_route,
     end_spec,
+    paired_above_choices,
+    plane_pair_supported,
+    rc_geometry,
+    rc_precheck,
     validate_route,
     wire_from_backend,
 )
@@ -99,6 +104,9 @@ class Tech:
         self._cell_locks: dict[str, threading.Lock] = {}
         self._netlists_generation = 0
         self._begin_run_lock = threading.Lock()
+        # Plan-time wire-RC answers, keyed by geometry; cleared when a run moves
+        # the revision. Shared by `for_run` copies so a search never re-asks.
+        self.rc_memo = RcMemo()
 
     revision: str = field(init=False, repr=False, default="")
     # The window's shared compute budget, carried by every run copy.
@@ -112,6 +120,8 @@ class Tech:
     # Bumped whenever the memo is cleared for a new revision, so a build
     # that started under the old revision cannot memoise into the new one.
     _netlists_generation: int = field(init=False, repr=False)
+    # Geometry → RCPerUm or refusal, filled by the plan-time precheck.
+    rc_memo: RcMemo = field(init=False, repr=False)
 
     def client(self) -> ComputeClient:
         """This run's compute client, or the budget's shared default."""
@@ -132,6 +142,7 @@ class Tech:
         revision._netlists_lock = self._netlists_lock
         revision._cell_locks_guard = self._cell_locks_guard
         revision._cell_locks = self._cell_locks
+        revision.rc_memo = self.rc_memo
         revision.begin_run(cancel)
         return revision
 
@@ -167,6 +178,7 @@ class Tech:
         raise_if_cancelled(cancel)
         revision = technology_revision(self)
         if revision != previous:
+            self.rc_memo.clear()
             with self._netlists_lock:
                 self._netlists.clear()
                 self._netlists_generation += 1
@@ -197,7 +209,21 @@ class Tech:
         """Compute the wire model using the configured wire RC backend."""
         return wire_from_backend(self.cfg, self.pvt, self.catalog, self.stack, self.rules,
                                  self.wire_rc_backend, route, end_cell=end_cell,
-                                 cancel=cancel)
+                                 cancel=cancel, rc_memo=self.rc_memo)
+
+    def rc_refusal(self, route: RouteInputs) -> str | None:
+        """The plan-time refusal for `route`'s geometry, if the backend gives one.
+
+        A memo hit answers at once. A miss is evaluated here for a tool-free
+        backend and stored, so a run that skipped planning (or whose memo was
+        cleared by a revision move) cannot raise from the backend later; a
+        tool-needing backend (Magic) is never evaluated.
+        """
+        backend = self.wire_rc_backend
+        if backend is None or getattr(backend, "requires_tools", False):
+            return None
+        geometry = rc_geometry(self.stack, route, backend)
+        return rc_precheck(self, [geometry]).get(geometry)
 
     def via_cut_ohm(self, cut: str) -> float:
         """One cut layer's resistance in ohms, from the wire-RC backend."""
@@ -459,11 +485,23 @@ def _check_planes(stack: LayerStack, backend: WireRCBackend) -> None:
     """Every layer's below/above plane choices from the wire backend are valid.
 
     Checked at load, so a backend whose choices name an unknown or wrong-side
-    layer is refused by name before any window or study asks for them.
+    layer, or whose sparse pair table leaves a choice with no partner, is
+    refused by name before any window or study asks for them.
     """
     for layer in stack.names():
-        below_choices(stack, layer, backend)
-        above_choices(stack, layer, backend)
+        belows = below_choices(stack, layer, backend)
+        aboves = above_choices(stack, layer, backend)
+        for below in belows:
+            if not paired_above_choices(stack, layer, below, backend):
+                raise ConfigError(
+                    f"the {backend.name} backend offers {below!r} below {layer} "
+                    f"but no above plane pairs with it")
+        for above in aboves:
+            if not any(plane_pair_supported(stack, layer, below, above, backend)
+                       for below in belows):
+                raise ConfigError(
+                    f"the {backend.name} backend offers {above!r} above {layer} "
+                    f"but no below plane pairs with it")
 
 
 def _check_models(cfg: Config, pvt: Pvt, catalog: Catalog) -> None:

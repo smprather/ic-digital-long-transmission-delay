@@ -10,6 +10,7 @@ import signal
 import sys
 import threading
 from dataclasses import replace
+from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from longhaul.doctor import Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import configure
-from longhaul.model import RouteInputs, default_route, promote_via_cuts
+from longhaul.model import RouteInputs, default_route, promote_via_cuts, rc_precheck
 from longhaul.ngspice import CancelToken
 from longhaul.optimize import (
     Schedule,
@@ -406,7 +407,8 @@ def _sweep(args) -> int:
     if args.max_points is not None:
         spec = replace(spec, max_points=args.max_points)
     plan = plan_sweep(spec, tech.cfg, tech.catalog, tech.stack, tech.th,
-                      wire_rc_backend=tech.wire_rc_backend)
+                      wire_rc_backend=tech.wire_rc_backend,
+                      rc_precheck=partial(rc_precheck, tech))
     print("\n".join(describe(plan, preview(tech, plan))))
     if args.out is not None:
         directory = args.out

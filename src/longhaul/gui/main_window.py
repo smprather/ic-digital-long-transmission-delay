@@ -94,9 +94,9 @@ from longhaul.liberty import find_libraries
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RouteInputs,
-    above_choices,
-    below_choices,
     default_route,
+    paired_above_choices,
+    paired_below_choices,
     track_geometry,
     tran_bounds_ns,
     validate_route,
@@ -730,7 +730,7 @@ class MainWindow(QMainWindow):
         self.length_edit.textChanged.connect(self._schedule)
         self.tran_slider.valueChanged.connect(self._schedule)
         self.sigma_slider.valueChanged.connect(self._schedule)
-        self.below_combo.currentTextChanged.connect(self._on_neighbor_changed)
+        self.below_combo.currentTextChanged.connect(self._on_below_changed)
         self.above_combo.currentTextChanged.connect(self._on_neighbor_changed)
         self.below_density_slider.valueChanged.connect(self._schedule)
         self.above_density_slider.valueChanged.connect(self._schedule)
@@ -1126,15 +1126,17 @@ class MainWindow(QMainWindow):
     def _refresh_layer_choices(self, below: str, above: str) -> None:
         stack = self.tech.stack
         layer = self.layer_slider.value()
+        backend = getattr(self.tech, "wire_rc_backend", None)
         if self._supports_planes():
-            backend = getattr(self.tech, "wire_rc_backend", None)
-            belows = list(below_choices(stack, layer, backend))
-            aboves = list(above_choices(stack, layer, backend))
+            belows = list(paired_below_choices(stack, layer, backend))
         else:
             belows = ["FOX"]
-            aboves = ["none"]
         if below not in belows:
             below = belows[-1]
+        if self._supports_planes():
+            aboves = list(paired_above_choices(stack, layer, below, backend))
+        else:
+            aboves = ["none"]
         if above not in aboves:
             above = aboves[0]
         for combo, choices, value in ((self.below_combo, belows, below),
@@ -1194,6 +1196,12 @@ class MainWindow(QMainWindow):
     def _on_drive_changed(self, _value: str) -> None:
         self._refresh_tran_bounds()
         self._schedule()
+
+    def _on_below_changed(self, below: str) -> None:
+        # The above planes depend on the below plane: keep the current one
+        # when it still pairs, else fall back to the nearest offered.
+        self._refresh_layer_choices(below, self.above_combo.currentText())
+        self._on_neighbor_changed(below)
 
     def _on_neighbor_changed(self, _value: str) -> None:
         self._refresh_density_enabled()

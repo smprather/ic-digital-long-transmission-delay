@@ -108,6 +108,19 @@ class WireRCBackend(ABC):
         """
         return None
 
+    def supports_plane_pair(self, stack: LayerStack, layer: str,
+                            below_layer: str, above_layer: str) -> bool:
+        """Whether the backend can model both planes together for `layer`.
+
+        `below_layer` is "FOX" or a metal below `layer`; `above_layer` is
+        "none" or a metal above `layer`. Both are already resolved and are
+        among the layer's choices. The default, True, models every
+        combination the choice hooks offer; a backend with a sparse table
+        overrides this, and every planning path then refuses or filters a
+        missing pair before a run starts.
+        """
+        return True
+
     @abstractmethod
     def rc_per_um(
         self,

@@ -1,5 +1,6 @@
 """Shared test helpers."""
 
+import math
 import re
 import time
 from dataclasses import replace
@@ -175,11 +176,16 @@ def site_wire_backend(cfg) -> SiteWireRCBackend:
 
 
 class PlaneChoiceBackend(SiteWireRCBackend):
-    """A site backend whose plane hooks return per-layer tuples (None elsewhere)."""
+    """A site backend whose plane hooks return per-layer tuples (None elsewhere).
 
-    def __init__(self, below=None, above=None, name="planes"):
+    `pairs` restricts which (below, above) combinations exist per layer; a
+    layer missing from it allows every pair.
+    """
+
+    def __init__(self, below=None, above=None, name="planes", pairs=None):
         self._below = dict(below or {})
         self._above = dict(above or {})
+        self._pairs = dict(pairs or {})
         self._plane_name = name
 
     @property
@@ -191,6 +197,46 @@ class PlaneChoiceBackend(SiteWireRCBackend):
 
     def above_layer_choices(self, stack, layer):
         return self._above.get(layer)
+
+    def supports_plane_pair(self, stack, layer, below_layer, above_layer):
+        pairs = self._pairs.get(layer)
+        if pairs is None:
+            return True
+        return (below_layer, above_layer) in pairs
+
+
+class WidthLimitBackend(PlaneChoiceBackend):
+    """A site backend refusing widths above a limit on one layer (or all).
+
+    Every `rc_per_um` call is counted, so a test can prove a run never asks
+    for a geometry the plan already checked.
+    """
+
+    def __init__(self, layer, limit_um, **kwargs):
+        super().__init__(**kwargs)
+        self.limit_layer = layer
+        self.limit_um = limit_um
+        self.calls = 0
+
+    def over_limit(self, layer, width_um) -> bool:
+        return ((self.limit_layer is None or layer == self.limit_layer)
+                and width_um > self.limit_um)
+
+    def rc_per_um(self, cfg, pvt, layer, width_um, **kwargs):
+        self.calls += 1
+        if self.over_limit(layer, width_um):
+            raise KeyError(f"{layer} has no table entry for {width_um:g} um")
+        return super().rc_per_um(cfg, pvt, layer, width_um, **kwargs)
+
+
+class NanCapBackend(WidthLimitBackend):
+    """Refuses the same over-limit widths with a NaN capacitance, not an error."""
+
+    def rc_per_um(self, cfg, pvt, layer, width_um, **kwargs):
+        if self.over_limit(layer, width_um):
+            self.calls += 1
+            return RCPerUm(0.05, math.nan, 1.2e-16, 0.8e-16)
+        return super().rc_per_um(cfg, pvt, layer, width_um, **kwargs)
 
 
 class FixedTransientBackend(NgspiceTransientBackend):
@@ -485,7 +531,7 @@ def config_with_reduce(tmp_path: Path, algorithm: str) -> Path:
     return config_with_key(tmp_path, "spice.lpe.reduce.algorithm", algorithm)
 
 
-def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
+def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap, wire_rc_backend=None):
     """A Tech stand-in built from the PDK fixture, with a fake wire extraction.
 
     `wire` goes through the same `wire_from_backend` path as `Tech.wire`, so a
@@ -493,7 +539,9 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
     """
     from types import SimpleNamespace
 
-    wire_rc_backend = FakeWireRCBackend(cap_fn)
+    from longhaul.model import RcMemo, rc_geometry, rc_precheck
+
+    wire_rc_backend = wire_rc_backend or FakeWireRCBackend(cap_fn)
     transient_backend = FixedTransientBackend()
 
     tech = SimpleNamespace(
@@ -501,13 +549,22 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap):
         rules=pdk.rules, file_hashes={}, ngspice_id="ngspice-test", magic_id="magic-test",
         cache_dir=cache_dir, workers=2,
         wire_rc_backend=wire_rc_backend,
-        transient_backend=transient_backend)
+        transient_backend=transient_backend,
+        rc_memo=RcMemo())
 
     def wire(route, end_cell=None, cancel=None):
         return wire_from_backend(tech.cfg, tech.pvt, tech.catalog, tech.stack, tech.rules,
-                                 wire_rc_backend, route, end_cell=end_cell, cancel=cancel)
+                                 wire_rc_backend, route, end_cell=end_cell,
+                                 cancel=cancel, rc_memo=tech.rc_memo)
 
     tech.wire = wire
+
+    def rc_refusal(route):
+        return rc_precheck(
+            tech, [rc_geometry(tech.stack, route, wire_rc_backend)]).get(
+                rc_geometry(tech.stack, route, wire_rc_backend))
+
+    tech.rc_refusal = rc_refusal
     tech.via_cut_ohm = lambda cut: wire_rc_backend.via_cut_ohm(
         tech.cfg, tech.pvt, cut, tech.stack, tech.rules)
     # Stands in for the extraction, which needs Magic: every cell maps to the first
@@ -801,7 +858,9 @@ def fake_app_exec(monkeypatch, done, timeout=20.0):
             poll.stop()
         if not done():
             raise TimeoutError("the GUI did not finish starting")
-        return code
+        # A failure can land before the loop starts (exit() is then recorded
+        # with no loop to end); its code is still what exec() must return.
+        return codes[-1] if codes else code
 
     def exit_(self, code=0):
         codes.append(int(code))

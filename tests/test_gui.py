@@ -149,6 +149,30 @@ def test_backend_plane_choices_shape_the_combos(qtbot, pdk):
     assert w.below_combo.currentText() == "FOX"
 
 
+def test_a_sparse_plane_pair_shapes_the_combos(qtbot, pdk):
+    tech = SimpleNamespace(
+        cfg=pdk.cfg, catalog=pdk.catalog, stack=pdk.stack, pvt=pdk.pvt, th=pdk.th,
+        workers=2,
+        wire_rc_backend=PlaneChoiceBackend(
+            below={"Metal3": ("Metal2", "Metal1")},
+            above={"Metal3": ("Metal4", "TopMetal1")},
+            pairs={"Metal3": {("Metal2", "TopMetal1"), ("Metal1", "Metal4")}}))
+    w = window(qtbot, tech)
+    w.layer_slider.setValue("Metal3")
+    assert [w.below_combo.itemText(i)
+            for i in range(w.below_combo.count())] == ["Metal1", "Metal2"]
+    w.below_combo.setCurrentText("Metal2")
+    assert [w.above_combo.itemText(i)
+            for i in range(w.above_combo.count())] == ["TopMetal1"]
+    assert w.above_combo.currentText() == "TopMetal1"
+    assert w.route().above_layer == "TopMetal1"
+    w.below_combo.setCurrentText("Metal1")
+    assert [w.above_combo.itemText(i)
+            for i in range(w.above_combo.count())] == ["Metal4"]
+    assert w.above_combo.currentText() == "Metal4"
+    assert w.route().above_layer == "Metal4"
+
+
 def test_solve_names_the_three_layers_in_relation_to_the_route(qtbot, gui_tech):
     from PyQt6.QtWidgets import QLabel
 

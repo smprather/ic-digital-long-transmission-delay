@@ -56,6 +56,51 @@ def test_missing_end_load_cell_named(tmp_path):
         load_tech(config_with_end_load_drive(tmp_path, 3))
 
 
+def test_tech_shares_and_reuses_the_plan_time_rc_memo(tmp_path):
+    from helpers import WidthLimitBackend
+
+    from longhaul.model import rc_geometry, rc_precheck, wire_geometry
+
+    backend = WidthLimitBackend("Metal4", 0.5)
+    tech = load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=backend)
+    base = replace(default_route(tech.cfg, tech.catalog, tech.stack),
+                   layer="Metal4", width_factor=1.0)
+    wide = replace(base, width_factor=4.0)
+    if wire_geometry(tech.stack, wide)[0] <= backend.limit_um:
+        raise AssertionError("the test needs a width above the backend's limit")
+    refusals = rc_precheck(tech, [rc_geometry(tech.stack, base, backend),
+                                  rc_geometry(tech.stack, wide, backend)])
+    assert len(refusals) == 1 and "wire RC: planes: KeyError:" in next(iter(refusals.values()))
+    calls = backend.calls
+    tech.wire(base)
+    assert backend.calls == calls  # answered from the plan-time memo
+    assert tech.for_run().rc_memo is tech.rc_memo
+
+
+def test_load_tech_refuses_a_below_choice_that_pairs_with_nothing(tmp_path):
+    backend = PlaneChoiceBackend(
+        below={"Metal3": ("Metal2", "Metal1")},
+        above={"Metal3": ("Metal4", "TopMetal1")},
+        pairs={"Metal3": {("Metal1", "Metal4")}})
+    with pytest.raises(ConfigError) as caught:
+        load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=backend)
+    message = str(caught.value)
+    assert "planes" in message and "Metal3" in message and "Metal2" in message
+    assert "no above plane pairs" in message
+
+
+def test_load_tech_refuses_an_above_choice_that_pairs_with_nothing(tmp_path):
+    backend = PlaneChoiceBackend(
+        below={"Metal3": ("Metal2", "Metal1")},
+        above={"Metal3": ("Metal4", "TopMetal1")},
+        pairs={"Metal3": {("Metal1", "Metal4"), ("Metal2", "Metal4")}})
+    with pytest.raises(ConfigError) as caught:
+        load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=backend)
+    message = str(caught.value)
+    assert "planes" in message and "Metal3" in message and "TopMetal1" in message
+    assert "no below plane pairs" in message
+
+
 @pytest.mark.slow
 def test_tech_loads_with_identities(tech):
     assert "ngspice-" in tech.ngspice_id and tech.magic_id

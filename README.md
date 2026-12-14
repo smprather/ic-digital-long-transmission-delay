@@ -351,7 +351,13 @@ subclass (anything else is refused, naming `rc.backend`) with:
   naming the backend. A plane a layer does not offer is unusable on that layer
   everywhere: the Solve tab falls back to the nearest offered plane, sweeps
   and the optimizer skip that layer with the reason, and a fixed route is
-  refused with the offered choices;
+  refused with the offered choices. A backend whose offered planes are not
+  freely combinable also overrides `supports_plane_pair(stack, layer,
+  below_layer, above_layer)`: it receives the resolved planes (`FOX` or a
+  metal below; `none` or a metal above) and returns whether that pair is
+  modelled (the default is True). A choice that pairs with nothing is refused
+  at load; a missing pair is skipped with the reason by sweeps and the
+  optimizer, and the Solve tab offers only the planes that pair;
 - `supports_layer_density()`: optional, defaulting to False; True when
   `rc_per_um` models normalized metal density (`below_density`, `above_density`)
   on adjacent routing layers. When False, density controls are disabled in the
@@ -361,13 +367,23 @@ subclass (anything else is refused, naming `rc.backend`) with:
 
 Every value a backend returns is checked before it can reach a deck:
 `r_ohm_per_um` and `c_f_per_um` must be positive and finite, the ground and
-coupling capacitances non-negative and finite, and every via cut
-resistance positive and finite. Via resistances are checked over the LEF
-cut layers at load, and an unusable RC is refused at first use; a refusal
-names the backend and, for RC, the geometry (layer, width, spacing, below
-and above layers). A cut layer with no LEF `RESISTANCE` under a backend
-that supplies no `via_cut_ohm` is likewise refused at load, naming the cut
-layer, the LEF file and the backend.
+coupling capacitances non-negative and finite, and every via cut resistance
+positive and finite. Via resistances are checked over the LEF cut layers at
+load. A cut layer with no LEF `RESISTANCE` under a backend that supplies no
+`via_cut_ohm` is likewise refused at load, naming the cut layer, the LEF
+file and the backend. A refusal names the backend and, for RC, the geometry
+(layer, width, spacing, below and above layers).
+
+Sweeps and optimizer runs never stop on a wire-RC error from a tool-free
+backend (a site lookup, or the analytical one). Every wire geometry the plan
+can reach is evaluated while it is planned, so the GUI's plan view already
+shows the refusals, and the answers are kept for the run. A geometry the
+backend refuses, by raising or with an unusable value, becomes a skipped
+point or candidate with the reason, e.g. `wire RC: planes: KeyError: Metal4
+has no table entry for 0.8 um`, and the run goes on with the rest. A run
+checks any geometry its plan did not before it simulates. Magic is not
+checked ahead, since each check would be an extraction; a single Solve
+refuses an unusable RC when it meets it.
 
 The `spacing_factor` input sets the requested minimum edge-to-edge gap to
 each same-layer neighbor: `spacing_factor` times the width-dependent LEF

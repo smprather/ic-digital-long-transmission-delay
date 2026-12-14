@@ -1,13 +1,26 @@
+import itertools
 from dataclasses import replace
 
 import pytest
-
 from helpers import PlaneChoiceBackend, SiteWireRCBackend, fake_cap, route
+
 from longhaul.errors import ConfigError, RouteError
 from longhaul.magic_cap import CapPerUm
 from longhaul.model import (
-    RouteInputs, WireModel, above_choices, below_choices, default_route, end_spec,
-    resolve_above, resolve_below, route_facts, tran_bounds_ns, validate_route,
+    RouteInputs,
+    WireModel,
+    above_choices,
+    below_choices,
+    default_route,
+    end_spec,
+    paired_above_choices,
+    paired_below_choices,
+    plane_pair_supported,
+    resolve_above,
+    resolve_below,
+    route_facts,
+    tran_bounds_ns,
+    validate_route,
     wire_model,
 )
 
@@ -219,6 +232,83 @@ def test_validate_route_honors_backend_plane_choices(pdk):
     with pytest.raises(RouteError, match=r"is not offered below Metal4 by the planes backend"):
         validate_route(cfg, catalog, stack,
                        route(pdk, layer="Metal4", below_layer="Metal3", above_layer="none"),
+                       wire_rc_backend=backend)
+
+
+def _pair_backend(pairs=None):
+    """The issue's sparse example: Metal3 offers Metal1/Metal2 and Metal4/Metal5."""
+    return PlaneChoiceBackend(
+        below={"Metal3": ("Metal2", "Metal1")},
+        above={"Metal3": ("Metal4", "TopMetal1")},
+        pairs={"Metal3": {("Metal2", "TopMetal1"), ("Metal1", "Metal4")}}
+        if pairs is None else pairs)
+
+
+def test_plane_pair_helpers(pdk):
+    stack = pdk.stack
+    backend = _pair_backend()
+    assert plane_pair_supported(stack, "Metal3", "Metal2", "TopMetal1", backend)
+    assert not plane_pair_supported(stack, "Metal3", "Metal2", "Metal4", backend)
+    assert paired_above_choices(stack, "Metal3", "Metal2", backend) == ("TopMetal1",)
+    assert paired_above_choices(stack, "Metal3", "Metal1", backend) == ("Metal4",)
+    assert paired_below_choices(stack, "Metal3", backend) == ("Metal1", "Metal2")
+
+    # A pair table that leaves one below with nothing narrows both helpers.
+    sparse = _pair_backend({"Metal3": {("Metal1", "Metal4")}})
+    assert paired_below_choices(stack, "Metal3", sparse) == ("Metal1",)
+    assert paired_above_choices(stack, "Metal3", "Metal2", sparse) == ()
+    assert paired_above_choices(stack, "Metal3", "Metal1", sparse) == ("Metal4",)
+
+
+def test_a_backend_without_the_pair_hook_allows_every_pair(pdk):
+    stack = pdk.stack
+    backend = PlaneChoiceBackend(below={"Metal3": ("Metal2", "Metal1")},
+                                 above={"Metal3": ("Metal4", "TopMetal1")})
+    assert plane_pair_supported(stack, "Metal3", "Metal2", "Metal4", backend)
+    assert paired_below_choices(stack, "Metal3", backend) == ("Metal1", "Metal2")
+    assert paired_above_choices(stack, "Metal3", "Metal2", backend) == ("Metal4", "TopMetal1")
+    # No backend at all: every combination is fine.
+    assert plane_pair_supported(stack, "Metal3", "Metal2", "Metal4")
+    assert plane_pair_supported(stack, "Metal3", "Metal2", "Metal4", SiteWireRCBackend())
+
+
+def test_validate_route_accepts_only_the_existing_pairs(pdk):
+    cfg, catalog, stack = pdk.cfg, pdk.catalog, pdk.stack
+    backend = _pair_backend()
+    for below, above in (("Metal2", "TopMetal1"), ("Metal1", "Metal4")):
+        validate_route(cfg, catalog, stack,
+                       route(pdk, layer="Metal3", below_layer=below, above_layer=above),
+                       wire_rc_backend=backend)
+    with pytest.raises(RouteError) as caught:
+        validate_route(cfg, catalog, stack,
+                       route(pdk, layer="Metal3", below_layer="Metal2",
+                             above_layer="Metal4"),
+                       wire_rc_backend=backend)
+    assert str(caught.value) == (
+        "above_layer: 'Metal4' does not pair with below_layer 'Metal2' on Metal3 "
+        "in the planes backend; with Metal2 below it offers TopMetal1")
+
+
+def test_validate_route_refuses_a_below_that_pairs_with_nothing(pdk):
+    cfg, catalog, stack = pdk.cfg, pdk.catalog, pdk.stack
+    backend = _pair_backend({"Metal3": {("Metal1", "Metal4")}})
+    with pytest.raises(RouteError) as caught:
+        validate_route(cfg, catalog, stack,
+                       route(pdk, layer="Metal3", below_layer="Metal2",
+                             above_layer="TopMetal1"),
+                       wire_rc_backend=backend)
+    assert str(caught.value) == (
+        "below_layer: 'Metal2' pairs with no above plane on Metal3 "
+        "in the planes backend")
+
+
+def test_a_backend_without_the_pair_hook_validates_every_offered_pair(pdk):
+    cfg, catalog, stack = pdk.cfg, pdk.catalog, pdk.stack
+    backend = PlaneChoiceBackend(below={"Metal3": ("Metal2", "Metal1")},
+                                 above={"Metal3": ("Metal4", "TopMetal1")})
+    for below, above in itertools.product(("Metal1", "Metal2"), ("Metal4", "TopMetal1")):
+        validate_route(cfg, catalog, stack,
+                       route(pdk, layer="Metal3", below_layer=below, above_layer=above),
                        wire_rc_backend=backend)
 
 

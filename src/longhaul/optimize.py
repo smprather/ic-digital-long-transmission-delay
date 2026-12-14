@@ -261,6 +261,13 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
             except RouteError as e:
                 store(i, _skipped(route, str(e), wave, limit))
                 continue
+            refusal = getattr(tech, "rc_refusal", None)
+            reason = refusal(route) if refusal is not None else None
+            if reason is not None:
+                # The plan-time precheck refused this geometry: infeasible
+                # before the search, and the backend is not asked again.
+                store(i, _skipped(route, reason, wave, limit))
+                continue
             logger("optimize").debug(
                 "submit %s/%s %s L=%g w=%g s=%g @ %g ns (wave %d)", route.vth,
                 route.family, route.layer, route.length_um, route.width_factor,

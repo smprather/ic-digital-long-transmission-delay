@@ -28,7 +28,10 @@ from longhaul.model import (
     RouteInputs,
     default_route,
     plane_choices,
+    plane_pair_error,
+    plane_pair_supported,
     promote_via_cuts,
+    rc_geometry,
     required_via_cuts,
     tran_bounds_ns,
     validate_route,
@@ -418,6 +421,12 @@ def layer_rules(spec: SweepSpec, layer: str, stack: LayerStack,
         return LayerRules(layer, spec.below, "FOX", None, spec.above, "none", None)
     below, below_reason = _below(spec.below, layer, stack, wire_rc_backend)
     above, above_reason = _above(spec.above, layer, stack, wire_rc_backend)
+    if (below is not None and above is not None
+            and not plane_pair_supported(stack, layer, below, above, wire_rc_backend)):
+        # Both rules resolve, but the backend models no such pair: the layer is
+        # skipped with the same reason validate_route would give the point.
+        above_reason = plane_pair_error(stack, layer, below, above, wire_rc_backend)
+        above = None
     return LayerRules(layer, spec.below, below, below_reason, spec.above, above, above_reason)
 
 
@@ -447,7 +456,15 @@ def fixed_defaults(cfg: Config, catalog: Catalog, stack: LayerStack) -> dict:
 
 
 def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack,
-               th: Thresholds, wire_rc_backend=None) -> SweepPlan:
+               th: Thresholds, wire_rc_backend=None, rc_precheck=None) -> SweepPlan:
+    """Plan the routes and points, with every reachable wire RC checked.
+
+    `rc_precheck`, when given, takes an iterable of `RcGeometry` and returns
+    the refusals by geometry (see `model.rc_precheck`); a refused route is
+    skipped at plan time with the run-time reason, so a tool-free backend is
+    never asked again during the run. A backend that needs tools is not
+    prechecked.
+    """
     supports_planes = (wire_rc_backend is None
                        or wire_rc_backend.supports_over_under_planes())
     supports_density = (wire_rc_backend is None
@@ -672,6 +689,13 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             except RouteError as exc:
                 skip(prefix_curve, shown_x, str(exc))
                 continue
+            if (rc_precheck is not None and wire_rc_backend is not None
+                    and not wire_rc_backend.requires_tools):
+                geometry = rc_geometry(stack, route, wire_rc_backend)
+                refusal = rc_precheck([geometry]).get(geometry)
+                if refusal is not None:
+                    skip(prefix_curve, shown_x, refusal)
+                    continue
             cell = catalog.get(route.vth, route.family, route.drive)
             lo, hi = tran_bounds_ns(cfg, th, cell)
             points = []
@@ -736,7 +760,17 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
     """
     owned = executor is None
     executor = study_executor(tech) if owned else executor
-    points = [(planned.route, point) for planned in plan.routes for point in planned.points]
+
+    def route_refusal(route: RouteInputs) -> str | None:
+        refuse = getattr(tech, "rc_refusal", None)
+        return refuse(route) if refuse is not None else None
+
+    # Before the first simulation, the run checks every planned route itself:
+    # a miss is evaluated and memoized, so a plan built without the planner's
+    # precheck still cannot raise from a tool-free backend mid-run. A refused
+    # route's points become skipped results with the same reason.
+    points = [(planned.route, point, route_refusal(planned.route))
+              for planned in plan.routes for point in planned.points]
 
     def solve_point(route, point) -> PointResult:
         extra = {"executor": executor} if executor is not None else {}
@@ -762,7 +796,10 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
         concurrent = (executor is not None and len(points) > 1
                       and getattr(executor, "allows_concurrent_points", False))
         if not concurrent:
-            for route, point in points:
+            for route, point, refusal in points:
+                if refusal is not None:
+                    yield PointResult(route, point, None, refusal)
+                    continue
                 if cancel is not None and cancel.cancelled:
                     return
                 done = solve_point(route, point)
@@ -774,7 +811,11 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
         workers = max(1, min(len(points), cap)) if cap else min(len(points), 8)
         pool = ThreadPoolExecutor(max_workers=workers)
         try:
-            futures = [pool.submit(solve_point, route, point) for route, point in points]
+            for route, point, refusal in points:
+                if refusal is not None:
+                    yield PointResult(route, point, None, refusal)
+            futures = [pool.submit(solve_point, route, point)
+                       for route, point, refusal in points if refusal is None]
             stopping = False
             for future in as_completed(futures):
                 if stopping:

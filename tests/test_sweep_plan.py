@@ -198,6 +198,126 @@ def test_the_plan_records_the_resolved_below_and_above_of_every_layer(pdk):
     assert p.skipped == ()
 
 
+def test_a_refused_width_is_skipped_and_never_asked_at_run(pdk, tmp_path):
+    from functools import partial
+    from types import SimpleNamespace
+
+    from helpers import WidthLimitBackend, fake_tech
+    from helpers import route as make_route
+
+    from longhaul.model import rc_precheck, wire_geometry
+
+    narrow = wire_geometry(pdk.stack, make_route(pdk, layer="Metal4", width_factor=1.0))[0]
+    wide = wire_geometry(pdk.stack, make_route(pdk, layer="Metal4", width_factor=4.0))[0]
+    backend = WidthLimitBackend("Metal4", (narrow + wide) / 2)
+    tech = fake_tech(pdk, tmp_path, wire_rc_backend=backend)
+    spec = parse_sweep({"sweep": {
+        "x": {"param": "width_factor", "values": [1.0, 4.0]},
+        "fixed": {"layer": "Metal4"}}})
+    planned = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th,
+                         wire_rc_backend=backend,
+                         rc_precheck=partial(rc_precheck, tech))
+    assert [r.route.width_factor for r in planned.routes] == [1.0]
+    assert len(planned.skipped) == 1
+    # The bare KeyError argument, not str(KeyError(...)) with its quotes.
+    assert ("wire RC: planes: KeyError: Metal4 has no table entry"
+            in planned.skipped[0])
+
+    before = backend.calls
+
+    def fake_solve(tech_, route_, limit, **kwargs):
+        tech_.wire(route_)  # the run's wire path: answers come from the memo
+        return SimpleNamespace(status="met")
+
+    from longhaul.sweep import run_sweep
+
+    results = list(run_sweep(tech, planned, "sweep-test", solve_fn=fake_solve))
+    assert results and all(result.result is not None for result in results)
+    assert backend.calls == before
+
+
+def test_run_sweep_prechecks_a_plan_built_without_the_planner(pdk, tmp_path):
+    from types import SimpleNamespace
+
+    from helpers import WidthLimitBackend, fake_tech
+    from helpers import route as make_route
+
+    from longhaul.model import wire_geometry
+    from longhaul.sweep import run_sweep
+
+    narrow = wire_geometry(pdk.stack, make_route(pdk, layer="Metal4", width_factor=1.0))[0]
+    wide = wire_geometry(pdk.stack, make_route(pdk, layer="Metal4", width_factor=4.0))[0]
+    backend = WidthLimitBackend("Metal4", (narrow + wide) / 2)
+    tech = fake_tech(pdk, tmp_path, wire_rc_backend=backend)
+    spec = parse_sweep({"sweep": {
+        "x": {"param": "width_factor", "values": [1.0, 4.0]},
+        "fixed": {"layer": "Metal4"}}})
+    planned = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th,
+                         wire_rc_backend=backend)  # no planner-side precheck
+    assert [r.route.width_factor for r in planned.routes] == [1.0, 4.0]
+    assert backend.calls == 0
+
+    solved = []
+
+    def fake_solve(tech_, route_, limit, **kwargs):
+        tech_.wire(route_)
+        solved.append(route_.width_factor)
+        return SimpleNamespace(status="met")
+
+    results = list(run_sweep(tech, planned, "sweep-test", solve_fn=fake_solve))
+    assert solved == [1.0]
+    # One evaluation per distinct geometry, all before the first solve; the
+    # solve itself reads the memo.
+    assert backend.calls == 2
+    by_width = {result.route.width_factor: result for result in results}
+    assert by_width[1.0].result is not None
+    assert by_width[4.0].result is None
+    assert ("wire RC: planes: KeyError: Metal4 has no table entry"
+            in by_width[4.0].error)
+
+
+def test_a_nan_capacitance_is_refused_at_plan_time(pdk, tmp_path):
+    from functools import partial
+
+    from helpers import NanCapBackend, fake_tech
+    from helpers import route as make_route
+
+    from longhaul.model import rc_precheck, wire_geometry
+
+    narrow = wire_geometry(pdk.stack, make_route(pdk, layer="Metal4", width_factor=1.0))[0]
+    wide = wire_geometry(pdk.stack, make_route(pdk, layer="Metal4", width_factor=4.0))[0]
+    backend = NanCapBackend("Metal4", (narrow + wide) / 2)
+    tech = fake_tech(pdk, tmp_path, wire_rc_backend=backend)
+    spec = parse_sweep({"sweep": {
+        "x": {"param": "width_factor", "values": [1.0, 4.0]},
+        "fixed": {"layer": "Metal4"}}})
+    planned = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th,
+                         wire_rc_backend=backend,
+                         rc_precheck=partial(rc_precheck, tech))
+    assert [r.route.width_factor for r in planned.routes] == [1.0]
+    assert len(planned.skipped) == 1
+    assert "wire RC: planes: ConfigError:" in planned.skipped[0]
+    assert "c=nan" in planned.skipped[0]
+
+
+def test_a_missing_plane_pair_skips_the_layer_with_the_route_reason(pdk):
+    from helpers import PlaneChoiceBackend
+
+    backend = PlaneChoiceBackend(
+        below={"Metal3": ("Metal2",)},
+        above={"Metal3": ("Metal4", "TopMetal1")},
+        pairs={"Metal3": {("Metal2", "TopMetal1")}})
+    p = plan(pdk, x={"param": "layer", "values": ["Metal2", "Metal3"]},
+             backend=backend)
+    assert [r.route.layer for r in p.routes] == ["Metal2"]
+    assert len(p.skipped) == 1
+    assert ("above_layer: 'Metal4' does not pair with below_layer 'Metal2' on Metal3 "
+            "in the planes backend; with Metal2 below it offers TopMetal1") in p.skipped[0]
+    by_layer = {rule.layer: rule for rule in p.layer_rules}
+    assert by_layer["Metal3"].above is None and not by_layer["Metal3"].usable
+    assert "does not pair" in by_layer["Metal3"].reason
+
+
 def test_backend_without_fox_skips_the_layer_under_a_fox_rule(pdk):
     from helpers import PlaneChoiceBackend
 

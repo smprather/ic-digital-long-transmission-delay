@@ -4,6 +4,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import cast
 
@@ -56,6 +57,7 @@ from longhaul.gui.widgets import (
     LAYER_BELOW_HELP,
     NONE_ABOVE_DENSITY_HELP,
 )
+from longhaul.model import rc_precheck
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.sides import SideRoutes
 from longhaul.sweep import (
@@ -194,7 +196,8 @@ class SweepWorker(QThread):
             if tech is not self._tech:
                 try:
                     verified = plan_sweep(plan.spec, tech.cfg, tech.catalog, tech.stack, tech.th,
-                                          wire_rc_backend=tech.wire_rc_backend)
+                                          wire_rc_backend=tech.wire_rc_backend,
+                                          rc_precheck=partial(rc_precheck, tech))
                 except PlanError as exc:
                     raise PlanError(f"technology changed the sweep plan: {exc}") from exc
                 if verified != plan:
@@ -1228,7 +1231,8 @@ class SweepTab(QWidget):
         try:
             return plan_sweep(self.spec(), self.tech.cfg, self.tech.catalog,
                               self.tech.stack, self.tech.th,
-                              wire_rc_backend=self.tech.wire_rc_backend)
+                              wire_rc_backend=self.tech.wire_rc_backend,
+                              rc_precheck=partial(rc_precheck, self.tech))
         except PlanError as exc:
             self._displayed_plan = None
             self.geometry_label.clear()
