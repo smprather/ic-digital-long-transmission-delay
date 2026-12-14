@@ -24,7 +24,8 @@ def test_loads_reference_config():
     assert cfg.pi_per_span == 8
     assert cfg.length_step_um == 100.0
     assert cfg.via_cut_choices == (1, 2, 4) and cfg.via_cuts_default == 1
-    assert cfg.cap_multiplier == Range(1.1, 1.0, 2.0, 0.05)
+    assert cfg.below_scale == Range(1.0, 0.0, 2.0, 0.05)
+    assert cfg.above_scale == Range(1.0, 0.0, 2.0, 0.05)
     assert cfg.width_factor.step == 0.5 and cfg.spacing_factor.step == 0.5
     assert cfg.supply_pin_ohms.step == 10.0 and cfg.max_tran_step_ns == 0.05
     assert cfg.rc_corner == "hrhc" and cfg.magic_style == "ngspice"
@@ -280,9 +281,10 @@ def _edited(tmp_path, old, new):
 @pytest.mark.parametrize("old, new, key", [
     ("step = 0.5", "step = 0", r"wire\.width_factor\.step"),
     ("step = 0.5", "step = 0.4", r"wire\.width_factor"),
-    ("step = 0.05", "step = -0.05", r"wire\.cap_multiplier\.step"),
+    ("step = 0.05", "step = -0.05", r"wire\.below_scale\.step"),
     ("max = 10.0", "max = 1.0", r"wire\.width_factor"),
-    ("default = 1.1", "default = 1.12", r"wire\.cap_multiplier"),
+    ("below_scale]\ndefault = 1.0", "below_scale]\ndefault = 1.12",
+     r"wire\.below_scale"),
 ])
 def test_bad_step_names_key(tmp_path, old, new, key):
     with pytest.raises(ConfigError, match=key):

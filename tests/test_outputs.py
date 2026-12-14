@@ -341,16 +341,17 @@ def _rc_result():
     route = RouteInputs(
         vth="std", family="buf", drive=4, length_um=4000.0, layer="Metal4",
         below_layer="Metal3", above_layer="TopMetal1", width_factor=1.0,
-        spacing_factor=1.0, cap_multiplier=1.1, via_cuts=1, supply_pin_ohms=50.0,
-        end_load=True, below_density=0.3, above_density=0.3)
+        spacing_factor=1.0, via_cuts=1, supply_pin_ohms=50.0,
+        end_load=True, below_density=0.3, above_density=0.3,
+        below_scale=1.1, above_scale=1.1)
     facts = RouteFacts(
-        vdd=1.08, r_ohm_per_um=0.7, c_f_per_um=0.5984e-15,
-        c_ground_f_per_um=0.044e-15 * 1.1, c_couple_f_per_um=0.5e-15 * 1.1,
-        r_total_ohm=2800.0, c_total_f=0.5984e-15 * 4000.0, c_sw_f=3.0e-12,
+        vdd=1.08, r_ohm_per_um=0.7, c_f_per_um=0.548e-15,
+        c_ground_f_per_um=0.048e-15, c_couple_f_per_um=0.5e-15,
+        r_total_ohm=2800.0, c_total_f=0.548e-15 * 4000.0, c_sw_f=3.0e-12,
         drive_ohms=1000.0, via_up_ohm=60.0, via_down_end_ohm=50.0,
         end_input_cap_f=5.0e-15, cell_name="sg13cmos5l_buf_4",
         cell_width_um=3.84, cell_height_um=3.5, restorer_cell=None,
-        cap_multiplier=1.1, c_couple_raw_f_per_um=0.5e-15,
+        below_scale=1.1, above_scale=1.1, c_couple_raw_f_per_um=0.5e-15,
         c_ground_raw_f_per_um=0.044e-15, c_below_raw_f_per_um=0.03e-15,
         c_above_raw_f_per_um=0.01e-15, c_sub_raw_f_per_um=0.004e-15,
         via_down_ohm=60.0, n_stages=4, stage_input_cap_f=5.0e-15,
@@ -373,7 +374,7 @@ def test_rc_totals_and_per_stage():
     r = _rc_result()
     v = outputs.values(r)
     raw_route = 0.544e-15 * 4000.0
-    eff_route = raw_route * 1.1
+    eff_route = 0.548e-15 * 4000.0
     assert v["c_raw_total_f"] == exact(raw_route)
     assert v["c_total_f"] == exact(eff_route)
     assert v["c_raw_stage_f"] == exact(raw_route / 4)
@@ -390,10 +391,10 @@ def test_rc_components_sum_to_the_stage_total():
              "c_sub_stage_f")
     assert sum(v[name] for name in parts) == pytest.approx(
         v["c_stage_f"], rel=1e-9, abs=0.0)
-    assert v["c_couple_stage_f"] == exact(0.55e-15 * 1000.0)
+    assert v["c_couple_stage_f"] == exact(0.5e-15 * 1000.0)
     assert v["c_below_stage_f"] == exact(0.03e-15 * 1.1 * 1000.0)
     assert v["c_above_stage_f"] == exact(0.01e-15 * 1.1 * 1000.0)
-    assert v["c_sub_stage_f"] == exact(0.004e-15 * 1.1 * 1000.0)
+    assert v["c_sub_stage_f"] == exact(0.004e-15 * 1000.0)
     assert v["c_ground_stage_f"] is None
     assert not outputs.shown(outputs.by_name("c_ground_stage_f"), r)
 
@@ -414,9 +415,10 @@ def test_rc_labels_name_layers_and_densities():
 
 def test_rc_fox_below_folds_substrate_into_under():
     r = _rc_result()
-    r = replace(r, route=replace(r.route, below_layer="FOX"))
+    r = replace(r, route=replace(r.route, below_layer="FOX"),
+                facts=replace(r.facts, below_scale=1.0))
     v = outputs.values(r)
-    assert v["c_below_stage_f"] == exact((0.03e-15 + 0.004e-15) * 1.1 * 1000.0)
+    assert v["c_below_stage_f"] == exact((0.03e-15 + 0.004e-15) * 1000.0)
     assert outputs.label(outputs.by_name("c_below_stage_f"), r) == "  Under: FOX"
     assert v["c_sub_stage_f"] is None
     assert not outputs.shown(outputs.by_name("c_sub_stage_f"), r)
@@ -428,13 +430,14 @@ def test_rc_fox_below_folds_substrate_into_under():
 def test_rc_without_a_split_shows_over_plus_under():
     r = _rc_result()
     facts = replace(r.facts, c_below_raw_f_per_um=None,
-                    c_above_raw_f_per_um=None, c_sub_raw_f_per_um=None)
+                    c_above_raw_f_per_um=None, c_sub_raw_f_per_um=None,
+                    below_scale=1.0, above_scale=1.0)
     r = replace(r, facts=facts)
     v = outputs.values(r)
     for name in ("c_below_stage_f", "c_above_stage_f", "c_sub_stage_f"):
         assert v[name] is None
         assert not outputs.shown(outputs.by_name(name), r)
-    assert v["c_ground_stage_f"] == exact(0.044e-15 * 1.1 * 1000.0)
+    assert v["c_ground_stage_f"] == exact(0.044e-15 * 1000.0)
     ground = outputs.by_name("c_ground_stage_f")
     assert outputs.shown(ground, r)
     assert outputs.label(ground, r) == "  Over + under"
@@ -448,18 +451,20 @@ def test_rc_active_effective_coupling_is_unscaled():
     v = outputs.values(r)
     assert v["c_couple_stage_f"] == exact(0.5e-15 * 1000.0)
     assert v["c_below_stage_f"] == exact(0.03e-15 * 1.1 * 1000.0)
-    assert v["c_total_f"] == exact((0.5e-15 + 0.044e-15 * 1.1) * 4000.0)
+    assert v["c_total_f"] == exact((0.5e-15 + 0.048e-15) * 4000.0)
     detail_fn = outputs.by_name("c_stage_f").detail
     assert detail_fn is not None
     detail = detail_fn(r)
     assert detail is not None
-    assert ("ground x 1.1 cap multiplier; coupling as extracted: the active "
-            "deck simulates the neighbors") in detail
+    assert detail.splitlines()[-1] == (
+        "under x 1.1, over x 1.1; substrate and coupling as extracted; "
+        "the active deck simulates the neighbors")
     lumped_fn = outputs.by_name("c_total_f").detail
     assert lumped_fn is not None
     lumped = lumped_fn(_rc_result())
     assert lumped is not None
-    assert "x 1.1 cap multiplier on every component" in lumped
+    assert lumped.splitlines()[-1] == (
+        "under x 1.1, over x 1.1; substrate and coupling as extracted")
 
 
 def test_rc_via_detail_names_the_open_end():
@@ -612,11 +617,12 @@ def test_rc_wire_r_detail_gives_the_corner_temperature_only_when_known():
 
 def test_rc_no_layer_above_keeps_a_reported_over_cap_in_the_total():
     r = _rc_result()
-    r = replace(r, route=replace(r.route, above_layer="none"))
+    r = replace(r, route=replace(r.route, above_layer="none"),
+                facts=replace(r.facts, above_scale=1.0))
     v = outputs.values(r)
     # The backend reported 0.01 fF/um over: it stays in the totals and its row shows.
     assert v["c_raw_total_f"] == pytest.approx(0.544e-15 * 4000.0)
-    assert v["c_above_stage_f"] == pytest.approx(0.01e-15 * 1.1 * 1000.0)
+    assert v["c_above_stage_f"] == pytest.approx(0.01e-15 * 1000.0)
     assert outputs.label(outputs.by_name("c_above_stage_f"), r) == "  Over"
     zero = replace(r, facts=replace(
         r.facts, c_above_raw_f_per_um=0.0, c_ground_raw_f_per_um=0.034e-15))

@@ -117,11 +117,12 @@ class Config:
     above_layer: str
     below_density: Range
     above_density: Range
+    below_scale: Range
+    above_scale: Range
     via_cut_choices: tuple[int, ...]
     via_cuts_default: int
     width_factor: Range
     spacing_factor: Range
-    cap_multiplier: Range
     pull_ohms: float
     magic_tech: Path | None
     magicrc: Path | None
@@ -487,6 +488,7 @@ def _optional_table(root: dict, dotted: str) -> dict | None:
 
 
 DEFAULT_DENSITY_RANGE = Range(default=0.3, min=0.1, max=1.0, step=0.1)
+DEFAULT_SCALE_RANGE = Range(default=1.0, min=0.0, max=2.0, step=0.05)
 
 
 def _optional_density_range(root: dict, dotted: str) -> Range:
@@ -499,6 +501,12 @@ def _optional_density_range(root: dict, dotted: str) -> Range:
             f"config key {dotted}: density bounds must lie in (0, 1], "
             f"got {rng.min!r}..{rng.max!r}")
     return rng
+
+
+def _optional_scale_range(root: dict, dotted: str) -> Range:
+    if _optional_table(root, dotted) is None:
+        return DEFAULT_SCALE_RANGE
+    return _range(root, dotted)
 
 
 def _wire_neighbor_layer(root: dict, key: str, old_key: str) -> str:
@@ -780,6 +788,13 @@ def load_config(path: Path) -> Config:
         raise ConfigError(
             "path.max_pi_segment_um was replaced by path.pi_per_span "
             "(π segments per span)")
+    wire = root.get("wire")
+    if isinstance(wire, dict) and "cap_multiplier" in wire:
+        raise ConfigError(
+            "wire.cap_multiplier was removed in 0.10.0: same-layer coupling is "
+            "never scaled (Active side routes simulate switching neighbors); "
+            "[wire.below_scale] and [wire.above_scale] scale the caps to the "
+            "layers below and above. Delete [wire.cap_multiplier].")
     base = path.parent
     sources = []
     for i, entry in enumerate(_list(root, "liberty.sources")):
@@ -828,11 +843,12 @@ def load_config(path: Path) -> Config:
         above_layer=_wire_neighbor_layer(root, "above_layer", "over_layer"),
         below_density=_optional_density_range(root, "wire.below_density"),
         above_density=_optional_density_range(root, "wire.above_density"),
+        below_scale=_optional_scale_range(root, "wire.below_scale"),
+        above_scale=_optional_scale_range(root, "wire.above_scale"),
         via_cut_choices=tuple(cuts),
         via_cuts_default=_scalar(root, "wire.via_cuts.default", "int"),
         width_factor=_range(root, "wire.width_factor"),
         spacing_factor=_range(root, "wire.spacing_factor"),
-        cap_multiplier=_range(root, "wire.cap_multiplier"),
         pull_ohms=_scalar(root, "experimental.pull_ohms", "float"),
         shield_tap_um=_optional_positive(root, "side_routes.shield_tap_um", 50.0),
         magic_tech=(_asset(_scalar(root, "rc.magic_tech", "str"), base) if magic_keys

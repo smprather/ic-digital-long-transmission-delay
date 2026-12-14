@@ -236,7 +236,8 @@ above_density = 0.6
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
-cap_multiplier = 1.1
+below_scale = 1.0
+above_scale = 1.0
 via_cuts = 1
 
 [free]
@@ -293,11 +294,13 @@ def test_gui_grays_out_density_for_non_density_backend_and_fox_none(qtbot, pdk, 
     qtbot.addWidget(keep_alive(w))
     assert w.below_density_slider.isEnabled()
     assert w.above_density_slider.isEnabled()
-    w.below_combo.setCurrentText("FOX")
+    w.below_check.setChecked(False)
     assert not w.below_density_slider.isEnabled()
+    assert not w.below_scale_slider.isEnabled()
     assert w.above_density_slider.isEnabled()
-    w.above_combo.setCurrentText("none")
+    w.above_check.setChecked(False)
     assert not w.above_density_slider.isEnabled()
+    assert not w.above_scale_slider.isEnabled()
 
     # Non-layout LUT backend (supports planes, does NOT support density): grayed out everywhere.
     lut_tech = fake_tech(pdk, tmp_path / "lut")

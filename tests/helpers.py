@@ -173,7 +173,7 @@ class SiteWireRCBackend(WireRCBackend):
         return True
 
     def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, below_layer, above_layer,
-                  cap_multiplier, below_density=1.0, above_density=1.0,
+                  below_density=1.0, above_density=1.0,
                   rules=None, stack=None, cancel=None):
         return RCPerUm(0.05, 2e-16, 1.2e-16, 0.8e-16)
 
@@ -279,7 +279,7 @@ def synthetic_route(**changes):
     base = RouteInputs(
         vth="std", family="buf", drive=1, length_um=1000.0,
         layer="Metal3", below_layer="Metal2", above_layer="Metal4",
-        width_factor=1.0, spacing_factor=1.0, cap_multiplier=1.0,
+        width_factor=1.0, spacing_factor=1.0,
         via_cuts=1, supply_pin_ohms=0.0, end_load=False)
     return replace(base, **changes)
 
@@ -330,7 +330,8 @@ def synthetic_tech(workers=2):
         end_load_family="buf", end_load_drive=1,
         width_factor=SimpleNamespace(min=0.1),
         spacing_factor=SimpleNamespace(min=0.1),
-        cap_multiplier=SimpleNamespace(min=0.1),
+        below_scale=SimpleNamespace(min=1.0),
+        above_scale=SimpleNamespace(min=1.0),
         below_density=SimpleNamespace(min=0.1, max=1.0),
         above_density=SimpleNamespace(min=0.1, max=1.0),
         supply_pin_ohms=SimpleNamespace(min=0.0),
@@ -555,7 +556,8 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap, wire_rc_backend=None):
     """
     from types import SimpleNamespace
 
-    from longhaul.model import RcMemo, rc_geometry, rc_precheck
+    from longhaul.model import RcMemo, rc_geometry, rc_precheck, scale_refusal
+    from longhaul.wire_rc import RCPerUm
 
     wire_rc_backend = wire_rc_backend or FakeWireRCBackend(cap_fn)
     transient_backend = FixedTransientBackend()
@@ -576,9 +578,14 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap, wire_rc_backend=None):
     tech.wire = wire
 
     def rc_refusal(route):
-        return rc_precheck(
-            tech, [rc_geometry(tech.stack, route, wire_rc_backend)]).get(
-                rc_geometry(tech.stack, route, wire_rc_backend))
+        geometry = rc_geometry(tech.stack, route, wire_rc_backend)
+        refusal = rc_precheck(tech, [geometry]).get(geometry)
+        if refusal is not None:
+            return refusal
+        rc = tech.rc_memo.get(geometry)
+        if isinstance(rc, RCPerUm):
+            return scale_refusal(rc, route, wire_rc_backend.name)
+        return None
 
     tech.rc_refusal = rc_refusal
     tech.via_cut_ohm = lambda cut: wire_rc_backend.via_cut_ohm(

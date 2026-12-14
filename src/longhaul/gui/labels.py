@@ -15,10 +15,11 @@ SETTING_LABELS = {
     "above_layer": "Layer above",
     "below_density": "Below density",
     "above_density": "Above density",
+    "below_scale": "Below scale",
+    "above_scale": "Above scale",
     "via_cuts": "Via cuts",
     "supply_pin_ohms": "Supply R",
     "sigma": "N sigma",
-    "cap_multiplier": "Cap mult",
     "end_load": "End load",
 }
 

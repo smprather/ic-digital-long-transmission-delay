@@ -11,8 +11,8 @@ from longhaul import outputs as outputs_mod
 from longhaul.errors import PlanError
 from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 
-NUMERIC = ("length_um", "width_factor", "spacing_factor", "cap_multiplier",
-           "below_density", "above_density",
+NUMERIC = ("length_um", "width_factor", "spacing_factor",
+           "below_density", "above_density", "below_scale", "above_scale",
            "supply_pin_ohms", "max_tran_ns", "sigma")
 CATEGORICAL = ("vth", "family", "drive", "layer", "below_layer", "above_layer",
                "via_cuts", "end_load")
@@ -133,6 +133,10 @@ def _number(value: Any, key: str) -> float:
 def _parse_axis(raw: Any, key: str, *, default_count: bool) -> Axis:
     raw = _table(raw, key, ("param", "values", "from", "to", "count", "step"))
     param = raw.get("param")
+    if param == "cap_multiplier":
+        raise PlanError(
+            f"{key}.param: 'cap_multiplier' was removed in 0.10.0: coupling is never "
+            f"scaled; use below_scale and above_scale for the layers below and above")
     if param == "ground_plane":
         raise PlanError(f"{key}.param: 'ground_plane' was renamed 'below_layer'")
     if param == "over_layer":
@@ -264,6 +268,10 @@ def parse_sweep(doc: dict) -> SweepSpec:
         raise PlanError("sweep.fixed: must be a table")
     fixed = {}
     for k, v in raw_fixed.items():
+        if k == "cap_multiplier":
+            raise PlanError(
+                "sweep.fixed.cap_multiplier was removed in 0.10.0: coupling is never "
+                "scaled; use below_scale and above_scale for the layers below and above")
         if k == "ground_plane":
             raise PlanError("sweep.fixed.ground_plane was renamed sweep.fixed.below_layer")
         if k == "over_layer":

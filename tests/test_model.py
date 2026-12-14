@@ -95,21 +95,25 @@ def test_open_route_facts_have_no_final_down_via(pdk):
 def test_magic_split_sums_to_ground(tech):
     route_ = default_route(tech.cfg, tech.catalog, tech.stack)
     wire = tech.wire(route_)
-    assert wire.cap_multiplier == route_.cap_multiplier
+    assert (wire.below_scale, wire.above_scale) == (
+        route_.below_scale, route_.above_scale)
     assert wire.c_below_f_per_um is not None
     assert wire.c_above_f_per_um is not None
     assert wire.c_sub_f_per_um is not None
     assert wire.c_below_f_per_um > 0
     assert (wire.c_below_f_per_um + wire.c_above_f_per_um + wire.c_sub_f_per_um
-            == exact(wire.c_ground_f_per_um))
+            == exact(wire.c_ground_raw_f_per_um))
+    assert wire.c_ground_f_per_um == exact(
+        wire.c_below_f_per_um * wire.below_scale
+        + wire.c_above_f_per_um * wire.above_scale + wire.c_sub_f_per_um)
 
 
-def test_analytic_split_is_all_under(pdk):
+def test_analytic_split_is_all_substrate(pdk):
     backend = AnalyticalWireRCBackend()
-    rc = backend.rc_per_um(pdk.cfg, pdk.pvt, "Metal4", 0.2, 0.28, None, None, 1.0)
-    assert rc.c_below_f_per_um == rc.c_ground_f_per_um
+    rc = backend.rc_per_um(pdk.cfg, pdk.pvt, "Metal4", 0.2, 0.28, None, None)
+    assert rc.c_below_f_per_um == 0.0
     assert rc.c_above_f_per_um == 0.0
-    assert rc.c_sub_f_per_um == 0.0
+    assert rc.c_sub_f_per_um == rc.c_ground_f_per_um
 
 
 def test_a_partial_or_inconsistent_split_is_refused(pdk):
@@ -139,24 +143,26 @@ def test_a_backend_without_a_split_still_works(pdk):
     assert wire.c_below_f_per_um is None
     assert wire.c_above_f_per_um is None
     assert wire.c_sub_f_per_um is None
-    assert wire.cap_multiplier == r.cap_multiplier
+    assert (wire.below_scale, wire.above_scale) == (
+        r.below_scale, r.above_scale)
     facts = route_facts(cfg, pdk.pvt, catalog, r, wire,
                         end_spec(cfg, catalog, r), 3)
     assert facts.c_below_raw_f_per_um is None
     assert facts.c_above_raw_f_per_um is None
     assert facts.c_sub_raw_f_per_um is None
-    assert facts.c_ground_raw_f_per_um == exact(
-        wire.c_ground_f_per_um / r.cap_multiplier)
-    assert facts.c_couple_raw_f_per_um == exact(wire.c_couple_unscaled_f_per_um)
+    assert facts.c_ground_raw_f_per_um == exact(wire.c_ground_f_per_um)
+    assert facts.c_couple_raw_f_per_um == exact(wire.c_couple_f_per_um)
 
 
 def test_wire_model_fills_the_split_from_the_cap_fn(pdk):
     r = route(pdk)
     wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
-    assert wire.cap_multiplier == r.cap_multiplier
-    assert wire.c_below_f_per_um == exact(40e-18 * r.cap_multiplier)
+    assert (wire.below_scale, wire.above_scale) == (r.below_scale, r.above_scale)
+    assert wire.c_below_f_per_um == exact(40e-18)
     assert wire.c_above_f_per_um == 0.0
     assert wire.c_sub_f_per_um == 0.0
+    assert wire.c_ground_raw_f_per_um == exact(40e-18)
+    assert wire.c_couple_f_per_um == exact(500e-18)
 
 
 def test_wire_model_end_cell_override(pdk):
@@ -175,7 +181,7 @@ def test_metal4_min_width_at_ss(pdk):
     assert isinstance(w, WireModel)
     assert w.width_um == pytest.approx(0.20) and w.spacing_um == pytest.approx(0.28)
     assert w.r_ohm_per_um == pytest.approx(0.103 / 0.2 * (1 + 3500e-6 * (125 - 26.85)))
-    assert w.c_f_per_um == pytest.approx(540e-18 * 1.1, rel=1e-9, abs=0.0)
+    assert w.c_f_per_um == pytest.approx(540e-18, rel=1e-9, abs=0.0)
     assert w.cap == CapPerUm(500.0, 40.0, 0.0, 0.0)
     assert (w.cuts, w.via_up_ohm, w.via_down_ohm) == (1, pytest.approx(60.0), pytest.approx(60.0))
     assert w.via_down_end_ohm == pytest.approx(60.0)
@@ -397,7 +403,8 @@ def test_no_hook_backend_keeps_todays_choices_and_messages(pdk):
 
 @pytest.mark.parametrize("change,field", [
     ({"length_um": 0}, "length_um"), ({"width_factor": 0.5}, "width_factor"),
-    ({"spacing_factor": 0.5}, "spacing_factor"), ({"cap_multiplier": 0.0}, "cap_multiplier"),
+    ({"spacing_factor": 0.5}, "spacing_factor"),
+    ({"below_scale": -0.05}, "below_scale"), ({"above_scale": -0.05}, "above_scale"),
     ({"supply_pin_ohms": -1.0}, "supply_pin_ohms"),
     ({"below_layer": "Metal4"}, "below_layer"), ({"below_layer": "Metal2"}, "below_layer"),
     ({"above_layer": "Metal3"}, "above_layer"),
@@ -423,7 +430,7 @@ def test_validate_route_checks_end_load_cell(pdk):
 
 
 @pytest.mark.parametrize("field", ["length_um", "width_factor", "spacing_factor",
-                                   "cap_multiplier", "supply_pin_ohms"])
+                                   "below_scale", "above_scale", "supply_pin_ohms"])
 @pytest.mark.parametrize("value", [float("inf"), float("nan"), float("-inf")])
 def test_validate_route_rejects_non_finite(pdk, field, value):
     with pytest.raises(RouteError, match=rf"^{field}: "):

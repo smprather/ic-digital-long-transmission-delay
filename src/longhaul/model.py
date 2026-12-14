@@ -28,15 +28,20 @@ class RouteInputs:
     above_layer: str
     width_factor: float
     spacing_factor: float
-    cap_multiplier: float
     via_cuts: int
     supply_pin_ohms: float
     end_load: bool
     below_density: float = 0.3
     above_density: float = 0.3
+    below_scale: float = 1.0
+    above_scale: float = 1.0
     sides: SideRoutes = field(default_factory=SideRoutes)
 
     def __post_init__(self) -> None:
+        if self.below_layer in ("FOX", "fox"):
+            object.__setattr__(self, "below_scale", 1.0)
+        if self.above_layer == "none":
+            object.__setattr__(self, "above_scale", 1.0)
         object.__setattr__(self, "sides", self.sides.effective())
 
 
@@ -55,9 +60,6 @@ class WireModel:
     c_f_per_um: float
     c_ground_f_per_um: float
     c_couple_f_per_um: float
-    # Total lateral coupling to both neighbors before the multiplier, which
-    # the scaled fields above have already applied.
-    c_couple_unscaled_f_per_um: float
     cap: CapPerUm | None  # None when using wire RC backend
     via_up_ohm: float
     via_down_ohm: float
@@ -65,7 +67,9 @@ class WireModel:
     c_below_f_per_um: float | None = None
     c_above_f_per_um: float | None = None
     c_sub_f_per_um: float | None = None
-    cap_multiplier: float = 1.0
+    below_scale: float = 1.0
+    above_scale: float = 1.0
+    c_ground_raw_f_per_um: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -97,7 +101,8 @@ class RouteFacts:
     cell_width_um: float
     cell_height_um: float
     restorer_cell: str | None
-    cap_multiplier: float = 1.0
+    below_scale: float = 1.0
+    above_scale: float = 1.0
     c_couple_raw_f_per_um: float = 0.0
     c_ground_raw_f_per_um: float = 0.0
     c_below_raw_f_per_um: float | None = None
@@ -144,11 +149,6 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
     else:
         end_input_cap = 0.0
     c_sw = c_total + (n_stages - 1) * cell.input_cap_f + end_input_cap
-    multiplier = wire.cap_multiplier
-
-    def raw(scaled: float | None) -> float | None:
-        return None if scaled is None else scaled / multiplier
-
     return RouteFacts(
         vdd=pvt.voltage,
         r_ohm_per_um=wire.r_ohm_per_um,
@@ -167,12 +167,13 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
         cell_width_um=cell.width_um,
         cell_height_um=cell.height_um,
         restorer_cell=restorer_cell,
-        cap_multiplier=multiplier,
-        c_couple_raw_f_per_um=wire.c_couple_unscaled_f_per_um,
-        c_ground_raw_f_per_um=wire.c_ground_f_per_um / multiplier,
-        c_below_raw_f_per_um=raw(wire.c_below_f_per_um),
-        c_above_raw_f_per_um=raw(wire.c_above_f_per_um),
-        c_sub_raw_f_per_um=raw(wire.c_sub_f_per_um),
+        below_scale=wire.below_scale,
+        above_scale=wire.above_scale,
+        c_couple_raw_f_per_um=wire.c_couple_f_per_um,
+        c_ground_raw_f_per_um=wire.c_ground_raw_f_per_um,
+        c_below_raw_f_per_um=wire.c_below_f_per_um,
+        c_above_raw_f_per_um=wire.c_above_f_per_um,
+        c_sub_raw_f_per_um=wire.c_sub_f_per_um,
         via_down_ohm=wire.via_down_ohm,
         n_stages=n_stages,
         stage_input_cap_f=cell.input_cap_f,
@@ -342,12 +343,13 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
         above_layer=resolve_above(stack, cfg.layer, cfg.above_layer),
         width_factor=cfg.width_factor.default,
         spacing_factor=cfg.spacing_factor.default,
-        cap_multiplier=cfg.cap_multiplier.default,
         via_cuts=cfg.via_cuts_default,
         supply_pin_ohms=cfg.supply_pin_ohms.default,
         end_load=cfg.end_load_enabled,
         below_density=cfg.below_density.default,
         above_density=cfg.above_density.default,
+        below_scale=cfg.below_scale.default,
+        above_scale=cfg.above_scale.default,
     )
     # The config's default width is an automatic choice, so its LEF floor is
     # promoted here; an explicit route value is still validated, not promoted.
@@ -469,7 +471,8 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         raise RouteError("sides: active side routes need experimental.pull_ohms = 0")
     if not route.length_um > 0:
         raise RouteError(f"length_um: must be positive, got {route.length_um}")
-    for name in ("width_factor", "spacing_factor", "cap_multiplier", "supply_pin_ohms"):
+    for name in ("width_factor", "spacing_factor", "below_scale", "above_scale",
+                 "supply_pin_ohms"):
         low = getattr(cfg, name).min
         if getattr(route, name) < low:
             raise RouteError(f"{name}: {getattr(route, name)} is below the minimum {low}")
@@ -592,16 +595,23 @@ def wire_model(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack, rules
         return via_stack_ohm(lambda cut: magic_via_cut_ohm(cfg, cut, rules), stack,
                              pin_layer, route.layer, cuts)
 
+    below = cap.down_af * 1e-18
+    above = cap.up_af * 1e-18
+    sub = cap.sub_af * 1e-18
+    couple = cap.couple_af * 1e-18
+    ground_raw = below + above + sub
+    ground = below * route.below_scale + above * route.above_scale + sub
     return WireModel(
         width_um=width, spacing_um=spacing, cuts=cuts,
-        r_ohm_per_um=r_per_um, c_f_per_um=cap.total_af * 1e-18 * route.cap_multiplier,
-        c_ground_f_per_um=(cap.down_af + cap.up_af + cap.sub_af) * 1e-18 * route.cap_multiplier,
-        c_couple_f_per_um=cap.couple_af * 1e-18 * route.cap_multiplier,
-        c_couple_unscaled_f_per_um=cap.couple_af * 1e-18,
-        c_below_f_per_um=cap.down_af * 1e-18 * route.cap_multiplier,
-        c_above_f_per_um=cap.up_af * 1e-18 * route.cap_multiplier,
-        c_sub_f_per_um=cap.sub_af * 1e-18 * route.cap_multiplier,
-        cap_multiplier=route.cap_multiplier,
+        r_ohm_per_um=r_per_um, c_f_per_um=ground + couple,
+        c_ground_f_per_um=ground,
+        c_couple_f_per_um=couple,
+        c_below_f_per_um=below,
+        c_above_f_per_um=above,
+        c_sub_f_per_um=sub,
+        below_scale=route.below_scale,
+        above_scale=route.above_scale,
+        c_ground_raw_f_per_um=ground_raw,
         cap=cap, via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))
 
@@ -680,6 +690,16 @@ def _split_parts(rc: RCPerUm, name: str) -> tuple[float, float, float] | None:
     return below, above, sub
 
 
+def scale_refusal(rc: RCPerUm, route: RouteInputs, backend_name: str) -> str | None:
+    """Why `route`'s scales cannot be applied to a backend with no plane split."""
+    split = (rc.c_below_f_per_um, rc.c_above_f_per_um, rc.c_sub_f_per_um)
+    if (all(value is None for value in split)
+            and (route.below_scale != 1.0 or route.above_scale != 1.0)):
+        return (f"wire RC: {backend_name}: reports no under/over/substrate split, "
+                f"so below_scale and above_scale must be 1")
+    return None
+
+
 def _checked_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
                 rules: MagicRules | None, geometry: RcGeometry,
                 cancel=None) -> RCPerUm:
@@ -693,7 +713,7 @@ def _checked_rc(cfg: Config, pvt: Pvt, wire_rc_backend, stack: LayerStack,
     rc = wire_rc_backend.rc_per_um(
         cfg=cfg, pvt=pvt, layer=geometry.layer, width_um=geometry.width_um,
         spacing_um=geometry.spacing_um, below_layer=geometry.below_layer,
-        above_layer=geometry.above_layer, cap_multiplier=1.0, rules=rules,
+        above_layer=geometry.above_layer, rules=rules,
         stack=stack, cancel=cancel, **density_kwargs)
     bad = []
     if not (math.isfinite(rc.r_ohm_per_um) and rc.r_ohm_per_um > 0):
@@ -783,18 +803,29 @@ def wire_from_backend(cfg: Config, pvt: Pvt, catalog: Catalog, stack: LayerStack
             lambda cut: wire_rc_backend.via_cut_ohm(cfg, pvt, cut, stack, rules),
             stack, pin_layer, route.layer, cuts)
 
-    multiplier = route.cap_multiplier
     split = _split_parts(rc, wire_rc_backend.name)
+    refusal = scale_refusal(rc, route, wire_rc_backend.name)
+    if refusal is not None:
+        raise ConfigError(refusal)
+    below = above = sub = None
+    if split is not None:
+        below, above, sub = split
+    ground_raw = rc.c_ground_f_per_um
+    ground = ground_raw
+    if below is not None and above is not None and sub is not None:
+        ground = below * route.below_scale + above * route.above_scale + sub
+    couple = rc.c_couple_f_per_um
     return WireModel(
         width_um=width, spacing_um=spacing, cuts=cuts,
-        r_ohm_per_um=rc.r_ohm_per_um, c_f_per_um=rc.c_f_per_um * multiplier,
-        c_ground_f_per_um=rc.c_ground_f_per_um * multiplier,
-        c_couple_f_per_um=rc.c_couple_f_per_um * multiplier,
-        c_couple_unscaled_f_per_um=rc.c_couple_f_per_um,
-        c_below_f_per_um=None if split is None else split[0] * multiplier,
-        c_above_f_per_um=None if split is None else split[1] * multiplier,
-        c_sub_f_per_um=None if split is None else split[2] * multiplier,
-        cap_multiplier=multiplier,
+        r_ohm_per_um=rc.r_ohm_per_um, c_f_per_um=ground + couple,
+        c_ground_f_per_um=ground,
+        c_couple_f_per_um=couple,
+        c_below_f_per_um=below,
+        c_above_f_per_um=above,
+        c_sub_f_per_um=sub,
+        below_scale=route.below_scale,
+        above_scale=route.above_scale,
+        c_ground_raw_f_per_um=ground_raw,
         cap=None,
         via_up_ohm=via(cell.pin_layer), via_down_ohm=via(cell.pin_layer),
         via_down_end_ohm=via(end_cell.pin_layer))

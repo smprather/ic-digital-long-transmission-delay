@@ -105,12 +105,24 @@ max = 10.0
 # Sliders snap to step, and a tick marks every step.
 step = 0.5
 
-# All wire capacitance (to the neighbors and the layers below and above) goes
-# straight to ground and is scaled by this factor. (min and max are
-# placeholders.)
-[wire.cap_multiplier]
-default = 1.1
-min = 1.0
+# Switching of unknown amount on the signal routes (not the power grid) in the
+# layer below: an effective Miller factor on the cap to that layer's stripes.
+# Above 1 they switch against the route, below 1 with it, 1 is quiet. The cap
+# to the substrate and to same-layer neighbors is never scaled.
+[wire.below_scale]
+default = 1.0
+min = 0.0
+max = 2.0
+# Sliders snap to step, and a tick marks every step.
+step = 0.05
+
+# Switching of unknown amount on the signal routes (not the power grid) in the
+# layer above: an effective Miller factor on the cap to that layer's stripes.
+# Above 1 they switch against the route, below 1 with it, 1 is quiet. The cap
+# to the substrate and to same-layer neighbors is never scaled.
+[wire.above_scale]
+default = 1.0
+min = 0.0
 max = 2.0
 # Sliders snap to step, and a tick marks every step.
 step = 0.05

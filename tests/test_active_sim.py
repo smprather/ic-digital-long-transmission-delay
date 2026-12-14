@@ -124,15 +124,15 @@ def _deck_caps(tech, route, prefix):
             if line.startswith(prefix)]
 
 
-def test_multiplier_moves_only_ground_capacitance(tech):
+def test_below_scale_moves_only_ground_capacitance(tech):
     sides = _both("same")
-    plain = _deck_caps(tech, _route(tech, sides, cap_multiplier=1.0), "Cl")
-    scaled = _deck_caps(tech, _route(tech, sides, cap_multiplier=1.5), "Cl")
+    plain = _deck_caps(tech, _route(tech, sides, below_scale=1.0), "Cl")
+    scaled = _deck_caps(tech, _route(tech, sides, below_scale=1.5), "Cl")
     assert plain and plain == scaled
 
-    # The multiplier still does its lumped job: ground caps (and the deck) move.
-    ground_plain = _deck_caps(tech, _route(tech, sides, cap_multiplier=1.0), "Cg")
-    ground_scaled = _deck_caps(tech, _route(tech, sides, cap_multiplier=1.5), "Cg")
+    # The scale still does its job: ground caps (and the deck) move.
+    ground_plain = _deck_caps(tech, _route(tech, sides, below_scale=1.0), "Cg")
+    ground_scaled = _deck_caps(tech, _route(tech, sides, below_scale=1.5), "Cg")
     assert ground_plain != ground_scaled
 
 

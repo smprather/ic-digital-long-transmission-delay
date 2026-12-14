@@ -1056,16 +1056,15 @@ def test_each_stage_is_looked_up_at_its_own_slew_and_unscaled_load(pdk, tmp_path
                                                                   monkeypatch):
     tech = _with_variation(fake_tech(pdk, tmp_path), RecordingVariation())
     patch_runner(monkeypatch, tech, good_runner())
-    r = route(pdk, length_um=2000.0, cap_multiplier=2.0, end_load=True)
+    r = route(pdk, length_um=2000.0, below_scale=2.0, end_load=True)
     p = simulate(tech, r, 2, max_tran_ns=0.25)
 
     calls = tech.catalog.get(r.vth, r.family, r.drive).variation.calls
     assert len(calls) == 4  # two decks, two stages each
     end_cap = pdk.catalog.get(r.vth, pdk.cfg.end_load_family,
                               pdk.cfg.end_load_drive).input_cap_f
-    # The load never carries cap_multiplier: the wire's configured 2x is a
-    # model of surrounding aggression, not part of this cell's load.
-    seg_f = tech.wire(r).c_f_per_um / 2.0 * (r.length_um / 2)
+    # The load never carries the plane scales: the cell sees the extracted cap.
+    seg_f = probe.extracted_cap_per_um(tech.wire(r)) * (r.length_um / 2)
     first = [c for c in calls if c[1] == 0.25e-9]
     assert len(first) == 2
     assert first[0][2] == pytest.approx(

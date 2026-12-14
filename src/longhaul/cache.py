@@ -226,6 +226,8 @@ def _config_settings(tech: "Tech") -> dict:
     cfg = tech.cfg
     return {
         "pull_ohms": cfg.pull_ohms,
+        "below_scale": dataclasses.asdict(cfg.below_scale),
+        "above_scale": dataclasses.asdict(cfg.above_scale),
         "shield_tap_um": cfg.shield_tap_um,
         "delay_target_swing_pct": cfg.delay_target_swing_pct,
         "pi_per_span": cfg.pi_per_span,
@@ -349,7 +351,8 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
             "via_cut_choices": list(cfg.via_cut_choices),
             "width_factor": dataclasses.asdict(cfg.width_factor),
             "spacing_factor": dataclasses.asdict(cfg.spacing_factor),
-            "cap_multiplier": dataclasses.asdict(cfg.cap_multiplier),
+            "below_scale": dataclasses.asdict(cfg.below_scale),
+            "above_scale": dataclasses.asdict(cfg.above_scale),
             "below_density": dataclasses.asdict(cfg.below_density),
             "above_density": dataclasses.asdict(cfg.above_density),
             "supply_pin_ohms": dataclasses.asdict(cfg.supply_pin_ohms),
@@ -503,7 +506,7 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
              for name in sorted(cell_map)}
     wire_post = dataclasses.asdict(wire)
     for name in ("c_below_f_per_um", "c_above_f_per_um", "c_sub_f_per_um",
-                 "cap_multiplier"):
+                 "below_scale", "above_scale"):
         wire_post.pop(name, None)
     post = {
         "route": dataclasses.asdict(route),

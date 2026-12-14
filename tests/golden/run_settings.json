@@ -1,4 +1,16 @@
 {
+  "above_scale": {
+    "default": 1.0,
+    "max": 2.0,
+    "min": 0.0,
+    "step": 0.05
+  },
+  "below_scale": {
+    "default": 1.0,
+    "max": 2.0,
+    "min": 0.0,
+    "step": 0.05
+  },
   "delay_target_swing_pct": 50.0,
   "end_load": {
     "drive": 4,

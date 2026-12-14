@@ -255,20 +255,15 @@ def _rc_values(result: SolveResult, *, effective: bool,
     if stage and n <= 0:
         return None
     factor = result.route.length_um / n if stage else result.route.length_um
-    m = f.cap_multiplier
     split = _rc_split(f)
     couple = f.c_couple_raw_f_per_um
-    # The totals always use the whole ground cap, which the split sums to.
     ground = f.c_ground_raw_f_per_um
     if split is not None:
         below, above, sub = split
-    if effective:
-        couple *= 1.0 if _rc_active(result) else m
-        if split is not None:
-            below *= m
-            above *= m
-            sub *= m
-        ground *= m
+        if effective:
+            below *= f.below_scale
+            above *= f.above_scale
+            ground = below + above + sub
     values = {"couple": couple * factor, "ground": ground * factor}
     if split is not None:
         values.update({"below": below * factor, "above": above * factor,
@@ -361,12 +356,19 @@ def _rc_components_detail(result: SolveResult, *, effective: bool,
             lines.append(f"{label(by_name('c_sub_stage_f'), result)}: "
                          f"{format_si(values['sub'], 'F')}")
     if effective:
-        m = f.cap_multiplier
-        if _rc_active(result):
-            lines.append(f"ground x {m:g} cap multiplier; coupling as extracted: "
-                         f"the active deck simulates the neighbors")
+        scaled = []
+        if f.below_scale != 1:
+            scaled.append(f"under x {f.below_scale:g}")
+        if f.above_scale != 1:
+            scaled.append(f"over x {f.above_scale:g}")
+        if scaled:
+            line = (", ".join(scaled) +
+                    "; substrate and coupling as extracted")
         else:
-            lines.append(f"x {m:g} cap multiplier on every component")
+            line = "as extracted"
+        if _rc_active(result):
+            line += "; the active deck simulates the neighbors"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -537,7 +539,7 @@ REGISTRY: tuple[Output, ...] = (
            plottable=False),
     Output("c_ground_f_per_um", "C to ground / um (effective)", "F/um", "wire",
            _fact("c_ground_f_per_um"), plottable=False),
-    Output("c_couple_f_per_um", "Coupling C / um (effective)", "F/um", "wire",
+    Output("c_couple_f_per_um", "Coupling C / um", "F/um", "wire",
            _fact("c_couple_f_per_um"), plottable=False),
     Output("r_total_ohm", "Total wire R", "ohm", "wire", _fact("r_total_ohm"),
            plottable=False, listed=False),

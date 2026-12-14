@@ -1,6 +1,7 @@
 """Everything read once at startup: config, libraries, cell catalog, layer stack, Magic rules."""
 
 import importlib
+import inspect
 import math
 import os
 import shutil
@@ -48,6 +49,7 @@ from longhaul.model import (
     plane_pair_supported,
     rc_geometry,
     rc_precheck,
+    scale_refusal,
     validate_route,
     wire_from_backend,
 )
@@ -57,7 +59,7 @@ from longhaul.spectre import SpectreTransientBackend
 from longhaul.spice_read import first_subckt, parse_spice
 from longhaul.techlef import LayerStack, layer_stack
 from longhaul.transient import NgspiceTransientBackend, TransientSimBackend
-from longhaul.wire_rc import MagicWireRCBackend, WireRCBackend
+from longhaul.wire_rc import MagicWireRCBackend, RCPerUm, WireRCBackend
 
 
 @dataclass(eq=False)
@@ -229,7 +231,13 @@ class Tech:
         if backend is None or getattr(backend, "requires_tools", False):
             return None
         geometry = rc_geometry(self.stack, route, backend)
-        return rc_precheck(self, [geometry]).get(geometry)
+        refusal = rc_precheck(self, [geometry]).get(geometry)
+        if refusal is not None:
+            return refusal
+        rc = self.rc_memo.get(geometry)
+        if isinstance(rc, RCPerUm):
+            return scale_refusal(rc, route, backend.name)
+        return None
 
     def via_cut_ohm(self, cut: str) -> float:
         """One cut layer's resistance in ohms, from the wire-RC backend."""
@@ -602,6 +610,15 @@ def load_site_wire_backend(spec: str, cfg: Config) -> WireRCBackend:
     return backend
 
 
+def _check_rc_backend_signature(backend: WireRCBackend) -> None:
+    """Refuse a site backend still declaring the removed cap_multiplier parameter."""
+    if "cap_multiplier" in inspect.signature(backend.rc_per_um).parameters:
+        raise ConfigError(
+            f"wire RC backend {backend.name}: rc_per_um still takes cap_multiplier, "
+            f"which was removed in 0.10.0; delete the parameter (longhaul scales the "
+            f"plane caps itself)")
+
+
 def load_tech(config_path: Path, cache_dir: Path | str | None = None,
               workers: int | None = None,
               wire_rc_backend: WireRCBackend | None = None,
@@ -616,6 +633,8 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
     alternative, not just a test stand-in.
     """
     cfg = load_config(config_path)
+    if wire_rc_backend is not None:
+        _check_rc_backend_signature(wire_rc_backend)
     check_configured_files(cfg)
     if cfg.simulator == "spectre" and cfg.osdi:
         raise ConfigError(
@@ -647,6 +666,7 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
         check_dialect(transient_backend.meas_dialect)
     if wire_rc_backend is None and cfg.rc_backend != "magic":
         wire_rc_backend = load_site_wire_backend(cfg.rc_backend, cfg)
+        _check_rc_backend_signature(wire_rc_backend)
     gds_needed = needs_gds_extraction(cfg, catalog)
     if gds_needed and cfg.magicrc is None:
         raise ConfigError("rc.magicrc is required for GDS extraction (spice.lpe.gds)")

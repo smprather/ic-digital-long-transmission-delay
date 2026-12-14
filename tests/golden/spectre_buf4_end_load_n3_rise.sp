@@ -7,8 +7,7 @@
 *          3 stages x 1666.67 um = 5000 um on Metal4, 8 pi sections per stage
 *          width 0.2 um (x1 min), spacing 0.28 um (x1 min)
 *          neighbors: Metal3 below at 30% density, TopMetal1 above at 30% density
-* Wire     per um: R 0.6919 ohm, C 0.594 fF = 0.044 fF ground + 0.55 fF coupling
-*          x 1.1 cap multiplier on both (extracted: 0.04 fF ground + 0.5 fF coupling)
+* Wire     per um: R 0.6919 ohm, C 0.54 fF = 0.04 fF ground + 0.5 fF coupling
 * Vias     1 cut: pin up to Metal4 60 ohm, Metal4 down to pin 60 ohm (last stage 60 ohm)
 * Supply   50 ohm in series with every cell's power pin and ground pin
 * End      end load sg13cmos5l_buf_4 at the far end
@@ -41,99 +40,99 @@ VSENSEL vddl vddl_r 0
 * Stimulus: in holds 0 V for the 100 ps quiet window (i_init), then ramps to 1.08 V.
 VIN in 0 PWL(0 0 1e-10 0 9.33333e-10 1.08)
 * Stage 1 of 3: X1 (sg13cmos5l_buf_4) drives 1666.67 um of Metal4 from in.
-*   up-via Rup1 60 ohm; 8 pi sections of 208.333 um, each R 144.1 ohm with 61.88 fF at both ends
-*   span total R 1.153 kohm, C 990 fF; down-via Rdn1 60 ohm to p1
+*   up-via Rup1 60 ohm; 8 pi sections of 208.333 um, each R 144.1 ohm with 56.25 fF at both ends
+*   span total R 1.153 kohm, C 900 fF; down-via Rdn1 60 ohm to p1
 Rvp1 vdd_r vp1 50
 Rvg1 vg1 0 50
 X1 o1 in vp1 vg1 sg13cmos5l_buf_4
 Rup1 o1 w1_0 60
-Ca1_0 w1_0 0 6.187500e-14
-Cb1_0 w1_1 0 6.187500e-14
+Ca1_0 w1_0 0 5.625000e-14
+Cb1_0 w1_1 0 5.625000e-14
 R1_0 w1_0 w1_1 144.149
-Ca1_1 w1_1 0 6.187500e-14
-Cb1_1 w1_2 0 6.187500e-14
+Ca1_1 w1_1 0 5.625000e-14
+Cb1_1 w1_2 0 5.625000e-14
 R1_1 w1_1 w1_2 144.149
-Ca1_2 w1_2 0 6.187500e-14
-Cb1_2 w1_3 0 6.187500e-14
+Ca1_2 w1_2 0 5.625000e-14
+Cb1_2 w1_3 0 5.625000e-14
 R1_2 w1_2 w1_3 144.149
-Ca1_3 w1_3 0 6.187500e-14
-Cb1_3 w1_4 0 6.187500e-14
+Ca1_3 w1_3 0 5.625000e-14
+Cb1_3 w1_4 0 5.625000e-14
 R1_3 w1_3 w1_4 144.149
-Ca1_4 w1_4 0 6.187500e-14
-Cb1_4 w1_5 0 6.187500e-14
+Ca1_4 w1_4 0 5.625000e-14
+Cb1_4 w1_5 0 5.625000e-14
 R1_4 w1_4 w1_5 144.149
-Ca1_5 w1_5 0 6.187500e-14
-Cb1_5 w1_6 0 6.187500e-14
+Ca1_5 w1_5 0 5.625000e-14
+Cb1_5 w1_6 0 5.625000e-14
 R1_5 w1_5 w1_6 144.149
-Ca1_6 w1_6 0 6.187500e-14
-Cb1_6 w1_7 0 6.187500e-14
+Ca1_6 w1_6 0 5.625000e-14
+Cb1_6 w1_7 0 5.625000e-14
 R1_6 w1_6 w1_7 144.149
-Ca1_7 w1_7 0 6.187500e-14
-Cb1_7 w1_8 0 6.187500e-14
+Ca1_7 w1_7 0 5.625000e-14
+Cb1_7 w1_8 0 5.625000e-14
 R1_7 w1_7 w1_8 144.149
 Rdn1 w1_8 p1 60
 * Stage 2 of 3: X2 (sg13cmos5l_buf_4) drives 1666.67 um of Metal4 from p1.
-*   up-via Rup2 60 ohm; 8 pi sections of 208.333 um, each R 144.1 ohm with 61.88 fF at both ends
-*   span total R 1.153 kohm, C 990 fF; down-via Rdn2 60 ohm to p2
+*   up-via Rup2 60 ohm; 8 pi sections of 208.333 um, each R 144.1 ohm with 56.25 fF at both ends
+*   span total R 1.153 kohm, C 900 fF; down-via Rdn2 60 ohm to p2
 Rvp2 vdd_r vp2 50
 Rvg2 vg2 0 50
 X2 o2 p1 vp2 vg2 sg13cmos5l_buf_4
 Rup2 o2 w2_0 60
-Ca2_0 w2_0 0 6.187500e-14
-Cb2_0 w2_1 0 6.187500e-14
+Ca2_0 w2_0 0 5.625000e-14
+Cb2_0 w2_1 0 5.625000e-14
 R2_0 w2_0 w2_1 144.149
-Ca2_1 w2_1 0 6.187500e-14
-Cb2_1 w2_2 0 6.187500e-14
+Ca2_1 w2_1 0 5.625000e-14
+Cb2_1 w2_2 0 5.625000e-14
 R2_1 w2_1 w2_2 144.149
-Ca2_2 w2_2 0 6.187500e-14
-Cb2_2 w2_3 0 6.187500e-14
+Ca2_2 w2_2 0 5.625000e-14
+Cb2_2 w2_3 0 5.625000e-14
 R2_2 w2_2 w2_3 144.149
-Ca2_3 w2_3 0 6.187500e-14
-Cb2_3 w2_4 0 6.187500e-14
+Ca2_3 w2_3 0 5.625000e-14
+Cb2_3 w2_4 0 5.625000e-14
 R2_3 w2_3 w2_4 144.149
-Ca2_4 w2_4 0 6.187500e-14
-Cb2_4 w2_5 0 6.187500e-14
+Ca2_4 w2_4 0 5.625000e-14
+Cb2_4 w2_5 0 5.625000e-14
 R2_4 w2_4 w2_5 144.149
-Ca2_5 w2_5 0 6.187500e-14
-Cb2_5 w2_6 0 6.187500e-14
+Ca2_5 w2_5 0 5.625000e-14
+Cb2_5 w2_6 0 5.625000e-14
 R2_5 w2_5 w2_6 144.149
-Ca2_6 w2_6 0 6.187500e-14
-Cb2_6 w2_7 0 6.187500e-14
+Ca2_6 w2_6 0 5.625000e-14
+Cb2_6 w2_7 0 5.625000e-14
 R2_6 w2_6 w2_7 144.149
-Ca2_7 w2_7 0 6.187500e-14
-Cb2_7 w2_8 0 6.187500e-14
+Ca2_7 w2_7 0 5.625000e-14
+Cb2_7 w2_8 0 5.625000e-14
 R2_7 w2_7 w2_8 144.149
 Rdn2 w2_8 p2 60
 * Stage 3 of 3: X3 (sg13cmos5l_buf_4) drives 1666.67 um of Metal4 from p2.
-*   up-via Rup3 60 ohm; 8 pi sections of 208.333 um, each R 144.1 ohm with 61.88 fF at both ends
-*   span total R 1.153 kohm, C 990 fF; down-via Rdn3 60 ohm to p3
+*   up-via Rup3 60 ohm; 8 pi sections of 208.333 um, each R 144.1 ohm with 56.25 fF at both ends
+*   span total R 1.153 kohm, C 900 fF; down-via Rdn3 60 ohm to p3
 Rvp3 vdd_r vp3 50
 Rvg3 vg3 0 50
 X3 o3 p2 vp3 vg3 sg13cmos5l_buf_4
 Rup3 o3 w3_0 60
-Ca3_0 w3_0 0 6.187500e-14
-Cb3_0 w3_1 0 6.187500e-14
+Ca3_0 w3_0 0 5.625000e-14
+Cb3_0 w3_1 0 5.625000e-14
 R3_0 w3_0 w3_1 144.149
-Ca3_1 w3_1 0 6.187500e-14
-Cb3_1 w3_2 0 6.187500e-14
+Ca3_1 w3_1 0 5.625000e-14
+Cb3_1 w3_2 0 5.625000e-14
 R3_1 w3_1 w3_2 144.149
-Ca3_2 w3_2 0 6.187500e-14
-Cb3_2 w3_3 0 6.187500e-14
+Ca3_2 w3_2 0 5.625000e-14
+Cb3_2 w3_3 0 5.625000e-14
 R3_2 w3_2 w3_3 144.149
-Ca3_3 w3_3 0 6.187500e-14
-Cb3_3 w3_4 0 6.187500e-14
+Ca3_3 w3_3 0 5.625000e-14
+Cb3_3 w3_4 0 5.625000e-14
 R3_3 w3_3 w3_4 144.149
-Ca3_4 w3_4 0 6.187500e-14
-Cb3_4 w3_5 0 6.187500e-14
+Ca3_4 w3_4 0 5.625000e-14
+Cb3_4 w3_5 0 5.625000e-14
 R3_4 w3_4 w3_5 144.149
-Ca3_5 w3_5 0 6.187500e-14
-Cb3_5 w3_6 0 6.187500e-14
+Ca3_5 w3_5 0 5.625000e-14
+Cb3_5 w3_6 0 5.625000e-14
 R3_5 w3_5 w3_6 144.149
-Ca3_6 w3_6 0 6.187500e-14
-Cb3_6 w3_7 0 6.187500e-14
+Ca3_6 w3_6 0 5.625000e-14
+Cb3_6 w3_7 0 5.625000e-14
 R3_6 w3_6 w3_7 144.149
-Ca3_7 w3_7 0 6.187500e-14
-Cb3_7 w3_8 0 6.187500e-14
+Ca3_7 w3_7 0 5.625000e-14
+Cb3_7 w3_8 0 5.625000e-14
 R3_7 w3_7 w3_8 144.149
 Rdn3 w3_8 p3 60
 * End load: XL (sg13cmos5l_buf_4) at the far end on the load rail; its output eo is unloaded.
@@ -147,9 +146,9 @@ XL eo p3 vpL vgL sg13cmos5l_buf_4
 .nodeset v(o3)=0
 .nodeset v(eo)=0
 * Transient: 10 ps step (auto: the fastest stage's estimated transition / 20, clamped to 1-10 ps)
-* stop 22.97 ns: estimated from the route; longhaul doubles it and reruns if a measurement is
+* stop 21.15 ns: estimated from the route; longhaul doubles it and reruns if a measurement is
 * missing.
-.tran 10p 2.29733e-08 0 10p
+.tran 10p 2.11464e-08 0 10p
 * Saved signals: every node and current a measurement or the waveform reads.
 .option probe
 .probe tran v(p1) v(p2) v(p3) v(in) i(vsense) v(o1) v(vp1) v(vg1) v(o2) v(vp2) v(vg2) v(o3) v(vp3) v(vg3)

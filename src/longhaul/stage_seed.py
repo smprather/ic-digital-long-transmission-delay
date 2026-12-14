@@ -100,7 +100,7 @@ def stage_seed(cell: Cell, wire: WireModel | None, route: RouteInputs,
     # Each neighbor carries half the wire's lateral coupling cap.
     factors = (coupling_factor(route.sides.left), coupling_factor(route.sides.right))
     if route.sides.active:
-        c_eff = wire.c_ground_f_per_um + sum(factors) * wire.c_couple_unscaled_f_per_um / 2
+        c_eff = wire.c_ground_f_per_um + sum(factors) * wire.c_couple_f_per_um / 2
     else:
         c_eff = wire.c_f_per_um
     c_in = cell.input_cap_f

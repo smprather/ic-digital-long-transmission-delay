@@ -29,7 +29,8 @@ above_layer = "one_above"
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
-cap_multiplier = 1.1
+below_scale = 1.0
+above_scale = 1.0
 via_cuts = 1
 
 [free]

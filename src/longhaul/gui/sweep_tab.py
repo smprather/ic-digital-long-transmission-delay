@@ -14,7 +14,6 @@ from PyQt6.QtCore import QMetaObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
     QButtonGroup,
-    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -32,7 +31,6 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -68,10 +66,11 @@ from longhaul.gui.widgets import (
     LAYER_ABOVE_HELP,
     LAYER_BELOW_HELP,
     NONE_ABOVE_DENSITY_HELP,
+    PlaneRow,
     SectionHeading,
-    TokenCombo,
     bottom_bar,
     read_length,
+    side_routes_row,
 )
 from longhaul.model import rc_precheck
 from longhaul.ngspice import CancelToken, raise_if_cancelled
@@ -669,31 +668,34 @@ class SweepTab(QWidget):
             row.hide()
 
         # layer rules
-        self.below_combo = TokenCombo()
-        for token in (["one_below", "fox", *names] if supports_planes else ["fox"]):
-            self.below_combo.addItem(layer_choice_label(token), token)
-        self.below_combo.setToolTip(LAYER_BELOW_HELP)
-        self.above_combo = TokenCombo()
-        for token in (["one_above", "none", *names] if supports_planes else ["none"]):
-            self.above_combo.addItem(layer_choice_label(token), token)
-        self.above_combo.setToolTip(LAYER_ABOVE_HELP)
+        self.below_plane = PlaneRow(
+            "Metal below", sentinel="fox", display=layer_choice_label,
+            tooltip=LAYER_BELOW_HELP)
+        self.below_combo = self.below_plane.combo
+        self.below_check = self.below_plane.check
+        self.below_metal_check = self.below_check
+        self.below_plane.configure(
+            ["one_below", *names] if supports_planes else [],
+            "one_below" if supports_planes else "fox",
+            sentinel_available=True, default="one_below")
+        self.above_plane = PlaneRow(
+            "Metal above", sentinel="none", display=layer_choice_label,
+            tooltip=LAYER_ABOVE_HELP)
+        self.above_combo = self.above_plane.combo
+        self.above_check = self.above_plane.check
+        self.above_metal_check = self.above_check
+        self.above_plane.configure(
+            ["one_above", *names] if supports_planes else [],
+            "one_above" if supports_planes else "none",
+            sentinel_available=True, default="one_above")
         self.rules_row = QWidget()
         rules_column = QVBoxLayout(self.rules_row)
         rules_column.setContentsMargins(0, 0, 0, 0)
         rules_column.setSpacing(4)
         self.rules_heading = SectionHeading("While layer varies")
         rules_column.addWidget(self.rules_heading)
-        rules = QGridLayout()
-        rules_column.addLayout(rules)
-        below = QLabel(setting_label("below_layer"))
-        below.setBuddy(self.below_combo)
-        rules.addWidget(below, 0, 0)
-        rules.addWidget(self.below_combo, 0, 1)
-        above = QLabel(setting_label("above_layer"))
-        above.setBuddy(self.above_combo)
-        rules.addWidget(above, 1, 0)
-        rules.addWidget(self.above_combo, 1, 1)
-        rules.setColumnStretch(1, 1)
+        rules_column.addWidget(self.below_plane)
+        rules_column.addWidget(self.above_plane)
         self.geometry_label = QLabel()
         self.geometry_label.setWordWrap(True)
         self.geometry_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -731,15 +733,7 @@ class SweepTab(QWidget):
         self.outputs_list.setFixedHeight(
             row_h * list_rows + 2 * self.outputs_list.frameWidth())
         self.copy_button = QPushButton("Import Solve tab parameters")
-        self.side_check = QCheckBox("Active side routes")
-        self.side_button = QToolButton()
-        self.side_button.setText("⚙")
-        self.side_button.setToolTip("Side-route settings")
-        self.side_button.setAccessibleName("Side-route settings")
-        sides_row = QHBoxLayout()
-        sides_row.addWidget(self.side_check)
-        sides_row.addWidget(self.side_button)
-        sides_row.addStretch(1)
+        self.side_check, self.side_button, sides_row = side_routes_row(stretch=True)
         # One table: every parameter and its fixed value, or the values the sweep
         # will try. A swept row is read-only and greyed; its cell says what varies.
         # N sigma sits in PARAMS like any other axis; it is not a route field,
@@ -906,8 +900,8 @@ class SweepTab(QWidget):
             row.changed.connect(self._refresh_params_table)
             row.remove_button.clicked.connect(lambda _=False, r=row: self._remove_group(r))
         self.add_group_button.clicked.connect(self.add_grouping)
-        self.below_combo.currentIndexChanged.connect(self._on_rules_changed)
-        self.above_combo.currentIndexChanged.connect(self._on_rules_changed)
+        self.below_plane.changed.connect(self._on_rules_changed)
+        self.above_plane.changed.connect(self._on_rules_changed)
         self.outputs_list.itemChanged.connect(self._on_metric_changed)
         self.fixed_table.itemChanged.connect(self._on_fixed_changed)
         self.plan_button.clicked.connect(self.make_plan)
@@ -922,6 +916,7 @@ class SweepTab(QWidget):
         self.enlarge_button.clicked.connect(self.enlarge_selected)
 
         self._loading = False
+        self._refresh_plane_enabled()
         self._refresh_rules()
         self._refresh_params_table()
 
@@ -941,7 +936,8 @@ class SweepTab(QWidget):
         for name, attr in (
                 ("width_factor", "width_slider"),
                 ("spacing_factor", "spacing_slider"),
-                ("cap_multiplier", "cap_slider"),
+                ("below_scale", "below_scale_slider"),
+                ("above_scale", "above_scale_slider"),
                 ("below_density", "below_density_slider"),
                 ("above_density", "above_density_slider"),
                 ("supply_pin_ohms", "supply_slider"),
@@ -1118,6 +1114,7 @@ class SweepTab(QWidget):
         return getattr(rng, "step", None)
 
     def _on_rules_changed(self, *_args) -> None:
+        self._refresh_plane_enabled()
         self._refresh_params_table()
         self._mark_changed()
 
@@ -1125,23 +1122,53 @@ class SweepTab(QWidget):
         backend = getattr(self.tech, "wire_rc_backend", None)
         return backend is None or backend.supports_layer_density()
 
+    def _supports_planes(self) -> bool:
+        backend = getattr(self.tech, "wire_rc_backend", None)
+        return backend is None or backend.supports_over_under_planes()
+
+    def _below_plane_choices(self) -> list[str]:
+        return (["one_below", *self.tech.stack.names()]
+                if self._supports_planes() else [])
+
+    def _above_plane_choices(self) -> list[str]:
+        return (["one_above", *self.tech.stack.names()]
+                if self._supports_planes() else [])
+
+    def _refresh_plane_enabled(self) -> None:
+        if not self._supports_planes():
+            self.below_check.setToolTip(DENSITY_UNSUPPORTED_HELP)
+            self.above_check.setToolTip(DENSITY_UNSUPPORTED_HELP)
+        else:
+            self.below_check.setToolTip("")
+            self.above_check.setToolTip("")
+
+    def _plane_absent(self, name: str, swept: set[str]) -> bool:
+        if name == "below_density" or name == "below_scale":
+            if "layer" in swept:
+                return self.below_plane.value().lower() == "fox"
+            return ("below_layer" not in swept
+                    and str(self._fixed_text.get("below_layer", "")).upper() == "FOX")
+        if "layer" in swept:
+            return self.above_plane.value() == "none"
+        return ("above_layer" not in swept
+                and self._fixed_text.get("above_layer", "") == "none")
+
     def _density_disabled_reason(self, name: str, swept: set[str]) -> str | None:
         if name not in ("below_density", "above_density"):
             return None
         if not self._supports_density():
             return DENSITY_UNSUPPORTED_HELP
-        if name == "below_density":
-            if "layer" in swept:
-                if str(self.below_combo.currentData()).lower() == "fox":
-                    return FOX_DENSITY_HELP
-            elif "below_layer" not in swept and self._fixed_text.get("below_layer", "") == "FOX":
-                return FOX_DENSITY_HELP
-        if name == "above_density":
-            if "layer" in swept:
-                if self.above_combo.currentData() == "none":
-                    return NONE_ABOVE_DENSITY_HELP
-            elif "above_layer" not in swept and self._fixed_text.get("above_layer", "") == "none":
-                return NONE_ABOVE_DENSITY_HELP
+        if self._plane_absent(name, swept):
+            return (FOX_DENSITY_HELP if name == "below_density"
+                    else NONE_ABOVE_DENSITY_HELP)
+        return None
+
+    def _scale_disabled_reason(self, name: str, swept: set[str]) -> str | None:
+        if name not in ("below_scale", "above_scale"):
+            return None
+        if self._plane_absent(name, swept):
+            return ("FOX substrate is never scaled." if name == "below_scale"
+                    else "No metal layer is selected above the route.")
         return None
 
     def _refresh_params_table(self, keep=()) -> None:
@@ -1151,13 +1178,14 @@ class SweepTab(QWidget):
         for row in self.group_rows:
             if row.chosen() in PARAMS:
                 axes[row.chosen()] = (row._axis, True)
-        swept = set(axes)
+        swept = {name for name in axes if name is not None}
         muted = self.palette().color(QPalette.ColorRole.PlaceholderText)
         self.fixed_table.blockSignals(True)
         try:
             for name in PARAMS:
                 item = self.fixed_table.item(self._fixed_row[name], 1)
-                disabled_reason = self._density_disabled_reason(name, swept)
+                disabled_reason = (self._density_disabled_reason(name, swept)
+                                   or self._scale_disabled_reason(name, swept))
                 if name in axes:
                     edit, with_count = axes[name]
                     item.setText(self._edit_text(name, edit, with_count))
@@ -1301,8 +1329,8 @@ class SweepTab(QWidget):
             raise PlanError("Metrics to plot: tick at least one output")
         return SweepSpec(
             name=self._name, max_points=self._max_points, x=x,
-            group_by=tuple(groups), below=self.below_combo.currentData(),
-            above=self.above_combo.currentData(), outputs=chosen, fixed=fixed,
+            group_by=tuple(groups), below=self.below_plane.value(),
+            above=self.above_plane.value(), outputs=chosen, fixed=fixed,
             sides=self.side_settings())
 
     @staticmethod
@@ -1314,11 +1342,15 @@ class SweepTab(QWidget):
 
     def set_spec(self, spec: SweepSpec) -> None:
         # Check everything first: a failure must leave the controls as they were.
-        for combo, value, key in ((self.below_combo, spec.below, "below"),
-                                  (self.above_combo, spec.above, "above")):
-            if self._token_index(combo, value) < 0:
+        for plane, value, key in ((self.below_plane, spec.below, "below"),
+                                  (self.above_plane, spec.above, "above")):
+            if plane.is_sentinel(value):
+                continue
+            tokens = [plane.combo.itemData(i) for i in range(plane.combo.count())]
+            if value not in tokens:
+                choices = [plane.sentinel, *tokens]
                 raise PlanError(f"sweep.{key}: {value!r} is not one of "
-                                f"{', '.join(combo.itemData(i) for i in range(combo.count()))}")
+                                f"{', '.join(choices)}")
         if self.x_combo.findData(spec.x.param) < 0:
             raise PlanError(f"sweep.x.param: {spec.x.param!r} is not supported by this backend")
         for i, axis in enumerate(spec.group_by):
@@ -1352,10 +1384,12 @@ class SweepTab(QWidget):
                 row.set_axis(axis)
                 row.setVisible(axis is not None)
             self._max_points = spec.max_points
-            self.below_combo.setCurrentIndex(
-                max(self._token_index(self.below_combo, spec.below), 0))
-            self.above_combo.setCurrentIndex(
-                max(self._token_index(self.above_combo, spec.above), 0))
+            self.below_plane.configure(
+                self._below_plane_choices(), spec.below,
+                sentinel_available=True, default="one_below", reset=True)
+            self.above_plane.configure(
+                self._above_plane_choices(), spec.above,
+                sentinel_available=True, default="one_above", reset=True)
             wanted = set(spec.outputs)
             for i in range(self.outputs_list.count()):
                 item = self.outputs_list.item(i)
@@ -1367,6 +1401,7 @@ class SweepTab(QWidget):
             self.set_fixed({**fixed_defaults(tech.cfg, tech.catalog, tech.stack), **spec.fixed})
         finally:
             self._loading = False
+        self._refresh_plane_enabled()
         self._refresh_rules()
         self._refresh_params_table()
         self.refresh_plots()

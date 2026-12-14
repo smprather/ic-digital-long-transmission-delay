@@ -43,6 +43,10 @@ def parse_solve(doc: dict) -> SolveFile:
         raise PlanError("solve: the file needs a [solve] table")
     raw_solve = doc["solve"]
     if isinstance(raw_solve, dict):
+        if "cap_multiplier" in raw_solve:
+            raise PlanError(
+                "solve.cap_multiplier was removed in 0.10.0: coupling is never "
+                "scaled; use below_scale and above_scale for the layers below and above")
         if "ground_plane" in raw_solve:
             raise PlanError("solve.ground_plane was renamed solve.below_layer")
         if "over_layer" in raw_solve:

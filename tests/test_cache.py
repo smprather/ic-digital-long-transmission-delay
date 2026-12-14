@@ -281,9 +281,9 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
                                  pdk.catalog, r, wire, 2, "rise", end=end,
                                  netlists=netlists, max_tran_ns=0.5)
     expected = {
-        "lumped": (101, "7335ce162be3e264fc43d064ce8bfc3b027cc325644484546f4baf5b89500b96"),
-        "active": (1641, "7191b511c41264a8ce46a67e2f8e985f0756dcab228891d7d6f43f44772c8d01"),
-        "spectre": (79, "0de90f291ae7024b4819ae2de50ba8e96bbe3215ca79e66c85c4c366795d157e"),
+        "lumped": (101, "246a433e77da0d35bba4742be6be00eb3773eebcf151bd36f56f1c96878ae806"),
+        "active": (1641, "19243d42d1457f7a27a02d40a060d7f16dfe72775a70456e75bcb09555a6d306"),
+        "spectre": (79, "6fc2986aa60e3bcec62b96890a0f1e3a16f26a4dd3da9b369edde8d4d9746eb2"),
     }
     for name, built in (("lumped", lumped), ("active", active), ("spectre", spectre)):
         text = uncommented(portable(built.text))

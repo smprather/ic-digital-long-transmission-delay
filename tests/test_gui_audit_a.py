@@ -124,8 +124,9 @@ def test_layer_choices_match_while_files_keep_tokens(qtbot, pdk, tmp_path):
     for tab in (sweep, opt):
         below = [tab.below_combo.itemText(i) for i in range(3)]
         above = [tab.above_combo.itemText(i) for i in range(3)]
-        assert below == ["One below", "FOX", tab.tech.stack.names()[0]]
-        assert above == ["One above", "None", tab.tech.stack.names()[0]]
+        assert below == ["One below", *tab.tech.stack.names()[:2]]
+        assert above == ["One above", *tab.tech.stack.names()[:2]]
+        assert tab.below_check.isChecked() and tab.above_check.isChecked()
     opt.below_combo.setCurrentIndex(0)
     opt.above_combo.setCurrentIndex(0)
     locked = opt.problem().locked
@@ -142,18 +143,19 @@ def test_geometry_summary_names_the_resolved_layer(win, tmp_path):
     win.main_tabs.setCurrentIndex(2)
     win.optimize_tab.set_problem(load_problem(problem))
     base = win.optimize_tab.base_label.text()
-    assert "above TopMetal1 (one above, 0.3)" in base
-    assert "below Metal3 (0.3)" in base
+    assert "above TopMetal1 (one above, 0.3, ×1.0)" in base
+    assert "below Metal3 (0.3, ×1.0)" in base
     assert "length 5000.0 µm" in base
-    assert "spacing ×1.0" in base and "cap ×1.1" in base
+    assert "spacing ×1.0" in base
+    assert "below scale" not in base
 
 
 def test_setting_names_and_section_headings_are_shared(win):
     win.show()
     labels = {label.text() for label in win.findChildren(type(win.summary_label))}
     assert {"Length", "Vth", "Family", "Drive", "Routing layer", "Max transition",
-            "Width", "Spacing", "Layer below", "Layer above", "Below density",
-            "Above density", "Via cuts", "Supply R"} <= labels
+            "Width", "Spacing", "Below density", "Above density", "Below scale",
+            "Above scale", "Via cuts", "Supply R"} <= labels
     assert "Cell" not in labels and "Max tran" not in labels
     assert win.width_slider._readout.text().endswith("× min")
     win.main_tabs.setCurrentIndex(2)

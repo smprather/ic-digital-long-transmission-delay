@@ -61,7 +61,7 @@ def _wire(c_f_per_um=514.5e-18, ground=70.5e-18, couple_unscaled=403.6e-18):
     return WireModel(width_um=0.3, spacing_um=0.3, cuts=1, r_ohm_per_um=0.69,
                      c_f_per_um=c_f_per_um, c_ground_f_per_um=ground,
                      c_couple_f_per_um=couple_unscaled,
-                     c_couple_unscaled_f_per_um=couple_unscaled,
+                     c_ground_raw_f_per_um=ground,
                      cap=None, via_up_ohm=0.0, via_down_ohm=0.0,
                      via_down_end_ohm=0.0)
 
@@ -80,6 +80,8 @@ def test_seed_doubles_coupling_for_active_sides(pdk):
                                                       sides=sides), 0.5, 64)
     assert seed.n == 15
     assert seed.note.endswith(" (neighbor coupling x2)")
+    # The active estimate uses the effective ground and the extracted coupling.
+    assert seed.c_per_um_f == pytest.approx(70.5e-18 + 2 * 403.6e-18)
 
 
 def _active(pdk, left, right):

@@ -135,18 +135,19 @@ def test_backend_plane_choices_shape_the_combos(qtbot, pdk):
     w = window(qtbot, tech)
     # A FOX route on Metal4, then the no-FOX top layer: only metals remain,
     # and the nearest offered plane is selected.
-    w.below_combo.setCurrentText("FOX")
+    w.below_check.setChecked(False)
     w.layer_slider.setValue("TopMetal1")
     assert [w.below_combo.itemText(i) for i in range(w.below_combo.count())] == ["Metal4"]
     assert w.below_combo.currentText() == "Metal4"
     assert w.route().below_layer == "Metal4"
-    # Back on layers that offer FOX, a FOX selection is kept across switches.
+    assert w.below_check.isChecked() and not w.below_check.isEnabled()
+    # Back on layers that offer FOX, an unchecked FOX choice is kept across switches.
     w.layer_slider.setValue("Metal4")
-    w.below_combo.setCurrentText("FOX")
+    w.below_check.setChecked(False)
     w.layer_slider.setValue("Metal3")
-    assert w.below_combo.currentText() == "FOX"
+    assert not w.below_check.isChecked() and w.route().below_layer == "FOX"
     w.layer_slider.setValue("Metal4")
-    assert w.below_combo.currentText() == "FOX"
+    assert not w.below_check.isChecked() and w.route().below_layer == "FOX"
 
 
 def test_a_sparse_plane_pair_shapes_the_combos(qtbot, pdk):
@@ -180,10 +181,11 @@ def test_solve_names_the_three_layers_in_relation_to_the_route(qtbot, gui_tech):
     w.resize(1280, 840)
     w.show()
     labels = {label.text(): label for label in w.findChildren(QLabel) if label.isVisible()}
-    assert {"Routing layer", "Layer below", "Layer above"} <= labels.keys()
-    above = labels["Layer above"]
-    assert above.x() - w.below_combo.geometry().right() >= 5
-    assert w.above_combo.x() - above.geometry().right() >= 5
+    assert {"Routing layer", "Below", "Above"} <= labels.keys()
+    assert w.below_check.x() < w.below_combo.x()
+    assert w.above_check.x() < w.above_combo.x()
+    assert w.below_combo.accessibleName() == "Layer below the route"
+    assert w.above_combo.accessibleName() == "Layer above the route"
     assert "below" in w.below_combo.toolTip() and "FOX" in w.below_combo.toolTip()
     assert "above" in w.above_combo.toolTip() and "none" in w.above_combo.toolTip()
 
@@ -1696,8 +1698,9 @@ def test_every_input_is_shown_without_an_advanced_drawer(qtbot, gui_tech):
     for widget in (w.length_edit, w.vth_combo, w.drive_slider, w.layer_slider,
                    w.tran_slider, w.below_combo, w.above_combo,
                    w.below_density_slider, w.above_density_slider, w.width_slider,
-                   w.spacing_slider, w.cap_slider, w.supply_slider,
-                   w.end_load_check, w.run_button, w.auto_update_check):
+                   w.spacing_slider, w.below_scale_slider, w.above_scale_slider,
+                   w.supply_slider, w.end_load_check, w.run_button,
+                   w.auto_update_check):
         # A slider's own widget is never laid out: its track is what the pane holds.
         assert getattr(widget, "track", widget).isVisibleTo(w), widget
     assert not hasattr(w, "advanced_group")
@@ -1924,8 +1927,9 @@ def test_the_wheel_moves_a_choice_slider_one_choice(qtbot):
 
 def test_the_wheel_steps_every_main_window_slider(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    for slider in (w.width_slider, w.spacing_slider, w.cap_slider,
-                   w.supply_slider, w.tran_slider, w.sigma_slider):
+    for slider in (w.width_slider, w.spacing_slider, w.below_scale_slider,
+                   w.above_scale_slider, w.supply_slider, w.tran_slider,
+                   w.sigma_slider):
         assert slider.track.slider.singleStep() == 1
         before = slider.value()
         _wheel(slider.track.slider, 120)
@@ -1978,7 +1982,8 @@ above_layer = "one_above"
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
-cap_multiplier = 1.1
+below_scale = 1.0
+above_scale = 1.0
 via_cuts = 1
 
 [free]
@@ -2074,6 +2079,24 @@ def test_a_problem_the_tech_refuses_stops_the_gui(launch, capsys):
     assert launch.run("--opt", launch.write("o.toml", refused)) == 2
     assert len(launch.errors) == 1 and "NoSuchLayer" in launch.errors[0]
     assert not any(w.isVisible() for w in launch.windows)
+    assert capsys.readouterr().err.startswith("error:")
+
+
+@pytest.mark.parametrize("flag, text, expected", [
+    ("--solve", "[solve]\ncap_multiplier = 1.1\n",
+     "solve.cap_multiplier was removed in 0.10.0"),
+    ("--sweep", "[sweep]\nx = { param = 'cap_multiplier' }\n",
+     "'cap_multiplier' was removed in 0.10.0"),
+    ("--opt", ("[optimize]\nname = 'old'\n[objective]\ndelay = 1.0\n"
+               "[lock]\ncap_multiplier = 1.1\n"),
+     "lock.cap_multiplier was removed in 0.10.0"),
+])
+def test_old_cap_multiplier_preload_is_refused_without_crashing(
+        launch, capsys, flag, text, expected):
+    assert launch.run(flag, launch.write("old.toml", text)) == 2
+    assert not launch.windows
+    assert len(launch.errors) == 1 and expected in launch.errors[0]
+    assert "below_scale and above_scale" in launch.errors[0]
     assert capsys.readouterr().err.startswith("error:")
 
 
@@ -2493,7 +2516,7 @@ def test_panel_shows_rc_group_with_tooltip(qtbot, gui_tech, result):
     assert rows, "no Effective C / stage row"
     tooltip = table.item(rows[0], 1).toolTip()
     assert "  Under: Metal3 at 30%:" in tooltip
-    assert "×1.1 cap multiplier on every component" in tooltip
+    assert tooltip.splitlines()[-1] == "as extracted"
 
 
 def _write_solve_file(path, length=4000.0):

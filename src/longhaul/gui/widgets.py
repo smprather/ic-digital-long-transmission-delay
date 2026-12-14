@@ -2,13 +2,13 @@
 
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from PyQt6.QtCore import QLocale, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QFont, QFontMetrics, QPainter, QPalette, QPen, QValidator
 from PyQt6.QtWidgets import (
-    QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QSlider,
-    QStyle, QStyleOptionSlider, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QSizePolicy,
+    QSlider, QStyle, QStyleOptionSlider, QToolButton, QVBoxLayout, QWidget,
 )
 
 from longhaul.grid import decimals, index_of, value_at
@@ -40,6 +40,16 @@ ABOVE_DENSITY_HELP = (
     "Normalized track occupancy on the routing layer above (0.1 to 1.0). "
     "1.0 populates every min-width track on pitch."
 )
+BELOW_SCALE_HELP = (
+    "Switching on the signal routes in the layer below, as an effective Miller "
+    "factor on the cap to them: above 1 they switch against the route, below 1 "
+    "with it, 1 is quiet. The substrate is never scaled."
+)
+ABOVE_SCALE_HELP = (
+    "Switching on the signal routes in the layer above, as an effective Miller "
+    "factor on the cap to them: above 1 they switch against the route, below 1 "
+    "with it, 1 is quiet."
+)
 DENSITY_UNSUPPORTED_HELP = (
     "Metal density is disabled because the active RC backend does not model "
     "partial-density routing layers."
@@ -49,6 +59,10 @@ FOX_DENSITY_HELP = (
 )
 NONE_ABOVE_DENSITY_HELP = (
     "No metal layer is selected above the route."
+)
+SIDE_ROUTES_HELP = (
+    "Off: the neighbors are quiet and grounded (the fast lumped deck). "
+    "On: they switch as the side-route settings say."
 )
 
 # Grid columns shared by every slider row of a window.
@@ -63,6 +77,36 @@ def bottom_bar(save, save_as, load, extras: Sequence[QWidget], status: QLabel) -
         bar.addWidget(widget)
     bar.addWidget(status, 1)
     return bar
+
+
+def side_routes_row(*, stretch: bool = False) -> tuple[QCheckBox, QToolButton, QHBoxLayout]:
+    """The Active side routes checkbox and gear shared by all three tabs."""
+    check = QCheckBox("Active side routes")
+    check.setToolTip(SIDE_ROUTES_HELP)
+    button = QToolButton()
+    button.setText("⚙")
+    button.setToolTip("Side-route settings")
+    button.setAccessibleName("Side-route settings")
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    row.addWidget(check)
+    row.addWidget(button)
+    if stretch:
+        row.addStretch(1)
+    return check, button, row
+
+
+def labelled_row(label: str, widget: QWidget, unit: str = "") -> QHBoxLayout:
+    """A named field row: label, widget, and an optional trailing unit."""
+    row = QHBoxLayout()
+    row.setContentsMargins(0, 0, 0, 0)
+    name = QLabel(label)
+    name.setBuddy(widget)
+    row.addWidget(name)
+    row.addWidget(widget, 1)
+    if unit:
+        row.addWidget(QLabel(unit))
+    return row
 
 
 class SectionHeading(QWidget):
@@ -107,6 +151,136 @@ class TokenCombo(QComboBox):
             index = self.findData(text.lower())
         if index >= 0:
             self.setCurrentIndex(index)
+
+
+class PlaneRow(QWidget):
+    """The Metal below/above enable checkbox and its layer combo.
+
+    The checkbox is a view over the route encoding: checked uses the combo's
+    token; unchecked means `sentinel` (FOX/none, or the fox/none rule in the
+    rule-based tabs). The combo lists only the non-sentinel choices, and keeps
+    the last choice so checking again restores it (or `default`).
+    """
+
+    changed = pyqtSignal()
+
+    def __init__(self, label: str, *, sentinel: str,
+                 display: Callable[[str], str] | None = None,
+                 accessible_name: str | None = None,
+                 tooltip: str | None = None) -> None:
+        super().__init__()
+        self.sentinel = sentinel
+        self._display = display or (lambda token: token)
+        self._choices: list[str] = []
+        self._sentinel_available = True
+        self._last: str | None = None
+        self._default: str | None = None
+        self._suppress = False
+        self.check = QCheckBox(label)
+        self.combo = TokenCombo()
+        if accessible_name is not None:
+            self.combo.setAccessibleName(accessible_name)
+        if tooltip is not None:
+            self.combo.setToolTip(tooltip)
+        self.row = QHBoxLayout(self)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.addWidget(self.check)
+        self.row.addWidget(self.combo, 1)
+        self.check.toggled.connect(self._on_toggled)
+        self.combo.currentIndexChanged.connect(self._on_combo_changed)
+        self._apply_enabled()
+
+    def is_sentinel(self, token: str | None) -> bool:
+        if token is None:
+            return False
+        if token == self.sentinel:
+            return True
+        return self.sentinel.lower() == "fox" and token.lower() == "fox"
+
+    def current_token(self) -> str | None:
+        data = self.combo.currentData()
+        if isinstance(data, str):
+            return data
+        text = self.combo.currentText()
+        return text or None
+
+    def value(self) -> str:
+        if not self.check.isChecked():
+            return self.sentinel
+        token = self.current_token()
+        return token if token is not None else self.sentinel
+
+    @staticmethod
+    def _pick(choices: Sequence[str], *candidates: str | None) -> str | None:
+        for candidate in candidates:
+            if candidate is not None and candidate in choices:
+                return candidate
+        return None
+
+    def configure(self, choices: Sequence[str], wanted: str | None = None, *,
+                  sentinel_available: bool = True, fallback: str | None = None,
+                  default: str | None = None, reset: bool = False) -> str:
+        """Set the offered non-sentinel choices and the current encoding."""
+        choices = [c for c in choices if not self.is_sentinel(c)]
+        if default is not None:
+            self._default = default
+        if reset:
+            self._last = self._default if self._default in choices else None
+        sentinel_wanted = self.is_sentinel(wanted)
+        if choices:
+            if not sentinel_wanted and wanted in choices:
+                self._last = wanted
+            elif ((not sentinel_wanted and wanted is not None)
+                  or self._last not in choices):
+                self._last = self._pick(choices, fallback, self._default)
+            selected = self._pick(choices, self._last, fallback, self._default)
+            if selected is None:
+                selected = choices[0]
+            self._last = selected
+            if sentinel_available and (sentinel_wanted or wanted is None):
+                checked = False
+            else:
+                checked = True
+        else:
+            selected = None
+            checked = False
+        self._choices = choices
+        self._sentinel_available = sentinel_available
+        self._suppress = True
+        try:
+            self.check.blockSignals(True)
+            self.combo.blockSignals(True)
+            self.check.setChecked(checked)
+            self.combo.clear()
+            for token in choices:
+                self.combo.addItem(self._display(token), token)
+            if selected is not None:
+                self.combo.setCurrentIndex(choices.index(selected))
+        finally:
+            self.combo.blockSignals(False)
+            self.check.blockSignals(False)
+            self._suppress = False
+        self._apply_enabled()
+        return self.value()
+
+    def _apply_enabled(self) -> None:
+        has_metal = bool(self._choices)
+        self.check.setEnabled(has_metal and self._sentinel_available)
+        self.combo.setEnabled(has_metal and self.check.isChecked())
+
+    def _on_toggled(self, _checked: bool) -> None:
+        self._apply_enabled()
+        if not self._suppress:
+            self.changed.emit()
+
+    def _on_combo_changed(self, _index: int) -> None:
+        if self._suppress:
+            return
+        token = self.current_token()
+        if token in self._choices:
+            self._last = token
+        if self.check.isChecked():
+            self.changed.emit()
 
 
 def locale_number(text: str) -> float:

@@ -330,9 +330,10 @@ def test_auto_step_short_and_long(ctx):
     long = ctx.deck(ctx.route(length_um=10000.0), 20)
     assert long.tran_step_ps == exact(10.0)
     assert ".tran 10p" in long.text
-    # The default 5 mm route sits just under it.
+    # The default 5 mm route sits just under it (the demo caps are no longer
+    # multiplied by 1.1).
     mid = ctx.deck(ctx.route(length_um=5000.0), 20)
-    assert 9.0 <= mid.tran_step_ps <= 10.0
+    assert 8.5 <= mid.tran_step_ps <= 9.0
 
 
 def test_auto_step_scale_halves_after_the_clamp(ctx):
@@ -973,12 +974,7 @@ def test_a_lumped_deck_explains_itself(ctx):
            f"C {wire.c_f_per_um * 1e15:.4g} fF = " \
            f"{wire.c_ground_f_per_um * 1e15:.4g} fF ground + " \
            f"{wire.c_couple_f_per_um * 1e15:.4g} fF coupling" in lines
-    # The multiplier scales ground and coupling alike; the line undoes it on both.
-    m = r.cap_multiplier
-    assert m != 1
-    assert f"*          x {m:g} cap multiplier on both (extracted: " \
-           f"{wire.c_ground_f_per_um / m * 1e15:.4g} fF ground + " \
-           f"{wire.c_couple_unscaled_f_per_um * 1e15:.4g} fF coupling)" in lines
+    assert not any("cap multiplier" in line for line in lines)
     assert "* Vias     1 cut: pin up to Metal4 60 ohm, Metal4 down to pin 60 ohm " \
            "(last stage 60 ohm)" in lines
     assert "* Supply   50 ohm in series with every cell's power pin and ground pin" in lines

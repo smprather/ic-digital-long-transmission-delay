@@ -138,7 +138,7 @@ def result():
     route = RouteInputs(
         vth="std", family="buf", drive=4, length_um=3000.0, layer="Metal4",
         below_layer="Metal3", above_layer="TopMetal1", width_factor=1.0,
-        spacing_factor=1.0, cap_multiplier=1.1, via_cuts=1, supply_pin_ohms=50.0,
+        spacing_factor=1.0, via_cuts=1, supply_pin_ohms=50.0,
         end_load=True)
     facts = RouteFacts(
         vdd=1.08, r_ohm_per_um=0.69, c_f_per_um=5.94e-16,
@@ -147,11 +147,11 @@ def result():
         drive_ohms=1093.0, via_up_ohm=60.0, via_down_end_ohm=60.0,
         end_input_cap_f=5.0e-15, cell_name="sg13cmos5l_buf_4",
         cell_width_um=3.84, cell_height_um=3.5, restorer_cell=None,
-        cap_multiplier=1.1, c_couple_raw_f_per_um=2.94e-16 / 1.1,
-        c_ground_raw_f_per_um=3.0e-16 / 1.1,
-        c_below_raw_f_per_um=1.5e-16 / 1.1,
-        c_above_raw_f_per_um=1.0e-16 / 1.1,
-        c_sub_raw_f_per_um=0.5e-16 / 1.1,
+        c_couple_raw_f_per_um=2.94e-16,
+        c_ground_raw_f_per_um=3.0e-16,
+        c_below_raw_f_per_um=1.5e-16,
+        c_above_raw_f_per_um=1.0e-16,
+        c_sub_raw_f_per_um=0.5e-16,
         via_down_ohm=60.0, n_stages=3, stage_input_cap_f=5.0e-15,
         end_kind="end_load")
     return SolveResult(

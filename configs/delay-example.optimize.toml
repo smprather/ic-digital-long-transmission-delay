@@ -35,7 +35,6 @@ above_density = 0.3
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
-cap_multiplier = 1.1
 via_cuts = 1
 
 [free]

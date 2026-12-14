@@ -439,7 +439,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
 
     # The common mesh: series R and pi ground caps per wire, lateral caps to
     # each neighbor at corresponding nodes.
-    couple_half = wire.c_couple_unscaled_f_per_um / 2
+    couple_half = wire.c_couple_f_per_um / 2
     lateral_per_um = couple_half / 2
     cg_plain = wire.c_ground_f_per_um
     cg_both = wire.c_ground_f_per_um + couple_half
@@ -450,7 +450,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         (f"with cg = {cg_plain * 1e15:.4g} fF/um (victim and a side with an outer route) "
          f"or {cg_both * 1e15:.4g} fF/um (an outer route, or a side without one)."),
         (f"lateral cap to each neighbor at each mesh node = "
-         f"{wire.c_couple_unscaled_f_per_um * 1e15:.4g}/4 fF/um x L = "
+         f"{wire.c_couple_f_per_um * 1e15:.4g}/4 fF/um x L = "
          f"{lateral_per_um * 1e15:.4g} fF/um x L;"),
         ("the unscaled coupling is split between the two neighbors and the two ends "
          "of the piece."),
@@ -710,8 +710,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     mesh_header_texts = [
         (f"victim and neighbor wires share {len(positions)} mesh points (pieces of at "
          f"most {_fmt_g(max_piece_um)} um);"),
-        (f"coupling {wire.c_couple_unscaled_f_per_um * 1e15:.4g} fF/um as extracted "
-         f"(no cap multiplier: the neighbors are explicit), split between "
+        (f"coupling {wire.c_couple_f_per_um * 1e15:.4g} fF/um as extracted "
+         f"(never scaled: the neighbors are explicit), split between "
          f"the two neighbors as lateral caps"),
     ]
     has_p = any(node.startswith("p") for node in ends)

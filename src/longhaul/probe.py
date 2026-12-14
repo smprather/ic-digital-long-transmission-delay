@@ -404,22 +404,16 @@ def ir_drops(deck, values: Mapping[str, float], vdd: float,
     return drops
 
 
-def unscaled_cap_per_um(wire, route: RouteInputs) -> float:
-    """The wire capacitance before `cap_multiplier`.
-
-    The multiplier approximately models signal-net aggression from surrounding
-    interconnects; it scales what the route simulates, but it is not part of the
-    load a cell's Liberty tables are looked up with.
-    """
-    multiplier = route.cap_multiplier
-    return wire.c_f_per_um / multiplier if multiplier else wire.c_f_per_um
+def extracted_cap_per_um(wire) -> float:
+    """The extracted wire capacitance: raw ground plus lateral coupling."""
+    return wire.c_couple_f_per_um + wire.c_ground_raw_f_per_um
 
 
 def stage_sources(tech, route: RouteInputs, n_stages: int, wire,
                   end: EndSpec) -> tuple[tuple, ...]:
     """(cell, load in farads) of every stage: the N route stages, then the restorer."""
     cell = tech.catalog.get(route.vth, route.family, route.drive)
-    seg_f = unscaled_cap_per_um(wire, route) * route.length_um / n_stages
+    seg_f = extracted_cap_per_um(wire) * route.length_um / n_stages
     sources = []
     for k in range(1, n_stages + 1):
         if k < n_stages:

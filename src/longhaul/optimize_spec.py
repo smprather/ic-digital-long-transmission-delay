@@ -34,15 +34,16 @@ from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 #   spacing_factor   more spacing lowers coupling, delay, energy and spread
 #   via_cuts         more cuts is less resistance, so always better
 #   supply_pin_ohms  more pin resistance is always more delay and energy
-#   cap_multiplier   more capacitance is always more delay, energy and spread
+#   below_scale      a larger scale is always more capacitance
+#   above_scale      a larger scale is always more capacitance
 #   end_load         the endpoint is part of the problem statement; a load is worse
 #   below_layer      removing the adjacent metal below only lowers capacitance
 #   above_layer      removing the adjacent metal above only lowers capacitance
 #   below_density    lower metal density below only lowers capacitance
 #   above_density    lower metal density above only lowers capacitance
 FIXED_FIELDS = ("length_um", "spacing_factor", "via_cuts", "supply_pin_ohms",
-                "cap_multiplier", "end_load", "below_layer", "above_layer",
-                "below_density", "above_density")
+                "below_scale", "above_scale", "end_load", "below_layer",
+                "above_layer", "below_density", "above_density")
 KNOBS = tuple(name for name in ROUTE_SCALAR_FIELDS if name not in FIXED_FIELDS) \
     + ("max_tran_ns",)
 # Every field a [lock] may name: the searched knobs plus the anchored geometry.
@@ -763,6 +764,10 @@ def load_problem(path: Path) -> Problem:
     _check_weights(weights)
 
     lock = _table(doc, "lock")
+    if "cap_multiplier" in lock:
+        raise PlanError(
+            "lock.cap_multiplier was removed in 0.10.0: coupling is never scaled; "
+            "use below_scale and above_scale for the layers below and above")
     if "ground_plane" in lock:
         raise PlanError("lock.ground_plane was renamed lock.below_layer")
     if "over_layer" in lock:
@@ -771,6 +776,10 @@ def load_problem(path: Path) -> Problem:
     locked = {k: _typed(k, v, f"lock.{k}") for k, v in lock.items()}
 
     free = _table(doc, "free")
+    if "cap_multiplier" in free:
+        raise PlanError(
+            "free.cap_multiplier was removed in 0.10.0: coupling is never scaled; "
+            "use below_scale and above_scale for the layers below and above")
     if "ground_plane" in free:
         raise PlanError("free.ground_plane was renamed below_layer (and is always locked)")
     if "over_layer" in free:
@@ -784,6 +793,10 @@ def load_problem(path: Path) -> Problem:
             raise PlanError(
                 f"free.{density_knob}: density is always locked; lower metal density "
                 "monotonically lowers capacitance")
+    for scale_knob in ("below_scale", "above_scale"):
+        if scale_knob in free:
+            raise PlanError(
+                f"free.{scale_knob}: a larger scale is always more capacitance")
     _only(free, KNOBS, "free")
     both = sorted(set(lock) & set(free))
     if both:

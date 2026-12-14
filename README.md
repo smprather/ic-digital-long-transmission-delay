@@ -356,13 +356,18 @@ by its LEF58 type.
 - `rc_per_um(...)` returning per-micron resistance (ohm/um) and
   capacitances (F/um: total, to ground, and coupling) in SI units. The
   coupling is the total to both same-layer neighbors, at the edge-to-edge
-  space it is given. longhaul always passes `cap_multiplier=1.0` and scales
-  the result itself, so a backend should apply the argument as given and
-  never a multiplier of its own. The ground cap may optionally be split into
-  three `RCPerUm` fields: `c_below_f_per_um`, `c_above_f_per_um` and
-  `c_sub_f_per_um` (under, over and substrate). Either all three are `None`,
-  or all three are set and sum to `c_ground_f_per_um` within 1e-6 relative; a
-  partial or inconsistent split is refused with
+  space it is given, and is never scaled. `rc_per_um` takes no
+  `cap_multiplier`: that parameter was removed in 0.10.0, longhaul scales
+  the plane caps itself, and a backend whose `rc_per_um` still declares a
+  parameter literally named `cap_multiplier` is refused at load
+  (`**kwargs` alone passes). The ground cap may be split into three
+  `RCPerUm` fields: `c_below_f_per_um`, `c_above_f_per_um` and
+  `c_sub_f_per_um` (under, over and substrate). Either all three are
+  `None` — then no plane scale can be applied, so a route with
+  `below_scale` or `above_scale` other than 1 is refused (skipped with
+  that reason in sweeps and the optimizer) — or all three are set and sum
+  to `c_ground_f_per_um` within 1e-6 relative; a partial or inconsistent
+  split is refused with
   `wire RC backend <name>: under + over + substrate cap must equal the ground cap`;
 - `via_cut_ohm(...)`, optional, defaulting to the tech LEF's per-cut
   `RESISTANCE` for the cut layer;
@@ -410,7 +415,28 @@ Backends that tabulate via resistance by cut size can read the sizes from
 `LayerStack.cut_size(cut)`: the smallest `LEF58_CUTCLASS` cut
 `(width_um, length_um)` on the cut layer (a class without `LENGTH` is
 square), else a square `(width_um, width_um)` from the layer's `WIDTH`,
-else `None` — from the already-parsed tech LEF, never a re-parse.
+else `None` — from the already-parsed tech LEF, never a re-parse. The
+analytical backend models no metal planes and reports its whole ground
+cap as `c_sub_f_per_um` (with `c_below_f_per_um` and `c_above_f_per_um`
+0), since there is no under or over cap to scale.
+
+The caps to the layers below and above each carry a scale.
+`[wire.below_scale]` and `[wire.above_scale]` are optional `Range` tables
+— `default = 1.0`, `min = 0.0`, `max = 2.0`, `step = 0.05` when a table is
+absent. Each stands for switching of unknown amount on the signal routes
+(not the power grid) in that layer, as an effective Miller factor on the
+cap to that layer's stripes: above 1 they switch against the route, below
+1 with it, and 1 is quiet. The cap to the substrate never switches and is
+never scaled, and same-layer coupling is never scaled either: active side
+routes simulate those neighbors. With the neighbors always extracted at
+the route's space, the plane caps are a small part of the total at tight
+spacing (about 5% on the demo's Metal4 at 1× spacing, 13% at 2×), so the
+scales matter most on widely spaced routes. A route's `below_scale` reads 1.0 whenever its
+layer below is `FOX`, and its `above_scale` reads 1.0 whenever there is
+no layer above, whatever was asked for. A scale other than 1 needs the
+backend's under/over/substrate split above. A config that still has
+`[wire.cap_multiplier]` is refused with
+`wire.cap_multiplier was removed in 0.10.0: same-layer coupling is never scaled (Active side routes simulate switching neighbors); [wire.below_scale] and [wire.above_scale] scale the caps to the layers below and above. Delete [wire.cap_multiplier].`
 
 Every value a backend returns is checked before it can reach a deck:
 `r_ohm_per_um` and `c_f_per_um` must be positive and finite, the ground and
@@ -537,9 +563,10 @@ When the Liberty library carries LVF early/late sigma tables
 (`ocv_sigma_cell_rise`, `ocv_sigma_cell_fall`), each simulated stage is looked
 up at the operating point it actually ran at: the previous stage's measured
 transition (or `max_tran_ns` for the first stage), and the stage's load. The
-load is the wire segment's capacitance **before** `cap_multiplier` plus the
-next cell's input capacitance; the multiplier models surrounding-net
-aggression and is not part of what the cell's tables describe. The restorer
+load is the wire segment's extracted capacitance (raw ground plus
+coupling, before any plane scale) plus the next cell's input
+capacitance; the plane scales model switching on the signal routes
+above and below and are not part of what the cell's tables describe. The restorer
 stage is included, and the edge at each stage follows the cell's polarity
 (a buffer keeps its edge, an inverter alternates).
 
@@ -924,8 +951,8 @@ uv run longhaul solve --config X [--solve FILE] [--set KEY=VALUE ...] [--max-tra
 
 `--set` overrides any `RouteInputs` field: `vth`, `family`, `drive`,
 `length_um`, `layer`, `below_layer`, `above_layer`, `below_density`,
-`above_density`, `width_factor`, `spacing_factor`, `cap_multiplier`,
-`via_cuts`, `supply_pin_ohms`, `end_load`.
+`above_density`, `below_scale`, `above_scale`, `width_factor`,
+`spacing_factor`, `via_cuts`, `supply_pin_ohms`, `end_load`.
 Values are read with the same typed parsers the GUI uses, so a non-finite number
 is refused here too. When you omit `via_cuts`, Solve can raise the configured
 default to the smallest available count allowed for the wire width. The result
@@ -957,7 +984,8 @@ below_density = 0.3
 above_density = 0.3
 width_factor = 1.0
 spacing_factor = 1.0
-cap_multiplier = 1.1
+below_scale = 1.0
+above_scale = 1.0
 via_cuts = 1
 supply_pin_ohms = 50.0
 end_load = true
@@ -972,7 +1000,10 @@ right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
 ```
 
 Fields the file omits keep the config defaults. Neighbor settings cannot be
-set with `--set`; they come from a solve, sweep or optimize file.
+set with `--set`; they come from a solve, sweep or optimize file. A
+`cap_multiplier` key is refused here as it is in Sweep and Optimize files:
+it was removed in 0.10.0 because coupling is never scaled — use
+`below_scale` and `above_scale` for the layers below and above.
 
 ### Calibrating the π count
 
@@ -1039,15 +1070,29 @@ Save, Save as... and Load... buttons.
 The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
 input pane is grouped by teal section headings: **Inputs**, **Geometry**,
-**Coupling**, **Load** and **Supply**. **Inputs** leads with **Length**, **Vth**,
-**Family**, **Drive**, **Routing layer**, **Max transition** and **N sigma**.
+**Same layer**, **Below**, **Above**, **Load** and **Supply**. **Inputs**
+leads with **Length**, **Vth**, **Family**, **Drive**, **Routing layer**,
+**Max transition** and **N sigma**.
+**Geometry** holds Width, Spacing and Via cuts. **Same layer** holds the
+**Active side routes** checkbox and its gear button (see
+[Side routes](#side-routes) below). **Below** opens with a **Metal below**
+checkbox and the layer combo on the same row, with **Below density** and
+**Below scale** under it; **Above** mirrors it with **Metal above**, the
+layer-above combo, **Above density** and **Above scale**. Each checkbox is
+a view over the existing encoding: unchecked means `FOX` below or `none`
+above (the rules `fox`/`none` in the Optimize and Sweep tabs) and grays
+that plane's combo, density and scale, while the combo then lists only
+metals (in those tabs, `one_below`/`one_above` and the metals). Rechecking
+restores the last metal choice, or the default rule. A backend whose
+choices hold no metal disables the checkbox, with the usual unsupported
+tooltip. Files keep `FOX`/`none`; nothing new is saved.
 Every slider moves one defined step per wheel notch: one grid step for a numeric
 slider, one choice for a discrete one. **Run solve** submits the snapshot the
 controls hold, and **Auto update** (on by default) debounces and submits the
 latest valid snapshot as the inputs settle.
 
 GUI values use one display format: `µm`, `µm²` and `×` for length, area and
-multipliers, auto-scaled times (`6.46 ns`, `451 ps`), and one unit per table
+scale factors, auto-scaled times (`6.46 ns`, `451 ps`), and one unit per table
 column or plot axis chosen from its largest value. Controls show the unit beside
 the value; labels, column headers and metric choices use one name per setting
 across all three tabs. The CLI text, JSON, CSV and TOML keys keep their ASCII
@@ -1162,9 +1207,13 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 
 - Pick the x axis under **Primary axis** and up to three **Group by**
   parameters, each with values or a range; **While layer varies** sets the
-  adjacent-layer rules. The fixed-values table holds every parameter the sweep
-  does not vary; **Import Solve tab parameters** fills it from the Solve tab
-  (it also fills when the tab is first opened). The metrics list and parameter
+  adjacent-layer rules. Those rule combos carry the same **Metal below** /
+  **Metal above** checkboxes as the Solve tab: unchecked is the
+  `fox`/`none` rule. The fixed-values table holds every parameter the sweep
+  does not vary; **Import Solve tab parameters** fills it from the Solve
+  tab (it also fills when the tab is first opened), and a
+  **Below scale**/**Above scale** range editor prefills from the config's
+  scale range. The metrics list and parameter
   table size to their content, and the preview collapses when empty.
 - **Plan** previews the routes, points, cache hits and time, while the
   per-layer geometry stays in the settings pane. **Run sweep** starts the sweep
@@ -1204,11 +1253,15 @@ window's solves; the shipped config keeps its value until you edit it.
 #### Side routes
 
 All three tabs carry an **Active side routes** checkbox and a gear button
-(**Side-route settings**) that opens the side-routes dialog. It sits under the
-cap multiplier: in the Solve tab's Coupling section and in the Optimize tab's
-**Fixed parameters**. In the Sweep tab it sits just above the parameter table,
-since that table lists only what a sweep can vary. The dialog holds, for each
-neighbor wire beside the victim:
+(**Side-route settings**) that opens the side-routes dialog. In the Solve
+tab it sits in the **Same layer** section, with the tooltip "Off: the
+neighbors are quiet and grounded (the fast lumped deck). On: they switch
+as the side-route settings say." The Optimize tab's **Fixed parameters**
+follow the same section order, Same layer included. In the Sweep tab it
+sits just above the parameter table, since that table lists only what a
+sweep can vary. With the checkbox off the neighbors are quiet and
+grounded and same-layer coupling is never scaled; the dialog holds, for
+each neighbor wire beside the victim:
 
 - **Mode**: switch with the victim, switch against it, hold at 0, or act as a
   grounded shield tied down every `shield_tap_um` of the config's
@@ -1343,6 +1396,15 @@ or a layer name. `below_density` and `above_density` (0.1 to 1.0, normalized to
 backend supports layer density; `FOX` (substrate) is always 100% solid. A `(vth, family, drive)`
 combination missing from the catalog is skipped and listed under `skipped:`.
 
+`below_scale` and `above_scale` are sweepable too — as axes, group-by
+parameters and fixed values — except that sweeping `below_scale` when
+the layer below is `FOX` (the `fox` rule, or a fixed `below_layer` of
+`FOX`), or `above_scale` when there is no layer above, is refused, like
+the densities: there is no plane cap to scale. `cap_multiplier` is
+refused wherever it appears, as an axis `param` or in `[sweep.fixed]`,
+naming `below_scale` and `above_scale` as its replacement: it was
+removed in 0.10.0 because coupling is never scaled.
+
 ### Budget
 
 `max_points` limits the number of distinct routes solved. A transition-limit
@@ -1433,7 +1495,6 @@ above_density = 0.3
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
-cap_multiplier = 1.1
 via_cuts = 1
 
 [free]
@@ -1481,8 +1542,12 @@ reports any skipped combinations. When a lock omits either rule, the config's
 raw default is inherited and keeps following each candidate layer instead of
 freezing where the base happened to resolve it. `below_density` and
 `above_density` are locked-only (never searched) because capacitance is monotonic
-in metal density. The same rules apply in the GUI's fixed geometry, in a saved
-problem file, and in a Run.
+in metal density. `below_scale` and `above_scale` are lockable the same
+way — a larger scale is always more capacitance, so they are never free
+knobs, and putting either under `[free]` is refused saying so.
+`cap_multiplier` in `[lock]` or `[free]` is refused as removed in 0.10.0,
+naming `below_scale` and `above_scale` as its replacement. The same rules
+apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
 
 ### How the search spends its budget
 
@@ -1560,11 +1625,19 @@ The GUI's third tab does the same search:
   stays pinned under them, and the file buttons and status line share the bottom
   bar with **Apply selected** and **Apply best**. The shared footer **Cancel**
   stops the run.
-- **Fixed parameters** is a heading with a checkbox and every anchored field:
-  length, spacing, layer below, layer above, below/above density, via cuts,
-  supply-pin resistance, cap multiplier, active side routes, end load and N sigma. They are editable
+- **Fixed parameters** is a heading with a checkbox and every anchored field,
+  in the Solve tab's section order: length and N sigma (**Inputs**);
+  spacing and via cuts (**Geometry**); active side routes (**Same
+  layer**); **Metal below** with the layer below, below density and below
+  scale (**Below**); **Metal above** with the layer above, above density
+  and above scale (**Above**); end load (**Load**); supply-pin resistance
+  (**Supply**). The Metal
+  below/above checkboxes are views over `FOX`/`none` (the rules `fox`/`none`
+  here): unchecked grays that plane's combo, density and scale. They are editable
   but never searched; Import replaces the route snapshot, and the line above
-  the settings confirms it, side routes on or off included.
+  the settings confirms it, side routes on or off included. The detail
+  panel has no Cap mult row; its Below/above row shows the density and
+  scale together, e.g. `Metal3 (0.3, ×1.2)`.
 - **Objective** has the hint `Weights; delay defaults to 1. Each term is divided
   by the fixed reference design's value.` Late variation delay starts at 1.0,
   and the arrival window, energy and area at 0.0. Raise any term to trade it
@@ -1728,11 +1801,17 @@ are marked `plottable = False`.
 The **RC** group says what the route's wire presents, in two forms:
 
 - **Raw C:** the wire capacitance as extracted at the route's geometry and
-  densities, before the cap multiplier: coupling + under + over + substrate.
-- **Effective C:** what the simulation uses. In a lumped probe that is the raw
-  value times the cap multiplier, on every component. In an active side-route
-  probe the ground components are scaled the same way, but the coupling stays
-  as extracted, because the deck simulates the neighbor wires themselves.
+  densities: coupling + under + over + substrate, with no plane scale
+  applied.
+- **Effective C:** what the simulation uses. Only under and over are
+  scaled — under by `below_scale` and over by `above_scale`; substrate and
+  coupling stay as extracted. In a lumped probe the coupling goes to
+  ground unscaled; in an active side-route probe it stays lateral between
+  the victim and the explicit neighbor wires, also unscaled. The
+  effective detail closes with the scales in force —
+  `under x 1.2, over x 1.1; substrate and coupling as extracted`, naming
+  only the scales that are not 1, or just `as extracted` when both are 1 —
+  and an active probe appends `; the active deck simulates the neighbors`.
 
 It lists both for the whole route (`Raw C, route`, `Effective C, route`) and per
 stage (`Raw C / stage`, `Effective C / stage`), where a stage is the route over

@@ -22,10 +22,11 @@ from longhaul.sides import Aggressor, SideRoutes
 
 
 def _circuit(pdk, sides, n=3, length=300.0, layer="Metal4", width_factor=1.0,
-             cap_multiplier=1.0, cfg=None, kind=None, max_tran_ns=None):
+             below_scale=1.0, above_scale=1.0, cfg=None, kind=None, max_tran_ns=None):
     cfg = cfg or pdk.cfg
     route = replace(make_route(pdk), layer=layer, length_um=length,
-                    width_factor=width_factor, cap_multiplier=cap_multiplier, sides=sides)
+                    width_factor=width_factor, below_scale=below_scale,
+                    above_scale=above_scale, sides=sides)
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
     end = end_spec(pdk.cfg, pdk.catalog, route, kind)
     cells = [pdk.catalog.get(route.vth, route.family, route.drive)]
@@ -98,7 +99,7 @@ def test_capacitance_totals(pdk):
     sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
     circuit, wire = _circuit(pdk, sides)
     length = 300.0
-    couple_half = wire.c_couple_unscaled_f_per_um / 2
+    couple_half = wire.c_couple_f_per_um / 2
     assert _cap_sum(circuit, "Cgvw") == pytest.approx(
         wire.c_ground_f_per_um * length, rel=1e-9)
     assert _cap_sum(circuit, "Cllw") == pytest.approx(couple_half * length, rel=1e-9)
@@ -115,10 +116,10 @@ def test_capacitance_totals(pdk):
         (wire.c_ground_f_per_um + couple_half) * length, rel=1e-6, abs=0.0)
 
 
-def test_multiplier_scales_only_ground_terms(pdk):
+def test_below_scale_scales_only_ground_terms(pdk):
     sides = SideRoutes(True, 20.0, Aggressor("opposite"), Aggressor("shield"))
-    plain, _w1 = _circuit(pdk, sides, cap_multiplier=1.0)
-    scaled, _w2 = _circuit(pdk, sides, cap_multiplier=1.5)
+    plain, _w1 = _circuit(pdk, sides)
+    scaled, _w2 = _circuit(pdk, sides, below_scale=1.5)
     for prefix in ("Cllw", "Clrw", "Cllxw"):
         assert _cap_sum(scaled, prefix) == pytest.approx(_cap_sum(plain, prefix), rel=1e-12)
     assert _cap_sum(scaled, "Cgvw") == pytest.approx(1.5 * _cap_sum(plain, "Cgvw"), rel=1e-12)
@@ -587,8 +588,8 @@ def test_an_active_deck_explains_its_sides_and_cycle(pdk, name, sides):
     assert f"timing {eff.timing}" in flat
     assert "victim and neighbor wires share" in flat and "mesh points" in flat
     assert "pieces of at most" in flat
-    assert f"coupling {wire.c_couple_unscaled_f_per_um * 1e15:.4g} fF/um as extracted " \
-           f"(no cap multiplier: the neighbors are explicit), split between the two " \
+    assert f"coupling {wire.c_couple_f_per_um * 1e15:.4g} fF/um as extracted " \
+           f"(never scaled: the neighbors are explicit), split between the two " \
            f"neighbors as lateral caps" in flat
     assert "VDDN" in flat and "the neighbors' rail, kept out of the route's energy" in flat
     assert "square wave" in flat

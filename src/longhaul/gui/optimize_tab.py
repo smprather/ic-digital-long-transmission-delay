@@ -29,7 +29,6 @@ from PyQt6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -83,7 +82,9 @@ from longhaul.gui.table_filter import (
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
     ABOVE_DENSITY_HELP,
+    ABOVE_SCALE_HELP,
     BELOW_DENSITY_HELP,
+    BELOW_SCALE_HELP,
     DENSITY_UNSUPPORTED_HELP,
     FOX_DENSITY_HELP,
     LAYER_ABOVE_HELP,
@@ -92,12 +93,14 @@ from longhaul.gui.widgets import (
     ChoiceSlider,
     FloatSlider,
     LengthValidator,
+    PlaneRow,
     SectionHeading,
-    TokenCombo,
     bottom_bar,
     format_length,
+    labelled_row,
     locale_number,
     read_length,
+    side_routes_row,
 )
 from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
@@ -752,16 +755,26 @@ class OptimizeTab(QWidget):
         self.length_edit.setValidator(LengthValidator(self.length_edit))
         backend = getattr(tech, "wire_rc_backend", None)
         supports_planes = backend is None or backend.supports_over_under_planes()
-        self.below_combo = TokenCombo()
-        for token in (["one_below", "FOX", *tech.stack.names()]
-                      if supports_planes else ["FOX"]):
-            self.below_combo.addItem(layer_choice_label(token), token)
-        self.below_combo.setToolTip(LAYER_BELOW_HELP)
-        self.above_combo = TokenCombo()
-        for token in (["one_above", "none", *tech.stack.names()]
-                      if supports_planes else ["none"]):
-            self.above_combo.addItem(layer_choice_label(token), token)
-        self.above_combo.setToolTip(LAYER_ABOVE_HELP)
+        self.below_plane = PlaneRow(
+            "Metal below", sentinel="fox", display=layer_choice_label,
+            tooltip=LAYER_BELOW_HELP)
+        self.below_combo = self.below_plane.combo
+        self.below_check = self.below_plane.check
+        self.below_metal_check = self.below_check
+        self.below_plane.configure(
+            ["one_below", *tech.stack.names()] if supports_planes else [],
+            "one_below" if supports_planes else "fox",
+            sentinel_available=True, default="one_below")
+        self.above_plane = PlaneRow(
+            "Metal above", sentinel="none", display=layer_choice_label,
+            tooltip=LAYER_ABOVE_HELP)
+        self.above_combo = self.above_plane.combo
+        self.above_check = self.above_plane.check
+        self.above_metal_check = self.above_check
+        self.above_plane.configure(
+            ["one_above", *tech.stack.names()] if supports_planes else [],
+            "one_above" if supports_planes else "none",
+            sentinel_available=True, default="one_above")
         self.below_density_slider = FloatSlider(
             setting_label("below_density"), "", tech.cfg.below_density,
             editable_max=False)
@@ -776,24 +789,19 @@ class OptimizeTab(QWidget):
             setting_label("via_cuts"), [str(cut) for cut in tech.cfg.via_cut_choices])
         self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
                                          tech.cfg.supply_pin_ohms)
-        self.cap_slider = FloatSlider("Cap multiplier", "x", tech.cfg.cap_multiplier)
+        self.below_scale_slider = FloatSlider(
+            setting_label("below_scale"), "×", tech.cfg.below_scale)
+        self.above_scale_slider = FloatSlider(
+            setting_label("above_scale"), "×", tech.cfg.above_scale)
+        self.below_scale_slider.setToolTip(BELOW_SCALE_HELP)
+        self.above_scale_slider.setToolTip(ABOVE_SCALE_HELP)
         sigma_high = max(10.0, tech.cfg.variation_sigma)
         self.sigma_slider = FloatSlider(
             "N sigma", "", Range(min(tech.cfg.variation_sigma, sigma_high), 0.0,
                                  sigma_high, 0.5))
         self.sigma_slider.setValue(tech.cfg.variation_sigma, preserve_exact=True)
         self.end_load_check = QCheckBox("End load")
-        # Fixed study inputs like the rest of this group, under the cap multiplier
-        # as in the Solve tab.
-        self.side_check = QCheckBox("Active side routes")
-        self.side_button = QToolButton()
-        self.side_button.setText("⚙")
-        self.side_button.setToolTip("Side-route settings")
-        self.side_button.setAccessibleName("Side-route settings")
-        sides_row = QHBoxLayout()
-        sides_row.addWidget(self.side_check)
-        sides_row.addWidget(self.side_button)
-        sides_row.addStretch(1)
+        self.side_check, self.side_button, sides_row = side_routes_row(stretch=True)
         fixed_box = QWidget()
         fixed_layout = QVBoxLayout(fixed_box)
         fixed_layout.setContentsMargins(0, 0, 0, 0)
@@ -809,34 +817,34 @@ class OptimizeTab(QWidget):
         fixed_content = QWidget()
         content_layout = QVBoxLayout(fixed_content)
         content_layout.setContentsMargins(0, 0, 0, 0)
-        for label, widget, unit in (
-                (setting_label("length_um"), self.length_edit, "µm"),
-                (setting_label("below_layer"), self.below_combo, ""),
-                (setting_label("above_layer"), self.above_combo, "")):
-            row = QHBoxLayout()
-            name = QLabel(label)
-            name.setBuddy(widget)
-            row.addWidget(name)
-            row.addWidget(widget, 1)
-            if unit:
-                row.addWidget(QLabel(unit))
-            content_layout.addLayout(row)
-        content_layout.addWidget(self.below_density_slider)
-        content_layout.addWidget(self.above_density_slider)
+        content_layout.addWidget(SectionHeading("Inputs"))
+        content_layout.addLayout(labelled_row(
+            setting_label("length_um"), self.length_edit, "µm"))
+        content_layout.addWidget(self.sigma_slider)
+        content_layout.addWidget(SectionHeading("Geometry"))
         content_layout.addWidget(self.spacing_slider)
         content_layout.addWidget(self.via_slider)
-        content_layout.addWidget(self.supply_slider)
-        content_layout.addWidget(self.cap_slider)
+        content_layout.addWidget(SectionHeading("Same layer"))
         content_layout.addLayout(sides_row)
-        content_layout.addWidget(self.sigma_slider)
+        content_layout.addWidget(SectionHeading("Below"))
+        content_layout.addWidget(self.below_plane)
+        content_layout.addWidget(self.below_density_slider)
+        content_layout.addWidget(self.below_scale_slider)
+        content_layout.addWidget(SectionHeading("Above"))
+        content_layout.addWidget(self.above_plane)
+        content_layout.addWidget(self.above_density_slider)
+        content_layout.addWidget(self.above_scale_slider)
+        content_layout.addWidget(SectionHeading("Load"))
         content_layout.addWidget(self.end_load_check)
+        content_layout.addWidget(SectionHeading("Supply"))
+        content_layout.addWidget(self.supply_slider)
         fixed_layout.addWidget(fixed_content)
         fixed_content.setVisible(False)
         self.fixed_box.toggled.connect(fixed_content.setVisible)
         self.fixed_content = fixed_content
         self.length_edit.editingFinished.connect(self._on_length_edited)
-        self.below_combo.currentIndexChanged.connect(self._on_below_changed)
-        self.above_combo.currentIndexChanged.connect(self._on_above_changed)
+        self.below_plane.changed.connect(self._on_below_changed)
+        self.above_plane.changed.connect(self._on_above_changed)
         self.below_density_slider.valueChanged.connect(
             lambda value: self._set_fixed("below_density", value))
         self.above_density_slider.valueChanged.connect(
@@ -847,8 +855,10 @@ class OptimizeTab(QWidget):
             lambda text: self._set_fixed("via_cuts", int(text)))
         self.supply_slider.valueChanged.connect(
             lambda value: self._set_fixed("supply_pin_ohms", value))
-        self.cap_slider.valueChanged.connect(
-            lambda value: self._set_fixed("cap_multiplier", value))
+        self.below_scale_slider.valueChanged.connect(
+            lambda value: self._set_fixed("below_scale", value))
+        self.above_scale_slider.valueChanged.connect(
+            lambda value: self._set_fixed("above_scale", value))
         self.end_load_check.toggled.connect(
             lambda checked: self._set_fixed("end_load", bool(checked)))
         self.side_check.toggled.connect(lambda _checked: self._show_base())
@@ -1156,24 +1166,38 @@ class OptimizeTab(QWidget):
         backend = getattr(self.tech, "wire_rc_backend", None)
         return backend is None or backend.supports_layer_density()
 
-    def _on_below_changed(self, _index: int = 0) -> None:
-        token = self.below_combo.currentData()
-        if token is not None:
-            self._set_fixed("below_layer", token)
+    def _supports_planes(self) -> bool:
+        backend = getattr(self.tech, "wire_rc_backend", None)
+        return backend is None or backend.supports_over_under_planes()
+
+    def _below_plane_choices(self) -> list[str]:
+        return ["one_below", *self.tech.stack.names()] if self._supports_planes() else []
+
+    def _above_plane_choices(self) -> list[str]:
+        return ["one_above", *self.tech.stack.names()] if self._supports_planes() else []
+
+    def _on_below_changed(self, *_args) -> None:
+        self._set_fixed("below_layer", self.below_plane.value())
         self._refresh_density_enabled()
 
-    def _on_above_changed(self, _index: int = 0) -> None:
-        token = self.above_combo.currentData()
-        if token is not None:
-            self._set_fixed("above_layer", token)
+    def _on_above_changed(self, *_args) -> None:
+        self._set_fixed("above_layer", self.above_plane.value())
         self._refresh_density_enabled()
 
     def _refresh_density_enabled(self) -> None:
         supports = self._supports_density()
-        below_is_metal = str(self.below_combo.currentData()).lower() not in ("fox", "none")
-        above_is_metal = self.above_combo.currentData() != "none"
+        below_is_metal = self.below_check.isChecked()
+        above_is_metal = self.above_check.isChecked()
         self.below_density_slider.setEnabled(supports and below_is_metal)
         self.above_density_slider.setEnabled(supports and above_is_metal)
+        self.below_scale_slider.setEnabled(below_is_metal)
+        self.above_scale_slider.setEnabled(above_is_metal)
+        if not self._supports_planes():
+            self.below_check.setToolTip(DENSITY_UNSUPPORTED_HELP)
+            self.above_check.setToolTip(DENSITY_UNSUPPORTED_HELP)
+        else:
+            self.below_check.setToolTip("")
+            self.above_check.setToolTip("")
         if not supports:
             self.below_density_slider.setToolTip(DENSITY_UNSUPPORTED_HELP)
             self.above_density_slider.setToolTip(DENSITY_UNSUPPORTED_HELP)
@@ -1186,24 +1210,33 @@ class OptimizeTab(QWidget):
     def _sync_fixed_editors(self) -> None:
         """Show the stored fixed geometry; writing it must not look like an edit."""
         fixed = self._fixed_fields()
-        widgets = (self.length_edit, self.below_combo, self.above_combo,
+        widgets = (self.length_edit,
                    self.below_density_slider, self.above_density_slider,
                    self.spacing_slider, self.via_slider, self.supply_slider,
-                   self.cap_slider, self.end_load_check)
+                   self.below_scale_slider, self.above_scale_slider,
+                   self.end_load_check)
         for widget in widgets:
             widget.blockSignals(True)
         self.length_edit.setText(format_length(fixed["length_um"]))
-        self._select_layer(self.below_combo, fixed["below_layer"])
-        self._select_layer(self.above_combo, fixed["above_layer"])
+        self.below_plane.configure(
+            self._below_plane_choices(), fixed["below_layer"],
+            sentinel_available=True, default="one_below", reset=True)
+        self.above_plane.configure(
+            self._above_plane_choices(), fixed["above_layer"],
+            sentinel_available=True, default="one_above", reset=True)
         self.below_density_slider.setValue(fixed["below_density"], preserve_exact=True)
         self.above_density_slider.setValue(fixed["above_density"], preserve_exact=True)
         self.spacing_slider.setValue(fixed["spacing_factor"], preserve_exact=True)
         self.via_slider.setValue(str(fixed["via_cuts"]))
         self.supply_slider.setValue(fixed["supply_pin_ohms"], preserve_exact=True)
-        self.cap_slider.setValue(fixed["cap_multiplier"], preserve_exact=True)
+        self.below_scale_slider.setValue(fixed["below_scale"], preserve_exact=True)
+        self.above_scale_slider.setValue(fixed["above_scale"], preserve_exact=True)
         self.end_load_check.setChecked(fixed["end_load"])
         for widget in widgets:
             widget.blockSignals(False)
+        if self._fixed is not None:
+            self._fixed["below_layer"] = self.below_plane.value()
+            self._fixed["above_layer"] = self.above_plane.value()
         self._refresh_density_enabled()
 
     def sigma(self) -> float:
@@ -1248,26 +1281,25 @@ class OptimizeTab(QWidget):
                     above_layer=fixed["above_layer"]),
             self.tech.stack).above_layer
 
-        def side_text(side: str, rule: str, resolved: str, density) -> str:
+        def side_text(side: str, rule: str, resolved: str, density, scale) -> str:
             if resolved == "FOX":
                 return f"{side} FOX"
             if resolved == "none":
                 return f"{side} None"
+            plane = f"{format_value(density)}, ×{format_value(scale)}"
             if rule in ("one_below", "one_above"):
-                return (f"{side} {resolved} "
-                        f"({layer_rule_prose(rule)}, {format_value(density)})")
-            return f"{side} {resolved} ({format_value(density)})"
+                return f"{side} {resolved} ({layer_rule_prose(rule)}, {plane})"
+            return f"{side} {resolved} ({plane})"
 
         below_txt = side_text("below", fixed["below_layer"], below_resolved,
-                              fixed["below_density"])
+                              fixed["below_density"], fixed["below_scale"])
         above_txt = side_text("above", fixed["above_layer"], above_resolved,
-                              fixed["above_density"])
+                              fixed["above_density"], fixed["above_scale"])
         parts = [f"length {format_value(fixed['length_um'])} µm",
                  f"spacing ×{format_value(fixed['spacing_factor'])}",
                  below_txt, above_txt,
                  gui_format.count_noun(fixed["via_cuts"], "cut"),
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
-                 f"cap ×{format_value(fixed['cap_multiplier'])}",
                  f"side routes {'on' if self.side_check.isChecked() else 'off'}",
                  f"end load {'on' if fixed['end_load'] else 'off'}"]
         self.base_label.setText(f"Fixed geometry from {self._base_source}: " + ", ".join(parts))
@@ -1321,8 +1353,8 @@ class OptimizeTab(QWidget):
             if self._free(knob):
                 continue
             self.knobs[knob].set_locked(self._defaults[knob])
-        self._show_base()
         self._sync_fixed_editors()
+        self._show_base()
 
     def set_problem(self, problem: Problem) -> None:
         """Load a typed problem. It is refused whole, before any control moves."""
@@ -1359,8 +1391,8 @@ class OptimizeTab(QWidget):
         self.jobs.setText("" if problem.jobs is None else str(problem.jobs))
         self.tol.setText(_scaled_text(problem.tol, 2))
         self.restarts.setText(str(problem.restarts))
-        self._show_base()
         self._sync_fixed_editors()
+        self._show_base()
         self._set_sigma(problem.sigma if problem.sigma is not None
                         else self.tech.cfg.variation_sigma)
         self._prune_filters(
@@ -2347,13 +2379,12 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
          gui_format.format_multiplier(r.spacing_factor)),
     ]
     below_desc = (r.below_layer if r.below_layer == "FOX"
-                  else f"{r.below_layer} ({r.below_density:g})")
+                  else f"{r.below_layer} ({r.below_density:g}, ×{format_value(r.below_scale)})")
     above_desc = ("None" if r.above_layer == "none"
-                  else f"{r.above_layer} ({r.above_density:g})")
+                  else f"{r.above_layer} ({r.above_density:g}, ×{format_value(r.above_scale)})")
     fixed = [
         ("Below / above", f"{below_desc} / {above_desc}"),
         ("End load", "on" if r.end_load else "off"),
-        ("Cap mult", f"{r.cap_multiplier:g}"),
         (setting_label("via_cuts"), f"{r.via_cuts}"),
         (setting_label("supply_pin_ohms"), f"{r.supply_pin_ohms:g} ohm"),
         (setting_label("length_um"), gui_format.format_si(r.length_um, "um")),

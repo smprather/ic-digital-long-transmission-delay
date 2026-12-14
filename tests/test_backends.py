@@ -66,7 +66,7 @@ def test_magic_backend_matches_the_temperature_aware_wire_model(pdk):
     got = backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer=r.layer, width_um=expected.width_um,
         spacing_um=expected.spacing_um, below_layer=r.below_layer,
-        above_layer=r.above_layer, cap_multiplier=r.cap_multiplier,
+        above_layer=r.above_layer,
         below_density=r.below_density, above_density=r.above_density,
         rules=pdk.rules, stack=pdk.stack)
     assert got.r_ohm_per_um == pytest.approx(expected.r_ohm_per_um, rel=1e-12, abs=0.0)
@@ -79,11 +79,11 @@ def test_magic_backend_scales_resistance_with_temperature(pdk):
     hot = backend.rc_per_um(
         cfg=pdk.cfg, pvt=replace(pdk.pvt, temperature=125.0), layer=r.layer,
         width_um=0.2, spacing_um=0.2, below_layer="FOX", above_layer="none",
-        cap_multiplier=1.0, rules=pdk.rules, stack=pdk.stack)
+        rules=pdk.rules, stack=pdk.stack)
     cold = backend.rc_per_um(
         cfg=pdk.cfg, pvt=replace(pdk.pvt, temperature=25.0), layer=r.layer,
         width_um=0.2, spacing_um=0.2, below_layer="FOX", above_layer="none",
-        cap_multiplier=1.0, rules=pdk.rules, stack=pdk.stack)
+        rules=pdk.rules, stack=pdk.stack)
     tc = pdk.cfg.tc1_ppm_per_k[r.layer] * 1e-6
     assert hot.r_ohm_per_um / cold.r_ohm_per_um == pytest.approx(
         (1 + tc * (125.0 - pdk.cfg.tc_reference_c))
@@ -94,7 +94,7 @@ def test_analytical_backend_returns_per_micron_capacitance(pdk):
     backend = AnalyticalWireRCBackend(eps_ox=3.9, eps_air=1.0, thickness_um=0.5)
     rc = backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.2, spacing_um=0.5,
-        below_layer=None, above_layer=None, cap_multiplier=1.0)
+        below_layer=None, above_layer=None)
     # 3.9 * eps0 * 0.2 / 0.5 F/m = 13.8 aF/um; the fringe term is tens of aF/um.
     expected_ground = 3.9 * 8.854e-12 * 0.2 / 0.5 * 1e-6
     assert rc.c_ground_f_per_um == pytest.approx(expected_ground, rel=1e-12)
@@ -118,7 +118,7 @@ def test_analytical_backend_refuses_planes_it_does_not_model(pdk):
     with pytest.raises(ValueError, match="below or above"):
         backend.rc_per_um(
             cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.2, spacing_um=0.5,
-            below_layer="Metal3", above_layer=None, cap_multiplier=1.0)
+            below_layer="Metal3", above_layer=None)
 
 
 def test_validate_route_rejects_planes_a_backend_cannot_model(pdk):
@@ -150,7 +150,7 @@ def test_wire_from_backend_forwards_geometry_pvt_and_cancel(pdk):
     assert backend.seen["spacing_um"] == pytest.approx(spacing)
     assert backend.seen["pvt"] is pdk.pvt
     assert backend.seen["cancel"] is token
-    assert backend.seen["cap_multiplier"] == 1.0
+    assert "cap_multiplier" not in backend.seen
     assert backend.seen["below_layer"] is None and backend.seen["above_layer"] is None
     assert "below_density" not in backend.seen and "above_density" not in backend.seen
     assert (model.width_um, model.spacing_um, model.cuts) == (width, spacing, cuts)
@@ -158,28 +158,29 @@ def test_wire_from_backend_forwards_geometry_pvt_and_cancel(pdk):
 
 def test_backend_sees_no_multiplier_and_the_model_scales(pdk):
     backend = RecordingWireRCBackend()
-    route = replace(make_route(pdk), below_layer="FOX", above_layer="none",
-                    cap_multiplier=1.5)
+    route = replace(make_route(pdk), below_layer="FOX", above_layer="none")
     model = wire_from_backend(pdk.cfg, pdk.pvt, pdk.catalog, pdk.stack, pdk.rules,
                               backend, route)
-    assert backend.seen["cap_multiplier"] == 1.0
+    assert "cap_multiplier" not in backend.seen
     width, spacing, _cuts = wire_geometry(pdk.stack, route)
     rc = backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer=route.layer, width_um=width, spacing_um=spacing,
-        below_layer=None, above_layer=None, cap_multiplier=1.0,
+        below_layer=None, above_layer=None,
         rules=pdk.rules, stack=pdk.stack)
-    assert model.c_couple_unscaled_f_per_um == pytest.approx(rc.c_couple_f_per_um)
-    assert model.c_couple_f_per_um == pytest.approx(1.5 * rc.c_couple_f_per_um)
-    assert model.c_ground_f_per_um == pytest.approx(1.5 * rc.c_ground_f_per_um)
+    assert model.c_couple_f_per_um == pytest.approx(rc.c_couple_f_per_um)
+    assert model.c_ground_f_per_um == pytest.approx(rc.c_ground_f_per_um)
+    assert model.c_ground_raw_f_per_um == pytest.approx(rc.c_ground_f_per_um)
     assert model.c_f_per_um == pytest.approx(
-        1.5 * (rc.c_ground_f_per_um + rc.c_couple_f_per_um))
+        rc.c_ground_f_per_um + rc.c_couple_f_per_um)
 
 
-def test_wire_model_carries_the_unscaled_coupling(pdk):
-    route = replace(make_route(pdk), cap_multiplier=1.1)
+def test_wire_model_carries_the_extracted_coupling(pdk):
+    route = replace(make_route(pdk), below_scale=1.1)
     model = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
-    assert model.c_couple_unscaled_f_per_um == pytest.approx(500e-18)
-    assert model.c_couple_f_per_um == pytest.approx(1.1 * 500e-18)
+    assert model.c_couple_f_per_um == pytest.approx(500e-18)
+    assert model.c_ground_raw_f_per_um == pytest.approx(40e-18)
+    assert model.c_ground_f_per_um == pytest.approx(44e-18)
+    assert model.c_f_per_um == pytest.approx(544e-18)
 
 
 def test_extraction_uses_the_snapped_space(pdk):
@@ -194,7 +195,7 @@ def test_analytical_backend_reports_both_neighbors(pdk):
     backend = AnalyticalWireRCBackend()
     rc = backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal1", width_um=0.2, spacing_um=0.5,
-        below_layer=None, above_layer=None, cap_multiplier=1.0)
+        below_layer=None, above_layer=None)
     pair = 8.854e-12 * 1.0 * math.pi / math.log1p(2 * 0.5 / 0.5) * 1e-6
     assert rc.c_couple_f_per_um == pytest.approx(2 * pair, rel=1e-12)
     assert "neighbors=2" in backend.identity
@@ -475,7 +476,7 @@ def test_the_magic_backend_receives_the_cancel_token(pdk):
     token = CancelToken()
     backend.rc_per_um(
         cfg=pdk.cfg, pvt=pdk.pvt, layer="Metal4", width_um=0.2, spacing_um=0.2,
-        below_layer="FOX", above_layer=None, cap_multiplier=1.0,
+        below_layer="FOX", above_layer=None,
         rules=pdk.rules, stack=pdk.stack, cancel=token)
     assert seen == [token]
 

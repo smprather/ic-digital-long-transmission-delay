@@ -7,8 +7,7 @@
 *          2 stages x 2500 um = 5000 um on Metal4, 8 pi sections per stage
 *          width 0.2 um (x1 min), spacing 0.28 um (x1 min)
 *          neighbors: Metal3 below at 30% density, TopMetal1 above at 30% density
-* Wire     per um: R 0.6919 ohm, C 0.594 fF = 0.044 fF ground + 0.55 fF coupling
-*          x 1.1 cap multiplier on both (extracted: 0.04 fF ground + 0.5 fF coupling)
+* Wire     per um: R 0.6919 ohm, C 0.54 fF = 0.04 fF ground + 0.5 fF coupling
 * Vias     1 cut: pin up to Metal4 60 ohm, Metal4 down to pin 60 ohm (no last-stage down-via at the
 *          open end)
 * Supply   50 ohm in series with every cell's power pin and ground pin
@@ -47,67 +46,67 @@ VSENSEL vddl vddl_r 0
 * Stimulus: in holds 1.08 V for the 100 ps quiet window (i_init), then ramps to 0 V.
 VIN in 0 PWL(0 1.08 1e-10 1.08 1.76667e-09 0)
 * Stage 1 of 2: X1 (sg13cmos5l_buf_8) drives 2500 um of Metal4 from in.
-*   up-via Rup1 60 ohm; 8 pi sections of 312.5 um, each R 216.2 ohm with 92.81 fF at both ends
-*   span total R 1.73 kohm, C 1.485 pF; down-via Rdn1 60 ohm to p1
+*   up-via Rup1 60 ohm; 8 pi sections of 312.5 um, each R 216.2 ohm with 84.38 fF at both ends
+*   span total R 1.73 kohm, C 1.35 pF; down-via Rdn1 60 ohm to p1
 Rvp1 vdd_r vp1 50
 Rvg1 vg1 0 50
 X1 o1 in vp1 vg1 sg13cmos5l_buf_8
 Rup1 o1 w1_0 60
-Ca1_0 w1_0 0 9.281250e-14
-Cb1_0 w1_1 0 9.281250e-14
+Ca1_0 w1_0 0 8.437500e-14
+Cb1_0 w1_1 0 8.437500e-14
 R1_0 w1_0 w1_1 216.224
-Ca1_1 w1_1 0 9.281250e-14
-Cb1_1 w1_2 0 9.281250e-14
+Ca1_1 w1_1 0 8.437500e-14
+Cb1_1 w1_2 0 8.437500e-14
 R1_1 w1_1 w1_2 216.224
-Ca1_2 w1_2 0 9.281250e-14
-Cb1_2 w1_3 0 9.281250e-14
+Ca1_2 w1_2 0 8.437500e-14
+Cb1_2 w1_3 0 8.437500e-14
 R1_2 w1_2 w1_3 216.224
-Ca1_3 w1_3 0 9.281250e-14
-Cb1_3 w1_4 0 9.281250e-14
+Ca1_3 w1_3 0 8.437500e-14
+Cb1_3 w1_4 0 8.437500e-14
 R1_3 w1_3 w1_4 216.224
-Ca1_4 w1_4 0 9.281250e-14
-Cb1_4 w1_5 0 9.281250e-14
+Ca1_4 w1_4 0 8.437500e-14
+Cb1_4 w1_5 0 8.437500e-14
 R1_4 w1_4 w1_5 216.224
-Ca1_5 w1_5 0 9.281250e-14
-Cb1_5 w1_6 0 9.281250e-14
+Ca1_5 w1_5 0 8.437500e-14
+Cb1_5 w1_6 0 8.437500e-14
 R1_5 w1_5 w1_6 216.224
-Ca1_6 w1_6 0 9.281250e-14
-Cb1_6 w1_7 0 9.281250e-14
+Ca1_6 w1_6 0 8.437500e-14
+Cb1_6 w1_7 0 8.437500e-14
 R1_6 w1_6 w1_7 216.224
-Ca1_7 w1_7 0 9.281250e-14
-Cb1_7 w1_8 0 9.281250e-14
+Ca1_7 w1_7 0 8.437500e-14
+Cb1_7 w1_8 0 8.437500e-14
 R1_7 w1_7 w1_8 216.224
 Rdn1 w1_8 p1 60
 * Stage 2 of 2: X2 (sg13cmos5l_buf_8) drives 2500 um of Metal4 from p1.
-*   up-via Rup2 60 ohm; 8 pi sections of 312.5 um, each R 216.2 ohm with 92.81 fF at both ends
-*   span total R 1.73 kohm, C 1.485 pF; last stage ends at the open wire end
+*   up-via Rup2 60 ohm; 8 pi sections of 312.5 um, each R 216.2 ohm with 84.38 fF at both ends
+*   span total R 1.73 kohm, C 1.35 pF; last stage ends at the open wire end
 Rvp2 vdd_r vp2 50
 Rvg2 vg2 0 50
 X2 o2 p1 vp2 vg2 sg13cmos5l_buf_8
 Rup2 o2 w2_0 60
-Ca2_0 w2_0 0 9.281250e-14
-Cb2_0 w2_1 0 9.281250e-14
+Ca2_0 w2_0 0 8.437500e-14
+Cb2_0 w2_1 0 8.437500e-14
 R2_0 w2_0 w2_1 216.224
-Ca2_1 w2_1 0 9.281250e-14
-Cb2_1 w2_2 0 9.281250e-14
+Ca2_1 w2_1 0 8.437500e-14
+Cb2_1 w2_2 0 8.437500e-14
 R2_1 w2_1 w2_2 216.224
-Ca2_2 w2_2 0 9.281250e-14
-Cb2_2 w2_3 0 9.281250e-14
+Ca2_2 w2_2 0 8.437500e-14
+Cb2_2 w2_3 0 8.437500e-14
 R2_2 w2_2 w2_3 216.224
-Ca2_3 w2_3 0 9.281250e-14
-Cb2_3 w2_4 0 9.281250e-14
+Ca2_3 w2_3 0 8.437500e-14
+Cb2_3 w2_4 0 8.437500e-14
 R2_3 w2_3 w2_4 216.224
-Ca2_4 w2_4 0 9.281250e-14
-Cb2_4 w2_5 0 9.281250e-14
+Ca2_4 w2_4 0 8.437500e-14
+Cb2_4 w2_5 0 8.437500e-14
 R2_4 w2_4 w2_5 216.224
-Ca2_5 w2_5 0 9.281250e-14
-Cb2_5 w2_6 0 9.281250e-14
+Ca2_5 w2_5 0 8.437500e-14
+Cb2_5 w2_6 0 8.437500e-14
 R2_5 w2_5 w2_6 216.224
-Ca2_6 w2_6 0 9.281250e-14
-Cb2_6 w2_7 0 9.281250e-14
+Ca2_6 w2_6 0 8.437500e-14
+Cb2_6 w2_7 0 8.437500e-14
 R2_6 w2_6 w2_7 216.224
-Ca2_7 w2_7 0 9.281250e-14
-Cb2_7 w2_8 0 9.281250e-14
+Ca2_7 w2_7 0 8.437500e-14
+Cb2_7 w2_8 0 8.437500e-14
 R2_7 w2_7 w2_8 216.224
 * Open end: the last span ends in nothing.
 * Operating-point hints: each cell output at its settled level before the edge.

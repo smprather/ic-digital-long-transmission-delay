@@ -47,8 +47,8 @@ MAX_TRANSITION_POINTS = 1_000_000
 BELOW_RULES = ("one_below", "fox")
 ABOVE_RULES = ("one_above", "none")
 
-_RANGE_PARAMS = ("width_factor", "spacing_factor", "cap_multiplier",
-                 "below_density", "above_density", "supply_pin_ohms")
+_RANGE_PARAMS = ("width_factor", "spacing_factor", "below_density", "above_density",
+                 "below_scale", "above_scale", "supply_pin_ohms")
 _CURVE = tuple[tuple[str, Any], ...]
 
 
@@ -519,6 +519,13 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
         if "above_density" in swept and spec.above == "none":
             raise PlanError(
                 "sweep: above_density cannot be swept when sweep.above is \"none\"")
+        if "below_scale" in swept and spec.below in ("fox", "FOX"):
+            raise PlanError(
+                "sweep: below_scale cannot be swept when sweep.below is \"fox\" "
+                "(FOX substrate is never scaled)")
+        if "above_scale" in swept and spec.above == "none":
+            raise PlanError(
+                "sweep: above_scale cannot be swept when sweep.above is \"none\"")
 
     # A below/above axis on a fixed layer takes that layer's backend choices
     # when the backend supplies them; with layer swept the axes are refused
@@ -594,6 +601,13 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
         if "above_density" in swept and "above_layer" not in swept and fixed["above_layer"] == "none":
             raise PlanError(
                 "sweep: above_density cannot be swept when above_layer is none")
+        if "below_scale" in swept and "below_layer" not in swept and fixed["below_layer"] == "FOX":
+            raise PlanError(
+                "sweep: below_scale cannot be swept when below_layer is FOX "
+                "(FOX substrate is never scaled)")
+        if "above_scale" in swept and "above_layer" not in swept and fixed["above_layer"] == "none":
+            raise PlanError(
+                "sweep: above_scale cannot be swept when above_layer is none")
     fixed.setdefault("sigma", cfg.variation_sigma)
     for param in NUMERIC:
         if param not in swept:

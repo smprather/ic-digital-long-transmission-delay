@@ -28,8 +28,8 @@ def problem(**kw):
         name="t",
         locked={"length_um": 5000.0, "max_tran_ns": 0.5, "spacing_factor": 1.0,
                 "below_layer": "one_below", "above_layer": "one_above", "family": "buf",
-                "end_load": True, "supply_pin_ohms": 50.0, "cap_multiplier": 1.1,
-                "via_cuts": 1},
+                "end_load": True, "supply_pin_ohms": 50.0,
+                "below_scale": 1.0, "above_scale": 1.0, "via_cuts": 1},
         free={"layer": "all", "drive": [1, 2, 4, 8, 16], "width_factor": WIDTH},
         weights={"delay": 1.0, "energy": 0.0, "area": 0.0}, max_tran_ns=0.5,
         budget_sims=200, jobs=2)

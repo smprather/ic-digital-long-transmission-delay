@@ -568,7 +568,7 @@ def test_hover_text_lists_every_live_parameter(win):
     text = card.text()
     for field in ("Late variation delay", "Base delay", "Window", "Sigma early", "Sigma late",
                   "Energy", "Area", "Stages", "Max transition", "Width", "Spacing",
-                  "Below / above", "Vth", "Cap mult", "Supply R", "Length", "Objective"):
+                  "Below / above", "Vth", "Supply R", "Length", "Objective"):
         assert field in text, f"{field} missing from hover text"
     # The plotted pair leads the card.
     assert [label for label, _value in card.plotted] == ["Late variation delay", "Energy"]
@@ -741,7 +741,9 @@ def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_
     out = tab.problem()
     # The study keeps the geometry it was saved with, not the Solve tab's 3 mm.
     assert out.locked["length_um"] == 5000.0
-    assert out.fixed == problem.fixed
+    assert {k: v for k, v in out.fixed.items()
+            if k not in ("below_scale", "above_scale")} == problem.fixed
+    assert (out.fixed["below_scale"], out.fixed["above_scale"]) == (1.0, 1.0)
     assert out.locked["max_tran_ns"] == problem.max_tran_ns == 0.4
     assert out.weights == problem.weights
     assert out.seed_max == problem.seed_max
@@ -801,11 +803,19 @@ def test_the_tab_has_its_own_side_dialog(win):
     assert tab.open_side_dialog() is dialog
 
 
-def test_side_routes_sit_under_the_cap_multiplier(win):
-    # As in the Solve tab: a fixed input, directly below the cap multiplier.
+def test_side_routes_sit_in_the_same_layer_section(win):
+    # As in the Solve tab: a fixed input under its own section.
+    from longhaul.gui.widgets import SectionHeading
+
     tab = win.optimize_tab
     layout = tab.fixed_content.layout()
-    row = layout.itemAt(layout.indexOf(tab.cap_slider) + 1).layout()
+    headings = [(i, layout.itemAt(i).widget().text())
+                for i in range(layout.count())
+                if isinstance(layout.itemAt(i).widget(), SectionHeading)]
+    assert [text for _i, text in headings] == [
+        "Inputs", "Geometry", "Same layer", "Below", "Above", "Load", "Supply"]
+    index = next(i for i, text in headings if text == "Same layer")
+    row = layout.itemAt(index + 1).layout()
     assert row is not None
     assert row.indexOf(tab.side_check) == 0 and row.indexOf(tab.side_button) == 1
 
@@ -940,9 +950,9 @@ def test_use_solve_route_replaces_the_base_snapshot(win):
 
 def test_use_solve_route_preserves_concrete_reference_layers(win):
     win.layer_slider.setValue("Metal2")
-    win.below_combo.setCurrentText("Metal1")
-    win.above_combo.setCurrentText("none")
+    win.above_check.setChecked(False)
     route = win.route()
+    assert route.below_layer == "Metal1" and route.above_layer == "none"
     tab = win.optimize_tab
     tab.copy_button.click()
     problem = tab.problem()
@@ -1774,14 +1784,16 @@ def test_every_fixed_parameter_is_editable_in_one_place(win):
     tab.spacing_slider.setValue(2.0)
     tab.via_slider.setValue("2")
     tab.supply_slider.setValue(10.0)
-    tab.cap_slider.setValue(1.5)
+    tab.below_scale_slider.setValue(1.5)
+    tab.above_scale_slider.setValue(1.5)
     tab.sigma_slider.setValue(1.5)
     tab.end_load_check.setChecked(True)
     problem = tab.problem()
     assert problem.locked["spacing_factor"] == 2.0
     assert problem.locked["via_cuts"] == 2
     assert problem.locked["supply_pin_ohms"] == 10.0
-    assert problem.locked["cap_multiplier"] == 1.5
+    assert problem.locked["below_scale"] == 1.5
+    assert problem.locked["above_scale"] == 1.5
     assert problem.sigma == 1.5
     assert problem.locked["end_load"] is True
     # Import remains the explicit way to replace the whole snapshot.

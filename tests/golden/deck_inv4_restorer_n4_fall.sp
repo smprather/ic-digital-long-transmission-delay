@@ -7,8 +7,7 @@
 *          4 stages x 1250 um = 5000 um on Metal4, 8 pi sections per stage
 *          width 0.2 um (x1 min), spacing 0.28 um (x1 min)
 *          neighbors: Metal3 below at 30% density, TopMetal1 above at 30% density
-* Wire     per um: R 0.6919 ohm, C 0.594 fF = 0.044 fF ground + 0.55 fF coupling
-*          x 1.1 cap multiplier on both (extracted: 0.04 fF ground + 0.5 fF coupling)
+* Wire     per um: R 0.6919 ohm, C 0.54 fF = 0.04 fF ground + 0.5 fF coupling
 * Vias     1 cut: pin up to Metal4 60 ohm, Metal4 down to pin 60 ohm (last stage 60 ohm)
 * Supply   50 ohm in series with every cell's power pin and ground pin
 * End      restorer sg13cmos5l_inv_2, driving a fanout load of 3 copies
@@ -50,131 +49,131 @@ VSENSEL vddl vddl_r 0
 * Stimulus: in holds 1.08 V for the 100 ps quiet window (i_init), then ramps to 0 V.
 VIN in 0 PWL(0 1.08 1e-10 1.08 1.31e-10 0)
 * Stage 1 of 4: X1 (sg13cmos5l_inv_4) drives 1250 um of Metal4 from in.
-*   up-via Rup1 60 ohm; 8 pi sections of 156.25 um, each R 108.1 ohm with 46.41 fF at both ends
-*   span total R 864.9 ohm, C 742.5 fF; down-via Rdn1 60 ohm to p1
+*   up-via Rup1 60 ohm; 8 pi sections of 156.25 um, each R 108.1 ohm with 42.19 fF at both ends
+*   span total R 864.9 ohm, C 675 fF; down-via Rdn1 60 ohm to p1
 Rvp1 vdd_r vp1 50
 Rvg1 vg1 0 50
 X1 o1 in vp1 vg1 sg13cmos5l_inv_4
 Rup1 o1 w1_0 60
-Ca1_0 w1_0 0 4.640625e-14
-Cb1_0 w1_1 0 4.640625e-14
+Ca1_0 w1_0 0 4.218750e-14
+Cb1_0 w1_1 0 4.218750e-14
 R1_0 w1_0 w1_1 108.112
-Ca1_1 w1_1 0 4.640625e-14
-Cb1_1 w1_2 0 4.640625e-14
+Ca1_1 w1_1 0 4.218750e-14
+Cb1_1 w1_2 0 4.218750e-14
 R1_1 w1_1 w1_2 108.112
-Ca1_2 w1_2 0 4.640625e-14
-Cb1_2 w1_3 0 4.640625e-14
+Ca1_2 w1_2 0 4.218750e-14
+Cb1_2 w1_3 0 4.218750e-14
 R1_2 w1_2 w1_3 108.112
-Ca1_3 w1_3 0 4.640625e-14
-Cb1_3 w1_4 0 4.640625e-14
+Ca1_3 w1_3 0 4.218750e-14
+Cb1_3 w1_4 0 4.218750e-14
 R1_3 w1_3 w1_4 108.112
-Ca1_4 w1_4 0 4.640625e-14
-Cb1_4 w1_5 0 4.640625e-14
+Ca1_4 w1_4 0 4.218750e-14
+Cb1_4 w1_5 0 4.218750e-14
 R1_4 w1_4 w1_5 108.112
-Ca1_5 w1_5 0 4.640625e-14
-Cb1_5 w1_6 0 4.640625e-14
+Ca1_5 w1_5 0 4.218750e-14
+Cb1_5 w1_6 0 4.218750e-14
 R1_5 w1_5 w1_6 108.112
-Ca1_6 w1_6 0 4.640625e-14
-Cb1_6 w1_7 0 4.640625e-14
+Ca1_6 w1_6 0 4.218750e-14
+Cb1_6 w1_7 0 4.218750e-14
 R1_6 w1_6 w1_7 108.112
-Ca1_7 w1_7 0 4.640625e-14
-Cb1_7 w1_8 0 4.640625e-14
+Ca1_7 w1_7 0 4.218750e-14
+Cb1_7 w1_8 0 4.218750e-14
 R1_7 w1_7 w1_8 108.112
 Rdn1 w1_8 p1 60
 * Stage 2 of 4: X2 (sg13cmos5l_inv_4) drives 1250 um of Metal4 from p1.
-*   up-via Rup2 60 ohm; 8 pi sections of 156.25 um, each R 108.1 ohm with 46.41 fF at both ends
-*   span total R 864.9 ohm, C 742.5 fF; down-via Rdn2 60 ohm to p2
+*   up-via Rup2 60 ohm; 8 pi sections of 156.25 um, each R 108.1 ohm with 42.19 fF at both ends
+*   span total R 864.9 ohm, C 675 fF; down-via Rdn2 60 ohm to p2
 Rvp2 vdd_r vp2 50
 Rvg2 vg2 0 50
 X2 o2 p1 vp2 vg2 sg13cmos5l_inv_4
 Rup2 o2 w2_0 60
-Ca2_0 w2_0 0 4.640625e-14
-Cb2_0 w2_1 0 4.640625e-14
+Ca2_0 w2_0 0 4.218750e-14
+Cb2_0 w2_1 0 4.218750e-14
 R2_0 w2_0 w2_1 108.112
-Ca2_1 w2_1 0 4.640625e-14
-Cb2_1 w2_2 0 4.640625e-14
+Ca2_1 w2_1 0 4.218750e-14
+Cb2_1 w2_2 0 4.218750e-14
 R2_1 w2_1 w2_2 108.112
-Ca2_2 w2_2 0 4.640625e-14
-Cb2_2 w2_3 0 4.640625e-14
+Ca2_2 w2_2 0 4.218750e-14
+Cb2_2 w2_3 0 4.218750e-14
 R2_2 w2_2 w2_3 108.112
-Ca2_3 w2_3 0 4.640625e-14
-Cb2_3 w2_4 0 4.640625e-14
+Ca2_3 w2_3 0 4.218750e-14
+Cb2_3 w2_4 0 4.218750e-14
 R2_3 w2_3 w2_4 108.112
-Ca2_4 w2_4 0 4.640625e-14
-Cb2_4 w2_5 0 4.640625e-14
+Ca2_4 w2_4 0 4.218750e-14
+Cb2_4 w2_5 0 4.218750e-14
 R2_4 w2_4 w2_5 108.112
-Ca2_5 w2_5 0 4.640625e-14
-Cb2_5 w2_6 0 4.640625e-14
+Ca2_5 w2_5 0 4.218750e-14
+Cb2_5 w2_6 0 4.218750e-14
 R2_5 w2_5 w2_6 108.112
-Ca2_6 w2_6 0 4.640625e-14
-Cb2_6 w2_7 0 4.640625e-14
+Ca2_6 w2_6 0 4.218750e-14
+Cb2_6 w2_7 0 4.218750e-14
 R2_6 w2_6 w2_7 108.112
-Ca2_7 w2_7 0 4.640625e-14
-Cb2_7 w2_8 0 4.640625e-14
+Ca2_7 w2_7 0 4.218750e-14
+Cb2_7 w2_8 0 4.218750e-14
 R2_7 w2_7 w2_8 108.112
 Rdn2 w2_8 p2 60
 * Stage 3 of 4: X3 (sg13cmos5l_inv_4) drives 1250 um of Metal4 from p2.
-*   up-via Rup3 60 ohm; 8 pi sections of 156.25 um, each R 108.1 ohm with 46.41 fF at both ends
-*   span total R 864.9 ohm, C 742.5 fF; down-via Rdn3 60 ohm to p3
+*   up-via Rup3 60 ohm; 8 pi sections of 156.25 um, each R 108.1 ohm with 42.19 fF at both ends
+*   span total R 864.9 ohm, C 675 fF; down-via Rdn3 60 ohm to p3
 Rvp3 vdd_r vp3 50
 Rvg3 vg3 0 50
 X3 o3 p2 vp3 vg3 sg13cmos5l_inv_4
 Rup3 o3 w3_0 60
-Ca3_0 w3_0 0 4.640625e-14
-Cb3_0 w3_1 0 4.640625e-14
+Ca3_0 w3_0 0 4.218750e-14
+Cb3_0 w3_1 0 4.218750e-14
 R3_0 w3_0 w3_1 108.112
-Ca3_1 w3_1 0 4.640625e-14
-Cb3_1 w3_2 0 4.640625e-14
+Ca3_1 w3_1 0 4.218750e-14
+Cb3_1 w3_2 0 4.218750e-14
 R3_1 w3_1 w3_2 108.112
-Ca3_2 w3_2 0 4.640625e-14
-Cb3_2 w3_3 0 4.640625e-14
+Ca3_2 w3_2 0 4.218750e-14
+Cb3_2 w3_3 0 4.218750e-14
 R3_2 w3_2 w3_3 108.112
-Ca3_3 w3_3 0 4.640625e-14
-Cb3_3 w3_4 0 4.640625e-14
+Ca3_3 w3_3 0 4.218750e-14
+Cb3_3 w3_4 0 4.218750e-14
 R3_3 w3_3 w3_4 108.112
-Ca3_4 w3_4 0 4.640625e-14
-Cb3_4 w3_5 0 4.640625e-14
+Ca3_4 w3_4 0 4.218750e-14
+Cb3_4 w3_5 0 4.218750e-14
 R3_4 w3_4 w3_5 108.112
-Ca3_5 w3_5 0 4.640625e-14
-Cb3_5 w3_6 0 4.640625e-14
+Ca3_5 w3_5 0 4.218750e-14
+Cb3_5 w3_6 0 4.218750e-14
 R3_5 w3_5 w3_6 108.112
-Ca3_6 w3_6 0 4.640625e-14
-Cb3_6 w3_7 0 4.640625e-14
+Ca3_6 w3_6 0 4.218750e-14
+Cb3_6 w3_7 0 4.218750e-14
 R3_6 w3_6 w3_7 108.112
-Ca3_7 w3_7 0 4.640625e-14
-Cb3_7 w3_8 0 4.640625e-14
+Ca3_7 w3_7 0 4.218750e-14
+Cb3_7 w3_8 0 4.218750e-14
 R3_7 w3_7 w3_8 108.112
 Rdn3 w3_8 p3 60
 * Stage 4 of 4: X4 (sg13cmos5l_inv_4) drives 1250 um of Metal4 from p3.
-*   up-via Rup4 60 ohm; 8 pi sections of 156.25 um, each R 108.1 ohm with 46.41 fF at both ends
-*   span total R 864.9 ohm, C 742.5 fF; down-via Rdn4 60 ohm to p4
+*   up-via Rup4 60 ohm; 8 pi sections of 156.25 um, each R 108.1 ohm with 42.19 fF at both ends
+*   span total R 864.9 ohm, C 675 fF; down-via Rdn4 60 ohm to p4
 Rvp4 vdd_r vp4 50
 Rvg4 vg4 0 50
 X4 o4 p3 vp4 vg4 sg13cmos5l_inv_4
 Rup4 o4 w4_0 60
-Ca4_0 w4_0 0 4.640625e-14
-Cb4_0 w4_1 0 4.640625e-14
+Ca4_0 w4_0 0 4.218750e-14
+Cb4_0 w4_1 0 4.218750e-14
 R4_0 w4_0 w4_1 108.112
-Ca4_1 w4_1 0 4.640625e-14
-Cb4_1 w4_2 0 4.640625e-14
+Ca4_1 w4_1 0 4.218750e-14
+Cb4_1 w4_2 0 4.218750e-14
 R4_1 w4_1 w4_2 108.112
-Ca4_2 w4_2 0 4.640625e-14
-Cb4_2 w4_3 0 4.640625e-14
+Ca4_2 w4_2 0 4.218750e-14
+Cb4_2 w4_3 0 4.218750e-14
 R4_2 w4_2 w4_3 108.112
-Ca4_3 w4_3 0 4.640625e-14
-Cb4_3 w4_4 0 4.640625e-14
+Ca4_3 w4_3 0 4.218750e-14
+Cb4_3 w4_4 0 4.218750e-14
 R4_3 w4_3 w4_4 108.112
-Ca4_4 w4_4 0 4.640625e-14
-Cb4_4 w4_5 0 4.640625e-14
+Ca4_4 w4_4 0 4.218750e-14
+Cb4_4 w4_5 0 4.218750e-14
 R4_4 w4_4 w4_5 108.112
-Ca4_5 w4_5 0 4.640625e-14
-Cb4_5 w4_6 0 4.640625e-14
+Ca4_5 w4_5 0 4.218750e-14
+Cb4_5 w4_6 0 4.218750e-14
 R4_5 w4_5 w4_6 108.112
-Ca4_6 w4_6 0 4.640625e-14
-Cb4_6 w4_7 0 4.640625e-14
+Ca4_6 w4_6 0 4.218750e-14
+Cb4_6 w4_7 0 4.218750e-14
 R4_6 w4_6 w4_7 108.112
-Ca4_7 w4_7 0 4.640625e-14
-Cb4_7 w4_8 0 4.640625e-14
+Ca4_7 w4_7 0 4.218750e-14
+Cb4_7 w4_8 0 4.218750e-14
 R4_7 w4_7 w4_8 108.112
 Rdn4 w4_8 p4 60
 * Restorer XR (sg13cmos5l_inv_2) on the route rail restores the polarity; delay and the last
@@ -194,9 +193,9 @@ XF eo ro vpF vgF sg13cmos5l_inv_2 m=3
 .nodeset v(ro)=0
 .nodeset v(eo)=1.08
 * Transient: 10 ps step (auto: the fastest stage's estimated transition / 20, clamped to 1-10 ps)
-* stop 18.25 ns: estimated from the route; longhaul doubles it and reruns if a measurement is
+* stop 16.84 ns: estimated from the route; longhaul doubles it and reruns if a measurement is
 * missing.
-.tran 10p 1.82471e-08 0 10p
+.tran 10p 1.68355e-08 0 10p
 .control
 run
 * Measurements: values in SI units, printed to the log as name = value.

@@ -146,7 +146,6 @@ class WireRCBackend(ABC):
         spacing_um: float,
         below_layer: str | None,
         above_layer: str | None,
-        cap_multiplier: float,
         below_density: float = 1.0,
         above_density: float = 1.0,
         rules: MagicRules | None = None,
@@ -165,8 +164,6 @@ class WireRCBackend(ABC):
                 None for FOX/substrate)
             above_layer: Reference plane above the route (a metal layer, or
                 None for no layer above)
-            cap_multiplier: Capacitance multiplier to apply; longhaul always
-                passes 1.0 and scales the result itself
             below_density: Normalized track occupancy (0, 1] on below_layer
             above_density: Normalized track occupancy (0, 1] on above_layer
             rules: MagicRules for sheet/contact resistance (may be None)
@@ -319,7 +316,6 @@ class MagicWireRCBackend(WireRCBackend):
         spacing_um: float,
         below_layer: str | None,
         above_layer: str | None,
-        cap_multiplier: float,
         below_density: float = 1.0,
         above_density: float = 1.0,
         rules: MagicRules | None = None,
@@ -343,7 +339,7 @@ class MagicWireRCBackend(WireRCBackend):
         cap = self._cap_per_um(cfg, layer, width_um, spacing_um, below_layer,
                                above_layer, below_density, above_density,
                                stack, cancel=cancel)
-        scale = 1e-18 * cap_multiplier
+        scale = 1e-18
         below = cap.down_af * scale
         above = cap.up_af * scale
         sub = cap.sub_af * scale
@@ -417,7 +413,6 @@ class AnalyticalWireRCBackend(WireRCBackend):
         spacing_um: float,
         below_layer: str | None,
         above_layer: str | None,
-        cap_multiplier: float,
         below_density: float = 1.0,
         above_density: float = 1.0,
         rules: MagicRules | None = None,
@@ -441,14 +436,12 @@ class AnalyticalWireRCBackend(WireRCBackend):
         pair = (EPS0_F_PER_M * self._eps_air * math.pi
                 / math.log1p(2 * spacing_um / self._thickness_um)) * 1e-6
         c_couple = 2 * pair
-        ground = c_ground * cap_multiplier
-        couple = c_couple * cap_multiplier
         return RCPerUm(
             r_ohm_per_um=r_per_um,
-            c_f_per_um=ground + couple,
-            c_ground_f_per_um=ground,
-            c_couple_f_per_um=couple,
-            c_below_f_per_um=ground,
+            c_f_per_um=c_ground + c_couple,
+            c_ground_f_per_um=c_ground,
+            c_couple_f_per_um=c_couple,
+            c_below_f_per_um=0.0,
             c_above_f_per_um=0.0,
-            c_sub_f_per_um=0.0,
+            c_sub_f_per_um=c_ground,
         )

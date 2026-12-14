@@ -33,13 +33,13 @@ class SiteDataBackend(WireRCBackend):
         return f"data={self._data}"
 
     def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um, below_layer,
-                  above_layer, cap_multiplier, below_density=1.0,
+                  above_layer, below_density=1.0,
                   above_density=1.0, rules=None, stack=None, cancel=None):
         return RCPerUm(
             r_ohm_per_um=self._sheet / width_um,
-            c_f_per_um=2e-16 * cap_multiplier,
-            c_ground_f_per_um=1.2e-16 * cap_multiplier,
-            c_couple_f_per_um=0.8e-16 * cap_multiplier,
+            c_f_per_um=2e-16,
+            c_ground_f_per_um=1.2e-16,
+            c_couple_f_per_um=0.8e-16,
         )
 
 

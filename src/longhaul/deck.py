@@ -197,13 +197,18 @@ def _wire_header(route: RouteInputs, wire: WireModel) -> list[str]:
          f"{wire.c_ground_f_per_um * 1e15:.4g} fF ground + "
          f"{wire.c_couple_f_per_um * 1e15:.4g} fF coupling"),
     ]
-    multiplier = route.cap_multiplier
-    if multiplier != 1:
-        # The multiplier scales every wire cap, ground and coupling alike.
+    scaled = []
+    if wire.below_scale != 1:
+        scaled.append(f"x {_fmt_g(wire.below_scale)} on the cap to "
+                      f"{route.below_layer} below")
+    if wire.above_scale != 1:
+        scaled.append(f"x {_fmt_g(wire.above_scale)} on the cap to "
+                      f"{route.above_layer} above")
+    if scaled:
         texts.append(
-            f"x {_fmt_g(multiplier)} cap multiplier on both (extracted: "
-            f"{wire.c_ground_f_per_um / multiplier * 1e15:.4g} fF ground + "
-            f"{wire.c_couple_unscaled_f_per_um * 1e15:.4g} fF coupling)")
+            "; ".join(scaled) +
+            f" (extracted: {wire.c_ground_raw_f_per_um * 1e15:.4g} fF ground + "
+            f"{wire.c_couple_f_per_um * 1e15:.4g} fF coupling)")
     return _header_block("Wire", texts)
 
 
