@@ -50,9 +50,17 @@ def test_a_touched_file_parses_again(tmp_path, monkeypatch):
     assert len(calls) == 2
 
 
-def test_a_non_utf8_file_raises_config_error_naming_the_path(tmp_path):
+def test_a_latin1_netlist_is_read(tmp_path):
+    # A PDK comment in Latin-1 (here a degree sign) used to make the file unreadable.
+    path = tmp_path / "latin1.spice"
+    path.write_bytes(b"* corner at 125 \xb0C\n.subckt Foo a b\nR1 a b 1\n.ends\n")
+    sub = first_subckt(parse_spice(path), "foo")
+    assert sub is not None and list(sub.ports) == ["a", "b"]
+
+
+def test_a_malformed_netlist_raises_config_error_naming_the_path(tmp_path):
     path = tmp_path / "bad.spice"
-    path.write_bytes(b"\xff\xfe .subckt Foo a\n")
+    path.write_text(".subckt Outer a\n.subckt Inner b\n.ends\n.ends\n")
     with pytest.raises(ConfigError) as excinfo:
         parse_spice(path)
     message = str(excinfo.value)
