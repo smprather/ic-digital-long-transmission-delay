@@ -89,7 +89,7 @@ step = 0.1
 # SG13CMOS5L buffer and inverter pins are on Metal1. The GUI shows
 # `choices` as radio buttons; `default` is selected at start.
 [wire.via_cuts]
-choices = [1, 2]
+choices = [1, 2, 4]
 default = 1
 
 # Every slider shows its max in an entry box beside it; editing the box

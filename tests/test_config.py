@@ -23,7 +23,7 @@ def test_loads_reference_config():
     assert cfg.default_length_um == 5000.0
     assert cfg.pi_per_span == 8
     assert cfg.length_step_um == 100.0
-    assert cfg.via_cut_choices == (1, 2) and cfg.via_cuts_default == 1
+    assert cfg.via_cut_choices == (1, 2, 4) and cfg.via_cuts_default == 1
     assert cfg.cap_multiplier == Range(1.1, 1.0, 2.0, 0.05)
     assert cfg.width_factor.step == 0.5 and cfg.spacing_factor.step == 0.5
     assert cfg.supply_pin_ohms.step == 10.0 and cfg.max_tran_step_ns == 0.05
