@@ -13,6 +13,7 @@ import liberty_tools
 from longhaul.config import Config
 from longhaul.errors import ConfigError
 from longhaul.load_progress import LibertyFile, LoadProgress
+from longhaul.logging_setup import logger
 
 if TYPE_CHECKING:
     from longhaul.ngspice import CancelToken
@@ -145,7 +146,7 @@ def _pvt(cfg: Config, path: Path, doc) -> Pvt:
 
 def _parse_files(
     paths: list[Path], workers: int | None, progress: LoadProgress | None = None,
-    cancel: CancelToken | None = None,
+    cancel: CancelToken | None = None, cell_regex: str | None = None,
 ) -> list[liberty_tools.LibertyDocument]:
     # liberty_tools.parse_file releases the GIL and shares a bounded native
     # thread pool across concurrent calls, so a thread pool overlaps file I/O,
@@ -154,23 +155,47 @@ def _parse_files(
     # started/progress/done from its parse thread; results keep path order.
     # The callback also carries cancellation: raising Cancelled from it
     # stops the native parse mid-file, and the token stops the other files'
-    # parses at their next report.
+    # parses at their next report. `cell_regex` makes the native parser skip
+    # unselected cell bodies; a pattern its Rust engine rejects falls back to
+    # an unfiltered parse with one warning per load.
+    warn_lock = threading.Lock()
+    warned = False
+
+    def parse(path: Path, pattern: str | None) -> liberty_tools.LibertyDocument:
+        if progress is None and cancel is None and pattern is None:
+            return liberty_tools.parse_file(path)
+
+        def report(done: int, total: int) -> None:
+            if cancel is not None:
+                from longhaul.ngspice import raise_if_cancelled
+
+                raise_if_cancelled(cancel)
+            if progress is not None:
+                progress.liberty_file_progress(path, done, total)
+
+        if pattern is not None:
+            return liberty_tools.parse_file(path, progress=report,
+                                            cell_regex=pattern)
+        return liberty_tools.parse_file(path, progress=report)
+
     def parse_one(path: Path) -> liberty_tools.LibertyDocument:
+        nonlocal warned
         if progress is not None:
             progress.liberty_file_started(path)
         try:
-            if progress is None and cancel is None:
-                return liberty_tools.parse_file(path)
-
-            def report(done: int, total: int) -> None:
-                if cancel is not None:
-                    from longhaul.ngspice import raise_if_cancelled
-
-                    raise_if_cancelled(cancel)
-                if progress is not None:
-                    progress.liberty_file_progress(path, done, total)
-
-            return liberty_tools.parse_file(path, progress=report)
+            if cell_regex is None:
+                return parse(path, None)
+            try:
+                return parse(path, cell_regex)
+            except ValueError as exc:
+                with warn_lock:
+                    first = not warned
+                    warned = True
+                if first:
+                    logger("liberty").warning(
+                        "cells.regex %r is not supported by the Liberty parser "
+                        "(%s); parsing every cell unfiltered", cell_regex, exc)
+                return parse(path, None)
         finally:
             if progress is not None:
                 progress.liberty_file_done(path)
@@ -183,24 +208,28 @@ def _parse_files(
 
 
 class LibertyCache:
-    """Parsed Liberty documents memoized by file identity, for the GUI session.
+    """Parsed Liberty documents memoized by file identity and cell pattern.
 
-    The key per file is (resolved path, st_dev, st_ino, st_size,
-    st_mtime_ns) — the make/ninja standard, so content is never hashed to
-    decide reuse: a touched file (new mtime or size) is re-parsed. An entry
-    a load does not request is dropped, so the cache holds only the current
-    library set. One lock guards the whole parse: misses still run in
-    parallel through `_parse_files`, but two loads cannot interleave.
+    The key per file is (resolved path, cell pattern) against the file's
+    (st_dev, st_ino, st_size, st_mtime_ns) — the make/ninja standard, so
+    content is never hashed to decide reuse: a touched file (new mtime or
+    size), or a changed `cells.regex`, is re-parsed. A filtered document is
+    never served for a different pattern. An entry a load does not request is
+    dropped, so the cache holds only the current library set and pattern. One
+    lock guards the whole parse: misses still run in parallel through
+    `_parse_files`, but two loads cannot interleave.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._docs: dict[Path, tuple[tuple[int, int, int, int],
-                                      liberty_tools.LibertyDocument]] = {}
+        self._docs: dict[tuple[Path, str | None],
+                         tuple[tuple[int, int, int, int],
+                               liberty_tools.LibertyDocument]] = {}
 
     def parse(self, paths: list[Path], workers: int | None,
               progress: LoadProgress | None = None,
               cancel: CancelToken | None = None,
+              cell_regex: str | None = None,
               ) -> list[liberty_tools.LibertyDocument]:
         with self._lock:
             resolved = [path.resolve() for path in paths]
@@ -210,7 +239,7 @@ class LibertyCache:
                 st = path.stat()
                 identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
                 identities[path] = identity
-                entry = self._docs.get(path)
+                entry = self._docs.get((path, cell_regex))
                 if entry is None or entry[0] != identity:
                     misses.append(path)
             if progress is not None:
@@ -218,14 +247,13 @@ class LibertyCache:
                 progress.liberty_started([
                     LibertyFile(path, identities[path][2], path not in miss_set)
                     for path in resolved])
-            parsed = (_parse_files(misses, workers, progress, cancel)
+            parsed = (_parse_files(misses, workers, progress, cancel, cell_regex)
                       if misses else [])
-            fresh = dict(zip(misses, parsed))
-            for path, doc in fresh.items():
-                self._docs[path] = (identities[path], doc)
-            self._docs = {path: entry for path, entry in self._docs.items()
-                          if path in identities}
-            return [self._docs[path][1] for path in resolved]
+            for path, doc in zip(misses, parsed):
+                self._docs[(path, cell_regex)] = (identities[path], doc)
+            self._docs = {key: entry for key, entry in self._docs.items()
+                          if key[0] in identities and key[1] == cell_regex}
+            return [self._docs[(path, cell_regex)][1] for path in resolved]
 
 
 def load_libraries(
@@ -238,13 +266,15 @@ def load_libraries(
             "no Liberty file matches liberty.sources under "
             + ", ".join(str(p) for p in cfg.liberty_search_paths))
     paths = [path for path, _ in found]
+    # The catalog uses re.fullmatch; the native parser searches, so anchor it.
+    cell_regex = f"^(?:{cfg.cell_regex})$"
     if cache is not None:
-        docs = cache.parse(paths, workers, progress, cancel)
+        docs = cache.parse(paths, workers, progress, cancel, cell_regex)
     else:
         if progress is not None:
             progress.liberty_started([
                 LibertyFile(path, path.stat().st_size, False) for path in paths])
-        docs = _parse_files(paths, workers, progress, cancel)
+        docs = _parse_files(paths, workers, progress, cancel, cell_regex)
     libs: list[LoadedLibrary] = []
     pvts: list[Pvt] = []
     ths: list[Thresholds] = []

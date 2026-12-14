@@ -119,9 +119,9 @@ def test_multiple_libraries_parsed_in_parallel_preserving_order(tmp_path, monkey
     both_entered = threading.Barrier(2, timeout=5)
     second_done = threading.Event()
 
-    def tracked_parse(path):
+    def tracked_parse(path, **kwargs):
         both_entered.wait()
-        doc = real_parse(path)
+        doc = real_parse(path, **kwargs)
         if path.name.startswith("a_"):
             assert second_done.wait(timeout=5)
         else:
@@ -142,9 +142,9 @@ def test_single_worker_or_single_library_parses_inline(tmp_path, monkeypatch):
     caller = threading.current_thread()
     seen_threads = []
 
-    def tracked_parse(path):
+    def tracked_parse(path, **kwargs):
         seen_threads.append(threading.current_thread())
-        return real_parse(path)
+        return real_parse(path, **kwargs)
 
     monkeypatch.setattr(liberty_tools, "parse_file", tracked_parse)
 
@@ -170,7 +170,7 @@ def test_parallel_parse_error_propagates_first_in_order(tmp_path, monkeypatch):
     both_entered = threading.Barrier(2, timeout=5)
     second_failed = threading.Event()
 
-    def failing_parse(path):
+    def failing_parse(path, **kwargs):
         both_entered.wait()
         if path.name.startswith("a_"):
             assert second_failed.wait(timeout=5)
@@ -205,9 +205,9 @@ def _counting_parse(monkeypatch):
     calls = []
     real = liberty_tools.parse_file
 
-    def counting(path):
+    def counting(path, **kwargs):
         calls.append(_P(path))
-        return real(path)
+        return real(path, **kwargs)
 
     monkeypatch.setattr(liberty_tools, "parse_file", counting)
     return calls
@@ -270,3 +270,101 @@ def test_cache_drops_files_the_current_load_did_not_request(monkeypatch, tmp_pat
     load_libraries(both, cache=cache)
     assert len(calls) == 3  # beta must be parsed again
     assert calls[-1].name == "beta_slow_1p08V_125C.lib"
+
+
+def _add_extra_cell(path):
+    """Duplicate the synthetic cell under a name the demo regex misses."""
+    import re
+
+    text = path.read_text()
+    match = re.search(r"(?ms)^  cell \(synthetic_cell\) \{.*?^  \}", text)
+    assert match is not None
+    block = match.group(0).replace("synthetic_cell", "other_cell", 1)
+    path.write_text(text[:match.end()] + "\n" + block + text[match.end():])
+
+
+def test_every_parse_gets_the_anchored_cell_regex(monkeypatch):
+    cfg = load_config(CONFIG)
+    seen = []
+    real = liberty_tools.parse_file
+
+    def spy(path, **kwargs):
+        seen.append(kwargs.get("cell_regex"))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", spy)
+    load_libraries(cfg)
+    assert seen == [f"^(?:{cfg.cell_regex})$"]
+
+
+def test_the_cell_filter_keeps_only_matching_cells(tmp_path):
+    from dataclasses import replace
+
+    libs = tmp_path / "libs"
+    libs.mkdir()
+    path = write_synthetic_lib(libs, "alpha_slow_1p08V_125C")
+    _add_extra_cell(path)
+    cfg = replace(config_with(tmp_path, search_paths=[libs],
+                              source_regex=r"alpha_slow_.*\.lib$"),
+                  cell_regex="synthetic_cell")
+    loaded, _pvt, _th = load_libraries(cfg, workers=1)
+    assert loaded[0].doc.cells() == ["synthetic_cell"]
+    assert sorted(liberty_tools.parse_file(path).cells()) == [
+        "other_cell", "synthetic_cell"]
+
+
+def test_a_gz_library_filters_like_its_plain_twin(tmp_path):
+    import gzip
+    from dataclasses import replace
+
+    libs = tmp_path / "libs"
+    libs.mkdir()
+    plain = write_synthetic_lib(libs, "alpha_slow_1p08V_125C")
+    _add_extra_cell(plain)
+    gz = libs / "alpha_slow_1p08V_125C.lib.gz"
+    with plain.open("rb") as src, gzip.open(gz, "wb") as dst:
+        dst.write(src.read())
+    cfg = replace(config_with(tmp_path, search_paths=[libs],
+                              source_regex=r"alpha_slow_.*\.lib\.gz$"),
+                  cell_regex="synthetic_cell")
+    loaded, _pvt, _th = load_libraries(cfg, workers=1)
+    assert loaded[0].path == gz
+    assert loaded[0].doc.cells() == ["synthetic_cell"]
+
+
+def test_a_python_only_regex_falls_back_and_warns_once(tmp_path, caplog):
+    import logging
+    from dataclasses import replace
+
+    libs = tmp_path / "libs"
+    libs.mkdir()
+    write_synthetic_lib(libs, "alpha_slow_1p08V_125C")
+    write_synthetic_lib(libs, "beta_slow_1p08V_125C")
+    _add_extra_cell(libs / "alpha_slow_1p08V_125C.lib")
+    cfg = replace(config_with(tmp_path, search_paths=[libs],
+                              source_regex=r"_slow_.*\.lib$"),
+                  cell_regex=r"(?!.*_other)synthetic_cell")
+    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
+        loaded, _pvt, _th = load_libraries(cfg, workers=2)
+    by_name = {lib.path.name: sorted(lib.doc.cells()) for lib in loaded}
+    assert by_name["alpha_slow_1p08V_125C.lib"] == ["other_cell", "synthetic_cell"]
+    assert by_name["beta_slow_1p08V_125C.lib"] == ["synthetic_cell"]
+    warnings = [r for r in caplog.records if "unfiltered" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_cache_keys_documents_by_the_cell_pattern(monkeypatch, tmp_path):
+    from longhaul.liberty import LibertyCache
+
+    libs = tmp_path / "libs"
+    libs.mkdir()
+    path = write_synthetic_lib(libs, "alpha_slow_1p08V_125C").resolve()
+    _add_extra_cell(path)
+    calls = _counting_parse(monkeypatch)
+    cache = LibertyCache()
+    first = cache.parse([path], workers=1, cell_regex="^(?:synthetic_cell)$")
+    again = cache.parse([path], workers=1, cell_regex="^(?:synthetic_cell)$")
+    assert len(calls) == 1 and again[0] is first[0]
+    other = cache.parse([path], workers=1, cell_regex="^(?:other_cell)$")
+    assert len(calls) == 2 and other[0] is not first[0]
+    assert other[0].cells() == ["other_cell"]

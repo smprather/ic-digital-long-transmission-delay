@@ -73,7 +73,7 @@ designs in batches to find the best layer, width and driver for a route.
 - Nothing extra for
   [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools):
   it is not published on PyPI, so `pyproject.toml` pins it by exact git
-  commit (`66be939f8858be902938d6760e67a015b37da451`) and both the
+  commit (`c7f598442923bfaa82c8d5a8b37756a7fded22c2`) and both the
   development install and the wheel install fetch and build it from GitHub.
   That first build needs network access and Rust/cargo on `PATH`.
 - ngspice 46 and Magic 8.3
@@ -200,7 +200,9 @@ uv run longhaul check --config configs/sg13cmos5l_slow.toml
 
 It prints the PVT corner, the Liberty libraries, every catalog cell and the
 routing layers. The shipped config simulates the slow corner (SS, 1.08 V,
-125 °C).
+125 °C). Only cells matching `[cells] regex` are parsed from each library, in
+one pass, so a cell the regex misses is absent from the catalog, not just
+unused.
 
 While the technology loads, every CLI command run on a terminal shows a
 progress bar on stderr: the Liberty read fills as each file parses, naming the

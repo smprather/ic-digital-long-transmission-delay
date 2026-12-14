@@ -1190,9 +1190,9 @@ def test_load_tech_with_a_liberty_cache_parses_the_libraries_once(tmp_path, monk
     calls = []
     real = liberty_tools.parse_file
 
-    def counting(path):
+    def counting(path, **kwargs):
         calls.append(path)
-        return real(path)
+        return real(path, **kwargs)
 
     monkeypatch.setattr(liberty_tools, "parse_file", counting)
     cache = LibertyCache()
@@ -1214,3 +1214,33 @@ def test_a_backend_with_invalid_plane_choices_is_refused_at_load(tmp_path):
         load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=backend)
     message = str(excinfo.value)
     assert "planes" in message and "Metal3" in message and "'Metal5'" in message
+
+
+def test_the_cell_filter_builds_the_same_catalog(tmp_path, monkeypatch, tech):
+    import liberty_tools
+
+    real = liberty_tools.parse_file
+
+    def unfiltered(path, **kwargs):
+        kwargs.pop("cell_regex", None)
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", unfiltered)
+    plain = load_tech(CONFIG, cache_dir=tmp_path / "c")
+    assert plain.catalog.cells == tech.catalog.cells
+
+
+def test_a_python_only_cell_regex_falls_back_with_the_same_catalog(
+        tmp_path, caplog, tech):
+    import logging
+
+    from helpers import config_with_key
+
+    path = config_with_key(
+        tmp_path, "cells.regex",
+        r"(?!.*_lp)sg13cmos5l_(?P<family>buf|inv)_(?P<drive>[0-9]+)")
+    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
+        filtered = load_tech(path, cache_dir=tmp_path / "c")
+    assert filtered.catalog.cells == tech.catalog.cells
+    warnings = [r for r in caplog.records if "unfiltered" in r.getMessage()]
+    assert len(warnings) == 1

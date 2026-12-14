@@ -29,9 +29,9 @@ def _counting_parse(monkeypatch):
     calls = []
     real = liberty_tools.parse_file
 
-    def counting(path):
+    def counting(path, **kwargs):
         calls.append(Path(path))
-        return real(path)
+        return real(path, **kwargs)
 
     monkeypatch.setattr(liberty_tools, "parse_file", counting)
     return calls
