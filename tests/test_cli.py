@@ -169,7 +169,7 @@ def test_summary_prints_the_geometry_for_met_and_cannot_meet(result, pdk, capsys
     from longhaul.model import track_geometry
 
     geometry = track_geometry(pdk.stack, result.route)
-    block = ("geometry:\n  Requested min gap: 0.210 um\n  Actual gap: 0.280 um\n"
+    block = ("geometry:\n  Requested min space: 0.210 um\n  Actual space: 0.280 um\n"
              "  Track pitch: 0.480 um\n")
     _print_summary(replace(result, geometry=geometry))
     assert block in capsys.readouterr().out
@@ -552,7 +552,7 @@ def test_cli_summary_lists_rc(result, capsys):
     for label in ("Raw C, route:", "Effective C, route:",
                   "Raw C / stage:", "Effective C / stage:",
                   "  Coupling, both sides:", "  Under: Metal3 at 30%:",
-                  "  Over: TopMetal1 at 30%:", "  Substrate, through the gaps below:",
+                  "  Over: TopMetal1 at 30%:", "  Substrate, between the stripes below:",
                   "Load / stage:", "Wire R / stage:", "Via R / stage:"):
         assert label in out, label
     assert "Total wire R" not in out

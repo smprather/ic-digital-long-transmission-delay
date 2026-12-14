@@ -520,7 +520,7 @@ REGISTRY: tuple[Output, ...] = (
            _rc_component("below"), plottable=False),
     Output("c_above_stage_f", "  Over", "F", "rc",
            _rc_component("above"), plottable=False),
-    Output("c_sub_stage_f", "  Substrate, through the gaps below", "F", "rc",
+    Output("c_sub_stage_f", "  Substrate, between the stripes below", "F", "rc",
            _rc_component("sub"), plottable=False),
     Output("c_ground_stage_f", "  Over + under", "F", "rc",
            _rc_component("ground"), plottable=False),
@@ -541,10 +541,10 @@ REGISTRY: tuple[Output, ...] = (
            _fact("c_couple_f_per_um"), plottable=False),
     Output("r_total_ohm", "Total wire R", "ohm", "wire", _fact("r_total_ohm"),
            plottable=False, listed=False),
-    Output("min_gap_um", "Requested min gap", "um", "wire",
-           _geometry_field("min_gap_um"), display=("um", 1.0), plottable=False),
-    Output("gap_um", "Actual gap", "um", "wire",
-           _geometry_field("gap_um"), display=("um", 1.0)),
+    Output("min_space_um", "Requested min space", "um", "wire",
+           _geometry_field("min_space_um"), display=("um", 1.0), plottable=False),
+    Output("space_um", "Actual space", "um", "wire",
+           _geometry_field("space_um"), display=("um", 1.0)),
     Output("track_pitch_um", "Track pitch", "um", "wire",
            _geometry_field("pitch_um"), display=("um", 1.0), plottable=False),
     # Polarity
@@ -555,6 +555,11 @@ REGISTRY: tuple[Output, ...] = (
 )
 
 _BY_NAME = {o.name: o for o in REGISTRY}
+_RENAMED = {"min_gap_um": "min_space_um", "gap_um": "space_um"}
+
+
+def canonical_name(name: str) -> str:
+    return _RENAMED.get(name, name)
 
 
 def names() -> tuple[str, ...]:
@@ -570,7 +575,7 @@ def plottable_names() -> tuple[str, ...]:
 
 
 def by_name(name: str) -> Output:
-    return _BY_NAME[name]
+    return _BY_NAME[canonical_name(name)]
 
 
 # An active probe's energies are the victim rail's window charge, leakage

@@ -179,7 +179,7 @@ def test_wire_model_carries_the_unscaled_coupling(pdk):
     assert model.c_couple_f_per_um == pytest.approx(1.1 * 500e-18)
 
 
-def test_extraction_uses_the_snapped_gap(pdk):
+def test_extraction_uses_the_snapped_space(pdk):
     backend = RecordingWireRCBackend()
     route = replace(make_route(pdk), layer="Metal1", width_factor=1.0, spacing_factor=1.0,
                     below_layer="FOX", above_layer="none")

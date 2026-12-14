@@ -48,7 +48,7 @@ def test_candidate_columns_carry_the_geometry():
 
     for columns in (RAW_COLUMNS, CSV_COLUMNS, PARETO_COLUMNS):
         at = columns.index("n_stages")
-        assert columns[at + 1:at + 3] == ("gap_um", "track_pitch_um")
+        assert columns[at + 1:at + 3] == ("space_um", "track_pitch_um")
 
 
 def test_the_published_csv_scores_from_frozen_references(pdk, tmp_path):

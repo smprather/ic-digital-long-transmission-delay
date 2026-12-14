@@ -156,6 +156,18 @@ def test_empty_outputs_are_refused():
         parse_sweep({"sweep": {"x": {"param": "drive", "values": [1, 4]}, "outputs": []}})
 
 
+def test_a_sweep_file_naming_gap_um_still_loads():
+    spec = parse_sweep({
+        "sweep": {
+            "x": {"param": "drive", "values": [1, 4]},
+            "outputs": ["gap_um"],
+        }
+    })
+    assert spec.outputs == ("space_um",)
+    assert outputs.by_name("gap_um") is outputs.by_name("space_um")
+    assert "space_um" in dump_sweep(spec)
+
+
 def test_load_sweep_turns_a_non_utf8_file_into_a_plan_error(tmp_path):
     bad = tmp_path / "s.toml"
     bad.write_bytes(b'[sweep]\nname = "\xff\xfe"\n')

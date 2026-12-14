@@ -1,4 +1,4 @@
-"""Track-snapped geometry: neighbors on the nearest track that clears the minimum gap."""
+"""Track-snapped geometry: neighbors on the nearest track that clears the minimum space."""
 
 from dataclasses import replace
 
@@ -14,7 +14,7 @@ def _route(pdk, layer, width_factor=1.0, spacing_factor=1.0):
                    layer=layer, width_factor=width_factor, spacing_factor=spacing_factor)
 
 
-@pytest.mark.parametrize("layer,wf,sf,direction,pitch,tracks,width,min_gap,gap", [
+@pytest.mark.parametrize("layer,wf,sf,direction,pitch,tracks,width,min_space,space", [
     ("Metal1", 1.0, 1.0, "HORIZONTAL", 0.42, 1, 0.16, 0.18, 0.26),  # #12's sketch
     ("Metal2", 1.0, 1.0, "VERTICAL", 0.48, 1, 0.20, 0.21, 0.28),
     ("Metal1", 1.5, 1.0, "HORIZONTAL", 0.42, 1, 0.24, 0.18, 0.18),  # exact fit
@@ -24,15 +24,15 @@ def _route(pdk, layer, width_factor=1.0, spacing_factor=1.0):
     ("TopMetal1", 2.0, 1.0, "HORIZONTAL", 3.28, 2, 3.28, 1.64, 3.28),  # width = pitch
     ("TopMetal1", 3.0, 1.0, "HORIZONTAL", 3.28, 2, 4.92, 1.64, 1.64),  # width > pitch
 ])
-def test_track_geometry(pdk, layer, wf, sf, direction, pitch, tracks, width, min_gap, gap):
+def test_track_geometry(pdk, layer, wf, sf, direction, pitch, tracks, width, min_space, space):
     g = track_geometry(pdk.stack, _route(pdk, layer, wf, sf))
     assert g.layer == layer
     assert g.direction == direction
     assert g.tracks == tracks
     assert g.pitch_um == pytest.approx(pitch)
     assert g.width_um == pytest.approx(width)
-    assert g.min_gap_um == pytest.approx(min_gap)
-    assert g.gap_um == pytest.approx(gap)
+    assert g.min_space_um == pytest.approx(min_space)
+    assert g.space_um == pytest.approx(space)
     assert g.skipped == tracks - 1
 
 
@@ -54,20 +54,20 @@ def test_float_noise_does_not_skip_a_track(tmp_path, pdk):
         "  WIDTH 0.1 ;\n  SPACING 0.2 ;\nEND M1\n"))
     g = track_geometry(stack, replace(_route(pdk, "M1")))
     assert g.tracks == 1
-    assert g.gap_um == pytest.approx(0.2)
+    assert g.space_um == pytest.approx(0.2)
     assert g.exact is True
 
 
 def test_width_search_crosses_a_track_boundary(pdk):
     at_1_5 = track_geometry(pdk.stack, _route(pdk, "Metal1", 1.5))
     at_2_0 = track_geometry(pdk.stack, _route(pdk, "Metal1", 2.0))
-    assert (at_1_5.tracks, at_1_5.gap_um) == (1, pytest.approx(0.18))
-    assert (at_2_0.tracks, at_2_0.gap_um) == (2, pytest.approx(0.52))
+    assert (at_1_5.tracks, at_1_5.space_um) == (1, pytest.approx(0.18))
+    assert (at_2_0.tracks, at_2_0.space_um) == (2, pytest.approx(0.52))
 
 
-def test_wire_geometry_spacing_is_the_snapped_gap(pdk):
+def test_wire_geometry_spacing_is_the_snapped_space(pdk):
     route = _route(pdk, "Metal1")
-    assert wire_geometry(pdk.stack, route)[1] == track_geometry(pdk.stack, route).gap_um
+    assert wire_geometry(pdk.stack, route)[1] == track_geometry(pdk.stack, route).space_um
 
 
 def test_missing_pitch_is_a_route_error(tmp_path, pdk):

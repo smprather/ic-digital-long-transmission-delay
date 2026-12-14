@@ -115,7 +115,7 @@ def test_width_candidates_cross_a_track_boundary(pdk, tmp_path):
     with Schedule(tech, jobs=2) as schedule:
         wave = run_wave(schedule, [(r, 0.5) for r in routes], solve_fn=real_solve)
     assert [r.status for r in wave.rows] == ["met", "met"]
-    assert [r.gap_um for r in wave.rows] == pytest.approx([0.18, 0.52])
+    assert [r.space_um for r in wave.rows] == pytest.approx([0.18, 0.52])
     assert [r.track_pitch_um for r in wave.rows] == pytest.approx([0.42, 0.42])
 
 

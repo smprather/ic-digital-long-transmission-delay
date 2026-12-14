@@ -23,16 +23,16 @@ ROUTE_COLUMNS = ROUTE_SCALAR_FIELDS
 MEASURE_COLUMNS = ("delay_worst_s", "delay_base_s", "delay_late_s", "window_s",
                    "sigma_early_s", "sigma_late_s", "energy_cycle_j", "area_um2")
 RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
-                                "gap_um", "track_pitch_um")
+                                "space_um", "track_pitch_um")
                + MEASURE_COLUMNS
                + ("wave", "seconds", "simulated", "cached"))
 CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
-                                "gap_um", "track_pitch_um")
+                                "space_um", "track_pitch_um")
                + MEASURE_COLUMNS
                + ("objective", "transition_met", "feasible", "eligible", "pareto",
                   "rejections", "wave", "seconds", "simulated", "cached"))
 PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "n_stages",
-                                   "gap_um", "track_pitch_um",
+                                   "space_um", "track_pitch_um",
                                    "delay_worst_s", "delay_base_s", "delay_late_s",
                                    "window_s", "sigma_early_s", "sigma_late_s",
                                    "energy_cycle_j", "area_um2", "objective"))
@@ -64,7 +64,8 @@ def _raw_document(row: CandidateRow) -> dict:
     doc = {f.name: getattr(row.route, f.name) for f in fields(RouteInputs)}
     doc.update(max_tran_ns=row.max_tran_ns, sigma_multiplier=row.sigma_multiplier,
                status=row.status, reason=row.reason,
-               n_stages=row.n_stages, gap_um=row.gap_um, track_pitch_um=row.track_pitch_um,
+               n_stages=row.n_stages, space_um=row.space_um,
+               track_pitch_um=row.track_pitch_um,
                delay_worst_s=row.delay_worst_s,
                delay_base_s=row.delay_base_s, delay_late_s=row.delay_late_s,
                window_s=row.window_s,

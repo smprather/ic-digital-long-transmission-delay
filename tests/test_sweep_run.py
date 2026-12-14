@@ -458,7 +458,7 @@ def test_width_sweep_crosses_a_track_boundary(pdk, tmp_path):
         for pt in points:
             writer.write(pt, "s-going")
     rows = list(csv.DictReader(path.open()))
-    assert [float(r["gap_um"]) for r in rows] == pytest.approx([0.18, 0.52])
+    assert [float(r["space_um"]) for r in rows] == pytest.approx([0.18, 0.52])
 
 
 # --- abort on failure -------------------------------------------------------

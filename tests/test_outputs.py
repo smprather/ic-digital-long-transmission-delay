@@ -15,7 +15,7 @@ SWEEP_NAMES = {
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
     "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
-    "gap_um", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct",
+    "space_um", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct",
     "c_raw_total_f", "c_total_f", "c_raw_stage_f", "c_stage_f", "load_stage_f",
     "r_stage_ohm",
 }
@@ -24,7 +24,7 @@ PANEL_ONLY_NAMES = {
     "critical_edge", "delay_worst_s", "elmore_delay_s", "worst_tran_stage", "worst_tran_edge", "r_ohm_per_um",
     "c_f_per_um", "c_ground_f_per_um", "c_couple_f_per_um", "r_total_ohm",
     "polarity_fix", "polarity_alt_delay_s",
-    "min_gap_um", "track_pitch_um", "ir_drop_v", "ir_drop_stage", "ir_drop_edge",
+    "min_space_um", "track_pitch_um", "ir_drop_v", "ir_drop_stage", "ir_drop_edge",
     "c_couple_stage_f", "c_below_stage_f", "c_above_stage_f", "c_sub_stage_f",
     "c_ground_stage_f", "via_r_stage_ohm",
 }
@@ -118,18 +118,21 @@ def test_geometry_outputs(result):
     from longhaul.model import TrackGeometry
 
     geometry = TrackGeometry(layer="Metal1", direction="HORIZONTAL", pitch_um=0.42,
-                             offset_um=0.0, width_um=0.16, min_gap_um=0.18,
-                             tracks=1, gap_um=0.26)
+                             offset_um=0.0, width_um=0.16, min_space_um=0.18,
+                             tracks=1, space_um=0.26)
     v = outputs.values(replace(result, geometry=geometry))
-    assert v["gap_um"] == geometry.gap_um
-    assert v["min_gap_um"] == geometry.min_gap_um
+    assert v["space_um"] == geometry.space_um
+    assert v["min_space_um"] == geometry.min_space_um
     assert v["track_pitch_um"] == geometry.pitch_um
     bare = outputs.values(replace(result, geometry=None))
-    assert bare["gap_um"] is None and bare["min_gap_um"] is None
+    assert bare["space_um"] is None and bare["min_space_um"] is None
     assert bare["track_pitch_um"] is None
-    assert "gap_um" in outputs.plottable_names()
-    assert "min_gap_um" not in outputs.plottable_names()
+    assert "space_um" in outputs.plottable_names()
+    assert "min_space_um" not in outputs.plottable_names()
     assert "track_pitch_um" not in outputs.plottable_names()
+    assert outputs.format_output(outputs.by_name("space_um"), 0.26) == "0.260 um"
+    assert outputs.by_name("gap_um") is outputs.by_name("space_um")
+    assert outputs.by_name("min_gap_um") is outputs.by_name("min_space_um")
     assert outputs.format_output(outputs.by_name("gap_um"), 0.26) == "0.260 um"
 
 
@@ -404,7 +407,7 @@ def test_rc_labels_name_layers_and_densities():
     assert outputs.label(outputs.by_name("c_couple_stage_f"), r) == \
         "  Coupling, both sides"
     assert outputs.label(outputs.by_name("c_sub_stage_f"), r) == \
-        "  Substrate, through the gaps below"
+        "  Substrate, between the stripes below"
     assert outputs.by_name("c_below_stage_f").label == "  Under"
     assert outputs.by_name("c_above_stage_f").label == "  Over"
 

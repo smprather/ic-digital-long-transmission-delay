@@ -43,7 +43,7 @@ def format_um(value: float) -> str:
 
 @dataclass(frozen=True)
 class PlanText:
-    gap: str
+    space: str
     comparison: str
     centerlines: str
     width: str
@@ -54,9 +54,9 @@ def plan_text(geometry: TrackGeometry) -> PlanText:
     if geometry.tracks > 1:
         centerlines += f" ({geometry.tracks} × {format_um(geometry.pitch_um)})"
     return PlanText(
-        gap=format_um(geometry.gap_um),
-        comparison=(f"{format_um(geometry.gap_um)} "
-                    f"{'=' if geometry.exact else '≥'} {format_um(geometry.min_gap_um)}"),
+        space=format_um(geometry.space_um),
+        comparison=(f"{format_um(geometry.space_um)} "
+                    f"{'=' if geometry.exact else '≥'} {format_um(geometry.min_space_um)}"),
         centerlines=centerlines,
         width=f"{format_um(geometry.width_um)} wire width")
 
@@ -88,7 +88,7 @@ class TrackPlanView(QWidget):
         text = plan_text(self._geometry)
         return (text.centerlines, text.centerlines,
                 "Left neighbor", "Victim", "Right neighbor",
-                text.gap, text.gap, text.comparison, text.width)
+                text.space, text.space, text.comparison, text.width)
 
     def _scale(self) -> tuple[float, float] | None:
         """(center x in px, px per µm) fitting the whole span in the width."""
@@ -181,14 +181,14 @@ class TrackPlanView(QWidget):
         label("Left neighbor", left_rect.center().x(), bottom + 4, 160)
         label("Victim", victim_rect.center().x(), bottom + 4, 160)
         label("Right neighbor", right_rect.center().x(), bottom + 4, 160)
-        # Wire edge to wire edge in each gap.
+        # Wire edge to wire edge in each space.
         dimension(left_rect.right(), victim_rect.left(), bottom + 28)
         dimension(victim_rect.right(), right_rect.left(), bottom + 28)
-        label(text.gap, (left_rect.right() + victim_rect.left()) / 2, bottom + 32)
-        label(text.gap, (victim_rect.right() + right_rect.left()) / 2, bottom + 32)
+        label(text.space, (left_rect.right() + victim_rect.left()) / 2, bottom + 32)
+        label(text.space, (victim_rect.right() + right_rect.left()) / 2, bottom + 32)
         # The requested clearance from each victim edge.
         scaled = self._scale()
-        clearance_px = g.min_gap_um * scaled[1] if scaled is not None else 0
+        clearance_px = g.min_space_um * scaled[1] if scaled is not None else 0
         dimension(victim_rect.left() - clearance_px, victim_rect.left(), bottom + 58)
         dimension(victim_rect.right(), victim_rect.right() + clearance_px, bottom + 58)
         label(text.comparison, victim_rect.center().x(), bottom + 62, 260)

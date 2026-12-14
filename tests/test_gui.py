@@ -2370,7 +2370,7 @@ def test_plan_view_follows_width_spacing_and_layer(qtbot, gui_tech):
     w.width_slider.setValue(1.0)
     w.spacing_slider.setValue(1.5)
     expected = track_geometry(w.tech.stack, w.route())
-    assert plan_text(expected).gap in view.texts()
+    assert plan_text(expected).space in view.texts()
     w.spacing_slider.setValue(1.0)
     w.layer_slider.setValue("Metal1")
     assert "0.26 µm ≥ 0.18 µm" in view.texts()

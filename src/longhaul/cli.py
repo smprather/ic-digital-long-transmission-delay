@@ -232,7 +232,7 @@ def _print_summary(result: SolveResult, stream=None) -> None:
     say(f"status: {result.status}")
     if result.status in ("met", "cannot_meet"):
         shown = [o for o in (outputs.by_name(name) for name in
-                             ("min_gap_um", "gap_um", "track_pitch_um"))
+                             ("min_space_um", "space_um", "track_pitch_um"))
                  if outputs.shown(o, result)]
         if shown:
             say("geometry:")

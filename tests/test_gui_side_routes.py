@@ -20,7 +20,7 @@ def route(pdk, layer, width_factor=1.0):
 
 def test_plan_text_for_the_sketch(pdk):  # Metal1 1.0x, 1.0x
     t = plan_text(track_geometry(pdk.stack, route(pdk, "Metal1")))
-    assert (t.gap, t.comparison, t.centerlines, t.width) == (
+    assert (t.space, t.comparison, t.centerlines, t.width) == (
         "0.26 µm", "0.26 µm ≥ 0.18 µm", "0.42 µm", "0.16 µm wire width")
 
 
@@ -32,7 +32,7 @@ def test_plan_text_exact_fit(pdk):  # Metal1 1.5x
 def test_plan_text_skipped_track(pdk):  # Metal2 1.5x
     t = plan_text(track_geometry(pdk.stack, route(pdk, "Metal2", 1.5)))
     assert t.centerlines == "0.96 µm (2 × 0.48 µm)"
-    assert t.gap == "0.66 µm"
+    assert t.space == "0.66 µm"
 
 
 def test_plan_view_draws_every_track_to_scale(qtbot, pdk):

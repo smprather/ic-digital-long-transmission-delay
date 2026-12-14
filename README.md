@@ -338,7 +338,7 @@ subclass (anything else is refused, naming `rc.backend`) with:
 - `rc_per_um(...)` returning per-micron resistance (ohm/um) and
   capacitances (F/um: total, to ground, and coupling) in SI units. The
   coupling is the total to both same-layer neighbors, at the edge-to-edge
-  gap it is given. longhaul always passes `cap_multiplier=1.0` and scales
+  space it is given. longhaul always passes `cap_multiplier=1.0` and scales
   the result itself, so a backend should apply the argument as given and
   never a multiplier of its own. The ground cap may optionally be split into
   three `RCPerUm` fields: `c_below_f_per_um`, `c_above_f_per_um` and
@@ -396,13 +396,13 @@ checks any geometry its plan did not before it simulates. Magic is not
 checked ahead, since each check would be an extraction; a single Solve
 refuses an unusable RC when it meets it.
 
-The `spacing_factor` input sets the requested minimum edge-to-edge gap to
+The `spacing_factor` input sets the requested minimum edge-to-edge space to
 each same-layer neighbor: `spacing_factor` times the width-dependent LEF
 minimum spacing. The victim sits centered on a routing track, and each
 neighbor sits on the nearest tech-LEF track on its side (the pitch across
-the layer's preferred direction) whose gap meets that minimum, so the
-actual gap is the snapped track gap, which may be larger; an exact fit
-counts as meeting it. Extraction uses the actual snapped gap in both
+the layer's preferred direction) whose space meets that minimum, so the
+actual space is the snapped track space, which may be larger; an exact fit
+counts as meeting it. Extraction uses the actual snapped space in both
 coupling modes. A layer with no preferred direction, or no positive pitch
 across its routes, is refused naming the layer.
 
@@ -1172,12 +1172,12 @@ and two shared fields:
   A static0 or shield side is untouched either way.
 
 The Solve tab's dialog also draws the track plan to scale: the victim on its
-track between the two neighbor centerlines, with the wire width, the gap
-between the victim and a neighbor wire, and that gap against the requested
-minimum gap (`spacing_factor` times the LEF minimum spacing) —
+track between the two neighbor centerlines, with the wire width, the space
+between the victim and a neighbor wire, and that space against the requested
+minimum space (`spacing_factor` times the LEF minimum spacing) —
 `0.26 µm ≥ 0.18 µm`, or `=` on an exact fit. A centerline distance of two
 pitches or more (the tracks between drawn dashed) means the nearer tracks
-were left empty to meet the requested gap. It redraws as the layer, width or
+were left empty to meet the requested space. It redraws as the layer, width or
 spacing changes, without running anything.
 
 Neighbor settings are fixed inputs of a study: a sweep's axes and an optimize
@@ -1670,7 +1670,7 @@ the solved N. The effective per-stage value is broken into its parts:
   below it reads `Under: FOX` and includes everything that reaches the substrate;
 - `Over: <layer> at <density>%`: to the stripes of the layer above; hidden when
   there is no layer above and the backend reports nothing there;
-- `Substrate, through the gaps below`: what reaches the substrate between the
+- `Substrate, between the stripes below`: what reaches the substrate between the
   stripes of a metal layer below;
 - `Over + under`: shown instead of the three above when the wire-RC backend
   reports ground cap without splitting it.
@@ -1699,8 +1699,11 @@ The names are:
 | repeaters | `n_stages`, `repeaters`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2` |
 | energy | `energy_rise_j`, `energy_fall_j`, `energy_cycle_j`, `power_per_ghz_w`, `energy_per_mm_j`, `ideal_ratio`, `leakage_w` |
 | rc | `c_raw_total_f`, `c_total_f`, `c_raw_stage_f`, `c_stage_f`, `c_couple_stage_f`, `c_below_stage_f`, `c_above_stage_f`, `c_sub_stage_f`, `c_ground_stage_f`, `load_stage_f`, `r_stage_ohm`, `via_r_stage_ohm` |
-| wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm` |
+| wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `min_space_um`, `space_um`, `track_pitch_um` |
 | polarity | `polarity_fix`, `polarity_alt_delay_s` |
+
+Sweep files written before the rename may still list `gap_um` or `min_gap_um`;
+they load and plot the new `space_um` and `min_space_um` names.
 
 ## Cache
 

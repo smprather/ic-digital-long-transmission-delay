@@ -385,16 +385,16 @@ GRID_PER_UM = 1_000_000
 
 @dataclass(frozen=True)
 class TrackGeometry:
-    """Where the same-layer neighbors sit: the snapped gap on routing tracks."""
+    """Where the same-layer neighbors sit: the snapped space on routing tracks."""
 
     layer: str
     direction: str
     pitch_um: float
     offset_um: float | None
     width_um: float
-    min_gap_um: float
+    min_space_um: float
     tracks: int
-    gap_um: float
+    space_um: float
 
     @property
     def skipped(self) -> int:
@@ -403,15 +403,15 @@ class TrackGeometry:
 
     @property
     def exact(self) -> bool:
-        """Whether the snapped gap meets the requested minimum exactly, on the grid."""
-        return round(self.gap_um / GRID_UM) == round(self.min_gap_um / GRID_UM)
+        """Whether the snapped space meets the requested minimum exactly, on the grid."""
+        return round(self.space_um / GRID_UM) == round(self.min_space_um / GRID_UM)
 
 
 def track_geometry(stack: LayerStack, route: RouteInputs) -> TrackGeometry:
     """The track-snapped neighbor geometry for `route`.
 
     The victim is centered on a track of its layer. Each neighbor sits on the
-    nearest track on its side whose edge-to-edge gap meets the requested
+    nearest track on its side whose edge-to-edge space meets the requested
     minimum (`spacing_factor` times the width-dependent LEF minimum spacing,
     long parallel run). The search runs on integers of `GRID_UM`, so an exact
     fit counts as meeting the minimum. A layer with no preferred direction,
@@ -432,14 +432,15 @@ def track_geometry(stack: LayerStack, route: RouteInputs) -> TrackGeometry:
     if pitch is None or not math.isfinite(pitch) or pitch <= 0:
         raise pitch_error
     width = route.width_factor * layer.min_width_um
-    min_gap = route.spacing_factor * layer.min_spacing(width)
-    P, W, G = (round(x / GRID_UM) for x in (pitch, width, min_gap))
+    min_space = route.spacing_factor * layer.min_spacing(width)
+    P, W, S = (round(x / GRID_UM) for x in (pitch, width, min_space))
     if P <= 0:
         raise pitch_error
-    k = max(1, -(-(G + W) // P))  # smallest k >= 1 with k*P - W >= G
+    k = max(1, -(-(S + W) // P))  # smallest k >= 1 with k*P - W >= S
     return TrackGeometry(
         layer=route.layer, direction=direction, pitch_um=pitch, offset_um=offset,
-        width_um=width, min_gap_um=min_gap, tracks=k, gap_um=(k * P - W) / GRID_PER_UM)
+        width_um=width, min_space_um=min_space, tracks=k,
+        space_um=(k * P - W) / GRID_PER_UM)
 
 
 def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: RouteInputs,
@@ -538,13 +539,13 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
 def wire_geometry(stack: LayerStack, route: RouteInputs) -> tuple[float, float, int]:
     """The wire's width, spacing and via cuts, from the LEF rules alone.
 
-    The spacing is the track-snapped gap from `track_geometry`: the gap the
+    The spacing is the track-snapped space from `track_geometry`: the space the
     routing tracks actually give, which may exceed the requested minimum.
     The physical geometry of a route needs no extraction, so a presentation can show
     it without running Magic; `wire_model` builds the electrical model on top of it.
     """
     geometry = track_geometry(stack, route)
-    return (geometry.width_um, geometry.gap_um,
+    return (geometry.width_um, geometry.space_um,
             max(route.via_cuts, required_via_cuts(stack, route)))
 
 

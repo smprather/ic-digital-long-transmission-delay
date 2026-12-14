@@ -249,6 +249,7 @@ def parse_sweep(doc: dict) -> SweepSpec:
     if outs == "all":
         outs = plottable
     elif isinstance(outs, list) and all(isinstance(o, str) for o in outs):
+        outs = list(dict.fromkeys(outputs_mod.canonical_name(o) for o in outs))
         bad = [o for o in outs if o not in plottable]
         if bad:
             raise PlanError(f"sweep.outputs: not plottable: {', '.join(bad)}")
