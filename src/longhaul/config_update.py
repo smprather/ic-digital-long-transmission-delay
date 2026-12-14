@@ -20,7 +20,7 @@ from typing import Any
 import tomlkit
 from tomlkit import comment as toml_comment
 from tomlkit import nl as toml_nl
-from tomlkit.items import InlineTable, Table
+from tomlkit.items import AoT, InlineTable, Table, Whitespace
 
 from longhaul.config import load_config
 from longhaul.errors import ConfigError
@@ -136,38 +136,73 @@ def describe(missing: Missing, *, updated: bool) -> str:
     return "\n".join(lines)
 
 
-def _insert_comment_before(container: Any, leaf: str, text: str) -> bool:
-    """Insert `text` as comment line(s) above the `leaf` key in a tomlkit Container."""
+def _reindex(container: Any) -> None:
+    """Rebuild a tomlkit Container's key -> body-position map after a move."""
+    positions: dict[Any, int | tuple[int, ...]] = {}
+    for index, (key, _item) in enumerate(container.body):
+        if key is None:
+            continue
+        previous = positions.get(key)
+        if previous is None:
+            positions[key] = index
+        else:
+            earlier = previous if isinstance(previous, tuple) else (previous,)
+            positions[key] = (*earlier, index)
+    container._map = positions
+
+
+def _place_key(container: Any, leaf: str, text: str) -> bool:
+    """Move the just-added `leaf` right after the table's last key, under its comment.
+
+    tomlkit appends a new key after everything in the table's body, which
+    includes the comment lines that introduce the *next* table header (or a
+    sub-table): the key would land between that comment and its header. The
+    key goes instead after the table's last key/value, preceded by a blank line
+    and its own comment, so every existing comment stays beside what it
+    describes.
+    """
     body = container.body
-    index = None
-    for i, (key, _value) in enumerate(body):
-        if key is not None and str(key).strip() == leaf:
-            index = i
-            break
+    index = next((i for i, (key, _item) in enumerate(body)
+                  if key is not None and str(key).strip() == leaf), None)
     if index is None:
         return False
-    for line in reversed(text.split("\n")):
-        body.insert(index, (None, toml_comment(line)))
-        for key, position in list(container._map.items()):
-            if isinstance(position, tuple):
-                container._map[key] = tuple(
-                    p + 1 if p >= index else p for p in position)
-            elif position >= index:
-                container._map[key] = position + 1
+    entry = body.pop(index)
+    last = max((i for i, (key, item) in enumerate(body)
+                if key is not None and not isinstance(item, (Table, AoT))), default=-1)
+    block = [(None, toml_comment(line)) for line in text.split("\n")] + [entry]
+    if last >= 0:
+        block.insert(0, (None, toml_nl()))
+    body[last + 1:last + 1] = block
+    _reindex(container)
     return True
+
+
+def _indents(containers: list[Any]) -> list[tuple[Any, str]]:
+    """Every existing item's leading whitespace, to undo what an append changes."""
+    found = []
+    for container in containers:
+        for _key, item in container.body:
+            if not isinstance(item, Whitespace):
+                found.append((item, item.trivia.indent))
+    return found
 
 
 def _add_key(table: Any, option: Option) -> None:
     leaf = option.key.rsplit(".", 1)[1]
-    table[leaf] = option.default
     if isinstance(table, InlineTable):
+        table[leaf] = option.default
         return  # an inline table cannot carry a comment line
-    if isinstance(table, Table):
-        _insert_comment_before(table.value, leaf, option.comment)
-        return
-    for part in getattr(table, "_tables", ()):  # OutOfOrderTableProxy
-        if _insert_comment_before(part.value, leaf, option.comment):
-            return
+    containers = ([table.value] if isinstance(table, Table)
+                  else [part.value for part in getattr(table, "_tables", ())])
+    # Appending before a sub-table gives its header a blank line of indent;
+    # once the key moves up, that would leave a stray blank line.
+    indents = _indents(containers)
+    table[leaf] = option.default
+    for container in containers:  # an OutOfOrderTableProxy spans several
+        if _place_key(container, leaf, option.comment):
+            break
+    for item, indent in indents:
+        item.trivia.indent = indent
 
 
 def _find_table(doc: Any, parents: tuple[str, ...]) -> Any:

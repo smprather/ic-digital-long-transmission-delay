@@ -195,3 +195,52 @@ def test_describe_names_the_defaults_and_the_backup(tmp_path):
         assert "`solve.probe_window = 2`" in updated
     finally:
         path.chmod(0o644)
+
+
+def test_an_added_key_goes_after_the_last_key_not_into_the_next_header_comment():
+    from longhaul.config_update import _updated_text
+
+    by_key = {option.key: option for option in OPTIONS}
+    text = (
+        "[solve]\n"
+        "# The transient step.\n"
+        "tran_step = \"auto\"\n"
+        "tran_step_scale = 1.0\n"
+        "\n"
+        "# Introduces [measure].\n"
+        "[measure]\n"
+        "delay_target_swing_pct = 50.0\n"
+        "\n"
+        "[rc]\n"
+        "magic_style = \"ngspice\"\n"
+        "\n"
+        "# Introduces the layer map.\n"
+        "[rc.magic_layers]\n"
+        "Metal1 = \"metal1\"\n")
+    new = _updated_text(text, [by_key["solve.scan_start"], by_key["solve.probe_window"],
+                               by_key["rc.backend"]])
+
+    def block(key: str, value: str) -> str:
+        comment = "".join(f"# {line}\n" for line in by_key[key].comment.split("\n"))
+        return f"\n{comment}{key.rsplit('.', 1)[1]} = {value}\n"
+
+    assert new == (
+        "[solve]\n"
+        "# The transient step.\n"
+        "tran_step = \"auto\"\n"
+        "tran_step_scale = 1.0\n"
+        + block("solve.scan_start", '"liberty"')
+        + block("solve.probe_window", "2")
+        + "\n"
+        "# Introduces [measure].\n"
+        "[measure]\n"
+        "delay_target_swing_pct = 50.0\n"
+        "\n"
+        "[rc]\n"
+        "magic_style = \"ngspice\"\n"
+        + block("rc.backend", '"magic"')
+        + "\n"
+        "# Introduces the layer map.\n"
+        "[rc.magic_layers]\n"
+        "Metal1 = \"metal1\"\n")
+    assert tomllib.loads(new)["rc"]["magic_layers"] == {"Metal1": "metal1"}

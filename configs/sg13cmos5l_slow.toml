@@ -143,6 +143,9 @@ magic_style = "ngspice"
 # temperature): R(T) = R(T0) * (1 + TC1 * (T - T0)), T0 = 300 K.
 tc_reference_c = 26.85
 
+# Wire RC backend: "magic", or a "module:callable" site factory.
+backend = "magic"
+
 # LEF layer name -> Magic layer name. FOX is the substrate.
 [rc.magic_layers]
 Metal1 = "metal1"
@@ -215,6 +218,14 @@ tran_step = "auto"
 # Multiplies the auto step, applied after the 1-10 ps clamp so that halving a
 # 1 ps step is not a no-op. Only the convergence tests change it.
 tran_step_scale = 1.0
+
+# Where the stage count search starts: "liberty" estimates it from the
+# tables; "one" scans from N=1.
+scan_start = "liberty"
+
+# Counts probed per round of the stage count search (at most half the
+# workers).
+probe_window = 2
 
 # Not in the GUI. Delay ends when the target (the final loading buffer's
 # input pin, or the open wire end) has completed this much of its swing:
@@ -307,3 +318,21 @@ binary = "../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
 [[spice.models]]
 path = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.tech/ngspice/models/cornerMOSlv.lib"
 section = "mos_{corner}"
+
+[config]
+# Ask before adding newly introduced options to this file. When false
+# they are written at their defaults without asking.
+prompt_before_overwrite = false
+
+[execution]
+# Stop a sweep or optimize run at its first failure instead of
+# finishing the rest; results so far are kept.
+abort_on_failure = false
+
+[measure.ir_drop]
+# Start of the IR self-drop window, as the input's percentage of the
+# supply swing.
+window_start_pct = 10.0
+# End of the IR self-drop window, as the output's percentage of the
+# supply swing.
+window_end_pct = 75.0
