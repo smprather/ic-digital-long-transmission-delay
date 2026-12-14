@@ -78,7 +78,9 @@ class GuiSession:
             notice = self._start_config_notice
             self._start_config_notice = None
         window = MainWindow(tech, session=self, **window_kwargs)
-        window.preload(solve=solve_file, sweep=sweep, problem=problem)
+        window.preload(solve=solve_file, sweep=sweep, problem=problem,
+                       solve_path=self.solve_path, sweep_path=self.sweep_path,
+                       problem_path=self.opt_path)
         if notice:
             window.show_config_notice(notice)
         self.window = window

@@ -208,6 +208,25 @@ def test_a_replaced_window_survives_its_threads(qtbot, tmp_path, monkeypatch):
     assert window not in session._retired
 
 
+def test_reload_reopens_the_file_loaded_in_the_tab(qtbot, tmp_path, monkeypatch):
+    from longhaul.gui import main_window as main_window_module
+    from longhaul.solve_file import SolveFile, dump_solve
+
+    session, window = _open(qtbot, tmp_path)
+    second = tmp_path / "second.toml"
+    second.write_text(dump_solve(SolveFile({"length_um": 4321.0})))
+    monkeypatch.setattr(main_window_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(second), "")))
+    window.load_button.click()
+    assert session.solve_path == second.resolve()
+    assert window.current_path == second.resolve()
+    _reload_action(window).trigger()
+    new = _reloaded(qtbot, session, window)
+    assert new.route().length_um == 4321.0
+    assert new.current_path == second.resolve()
+    assert new.save_now_button.isEnabled()
+
+
 def test_reload_action_disabled_without_a_session(qtbot, pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path / "cache")
     window = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)

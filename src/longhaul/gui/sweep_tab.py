@@ -56,6 +56,7 @@ from longhaul.gui.widgets import (
     LAYER_ABOVE_HELP,
     LAYER_BELOW_HELP,
     NONE_ABOVE_DENSITY_HELP,
+    bottom_bar,
 )
 from longhaul.model import rc_precheck
 from longhaul.ngspice import CancelToken, raise_if_cancelled
@@ -591,6 +592,7 @@ class SweepTab(QWidget):
         self.tech = tech
         self.main = main
         self.solve_fn = solve_fn
+        self.current_path: Path | None = None
         self.plan: SweepPlan | None = None
         self._name = "sweep"
         self._sides = SideRoutes()
@@ -723,19 +725,22 @@ class SweepTab(QWidget):
             "Check the draft and list the routes it would solve; nothing runs.")
         self.run_button = QPushButton("Run sweep")
         self.run_button.setProperty("primary", True)
-        self.cancel_button = QPushButton("Cancel")
-        self.save_button = QPushButton("Save...")
+        self.save_now_button = QPushButton("Save")
+        self.save_now_button.setEnabled(False)
+        self.save_now_button.setToolTip("Load a file or use Save as first")
+        self.save_button = QPushButton("Save as...")
         self.load_button = QPushButton("Load...")
         self.export_button = QPushButton("Export...")
         self.enlarge_button = QPushButton("Enlarge")
         self.enlarge_combo = QComboBox()
-        for b in (self.cancel_button, self.export_button, self.enlarge_button):
+        for b in (self.export_button, self.enlarge_button):
             b.setEnabled(False)
         self.preview_label = QLabel()
         self.preview_label.setWordWrap(True)
         self.preview_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.preview_label.setMinimumHeight(70)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.status_label = QLabel("")
 
         controls = QWidget()
         left = QVBoxLayout(controls)
@@ -750,33 +755,28 @@ class SweepTab(QWidget):
         left.addWidget(QLabel("Metrics to plot"))
         left.addWidget(self.outputs_list)
         left.addWidget(QLabel("Parameters and values"))
-        left.addWidget(self.copy_button)
         left.addLayout(sides_row)
         left.addWidget(self.fixed_table)
         left.addStretch(1)
 
-        scroll = self.controls_scroll = QScrollArea()
+        scroll = self.controls_scroll = self.settings_scroll = QScrollArea()
         scroll.setWidget(controls)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         # The action row, the run summary and the preview stay in view below the
-        # scrolling controls, so Run sweep and Cancel are always reachable.
+        # scrolling controls, so Run sweep is always reachable.
         self.summary_label = QLabel("no run yet")
         self.summary_label.setWordWrap(True)
         self.draft_label = QLabel("")
         self.draft_label.setWordWrap(True)
         actions = QHBoxLayout()
-        for b in (self.plan_button, self.run_button, self.cancel_button):
-            actions.addWidget(b)
-        files = QHBoxLayout()
-        for b in (self.save_button, self.load_button, self.export_button,
-                  self.enlarge_combo, self.enlarge_button):
-            files.addWidget(b)
+        actions.addWidget(self.run_button)
+        actions.addWidget(self.plan_button)
+        actions.addStretch(1)
         bottom = QVBoxLayout()
         bottom.addLayout(actions)
-        bottom.addLayout(files)
         bottom.addWidget(self.summary_label)
         bottom.addWidget(self.draft_label)
         preview_scroll = QScrollArea()
@@ -790,6 +790,7 @@ class SweepTab(QWidget):
         left_column.setFixedWidth(LEFT_WIDTH)
         column = QVBoxLayout(left_column)
         column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(self.copy_button)
         column.addWidget(scroll, 1)
         column.addLayout(bottom)
 
@@ -815,7 +816,6 @@ class SweepTab(QWidget):
         self.legend_canvas = FigureCanvasQTAgg(self.legend_figure)
         self.legend_canvas.setFixedHeight(70)
         self.legend_canvas.setVisible(False)
-        self.status_label = QLabel("")
         self._grid = QGridLayout()
         self._grid_host = QWidget()
         self._grid_host.setLayout(self._grid)
@@ -826,11 +826,18 @@ class SweepTab(QWidget):
         plots = QVBoxLayout(self.plot_area)
         plots.setContentsMargins(0, 0, 0, 0)
         plots.addWidget(self.legend_canvas)
-        plots.addWidget(self.status_label)
         plots.addWidget(self._plot_scroll, 1)
-        outer = QHBoxLayout(self)
-        outer.addWidget(left_column)
-        outer.addWidget(self.plot_area, 1)
+        content = QHBoxLayout()
+        content.addWidget(left_column)
+        content.addWidget(self.plot_area, 1)
+        self.bottom_bar = bottom_bar(
+            self.save_now_button, self.save_button, self.load_button,
+            (self.export_button, self.enlarge_combo, self.enlarge_button),
+            self.status_label)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.addLayout(content, 1)
+        outer.addLayout(self.bottom_bar)
 
         self.x_combo.currentIndexChanged.connect(self._on_x_changed)
         self._x.changed.connect(self._mark_changed)
@@ -849,10 +856,10 @@ class SweepTab(QWidget):
         self.copy_button.clicked.connect(self.copy_from_main)
         self.side_check.toggled.connect(self._mark_changed)
         self.side_button.clicked.connect(self.open_side_dialog)
+        self.save_now_button.clicked.connect(self.save_now)
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button.clicked.connect(self._load_dialog)
         self.run_button.clicked.connect(self.run)
-        self.cancel_button.clicked.connect(self.cancel)
         self.export_button.clicked.connect(self._export_dialog)
         self.enlarge_button.clicked.connect(self.enlarge_selected)
 
@@ -1323,11 +1330,33 @@ class SweepTab(QWidget):
             return
         self._show_preview(self.plan, payload)
 
+    def _refresh_save_now(self) -> None:
+        enabled = self.current_path is not None
+        self.save_now_button.setEnabled(enabled)
+        self.save_now_button.setToolTip(
+            f"Save to {self.current_path}" if enabled
+            else "Load a file or use Save as first")
+
+    def _set_current_path(self, path) -> None:
+        self.current_path = Path(path).resolve() if path is not None else None
+        self._refresh_save_now()
+        self.main._study_path_changed("sweep", self.current_path)
+
     def save_to(self, path) -> None:
         Path(path).write_text(dump_sweep(self.spec()))
 
     def load_from(self, path) -> None:
         self.set_spec(load_sweep(Path(path)))
+
+    def save_now(self) -> None:
+        if self.current_path is None:
+            return
+        try:
+            self.save_to(self.current_path)
+        except (PlanError, OSError) as exc:
+            self.status_label.setText(str(exc))
+            return
+        self.status_label.setText(f"Saved {self.current_path}")
 
     def _save_dialog(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Save sweep", "sweep.toml",
@@ -1337,7 +1366,10 @@ class SweepTab(QWidget):
         try:
             self.save_to(path)
         except (PlanError, OSError) as exc:
-            self.preview_label.setText(str(exc))
+            self.status_label.setText(str(exc))
+            return
+        self._set_current_path(path)
+        self.status_label.setText(f"Saved {self.current_path}")
 
     def _load_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Load sweep", "", "Sweep files (*.toml)")
@@ -1346,7 +1378,9 @@ class SweepTab(QWidget):
         try:
             self.load_from(path)
         except PlanError as exc:
-            self.preview_label.setText(str(exc))
+            self.status_label.setText(str(exc))
+            return
+        self._set_current_path(path)
 
     # -- running ------------------------------------------------------------------
 
@@ -1439,8 +1473,6 @@ class SweepTab(QWidget):
         worker.finished.connect(self._on_finished)
         self._worker = worker
         self.run_button.setEnabled(False)
-        self.cancel_button.setText("Cancel")
-        self.cancel_button.setEnabled(True)
         self.export_button.setEnabled(False)
         self.enlarge_button.setEnabled(False)
         self._set_running_status()
@@ -1458,14 +1490,12 @@ class SweepTab(QWidget):
         thread on intermediate redraws, and let no later "running" tick
         overwrite the cancelling state."""
         self._redraw_timer.stop()
-        self.cancel_button.setEnabled(False)
-        self.cancel_button.setText("Cancelling…")
         self.status_label.setText(
             f"cancelling: {self._finished_count()} of {self._total} points so far")
 
     def _on_jobs_changed(self) -> None:
-        # Cancelling from the window's own button (or the coordinator)
-        # reaches this tab through the same signal as the tab's button.
+        # Cancelling from the shared footer button reaches this tab through
+        # the coordinator's signal.
         worker = self._worker
         if worker is not None and worker.token.cancelled:
             self._show_cancelling()
@@ -1589,8 +1619,6 @@ class SweepTab(QWidget):
                 self._shown = self._export_run
                 self.refresh_plots()
         self.run_button.setEnabled(True)
-        self.cancel_button.setText("Cancel")
-        self.cancel_button.setEnabled(False)
         self.export_button.setEnabled(self._export_run is not None)
         self.enlarge_button.setEnabled(bool(self.plot_canvases))
         self._refresh_summary()

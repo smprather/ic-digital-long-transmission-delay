@@ -220,7 +220,7 @@ def test_cancel_stops_the_run(win, qtbot):
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
     tab.run_button.click()
-    tab.cancel_button.click()
+    win.cancel_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
 
 
@@ -719,7 +719,7 @@ def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path)
     tab.run_button.click()
     qtbot.waitUntil(started.is_set, timeout=5000)
     qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
-    tab.cancel_button.click()
+    w.cancel_button.click()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     # Cancel is its own outcome, and the rows that finished stay on screen.
@@ -1284,9 +1284,9 @@ def test_run_and_cancel_stay_visible_at_a_short_window(win, qtbot):
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
     qtbot.waitUntil(lambda: tab.run_button.isVisible(), timeout=2000)
-    # Run, Cancel and progress are pinned outside the scrolling settings, so a
-    # short window cannot hide the action that starts or stops the study.
-    for widget in (tab.run_button, tab.cancel_button, tab.progress_label):
+    # Run and the status line are pinned outside the scrolling settings, and
+    # Cancel is the window footer, so a short window cannot hide them.
+    for widget in (tab.run_button, tab.progress_label):
         assert widget.isVisibleTo(tab)
         top_left = widget.mapTo(tab, QPoint(0, 0))
         bottom_right = top_left + QPoint(widget.width(), widget.height())
@@ -1294,6 +1294,7 @@ def test_run_and_cancel_stay_visible_at_a_short_window(win, qtbot):
         assert (bottom_right.x() <= tab.width()
                 and bottom_right.y() <= tab.height()), f"{widget.text()} ends off-screen"
     assert not tab.settings_scroll.isAncestorOf(tab.run_button)
+    assert not win.main_tabs.isAncestorOf(win.cancel_button)
 
 
 def test_delay_is_the_default_weight_and_every_term_is_visible(win):
@@ -2109,10 +2110,8 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     captured, started, release = {}, threading.Event(), threading.Event()
     w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
     tab = w.optimize_tab
-    tab.cancel_button.click()
+    w.cancel_button.click()
     # Feedback is synchronous with the click, while the worker still drains.
-    assert not tab.cancel_button.isEnabled()
-    assert tab.cancel_button.text() == "Cancelling…"
     assert tab.status_label.text().startswith("cancelling")
     assert not tab._refresh_timer.isActive()
     assert not w.cancel_button.isEnabled()
@@ -2130,7 +2129,6 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     assert w.activity_text == "optimize cancelling…"
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()
     assert w.cancel_button.text() == "Cancel" and not w.cancel_button.isEnabled()
     assert tab.status_label.text().startswith("cancelled:")
     assert "2 candidates kept" in tab.status_label.text()
@@ -2143,13 +2141,11 @@ def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
     tab = w.optimize_tab
     w.cancel_button.click()
     # The tab owned by the cancelled job hears about it too, synchronously.
-    assert not tab.cancel_button.isEnabled()
-    assert tab.cancel_button.text() == "Cancelling…"
     assert tab.status_label.text().startswith("cancelling")
     assert not tab._refresh_timer.isActive()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()
+    assert w.cancel_button.text() == "Cancel" and not w.cancel_button.isEnabled()
 
 
 def test_a_progress_only_tick_does_not_schedule_a_rebuild(qtbot, pdk, tmp_path):
@@ -2432,7 +2428,7 @@ def test_remove_filters_is_grey_without_filters_and_restores_everything(
 
     _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
     button = tab.remove_filters_button
-    assert button.text() == "Remove Filters" and not button.isEnabled()
+    assert button.text() == "Remove filters" and not button.isEnabled()
     tab.filter_combo.setCurrentText("All")
 
     def snapshot():
@@ -2794,6 +2790,106 @@ def test_a_funnel_clears_the_label_and_the_sort_arrow(qtbot, pdk, tmp_path):
         arrow = header.arrow_rect(section)
         if arrow.isValid() and arrow.left() > left + header.sectionSize(section) // 2:
             assert not funnel.intersects(arrow), label
+
+
+def _write_problem(path):
+    path.write_text(SHIPPED_PROBLEM.read_text())
+    return path
+
+
+def test_save_is_gray_until_a_file_is_loaded_then_overwrites_it(
+        win, tmp_path, monkeypatch):
+    from longhaul.gui import optimize_tab as optimize_tab_module
+    from longhaul.optimize_spec import load_problem
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    assert not tab.save_now_button.isEnabled()
+    assert tab.save_now_button.text() == "Save"
+    assert tab.save_button.text() == "Save as..."
+    assert tab.load_button.text() == "Load..."
+    assert tab.save_now_button.toolTip() == "Load a file or use Save as first"
+    path = _write_problem(tmp_path / "opt.toml")
+    monkeypatch.setattr(optimize_tab_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(path), "")))
+    tab.load_button.click()
+    assert tab.current_path == path.resolve()
+    assert tab.save_now_button.isEnabled()
+    assert tab.save_now_button.toolTip() == f"Save to {path.resolve()}"
+    monkeypatch.setattr(optimize_tab_module.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: pytest.fail("Save opened a dialog")))
+    tab.length_edit.setText("3210")
+    tab.save_now_button.click()
+    assert load_problem(path).locked["length_um"] == 3210.0
+    assert tab.status_label.text() == f"Saved {path.resolve()}"
+
+
+def test_save_as_moves_the_current_file(win, tmp_path, monkeypatch):
+    from longhaul.gui import optimize_tab as optimize_tab_module
+    from longhaul.optimize_spec import load_problem
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    old = _write_problem(tmp_path / "old.toml")
+    old_budget = load_problem(old).budget_sims
+    new = tmp_path / "new.toml"
+    monkeypatch.setattr(optimize_tab_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(old), "")))
+    tab.load_button.click()
+    tab.budget.setText("77")
+    monkeypatch.setattr(optimize_tab_module.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: (str(new), "")))
+    tab.save_button.click()
+    assert tab.current_path == new.resolve()
+    assert load_problem(old).budget_sims == old_budget
+    assert load_problem(new).budget_sims == 77
+    tab.budget.setText("88")
+    monkeypatch.setattr(optimize_tab_module.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: pytest.fail("Save opened a dialog")))
+    tab.save_now_button.click()
+    assert load_problem(new).budget_sims == 88
+    assert load_problem(old).budget_sims == old_budget
+    assert tab.status_label.text() == f"Saved {new.resolve()}"
+
+
+def test_a_failed_load_keeps_the_current_file(win, tmp_path, monkeypatch):
+    from longhaul.gui import optimize_tab as optimize_tab_module
+
+    tab = win.optimize_tab
+    win.main_tabs.setCurrentIndex(2)
+    good = _write_problem(tmp_path / "good.toml")
+    bad = tmp_path / "bad.toml"
+    bad.write_text("not = [toml")
+    monkeypatch.setattr(optimize_tab_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(good), "")))
+    tab.load_button.click()
+    assert tab.current_path == good.resolve()
+    monkeypatch.setattr(optimize_tab_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(bad), "")))
+    tab.load_button.click()
+    assert tab.current_path == good.resolve()
+    assert tab.status_label.text().startswith("error:")
+
+
+def test_optimize_file_buttons_stay_visible_when_settings_scroll(win, qtbot):
+    win.resize(1000, 500)
+    win.show()
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    qtbot.waitUntil(lambda: tab.save_now_button.isVisible(), timeout=2000)
+    content = tab.settings_scroll.widget()
+    for button in (tab.save_now_button, tab.save_button, tab.load_button):
+        assert not content.isAncestorOf(button)
+    bar = tab.settings_scroll.verticalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(bar.maximum())
+    qtbot.wait(20)
+    for button in (tab.save_now_button, tab.save_button, tab.load_button):
+        assert button.isVisibleTo(tab)
+        top_left = button.mapTo(tab, QPoint(0, 0))
+        bottom_right = top_left + QPoint(button.width(), button.height())
+        assert tab.rect().contains(top_left)
+        assert bottom_right.x() <= tab.width() and bottom_right.y() <= tab.height()
 
 
 def test_an_exclusion_hidden_by_another_filter_survives_its_popup(qtbot, pdk, tmp_path):

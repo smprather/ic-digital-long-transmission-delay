@@ -277,8 +277,9 @@ simulations. The footer lists every running job, and its Cancel button acts
 on the tab in front.
 
 **File > Reload config** (Ctrl+R) does what a restart does — it re-reads the
-config TOML and any `--solve`/`--sweep`/`--opt` files given at launch, and
-rebuilds the window from them — without re-parsing the Liberty files that have
+config TOML and each tab's current study file (the `--solve`/`--sweep`/`--opt`
+file given at launch, or the file loaded or saved as in that tab), and rebuilds
+the window from them — without re-parsing the Liberty files that have
 not changed: the GUI keeps the parsed libraries in memory for the session
 (about four times their size on disk) and re-parses only files whose size or
 modification time moved. Inputs typed into the old window are not carried over
@@ -990,12 +991,15 @@ uv run longhaul gui --config X --solve solve.toml --sweep sweep.toml --opt optim
 and `--opt` preload the Sweep and Optimize tabs, exactly as opening
 the tab and loading the file by hand would: the tab first copies the Solve
 route, then the file loads over it. The window opens on the last tab loaded,
-and nothing runs until you press Run. A file that does not parse, or that this
-config cannot satisfy, stops the GUI with the error before the window opens.
+and nothing runs until you press Run in that tab. A file that does not parse,
+or that this config cannot satisfy, stops the GUI with the error before the
+window opens.
 
-The menu bar holds **File** (Load solve…, Save solve…, Quit), **Tools**
-(Calibrate π segments…, below) and **Help** (About longhaul). The footer
-Load…/Save… buttons do the same as the File menu's items.
+The menu bar holds **File** (Load…, Save, Save as…, Reload config, Quit),
+**Tools** (Calibrate π segments…, below) and **Help** (About longhaul).
+**Load…**, **Save** and **Save as…** act on the current tab and use the
+standard Open, Save and Save As shortcuts. Each tab's bottom bar has the same
+Save, Save as... and Load... buttons.
 
 The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
@@ -1032,9 +1036,9 @@ so it stays visible in both. It is derived from the accepted result only:
 
 The Sweep tab shows the plan's total point count as the draft changes; it does
 not expose a planning budget, so nothing is thinned silently. A large plan is
-not blocked or confirmed: **Run** starts it, **Cancel** stops it, and solved
-points are cached for the rerun. A sweep file can still set `max_points` for
-the CLI or a replay.
+not blocked or confirmed: **Run sweep** starts it, the shared footer **Cancel**
+stops it, and solved points are cached for the rerun. A sweep file can still
+set `max_points` for the CLI or a replay.
 
 The results area has two tabs:
 
@@ -1075,9 +1079,15 @@ Per-stage measurements are no longer a chart: they stay in the result data, in
 
 **Copy text**, **Copy JSON** and **Copy previous result** put the current
 result's text rendering, its JSON, and the previous result (explicitly labelled)
-on the clipboard. **Save...** and **Load...** beside them write and read the
+on the clipboard. **Save**, **Save as...** and **Load...** write and read the
 Solve file (see [Solve file](#solve-file)): every route field the tab shows,
-the transition limit, sigma and the neighbor settings as entered.
+the transition limit, sigma and the neighbor settings as entered. **Save**
+writes the tab's current file, overwriting it without asking, and is grayed out
+until there is one (from Load, Save as..., or a file opened with the window).
+**Save as...** writes to a chosen file and makes it current; **Load...** reads
+a file and makes it current. The Sweep and Optimize tabs use the same three
+buttons and rules. **File > Reload config** reopens each tab's current file,
+including a file loaded or saved as in the tab.
 
 **View netlist**, enabled once a solve meets its limit, opens a non-modal
 window with the top-level SPICE deck(s) the solved design's chosen probe
@@ -1105,15 +1115,16 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
   **Import Solve tab parameters** fills it from the Solve tab (it also fills
   when the tab is first opened).
 - **Plan** previews the routes, points, cache hits and time. **Run sweep** starts
-  the sweep on a worker thread and **Cancel** stops it, keeping the finished points.
+  the sweep on a worker thread and the footer **Cancel** stops it, keeping the finished points.
   The status line reads `running: k of M points`, then `done`, `cancelled after
   k of M points` or `error`.
 - One plot per ticked output fills in live (redrawn at most every 200 ms), with
   one legend above. Click a plot, or pick it beside **Enlarge**, to open it
   enlarged in its own window.
 - The run is recorded under the cache directory's `sweeps` folder, like the CLI.
-- **Save** and **Load** write and read a sweep file; **Export** copies
-  `points.csv` and `sweep.toml` and writes a PNG per output and `index.html`.
+- **Save**, **Save as...** and **Load...** write and read a sweep file;
+  **Export** copies `points.csv` and `sweep.toml` and writes a PNG per output
+  and `index.html`.
 - The Solve tab pauses while a sweep runs, shows "sweep running", and solves
   any edit made meanwhile once the sweep ends.
 
@@ -1490,8 +1501,10 @@ The GUI's third tab does the same search:
 ![The Optimize tab after a search, with the Pareto result highlighted in the table and plot](docs/images/optimize-tab.png)
 
 - The base geometry is shown above the settings, with **Import Solve tab parameters** to
-  replace the snapshot explicitly. The settings scroll; **Run**, **Cancel**,
-  progress and the activity line stay pinned.
+  replace the snapshot explicitly. The settings scroll; **Run optimization**
+  stays pinned under them, and the file buttons and status line share the bottom
+  bar with **Apply selected** and **Apply best**. The shared footer **Cancel**
+  stops the run.
 - **Fixed parameters** is a collapsible group with every anchored field:
   length, spacing, layer below, layer above, below/above density, via cuts,
   supply-pin resistance, cap multiplier, active side routes, end load and N sigma. They are editable
@@ -1535,7 +1548,7 @@ The GUI's third tab does the same search:
 - **N sigma** is in the fixed parameters group and applies to this study; it is
   saved in the problem file, re-derives from cached probe sigmas, and is not an
   optimizer knob. The Solve and Sweep tabs each have their own N sigma control.
-- **Save** and **Load** read and write the problem file.
+- **Save**, **Save as...** and **Load...** write and read the problem file.
 
 Each results-table header except **Rank** has a small funnel. Clicking it opens
 a filter for that column: a checklist with row counts for a discrete column
@@ -1548,7 +1561,7 @@ best of them, and the summary says when the run's own winner is filtered out;
 the scatter refits and draws only them, and the status line under the table reads
 `showing 37 of 412 · 2 filters (Layer, Energy (pJ))` (or `412 candidates` with
 no filter). A candidate's score never changes with a filter: objectives stay
-normalised by the run's reference design. **Remove Filters** clears every
+normalised by the run's reference design. **Remove filters** clears every
 column filter at once and leaves the **Show** combo as it is; a popup's own
 **Clear** removes just that column.
 

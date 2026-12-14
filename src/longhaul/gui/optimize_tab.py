@@ -83,6 +83,7 @@ from longhaul.gui.widgets import (
     ChoiceSlider,
     FloatSlider,
     LengthValidator,
+    bottom_bar,
     format_length,
     locale_number,
     read_length,
@@ -639,6 +640,7 @@ class OptimizeTab(QWidget):
         self.tech = tech
         self.main = main
         self.search_fn = search_fn
+        self.current_path: Path | None = None
         self.rows: list[CandidateRow] = []
         self.all_views: list[ScoredCandidate] = []  # every row, before column filters
         self.views: list[ScoredCandidate] = []  # the one scored view every widget reads
@@ -826,26 +828,27 @@ class OptimizeTab(QWidget):
             search_layout.addLayout(row)
 
         # -- buttons and status ----------------------------------------------------
-        self.run_button = QPushButton("Run")
+        self.run_button = QPushButton("Run optimization")
         self.run_button.setProperty("primary", True)
-        self.cancel_button = QPushButton("Cancel")
         self.copy_button = QPushButton("Import Solve tab parameters")
         self.apply_button = QPushButton("Apply best")
         self.apply_selected_button = QPushButton("Apply selected")
-        self.remove_filters_button = QPushButton("Remove Filters")
+        self.remove_filters_button = QPushButton("Remove filters")
         self.remove_filters_button.setEnabled(False)
-        self.save_button = QPushButton("Save...")
+        self.save_now_button = QPushButton("Save")
+        self.save_now_button.setEnabled(False)
+        self.save_now_button.setToolTip("Load a file or use Save as first")
+        self.save_button = QPushButton("Save as...")
         self.load_button = QPushButton("Load...")
-        self.cancel_button.setEnabled(False)
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
         self.copy_button.clicked.connect(self.copy_from_main)
         self.side_button.clicked.connect(self.open_side_dialog)
         self.run_button.clicked.connect(self.run)
-        self.cancel_button.clicked.connect(self.cancel)
         self.apply_button.clicked.connect(self.apply_best)
         self.apply_selected_button.clicked.connect(self.apply_selected)
         self.remove_filters_button.clicked.connect(self.remove_filters)
+        self.save_now_button.clicked.connect(self.save_now)
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button.clicked.connect(self._load_dialog)
         self.progress_label = QLabel("")
@@ -862,10 +865,6 @@ class OptimizeTab(QWidget):
         left.addWidget(knob_box)
         left.addWidget(fixed_box)
         left.addWidget(search_box)
-        files = QHBoxLayout()
-        files.addWidget(self.save_button)
-        files.addWidget(self.load_button)
-        left.addLayout(files)
         left.addStretch(1)
         self.settings_scroll = QScrollArea()
         self.settings_scroll.setWidget(controls)
@@ -880,14 +879,13 @@ class OptimizeTab(QWidget):
         left_layout.addWidget(self.base_label)
         left_layout.addWidget(self.copy_button)
         left_layout.addWidget(self.settings_scroll, 1)
-        left_layout.addWidget(self.progress_label)
         actions = QHBoxLayout()
         actions.addWidget(self.run_button)
-        actions.addWidget(self.cancel_button)
+        actions.addStretch(1)
         left_layout.addLayout(actions)
 
         # -- results ---------------------------------------------------------------
-        self.summary_label = QLabel("Free the knobs to search, then Run.")
+        self.summary_label = QLabel("Free the knobs to search, then Run optimization.")
         self.summary_label.setWordWrap(True)
         self.run_label = QLabel("")
         self.run_label.setWordWrap(True)
@@ -934,8 +932,6 @@ class OptimizeTab(QWidget):
         result_actions.addWidget(self.filter_combo)
         result_actions.addWidget(self.remove_filters_button)
         result_actions.addStretch(1)
-        result_actions.addWidget(self.apply_selected_button)
-        result_actions.addWidget(self.apply_button)
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.addWidget(self.run_label)
@@ -974,10 +970,16 @@ class OptimizeTab(QWidget):
         self.results_split.setSizes([450, 550])  # proportions; the plot a little taller
         right_layout.addWidget(self.results_split, 1)
 
-        column = QHBoxLayout(self)
-        column.setContentsMargins(8, 8, 8, 8)
-        column.addWidget(left_column)
-        column.addWidget(right, 1)
+        self.bottom_bar = bottom_bar(
+            self.save_now_button, self.save_button, self.load_button,
+            (self.apply_selected_button, self.apply_button), self.status_label)
+        content = QHBoxLayout()
+        content.addWidget(left_column)
+        content.addWidget(right, 1)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.addLayout(content, 1)
+        outer.addLayout(self.bottom_bar)
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(REFRESH_MS)
@@ -1392,8 +1394,6 @@ class OptimizeTab(QWidget):
         worker.finished.connect(self._on_finished)
         self._worker = worker
         self.run_button.setEnabled(False)
-        self.cancel_button.setText("Cancel")
-        self.cancel_button.setEnabled(True)
         self.status_label.setText("running: wave 0")
         worker.start()
 
@@ -1408,14 +1408,12 @@ class OptimizeTab(QWidget):
         thread on intermediate redraws, and let no later "running" tick
         overwrite the cancelling state."""
         self._refresh_timer.stop()
-        self.cancel_button.setEnabled(False)
-        self.cancel_button.setText("Cancelling…")
         self.status_label.setText(
             f"cancelling: {len(self.rows)} candidates so far")
 
     def _on_jobs_changed(self) -> None:
-        # Cancelling from the window's own button (or the coordinator)
-        # reaches this tab through the same signal as the tab's button.
+        # Cancelling from the shared footer button reaches this tab through
+        # the coordinator's signal.
         worker = self._worker
         if worker is not None and worker.token.cancelled:
             self._show_cancelling()
@@ -1515,8 +1513,6 @@ class OptimizeTab(QWidget):
                 self._refresh()
                 self._show_summary()
         self.run_button.setEnabled(True)
-        self.cancel_button.setText("Cancel")
-        self.cancel_button.setEnabled(False)
 
     def _show_summary(self) -> None:
         result = self.result
@@ -2031,15 +2027,50 @@ class OptimizeTab(QWidget):
 
     # -- files ---------------------------------------------------------------------
 
+    def _refresh_save_now(self) -> None:
+        enabled = self.current_path is not None
+        self.save_now_button.setEnabled(enabled)
+        self.save_now_button.setToolTip(
+            f"Save to {self.current_path}" if enabled
+            else "Load a file or use Save as first")
+
+    def _set_current_path(self, path) -> None:
+        self.current_path = Path(path).resolve() if path is not None else None
+        self._refresh_save_now()
+        self.main._study_path_changed("optimize", self.current_path)
+
+    def save_to(self, path) -> None:
+        Path(path).write_text(dump_problem(self.problem()))
+
+    def load_from(self, path) -> None:
+        problem = load_problem(Path(path))
+        check_problem(problem, self.tech)
+        self.set_problem(problem)
+
+    def save_now(self) -> None:
+        if self.current_path is None:
+            return
+        if not self._commit_length():
+            return
+        try:
+            self.save_to(self.current_path)
+        except (PlanError, OSError) as exc:
+            self.status_label.setText(f"error: {exc}")
+            return
+        self.status_label.setText(f"Saved {self.current_path}")
+
     def _save_dialog(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Save problem", "optimize.toml",
                                               "Optimizer files (*.toml)")
         if not path or not self._commit_length():
             return
         try:
-            Path(path).write_text(dump_problem(self.problem()))
+            self.save_to(path)
         except (PlanError, OSError) as exc:
             self.status_label.setText(f"error: {exc}")
+            return
+        self._set_current_path(path)
+        self.status_label.setText(f"Saved {self.current_path}")
 
     def _load_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Load problem", "optimize.toml",
@@ -2047,12 +2078,11 @@ class OptimizeTab(QWidget):
         if not path:
             return
         try:
-            problem = load_problem(Path(path))
-            check_problem(problem, self.tech)
+            self.load_from(path)
         except (PlanError, RouteError, OSError) as exc:
             self.status_label.setText(f"error: {exc}")
             return
-        self.set_problem(problem)
+        self._set_current_path(path)
 
 
 class _ResultItem(QTableWidgetItem):

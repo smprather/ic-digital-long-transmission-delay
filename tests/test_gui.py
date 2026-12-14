@@ -2489,3 +2489,199 @@ def test_panel_shows_rc_group_with_tooltip(qtbot, gui_tech, result):
     tooltip = table.item(rows[0], 1).toolTip()
     assert "  Under: Metal3 at 30%:" in tooltip
     assert "x 1.1 cap multiplier on every component" in tooltip
+
+
+def _write_solve_file(path, length=4000.0):
+    from longhaul.solve_file import SolveFile, dump_solve
+
+    path.write_text(dump_solve(SolveFile({"length_um": length})))
+    return path
+
+
+def test_save_is_gray_until_a_file_is_loaded_then_overwrites_it(
+        qtbot, gui_tech, tmp_path, monkeypatch):
+    from longhaul.gui import main_window as main_window_module
+    from longhaul.solve_file import load_solve
+
+    w = window(qtbot, gui_tech)
+    assert not w.save_now_button.isEnabled()
+    assert w.save_now_button.text() == "Save"
+    assert w.save_button.text() == "Save as..."
+    assert w.load_button.text() == "Load..."
+    assert w.save_now_button.toolTip() == "Load a file or use Save as first"
+    path = _write_solve_file(tmp_path / "solve.toml")
+    monkeypatch.setattr(main_window_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(path), "")))
+    w.load_button.click()
+    assert w.current_path == path.resolve()
+    assert w.save_now_button.isEnabled()
+    assert w.save_now_button.toolTip() == f"Save to {path.resolve()}"
+    monkeypatch.setattr(main_window_module.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: pytest.fail("Save opened a dialog")))
+    w.length_edit.setText("4321")
+    w.save_now_button.click()
+    assert load_solve(path).values["length_um"] == 4321.0
+    assert w.status_text() == f"Saved {path.resolve()}"
+
+
+def test_save_as_moves_the_current_file(qtbot, gui_tech, tmp_path, monkeypatch):
+    from longhaul.gui import main_window as main_window_module
+    from longhaul.solve_file import load_solve
+
+    w = window(qtbot, gui_tech)
+    old = _write_solve_file(tmp_path / "old.toml")
+    new = tmp_path / "new.toml"
+    monkeypatch.setattr(main_window_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(old), "")))
+    w.load_button.click()
+    w.length_edit.setText("4321")
+    monkeypatch.setattr(main_window_module.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: (str(new), "")))
+    w.save_button.click()
+    assert w.current_path == new.resolve()
+    assert load_solve(old).values["length_um"] == 4000.0
+    assert load_solve(new).values["length_um"] == 4321.0
+    w.length_edit.setText("4555")
+    monkeypatch.setattr(main_window_module.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: pytest.fail("Save opened a dialog")))
+    w.save_now_button.click()
+    assert load_solve(new).values["length_um"] == 4555.0
+    assert load_solve(old).values["length_um"] == 4000.0
+    assert w.status_text() == f"Saved {new.resolve()}"
+
+
+def test_a_failed_load_keeps_the_current_file(qtbot, gui_tech, tmp_path, monkeypatch):
+    from longhaul.gui import main_window as main_window_module
+
+    w = window(qtbot, gui_tech)
+    good = _write_solve_file(tmp_path / "good.toml")
+    bad = tmp_path / "bad.toml"
+    bad.write_text("not = [toml")
+    monkeypatch.setattr(main_window_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(good), "")))
+    w.load_button.click()
+    assert w.current_path == good.resolve()
+    monkeypatch.setattr(main_window_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(bad), "")))
+    w.load_button.click()
+    assert w.current_path == good.resolve()
+    assert w.status_text()
+
+
+def test_a_study_opened_with_the_window_can_be_saved(qtbot, pdk, tmp_path):
+    from conftest import REFERENCE_CONFIG
+
+    from longhaul.optimize_spec import load_problem
+    from longhaul.solve_file import load_solve
+    from longhaul.sweep_spec import dump_sweep, load_sweep, parse_sweep
+
+    solve_path = _write_solve_file(tmp_path / "solve.toml", 4321.0)
+    sweep = parse_sweep({
+        "sweep": {
+            "name": "preload",
+            "x": {"param": "drive", "values": [1, 4]},
+            "outputs": ["delay_base_s"],
+        }
+    })
+    sweep_path = tmp_path / "sweep.toml"
+    sweep_path.write_text(dump_sweep(sweep))
+    problem_src = REFERENCE_CONFIG.parent / "delay-example.optimize.toml"
+    problem_path = tmp_path / "opt.toml"
+    problem_path.write_text(problem_src.read_text())
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    w.preload(solve=load_solve(solve_path), sweep=load_sweep(sweep_path),
+              problem=load_problem(problem_path), solve_path=solve_path,
+              sweep_path=sweep_path, problem_path=problem_path)
+
+    for tab, path in ((w, solve_path), (w.sweep_tab, sweep_path),
+                      (w.optimize_tab, problem_path)):
+        assert tab.current_path == path.resolve()
+        assert tab.save_now_button.isEnabled()
+        assert tab.save_now_button.toolTip() == f"Save to {path.resolve()}"
+
+
+def test_file_menu_acts_on_the_current_tab(qtbot, pdk, tmp_path):
+    from PyQt6.QtGui import QKeySequence
+
+    from longhaul.solve_file import load_solve
+    from longhaul.sweep_spec import dump_sweep, load_sweep, parse_sweep
+
+    solve_path = _write_solve_file(tmp_path / "solve.toml", 4321.0)
+    sweep = parse_sweep({
+        "sweep": {
+            "name": "menu",
+            "max_points": 5,
+            "x": {"param": "drive", "values": [1, 4]},
+            "outputs": ["delay_base_s"],
+        }
+    })
+    sweep_path = tmp_path / "sweep.toml"
+    sweep_path.write_text(dump_sweep(sweep))
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    w.preload(solve=load_solve(solve_path), sweep=load_sweep(sweep_path),
+              solve_path=solve_path, sweep_path=sweep_path)
+    menu_bar = w.menuBar()
+    assert menu_bar is not None
+    file_action = next(a for a in menu_bar.actions() if a.text() == "File")
+    file_menu = file_action.menu()
+    assert file_menu is not None
+    actions = {a.text(): a for a in file_menu.actions() if not a.isSeparator()}
+    assert list(actions) == ["Load…", "Save", "Save as…", "Reload config", "Quit"]
+    assert actions["Load…"].shortcut() == QKeySequence(QKeySequence.StandardKey.Open)
+    assert actions["Save"].shortcut() == QKeySequence(QKeySequence.StandardKey.Save)
+    assert actions["Save as…"].shortcut() == QKeySequence(QKeySequence.StandardKey.SaveAs)
+
+    w.main_tabs.setCurrentIndex(0)
+    assert actions["Save"].isEnabled()
+    w.main_tabs.setCurrentIndex(2)  # Optimize has no current file
+    assert not actions["Save"].isEnabled()
+    w.main_tabs.setCurrentIndex(1)  # Sweep is current
+    assert actions["Save"].isEnabled()
+    w.sweep_tab.set_max_points(77)
+    actions["Save"].trigger()
+    assert load_sweep(sweep_path).max_points == 77
+
+
+def test_every_tab_has_the_same_bottom_bar(qtbot, gui_tech):
+    from PyQt6.QtWidgets import QHBoxLayout
+
+    w = window(qtbot, gui_tech)
+    for tab, status in ((w, w.status_label), (w.sweep_tab, w.sweep_tab.status_label),
+                        (w.optimize_tab, w.optimize_tab.status_label)):
+        bar = tab.bottom_bar
+        assert isinstance(bar, QHBoxLayout)
+        assert [bar.itemAt(i).widget().text() for i in range(3)] == [
+            "Save", "Save as...", "Load..."]
+        assert bar.itemAt(bar.count() - 1).widget() is status
+        assert bar.stretch(bar.count() - 1) == 1
+
+
+def test_no_button_scrolls_with_the_settings(qtbot, gui_tech):
+    from PyQt6.QtWidgets import QPushButton, QToolButton
+
+    w = window(qtbot, gui_tech)
+    for tab, scroll in ((w, w.settings_scroll),
+                        (w.sweep_tab, w.sweep_tab.settings_scroll),
+                        (w.optimize_tab, w.optimize_tab.settings_scroll)):
+        content = scroll.widget()
+        buttons = content.findChildren(QPushButton) + content.findChildren(QToolButton)
+        for button in buttons:
+            # Sweep's per-row Remove, Add grouping and the side-route gear
+            # belong to items inside the scroll and stay.
+            allowed = (button.text() in {"Remove", "Add grouping"}
+                       or button.accessibleName() == "Side-route settings")
+            assert allowed, f"{tab} settings scroll contains {button.text()!r}"
+
+
+def test_run_buttons_name_their_tab(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    assert w.run_button.text() == "Run solve"
+    assert w.sweep_tab.run_button.text() == "Run sweep"
+    assert w.optimize_tab.run_button.text() == "Run optimization"
+    for tab, scroll in ((w, w.settings_scroll),
+                        (w.sweep_tab, w.sweep_tab.settings_scroll),
+                        (w.optimize_tab, w.optimize_tab.settings_scroll)):
+        assert not scroll.isAncestorOf(tab.run_button)

@@ -7,8 +7,8 @@ from collections.abc import Sequence
 from PyQt6.QtCore import QLocale, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QFontMetrics, QPainter, QPalette, QPen, QValidator
 from PyQt6.QtWidgets import (
-    QGridLayout, QLabel, QLineEdit, QSizePolicy, QSlider, QStyle, QStyleOptionSlider,
-    QVBoxLayout, QWidget,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QSizePolicy, QSlider, QStyle,
+    QStyleOptionSlider, QVBoxLayout, QWidget,
 )
 
 from longhaul.grid import decimals, index_of, value_at
@@ -53,6 +53,15 @@ NONE_ABOVE_DENSITY_HELP = (
 # Grid columns shared by every slider row of a window.
 COL_NAME, COL_TRACK, COL_VALUE, COL_MAX_LABEL, COL_MAX_BOX = range(5)
 GRID_COLUMNS = 5
+
+
+def bottom_bar(save, save_as, load, extras: Sequence[QWidget], status: QLabel) -> QHBoxLayout:
+    """Every tab's bottom bar: the file trio, its result actions, then the status line."""
+    bar = QHBoxLayout()
+    for widget in (save, save_as, load, *extras):
+        bar.addWidget(widget)
+    bar.addWidget(status, 1)
+    return bar
 
 
 def locale_number(text: str) -> float:

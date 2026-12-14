@@ -89,6 +89,7 @@ from longhaul.gui.widgets import (
     ChoiceSlider,
     FloatSlider,
     LengthValidator,
+    bottom_bar,
     format_length,
     read_length,
 )
@@ -429,6 +430,7 @@ class MainWindow(QMainWindow):
         self._side_dialog: SideRoutesDialog | None = None
         self._calibrate_dialog: CalibrateDialog | None = None
         self._side_settings = SideRoutes()
+        self.current_path: Path | None = None
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
         self._solve_job = None  # the job of the solve worker that is running
@@ -571,7 +573,7 @@ class MainWindow(QMainWindow):
                                          grid, primary.take())
         grid.setRowStretch(primary.take(), 1)
 
-        control_scroll = QScrollArea()
+        control_scroll = self.settings_scroll = QScrollArea()
         control_scroll.setWidget(controls)
         control_scroll.setWidgetResizable(True)
         control_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -631,7 +633,11 @@ class MainWindow(QMainWindow):
         self.copy_text_button.clicked.connect(self._copy_text)
         self.copy_json_button = QPushButton("Copy JSON")
         self.copy_json_button.clicked.connect(self._copy_json)
-        self.save_button = QPushButton("Save...")
+        self.save_now_button = QPushButton("Save")
+        self.save_now_button.setEnabled(False)
+        self.save_now_button.setToolTip("Load a file or use Save as first")
+        self.save_now_button.clicked.connect(self.save_now)
+        self.save_button = QPushButton("Save as...")
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button = QPushButton("Load...")
         self.load_button.clicked.connect(self._load_dialog)
@@ -691,14 +697,11 @@ class MainWindow(QMainWindow):
         self.splitter.setSizes([340, 660])
         central_column.addWidget(self.splitter, 1)
 
-        bottom = QHBoxLayout()
-        bottom.addWidget(self.copy_text_button)
-        bottom.addWidget(self.copy_json_button)
-        bottom.addWidget(self.save_button)
-        bottom.addWidget(self.load_button)
-        bottom.addWidget(self.netlist_button)
-        bottom.addWidget(self.status_label, 1)
-        central_column.addLayout(bottom)
+        self.bottom_bar = bottom_bar(
+            self.save_now_button, self.save_button, self.load_button,
+            (self.copy_text_button, self.copy_json_button, self.netlist_button),
+            self.status_label)
+        central_column.addLayout(self.bottom_bar)
         self.main_tabs = QTabWidget()
         self.main_tabs.setObjectName("modeTabs")
         self.main_tabs.addTab(central, "Solve")
@@ -709,6 +712,7 @@ class MainWindow(QMainWindow):
         self._sweep_opened = False
         self._optimize_opened = False
         self.main_tabs.currentChanged.connect(self._on_main_tab_changed)
+        self._refresh_file_menu()
         # Current activity and Cancel sit outside the tab stack, so every mode sees them.
         self.activity_label = QLabel("")
         self.cancel_button = QPushButton("Cancel")
@@ -762,19 +766,27 @@ class MainWindow(QMainWindow):
 
     def preload(self, solve: SolveFile | None = None,
                 sweep: SweepSpec | None = None,
-                problem: Problem | None = None) -> None:
+                problem: Problem | None = None, *,
+                solve_path: Path | None = None, sweep_path: Path | None = None,
+                problem_path: Path | None = None) -> None:
         """Load a Solve file first, then open the Sweep and Optimize tabs on
         these studies as a user would: a tab's first opening copies the Solve
         route, then the study loads over it. The window is left on the last
         tab loaded. A study its tab refuses raises PlanError or RouteError."""
         if solve is not None:
             self.set_solve_file(solve)
+        if solve_path is not None:
+            self._set_current_path(solve_path)
         if sweep is not None:
             self.main_tabs.setCurrentWidget(self.sweep_tab)
             self.sweep_tab.set_spec(sweep)
+        if sweep_path is not None:
+            self.sweep_tab._set_current_path(sweep_path)
         if problem is not None:
             self.main_tabs.setCurrentWidget(self.optimize_tab)
             self.optimize_tab.set_problem(problem)
+        if problem_path is not None:
+            self.optimize_tab._set_current_path(problem_path)
 
     def _on_main_tab_changed(self, index: int) -> None:
         if index == 1 and not self._sweep_opened:
@@ -783,6 +795,7 @@ class MainWindow(QMainWindow):
         if index == 2 and not self._optimize_opened:
             self._optimize_opened = True
             self.optimize_tab.copy_from_main()
+        self._refresh_file_menu()
         if not self._building:
             self._render()  # the footer Cancel follows the front tab
 
@@ -874,8 +887,22 @@ class MainWindow(QMainWindow):
         self.setMenuBar(menu_bar)
         file_menu = menu_bar.addMenu("File")
         assert file_menu is not None
-        file_menu.addAction("Load solve…", self._load_dialog)
-        file_menu.addAction("Save solve…", self._save_dialog)
+        self._load_action = QAction("Load…", self)
+        self._load_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Open))
+        self._load_action.triggered.connect(
+            lambda *_a: self._current_file_tab()._load_dialog())
+        file_menu.addAction(self._load_action)
+        self._save_action = QAction("Save", self)
+        self._save_action.setShortcut(QKeySequence(QKeySequence.StandardKey.Save))
+        self._save_action.triggered.connect(
+            lambda *_a: self._current_file_tab().save_now())
+        self._save_action.setEnabled(False)
+        file_menu.addAction(self._save_action)
+        self._save_as_action = QAction("Save as…", self)
+        self._save_as_action.setShortcut(QKeySequence(QKeySequence.StandardKey.SaveAs))
+        self._save_as_action.triggered.connect(
+            lambda *_a: self._current_file_tab()._save_dialog())
+        file_menu.addAction(self._save_as_action)
         self._reload_action = QAction("Reload config", self)
         self._reload_action.setShortcut(QKeySequence("Ctrl+R"))
         self._reload_action.triggered.connect(self._on_reload)
@@ -1029,11 +1056,52 @@ class MainWindow(QMainWindow):
         if "sigma" in f.values:
             self.sigma_slider.setValue(f.values["sigma"], preserve_exact=True)
 
+    def _current_file_tab(self):
+        """The tab File > Load, Save and Save as act on: the one in front."""
+        front = self.main_tabs.currentWidget()
+        if front is self.sweep_tab or front is self.optimize_tab:
+            return front
+        return self
+
+    def _refresh_file_menu(self) -> None:
+        if not hasattr(self, "main_tabs"):
+            return  # the Solve tab's widgets are built before the tab stack
+        self._save_action.setEnabled(self._current_file_tab().current_path is not None)
+
+    def _study_path_changed(self, kind: str, path: Path | None) -> None:
+        if self.session is not None:
+            attr = {"solve": "solve_path", "sweep": "sweep_path",
+                    "optimize": "opt_path"}[kind]
+            setattr(self.session, attr, path)
+        self._refresh_file_menu()
+
+    def _refresh_save_now(self) -> None:
+        enabled = self.current_path is not None
+        self.save_now_button.setEnabled(enabled)
+        self.save_now_button.setToolTip(
+            f"Save to {self.current_path}" if enabled
+            else "Load a file or use Save as first")
+
+    def _set_current_path(self, path) -> None:
+        self.current_path = Path(path).resolve() if path is not None else None
+        self._refresh_save_now()
+        self._study_path_changed("solve", self.current_path)
+
     def save_to(self, path) -> None:
         Path(path).write_text(dump_solve(self.solve_file()))
 
     def load_from(self, path) -> None:
         self.set_solve_file(load_solve(Path(path)))
+
+    def save_now(self) -> None:
+        if self.current_path is None:
+            return
+        try:
+            self.save_to(self.current_path)
+        except (PlanError, OSError) as exc:
+            self.status_label.setText(str(exc))
+            return
+        self._set_status(f"Saved {self.current_path}")
 
     def _save_dialog(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Save solve", "solve.toml",
@@ -1044,6 +1112,9 @@ class MainWindow(QMainWindow):
             self.save_to(path)
         except (PlanError, OSError) as exc:
             self.status_label.setText(str(exc))
+            return
+        self._set_current_path(path)
+        self._set_status(f"Saved {self.current_path}")
 
     def _load_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Load solve", "", "Solve files (*.toml)")
@@ -1053,6 +1124,8 @@ class MainWindow(QMainWindow):
             self.load_from(path)
         except (PlanError, RouteError, OSError) as exc:
             self.status_label.setText(str(exc))
+            return
+        self._set_current_path(path)
 
     def result_text(self) -> str:
         return self.result_label.text()

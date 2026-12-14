@@ -322,7 +322,7 @@ def test_a_file_with_an_unknown_key_leaves_the_tab_unchanged(win, tmp_path, monk
     bad = tmp_path / "bad.toml"
     bad.write_text(tab_text(tab).replace("[sweep]\n", "[sweep]\nbogus = 1\n"))
     _load_via_dialog(tab, monkeypatch, bad)
-    assert "bogus" in tab.preview_label.text()
+    assert "bogus" in tab.status_label.text()
     assert tab.spec() == before
 
 
@@ -342,7 +342,7 @@ def test_a_file_with_a_bad_plane_leaves_the_tab_unchanged(win, tmp_path, monkeyp
                      .replace('below = "one_below"', 'below = "nowhere"')
                      .replace("max_points = 6", "max_points = 9"))
     _load_via_dialog(tab, monkeypatch, other)
-    assert "below" in tab.preview_label.text()
+    assert "below" in tab.status_label.text()
     assert tab.spec() == before and tab.x_combo.currentData() == "length_um"
 
 
@@ -435,7 +435,7 @@ def test_cancel_keeps_the_finished_points(qtbot, pdk, tmp_path):
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: len(w.sweep_tab.points) == 2, timeout=5000)
-    w.sweep_tab.cancel_button.click()
+    w.cancel_button.click()
     release.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     assert [p.status for p in w.sweep_tab.points][:2] == ["met", "met"]
@@ -942,7 +942,7 @@ def test_the_run_summary_sits_beside_run_sweep(win, qtbot):
     assert tab.run_button.text() == "Run sweep"
     host = tab.summary_label.parentWidget()
     assert tab.run_button.parentWidget() is host
-    assert tab.cancel_button.parentWidget() is host
+    assert tab.plan_button.parentWidget() is host
 
 
 def test_planning_and_running_keep_independent_spec_snapshots(win, qtbot):
@@ -1031,7 +1031,7 @@ def test_a_cancelled_run_exports_its_partial_output(qtbot, pdk, tmp_path):
     configure(w.sweep_tab)
     w.sweep_tab.run_button.click()
     qtbot.waitUntil(lambda: len(w.sweep_tab.points) == 2, timeout=5000)
-    w.sweep_tab.cancel_button.click()
+    w.cancel_button.click()
     release.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     w.sweep_tab.export_to(tmp_path / "exp")
@@ -1253,7 +1253,7 @@ def test_cancelling_a_run_during_estimation_keeps_the_previous_run(win, qtbot, m
     try:
         tab.run_button.click()
         qtbot.waitUntil(entered.is_set)
-        tab.cancel_button.click()
+        win.cancel_button.click()
     finally:
         finished.set()
         qtbot.waitUntil(lambda: not tab.running, timeout=5000)
@@ -1516,10 +1516,8 @@ def test_a_slow_redraw_backs_off_the_redraw_pacing(qtbot, pdk, tmp_path):
 def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     w, release = _blocking_sweep_window(qtbot, pdk, tmp_path)
     tab = w.sweep_tab
-    tab.cancel_button.click()
+    w.cancel_button.click()
     # Feedback is synchronous with the click, while the worker still drains.
-    assert not tab.cancel_button.isEnabled()
-    assert tab.cancel_button.text() == "Cancelling…"
     assert tab.status_label.text().startswith("cancelling")
     assert not tab._redraw_timer.isActive()
     assert not w.cancel_button.isEnabled()
@@ -1527,7 +1525,7 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     assert "sweep cancelling…" in w.activity_text
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()
+    assert w.cancel_button.text() == "Cancel" and not w.cancel_button.isEnabled()
     assert tab.status_label.text() == "cancelled after 2 of 6 points"
 
 
@@ -1536,13 +1534,10 @@ def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
     tab = w.sweep_tab
     w.cancel_button.click()
     # The tab owned by the cancelled job hears about it too, synchronously.
-    assert not tab.cancel_button.isEnabled()
-    assert tab.cancel_button.text() == "Cancelling…"
     assert tab.status_label.text().startswith("cancelling")
     assert not tab._redraw_timer.isActive()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.cancel_button.text() == "Cancel" and not tab.cancel_button.isEnabled()
     assert tab.status_label.text() == "cancelled after 2 of 6 points"
 
 
@@ -1568,3 +1563,77 @@ def test_abort_on_failure_shows_the_status(qtbot, pdk, tmp_path):
     assert text.startswith("aborted at the first failure after 2 of 6 points:")
     assert "boom" in text
     assert len(w.sweep_tab.points) == 2
+
+
+def _write_sweep(path, *, max_points=5):
+    from longhaul.sweep_spec import dump_sweep, parse_sweep
+
+    spec = parse_sweep({
+        "sweep": {
+            "name": "loaded",
+            "max_points": max_points,
+            "x": {"param": "drive", "values": [1, 4]},
+            "outputs": ["delay_base_s"],
+        }
+    })
+    path.write_text(dump_sweep(spec))
+    return path
+
+
+def test_save_is_gray_until_a_file_is_loaded_then_overwrites_it(
+        win, tmp_path, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    assert not tab.save_now_button.isEnabled()
+    assert tab.save_now_button.text() == "Save"
+    assert tab.save_button.text() == "Save as..."
+    assert tab.load_button.text() == "Load..."
+    assert tab.save_now_button.toolTip() == "Load a file or use Save as first"
+    path = _write_sweep(tmp_path / "sweep.toml")
+    _load_via_dialog(tab, monkeypatch, path)
+    assert tab.current_path == path.resolve()
+    assert tab.save_now_button.isEnabled()
+    assert tab.save_now_button.toolTip() == f"Save to {path.resolve()}"
+    monkeypatch.setattr(sweep_tab_module.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: pytest.fail("Save opened a dialog")))
+    tab.set_max_points(17)
+    tab.save_now_button.click()
+    assert load_sweep(path).max_points == 17
+    assert tab.status_label.text() == f"Saved {path.resolve()}"
+
+
+def test_save_as_moves_the_current_file(win, tmp_path, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    old = _write_sweep(tmp_path / "old.toml")
+    new = tmp_path / "new.toml"
+    _load_via_dialog(tab, monkeypatch, old)
+    tab.set_max_points(11)
+    monkeypatch.setattr(sweep_tab_module.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: (str(new), "")))
+    tab.save_button.click()
+    assert tab.current_path == new.resolve()
+    assert load_sweep(old).max_points == 5
+    assert load_sweep(new).max_points == 11
+    tab.set_max_points(23)
+    monkeypatch.setattr(sweep_tab_module.QFileDialog, "getSaveFileName",
+                        staticmethod(lambda *a, **k: pytest.fail("Save opened a dialog")))
+    tab.save_now_button.click()
+    assert load_sweep(new).max_points == 23
+    assert load_sweep(old).max_points == 5
+    assert tab.status_label.text() == f"Saved {new.resolve()}"
+
+
+def test_a_failed_load_keeps_the_current_file(win, tmp_path, monkeypatch):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    good = _write_sweep(tmp_path / "good.toml")
+    bad = tmp_path / "bad.toml"
+    bad.write_text("not = [toml")
+    _load_via_dialog(tab, monkeypatch, good)
+    assert tab.current_path == good.resolve()
+    monkeypatch.setattr(sweep_tab_module.QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (str(bad), "")))
+    tab.load_button.click()
+    assert tab.current_path == good.resolve()
+    assert tab.status_label.text()
