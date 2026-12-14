@@ -1520,7 +1520,12 @@ the first term of the `-R` resource string, e.g. `type==X86_64` for hosts of
 one architecture. Each job lives
 in a private (`0700`) directory there; failed directories are kept for their
 scheduler logs and pruned after seven days, and successful ones are removed as
-soon as the result is back.
+soon as the result is back. When a simulator fails on the farm, the worker
+keeps that edge's deck and logs in the job's `result/` directory as
+`<edge>.failed.sp`, `<edge>.failed.log` and, for Spectre,
+`<edge>.failed.spectre.log`; they are also copied back into the probe's
+quarantine under `probes/failed/`, and the error lists the logs after the
+scheduler log.
 
 Only the variables named by `env` (plus `PATH`, `HOME` and `PYTHONPATH`) reach
 the worker: the job script execs it through `env -i`, and the values are read

@@ -92,6 +92,50 @@ def test_a_failed_edge_writes_no_response(tmp_path):
     assert not list(tmp_path.glob(".*response*"))
 
 
+def test_a_failed_edge_keeps_its_deck_and_logs(tmp_path, capsys):
+    scratches = set()
+
+    def spectre_failure(deck, workdir, cancel):
+        scratches.add(workdir)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text(f"{deck.edge} log")
+        if deck.edge == "rise":
+            (workdir / "rise.spectre.log").write_text("ERROR (SFE-23)")
+        raise SimulationFailed(
+            f"spectre exited with status 2; log {workdir / f'{deck.edge}.log'}")
+
+    request = _request(tmp_path / "request.json")
+    response = tmp_path / "response.json"
+
+    assert run_request(request, response,
+                       backends={"ngspice": (spectre_failure, lambda: "spectre-test")}) == 1
+
+    assert not response.exists()
+    result = tmp_path / "result"
+    assert (result / "rise.failed.sp").read_text() == "rise deck 1e-09"
+    assert (result / "rise.failed.log").read_text() == "rise log"
+    assert (result / "rise.failed.spectre.log").read_text() == "ERROR (SFE-23)"
+    assert (result / "fall.failed.sp").read_text() == "fall deck 1e-09"
+    assert (result / "fall.failed.log").read_text() == "fall log"
+    # A simulator that writes no log of its own leaves none to keep.
+    assert not (result / "fall.failed.spectre.log").exists()
+    # The scratch copies the error names are gone; stderr says where to look.
+    assert scratches and not any(path.exists() for path in scratches)
+    assert f"kept in {result}" in capsys.readouterr().err
+
+
+def test_a_failure_with_nothing_to_keep_adds_no_hint(tmp_path, capsys):
+    def bare_failure(deck, workdir, cancel):
+        raise SimulationFailed("ngspice is not installed")
+
+    request = _request(tmp_path / "request.json")
+    assert run_request(request, tmp_path / "response.json",
+                       backends={"ngspice": (bare_failure, lambda: "ngspice-test")}) == 1
+
+    assert not list((tmp_path / "result").iterdir())
+    assert "kept in" not in capsys.readouterr().err
+
+
 def test_an_unreadable_request_fails_without_a_response(tmp_path):
     request = tmp_path / "request.json"
     request.write_text("{not json")

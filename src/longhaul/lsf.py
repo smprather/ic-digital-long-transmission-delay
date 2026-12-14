@@ -499,8 +499,20 @@ class LsfExecutor(ProbeExecutor):
         try:
             return self._run_job(job, work_dir, progress, cancel, directory, name, request)
         except SimulationFailed as error:
+            if isinstance(error, Cancelled):
+                raise
+            # A worker whose simulator failed keeps that deck and its logs in
+            # result/ as <edge>.failed.*: bring only those back, so the probe's
+            # quarantine and log list carry them. A rejected response's
+            # artifacts are never copied.
+            try:
+                for path in (directory / "result").glob("*.failed.*"):
+                    if path.is_file():
+                        shutil.copy2(path, work_dir / path.name)
+            except OSError:
+                pass
             log = directory / "scheduler.log"
-            if not isinstance(error, Cancelled) and log.is_file():
+            if log.is_file():
                 error.log_paths.append(log)
             raise
 

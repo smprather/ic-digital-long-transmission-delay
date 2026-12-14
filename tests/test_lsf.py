@@ -1193,6 +1193,32 @@ def test_a_failed_farm_probe_keeps_its_scheduler_log(pdk, tmp_path):
     assert list((tech.cache_dir / "probes" / "failed").iterdir())
 
 
+def test_a_failed_farm_probe_brings_back_the_failed_deck_and_logs(pdk, tmp_path):
+    from helpers import fake_tech, route
+
+    from longhaul.probe import simulate
+
+    def worker_failed(spec, job_id):
+        result = Path(spec.cwd) / "result"
+        result.mkdir(exist_ok=True)
+        (result / "rise.failed.sp").write_text("* the failed deck\n")
+        (result / "rise.failed.log").write_text("spectre: ERROR\n")
+        (result / "rise.failed.spectre.log").write_text("ERROR (SFE-23)\n")
+        (Path(spec.cwd) / "scheduler.log").write_text("Job <100>: exited\n")
+
+    tech = fake_tech(pdk, tmp_path)
+    sched = FakeScheduler(["failed"])
+    sched.on_submit = worker_failed
+    with pytest.raises(SimulationFailed) as caught:
+        simulate(tech, route(pdk), 1, executor=executor(tmp_path, sched))
+    names = [path.name for path in caught.value.log_paths]
+    assert names[0] == "scheduler.log"
+    assert {"rise.failed.log", "rise.failed.spectre.log"} <= set(names)
+    # The quarantined staging holds the failed deck as well as its logs.
+    (quarantine,) = (tech.cache_dir / "probes" / "failed").iterdir()
+    assert (quarantine / "rise.failed.sp").read_text() == "* the failed deck\n"
+
+
 @pytest.mark.slow
 def test_scheduler_client_against_the_real_emulator(tmp_path, monkeypatch):
     """Wire compatibility with lsfem: submit, -o status with name, bkill.

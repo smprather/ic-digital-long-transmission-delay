@@ -56,6 +56,12 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn) -> dict:
             # Keep the failed attempt's log, then retry with a longer stop time.
             _copy(scratch / f"{edge}.log", result_dir / f"{edge}.attempt{index}.log")
             continue
+        except BaseException:
+            # The scratch directory is deleted with the request: keep what the
+            # failed run left, under names a later attempt cannot overwrite.
+            for suffix in ("sp", "log", "spectre.log"):
+                _copy(scratch / f"{edge}.{suffix}", result_dir / f"{edge}.failed.{suffix}")
+            raise
         _copy(scratch / f"{edge}.sp", result_dir / f"{edge}.sp")
         _copy(scratch / f"{edge}.log", result_dir / f"{edge}.log")
         _copy(scratch / f"{edge}_wave_full.dat",
@@ -108,6 +114,10 @@ def run_request(request_path: Path, response_path: Path, *, backends=None) -> in
         identity = identity_fn()
     except BaseException as error:  # noqa: BLE001 - reported to the coordinator
         print(f"longhaul farm worker: {error}", file=sys.stderr)
+        if any(result_dir.glob("*.failed.*")):
+            # The error names the scratch copies, which are about to go.
+            print(f"longhaul farm worker: the failed deck and logs are kept in {result_dir}",
+                  file=sys.stderr)
         return 1
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
