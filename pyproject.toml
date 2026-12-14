@@ -9,7 +9,7 @@ classifiers = [
 ]
 dependencies = [
     # Unpublished; the exact commit is the pin (see vendor-style note in README).
-    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@ddd196eed86bea27ed4ecf0b922f52ff234c15cd",
+    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@e722b31a24e71e5e3445a453e7b8889e7165e715",
     # The CLI load progress bar (stderr only; nothing renders off a terminal).
     "rich",
     # Format-preserving TOML edits for the config updater (pure Python).

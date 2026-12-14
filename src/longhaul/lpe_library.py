@@ -146,9 +146,9 @@ def read_library(path: Path) -> CellLibrary:
                 f"{path}: top-level element {record.name} at line {record.line}; "
                 f"a library holds only .subckt definitions and carried cards")
     for sub in doc.subckts():
-        # until open-eda-file-tools #41 says so in the record
-        last = next((ln for ln in reversed(sub.source.splitlines()) if ln.strip()), "")
-        if not last.lstrip().lower().startswith(".ends"):
+        # The parser lets a subckt run to EOF; a truncated library must not
+        # become a cell that ends wherever the file stopped.
+        if sub.ends_line is None:
             raise ConfigError(
                 f"{path}: .subckt {sub.name} at line {sub.line} has no .ends")
         definition = _Definition(
