@@ -48,6 +48,8 @@ class Output:
     display: tuple[str, float] | None = None  # fixed (symbol, scale) for the panel
     template: str | None = None  # renders the value itself, e.g. "{value:.2f}x ideal"
     plottable: bool = True
+    # Extra text for the panel's value cell tooltip (per-stage IR drop).
+    detail: Callable[[SolveResult], str | None] | None = None
 
 
 def _probe(result: "SolveResult"):
@@ -101,6 +103,64 @@ def _leakage(result: "SolveResult") -> float | None:
     if p is None or f is None or p.i_init_rise_a is None or p.i_init_fall_a is None:
         return None
     return f.vdd * (p.i_init_rise_a + p.i_init_fall_a) / 2.0
+
+
+def _ir_worst(result: SolveResult) -> tuple[float | None, int | None, str | None]:
+    """(worst drop in volts, its stage, its output edge), or Nones with no probe."""
+    p = result.probe
+    if p is None:
+        return None, None, None
+    worst = None
+    for edge, values in (("rise", p.stage_ir_out_rise_v),
+                         ("fall", p.stage_ir_out_fall_v)):
+        for stage, value in enumerate(values, start=1):
+            if value is None:
+                continue
+            if worst is None or value > worst[0]:
+                worst = (value, stage, edge)
+    return worst if worst is not None else (None, None, None)
+
+
+def _ir_pct(result: SolveResult, volts: float | None) -> float | None:
+    f = result.facts
+    if volts is None or f is None or f.vdd <= 0:
+        return None
+    return 100.0 * volts / f.vdd
+
+
+def _ir_worst_pct(result: SolveResult) -> float | None:
+    return _ir_pct(result, _ir_worst(result)[0])
+
+
+def _ir_edge_pct(result: SolveResult, edge: str) -> float | None:
+    p = result.probe
+    if p is None:
+        return None
+    values = (p.stage_ir_out_rise_v if edge == "rise" else p.stage_ir_out_fall_v)
+    present = [value for value in values if value is not None]
+    return _ir_pct(result, max(present)) if present else None
+
+
+def _ir_detail(result: SolveResult) -> str | None:
+    """One panel tooltip line per stage: `stage 3: rise 3.10 %, fall 3.42 %`."""
+    p = result.probe
+    if p is None or result.facts is None:
+        return None
+    if not p.stage_ir_out_rise_v and not p.stage_ir_out_fall_v:
+        return None
+    lines = []
+    for i in range(max(len(p.stage_ir_out_rise_v), len(p.stage_ir_out_fall_v))):
+        rise = (p.stage_ir_out_rise_v[i] if i < len(p.stage_ir_out_rise_v)
+                else None)
+        fall = (p.stage_ir_out_fall_v[i] if i < len(p.stage_ir_out_fall_v)
+                else None)
+        parts = []
+        for edge, volts in (("rise", rise), ("fall", fall)):
+            pct = _ir_pct(result, volts)
+            parts.append(f"{edge} {pct:.2f} %" if pct is not None
+                         else f"{edge} {EM_DASH}")
+        lines.append(f"stage {i + 1}: " + ", ".join(parts))
+    return "\n".join(lines)
 
 
 def _elmore(result: "SolveResult") -> float | None:
@@ -216,6 +276,19 @@ REGISTRY: tuple[Output, ...] = (
     Output("ideal_ratio", "Energy vs ideal", "", "energy", _ideal_ratio,
            template="{value:.2f}x ideal"),
     Output("leakage_w", "Leakage power", "W", "energy", _leakage),
+    # Supply (self-drop through supply.pin_ohms; not a grid analysis)
+    Output("ir_drop_pct", "IR drop (worst)", "%", "supply", _ir_worst_pct,
+           template="{value:.2f} % of VDD", detail=_ir_detail),
+    Output("ir_drop_v", "IR drop (worst)", "V", "supply",
+           lambda r: _ir_worst(r)[0], display=("mV", 1e3), plottable=False),
+    Output("ir_drop_rise_pct", "IR drop, output rise", "%", "supply",
+           lambda r: _ir_edge_pct(r, "rise"), template="{value:.2f} %"),
+    Output("ir_drop_fall_pct", "IR drop, output fall", "%", "supply",
+           lambda r: _ir_edge_pct(r, "fall"), template="{value:.2f} %"),
+    Output("ir_drop_stage", "IR drop worst stage", "", "supply",
+           lambda r: _ir_worst(r)[1], kind="integer", plottable=False),
+    Output("ir_drop_edge", "IR drop worst edge", "", "supply",
+           lambda r: _ir_worst(r)[2], kind="text", plottable=False),
     # Wire
     Output("r_ohm_per_um", "R / um", "ohm/um", "wire", _fact("r_ohm_per_um"),
            plottable=False),

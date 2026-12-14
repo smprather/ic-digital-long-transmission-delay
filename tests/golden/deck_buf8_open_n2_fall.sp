@@ -82,6 +82,14 @@ meas tran d_2 trig v(p1) val=0.54 fall=1 targ v(w2_8) val=0.54 fall=1
 meas tran t_settle when v(w2_8)=0.0108 fall=1
 meas tran i_init avg i(vsense) from=0 to=100p
 meas tran q_route integ i(vsense) from=100p to=$&t_settle
+meas tran irs_1 when v(in)=0.972 fall=1
+meas tran ire_1 when v(o1)=0.27 fall=1
+meas tran irp_1 avg v(vp1) from=$&irs_1 to=$&ire_1
+meas tran irg_1 avg v(vg1) from=$&irs_1 to=$&ire_1
+meas tran irs_2 when v(p1)=0.972 fall=1
+meas tran ire_2 when v(o2)=0.27 fall=1
+meas tran irp_2 avg v(vp2) from=$&irs_2 to=$&ire_2
+meas tran irg_2 avg v(vg2) from=$&irs_2 to=$&ire_2
 set wr_singlescale
 set wr_vecnames
 wrdata fall_wave_full.dat v(in) v(w2_8)

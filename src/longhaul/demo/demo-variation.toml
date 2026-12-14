@@ -232,6 +232,12 @@ tran_step_scale = 1.0
 [measure]
 delay_target_swing_pct = 50.0
 
+# Self-drop window: the input's start crossing to the output's end crossing,
+# as pg-grid-netlist-gen measures it. Falling edges mirror both percentages.
+[measure.ir_drop]
+window_start_pct = 10.0
+window_end_pct = 75.0
+
 # Final loading buffer at point B (a GUI checkbox). It is picked from the
 # cell catalog by family and drive and takes the selected cell's Vth.
 # Delay is measured 50% to 50%, from the ramp at the drive cell's input to

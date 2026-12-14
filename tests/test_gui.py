@@ -2445,3 +2445,28 @@ def test_progress_reports_update_only_the_activity_line(qtbot, gui_tech):
     assert job.progress == "optimize cancelling…"
     w.jobs.release(job.id)
     assert w.cancel_button.text() == "Cancel"
+
+
+def test_panel_shows_supply_group_with_tooltip(qtbot, gui_tech, result):
+    w = window(qtbot, gui_tech, debounce_ms=5000)
+    result = dataclasses.replace(
+        result,
+        probe=dataclasses.replace(result.probe,
+                                  stage_ir_out_rise_v=(0.010, 0.030),
+                                  stage_ir_out_fall_v=(0.020, None)),
+        facts=dataclasses.replace(result.facts, vdd=1.2))
+    w._build_panel(result)
+
+    tables = [table for table in w.panel_tables
+              if any(table.item(row, 0) is not None
+                     and table.item(row, 0).text() == "Supply"
+                     for row in range(table.rowCount()))]
+    assert tables, "no Supply group heading"
+    table = tables[0]
+    worst = [row for row in range(table.rowCount())
+             if table.item(row, 0) is not None
+             and table.item(row, 0).text() == "IR drop (worst)"]
+    assert worst, "no IR drop (worst) row"
+    tooltip = table.item(worst[0], 1).toolTip()
+    assert "stage 1: rise 0.83 %, fall 1.67 %" in tooltip
+    assert "stage 2: rise 2.50 %, fall \u2014" in tooltip

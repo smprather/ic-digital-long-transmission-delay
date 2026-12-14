@@ -12,14 +12,14 @@ SWEEP_NAMES = {
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
     "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
-    "gap_um",
+    "gap_um", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct",
 }
 
 PANEL_ONLY_NAMES = {
     "critical_edge", "delay_worst_s", "elmore_delay_s", "worst_tran_stage", "worst_tran_edge", "r_ohm_per_um",
     "c_f_per_um", "c_ground_f_per_um", "c_couple_f_per_um", "r_total_ohm",
     "c_total_f", "polarity_fix", "polarity_alt_delay_s",
-    "min_gap_um", "track_pitch_um",
+    "min_gap_um", "track_pitch_um", "ir_drop_v", "ir_drop_stage", "ir_drop_edge",
 }
 
 
@@ -51,8 +51,8 @@ def test_plottable_names_match_the_sweep_design():
 
 
 def test_groups():
-    assert outputs.groups() == ("timing", "variation", "structure", "energy", "wire",
-                                "polarity")
+    assert outputs.groups() == ("timing", "variation", "structure", "energy",
+                                "supply", "wire", "polarity")
 
 
 def test_active_energy_labels(result):
@@ -272,3 +272,49 @@ def test_the_json_carries_the_critical_edge_and_both_edges(result):
     assert set(doc["variation"]["edges"]) == {"rise", "fall"}
     assert doc["variation"]["edges"]["fall"]["late_s"] == exact(0.9e-9 + 3 * 40e-12)
     assert doc["variation"]["stages"]["fall"]["sigma_late_s"] == [40e-12]
+
+
+def _ir_result(result, vdd=1.2, rise=(0.010, 0.030), fall=(0.020, None)):
+    probe = replace(result.probe, stage_ir_out_rise_v=rise,
+                    stage_ir_out_fall_v=fall)
+    return replace(result, probe=probe,
+                   facts=replace(result.facts, vdd=vdd))
+
+
+def test_ir_outputs_worst_and_where(result):
+    r = _ir_result(result)
+    assert outputs.by_name("ir_drop_pct").derive(r) == exact(2.5)
+    assert outputs.by_name("ir_drop_v").derive(r) == exact(0.030)
+    assert outputs.by_name("ir_drop_rise_pct").derive(r) == exact(2.5)
+    assert outputs.by_name("ir_drop_fall_pct").derive(r) == pytest.approx(
+        100 * 0.020 / 1.2, rel=1e-9)
+    assert outputs.by_name("ir_drop_stage").derive(r) == 2
+    assert outputs.by_name("ir_drop_edge").derive(r) == "rise"
+    assert outputs.format_output(outputs.by_name("ir_drop_pct"), 2.5) == (
+        "2.50 % of VDD")
+    assert outputs.format_output(outputs.by_name("ir_drop_v"), 0.030) == "30.0 mV"
+
+
+def test_ir_outputs_absent_without_probe(result):
+    r = replace(result, probe=None)
+    for name in ("ir_drop_pct", "ir_drop_v", "ir_drop_rise_pct",
+                 "ir_drop_fall_pct", "ir_drop_stage", "ir_drop_edge"):
+        output = outputs.by_name(name)
+        assert output.derive(r) is None
+        assert not outputs.shown(output, r)
+
+
+def test_ir_detail_tooltip_lines(result):
+    r = _ir_result(result)
+    detail = outputs.by_name("ir_drop_pct").detail
+    assert detail is not None
+    assert detail(r) == ("stage 1: rise 0.83 %, fall 1.67 %\n"
+                         "stage 2: rise 2.50 %, fall \u2014")
+    assert outputs.by_name("ir_drop_v").detail is None
+
+
+def test_sweep_rows_carry_ir_columns(result):
+    values = outputs.values(_ir_result(result))
+    for name in ("ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct"):
+        assert values[name] is not None
+        assert name in outputs.plottable_names()

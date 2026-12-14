@@ -55,6 +55,14 @@ def _values(deck):
     vals["t_settle"] = 4e-10 if deck.edge == "rise" else 4.2e-10
     vals["q_route"] = 2e-13 if deck.edge == "rise" else 1.8e-13
     vals["i_init"] = 1e-6 if deck.edge == "rise" else 3e-6
+    # Self-drop: the rise deck's stages drop 0.015 V per stage index, the fall
+    # deck's 0.024 V; the split between the rails varies by stage.
+    measured = sum(1 for n in deck.names if n.startswith("tr_"))
+    for k in range(1, measured + 1):
+        vals[f"irs_{k}"] = 1e-10 + k * 1e-11
+        vals[f"ire_{k}"] = vals[f"irs_{k}"] + 1e-10
+        vals[f"irp_{k}"] = 1.08 - (0.010 if deck.edge == "rise" else 0.020) * k
+        vals[f"irg_{k}"] = (0.005 if deck.edge == "rise" else 0.004) * k
     return vals
 
 
@@ -160,6 +168,7 @@ def test_a_0_2_0_probe_on_disk_is_a_miss_not_a_crash(tmp_path):
     "stage_delay_rise_s", "stage_delay_fall_s",
     "stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
     "stage_sigma_fall_early_s", "stage_sigma_fall_late_s",
+    "stage_ir_out_rise_v", "stage_ir_out_fall_v",
 ])
 def test_from_json_requires_every_new_field(name):
     # A record written by an older version must be a miss, never a crash-free
@@ -187,6 +196,10 @@ def _cycle_values(deck, *, infeasible=False, q_rise=2e-13, q_fall=1.8e-13, i_ini
             values[f"lo{k}_{edge}"] = at - 8e-12
             values[f"hi{k}_{edge}"] = at + 8e-12
             values[f"at{k}_{edge}"] = at
+            values[f"irs_{k}_{edge}"] = base + 20e-12
+            values[f"ire_{k}_{edge}"] = base + 120e-12
+            values[f"irp_{k}_{edge}"] = 1.08 - (0.010 if edge == "rise" else 0.020) * k
+            values[f"irg_{k}_{edge}"] = (0.005 if edge == "rise" else 0.004) * k
     if infeasible:
         del values[f"at{measured}_fall"]
     return values
@@ -1156,3 +1169,80 @@ def test_decimate_waveforms_reads_each_full_file_once(tmp_path, monkeypatch):
     assert reads == [1]
     assert (tmp_path / "cycle_wave.dat").exists()
     assert not full.exists()
+
+
+def test_ir_pairing_inverter(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner())
+    result = simulate(tech, route(pdk, family="inv", length_um=2000.0), 2)
+
+    # The rise deck's stage 1 outputs a fall (0.015 V) and stage 2 a rise
+    # (0.030 V); the fall deck fills the other windows.
+    assert result.stage_ir_out_fall_v[0] == pytest.approx(0.015, rel=1e-9, abs=0.0)
+    assert result.stage_ir_out_rise_v[1] == pytest.approx(0.030, rel=1e-9, abs=0.0)
+    assert result.stage_ir_out_rise_v[0] == pytest.approx(0.024, rel=1e-9, abs=0.0)
+    assert result.stage_ir_out_fall_v[1] == pytest.approx(0.048, rel=1e-9, abs=0.0)
+    # Each drop is VDD - (avg V(vp) - avg V(vg)).
+    assert result.stage_ir_out_rise_v[1] == pytest.approx(
+        1.08 - (1.08 - 0.020 - 0.010), rel=1e-9, abs=0.0)
+
+
+def test_ir_missing_window_is_none_and_probe_succeeds(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+
+    def runner(make_deck, workdir, cancel, retries=3):
+        deck = make_deck(None)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        values = _values(deck)
+        if deck.edge == "rise":
+            values.pop("ire_2", None)  # the stage-2 output crossing never happened
+        return deck, RunOutput(values, "ok", 0.1, runs=1)
+
+    patch_runner(monkeypatch, tech, runner)
+    result = simulate(tech, route(pdk, length_um=2000.0), 2)
+    assert result.infeasible is None and result.delay_rise_s > 0
+    assert result.stage_ir_out_rise_v[1] is None
+    assert result.stage_ir_out_fall_v[1] == pytest.approx(0.048, rel=1e-9, abs=0.0)
+
+
+def test_ir_zero_ohms_stores_zeros(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner())
+    result = simulate(tech, route(pdk, length_um=2000.0, supply_pin_ohms=0.0), 2)
+    assert result.stage_ir_out_rise_v == (0.0, 0.0)
+    assert result.stage_ir_out_fall_v == (0.0, 0.0)
+
+
+def test_infeasible_stores_no_ir(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, cycle_runner(infeasible=True))
+    result = simulate(tech, _active_route(pdk), 2)
+    assert result.infeasible is not None
+    assert result.stage_ir_out_rise_v == () and result.stage_ir_out_fall_v == ()
+
+
+def test_probe_json_roundtrip_with_ir():
+    p = dataclasses.replace(
+        ProbeResult("k", 2, 100.0, 1e-9, 2e-9, (1e-10, 3e-10), (2e-10, 5e-10),
+                    Path("/x"), 0.5, 2, False),
+        stage_ir_out_rise_v=(0.01, None), stage_ir_out_fall_v=(0.02, -0.001))
+    d = p.to_json()
+    assert d["stage_ir_out_rise_v"] == [0.01, None]
+    q = ProbeResult.from_json(d, Path("/y"))
+    assert q.stage_ir_out_rise_v == (0.01, None)
+    assert q.stage_ir_out_fall_v == (0.02, -0.001)
+
+
+def test_validate_ir_lengths():
+    two = (1e-10, 1e-10)
+    zeros = (0.0, 0.0)
+    p = dataclasses.replace(
+        ProbeResult("k", 2, 100.0, 1e-9, 2e-9, (1e-10, 3e-10), (2e-10, 5e-10),
+                    Path("/x"), 0.5, 2, False),
+        stage_delay_rise_s=two, stage_delay_fall_s=two,
+        stage_sigma_rise_early_s=zeros, stage_sigma_rise_late_s=zeros,
+        stage_sigma_fall_early_s=zeros, stage_sigma_fall_late_s=zeros,
+        stage_ir_out_fall_v=(0.02, 0.02), stage_ir_out_rise_v=(0.01,))
+    with pytest.raises(ValueError, match="stage_ir_out_rise_v"):
+        ProbeResult.from_json(p.to_json(), Path("/y"), expected_stages=2)

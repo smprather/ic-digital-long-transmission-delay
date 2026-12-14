@@ -235,7 +235,8 @@ def _print_summary(result: SolveResult, stream=None) -> None:
             for output in shown:
                 say(f"  {outputs.label(output, result)}: {outputs.format_output(output, output.derive(result))}")
     if result.status == "met":
-        for group in ("timing", "variation", "structure", "energy", "polarity"):
+        for group in ("timing", "variation", "structure", "energy", "supply",
+                      "polarity"):
             shown = [o for o in outputs.in_group(group) if outputs.shown(o, result)]
             if not shown:
                 continue

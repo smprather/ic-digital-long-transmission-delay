@@ -15,6 +15,7 @@ from longhaul.deck import (
     _slew_pcts,
     delay_target_level,
     initial_level,
+    ir_measures,
     max_tran_ramp_seconds,
     measured_arrivals,
     ramp_seconds,
@@ -22,7 +23,7 @@ from longhaul.deck import (
 )
 from longhaul.errors import RouteError
 from longhaul.liberty import Pvt, Thresholds
-from longhaul.measure import Crossing, Measure, Signal
+from longhaul.measure import Crossing, Measure, Signal, check_measure_names
 from longhaul.model import GRID_PER_UM, EndSpec, RouteInputs, WireModel, end_spec
 from longhaul.sides import Aggressor
 
@@ -466,6 +467,26 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                             stop_s=timing.window("fall")[1]))
     measures.append(Measure("i_init", "avg", signal=sense, start_s=0.0,
                             stop_s=timing.t0_s))
+    optional_names = list(crossing_names)
+    if route.supply_pin_ohms > 0:
+        # Both windows of every victim cell come from this one deck. Neighbour
+        # cells and the load-rail cells are not route cells and are skipped.
+        for edge in ("rise", "fall"):
+            edge_arrivals = measured_arrivals(cell, n_stages, edge, restorer)
+            specs = []
+            for k in range(1, n_stages + 1):
+                specs.append((
+                    k, "in" if k == 1 else ends[k - 2],
+                    edge if k == 1 else edge_arrivals[k - 2],
+                    drivers[k - 1], edge_arrivals[k - 1], str(k)))
+            if restorer is not None:
+                specs.append((n_stages + 1, ends[-1], edge_arrivals[n_stages - 1],
+                              "ro", edge_arrivals[n_stages], "R"))
+            ir, ir_names = ir_measures(cfg, vdd, specs, suffix=f"_{edge}",
+                                       after_s=timing.window(edge)[0])
+            measures += ir
+            optional_names += ir_names
+    check_measure_names(measures)
     names = tuple(m.name for m in measures)
 
     def source_signal(side: str, aggressor: Aggressor) -> Signal:
@@ -499,7 +520,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                   source_signal("r", sides.right), far_signal("r", sides.right),
                   outer_far_signal("l"), outer_far_signal("r")),
         edge=CYCLE, n_stages=n_stages, names=names, derate=th.slew_derate,
-        end=resolved_end, optional=tuple(crossing_names))
+        end=resolved_end, optional=tuple(optional_names))
 
 
 @dataclass(frozen=True)

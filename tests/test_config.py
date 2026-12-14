@@ -682,3 +682,42 @@ def test_the_magic_backend_requires_each_magic_key(tmp_path, key):
 def test_an_rc_backend_that_is_neither_form_is_refused(tmp_path):
     with pytest.raises(ConfigError, match=r"rc\.backend.*magic.*module:callable"):
         load_config(config_with_key(tmp_path, "rc.backend", "analytical"))
+
+
+def _config_with_ir_window(tmp_path, start=None, end=None, *, drop_table=False):
+    import re
+
+    from helpers import _demo_text
+
+    lines = _demo_text().splitlines()
+    if drop_table:
+        kept, skipping = [], False
+        for line in lines:
+            if line.strip() == "[measure.ir_drop]":
+                skipping = True
+                continue
+            if skipping and line.startswith("["):
+                skipping = False
+            if not skipping:
+                kept.append(line)
+        lines = kept
+    text = "\n".join(lines) + "\n"
+    if start is not None:
+        text = re.sub(r"(?m)^window_start_pct = .*$",
+                      f"window_start_pct = {start}", text)
+    if end is not None:
+        text = re.sub(r"(?m)^window_end_pct = .*$", f"window_end_pct = {end}", text)
+    path = tmp_path / "ir_window.toml"
+    path.write_text(text)
+    return path
+
+
+def test_ir_window_defaults_and_validation(tmp_path):
+    from longhaul.config import load_config
+    from longhaul.errors import ConfigError
+
+    cfg = load_config(_config_with_ir_window(tmp_path, drop_table=True))
+    assert (cfg.ir_window_start_pct, cfg.ir_window_end_pct) == (10.0, 75.0)
+    for start, end in ((75.0, 75.0), (-1.0, 75.0), (10.0, 101.0), (80.0, 20.0)):
+        with pytest.raises(ConfigError, match="measure.ir_drop"):
+            load_config(_config_with_ir_window(tmp_path, start, end))

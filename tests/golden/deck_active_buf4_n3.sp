@@ -1681,6 +1681,30 @@ meas tran at3_fall when v(p3)=0.54 fall=1 td=30100p
 meas tran q_rise integ i(vsense) from=20100p to=30100p
 meas tran q_fall integ i(vsense) from=30100p to=40100p
 meas tran i_init avg i(vsense) from=0 to=100p
+meas tran irs_1_rise when v(in)=0.108 rise=1 td=20100p
+meas tran ire_1_rise when v(o1)=0.81 rise=1 td=20100p
+meas tran irp_1_rise avg v(vp1) from=$&irs_1_rise to=$&ire_1_rise
+meas tran irg_1_rise avg v(vg1) from=$&irs_1_rise to=$&ire_1_rise
+meas tran irs_2_rise when v(p1)=0.108 rise=1 td=20100p
+meas tran ire_2_rise when v(o2)=0.81 rise=1 td=20100p
+meas tran irp_2_rise avg v(vp2) from=$&irs_2_rise to=$&ire_2_rise
+meas tran irg_2_rise avg v(vg2) from=$&irs_2_rise to=$&ire_2_rise
+meas tran irs_3_rise when v(p2)=0.108 rise=1 td=20100p
+meas tran ire_3_rise when v(o3)=0.81 rise=1 td=20100p
+meas tran irp_3_rise avg v(vp3) from=$&irs_3_rise to=$&ire_3_rise
+meas tran irg_3_rise avg v(vg3) from=$&irs_3_rise to=$&ire_3_rise
+meas tran irs_1_fall when v(in)=0.972 fall=1 td=30100p
+meas tran ire_1_fall when v(o1)=0.27 fall=1 td=30100p
+meas tran irp_1_fall avg v(vp1) from=$&irs_1_fall to=$&ire_1_fall
+meas tran irg_1_fall avg v(vg1) from=$&irs_1_fall to=$&ire_1_fall
+meas tran irs_2_fall when v(p1)=0.972 fall=1 td=30100p
+meas tran ire_2_fall when v(o2)=0.27 fall=1 td=30100p
+meas tran irp_2_fall avg v(vp2) from=$&irs_2_fall to=$&ire_2_fall
+meas tran irg_2_fall avg v(vg2) from=$&irs_2_fall to=$&ire_2_fall
+meas tran irs_3_fall when v(p2)=0.972 fall=1 td=30100p
+meas tran ire_3_fall when v(o3)=0.27 fall=1 td=30100p
+meas tran irp_3_fall avg v(vp3) from=$&irs_3_fall to=$&ire_3_fall
+meas tran irg_3_fall avg v(vg3) from=$&irs_3_fall to=$&ire_3_fall
 set wr_singlescale
 set wr_vecnames
 wrdata cycle_wave_full.dat v(in) v(p3) v(lw0) v(lw104) v(rsrc) v(rfar) v(lxw104) v(rxfar)

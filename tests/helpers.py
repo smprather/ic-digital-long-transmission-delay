@@ -870,3 +870,20 @@ def fake_app_exec(monkeypatch, done, timeout=20.0):
     monkeypatch.setattr(QCoreApplication, "exit", exit_)
     monkeypatch.setattr(QApplication, "exec", execute)
     return codes
+
+
+def assert_ir_drops_match(got, want, vdd, *, rel=0.015, floor_v=5e-6):
+    """Every IR window's drop, VDD - (avg vp - avg vg), agrees with the reference.
+
+    ngspice snaps a window's ends to its own time steps, while the Python
+    engine interpolates them. On the demo decks the drops differ by at most
+    0.73 % (120 uV of 19 mV, 2026-12-14), so this checks the drop itself
+    within `rel` of the reference plus `floor_v`, not each rail's average to a
+    relative bound that would exceed the drop.
+    """
+    tails = [name[len("irp_"):] for name in want if name.startswith("irp_")]
+    assert tails, "no IR windows to compare"
+    for tail in tails:
+        ref = vdd - (want[f"irp_{tail}"] - want[f"irg_{tail}"])
+        val = vdd - (got[f"irp_{tail}"] - got[f"irg_{tail}"])
+        assert abs(val - ref) <= rel * abs(ref) + floor_v, (tail, val, ref)

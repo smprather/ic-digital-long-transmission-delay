@@ -158,6 +158,26 @@ meas tran d_5 trig v(p4) val=0.54 fall=1 targ v(ro) val=0.54 rise=1
 meas tran t_settle when v(ro)=1.0692 rise=1
 meas tran i_init avg i(vsense) from=0 to=100p
 meas tran q_route integ i(vsense) from=100p to=$&t_settle
+meas tran irs_1 when v(in)=0.972 fall=1
+meas tran ire_1 when v(o1)=0.81 rise=1
+meas tran irp_1 avg v(vp1) from=$&irs_1 to=$&ire_1
+meas tran irg_1 avg v(vg1) from=$&irs_1 to=$&ire_1
+meas tran irs_2 when v(p1)=0.108 rise=1
+meas tran ire_2 when v(o2)=0.27 fall=1
+meas tran irp_2 avg v(vp2) from=$&irs_2 to=$&ire_2
+meas tran irg_2 avg v(vg2) from=$&irs_2 to=$&ire_2
+meas tran irs_3 when v(p2)=0.972 fall=1
+meas tran ire_3 when v(o3)=0.81 rise=1
+meas tran irp_3 avg v(vp3) from=$&irs_3 to=$&ire_3
+meas tran irg_3 avg v(vg3) from=$&irs_3 to=$&ire_3
+meas tran irs_4 when v(p3)=0.108 rise=1
+meas tran ire_4 when v(o4)=0.27 fall=1
+meas tran irp_4 avg v(vp4) from=$&irs_4 to=$&ire_4
+meas tran irg_4 avg v(vg4) from=$&irs_4 to=$&ire_4
+meas tran irs_5 when v(p4)=0.972 fall=1
+meas tran ire_5 when v(ro)=0.81 rise=1
+meas tran irp_5 avg v(vpR) from=$&irs_5 to=$&ire_5
+meas tran irg_5 avg v(vgR) from=$&irs_5 to=$&ire_5
 set wr_singlescale
 set wr_vecnames
 wrdata fall_wave_full.dat v(in) v(ro)

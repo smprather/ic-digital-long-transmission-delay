@@ -4,7 +4,7 @@ import os
 from dataclasses import replace
 
 import pytest
-from helpers import fake_cap, route
+from helpers import assert_ir_drops_match, fake_cap, route
 
 from longhaul.deck import build_circuit, render_ngspice, render_shared, spice_signal
 from longhaul.errors import ConfigError, MeasurementMissing, SimulationFailed
@@ -126,8 +126,13 @@ def _ideal_psf(pdk, tmp_path, held=False):
 
     traces = {"in": ramp(0), "p1": ramp(10), "p2": ramp(20), "p3": ramp(30),
               "eo": ramp(40), "vsense:p": [1e-6] * len(times)}
+    # The IR measures read each cell's own output pin and its two rail nodes.
+    for k in (1, 2, 3):
+        traces[f"o{k}"] = ramp(10 * k)
+        traces[f"vp{k}"] = [vdd - 0.01 * k] * len(times)
+        traces[f"vg{k}"] = [0.005 * k] * len(times)
     if held:
-        for name in ("p1", "p2", "p3", "eo"):
+        for name in ("p1", "p2", "p3", "eo", "o1", "o2", "o3"):
             traces[name] = [0.0] * len(times)
     path = tmp_path / "ideal.tran"
     write_psf_ascii(path, times, traces)
@@ -277,8 +282,13 @@ def test_spectre_output_built_from_ngspice_waveforms_measures_like_ngspice(pdk, 
     sp_deck = _spectre_deck(pdk, r)
     sp_out = SpectreTransientBackend("fake").run_deck(sp_deck, tmp_path / "sp", None)
     for name in ng_out.values:
-        rel = 1e-2 if name in ("i_init", "q_route") else 1e-3
-        assert sp_out.values[name] == pytest.approx(ng_out.values[name], rel=rel, abs=0.0), name
+        # ngspice snaps a window's ends to its data points; the evaluating
+        # backend interpolates them. The ground rail can sit near 0 V.
+        rail = name.startswith(("irp_", "irg_"))
+        rel = 0.0 if rail else 1e-2 if name in ("i_init", "q_route") else 1e-3
+        assert sp_out.values[name] == pytest.approx(
+            ng_out.values[name], rel=rel, abs=5e-4 if rail else 0.0), name
+    assert_ir_drops_match(sp_out.values, ng_out.values, pdk.pvt.voltage)
 
 
 @pytest.mark.slow
@@ -333,5 +343,9 @@ def test_spectre_measures_an_active_cycle_like_ngspice(pdk, tmp_path, monkeypatc
     sp_out = SpectreTransientBackend("fake").run_deck(sp_deck, tmp_path / "sp", None)
     assert set(sp_out.values) == set(ng_out.values)
     for name in ng_out.values:
-        rel = 1e-2 if name in ("i_init", "q_rise", "q_fall") else 1e-3
-        assert sp_out.values[name] == pytest.approx(ng_out.values[name], rel=rel, abs=0.0), name
+        rail = name.startswith(("irp_", "irg_"))
+        rel = (0.0 if rail
+               else 1e-2 if name in ("i_init", "q_rise", "q_fall") else 1e-3)
+        assert sp_out.values[name] == pytest.approx(
+            ng_out.values[name], rel=rel, abs=5e-4 if rail else 0.0), name
+    assert_ir_drops_match(sp_out.values, ng_out.values, pdk.pvt.voltage)

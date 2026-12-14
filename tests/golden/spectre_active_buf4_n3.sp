@@ -1652,7 +1652,7 @@ XlxL lxeo lxp3 vplxL vglxL sg13cmos5l_buf_4
 .nodeset v(lxeo)=0
 .tran 10p 4.01e-08 0 10p
 .option probe
-.probe tran v(in) v(p1) v(p2) v(p3) i(vsense) v(lw0) v(lw104) v(rsrc) v(rfar) v(lxw104) v(rxfar)
+.probe tran v(in) v(p1) v(p2) v(p3) i(vsense) v(o1) v(vp1) v(vg1) v(o2) v(vp2) v(vg2) v(o3) v(vp3) v(vg3) v(lw0) v(lw104) v(rsrc) v(rfar) v(lxw104) v(rxfar)
 simulator lang=spectre
 lhopts options precision="%.12g"
 simulator lang=spice

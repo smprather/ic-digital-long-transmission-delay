@@ -11,6 +11,7 @@ interpolated end points.
 import bisect
 import itertools
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -43,7 +44,11 @@ class Crossing:
 
 @dataclass(frozen=True)
 class Measure:
-    """One named measurement. `when` uses `targ`; `integ` ends at `stop_at`."""
+    """One named measurement. `when` uses `targ`.
+
+    `avg` and `integ` run over a window: fixed seconds by `start_s`/`stop_s`,
+    or an earlier measure's value by `start_at`/`stop_at`.
+    """
 
     name: str
     kind: str  # "trig_targ", "when", "avg" or "integ"
@@ -52,6 +57,7 @@ class Measure:
     signal: Signal | None = None
     start_s: float = 0.0
     stop_s: float | None = None
+    start_at: str | None = None
     stop_at: str | None = None
 
 
@@ -128,15 +134,49 @@ def evaluate(measures: Sequence[Measure], time: Sequence[float],
             value = crossing_time(measure.targ)
         elif measure.kind in ("avg", "integ"):
             values = series(measure.signal)
+            start = measure.start_s
             stop = measure.stop_s
-            if measure.kind == "integ" and measure.stop_at:
+            if measure.start_at:
+                start = results.get(measure.start_at)
+            if measure.stop_at:
                 stop = results.get(measure.stop_at)
-            if values is not None and stop is not None and stop > measure.start_s:
-                area = _integral(times, values, measure.start_s, stop)
-                value = area if measure.kind == "integ" else area / (stop - measure.start_s)
+            if (values is not None and start is not None and stop is not None
+                    and stop > start):
+                area = _integral(times, values, start, stop)
+                value = area if measure.kind == "integ" else area / (stop - start)
         if value is not None and math.isfinite(value):
             results[measure.name] = value
     return results
+
+
+_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}\Z")
+
+
+def check_measure_names(measures: Sequence[Measure]) -> None:
+    """Refuse a measure list no simulator dialect can name safely.
+
+    Names are lowercase, start with a letter, use letters/digits/underscore and
+    are at most 32 characters, unique ignoring case. A window reference must
+    name an earlier measure in the list.
+    """
+    seen: set[str] = set()
+    for measure in measures:
+        if _NAME.fullmatch(measure.name) is None:
+            raise ValueError(
+                f"measure name {measure.name!r} is not portable: use lowercase "
+                f"letters, digits and _, starting with a letter, at most 32 "
+                f"characters")
+        lowered = measure.name.lower()
+        if lowered in seen:
+            raise ValueError(
+                f"measure name {measure.name!r} duplicates another ignoring case")
+        for field in ("start_at", "stop_at"):
+            reference = getattr(measure, field)
+            if reference is not None and reference not in seen:
+                raise ValueError(
+                    f"measure {measure.name!r}: {field} {reference!r} does not "
+                    f"name an earlier measure")
+        seen.add(lowered)
 
 
 def check_measurements(found: Mapping[str, float], names: Sequence[str],
@@ -191,7 +231,7 @@ def measure_to_json(measure: Measure) -> dict:
             "trig": _crossing_to_json(measure.trig), "targ": _crossing_to_json(measure.targ),
             "signal": signal_to_json(measure.signal) if measure.signal is not None else None,
             "start_s": measure.start_s, "stop_s": measure.stop_s,
-            "stop_at": measure.stop_at}
+            "start_at": measure.start_at, "stop_at": measure.stop_at}
 
 
 def measure_from_json(doc: Mapping) -> Measure:
@@ -201,7 +241,7 @@ def measure_from_json(doc: Mapping) -> Measure:
                    targ=_crossing_from_json(doc.get("targ")),
                    signal=signal_from_json(signal) if signal is not None else None,
                    start_s=doc["start_s"], stop_s=doc.get("stop_s"),
-                   stop_at=doc.get("stop_at"))
+                   start_at=doc.get("start_at"), stop_at=doc.get("stop_at"))
 
 
 def saved_signals(measures: Sequence[Measure],

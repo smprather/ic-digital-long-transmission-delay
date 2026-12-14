@@ -103,7 +103,7 @@ XL eo p3 vpL vgL sg13cmos5l_buf_4
 .nodeset v(eo)=0
 .tran 10p 2.29733e-08 0 10p
 .option probe
-.probe tran v(p1) v(p2) v(p3) v(in) i(vsense)
+.probe tran v(p1) v(p2) v(p3) v(in) i(vsense) v(o1) v(vp1) v(vg1) v(o2) v(vp2) v(vg2) v(o3) v(vp3) v(vg3)
 simulator lang=spectre
 lhopts options precision="%.12g"
 simulator lang=spice

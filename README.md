@@ -317,7 +317,11 @@ adds `.option probe` and a `.probe tran` line and one Spectre-language
 waveforms Spectre writes (`psfascii` output, read by longhaul itself). The
 Spectre path is written from the Spectre 19.1 documentation and is **not
 yet run against a real Spectre**; `docs/spectre-bringup.md` is the
-first-run checklist for a site that has one.
+first-run checklist for a site that has one. A transient backend measures
+natively by declaring a `meas_dialect`: `NGSPICE` today, and the shipped
+`HSPICE` dialect is ready for a Spectre or HSPICE backend. Without one,
+longhaul evaluates the same measurement specs in Python, as the Spectre
+backend does.
 
 Only the tool a configuration actually uses is required: ngspice only when
 the transient backend is ngspice, and `spectre` only when it is Spectre;
@@ -642,6 +646,28 @@ deck's final state. `ideal_ratio` compares the cycle energy to `c_sw · VDD²`,
 where `c_sw` counts every input a route cell drives. On this hardware a 1–10 mm
 route measures about 1.03–1.2× ideal and a very short one 3–4×, because the
 driver cell's own switching charge dominates when the wire is negligible.
+
+### IR drop
+
+Each route cell — the drive cell, every repeater, and the polarity restorer —
+reports its own supply collapse while it switches: the self-drop through
+`supply.pin_ohms`, on both the power pin and the ground pin. For a cell whose
+local power and ground nodes sit behind those resistors, the deck averages
+`V(vp)` and `V(vg)` over a window that opens when the cell's input crosses
+`window_start_pct` of VDD and closes when its own output crosses
+`window_end_pct`; `drop = VDD − (avg V(vp) − avg V(vg))`. The defaults are 10 %
+and 75 %, from pg-grid-netlist-gen, set in `[measure.ir_drop]`; a falling edge
+mirrors both percentages. This is not a grid analysis: no shared rail, no
+neighbouring current, no decap. With `supply.pin_ohms = 0` there is no resistor
+and the drop is exactly 0.
+
+The results panel, the CLI summary and `--json` report the worst value with its
+stage and output edge; the IR row's tooltip lists every stage
+(`stage 3: rise 3.10 %, fall 3.42 %`), and `stage_ir_out_rise_v` /
+`stage_ir_out_fall_v` carry the per-stage volts. A backend measures these
+natively when it declares a `meas_dialect` (ngspice does); one without a
+dialect, such as Spectre today, has longhaul evaluate the same specs in Python
+from the saved waveforms.
 
 ### What each deck measures
 

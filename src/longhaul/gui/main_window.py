@@ -1652,23 +1652,25 @@ class MainWindow(QMainWindow):
         table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         return table
 
-    def _blocks(self, result: SolveResult) -> list[tuple[str, list[tuple[str, str]]]]:
+    def _blocks(self, result: SolveResult
+                ) -> list[tuple[str, list[tuple[str, str, str | None]]]]:
         """The registry groups a result has values for, each with its label and value."""
-        blocks: list[tuple[str, list[tuple[str, str]]]] = []
+        blocks: list[tuple[str, list[tuple[str, str, str | None]]]] = []
         for group in outputs.groups():
             entries = [o for o in outputs.in_group(group)
                        if o.name not in SUMMARY_NAMES and outputs.shown(o, result)]
             if not entries:
                 continue
             rows = [(outputs.label(output, result),
-                     outputs.format_output(output, output.derive(result)))
+                     outputs.format_output(output, output.derive(result)),
+                     output.detail(result) if output.detail is not None else None)
                     for output in entries]
             blocks.append((group.capitalize(), rows))
         return blocks
 
     def _pairs_for(self, result: SolveResult) -> list[tuple[str, str, str]]:
         return [(group, label, shown)
-                for group, rows in self._blocks(result) for label, shown in rows]
+                for group, rows in self._blocks(result) for label, shown, _detail in rows]
 
     def _build_panel(self, result: SolveResult) -> None:
         """Fill the two results columns from the registry, grouped, em dash for a
@@ -1724,7 +1726,7 @@ class MainWindow(QMainWindow):
             table.setItem(r, 0, head)
             table.setSpan(r, 0, 1, 2)
             r += 1
-            for label, shown in entries:
+            for label, shown, detail in entries:
                 name = QTableWidgetItem(label)
                 name.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 name.setForeground(label_colour)
@@ -1733,6 +1735,8 @@ class MainWindow(QMainWindow):
                 amount.setForeground(text)
                 amount.setTextAlignment(Qt.AlignmentFlag.AlignLeft
                                         | Qt.AlignmentFlag.AlignVCenter)
+                if detail:
+                    amount.setToolTip(detail)
                 table.setItem(r, 0, name)
                 table.setItem(r, 1, amount)
                 r += 1

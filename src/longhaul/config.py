@@ -137,6 +137,8 @@ class Config:
     tran_step_auto: bool
     tran_step_scale: float
     delay_target_swing_pct: float
+    ir_window_start_pct: float
+    ir_window_end_pct: float
     end_load_enabled: bool
     end_load_family: str
     end_load_drive: int
@@ -579,6 +581,12 @@ def _rail_pins(root: dict) -> dict[str, str]:
     return pins
 
 
+def _optional_number(root: dict, dotted: str, default: float) -> float:
+    """A float key that may be omitted (or an absent table): `default` then."""
+    value = _optional_scalar(root, dotted, "float")
+    return default if value is None else value
+
+
 def _optional_scalar(root: dict, dotted: str, kind: str) -> Any:
     """A scalar key that may be omitted: an absent table or key means None."""
     table = root
@@ -703,6 +711,14 @@ def _check_values(cfg: Config) -> None:
         raise ConfigError(
             f"config key measure.delay_target_swing_pct must be finite and strictly between "
             f"0 and 100, got {cfg.delay_target_swing_pct}")
+    # The IR window must open before it closes, inside the full swing.
+    if not (math.isfinite(cfg.ir_window_start_pct)
+            and math.isfinite(cfg.ir_window_end_pct)
+            and 0 <= cfg.ir_window_start_pct < cfg.ir_window_end_pct <= 100):
+        raise ConfigError(
+            f"config key measure.ir_drop: window_start_pct and window_end_pct "
+            f"must satisfy 0 <= start < end <= 100, got "
+            f"{cfg.ir_window_start_pct!r} and {cfg.ir_window_end_pct!r}")
 
 
 def load_config(path: Path) -> Config:
@@ -806,6 +822,10 @@ def load_config(path: Path) -> Config:
         tran_step_scale=_optional_positive(root, "solve.tran_step_scale", 1.0),
         delay_target_swing_pct=_scalar(
             root, "measure.delay_target_swing_pct", "float"),
+        ir_window_start_pct=_optional_number(
+            root, "measure.ir_drop.window_start_pct", 10.0),
+        ir_window_end_pct=_optional_number(
+            root, "measure.ir_drop.window_end_pct", 75.0),
         end_load_enabled=_scalar(root, "end_load.enabled", "bool"),
         end_load_family=_scalar(root, "end_load.family", "str"),
         end_load_drive=_scalar(root, "end_load.drive", "int"),

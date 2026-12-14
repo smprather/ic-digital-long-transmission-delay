@@ -15,7 +15,8 @@ from longhaul.config import (
 )
 from longhaul.errors import ConfigError
 from longhaul.liberty import Pvt, Thresholds
-from longhaul.measure import Crossing, Measure, Signal
+from longhaul.meas_dialect import NGSPICE
+from longhaul.measure import Crossing, Measure, Signal, check_measure_names
 from longhaul.model import EndSpec, RouteInputs, WireModel, end_spec
 
 QUIET_S = 100e-12
@@ -171,6 +172,50 @@ def max_tran_ramp_seconds(th: Thresholds, edge: str, max_tran_ns: float) -> floa
     return max_tran_ns * 1e-9 * th.slew_derate / ((upper - lower) / 100)
 
 
+def ir_cells(n_stages: int, restorer: bool) -> int:
+    """The measured route cells: the N stages, plus the restorer as N+1."""
+    return n_stages + (1 if restorer else 0)
+
+
+def _ir_level(pct: float, arrival: str, vdd: float) -> float:
+    return (pct if arrival == "rise" else 100 - pct) / 100 * vdd
+
+
+def ir_measures(cfg: Config, vdd: float,
+                cells: Sequence[tuple[int, str, str, str, str, str]],
+                *, suffix: str = "", after_s: float = 0.0
+                ) -> tuple[list[Measure], list[str]]:
+    """Four IR measurements per route cell: window start, window end, both rails.
+
+    `cells` tuples are (k, input node, input arrival edge, output node, output
+    arrival edge, rail tag). The start crossing is the input's arrival edge at
+    `ir_window_start_pct`; the end crossing is the output's arrival edge at
+    `ir_window_end_pct`. A falling arrival mirrors each percentage. The
+    averages use two plain `avg` specs, one per rail, because ngspice cannot
+    average a difference.
+    """
+    measures: list[Measure] = []
+    names: list[str] = []
+    for k, input_node, input_arrival, output_node, output_arrival, tag in cells:
+        start = f"irs_{k}{suffix}"
+        end = f"ire_{k}{suffix}"
+        measures.append(Measure(start, "when", targ=Crossing(
+            Signal("v", input_node),
+            _ir_level(cfg.ir_window_start_pct, input_arrival, vdd),
+            input_arrival, after_s=after_s)))
+        measures.append(Measure(end, "when", targ=Crossing(
+            Signal("v", output_node),
+            _ir_level(cfg.ir_window_end_pct, output_arrival, vdd),
+            output_arrival, after_s=after_s)))
+        names.extend((start, end))
+        for name, node in ((f"irp_{k}{suffix}", f"vp{tag}"),
+                           (f"irg_{k}{suffix}", f"vg{tag}")):
+            measures.append(Measure(name, "avg", signal=Signal("v", node),
+                                    start_at=start, stop_at=end))
+            names.append(name)
+    return measures, names
+
+
 def stage_edges(cell: Cell, n_stages: int, edge: str) -> tuple[str, ...]:
     _check_edge(edge)
     flip = {"rise": "fall", "fall": "rise"}
@@ -285,34 +330,10 @@ def ngspice_meas_line(measure: Measure) -> str:
 
     An `integ` end written `$&<stop_at>` refers to the settle time measured
     just above it: ngspice's control language substitutes `$&vector` before
-    the integ command runs.
+    the integ command runs. Both windows and their names live in the
+    `NGSPICE` dialect; this stays as its delegate for existing callers.
     """
-    def time_text(seconds: float) -> str:
-        return "0" if seconds == 0 else f"{seconds * 1e12:g}p"
-
-    def crossing_text(crossing: Crossing) -> str:
-        td = f" td={time_text(crossing.after_s)}" if crossing.after_s else ""
-        return f"{spice_signal(crossing.signal)} val={crossing.level:.6g} {crossing.edge}=1{td}"
-
-    trig, targ, signal = measure.trig, measure.targ, measure.signal
-    if measure.kind == "trig_targ" and trig is not None and targ is not None:
-        return (f"meas tran {measure.name} trig {crossing_text(trig)} "
-                f"targ {crossing_text(targ)}")
-    if measure.kind == "when" and targ is not None:
-        td = f" td={time_text(targ.after_s)}" if targ.after_s else ""
-        return (f"meas tran {measure.name} when {spice_signal(targ.signal)}="
-                f"{targ.level:.6g} {targ.edge}=1{td}")
-    if measure.kind == "avg" and signal is not None and measure.stop_s is not None:
-        return (f"meas tran {measure.name} avg {spice_signal(signal)} "
-                f"from={time_text(measure.start_s)} to={time_text(measure.stop_s)}")
-    if measure.kind == "integ" and signal is not None and measure.stop_at is not None:
-        return (f"meas tran {measure.name} integ {spice_signal(signal)} "
-                f"from={time_text(measure.start_s)} to=$&{measure.stop_at}")
-    if measure.kind == "integ" and signal is not None and measure.stop_s is not None:
-        return (f"meas tran {measure.name} integ {spice_signal(signal)} "
-                f"from={time_text(measure.start_s)} to={time_text(measure.stop_s)}")
-    raise ValueError(f"measure {measure.name}: kind {measure.kind!r} is unknown "
-                     f"or lacks the fields it needs")
+    return NGSPICE.render(measure)
 
 
 def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: RouteInputs,
@@ -461,15 +482,34 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
     measures.append(Measure("i_init", "avg", signal=sense, start_s=0.0, stop_s=QUIET_S))
     measures.append(Measure("q_route", "integ", signal=sense, start_s=QUIET_S,
                             stop_at="t_settle"))
+    optional: list[str] = []
+    if route.supply_pin_ohms > 0:
+        # Only the route cells: the drive cell, every repeater, and the restorer.
+        # The end-load cell and the restorer's fanout load are the receiver's.
+        ir_cells_spec = []
+        for k in range(1, n_stages + 1):
+            ir_cells_spec.append((
+                k, "in" if k == 1 else ends[k - 2],
+                edge if k == 1 else arrivals[k - 2],
+                drivers[k - 1], arrivals[k - 1], str(k)))
+        if restorer is not None:
+            ir_cells_spec.append((n_stages + 1, ends[-1], arrivals[n_stages - 1],
+                                  "ro", arrivals[n_stages], "R"))
+        ir, ir_names = ir_measures(cfg, vdd, ir_cells_spec)
+        measures += ir
+        optional += ir_names
+    check_measure_names(measures)
     names = ("delay",) + tuple(f"tr_{k}" for k in range(1, len(measured) + 1))
     names += tuple(f"d_{k}" for k in range(1, len(measured) + 1))
     names += ("t_settle", "i_init", "q_route")
+    names += tuple(optional)
     return Circuit(
         title=title, temperature_c=pvt.temperature, models=models, includes=includes,
         elements=tuple(elements), nodesets=nodesets, step_ps=step, tstop_s=tstop_s,
         measures=tuple(measures),
         waveform=(Signal("v", "in"), Signal("v", target)),
-        edge=edge, n_stages=n_stages, names=names, derate=th.slew_derate, end=resolved_end)
+        edge=edge, n_stages=n_stages, names=names, derate=th.slew_derate,
+        end=resolved_end, optional=tuple(optional))
 
 
 def render_shared(circuit: Circuit) -> list[str]:

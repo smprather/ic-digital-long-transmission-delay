@@ -529,3 +529,17 @@ def test_a_study_without_a_fingerprint_gets_an_intelligible_diagnostic(fake_cli,
     assert "fingerprint" in capsys.readouterr().err
     # A study written before fingerprints still imports and runs.
     assert main([*args, "--out", str(fake_cli.out.parent / "o3")]) == 0
+
+
+def test_cli_summary_lists_supply(result, capsys):
+    probe = replace(result.probe, stage_ir_out_rise_v=(0.010, 0.030),
+                    stage_ir_out_fall_v=(0.020, None))
+    r = replace(result, probe=probe,
+                facts=replace(result.facts, vdd=1.2))
+    _print_summary(r)
+    out = capsys.readouterr().out
+    assert "\nsupply:\n  IR drop (worst): 2.50 % of VDD\n  IR drop (worst): 30.0 mV\n" in out
+    assert "IR drop, output rise: 2.50 %" in out
+    assert "IR drop, output fall: 1.67 %" in out
+    assert "IR drop worst stage: 2" in out
+    assert "IR drop worst edge: rise" in out

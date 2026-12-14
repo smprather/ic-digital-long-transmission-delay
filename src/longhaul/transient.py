@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from longhaul.deck import Deck
+from longhaul.meas_dialect import NGSPICE, MeasDialect
 
 if TYPE_CHECKING:
     from longhaul.catalog import Catalog
@@ -48,6 +49,8 @@ class TransientSimBackend(ABC):
 
     requires_tools = False
     tool: str | None = None  # the external simulator executable, when there is one
+    # The native measurement dialect, or None to evaluate Measure specs in Python.
+    meas_dialect: MeasDialect | None = None
 
     @property
     def simulator_identity(self) -> str:
@@ -144,6 +147,7 @@ class NgspiceTransientBackend(TransientSimBackend):
 
     requires_tools = True
     tool = "ngspice"
+    meas_dialect = NGSPICE
 
     def __init__(self, ngspice_id: str) -> None:
         self.ngspice_id = ngspice_id
@@ -206,4 +210,4 @@ class NgspiceTransientBackend(TransientSimBackend):
             text = log.read_text()
         except OSError as e:
             raise SimulationFailed(f"cannot read {log}: {e}", [log]) from None
-        return SimulationOutput(parse_measurements(text, deck.names), text)
+        return SimulationOutput(parse_measurements(text, deck.names, deck.optional), text)

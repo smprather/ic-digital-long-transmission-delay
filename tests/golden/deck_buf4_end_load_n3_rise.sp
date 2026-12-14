@@ -119,6 +119,18 @@ meas tran d_3 trig v(p2) val=0.54 rise=1 targ v(p3) val=0.54 rise=1
 meas tran t_settle when v(p3)=1.0692 rise=1
 meas tran i_init avg i(vsense) from=0 to=100p
 meas tran q_route integ i(vsense) from=100p to=$&t_settle
+meas tran irs_1 when v(in)=0.108 rise=1
+meas tran ire_1 when v(o1)=0.81 rise=1
+meas tran irp_1 avg v(vp1) from=$&irs_1 to=$&ire_1
+meas tran irg_1 avg v(vg1) from=$&irs_1 to=$&ire_1
+meas tran irs_2 when v(p1)=0.108 rise=1
+meas tran ire_2 when v(o2)=0.81 rise=1
+meas tran irp_2 avg v(vp2) from=$&irs_2 to=$&ire_2
+meas tran irg_2 avg v(vg2) from=$&irs_2 to=$&ire_2
+meas tran irs_3 when v(p2)=0.108 rise=1
+meas tran ire_3 when v(o3)=0.81 rise=1
+meas tran irp_3 avg v(vp3) from=$&irs_3 to=$&ire_3
+meas tran irg_3 avg v(vg3) from=$&irs_3 to=$&ire_3
 set wr_singlescale
 set wr_vecnames
 wrdata rise_wave_full.dat v(in) v(p3)

@@ -34,6 +34,7 @@ from longhaul.magic_cap import (
     reset_magic_identity,
 )
 from longhaul.magic_rules import MagicRules, read_magic_rules
+from longhaul.meas_dialect import check_dialect
 from longhaul.model import (
     EndSpec,
     RcMemo,
@@ -189,6 +190,8 @@ class Tech:
             revision = technology_revision(self)
         _check_vias(self.cfg, self.pvt, self.stack, self.rules, self.wire_rc_backend)
         _check_planes(self.stack, self.wire_rc_backend)
+        if self.transient_backend.meas_dialect is not None:
+            check_dialect(self.transient_backend.meas_dialect)
         self.revision = revision
         return revision
 
@@ -607,6 +610,8 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
         ngspice_id = ngspice_identity()
     else:
         ngspice_id = ""
+    if transient_backend.meas_dialect is not None:
+        check_dialect(transient_backend.meas_dialect)
     if wire_rc_backend is None and cfg.rc_backend != "magic":
         wire_rc_backend = load_site_wire_backend(cfg.rc_backend, cfg)
     gds_needed = needs_gds_extraction(cfg, catalog)

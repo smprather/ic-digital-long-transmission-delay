@@ -158,8 +158,13 @@ def test_the_python_engine_agrees_with_ngspice_meas(pdk, tmp_path, changes, kind
     columns = {signal: [row[i + 1] for row in rows] for i, signal in enumerate(signals)}
     mine = evaluate(used.measures, times, columns)
     for name in used.names:
-        rel = 1e-2 if name in ("i_init", "q_route") else 1e-3
-        assert mine[name] == pytest.approx(out.values[name], rel=rel, abs=0.0), name
+        # ngspice snaps a window's ends to its data points; a rail average over a
+        # short, steep window therefore differs from the interpolated Python one.
+        # The ground rail can sit near 0 V, so its comparison needs a floor.
+        rail = name.startswith(("irp_", "irg_"))
+        rel = (2e-2 if rail else 1e-2 if name in ("i_init", "q_route") else 1e-3)
+        assert mine[name] == pytest.approx(out.values[name], rel=rel,
+                                           abs=2e-5 if rail else 0.0), name
 
 
 @pytest.mark.slow
@@ -201,5 +206,48 @@ def test_the_python_engine_agrees_with_ngspice_meas_on_the_cycle_deck(pdk, tmp_p
     for name in used.names:
         if name not in out.values:
             continue
-        rel = 1e-2 if name in ("i_init", "q_rise", "q_fall") else 1e-3
-        assert mine[name] == pytest.approx(out.values[name], rel=rel, abs=0.0), name
+        rail = name.startswith(("irp_", "irg_"))
+        rel = (2e-2 if rail
+               else 1e-2 if name in ("i_init", "q_rise", "q_fall") else 1e-3)
+        assert mine[name] == pytest.approx(out.values[name], rel=rel,
+                                           abs=2e-5 if rail else 0.0), name
+
+
+def test_avg_window_by_name():
+    time = [0.0, 1.0, 2.0, 3.0, 4.0]
+    values = [0.0, 1.0, 2.0, 3.0, 4.0]
+    t0 = Measure("t0", "when", targ=Crossing(V, 1.0, "rise"))
+    t1 = Measure("t1", "when", targ=Crossing(V, 3.0, "rise"))
+    named = Measure("a", "avg", signal=V, start_at="t0", stop_at="t1")
+    fixed = Measure("a", "avg", signal=V, start_s=1.0, stop_s=3.0)
+    assert (evaluate([t0, t1, named], time, {V: values})["a"]
+            == pytest.approx(evaluate([t0, t1, fixed], time, {V: values})["a"],
+                             abs=0, rel=1e-12))
+
+
+def test_avg_window_missing_reference_is_omitted():
+    m = Measure("a", "avg", signal=V, start_at="missing", stop_at="t1")
+    assert evaluate([m], T, UP) == {}
+
+
+def test_window_stop_not_after_start_is_omitted():
+    t0 = Measure("t0", "when", targ=Crossing(V, 0.75, "rise"))
+    t1 = Measure("t1", "when", targ=Crossing(V, 0.25, "rise"))
+    m = Measure("a", "avg", signal=V, start_at="t0", stop_at="t1")
+    assert "a" not in evaluate([t0, t1, m], T, UP)
+
+
+def test_measure_names_portable():
+    from longhaul.measure import check_measure_names
+
+    for bad in ("Delay", "1x", "a" * 33):
+        with pytest.raises(ValueError, match="portable"):
+            check_measure_names([Measure(bad, "when", targ=Crossing(V, 0.5, "rise"))])
+    check_measure_names([Measure("irs_12_rise", "when", targ=Crossing(V, 0.5, "rise"))])
+    with pytest.raises(ValueError, match="case"):
+        check_measure_names([Measure("a", "when", targ=Crossing(V, 0.5, "rise")),
+                            Measure("A", "when", targ=Crossing(V, 0.5, "rise"))])
+    with pytest.raises(ValueError, match="earlier"):
+        check_measure_names([
+            Measure("a", "avg", signal=V, start_at="b", stop_at="b"),
+            Measure("b", "when", targ=Crossing(V, 0.5, "rise"))])

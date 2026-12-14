@@ -116,7 +116,9 @@ def test_two_stage_buf_structure(ctx):
     d = ctx.deck(r, 2)
     t = d.text
     assert isinstance(d, Deck)
-    assert d.names == ("delay", "tr_1", "tr_2", "d_1", "d_2", "t_settle", "i_init", "q_route")
+    assert d.names == ("delay", "tr_1", "tr_2", "d_1", "d_2", "t_settle", "i_init",
+                       "q_route", "irs_1", "ire_1", "irp_1", "irg_1",
+                       "irs_2", "ire_2", "irp_2", "irg_2")
     assert d.n_stages == 2
     assert len(re.findall(r"^R1_\d+ ", t, re.M)) == 8
     assert len(re.findall(r"^R2_\d+ ", t, re.M)) == 8
@@ -825,3 +827,71 @@ def test_ngspice_renders_window_start_and_fixed_stop():
                    targ=Crossing(Signal("v", "b"), 0.8, "rise", after_s=1e-9))
     assert ngspice_meas_line(pair) == (
         "meas tran d trig v(a) val=0.2 rise=1 td=1000p targ v(b) val=0.8 rise=1 td=1000p")
+
+
+def _ir_measures(deck):
+    return [m for m in deck.measures if m.name.startswith(("irs_", "ire_", "irp_", "irg_"))]
+
+
+def _output_node(ctx, route_, k):
+    return f"o{k}" if ctx.wire(route_).via_up_ohm > 0 else f"w{k}_0"
+
+
+def test_lumped_deck_ir_measures_buffer(ctx):
+    from longhaul.measure import Signal
+
+    r = ctx.route()
+    d = ctx.deck(r, 3, "rise")
+    ir = _ir_measures(d)
+    assert len(ir) == 12  # four per route cell
+    by = {m.name: m for m in d.measures}
+    vdd = ctx.pvt.voltage
+    assert by["irs_1"].targ.signal == Signal("v", "in")
+    assert by["irs_1"].targ.level == pytest.approx(0.10 * vdd)
+    assert by["irs_1"].targ.edge == "rise"
+    assert by["ire_1"].targ.signal == Signal("v", _output_node(ctx, r, 1))
+    assert by["ire_1"].targ.level == pytest.approx(0.75 * vdd)
+    assert by["ire_1"].targ.edge == "rise"
+    assert by["irp_1"].kind == "avg"
+    assert by["irp_1"].signal == Signal("v", "vp1")
+    assert (by["irp_1"].start_at, by["irp_1"].stop_at) == ("irs_1", "ire_1")
+    assert by["irg_1"].signal == Signal("v", "vg1")
+    assert set(d.optional) == {m.name for m in ir}
+
+
+def test_lumped_deck_ir_levels_follow_each_stages_arrival_edge(ctx):
+    d = ctx.deck(ctx.route(family="inv", drive=4), 3, "rise")
+    by = {m.name: m for m in d.measures}
+    vdd = ctx.pvt.voltage
+    assert by["irs_2"].targ.edge == "fall"
+    assert by["irs_2"].targ.level == pytest.approx(0.90 * vdd)
+    assert by["ire_2"].targ.edge == "rise"
+    assert by["ire_2"].targ.level == pytest.approx(0.75 * vdd)
+
+
+def test_restorer_is_measured_and_the_load_rail_is_not(ctx):
+    from longhaul.measure import Signal
+
+    r = ctx.route(family="inv", drive=4)
+    end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
+    d = ctx.deck(r, 3, end=end)
+    by = {m.name: m for m in d.measures}
+    assert by["irp_4"].signal == Signal("v", "vpR")
+    assert by["irg_4"].signal == Signal("v", "vgR")
+    # The restorer's input is the last stage's end (after its down-via).
+    assert by["irs_4"].targ.signal == Signal("v", "p3")
+    nodes = set()
+    for m in _ir_measures(d):
+        for crossing in (m.trig, m.targ):
+            if crossing is not None:
+                nodes.add(crossing.signal.name)
+        if m.signal is not None:
+            nodes.add(m.signal.name)
+    assert not any(name.startswith(("vpL", "vgL", "vpF", "vgF")) for name in nodes)
+    assert "vddl_r" not in nodes and "vddl" not in nodes
+
+
+def test_zero_pin_ohms_has_no_ir_measures(ctx):
+    d = ctx.deck(ctx.route(supply_pin_ohms=0.0), 2)
+    assert _ir_measures(d) == []
+    assert d.optional == ()

@@ -288,7 +288,7 @@ def test_measures_are_windowed_and_optional(pdk):
     assert circuit.edge == CYCLE
     timing = CycleTiming(QUIET_S, 20e-9)
     crossings = [m for m in circuit.measures if m.kind == "when"]
-    assert set(circuit.optional) == {m.name for m in crossings}
+    assert {m.name for m in crossings} <= set(circuit.optional)
     for m in crossings:
         edge = "rise" if m.name.endswith("_rise") else "fall"
         assert m.targ is not None and m.targ.after_s == pytest.approx(timing.window(edge)[0])
@@ -494,5 +494,31 @@ def test_lumped_circuit_unchanged_when_inactive(pdk):
     circuit = build_circuit(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, 3, "rise",
                             end=end, netlists={c.name: pdk.cfg.netlists[0] for c in cells})
     assert circuit.edge == "rise"
-    assert circuit.optional == ()
+    # The lumped IR measurements are optional; every other measurement is required.
+    assert set(circuit.optional) == {f"ir{part}_{k}" for part in ("s", "e", "p", "g")
+                                     for k in (1, 2, 3)}
     assert len(circuit.waveform) == 2
+
+
+def test_active_deck_ir_measures_victim_only(pdk):
+    sides = SideRoutes(active=True, period_ns=5.0,
+                       left=Aggressor("same"), right=Aggressor("opposite"))
+    circuit, _wire = _circuit(pdk, sides, n=2)
+    by = {m.name: m for m in circuit.measures}
+    expected = {f"ir{part}_{k}_{edge}" for part in ("s", "e", "p", "g")
+                for k in (1, 2) for edge in ("rise", "fall")}
+    assert expected <= set(by)
+    period_s = 5e-9
+    assert by["irs_1_rise"].targ.after_s == pytest.approx(QUIET_S + period_s)
+    assert by["irs_1_fall"].targ.after_s == pytest.approx(QUIET_S + 1.5 * period_s)
+    assert by["irp_1_rise"].signal == Signal("v", "vp1")
+    # No neighbour node is measured: only the victim's own nodes and rails.
+    nodes = set()
+    for name in expected:
+        m = by[name]
+        for crossing in (m.trig, m.targ):
+            if crossing is not None:
+                nodes.add(crossing.signal.name)
+        if m.signal is not None:
+            nodes.add(m.signal.name)
+    assert nodes <= {"in", "o1", "p1", "o2", "p2", "vp1", "vg1", "vp2", "vg2"}

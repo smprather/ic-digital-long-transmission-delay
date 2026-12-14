@@ -21,7 +21,7 @@ from longhaul.cache import (
     publish_atomic,
     run_settings,
 )
-from longhaul.deck import QUIET_S, measured_arrivals
+from longhaul.deck import QUIET_S, ir_cells, measured_arrivals
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import EdgeFailure, LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
@@ -183,6 +183,11 @@ class ProbeResult:
     stage_sigma_fall_early_s: tuple[float, ...] = ()
     stage_sigma_fall_late_s: tuple[float, ...] = ()
     mode: str = "lumped"  # "lumped" (two edge decks) or "active" (one cycle deck)
+    # Per-stage self-drop in volts, one entry per route cell (the restorer is
+    # last when present), split by the output edge of the measured window.
+    # None is a missing window; a value may be slightly negative (noise).
+    stage_ir_out_rise_v: tuple[float | None, ...] = ()
+    stage_ir_out_fall_v: tuple[float | None, ...] = ()
     # Why this probe is infeasible at its period, or None when it measured.
     # An infeasible result stores delays 0.0, empty tuples and no energies.
     infeasible: str | None = None
@@ -203,6 +208,8 @@ class ProbeResult:
         d["stage_sigma_rise_late_s"] = list(self.stage_sigma_rise_late_s)
         d["stage_sigma_fall_early_s"] = list(self.stage_sigma_fall_early_s)
         d["stage_sigma_fall_late_s"] = list(self.stage_sigma_fall_late_s)
+        d["stage_ir_out_rise_v"] = list(self.stage_ir_out_rise_v)
+        d["stage_ir_out_fall_v"] = list(self.stage_ir_out_fall_v)
         return d
 
     @classmethod
@@ -233,6 +240,8 @@ class ProbeResult:
             stage_sigma_rise_late_s=tuple(d["stage_sigma_rise_late_s"]),
             stage_sigma_fall_early_s=tuple(d["stage_sigma_fall_early_s"]),
             stage_sigma_fall_late_s=tuple(d["stage_sigma_fall_late_s"]),
+            stage_ir_out_rise_v=tuple(d["stage_ir_out_rise_v"]),
+            stage_ir_out_fall_v=tuple(d["stage_ir_out_fall_v"]),
             mode=d["mode"], infeasible=d["infeasible"])
         result._validate(expected_key, expected_stages, expected_end)
         return result
@@ -290,7 +299,8 @@ class ProbeResult:
             for name in ("tran_rise_s", "tran_fall_s", "stage_delay_rise_s",
                          "stage_delay_fall_s", "stage_sigma_rise_early_s",
                          "stage_sigma_rise_late_s", "stage_sigma_fall_early_s",
-                         "stage_sigma_fall_late_s"):
+                         "stage_sigma_fall_late_s", "stage_ir_out_rise_v",
+                         "stage_ir_out_fall_v"):
                 if getattr(self, name):
                     raise ValueError(f"an infeasible result stores no {name}")
             if (self.energy_rise_j is not None or self.energy_fall_j is not None
@@ -318,7 +328,8 @@ class ProbeResult:
                 for name in ("tran_rise_s", "tran_fall_s",
                              "stage_delay_rise_s", "stage_delay_fall_s",
                              "stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
-                             "stage_sigma_fall_early_s", "stage_sigma_fall_late_s"):
+                             "stage_sigma_fall_early_s", "stage_sigma_fall_late_s",
+                             "stage_ir_out_rise_v", "stage_ir_out_fall_v"):
                     if len(getattr(self, name)) != expected_stages + extra:
                         raise ValueError(f"{name} does not match {expected_stages} stages")
         for name in ("stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
@@ -327,6 +338,10 @@ class ProbeResult:
                 real(value, name)
                 if value < 0:
                     raise ValueError(f"{name} must not be negative")
+        for name in ("stage_ir_out_rise_v", "stage_ir_out_fall_v"):
+            for value in getattr(self, name):
+                if value is not None:
+                    real(value, name)
         if expected_end is not None:
             cell = None if expected_end.cell is None else expected_end.cell.name
             if (self.end_kind, self.end_cell, self.end_fanout) != (
@@ -354,6 +369,38 @@ def stage_delays(deck, out) -> tuple[float, ...]:
     """The deck's per-stage delays d_1..d_M in order. Not derated: only
     transitions are divided by the Liberty slew derate."""
     return tuple(out.values[name] for name in deck.names if name.startswith("d_"))
+
+
+def ir_drops(deck, values: Mapping[str, float], vdd: float,
+             arrivals: Mapping[int, str] | list[str] | tuple[str, ...],
+             suffix: str = "") -> dict[int, tuple[str, float | None]]:
+    """Each stage's output direction and self-drop in volts.
+
+    `arrivals` is the output arrival edge per stage, in route order. A deck
+    with no IR measurements (zero `supply.pin_ohms`) stores exactly 0.0: there
+    is no supply resistor, so no self-drop. A stage whose window is missing, or
+    whose stop is not after its start, has None.
+    """
+    directions = (list(arrivals.values()) if isinstance(arrivals, Mapping)
+                  else list(arrivals))
+    # The farm worker rebuilds a Deck with its names but not its measure specs.
+    has_ir = (any(name.startswith("irs_") for name in deck.names)
+              or any(m.name.startswith("irs_") for m in deck.measures))
+    drops: dict[int, tuple[str, float | None]] = {}
+    for k, direction in enumerate(directions, start=1):
+        if not has_ir:
+            drops[k] = (direction, 0.0)
+            continue
+        try:
+            start = values[f"irs_{k}{suffix}"]
+            stop = values[f"ire_{k}{suffix}"]
+            vp = values[f"irp_{k}{suffix}"]
+            vg = values[f"irg_{k}{suffix}"]
+        except KeyError:
+            drops[k] = (direction, None)
+            continue
+        drops[k] = (direction, vdd - (vp - vg) if stop > start else None)
+    return drops
 
 
 def unscaled_cap_per_um(wire, route: RouteInputs) -> float:
@@ -774,6 +821,14 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         other = edge_energy["fall" if edge == "rise" else "rise"][2]
         return vdd * charge - vdd * (i_init + other) / 2.0 * (settle - QUIET_S)
 
+    restorer_cell = resolved_end.cell if resolved_end.kind == "restorer" else None
+    stage_rise: list[float | None] = [None] * ir_cells(n_stages, restorer_cell is not None)
+    stage_fall: list[float | None] = [None] * len(stage_rise)
+    for edge, deck, out in (("rise", rise_deck, rise), ("fall", fall_deck, fall)):
+        drops = ir_drops(deck, out.values, vdd,
+                         measured_arrivals(cell, n_stages, edge, restorer_cell))
+        for k, (direction, drop) in drops.items():
+            (stage_rise if direction == "rise" else stage_fall)[k - 1] = drop
     elapsed = time.monotonic() - start
     log.debug("N=%d: %.2f s, %d ngspice run(s), rise %.4g ns fall %.4g ns", n_stages,
               elapsed, rise.runs + fall.runs, rise.values["delay"] * 1e9,
@@ -796,7 +851,9 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         stage_sigma_rise_early_s=rise_sigmas[0],
         stage_sigma_rise_late_s=rise_sigmas[1],
         stage_sigma_fall_early_s=fall_sigmas[0],
-        stage_sigma_fall_late_s=fall_sigmas[1])
+        stage_sigma_fall_late_s=fall_sigmas[1],
+        stage_ir_out_rise_v=tuple(stage_rise),
+        stage_ir_out_fall_v=tuple(stage_fall))
     return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
                     result, outcome)
 
@@ -880,6 +937,8 @@ def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: E
     sigmas: dict[str, tuple] = {}
     trans: dict[str, tuple[float, ...]] = {}
     stage_delay: dict[str, tuple[float, ...]] = {}
+    ir: dict[str, tuple[float | None, ...]] = {}
+    restorer_cell = resolved_end.cell if resolved_end.kind == "restorer" else None
     for edge in ("rise", "fall"):
         view = edge_view(deck, edge, measured)
         edge_out = dataclasses.replace(out, values=derived.edges[edge])
@@ -889,6 +948,10 @@ def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: E
         trans[edge] = tuple(derived.edges[edge][f"tr_{k}"] / deck.derate
                             for k in range(1, measured + 1))
         stage_delay[edge] = stage_delays(view, edge_out)
+        drops = ir_drops(deck, out.values, vdd,
+                         measured_arrivals(cell, n_stages, edge, restorer_cell),
+                         suffix=f"_{edge}")
+        ir[edge] = tuple(drops[k][1] for k in range(1, measured + 1))
     log.debug("N=%d: %.2f s, %d ngspice run(s), rise %.4g ns fall %.4g ns", n_stages,
               seconds, out.runs, derived.edges["rise"]["delay"] * 1e9,
               derived.edges["fall"]["delay"] * 1e9)
@@ -906,6 +969,7 @@ def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: E
         stage_delay_rise_s=stage_delay["rise"], stage_delay_fall_s=stage_delay["fall"],
         stage_sigma_rise_early_s=sigmas["rise"][0], stage_sigma_rise_late_s=sigmas["rise"][1],
         stage_sigma_fall_early_s=sigmas["fall"][0], stage_sigma_fall_late_s=sigmas["fall"][1],
+        stage_ir_out_rise_v=ir["rise"], stage_ir_out_fall_v=ir["fall"],
         mode="active")
     return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
                     result, outcome)
