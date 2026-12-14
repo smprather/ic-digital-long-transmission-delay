@@ -1,0 +1,197 @@
+# tests/test_config_update.py
+import tomllib
+from dataclasses import replace
+
+import pytest
+import tomlkit
+from conftest import DEMO_CONFIG
+
+from longhaul.config import load_config
+from longhaul.config_update import OPTIONS, apply_update, describe, missing_options
+
+
+def _copy_demo(tmp_path, text=None):
+    """A demo config copy whose relative assets resolve to the demo's own files."""
+    demo_dir = DEMO_CONFIG.parent
+    if text is None:
+        text = DEMO_CONFIG.read_text()
+    path = tmp_path / "demo.toml"
+    path.write_text(text)
+    for name in ("ihp-sg13cmos5l", "bin"):
+        link = tmp_path / name
+        if not link.exists():
+            link.symlink_to(demo_dir / name, target_is_directory=True)
+    return path
+
+
+def _remove(text, dotted):
+    """The config text with one dotted key deleted, formatting kept."""
+    doc = tomlkit.parse(text)
+    parts = dotted.split(".")
+    node = doc
+    for part in parts[:-1]:
+        node = node[part]
+    del node[parts[-1]]
+    return tomlkit.dumps(doc)
+
+
+def _is_subsequence(old_lines, new_lines):
+    remaining = iter(new_lines)
+    return all(any(line == candidate for candidate in remaining) for line in old_lines)
+
+
+@pytest.mark.parametrize("option", OPTIONS, ids=lambda option: option.key)
+def test_every_option_is_a_parser_default(option, tmp_path):
+    demo = load_config(DEMO_CONFIG)
+    path = _copy_demo(tmp_path, _remove(DEMO_CONFIG.read_text(), option.key))
+    missing = missing_options(path)
+    assert [o.key for o in missing.options] == [option.key]
+    assert missing.writable is True
+    apply_update(path, missing.options)
+    assert load_config(path) == replace(demo, path=path.resolve())
+
+
+def test_the_demo_config_lacks_no_option():
+    assert missing_options(DEMO_CONFIG).options == ()
+
+
+def test_an_update_keeps_every_other_byte(tmp_path):
+    doc = tomlkit.parse(DEMO_CONFIG.read_text())
+    del doc["solve"]["probe_window"]
+    del doc["config"]
+    old = tomlkit.dumps(doc)
+    path = _copy_demo(tmp_path, old)
+    missing = missing_options(path)
+    assert [o.key for o in missing.options] == [
+        "config.prompt_before_overwrite", "solve.probe_window"]
+    apply_update(path, missing.options)
+    new = path.read_text()
+    data = tomllib.loads(new)
+    assert data["solve"]["probe_window"] == 2
+    assert data["config"]["prompt_before_overwrite"] is False
+    assert _is_subsequence(old.splitlines(), new.splitlines())
+    lines = new.splitlines()
+    for option in missing.options:
+        for comment_line in option.comment.split("\n"):
+            assert f"# {comment_line}" in lines
+
+
+def test_an_update_is_idempotent(tmp_path):
+    path = _copy_demo(tmp_path, _remove(DEMO_CONFIG.read_text(), "solve.probe_window"))
+    first = missing_options(path)
+    apply_update(path, first.options)
+    once = path.read_text()
+    again = missing_options(path)
+    assert again.options == ()
+    apply_update(path, again.options)
+    assert path.read_text() == once
+
+
+def test_a_backup_is_kept(tmp_path):
+    original = _remove(DEMO_CONFIG.read_text(), "solve.probe_window")
+    path = _copy_demo(tmp_path, original)
+    apply_update(path, missing_options(path).options)
+    backup = path.with_name(path.name + ".bak")
+    assert backup.read_text() == original
+    assert path.read_text() != original
+
+
+def test_a_read_only_file_reports_not_writable(tmp_path):
+    original = _remove(DEMO_CONFIG.read_text(), "solve.probe_window")
+    path = _copy_demo(tmp_path, original)
+    path.chmod(0o444)
+    try:
+        missing = missing_options(path)
+        assert missing.writable is False
+        with pytest.raises(OSError):
+            apply_update(path, missing.options)
+        assert path.read_text() == original
+        assert not path.with_name(path.name + ".bak").exists()
+    finally:
+        path.chmod(0o644)
+
+
+def test_a_read_only_directory_falls_back_to_writing_in_place(tmp_path):
+    directory = tmp_path / "cfgdir"
+    directory.mkdir()
+    demo_dir = DEMO_CONFIG.parent
+    for name in ("ihp-sg13cmos5l", "bin"):
+        (directory / name).symlink_to(demo_dir / name, target_is_directory=True)
+    path = directory / "demo.toml"
+    path.write_text(_remove(DEMO_CONFIG.read_text(), "solve.probe_window"))
+    directory.chmod(0o555)
+    try:
+        missing = missing_options(path)
+        assert missing.writable is True
+        apply_update(path, missing.options)
+        assert tomllib.loads(path.read_text())["solve"]["probe_window"] == 2
+        assert load_config(path).probe_window == 2
+    finally:
+        directory.chmod(0o755)
+
+
+def test_a_dotted_subtable_is_not_duplicated(tmp_path):
+    text = DEMO_CONFIG.read_text()
+    old_header = "[measure.ir_drop]\nwindow_start_pct = 10.0\nwindow_end_pct = 75.0\n"
+    assert old_header in text
+    dotted = text.replace(old_header, "").replace(
+        "delay_target_swing_pct = 50.0\n",
+        "delay_target_swing_pct = 50.0\nir_drop.x = 1\n", 1)
+    path = _copy_demo(tmp_path, dotted)
+    missing = missing_options(path)
+    assert [o.key for o in missing.options] == [
+        "measure.ir_drop.window_start_pct", "measure.ir_drop.window_end_pct"]
+    apply_update(path, missing.options)
+    new = path.read_text()
+    data = tomllib.loads(new)
+    assert data["measure"]["ir_drop"] == {
+        "x": 1, "window_start_pct": 10.0, "window_end_pct": 75.0}
+    loaded = load_config(path)
+    assert (loaded.ir_window_start_pct, loaded.ir_window_end_pct) == (10.0, 75.0)
+
+
+def test_feature_tables_are_never_added(tmp_path):
+    path = _copy_demo(tmp_path, _remove(DEMO_CONFIG.read_text(), "solve.probe_window"))
+    missing = missing_options(path)
+    assert [o.key for o in missing.options] == ["solve.probe_window"]
+    excluded = ("execution.lsf", "spice.lpe", "side_routes", "experimental", "variation")
+    assert not any(o.key.startswith(excluded) for o in OPTIONS)
+    apply_update(path, missing.options)
+    new = path.read_text()
+    assert "[execution.lsf]" not in new
+    data = tomllib.loads(new)
+    assert "lsf" not in data.get("execution", {})
+
+
+def test_an_out_of_order_subtable_keeps_its_header(tmp_path):
+    text = DEMO_CONFIG.read_text()
+    block = "[measure.ir_drop]\nwindow_start_pct = 10.0\nwindow_end_pct = 75.0\n"
+    assert block in text
+    moved = text.replace(block, "")
+    moved += "\n[measure.ir_drop]\nwindow_end_pct = 75.0\n"
+    path = _copy_demo(tmp_path, moved)
+    missing = missing_options(path)
+    assert [o.key for o in missing.options] == ["measure.ir_drop.window_start_pct"]
+    apply_update(path, missing.options)
+    new = path.read_text()
+    data = tomllib.loads(new)
+    assert data["measure"]["ir_drop"] == {
+        "window_end_pct": 75.0, "window_start_pct": 10.0}
+    assert load_config(path).ir_window_start_pct == 10.0
+    assert new.count("[measure.ir_drop]") == 1
+
+
+def test_describe_names_the_defaults_and_the_backup(tmp_path):
+    path = _copy_demo(tmp_path, _remove(DEMO_CONFIG.read_text(), "solve.probe_window"))
+    path.chmod(0o444)
+    try:
+        missing = missing_options(path)
+        text = describe(missing, updated=False)
+        assert str(path) in text and "not writable" in text
+        assert "this run uses `solve.probe_window = 2`" in text
+        updated = describe(missing, updated=True)
+        assert "added 1 new option(s)" in updated
+        assert f"{path.name}.bak" in updated
+        assert "`solve.probe_window = 2`" in updated
+    finally:
+        path.chmod(0o644)

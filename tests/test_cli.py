@@ -7,9 +7,9 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-
 from conftest import CONFIG
 from helpers import canned_result, fake_tech
+
 from longhaul import outputs
 from longhaul.cli import _print_summary, main
 from longhaul.config import LsfSettings
@@ -565,3 +565,175 @@ def test_an_aborted_sweep_exits_1_and_names_the_point(fake_cli, monkeypatch, cap
     assert "boom" in out
     rows = list(csv.DictReader((fake_cli.out / "points.csv").open()))
     assert len(rows) == 2
+
+
+# --- config update hooks ------------------------------------------------------
+
+
+def _without(text, dotted):
+    import tomlkit
+
+    doc = tomlkit.parse(text)
+    parts = dotted.split(".")
+    node = doc
+    for part in parts[:-1]:
+        node = node[part]
+    del node[parts[-1]]
+    return tomlkit.dumps(doc)
+
+
+def _with_prompt(text):
+    assert "prompt_before_overwrite = false" in text
+    return text.replace("prompt_before_overwrite = false",
+                        "prompt_before_overwrite = true", 1)
+
+
+def test_a_complete_config_is_not_touched(fake_cli, tmp_path, monkeypatch, capsys,
+                                          _no_config_update):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul import config_update
+
+    path = demo_config_copy(tmp_path, _demo_text())
+    before = path.read_text()
+    monkeypatch.setattr(config_update, "update_config_cli", _no_config_update.cli)
+    monkeypatch.setattr(config_update, "apply_update",
+                        lambda *a, **k: pytest.fail("wrote a complete config"))
+    assert main(["sweep", "--config", str(path), "--sweep", str(fake_cli.sweep),
+                 "--out", str(fake_cli.out)]) == 0
+    assert path.read_text() == before
+    assert not path.with_name(path.name + ".bak").exists()
+    assert capsys.readouterr().err == ""
+
+
+def test_the_silent_update_adds_missing_options_and_says_so(
+        tmp_path, monkeypatch, capsys, _no_config_update):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul import config_update
+
+    text = _without(_demo_text(), "solve.probe_window")
+    path = demo_config_copy(tmp_path, text)
+    monkeypatch.setattr(config_update, "update_config_cli", _no_config_update.cli)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted without the option"))
+    config_update.update_config_cli(path)
+    assert "probe_window = 2" in path.read_text()
+    backup = path.with_name(path.name + ".bak")
+    assert backup.read_text() == text
+    err = capsys.readouterr().err
+    assert (f"updated {path}: added 1 new option(s) at their defaults "
+            f"(backup {backup.name})") in err
+
+
+def test_prompt_before_overwrite_asks_and_updates_on_yes(
+        tmp_path, monkeypatch, capsys, _no_config_update):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul import config_update
+
+    text = _with_prompt(_without(_demo_text(), "solve.probe_window"))
+    path = demo_config_copy(tmp_path, text)
+    monkeypatch.setattr(config_update, "update_config_cli", _no_config_update.cli)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    prompts = []
+
+    def answer(prompt):
+        prompts.append(prompt)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", answer)
+    config_update.update_config_cli(path)
+    assert prompts == [f"Add 1 new option(s) to {path} at their defaults? [y/N] "]
+    assert "probe_window = 2" in path.read_text()
+    assert "updated" in capsys.readouterr().err
+
+
+def test_prompt_before_overwrite_no_prints_that_defaults_are_used(
+        tmp_path, monkeypatch, capsys, _no_config_update):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul import config_update
+
+    text = _with_prompt(_without(_demo_text(), "solve.probe_window"))
+    path = demo_config_copy(tmp_path, text)
+    monkeypatch.setattr(config_update, "update_config_cli", _no_config_update.cli)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    config_update.update_config_cli(path)
+    assert path.read_text() == text
+    assert not path.with_name(path.name + ".bak").exists()
+    err = capsys.readouterr().err
+    assert "this run uses `solve.probe_window = 2`" in err
+
+
+def test_prompt_without_a_tty_warns_and_does_not_write(
+        tmp_path, monkeypatch, capsys, _no_config_update):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul import config_update
+
+    text = _with_prompt(_without(_demo_text(), "solve.probe_window"))
+    path = demo_config_copy(tmp_path, text)
+    monkeypatch.setattr(config_update, "update_config_cli", _no_config_update.cli)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted without a TTY"))
+    config_update.update_config_cli(path)
+    assert path.read_text() == text
+    assert not path.with_name(path.name + ".bak").exists()
+    err = capsys.readouterr().err
+    lines = [line for line in err.splitlines() if line.strip()]
+    assert len(lines) == 1
+    assert "this run uses" in err and "prompt_before_overwrite = false" in err
+
+
+def test_an_unwritable_config_warns_and_the_run_goes_on(
+        fake_cli, tmp_path, monkeypatch, capsys, _no_config_update):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul import config_update
+
+    text = _without(_demo_text(), "solve.probe_window")
+    path = demo_config_copy(tmp_path, text)
+    path.chmod(0o444)
+    try:
+        monkeypatch.setattr(config_update, "update_config_cli", _no_config_update.cli)
+        assert main(["sweep", "--config", str(path), "--sweep", str(fake_cli.sweep),
+                     "--out", str(fake_cli.out)]) == 0
+        err = capsys.readouterr().err
+        assert "is not writable" in err
+        assert "this run uses `solve.probe_window = 2`" in err
+        assert path.read_text() == text
+    finally:
+        path.chmod(0o644)
+
+
+def test_check_reports_missing_options_and_never_writes(
+        fake_cli, tmp_path, monkeypatch, capsys, _no_config_update):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul import config_update
+
+    text = _without(_demo_text(), "solve.probe_window")
+    path = demo_config_copy(tmp_path, text)
+    monkeypatch.setattr(config_update, "update_config_cli", _no_config_update.cli)
+    assert main(["check", "--config", str(path)]) == 0
+    assert path.read_text() == text
+    assert not path.with_name(path.name + ".bak").exists()
+    err = capsys.readouterr().err
+    assert "solve.probe_window = 2" in err
+
+
+def test_a_config_that_does_not_load_is_not_updated(
+        tmp_path, monkeypatch, capsys, _no_config_update):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul import config_update
+
+    bad = _demo_text().replace('policy = "auto"', 'policy = "nope"', 1)
+    path = demo_config_copy(tmp_path, _without(bad, "solve.probe_window"))
+    monkeypatch.setattr(config_update, "update_config_cli", _no_config_update.cli)
+    config_update.update_config_cli(path)
+    assert path.read_text() == _without(bad, "solve.probe_window")
+    assert not path.with_name(path.name + ".bak").exists()
+    assert capsys.readouterr().err == ""

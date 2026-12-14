@@ -56,7 +56,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from longhaul import outputs
+from longhaul import config_update, outputs
 from longhaul.active_deck import CycleTiming
 from longhaul.calibrate import calibrate_pi
 from longhaul.compute import FARM, LOCAL, window_budget
@@ -66,8 +66,8 @@ from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
 from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
-from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
+from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
 from longhaul.gui.session import LoadWorker
 from longhaul.gui.side_routes import SideRoutesDialog
@@ -399,6 +399,7 @@ class MainWindow(QMainWindow):
         self._reload_worker: LoadWorker | None = None
         self._reload_loaded = None
         self._reload_error = None
+        self._reload_config_notice: str | None = None
         self._reload_panel: LoadProgressPanel | None = None
         self._reload_progress: QtLoadProgress | None = None
         # The window's one compute budget, installed before any tab exists:
@@ -416,6 +417,7 @@ class MainWindow(QMainWindow):
         self._accepted_tech: Tech | None = None
         self._state = "idle"
         self._notice: str | None = None  # why no snapshot could be submitted
+        self._config_notice: str | None = None  # a config update was written
         self._progress: str | None = None
         self._failure: tuple[str, tuple[str, ...]] | None = None  # message, simulator logs
         self._drawn: tuple[int, bool] | None = None  # what the panel and plots show
@@ -1050,6 +1052,12 @@ class MainWindow(QMainWindow):
     def status_text(self) -> str:
         return self.status_label.text()
 
+    def show_config_notice(self, text: str | None) -> None:
+        """Show a config-update notice in the status bar before a solve starts."""
+        self._config_notice = text
+        if self._state in ("idle", "pending"):
+            self._render()
+
     # -- submitted snapshot, accepted result, previous result ----------------------
 
     @property
@@ -1316,6 +1324,7 @@ class MainWindow(QMainWindow):
     def _start_solve(self) -> None:
         if self._closing:
             return
+        self._config_notice = None
         if self._cut_error is not None:
             self._state, self._notice = "idle", self._cut_error
             self._render()
@@ -1528,11 +1537,13 @@ class MainWindow(QMainWindow):
         if state == "running":
             return (f"solving: {self._progress}" if self._progress else "solving …"), False
         if state == "pending":
+            if self._config_notice:
+                return self._config_notice, False
             if not self.auto_update_check.isChecked():
                 return "inputs changed — press Run solve", False
             return "waiting for the inputs to settle …", False
         if state == "idle":
-            return self._notice or "", False
+            return self._notice or self._config_notice or "", False
         if state == "failed":
             message, logs = self._failure or (f"error: {result.error}" if result else "", ())
             links = _log_links(logs)
@@ -2117,6 +2128,8 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self._reload_action.setEnabled(False)
+        self._reload_config_notice = config_update.update_config_gui(
+            self.session.config_path, self)
         self._set_status("Reloading config…")
         # The load panel rides as an overlay on the central area until the
         # swap (or the error box); the worker thread stays unowned by it.
@@ -2180,13 +2193,19 @@ class MainWindow(QMainWindow):
             return  # the user quit while the config loaded; stay closed
         if self._reload_error is not None:
             error, self._reload_error = self._reload_error, None
+            self._reload_config_notice = None
             self._reload_failed(error)
         elif self._reload_loaded is not None:
             loaded, self._reload_loaded = self._reload_loaded, None
             try:
-                self.session.reload(self, loaded)
+                new = self.session.reload(self, loaded)
             except Exception as error:  # noqa: BLE001 - any failure keeps this window
+                self._reload_config_notice = None
                 self._reload_failed(error)
+            else:
+                if self._reload_config_notice:
+                    new.show_config_notice(self._reload_config_notice)
+                    self._reload_config_notice = None
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True

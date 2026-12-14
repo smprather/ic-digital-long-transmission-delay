@@ -11,6 +11,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QCoreApplication, Qt, QThread, pyqtSignal
 
+from longhaul import config_update
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import LibertyCache
 from longhaul.load_progress import LoadProgress
@@ -48,6 +49,7 @@ class GuiSession:
         self._loaded: Loaded | None = None
         self._load_error: Exception | None = None
         self.startup_error: str | None = None
+        self._start_config_notice: str | None = None
 
     def load(self, progress: LoadProgress | None = None,
              cancel: CancelToken | None = None) -> Loaded:
@@ -67,9 +69,18 @@ class GuiSession:
         """Build the window for `loaded` (loading first when not given), preload it."""
         from longhaul.gui.main_window import MainWindow
 
-        tech, solve_file, sweep, problem = self.load() if loaded is None else loaded
+        notice = None
+        if loaded is None:
+            notice = config_update.update_config_gui(self.config_path)
+            tech, solve_file, sweep, problem = self.load()
+        else:
+            tech, solve_file, sweep, problem = loaded
+            notice = self._start_config_notice
+            self._start_config_notice = None
         window = MainWindow(tech, session=self, **window_kwargs)
         window.preload(solve=solve_file, sweep=sweep, problem=problem)
+        if notice:
+            window.show_config_notice(notice)
         self.window = window
         return window
 
@@ -107,6 +118,7 @@ class GuiSession:
         """
         from longhaul.gui.loading import LoadingWindow, QtLoadProgress
 
+        self._start_config_notice = config_update.update_config_gui(self.config_path)
         token = CancelToken()
         progress = QtLoadProgress()
         loading = LoadingWindow(f"Long-haul delay · {self.config_path.stem}")

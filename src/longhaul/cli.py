@@ -14,7 +14,7 @@ from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
 
-from longhaul import outputs
+from longhaul import config_update, outputs
 from longhaul.calibrate import calibrate_pi, smallest_cell_width_um
 from longhaul.doctor import Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
@@ -89,8 +89,10 @@ def _load_progress():
     return RichLoadProgress(Console(stderr=True))
 
 
-def _load(config) -> Tech:
+def _load(config, *, update: bool = True) -> Tech:
     """load_tech with the stderr progress bar when there is a terminal."""
+    if update:
+        config_update.update_config_cli(Path(config))
     return load_tech(config, progress=_load_progress())
 
 
@@ -161,7 +163,8 @@ def _parse_sets(pairs: list[str]) -> dict:
 
 
 def _check(args) -> int:
-    tech = _load(args.config)
+    config_update.report_config_cli(Path(args.config))
+    tech = _load(args.config, update=False)
     pvt = tech.pvt
     print(f"PVT: {pvt.corner} {pvt.voltage:g} V {pvt.temperature:.1f} C")
     print("libraries:")

@@ -8,6 +8,11 @@
 # Paths expand ~ and $VARS. Regexes are Python `re` syntax; single-quoted
 # TOML strings keep backslashes literal.
 
+[config]
+# Ask before adding newly introduced options to this file. When false they are
+# written at their defaults without asking.
+prompt_before_overwrite = false
+
 [liberty]
 # Folders searched for Liberty files. A file is loaded when its full path
 # matches one of the [[liberty.sources]] regexes.
@@ -188,10 +193,11 @@ max = 200.0
 # Sliders snap to step, and a tick marks every step.
 step = 10.0
 
-# Run policy for sweeps and optimizations. Uncommented, the first failed point
-# or candidate stops the run (results so far are kept) instead of continuing.
-# [execution]
-# abort_on_failure = true
+# Run policy for sweeps and optimizations. With abort_on_failure = true, the
+# first failed point or candidate stops the run (results so far are kept)
+# instead of continuing.
+[execution]
+abort_on_failure = false
 
 [solve]
 # Max-transition slider default, in ns. The slider's range runs from the
@@ -211,11 +217,11 @@ max_stages = 64
 
 # Where the stage count search starts: "liberty" (the default) estimates N from
 # the cell's transition tables; "one" scans from N=1 as before.
-# scan_start = "liberty"
+scan_start = "liberty"
 # Counts probed per round of the stage count search (at most half the
 # workers). 2 probes a candidate and the count below it; larger windows
 # finish sooner and use more CPU.
-# probe_window = 2
+probe_window = 2
 
 # ngspice transient step; written as both tstep and tmax in `.tran`.
 # "auto" sizes it from the fastest stage's estimated transition:

@@ -513,7 +513,7 @@ def test_scan_start_defaults_to_liberty():
 def test_scan_start_one_is_accepted(tmp_path):
     path = tmp_path / "s.toml"
     path.write_text(CONFIG.read_text().replace(
-        "[solve]\n", '[solve]\nscan_start = "one"\n', 1))
+        'scan_start = "liberty"', 'scan_start = "one"', 1))
     assert load_config(path).scan_start == "one"
 
 
@@ -523,8 +523,7 @@ def test_probe_window_defaults_to_2():
 
 def test_probe_window_reads_an_integer(tmp_path):
     path = tmp_path / "s.toml"
-    path.write_text(CONFIG.read_text().replace(
-        "[solve]\n", '[solve]\nprobe_window = 4\n', 1))
+    path.write_text(CONFIG.read_text().replace("probe_window = 2", "probe_window = 4", 1))
     assert load_config(path).probe_window == 4
 
 
@@ -532,7 +531,7 @@ def test_probe_window_reads_an_integer(tmp_path):
 def test_probe_window_rejects_zero_and_non_integers(tmp_path, value):
     path = tmp_path / "s.toml"
     path.write_text(CONFIG.read_text().replace(
-        "[solve]\n", f'[solve]\nprobe_window = {value}\n', 1))
+        "probe_window = 2", f"probe_window = {value}", 1))
     with pytest.raises(ConfigError, match=r"solve\.probe_window"):
         load_config(path)
 
@@ -540,7 +539,7 @@ def test_probe_window_rejects_zero_and_non_integers(tmp_path, value):
 def test_scan_start_rejects_other_values(tmp_path):
     path = tmp_path / "s.toml"
     path.write_text(CONFIG.read_text().replace(
-        "[solve]\n", '[solve]\nscan_start = "middle"\n', 1))
+        'scan_start = "liberty"', 'scan_start = "middle"', 1))
     with pytest.raises(ConfigError, match=r"solve\.scan_start.*liberty, one"):
         load_config(path)
 
@@ -725,7 +724,9 @@ def test_ir_window_defaults_and_validation(tmp_path):
 
 def _config_with_execution(tmp_path, body: str, lsf_body: str | None = None) -> Path:
     path = tmp_path / "execution.toml"
-    text = CONFIG.read_text() + f"\n[execution]\n{body}\n"
+    base = CONFIG.read_text().replace(
+        "[execution]\nabort_on_failure = false\n", "", 1)
+    text = base + f"\n[execution]\n{body}\n"
     if lsf_body is not None:
         text += f"\n[execution.lsf]\n{lsf_body}\n"
     path.write_text(text)
@@ -747,3 +748,18 @@ def test_abort_on_failure_is_read_from_execution(tmp_path):
 def test_abort_on_failure_must_be_a_bool(tmp_path):
     with pytest.raises(ConfigError, match=r"execution\.abort_on_failure"):
         load_config(_config_with_execution(tmp_path, 'abort_on_failure = "yes"'))
+
+
+def test_prompt_before_overwrite_defaults_off():
+    assert load_config(CONFIG).prompt_before_overwrite is False
+
+
+def test_prompt_before_overwrite_is_read_from_config(tmp_path):
+    path = config_with_key(tmp_path, "config.prompt_before_overwrite", True)
+    assert load_config(path).prompt_before_overwrite is True
+
+
+def test_prompt_before_overwrite_must_be_a_bool(tmp_path):
+    path = config_with_key(tmp_path, "config.prompt_before_overwrite", "yes")
+    with pytest.raises(ConfigError, match=r"config\.prompt_before_overwrite"):
+        load_config(path)

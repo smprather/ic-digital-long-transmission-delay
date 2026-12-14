@@ -486,6 +486,14 @@ def config_with_libraries(tmp_path: Path, libraries, prebuilt=(), algorithm=None
     return path
 
 
+def demo_config_copy(tmp_path: Path, text: str | None = None,
+                     name: str = "demo.toml") -> Path:
+    """A copy of the demo config whose asset paths keep pointing at the demo's files."""
+    path = tmp_path / name
+    path.write_text(_demo_text() if text is None else text)
+    return path
+
+
 def _toml_literal(value) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"

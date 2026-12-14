@@ -51,6 +51,25 @@ def _isolated_cache_home(tmp_path_factory, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_config_update(monkeypatch):
+    """Turn the config update hooks off so no test rewrites a config file on disk.
+
+    Yields the real hooks so the update's own tests can put them back.
+    """
+    from types import SimpleNamespace
+
+    from longhaul import config_update
+
+    hooks = SimpleNamespace(cli=config_update.update_config_cli,
+                            gui=getattr(config_update, "update_config_gui", None))
+    monkeypatch.setattr(config_update, "update_config_cli", lambda path: None)
+    if hooks.gui is not None:
+        monkeypatch.setattr(config_update, "update_config_gui",
+                            lambda path, parent=None: None)
+    return hooks
+
+
+@pytest.fixture(autouse=True)
 def _held_windows():
     """Set up before qtbot, so it is finalized after qtbot has closed the windows."""
     from helpers import HELD

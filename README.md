@@ -778,6 +778,43 @@ extracted cell netlists), reduces the netlists to one lump at runtime and
 solves. It needs ngspice and Magic but no PDK checkout; `longhaul demo --gui`
 opens the GUI on the same config.
 
+### Config updates
+
+When a main config file lacks options that a newer longhaul added, loading it
+writes them into the file at their defaults, so the run behaves exactly as it
+would have with the old file. Only the main config file (`--config`, or the
+GUI's config) is updated; sweep, optimize and solve files are not. Before the
+update the old text is copied beside it as `<name>.bak` (for example
+`myconfig.toml.bak`), replacing an older backup. Every other byte of the file
+— comments, order, spacing — is kept, and an added key sits at the end of its
+table with its comment above it.
+
+An inserted value is active and pinned: a later longhaul that changes a
+default leaves the value in this file alone; delete the line to follow the new
+default. Keys inside optional feature tables (`[execution.lsf]`,
+`[spice.lpe*]`, `[side_routes]`, `[experimental]`, `[variation]`) are never
+added, and neither are required keys.
+
+To be asked before an update:
+
+```toml
+[config]
+prompt_before_overwrite = true
+```
+
+The CLI asks on a terminal; without a terminal it writes nothing and prints a
+one-line warning that the run uses the defaults. The GUI shows a dialog that
+lists the options with Update and Not now; Not now keeps the file and asks
+again at the next open or reload. A silent update prints the line
+`updated <file>: added N new option(s) at their defaults (backup <name>.bak)`
+on stderr in the CLI, and shows it in the GUI's status bar.
+
+When the config file is not writable, nothing is written: the CLI prints a
+warning and the GUI shows a "Config not updated" dialog, both naming each
+missing option and saying the run uses its default value. `longhaul check`
+reports missing options and never writes, and a config that fails validation
+is never updated — its existing error is what you see.
+
 ### Abort on the first failure
 
 By default a sweep or an optimizer run carries on past a failure and reports

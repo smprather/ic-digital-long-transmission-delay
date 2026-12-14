@@ -161,6 +161,7 @@ class Config:
     variation_sigma: float
     execution_lsf: LsfSettings | None
     abort_on_failure: bool
+    prompt_before_overwrite: bool
     rail_pins: dict[str, str] = field(default_factory=dict)
     lpe_prebuilt_libraries: tuple[Path, ...] = ()
     simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
@@ -858,6 +859,8 @@ def load_config(path: Path) -> Config:
         execution_lsf=_lsf_settings(root, base),
         abort_on_failure=bool(_optional_scalar(
             root, "execution.abort_on_failure", "bool")),
+        prompt_before_overwrite=bool(_optional_scalar(
+            root, "config.prompt_before_overwrite", "bool")),
         rail_pins=_rail_pins(root),
     )
     _check_values(cfg)
