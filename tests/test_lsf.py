@@ -211,6 +211,35 @@ def test_stage_inputs_copies_the_include_tree_and_osdi_modules(tmp_path):
     assert staged_osdi.read_bytes() == osdi.read_bytes()
 
 
+def test_stage_inputs_stages_a_read_only_include_tree(tmp_path):
+    """#18: a locked PDK (0444 files) stages, rewrites and cleans up."""
+    import shutil
+    import stat
+
+    from longhaul.lsf import stage_inputs
+
+    pdk = tmp_path / "pdk"
+    pdk.mkdir()
+    extra = pdk / "extra.inc"
+    extra.write_text("* extra\n")
+    model = pdk / "models.lib"
+    model.write_text(f".include {extra}\n")
+    for path in (extra, model):
+        path.chmod(0o444)
+    staging = tmp_path / "staging"
+
+    stage_inputs(f".lib {model} mos_tt\n", staging)
+
+    staged_model = staging / str(model).lstrip("/")
+    staged_extra = staging / str(extra).lstrip("/")
+    assert f".include {staged_extra}" in staged_model.read_text()
+    for staged in (staged_model, staged_extra):
+        assert staged.stat().st_mode & stat.S_IWUSR
+    # The sources keep their own modes.
+    assert not model.stat().st_mode & stat.S_IWUSR
+    shutil.rmtree(staging)
+
+
 def test_stage_inputs_stages_every_model_section_file(tmp_path):
     from longhaul.lsf import stage_inputs
 

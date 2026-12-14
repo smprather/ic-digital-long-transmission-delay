@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import sys
 import threading
 import time
@@ -355,6 +356,9 @@ def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool,
     if not source.is_file():
         return target
     shutil.copy2(source, target)
+    # copy2 keeps the source's mode, and a locked PDK is 0444: the staged copy
+    # must stay writable to its owner, so an include rewrite can replace it.
+    target.chmod(stat.S_IMODE(target.stat().st_mode) | stat.S_IRUSR | stat.S_IWUSR)
     if follow:
         text = source.read_text(errors="replace")
         rewritten = _rewrite_text(text, staging, staged, source.parent)
