@@ -67,6 +67,7 @@ from longhaul.execution import farm_max_jobs
 from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
+from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
 from longhaul.gui.session import LoadWorker
 from longhaul.gui.side_routes import SideRoutesDialog
@@ -398,6 +399,8 @@ class MainWindow(QMainWindow):
         self._reload_worker: LoadWorker | None = None
         self._reload_loaded = None
         self._reload_error = None
+        self._reload_panel: LoadProgressPanel | None = None
+        self._reload_progress: QtLoadProgress | None = None
         # The window's one compute budget, installed before any tab exists:
         # Solve, Sweep and Optimize draw their slots from it at once.
         tech.compute = window_budget(tech.workers, farm_max_jobs(tech))
@@ -2103,12 +2106,43 @@ class MainWindow(QMainWindow):
                 return
         self._reload_action.setEnabled(False)
         self._set_status("Reloading config…")
-        worker = LoadWorker(self.session)
+        # The load panel rides as an overlay on the central area until the
+        # swap (or the error box); the worker thread stays unowned by it.
+        panel = LoadProgressPanel(self.centralWidget())
+        panel.set_heading(f"Loading {self.session.config_path.name}…")
+        progress = QtLoadProgress()
+        progress.phase_changed.connect(panel.on_phase)
+        progress.liberty_listed.connect(panel.on_liberty_started)
+        progress.file_begun.connect(panel.on_file_started)
+        progress.file_progressed.connect(panel.on_file_progress)
+        progress.file_ended.connect(panel.on_file_done)
+        self._reload_panel = panel
+        self._reload_progress = progress
+        self._position_reload_panel()
+        panel.show()
+        panel.raise_()
+        worker = LoadWorker(self.session, progress)
         worker.done.connect(self._on_reload_done)
         worker.failed.connect(self._on_reload_failed)
         worker.finished.connect(self._on_reload_finished)
         self._reload_worker = worker
         worker.start()
+
+    def _position_reload_panel(self) -> None:
+        panel = self._reload_panel
+        central = self.centralWidget()
+        if panel is None or central is None:
+            return
+        panel.adjustSize()
+        size = panel.size()
+        panel.move((central.width() - size.width()) // 2,
+                   (central.height() - size.height()) // 2)
+
+    def _clear_reload_panel(self) -> None:
+        panel, self._reload_panel = self._reload_panel, None
+        self._reload_progress = None
+        if panel is not None:
+            panel.deleteLater()
 
     def _on_reload_done(self, loaded) -> None:
         # Only store the outcome: the swap waits for `finished`, when the
@@ -2129,6 +2163,7 @@ class MainWindow(QMainWindow):
 
     def _on_reload_finished(self) -> None:
         self._reload_worker = None
+        self._clear_reload_panel()
         if self._closing or self.session is None:
             return  # the user quit while the config loaded; stay closed
         if self._reload_error is not None:

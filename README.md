@@ -73,7 +73,7 @@ designs in batches to find the best layer, width and driver for a route.
 - Nothing extra for
   [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools):
   it is not published on PyPI, so `pyproject.toml` pins it by exact git
-  commit (`49ddd02361e927952f41e4df50e161091a92a49c`) and both the
+  commit (`66be939f8858be902938d6760e67a015b37da451`) and both the
   development install and the wheel install fetch and build it from GitHub.
   That first build needs network access and Rust/cargo on `PATH`.
 - ngspice 46 and Magic 8.3
@@ -201,6 +201,16 @@ uv run longhaul check --config configs/sg13cmos5l_slow.toml
 It prints the PVT corner, the Liberty libraries, every catalog cell and the
 routing layers. The shipped config simulates the slow corner (SS, 1.08 V,
 125 °C).
+
+While the technology loads, every CLI command run on a terminal shows a
+progress bar on stderr: the Liberty read fills as each file parses, naming the
+files in flight, then the catalog, tech LEF, tool and input-hash steps each
+show a spinner, and one summary line stays, e.g. `loaded in 45.2 s: Liberty 8
+files, 4.5 GB in 42.1 s (2 reused)`. Redirected stderr gets nothing, so
+scripted output is unchanged. The GUI opens at once with the same progress in
+a loading window, replaced by the main window when the load is done; its
+Cancel button, or closing it, stops the load even mid-file and exits with code
+130. File > Reload config shows the same panel over the window.
 
 ### Solve a route
 

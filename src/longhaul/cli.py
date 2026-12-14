@@ -76,6 +76,22 @@ def cancel_on_signals(cancel: CancelToken, signums: tuple[int, ...]):
             signal.signal(n, old)
 
 
+def _load_progress():
+    """The rich load bar on stderr when it is a terminal, else nothing."""
+    if not sys.stderr.isatty():
+        return None
+    from rich.console import Console
+
+    from longhaul.tui_progress import RichLoadProgress
+
+    return RichLoadProgress(Console(stderr=True))
+
+
+def _load(config) -> Tech:
+    """load_tech with the stderr progress bar when there is a terminal."""
+    return load_tech(config, progress=_load_progress())
+
+
 def _fail(message: str) -> int:
     print(f"error: {message}", file=sys.stderr)
     return 2
@@ -143,7 +159,7 @@ def _parse_sets(pairs: list[str]) -> dict:
 
 
 def _check(args) -> int:
-    tech = load_tech(args.config)
+    tech = _load(args.config)
     pvt = tech.pvt
     print(f"PVT: {pvt.corner} {pvt.voltage:g} V {pvt.temperature:.1f} C")
     print("libraries:")
@@ -247,7 +263,7 @@ def _solve(args) -> int:
         return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
     solve_path = getattr(args, "solve", None)
     solve_file = load_solve(solve_path) if solve_path is not None else None
-    tech = load_tech(args.config)
+    tech = _load(args.config)
     _begin_run(tech)
     route = default_route(tech.cfg, tech.catalog, tech.stack)
     sigma = None
@@ -283,7 +299,7 @@ def _calibrate(args) -> int:
                                              and args.max_tran_ns > 0):
         return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
     solve_file = load_solve(args.solve) if args.solve is not None else None
-    tech = load_tech(args.config)
+    tech = _load(args.config)
     _begin_run(tech)
     route = default_route(tech.cfg, tech.catalog, tech.stack)
     max_tran_ns = args.max_tran_ns if args.max_tran_ns is not None else tech.cfg.default_max_tran_ns
@@ -382,7 +398,7 @@ def _sweep(args) -> int:
     _require_extra("sweep PNG export", "plots", "matplotlib")
     if args.html:
         _require_extra("sweep --html", "plots", "plotly")
-    tech = load_tech(args.config)
+    tech = _load(args.config)
     _begin_run(tech)
     if (code := _replay_guard(spec.provenance.settings if spec.provenance else None,
                               tech, args.strict)):
@@ -452,7 +468,7 @@ def _optimize(args) -> int:
     problem = load_problem(args.opt)
     if args.html:
         _require_extra("optimize --html", "plots", "plotly")
-    tech = load_tech(args.config)
+    tech = _load(args.config)
     _begin_run(tech)
     check_problem(problem, tech)
     if args.jobs is not None:
@@ -562,17 +578,20 @@ def _gui(args) -> int:
         isolate_from_desktop()
         app = QApplication([sys.argv[0]])
     install_theme(app)
-    try:
-        # The study files first: a bad one needs no tools. `demo --gui` has none.
-        session = GuiSession(args.config, solve_path=getattr(args, "solve", None),
-                             sweep_path=getattr(args, "sweep", None),
-                             opt_path=getattr(args, "opt", None))
-        # No window local: the session owns the window, so a reload can free it.
-        session.open_window().show()
-    except (ConfigError, PlanError, RouteError) as e:
-        gui.show_startup_error(str(e))
-        return _fail(str(e))
-    return app.exec()
+    # The study files first: a bad one needs no tools. `demo --gui` has none.
+    # The loading window shows at once; a failed load exits the app with 1
+    # (recorded on the session), which still maps to `_fail`'s exit code.
+    # No window local: the session owns the window, so a reload can free it.
+    session = GuiSession(args.config, solve_path=getattr(args, "solve", None),
+                         sweep_path=getattr(args, "sweep", None),
+                         opt_path=getattr(args, "opt", None))
+    session.start()
+    code = app.exec()
+    if code == 130:  # the user cancelled the launch load: exit quietly
+        return 130
+    if code:
+        return _fail(session.startup_error or "the GUI failed to load its config")
+    return 0
 
 
 DEMO_CONFIG = Path(__file__).parent / "demo" / "demo.toml"

@@ -189,9 +189,10 @@ def test_metadata_forwards_workers_to_load_libraries(monkeypatch):
     seen = []
     real_load = tech.load_libraries
 
-    def spy(cfg, workers=None, cache=None):
+    def spy(cfg, workers=None, cache=None, progress=None, cancel=None):
         seen.append(workers)
-        return real_load(cfg, workers=workers, cache=cache)
+        return real_load(cfg, workers=workers, cache=cache, progress=progress,
+                         cancel=cancel)
 
     monkeypatch.setattr(tech, "load_libraries", spy)
     tech._metadata(load_config(CONFIG), workers=3)

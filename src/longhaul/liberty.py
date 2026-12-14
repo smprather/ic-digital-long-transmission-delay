@@ -6,11 +6,16 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import liberty_tools
 
 from longhaul.config import Config
 from longhaul.errors import ConfigError
+from longhaul.load_progress import LibertyFile, LoadProgress
+
+if TYPE_CHECKING:
+    from longhaul.ngspice import CancelToken
 
 _TOL = 1e-9
 _TIME_UNITS = {"1ns": 1e-9, "1ps": 1e-12}
@@ -139,17 +144,42 @@ def _pvt(cfg: Config, path: Path, doc) -> Pvt:
 
 
 def _parse_files(
-    paths: list[Path], workers: int | None
+    paths: list[Path], workers: int | None, progress: LoadProgress | None = None,
+    cancel: CancelToken | None = None,
 ) -> list[liberty_tools.LibertyDocument]:
     # liberty_tools.parse_file releases the GIL and shares a bounded native
     # thread pool across concurrent calls, so a thread pool overlaps file I/O,
     # decompression, and header scans across multiple libraries without
-    # oversubscribing cores.
+    # oversubscribing cores. With a progress observer, each file reports
+    # started/progress/done from its parse thread; results keep path order.
+    # The callback also carries cancellation: raising Cancelled from it
+    # stops the native parse mid-file, and the token stops the other files'
+    # parses at their next report.
+    def parse_one(path: Path) -> liberty_tools.LibertyDocument:
+        if progress is not None:
+            progress.liberty_file_started(path)
+        try:
+            if progress is None and cancel is None:
+                return liberty_tools.parse_file(path)
+
+            def report(done: int, total: int) -> None:
+                if cancel is not None:
+                    from longhaul.ngspice import raise_if_cancelled
+
+                    raise_if_cancelled(cancel)
+                if progress is not None:
+                    progress.liberty_file_progress(path, done, total)
+
+            return liberty_tools.parse_file(path, progress=report)
+        finally:
+            if progress is not None:
+                progress.liberty_file_done(path)
+
     limit = min(len(paths), max(1, workers) if workers else (os.cpu_count() or 1))
     if limit <= 1:
-        return [liberty_tools.parse_file(path) for path in paths]
+        return [parse_one(path) for path in paths]
     with ThreadPoolExecutor(max_workers=limit) as pool:
-        return list(pool.map(liberty_tools.parse_file, paths))
+        return list(pool.map(parse_one, paths))
 
 
 class LibertyCache:
@@ -168,7 +198,9 @@ class LibertyCache:
         self._docs: dict[Path, tuple[tuple[int, int, int, int],
                                       liberty_tools.LibertyDocument]] = {}
 
-    def parse(self, paths: list[Path], workers: int | None
+    def parse(self, paths: list[Path], workers: int | None,
+              progress: LoadProgress | None = None,
+              cancel: CancelToken | None = None,
               ) -> list[liberty_tools.LibertyDocument]:
         with self._lock:
             resolved = [path.resolve() for path in paths]
@@ -181,7 +213,13 @@ class LibertyCache:
                 entry = self._docs.get(path)
                 if entry is None or entry[0] != identity:
                     misses.append(path)
-            parsed = _parse_files(misses, workers) if misses else []
+            if progress is not None:
+                miss_set = set(misses)
+                progress.liberty_started([
+                    LibertyFile(path, identities[path][2], path not in miss_set)
+                    for path in resolved])
+            parsed = (_parse_files(misses, workers, progress, cancel)
+                      if misses else [])
             fresh = dict(zip(misses, parsed))
             for path, doc in fresh.items():
                 self._docs[path] = (identities[path], doc)
@@ -191,7 +229,8 @@ class LibertyCache:
 
 
 def load_libraries(
-    cfg: Config, workers: int | None = None, cache: LibertyCache | None = None
+    cfg: Config, workers: int | None = None, cache: LibertyCache | None = None,
+    progress: LoadProgress | None = None, cancel: CancelToken | None = None,
 ) -> tuple[list[LoadedLibrary], Pvt, Thresholds]:
     found = find_libraries(cfg)
     if not found:
@@ -199,7 +238,13 @@ def load_libraries(
             "no Liberty file matches liberty.sources under "
             + ", ".join(str(p) for p in cfg.liberty_search_paths))
     paths = [path for path, _ in found]
-    docs = cache.parse(paths, workers) if cache is not None else _parse_files(paths, workers)
+    if cache is not None:
+        docs = cache.parse(paths, workers, progress, cancel)
+    else:
+        if progress is not None:
+            progress.liberty_started([
+                LibertyFile(path, path.stat().st_size, False) for path in paths])
+        docs = _parse_files(paths, workers, progress, cancel)
     libs: list[LoadedLibrary] = []
     pvts: list[Pvt] = []
     ths: list[Thresholds] = []

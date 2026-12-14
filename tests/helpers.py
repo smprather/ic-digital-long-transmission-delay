@@ -764,3 +764,50 @@ def settle_layout(view, turns=50):
         if now == last:
             return
         last = now
+
+
+def fake_app_exec(monkeypatch, done, timeout=20.0):
+    """Stand in for `QApplication.exec()` with a real nested event loop.
+
+    Runs until `done()` is true, or raises after `timeout` seconds. The
+    session's failure path calls `QCoreApplication.exit()`, which leaves Qt's
+    thread-wide quit flag set: outside the process's one real `exec()` every
+    later event loop (including pytest-qt's waits) then returns at once,
+    starving the rest of the suite. So `exit()` is intercepted too, ending
+    the test's loop instead. Returns the recorded exit codes.
+    """
+    from PyQt6.QtCore import QCoreApplication, QEventLoop, QTimer
+    from PyQt6.QtWidgets import QApplication
+
+    loops, codes = [], []
+
+    def execute(self):
+        loop = QEventLoop()
+        loops.append(loop)
+        deadline = time.monotonic() + timeout
+        poll = QTimer()
+        poll.setInterval(10)
+
+        def check():
+            if done() or time.monotonic() > deadline:
+                loop.quit()
+
+        poll.timeout.connect(check)
+        poll.start()
+        try:
+            code = loop.exec()
+        finally:
+            loops.remove(loop)
+            poll.stop()
+        if not done():
+            raise TimeoutError("the GUI did not finish starting")
+        return code
+
+    def exit_(self, code=0):
+        codes.append(int(code))
+        if loops:  # inside the test's loop: end it as the real exec() would
+            loops[-1].exit(int(code))
+
+    monkeypatch.setattr(QCoreApplication, "exit", exit_)
+    monkeypatch.setattr(QApplication, "exec", execute)
+    return codes

@@ -23,6 +23,7 @@ from longhaul.compute import ComputeBudget, ComputeClient
 from longhaul.config import Config, load_config, resolve_models
 from longhaul.errors import ConfigError, RouteError
 from longhaul.liberty import LibertyCache, Pvt, Thresholds, load_libraries
+from longhaul.load_progress import LoadProgress
 from longhaul.lpe import extract_cell_lpe
 from longhaul.lpe_library import CellLibrary, find_cell, read_library, write_view
 from longhaul.magic_cap import (
@@ -473,11 +474,23 @@ def _check_models(cfg: Config, pvt: Pvt, catalog: Catalog) -> None:
 
 def _metadata(
     cfg: Config, workers: int | None = None,
-    liberty_cache: LibertyCache | None = None
+    liberty_cache: LibertyCache | None = None,
+    progress: LoadProgress | None = None,
+    cancel: CancelToken | None = None,
 ) -> tuple[Pvt, Thresholds, Catalog, LayerStack, MagicRules | None]:
     """Everything read from the config's files, checked against the config."""
-    libs, pvt, th = load_libraries(cfg, workers=workers, cache=liberty_cache)
+    raise_if_cancelled(cancel)
+    if progress is not None:
+        progress.phase("Reading Liberty")
+    libs, pvt, th = load_libraries(cfg, workers=workers, cache=liberty_cache,
+                                   progress=progress, cancel=cancel)
+    raise_if_cancelled(cancel)
+    if progress is not None:
+        progress.phase("Building the cell catalog")
     catalog = build_catalog(cfg, libs)
+    raise_if_cancelled(cancel)
+    if progress is not None:
+        progress.phase("Reading the tech LEF")
     stack = read_tech_lef(cfg.lef_files[0])
     rules = None
     if cfg.magic_tech is not None:
@@ -520,7 +533,9 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
               workers: int | None = None,
               wire_rc_backend: WireRCBackend | None = None,
               transient_backend: TransientSimBackend | None = None,
-              liberty_cache: LibertyCache | None = None) -> Tech:
+              liberty_cache: LibertyCache | None = None,
+              progress: LoadProgress | None = None,
+              cancel: CancelToken | None = None) -> Tech:
     """Load the technology, constructing the default backends only when none is given.
 
     An injected backend that declares `requires_tools = False` runs without the
@@ -535,7 +550,11 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
             "through ngspice's pre_osdi")
     resolved_workers = workers or os.cpu_count() or 1
     pvt, th, catalog, stack, rules = _metadata(cfg, workers=resolved_workers,
-                                               liberty_cache=liberty_cache)
+                                               liberty_cache=liberty_cache,
+                                               progress=progress, cancel=cancel)
+    raise_if_cancelled(cancel)
+    if progress is not None:
+        progress.phase("Identifying tools")
     cache_dir = default_cache_dir() if cache_dir is None else Path(cache_dir).resolve()
     remove_stale_staging(cache_dir / "probes")
 
@@ -569,8 +588,14 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
         wire_rc_backend = MagicWireRCBackend(cfg.magicrc, cfg.magic_style, magic_id, cache_dir)
     _check_vias(cfg, pvt, stack, rules, wire_rc_backend)
     _check_planes(stack, wire_rc_backend)
+    raise_if_cancelled(cancel)
+    if progress is not None:
+        progress.phase("Hashing input files")
     file_hashes = input_file_hashes(cfg)
 
-    return Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,
+    tech = Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,
                 cache_dir, resolved_workers,
                 wire_rc_backend, transient_backend, liberty_cache=liberty_cache)
+    if progress is not None:
+        progress.finished()
+    return tech

@@ -15,8 +15,8 @@ from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QLineEdit
 
 from helpers import (
-    FakeWireRCBackend, PlaneChoiceBackend, canned, fake_solve, fake_tech, keep_alive,
-    route as make_route,
+    FakeWireRCBackend, PlaneChoiceBackend, canned, fake_app_exec, fake_solve, fake_tech,
+    keep_alive, route as make_route,
 )
 from longhaul.config import Range
 from longhaul.errors import ConfigError
@@ -718,6 +718,7 @@ def test_startup_error_dialog(tmp_path, monkeypatch, capsys, qapp):
         shown.append((message, qapp.palette().color(QPalette.ColorRole.Window).lightness()))
 
     monkeypatch.setattr(longhaul.gui, "show_startup_error", show_error)
+    codes = fake_app_exec(monkeypatch, lambda: bool(shown))
     cfg = config_with_osdi(tmp_path, "/nonexistent/x.osdi")
     original, stylesheet = qapp.palette(), qapp.styleSheet()
     original_style = qapp.style().objectName()
@@ -733,6 +734,7 @@ def test_startup_error_dialog(tmp_path, monkeypatch, capsys, qapp):
         qapp.setPalette(original)
     assert len(shown) == 1 and "nonexistent" in shown[0][0]
     assert shown[0][1] < 80
+    assert codes == [1]
     assert capsys.readouterr().err.startswith("error:")
 
 
@@ -1960,16 +1962,16 @@ width_factor = { min = 1.0, max = 2.0, step = 0.5 }
 def launch(pdk, tmp_path, monkeypatch, qtbot, qapp):
     """`longhaul gui` without its event loop: the windows it built, the startup
     errors it showed, and the theme it installed undone afterwards."""
-    from PyQt6.QtWidgets import QApplication
-
     import longhaul.gui
     from conftest import CONFIG
     from longhaul.cli import main
 
     tech = fake_tech(pdk, tmp_path / "cache")
-    monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: tech)
-    monkeypatch.setattr(QApplication, "exec", lambda self: 0)
+    monkeypatch.setattr("longhaul.gui.session.load_tech", lambda *a, **k: tech)
     windows, errors = [], []
+    # The load runs on a thread behind the loading window: a real event loop
+    # until it lands (a window) or fails (an error), not a busy wait.
+    fake_app_exec(monkeypatch, lambda: bool(windows or errors))
 
     class Launched(MainWindow):
         def __init__(self, tech_, **kwargs):
@@ -2029,7 +2031,7 @@ def test_gui_opens_on_a_preloaded_sweep_alone(launch):
 @pytest.mark.parametrize("flag", ["--sweep", "--opt"])
 def test_a_bad_preload_file_stops_the_gui_before_the_tools_load(launch, monkeypatch,
                                                                   capsys, flag):
-    monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: pytest.fail("loaded"))
+    monkeypatch.setattr("longhaul.gui.session.load_tech", lambda *a, **k: pytest.fail("loaded"))
     bad = launch.write("bad.toml", "not = [toml")
     assert launch.run(flag, bad) == 2
     assert not launch.windows

@@ -9,9 +9,12 @@ and the current tab are.
 
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, Qt, QThread, pyqtSignal
 
+from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import LibertyCache
+from longhaul.load_progress import LoadProgress
+from longhaul.ngspice import CancelToken
 from longhaul.optimize_spec import Problem, load_problem
 from longhaul.solve_file import SolveFile, load_solve
 from longhaul.sweep_spec import SweepSpec, load_sweep
@@ -36,8 +39,18 @@ class GuiSession:
         # aborts the process, so the session keeps the last reference until
         # the accepted close (after the drain) lets Qt delete it.
         self._retired = []
+        # Launch state, held from start() until the load thread finishes.
+        self._loading_window = None
+        self._window_kwargs: dict = {}
+        self._load_worker = None
+        self._load_progress = None
+        self._cancel_token: CancelToken | None = None
+        self._loaded: Loaded | None = None
+        self._load_error: Exception | None = None
+        self.startup_error: str | None = None
 
-    def load(self) -> Loaded:
+    def load(self, progress: LoadProgress | None = None,
+             cancel: CancelToken | None = None) -> Loaded:
         """Re-read the study files, then the config and everything it names.
 
         The study files first, as at startup: a bad one needs no technology
@@ -46,7 +59,8 @@ class GuiSession:
         solve_file = load_solve(self.solve_path) if self.solve_path is not None else None
         sweep = load_sweep(self.sweep_path) if self.sweep_path is not None else None
         problem = load_problem(self.opt_path) if self.opt_path is not None else None
-        tech = load_tech(self.config_path, liberty_cache=self.liberty_cache)
+        tech = load_tech(self.config_path, liberty_cache=self.liberty_cache,
+                         progress=progress, cancel=cancel)
         return tech, solve_file, sweep, problem
 
     def open_window(self, loaded: Loaded | None = None, **window_kwargs):
@@ -82,18 +96,107 @@ class GuiSession:
         return new
 
 
+    def start(self, **window_kwargs) -> None:
+        """Launch: show the loading window now, load on a thread, swap on success.
+
+        The main window takes the loading window's geometry and maximized
+        state. On failure the loading window closes, the startup error box
+        shows, and the application exits with code 1 (`startup_error`
+        records the message for the caller's exit path). Cancelling (the
+        button or closing the window) exits quietly with code 130.
+        """
+        from longhaul.gui.loading import LoadingWindow, QtLoadProgress
+
+        token = CancelToken()
+        progress = QtLoadProgress()
+        loading = LoadingWindow(f"Long-haul delay · {self.config_path.stem}")
+        loading.panel.set_heading(f"Loading {self.config_path.name}…")
+        progress.phase_changed.connect(loading.panel.on_phase)
+        progress.liberty_listed.connect(loading.panel.on_liberty_started)
+        progress.file_begun.connect(loading.panel.on_file_started)
+        progress.file_progressed.connect(loading.panel.on_file_progress)
+        progress.file_ended.connect(loading.panel.on_file_done)
+        loading.cancel_requested.connect(token.cancel)
+        self._loading_window = loading
+        self._window_kwargs = window_kwargs
+        self._load_progress = progress
+        self._cancel_token = token
+        worker = LoadWorker(self, progress, token)
+        self._load_worker = worker
+        worker.done.connect(self._on_start_done)
+        worker.failed.connect(self._on_start_failed)
+        worker.finished.connect(self._on_start_finished)
+        loading.show()
+        worker.start()
+
+    def _on_start_done(self, loaded) -> None:
+        self._loaded = loaded
+
+    def _on_start_failed(self, error) -> None:
+        self._load_error = error
+
+    def _on_start_finished(self) -> None:
+        loading = self._loading_window
+        self._load_worker = None
+        self._loading_window = None
+        self._load_progress = None
+        self._cancel_token = None
+        if self._load_error is not None:
+            error, self._load_error = self._load_error, None
+            if isinstance(error, Cancelled):
+                if loading is not None:
+                    loading.close_finished()
+                app = QCoreApplication.instance()
+                if app is not None:
+                    app.exit(130)
+                return
+            self._fail_start(error, loading)
+            return
+        if self._loaded is not None:
+            loaded, self._loaded = self._loaded, None
+            try:
+                window = self.open_window(loaded, **self._window_kwargs)
+            except (ConfigError, PlanError, RouteError) as error:
+                # A study file the tech refuses fails the window build, not
+                # the load: show it as the startup error, as before.
+                self._fail_start(error, loading)
+                return
+            assert loading is not None
+            window.setGeometry(loading.geometry())
+            if loading.isMaximized():
+                window.showMaximized()
+            else:
+                window.show()
+            loading.close_finished()
+
+    def _fail_start(self, error, loading) -> None:
+        self.startup_error = str(error)
+        if loading is not None:
+            loading.close_finished()
+        from longhaul.gui import show_startup_error
+
+        show_startup_error(self.startup_error)
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.exit(1)
+
+
 class LoadWorker(QThread):
     """`GuiSession.load()` on a thread; done carries the loaded tuple."""
 
     done = pyqtSignal(object)
     failed = pyqtSignal(object)
 
-    def __init__(self, session: GuiSession) -> None:
+    def __init__(self, session: GuiSession,
+                 progress: LoadProgress | None = None,
+                 cancel: CancelToken | None = None) -> None:
         super().__init__()
         self._session = session
+        self._progress = progress
+        self._cancel = cancel
 
     def run(self) -> None:
         try:
-            self.done.emit(self._session.load())
+            self.done.emit(self._session.load(self._progress, self._cancel))
         except Exception as error:  # noqa: BLE001 - any failure is shown; session kept
             self.failed.emit(error)
