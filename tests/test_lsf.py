@@ -297,6 +297,85 @@ def test_stage_inputs_never_escapes_the_staging_root(tmp_path):
         assert staging.resolve() in staged.resolve().parents
 
 
+def test_staging_rewrites_includes_inside_subckts_and_quoted_names(tmp_path):
+    from longhaul.lsf import stage_inputs
+
+    pdk = tmp_path / "pdk"
+    pdk.mkdir()
+    inside = pdk / "inside.inc"
+    inside.write_text("* inside\n")
+    quoted = pdk / "quoted.inc"
+    quoted.write_text("* quoted\n")
+    model = pdk / "models.lib"
+    model.write_text(
+        ".subckt cell1 Y A\n"
+        ".include\n"
+        '+ "inside.inc"\n'
+        ".include 'quoted.inc'\n"
+        "R1 A Y 10\n"
+        ".ends cell1\n")
+    staging = tmp_path / "staging"
+
+    stage_inputs(f".lib {model} mos_tt\n", staging)
+
+    staged_model = staging / str(model).lstrip("/")
+    staged_inside = staging / str(inside).lstrip("/")
+    staged_quoted = staging / str(quoted).lstrip("/")
+    text = staged_model.read_text()
+    assert f'.include\n+ "{staged_inside}"' in text
+    assert f".include '{staged_quoted}'" in text
+    assert staged_inside.is_file() and staged_quoted.is_file()
+
+
+def test_staging_keeps_every_other_byte(tmp_path):
+    from longhaul.lsf import stage_inputs
+
+    pdk = tmp_path / "pdk"
+    pdk.mkdir()
+    extra = pdk / "extra.inc"
+    extra.write_bytes(b"* extra\r\n")
+    model = pdk / "models.lib"
+    original = (
+        b".lib Corner_SS\r\n"
+        b"* caf\xe9 comment\r\n"
+        b'.include "extra.inc"\r\n'
+        b".param x = 1 ; caf\xe9\r\n"
+        b".endl Corner_SS\r\n")
+    model.write_bytes(original)
+    staging = tmp_path / "staging"
+
+    stage_inputs(f".lib {model} mos_tt\n", staging)
+
+    staged_model = staging / str(model).lstrip("/")
+    staged_extra = staging / str(extra).lstrip("/")
+    assert staged_extra.is_file()
+    expected = original.replace(
+        b'"extra.inc"', b'"' + str(staged_extra).encode() + b'"')
+    assert staged_model.read_bytes() == expected
+
+
+def test_a_lib_section_header_in_a_model_file_is_left_alone(tmp_path):
+    from longhaul.lsf import stage_inputs
+
+    pdk = tmp_path / "pdk"
+    pdk.mkdir()
+    extra = pdk / "extra.inc"
+    extra.write_text("* extra\n")
+    model = pdk / "models.lib"
+    model.write_text(
+        ".lib Corner_SS\n.param x = 1\n.include extra.inc\n.endl Corner_SS\n")
+    staging = tmp_path / "staging"
+
+    stage_inputs(f".lib {model} mos_tt\n", staging)
+
+    staged_model = staging / str(model).lstrip("/")
+    staged_extra = staging / str(extra).lstrip("/")
+    text = staged_model.read_text()
+    assert ".lib Corner_SS\n" in text
+    assert ".endl Corner_SS\n" in text
+    assert f".include {staged_extra}" in text
+
+
 # --- the LSF executor lifecycle ----------------------------------------------
 
 

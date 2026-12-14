@@ -168,6 +168,42 @@ def test_a_dollar_inside_a_node_name_is_not_a_comment(tmp_path):
     assert "Xh1 n$1 VSS lh_tie $ tie cell" in view  # the body line is kept raw
 
 
+def test_a_latin1_library_splits(tmp_path):
+    path = tmp_path / "latin1.dspf"
+    path.write_bytes(
+        b".subckt BUF_X1 Y A VDD VSS\n"
+        b"R1 A Y 10 ; caf\xe9 resistor\n"
+        b".ends BUF_X1\n")
+    text = read_library(path).view("BUF_X1", PORTS)
+    assert ".subckt BUF_X1 Y A VDD VSS" in text
+    assert "café" in text
+
+
+def test_view_drops_comments_but_keeps_continuations(tmp_path):
+    text = (
+        "* top comment\n"
+        ".subckt BUF_X1 Y A VDD VSS\n"
+        "* secretcomment inside the cell\n"
+        "R1 A Y\n"
+        "+ 10\n"
+        ".ends BUF_X1\n")
+    view = _lib(tmp_path, text).view("BUF_X1", PORTS)
+    assert "secretcomment" not in view
+    assert "R1 A Y" in view and "+ 10" in view
+
+
+def test_a_subckt_running_to_eof_is_refused(tmp_path):
+    text = ".subckt BUF_X1 Y A VDD VSS\nR1 A Y 10\n\n"
+    with pytest.raises(ConfigError, match=r"BUF_X1.*has no \.ends"):
+        read_library(_write(tmp_path, text))
+
+
+def test_a_lib_section_header_at_top_level_is_refused(tmp_path):
+    text = SMALL.replace('.include "inc/devices.inc"', ".lib corners")
+    with pytest.raises(ConfigError, match=r"\.lib.*line 3"):
+        read_library(_write(tmp_path, text))
+
+
 def test_dspf_coordinate_tags_are_inline_comments(tmp_path):
     # DSPF tags parasitics with " $X=... $Y=... $layer=..."; they never name a target.
     text = (SMALL.replace("Xh1 A VSS lh_tie", "Xh1 A VSS lh_tie $X=1.0 $Y=2.0")

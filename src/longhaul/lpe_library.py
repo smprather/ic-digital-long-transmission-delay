@@ -14,9 +14,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import spice_tools
+
 from longhaul.config import spice_include, spice_token
 from longhaul.errors import ConfigError
 from longhaul.lpe import reorder_subckt_ports
+from longhaul.spice_read import parse_spice
 
 
 @dataclass
@@ -26,42 +29,6 @@ class _Definition:
     line_no: int  # first physical line of the header
     body: list[str] = field(default_factory=list)  # raw physical lines
     targets: list[str] = field(default_factory=list)  # X subcircuit names, as written
-
-
-@dataclass
-class _Logical:
-    line_no: int  # first physical line
-    text: str  # inline comments stripped, continuations joined
-    raw: list[str]
-    last_no: int  # last physical line
-
-
-def _strip_inline(text: str) -> str:
-    """`text` before its inline comment: a `;` or `$` at the start or after whitespace.
-
-    Inside a token the character is part of a name: extracted nodes such as
-    `n$1` are common, and cutting there would hide the line's subcircuit.
-    """
-    for at, char in enumerate(text):
-        if char in ";$" and (at == 0 or text[at - 1].isspace()):
-            return text[:at]
-    return text
-
-
-def _logical_lines(physical: list[str]) -> list[_Logical]:
-    lines: list[_Logical] = []
-    for no, raw in enumerate(physical, start=1):
-        stripped = raw.lstrip()
-        if stripped.startswith("+") and lines:
-            segment = _strip_inline(stripped[1:]).strip()
-            if segment:
-                lines[-1].text = f"{lines[-1].text} {segment}" if lines[-1].text else segment
-            lines[-1].raw.append(raw)
-            lines[-1].last_no = no
-        else:
-            text = raw.strip() if stripped.startswith("*") else _strip_inline(raw).strip()
-            lines.append(_Logical(no, text, [raw], no))
-    return lines
 
 
 def _absolute(library: Path, ref: str) -> Path:
@@ -134,58 +101,71 @@ def _definition_lines(definition: _Definition, ports: Sequence[str] | None) -> l
 def read_library(path: Path) -> CellLibrary:
     """Parse one library file. Structural problems raise ConfigError naming it."""
     path = Path(path)
-    physical = path.read_text().splitlines()
+    doc = parse_spice(path)
+    if doc.title is not None and doc.title.split():
+        # The parser consumes the first content line as a title, so a bare
+        # top-level element there is not an instance record. A library has
+        # no bare title (it was refused as a top-level element before), so
+        # refuse it the same way, naming its first token and physical line.
+        title_line = next(
+            (no for no, ln in enumerate(doc.source.splitlines(), start=1)
+             if ln.strip() and doc.title.startswith(ln.strip())),
+            1)
+        raise ConfigError(
+            f"{path}: top-level element {doc.title.split()[0]} at line {title_line}; "
+            f"a library holds only .subckt definitions and carried cards")
     carried: list[str] = []
     definitions: dict[str, list[_Definition]] = {}
-    current: _Definition | None = None
-    header_last = 0
-    for line in _logical_lines(physical):
-        tokens = line.text.split()
-        if not tokens or line.text.startswith("*"):
-            continue
-        directive = tokens[0].lower() if tokens[0].startswith(".") else ""
-        if directive == ".end" and current is None:
-            break  # the file's own end: nothing after it is read
-        if current is not None:
-            if directive == ".subckt":
-                nested = tokens[1] if len(tokens) > 1 else "?"
+    # Top-level cards and elements in file order, so the first structural
+    # problem in the file is the one reported, as before.
+    top_level: list[tuple[int, spice_tools.Directive | spice_tools.Instance]] = [
+        *((d.line, d) for d in doc.directives()),
+        *((i.line, i) for i in doc.instances()),
+    ]
+    for _line_no, record in sorted(top_level, key=lambda event: event[0]):
+        if isinstance(record, spice_tools.Directive):
+            if record.name in ("include", "inc") and len(record.args) >= 1:
+                carried.append(
+                    f".{record.name} {spice_include(_absolute(path, record.args[0]))}")
+            elif record.name == "lib" and len(record.args) >= 2:
+                carried.append(
+                    f".lib {spice_token(_absolute(path, record.args[0]))} "
+                    f"{' '.join(record.args[1:])}")
+            elif record.name in ("param", "global", "model"):
+                carried.append(record.source.rstrip("\n"))
+            elif record.name == "end":
+                continue
+            else:
                 raise ConfigError(
-                    f"{path}: nested .subckt {nested} inside {current.name} "
-                    f"at line {line.line_no}")
-            if directive == ".ends":
-                current.body = physical[header_last:line.line_no - 1]
-                definitions.setdefault(current.name.lower(), []).append(current)
-                current = None
-            elif tokens[0][0] in "xX" and len(tokens) >= 2:
-                target = next((t for t in reversed(tokens) if "=" not in t), None)
-                if target is not None:
-                    current.targets.append(target)
-            continue
-        if directive == ".subckt":
-            if len(tokens) < 2:
-                raise ConfigError(f"{path}: .subckt at line {line.line_no} has no name")
-            current = _Definition(tokens[1], tokens[2:], line.line_no)
-            header_last = line.last_no
-        elif directive in (".include", ".inc") and len(tokens) >= 2:
-            carried.append(f"{tokens[0]} {spice_include(_absolute(path, tokens[1]))}")
-        elif directive == ".lib" and len(tokens) >= 3:
-            carried.append(
-                f"{tokens[0]} {spice_token(_absolute(path, tokens[1]))} "
-                f"{' '.join(tokens[2:])}")
-        elif directive in (".param", ".global", ".model"):
-            carried.append(line.text)
-        elif directive:
-            raise ConfigError(
-                f"{path}: unsupported top-level card {tokens[0]} at line {line.line_no}; "
-                f"a per-cell view can carry only .include, .lib <file> <section>, "
-                f".param, .global and .model cards")
+                    f"{path}: unsupported top-level card .{record.name} "
+                    f"at line {record.line}; "
+                    f"a per-cell view can carry only .include, .lib <file> <section>, "
+                    f".param, .global and .model cards")
         else:
             raise ConfigError(
-                f"{path}: top-level element {tokens[0]} at line {line.line_no}; "
+                f"{path}: top-level element {record.name} at line {record.line}; "
                 f"a library holds only .subckt definitions and carried cards")
-    if current is not None:
-        raise ConfigError(
-            f"{path}: .subckt {current.name} at line {current.line_no} has no .ends")
+    for sub in doc.subckts():
+        # until open-eda-file-tools #41 says so in the record
+        last = next((ln for ln in reversed(sub.source.splitlines()) if ln.strip()), "")
+        if not last.lstrip().lower().startswith(".ends"):
+            raise ConfigError(
+                f"{path}: .subckt {sub.name} at line {sub.line} has no .ends")
+        definition = _Definition(
+            name=sub.name,
+            header_tokens=[
+                *sub.ports,
+                *(f"{p.name}={p.value}" for p in sub.params),
+            ],
+            line_no=sub.line,
+            body=[ln for stmt in sub.statements() for ln in stmt.source.splitlines()],
+            targets=[
+                inst.model_or_value
+                for inst in sub.instances()
+                if inst.kind == "X" and inst.model_or_value is not None
+            ],
+        )
+        definitions.setdefault(sub.name.lower(), []).append(definition)
     return CellLibrary(path, carried, definitions)
 
 

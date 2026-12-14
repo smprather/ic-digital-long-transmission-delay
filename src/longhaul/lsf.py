@@ -25,11 +25,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+import spice_tools
+
 from longhaul.cache import _PRE_OSDI, spice_file_reference
 from longhaul.compute import FARM, ComputeBudget, ComputeClient
 from longhaul.config import LsfSettings
 from longhaul.deck import Deck
-from longhaul.errors import Cancelled, SimulationFailed
+from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import (
     EdgeOutcome,
     FarmStats,
@@ -40,6 +42,7 @@ from longhaul.execution import (
 from longhaul.logging_setup import logger
 from longhaul.measure import measure_to_json, signal_to_json
 from longhaul.ngspice import CancelToken, ToolOutput, raise_if_cancelled, run_tool
+from longhaul.spice_read import parse_spice
 from longhaul.transient import SimulationOutput
 
 REQUEST_VERSION = 3
@@ -359,10 +362,50 @@ def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool,
     # must stay writable to its owner, so an include rewrite can replace it.
     target.chmod(stat.S_IMODE(target.stat().st_mode) | stat.S_IRUSR | stat.S_IWUSR)
     if follow:
-        text = source.read_text(errors="replace")
-        rewritten = _rewrite_text(text, staging, staged, source.parent)
-        if rewritten != text:
-            target.write_text(rewritten)
+        doc = parse_spice(source)
+        directives = [
+            *doc.directives(),
+            *(d for sub in doc.subckts() for d in sub.directives()),
+        ]
+        references = [
+            d for d in directives
+            if (d.name in ("include", "inc") and len(d.args) >= 1)
+            or (d.name == "lib" and len(d.args) >= 2)
+        ]
+        references.sort(key=lambda d: d.line)
+        rewritten: list[tuple[spice_tools.Directive, str]] = []
+        for directive in references:
+            raw = directive.args[0]
+            filename = (
+                raw[1:-1]
+                if len(raw) >= 2 and raw[0] in "\"'" and raw[-1] == raw[0]
+                else raw)
+            staged_path = _stage(Path(filename), staging, staged, True, source.parent)
+            keyword_end = (
+                len(directive.source) - len(directive.source.lstrip())
+                + 1 + len(directive.name))
+            at = directive.source.find(raw, keyword_end)
+            if at < 0:
+                # Never leave a staged file pointing at the submit host's copy.
+                raise ConfigError(
+                    f"cannot stage {source}: the .{directive.name} at line "
+                    f"{directive.line} does not spell its file as {raw}")
+            rewritten.append((
+                directive,
+                directive.source[:at]
+                + _replacement(raw, staged_path)
+                + directive.source[at + len(raw):]))
+        lines = doc.source.splitlines(keepends=True)
+        for directive, new_source in sorted(
+                rewritten, key=lambda event: event[0].line, reverse=True):
+            lines[directive.line - 1:directive.end_line] = [new_source]
+        rebuilt = "".join(lines)
+        data = target.read_bytes()
+        codec = "utf-8" if data == doc.source.encode("utf-8") else "latin-1"
+        if data != doc.source.encode(codec):
+            raise ConfigError(f"cannot stage {source}: not a plain text SPICE file")
+        if rebuilt != doc.source:
+            target.write_bytes(rebuilt.encode(codec))
     return target
 
 
