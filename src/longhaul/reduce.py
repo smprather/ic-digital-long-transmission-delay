@@ -16,6 +16,7 @@ from longhaul.cache import file_closure, spice_file_reference
 from longhaul.config import spice_include, spice_token
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
+from longhaul.spice_read import parse_spice
 
 REDUCE_TIMEOUT_S = 120.0
 # The reduced artifact now preserves access to the original relative includes.
@@ -41,9 +42,9 @@ def reducer_id(binary: Path) -> str:
     return hashlib.sha256(Path(binary).read_bytes()).hexdigest()
 
 
-def _sha256_file(path: Path) -> str:
+def _source_digest(path: Path) -> str:
     path = Path(path)
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else "missing"
+    return parse_spice(path).digest if path.is_file() else "missing"
 
 
 def reduce_key(src: Path, settings: ReduceSettings, reducer: str) -> str:
@@ -53,7 +54,8 @@ def reduce_key(src: Path, settings: ReduceSettings, reducer: str) -> str:
     A prebuilt source may include other files, which ngspice reads through the
     reduced artifact. Their content and source-relative paths belong in the key.
     """
-    sources = {str(path): _sha256_file(path) for path in file_closure([Path(src)])}
+    sources = {str(path): _source_digest(path)
+               for path in file_closure([Path(src)])}
     payload = {"sources": sources, "settings": vars(settings), "reducer": reducer,
                "version": _REDUCTION_VERSION}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()

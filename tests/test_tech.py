@@ -1210,6 +1210,35 @@ def test_a_build_finishing_after_a_revision_clear_is_not_memoised(
     assert cell.name not in tech._netlists
 
 
+def test_liberty_is_parsed_once_for_load_and_hashes(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    import liberty_tools
+    from helpers import FakeWireRCBackend, FixedTransientBackend
+
+    from longhaul.cache import changed_inputs, input_file_hashes
+    from longhaul.liberty import find_libraries
+
+    calls = {}
+    real = liberty_tools.parse_file
+
+    def counting(path, **kwargs):
+        key = Path(path).resolve()
+        calls[key] = calls.get(key, 0) + 1
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", counting)
+    tech = load_tech(CONFIG, cache_dir=tmp_path / "c",
+                     wire_rc_backend=FakeWireRCBackend(),
+                     transient_backend=FixedTransientBackend())
+    tech.begin_run()
+    changed_inputs(tech)
+    input_file_hashes(tech.cfg, liberty_cache=tech.liberty_cache)
+    assert calls
+    assert all(count == 1 for count in calls.values()), calls
+    assert len(calls) == len(find_libraries(tech.cfg))
+
+
 def test_load_tech_with_a_liberty_cache_parses_the_libraries_once(tmp_path, monkeypatch):
     import liberty_tools
 

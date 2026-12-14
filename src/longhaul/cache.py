@@ -19,10 +19,12 @@ from typing import TYPE_CHECKING
 import longhaul
 from longhaul.config import Config
 from longhaul.errors import ConfigError
-from longhaul.liberty import find_libraries
+from longhaul.lef_read import lef_digests
+from longhaul.liberty import LibertyCache, find_libraries, liberty_cell_pattern
 from longhaul.magic_cap import technology_files
 from longhaul.measure import measure_to_json, signal_to_json
 from longhaul.model import RouteInputs, WireModel, end_spec
+from longhaul.spice_read import parse_spice, spice_references
 
 if TYPE_CHECKING:
     from longhaul.tech import Tech
@@ -35,7 +37,11 @@ _PRE_OSDI = re.compile(r"^(\s*pre_osdi\s+)(\S+)(.*)$", re.I)
 
 
 def spice_file_reference(line: str) -> tuple[str, Path, tuple[int, int]] | None:
-    """The directive, filename and span of the filename on an include card."""
+    """The directive, filename and span of the filename on a generated deck line.
+
+    This scans longhaul's own deck text (for example to rewrite staged deck
+    paths); collateral SPICE files are read through `spice_tools`, never here.
+    """
     match = _INCLUDE.match(line) or _LIB.match(line)
     if match is None:
         return None
@@ -52,36 +58,12 @@ def _stamp(path: Path) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _parse_includes(path: Path) -> list[Path]:
-    found = []
-    for line in path.read_text(errors="replace").splitlines():
-        ref = spice_file_reference(line)
-        if ref is not None:
-            found.append(path.parent / ref[1])
-    return found
-
-
-@functools.lru_cache(maxsize=8192)
-def _file_includes(path: Path, stamp: tuple[int, ...]) -> tuple[Path, ...]:
-    """The files `path` includes, memoised by (path, stat stamp)."""
-    return tuple(_parse_includes(path))
-
-
-def _includes(path: Path) -> list[Path]:
-    try:
-        stamp = _stamp(path)
-    except OSError:
-        # No stamp, no cache entry: read uncached (raising as it always
-        # did for a missing file) rather than memoise under a None stamp.
-        return _parse_includes(path)
-    return list(_file_includes(path, stamp))
-
-
 def file_closure(paths: Iterable[Path]) -> list[Path]:
     """The given files plus every file they include, recursively, sorted.
 
-    Includes are followed in every section. An included file that does not
-    exist is listed but not read.
+    Include cards come from the `spice_tools` parse. An included file that
+    does not exist is listed but not read; a symlink keeps its filename and
+    directory while its content is followed.
     """
     seen: set[Path] = set()
     todo = [Path(p) for p in paths]
@@ -94,11 +76,12 @@ def file_closure(paths: Iterable[Path]) -> list[Path]:
             continue
         seen.add(path)
         if path.is_file():
-            todo.extend(_includes(path))
+            doc = parse_spice(path)
+            todo.extend(path.parent / ref for ref in spice_references(doc))
     return sorted(seen)
 
 
-def _sha256(path: Path) -> str:
+def _raw_digest(path: Path) -> str:
     try:
         info = path.stat()
     except FileNotFoundError:
@@ -106,12 +89,12 @@ def _sha256(path: Path) -> str:
     if not stat.S_ISREG(info.st_mode):
         return "missing"
     stamp = _stamp(path)
-    return _file_digest(path, stamp)
+    return "sha256:" + _file_digest(path, stamp)
 
 
 @functools.lru_cache(maxsize=8192)
 def _file_digest(path: Path, stamp: tuple[int, ...]) -> str:
-    """Memoize file content by identity so a run can recheck assets cheaply."""
+    """Memoize raw content by identity so a run can recheck assets cheaply."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
@@ -155,26 +138,52 @@ def prebuilt_sources(cfg: Config) -> list[Path]:
             for path in sorted(Path(directory).glob("*.spice")) if path.is_file()]
 
 
-def input_file_hashes(cfg: Config) -> dict[str, str]:
-    """sha256 of every file a simulation reads, keyed by absolute path.
+def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
+                      workers: int | None = None) -> dict[str, str]:
+    """Content digest of every file a simulation reads, keyed by absolute path.
 
-    Prebuilt LPE sources and everything they include are part of the snapshot:
-    they replace an extraction, so changing one changes what a cell simulates.
+    Liberty, LEF and SPICE collateral come from their parsers' BLAKE3 digests;
+    everything else (OSDI, GDS, Magic tech files, the reducer binary) is hashed
+    raw with sha256. Prebuilt LPE sources and everything they include are part
+    of the snapshot: they replace an extraction, so changing one changes what a
+    cell simulates.
     """
     check_configured_files(cfg)
-    files = [p for p, _vth in find_libraries(cfg)]
-    files += cfg.lef_files + cfg.osdi
-    if cfg.magic_tech is not None:
-        files.append(cfg.magic_tech)
-    files += [p for p in (cfg.lpe_gds,) if p is not None]
-    if cfg.magicrc is not None:
-        files += technology_files(cfg.magicrc)
-    if cfg.reduce_algorithm != "none" and cfg.reduce_binary is not None:
-        files.append(cfg.reduce_binary)
-    sources = file_closure([*cfg.netlists, *(m.path for m in cfg.models),
+    cache = LibertyCache() if liberty_cache is None else liberty_cache
+    found = find_libraries(cfg)
+    liberty_paths = [path for path, _vth in found]
+    docs = cache.parse(liberty_paths, workers,
+                       cell_regex=liberty_cell_pattern(cfg))
+    hashes: dict[str, str] = {}
+    seen: set[Path] = set()
+
+    def add(path: Path, digest: str) -> None:
+        identity = path.resolve()
+        if identity in seen:
+            return
+        seen.add(identity)
+        hashes[str(path)] = digest
+
+    for path, doc in zip(liberty_paths, docs):
+        add(Path(path).resolve(), doc.digest)
+    for path, digest in lef_digests(cfg.lef_files).items():
+        add(path, digest)
+    closure = file_closure([*cfg.netlists, *(m.path for m in cfg.models),
                             *prebuilt_sources(cfg), *cfg.lpe_prebuilt_libraries])
-    inputs = {Path(file).resolve() for file in files} | set(sources)
-    return {str(p): _sha256(p) for p in sorted(inputs)}
+    for path in closure:
+        add(path, parse_spice(path).digest if path.is_file() else "missing")
+    raw_files = list(cfg.osdi)
+    if cfg.magic_tech is not None:
+        raw_files.append(cfg.magic_tech)
+    raw_files += [p for p in (cfg.lpe_gds,) if p is not None]
+    if cfg.magicrc is not None:
+        raw_files += technology_files(cfg.magicrc)
+    if cfg.reduce_algorithm != "none" and cfg.reduce_binary is not None:
+        raw_files.append(cfg.reduce_binary)
+    for path in raw_files:
+        resolved = Path(path).resolve()
+        add(resolved, _raw_digest(resolved))
+    return dict(sorted(hashes.items()))
 
 
 def _digest(value) -> str:
@@ -229,7 +238,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 5  # bumped for prebuilt libraries
+TECH_REVISION_VERSION = 6  # bumped when file digests moved to the parsers' BLAKE3
 
 
 def technology_revision(tech: "Tech") -> str:
@@ -255,7 +264,9 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
     """The files whose content no longer matches the snapshot the run's technology
     revision was taken from, transitive includes included. A file that appeared
     inside the closure counts as changed; so does one that left it."""
-    live = input_file_hashes(tech.cfg)
+    live = input_file_hashes(
+        tech.cfg, liberty_cache=getattr(tech, "liberty_cache", None),
+        workers=getattr(tech, "workers", None))
     frozen = tech.file_hashes
     changed = {path for path, digest in live.items() if frozen.get(path) != digest}
     changed |= {path for path in frozen if path not in live}
@@ -315,7 +326,7 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
 # Bumped whenever what the probe key covers, or any post-processing code, changes.
-PROBE_KEY_VERSION = 2
+PROBE_KEY_VERSION = 3  # bumped for file digests from the parsers' BLAKE3
 
 
 def deck_digest(text: str) -> str:
@@ -375,22 +386,29 @@ def _cell_digest(cell, revision: str | None) -> str:
     return digest
 
 
-def _deck_file_paths(deck) -> list[Path]:
-    """Every file the deck text or its metadata names: includes, models, pre_osdi."""
-    paths = [Path(path) for path in deck.includes]
-    paths += [Path(model.path) for model in deck.models]
+def _deck_paths(deck) -> tuple[list[Path], list[Path]]:
+    """The deck's SPICE references and its raw pre_osdi binaries."""
+    spice_paths = [Path(path) for path in deck.includes]
+    spice_paths += [Path(model.path) for model in deck.models]
+    osdi_paths = []
     for line in deck.text.splitlines():
         reference = spice_file_reference(line)
         if reference is not None:
-            paths.append(reference[1])
+            spice_paths.append(reference[1])
             continue
         match = _PRE_OSDI.match(line)
         if match is not None:
             token = match.group(2)
             if len(token) >= 2 and token[0] in "\"'" and token[-1] == token[0]:
                 token = token[1:-1]
-            paths.append(Path(token))
-    return paths
+            osdi_paths.append(Path(token))
+    return spice_paths, osdi_paths
+
+
+def _deck_file_paths(deck) -> list[Path]:
+    """Every file the deck text or its metadata names: includes, models, pre_osdi."""
+    spice_paths, osdi_paths = _deck_paths(deck)
+    return spice_paths + osdi_paths
 
 
 def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
@@ -414,7 +432,8 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     if netlists is None:
         netlists = tech.cell_netlists(tech.cells_for(route, end))
     decks: dict[str, dict] = {}
-    references: list[Path] = []
+    spice_references_paths: list[Path] = []
+    osdi_paths: list[Path] = []
     # An active route runs the one cycle deck; a lumped route runs both edges.
     edges = ("cycle",) if route.sides.active else ("rise", "fall")
     for edge in edges:
@@ -430,8 +449,16 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
             "measures": [measure_to_json(measure) for measure in deck.measures],
             "waveform": [signal_to_json(signal) for signal in deck.waveform],
         }
-        references += _deck_file_paths(deck)
-    files = {str(path): _sha256(path) for path in file_closure(references)}
+        spice_paths, osdi = _deck_paths(deck)
+        spice_references_paths += spice_paths
+        osdi_paths += osdi
+    files: dict[str, str] = {}
+    for path in file_closure(spice_references_paths):
+        files[str(path)] = parse_spice(path).digest if path.is_file() else "missing"
+    for path in osdi_paths:
+        normalized = path.parent.resolve() / path.name
+        files.setdefault(str(normalized), _raw_digest(normalized))
+    files = dict(sorted(files.items()))
 
     cell_map = {cell.name: cell for cell in tech.cells_for(route, end)}
     for cell, _load_f in stage_sources(tech, route, n_stages, wire, end):

@@ -9,8 +9,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-import lef_tools
-
 from longhaul import spectre as spectre_module
 from longhaul.cache import (
     changed_inputs,
@@ -24,6 +22,7 @@ from longhaul.catalog import Catalog, Cell, build_catalog
 from longhaul.compute import ComputeBudget, ComputeClient
 from longhaul.config import Config, load_config, resolve_models
 from longhaul.errors import ConfigError, RouteError
+from longhaul.lef_read import parse_lef_files
 from longhaul.liberty import LibertyCache, Pvt, Thresholds, load_libraries
 from longhaul.load_progress import LoadProgress
 from longhaul.lpe import extract_cell_lpe
@@ -87,9 +86,9 @@ class Tech:
     workers: int
     wire_rc_backend: WireRCBackend
     transient_backend: TransientSimBackend
-    # The GUI session's parsed-Liberty memo, kept across run copies so a
-    # `begin_run` rebuild reuses unchanged documents. CLI runs hold none.
-    liberty_cache: LibertyCache | None = None
+    # The parsed-Liberty memo, kept across run copies so a `begin_run`
+    # rebuild reuses unchanged documents.
+    liberty_cache: LibertyCache = field(default_factory=LibertyCache)
 
     def __post_init__(self) -> None:
         self.revision = technology_revision(self)
@@ -169,7 +168,8 @@ class Tech:
     def _begin_run(self, cancel: CancelToken | None = None) -> str:
         raise_if_cancelled(cancel)
         previous = self.revision
-        self.file_hashes = input_file_hashes(self.cfg)
+        self.file_hashes = input_file_hashes(
+            self.cfg, liberty_cache=self.liberty_cache, workers=self.workers)
         if getattr(self.transient_backend, "requires_tools", False):
             self.transient_backend.refresh_identity(cancel)
             self.ngspice_id = getattr(self.transient_backend, "ngspice_id", "")
@@ -529,7 +529,7 @@ def _metadata(
         progress.phase("Building the cell catalog")
     # Every LEF file is parsed once: the catalog reads its macros, the layer
     # stack its routing and cut layers.
-    lef = lef_tools.parse_lef(list(cfg.lef_files))
+    lef = parse_lef_files(cfg.lef_files)
     catalog = build_catalog(cfg, libs, lef=lef)
     raise_if_cancelled(cancel)
     if progress is not None:
@@ -592,8 +592,9 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
             "spice.osdi must be empty under Spectre: OSDI modules load only "
             "through ngspice's pre_osdi")
     resolved_workers = workers or os.cpu_count() or 1
+    cache = LibertyCache() if liberty_cache is None else liberty_cache
     pvt, th, catalog, stack, rules = _metadata(cfg, workers=resolved_workers,
-                                               liberty_cache=liberty_cache,
+                                               liberty_cache=cache,
                                                progress=progress, cancel=cancel)
     raise_if_cancelled(cancel)
     if progress is not None:
@@ -636,11 +637,12 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Hashing input files")
-    file_hashes = input_file_hashes(cfg)
+    file_hashes = input_file_hashes(cfg, liberty_cache=cache,
+                                    workers=resolved_workers)
 
     tech = Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,
                 cache_dir, resolved_workers,
-                wire_rc_backend, transient_backend, liberty_cache=liberty_cache)
+                wire_rc_backend, transient_backend, liberty_cache=cache)
     if progress is not None:
         progress.finished()
     return tech

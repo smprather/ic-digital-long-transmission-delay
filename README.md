@@ -1751,7 +1751,7 @@ gates publishing under one run, but it is not part of the probe key.
 `cache.TECH_REVISION_VERSION` records
 the revision format, so a revision taken by an older longhaul is never compared
 with one taken by a newer one; it was bumped when prebuilt sources joined the
-identity.
+identity, and again when file digests moved to the parsers.
 
 - `Tech.begin_run()` opens the next logical run: it reads the file and tool
   identities again, re-derives the revision and, when the revision moved, drops
@@ -1782,6 +1782,15 @@ parsed; longhaul adds its own version and a key-format version
 (`PROBE_KEY_VERSION`) to the key. A deck is hashed with its comment and blank
 lines removed, so adding or rewording comments never changes the key; an
 element, card or `$&` measurement line still does.
+
+A file's content is identified by the digest its parser computes in the same
+read that parses it: Liberty, LEF and SPICE files, the whole include closure
+included, carry the BLAKE3 digest open-eda-file-tools returns, so longhaul
+reads each of them once per process however many identities need it.
+Binaries (OSDI modules, GDS, the reduction tool) and Magic's technology files
+are hashed with sha256. Each digest names its algorithm (`blake3:...`,
+`sha256:...`). A file is read again only when its stat identity (device,
+inode, size, modification and change times) moves.
 
 - A cell with a prebuilt `<cell>.spice` is read from the first configured
   `spice.lpe.prebuilt` directory that holds it; a source appearing in an earlier

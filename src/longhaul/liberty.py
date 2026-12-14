@@ -207,6 +207,11 @@ def _parse_files(
         return list(pool.map(parse_one, paths))
 
 
+def liberty_cell_pattern(cfg: Config) -> str:
+    """The parser's cell regex: catalog matches full names, the parser searches."""
+    return f"^(?:{cfg.cell_regex})$"
+
+
 class LibertyCache:
     """Parsed Liberty documents memoized by file identity and cell pattern.
 
@@ -266,8 +271,7 @@ def load_libraries(
             "no Liberty file matches liberty.sources under "
             + ", ".join(str(p) for p in cfg.liberty_search_paths))
     paths = [path for path, _ in found]
-    # The catalog uses re.fullmatch; the native parser searches, so anchor it.
-    cell_regex = f"^(?:{cfg.cell_regex})$"
+    cell_regex = liberty_cell_pattern(cfg)
     if cache is not None:
         docs = cache.parse(paths, workers, progress, cancel, cell_regex)
     else:

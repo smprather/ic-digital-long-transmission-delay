@@ -104,6 +104,37 @@ def test_closure_cycle_terminates(tmp_path):
     assert [p.name for p in file_closure([tmp_path / "a.lib"])] == ["a.lib", "b.lib"]
 
 
+def test_closure_follows_includes_inside_subckts_and_quoted_names(tmp_path):
+    (tmp_path / "a b.sp").write_text("* a\n")
+    (tmp_path / "c.inc").write_text("* c\n")
+    (tmp_path / "d.lib").write_text("* d\n")
+    top = tmp_path / "top.sp"
+    top.write_text(
+        "Title\n"
+        '.include "a b.sp"\n'
+        ".subckt Foo x\n"
+        ".inc 'c.inc'\n"
+        ".lib d.lib tt\n"
+        ".ends\n")
+    assert {p.name for p in file_closure([top])} == {
+        "top.sp", "a b.sp", "c.inc", "d.lib"}
+
+
+def test_closure_reads_a_latin1_model_file(tmp_path):
+    inner = tmp_path / "inner.inc"
+    inner.write_text("* inner\n")
+    top = tmp_path / "latin.spice"
+    top.write_bytes(b"* corner at 125 \xb0C\n.include inner.inc\n")
+    assert {p.name for p in file_closure([top])} == {"latin.spice", "inner.inc"}
+
+
+def test_a_lib_section_header_is_not_a_file_reference(tmp_path):
+    (tmp_path / "real.sp").write_text("* real\n")
+    top = tmp_path / "top.lib"
+    top.write_text(".lib tt\n.lib real.sp tt\n")
+    assert {p.name for p in file_closure([top])} == {"top.lib", "real.sp"}
+
+
 def test_input_file_hashes_real_config(pdk):
     h = input_file_hashes(pdk.cfg)
     assert all(Path(k).is_absolute() for k in h)
@@ -121,6 +152,42 @@ def test_input_file_hashes_missing_include_and_missing_config_file(pdk, tmp_path
     cfg = replace(pdk.cfg, lef_files=(tmp_path / "nope.lef",))
     with pytest.raises(ConfigError, match="nope.lef"):
         input_file_hashes(cfg)
+
+
+def test_digests_name_their_algorithm(pdk):
+    from longhaul.liberty import find_libraries
+
+    h = input_file_hashes(pdk.cfg)
+    assert h
+    for path, digest in h.items():
+        assert digest == "missing" or digest.startswith(("blake3:", "sha256:")), (
+            path, digest)
+    for path, _vth in find_libraries(pdk.cfg):
+        assert h[str(path.resolve())].startswith("blake3:")
+    for path in pdk.cfg.lef_files:
+        assert h[str(path.resolve())].startswith("blake3:")
+    assert h[str(pdk.cfg.netlists[0].resolve())].startswith("blake3:")
+    assert h[str(pdk.cfg.models[0].path.resolve())].startswith("blake3:")
+    assert h[str(pdk.cfg.osdi[0].resolve())].startswith("sha256:")
+    assert h[str(pdk.cfg.magic_tech.resolve())].startswith("sha256:")
+
+
+def test_an_edited_include_changes_the_revision(pdk, tmp_path):
+    from longhaul.cache import technology_revision
+
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "top.lib").write_text('.LIB mos_ss\n.include "inner.lib"\n.ENDL mos_ss\n')
+    inner = models / "inner.lib"
+    inner.write_text("* one\n")
+    cfg = replace(pdk.cfg, models=(replace(pdk.cfg.models[0], path=models / "top.lib"),))
+    tech = make_fake_tech(pdk, tmp_path)
+    tech.cfg = cfg
+    tech.file_hashes = input_file_hashes(cfg)
+    before = technology_revision(tech)
+    inner.write_text("* two\n")
+    tech.file_hashes = input_file_hashes(cfg)
+    assert technology_revision(tech) != before
 
 
 def test_run_settings_record_model_corners_and_vths(pdk, fake_tech):
@@ -648,18 +715,19 @@ def test_the_simulator_reaches_the_probe_key_and_the_revision(pdk, fake_tech, tm
 
 def test_includes_are_stat_cached_and_invalidate_on_edit(tmp_path):
     from longhaul import cache as cache_module
+    from longhaul import spice_read
 
     (tmp_path / "top.lib").write_text('.LIB tt\n.include "sub.lib"\n.ENDL tt\n')
     (tmp_path / "sub.lib").write_text("* v1\n")
-    cache_module._file_includes.cache_clear()
+    spice_read._parse_cached.cache_clear()
     cache_module._file_digest.cache_clear()
     first = file_closure([tmp_path / "top.lib"])
-    hits_before = cache_module._file_includes.cache_info().hits
+    hits_before = spice_read._parse_cached.cache_info().hits
     second = file_closure([tmp_path / "top.lib"])
     assert first == second
     # The unchanged files were answered from the stat cache, not re-read.
-    assert cache_module._file_includes.cache_info().hits > hits_before
-    assert cache_module._file_includes.cache_info().maxsize == 8192
+    assert spice_read._parse_cached.cache_info().hits > hits_before
+    assert spice_read._parse_cached.cache_info().maxsize == 4096
     assert cache_module._file_digest.cache_info().maxsize == 8192
     # An edit changes the stamp, so the new include is seen at once.
     (tmp_path / "top.lib").write_text('.LIB tt\n.include "other.lib"\n.ENDL tt\n')
@@ -670,23 +738,24 @@ def test_includes_are_stat_cached_and_invalidate_on_edit(tmp_path):
 
 def test_includes_never_cache_an_unstatable_file(tmp_path, monkeypatch):
     from longhaul import cache as cache_module
+    from longhaul import spice_read
 
     top = tmp_path / "top.lib"
     top.write_text('.LIB tt\n.include "sub.lib"\n.ENDL tt\n')
     (tmp_path / "sub.lib").write_text("* x\n")
-    cache_module._file_includes.cache_clear()
+    spice_read._parse_cached.cache_clear()
 
     def no_stat(path):
         raise OSError("gone")
 
-    # A failed stat must not poison the cache under a None stamp: the file
-    # is read uncached this once, and a later missing file still raises.
+    # A failed stat must not poison the cache under a None stamp: it raises
+    # this once and is not cached; a later missing file is listed unread.
     monkeypatch.setattr(cache_module, "_stamp", no_stat)
-    assert [p.name for p in cache_module._includes(top)] == ["sub.lib"]
+    with pytest.raises(OSError):
+        file_closure([top])
     monkeypatch.undo()
     top.unlink()
-    with pytest.raises(OSError):
-        cache_module._includes(top)
+    assert file_closure([top]) == [top]
 
 
 # --- probe key parts ----------------------------------------------------------

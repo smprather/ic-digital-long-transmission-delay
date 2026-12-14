@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -108,6 +109,7 @@ def test_one_lef_parse_gives_the_same_stack(tmp_path, monkeypatch):
     from conftest import DEMO_CONFIG
 
     from longhaul.config import load_config
+    from longhaul.lef_read import parse_lef_files
     from longhaul.tech import load_tech
     from longhaul.techlef import layer_stack
 
@@ -132,5 +134,39 @@ def test_one_lef_parse_gives_the_same_stack(tmp_path, monkeypatch):
         return real(paths, macros=macros)
 
     monkeypatch.setattr(lef_tools, "parse_lef", counting)
+    parse_lef_files.cache_clear()
     load_tech(DEMO_CONFIG, cache_dir=tmp_path / "c")
     assert len(calls) == 1
+
+
+def test_lef_files_parse_once_and_again_when_touched(tmp_path, monkeypatch):
+    import lef_tools
+
+    from longhaul.lef_read import lef_digests, parse_lef_files
+
+    path = _write_lef(
+        tmp_path,
+        "LAYER M1\n  TYPE ROUTING ;\n  WIDTH 0.5 ;\n  SPACING 0.2 ;\nEND M1\n")
+    parse_lef_files.cache_clear()
+    calls = []
+    real = lef_tools.parse_lef
+
+    def counting(paths, *, macros=None):
+        calls.append(list(paths))
+        return real(paths, macros=macros)
+
+    monkeypatch.setattr(lef_tools, "parse_lef", counting)
+    first = parse_lef_files([path])
+    second = parse_lef_files([path])
+    assert first is second
+    assert len(calls) == 1
+    digests = lef_digests([path])
+    assert set(digests) == {path.resolve()}
+    assert digests[path.resolve()].startswith("blake3:")
+    assert len(calls) == 1
+    info = path.stat()
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+    parse_lef_files([path])
+    assert len(calls) == 2
+    parse_lef_files([path])
+    assert len(calls) == 2

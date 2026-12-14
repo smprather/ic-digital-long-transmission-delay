@@ -30,6 +30,42 @@ def parse_spice(path: Path) -> spice_tools.SpiceFile:
         raise ConfigError(f"cannot read SPICE file {path}: {exc}") from exc
 
 
+def _reference_arg(directive: spice_tools.Directive) -> str | None:
+    args = directive.args
+    if directive.name in ("include", "inc"):
+        if not args:
+            return None
+        raw = args[0]
+    elif directive.name == "lib":
+        if len(args) < 2:
+            return None
+        raw = args[0]
+    else:
+        return None
+    if len(raw) >= 2 and raw[0] in "'\"" and raw[-1] == raw[0]:
+        raw = raw[1:-1]
+    return raw
+
+
+def spice_references(doc: spice_tools.SpiceFile) -> list[str]:
+    """The file arguments of every `.include`/`.inc` and two-arg `.lib` card.
+
+    Top-level directives come first, then each subckt's directives, in order.
+    One pair of matching quotes around a file name is stripped.
+    """
+    refs = []
+    for directive in doc.directives():
+        ref = _reference_arg(directive)
+        if ref is not None:
+            refs.append(ref)
+    for subckt in doc.subckts():
+        for directive in subckt.directives():
+            ref = _reference_arg(directive)
+            if ref is not None:
+                refs.append(ref)
+    return refs
+
+
 def first_subckt(doc: spice_tools.SpiceFile, name: str) -> spice_tools.Subckt | None:
     """The first subckt in `doc` named `name`, case-insensitively, or None.
 

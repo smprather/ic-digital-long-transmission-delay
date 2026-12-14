@@ -297,6 +297,13 @@ def test_every_parse_gets_the_anchored_cell_regex(monkeypatch):
     assert seen == [f"^(?:{cfg.cell_regex})$"]
 
 
+def test_liberty_cell_pattern_anchors_the_cell_regex():
+    from longhaul.liberty import liberty_cell_pattern
+
+    cfg = load_config(CONFIG)
+    assert liberty_cell_pattern(cfg) == f"^(?:{cfg.cell_regex})$"
+
+
 def test_the_cell_filter_keeps_only_matching_cells(tmp_path):
     from dataclasses import replace
 
