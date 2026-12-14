@@ -189,10 +189,83 @@ def test_metadata_forwards_workers_to_load_libraries(monkeypatch):
     seen = []
     real_load = tech.load_libraries
 
-    def spy(cfg, workers=None):
+    def spy(cfg, workers=None, cache=None):
         seen.append(workers)
-        return real_load(cfg, workers=workers)
+        return real_load(cfg, workers=workers, cache=cache)
 
     monkeypatch.setattr(tech, "load_libraries", spy)
     tech._metadata(load_config(CONFIG), workers=3)
     assert seen == [3]
+
+
+def _counting_parse(monkeypatch):
+    from pathlib import Path as _P
+
+    calls = []
+    real = liberty_tools.parse_file
+
+    def counting(path):
+        calls.append(_P(path))
+        return real(path)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", counting)
+    return calls
+
+
+def test_cache_second_load_parses_nothing(monkeypatch):
+    from longhaul.liberty import LibertyCache
+
+    calls = _counting_parse(monkeypatch)
+    cfg = load_config(CONFIG)
+    cache = LibertyCache()
+    libs1, _pvt, _th = load_libraries(cfg, cache=cache)
+    assert len(calls) == 1
+    libs2, _pvt, _th = load_libraries(cfg, cache=cache)
+    assert len(calls) == 1
+    assert libs2[0].doc is libs1[0].doc
+    # Without a cache every call parses.
+    load_libraries(cfg)
+    assert len(calls) == 2
+
+
+def test_cache_reparses_only_the_touched_file(monkeypatch, tmp_path):
+    import os
+
+    from longhaul.liberty import LibertyCache
+
+    libs = tmp_path / "libs"
+    libs.mkdir()
+    write_synthetic_lib(libs, "alpha_slow_1p08V_125C")
+    touched = write_synthetic_lib(libs, "beta_slow_1p08V_125C")
+    cfg = config_with(tmp_path, search_paths=[libs], source_regex=r"_slow_.*\.lib$")
+    calls = _counting_parse(monkeypatch)
+    cache = LibertyCache()
+    load_libraries(cfg, cache=cache)
+    assert len(calls) == 2
+
+    st = touched.stat()
+    os.utime(touched, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    load_libraries(cfg, cache=cache)
+    assert len(calls) == 3
+    assert calls[-1].name == touched.name
+
+
+def test_cache_drops_files_the_current_load_did_not_request(monkeypatch, tmp_path):
+    from longhaul.liberty import LibertyCache
+
+    libs = tmp_path / "libs"
+    libs.mkdir()
+    write_synthetic_lib(libs, "alpha_slow_1p08V_125C")
+    write_synthetic_lib(libs, "beta_slow_1p08V_125C")
+    both = config_with(tmp_path, search_paths=[libs], source_regex=r"_slow_.*\.lib$")
+    only_alpha = config_with(tmp_path, search_paths=[libs],
+                             source_regex=r"alpha_slow_.*\.lib$")
+    calls = _counting_parse(monkeypatch)
+    cache = LibertyCache()
+    load_libraries(both, cache=cache)
+    assert len(calls) == 2
+    load_libraries(only_alpha, cache=cache)
+    assert len(calls) == 2  # alpha was a hit; beta's entry is dropped now
+    load_libraries(both, cache=cache)
+    assert len(calls) == 3  # beta must be parsed again
+    assert calls[-1].name == "beta_slow_1p08V_125C.lib"

@@ -22,7 +22,7 @@ from longhaul.catalog import Catalog, Cell, build_catalog
 from longhaul.compute import ComputeBudget, ComputeClient
 from longhaul.config import Config, load_config, resolve_models
 from longhaul.errors import ConfigError, RouteError
-from longhaul.liberty import Pvt, Thresholds, load_libraries
+from longhaul.liberty import LibertyCache, Pvt, Thresholds, load_libraries
 from longhaul.lpe import extract_cell_lpe
 from longhaul.lpe_library import CellLibrary, find_cell, read_library, write_view
 from longhaul.magic_cap import (
@@ -77,6 +77,9 @@ class Tech:
     workers: int
     wire_rc_backend: WireRCBackend
     transient_backend: TransientSimBackend
+    # The GUI session's parsed-Liberty memo, kept across run copies so a
+    # `begin_run` rebuild reuses unchanged documents. CLI runs hold none.
+    liberty_cache: LibertyCache | None = None
 
     def __post_init__(self) -> None:
         self.revision = technology_revision(self)
@@ -169,7 +172,7 @@ class Tech:
             with self._libraries_lock:
                 self._libraries = None
             self.pvt, self.th, self.catalog, self.stack, self.rules = _metadata(
-                self.cfg, workers=self.workers)
+                self.cfg, workers=self.workers, liberty_cache=self.liberty_cache)
             revision = technology_revision(self)
         _check_vias(self.cfg, self.pvt, self.stack, self.rules, self.wire_rc_backend)
         _check_planes(self.stack, self.wire_rc_backend)
@@ -469,10 +472,11 @@ def _check_models(cfg: Config, pvt: Pvt, catalog: Catalog) -> None:
 
 
 def _metadata(
-    cfg: Config, workers: int | None = None
+    cfg: Config, workers: int | None = None,
+    liberty_cache: LibertyCache | None = None
 ) -> tuple[Pvt, Thresholds, Catalog, LayerStack, MagicRules | None]:
     """Everything read from the config's files, checked against the config."""
-    libs, pvt, th = load_libraries(cfg, workers=workers)
+    libs, pvt, th = load_libraries(cfg, workers=workers, cache=liberty_cache)
     catalog = build_catalog(cfg, libs)
     stack = read_tech_lef(cfg.lef_files[0])
     rules = None
@@ -515,7 +519,8 @@ def load_site_wire_backend(spec: str, cfg: Config) -> WireRCBackend:
 def load_tech(config_path: Path, cache_dir: Path | str | None = None,
               workers: int | None = None,
               wire_rc_backend: WireRCBackend | None = None,
-              transient_backend: TransientSimBackend | None = None) -> Tech:
+              transient_backend: TransientSimBackend | None = None,
+              liberty_cache: LibertyCache | None = None) -> Tech:
     """Load the technology, constructing the default backends only when none is given.
 
     An injected backend that declares `requires_tools = False` runs without the
@@ -529,7 +534,8 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
             "spice.osdi must be empty under Spectre: OSDI modules load only "
             "through ngspice's pre_osdi")
     resolved_workers = workers or os.cpu_count() or 1
-    pvt, th, catalog, stack, rules = _metadata(cfg, workers=resolved_workers)
+    pvt, th, catalog, stack, rules = _metadata(cfg, workers=resolved_workers,
+                                               liberty_cache=liberty_cache)
     cache_dir = default_cache_dir() if cache_dir is None else Path(cache_dir).resolve()
     remove_stale_staging(cache_dir / "probes")
 
@@ -567,4 +573,4 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
 
     return Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,
                 cache_dir, resolved_workers,
-                wire_rc_backend, transient_backend)
+                wire_rc_backend, transient_backend, liberty_cache=liberty_cache)

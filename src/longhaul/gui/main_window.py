@@ -22,9 +22,11 @@ from PyQt6.QtCore import (
     pyqtSignal,
 )
 from PyQt6.QtGui import (
+    QAction,
     QCloseEvent,
     QFont,
     QGuiApplication,
+    QKeySequence,
     QPalette,
 )
 from PyQt6.QtWidgets import (
@@ -66,6 +68,7 @@ from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
+from longhaul.gui.session import LoadWorker
 from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.theme import PLOT_STYLE
@@ -386,9 +389,15 @@ def _title(tech) -> str:
 class MainWindow(QMainWindow):
     def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300,
                  sweep_solve_fn=None, optimize_search_fn=None,
-                 calibrate_fn=calibrate_pi) -> None:
+                 calibrate_fn=calibrate_pi, session=None) -> None:
         super().__init__()
         self.tech = tech
+        # The launch session, when this window was built by one: File >
+        # Reload config re-reads through it. None in tests and embeddings.
+        self.session = session
+        self._reload_worker: LoadWorker | None = None
+        self._reload_loaded = None
+        self._reload_error = None
         # The window's one compute budget, installed before any tab exists:
         # Solve, Sweep and Optimize draw their slots from it at once.
         tech.compute = window_budget(tech.workers, farm_max_jobs(tech))
@@ -854,6 +863,11 @@ class MainWindow(QMainWindow):
         assert file_menu is not None
         file_menu.addAction("Load solve…", self._load_dialog)
         file_menu.addAction("Save solve…", self._save_dialog)
+        self._reload_action = QAction("Reload config", self)
+        self._reload_action.setShortcut(QKeySequence("Ctrl+R"))
+        self._reload_action.triggered.connect(self._on_reload)
+        self._reload_action.setEnabled(self.session is not None)
+        file_menu.addAction(self._reload_action)
         file_menu.addAction("Quit", self.close)
         tools_menu = menu_bar.addMenu("Tools")
         assert tools_menu is not None
@@ -2063,6 +2077,69 @@ class MainWindow(QMainWindow):
             return
         QGuiApplication.clipboard().setText(
             json.dumps(self._accepted.to_json(), indent=2, sort_keys=True))
+
+    def _busy_for_reload(self) -> bool:
+        """Anything a reload would stop: a running job, a live worker, a preview."""
+        return (self.jobs.busy
+                or any(w.isRunning() for w in self._workers)
+                or self.sweep_tab.preview_busy)
+
+    def _on_reload(self) -> None:
+        """File > Reload config: re-read through the session, on a worker thread.
+
+        While anything runs, ask first; the swap itself closes this window,
+        so the yes path cancels through the same close path as Quit. A load
+        failure leaves this window exactly as it was.
+        """
+        if self.session is None or self._reload_worker is not None:
+            return
+        if self._busy_for_reload():
+            answer = QMessageBox.question(
+                self, "Reload config",
+                "Reloading stops the running jobs. Reload anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._reload_action.setEnabled(False)
+        self._set_status("Reloading config…")
+        worker = LoadWorker(self.session)
+        worker.done.connect(self._on_reload_done)
+        worker.failed.connect(self._on_reload_failed)
+        worker.finished.connect(self._on_reload_finished)
+        self._reload_worker = worker
+        worker.start()
+
+    def _on_reload_done(self, loaded) -> None:
+        # Only store the outcome: the swap waits for `finished`, when the
+        # load thread has returned and this window may safely drop it.
+        self._reload_loaded = loaded
+
+    def _on_reload_failed(self, error) -> None:
+        self._reload_error = error
+
+    def _reload_failed(self, error) -> None:
+        if self._closing:
+            return
+        QMessageBox.warning(self, "Reload config",
+                            f"Reloading the config failed:\n{error}")
+        self._reload_action.setEnabled(True)
+        text, rich = self._status()
+        self._set_status(text, rich)
+
+    def _on_reload_finished(self) -> None:
+        self._reload_worker = None
+        if self._closing or self.session is None:
+            return  # the user quit while the config loaded; stay closed
+        if self._reload_error is not None:
+            error, self._reload_error = self._reload_error, None
+            self._reload_failed(error)
+        elif self._reload_loaded is not None:
+            loaded, self._reload_loaded = self._reload_loaded, None
+            try:
+                self.session.reload(self, loaded)
+            except Exception as error:  # noqa: BLE001 - any failure keeps this window
+                self._reload_failed(error)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True

@@ -1972,8 +1972,8 @@ def launch(pdk, tmp_path, monkeypatch, qtbot, qapp):
     windows, errors = [], []
 
     class Launched(MainWindow):
-        def __init__(self, tech_):
-            super().__init__(tech_, solve_fn=fake_solve, debounce_ms=0)
+        def __init__(self, tech_, **kwargs):
+            super().__init__(tech_, solve_fn=fake_solve, debounce_ms=0, **kwargs)
             qtbot.addWidget(keep_alive(self))
             windows.append(self)
 

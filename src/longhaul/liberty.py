@@ -2,6 +2,7 @@
 
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -151,15 +152,54 @@ def _parse_files(
         return list(pool.map(liberty_tools.parse_file, paths))
 
 
+class LibertyCache:
+    """Parsed Liberty documents memoized by file identity, for the GUI session.
+
+    The key per file is (resolved path, st_dev, st_ino, st_size,
+    st_mtime_ns) — the make/ninja standard, so content is never hashed to
+    decide reuse: a touched file (new mtime or size) is re-parsed. An entry
+    a load does not request is dropped, so the cache holds only the current
+    library set. One lock guards the whole parse: misses still run in
+    parallel through `_parse_files`, but two loads cannot interleave.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._docs: dict[Path, tuple[tuple[int, int, int, int],
+                                      liberty_tools.LibertyDocument]] = {}
+
+    def parse(self, paths: list[Path], workers: int | None
+              ) -> list[liberty_tools.LibertyDocument]:
+        with self._lock:
+            resolved = [path.resolve() for path in paths]
+            identities: dict[Path, tuple[int, int, int, int]] = {}
+            misses: list[Path] = []
+            for path in resolved:
+                st = path.stat()
+                identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                identities[path] = identity
+                entry = self._docs.get(path)
+                if entry is None or entry[0] != identity:
+                    misses.append(path)
+            parsed = _parse_files(misses, workers) if misses else []
+            fresh = dict(zip(misses, parsed))
+            for path, doc in fresh.items():
+                self._docs[path] = (identities[path], doc)
+            self._docs = {path: entry for path, entry in self._docs.items()
+                          if path in identities}
+            return [self._docs[path][1] for path in resolved]
+
+
 def load_libraries(
-    cfg: Config, workers: int | None = None
+    cfg: Config, workers: int | None = None, cache: LibertyCache | None = None
 ) -> tuple[list[LoadedLibrary], Pvt, Thresholds]:
     found = find_libraries(cfg)
     if not found:
         raise ConfigError(
             "no Liberty file matches liberty.sources under "
             + ", ".join(str(p) for p in cfg.liberty_search_paths))
-    docs = _parse_files([path for path, _ in found], workers)
+    paths = [path for path, _ in found]
+    docs = cache.parse(paths, workers) if cache is not None else _parse_files(paths, workers)
     libs: list[LoadedLibrary] = []
     pvts: list[Pvt] = []
     ths: list[Thresholds] = []

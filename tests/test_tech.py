@@ -1124,7 +1124,7 @@ def test_a_build_finishing_after_a_revision_clear_is_not_memoised(
         # revision moves, and the memo is cleared under it.
         monkeypatch.setattr(tech_module, "technology_revision", lambda _tech: "v2")
         monkeypatch.setattr(tech_module, "_metadata",
-                            lambda cfg, workers=None: (
+                            lambda cfg, workers=None, liberty_cache=None: (
                                 pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules))
         tech.begin_run()
     finally:
@@ -1135,6 +1135,30 @@ def test_a_build_finishing_after_a_revision_clear_is_not_memoised(
     # must not serve a netlist built from the old run's inputs.
     assert results[0] == {cell.name: prebuilt / f"{cell.name}.spice"}
     assert cell.name not in tech._netlists
+
+
+def test_load_tech_with_a_liberty_cache_parses_the_libraries_once(tmp_path, monkeypatch):
+    import liberty_tools
+
+    from longhaul.liberty import LibertyCache
+
+    calls = []
+    real = liberty_tools.parse_file
+
+    def counting(path):
+        calls.append(path)
+        return real(path)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", counting)
+    cache = LibertyCache()
+    first = load_tech(CONFIG, cache_dir=tmp_path / "c1", liberty_cache=cache)
+    assert len(calls) >= 1
+    parsed = len(calls)
+    second = load_tech(CONFIG, cache_dir=tmp_path / "c2", liberty_cache=cache)
+    assert len(calls) == parsed
+    assert first.catalog.cells == second.catalog.cells
+    assert first.liberty_cache is cache and second.liberty_cache is cache
+    assert first.for_run().liberty_cache is cache
 
 
 def test_a_backend_with_invalid_plane_choices_is_refused_at_load(tmp_path):

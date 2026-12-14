@@ -554,7 +554,7 @@ def _gui(args) -> int:
 
     import longhaul.gui as gui
     from longhaul.gui.desktop import isolate_from_desktop
-    from longhaul.gui.main_window import MainWindow
+    from longhaul.gui.session import GuiSession
     from longhaul.gui.theme import install_theme
 
     app = QApplication.instance()
@@ -564,18 +564,14 @@ def _gui(args) -> int:
     install_theme(app)
     try:
         # The study files first: a bad one needs no tools. `demo --gui` has none.
-        solve_path = getattr(args, "solve", None)
-        solve_file = load_solve(solve_path) if solve_path is not None else None
-        sweep_path, opt_path = getattr(args, "sweep", None), getattr(args, "opt", None)
-        sweep = load_sweep(sweep_path) if sweep_path is not None else None
-        problem = load_problem(opt_path) if opt_path is not None else None
-        tech = load_tech(args.config)
-        window = MainWindow(tech)
-        window.preload(solve=solve_file, sweep=sweep, problem=problem)
+        session = GuiSession(args.config, solve_path=getattr(args, "solve", None),
+                             sweep_path=getattr(args, "sweep", None),
+                             opt_path=getattr(args, "opt", None))
+        # No window local: the session owns the window, so a reload can free it.
+        session.open_window().show()
     except (ConfigError, PlanError, RouteError) as e:
         gui.show_startup_error(str(e))
         return _fail(str(e))
-    window.show()
     return app.exec()
 
 

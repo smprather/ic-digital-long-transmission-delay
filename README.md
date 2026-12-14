@@ -264,6 +264,17 @@ new one after a short debounce, so dragging a slider never queues
 simulations. The footer lists every running job, and its Cancel button acts
 on the tab in front.
 
+**File > Reload config** (Ctrl+R) does what a restart does — it re-reads the
+config TOML and any `--solve`/`--sweep`/`--opt` files given at launch, and
+rebuilds the window from them — without re-parsing the Liberty files that have
+not changed: the GUI keeps the parsed libraries in memory for the session
+(about four times their size on disk) and re-parses only files whose size or
+modification time moved. Inputs typed into the old window are not carried over
+(the point is to see the re-read config's values), but window geometry and the
+current tab are kept. While a job runs, reloading asks first and stops the
+jobs only on confirmation. If the re-read fails, an error box shows the
+problem and the old window stays exactly as it was, still usable.
+
 ## How it works
 
 ### The deck

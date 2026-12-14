@@ -61,7 +61,8 @@ def test_menu_bar_offers_file_tools_and_help(qtbot, gui_tech):
     w = make_window(qtbot, gui_tech)
     menus = {a.text(): a.menu() for a in w.menuBar().actions() if a.menu() is not None}
     assert list(menus) == ["File", "Tools", "Help"]
-    assert _menu_texts(menus["File"]) == ["Load solve…", "Save solve…", "Quit"]
+    assert _menu_texts(menus["File"]) == ["Load solve…", "Save solve…",
+                                          "Reload config", "Quit"]
     assert _menu_texts(menus["Tools"]) == ["Calibrate π segments…"]
     assert _menu_texts(menus["Help"]) == ["About longhaul"]
 
