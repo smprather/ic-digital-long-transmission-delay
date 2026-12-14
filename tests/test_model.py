@@ -2,8 +2,8 @@ from dataclasses import replace
 
 import pytest
 
-from helpers import fake_cap, route
-from longhaul.errors import RouteError
+from helpers import PlaneChoiceBackend, SiteWireRCBackend, fake_cap, route
+from longhaul.errors import ConfigError, RouteError
 from longhaul.magic_cap import CapPerUm
 from longhaul.model import (
     RouteInputs, WireModel, above_choices, below_choices, default_route, end_spec,
@@ -155,6 +155,85 @@ def test_resolve_below_above_and_default_route(pdk):
     assert (r.below_density, r.above_density) == (pytest.approx(0.3), pytest.approx(0.3))
     assert r.vth == catalog.vths()[0]
     validate_route(cfg, catalog, stack, r)
+
+
+def test_backend_plane_choices_are_normalized_to_stack_order(pdk):
+    stack = pdk.stack
+    backend = PlaneChoiceBackend(
+        below={"Metal4": ("Metal2", "FOX", "Metal1")},
+        above={"Metal2": ("none", "Metal4", "Metal3")})
+    assert below_choices(stack, "Metal4", backend) == ("FOX", "Metal1", "Metal2")
+    assert above_choices(stack, "Metal2", backend) == ("Metal3", "Metal4", "none")
+    # A layer the hooks do not name keeps today's adjacent choices.
+    assert below_choices(stack, "Metal3", backend) == ("FOX", "Metal2")
+    assert above_choices(stack, "Metal3", backend) == ("Metal4", "none")
+
+
+@pytest.mark.parametrize("below, layer", [
+    ((), "Metal4"),                # empty
+    (("Metal9",), "Metal4"),       # not in the stack
+    (("Metal4",), "Metal4"),       # the layer itself
+    (("TopMetal1",), "Metal4"),    # above the route layer
+    (("fox",), "Metal4"),          # FOX misspelled
+    (("none",), "Metal4"),          # the other side's sentinel
+])
+def test_invalid_below_choices_raise_config_error(pdk, below, layer):
+    backend = PlaneChoiceBackend(below={layer: below})
+    with pytest.raises(ConfigError, match="planes"):
+        below_choices(pdk.stack, layer, backend)
+    with pytest.raises(ConfigError, match=layer):
+        below_choices(pdk.stack, layer, backend)
+
+
+@pytest.mark.parametrize("above, layer", [
+    ((), "Metal2"),
+    (("Metal9",), "Metal2"),
+    (("Metal2",), "Metal2"),
+    (("Metal1",), "Metal2"),
+    (("FOX",), "Metal2"),
+    (("None",), "Metal2"),
+])
+def test_invalid_above_choices_raise_config_error(pdk, above, layer):
+    backend = PlaneChoiceBackend(above={layer: above})
+    with pytest.raises(ConfigError, match="planes"):
+        above_choices(pdk.stack, layer, backend)
+
+
+def test_validate_route_honors_backend_plane_choices(pdk):
+    cfg, catalog, stack = pdk.cfg, pdk.catalog, pdk.stack
+    backend = PlaneChoiceBackend(
+        below={"TopMetal1": ("Metal4",), "Metal4": ("Metal1", "Metal2")})
+    # A non-adjacent offered plane validates.
+    validate_route(cfg, catalog, stack,
+                   route(pdk, layer="Metal4", below_layer="Metal1", above_layer="none"),
+                   wire_rc_backend=backend)
+    # FOX on a layer that does not offer it: the backend-shaped message.
+    with pytest.raises(RouteError) as caught:
+        validate_route(cfg, catalog, stack,
+                       route(pdk, layer="TopMetal1", below_layer="FOX", above_layer="none"),
+                       wire_rc_backend=backend)
+    assert str(caught.value) == (
+        "below_layer: 'FOX' is not offered below TopMetal1 by the planes "
+        "backend; choose one of Metal4")
+    # The adjacent plane is refused too when the backend does not offer it.
+    with pytest.raises(RouteError, match=r"is not offered below Metal4 by the planes backend"):
+        validate_route(cfg, catalog, stack,
+                       route(pdk, layer="Metal4", below_layer="Metal3", above_layer="none"),
+                       wire_rc_backend=backend)
+
+
+def test_no_hook_backend_keeps_todays_choices_and_messages(pdk):
+    cfg, catalog, stack = pdk.cfg, pdk.catalog, pdk.stack
+    backend = SiteWireRCBackend()
+    assert below_choices(stack, "Metal4", backend) == ("FOX", "Metal3")
+    assert above_choices(stack, "Metal4", backend) == ("TopMetal1", "none")
+    assert below_choices(stack, "Metal4") == below_choices(stack, "Metal4", backend)
+    with pytest.raises(RouteError) as caught:
+        validate_route(cfg, catalog, stack,
+                       route(pdk, layer="Metal4", below_layer="Metal1", above_layer="none"),
+                       wire_rc_backend=backend)
+    assert str(caught.value) == (
+        "below_layer: 'Metal1' must be FOX or Metal3 (the layer below Metal4)")
 
 
 @pytest.mark.parametrize("change,field", [

@@ -44,7 +44,8 @@ class WireRCBackend(ABC):
     """Abstract base for wire RC backends.
 
     A backend computes R and C per micron for a routing layer at a specific
-    width and spacing, with optional adjacent below and above routing layers.
+    width and spacing, with optional below and above reference planes (the
+    adjacent metals by default; see below_layer_choices/above_layer_choices).
     """
 
     # True for backends whose identity and extracted values depend on an external
@@ -83,6 +84,30 @@ class WireRCBackend(ABC):
         """
         return False
 
+    def below_layer_choices(self, stack: LayerStack,
+                            layer: str) -> tuple[str, ...] | None:
+        """The below planes this backend can model for `layer`, or None.
+
+        None (the default) means the choices downstream code has always
+        offered: FOX and the layer directly below. A tuple replaces them for
+        this layer; downstream normalizes it into stack order (FOX first,
+        then metals lowest to highest) and refuses, with a ConfigError naming
+        this backend, an empty tuple or one naming anything but FOX or a
+        metal below `layer`. Consulted only when supports_over_under_planes()
+        is True.
+        """
+        return None
+
+    def above_layer_choices(self, stack: LayerStack,
+                            layer: str) -> tuple[str, ...] | None:
+        """The above planes this backend can model for `layer`, or None.
+
+        The mirror of below_layer_choices: None means the layer directly
+        above and "none"; a tuple (normalized lowest metal first, "none"
+        last) may name only metals above `layer` or "none".
+        """
+        return None
+
     @abstractmethod
     def rc_per_um(
         self,
@@ -108,8 +133,10 @@ class WireRCBackend(ABC):
             layer: Routing layer name (e.g., "Metal4")
             width_um: Wire width in microns
             spacing_um: Wire spacing in microns
-            below_layer: Metal layer below the route, or None for FOX/substrate
-            above_layer: Metal layer above the route, or None for no layer above
+            below_layer: Reference plane below the route (a metal layer, or
+                None for FOX/substrate)
+            above_layer: Reference plane above the route (a metal layer, or
+                None for no layer above)
             cap_multiplier: Capacitance multiplier to apply; longhaul always
                 passes 1.0 and scales the result itself
             below_density: Normalized track occupancy (0, 1] on below_layer

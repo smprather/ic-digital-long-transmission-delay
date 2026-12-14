@@ -15,7 +15,8 @@ from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QLineEdit
 
 from helpers import (
-    FakeWireRCBackend, canned, fake_solve, fake_tech, keep_alive, route as make_route,
+    FakeWireRCBackend, PlaneChoiceBackend, canned, fake_solve, fake_tech, keep_alive,
+    route as make_route,
 )
 from longhaul.config import Range
 from longhaul.errors import ConfigError
@@ -124,6 +125,28 @@ def test_layer_change_moves_below_and_above(qtbot, gui_tech):
     w.layer_slider.setValue("TopMetal1")
     assert w.route().above_layer == "none"
     assert not w.above_density_slider.isEnabled()
+
+
+def test_backend_plane_choices_shape_the_combos(qtbot, pdk):
+    tech = SimpleNamespace(
+        cfg=pdk.cfg, catalog=pdk.catalog, stack=pdk.stack, pvt=pdk.pvt, th=pdk.th,
+        workers=2,
+        wire_rc_backend=PlaneChoiceBackend(below={"TopMetal1": ("Metal4",)}))
+    w = window(qtbot, tech)
+    # A FOX route on Metal4, then the no-FOX top layer: only metals remain,
+    # and the nearest offered plane is selected.
+    w.below_combo.setCurrentText("FOX")
+    w.layer_slider.setValue("TopMetal1")
+    assert [w.below_combo.itemText(i) for i in range(w.below_combo.count())] == ["Metal4"]
+    assert w.below_combo.currentText() == "Metal4"
+    assert w.route().below_layer == "Metal4"
+    # Back on layers that offer FOX, a FOX selection is kept across switches.
+    w.layer_slider.setValue("Metal4")
+    w.below_combo.setCurrentText("FOX")
+    w.layer_slider.setValue("Metal3")
+    assert w.below_combo.currentText() == "FOX"
+    w.layer_slider.setValue("Metal4")
+    assert w.below_combo.currentText() == "FOX"
 
 
 def test_solve_names_the_three_layers_in_relation_to_the_route(qtbot, gui_tech):

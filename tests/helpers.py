@@ -174,6 +174,25 @@ def site_wire_backend(cfg) -> SiteWireRCBackend:
     return SiteWireRCBackend()
 
 
+class PlaneChoiceBackend(SiteWireRCBackend):
+    """A site backend whose plane hooks return per-layer tuples (None elsewhere)."""
+
+    def __init__(self, below=None, above=None, name="planes"):
+        self._below = dict(below or {})
+        self._above = dict(above or {})
+        self._plane_name = name
+
+    @property
+    def name(self) -> str:
+        return self._plane_name
+
+    def below_layer_choices(self, stack, layer):
+        return self._below.get(layer)
+
+    def above_layer_choices(self, stack, layer):
+        return self._above.get(layer)
+
+
 class FixedTransientBackend(NgspiceTransientBackend):
     """The real ngspice deck/run path with a fixed identity and no tool requirement."""
 

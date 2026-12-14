@@ -27,6 +27,7 @@ from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RouteInputs,
     default_route,
+    plane_choices,
     promote_via_cuts,
     required_via_cuts,
     tran_bounds_ns,
@@ -178,7 +179,8 @@ def _check_fixed_number(cfg: Config, param: str, value: float) -> None:
 
 
 def _full_list(param: str, cfg: Config, catalog: Catalog, stack: LayerStack,
-               supports_planes: bool = True) -> tuple:
+               supports_planes: bool = True, wire_rc_backend=None,
+               layer: str | None = None) -> tuple:
     vths = catalog.vths()
     if param == "vth":
         return tuple(vths)
@@ -189,8 +191,16 @@ def _full_list(param: str, cfg: Config, catalog: Catalog, stack: LayerStack,
     if param == "layer":
         return stack.names()
     if param == "below_layer":
+        if layer is not None and layer in stack.names() and wire_rc_backend is not None:
+            choices, supplied = plane_choices(stack, layer, wire_rc_backend, below=True)
+            if supplied:
+                return choices
         return ("FOX", *stack.names()) if supports_planes else ("FOX",)
     if param == "above_layer":
+        if layer is not None and layer in stack.names() and wire_rc_backend is not None:
+            choices, supplied = plane_choices(stack, layer, wire_rc_backend, below=False)
+            if supplied:
+                return choices
         return (*stack.names(), "none") if supports_planes else ("none",)
     if param == "via_cuts":
         return tuple(cfg.via_cut_choices)
@@ -202,11 +212,15 @@ def _dedupe(values) -> list:
 
 
 def full_values(param: str, cfg: Config, catalog: Catalog, stack: LayerStack,
-                wire_rc_backend=None) -> tuple:
-    """Every value a categorical parameter may take, in the order the plan uses."""
+                wire_rc_backend=None, layer: str | None = None) -> tuple:
+    """Every value a categorical parameter may take, in the order the plan uses.
+
+    With a fixed `layer`, a below/above axis takes that layer's choices when
+    the backend supplies them; otherwise the global list.
+    """
     supports = (wire_rc_backend is None
                 or wire_rc_backend.supports_over_under_planes())
-    return _full_list(param, cfg, catalog, stack, supports)
+    return _full_list(param, cfg, catalog, stack, supports, wire_rc_backend, layer)
 
 
 def _index_range(cfg: Config, axis: Axis, key: str) -> tuple[int, int]:
@@ -264,23 +278,27 @@ def _sample_size(cfg: Config, param: str, i0: int, i1: int, *,
 
 
 def _axis_size(cfg, catalog, stack, axis: Axis, key: str,
-               supports_planes: bool = True) -> int:
+               supports_planes: bool = True, wire_rc_backend=None,
+               fixed_layer: str | None = None) -> int:
     """The cardinality of a group axis, before its values are materialized."""
     if axis.values is not None:
         return len(_explicit(cfg, catalog, stack, axis, key, supports_planes))
     if axis.param not in NUMERIC:
-        return len(_full_list(axis.param, cfg, catalog, stack, supports_planes))
+        return len(_full_list(axis.param, cfg, catalog, stack, supports_planes,
+                              wire_rc_backend, fixed_layer))
     i0, i1 = _index_range(cfg, axis, key)
     return _sample_size(cfg, axis.param, i0, i1, count=axis.count,
                         step=axis.step, key=key)
 
 
 def _group_values(cfg, catalog, stack, axis: Axis, key: str,
-                  supports_planes: bool = True) -> list:
+                  supports_planes: bool = True, wire_rc_backend=None,
+                  fixed_layer: str | None = None) -> list:
     if axis.values is not None:
         return _explicit(cfg, catalog, stack, axis, key, supports_planes)
     if axis.param not in NUMERIC:
-        return list(_full_list(axis.param, cfg, catalog, stack, supports_planes))
+        return list(_full_list(axis.param, cfg, catalog, stack, supports_planes,
+                               wire_rc_backend, fixed_layer))
     i0, i1 = _index_range(cfg, axis, key)
     anchor, step, _, _ = _grid(cfg, axis.param)
     return [grid.value_at(anchor, step, k)
@@ -309,19 +327,37 @@ def _check_route_budget(xp: str, axis: Axis, size: int, curves: int,
         "budget or sample fewer values")
 
 
-def _below(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
-    """(below layer, why it cannot be used) for `layer` under `rule`."""
+def _below(rule: str, layer: str, stack: LayerStack,
+           wire_rc_backend=None) -> tuple[str | None, str | None]:
+    """(below layer, why it cannot be used) for `layer` under `rule`.
+
+    A relative rule resolves as ever (`one_below` is still the adjacent
+    layer, `fox` is still FOX); what changes with a backend supplying
+    choices is that the resolved plane must be one of them, and a concrete
+    metal below the layer resolves when the backend offers it.
+    """
     names = stack.names()
     i = stack.index(layer)
     adj = names[i - 1] if i > 0 else "FOX"
     if rule == "one_below":
-        return adj, None
-    if rule in ("fox", "FOX"):
-        return "FOX", None
-    if i > 0 and rule == names[i - 1]:
-        return rule, None
+        resolved = adj
+    elif rule in ("fox", "FOX"):
+        resolved = "FOX"
+    elif rule in names and stack.index(rule) < i:
+        resolved = rule
+    else:
+        resolved = None
+    choices, supplied = plane_choices(stack, layer, wire_rc_backend, below=True)
+    if resolved is not None and resolved in choices:
+        return resolved, None
     if i == 0:
         return None, f"below_layer: {rule!r} must be FOX for bottom layer {layer}"
+    if supplied:
+        assert wire_rc_backend is not None  # supplied implies a backend
+        shown = resolved if resolved is not None else rule
+        return None, (f"below_layer: {shown!r} is not offered below {layer} "
+                      f"by the {wire_rc_backend.name} backend; "
+                      f"choose one of {', '.join(choices)}")
     return None, f"below_layer: {rule!r} must be FOX or {names[i - 1]} (the layer below {layer})"
 
 
@@ -342,29 +378,46 @@ def _sample_indices(cfg: Config, param: str, i0: int, i1: int, *,
     return grid.spaced(i0, i1, count or DEFAULT_COUNT)
 
 
-def _above(rule: str, layer: str, stack: LayerStack) -> tuple[str | None, str | None]:
-    """(above layer, why it cannot be used) for `layer` under `rule`."""
+def _above(rule: str, layer: str, stack: LayerStack,
+           wire_rc_backend=None) -> tuple[str | None, str | None]:
+    """(above layer, why it cannot be used) for `layer` under `rule`.
+
+    The mirror of `_below`: relative rules resolve unchanged, and the
+    resolved plane must be one of the layer's choices when the backend
+    supplies them.
+    """
     names = stack.names()
     i = stack.index(layer)
     adj = names[i + 1] if i + 1 < len(names) else "none"
     if rule == "one_above":
-        return adj, None
-    if rule == "none":
-        return "none", None
-    if i + 1 < len(names) and rule == names[i + 1]:
-        return rule, None
+        resolved = adj
+    elif rule == "none":
+        resolved = "none"
+    elif rule in names and stack.index(rule) > i:
+        resolved = rule
+    else:
+        resolved = None
+    choices, supplied = plane_choices(stack, layer, wire_rc_backend, below=False)
+    if resolved is not None and resolved in choices:
+        return resolved, None
     if i + 1 >= len(names):
         return None, f"above_layer: {rule!r} must be none for top layer {layer}"
+    if supplied:
+        assert wire_rc_backend is not None  # supplied implies a backend
+        shown = resolved if resolved is not None else rule
+        return None, (f"above_layer: {shown!r} is not offered above {layer} "
+                      f"by the {wire_rc_backend.name} backend; "
+                      f"choose one of {', '.join(choices)}")
     return None, f"above_layer: {rule!r} must be none or {names[i + 1]} (the layer above {layer})"
 
 
 def layer_rules(spec: SweepSpec, layer: str, stack: LayerStack,
-                supports_planes: bool = True) -> LayerRules:
+                supports_planes: bool = True, wire_rc_backend=None) -> LayerRules:
     """How both rules resolve for one layer, whether or not they can apply."""
     if not supports_planes:
         return LayerRules(layer, spec.below, "FOX", None, spec.above, "none", None)
-    below, below_reason = _below(spec.below, layer, stack)
-    above, above_reason = _above(spec.above, layer, stack)
+    below, below_reason = _below(spec.below, layer, stack, wire_rc_backend)
+    above, above_reason = _above(spec.above, layer, stack, wire_rc_backend)
     return LayerRules(layer, spec.below, below, below_reason, spec.above, above, above_reason)
 
 
@@ -450,9 +503,15 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
             raise PlanError(
                 "sweep: above_density cannot be swept when sweep.above is \"none\"")
 
+    # A below/above axis on a fixed layer takes that layer's backend choices
+    # when the backend supplies them; with layer swept the axes are refused
+    # above, so only the fixed layer matters here.
+    fixed_layer = None if "layer" in swept else spec.fixed.get("layer", cfg.layer)
+
     # Cardinalities first: a range's values are not materialized until its size
     # and every product have passed the route and plot budgets.
-    group_sizes = [(a.param, _axis_size(cfg, catalog, stack, a, key, supports_planes))
+    group_sizes = [(a.param, _axis_size(cfg, catalog, stack, a, key, supports_planes,
+                                        wire_rc_backend, fixed_layer))
                    for a, key in axes]
     curves_budget = math.prod(size for p, size in group_sizes if p != "max_tran_ns")
     max_points = spec.max_points
@@ -463,7 +522,8 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
     if n_plotted > MAX_CURVES:
         raise PlanError(f"{n_plotted} curves exceed the plot limit of {MAX_CURVES}: "
                         "group by fewer values")
-    group_vals = [(a.param, _group_values(cfg, catalog, stack, a, key, supports_planes))
+    group_vals = [(a.param, _group_values(cfg, catalog, stack, a, key, supports_planes,
+                                           wire_rc_backend, fixed_layer))
                   for a, key in axes]
 
     def check_sampling(size: int) -> None:
@@ -479,7 +539,8 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
         x_values = _explicit(cfg, catalog, stack, x_axis, "sweep.x", supports_planes)
         check_sampling(len(x_values))
     elif xp not in NUMERIC:
-        x_values = list(_full_list(xp, cfg, catalog, stack, supports_planes))
+        x_values = list(_full_list(xp, cfg, catalog, stack, supports_planes,
+                                   wire_rc_backend, fixed_layer))
         check_sampling(len(x_values))
     else:
         i0, i1 = _index_range(cfg, x_axis, "sweep.x")
@@ -537,7 +598,7 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
     if "layer" in swept:
         swept_layers = list(x_values if xp == "layer"
                             else next(v for p, v in group_vals if p == "layer"))
-    rules = {layer: layer_rules(spec, layer, stack, supports_planes)
+    rules = {layer: layer_rules(spec, layer, stack, supports_planes, wire_rc_backend)
              for layer in dict.fromkeys(swept_layers) if layer in stack.names()}
 
     skipped: list[str] = []

@@ -159,18 +159,78 @@ def tran_bounds_ns(cfg: Config, th: Thresholds, cell: Cell) -> tuple[float, floa
             grid.value_at(0.0, step, math.floor(high / step + 1e-9)))
 
 
-def below_choices(stack: LayerStack, layer: str) -> tuple[str, ...]:
-    """Valid below_layer choices for `layer`: FOX, plus the adjacent layer below if any."""
+def plane_choices(stack: LayerStack, layer: str, wire_rc_backend,
+                   below: bool) -> tuple[tuple[str, ...], bool]:
+    """(choices for `layer` on one side, whether a backend supplied them).
+
+    Without a supplying backend the choices are the adjacent ones: FOX plus
+    the layer below, or the layer above plus none. A backend tuple is
+    normalized into stack order — below: FOX first, then metals lowest to
+    highest; above: metals lowest to highest, then none — so the nearest
+    plane is always last below and first above. An empty tuple, a name
+    outside the stack or on the wrong side of `layer`, or a misspelled
+    FOX/none is a ConfigError naming the backend.
+    """
     names = stack.names()
     index = stack.index(layer)
-    return ("FOX", names[index - 1]) if index > 0 else ("FOX",)
+    if below:
+        default = ("FOX", names[index - 1]) if index > 0 else ("FOX",)
+    else:
+        default = (names[index + 1], "none") if index + 1 < len(names) else ("none",)
+    if (wire_rc_backend is None
+            or not wire_rc_backend.supports_over_under_planes()):
+        return default, False
+    hook = (wire_rc_backend.below_layer_choices if below
+            else wire_rc_backend.above_layer_choices)
+    offered = hook(stack, layer)
+    if offered is None:
+        return default, False
+    side = "below_layer_choices" if below else "above_layer_choices"
+    sentinel = "FOX" if below else "none"
+    metals = []
+    for value in offered:
+        if value == sentinel:
+            continue
+        invalid = (value not in names
+                   or (below and stack.index(value) >= index)
+                   or (not below and stack.index(value) <= index))
+        if invalid:
+            raise ConfigError(
+                f"the {wire_rc_backend.name} backend's {side} for {layer} offers "
+                f"{value!r}, which is not {sentinel} or a metal "
+                f"{'below' if below else 'above'} {layer}")
+        metals.append(value)
+    metals = sorted(set(metals), key=names.index)
+    present = any(value == sentinel for value in offered)
+    if below:
+        choices = (("FOX",) if present else ()) + tuple(metals)
+    else:
+        choices = tuple(metals) + (("none",) if present else ())
+    if not choices:
+        raise ConfigError(
+            f"the {wire_rc_backend.name} backend's {side} for {layer} is empty: "
+            f"offer {sentinel} or a metal {'below' if below else 'above'} {layer}")
+    return choices, True
 
 
-def above_choices(stack: LayerStack, layer: str) -> tuple[str, ...]:
-    """Valid above_layer choices for `layer`: the adjacent layer above if any, plus none."""
-    names = stack.names()
-    index = stack.index(layer)
-    return (names[index + 1], "none") if index + 1 < len(names) else ("none",)
+def below_choices(stack: LayerStack, layer: str,
+                  wire_rc_backend=None) -> tuple[str, ...]:
+    """Valid below_layer choices for `layer`: FOX, plus the adjacent layer below if any.
+
+    A backend that supplies below_layer_choices for the layer replaces that
+    set (normalized into stack order); see `plane_choices`.
+    """
+    return plane_choices(stack, layer, wire_rc_backend, below=True)[0]
+
+
+def above_choices(stack: LayerStack, layer: str,
+                  wire_rc_backend=None) -> tuple[str, ...]:
+    """Valid above_layer choices for `layer`: the adjacent layer above if any, plus none.
+
+    A backend that supplies above_layer_choices for the layer replaces that
+    set (normalized into stack order); see `plane_choices`.
+    """
+    return plane_choices(stack, layer, wire_rc_backend, below=False)[0]
 
 
 def resolve_below(stack: LayerStack, layer: str, value: str) -> str:
@@ -355,17 +415,31 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
             f"via_cuts: {route.via_cuts} is below the {needed} needed for a "
             f"{width:g} um wire on {route.layer}")
     names = stack.names()
-    if route.below_layer not in below_choices(stack, route.layer):
+    belows, below_supplied = plane_choices(stack, route.layer, wire_rc_backend, below=True)
+    if route.below_layer not in belows:
         if index == 0:
             raise RouteError(
                 f"below_layer: {route.below_layer!r} must be FOX for bottom layer {route.layer}")
+        if below_supplied:
+            assert wire_rc_backend is not None  # supplied implies a backend
+            raise RouteError(
+                f"below_layer: {route.below_layer!r} is not offered below {route.layer} "
+                f"by the {wire_rc_backend.name} backend; "
+                f"choose one of {', '.join(belows)}")
         raise RouteError(
             f"below_layer: {route.below_layer!r} must be FOX or {names[index - 1]} "
             f"(the layer below {route.layer})")
-    if route.above_layer not in above_choices(stack, route.layer):
+    aboves, above_supplied = plane_choices(stack, route.layer, wire_rc_backend, below=False)
+    if route.above_layer not in aboves:
         if index + 1 >= len(names):
             raise RouteError(
                 f"above_layer: {route.above_layer!r} must be none for top layer {route.layer}")
+        if above_supplied:
+            assert wire_rc_backend is not None  # supplied implies a backend
+            raise RouteError(
+                f"above_layer: {route.above_layer!r} is not offered above {route.layer} "
+                f"by the {wire_rc_backend.name} backend; "
+                f"choose one of {', '.join(aboves)}")
         raise RouteError(
             f"above_layer: {route.above_layer!r} must be none or {names[index + 1]} "
             f"(the layer above {route.layer})")

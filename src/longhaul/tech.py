@@ -37,6 +37,8 @@ from longhaul.model import (
     EndSpec,
     RouteInputs,
     WireModel,
+    above_choices,
+    below_choices,
     default_route,
     end_spec,
     validate_route,
@@ -170,6 +172,7 @@ class Tech:
                 self.cfg, workers=self.workers)
             revision = technology_revision(self)
         _check_vias(self.cfg, self.pvt, self.stack, self.rules, self.wire_rc_backend)
+        _check_planes(self.stack, self.wire_rc_backend)
         self.revision = revision
         return revision
 
@@ -448,6 +451,17 @@ def _check_vias(cfg: Config, pvt: Pvt, stack: LayerStack, rules: MagicRules | No
                 f"resistance that is not positive and finite: {value!r}")
 
 
+def _check_planes(stack: LayerStack, backend: WireRCBackend) -> None:
+    """Every layer's below/above plane choices from the wire backend are valid.
+
+    Checked at load, so a backend whose choices name an unknown or wrong-side
+    layer is refused by name before any window or study asks for them.
+    """
+    for layer in stack.names():
+        below_choices(stack, layer, backend)
+        above_choices(stack, layer, backend)
+
+
 def _check_models(cfg: Config, pvt: Pvt, catalog: Catalog) -> None:
     """Every catalog Vth resolves at the run corner, checked before any probe."""
     for vth in catalog.vths():
@@ -548,6 +562,7 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
             raise ConfigError("rc.magic_style is required for the magic wire RC backend")
         wire_rc_backend = MagicWireRCBackend(cfg.magicrc, cfg.magic_style, magic_id, cache_dir)
     _check_vias(cfg, pvt, stack, rules, wire_rc_backend)
+    _check_planes(stack, wire_rc_backend)
     file_hashes = input_file_hashes(cfg)
 
     return Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,

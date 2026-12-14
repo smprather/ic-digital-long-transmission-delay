@@ -12,6 +12,8 @@ from longhaul.errors import PlanError, RouteError
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RouteInputs,
+    above_choices,
+    below_choices,
     default_route,
     resolve_above,
     resolve_below,
@@ -156,25 +158,27 @@ class Problem:
         return grid
 
     def _layers_matching_neighbors(self, tech, grid: Grid) -> Grid:
-        """Keep only layers whose adjacent below/above layer matches any concrete lock.
+        """Keep only layers that can serve any concrete below/above lock.
 
         Relative rules (`one_below`, `fox`, `FOX`, `one_above`, `none`) follow
         every candidate layer cleanly, including bottom-most (`FOX`) and
-        top-most (`none`), so they drop nothing. A concrete metal layer only
-        matches the single routing layer directly adjacent to it."""
+        top-most (`none`), so they drop nothing. A concrete metal layer is
+        matched against each candidate layer's choices: with the default
+        adjacent choices that is exactly the single routing layer directly
+        adjacent to it; a backend offering the metal below further layers
+        keeps those layers too."""
         stack = tech.stack
         names = stack.names()
         rules = self.rules(tech.cfg)
         below, above = rules["below_layer"], rules["above_layer"]
         values = list(grid.values)
+        backend = getattr(tech, "wire_rc_backend", None)
         if below in names:
-            idx = stack.index(below)
-            only = names[idx + 1] if idx + 1 < len(names) else None
-            values = [n for n in values if n == only]
+            values = [n for n in values
+                      if below in below_choices(stack, n, backend)]
         if above in names:
-            idx = stack.index(above)
-            only = names[idx - 1] if idx > 0 else None
-            values = [n for n in values if n == only]
+            values = [n for n in values
+                      if above in above_choices(stack, n, backend)]
         if not values:
             raise PlanError(
                 f"free.layer: no layer matches below_layer {below!r} and "

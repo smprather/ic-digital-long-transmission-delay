@@ -10,9 +10,9 @@ from longhaul.sweep import curve_label, plan_sweep
 from longhaul.sweep_spec import parse_sweep
 
 
-def plan(pdk, catalog=None, **sweep):
+def plan(pdk, catalog=None, backend=None, **sweep):
     return plan_sweep(parse_sweep({"sweep": sweep}), pdk.cfg, catalog or pdk.catalog,
-                      pdk.stack, pdk.th)
+                      pdk.stack, pdk.th, wire_rc_backend=backend)
 
 
 def test_sweep_routes_carry_the_sides(pdk):
@@ -196,6 +196,40 @@ def test_the_plan_records_the_resolved_below_and_above_of_every_layer(pdk):
         ("Metal2", "one_below", "Metal1", "one_above", "Metal3"),
         ("Metal3", "one_below", "Metal2", "one_above", "Metal4")]
     assert p.skipped == ()
+
+
+def test_backend_without_fox_skips_the_layer_under_a_fox_rule(pdk):
+    from helpers import PlaneChoiceBackend
+
+    backend = PlaneChoiceBackend(below={"TopMetal1": ("Metal4",)})
+    p = plan(pdk, x={"param": "layer"}, below="fox", backend=backend)
+    assert [r.route.layer for r in p.routes] == ["Metal1", "Metal2", "Metal3", "Metal4"]
+    assert all(r.route.below_layer == "FOX" for r in p.routes)
+    assert any("TopMetal1" in s for s in p.skipped)
+    by_layer = {rule.layer: rule for rule in p.layer_rules}
+    assert by_layer["TopMetal1"].below is None and not by_layer["TopMetal1"].usable
+    assert by_layer["TopMetal1"].reason == (
+        "below_layer: 'FOX' is not offered below TopMetal1 by the planes "
+        "backend; choose one of Metal4")
+
+
+def test_backend_offers_a_non_adjacent_below_plane(pdk):
+    from helpers import PlaneChoiceBackend
+
+    backend = PlaneChoiceBackend(below={"Metal3": ("Metal1",)})
+    p = plan(pdk, x={"param": "layer", "values": ["Metal3"]}, below="Metal1",
+             backend=backend)
+    assert [(r.route.layer, r.route.below_layer) for r in p.routes] == [("Metal3", "Metal1")]
+    assert p.skipped == ()
+
+
+def test_below_layer_axis_on_a_fixed_layer_takes_the_backend_choices(pdk):
+    from helpers import PlaneChoiceBackend
+
+    backend = PlaneChoiceBackend(below={"Metal4": ("Metal2", "FOX", "Metal1")})
+    p = plan(pdk, x={"param": "below_layer"}, fixed={"layer": "Metal4"}, backend=backend)
+    assert p.x_values == ("FOX", "Metal1", "Metal2")
+    assert {r.route.below_layer for r in p.routes} == {"FOX", "Metal1", "Metal2"}
 
 
 def test_a_fixed_layer_has_no_layer_rules(pdk):

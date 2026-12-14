@@ -1110,15 +1110,16 @@ class MainWindow(QMainWindow):
         stack = self.tech.stack
         layer = self.layer_slider.value()
         if self._supports_planes():
-            belows = list(below_choices(stack, layer))
-            aboves = list(above_choices(stack, layer))
+            backend = getattr(self.tech, "wire_rc_backend", None)
+            belows = list(below_choices(stack, layer, backend))
+            aboves = list(above_choices(stack, layer, backend))
         else:
             belows = ["FOX"]
             aboves = ["none"]
         if below not in belows:
-            below = belows[-1] if below != "FOX" else "FOX"
+            below = belows[-1]
         if above not in aboves:
-            above = aboves[0] if above != "none" else "none"
+            above = aboves[0]
         for combo, choices, value in ((self.below_combo, belows, below),
                                       (self.above_combo, aboves, above)):
             combo.blockSignals(True)

@@ -327,6 +327,66 @@ def test_all_layers_reapplies_inherited_relative_rules(pdk, tmp_path):
     assert (bottom.route.below_layer, bottom.route.above_layer) == ("FOX", "Metal2")
 
 
+def _plane_tech(pdk, tmp_path, **hooks):
+    from helpers import PlaneChoiceBackend
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.wire_rc_backend = PlaneChoiceBackend(**hooks)
+    return tech
+
+
+def _recorder(seen):
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        seen.add((route.layer, route.below_layer, route.above_layer))
+        return result(route, limit, 1e-9)
+    return fake
+
+
+def test_fox_rule_is_infeasible_on_layers_without_it(pdk, tmp_path):
+    # below_layer is an anchored rule, not a free knob: a locked FOX rule over
+    # a free layer grid goes infeasible (skipped) on the layers the backend
+    # does not offer it on, and the search goes on.
+    from longhaul.optimize_spec import check_problem
+
+    tech = _plane_tech(pdk, tmp_path, below={"TopMetal1": ("Metal4",)})
+    p = problem(locked={**problem().locked, "below_layer": "fox"},
+                free={"layer": "all", "drive": [4]})
+    check_problem(p, tech)
+    seen = set()
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=_recorder(seen))
+    searched = {(layer, below) for layer, below, _a in seen}
+    assert ("TopMetal1", "FOX") not in searched
+    assert ("Metal4", "FOX") in searched
+    assert found.best is not None and found.best.route.layer != "TopMetal1"
+
+
+def test_concrete_below_plane_matches_every_layer_offering_it(pdk, tmp_path):
+    from longhaul.optimize_spec import check_problem
+
+    tech = _plane_tech(pdk, tmp_path, below={"Metal3": ("Metal1",)})
+    p = problem(locked={**problem().locked, "below_layer": "Metal1"},
+                free={"layer": "all", "drive": [4]})
+    check_problem(p, tech)
+    # Metal1 sits directly below Metal2 (the default) and is offered below
+    # Metal3 by the backend: both layers stay in the grid.
+    assert p.grid(tech, "layer").values == ("Metal2", "Metal3")
+
+
+def test_concrete_below_plane_on_a_fixed_layer_is_refused(pdk, tmp_path):
+    # Neither layer nor below_layer free: the study itself is refused with
+    # the plane named, the way an invalid base route is today.
+    from longhaul.errors import RouteError
+    from longhaul.optimize_spec import check_problem
+
+    tech = _plane_tech(pdk, tmp_path, below={"Metal4": ("Metal2",)})
+    p = problem(locked={**problem().locked, "layer": "Metal4", "below_layer": "Metal1"},
+                free={"drive": [4]})
+    with pytest.raises(RouteError, match=r"below_layer: 'Metal1' is not offered below "
+                                         r"Metal4 by the planes backend"):
+        check_problem(p, tech)
+
+
 def test_restarts_that_differ_only_in_the_transition_limit(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     locked = {k: v for k, v in problem().locked.items() if k != "max_tran_ns"}

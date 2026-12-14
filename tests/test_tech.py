@@ -7,6 +7,7 @@ from conftest import CONFIG
 from helpers import (
     FakeWireRCBackend,
     FixedTransientBackend,
+    PlaneChoiceBackend,
     SiteWireRCBackend,
     _demo_text,
     config_with_end_load_drive,
@@ -1134,3 +1135,13 @@ def test_a_build_finishing_after_a_revision_clear_is_not_memoised(
     # must not serve a netlist built from the old run's inputs.
     assert results[0] == {cell.name: prebuilt / f"{cell.name}.spice"}
     assert cell.name not in tech._netlists
+
+
+def test_a_backend_with_invalid_plane_choices_is_refused_at_load(tmp_path):
+    """#17: a site backend's plane choices are checked for every layer at load,
+    so a broken one fails as a config error, not inside a GUI slot."""
+    backend = PlaneChoiceBackend(below={"Metal3": ("FOX", "Metal5")})
+    with pytest.raises(ConfigError) as excinfo:
+        load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=backend)
+    message = str(excinfo.value)
+    assert "planes" in message and "Metal3" in message and "'Metal5'" in message

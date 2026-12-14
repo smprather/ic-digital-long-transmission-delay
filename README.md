@@ -321,6 +321,16 @@ subclass (anything else is refused, naming `rc.backend`) with:
 - `supports_over_under_planes()`: True when `rc_per_um` honours the below
   and above layers it is given; when False, routes, sweeps and the optimizer
   are kept to `FOX` below and `none` above;
+- `below_layer_choices(stack, layer)` and `above_layer_choices(stack, layer)`:
+  optional, returning `None` for the adjacent choices (`FOX` or the layer
+  below; the layer above or `none`), or the planes this layer really has, for
+  tables whose upper metals have no `FOX` stack or that tabulate non-adjacent
+  planes. The tuple is put in stack order, and one naming anything but
+  `FOX`/`none` or a metal on the right side of the layer is refused at load,
+  naming the backend. A plane a layer does not offer is unusable on that layer
+  everywhere: the Solve tab falls back to the nearest offered plane, sweeps
+  and the optimizer skip that layer with the reason, and a fixed route is
+  refused with the offered choices;
 - `supports_layer_density()`: optional, defaulting to False; True when
   `rc_per_um` models normalized metal density (`below_density`, `above_density`)
   on adjacent routing layers. When False, density controls are disabled in the
