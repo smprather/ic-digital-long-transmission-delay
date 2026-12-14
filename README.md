@@ -1515,6 +1515,21 @@ The GUI's third tab does the same search:
   optimizer knob. The Solve and Sweep tabs each have their own N sigma control.
 - **Save** and **Load** read and write the problem file.
 
+Each results-table header except **Rank** has a small funnel. Clicking it opens
+a filter for that column: a checklist with row counts for a discrete column
+(Vth, Family, Drive, Layer, Stages), or inclusive min/max fields in the column's
+display unit for a continuous one (with an option to keep rows that have no
+value). A funnel is solid while its column is filtered. Every indicator follows
+the rows that pass: ranks and the bold front rows are recomputed over them, the
+best design (the summary, the scatter star and **Apply best shown**) is the
+best of them, and the summary says when the run's own winner is filtered out;
+the scatter refits and draws only them, and the status line under the table reads
+`showing 37 of 412 · 2 filters (Layer, Energy (pJ))` (or `412 candidates` with
+no filter). A candidate's score never changes with a filter: objectives stay
+normalised by the run's reference design. **Remove Filters** clears every
+column filter at once and leaves the **Show** combo as it is; a popup's own
+**Clear** removes just that column.
+
 The Solve tab pauses while an optimization runs and comes back when it ends.
 
 ## Farm execution (LSF)

@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import cast
 
-from PyQt6.QtCore import QMetaObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QMetaObject, QPoint, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -44,6 +44,7 @@ from longhaul.errors import (
     SimulationFailed,
 )
 from longhaul.execution import farm_max_jobs
+from longhaul.gui.filter_popup import DiscretePopup, FilterHeader, RangePopup
 from longhaul.gui.jobs import OPTIMIZE, Job
 from longhaul.gui.scatter import (
     DOT_PX,
@@ -58,6 +59,18 @@ from longhaul.gui.scatter import (
     size_key,
 )
 from longhaul.gui.side_routes import SideRoutesDialog
+from longhaul.gui.table_filter import (
+    ColumnFilter,
+    Excluded,
+    data_range,
+    is_discrete,
+    passes,
+    summary,
+    values_with_counts,
+)
+from longhaul.gui.table_filter import (
+    Range as FilterRange,
+)
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
     ABOVE_DENSITY_HELP,
@@ -80,6 +93,7 @@ from longhaul.optimize import (
     OptimizeResult,
     Schedule,
     ScoredCandidate,
+    best_of,
     display,
     display_text,
     find_view,
@@ -142,6 +156,7 @@ class _Column:
     plot: Callable[[ScoredCandidate], float | None] | None = None
     heat: bool = False
     lower_better: bool = False
+    discrete: bool = False
 
     @property
     def menu(self) -> str:
@@ -174,7 +189,8 @@ def _column_specs(problem: Problem | None) -> list[_Column]:
             specs.append(_Column("Family", lambda v: v.route.family))
         elif knob == "drive":
             specs.append(_Column("Drive", lambda v: str(v.route.drive),
-                                 lambda v: v.route.drive, lambda v: v.route.drive))
+                                 lambda v: v.route.drive, lambda v: v.route.drive,
+                                 discrete=True))
         elif knob == "layer":
             specs.append(_Column("Layer", lambda v: v.route.layer))
         elif knob == "width_factor":
@@ -187,7 +203,8 @@ def _column_specs(problem: Problem | None) -> list[_Column]:
                                  heat=True))
     # Stages is a count with an order, so it colours by a scale like a measurement.
     specs.append(_Column("Stages", lambda v: "" if v.n_stages is None else str(v.n_stages),
-                         lambda v: v.n_stages, lambda v: v.n_stages, heat=True))
+                         lambda v: v.n_stages, lambda v: v.n_stages, heat=True,
+                         discrete=True))
     specs.extend(replace(column, lower_better=True) for column in (
         _Column("Base delay (ps)",
                 lambda v: display_text("delay", v.delay_base_s, ".1f"),
@@ -623,7 +640,11 @@ class OptimizeTab(QWidget):
         self.main = main
         self.search_fn = search_fn
         self.rows: list[CandidateRow] = []
+        self.all_views: list[ScoredCandidate] = []  # every row, before column filters
         self.views: list[ScoredCandidate] = []  # the one scored view every widget reads
+        self.shown_best: ScoredCandidate | None = None
+        self._column_filters: dict[str, ColumnFilter] = {}
+        self.filter_popup: QFrame | None = None
         self.result: OptimizeResult | None = None
         self._problem: Problem | None = None
         self._points: list[ScoredCandidate] = []  # what the scatter draws, in its order
@@ -811,6 +832,8 @@ class OptimizeTab(QWidget):
         self.copy_button = QPushButton("Import Solve tab parameters")
         self.apply_button = QPushButton("Apply best")
         self.apply_selected_button = QPushButton("Apply selected")
+        self.remove_filters_button = QPushButton("Remove Filters")
+        self.remove_filters_button.setEnabled(False)
         self.save_button = QPushButton("Save...")
         self.load_button = QPushButton("Load...")
         self.cancel_button.setEnabled(False)
@@ -822,6 +845,7 @@ class OptimizeTab(QWidget):
         self.cancel_button.clicked.connect(self.cancel)
         self.apply_button.clicked.connect(self.apply_best)
         self.apply_selected_button.clicked.connect(self.apply_selected)
+        self.remove_filters_button.clicked.connect(self.remove_filters)
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button.clicked.connect(self._load_dialog)
         self.progress_label = QLabel("")
@@ -884,19 +908,19 @@ class OptimizeTab(QWidget):
             box.toggled.connect(self._on_plot_choice)
         self.results = QTableWidget(0, len(MEASUREMENT_COLUMNS))
         self.results.setHorizontalHeaderLabels(MEASUREMENT_COLUMNS)
+        header = FilterHeader(Qt.Orientation.Horizontal, self.results)
+        self.results.setHorizontalHeader(header)
         self.results.setAlternatingRowColors(True)
         self.results.verticalHeader().setVisible(False)
         self.results.setSortingEnabled(True)
         # Fit the columns once per fill: ResizeToContents re-measures every row on
         # every inserted cell, which made a few hundred rows take seconds.
-        self.results.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Interactive)
-        self.results.horizontalHeader().setResizeContentsPrecision(RESIZE_ROWS)
-        self.results.horizontalHeader().setSortIndicatorShown(True)
-        self.results.horizontalHeader().sortIndicatorChanged.connect(
-            self._on_sort_indicator)
-        self.results.horizontalHeader().sectionClicked.connect(
-            self._on_section_clicked)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setResizeContentsPrecision(RESIZE_ROWS)
+        header.setSortIndicatorShown(True)
+        header.sortIndicatorChanged.connect(self._on_sort_indicator)
+        header.sectionClicked.connect(self._on_section_clicked)
+        header.funnelClicked.connect(self._open_filter_popup)
         # Built once, shared by every bold (pareto) cell of every fill.
         self._bold_font = QFont()
         self._bold_font.setBold(True)
@@ -908,6 +932,7 @@ class OptimizeTab(QWidget):
         result_actions = QHBoxLayout()
         result_actions.addWidget(QLabel("Show:"))
         result_actions.addWidget(self.filter_combo)
+        result_actions.addWidget(self.remove_filters_button)
         result_actions.addStretch(1)
         result_actions.addWidget(self.apply_selected_button)
         result_actions.addWidget(self.apply_button)
@@ -932,9 +957,16 @@ class OptimizeTab(QWidget):
         plot_layout.setContentsMargins(0, 0, 0, 0)
         plot_layout.addLayout(plot_actions)
         plot_layout.addWidget(self.plot, 1)
+        self.filter_status = QLabel("")
+        table_panel = QWidget()
+        table_layout = QVBoxLayout(table_panel)
+        table_layout.setContentsMargins(0, 0, 0, 0)
+        table_layout.setSpacing(2)
+        table_layout.addWidget(self.results, 1)
+        table_layout.addWidget(self.filter_status)
         # The table and the plot share the height; drag the divider to trade them.
         self.results_split = QSplitter(Qt.Orientation.Vertical)
-        self.results_split.addWidget(self.results)
+        self.results_split.addWidget(table_panel)
         self.results_split.addWidget(plot_panel)
         self.results_split.setChildrenCollapsible(False)
         self.results_split.setStretchFactor(0, 1)
@@ -1238,6 +1270,7 @@ class OptimizeTab(QWidget):
         self._sync_fixed_editors()
         self._set_sigma(problem.sigma if problem.sigma is not None
                         else self.tech.cfg.variation_sigma)
+        self._prune_filters({column.header for column in _column_specs(problem)})
 
     def _weights(self) -> dict[str, float]:
         out = {}
@@ -1339,11 +1372,14 @@ class OptimizeTab(QWidget):
         self._last_refresh_ms = 0.0
         self._columns_fitted = False
         self._problem = problem
+        self._prune_filters({column.header for column in _column_specs(problem)})
+        self.shown_best = None
         self._sync_plot_choices()
         self._user_sorted = False
         self._sort_from_header = False
         self._fill_table([])
         self._draw([])
+        self._update_filter_status(0)
         self.plot.fit()  # a new run starts fitted: an old zoom belongs to the old data
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
@@ -1501,25 +1537,135 @@ class OptimizeTab(QWidget):
         name = self._problem.name if self._problem is not None else "run"
         self.run_label.setText(
             f"run {name!r}: {len(result.rows)} candidates · {result.stopped}")
-        best = find_view(self.views, result.best) if result.best is not None else None
+        filters = bool(self._column_filters)
+        best = (self.shown_best if filters else
+                (find_view(self.views, result.best) if result.best is not None else None))
         if best is None:
-            self.summary_label.setText("no feasible design in the searched space")
+            self.summary_label.setText(
+                "no feasible design matching the filters" if filters else
+                "no feasible design in the searched space")
+            self.apply_button.setEnabled(False)
             return
 
-        text = (f"best: {best.route.layer} {best.route.family}_{best.route.drive} "
-                f"w={best.route.width_factor:g} s={best.route.spacing_factor:g} "
-                f"Stages {best.n_stages} · Late variation delay {_shown(best.delay_late_s, 'delay')} · "
-                f"Window {_shown(best.window_s, 'window')} · "
-                f"Energy {_shown(best.energy_cycle_j, 'energy')} · "
-                f"Area {_shown(best.area_um2, 'area')} · "
-                f"Objective {score_text(best.score)}")
+        design = (f"{best.route.layer} {best.route.family}_{best.route.drive} "
+                  f"w={best.route.width_factor:g} s={best.route.spacing_factor:g} "
+                  f"Stages {best.n_stages} · Late variation delay {_shown(best.delay_late_s, 'delay')} · "
+                  f"Window {_shown(best.window_s, 'window')} · "
+                  f"Energy {_shown(best.energy_cycle_j, 'energy')} · "
+                  f"Area {_shown(best.area_um2, 'area')} · "
+                  f"Objective {score_text(best.score)}")
         if limits_vary(result.rows):
-            text += f" · limit {best.max_tran_ns:g} ns"
+            design += f" · limit {best.max_tran_ns:g} ns"
         rejected = [v for v in self.views if not v.feasible]
         if rejected:
-            text += f" · {len(rejected)} rejected"
+            design += f" · {len(rejected)} rejected"
+        if filters:
+            text = f"best of {len(self.views)} matching the filters: {design}"
+            if result.best is not None and find_view(self.views, result.best) is None:
+                winner = result.best
+                text += (f" · the run's winner, {winner.route.layer} "
+                         f"{winner.route.family}_{winner.route.drive} "
+                         f"w={winner.route.width_factor:g}, is filtered out")
+        else:
+            text = f"best: {design}"
         self.summary_label.setText(text)
-        self.apply_button.setEnabled(True)
+        self.apply_button.setEnabled(self.shown_best is not None)
+
+    # -- column filters ------------------------------------------------------------
+
+    def column_filters(self) -> dict[str, ColumnFilter]:
+        return dict(self._column_filters)
+
+    def set_column_filter(self, header: str, column_filter: ColumnFilter | None) -> None:
+        """Set or clear one column's filter; an empty filter clears it."""
+        empty_excluded = (isinstance(column_filter, Excluded)
+                          and not column_filter.values)
+        empty_range = (isinstance(column_filter, FilterRange)
+                       and column_filter.lo is None and column_filter.hi is None)
+        if empty_excluded or empty_range:
+            column_filter = None
+        if column_filter is None:
+            self._column_filters.pop(header, None)
+        else:
+            self._column_filters[header] = column_filter
+        self._sync_filter_controls()
+        self._refresh(resize_columns=True)
+        self.plot.fit()
+
+    def remove_filters(self) -> None:
+        """Clear every column filter, leaving the Show combo alone."""
+        self._column_filters.clear()
+        self._sync_filter_controls()
+        self._refresh(resize_columns=True)
+        self.plot.fit()
+
+    def _filter_order(self) -> list[str]:
+        return [column.header for column in _column_specs(self._problem)]
+
+    def _open_filter_popup(self, section: int, global_pos: QPoint) -> None:
+        specs = _column_specs(self._problem)
+        index = section - 1
+        if not 0 <= index < len(specs):
+            return
+        column = specs[index]
+        columns = {candidate.header: candidate for candidate in specs}
+        others = [view for view in self.all_views
+                  if passes(view, self._column_filters, columns, skip=column.header)]
+        if self.filter_popup is not None:
+            self.filter_popup.close()
+            self.filter_popup.deleteLater()
+        current = self._column_filters.get(column.header)
+        if is_discrete(column):
+            excluded = current.values if isinstance(current, Excluded) else frozenset()
+            popup: DiscretePopup | RangePopup = DiscretePopup(
+                column.header, values_with_counts(others, column, keep=excluded),
+                excluded, self)
+        else:
+            popup = RangePopup(
+                column.header, current if isinstance(current, FilterRange) else None,
+                data_range(others, column), self)
+        popup.chosen.connect(
+            lambda value, header=column.header: self.set_column_filter(header, value))
+        self.filter_popup = popup
+        popup.adjustSize()
+        # Keep the popup on screen under a funnel near the right edge.
+        screen = self.screen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            global_pos = QPoint(
+                max(area.left(), min(global_pos.x(), area.right() - popup.width())),
+                max(area.top(), min(global_pos.y(), area.bottom() - popup.height())))
+        popup.move(global_pos)
+        popup.show()
+
+    def _prune_filters(self, headers: set[str]) -> bool:
+        removed = [header for header in self._column_filters if header not in headers]
+        if not removed:
+            return False
+        for header in removed:
+            del self._column_filters[header]
+        self._sync_filter_controls()
+        return True
+
+    def _sync_filter_controls(self) -> None:
+        active = bool(self._column_filters)
+        self.remove_filters_button.setEnabled(active)
+        self.apply_button.setText("Apply best shown" if active else "Apply best")
+        header = self.results.horizontalHeader()
+        if isinstance(header, FilterHeader):
+            header.set_filterable(set(range(1, self.results.columnCount())))
+            header.set_active({
+                1 + index for index, column in enumerate(_column_specs(self._problem))
+                if column.header in self._column_filters})
+
+    def _update_filter_status(self, listed: int) -> None:
+        total = len(self.rows)
+        if self._column_filters:
+            self.filter_status.setText(
+                f"showing {listed} of {total} · "
+                f"{summary(self._column_filters, self._filter_order())}")
+        else:
+            self.filter_status.setText(f"{total} candidates")
 
     # -- the table and the plot ----------------------------------------------------
 
@@ -1533,8 +1679,20 @@ class OptimizeTab(QWidget):
         """
         started = time.monotonic()
         self.drain(arm=False)
-        self.views = (scored_view(self._problem, self.rows, self._refs)
-                      if self._problem is not None else [])
+        problem = self._problem
+        pruned = False
+        if problem is not None:
+            all_views = scored_view(problem, self.rows, self._refs)
+            columns = {column.header: column for column in _column_specs(problem)}
+            pruned = self._prune_filters(set(columns))
+            pool = [view.row for view in all_views
+                    if passes(view, self._column_filters, columns)]
+            self.all_views = all_views
+            self.views = scored_view(problem, pool, self._refs)
+        else:
+            self.all_views = []
+            self.views = []
+        self.shown_best = best_of(self.views)
         # The plain call keeps one-argument fill replacements (test spies)
         # working; only an explicit resize request passes the keyword.
         if resize_columns:
@@ -1542,7 +1700,13 @@ class OptimizeTab(QWidget):
         else:
             self._fill_table(self.views)
         self._draw(self.views)
+        self._sync_filter_controls()
         self._update_selection_mark()
+        self._update_filter_status(self.results.rowCount())
+        if self.result is not None and self._worker is None:
+            self._show_summary()
+        if pruned:
+            self.plot.fit()
         self._last_refresh_ms = (time.monotonic() - started) * 1000.0
         worker = self._worker
         if worker is not None and not worker.token.cancelled \
@@ -1609,6 +1773,10 @@ class OptimizeTab(QWidget):
                 self._columns_fitted = False
                 self.results.setColumnCount(len(headers))
                 self.results.setHorizontalHeaderLabels(headers)
+                header = self.results.horizontalHeader()
+                if isinstance(header, FilterHeader):
+                    # Before the fit, so every filterable column makes room for its funnel.
+                    header.set_filterable(set(range(1, len(headers))))
             self.results.setRowCount(len(shown))
 
             def place(r: int, c: int, text: str, sort_value, reason: str,
@@ -1807,8 +1975,7 @@ class OptimizeTab(QWidget):
             values = [size_col.plot(v) for v in points]
             sizes, sizing = tuple(dot_diameters(values)), size_key(size_col.header, values)
         colours, colour_key = _colour_points(colour, points)
-        best = (find_view(views, self.result.best)
-                if self.result is not None and self.result.best is not None else None)
+        best = self.shown_best
         best_index = None if best is None else next(
             (i for i, v in enumerate(points) if v.identity == best.identity), None)
         both_minimized = xcol.lower_better and ycol.lower_better and xcol is not ycol
@@ -1830,8 +1997,8 @@ class OptimizeTab(QWidget):
     def _hover_html(self, view: ScoredCandidate) -> str:
         """The hover card for one dot: the plotted pair first, then the rest."""
         xcol, ycol, _ = self._plot_columns()
-        is_best = (self.result is not None and self.result.best is not None
-                   and view.identity == self.result.best.identity)
+        is_best = (self.shown_best is not None
+                   and view.identity == self.shown_best.identity)
         return hover_card(view, self._problem, is_best, (xcol.menu, ycol.menu)).html()
 
     def _apply_row(self, row: int, column: int) -> None:
@@ -1841,11 +2008,11 @@ class OptimizeTab(QWidget):
             self._apply(candidate)
 
     def apply_best(self) -> None:
-        best = self.result.best if self.result is not None else None
+        best = self.shown_best
         if best is None:
             self.status_label.setText("no best design to apply")
             return
-        self._apply(best)
+        self._apply(best.row)
 
     def apply_selected(self) -> None:
         view = self.selected_candidate()

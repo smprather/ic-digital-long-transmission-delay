@@ -2266,3 +2266,547 @@ def test_an_aborted_run_shows_the_reason(qtbot, pdk, tmp_path):
     assert text.startswith("aborted")
     assert "probe boom" in text
     assert tab.run_label.text().endswith("aborted")
+
+
+# --- column filters -----------------------------------------------------------
+
+FILTER_ROWS = [
+    {"route": {"layer": "Metal1"}, "delay": 1.0e-9, "energy": 1.0e-12, "area": 50.0,
+     "n_stages": 2},
+    {"route": {"layer": "Metal2"}, "delay": 2.0e-9, "energy": 2.0e-12, "area": 100.0,
+     "n_stages": 3},
+    {"route": {"layer": "Metal3"}, "delay": 1.5e-9, "energy": 4.0e-12, "area": 80.0,
+     "n_stages": 4},
+    {"route": {"layer": "Metal4"}, "delay": 3.0e-9, "energy": 3.0e-12, "area": 150.0,
+     "n_stages": 5},
+]
+
+
+def _rows_from_specs(schedule, problem, specs):
+    tech = schedule.tech
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    rows = []
+    for spec in specs:
+        route = apply_knob(problem, tech.stack, base, **spec.get("route", {}))
+        kwargs = {key: value for key, value in spec.items() if key != "route"}
+        rows.append(a_row(route, max_tran_ns=problem.max_tran_ns, **kwargs))
+    return rows
+
+
+def _filter_window(qtbot, pdk, tmp_path, specs, *, best_index=0, free=("layer",)):
+    refs_out = {"delay": 2e-9, "window": 0.0, "energy": 2e-12, "area": 100.0}
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        rows = _rows_from_specs(schedule, problem, specs)
+        if refs is not None:
+            refs.update(refs_out)
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[best_index], refs=dict(refs_out),
+                              waves=1, simulated=len(rows), cached=0,
+                              stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
+    for knob in free:
+        tab._set_free(knob, True)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    return w, tab
+
+
+def _visible(tab):
+    return [tab.results.item(r, 0).data(Qt.ItemDataRole.UserRole)
+            for r in range(tab.results.rowCount())]
+
+
+def _ranks(tab):
+    out = {}
+    for r in range(tab.results.rowCount()):
+        item = tab.results.item(r, 0)
+        if item.text():
+            out[item.data(Qt.ItemDataRole.UserRole).identity] = int(item.text())
+    return out
+
+
+def test_a_column_filter_hides_rows_and_reranks(qtbot, pdk, tmp_path):
+    from longhaul.gui.table_filter import Excluded
+
+    _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    assert tab.results.rowCount() == 4
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1", "Metal2"})))
+    assert tab.results.rowCount() == 2
+    visible = _visible(tab)
+    assert {view.route.layer for view in visible} == {"Metal3", "Metal4"}
+    ranks = _ranks(tab)
+    assert sorted(ranks.values()) == [1, 2]
+    best = next(view for view in visible if view.route.layer == "Metal3")
+    assert ranks[best.identity] == 1
+
+
+def test_a_design_joins_the_front_when_its_dominator_is_filtered_out(qtbot, pdk,
+                                                                     tmp_path):
+    from longhaul.gui.table_filter import Excluded
+
+    rows = [
+        {"route": {"layer": "Metal3"}, "delay": 1.0e-9, "energy": 1.0e-12,
+         "area": 50.0, "n_stages": 2},
+        {"route": {"layer": "Metal4"}, "delay": 2.0e-9, "energy": 2.0e-12,
+         "area": 100.0, "n_stages": 3},
+    ]
+    _, tab = _filter_window(qtbot, pdk, tmp_path, rows)
+    dominator, dominated = (view.identity for view in _visible(tab))
+
+    def bold(identity):
+        for r in range(tab.results.rowCount()):
+            item = tab.results.item(r, 0)
+            if item.data(Qt.ItemDataRole.UserRole).identity == identity:
+                return item.font().bold()
+        raise AssertionError("row not shown")
+
+    assert bold(dominator) and not bold(dominated)
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal3"})))
+    assert [view.identity for view in _visible(tab)] == [dominated]
+    assert bold(dominated)
+
+
+def test_scores_do_not_change_under_a_filter(qtbot, pdk, tmp_path):
+    from longhaul.gui.table_filter import Range
+
+    _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    before = {view.identity: view.score for view in tab.all_views}
+    refs = dict(tab._refs)
+    tab.set_column_filter("Energy (pJ)", Range(lo=1.0, hi=3.0))
+    assert tab.views
+    for view in tab.views:
+        assert view.score == before[view.identity]
+    assert tab._refs == refs == tab.result.refs
+
+
+def test_the_scatter_draws_only_matching_rows(qtbot, pdk, tmp_path):
+    from longhaul.gui.scatter import HeatKey, front_indices
+    from longhaul.gui.table_filter import Excluded
+
+    _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    assert (tab.plot.scene.colour_key.low, tab.plot.scene.colour_key.high) == (2, 5)
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1", "Metal2"})))
+    plotted = tab.plotted()
+    assert {view.route.layer for view in plotted} == {"Metal3", "Metal4"}
+    scene = tab.plot.scene
+    assert [view.identity for view in scene.items] == [view.identity for view in plotted]
+    assert scene.front == front_indices(scene.xs, scene.ys)
+    assert isinstance(scene.colour_key, HeatKey)
+    assert (scene.colour_key.low, scene.colour_key.high) == (4, 5)
+
+
+def test_the_star_and_apply_best_follow_the_pool_best(qtbot, pdk, tmp_path):
+    from longhaul.gui.table_filter import Excluded
+
+    w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    assert tab.apply_button.text() == "Apply best"
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    best = tab.shown_best
+    assert best is not None and best.route.layer == "Metal3"
+    scene = tab.plot.scene
+    assert scene.best is not None
+    assert scene.items[scene.best].identity == best.identity
+    text = tab.summary_label.text()
+    assert text.startswith("best of 3 matching the filters: Metal3 ")
+    assert "the run's winner, Metal1 buf_4 w=1, is filtered out" in text
+    assert tab.apply_button.text() == "Apply best shown"
+    assert tab.apply_button.isEnabled()
+    tab.apply_button.click()
+    assert w.main_tabs.currentIndex() == 0
+    assert w.route() == best.row.route
+    assert w.max_tran_ns() == best.row.max_tran_ns
+
+
+def test_remove_filters_is_grey_without_filters_and_restores_everything(
+        qtbot, pdk, tmp_path):
+    from longhaul.gui.table_filter import Excluded, Range
+
+    _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    button = tab.remove_filters_button
+    assert button.text() == "Remove Filters" and not button.isEnabled()
+    tab.filter_combo.setCurrentText("All")
+
+    def snapshot():
+        rows = [tuple(tab.results.item(r, c).text()
+                      for c in range(tab.results.columnCount()))
+                for r in range(tab.results.rowCount())]
+        bold = [tab.results.item(r, 0).font().bold()
+                for r in range(tab.results.rowCount())]
+        return rows, bold, _ranks(tab), [v.identity for v in tab.plotted()]
+
+    before = snapshot()
+    summary = tab.summary_label.text()
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    tab.set_column_filter("Energy (pJ)", Range(lo=0.0, hi=3.0))
+    assert button.isEnabled()
+    button.click()
+    assert tab.column_filters() == {}
+    assert not button.isEnabled()
+    assert tab.filter_combo.currentText() == "All"
+    assert snapshot() == before
+    assert tab.summary_label.text() == summary
+    assert tab.apply_button.text() == "Apply best"
+
+
+def test_the_status_line_counts_rows_and_names_filters(qtbot, pdk, tmp_path):
+    from longhaul.gui.table_filter import Excluded, Range
+
+    _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    assert tab.filter_status.text() == "4 candidates"
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1", "Metal2"})))
+    assert tab.filter_status.text() == "showing 2 of 4 · 1 filter (Layer)"
+    tab.set_column_filter("Energy (pJ)", Range(lo=0.0, hi=3.5))
+    assert tab.filter_status.text() == (
+        "showing 1 of 4 · 2 filters (Layer, Energy (pJ))")
+
+
+def test_filters_survive_a_live_refresh_and_new_values_show(qtbot, pdk, tmp_path):
+    from longhaul.gui.table_filter import Excluded
+
+    first_shown, second_shown, release = (threading.Event(), threading.Event(),
+                                           threading.Event())
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows1 = [a_row(apply_knob(problem, tech.stack, base, layer="Metal1"),
+                       delay=1.0e-9),
+                 a_row(apply_knob(problem, tech.stack, base, layer="Metal2"),
+                       delay=2.0e-9)]
+        rows2 = [a_row(apply_knob(problem, tech.stack, base, layer="Metal2",
+                                  length_um=2000.0), delay=2.5e-9),
+                 a_row(apply_knob(problem, tech.stack, base, layer="Metal4"),
+                       delay=1.5e-9)]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows1, on_row)
+        first_shown.set()
+        release.wait(5)
+        _emit(rows2, on_row)
+        second_shown.set()
+        release.wait(5)
+        rows = rows1 + rows2
+        return OptimizeResult(rows=rows, best=rows1[0], refs={"delay": 2e-9}, waves=2,
+                              simulated=4, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
+    tab._set_free("layer", True)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal2"})))
+    assert tab.results.rowCount() == 1
+    release.set()
+    qtbot.waitUntil(lambda: second_shown.is_set(), timeout=5000)
+    # Live refresh while the worker still runs: the new Metal4 value passes.
+    qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
+    assert tab.column_filters() == {"Layer": Excluded(frozenset({"Metal2"}))}
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.column_filters() == {"Layer": Excluded(frozenset({"Metal2"}))}
+    assert {view.route.layer for view in _visible(tab)} == {"Metal1", "Metal4"}
+    assert tab.filter_status.text() == "showing 2 of 4 · 1 filter (Layer)"
+
+
+def test_filters_on_vanished_columns_are_dropped(qtbot, pdk, tmp_path):
+    from longhaul.gui.table_filter import Excluded
+
+    _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS, free=("layer", "drive"))
+    layer_filter = Excluded(frozenset({"Metal1"}))
+    tab.set_column_filter("Layer", layer_filter)
+    tab.set_column_filter("Drive", Excluded(frozenset({"1"})))
+    assert set(tab.column_filters()) == {"Layer", "Drive"}
+    problem = tab.problem()
+    new_problem = replace(problem, free={"layer": problem.free["layer"]},
+                          locked={**problem.locked, "drive": 4})
+    tab.set_problem(new_problem)
+    assert tab.column_filters() == {"Layer": layer_filter}
+    # A new run with the layer locked as well drops the last filter.
+    tab._set_free("layer", False)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.column_filters() == {}
+
+
+def test_a_hidden_selection_is_cleared(qtbot, pdk, tmp_path):
+    from longhaul.gui.table_filter import Excluded
+
+    _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    row = next(r for r in range(tab.results.rowCount())
+               if tab.results.item(r, 0).data(
+                   Qt.ItemDataRole.UserRole).route.layer == "Metal1")
+    tab.results.setCurrentCell(row, 0)
+    assert tab.selected_candidate() is not None
+    assert tab.apply_selected_button.isEnabled()
+    assert tab.plot.selected_point() is not None
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    assert tab.selected_candidate() is None
+    assert not tab.apply_selected_button.isEnabled()
+    assert tab.plot.selected_point() is None
+
+
+def test_show_failed_lists_failures_without_changing_the_best(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        good = a_row(apply_knob(problem, tech.stack, base, layer="Metal3"), delay=2.0e-9)
+        failed = CandidateRow(route=apply_knob(problem, tech.stack, base, layer="Metal4"),
+                              status="cannot_meet",
+                              max_tran_ns=problem.max_tran_ns, n_stages=None,
+                              reason="no stage count met the limit", wave=1)
+        rows = [good, failed]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=good, refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
+    tab._set_free("layer", True)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    best = tab.shown_best
+    assert best is not None and best.route.layer == "Metal3"
+    summary = tab.summary_label.text()
+    assert summary.startswith("best: Metal3 ")
+    assert tab.results.rowCount() == 1
+    tab.filter_combo.setCurrentText("Failed")
+    assert tab.results.rowCount() == 1
+    item = tab.results.item(0, 0)
+    assert item is not None and "no stage count met" in item.toolTip()
+    assert best.identity is not None
+    assert tab.shown_best is not None and tab.shown_best.identity == best.identity
+    assert tab.summary_label.text() == summary
+    assert tab.apply_button.isEnabled() and tab.apply_button.text() == "Apply best"
+    tab.filter_combo.setCurrentText("All")
+    assert tab.results.rowCount() == 2
+    assert tab.shown_best is not None and tab.shown_best.identity == best.identity
+
+
+# --- column-filter controls (funnels and popups) ------------------------------
+
+
+def _show_tab(qtbot, w):
+    w.show()
+    qtbot.waitExposed(w)
+    settle_layout(w.optimize_tab.plot)
+
+
+def _click_funnel(qtbot, tab, header_text):
+    header = tab.results.horizontalHeader()
+    viewport = header.viewport()
+    assert viewport is not None
+    section = _column(tab, header_text)
+    rect = header.funnel_rect(section)
+    qtbot.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=rect.center())
+    qtbot.wait(1)
+
+
+def test_a_funnel_click_opens_a_popup_and_does_not_sort(qtbot, pdk, tmp_path):
+    from longhaul.gui.filter_popup import DiscretePopup, FilterHeader
+
+    w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    _show_tab(qtbot, w)
+    header = tab.results.horizontalHeader()
+    assert isinstance(header, FilterHeader)
+    before = (header.sortIndicatorSection(), header.sortIndicatorOrder())
+    _click_funnel(qtbot, tab, "Layer")
+    popup = tab.filter_popup
+    assert isinstance(popup, DiscretePopup) and popup.isVisible()
+    assert [item.text() for item in popup.items()] == [
+        "Metal1 (1)", "Metal2 (1)", "Metal3 (1)", "Metal4 (1)"]
+    assert (header.sortIndicatorSection(), header.sortIndicatorOrder()) == before
+    popup.close()
+
+
+def test_a_header_click_outside_the_funnel_still_sorts(qtbot, pdk, tmp_path):
+    captured, started, release = {}, threading.Event(), threading.Event()
+    w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
+    tab = w.optimize_tab
+    w.show()
+    qtbot.waitExposed(w)
+    header = tab.results.horizontalHeader()
+    delay_column = _column(tab, "Base delay (ps)")
+
+    viewport = header.viewport()
+    assert viewport is not None
+
+    def click_outside(section):
+        pos = QPoint(header.sectionViewportPosition(section) + 4,
+                     viewport.height() // 2)
+        assert not header.funnel_rect(section).contains(pos)
+        qtbot.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=pos)
+
+    assert not tab.results.isSortingEnabled()
+    click_outside(delay_column)
+    assert header.sortIndicatorSection() == delay_column
+    assert header.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(1500.0)
+    assert tab.filter_popup is None
+
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.results.isSortingEnabled()
+    click_outside(delay_column)
+    assert header.sortIndicatorSection() == delay_column
+    assert header.sortIndicatorOrder() == Qt.SortOrder.DescendingOrder
+    assert float(tab.results.item(0, delay_column).text()) == pytest.approx(2000.0)
+
+
+def test_the_discrete_popup_applies_the_unchecked_values(qtbot, pdk, tmp_path):
+    from longhaul.gui.filter_popup import DiscretePopup
+    from longhaul.gui.table_filter import Excluded
+
+    w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    _show_tab(qtbot, w)
+    _click_funnel(qtbot, tab, "Layer")
+    popup = tab.filter_popup
+    assert isinstance(popup, DiscretePopup)
+    metal1 = next(item for item in popup.items()
+                  if item.data(Qt.ItemDataRole.UserRole) == "Metal1")
+    metal1.setCheckState(Qt.CheckState.Unchecked)
+    popup.apply_button.click()
+    assert tab.column_filters() == {"Layer": Excluded(frozenset({"Metal1"}))}
+    assert {view.route.layer for view in _visible(tab)} == {"Metal2", "Metal3", "Metal4"}
+
+    _click_funnel(qtbot, tab, "Layer")
+    popup = tab.filter_popup
+    states = {item.data(Qt.ItemDataRole.UserRole): item.checkState()
+              for item in popup.items()}
+    assert states["Metal1"] == Qt.CheckState.Unchecked
+    assert states["Metal2"] == Qt.CheckState.Checked
+    popup.invert_button.click()
+    assert {item.data(Qt.ItemDataRole.UserRole): item.checkState()
+            for item in popup.items()}["Metal1"] == Qt.CheckState.Checked
+    popup.all_button.click()
+    popup.apply_button.click()  # nothing unchecked emits None, clearing the filter
+    assert tab.column_filters() == {}
+
+    _click_funnel(qtbot, tab, "Layer")
+    popup = tab.filter_popup
+    metal2 = next(item for item in popup.items()
+                  if item.data(Qt.ItemDataRole.UserRole) == "Metal2")
+    metal2.setCheckState(Qt.CheckState.Unchecked)
+    popup.apply_button.click()
+    assert tab.column_filters() == {"Layer": Excluded(frozenset({"Metal2"}))}
+    _click_funnel(qtbot, tab, "Layer")
+    tab.filter_popup.clear_button.click()
+    assert tab.column_filters() == {}
+
+
+def test_the_range_popup_parses_locale_numbers_and_rejects_bad_text(
+        qtbot, pdk, tmp_path):
+    from PyQt6.QtCore import QLocale
+
+    from longhaul.gui.filter_popup import RangePopup
+    from longhaul.gui.table_filter import Range
+
+    w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    _show_tab(qtbot, w)
+    _click_funnel(qtbot, tab, "Energy (pJ)")
+    popup = tab.filter_popup
+    assert isinstance(popup, RangePopup)
+    assert "shown: 1.0 .. 4.0 pJ" in popup.shown_label.text()
+    original = QLocale()
+    QLocale.setDefault(QLocale(QLocale.Language.German, QLocale.Country.Germany))
+    try:
+        popup.min_edit.setText("1,5")
+        popup.max_edit.setText("3,5")
+        popup.apply_button.click()
+        assert tab.column_filters() == {"Energy (pJ)": Range(lo=1.5, hi=3.5)}
+        assert {view.route.layer for view in _visible(tab)} == {"Metal2", "Metal4"}
+
+        _click_funnel(qtbot, tab, "Energy (pJ)")
+        popup = tab.filter_popup
+        popup.min_edit.setText("not a number")
+        popup.apply_button.click()
+        assert popup.isVisible()
+        assert popup.error_label.text()
+        assert tab.column_filters() == {"Energy (pJ)": Range(lo=1.5, hi=3.5)}
+
+        popup.min_edit.setText("2,0")
+        popup.max_edit.setText("")
+        popup.keep_missing.setChecked(True)
+        popup.apply_button.click()
+        assert tab.column_filters() == {
+            "Energy (pJ)": Range(lo=2.0, hi=None, keep_missing=True)}
+    finally:
+        QLocale.setDefault(original)
+
+
+def test_an_active_column_shows_a_solid_funnel(qtbot, pdk, tmp_path):
+    from longhaul.gui.filter_popup import FilterHeader
+    from longhaul.gui.table_filter import Excluded, Range
+
+    _, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    header = tab.results.horizontalHeader()
+    assert isinstance(header, FilterHeader)
+    assert header.filterable_sections() == set(range(1, tab.results.columnCount()))
+    assert 0 not in header.filterable_sections()
+    assert header.active_sections() == set()
+    layer_column = _column(tab, "Layer")
+    energy_column = _column(tab, "Energy (pJ)")
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    assert header.active_sections() == {layer_column}
+    tab.set_column_filter("Energy (pJ)", Range(lo=1.0))
+    assert header.active_sections() == {layer_column, energy_column}
+    tab.remove_filters()
+    assert header.active_sections() == set()
+
+
+def test_a_funnel_clears_the_label_and_the_sort_arrow(qtbot, pdk, tmp_path):
+    from longhaul.gui.filter_popup import FilterHeader
+
+    w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS, free=("layer", "drive"))
+    _show_tab(qtbot, w)
+    header = tab.results.horizontalHeader()
+    assert isinstance(header, FilterHeader)
+    metrics = header.fontMetrics()
+    assert header.filterable_sections() == set(range(1, header.count()))
+    for section in range(1, header.count()):
+        left = header.sectionViewportPosition(section)
+        funnel = header.funnel_rect(section)
+        label = tab.results.horizontalHeaderItem(section).text()
+        assert funnel.left() >= left + metrics.horizontalAdvance(label), label
+        assert funnel.right() < left + header.sectionSize(section), label
+        arrow = header.arrow_rect(section)
+        if arrow.isValid() and arrow.left() > left + header.sectionSize(section) // 2:
+            assert not funnel.intersects(arrow), label
+
+
+def test_an_exclusion_hidden_by_another_filter_survives_its_popup(qtbot, pdk, tmp_path):
+    from longhaul.gui.filter_popup import DiscretePopup
+    from longhaul.gui.table_filter import Excluded
+
+    w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
+    _show_tab(qtbot, w)
+    tab.set_column_filter("Layer", Excluded(frozenset({"Metal1"})))
+    tab.set_column_filter("Stages", Excluded(frozenset({"2"})))  # Metal1's only row
+    _click_funnel(qtbot, tab, "Layer")
+    popup = tab.filter_popup
+    assert isinstance(popup, DiscretePopup)
+    assert "Metal1 (0)" in [item.text() for item in popup.items()]
+    popup.apply_button.click()
+    assert tab.column_filters()["Layer"] == Excluded(frozenset({"Metal1"}))
