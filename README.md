@@ -1625,7 +1625,7 @@ The GUI's third tab does the same search:
   stays pinned under them, and the file buttons and status line share the bottom
   bar with **Apply selected** and **Apply best**. The shared footer **Cancel**
   stops the run.
-- **Fixed parameters** is a heading with a checkbox and every anchored field,
+- **Fixed parameters** is a heading over every anchored field, always shown,
   in the Solve tab's section order: length and N sigma (**Inputs**);
   spacing and via cuts (**Geometry**); active side routes (**Same
   layer**); **Metal below** with the layer below, below density and below

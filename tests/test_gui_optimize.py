@@ -1778,8 +1778,6 @@ def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
 def test_every_fixed_parameter_is_editable_in_one_place(win):
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
-    assert not tab.fixed_box.isChecked()
-    tab.fixed_box.setChecked(True)
     assert tab.fixed_content.isVisibleTo(tab)
     tab.spacing_slider.setValue(2.0)
     tab.via_slider.setValue("2")

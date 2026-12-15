@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from helpers import canned, fake_solve, fake_tech, keep_alive
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QCheckBox, QGroupBox
+from PyQt6.QtWidgets import QGroupBox
 
 from longhaul.gui import format as gui_format
 from longhaul.gui.main_window import MainWindow
@@ -166,8 +166,6 @@ def test_setting_names_and_section_headings_are_shared(win):
         "Weights; delay defaults to 1. Each term is divided by the fixed "
         "reference design's value.")
     assert headings["Knobs"].hint_text() == "Locked = one value; Search = free to optimize."
-    assert isinstance(opt.fixed_box, QCheckBox) and not opt.fixed_box.isChecked()
-    opt.fixed_box.setChecked(True)
     assert opt.fixed_content.isVisibleTo(opt)
     assert not opt.findChildren(QGroupBox) and not win.sweep_tab.findChildren(QGroupBox)
 
