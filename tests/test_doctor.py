@@ -260,6 +260,31 @@ def test_doctor_passes_when_the_companion_is_staged(
     assert any("companion" in c.text for c in _checks(lines, "ok"))
 
 
+def test_doctor_reports_the_liberty_pool(pdk, tmp_path, monkeypatch):
+    _patch_tech(monkeypatch, pdk, tmp_path)
+    monkeypatch.setattr("longhaul.liberty.available_memory", lambda: 10**12)
+    config = _demo_copy(tmp_path)
+
+    code, lines, rendered = _run(config, local_only=True)
+
+    assert code == 0, rendered
+    assert any("Liberty pool:" in c.text for c in _checks(lines, "ok"))
+    assert not [c for c in _checks(lines, "warn") if "ceiling" in c.text]
+
+
+def test_doctor_warns_when_one_file_alone_exceeds_the_ceiling(
+        pdk, tmp_path, monkeypatch):
+    _patch_tech(monkeypatch, pdk, tmp_path)
+    monkeypatch.setattr("longhaul.liberty.available_memory", lambda: 1_000_000)
+    config = _demo_copy(tmp_path)
+
+    code, lines, rendered = _run(config, local_only=True)
+
+    assert code == 0, rendered  # a warning, not a failure
+    assert any("ceiling" in c.text and "estimated peak" in c.text
+               for c in _checks(lines, "warn")), rendered
+
+
 def test_lsf_disabled_says_not_configured(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path)
     code, _lines, rendered = _run(_demo_copy(tmp_path))

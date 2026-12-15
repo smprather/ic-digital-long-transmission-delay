@@ -3,6 +3,7 @@
 import os
 import re
 import threading
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -144,6 +145,109 @@ def _pvt(cfg: Config, path: Path, doc) -> Pvt:
     return Pvt(cfg.corner_names[corner], voltage, temperature)
 
 
+@dataclass(frozen=True)
+class PoolPlan:
+    """How many Liberty files to parse at once, and the process ceiling.
+
+    `pool` files at a time; `ceiling` is the whole-process RSS ceiling handed
+    to every parse (None when memory cannot be read). `largest_peak` is the
+    largest file's estimated peak allocation.
+    """
+
+    pool: int
+    largest_peak: int
+    available: int | None
+    ceiling: int | None
+
+
+def _estimated_peak(path: Path) -> int:
+    """Estimated peak bytes of parsing `path`: about 3.6x its decompressed size.
+
+    A `.gz` library decompresses to roughly eight times its file size (the
+    upstream parser measured 3.1-3.6x of decompressed input).
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return 0
+    if str(path).endswith(".gz"):
+        size *= 8
+    return int(3.6 * size)
+
+
+def _mem_available_bytes(text: str) -> int | None:
+    match = re.search(r"^MemAvailable:\s+(\d+)\s+kB", text, re.MULTILINE)
+    return int(match.group(1)) * 1024 if match else None
+
+
+def _cgroup_headroom_bytes(limit_text: str, current_text: str) -> int | None:
+    if limit_text.strip() == "max":
+        return None
+    try:
+        return max(0, int(limit_text) - int(current_text))
+    except ValueError:
+        return None
+
+
+def _cgroup_headroom() -> int | None:
+    try:
+        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        current = Path("/sys/fs/cgroup/memory.current").read_text().strip()
+    except OSError:
+        return None
+    return _cgroup_headroom_bytes(limit, current)
+
+
+def available_memory() -> int | None:
+    """Bytes available to this process: MemAvailable, lowered by a cgroup v2 limit.
+
+    None when either figure cannot be read (no /proc, an unusual cgroup
+    layout): callers fall back to sizing by CPU count, as before.
+    """
+    try:
+        text = Path("/proc/meminfo").read_text()
+    except OSError:
+        return None
+    available = _mem_available_bytes(text)
+    if available is None:
+        return None
+    headroom = _cgroup_headroom()
+    return available if headroom is None else min(available, headroom)
+
+
+def liberty_pool_plan(paths: list[Path], pinned: int | None) -> PoolPlan:
+    """The parse pool for `paths`: pinned, memory-fitted, or CPU-sized.
+
+    Automatic (pinned None or 0): the largest number of estimated peaks
+    fitting in 80% of available memory, at least 1 — parsing more in
+    parallel than memory holds is what OOM-aborted large libraries. When
+    memory cannot be read, the old CPU-count limit. A positive pin wins.
+    """
+    peaks = sorted((_estimated_peak(path) for path in paths), reverse=True)
+    largest = peaks[0] if peaks else 0
+    available = available_memory()
+    ceiling = int(available * 0.9) if available else None
+    if ceiling is not None and ceiling <= 0:
+        ceiling = None
+    if not paths:
+        pool = 0
+    elif pinned:
+        pool = max(1, min(len(paths), pinned))
+    elif available is not None:
+        budget = int(available * 0.8)
+        pool, total = 0, 0
+        for peak in peaks:
+            if pool and total + peak > budget:
+                break
+            total += peak
+            pool += 1
+        pool = max(1, pool)
+    else:
+        pool = min(len(paths), os.cpu_count() or 1)
+    return PoolPlan(pool=pool, largest_peak=largest, available=available,
+                    ceiling=ceiling)
+
+
 def _parse_files(
     paths: list[Path], workers: int | None, progress: LoadProgress | None = None,
     cancel: CancelToken | None = None, cell_regex: str | None = None,
@@ -158,13 +262,26 @@ def _parse_files(
     # parses at their next report. `cell_regex` makes the native parser skip
     # unselected cell bodies. Look-around groups are widened by the parser
     # itself (a UserWarning, over-selecting: the catalog's exact match is the
-    # final filter); any other pattern its Rust engine rejects falls back to
-    # an unfiltered parse with one warning per load.
+    # final filter); that warning is captured here and logged once per load
+    # through the Longhaul logger instead of printing raw. Any other pattern
+    # its Rust engine rejects falls back to an unfiltered parse with one
+    # warning per load. The pool is memory-sized (see liberty_pool_plan) and
+    # every parse gets the whole-process memory ceiling, so a wrong estimate
+    # ends as a MemoryError we name, not an OOM abort.
+    plan = liberty_pool_plan(paths, workers or None)
+    ceiling = plan.ceiling
+    if not workers and plan.available is not None:
+        cpu_limit = min(len(paths), os.cpu_count() or 1)
+        if plan.pool < cpu_limit:
+            logger("liberty").warning(
+                "Liberty parse pool lowered to %d by available memory "
+                "(largest estimated peak %d bytes, available %d bytes)",
+                plan.pool, plan.largest_peak, plan.available)
     warn_lock = threading.Lock()
     warned = False
 
     def parse(path: Path, pattern: str | None) -> liberty_tools.LibertyDocument:
-        if progress is None and cancel is None and pattern is None:
+        if progress is None and cancel is None and pattern is None and ceiling is None:
             return liberty_tools.parse_file(path)
 
         def report(done: int, total: int) -> None:
@@ -175,38 +292,59 @@ def _parse_files(
             if progress is not None:
                 progress.liberty_file_progress(path, done, total)
 
+        kwargs: dict = {"progress": report}
         if pattern is not None:
-            return liberty_tools.parse_file(path, progress=report,
-                                            cell_regex=pattern)
-        return liberty_tools.parse_file(path, progress=report)
+            kwargs["cell_regex"] = pattern
+        if ceiling is not None:
+            kwargs["max_memory_bytes"] = ceiling
+        return liberty_tools.parse_file(path, **kwargs)
 
     def parse_one(path: Path) -> liberty_tools.LibertyDocument:
         nonlocal warned
         if progress is not None:
             progress.liberty_file_started(path)
         try:
-            if cell_regex is None:
-                return parse(path, None)
             try:
-                return parse(path, cell_regex)
-            except ValueError as exc:
-                with warn_lock:
-                    first = not warned
-                    warned = True
-                if first:
-                    logger("liberty").warning(
-                        "cells.regex %r is not supported by the Liberty parser "
-                        "(%s); parsing every cell unfiltered", cell_regex, exc)
-                return parse(path, None)
+                if cell_regex is None:
+                    return parse(path, None)
+                try:
+                    return parse(path, cell_regex)
+                except ValueError as exc:
+                    with warn_lock:
+                        first = not warned
+                        warned = True
+                    if first:
+                        logger("liberty").warning(
+                            "cells.regex %r is not supported by the Liberty parser "
+                            "(%s); parsing every cell unfiltered", cell_regex, exc)
+                    return parse(path, None)
+            except MemoryError as exc:
+                where = (f"the process memory ceiling of {ceiling} bytes"
+                         if ceiling is not None else "the available process memory")
+                raise ConfigError(
+                    f"{path}: Liberty parse exceeded {where}; lower "
+                    "[liberty] workers or narrow cells.regex to select fewer cells"
+                ) from exc
         finally:
             if progress is not None:
                 progress.liberty_file_done(path)
 
-    limit = min(len(paths), max(1, workers) if workers else (os.cpu_count() or 1))
-    if limit <= 1:
-        return [parse_one(path) for path in paths]
-    with ThreadPoolExecutor(max_workers=limit) as pool:
-        return list(pool.map(parse_one, paths))
+    def run_all() -> list[liberty_tools.LibertyDocument]:
+        if plan.pool <= 1:
+            return [parse_one(path) for path in paths]
+        with ThreadPoolExecutor(max_workers=plan.pool) as pool:
+            return list(pool.map(parse_one, paths))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            return run_all()
+        finally:
+            for warning in caught:
+                if (issubclass(warning.category, UserWarning)
+                        and "look-around" in str(warning.message)):
+                    logger("liberty").warning("%s", warning.message)
+                    break
 
 
 def liberty_cell_pattern(cfg: Config) -> str:
@@ -274,13 +412,14 @@ def load_libraries(
             + ", ".join(str(p) for p in cfg.liberty_search_paths))
     paths = [path for path, _ in found]
     cell_regex = liberty_cell_pattern(cfg)
+    pinned = workers if workers else (cfg.liberty_workers or None)
     if cache is not None:
-        docs = cache.parse(paths, workers, progress, cancel, cell_regex)
+        docs = cache.parse(paths, pinned, progress, cancel, cell_regex)
     else:
         if progress is not None:
             progress.liberty_started([
                 LibertyFile(path, path.stat().st_size, False) for path in paths])
-        docs = _parse_files(paths, workers, progress, cancel, cell_regex)
+        docs = _parse_files(paths, pinned, progress, cancel, cell_regex)
     libs: list[LoadedLibrary] = []
     pvts: list[Pvt] = []
     ths: list[Thresholds] = []

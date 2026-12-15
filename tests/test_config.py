@@ -845,3 +845,26 @@ def test_prompt_before_overwrite_was_removed(tmp_path):
                   r"runs never write the config; run longhaul check --update "
                   r"to add new options"):
         load_config(path)
+
+
+def _config_with_liberty_workers(tmp_path, line):
+    text = CONFIG.read_text().replace("workers = 0", line, 1)
+    path = tmp_path / "config_copy.toml"
+    path.write_text(text)
+    return path
+
+
+def test_liberty_workers_defaults_to_automatic():
+    assert load_config(CONFIG).liberty_workers == 0
+
+
+def test_liberty_workers_is_read_from_config(tmp_path):
+    path = _config_with_liberty_workers(tmp_path, "workers = 3")
+    assert load_config(path).liberty_workers == 3
+
+
+@pytest.mark.parametrize("line", ["workers = -1", 'workers = "auto"', "workers = 1.5"])
+def test_liberty_workers_must_be_a_nonnegative_integer(tmp_path, line):
+    path = _config_with_liberty_workers(tmp_path, line)
+    with pytest.raises(ConfigError, match="liberty.workers"):
+        load_config(path)

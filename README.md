@@ -202,7 +202,13 @@ It prints the PVT corner, the Liberty libraries, every catalog cell and the
 routing layers. The shipped config simulates the slow corner (SS, 1.08 V,
 125 °C). Only cells matching `[cells] regex` are parsed from each library, in
 one pass, so a cell the regex misses is absent from the catalog, not just
-unused.
+unused. The libraries parse in parallel up to a memory-sized pool — the
+largest estimated peaks (about 3.6x each file's decompressed size, 8x the
+file size for `.gz`) that fit in 80% of the memory available to the process,
+under a whole-process ceiling of 90% of it — so a large library set cannot
+OOM the host; `[liberty] workers` pins the pool size instead (0 = automatic).
+`longhaul doctor` reports the pool size, the largest file's estimated peak
+and the available memory, and warns when one file alone exceeds the ceiling.
 
 While the technology loads, every CLI command run on a terminal shows a
 progress bar on stderr: the Liberty read fills as each file parses, naming the

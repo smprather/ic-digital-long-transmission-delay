@@ -170,7 +170,7 @@ class Tech:
         raise_if_cancelled(cancel)
         previous = self.revision
         self.file_hashes = input_file_hashes(
-            self.cfg, liberty_cache=self.liberty_cache, workers=self.workers,
+            self.cfg, liberty_cache=self.liberty_cache,
             wire_rc_backend=self.wire_rc_backend)
         if getattr(self.transient_backend, "requires_tools", False):
             self.transient_backend.refresh_identity(cancel)
@@ -190,7 +190,7 @@ class Tech:
             with self._libraries_lock:
                 self._libraries = None
             self.pvt, self.th, self.catalog, self.stack, self.rules = _metadata(
-                self.cfg, workers=self.workers, liberty_cache=self.liberty_cache)
+                self.cfg, liberty_cache=self.liberty_cache)
             _check_defaults(self.cfg, self.catalog, self.stack, self.wire_rc_backend)
             revision = technology_revision(self)
         _check_vias(self.cfg, self.pvt, self.stack, self.rules, self.wire_rc_backend)
@@ -548,16 +548,20 @@ def _check_models(cfg: Config, pvt: Pvt, catalog: Catalog) -> None:
 
 
 def _metadata(
-    cfg: Config, workers: int | None = None,
+    cfg: Config,
     liberty_cache: LibertyCache | None = None,
     progress: LoadProgress | None = None,
     cancel: CancelToken | None = None,
 ) -> tuple[Pvt, Thresholds, Catalog, LayerStack, MagicRules | None]:
-    """Everything read from the config's files, checked against the config."""
+    """Everything read from the config's files, checked against the config.
+
+    The Liberty parse pool is not sized from the compute workers: it is
+    pinned by [liberty] workers or sized from available memory inside
+    load_libraries."""
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Reading Liberty")
-    libs, pvt, th = load_libraries(cfg, workers=workers, cache=liberty_cache,
+    libs, pvt, th = load_libraries(cfg, cache=liberty_cache,
                                    progress=progress, cancel=cancel)
     raise_if_cancelled(cancel)
     if progress is not None:
@@ -642,8 +646,7 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
             "through ngspice's pre_osdi")
     resolved_workers = workers or os.cpu_count() or 1
     cache = LibertyCache() if liberty_cache is None else liberty_cache
-    pvt, th, catalog, stack, rules = _metadata(cfg, workers=resolved_workers,
-                                               liberty_cache=cache,
+    pvt, th, catalog, stack, rules = _metadata(cfg, liberty_cache=cache,
                                                progress=progress, cancel=cancel)
     raise_if_cancelled(cancel)
     if progress is not None:

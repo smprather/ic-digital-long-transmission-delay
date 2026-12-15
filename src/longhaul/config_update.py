@@ -37,6 +37,10 @@ class Option:
 
 OPTIONS: tuple[Option, ...] = (
     Option(
+        "liberty.workers", 0,
+        "Liberty parse pool size: 0 sizes it from available memory (the largest\n"
+        "estimated peaks that fit in 80% of it); a positive integer pins it."),
+    Option(
         "execution.abort_on_failure", False,
         "Stop a sweep or optimize run at its first failure instead of\n"
         "finishing the rest; results so far are kept."),

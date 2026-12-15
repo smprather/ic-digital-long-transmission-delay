@@ -165,6 +165,7 @@ class Config:
     abort_on_failure: bool
     rail_pins: dict[str, str] = field(default_factory=dict)
     lpe_prebuilt_libraries: tuple[Path, ...] = ()
+    liberty_workers: int = 0  # liberty.workers: 0 = automatic (memory-sized pool)
     simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
     rc_backend: str = "magic"  # rc.backend: "magic" or a "module:callable" site factory
     shield_tap_um: float = 50.0  # side_routes.shield_tap_um
@@ -713,6 +714,17 @@ def _probe_window(root: dict) -> int:
     return value
 
 
+def _liberty_workers(root: dict) -> int:
+    """[liberty] workers: 0 = automatic pool sizing, else the pinned pool."""
+    workers = _optional_scalar(root, "liberty.workers", "int")
+    if workers is None:
+        return 0
+    if workers < 0:
+        raise ConfigError(
+            f"liberty.workers must be at least 0 (0 = automatic), got {workers}")
+    return workers
+
+
 def _variation_sigma(root: dict) -> float:
     """The [variation] sigma multiplier: how many sigmas the bounds report.
 
@@ -833,6 +845,7 @@ def load_config(path: Path) -> Config:
         path=path,
         liberty_search_paths=_paths(root, "liberty.search_paths", base),
         liberty_sources=tuple(sources),
+        liberty_workers=_liberty_workers(root),
         pvt_regex=_scalar(root, "liberty.pvt_regex", "str"),
         corner_names=_str_map(root, "liberty.corner_names", "str"),
         cell_regex=_scalar(root, "cells.regex", "str"),

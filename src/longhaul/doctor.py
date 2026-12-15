@@ -24,6 +24,7 @@ from pathlib import Path
 from longhaul.config import ConfigError, load_config
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.execution import LocalExecutor, ProbeOutcome, _lsf_executor
+from longhaul.liberty import find_libraries, liberty_pool_plan
 from longhaul.lsf import (
     _COMPANION_OPTION,
     DONE,
@@ -77,6 +78,14 @@ def _named_paths(value: object, prefix: str = "") -> Iterator[tuple[str, Path]]:
     elif isinstance(value, (tuple, list)):
         for i, item in enumerate(value):
             yield from _named_paths(item, f"{prefix}[{i}]")
+
+
+def _bytes(n: int) -> str:
+    """A byte count at three significant digits, e.g. `1.23 GB`."""
+    for scale, suffix in ((1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "kB")):
+        if n >= scale:
+            return f"{n / scale:.3g} {suffix}"
+    return f"{n} B"
 
 
 def _identity_line(identity: str) -> str:
@@ -280,6 +289,20 @@ def run_doctor(config: Path, *, local_only: bool = False,
             except OSError as e:
                 fail(f"cache: {tech.cache_dir} is not writable ({e})",
                      "make the cache directory writable")
+            paths = [path for path, _vth in find_libraries(cfg)]
+            plan = liberty_pool_plan(paths, cfg.liberty_workers or None)
+            available_text = (_bytes(plan.available)
+                              if plan.available is not None else "unknown")
+            ok(f"Liberty pool: {plan.pool} of {len(paths)} files "
+               f"(largest estimated peak {_bytes(plan.largest_peak)}, "
+               f"available memory {available_text})")
+            if plan.ceiling is not None and plan.largest_peak > plan.ceiling:
+                warn(f"largest Liberty file estimated peak "
+                     f"{_bytes(plan.largest_peak)} exceeds the "
+                     f"{_bytes(plan.ceiling)} process memory ceiling",
+                     "narrow cells.regex to select fewer cells, or raise the "
+                     "memory available to this host (a pinned [liberty] workers "
+                     "does not raise the ceiling)")
 
         emit("local simulation")
         local_values = None

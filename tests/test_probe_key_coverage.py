@@ -22,6 +22,7 @@ COVERAGE: dict[str, str] = {
     "path": "run",
     "liberty_search_paths": "post",
     "liberty_sources": "post",
+    "liberty_workers": "run",
     "pvt_regex": "post",
     "corner_names": "post",
     "cell_regex": "post",
@@ -175,6 +176,7 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "abort_on_failure": True,
     "scan_start": "one",
     "probe_window": 4,
+    "liberty_workers": 3,
 }
 
 

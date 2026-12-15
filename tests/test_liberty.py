@@ -195,8 +195,8 @@ def test_metadata_forwards_workers_to_load_libraries(monkeypatch):
                          cancel=cancel)
 
     monkeypatch.setattr(tech, "load_libraries", spy)
-    tech._metadata(load_config(CONFIG), workers=3)
-    assert seen == [3]
+    tech._metadata(load_config(CONFIG))
+    assert seen == [None]  # [liberty] workers / memory decide the pool, not compute workers
 
 
 def _counting_parse(monkeypatch):
@@ -353,13 +353,19 @@ def test_a_look_around_regex_is_widened_by_the_parser(tmp_path, caplog):
     cfg = replace(config_with(tmp_path, search_paths=[libs],
                               source_regex=r"_slow_.*\.lib$"),
                   cell_regex=r"(?!.*_other)synthetic_cell")
-    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"), \
-            pytest.warns(UserWarning, match="look-around"):
+    import warnings
+
+    with warnings.catch_warnings(record=True) as escaped, \
+            caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
+        warnings.simplefilter("always")
         loaded, _pvt, _th = load_libraries(cfg, workers=2)
     by_name = {lib.path.name: sorted(lib.doc.cells()) for lib in loaded}
     assert by_name["alpha_slow_1p08V_125C.lib"] == ["synthetic_cell"]
     assert by_name["beta_slow_1p08V_125C.lib"] == ["synthetic_cell"]
     assert not [r for r in caplog.records if "unfiltered" in r.getMessage()]
+    logged = [r for r in caplog.records if "look-around" in r.getMessage()]
+    assert len(logged) == 1  # once per load, through the Longhaul logger
+    assert not [w for w in escaped if issubclass(w.category, UserWarning)]
 
 
 def test_cache_keys_documents_by_the_cell_pattern(monkeypatch, tmp_path):
@@ -377,3 +383,147 @@ def test_cache_keys_documents_by_the_cell_pattern(monkeypatch, tmp_path):
     other = cache.parse([path], workers=1, cell_regex="^(?:other_cell)$")
     assert len(calls) == 2 and other[0] is not first[0]
     assert other[0].cells() == ["other_cell"]
+
+
+def test_lookaround_pattern_is_forwarded_and_never_parsed_unfiltered(
+        tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    cfg = replace(_two_libs_config(tmp_path),
+                  cell_regex=r"(?!.*_other)synthetic_cell")
+    seen = []
+    real = liberty_tools.parse_file
+
+    def spy(path, **kwargs):
+        seen.append(kwargs.get("cell_regex"))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", spy)
+    load_libraries(cfg)
+    assert seen == [r"^(?:(?!.*_other)synthetic_cell)$"] * 2
+
+
+def _sparse(tmp_path, name, size):
+    path = tmp_path / name
+    with path.open("wb") as handle:
+        handle.truncate(size)
+    return path
+
+
+def test_pool_plan_fits_peaks_in_eighty_percent_of_available(tmp_path, monkeypatch):
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 100_000_000)
+    paths = [_sparse(tmp_path, f"{c}.lib", 10_000_000) for c in "abc"]
+    plan = liberty.liberty_pool_plan(paths, None)
+    assert plan.largest_peak == 36_000_000
+    assert plan.pool == 2  # two 36 MB peaks fit in 80 MB; three do not
+    assert plan.ceiling == 90_000_000
+    assert plan.available == 100_000_000
+
+
+def test_pool_plan_counts_gzip_at_eight_times_and_honours_the_pin(
+        tmp_path, monkeypatch):
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 1_000_000_000)
+    paths = [_sparse(tmp_path, f"{c}.lib.gz", 10_000_000) for c in "ab"]
+    plan = liberty.liberty_pool_plan(paths, None)
+    assert plan.largest_peak == 288_000_000
+    assert plan.pool == 2
+    assert liberty.liberty_pool_plan(paths, 1).pool == 1
+    assert liberty.liberty_pool_plan(paths, 99).pool == 2
+
+
+def test_pool_plan_without_memory_reads_falls_back_to_cpus(
+        tmp_path, monkeypatch):
+    import os
+
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: None)
+    paths = [_sparse(tmp_path, f"{c}.lib", 10_000_000) for c in "abc"]
+    plan = liberty.liberty_pool_plan(paths, None)
+    assert plan.pool == min(3, os.cpu_count() or 1)
+    assert plan.ceiling is None
+
+
+def test_every_parse_gets_the_memory_ceiling(tmp_path, monkeypatch):
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 100_000_000)
+    seen = []
+
+    def fake(path, **kwargs):
+        seen.append(kwargs.get("max_memory_bytes"))
+        return object()
+
+    monkeypatch.setattr(liberty_tools, "parse_file", fake)
+    paths = [_sparse(tmp_path, f"{c}.lib", 10_000_000) for c in "ab"]
+    liberty._parse_files(paths, None)
+    assert seen == [90_000_000, 90_000_000]
+
+
+def test_a_memory_error_becomes_a_config_error_naming_the_remedies(
+        tmp_path, monkeypatch):
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 100_000_000)
+
+    def boom(path, **kwargs):
+        raise MemoryError("RSS above ceiling")
+
+    monkeypatch.setattr(liberty_tools, "parse_file", boom)
+    path = _sparse(tmp_path, "a.lib", 10_000_000)
+    with pytest.raises(ConfigError, match=r"\[liberty\] workers") as excinfo:
+        liberty._parse_files([path], None)
+    message = str(excinfo.value)
+    assert str(path) in message
+    assert "90000000" in message
+    assert "cells.regex" in message
+
+
+def test_the_pool_reduction_is_logged_once(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 50_000_000)
+
+    def fake(path, **kwargs):
+        return object()
+
+    monkeypatch.setattr(liberty_tools, "parse_file", fake)
+    paths = [_sparse(tmp_path, f"{c}.lib", 10_000_000) for c in "abc"]
+    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
+        liberty._parse_files(paths, None)
+    lowered = [r for r in caplog.records if "lowered" in r.getMessage()]
+    assert len(lowered) == 1
+
+
+def test_memory_readers_parse_meminfo_and_cgroup_texts():
+    from longhaul.liberty import _cgroup_headroom_bytes, _mem_available_bytes
+
+    assert _mem_available_bytes("MemTotal: 1 kB\nMemAvailable:   1234 kB\n") == 1234 * 1024
+    assert _mem_available_bytes("MemTotal: 1 kB\n") is None
+    assert _cgroup_headroom_bytes("max", "100") is None
+    assert _cgroup_headroom_bytes("1000", "250") == 750
+    assert _cgroup_headroom_bytes("1000", "1500") == 0
+    assert _cgroup_headroom_bytes("junk", "250") is None
+
+
+def test_liberty_workers_config_pins_the_pool(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    cfg = replace(_two_libs_config(tmp_path), liberty_workers=1)
+    caller = threading.current_thread()
+    seen_threads = []
+    real = liberty_tools.parse_file
+
+    def tracked(path, **kwargs):
+        seen_threads.append(threading.current_thread())
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", tracked)
+    load_libraries(cfg)
+    assert seen_threads == [caller, caller]

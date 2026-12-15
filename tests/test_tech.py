@@ -1396,8 +1396,8 @@ def test_a_look_around_cell_regex_builds_the_same_catalog(
     path = config_with_key(
         tmp_path, "cells.regex",
         r"(?!.*_lp)sg13cmos5l_(?P<family>buf|inv)_(?P<drive>[0-9]+)")
-    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"), \
-            pytest.warns(UserWarning, match="look-around"):
+    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
         filtered = load_tech(path, cache_dir=tmp_path / "c")
     assert filtered.catalog.cells == tech.catalog.cells
     assert not [r for r in caplog.records if "unfiltered" in r.getMessage()]
+    assert len([r for r in caplog.records if "look-around" in r.getMessage()]) == 1
