@@ -33,6 +33,8 @@ from longhaul.model import (
     promote_via_cuts,
     rc_geometry,
     required_via_cuts,
+    resolve_above,
+    resolve_below,
     tran_bounds_ns,
     validate_route,
 )
@@ -591,6 +593,14 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
 
     # Fixed inputs keep their precision. Only axes are sampled on the grid.
     fixed = fixed_defaults(cfg, catalog, stack) | spec.fixed
+    if "layer" not in swept and fixed["layer"] in stack.names():
+        # fixed_defaults resolved the config's plane rules against cfg.layer;
+        # a fixed layer override moves them, so resolve them again here. A
+        # plane the file names itself (even relatively) is left as written.
+        if "below_layer" not in spec.fixed:
+            fixed["below_layer"] = resolve_below(stack, fixed["layer"], cfg.below_layer)
+        if "above_layer" not in spec.fixed:
+            fixed["above_layer"] = resolve_above(stack, fixed["layer"], cfg.above_layer)
     if not supports_planes:
         fixed["below_layer"], fixed["above_layer"] = "FOX", "none"
     if "layer" not in swept:

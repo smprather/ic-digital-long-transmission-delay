@@ -71,7 +71,7 @@ class GuiSession:
 
         notice = None
         if loaded is None:
-            notice = config_update.update_config_gui(self.config_path)
+            notice = config_update.config_notice_gui(self.config_path)
             tech, solve_file, sweep, problem = self.load()
         else:
             tech, solve_file, sweep, problem = loaded
@@ -120,7 +120,7 @@ class GuiSession:
         """
         from longhaul.gui.loading import LoadingWindow, QtLoadProgress
 
-        self._start_config_notice = config_update.update_config_gui(self.config_path)
+        self._start_config_notice = config_update.config_notice_gui(self.config_path)
         token = CancelToken()
         progress = QtLoadProgress()
         loading = LoadingWindow(f"Long-haul delay · {self.config_path.stem}")
@@ -185,6 +185,8 @@ class GuiSession:
 
     def _fail_start(self, error, loading) -> None:
         self.startup_error = str(error)
+        if isinstance(error, ConfigError):
+            self.startup_error += "\n" + config_update.config_hint(self.config_path)
         if loading is not None:
             loading.close_finished()
         from longhaul.gui import show_startup_error

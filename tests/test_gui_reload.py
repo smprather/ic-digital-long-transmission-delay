@@ -251,231 +251,124 @@ def _without_key(text, dotted):
     return tomlkit.dumps(doc)
 
 
-def _with_prompt(text):
-    assert "prompt_before_overwrite = false" in text
-    return text.replace("prompt_before_overwrite = false",
-                        "prompt_before_overwrite = true", 1)
-
-
 def _fake_loaded(pdk, tmp_path):
     return (fake_tech(pdk, tmp_path / "tech"), None, None, None)
 
 
-def _gui_update_enabled(monkeypatch, hooks, wrapper=None):
+def _gui_notice_enabled(monkeypatch, hooks, wrapper=None):
     from longhaul import config_update
 
     real = hooks.gui
     if wrapper is not None:
-        def hooked(path, parent=None):
-            return wrapper(path, parent, real)
-        monkeypatch.setattr(config_update, "update_config_gui", hooked)
+        def hooked(path):
+            return wrapper(path, real)
+        monkeypatch.setattr(config_update, "config_notice_gui", hooked)
     else:
-        monkeypatch.setattr(config_update, "update_config_gui", real)
+        monkeypatch.setattr(config_update, "config_notice_gui", real)
 
 
-def test_the_gui_updates_a_writable_config_silently_and_says_so(
+def test_the_gui_reports_missing_options_and_never_writes(
         qtbot, pdk, tmp_path, monkeypatch, _no_config_update):
-    import tomllib
-
     text = _without_key((_DEMO_DIR / "demo.toml").read_text(), "solve.probe_window")
     path = _demo_copy(tmp_path, text)
     order = []
-    _gui_update_enabled(monkeypatch, _no_config_update,
-                        lambda p, parent, real: (order.append("update"), real(p, parent))[1])
+    _gui_notice_enabled(monkeypatch, _no_config_update,
+                        lambda p, real: (order.append("notice"), real(p))[1])
     monkeypatch.setattr(QMessageBox, "warning",
-                        staticmethod(lambda *a, **k: pytest.fail("warned on a writable config")))
-    from longhaul import config_update
-    monkeypatch.setattr(config_update, "_ask_update",
-                        lambda *a, **k: pytest.fail("asked with the prompt off"))
+                        staticmethod(lambda *a, **k: pytest.fail("warned instead of reporting")))
     loaded = _fake_loaded(pdk, tmp_path)
     session = GuiSession(path)
     monkeypatch.setattr(session, "load",
                         lambda *a, **k: (order.append("load"), loaded)[1])
     window = session.open_window(solve_fn=fake_solve, debounce_ms=0)
     keep_alive(window)
-    assert order == ["update", "load"]
-    assert tomllib.loads(path.read_text())["solve"]["probe_window"] == 2
-    backup = path.with_name(path.name + ".bak")
-    assert backup.read_text() == text
-    assert window.status_text() == (
-        f"updated {path.resolve()}: 1 new options added (backup {backup.name})")
+    assert order == ["notice", "load"]
+    assert path.read_text() == text
+    assert not path.with_name(path.name + ".bak").exists()
+    status = window.status_text()
+    assert f"{path.resolve()} was not updated" in status
+    assert "this run uses `solve.probe_window = 2`" in status
+    assert f"longhaul check --config {path.resolve()} --update" in status
 
 
-def test_the_gui_warns_when_the_config_is_not_writable(
+def test_the_gui_reports_missing_options_when_not_writable(
         qtbot, pdk, tmp_path, monkeypatch, _no_config_update):
     text = _without_key((_DEMO_DIR / "demo.toml").read_text(), "solve.probe_window")
     path = _demo_copy(tmp_path, text)
     path.chmod(0o444)
     try:
-        _gui_update_enabled(monkeypatch, _no_config_update)
-        warnings = []
-
-        def warning(parent, title, message, *a, **k):
-            warnings.append((title, message))
-            return QMessageBox.StandardButton.Ok
-
-        monkeypatch.setattr(QMessageBox, "warning", staticmethod(warning))
+        _gui_notice_enabled(monkeypatch, _no_config_update)
+        monkeypatch.setattr(QMessageBox, "warning",
+                            staticmethod(lambda *a, **k: pytest.fail("warned instead of reporting")))
         loaded = _fake_loaded(pdk, tmp_path)
         session = GuiSession(path)
         monkeypatch.setattr(session, "load", lambda *a, **k: loaded)
         window = session.open_window(solve_fn=fake_solve, debounce_ms=0)
         keep_alive(window)
-        assert len(warnings) == 1
-        title, message = warnings[0]
-        assert title == "Config not updated"
-        assert "not writable" in message
-        assert "this run uses `solve.probe_window = 2`" in message
+        assert "was not updated" in window.status_text()
+        assert "this run uses `solve.probe_window = 2`" in window.status_text()
         assert path.read_text() == text
-        assert window is not None  # the load goes on with the defaults
     finally:
         path.chmod(0o644)
 
 
-def test_the_gui_prompts_and_updates_on_update(
-        qtbot, pdk, tmp_path, monkeypatch, _no_config_update):
-    text = _with_prompt(_without_key((_DEMO_DIR / "demo.toml").read_text(),
-                                     "solve.probe_window"))
-    path = _demo_copy(tmp_path, text)
-    _gui_update_enabled(monkeypatch, _no_config_update)
-    from longhaul import config_update
-    asked = []
-
-    def answer(parent, asked_path, missing):
-        asked.append((asked_path, [o.key for o in missing.options]))
-        return True
-
-    monkeypatch.setattr(config_update, "_ask_update", answer)
-    monkeypatch.setattr(QMessageBox, "warning",
-                        staticmethod(lambda *a, **k: pytest.fail("warned on a writable config")))
-    loaded = _fake_loaded(pdk, tmp_path)
-    session = GuiSession(path)
-    monkeypatch.setattr(session, "load", lambda *a, **k: loaded)
-    window = session.open_window(solve_fn=fake_solve, debounce_ms=0)
-    keep_alive(window)
-    assert asked == [(path.resolve(), ["solve.probe_window"])]
-    assert "probe_window = 2" in path.read_text()
-    assert path.with_name(path.name + ".bak").exists()
-    assert window.status_text().startswith(f"updated {path.resolve()}: ")
-
-
-def test_the_gui_not_now_keeps_the_file_and_asks_again_on_reload(
-        qtbot, pdk, tmp_path, monkeypatch, _no_config_update):
-    text = _with_prompt(_without_key((_DEMO_DIR / "demo.toml").read_text(),
-                                     "solve.probe_window"))
-    path = _demo_copy(tmp_path, text)
-    _gui_update_enabled(monkeypatch, _no_config_update)
-    from longhaul import config_update
-    asked = []
-
-    def answer(parent, asked_path, missing):
-        asked.append(asked_path)
-        return False
-
-    monkeypatch.setattr(config_update, "_ask_update", answer)
-    loaded = _fake_loaded(pdk, tmp_path)
-    session = GuiSession(path)
-    monkeypatch.setattr(session, "load", lambda *a, **k: loaded)
-    window = session.open_window(solve_fn=fake_solve, debounce_ms=0)
-    keep_alive(window)
-    assert len(asked) == 1
-    assert path.read_text() == text
-    assert not path.with_name(path.name + ".bak").exists()
-    assert not window.status_text().startswith("updated ")
-
-    _reload_action(window).trigger()
-    new = _reloaded(qtbot, session, window)
-    keep_alive(new)
-    assert len(asked) == 2
-    assert path.read_text() == text
-
-
-def test_a_second_reload_after_an_update_shows_nothing(
+def test_the_gui_reports_missing_options_again_on_reload(
         qtbot, pdk, tmp_path, monkeypatch, _no_config_update):
     text = _without_key((_DEMO_DIR / "demo.toml").read_text(), "solve.probe_window")
     path = _demo_copy(tmp_path, text)
     results = []
-    _gui_update_enabled(
+    _gui_notice_enabled(
         monkeypatch, _no_config_update,
-        lambda p, parent, real: (results.append(real(p, parent)), results[-1])[1])
+        lambda p, real: (results.append(real(p)), results[-1])[1])
     monkeypatch.setattr(QMessageBox, "warning",
-                        staticmethod(lambda *a, **k: pytest.fail("showed a warning")))
-    from longhaul import config_update
-    monkeypatch.setattr(config_update, "_ask_update",
-                        lambda *a, **k: pytest.fail("asked again after the update"))
+                        staticmethod(lambda *a, **k: pytest.fail("warned instead of reporting")))
     loaded = _fake_loaded(pdk, tmp_path)
     session = GuiSession(path)
     monkeypatch.setattr(session, "load", lambda *a, **k: loaded)
     window = session.open_window(solve_fn=fake_solve, debounce_ms=0)
     keep_alive(window)
-    updated = path.read_text()
-    assert results[0] and results[0].startswith(f"updated {path.resolve()}: ")
-    assert window.status_text().startswith("updated ")
+    assert results[0] and "was not updated" in results[0]
+    assert "was not updated" in window.status_text()
 
     _reload_action(window).trigger()
     new = _reloaded(qtbot, session, window)
     keep_alive(new)
-    assert results == [results[0], None]
-    assert path.read_text() == updated
-    assert not new.status_text().startswith("updated ")
+    assert len(results) == 2 and results[1] == results[0]
+    assert path.read_text() == text
+    assert not path.with_name(path.name + ".bak").exists()
+    assert "was not updated" in new.status_text()
 
 
-def test_the_update_question_lists_the_options_with_update_and_not_now(
-        tmp_path, monkeypatch, _no_config_update):
+def test_a_bad_config_startup_error_names_the_check_commands(
+        tmp_path, monkeypatch):
+    from longhaul.errors import ConfigError
+
+    shown = []
+    monkeypatch.setattr("longhaul.gui.show_startup_error", shown.append)
+    session = GuiSession(tmp_path / "cfg.toml")
+    session._fail_start(ConfigError("bogus"), None)
+    assert shown == [session.startup_error]
+    lines = session.startup_error.splitlines()
+    assert lines[0] == "bogus"
+    assert lines[1] == (f"run: longhaul check --config {tmp_path / 'cfg.toml'}   "
+                        "(lists every problem and the options this config lacks)")
+    assert lines[2] == (f"run: longhaul check --config {tmp_path / 'cfg.toml'} --update   "
+                        "(adds the missing options at their defaults; needs a config "
+                        "that otherwise validates)")
+
+
+def test_the_gui_notice_lists_the_options_the_run_uses(
+        tmp_path, _no_config_update, monkeypatch):
     from longhaul import config_update
 
     path = _demo_copy(tmp_path, _without_key(
         (_DEMO_DIR / "demo.toml").read_text(), "solve.probe_window"))
-    from longhaul.config_update import missing_options
+    monkeypatch.setattr(config_update, "config_notice_gui", _no_config_update.gui)
 
-    missing = missing_options(path)
-    created = []
+    notice = config_update.config_notice_gui(path)
 
-    class _Button:
-        def __init__(self, label):
-            self.label = label
-
-    class _Box:
-        Icon = type("Icon", (), {"Question": object()})
-        ButtonRole = type("ButtonRole", (), {"AcceptRole": object(), "RejectRole": object()})
-
-        def __init__(self, parent):
-            self.parent = parent
-            self.buttons = []
-            created.append(self)
-
-        def setIcon(self, icon):
-            self.icon = icon
-
-        def setWindowTitle(self, title):
-            self.title = title
-
-        def setText(self, text):
-            self.text = text
-
-        def setInformativeText(self, text):
-            self.info = text
-
-        def addButton(self, label, role):
-            button = _Button(label)
-            self.buttons.append(button)
-            return button
-
-        def setDefaultButton(self, button):
-            self.default = button
-
-        def exec(self):
-            return 0
-
-        def clickedButton(self):
-            return self.buttons[0]
-
-    import PyQt6.QtWidgets as widgets
-
-    monkeypatch.setattr(widgets, "QMessageBox", _Box)
-    assert config_update._ask_update(None, path.resolve(), missing) is True
-    box = created[0]
-    assert box.title == "Update config"
-    assert box.text == f"Add 1 new option to {path.resolve()}?"
-    assert "solve.probe_window = 2" in box.info
-    assert [b.label for b in box.buttons] == ["Update", "Not now"]
-    assert box.default is box.buttons[1]
+    assert notice is not None
+    assert "this run uses `solve.probe_window = 2`" in notice
+    assert "prompt_before_overwrite" not in notice
+    assert f"longhaul check --config {path.resolve()} --update" in notice
+    assert "probe_window = 2" not in path.read_text()

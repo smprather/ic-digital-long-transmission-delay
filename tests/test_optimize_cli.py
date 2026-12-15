@@ -286,6 +286,62 @@ def test_an_interrupted_run_still_publishes_the_rows_it_finished(
     assert rows[0]["objective"] == ""
 
 
+def test_the_journal_header_exists_before_the_first_row(
+        pdk, tmp_path, run_under, monkeypatch):
+    from longhaul.optimize_io import RAW_COLUMNS
+
+    seen = {}
+
+    def fake(schedule, problem, **kwargs):
+        result = a_result(pdk)
+        seen["header"] = (tmp_path / "run" / "candidates.csv").read_text().splitlines()[0]
+        for row in result.rows:
+            kwargs["on_row"](row)
+        return result
+
+    monkeypatch.setattr(cli, "search", fake)
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir)]) == 0
+    assert seen["header"].split(",") == list(RAW_COLUMNS)
+
+
+def test_a_run_failing_before_its_first_row_leaves_no_journal(
+        pdk, tmp_path, run_under, monkeypatch):
+    def boom(schedule, problem, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cli, "search", boom)
+    out_dir = tmp_path / "run"
+    with pytest.raises(RuntimeError, match="boom"):
+        main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+              "--out", str(out_dir)])
+    assert not (out_dir / "candidates.csv").exists()
+
+    def good(schedule, problem, **kwargs):
+        result = a_result(pdk)
+        for row in result.rows:
+            kwargs["on_row"](row)
+        return result
+
+    monkeypatch.setattr(cli, "search", good)
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir)]) == 0
+    assert (out_dir / "candidates.csv").exists()
+
+
+def test_an_interrupted_run_before_its_first_row_leaves_no_journal(
+        pdk, tmp_path, run_under, monkeypatch):
+    def fake(schedule, problem, **kwargs):
+        raise Cancelled("stopped")
+
+    monkeypatch.setattr(cli, "search", fake)
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir)]) == 130
+    assert not (out_dir / "candidates.csv").exists()
+
+
 def test_a_bounded_search_without_a_feasible_design_says_so(
         pdk, tmp_path, run_under, monkeypatch, capsys):
     monkeypatch.setattr(cli, "search",

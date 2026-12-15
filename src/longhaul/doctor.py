@@ -24,7 +24,16 @@ from pathlib import Path
 from longhaul.config import ConfigError, load_config
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.execution import LocalExecutor, ProbeOutcome, _lsf_executor
-from longhaul.lsf import DONE, FAILED, GONE, LsfScheduler, job_spec, submit_argv
+from longhaul.lsf import (
+    _COMPANION_OPTION,
+    DONE,
+    FAILED,
+    GONE,
+    LsfScheduler,
+    job_spec,
+    stage_inputs,
+    submit_argv,
+)
 from longhaul.model import default_route, end_spec
 from longhaul.ngspice import CancelToken
 from longhaul.outputs import format_si
@@ -173,6 +182,39 @@ def _log_tail(directory: Path | None, lines: int = 20) -> str:
     return "\n".join(log.read_text(errors="replace").splitlines()[-lines:])
 
 
+def _unresolved_companions(job, staging: Path) -> list[str]:
+    """Companions farm staging would leave behind for `job`'s decks.
+
+    Stages both edge decks exactly as the farm executor does, then scans
+    every staged file for companion options whose relative value does not
+    resolve beside the staged copy. One description per miss.
+    """
+    staged: dict[Path, Path] = {}
+    for edge in ("rise", "fall"):
+        deck = job.make_deck(edge, None)
+        stage_inputs(deck.text, staging, staged)
+    missing: list[str] = []
+    seen: set[tuple[str, Path]] = set()
+    for source, target in sorted(staged.items()):
+        if target.is_symlink() or not target.is_file():
+            continue
+        try:
+            text = target.read_text(errors="replace")
+        except OSError:
+            continue
+        for match in _COMPANION_OPTION.finditer(text):
+            value = next(group for group in match.groups()[1:] if group is not None)
+            if "$" in value or Path(value).is_absolute():
+                continue  # an environment spelling, or already absolute: not staged
+            beside = Path(os.path.normpath(target.parent / value))
+            if not beside.exists() and (value, source) not in seen:
+                seen.add((value, source))
+                missing.append(
+                    f"companion {value!r} named by {source} does not resolve "
+                    "beside its staged copy")
+    return missing
+
+
 def run_doctor(config: Path, *, local_only: bool = False,
                emit: Callable[[Check | str], None],
                cancel: CancelToken | None = None) -> int:
@@ -270,6 +312,29 @@ def run_doctor(config: Path, *, local_only: bool = False,
             except (SimulationFailed, RouteError, ValueError, OSError) as e:
                 fail(f"local sample failed: {e}",
                      "the message names the failing tool or file")
+
+        emit("staged inputs")
+        if tech is None:
+            emit("skipped (config failed to load)")
+        elif job is None:
+            emit("skipped (sample deck failed to build)")
+        else:
+            try:
+                with tempfile.TemporaryDirectory(prefix="longhaul-doctor-") as staging:
+                    unresolved = _unresolved_companions(job, Path(staging))
+            except Cancelled:
+                raise
+            except (SimulationFailed, RouteError, ValueError, OSError) as e:
+                fail(f"staged inputs: cannot stage the sample deck ({e})",
+                     "the farm jobs stage the same files; fix the named input")
+            else:
+                if unresolved:
+                    for text in unresolved:
+                        fail(text,
+                             "create the companion beside the file that names it "
+                             "(staging copies it from there) or fix the option")
+                else:
+                    ok("staged inputs: every companion resolves beside its staged copy")
 
         emit("farm")
         if local_only:

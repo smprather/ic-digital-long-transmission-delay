@@ -60,12 +60,10 @@ def _no_config_update(monkeypatch):
 
     from longhaul import config_update
 
-    hooks = SimpleNamespace(cli=config_update.update_config_cli,
-                            gui=getattr(config_update, "update_config_gui", None))
-    monkeypatch.setattr(config_update, "update_config_cli", lambda path: None)
-    if hooks.gui is not None:
-        monkeypatch.setattr(config_update, "update_config_gui",
-                            lambda path, parent=None: None)
+    hooks = SimpleNamespace(cli=config_update.report_missing_cli,
+                            gui=config_update.config_notice_gui)
+    monkeypatch.setattr(config_update, "report_missing_cli", lambda path: None)
+    monkeypatch.setattr(config_update, "config_notice_gui", lambda path: None)
     return hooks
 
 

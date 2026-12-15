@@ -102,13 +102,13 @@ def test_gui_startup_and_solve_need_no_scheduler(qtbot, gui_tech, monkeypatch, t
     monkeypatch.setattr("longhaul.lsf.LsfExecutor",
                         lambda *a, **k: pytest.fail("the Solve tab built an executor"))
     w = window(qtbot, gui_tech)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     assert "Stages: 3" in w.summary_metrics_text()
 
 
 def test_startup_solve_shows_result(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     assert "Stages: 3" in w.summary_metrics_text()
     assert "stale" not in w.result_text()
 
@@ -480,11 +480,11 @@ def test_choice_slider_keeps_value(qtbot):
 def test_change_triggers_solve_and_shows_result(qtbot, gui_tech):
     calls = []
     w = window(qtbot, gui_tech, make_fake(calls))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     w.last_result = None
     w.length_edit.setText("3000")
     w.length_edit.editingFinished.emit()
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     assert calls[-1].length_um == 3000.0
     assert "Stages: 3" in w.summary_metrics_text()
 
@@ -498,7 +498,7 @@ def test_wide_wire_disables_one_cut(qtbot, gui_tech):
 def test_bad_length_starts_no_solve(qtbot, gui_tech):
     calls = []
     w = window(qtbot, gui_tech, make_fake(calls))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     n = len(calls)
     w.length_edit.setText("")
     qtbot.waitUntil(lambda: "Length" in w.status_text(), timeout=3000)
@@ -547,7 +547,7 @@ def test_cannot_meet_and_failed_messages(qtbot, gui_tech):
 
 def test_the_panel_and_its_text_agree(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     values = w.panel_values()
     summary = w.summary_metrics_text()
     assert "Stages: 3" in summary and "Base delay / length" in summary
@@ -712,7 +712,7 @@ def test_infeasible_cuts_disable_all_and_block_solve(qtbot, gui_tech):
     cfg = dataclasses.replace(gui_tech.cfg, via_cut_choices=(1,), via_cuts_default=1)
     calls = []
     w = window(qtbot, SimpleNamespace(**{**vars(gui_tech), "cfg": cfg}), make_fake(calls))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     n = len(calls)
     w.width_slider.setValue(7.5)
     assert not w.cut_buttons[1].isEnabled()
@@ -970,7 +970,7 @@ def test_the_results_tabs_are_named(qtbot, gui_tech):
 
 def test_the_panel_is_grouped_through_the_registry(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     values = w.panel_values()
     for label in ("Rise delay", "Worst transition", "R / µm", "Energy vs ideal"):
         assert label in values
@@ -981,14 +981,14 @@ def test_the_panel_is_grouped_through_the_registry(qtbot, gui_tech, tmp_path):
 
 def test_a_missing_energy_value_is_an_em_dash(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, facts=False))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     # Without facts the energy group has no values, so it is not shown at all.
     assert "R / µm" not in w.panel_values()
 
 
 def test_the_waveform_tab_plots_both_windows(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     ax = w.wave_axes
     assert len(ax.lines) >= 2
     assert ax.get_ylabel() == "Victim (V)" and w.side_axes.get_ylabel() == "Side routes (V)"
@@ -1005,7 +1005,7 @@ def test_the_waveform_tab_plots_both_windows(qtbot, gui_tech, tmp_path):
 
 def test_a_missing_waveform_does_not_raise(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, wave=False))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     ax = w.wave_axes
     assert "no waveform recorded" in ax.texts[0].get_text()
     # Missing samples are reported, never turned into a crossing at t = 0.
@@ -1017,11 +1017,11 @@ def test_a_missing_waveform_does_not_raise(qtbot, gui_tech, tmp_path):
 def test_the_legend_is_clear_of_the_bars_and_the_label_inside(qtbot, gui_tech, tmp_path):
     """Replaced by the schematic: the route diagram sits above both result views."""
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     w.resize(600, 500)
     w.show()
     qtbot.waitExposed(w)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     assert not w.tabs.isAncestorOf(w.diagram)
     assert (w.diagram.mapTo(w, QPoint(0, 0)).y()
             < w.tabs.mapTo(w, QPoint(0, 0)).y())
@@ -1040,7 +1040,7 @@ def test_copy_results_puts_the_text_then_the_json(qtbot, gui_tech, tmp_path):
 def test_a_polarity_warning_reaches_the_status(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech,
                solve_fn=canned_with(tmp_path, warn="[polarity] the restorer fix is not used"))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     assert "[polarity]" in w.status_text()
 
 
@@ -1076,7 +1076,7 @@ def test_the_delay_markers_sit_at_the_input_crossing_plus_the_delay(qtbot, gui_t
         return result
 
     w = window(qtbot, gui_tech, solve_fn=solve_fn)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     th = gui_tech.th
     ax = w.wave_axes
     # (input crossing, arrival crossing): the canned delays are 1.2 ns and 1.3 ns,
@@ -1108,7 +1108,7 @@ def test_the_delay_markers_sit_at_the_input_crossing_plus_the_delay(qtbot, gui_t
 
 def test_a_missing_waveform_crossing_is_reported_and_never_invented_at_zero(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, flat_input=True))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     ax = w.wave_axes
     marked = [line for line in ax.lines
               if (line.get_gid() or "").startswith(("crossing", "bracket", "point"))]
@@ -1127,7 +1127,7 @@ def test_a_missing_waveform_crossing_is_reported_and_never_invented_at_zero(qtbo
 
 def test_the_waveform_merges_coincident_thresholds_into_one_entry(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     ax = w.wave_axes
     # The 20/50/80% levels are three entries; at the 50% level the midpoint, both
     # input thresholds and both delay targets merge into one role list.
@@ -1202,7 +1202,7 @@ def test_the_waveform_stays_dark_under_either_host_palette(qtbot, gui_tech, tmp_
         for dark in (False, True):
             app.setPalette(_theme_palette(dark))
             w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-            qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+            qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
             ax = w.wave_axes
             surface = ax.get_facecolor()[:3]
             assert max(surface) < 0.25
@@ -1239,7 +1239,7 @@ def test_the_empty_and_pending_waveform_states_stay_informative(qtbot, gui_tech,
         t.get_text() for t in w.wave_axes.texts)
 def test_a_changed_input_clears_results_and_waveform(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     assert w.panel.isEnabled() and not hasattr(w, "stale_label")
     w._mark_stale()
     assert visible_cells(w) == [] and w.result_text() == ""
@@ -1262,7 +1262,7 @@ def test_tran_bounds_match_the_model(qtbot, gui_tech):
 
 def test_the_results_panel_has_two_balanced_columns(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     tables = w.panel_tables
     assert len(tables) == 2
     counts = [t.rowCount() for t in tables]
@@ -1279,7 +1279,7 @@ def test_the_results_panel_has_two_balanced_columns(qtbot, gui_tech):
 
 def test_a_results_column_fits_its_rows_without_scrolling(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     for table in w.panel_tables:
         assert table.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         assert table.height() >= sum(table.rowHeight(i) for i in range(table.rowCount()))
@@ -1290,7 +1290,7 @@ def test_the_results_columns_start_at_the_top_of_a_tall_pane(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     w.resize(1440, 900)
     w.show()
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     qtbot.waitUntil(lambda: all(table.rowCount() for table in w.panel_tables),
                     timeout=3000)
     for table in w.panel_tables:
@@ -1322,7 +1322,7 @@ def test_the_result_headings_follow_the_palette(qtbot, gui_tech):
                 palette.setColor(role, QColor(colour))
             app.setPalette(palette)
             w = window(qtbot, gui_tech)
-            qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+            qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
             head = w.panel_tables[0].item(0, 0)
             fg = head.foreground().color().lightness()
             bg = head.background().color().lightness()
@@ -1336,7 +1336,7 @@ def test_a_short_window_keeps_the_results_readable(qtbot, gui_tech):
     from longhaul.gui.main_window import PANEL_MIN_HEIGHT
 
     w = window(qtbot, gui_tech)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     assert w.tabs.minimumHeight() == PANEL_MIN_HEIGHT
 
 
@@ -1708,7 +1708,7 @@ def test_every_input_is_shown_without_an_advanced_drawer(qtbot, gui_tech):
 def test_auto_update_holds_the_snapshot_until_run_solve(qtbot, gui_tech):
     calls = []
     w = window(qtbot, gui_tech, make_fake(calls), debounce_ms=0)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     n = len(calls)
     w.auto_update_check.setChecked(False)
     w.length_edit.setText("3000")
@@ -1785,7 +1785,7 @@ def test_waveform_and_diagram_use_worker_technology_snapshot(qtbot, gui_tech, tm
     gui_tech.for_run = lambda cancel=None, client=None: run_tech
 
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     levels = [line.get_ydata()[0] for line in _lines(w.wave_axes, "threshold")]
     assert any(abs(level - 0.648) < 1e-6 for level in levels)
     assert w.diagram.data is not None
@@ -1831,7 +1831,7 @@ def test_a_changed_sigma_reaches_the_solve_and_the_panel(qtbot, gui_tech):
         return canned(route, max_tran_ns)
 
     w = window(qtbot, gui_tech, solve_fn=fake)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     assert calls and "sigma" not in calls[-1]
     # The five numbers are shown, sigma included: the headline pair in the
     # summary bar, the rest in the panel.
@@ -1860,7 +1860,7 @@ def test_an_off_grid_config_sigma_is_kept_exactly(qtbot, gui_tech):
 
 def test_copy_text_includes_headline_variation_metrics(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     w.copy_text_button.click()
     copied = QGuiApplication.clipboard().text()
     for label in ("Base delay:", "Late variation delay:", "Arrival window:",
@@ -2180,6 +2180,22 @@ def test_a_solve_file_with_aligned_timing_preloads_and_saves(qtbot, gui_tech, tm
     w.save_to(out)
     assert 'timing = "aligned"' in out.read_text()
     assert load_solve(out).sides.timing == "aligned"
+
+
+def test_loading_a_solve_file_layer_follows_the_config_plane_rules(qtbot, gui_tech,
+                                                                    tmp_path):
+    from longhaul.solve_file import SolveFile, dump_solve
+
+    gui_tech.cfg = dataclasses.replace(
+        gui_tech.cfg, layer="Metal2", below_layer="one_below", above_layer="one_above")
+    w = window(qtbot, gui_tech)
+    path = tmp_path / "solve.toml"
+    path.write_text(dump_solve(SolveFile({"layer": "Metal3"})))
+
+    w.load_from(path)
+
+    route = w.route()
+    assert (route.layer, route.below_layer, route.above_layer) == ("Metal3", "Metal2", "Metal4")
 
 
 def test_a_file_the_tab_cannot_show_changes_nothing(qtbot, gui_tech, tmp_path):

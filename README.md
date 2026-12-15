@@ -844,7 +844,7 @@ carries the same excerpt beside its log path.
 | Command | What it does |
 |---|---|
 | `longhaul demo` | Solve the packaged demo route; needs no PDK install. |
-| `longhaul check` | Validate the config, tools, PDK and catalog. |
+| `longhaul check` | Validate the config, tools, PDK and catalog. `--update` adds the options the file lacks at their defaults (the only command that writes the config). |
 | `longhaul doctor` | Diagnose a config: every missing path, the full load, a local sample probe, and (when enabled) the same probe on the farm. |
 | `longhaul solve` | Find the repeater count and the delay for one route. |
 | `longhaul sweep` | Solve a grid of routes and plot the outputs. |
@@ -859,40 +859,40 @@ opens the GUI on the same config.
 
 ### Config updates
 
-When a main config file lacks options that a newer longhaul added, loading it
-writes them into the file at their defaults, so the run behaves exactly as it
-would have with the old file. Only the main config file (`--config`, or the
-GUI's config) is updated; sweep, optimize and solve files are not. Before the
-update the old text is copied beside it as `<name>.bak` (for example
-`myconfig.toml.bak`), replacing an older backup. Every other byte of the file
-— comments, order, spacing — is kept, and an added key sits at the end of its
-table with its comment above it.
+Runs never write the config. When a main config file lacks options that a
+newer longhaul added, each missing option takes its default for the run, and
+the CLI prints `<file> was not updated. This run uses the default value for
+each missing option:` with the list, followed by the command that adds them;
+the GUI shows the same notice in its status bar. Only the main config file
+(`--config`, or the GUI's config) is concerned; sweep, optimize and solve
+files are not.
+
+`longhaul check --config <file> --update` is the only command that writes the
+config: it adds each missing option at its default — so loading the file
+afterwards behaves exactly as it would have before — keeping a backup of the
+old text beside it as `<name>.bak` (for example `myconfig.toml.bak`),
+replacing an older backup, and prints
+`updated <file>: added N new option(s) at their defaults (backup <name>.bak)`.
+Every other byte of the file — comments, order, spacing — is kept, and an added
+key sits at the end of its table with its comment above it.
 
 An inserted value is active and pinned: a later longhaul that changes a
 default leaves the value in this file alone; delete the line to follow the new
 default. Keys inside optional feature tables (`[execution.lsf]`,
-`[spice.lpe*]`, `[side_routes]`, `[variation]`) are never
-added, and neither are required keys.
+`[spice.lpe*]`, `[side_routes]`, `[variation]`) are never added, and neither
+are required keys.
 
-To be asked before an update:
+`longhaul check` without `--update` reports the missing options and never
+writes. A config that fails validation is never updated: `check --update`
+shows the existing error instead. Whenever a command stops on a bad config it
+prints the error followed by:
 
-```toml
-[config]
-prompt_before_overwrite = true
+```
+run: longhaul check --config <path>   (lists every problem and the options this config lacks)
+run: longhaul check --config <path> --update   (adds the missing options at their defaults; needs a config that otherwise validates)
 ```
 
-The CLI asks on a terminal; without a terminal it writes nothing and prints a
-one-line warning that the run uses the defaults. The GUI shows a dialog that
-lists the options with Update and Not now; Not now keeps the file and asks
-again at the next open or reload. A silent update prints the line
-`updated <file>: added N new option(s) at their defaults (backup <name>.bak)`
-on stderr in the CLI, and shows it in the GUI's status bar.
-
-When the config file is not writable, nothing is written: the CLI prints a
-warning and the GUI shows a "Config not updated" dialog, both naming each
-missing option and saying the run uses its default value. `longhaul check`
-reports missing options and never writes, and a config that fails validation
-is never updated — its existing error is what you see.
+and the GUI shows the same two commands in its load-error message.
 
 ### Abort on the first failure
 

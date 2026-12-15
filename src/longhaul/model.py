@@ -356,6 +356,28 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
     return promote_via_cuts(cfg, stack, route)
 
 
+def resolve_config_planes(route: RouteInputs, cfg: Config, stack: LayerStack,
+                          named=()) -> RouteInputs:
+    """`route` with its planes resolved against its own layer, last.
+
+    A plane the caller did not name (`named` holds the field names it set)
+    goes back to the config's rule first: `default_route` resolved that rule
+    against the config's layer, which is wrong once a Solve file or `--set`
+    moved the route to another layer. A plane the caller named keeps its
+    value, resolved only when it is itself relative (`one_below` /
+    `one_above`); an explicit layer name is never re-resolved. An unknown
+    layer keeps the restored rules, for validation to refuse downstream.
+    """
+    restored = replace(route, **{
+        name: getattr(cfg, name)
+        for name in ("below_layer", "above_layer") if name not in named})
+    if restored.layer not in stack.names():
+        return restored
+    return replace(restored,
+                   below_layer=resolve_below(stack, restored.layer, restored.below_layer),
+                   above_layer=resolve_above(stack, restored.layer, restored.above_layer))
+
+
 def promote_via_cuts(cfg: Config, stack: LayerStack,
                      route: RouteInputs) -> RouteInputs:
     """`route` with the smallest configured cut count its width and layer allow.

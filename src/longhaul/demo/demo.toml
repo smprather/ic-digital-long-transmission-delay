@@ -8,11 +8,6 @@
 # Paths expand ~ and $VARS. Regexes are Python `re` syntax; single-quoted
 # TOML strings keep backslashes literal.
 
-[config]
-# Ask before adding newly introduced options to this file. When false they are
-# written at their defaults without asking.
-prompt_before_overwrite = false
-
 [liberty]
 # Folders searched for Liberty files. A file is loaded when its full path
 # matches one of the [[liberty.sources]] regexes.

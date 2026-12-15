@@ -834,16 +834,14 @@ def test_abort_on_failure_must_be_a_bool(tmp_path):
         load_config(_config_with_execution(tmp_path, 'abort_on_failure = "yes"'))
 
 
-def test_prompt_before_overwrite_defaults_off():
-    assert load_config(CONFIG).prompt_before_overwrite is False
-
-
-def test_prompt_before_overwrite_is_read_from_config(tmp_path):
-    path = config_with_key(tmp_path, "config.prompt_before_overwrite", True)
-    assert load_config(path).prompt_before_overwrite is True
-
-
-def test_prompt_before_overwrite_must_be_a_bool(tmp_path):
-    path = config_with_key(tmp_path, "config.prompt_before_overwrite", "yes")
-    with pytest.raises(ConfigError, match=r"config\.prompt_before_overwrite"):
+def test_prompt_before_overwrite_was_removed(tmp_path):
+    text = CONFIG.read_text().replace(
+        "[liberty]", "[config]\nprompt_before_overwrite = true\n\n[liberty]", 1)
+    path = tmp_path / "config_copy.toml"
+    path.write_text(text)
+    with pytest.raises(
+            ConfigError,
+            match=r"config\.prompt_before_overwrite was removed in 0\.10\.0: "
+                  r"runs never write the config; run longhaul check --update "
+                  r"to add new options"):
         load_config(path)

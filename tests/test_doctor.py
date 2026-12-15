@@ -207,6 +207,59 @@ def test_local_sample_prints_delays(pdk, tmp_path, monkeypatch):
     assert "fall" in local and "worst" in local and "ns" in local
 
 
+def _library_with_companion(pdk, tmp_path, companion: Path | None):
+    """A cell-netlist stand-in naming a tmiInput sidecar beside itself.
+
+    The deck still runs locally (the option rides on a comment line, which
+    staging scans but the simulator ignores); only farm staging needs the
+    sidecar file itself.
+    """
+    lib_dir = tmp_path / "library"
+    lib_dir.mkdir()
+    source = Path(pdk.cfg.netlists[0]).read_text()
+    library = lib_dir / "cells.sp"
+    library.write_text(source + '\n* .option tmiInput="missing_sidecar.cfg"\n')
+    if companion is not None:
+        (lib_dir / "missing_sidecar.cfg").write_text(companion.read_text()
+                                                     if companion.exists() else "sidecar\n")
+    return library
+
+
+def _point_netlists_at(monkeypatch, tech, library):
+    monkeypatch.setattr(tech, "cell_netlists",
+                        lambda cells, cancel=None: {c.name: library for c in cells})
+
+
+def test_doctor_reports_a_companion_staging_would_leave_behind(
+        pdk, tmp_path, monkeypatch):
+    library = _library_with_companion(pdk, tmp_path, None)
+    tech = _patch_tech(monkeypatch, pdk, tmp_path)
+    _point_netlists_at(monkeypatch, tech, library)
+    config = _demo_copy(tmp_path)
+
+    code, lines, rendered = _run(config, local_only=True)
+
+    assert code == 1
+    fails = _checks(lines, "FAIL")
+    assert any("companion" in c.text and "missing_sidecar.cfg" in c.text
+               for c in fails), rendered
+
+
+def test_doctor_passes_when_the_companion_is_staged(
+        pdk, tmp_path, monkeypatch):
+    marker = tmp_path / "marker.cfg"
+    marker.write_text("sidecar\n")
+    library = _library_with_companion(pdk, tmp_path, marker)
+    tech = _patch_tech(monkeypatch, pdk, tmp_path)
+    _point_netlists_at(monkeypatch, tech, library)
+    config = _demo_copy(tmp_path)
+
+    code, lines, rendered = _run(config, local_only=True)
+
+    assert code == 0, rendered
+    assert any("companion" in c.text for c in _checks(lines, "ok"))
+
+
 def test_lsf_disabled_says_not_configured(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path)
     code, _lines, rendered = _run(_demo_copy(tmp_path))

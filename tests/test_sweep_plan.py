@@ -32,6 +32,19 @@ SIX_CURVES = [{"param": "drive", "values": [1, 4, 16]},
               {"param": "layer", "values": ["Metal3", "TopMetal1"]}]
 
 
+def test_a_fixed_layer_resolves_the_config_plane_rules(pdk):
+    cfg = replace(pdk.cfg, layer="Metal2", below_layer="one_below",
+                  above_layer="one_above")
+    planned = plan_sweep(parse_sweep({"sweep": {
+        "x": {"param": "length_um", "values": [1000.0]},
+        "fixed": {"layer": "Metal3"}}}), cfg, pdk.catalog, pdk.stack, pdk.th)
+
+    routes = [r.route for r in planned.routes]
+    assert routes
+    assert all((r.layer, r.below_layer, r.above_layer) == ("Metal3", "Metal2", "Metal4")
+               for r in routes)
+
+
 def test_the_budget_is_split_across_curves_with_endpoints_kept(pdk):
     p = plan(pdk, x=LENGTH, group_by=SIX_CURVES, max_points=200)
     assert len(p.x_values) == 33 and (p.x_values[0], p.x_values[-1]) == (1000.0, 20000.0)

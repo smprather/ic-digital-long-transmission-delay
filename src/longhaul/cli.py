@@ -20,7 +20,13 @@ from longhaul.doctor import Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import configure
-from longhaul.model import RouteInputs, default_route, promote_via_cuts, rc_precheck
+from longhaul.model import (
+    RouteInputs,
+    default_route,
+    promote_via_cuts,
+    rc_precheck,
+    resolve_config_planes,
+)
 from longhaul.ngspice import CancelToken
 from longhaul.optimize import (
     Schedule,
@@ -89,10 +95,14 @@ def _load_progress():
     return RichLoadProgress(Console(stderr=True))
 
 
-def _load(config, *, update: bool = True) -> Tech:
-    """load_tech with the stderr progress bar when there is a terminal."""
-    if update:
-        config_update.update_config_cli(Path(config))
+def _load(config, *, report: bool = True) -> Tech:
+    """load_tech with the stderr progress bar when there is a terminal.
+
+    A run never writes the config; with `report` it only names the missing
+    options it takes at their defaults (and the --update command that adds
+    them). `check --update` is the only writer."""
+    if report:
+        config_update.report_missing_cli(Path(config))
     return load_tech(config, progress=_load_progress())
 
 
@@ -104,8 +114,8 @@ def _fail(message: str) -> int:
 def _require_extra(feature: str, extra: str, *modules: str) -> None:
     missing = [module for module in modules if find_spec(module) is None]
     if missing:
-        raise ConfigError(f"{feature} requires {', '.join(missing)}. "
-                          f"Install 'longhaul[{extra}]'.")
+        raise PlanError(f"{feature} requires {', '.join(missing)}. "
+                        f"Install 'longhaul[{extra}]'.")
 
 
 def _check_overrides(args) -> int:
@@ -163,8 +173,11 @@ def _parse_sets(pairs: list[str]) -> dict:
 
 
 def _check(args) -> int:
-    config_update.report_config_cli(Path(args.config))
-    tech = _load(args.config, update=False)
+    if getattr(args, "update", False):
+        config_update.update_config_cli(Path(args.config))
+    else:
+        config_update.report_config_cli(Path(args.config))
+    tech = _load(args.config, report=False)
     pvt = tech.pvt
     print(f"PVT: {pvt.corner} {pvt.voltage:g} V {pvt.temperature:.1f} C")
     backend = tech.wire_rc_backend
@@ -284,6 +297,8 @@ def _solve(args) -> int:
             max_tran_ns = solve_file.values["max_tran_ns"]
         sigma = solve_file.values.get("sigma")
     route = replace(route, **overrides)
+    named = set(overrides) | (set(solve_file.values) if solve_file is not None else set())
+    route = resolve_config_planes(route, tech.cfg, tech.stack, named)
     if ("via_cuts" not in overrides
             and not (solve_file is not None and "via_cuts" in solve_file.values)):
         route = promote_via_cuts(tech.cfg, tech.stack, route)
@@ -317,6 +332,7 @@ def _calibrate(args) -> int:
         route = solve_file.route(route)
         if args.max_tran_ns is None and "max_tran_ns" in solve_file.values:
             max_tran_ns = solve_file.values["max_tran_ns"]
+        route = resolve_config_planes(route, tech.cfg, tech.stack, set(solve_file.values))
     golden_um = args.golden_um if args.golden_um is not None \
         else smallest_cell_width_um(tech.catalog)
     result = calibrate_pi(tech, route, max_tran_ns,
@@ -509,24 +525,29 @@ def _optimize(args) -> int:
         directory.mkdir(parents=True, exist_ok=True)
     else:
         directory = new_optimization_dir(tech.cache_dir / "optimizations", problem.name)
-    # A verbose flag raises the level; the run's log always exists, so the run can be
-    # watched from another shell without the user arranging anything.
-    log_path = configure("verbose" if args.debug else "debug" if args.verbose else "info",
-                         log_dir=directory, name="optimize.log", debug=args.debug)
-    # JSON mode keeps stdout to one document; everything a person reads goes to stderr.
-    human = sys.stderr if args.json else sys.stdout
-
-    def say(message: str) -> None:
-        print(message, file=human, flush=True)
-
-    say(f"log: {log_path}")
-    refs: dict[str, float] = {}
-    cancel = CancelToken()
-    schedule = Schedule(tech, problem.jobs)
+    # The journal header lands as soon as the run directory is known (and the
+    # refusal above has passed), before anything can wait on a simulation, so
+    # a watcher sees the file the run will fill. A run that fails before its
+    # first row removes it again below: a header alone must not make the next
+    # run with this --out a refusal for a study that never happened.
     journal = CandidatesCsv(directory / "candidates.csv", problem)
     result = None
     interrupted = False
     try:
+        # A verbose flag raises the level; the run's log always exists, so the run can be
+        # watched from another shell without the user arranging anything.
+        log_path = configure("verbose" if args.debug else "debug" if args.verbose else "info",
+                             log_dir=directory, name="optimize.log", debug=args.debug)
+        # JSON mode keeps stdout to one document; everything a person reads goes to stderr.
+        human = sys.stderr if args.json else sys.stdout
+
+        def say(message: str) -> None:
+            print(message, file=human, flush=True)
+
+        say(f"log: {log_path}")
+        refs: dict[str, float] = {}
+        cancel = CancelToken()
+        schedule = Schedule(tech, problem.jobs)
         with cancel_on_signals(cancel, (signal.SIGINT,)):
             try:
                 result = search(
@@ -538,8 +559,17 @@ def _optimize(args) -> int:
                 interrupted = True
             finally:
                 schedule.shutdown(wait=False)
+    except BaseException:
+        journal.close()
+        if not journal.rows:
+            journal.path.unlink(missing_ok=True)
+        raise
     finally:
         journal.close()
+    if interrupted and not journal.rows:
+        journal.path.unlink(missing_ok=True)
+        print("cancelled", file=sys.stderr)
+        return 130
     # The scored view is built once, from the references the run froze, and every
     # export below reads it: an interrupted run still publishes what it finished.
     views = scored_view(problem, result.rows if result is not None else journal.rows,
@@ -654,6 +684,10 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--debug", action="store_true",
                        help="also log every ngspice run and cache hit")
         p.set_defaults(handler=handler)
+        if name == "check":
+            p.add_argument("--update", action="store_true",
+                           help="add the missing options to the config at their "
+                                "defaults (the only command that writes the config)")
         if name == "solve":
             p.add_argument("--solve", type=Path, default=None,
                            help="start from this Solve TOML file (see README)")
@@ -732,7 +766,13 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except Cancelled:
         return 130
-    except (ConfigError, RouteError, PlanError) as e:
+    except ConfigError as e:
+        print(f"error: {e}", file=sys.stderr)
+        config_path = getattr(args, "config", None)
+        if config_path is not None:
+            print(config_update.config_hint(Path(config_path)), file=sys.stderr)
+        return 1
+    except (RouteError, PlanError) as e:
         return _fail(str(e))
     except OSError as e:
         return _fail(f"cannot read or write {e.filename or 'a file'}: {e.strerror or e}")

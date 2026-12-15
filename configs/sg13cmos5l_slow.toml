@@ -325,11 +325,6 @@ binary = "../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
 path = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.tech/ngspice/models/cornerMOSlv.lib"
 section = "mos_{corner}"
 
-[config]
-# Ask before adding newly introduced options to this file. When false
-# they are written at their defaults without asking.
-prompt_before_overwrite = false
-
 [execution]
 # Stop a sweep or optimize run at its first failure instead of
 # finishing the rest; results so far are kept.

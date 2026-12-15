@@ -81,7 +81,6 @@ COVERAGE: dict[str, str] = {
     "variation_sigma": "run",
     "execution_lsf": "run",
     "abort_on_failure": "run",
-    "prompt_before_overwrite": "run",
     "rail_pins": "deck",
     "lpe_prebuilt_libraries": "path",
     "simulator": "deck",
@@ -174,7 +173,6 @@ RUN_PERTURBATIONS: dict[str, object] = {
         enabled=True, queue="other", project=None, work_dir=Path("/tmp/other-work"),
         max_jobs=2, memory_mb=64, timeout_s=10.0),
     "abort_on_failure": True,
-    "prompt_before_overwrite": True,
     "scan_start": "one",
     "probe_window": 4,
 }

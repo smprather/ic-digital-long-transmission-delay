@@ -163,7 +163,6 @@ class Config:
     variation_sigma: float
     execution_lsf: LsfSettings | None
     abort_on_failure: bool
-    prompt_before_overwrite: bool
     rail_pins: dict[str, str] = field(default_factory=dict)
     lpe_prebuilt_libraries: tuple[Path, ...] = ()
     simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
@@ -773,6 +772,10 @@ def load_config(path: Path) -> Config:
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
 
+    if isinstance(root.get("config"), dict) and "prompt_before_overwrite" in root["config"]:
+        raise ConfigError(
+            "config.prompt_before_overwrite was removed in 0.10.0: runs never "
+            "write the config; run longhaul check --update to add new options")
     if isinstance(root.get("experimental"), dict) and "pull_ohms" in root["experimental"]:
         raise ConfigError(
             "experimental.pull_ohms was removed in 0.10.0: side routes are "
@@ -910,8 +913,6 @@ def load_config(path: Path) -> Config:
         execution_lsf=_lsf_settings(root, base),
         abort_on_failure=bool(_optional_scalar(
             root, "execution.abort_on_failure", "bool")),
-        prompt_before_overwrite=bool(_optional_scalar(
-            root, "config.prompt_before_overwrite", "bool")),
         rail_pins=_rail_pins(root),
         lef_ignore_layers=_lef_ignore_layers(root),
         rc_options=_rc_options(root),

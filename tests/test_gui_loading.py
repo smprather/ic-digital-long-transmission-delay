@@ -72,12 +72,19 @@ def test_loading_failure_shows_the_error_and_records_it(qtbot, tmp_path, monkeyp
     monkeypatch.setattr(QCoreApplication, "exit", lambda self, code=0: exits.append(code))
     monkeypatch.setattr(GuiSession, "load", fail)
     monkeypatch.setattr("longhaul.gui.show_startup_error", shown.append)
-    session = GuiSession(_demo_copy(tmp_path))
+    config = _demo_copy(tmp_path)
+    session = GuiSession(config)
     session.start()
     loading = _find_loading()  # captured now: the session drops its ref at failure
     qtbot.waitUntil(lambda: bool(shown), timeout=20000)
-    assert shown == ["boom-load"]
-    assert session.startup_error == "boom-load"
+    expected = ("boom-load\n"
+                f"run: longhaul check --config {config}   "
+                "(lists every problem and the options this config lacks)\n"
+                f"run: longhaul check --config {config} --update   "
+                "(adds the missing options at their defaults; needs a config "
+                "that otherwise validates)")
+    assert shown == [expected]
+    assert session.startup_error == expected
     assert exits == [1]  # patched: the real exit() needs a running event loop
     assert not loading.isVisible()
 

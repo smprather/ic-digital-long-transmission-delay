@@ -108,6 +108,7 @@ from longhaul.model import (
     default_route,
     paired_above_choices,
     paired_below_choices,
+    resolve_config_planes,
     track_geometry,
     tran_bounds_ns,
     validate_route,
@@ -1029,6 +1030,8 @@ class MainWindow(QMainWindow):
         effective ones. Schedules one solve.
         """
         route = f.route(self.route())
+        route = resolve_config_planes(route, self.tech.cfg, self.tech.stack,
+                                      set(f.values))
         limit = f.values.get("max_tran_ns", self.max_tran_ns())
         self.show_route(route, limit)
         self._side_settings = f.sides
@@ -2213,8 +2216,8 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self._reload_action.setEnabled(False)
-        self._reload_config_notice = config_update.update_config_gui(
-            self.session.config_path, self)
+        self._reload_config_notice = config_update.config_notice_gui(
+            self.session.config_path)
         self._set_status("Reloading config…")
         # The load panel rides as an overlay on the central area until the
         # swap (or the error box); the worker thread stays unowned by it.
@@ -2265,8 +2268,10 @@ class MainWindow(QMainWindow):
     def _reload_failed(self, error) -> None:
         if self._closing:
             return
-        QMessageBox.warning(self, "Reload config",
-                            f"Reloading the config failed:\n{error}")
+        message = f"Reloading the config failed:\n{error}"
+        if isinstance(error, ConfigError) and self.session is not None:
+            message += "\n" + config_update.config_hint(self.session.config_path)
+        QMessageBox.warning(self, "Reload config", message)
         self._reload_action.setEnabled(True)
         text, rich = self._status()
         self._set_status(text, rich)

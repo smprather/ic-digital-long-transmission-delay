@@ -7,7 +7,13 @@ import tomlkit
 from conftest import DEMO_CONFIG
 
 from longhaul.config import load_config
-from longhaul.config_update import OPTIONS, apply_update, describe, missing_options
+from longhaul.config_update import (
+    OPTIONS,
+    apply_update,
+    missing_options,
+    updated_line,
+    uses_defaults,
+)
 
 
 def _copy_demo(tmp_path, text=None):
@@ -58,17 +64,14 @@ def test_the_demo_config_lacks_no_option():
 def test_an_update_keeps_every_other_byte(tmp_path):
     doc = tomlkit.parse(DEMO_CONFIG.read_text())
     del doc["solve"]["probe_window"]
-    del doc["config"]
     old = tomlkit.dumps(doc)
     path = _copy_demo(tmp_path, old)
     missing = missing_options(path)
-    assert [o.key for o in missing.options] == [
-        "config.prompt_before_overwrite", "solve.probe_window"]
+    assert [o.key for o in missing.options] == ["solve.probe_window"]
     apply_update(path, missing.options)
     new = path.read_text()
     data = tomllib.loads(new)
     assert data["solve"]["probe_window"] == 2
-    assert data["config"]["prompt_before_overwrite"] is False
     assert _is_subsequence(old.splitlines(), new.splitlines())
     lines = new.splitlines()
     for option in missing.options:
@@ -181,20 +184,22 @@ def test_an_out_of_order_subtable_keeps_its_header(tmp_path):
     assert new.count("[measure.ir_drop]") == 1
 
 
-def test_describe_names_the_defaults_and_the_backup(tmp_path):
+def test_uses_defaults_and_updated_line_name_the_defaults(tmp_path):
     path = _copy_demo(tmp_path, _remove(DEMO_CONFIG.read_text(), "solve.probe_window"))
-    path.chmod(0o444)
-    try:
-        missing = missing_options(path)
-        text = describe(missing, updated=False)
-        assert str(path) in text and "not writable" in text
-        assert "this run uses `solve.probe_window = 2`" in text
-        updated = describe(missing, updated=True)
-        assert "added 1 new option(s)" in updated
-        assert f"{path.name}.bak" in updated
-        assert "`solve.probe_window = 2`" in updated
-    finally:
-        path.chmod(0o644)
+    missing = missing_options(path)
+    text = uses_defaults(missing)
+    assert str(path) in text and "was not updated" in text
+    assert "this run uses `solve.probe_window = 2`" in text
+    updated = updated_line(missing)
+    assert "added 1 new option(s)" in updated
+    assert f"{path.name}.bak" in updated
+
+
+def test_the_removed_prompt_option_is_never_offered(tmp_path):
+    path = _copy_demo(tmp_path)
+    assert all(o.key != "config.prompt_before_overwrite" for o in OPTIONS)
+    assert all(o.key != "config.prompt_before_overwrite"
+               for o in missing_options(path).options)
 
 
 def test_an_added_key_goes_after_the_last_key_not_into_the_next_header_comment():

@@ -1,9 +1,11 @@
-"""Find and add options that a main config file does not have yet.
+"""Find the options a main config file does not have yet, and add them on request.
 
-Every option in the registry gets inserted at the parser's own default, so
-loading the file after an update gives the same Config as before. The registry
-is explicit: only options listed in OPTIONS are ever added, and optional
-feature tables are never introduced.
+Runs never write the config: a missing option takes its default in memory and
+the run reports that. `longhaul check --update` is the only writer; it inserts
+every missing registry option at the parser's own default, so loading the file
+afterwards gives the same Config as before. The registry is explicit: only
+options listed in OPTIONS are ever added, and optional feature tables are
+never introduced.
 """
 
 import json
@@ -34,10 +36,6 @@ class Option:
 
 
 OPTIONS: tuple[Option, ...] = (
-    Option(
-        "config.prompt_before_overwrite", False,
-        "Ask before adding newly introduced options to this file. When false\n"
-        "they are written at their defaults without asking."),
     Option(
         "execution.abort_on_failure", False,
         "Stop a sweep or optimize run at its first failure instead of\n"
@@ -117,21 +115,19 @@ def updated_line(missing: Missing) -> str:
             f"(backup {backup})")
 
 
+def config_hint(path: Path) -> str:
+    """The two lines appended wherever a bad config stops a command."""
+    path = Path(path)
+    return (f"run: longhaul check --config {path}   "
+            "(lists every problem and the options this config lacks)\n"
+            f"run: longhaul check --config {path} --update   "
+            "(adds the missing options at their defaults; needs a config that "
+            "otherwise validates)")
+
+
 def uses_defaults(missing: Missing) -> str:
     lines = [(f"{missing.path} was not updated. This run uses the default value "
               f"for each missing option:")]
-    lines += [f"  this run uses `{_value_text(option)}`" for option in missing.options]
-    return "\n".join(lines)
-
-
-def describe(missing: Missing, *, updated: bool) -> str:
-    """The user-facing text for a missing-options check, shared by CLI and GUI."""
-    if updated:
-        lines = [updated_line(missing) + ":"]
-        lines += [f"  `{_value_text(option)}`" for option in missing.options]
-        return "\n".join(lines)
-    lines = [(f"{missing.path} is not writable and was not updated. "
-              f"This run uses the default value for each missing option:")]
     lines += [f"  this run uses `{_value_text(option)}`" for option in missing.options]
     return "\n".join(lines)
 
@@ -314,40 +310,40 @@ def apply_update(path: Path, options: Sequence[Option]) -> None:
 
 
 def update_config_cli(path: Path) -> None:
-    """Add missing options to the config used by a CLI command, reporting on stderr.
+    """Add the missing options to `path` at their defaults (`check --update`).
+
+    The only writer of a config file. A config that does not validate raises
+    ConfigError and is never updated, so the caller shows that error (with
+    the check hint) instead of a half-updated file.
+    """
+    path = Path(path).expanduser().resolve()
+    load_config(path)  # validate first; ConfigError propagates
+    missing = missing_options(path)
+    if not missing.options:
+        print(f"{path}: no missing options")
+        return
+    apply_update(path, missing.options)
+    print(updated_line(missing))
+
+
+def report_missing_cli(path: Path) -> None:
+    """Report the missing options a CLI run takes at their defaults; never writes.
 
     A config that does not load is left alone so the load itself shows the
-    existing error. Nothing is written when the file is complete, not writable
-    or the user says no.
+    existing error.
     """
     path = Path(path).expanduser().resolve()
     try:
-        cfg = load_config(path)
+        load_config(path)
     except ConfigError:
         return
     missing = missing_options(path)
     if not missing.options:
         return
-    if not missing.writable:
-        print(describe(missing, updated=False), file=sys.stderr)
-        return
-    if cfg.prompt_before_overwrite:
-        if not sys.stdin.isatty():
-            print(f"warning: {path} is missing {len(missing.options)} new option(s); "
-                  f"this run uses their defaults (set [config] "
-                  f"prompt_before_overwrite = false to add them).", file=sys.stderr)
-            return
-        answer = input(f"Add {len(missing.options)} new option(s) to {path} at their "
-                       f"defaults? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
-            print(uses_defaults(missing), file=sys.stderr)
-            return
-    try:
-        apply_update(path, missing.options)
-    except OSError:
-        print(describe(missing, updated=False), file=sys.stderr)
-        return
-    print(updated_line(missing), file=sys.stderr)
+    print(uses_defaults(missing), file=sys.stderr)
+    print(f"run: longhaul check --config {path} --update   "
+          "(adds the missing options at their defaults; needs a config that "
+          "otherwise validates)", file=sys.stderr)
 
 
 def report_config_cli(path: Path) -> None:
@@ -363,56 +359,27 @@ def report_config_cli(path: Path) -> None:
     print(f"{path}: missing {len(missing.options)} new option(s):", file=sys.stderr)
     for option in missing.options:
         print(f"  {_value_text(option)}", file=sys.stderr)
-    print("  check never writes; the next solve, sweep, optimize or GUI run adds them "
-          "at their defaults (asking first when [config] prompt_before_overwrite is "
-          "true).", file=sys.stderr)
+    print(f"  run: longhaul check --config {path} --update   "
+          "(adds the missing options at their defaults; needs a config that "
+          "otherwise validates)", file=sys.stderr)
 
 
-def _ask_update(parent: Any, path: Path, missing: Missing) -> bool:
-    from PyQt6.QtWidgets import QMessageBox
+def config_notice_gui(path: Path) -> str | None:
+    """The status-bar notice for the options `path` lacks, or None; never writes.
 
-    box = QMessageBox(parent)
-    box.setIcon(QMessageBox.Icon.Question)
-    box.setWindowTitle("Update config")
-    n = len(missing.options)
-    box.setText(f"Add {n} new option{'s' if n != 1 else ''} to {path}?")
-    box.setInformativeText("\n".join(
-        f"{option.key} = {_format_value(option.default)}" for option in missing.options))
-    update = box.addButton("Update", QMessageBox.ButtonRole.AcceptRole)
-    not_now = box.addButton("Not now", QMessageBox.ButtonRole.RejectRole)
-    box.setDefaultButton(not_now)
-    box.exec()
-    return box.clickedButton() is update
-
-
-def update_config_gui(path: Path, parent: Any = None) -> str | None:
-    """Check and update the config for a GUI open or reload on the GUI thread.
-
-    Returns the status-bar message when options were added silently, else None.
-    The loads that follow use the inserted defaults (or the existing file when
-    not writable) either way.
+    Shown at GUI open and reload in place of the old silent update: the run
+    uses each missing option's default in memory, and the notice names the
+    one command that adds them to the file.
     """
     path = Path(path).expanduser().resolve()
     try:
-        cfg = load_config(path)
+        load_config(path)
     except ConfigError:
         return None
     missing = missing_options(path)
     if not missing.options:
         return None
-    from PyQt6.QtWidgets import QMessageBox  # lazy: the CLI never loads Qt
-
-    if not missing.writable:
-        QMessageBox.warning(parent, "Config not updated",
-                            describe(missing, updated=False))
-        return None
-    if cfg.prompt_before_overwrite and not _ask_update(parent, path, missing):
-        return None
-    try:
-        apply_update(path, missing.options)
-    except OSError:
-        QMessageBox.warning(parent, "Config not updated",
-                            describe(missing, updated=False))
-        return None
-    return (f"updated {path}: {len(missing.options)} new options added "
-            f"(backup {_backup_path(path).name})")
+    return (uses_defaults(missing) + "\n"
+            f"run: longhaul check --config {path} --update   "
+            "(adds the missing options at their defaults; needs a config that "
+            "otherwise validates)")
