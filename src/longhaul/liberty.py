@@ -156,7 +156,9 @@ def _parse_files(
     # The callback also carries cancellation: raising Cancelled from it
     # stops the native parse mid-file, and the token stops the other files'
     # parses at their next report. `cell_regex` makes the native parser skip
-    # unselected cell bodies; a pattern its Rust engine rejects falls back to
+    # unselected cell bodies. Look-around groups are widened by the parser
+    # itself (a UserWarning, over-selecting: the catalog's exact match is the
+    # final filter); any other pattern its Rust engine rejects falls back to
     # an unfiltered parse with one warning per load.
     warn_lock = threading.Lock()
     warned = False

@@ -339,7 +339,9 @@ def test_a_gz_library_filters_like_its_plain_twin(tmp_path):
     assert loaded[0].doc.cells() == ["synthetic_cell"]
 
 
-def test_a_python_only_regex_falls_back_and_warns_once(tmp_path, caplog):
+def test_a_look_around_regex_is_widened_by_the_parser(tmp_path, caplog):
+    """The parser widens look-around itself (open-eda-file-tools#45): no unfiltered
+    re-parse, and only the cells the widened prefilter keeps are loaded."""
     import logging
     from dataclasses import replace
 
@@ -351,13 +353,13 @@ def test_a_python_only_regex_falls_back_and_warns_once(tmp_path, caplog):
     cfg = replace(config_with(tmp_path, search_paths=[libs],
                               source_regex=r"_slow_.*\.lib$"),
                   cell_regex=r"(?!.*_other)synthetic_cell")
-    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
+    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"), \
+            pytest.warns(UserWarning, match="look-around"):
         loaded, _pvt, _th = load_libraries(cfg, workers=2)
     by_name = {lib.path.name: sorted(lib.doc.cells()) for lib in loaded}
-    assert by_name["alpha_slow_1p08V_125C.lib"] == ["other_cell", "synthetic_cell"]
+    assert by_name["alpha_slow_1p08V_125C.lib"] == ["synthetic_cell"]
     assert by_name["beta_slow_1p08V_125C.lib"] == ["synthetic_cell"]
-    warnings = [r for r in caplog.records if "unfiltered" in r.getMessage()]
-    assert len(warnings) == 1
+    assert not [r for r in caplog.records if "unfiltered" in r.getMessage()]
 
 
 def test_cache_keys_documents_by_the_cell_pattern(monkeypatch, tmp_path):

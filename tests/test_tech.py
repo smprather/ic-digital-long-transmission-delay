@@ -1387,7 +1387,7 @@ def test_the_cell_filter_builds_the_same_catalog(tmp_path, monkeypatch, tech):
     assert plain.catalog.cells == tech.catalog.cells
 
 
-def test_a_python_only_cell_regex_falls_back_with_the_same_catalog(
+def test_a_look_around_cell_regex_builds_the_same_catalog(
         tmp_path, caplog, tech):
     import logging
 
@@ -1396,8 +1396,8 @@ def test_a_python_only_cell_regex_falls_back_with_the_same_catalog(
     path = config_with_key(
         tmp_path, "cells.regex",
         r"(?!.*_lp)sg13cmos5l_(?P<family>buf|inv)_(?P<drive>[0-9]+)")
-    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
+    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"), \
+            pytest.warns(UserWarning, match="look-around"):
         filtered = load_tech(path, cache_dir=tmp_path / "c")
     assert filtered.catalog.cells == tech.catalog.cells
-    warnings = [r for r in caplog.records if "unfiltered" in r.getMessage()]
-    assert len(warnings) == 1
+    assert not [r for r in caplog.records if "unfiltered" in r.getMessage()]
