@@ -53,6 +53,7 @@ dev = [
     # Real-daemon LSF client tests (slow); the fake scheduler covers the rest.
     "lsf-emulator",
     "pytest-xdist>=3.9.0",
+    "pytest-timeout>=2.3",
 ]
 
 [tool.uv.sources]
@@ -103,6 +104,13 @@ testpaths = ["tests"]
 # Parallel by default (pytest-xdist): one worker per physical core, as counted in
 # tests/conftest.py. `-n0` runs serially, e.g. with --pdb.
 addopts = "-n auto --dist worksteal"
+# No test may run forever. The slowest legitimate test takes about a minute on a
+# fast idle machine; 900 s leaves 14x for the much slower hosts this suite runs on
+# downstream. A hang dumps every thread's stack (the thread method works for a
+# Qt event loop that never returns) and fails that test instead of the run.
+# Override per run: `pytest --timeout 3600`, or `--timeout 0` to disable.
+timeout = 900
+timeout_method = "thread"
 # tests/test_variation_lib.py imports scripts.make_variation_lib, so the repo
 # root must be importable without relying on shell PYTHONPATH.
 pythonpath = ["."]
