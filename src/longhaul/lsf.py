@@ -345,6 +345,86 @@ def _resolve(path: Path, base: Path) -> Path:
     return Path(os.path.normpath(absolute))
 
 
+# Companion sidecars a library file may name relative to itself, anywhere on
+# a line (.option, Spectre `options`, an instance option): `key = "value"`,
+# `key='value'` or a bare value, any case.
+_COMPANION_OPTION = re.compile(
+    r"\b(tmiInput|tmipath|etmiUsrInput|tmi_?cfg|agePath)\s*=\s*"
+    r"(?:\"([^\"]+)\"|'([^']+)'|([^\s;),]+))", re.IGNORECASE)
+
+
+def _copy_into_place(source: Path, target: Path) -> None:
+    """Copy `source` onto `target`, replacing (never following) what is there.
+
+    A link at the target — to the source itself, most likely — is unlinked
+    first, so copy2 can never raise "are the same file" or write through it.
+    """
+    if target.is_symlink():
+        target.unlink()
+    elif target.exists():
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+    shutil.copy2(source, target)
+
+
+def _link_in_parents(target: Path, staging: Path) -> Path | None:
+    """The first symlinked parent of `target` below `staging`, if any.
+
+    A companion directory is symlinked under staging; anything staged beneath
+    it would be written through the link into the source tree, so staging
+    never does that.
+    """
+    try:
+        relative = target.relative_to(staging)
+    except ValueError:
+        return None
+    current = staging
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            return current
+    return None
+
+
+def _stage_companions(text: str, source: Path, staging: Path) -> None:
+    """Stage sidecars named by companion options in an already-read file.
+
+    A relative value resolves beside `source`: a file is copied to the same
+    relative place beside the staged copy, a directory is symlinked there.
+    Absolute values are left alone; a missing sidecar is a warning.
+    """
+    for match in _COMPANION_OPTION.finditer(text):
+        value = next(group for group in match.groups()[1:] if group is not None)
+        if "$" in value or Path(value).is_absolute():
+            continue  # an environment spelling, or already absolute: not ours to stage
+        companion = _resolve(Path(value), source.parent)
+        target = staging / str(companion).lstrip("/")
+        if _link_in_parents(target, staging) is not None:
+            continue  # already reachable through a linked directory
+        if companion.is_dir():
+            if target.is_symlink():
+                if target.resolve() == companion.resolve():
+                    continue
+                target.unlink()
+            elif target.exists():
+                # Files under it were already staged as real copies.
+                logger("lsf").warning(
+                    "companion directory %s is already staged as a real "
+                    "directory beside %s; not linking it", value, source)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(companion, target_is_directory=True)
+        elif companion.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _copy_into_place(companion, target)
+        else:
+            logger("lsf").warning(
+                "companion %s named by %s does not exist beside it (%s); "
+                "leaving it unstaged", value, source.name, companion)
+
+
 def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool,
            base: Path) -> Path:
     """Copy one referenced file (and, for text, its own references) under `staging`."""
@@ -353,11 +433,21 @@ def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool,
     if target is not None:
         return target
     target = staging / str(source).lstrip("/")
+    linked = _link_in_parents(target, staging)
+    if linked is not None:
+        # Under a linked companion directory: copying here would write through
+        # the link into the source tree. Read the file in place (like an
+        # unstaged input; the farm needs the same absolute path anyway).
+        logger("lsf").warning(
+            "%s lies under the linked companion directory %s; "
+            "it is referenced in place, not staged", source, linked)
+        staged[source] = source
+        return source
     target.parent.mkdir(parents=True, exist_ok=True)
     staged[source] = target  # before the rewrite, so an include cycle terminates
     if not source.is_file():
         return target
-    shutil.copy2(source, target)
+    _copy_into_place(source, target)
     # copy2 keeps the source's mode, and a locked PDK is 0444: the staged copy
     # must stay writable to its owner, so an include rewrite can replace it.
     target.chmod(stat.S_IMODE(target.stat().st_mode) | stat.S_IRUSR | stat.S_IWUSR)
@@ -395,6 +485,9 @@ def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool,
                 directive.source[:at]
                 + _replacement(raw, staged_path)
                 + directive.source[at + len(raw):]))
+        # Companions are scanned in the text already read for the include
+        # rewrite, after the includes themselves are staged as real copies.
+        _stage_companions(doc.source, source, staging)
         lines = doc.source.splitlines(keepends=True)
         for directive, new_source in sorted(
                 rewritten, key=lambda event: event[0].line, reverse=True):
@@ -405,6 +498,10 @@ def _stage(path: Path, staging: Path, staged: dict[Path, Path], follow: bool,
         if data != doc.source.encode(codec):
             raise ConfigError(f"cannot stage {source}: not a plain text SPICE file")
         if rebuilt != doc.source:
+            if target.is_symlink():
+                raise ConfigError(
+                    f"cannot stage {source}: the staged copy is a link; "
+                    "refusing to write through it")
             target.write_bytes(rebuilt.encode(codec))
     return target
 
