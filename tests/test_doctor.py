@@ -269,6 +269,8 @@ def test_doctor_reports_the_liberty_pool(pdk, tmp_path, monkeypatch):
 
     assert code == 0, rendered
     assert any("Liberty pool:" in c.text for c in _checks(lines, "ok"))
+    assert any("Liberty skip_kinds: ccsn, output_current" in c.text
+               for c in _checks(lines, "ok"))
     assert not [c for c in _checks(lines, "warn") if "ceiling" in c.text]
 
 

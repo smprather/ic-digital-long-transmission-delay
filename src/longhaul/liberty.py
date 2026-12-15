@@ -164,7 +164,9 @@ def _estimated_peak(path: Path) -> int:
     """Estimated peak bytes of parsing `path`: about 3.6x its decompressed size.
 
     A `.gz` library decompresses to roughly eight times its file size (the
-    upstream parser measured 3.1-3.6x of decompressed input).
+    upstream parser measured 3.1-3.6x of decompressed input). Skipping
+    table kinds ([liberty] skip_kinds) lowers the true peak below this
+    estimate; the constant stays, so the pool errs on the safe side.
     """
     try:
         size = path.stat().st_size
@@ -251,6 +253,7 @@ def liberty_pool_plan(paths: list[Path], pinned: int | None) -> PoolPlan:
 def _parse_files(
     paths: list[Path], workers: int | None, progress: LoadProgress | None = None,
     cancel: CancelToken | None = None, cell_regex: str | None = None,
+    skip_kinds: tuple[str, ...] = (),
 ) -> list[liberty_tools.LibertyDocument]:
     # liberty_tools.parse_file releases the GIL and shares a bounded native
     # thread pool across concurrent calls, so a thread pool overlaps file I/O,
@@ -281,7 +284,8 @@ def _parse_files(
     warned = False
 
     def parse(path: Path, pattern: str | None) -> liberty_tools.LibertyDocument:
-        if progress is None and cancel is None and pattern is None and ceiling is None:
+        if (progress is None and cancel is None and pattern is None
+                and ceiling is None and not skip_kinds):
             return liberty_tools.parse_file(path)
 
         def report(done: int, total: int) -> None:
@@ -297,6 +301,8 @@ def _parse_files(
             kwargs["cell_regex"] = pattern
         if ceiling is not None:
             kwargs["max_memory_bytes"] = ceiling
+        if skip_kinds:
+            kwargs["skip_kinds"] = list(skip_kinds)
         return liberty_tools.parse_file(path, **kwargs)
 
     def parse_one(path: Path) -> liberty_tools.LibertyDocument:
@@ -355,7 +361,7 @@ def liberty_cell_pattern(cfg: Config) -> str:
 class LibertyCache:
     """Parsed Liberty documents memoized by file identity and cell pattern.
 
-    The key per file is (resolved path, cell pattern) against the file's
+    The key per file is (resolved path, cell pattern, skip kinds) against the file's
     (st_dev, st_ino, st_size, st_mtime_ns) — the make/ninja standard, so
     content is never hashed to decide reuse: a touched file (new mtime or
     size), or a changed `cells.regex`, is re-parsed. A filtered document is
@@ -367,7 +373,7 @@ class LibertyCache:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._docs: dict[tuple[Path, str | None],
+        self._docs: dict[tuple[Path, str | None, tuple[str, ...]],
                          tuple[tuple[int, int, int, int],
                                liberty_tools.LibertyDocument]] = {}
 
@@ -375,6 +381,7 @@ class LibertyCache:
               progress: LoadProgress | None = None,
               cancel: CancelToken | None = None,
               cell_regex: str | None = None,
+              skip_kinds: tuple[str, ...] = (),
               ) -> list[liberty_tools.LibertyDocument]:
         with self._lock:
             resolved = [path.resolve() for path in paths]
@@ -384,7 +391,7 @@ class LibertyCache:
                 st = path.stat()
                 identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
                 identities[path] = identity
-                entry = self._docs.get((path, cell_regex))
+                entry = self._docs.get((path, cell_regex, skip_kinds))
                 if entry is None or entry[0] != identity:
                     misses.append(path)
             if progress is not None:
@@ -392,13 +399,16 @@ class LibertyCache:
                 progress.liberty_started([
                     LibertyFile(path, identities[path][2], path not in miss_set)
                     for path in resolved])
-            parsed = (_parse_files(misses, workers, progress, cancel, cell_regex)
+            parsed = (_parse_files(misses, workers, progress, cancel, cell_regex,
+                                   skip_kinds)
                       if misses else [])
             for path, doc in zip(misses, parsed):
-                self._docs[(path, cell_regex)] = (identities[path], doc)
+                self._docs[(path, cell_regex, skip_kinds)] = (identities[path], doc)
             self._docs = {key: entry for key, entry in self._docs.items()
-                          if key[0] in identities and key[1] == cell_regex}
-            return [self._docs[(path, cell_regex)][1] for path in resolved]
+                          if key[0] in identities and key[1] == cell_regex
+                          and key[2] == skip_kinds}
+            return [self._docs[(path, cell_regex, skip_kinds)][1]
+                    for path in resolved]
 
 
 def load_libraries(
@@ -414,12 +424,14 @@ def load_libraries(
     cell_regex = liberty_cell_pattern(cfg)
     pinned = workers if workers else (cfg.liberty_workers or None)
     if cache is not None:
-        docs = cache.parse(paths, pinned, progress, cancel, cell_regex)
+        docs = cache.parse(paths, pinned, progress, cancel, cell_regex,
+                           cfg.liberty_skip_kinds)
     else:
         if progress is not None:
             progress.liberty_started([
                 LibertyFile(path, path.stat().st_size, False) for path in paths])
-        docs = _parse_files(paths, pinned, progress, cancel, cell_regex)
+        docs = _parse_files(paths, pinned, progress, cancel, cell_regex,
+                            cfg.liberty_skip_kinds)
     libs: list[LoadedLibrary] = []
     pvts: list[Pvt] = []
     ths: list[Thresholds] = []

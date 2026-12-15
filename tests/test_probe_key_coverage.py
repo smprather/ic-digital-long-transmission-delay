@@ -23,6 +23,7 @@ COVERAGE: dict[str, str] = {
     "liberty_search_paths": "post",
     "liberty_sources": "post",
     "liberty_workers": "run",
+    "liberty_skip_kinds": "run",
     "pvt_regex": "post",
     "corner_names": "post",
     "cell_regex": "post",
@@ -177,6 +178,7 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "scan_start": "one",
     "probe_window": 4,
     "liberty_workers": 3,
+    "liberty_skip_kinds": ("ccsn",),
 }
 
 

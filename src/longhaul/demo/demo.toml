@@ -12,6 +12,12 @@
 # Liberty parse pool size: 0 sizes it from available memory (the largest
 # estimated peaks that fit in 80% of it); a positive integer pins it.
 workers = 0
+# Table kinds the parser skips at the byte level: everything longhaul never
+# reads (it keeps cell_delay, transition, ocv_sigma and pin capacitances).
+# An empty list loads everything.
+skip_kinds = ["ccsn", "output_current", "driver_waveform", "internal_power",
+              "constraint", "ccst", "ccsp", "retaining", "receiver_capacitance",
+              "electromigration", "dynamic_current"]
 # Folders searched for Liberty files. A file is loaded when its full path
 # matches one of the [[liberty.sources]] regexes.
 search_paths = ["ihp-sg13cmos5l/liberty"]

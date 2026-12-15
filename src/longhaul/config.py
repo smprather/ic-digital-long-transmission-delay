@@ -99,6 +99,21 @@ class LsfSettings:
     stage_inputs: bool = True  # false: jobs read the original files in place
 
 
+# Every Liberty table kind longhaul never reads: the catalog reads only
+# cell_delay, transition and ocv_sigma tables, plus pin capacitances
+# (scalars, not tables). These are skipped at the byte level by default.
+# The parser's family aliases for skip_kinds (its error message lists the same).
+_SKIP_KIND_ALIASES = frozenset({
+    "ccsn", "output_current", "ccst", "ccsp", "driver_waveform", "internal_power",
+    "constraint", "ocv_sigma", "cell_delay", "transition", "retaining",
+    "receiver_capacitance", "electromigration", "dynamic_current"})
+
+DEFAULT_LIBERTY_SKIP_KINDS: tuple[str, ...] = (
+    "ccsn", "output_current", "driver_waveform", "internal_power", "constraint",
+    "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
+    "dynamic_current")
+
+
 @dataclass(frozen=True)
 class Config:
     path: Path
@@ -166,6 +181,7 @@ class Config:
     rail_pins: dict[str, str] = field(default_factory=dict)
     lpe_prebuilt_libraries: tuple[Path, ...] = ()
     liberty_workers: int = 0  # liberty.workers: 0 = automatic (memory-sized pool)
+    liberty_skip_kinds: tuple[str, ...] = DEFAULT_LIBERTY_SKIP_KINDS
     simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
     rc_backend: str = "magic"  # rc.backend: "magic" or a "module:callable" site factory
     shield_tap_um: float = 50.0  # side_routes.shield_tap_um
@@ -725,6 +741,37 @@ def _liberty_workers(root: dict) -> int:
     return workers
 
 
+def _liberty_skip_kinds(root: dict) -> tuple[str, ...]:
+    """[liberty] skip_kinds: table kinds the parser skips at the byte level.
+
+    Absent means the default set (everything longhaul never reads); an
+    explicit empty list loads everything. Unknown kinds are refused here,
+    at config load, with the parser's own error text: its validation runs
+    before any file I/O, so a probe parse of a missing file refuses an
+    unknown kind and fails on the missing file for a valid one."""
+    table = root.get("liberty")
+    if not isinstance(table, dict) or "skip_kinds" not in table:
+        return DEFAULT_LIBERTY_SKIP_KINDS
+    kinds = tuple(_typed(item, "str", "liberty.skip_kinds")
+                  for item in _list(root, "liberty.skip_kinds"))
+    # Family aliases need no probe; anything else may be an exact table
+    # group name, which only the parser can judge. Its validation runs
+    # before any file I/O, so a probe parse of a missing file refuses an
+    # unknown kind (with upstream's text) and fails on the file instead
+    # for a valid exact name.
+    unknown = [kind for kind in kinds if kind not in _SKIP_KIND_ALIASES]
+    if unknown:
+        import liberty_tools
+
+        try:
+            liberty_tools.parse_file("/nonexistent/longhaul-skip-probe.lib",
+                                     skip_kinds=unknown)
+        except (ValueError, OSError) as exc:
+            if isinstance(exc, ValueError) and str(exc).startswith("unknown skip kind"):
+                raise ConfigError(f"liberty.skip_kinds: {exc}") from exc
+    return kinds
+
+
 def _variation_sigma(root: dict) -> float:
     """The [variation] sigma multiplier: how many sigmas the bounds report.
 
@@ -846,6 +893,7 @@ def load_config(path: Path) -> Config:
         liberty_search_paths=_paths(root, "liberty.search_paths", base),
         liberty_sources=tuple(sources),
         liberty_workers=_liberty_workers(root),
+        liberty_skip_kinds=_liberty_skip_kinds(root),
         pvt_regex=_scalar(root, "liberty.pvt_regex", "str"),
         corner_names=_str_map(root, "liberty.corner_names", "str"),
         cell_regex=_scalar(root, "cells.regex", "str"),

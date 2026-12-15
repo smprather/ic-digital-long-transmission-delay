@@ -296,6 +296,8 @@ def run_doctor(config: Path, *, local_only: bool = False,
             ok(f"Liberty pool: {plan.pool} of {len(paths)} files "
                f"(largest estimated peak {_bytes(plan.largest_peak)}, "
                f"available memory {available_text})")
+            ok(f"Liberty skip_kinds: "
+               f"{', '.join(cfg.liberty_skip_kinds) or '(none)'}")
             if plan.ceiling is not None and plan.largest_peak > plan.ceiling:
                 warn(f"largest Liberty file estimated peak "
                      f"{_bytes(plan.largest_peak)} exceeds the "

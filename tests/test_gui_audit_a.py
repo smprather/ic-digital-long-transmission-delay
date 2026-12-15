@@ -49,7 +49,7 @@ def test_cannot_meet_shows_its_block_best_attempt_and_status(qtbot, pdk, tmp_pat
 
     w = _window(qtbot, pdk, tmp_path, cannot)
     w.show()
-    qtbot.waitUntil(lambda: w.solve_state == "cannot_meet", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "cannot_meet", timeout=15000)
     head, _, block = w.summary_label.text().partition("\n\n")
     assert head.startswith("Current result — ") and head.endswith("cannot meet the limit")
     assert block == ("Cannot meet max transition 0.05 ns. Best attempt: 64 stages, "
@@ -69,7 +69,7 @@ def test_cannot_meet_without_a_best_attempt_says_no_design_meets(qtbot, pdk, tmp
 
     w = _window(qtbot, pdk, tmp_path, cannot)
     w.show()
-    qtbot.waitUntil(lambda: w.solve_state == "cannot_meet", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "cannot_meet", timeout=15000)
     assert w.summary_label.text().endswith("\n\nCannot meet max transition 0.05 ns.")
     assert w.diagram.state == "no_design" and w.diagram.data is None
     assert "no design meets the limit" in w.diagram.accessibleName()

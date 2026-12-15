@@ -209,6 +209,13 @@ under a whole-process ceiling of 90% of it — so a large library set cannot
 OOM the host; `[liberty] workers` pins the pool size instead (0 = automatic).
 `longhaul doctor` reports the pool size, the largest file's estimated peak
 and the available memory, and warns when one file alone exceeds the ceiling.
+`[liberty] skip_kinds` names the table kinds the parser skips at the byte
+level in the first place — by default everything longhaul never reads
+(`ccsn`, `output_current`, `driver_waveform`, `internal_power`,
+`constraint`, `ccst`, `ccsp`, `retaining`, `receiver_capacitance`,
+`electromigration`, `dynamic_current`; it keeps `cell_delay`, `transition`,
+`ocv_sigma` and the pin capacitances) — and an empty list loads everything;
+doctor prints the active list.
 
 While the technology loads, every CLI command run on a terminal shows a
 progress bar on stderr: the Liberty read fills as each file parses, naming the

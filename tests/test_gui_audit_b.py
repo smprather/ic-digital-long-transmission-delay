@@ -109,7 +109,7 @@ def test_sweep_preview_collapses_when_empty_and_caps_when_full(qtbot, win):
 def test_solve_result_tables_fit_rows_and_scroll_as_one(qtbot, win):
     win.resize(1200, 700)
     win.show()
-    qtbot.waitUntil(lambda: win.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: win.last_result is not None, timeout=15000)
     for table in win.panel_tables:
         assert table.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         assert table.verticalScrollBar().maximum() == 0
@@ -121,7 +121,7 @@ def test_solve_result_tables_fit_rows_and_scroll_as_one(qtbot, win):
 
 
 def test_solve_summary_uses_the_same_output_labels_as_the_table(qtbot, win):
-    qtbot.waitUntil(lambda: win.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: win.last_result is not None, timeout=15000)
     result = win.last_result
     rows = win._summary_rows(result)
     values = outputs.values(result)

@@ -37,6 +37,14 @@ class Option:
 
 OPTIONS: tuple[Option, ...] = (
     Option(
+        "liberty.skip_kinds",
+        ["ccsn", "output_current", "driver_waveform", "internal_power", "constraint",
+         "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
+         "dynamic_current"],
+        "Liberty table kinds the parser skips at the byte level: everything\n"
+        "longhaul never reads (it keeps cell_delay, transition, ocv_sigma and\n"
+        "pin capacitances). An empty list loads everything."),
+    Option(
         "liberty.workers", 0,
         "Liberty parse pool size: 0 sizes it from available memory (the largest\n"
         "estimated peaks that fit in 80% of it); a positive integer pins it."),
@@ -92,6 +100,8 @@ def _format_value(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
         return json.dumps(value)
     return repr(value)
 

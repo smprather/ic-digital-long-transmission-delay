@@ -868,3 +868,45 @@ def test_liberty_workers_must_be_a_nonnegative_integer(tmp_path, line):
     path = _config_with_liberty_workers(tmp_path, line)
     with pytest.raises(ConfigError, match="liberty.workers"):
         load_config(path)
+
+
+def _config_with_skip_kinds(tmp_path, line):
+    import re
+
+    text = re.sub(r"skip_kinds = \[.*?\]\n", "", CONFIG.read_text(), count=1,
+                  flags=re.DOTALL)
+    text = text.replace("workers = 0", f"workers = 0\n{line}", 1)
+    path = tmp_path / "config_copy.toml"
+    path.write_text(text)
+    return path
+
+
+def test_liberty_skip_kinds_default_to_what_longhaul_never_reads():
+    assert load_config(CONFIG).liberty_skip_kinds == (
+        "ccsn", "output_current", "driver_waveform", "internal_power", "constraint",
+        "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
+        "dynamic_current")
+
+
+def test_liberty_skip_kinds_empty_list_skips_nothing(tmp_path):
+    path = _config_with_skip_kinds(tmp_path, "skip_kinds = []")
+    assert load_config(path).liberty_skip_kinds == ()
+
+
+def test_liberty_skip_kinds_accepts_exact_group_names(tmp_path):
+    path = _config_with_skip_kinds(tmp_path, 'skip_kinds = ["rise_power", "ccsn"]')
+    assert load_config(path).liberty_skip_kinds == ("rise_power", "ccsn")
+
+
+def test_liberty_skip_kinds_refuses_unknown_kinds_with_upstreams_text(tmp_path):
+    path = _config_with_skip_kinds(tmp_path, 'skip_kinds = ["bogus_kind"]')
+    with pytest.raises(ConfigError, match='unknown skip kind "bogus_kind"'):
+        load_config(path)
+
+
+@pytest.mark.parametrize("line", ['skip_kinds = "ccsn"', "skip_kinds = [1]",
+                                  "skip_kinds = [true]"])
+def test_liberty_skip_kinds_must_be_a_list_of_strings(tmp_path, line):
+    path = _config_with_skip_kinds(tmp_path, line)
+    with pytest.raises(ConfigError, match="liberty.skip_kinds"):
+        load_config(path)

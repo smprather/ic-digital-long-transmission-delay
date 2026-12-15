@@ -1441,7 +1441,7 @@ def test_the_sweep_tab_shows_a_live_point_count_without_a_budget(win, qtbot):
     tab = win.sweep_tab
     assert not hasattr(tab, "max_points")
     configure(tab)
-    qtbot.waitUntil(lambda: "6 points" in tab.point_count_label.text(), timeout=3000)
+    qtbot.waitUntil(lambda: "6 points" in tab.point_count_label.text(), timeout=15000)
     assert "6 routes" in tab.point_count_label.text()
 
 

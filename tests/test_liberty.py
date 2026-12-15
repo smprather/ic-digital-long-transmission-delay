@@ -527,3 +527,65 @@ def test_liberty_workers_config_pins_the_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(liberty_tools, "parse_file", tracked)
     load_libraries(cfg)
     assert seen_threads == [caller, caller]
+
+
+DEFAULT_SKIP_KINDS = ["ccsn", "output_current", "driver_waveform", "internal_power",
+                      "constraint", "ccst", "ccsp", "retaining",
+                      "receiver_capacitance", "electromigration", "dynamic_current"]
+
+
+def test_every_parse_gets_the_default_skip_kinds(monkeypatch):
+    cfg = load_config(CONFIG)
+    seen = []
+    real = liberty_tools.parse_file
+
+    def spy(path, **kwargs):
+        seen.append(kwargs.get("skip_kinds"))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", spy)
+    load_libraries(cfg)
+    assert seen == [DEFAULT_SKIP_KINDS]
+
+
+def test_an_empty_skip_list_loads_everything(monkeypatch):
+    from dataclasses import replace
+
+    cfg = replace(load_config(CONFIG), liberty_skip_kinds=())
+    seen = []
+    real = liberty_tools.parse_file
+
+    def spy(path, **kwargs):
+        seen.append(kwargs.get("skip_kinds"))
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", spy)
+    load_libraries(cfg)
+    assert seen == [None]
+
+
+def test_the_catalog_is_identical_with_and_without_skipping(monkeypatch):
+    from dataclasses import replace
+
+    from longhaul.catalog import build_catalog
+
+    cfg = load_config(CONFIG)
+    skipped, _pvt, _th = load_libraries(cfg)
+    unskipped, _pvt2, _th2 = load_libraries(replace(cfg, liberty_skip_kinds=()))
+    assert build_catalog(cfg, skipped).cells == build_catalog(cfg, unskipped).cells
+
+
+def test_the_cache_keys_documents_by_skip_kinds(monkeypatch, tmp_path):
+    from longhaul.liberty import LibertyCache
+
+    libs = tmp_path / "libs"
+    libs.mkdir()
+    path = write_synthetic_lib(libs, "alpha_slow_1p08V_125C").resolve()
+    calls = _counting_parse(monkeypatch)
+    cache = LibertyCache()
+    cache.parse([path], workers=1, cell_regex="^(?:synthetic_cell)$", skip_kinds=())
+    cache.parse([path], workers=1, cell_regex="^(?:synthetic_cell)$", skip_kinds=())
+    assert len(calls) == 1
+    cache.parse([path], workers=1, cell_regex="^(?:synthetic_cell)$",
+                skip_kinds=("ccsn",))
+    assert len(calls) == 2

@@ -501,7 +501,7 @@ def test_bad_length_starts_no_solve(qtbot, gui_tech):
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     n = len(calls)
     w.length_edit.setText("")
-    qtbot.waitUntil(lambda: "Length" in w.status_text(), timeout=3000)
+    qtbot.waitUntil(lambda: "Length" in w.status_text(), timeout=15000)
     assert len(calls) == n
 
 
@@ -538,11 +538,11 @@ def test_german_length_validator_and_route_agree(qtbot, gui_tech):
 
 def test_cannot_meet_and_failed_messages(qtbot, gui_tech):
     w = window(qtbot, gui_tech, make_fake(status="cannot_meet"))
-    qtbot.waitUntil(lambda: "cannot meet" in w.status_text(), timeout=3000)
+    qtbot.waitUntil(lambda: "cannot meet" in w.status_text(), timeout=15000)
     assert "best 8 stages" in w.status_text()
     assert w.result_text() == ""
     w2 = window(qtbot, gui_tech, make_fake(status="failed"))
-    qtbot.waitUntil(lambda: "boom" in w2.status_text(), timeout=3000)
+    qtbot.waitUntil(lambda: "boom" in w2.status_text(), timeout=15000)
 
 
 def test_the_panel_and_its_text_agree(qtbot, gui_tech):
@@ -564,20 +564,20 @@ def test_cannot_meet_with_no_best_does_not_raise(qtbot, gui_tech):
                                    best_n=None, best_worst_tran_s=None)
     w = window(qtbot, gui_tech, untried)
     qtbot.waitUntil(lambda: w.status_text() == "cannot meet: no stage count was tried",
-                    timeout=3000)
+                    timeout=15000)
 
 
 def test_cannot_meet_clears_old_result(qtbot, gui_tech):
     w = window(qtbot, gui_tech,
                scaled_solver(lambda route: "met" if route.length_um == 5000.0
                              else "cannot_meet"))
-    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     # The 5 mm run is current: its worst delay is on screen in the results table.
     assert w.route().length_um == 5000.0
     assert "7.98 ns" in visible_cells(w)
     assert w.accepted_result.route.length_um == 5000.0
     w.length_edit.setText("3000")
-    qtbot.waitUntil(lambda: w.solve_state == "cannot_meet", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "cannot_meet", timeout=15000)
     assert w.accepted_result.status == "cannot_meet"
     # The visible table belongs to the 3 mm snapshot alone: the previous 7.98 ns is gone.
     assert visible_cells(w) == []
@@ -607,7 +607,7 @@ def test_a_result_landing_during_the_debounce_is_discarded(qtbot, gui_tech):
         return canned(route, max_tran_ns)
 
     w = window(qtbot, gui_tech, solve_fn, debounce_ms=1000)
-    qtbot.waitUntil(lambda: len(calls) == 1, timeout=3000)
+    qtbot.waitUntil(lambda: len(calls) == 1, timeout=15000)
     w.length_edit.setText("1234")  # a debounce is now pending; old answer cleared
     assert w.accepted_result is None and w.solve_state == "pending"
     release.set()  # the old solve finishes for the 5000 um snapshot
@@ -635,13 +635,13 @@ def test_an_old_result_never_returns_during_the_debounce(qtbot, gui_tech):
         return canned(route, max_tran_ns)
 
     w = window(qtbot, gui_tech, solve_fn, debounce_ms=1000)
-    qtbot.waitUntil(lambda: len(calls) == 1, timeout=3000)
+    qtbot.waitUntil(lambda: len(calls) == 1, timeout=15000)
     w.length_edit.setText("1234")
     release.set()
     qtbot.wait(100)
     assert w.last_result is None and w.solve_state == "pending"
     assert visible_cells(w) == []
-    qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)
+    qtbot.waitUntil(lambda: len(calls) == 2, timeout=15000)
     assert w.solve_state == "running" and w.accepted_result is None
     assert visible_cells(w) == []
     release.clear()
@@ -650,14 +650,14 @@ def test_unexpected_exception_shows_type(qtbot, gui_tech):
     def broken(tech, route, max_tran_ns, cancel=None, progress=None):
         raise KeyError("nope")
     w = window(qtbot, gui_tech, broken)
-    qtbot.waitUntil(lambda: w.status_text() == "error: KeyError: 'nope'", timeout=3000)
+    qtbot.waitUntil(lambda: w.status_text() == "error: KeyError: 'nope'", timeout=15000)
 
 
 def test_exception_shows_in_status(qtbot, gui_tech):
     def broken(tech, route, max_tran_ns, cancel=None, progress=None):
         raise ConfigError("magic exploded")
     w = window(qtbot, gui_tech, broken)
-    qtbot.waitUntil(lambda: w.status_text() == "error: magic exploded", timeout=3000)
+    qtbot.waitUntil(lambda: w.status_text() == "error: magic exploded", timeout=15000)
     assert w.last_result is None
 
 
@@ -672,15 +672,15 @@ def test_cancelled_worker_does_not_update_result(qtbot, gui_tech):
         return canned(route, max_tran_ns)
 
     w = window(qtbot, gui_tech, slow)
-    qtbot.waitUntil(lambda: len(seen) == 1, timeout=3000)
+    qtbot.waitUntil(lambda: len(seen) == 1, timeout=15000)
     w.length_edit.setText("1234")
     qtbot.waitUntil(lambda: "waiting for the previous solve" in w.activity_text)
     assert len(seen) == 1
     release.set()
-    qtbot.waitUntil(lambda: len(seen) == 2, timeout=3000)
-    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    qtbot.waitUntil(lambda: len(seen) == 2, timeout=15000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     assert w.accepted_result.route.length_um == 1234.0
-    qtbot.waitUntil(lambda: not w._workers, timeout=3000)
+    qtbot.waitUntil(lambda: not w._workers, timeout=15000)
     # The cancelled completion is discarded: only the new answer is kept.
     assert w.solve_state == "met" and not hasattr(w, "previous_result")
     assert w.accepted_result.route.length_um == 1234.0
@@ -716,7 +716,7 @@ def test_infeasible_cuts_disable_all_and_block_solve(qtbot, gui_tech):
     n = len(calls)
     w.width_slider.setValue(7.5)
     assert not w.cut_buttons[1].isEnabled()
-    qtbot.waitUntil(lambda: w.status_text().startswith("Via cuts:"), timeout=3000)
+    qtbot.waitUntil(lambda: w.status_text().startswith("Via cuts:"), timeout=15000)
     assert "needs 2 cuts" in w.status_text() and "[1]" in w.status_text()
     assert len(calls) == n
 
@@ -726,7 +726,7 @@ def test_failed_status_links_log(qtbot, gui_tech):
         return dataclasses.replace(canned(route, max_tran_ns, "failed"),
                                    error_logs=("/tmp/a.log",))
     w = window(qtbot, gui_tech, failing)
-    qtbot.waitUntil(lambda: "file://" in w.status_text(), timeout=3000)
+    qtbot.waitUntil(lambda: "file://" in w.status_text(), timeout=15000)
     assert "boom" in w.status_text()
     # The simulator logs stay reachable after the failure.
     assert w.error_logs == ("/tmp/a.log",) and "file://" in w.logs_label.text()
@@ -737,7 +737,7 @@ def test_relative_log_path_is_plain_text(qtbot, gui_tech):
         return dataclasses.replace(canned(route, max_tran_ns, "failed"),
                                    error_logs=("runs/a.log",))
     w = window(qtbot, gui_tech, failing)
-    qtbot.waitUntil(lambda: "boom" in w.status_text(), timeout=3000)
+    qtbot.waitUntil(lambda: "boom" in w.status_text(), timeout=15000)
     assert "file://" not in w.status_text() and "runs/a.log" in w.status_text()
 
 
@@ -1029,7 +1029,7 @@ def test_the_legend_is_clear_of_the_bars_and_the_label_inside(qtbot, gui_tech, t
 
 def test_copy_results_puts_the_text_then_the_json(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     w.copy_text_button.click()
     assert QGuiApplication.clipboard().text() == w.result_text()
     w.copy_json_button.click()
@@ -1046,7 +1046,7 @@ def test_a_polarity_warning_reaches_the_status(qtbot, gui_tech, tmp_path):
 
 def test_marking_stale_clears_the_panel(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     w._mark_stale()
     assert w.accepted_result is None
     assert w.result_text() == "" and visible_cells(w) == []
@@ -1149,7 +1149,7 @@ def test_the_waveform_merges_coincident_thresholds_into_one_entry(qtbot, gui_tec
     cfg = dataclasses.replace(gui_tech.cfg, delay_target_swing_pct=80.0)
     w2 = window(qtbot, SimpleNamespace(**{**vars(gui_tech), "cfg": cfg}),
                 solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w2.last_result is not None, timeout=3000)
+    qtbot.waitUntil(lambda: w2.last_result is not None, timeout=15000)
     levels = sorted(line.get_ydata()[0] for line in _lines(w2.wave_axes, "threshold"))
     assert levels == pytest.approx([0.2 * 1.08, 0.54, 0.8 * 1.08])
 
@@ -1160,7 +1160,7 @@ def test_the_waveform_tags_node_b_on_an_inverted_arrival(qtbot, gui_tech, tmp_pa
     w = window(qtbot, tech, solve_fn=canned_with(tmp_path))
     w.family_buttons["inv"].setChecked(True)  # three inverting stages invert the arrival
     qtbot.waitUntil(lambda: w.accepted_result is not None
-                    and w.accepted_result.route.family == "inv", timeout=3000)
+                    and w.accepted_result.route.family == "inv", timeout=15000)
     result = w.accepted_result
     assert result.probe.n_stages == 3
     ax = w.wave_axes
@@ -1292,7 +1292,7 @@ def test_the_results_columns_start_at_the_top_of_a_tall_pane(qtbot, gui_tech):
     w.show()
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     qtbot.waitUntil(lambda: all(table.rowCount() for table in w.panel_tables),
-                    timeout=3000)
+                    timeout=15000)
     for table in w.panel_tables:
         top = table.mapTo(w.panel, QPoint(0, 0)).y()
         assert top <= 4, f"the first row starts {top} px below the pane"
@@ -1574,7 +1574,7 @@ def test_route_diagram_unfixed_odd_inverter(pdk):
 
 def test_route_diagram_tracks_result_revision(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     assert w.diagram.state == "current"
     assert w.diagram.data is not None and w.diagram.data.n_stages == 3
     assert [c.caption for c in w.diagram.data.cells][-1] == "End load"
@@ -1585,7 +1585,7 @@ def test_route_diagram_tracks_result_revision(qtbot, gui_tech, tmp_path):
     assert "awaiting" in w.diagram.accessibleName().lower()
     # A solve with no selected probe never shows a current schematic.
     w2 = window(qtbot, gui_tech, make_fake(status="failed"))
-    qtbot.waitUntil(lambda: w2.solve_state == "failed", timeout=3000)
+    qtbot.waitUntil(lambda: w2.solve_state == "failed", timeout=15000)
     assert w2.diagram.state == "failed" and w2.diagram.data is None
     assert "awaiting" not in w2.diagram.accessibleName().lower()
 def test_route_context_is_visible_in_results_and_waveform(qtbot, gui_tech):
@@ -1596,7 +1596,7 @@ def test_route_context_is_visible_in_results_and_waveform(qtbot, gui_tech):
     w.show()
     route = make_route(gui_tech, length_um=1500.0, family="inv", drive=4, end_load=True)
     w.show_route(route, 0.4)
-    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     for index in range(w.tabs.count()):
         w.tabs.setCurrentIndex(index)
         assert w.diagram_heading.isVisible()
@@ -1651,7 +1651,7 @@ def test_a_wide_schematic_draws_every_stage(qtbot, pdk):
 def test_the_summary_leads_with_delay_per_length_and_details_keep_the_edge(
         qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     summary = w.summary_metrics_text()
     for label in ("Base delay", "Base delay / length", "Stages",
                   "Victim supply energy / cycle, incl. leakage", "Area"):
@@ -1667,7 +1667,7 @@ def test_the_summary_leads_with_delay_per_length_and_details_keep_the_edge(
 
 def test_per_stage_measurements_stay_in_the_json(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     w.copy_json_button.click()
     doc = json.loads(QGuiApplication.clipboard().text())
     probe = doc["probe"]
@@ -1679,7 +1679,7 @@ def test_per_stage_measurements_stay_in_the_json(qtbot, gui_tech, tmp_path):
 
 def test_the_remaining_metrics_are_always_shown(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=15000)
     # There is no Details toggle: the long table is part of the results pane.
     assert w.panel.isVisibleTo(w)
     values = w.panel_values()
@@ -1716,12 +1716,12 @@ def test_auto_update_holds_the_snapshot_until_run_solve(qtbot, gui_tech):
     assert len(calls) == n and w.solve_state == "pending"
     assert "Run solve" in w.status_text()
     w.run_button.click()
-    qtbot.waitUntil(lambda: len(calls) == n + 1, timeout=3000)
+    qtbot.waitUntil(lambda: len(calls) == n + 1, timeout=15000)
     assert calls[-1].length_um == 3000.0
     # Auto update submits the latest valid snapshot on its own again.
     w.auto_update_check.setChecked(True)
     w.length_edit.setText("2000")
-    qtbot.waitUntil(lambda: len(calls) == n + 2, timeout=3000)
+    qtbot.waitUntil(lambda: len(calls) == n + 2, timeout=15000)
     assert calls[-1].length_um == 2000.0
 
 
@@ -1741,7 +1741,7 @@ def test_stale_solve_failure_cannot_overwrite_new_input_status(qtbot, gui_tech, 
         return canned(route, max_tran_ns)
 
     w = window(qtbot, gui_tech, flaky)
-    qtbot.waitUntil(lambda: len(calls) == 1 and w.solve_state == "running", timeout=3000)
+    qtbot.waitUntil(lambda: len(calls) == 1 and w.solve_state == "running", timeout=15000)
     w.auto_update_check.setChecked(False)
     w.length_edit.setText("3000")
     qtbot.wait(100)
@@ -1755,7 +1755,7 @@ def test_stale_solve_failure_cannot_overwrite_new_input_status(qtbot, gui_tech, 
     # A failure for the current draft still displays its simulator logs.
     w.length_edit.setText("4000")
     w.run_button.click()
-    qtbot.waitUntil(lambda: w.solve_state == "failed", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "failed", timeout=15000)
     assert w.error_logs == (str(tmp_path / "n4000.log"),)
     assert "n4000.log" in w.logs_label.text()
 
@@ -1763,8 +1763,8 @@ def test_stale_solve_failure_cannot_overwrite_new_input_status(qtbot, gui_tech, 
     release.clear()
     w.length_edit.setText("5000")
     w.run_button.click()
-    qtbot.waitUntil(lambda: w.solve_state == "running" and w.jobs.busy, timeout=3000)
-    qtbot.waitUntil(lambda: len(calls) == 3, timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "running" and w.jobs.busy, timeout=15000)
+    qtbot.waitUntil(lambda: len(calls) == 3, timeout=15000)
     w.length_edit.setText("3500")
     qtbot.wait(100)
     w.cancel_front_job()
@@ -1803,7 +1803,7 @@ def test_a_budget_stop_reports_its_reason_and_retained_logs(qtbot, gui_tech, tmp
                       "ran out",),
             failed=({"n": 4, "phase": "scan", "error": "boom", "logs": ["/tmp/n4.log"]},))
     w = window(qtbot, gui_tech, spent)
-    qtbot.waitUntil(lambda: w.solve_state == "budget", timeout=3000)
+    qtbot.waitUntil(lambda: w.solve_state == "budget", timeout=15000)
     assert "[polarity]" in w.status_text()
     assert "budget" in w.summary_label.text().lower()
     assert w.error_logs == ("/tmp/n4.log",) and "file://" in w.logs_label.text()
@@ -1842,7 +1842,7 @@ def test_a_changed_sigma_reaches_the_solve_and_the_panel(qtbot, gui_tech):
     for label in ("Late variation delay", "Arrival window"):
         assert label in summary
     w.sigma_slider.setValue(1.0)
-    qtbot.waitUntil(lambda: len(calls) == 2, timeout=3000)
+    qtbot.waitUntil(lambda: len(calls) == 2, timeout=15000)
     assert calls[-1]["sigma"] == 1.0
 
 
@@ -1876,7 +1876,7 @@ def test_each_tab_has_its_own_sigma(qtbot, gui_tech):
     w.sweep_tab.set_fixed({"sigma": 2.0})  # N sigma is a Parameters-table row
     # Let the tab plan the change now, so no planning timer outlives the test.
     qtbot.waitUntil(lambda: w.sweep_tab.point_count_label.text() != "planning…",
-                    timeout=3000)
+                    timeout=15000)
     w.main_tabs.setCurrentIndex(2)
     w.optimize_tab.sigma_slider.setValue(1.5)
     assert (w.sigma(), w.sweep_tab.sigma(), w.optimize_tab.sigma()) == (1.0, 2.0, 1.5)

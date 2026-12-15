@@ -168,7 +168,8 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
     liberty_paths = [path for path, _vth in found]
     pinned = workers if workers else (cfg.liberty_workers or None)
     docs = cache.parse(liberty_paths, pinned,
-                       cell_regex=liberty_cell_pattern(cfg))
+                       cell_regex=liberty_cell_pattern(cfg),
+                       skip_kinds=cfg.liberty_skip_kinds)
     hashes: dict[str, str] = {}
     seen: set[Path] = set()
 

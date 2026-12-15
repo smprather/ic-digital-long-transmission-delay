@@ -9,7 +9,7 @@ classifiers = [
 ]
 dependencies = [
     # Unpublished; the exact commit is the pin (see vendor-style note in README).
-    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@a53ca488a374117623ee97d73f52b848d0fca139",
+    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@04abac261296b6ffc0a9f0d5dcf289e2571f90e5",
     # The CLI load progress bar (stderr only; nothing renders off a terminal).
     "rich",
     # Format-preserving TOML edits for the config updater (pure Python).
@@ -111,6 +111,10 @@ addopts = "-n auto --dist worksteal"
 # Override per run: `pytest --timeout 3600`, or `--timeout 0` to disable.
 timeout = 900
 timeout_method = "thread"
+# A native spin that holds the GIL defeats the timeout above until it fires; this
+# watchdog thread prints every thread's stack once a test passes 300 s, so a stall
+# names itself in the output.
+faulthandler_timeout = 300
 # tests/test_variation_lib.py imports scripts.make_variation_lib, so the repo
 # root must be importable without relying on shell PYTHONPATH.
 pythonpath = ["."]
