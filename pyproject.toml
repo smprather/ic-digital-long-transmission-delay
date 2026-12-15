@@ -99,7 +99,7 @@ exclude = [
 ]
 
 [tool.pytest.ini_options]
-markers = ["slow: needs ngspice or Magic"]
+markers = ["slow: slow tier: needs ngspice or Magic (deselect with -m \"not slow\")"]
 testpaths = ["tests"]
 # Parallel by default (pytest-xdist): one worker per physical core, as counted in
 # tests/conftest.py. `-n0` runs serially, e.g. with --pdb.

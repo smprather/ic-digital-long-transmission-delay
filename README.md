@@ -1990,14 +1990,19 @@ inode, size, modification and change times) moves.
 ## Tests
 
 ```sh
-uv run pytest -m "not slow"   # needs no ngspice, Magic, cargo or PDK
-uv run pytest                 # adds the tests that run ngspice and Magic
+uv run pytest -m "not slow"   # fast tier: needs no ngspice, Magic, cargo or PDK
+uv run pytest                 # both tiers: adds the tests that run ngspice and Magic
 uv run pytest -n0 --pdb       # serially, to debug one failure
 ```
 
 The suite runs in parallel (pytest-xdist), one worker per physical core the
-process may use (`tests/conftest.py`); on a 12-core desktop the whole suite takes
-about half a minute.
+process may use (`tests/conftest.py`). On a 12-core desktop the fast tier
+(`-m "not slow"`, about 2370 tests) takes about 35 seconds and both tiers
+together about 3 minutes; the slow tier is the simulation-backed tests (real
+solves, calibration, convergence, energy). Run the fast tier while editing and
+both before a commit. Any single test is stopped after 900 seconds
+(`--timeout N` to change it, `--timeout 0` to turn it off), which leaves room
+for much slower hosts.
 
 Every fixture reads the vendored demo subset under `src/longhaul/demo/`, not
 `~/pdk`, so the fast suite runs on a machine with no IHP PDK installed. Slow
