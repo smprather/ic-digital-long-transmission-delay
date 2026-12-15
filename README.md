@@ -442,7 +442,7 @@ layer below is `FOX`, and its `above_scale` reads 1.0 whenever there is
 no layer above, whatever was asked for. A scale other than 1 needs the
 backend's under/over/substrate split above. A config that still has
 `[wire.cap_multiplier]` is refused with
-`wire.cap_multiplier was removed in 0.10.0: same-layer coupling is never scaled (Active side routes simulate switching neighbors); [wire.below_scale] and [wire.above_scale] scale the caps to the layers below and above. Delete [wire.cap_multiplier].`
+`wire.cap_multiplier was removed in 0.10.0: same-layer coupling is never scaled (the side routes are real neighbor routes); [wire.below_scale] and [wire.above_scale] scale the caps to the layers below and above. Delete [wire.cap_multiplier].`
 
 Every value a backend returns is checked before it can reach a deck:
 `r_ohm_per_um` and `c_f_per_um` must be positive and finite, the ground and
@@ -1178,7 +1178,7 @@ The results area has two tabs:
   no longer couples into the victim's edge. The leads are read from the
   stored waveform, which keeps at most 2000 samples per cycle file.
 
-  ![Both edges against time, with the delay markers](docs/images/waveform.png)
+  ![The victim's rise and fall windows against time, with the delay markers and the neighbors below](docs/images/waveform.png)
 
   ![A 2 mm route between two opposite-switching neighbors: the victim's rise and fall windows above, the neighbors and their outer routes below, with each one's lead over the victim in the panel title](docs/images/waveform-sides.png)
 
@@ -1633,6 +1633,10 @@ cancelled search, winner or not.
 The GUI's third tab does the same search:
 
 ![The Optimize tab after a search, with the Pareto result highlighted in the table and plot](docs/images/optimize-tab.png)
+
+A wider search over family, drive, width and routing layer fills the scatter plot: each dot is a simulated design, colored by stage count, with the Pareto front over the plotted axes drawn as the dashed line and the best design starred.
+
+![A wider Optimize search: 24 candidates scattered over late variation delay and energy, with the Pareto front dashed and the best design starred](docs/images/optimize-scatter.png)
 
 - The base geometry is shown above the settings — its base line names the
   side routes by mode key, e.g. `side routes opposite/opposite` — with

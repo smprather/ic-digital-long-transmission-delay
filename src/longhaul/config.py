@@ -795,7 +795,7 @@ def load_config(path: Path) -> Config:
     if isinstance(wire, dict) and "cap_multiplier" in wire:
         raise ConfigError(
             "wire.cap_multiplier was removed in 0.10.0: same-layer coupling is "
-            "never scaled (Active side routes simulate switching neighbors); "
+            "never scaled (the side routes are real neighbor routes); "
             "[wire.below_scale] and [wire.above_scale] scale the caps to the "
             "layers below and above. Delete [wire.cap_multiplier].")
     base = path.parent

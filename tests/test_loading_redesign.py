@@ -282,7 +282,7 @@ def test_a_config_still_declaring_wire_cap_multiplier_is_refused(tmp_path):
     path = tmp_path / "old.toml"
     path.write_text(text)
     expected = ("wire.cap_multiplier was removed in 0.10.0: same-layer coupling "
-                "is never scaled (Active side routes simulate switching neighbors); "
+                "is never scaled (the side routes are real neighbor routes); "
                 "[wire.below_scale] and [wire.above_scale] scale the caps to the "
                 "layers below and above. Delete [wire.cap_multiplier].")
     with pytest.raises(ConfigError) as caught:
