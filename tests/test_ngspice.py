@@ -1,18 +1,14 @@
-import math
 import os
 import signal
 import subprocess
 import time
 from pathlib import Path
-from dataclasses import replace
 
 import pytest
 
-from helpers import fake_cap, route
 from longhaul import ngspice
-from longhaul.deck import Deck, build_deck
+from longhaul.deck import Deck
 from longhaul.errors import Cancelled, MeasurementMissing, SimulationFailed
-from longhaul.model import end_spec, wire_model
 from longhaul.ngspice import (CancelToken, RunOutput, ngspice_identity, parse_measurements,
                               run_deck, run_with_retry)
 
@@ -346,30 +342,6 @@ def test_identity_has_version_and_hash():
 
 
 @pytest.mark.slow
-def test_retry_with_real_ngspice_and_tiny_first_tstop(pdk, tmp_path):
-    r = replace(route(pdk), length_um=1000)
-    wire = wire_model(*pdk.model_args, r, fake_cap)
-
-    # The schematic library stands in for the extraction, which needs Magic.
-    netlists = {c.name: pdk.cfg.netlists[0]
-                for c in (pdk.catalog.get(r.vth, r.family, r.drive),
-                          end_spec(pdk.cfg, pdk.catalog, r).cell)}
-
-    def make(tstop):
-        return build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 1, "rise",
-                          0.3e-9 if tstop is None else tstop, netlists=netlists)
-
-    deck, out = run_with_retry(make, tmp_path, None)
-    assert out.runs >= 2
-    assert deck.tstop_s > 0.3e-9
-    assert set(out.values) == {"delay", "tr_1", "d_1", "t_settle", "i_init", "q_route",
-                               "irs_1", "ire_1", "irp_1", "irg_1"}
-    assert all(math.isfinite(v) and v > 0 for v in out.values.values())
-
-
-# -- Phase 2: interruptible tokens and child priority ---------------------------
-
-
 def test_cancel_token_wait_times_out_when_not_cancelled():
     token = CancelToken()
     started = time.monotonic()

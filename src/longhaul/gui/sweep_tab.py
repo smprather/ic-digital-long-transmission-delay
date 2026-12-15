@@ -71,6 +71,7 @@ from longhaul.gui.widgets import (
     bottom_bar,
     read_length,
     side_routes_row,
+    side_routes_summary,
 )
 from longhaul.model import rc_precheck
 from longhaul.ngspice import CancelToken, raise_if_cancelled
@@ -733,7 +734,7 @@ class SweepTab(QWidget):
         self.outputs_list.setFixedHeight(
             row_h * list_rows + 2 * self.outputs_list.frameWidth())
         self.copy_button = QPushButton("Import Solve tab parameters")
-        self.side_check, self.side_button, sides_row = side_routes_row(stretch=True)
+        self.side_label, self.side_button, sides_row = side_routes_row(stretch=True)
         # One table: every parameter and its fixed value, or the values the sweep
         # will try. A swept row is read-only and greyed; its cell says what varies.
         # N sigma sits in PARAMS like any other axis; it is not a route field,
@@ -906,7 +907,6 @@ class SweepTab(QWidget):
         self.fixed_table.itemChanged.connect(self._on_fixed_changed)
         self.plan_button.clicked.connect(self.make_plan)
         self.copy_button.clicked.connect(self.copy_from_main)
-        self.side_check.toggled.connect(self._mark_changed)
         self.side_button.clicked.connect(self.open_side_dialog)
         self.save_now_button.clicked.connect(self.save_now)
         self.save_button.clicked.connect(self._save_dialog)
@@ -1217,10 +1217,9 @@ class SweepTab(QWidget):
         self._mark_changed()
 
     def side_settings(self) -> SideRoutes:
-        """The dialog's entered settings with `active` from the checkbox."""
-        entered = (self._side_dialog.settings() if self._side_dialog is not None
-                   else self._sides)
-        return replace(entered, active=self.side_check.isChecked())
+        """The dialog's entered settings (side routes are always simulated)."""
+        return (self._side_dialog.settings() if self._side_dialog is not None
+                else self._sides)
 
     def open_side_dialog(self) -> SideRoutesDialog:
         """Show the tab's one modeless side-routes dialog, creating it on first use."""
@@ -1235,14 +1234,13 @@ class SweepTab(QWidget):
     def _on_side_dialog_changed(self) -> None:
         if self._side_dialog is not None:
             self._sides = self._side_dialog.settings()
+            self.side_label.setText(side_routes_summary(self._sides))
         self._mark_changed()
 
     def _set_sides(self, sides: SideRoutes) -> None:
         """Store entered settings and show them without marking a draft edit."""
         self._sides = sides
-        self.side_check.blockSignals(True)
-        self.side_check.setChecked(sides.active)
-        self.side_check.blockSignals(False)
+        self.side_label.setText(side_routes_summary(sides))
         if self._side_dialog is not None:
             self._side_dialog.set_settings(sides)
 

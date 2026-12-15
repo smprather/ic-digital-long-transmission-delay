@@ -1,6 +1,6 @@
-"""Build ngspice decks for N repeated stages with a rising or falling input."""
+"""Shared deck helpers and renderers. The circuit is the cycle deck
+(`active_deck.build_active_circuit`): victim and neighbors on one mesh."""
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,15 +10,14 @@ from longhaul.catalog import Catalog, Cell
 from longhaul.config import (
     Config,
     ModelInclude,
-    resolve_models,
     spice_include,
     spice_token,
 )
 from longhaul.errors import ConfigError
 from longhaul.liberty import Pvt, Thresholds
 from longhaul.meas_dialect import NGSPICE
-from longhaul.measure import Crossing, Measure, Signal, check_measure_names
-from longhaul.model import EndSpec, RouteInputs, WireModel, end_spec
+from longhaul.measure import Crossing, Measure, Signal
+from longhaul.model import EndSpec, RouteInputs, WireModel
 
 QUIET_S = 100e-12
 
@@ -26,10 +25,10 @@ QUIET_S = 100e-12
 @dataclass(frozen=True)
 class Deck:
     text: str
-    edge: str  # input edge, "rise" or "fall"
+    edge: str  # "cycle": the one deck of a probe
     n_stages: int
     tstop_s: float
-    names: tuple[str, ...]  # ("delay", tr_1..tr_M, d_1..d_M, t_settle, i_init, q_route); M = N, or N+1 at a restorer
+    names: tuple[str, ...]  # cycle-measure names (a_<edge>, lo/hi/at<k>_<edge>, q_*, i_init, IR)
     derate: float
     includes: tuple[Path, ...] = ()  # the netlist files the deck includes
     tran_step_ps: float | None = None  # the step written into the .tran line
@@ -270,26 +269,6 @@ def _corner_header(pvt: Pvt) -> list[str]:
         f"{pvt.corner}, {_fmt_g(pvt.voltage)} V, {_fmt_g(pvt.temperature)} C"])
 
 
-def _lumped_input_header(cell: Cell, th: Thresholds, edge: str,
-                         max_tran_ns: float | None) -> list[str]:
-    lower, upper = _slew_pcts(th, edge)
-    if max_tran_ns is not None:
-        ramp = max_tran_ramp_seconds(th, edge, max_tran_ns)
-        crossing_ns = max_tran_ns * th.slew_derate
-        return _header_block("Input", [
-            (f"{edge} ramp over {_fmt_time(ramp)} full swing: {_fmt_g(lower)}-"
-             f"{_fmt_g(upper)}% takes {_fmt_g(crossing_ns)} ns,"),
-            f"the max-transition limit (derate {_fmt_g(th.slew_derate)})",
-        ])
-    slew = (cell.min_slew_rise_in if edge == "rise" else cell.min_slew_fall_in) \
-        * th.time_unit_s
-    return _header_block("Input", [
-        (f"{edge} ramp over {_fmt_time(ramp_seconds(cell, th, edge))} full swing: "
-         f"the cell's minimum characterized input slew {_fmt_time(slew)} "
-         f"({_fmt_g(lower)}-{_fmt_g(upper)}%)"),
-    ])
-
-
 def _active_input_header(cell: Cell, th: Thresholds, ramp_rise: float,
                          ramp_fall: float, max_tran_ns: float | None) -> list[str]:
     lo_r, hi_r = _slew_pcts(th, "rise")
@@ -373,74 +352,6 @@ def _tran_note(cfg: Config, step_ps: float, tstop_s: float,
     return tuple(_wrap_comment(first) + _wrap_comment(second))
 
 
-def _stage_span_note(*, k: int, n_stages: int, cell: Cell, route: RouteInputs,
-                     wire: WireModel, cfg: Config, node_in: str, seg_total: float,
-                     seg: float, m: int, r_seg: float, c_half: float,
-                     stage_end: str, end_kind: str) -> list[str]:
-    last = k == n_stages
-    lines = _wrap_comment(
-        f"Stage {k} of {n_stages}: X{k} ({cell.name}) drives {_fmt_g(seg_total)} um "
-        f"of {route.layer} from {node_in}.")
-    if wire.via_up_ohm > 0:
-        via_part = f"up-via Rup{k} {_fmt_res(wire.via_up_ohm)}; "
-    else:
-        via_part = "no up-via; "
-    line2 = (f"{via_part}{m} pi sections of {_fmt_g(seg)} um, each R "
-             f"{_fmt_res(r_seg)} with {_fmt_cap(c_half)} at both ends")
-    lines += _wrap_comment(line2, first="*   ", cont="*   ")
-    r_total = wire.r_ohm_per_um * seg_total
-    c_total = wire.c_f_per_um * seg_total
-    if last and end_kind == "open":
-        via_text = "last stage ends at the open wire end"
-    else:
-        via_ohm = wire.via_down_end_ohm if last else wire.via_down_ohm
-        if via_ohm > 0:
-            via_text = f"down-via Rdn{k} {_fmt_res(via_ohm)} to {stage_end}"
-        else:
-            via_text = f"no down-via; ends at {stage_end}"
-    line3 = f"span total R {_fmt_res(r_total)}, C {_fmt_cap(c_total)}; {via_text}"
-    if cfg.pull_ohms > 0:
-        line3 += (f"; Rpull{k} {_fmt_res(cfg.pull_ohms)} from g{k} to ground "
-                  f"(wire caps return to g{k})")
-    lines += _wrap_comment(line3, first="*   ", cont="*   ")
-    return lines
-
-
-def _lumped_node_rows(cfg: Config, route: RouteInputs, wire: WireModel, end: EndSpec,
-                      has_p: bool) -> list[tuple[str, str]]:
-    rows = [("in", "drive cell input (the stimulus)")]
-    if wire.via_up_ohm > 0:
-        rows.append(("o<k>", "stage k cell output, before its up-via"))
-    last_down = end.kind != "open" and wire.via_down_end_ohm > 0
-    if wire.via_up_ohm > 0 and last_down:
-        wire_desc = (f"stage k wire, i = 0..{cfg.pi_per_span} from the up-via to "
-                     f"the down-via")
-    elif wire.via_up_ohm > 0:
-        wire_desc = (f"stage k wire, i = 0..{cfg.pi_per_span} from the up-via to "
-                     f"the stage end")
-    elif last_down:
-        wire_desc = (f"stage k wire, i = 0..{cfg.pi_per_span} from the cell output "
-                     f"to the down-via")
-    else:
-        wire_desc = (f"stage k wire, i = 0..{cfg.pi_per_span} from the cell output "
-                     f"to the stage end")
-    rows.append(("w<k>_<i>", wire_desc))
-    if has_p:
-        rows.append(("p<k>", "stage k far end after its down-via: the next cell's input"))
-    if route.supply_pin_ohms > 0:
-        rows.append(("vp<k> vg<k>",
-                     "stage k cell power and ground pins, behind the supply resistors"))
-    if cfg.pull_ohms > 0:
-        rows.append(("g<k>",
-                     "stage k wire cap ground return, pulled to ground through Rpull<k>"))
-    if end.kind == "restorer":
-        rows.append(("ro eo", "restorer output, fanout load output"))
-    elif end.kind == "end_load":
-        rows.append(("eo", "end load output, unloaded"))
-    rows.append(("vdd_r vddl_r", "route and load rails, behind their 0 V sense sources"))
-    return rows
-
-
 def _end_section_comment(end: EndSpec) -> list[str]:
     if end.kind == "end_load":
         text = f"End load: XL ({_end_cell_name(end)}) at the far end on the load " \
@@ -452,37 +363,6 @@ def _end_section_comment(end: EndSpec) -> list[str]:
     else:
         text = "Open end: the last span ends in nothing."
     return _wrap_comment(text)
-
-
-def _lumped_measures_note(cfg: Config, th: Thresholds, edge: str, vdd: float,
-                          target: str, restorer: bool,
-                          has_ir: bool) -> tuple[tuple[str, tuple[str, ...]], ...]:
-    lo, hi = _slew_pcts(th, "rise")
-    tr_text = ("tr_k: transition at each stage end"
-               + (" (ro for the restorer)" if restorer else "")
-               + f", {_fmt_g(lo)}-{_fmt_g(hi)}% of {_fmt_g(vdd)} V, seconds")
-    in_pct = th.input_rise if edge == "rise" else th.input_fall
-    notes = [
-        ("tr_1", tuple(_wrap_comment(tr_text))),
-        ("delay", tuple(_wrap_comment(
-            f"delay: in at {_fmt_g(in_pct)}% to the target {target} at "
-            f"{_fmt_g(cfg.delay_target_swing_pct)}%; d_k: each stage's share, "
-            f"they sum to delay"))),
-        ("t_settle", tuple(_wrap_comment(
-            "t_settle: when the target has covered 99% of its swing"))),
-        ("i_init", tuple(_wrap_comment(
-            "i_init: mean route supply current over the quiet window (leakage), amps"))),
-        ("q_route", tuple(_wrap_comment(
-            "q_route: route supply charge from the edge to t_settle, coulombs; "
-            "energy = VDD x q_route less leakage"))),
-    ]
-    if has_ir:
-        notes.append(("irs_1", tuple(_wrap_comment(
-            "IR self-drop of cell k: irp_k/irg_k are the mean power/ground pin "
-            "voltages from its input at "
-            f"{_fmt_g(cfg.ir_window_start_pct)}% (irs_k) to its output at "
-            f"{_fmt_g(cfg.ir_window_end_pct)}% (ire_k) of the swing"))))
-    return tuple(notes)
 
 
 # The auto step's floor and cap, in ps.
@@ -651,34 +531,6 @@ def measured_arrivals(cell: Cell, n_stages: int, edge: str,
     return arrivals
 
 
-# The 99%-versus-50% tail of an RC step: a settle term is SETTLE_TAIL times the
-# stage's own driver-plus-wire transition estimate, on top of the delay allowance.
-SETTLE_TAIL = 4.0
-
-
-def initial_tstop(wire: WireModel, route: RouteInputs, n_stages: int, ramp_s: float,
-                  cell: Cell, end_cap_f: float) -> float:
-    """Estimated stop time: the wire's own RC and a fixed per-stage allowance, plus the
-    driver's resistance charging each stage's wire and the next input pin (`end_cap_f` is
-    the end load's pin, or 0). Each earlier stage gets about Rd*C; the last gets 5*Rd*C so
-    its edge completes. Weak drivers on low-RC wires depend on the driver term.
-
-    A settle term covers the end-of-line node reaching 99% of its swing, so the energy
-    measurement does not force a retry: 1.2 tau of the route is about a third of the
-    total delay to 99% of swing, hence SETTLE_TAIL times the fastest stage's estimate.
-    The terms are summed rather than maxed (ruling R16): avoiding a retry costs more
-    than the extra simulated time.
-    """
-    seg = route.length_um / n_stages
-    r_stage = wire.r_ohm_per_um * seg + wire.via_up_ohm + wire.via_down_ohm
-    c_stage = wire.c_f_per_um * seg
-    driven = (n_stages - 1) * (c_stage + cell.input_cap_f) + 5 * (c_stage + end_cap_f)
-    settle = SETTLE_TAIL * min(
-        stage_transition_estimates(wire, route, n_stages, cell, end_cap_f))
-    return (200e-12 + ramp_s + 3 * n_stages * (0.5 * r_stage * c_stage + 200e-12)
-            + cell.drive_ohms * driven + settle)
-
-
 def port_nodes(cell: Cell, inp: str, out: str, power: str, ground: str) -> tuple[str, ...]:
     """One node per `.subckt` port, in the subckt's own order.
 
@@ -753,206 +605,17 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
                   end: EndSpec | None = None,
                   *, netlists: Mapping[str, Path],
                   max_tran_ns: float | None = None) -> Circuit:
-    if route.sides.active:
-        from longhaul.active_deck import build_active_circuit
+    """The one circuit: victim plus neighbor routes on a common mesh.
 
-        return build_active_circuit(cfg, pvt, th, catalog, route, wire, n_stages,
-                                    end=end, netlists=netlists,
-                                    max_tran_ns=max_tran_ns)
-    _check_edge(edge)
-    if n_stages < 1:
-        raise ValueError("n_stages must be at least 1")
-    cell = catalog.get(route.vth, route.family, route.drive)
-    resolved_end = end if end is not None else end_spec(cfg, catalog, route)
-    load = resolved_end.cell if resolved_end.kind == "end_load" else None
-    restorer = resolved_end.cell if resolved_end.kind == "restorer" else None
-    # The last stage drives the restorer's input at a restorer end, the end-load
-    # pin at an end-load end, and nothing at an open end.
-    last_cap = 0.0 if resolved_end.kind == "open" else resolved_end.cell.input_cap_f
-    vdd = pvt.voltage
-    # The first stage sees the run's worst allowed input transition; without a
-    # limit, the cell's own minimum slew still sizes the ramp.
-    ramp = (ramp_seconds(cell, th, edge) if max_tran_ns is None
-            else max_tran_ramp_seconds(th, edge, max_tran_ns))
-    if tstop_s is None:
-        tstop_s = initial_tstop(wire, route, n_stages, ramp, cell, last_cap)
+    `edge` is "cycle" and `tstop_s` is ignored (the cycle timing fixes the
+    stop time); both stay in the signature for the site backends that call
+    this builder with a named deck.
+    """
+    from longhaul.active_deck import build_active_circuit
 
-    seg_total = route.length_um / n_stages
-    m = cfg.pi_per_span
-    seg = seg_total / m
-    r_seg = wire.r_ohm_per_um * seg
-    c_half = wire.c_f_per_um * seg / 2
-
-    cells = [cell] if resolved_end.cell is None else [cell, resolved_end.cell]
-    for c in cells:
-        if c.name not in netlists:
-            raise ValueError(f"no netlist for cell {c.name}")
-    includes = tuple(dict.fromkeys(netlists[c.name] for c in cells))
-    include_notes = _include_notes(cells, netlists, includes)
-    model_note = _model_note(pvt)
-
-    title = f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um {edge} input"
-    models = resolve_models(cfg.models, pvt.corner, [c.vth for c in cells])
-    elements: list[str] = []
-    # Two ideal supplies, each with a 0 V sense source: the route rail feeds the
-    # drive cell, the repeaters and the restorer; the load rail feeds the end-load
-    # cell or the restorer's fanout load, which belong to the receiver.
-    elements += _supply_section_comments(active=False,
-                                         receiver=resolved_end.kind != "open")
-    elements.append(f"VDD vdd 0 {vdd:.6g}")
-    elements.append("VSENSE vdd vdd_r 0")
-    elements.append(f"VDDL vddl 0 {vdd:.6g}")
-    elements.append("VSENSEL vddl vddl_r 0")
-    v0, v1 = (0.0, vdd) if edge == "rise" else (vdd, 0.0)
-    elements.append(
-        f"* Stimulus: in holds {_fmt_g(v0)} V for the {_fmt_time(QUIET_S)} quiet "
-        f"window (i_init), then ramps to {_fmt_g(v1)} V.")
-    elements.append(
-        f"VIN in 0 PWL(0 {v0:.6g} {QUIET_S:.6g} {v0:.6g} {QUIET_S + ramp:.6g} {v1:.6g})")
-
-    ends: list[str] = []
-    drivers = []  # each route stage's cell output node
-    node_in = "in"
-    for k in range(1, n_stages + 1):
-        last = k == n_stages
-        # without an up-via the cell output node is w{k}_0 itself
-        out = f"o{k}" if wire.via_up_ohm > 0 else f"w{k}_0"
-        wend = f"w{k}_{m}"
-        via = wire.via_down_end_ohm if last else wire.via_down_ohm
-        has_down = (not last or resolved_end.kind != "open") and via > 0
-        stage_end = f"p{k}" if has_down else wend
-        elements += _stage_span_note(
-            k=k, n_stages=n_stages, cell=cell, route=route, wire=wire, cfg=cfg,
-            node_in=node_in, seg_total=seg_total, seg=seg, m=m, r_seg=r_seg,
-            c_half=c_half, stage_end=stage_end, end_kind=resolved_end.kind)
-        elements += _cell_lines(cell, str(k), node_in, out, route.supply_pin_ohms, "vdd_r")
-        drivers.append(out)
-        gnd = f"g{k}" if cfg.pull_ohms > 0 else "0"
-        if wire.via_up_ohm > 0:
-            elements.append(f"Rup{k} o{k} w{k}_0 {wire.via_up_ohm:.6g}")
-        names = [f"w{k}_{i}" for i in range(m + 1)]
-        for i in range(m):
-            elements.append(f"Ca{k}_{i} {names[i]} {gnd} {c_half:.6e}")
-            elements.append(f"Cb{k}_{i} {names[i + 1]} {gnd} {c_half:.6e}")
-            elements.append(f"R{k}_{i} {names[i]} {names[i + 1]} {r_seg:.6g}")
-        if has_down:
-            elements.append(f"Rdn{k} {wend} p{k} {via:.6g}")
-        if cfg.pull_ohms > 0:
-            elements.append(f"Rpull{k} g{k} 0 {cfg.pull_ohms:.6g}")
-        ends.append(stage_end)
-        node_in = stage_end
-
-    # The restorer is a route cell, so it draws from the route rail; its fanout
-    # load is the receiver's, so it draws from the load rail. The delay and the
-    # last transition are measured at the restorer's output.
-    target = ends[-1]
-    arrivals = list(measured_arrivals(cell, n_stages, edge))
-    elements += _end_section_comment(resolved_end)
-    # Every standard-cell output gets its settled pre-edge level as a starting value, to help the
-    # operating point converge: (node, arrival edge).
-    nodeset_nodes = list(zip(drivers, arrivals))
-    if load is not None:
-        elements += _cell_lines(load, "L", ends[-1], "eo", route.supply_pin_ohms, "vddl_r")
-        nodeset_nodes.append(("eo", _flip(arrivals[-1]) if load.inverting else arrivals[-1]))
-    elif restorer is not None:
-        elements += _cell_lines(restorer, "R", ends[-1], "ro", route.supply_pin_ohms, "vdd_r")
-        elements += _cell_lines(restorer, "F", "ro", "eo", route.supply_pin_ohms, "vddl_r",
-                                m=resolved_end.fanout)
-        target = "ro"
-        arrivals = list(measured_arrivals(cell, n_stages, edge, restorer))
-        nodeset_nodes.append(("ro", arrivals[-1]))
-        nodeset_nodes.append(("eo", _flip(arrivals[-1]) if restorer.inverting else arrivals[-1]))
-
-    # `.nodeset` only guides the operating-point solve and leaves its solution
-    # unbiased; `.ic` would hold the nodes through it and bias i_init. No `uic`.
-    nodesets = tuple((node, initial_level(arr, vdd)) for node, arr in nodeset_nodes)
-    step = tran_step_ps(cfg, wire, route, n_stages, cell, last_cap)
-    measured = list(zip(ends, arrivals))
-    if restorer is not None:
-        measured.append((target, arrivals[-1]))
-    measures: list[Measure] = []
-    for k, (node, arr) in enumerate(measured, start=1):
-        lo, hi = (x / 100 * vdd for x in _slew_pcts(th, arr))
-        trig_level, targ_level = (lo, hi) if arr == "rise" else (hi, lo)
-        node_signal = Signal("v", node)
-        measures.append(Measure(
-            f"tr_{k}", "trig_targ",
-            trig=Crossing(node_signal, trig_level, arr),
-            targ=Crossing(node_signal, targ_level, arr)))
-    in_pct = th.input_rise if edge == "rise" else th.input_fall
-    final = arrivals[-1]
-    delay_trig = Crossing(Signal("v", "in"), in_pct / 100 * vdd, edge)
-    measures.append(Measure(
-        "delay", "trig_targ", trig=delay_trig,
-        targ=Crossing(Signal("v", target), delay_target_level(cfg, vdd, final), final)))
-    # Each stage's own delay: d_1 from the input threshold, d_k from stage end k-1,
-    # each end read at the delay-target level for its own arrival edge. They share
-    # delay's trig, its targ and every intermediate crossing, so they sum to delay.
-    trig = delay_trig
-    for k, (node, arr) in enumerate(measured, start=1):
-        targ = Crossing(Signal("v", node), delay_target_level(cfg, vdd, arr), arr)
-        measures.append(Measure(f"d_{k}", "trig_targ", trig=trig, targ=targ))
-        trig = targ
-
-    # Energy: settle time at 99% of the swing, the route supply's mean current
-    # over the quiet interval before the edge (the DC operating point), and the
-    # charge it delivers from the edge to settle.
-    settle = (0.99 if final == "rise" else 0.01) * vdd
-    sense = Signal("i", "VSENSE")
-    measures.append(Measure(
-        "t_settle", "when", targ=Crossing(Signal("v", target), settle, final)))
-    measures.append(Measure("i_init", "avg", signal=sense, start_s=0.0, stop_s=QUIET_S))
-    measures.append(Measure("q_route", "integ", signal=sense, start_s=QUIET_S,
-                            stop_at="t_settle"))
-    optional: list[str] = []
-    if route.supply_pin_ohms > 0:
-        # Only the route cells: the drive cell, every repeater, and the restorer.
-        # The end-load cell and the restorer's fanout load are the receiver's.
-        ir_cells_spec = []
-        for k in range(1, n_stages + 1):
-            ir_cells_spec.append((
-                k, "in" if k == 1 else ends[k - 2],
-                edge if k == 1 else arrivals[k - 2],
-                drivers[k - 1], arrivals[k - 1], str(k)))
-        if restorer is not None:
-            ir_cells_spec.append((n_stages + 1, ends[-1], arrivals[n_stages - 1],
-                                  "ro", arrivals[n_stages], "R"))
-        ir, ir_names = ir_measures(cfg, vdd, ir_cells_spec)
-        measures += ir
-        optional += ir_names
-    check_measure_names(measures)
-    names = ("delay",) + tuple(f"tr_{k}" for k in range(1, len(measured) + 1))
-    names += tuple(f"d_{k}" for k in range(1, len(measured) + 1))
-    names += ("t_settle", "i_init", "q_route")
-    names += tuple(optional)
-    has_p = any(node.startswith("p") for node in ends)
-    header = [
-        *_top_header(f"{edge} input edge"),
-        *_route_header(route, wire, cfg, cell, n_stages),
-        *_wire_header(route, wire),
-        *_vias_header(route, wire, resolved_end, n_stages),
-        *_supply_header(route),
-        *_end_header(resolved_end),
-        *_corner_header(pvt),
-        *_lumped_input_header(cell, th, edge, max_tran_ns),
-        *_measure_header(cfg, th, target),
-        "*",
-        *_node_block(_lumped_node_rows(cfg, route, wire, resolved_end, has_p)),
-        "*",
-    ]
-    notes = _lumped_measures_note(
-        cfg, th, edge, vdd, target, restorer is not None,
-        route.supply_pin_ohms > 0)
-    return Circuit(
-        title=title, temperature_c=pvt.temperature, models=models, includes=includes,
-        elements=tuple(elements), nodesets=nodesets, step_ps=step, tstop_s=tstop_s,
-        measures=tuple(measures),
-        waveform=(Signal("v", "in"), Signal("v", target)),
-        edge=edge, n_stages=n_stages, names=names, derate=th.slew_derate,
-        end=resolved_end, optional=tuple(optional),
-        header=tuple(header), include_notes=include_notes, model_note=model_note,
-        nodeset_note=_nodeset_note(), tran_note=_tran_note(cfg, step, tstop_s),
-        measure_notes=notes)
+    return build_active_circuit(cfg, pvt, th, catalog, route, wire, n_stages,
+                                end=end, netlists=netlists,
+                                max_tran_ns=max_tran_ns)
 
 
 def render_shared(circuit: Circuit, *, header: bool = True) -> list[str]:

@@ -200,11 +200,7 @@ class TrackPlanView(QWidget):
 
 
 class SideRoutesDialog(QDialog):
-    """The neighbor settings, kept modeless so the route stays editable.
-
-    The dialog carries settings only; the tab owns the Active toggle, so
-    `settings()` always reports `active=False`.
-    """
+    """The neighbor settings, kept modeless so the route stays editable."""
 
     changed = pyqtSignal()
 
@@ -333,7 +329,7 @@ class SideRoutesDialog(QDialog):
                              phase_deg=self.phase_spin[side].value(),
                              stagger=self.stagger_spin[side].value())
 
-        return SideRoutes(active=False, period_ns=self.period_spin.value(),
+        return SideRoutes(period_ns=self.period_spin.value(),
                           timing=timing,
                           left=aggressor("left"), right=aggressor("right"))
 

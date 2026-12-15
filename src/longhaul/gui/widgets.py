@@ -13,6 +13,7 @@ from PyQt6.QtWidgets import (
 
 from longhaul.grid import decimals, index_of, value_at
 from longhaul.config import Range
+from longhaul.sides import SideRoutes
 
 LABEL_GAP_PX = 6
 MINOR_TICK_PX = 4
@@ -61,8 +62,9 @@ NONE_ABOVE_DENSITY_HELP = (
     "No metal layer is selected above the route."
 )
 SIDE_ROUTES_HELP = (
-    "Off: the neighbors are quiet and grounded (the fast lumped deck). "
-    "On: they switch as the side-route settings say."
+    "Neighbor wires beside the victim wire, always simulated. The gear "
+    "opens their settings: what each side does, its phase and stagger, "
+    "and the cycle period."
 )
 
 # Grid columns shared by every slider row of a window.
@@ -79,21 +81,27 @@ def bottom_bar(save, save_as, load, extras: Sequence[QWidget], status: QLabel) -
     return bar
 
 
-def side_routes_row(*, stretch: bool = False) -> tuple[QCheckBox, QToolButton, QHBoxLayout]:
-    """The Active side routes checkbox and gear shared by all three tabs."""
-    check = QCheckBox("Active side routes")
-    check.setToolTip(SIDE_ROUTES_HELP)
+def side_routes_summary(sides: SideRoutes) -> str:
+    """The one-line mode summary the side-routes label carries."""
+    return f"Side routes: {sides.left.mode} / {sides.right.mode}"
+
+
+def side_routes_row(*, stretch: bool = False) -> tuple[QLabel, QToolButton, QHBoxLayout]:
+    """The side-routes mode label and gear shared by all three tabs."""
+    label = QLabel(side_routes_summary(SideRoutes()))
+    label.setToolTip(SIDE_ROUTES_HELP)
+    label.setAccessibleName("Side routes")
     button = QToolButton()
     button.setText("⚙")
     button.setToolTip("Side-route settings")
     button.setAccessibleName("Side-route settings")
     row = QHBoxLayout()
     row.setContentsMargins(0, 0, 0, 0)
-    row.addWidget(check)
+    row.addWidget(label)
     row.addWidget(button)
     if stretch:
         row.addStretch(1)
-    return check, button, row
+    return label, button, row
 
 
 def labelled_row(label: str, widget: QWidget, unit: str = "") -> QHBoxLayout:

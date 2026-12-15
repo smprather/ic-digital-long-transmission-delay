@@ -88,7 +88,7 @@ def test_view_netlist_is_enabled_only_for_a_met_solve(qtbot, pdk, tmp_path):
     assert not w.netlist_button.isEnabled()
 
 
-def test_the_window_shows_the_rebuilt_decks(qtbot, pdk, tmp_path):
+def test_the_window_shows_the_rebuilt_cycle_deck(qtbot, pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     records = {}
     w = _window(qtbot, tech, _met_solver(records))
@@ -103,20 +103,16 @@ def test_the_window_shows_the_rebuilt_decks(qtbot, pdk, tmp_path):
     assert window.windowTitle() == (
         f"Netlist: {route.layer} {route.family}_{route.drive}, "
         f"{route.length_um:g} µm, N={result.probe.n_stages}")
-    assert window.tabs.count() == 2
-    assert [window.tabs.tabText(i) for i in range(2)] == ["rise", "fall"]
-    assert window.text("rise") == built.decks["rise"].text
-    assert window.text("fall") == built.decks["fall"].text
+    assert window.tabs.count() == 1
+    assert window.tabs.tabText(0) == "cycle"
+    assert window.text("cycle") == built.decks["cycle"].text
     assert window.info_label.text() == (
-        f"{built.simulator_name} · rise · probe {built.key[:12]}")
-    window.tabs.setCurrentIndex(1)
-    assert window.info_label.text() == (
-        f"{built.simulator_name} · fall · probe {built.key[:12]}")
+        f"{built.simulator_name} · cycle · probe {built.key[:12]}")
     editor = window.tabs.currentWidget()
     assert isinstance(editor, QPlainTextEdit)
     assert editor.isReadOnly()
     assert editor.lineWrapMode() == QPlainTextEdit.LineWrapMode.NoWrap
-    assert built.decks["fall"].text.startswith(editor.toPlainText())
+    assert built.decks["cycle"].text.startswith(editor.toPlainText())
     assert "first-attempt estimate" in window.note_label.text()
     assert "technology has changed" not in window.note_label.text()
     window.close()
@@ -140,20 +136,17 @@ def test_a_restorer_solve_shows_the_restorer_deck(qtbot, pdk, tmp_path):
     assert built.key != end_load.key
     restorer = end_spec(tech.cfg, tech.catalog, request.route, "restorer").cell
     assert restorer is not None
-    for edge in ("rise", "fall"):
-        assert window.text(edge) == built.decks[edge].text
-        assert "XR " in window.text(edge)
-        assert restorer.name in window.text(edge)
+    assert window.text("cycle") == built.decks["cycle"].text
+    assert "XR " in window.text("cycle")
+    assert restorer.name in window.text("cycle")
     window.close()
 
 
-def test_an_active_route_shows_one_cycle_tab(qtbot, pdk, tmp_path):
+def test_every_route_shows_one_cycle_tab(qtbot, pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     records = {}
     w = _window(qtbot, tech, _met_solver(records))
-    w.side_check.setChecked(True)
-    result, request = _solve(w, qtbot)
-    assert request.route.sides.active is True
+    result, _request = _solve(w, qtbot)
     w.netlist_button.click()
     window = w.netlist_windows[0]
     built = records["built"]
@@ -185,10 +178,9 @@ def test_save_as_writes_the_visible_deck_exactly(qtbot, pdk, tmp_path, monkeypat
         return str(out)
 
     monkeypatch.setattr("longhaul.gui.netlist_window._ask_path", ask)
-    window.tabs.setCurrentIndex(1)  # fall
     window.save_button.click()
-    assert calls == [(window, "Metal4_buf4_L2000_N3_fall.sp")]
-    assert out.read_bytes() == window.text("fall").encode("utf-8")
+    assert calls == [(window, "Metal4_buf4_L2000_N3_cycle.sp")]
+    assert out.read_bytes() == window.text("cycle").encode("utf-8")
 
     bad = tmp_path / "missing-dir" / "x.sp"
     monkeypatch.setattr(
@@ -214,7 +206,7 @@ def test_the_window_shows_the_solved_design_after_the_controls_change(
     w.netlist_button.click()
     window = w.netlist_windows[0]
     assert f"{solved_length:g} µm" in window.windowTitle()
-    assert window.text("rise") == records["built"].decks["rise"].text
+    assert window.text("cycle") == records["built"].decks["cycle"].text
     window.close()
 
 
@@ -236,7 +228,7 @@ def test_a_changed_technology_shows_the_key_warning(qtbot, pdk, tmp_path, monkey
     assert (f"The technology has changed since this solve: this is the deck it "
             f"would simulate now (probe {expected.key[:12]}, solved {old_key[:12]})."
             in note)
-    assert window.text("rise") == expected.decks["rise"].text
+    assert window.text("cycle") == expected.decks["cycle"].text
     assert expected.key[:12] in window.info_label.text()
 
     existing = len(w.netlist_windows)

@@ -12,7 +12,6 @@ import os
 from dataclasses import replace
 from pathlib import Path
 
-import pytest
 from helpers import fake_cap, fake_tech
 from helpers import route as make_route
 
@@ -42,54 +41,12 @@ def _check(name: str, text: str) -> None:
         f"{name} changed; if that is intended, regenerate with UPDATE_GOLDEN=1")
 
 
-# (golden file, route changes, end kind, stages, edge, max transition, stop time)
-DECKS = [
-    ("deck_buf4_end_load_n3_rise.sp", {"family": "buf", "drive": 4}, None, 3, "rise",
-     0.5, None),
-    ("deck_inv4_restorer_n4_fall.sp", {"family": "inv", "drive": 4}, "restorer", 4,
-     "fall", None, None),
-    ("deck_buf8_open_n2_fall.sp", {"family": "buf", "drive": 8, "end_load": False}, None,
-     2, "fall", 1.0, 5e-9),
-]
-
-
-@pytest.mark.parametrize(("name", "changes", "kind", "n_stages", "edge", "limit", "tstop"),
-                         DECKS, ids=[d[0] for d in DECKS])
-def test_the_shipped_decks_are_unchanged(pdk, name, changes, kind, n_stages, edge, limit,
-                                         tstop):
-    route = make_route(pdk, **changes)
-    end = end_spec(pdk.cfg, pdk.catalog, route, kind)
-    cells = [pdk.catalog.get(route.vth, route.family, route.drive)]
-    if end.cell is not None:
-        cells.append(end.cell)
-    netlists = {c.name: pdk.cfg.lpe_prebuilt[0] / f"{c.name}.spice" for c in cells}
-    wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
-    deck = build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, n_stages, edge,
-                      tstop, end=end, netlists=netlists, max_tran_ns=limit)
-    _check(name, _portable(deck.text))
-
-
-def test_the_spectre_deck_is_pinned(pdk):
-    _name, changes, kind, n_stages, edge, limit, tstop = DECKS[0]
-    cfg = replace(pdk.cfg, osdi=())
-    route = make_route(pdk, **changes)
-    end = end_spec(cfg, pdk.catalog, route, kind)
-    cells = [pdk.catalog.get(route.vth, route.family, route.drive)]
-    if end.cell is not None:
-        cells.append(end.cell)
-    netlists = {c.name: cfg.lpe_prebuilt[0] / f"{c.name}.spice" for c in cells}
-    wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
-    deck = build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, n_stages, edge,
-                              tstop, end=end, netlists=netlists, max_tran_ns=limit)
-    _check("spectre_buf4_end_load_n3_rise.sp", _portable(deck.text))
-
-
 def _active_route(pdk):
     from longhaul.sides import Aggressor, SideRoutes
 
     route = make_route(pdk, family="buf", drive=4)
     return replace(route, sides=SideRoutes(
-        True, 20.0, Aggressor("opposite", 0.0, 0.25), Aggressor("shield")))
+        20.0, Aggressor("opposite", 0.0, 0.25), Aggressor("shield")))
 
 
 def _active_netlists(pdk, cfg, route, kind):

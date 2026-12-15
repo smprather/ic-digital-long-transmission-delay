@@ -172,12 +172,13 @@ def test_one_stage_deck_runs(tech, tmp_path):
                           netlists=netlists)
 
     deck, out = run_with_retry(make, tmp_path, None)
-    assert {"delay", "tr_1", "d_1", "t_settle", "i_init", "q_route",
-            "irs_1", "ire_1", "irp_1", "irg_1"} == set(out.values)
+    assert {"q_rise", "q_fall", "i_init"} <= set(out.values) <= set(deck.names)
+    assert {"a_rise", "at1_rise", "a_fall", "at1_fall"} <= set(out.values)
     # Times in seconds, on this 1 mm route.
-    assert all(0 < out.values[name] < 5e-9 for name in ("delay", "tr_1", "t_settle"))
+    assert 0 < out.values["at1_rise"] - out.values["a_rise"] < 5e-9
+    assert 0 < out.values["hi1_rise"] - out.values["lo1_rise"] < 5e-9
     # The route supply delivers charge from the DC operating point it leaks at.
-    assert out.values["q_route"] > 0 and out.values["i_init"] > 0
+    assert out.values["q_rise"] > 0 and out.values["i_init"] > 0
 
 
 @pytest.mark.parametrize("field,value", [("layer", "Metal9"), ("below_layer", "Metal4")])
@@ -375,12 +376,23 @@ def _runner(make_deck, workdir, cancel, retries=3):
 
     deck = make_deck(None)
     (workdir / f"{deck.edge}.sp").write_text(deck.text)
-    values = {"delay": 1e-9, "t_settle": 4e-10, "q_route": 2e-13, "i_init": 1e-6}
-    for name in deck.names:
-        if name.startswith("tr_"):
-            values[name] = 1e-11 * deck.derate
-        elif name.startswith("d_"):
-            values[name] = 1e-10
+    from longhaul.deck import QUIET_S
+
+    period = (deck.tstop_s - QUIET_S) / 2
+    measured = deck.n_stages + (1 if deck.end is not None
+                                 and deck.end.kind == "restorer" else 0)
+    values = {"q_rise": 2e-13, "q_fall": 1.8e-13, "i_init": 1e-6}
+    for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
+        values[f"a_{edge}"] = base + 40e-12
+        for k in range(1, measured + 1):
+            at = base + 40e-12 + k * 80e-12
+            values[f"lo{k}_{edge}"] = at - 8e-12
+            values[f"hi{k}_{edge}"] = at + 8e-12
+            values[f"at{k}_{edge}"] = at
+            values[f"irs_{k}_{edge}"] = base + 20e-12
+            values[f"ire_{k}_{edge}"] = base + 120e-12
+            values[f"irp_{k}_{edge}"] = 1.07
+            values[f"irg_{k}_{edge}"] = 0.005
     return deck, RunOutput(values, "ok", 0.1, runs=1)
 
 

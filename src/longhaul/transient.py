@@ -93,7 +93,7 @@ class TransientSimBackend(ABC):
         route: RouteInputs,
         wire: WireModel,
         n_stages: int,
-        edge: str,  # "rise" or "fall"
+        edge: str,  # "cycle"
         tstop_s: float | None,
         end: EndSpec | None,
         netlists: Mapping[str, Path] | None,

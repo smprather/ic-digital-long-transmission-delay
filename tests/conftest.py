@@ -133,8 +133,7 @@ def result():
         run_dir=Path("/tmp"), seconds=1.0, ngspice_runs=2, cached=False,
         end_kind="end_load", end_cell="sg13cmos5l_buf_4", end_fanout=1,
         energy_rise_j=2.0e-14, energy_fall_j=1.8e-14,
-        i_init_rise_a=1.0e-6, i_init_fall_a=3.0e-6,
-        t_settle_rise_s=4.0e-10, t_settle_fall_s=4.2e-10, tran_step_ps=10e-12)
+        i_init_rise_a=1.0e-6, i_init_fall_a=3.0e-6, tran_step_ps=10e-12)
     route = RouteInputs(
         vth="std", family="buf", drive=4, length_um=3000.0, layer="Metal4",
         below_layer="Metal3", above_layer="TopMetal1", width_factor=1.0,

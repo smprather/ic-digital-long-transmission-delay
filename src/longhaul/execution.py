@@ -2,7 +2,7 @@
 
 The probe coordinator keeps cache lookup, in-flight key deduplication, budget
 admission, measurement validation and result publication. An executor only runs
-the two edge decks of one admitted probe, so a site can plug in a farm without
+the cycle deck of one admitted probe, so a site can plug in a farm without
 committing its queue, resource or filesystem settings to the rest of Longhaul.
 """
 
@@ -38,7 +38,7 @@ class ProbeJob:
     # edge, stop time (None = the deck's own estimate) -> deck
     make_deck: Callable[[str, float | None], Deck]
     retries: int | None = None  # None: the executor's own default
-    decks: tuple[str, ...] = ("rise", "fall")
+    decks: tuple[str, ...] = ("cycle",)
     backend_identity: str = ""
     simulator_identity: str = ""
     timeout_s: float | None = None  # None: the executor's configured deadline
@@ -98,7 +98,7 @@ class ProbeExecutor(Protocol):
 
 
 class LocalExecutor:
-    """Run both edges in this process, exactly as Longhaul always has."""
+    """Run the probe's decks in this process, exactly as Longhaul always has."""
 
     def __init__(self, backend: TransientSimBackend, retries: int = 6,
                  client: ComputeClient | None = None) -> None:

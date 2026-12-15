@@ -286,23 +286,35 @@ class _GatedFarmExecutor:
             if cancel is not None and cancel.cancelled:
                 raise Cancelled("cancelled")
         outcomes = {}
-        for edge in ("rise", "fall"):
+        for edge in job.decks:
             deck = job.make_deck(edge, None)
-            values = {}
-            for name in deck.names:
-                if name.startswith("tr_"):
-                    values[name] = 1e-11
-                elif name == "t_settle":
-                    values[name] = 1e-9  # after the input edge, which ramps over the limit
-                elif name == "i_init":
-                    values[name] = 0.0
-                else:
-                    values[name] = 1e-12
-            outcomes[edge] = EdgeOutcome(deck, SimulationOutput(values=values))
+            outcomes[edge] = EdgeOutcome(
+                deck, SimulationOutput(values=_executor_values(deck)))
         return ProbeOutcome(outcomes)
 
     def close(self):
         pass
+
+
+def _executor_values(deck):
+    from longhaul.deck import QUIET_S
+
+    period = (deck.tstop_s - QUIET_S) / 2
+    measured = deck.n_stages + (1 if deck.end is not None
+                                 and deck.end.kind == "restorer" else 0)
+    values = {"q_rise": 2e-13, "q_fall": 1.8e-13, "i_init": 0.0}
+    for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
+        values[f"a_{edge}"] = base + 40e-12
+        for k in range(1, measured + 1):
+            at = base + 40e-12 + k * 80e-12
+            values[f"lo{k}_{edge}"] = at - 8e-12
+            values[f"hi{k}_{edge}"] = at + 8e-12
+            values[f"at{k}_{edge}"] = at
+            values[f"irs_{k}_{edge}"] = base + 20e-12
+            values[f"ire_{k}_{edge}"] = base + 120e-12
+            values[f"irp_{k}_{edge}"] = 1.08
+            values[f"irg_{k}_{edge}"] = 0.0
+    return values
 
 
 def _tracking_solve(entered, exited):

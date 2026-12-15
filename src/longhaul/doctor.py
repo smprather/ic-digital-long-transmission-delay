@@ -25,7 +25,7 @@ from longhaul.config import ConfigError, load_config
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.execution import LocalExecutor, ProbeOutcome, _lsf_executor
 from longhaul.lsf import DONE, FAILED, GONE, LsfScheduler, job_spec, submit_argv
-from longhaul.model import default_route
+from longhaul.model import default_route, end_spec
 from longhaul.ngspice import CancelToken
 from longhaul.outputs import format_si
 from longhaul.probe import probe_job
@@ -138,15 +138,23 @@ def _farm_settings(cfg, tech, config: Path) -> _Farm | None:
                  tuple(str(name) for name in env) if isinstance(env, (list, tuple)) else ())
 
 
-def _measure(outcome: ProbeOutcome) -> tuple[float, float, float]:
+def _measure(outcome: ProbeOutcome, route, end) -> tuple[float, float, float]:
     """Rise delay, fall delay and worst transition of one probe outcome."""
-    rise = outcome.edges["rise"]
-    fall = outcome.edges["fall"]
+    from longhaul.active_deck import CYCLE, CycleTiming, derive_cycle
+    from longhaul.deck import QUIET_S
+
+    edge = outcome.edges[CYCLE]
+    restorer = end.kind == "restorer"
+    derived = derive_cycle(edge.output.values,
+                           CycleTiming(QUIET_S, route.sides.period_ns * 1e-9),
+                           1 + (1 if restorer else 0), restorer=restorer)
+    if derived.infeasible is not None:
+        raise SimulationFailed(f"cycle deck: {derived.infeasible}")
     worst = max(value / edge.deck.derate
-                for edge in outcome.edges.values()
-                for name, value in edge.output.values.items()
+                for values in derived.edges.values()
+                for name, value in values.items()
                 if name.startswith("tr_"))
-    return rise.output.values["delay"], fall.output.values["delay"], worst
+    return (derived.edges["rise"]["delay"], derived.edges["fall"]["delay"], worst)
 
 
 def _kept_job_dir(work_dir: Path | None, before: set[Path]) -> Path | None:
@@ -252,7 +260,8 @@ def run_doctor(config: Path, *, local_only: bool = False,
                     outcome = LocalExecutor(tech.transient_backend).run_probe(
                         job, Path(staging), cancel=cancel)
                     wall = time.monotonic() - started
-                local_values = _measure(outcome)
+                local_values = _measure(outcome, route,
+                                        end_spec(cfg, tech.catalog, route))
                 rise, fall, worst = local_values
                 ok(f"rise {rise * 1e9:.4g} ns, fall {fall * 1e9:.4g} ns, "
                    f"worst transition {worst * 1e9:.4g} ns in {wall:.3g} s")
@@ -302,7 +311,8 @@ def run_doctor(config: Path, *, local_only: bool = False,
         if job is None:
             emit("skipped (local sample failed)")
             return 1 if failed else 0
-        _farm_sample(tech, job, local_values, farm, emit, ok, warn, fail, cancel)
+        _farm_sample(tech, job, local_values, farm, emit, ok, warn, fail, cancel,
+                     route, end_spec(cfg, tech.catalog, route))
     except Cancelled:
         emit("cancelled")
         return 130
@@ -310,7 +320,7 @@ def run_doctor(config: Path, *, local_only: bool = False,
 
 
 def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
-                 cancel) -> None:
+                 cancel, route, end) -> None:
     """Run the sample probe on the farm and compare it with the local one."""
     settings = tech.cfg.execution_lsf
     assert settings is not None
@@ -363,7 +373,7 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
              "can lag the scheduler's DONE by more than half the grace period")
     else:
         ok(f"response visible {stats.transfer_s:.3g} s after DONE")
-    values = _measure(outcome)
+    values = _measure(outcome, route, end)
     rise, fall, worst = values
     text = (f"job {stats.job_id} on {stats.host}: queue {stats.queue_wait_s:.3g} s, "
             f"run {stats.runtime_s:.3g} s, rise {rise * 1e9:.4g} ns, "

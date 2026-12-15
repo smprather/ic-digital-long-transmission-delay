@@ -62,17 +62,18 @@ def test_groups():
                                 "supply", "rc", "wire", "polarity")
 
 
-def test_active_energy_labels(result):
-    active = replace(result, probe=replace(result.probe, mode="active"))
-    assert outputs.label(outputs.by_name("energy_rise_j"), active) == \
+def test_probe_energy_labels(result):
+    # Every probe is a cycle-window measurement, leakage included.
+    assert outputs.label(outputs.by_name("energy_rise_j"), result) == \
         "Victim E(0->1), incl. leakage"
-    assert outputs.label(outputs.by_name("energy_fall_j"), active) == \
+    assert outputs.label(outputs.by_name("energy_fall_j"), result) == \
         "Victim E(1->0), incl. leakage"
-    assert outputs.label(outputs.by_name("energy_cycle_j"), active) == \
+    assert outputs.label(outputs.by_name("energy_cycle_j"), result) == \
         "Victim supply energy / cycle, incl. leakage"
-    # Lumped results keep the registry labels, and other names are untouched.
-    assert outputs.label(outputs.by_name("energy_rise_j"), result) == "E(0->1)"
-    assert outputs.label(outputs.by_name("delay_rise_s"), active) == "Rise delay"
+    # Without a probe the registry labels stand, and other names are untouched.
+    no_probe = replace(result, probe=None)
+    assert outputs.label(outputs.by_name("energy_rise_j"), no_probe) == "E(0->1)"
+    assert outputs.label(outputs.by_name("delay_rise_s"), result) == "Rise delay"
 
 
 def test_derived_values(result):
@@ -361,8 +362,7 @@ def _rc_result():
         delay_rise_s=1.0e-9, delay_fall_s=1.0e-9,
         tran_rise_s=(1e-10,) * 4, tran_fall_s=(1e-10,) * 4,
         run_dir=Path("/tmp"), seconds=1.0, ngspice_runs=1, cached=False,
-        end_kind="end_load", end_cell="sg13cmos5l_buf_4", end_fanout=1,
-        mode="lumped")
+        end_kind="end_load", end_cell="sg13cmos5l_buf_4", end_fanout=1)
     return SolveResult(
         route=route, max_tran_s=0.5e-9, status="met", n_stages=4, probe=probe,
         best_n=4, best_worst_tran_s=1e-10, probe_keys=(), simulated=1, cached=0,
@@ -447,7 +447,7 @@ def test_rc_without_a_split_shows_over_plus_under():
 
 def test_rc_active_effective_coupling_is_unscaled():
     r = _rc_result()
-    r = replace(r, probe=replace(r.probe, mode="active"))
+    r = replace(r, probe=replace(r.probe))
     v = outputs.values(r)
     assert v["c_couple_stage_f"] == exact(0.5e-15 * 1000.0)
     assert v["c_below_stage_f"] == exact(0.03e-15 * 1.1 * 1000.0)
@@ -458,13 +458,14 @@ def test_rc_active_effective_coupling_is_unscaled():
     assert detail is not None
     assert detail.splitlines()[-1] == (
         "under x 1.1, over x 1.1; substrate and coupling as extracted; "
-        "the active deck simulates the neighbors")
+        "the cycle deck simulates the neighbors")
     lumped_fn = outputs.by_name("c_total_f").detail
     assert lumped_fn is not None
     lumped = lumped_fn(_rc_result())
     assert lumped is not None
     assert lumped.splitlines()[-1] == (
-        "under x 1.1, over x 1.1; substrate and coupling as extracted")
+        "under x 1.1, over x 1.1; substrate and coupling as extracted; "
+        "the cycle deck simulates the neighbors")
 
 
 def test_rc_via_detail_names_the_open_end():
@@ -506,7 +507,7 @@ def _sum_elements(text: str, pattern: str) -> float:
     return total
 
 
-def _deck_result(route, facts, mode: str):
+def _deck_result(route, facts):
     from longhaul.probe import ProbeResult
     from longhaul.solve import SolveResult
 
@@ -516,42 +517,12 @@ def _deck_result(route, facts, mode: str):
         delay_rise_s=1.0e-9, delay_fall_s=1.0e-9,
         tran_rise_s=(1.0e-10,), tran_fall_s=(1.0e-10,),
         run_dir=Path("/tmp"), seconds=1.0, ngspice_runs=1, cached=False,
-        end_kind=facts.end_kind, end_cell=None, mode=mode)
+        end_kind=facts.end_kind, end_cell=None)
     return SolveResult(
         route=route, max_tran_s=0.5e-9, status="met", n_stages=facts.n_stages,
         probe=probe, best_n=facts.n_stages, best_worst_tran_s=1.0e-10,
         probe_keys=(), simulated=1, cached=0, ngspice_runs=1, seconds=1.0,
         cell_count=facts.n_stages, cell_area_um2=1.0, error=None, facts=facts)
-
-
-def test_lumped_deck_elements_sum_to_the_rc_rows(pdk):
-    from helpers import fake_cap
-
-    from longhaul.deck import build_deck
-    from longhaul.model import default_route, end_spec, route_facts, wire_model
-
-    cfg, catalog = pdk.cfg, pdk.catalog
-    r = replace(default_route(cfg, catalog, pdk.stack), length_um=2000.0)
-    end = end_spec(cfg, catalog, r)
-    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
-    facts = route_facts(cfg, pdk.pvt, catalog, r, wire, end, 3)
-    cells = [catalog.get(r.vth, r.family, r.drive)]
-    if end.cell is not None:
-        cells.append(end.cell)
-    deck = build_deck(
-        cfg, pdk.pvt, pdk.th, catalog, r, wire, 3, "rise", end=end,
-        netlists={c.name: cfg.netlists[0] for c in cells})
-    values = outputs.values(_deck_result(r, facts, "lumped"))
-    assert _sum_elements(deck.text, r"^C[ab]\d+_\d+ ") == pytest.approx(
-        values["c_total_f"], rel=1e-9, abs=0.0)
-    for k in range(1, 4):
-        assert _sum_elements(deck.text, rf"^C[ab]{k}_\d+ ") == pytest.approx(
-            values["c_stage_f"], rel=1e-9, abs=0.0)
-        assert _sum_elements(deck.text, rf"^R{k}_\d+ ") == pytest.approx(
-            values["r_stage_ohm"], rel=1e-6, abs=0.0)
-    assert (_sum_elements(deck.text, r"^Rup1 ")
-            + _sum_elements(deck.text, r"^Rdn1 ")) == pytest.approx(
-        values["via_r_stage_ohm"], rel=1e-9, abs=0.0)
 
 
 def _variation_pdk():
@@ -573,7 +544,7 @@ def _variation_pdk():
         model_args=(cfg, pvt, catalog, stack, rules))
 
 
-def test_active_deck_victim_caps_sum_to_the_rc_rows():
+def test_cycle_deck_victim_caps_sum_to_the_rc_rows():
     from helpers import fake_cap
 
     from longhaul.deck import build_deck
@@ -582,7 +553,7 @@ def test_active_deck_victim_caps_sum_to_the_rc_rows():
 
     pdk = _variation_pdk()
     cfg, catalog = pdk.cfg, pdk.catalog
-    sides = SideRoutes(active=True, period_ns=20.0,
+    sides = SideRoutes(period_ns=20.0,
                        left=Aggressor("same"), right=Aggressor("same"))
     r = replace(default_route(cfg, catalog, pdk.stack), length_um=1000.0,
                 sides=sides)
@@ -595,7 +566,7 @@ def test_active_deck_victim_caps_sum_to_the_rc_rows():
     deck = build_deck(
         cfg, pdk.pvt, pdk.th, catalog, r, wire, 2, "cycle", end=end,
         netlists={c.name: cfg.netlists[0] for c in cells}, max_tran_ns=0.5)
-    values = outputs.values(_deck_result(r, facts, "active"))
+    values = outputs.values(_deck_result(r, facts))
     ground = _sum_elements(deck.text, r"^Cgvw\d+[ab] ")
     ground_row = (values["c_below_stage_f"] + values["c_above_stage_f"]
                   + values["c_sub_stage_f"]) * 2

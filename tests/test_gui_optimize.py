@@ -786,14 +786,14 @@ def test_a_loaded_problem_keeps_its_sides(win):
     from longhaul.sides import Aggressor, SideRoutes
 
     tab = win.optimize_tab
-    sides = SideRoutes(active=True, period_ns=9.0, right=Aggressor("same"))
+    sides = SideRoutes(period_ns=9.0, right=Aggressor("same"))
     tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=sides))
     assert tab.problem().sides == sides
 
 
 def test_the_tab_has_its_own_side_dialog(win):
     tab = win.optimize_tab
-    assert tab.side_check.text() == "Active side routes"
+    assert tab.side_label.text() == "Side routes: opposite / opposite"
     assert tab.side_button.toolTip() == "Side-route settings"
     assert tab.side_button.accessibleName() == "Side-route settings"
 
@@ -817,7 +817,7 @@ def test_side_routes_sit_in_the_same_layer_section(win):
     index = next(i for i, text in headings if text == "Same layer")
     row = layout.itemAt(index + 1).layout()
     assert row is not None
-    assert row.indexOf(tab.side_check) == 0 and row.indexOf(tab.side_button) == 1
+    assert row.indexOf(tab.side_label) == 0 and row.indexOf(tab.side_button) == 1
 
 
 def test_the_fixed_line_shows_the_side_routes_state(win):
@@ -827,13 +827,13 @@ def test_the_fixed_line_shows_the_side_routes_state(win):
 
     win.main_tabs.setCurrentIndex(2)  # the first open imports the Solve tab
     tab = win.optimize_tab
-    assert "side routes off" in tab.base_label.text()
-    tab.side_check.setChecked(True)
-    assert "side routes on" in tab.base_label.text()
-    tab.side_check.setChecked(False)
-    assert "side routes off" in tab.base_label.text()
-    tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=SideRoutes(active=True)))
-    assert "side routes on" in tab.base_label.text()
+    assert "side routes opposite/opposite" in tab.base_label.text()
+    dialog = tab.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    assert "side routes same/opposite" in tab.base_label.text()
+    tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=SideRoutes()))
+    assert "side routes opposite/opposite" in tab.base_label.text()
 
 
 def test_spec_carries_the_entered_settings(win):
@@ -846,9 +846,9 @@ def test_spec_carries_the_entered_settings(win):
     combo.setCurrentIndex(combo.findData("same"))
     dialog.phase_spin["left"].setValue(45.0)
 
-    # The checkbox stays off: the entered values still land in the problem.
+    # The entered values land in the problem: side routes are always simulated.
     assert tab.problem().sides == SideRoutes(
-        active=False, left=Aggressor("same", 45.0, 0.0))
+        left=Aggressor("same", 45.0, 0.0))
 
 
 def test_loading_a_study_sets_the_dialog(win):
@@ -856,10 +856,10 @@ def test_loading_a_study_sets_the_dialog(win):
     from longhaul.sides import Aggressor, SideRoutes
 
     tab = win.optimize_tab
-    sides = SideRoutes(active=True, period_ns=9.0, left=Aggressor("same", 45.0, 0.1))
+    sides = SideRoutes(period_ns=9.0, left=Aggressor("same", 45.0, 0.1))
     tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), sides=sides))
 
-    assert tab.side_check.isChecked()
+    assert tab.side_label.text() == "Side routes: same / opposite"
     dialog = tab.open_side_dialog()
     assert dialog.settings().left == Aggressor("same", 45.0, 0.1)
     assert dialog.period_spin.value() == 9.0
@@ -870,12 +870,11 @@ def test_import_copies_the_solve_settings(win):
     dialog = win.open_side_dialog()
     combo = dialog.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
-    win.side_check.setChecked(True)
 
     tab.copy_from_main()
 
     assert tab.side_settings() == win.side_settings()
-    assert tab.side_check.isChecked()
+    assert tab.side_label.text() == win.side_label.text()
 
 
 def test_edits_after_import_stay_in_their_tab(win):
@@ -905,9 +904,6 @@ def test_a_side_edit_is_a_draft_edit(win):
     tab.set_problem(load_problem(SHIPPED_PROBLEM))
     assert tab.problem().sides == SideRoutes()
 
-    tab.side_check.setChecked(True)
-    assert tab.problem().sides.active is True
-
     dialog = tab.open_side_dialog()
     dialog.period_spin.setValue(9.0)
     assert tab.problem().sides.period_ns == 9.0
@@ -922,13 +918,11 @@ def test_study_file_round_trip_through_the_tab(win, tmp_path):
     combo = dialog.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
     dialog.phase_spin["left"].setValue(45.0)
-    tab.side_check.setChecked(True)
     saved = tab.problem().sides
     path = tmp_path / "optimize.toml"
     path.write_text(dump_problem(tab.problem()))
 
     combo.setCurrentIndex(combo.findData("shield"))
-    tab.side_check.setChecked(False)
     tab.set_problem(load_problem(path))
     assert tab.problem().sides == saved
 

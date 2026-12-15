@@ -441,12 +441,22 @@ def test_swing_threshold_must_lie_strictly_between_0_and_100(value, tmp_path):
     ("path.default_length_um", float("nan")),
     ("cells.default_drive", 0),
     ("wire.via_cuts.default", 3),
-    ("experimental.pull_ohms", -1.0),
     ("rc.tc_reference_c", float("inf")),
 ])
 def test_an_out_of_domain_value_names_its_key(key, value, tmp_path):
     with pytest.raises(ConfigError, match=re.escape(key)):
         load_config(config_with_key(tmp_path, key, value))
+
+
+def test_pull_ohms_key_is_refused(tmp_path):
+    from helpers import _demo_text
+
+    path = tmp_path / "c.toml"
+    path.write_text(_demo_text() + "\n[experimental]\npull_ohms = 1.0\n")
+    with pytest.raises(ConfigError, match="^experimental\\.pull_ohms was removed "
+                                          "in 0\\.10\\.0: side routes are always "
+                                          "simulated; delete \\[experimental\\]$"):
+        load_config(path)
 
 
 # --- optional LSF execution settings -----------------------------------------

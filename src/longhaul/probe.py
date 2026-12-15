@@ -1,4 +1,4 @@
-"""One probe: both input edges simulated in parallel, cached by key."""
+"""One probe: the cycle deck simulated, cached by key."""
 
 import dataclasses
 import fcntl
@@ -22,7 +22,7 @@ from longhaul.cache import (
     publish_atomic,
     run_settings,
 )
-from longhaul.deck import QUIET_S, Deck, ir_cells, measured_arrivals
+from longhaul.deck import QUIET_S, Deck, measured_arrivals
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import EdgeFailure, LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
@@ -172,9 +172,7 @@ class ProbeResult:
     energy_fall_j: float | None = None
     i_init_rise_a: float | None = None  # mean route-rail current before the edge
     i_init_fall_a: float | None = None
-    t_settle_rise_s: float | None = None  # end-of-line node at 99% of its swing
-    t_settle_fall_s: float | None = None
-    tran_step_ps: float | None = None  # the step the decks actually ran with
+    tran_step_ps: float | None = None  # the step the deck actually ran with
     # Per-stage delays d_1..d_M, in seconds and not derated; they sum to the delay.
     stage_delay_rise_s: tuple[float, ...] = ()
     stage_delay_fall_s: tuple[float, ...] = ()
@@ -183,7 +181,6 @@ class ProbeResult:
     stage_sigma_rise_late_s: tuple[float, ...] = ()
     stage_sigma_fall_early_s: tuple[float, ...] = ()
     stage_sigma_fall_late_s: tuple[float, ...] = ()
-    mode: str = "lumped"  # "lumped" (two edge decks) or "active" (one cycle deck)
     # Per-stage self-drop in volts, one entry per route cell (the restorer is
     # last when present), split by the output edge of the measured window.
     # None is a missing window; a value may be slightly negative (noise).
@@ -233,7 +230,6 @@ class ProbeResult:
             end_kind=d["end_kind"], end_cell=d["end_cell"], end_fanout=d["end_fanout"],
             energy_rise_j=d["energy_rise_j"], energy_fall_j=d["energy_fall_j"],
             i_init_rise_a=d["i_init_rise_a"], i_init_fall_a=d["i_init_fall_a"],
-            t_settle_rise_s=d["t_settle_rise_s"], t_settle_fall_s=d["t_settle_fall_s"],
             tran_step_ps=d["tran_step_ps"],
             stage_delay_rise_s=tuple(d["stage_delay_rise_s"]),
             stage_delay_fall_s=tuple(d["stage_delay_fall_s"]),
@@ -243,7 +239,7 @@ class ProbeResult:
             stage_sigma_fall_late_s=tuple(d["stage_sigma_fall_late_s"]),
             stage_ir_out_rise_v=tuple(d["stage_ir_out_rise_v"]),
             stage_ir_out_fall_v=tuple(d["stage_ir_out_fall_v"]),
-            mode=d["mode"], infeasible=d["infeasible"])
+            infeasible=d["infeasible"])
         result._validate(expected_key, expected_stages, expected_end)
         return result
 
@@ -287,10 +283,8 @@ class ProbeResult:
                 or self.end_fanout < 1):
             raise ValueError("end_fanout must be an integer of at least 1")
         for name in ("energy_rise_j", "energy_fall_j", "i_init_rise_a", "i_init_fall_a",
-                     "t_settle_rise_s", "t_settle_fall_s", "tran_step_ps"):
+                     "tran_step_ps"):
             optional(getattr(self, name), name)
-        if self.mode not in ("lumped", "active"):
-            raise ValueError(f"unknown mode {self.mode!r}")
         if self.infeasible is not None:
             # The exact infeasible shape: nothing measured, leakage kept.
             if not isinstance(self.infeasible, str) or not self.infeasible:
@@ -304,10 +298,8 @@ class ProbeResult:
                          "stage_ir_out_fall_v"):
                 if getattr(self, name):
                     raise ValueError(f"an infeasible result stores no {name}")
-            if (self.energy_rise_j is not None or self.energy_fall_j is not None
-                    or self.t_settle_rise_s is not None
-                    or self.t_settle_fall_s is not None):
-                raise ValueError("an infeasible result stores no energies or settle times")
+            if (self.energy_rise_j is not None or self.energy_fall_j is not None):
+                raise ValueError("an infeasible result stores no energies")
             if self.i_init_rise_a is None or self.i_init_fall_a is None:
                 raise ValueError("an infeasible result keeps its measured leakage current")
         if self.infeasible is None and (not self.tran_rise_s or not self.tran_fall_s):
@@ -608,7 +600,7 @@ class ProbeDecks:
     key: str                    # the probe key these decks hash to
     simulator: str              # tech.transient_backend.identity: opaque, may span lines
     simulator_name: str         # the configured simulator (spice.simulator), for display
-    decks: dict[str, Deck]      # "rise"/"fall", or "cycle" for an active route, in that order
+    decks: dict[str, Deck]      # "cycle", the one deck of a probe
 
 
 def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
@@ -623,7 +615,7 @@ def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
     resolved_end, wire, netlists, key, _parts = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=None,
         end=end, netlists=None)
-    edges = ("cycle",) if route.sides.active else ("rise", "fall")
+    edges = ("cycle",)
     decks: dict[str, Deck] = {}
     for edge in edges:
         decks[edge] = tech.transient_backend.build_deck(
@@ -636,16 +628,12 @@ def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
 def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
               max_tran_ns: float | None = None,
               cancel: CancelToken | None = None) -> ProbeJob:
-    """The lumped probe job `simulate` would run, with no cache access.
+    """The probe job `simulate` would run, with no cache access.
 
     The key, end, netlists and wire are exactly `simulate`'s; handing the
-    job to an executor runs the decks without reading or writing the probe
-    cache. Active-sides routes have no lumped job and are refused.
+    job to an executor runs the cycle deck without reading or writing the
+    probe cache.
     """
-    if route.sides.active:
-        raise ValueError(
-            "probe_job runs lumped routes only; an active side route has no "
-            "cache-free probe job")
     raise_if_cancelled(cancel)
     resolved_end, wire, netlists, key, _parts = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
@@ -657,7 +645,7 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
             tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
 
     return ProbeJob(
-        key=key, make_deck=make_deck,
+        key=key, make_deck=make_deck, retries=0, decks=("cycle",),
         backend_identity=tech.transient_backend.identity,
         simulator_identity=tech.transient_backend.simulator_identity)
 
@@ -672,7 +660,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              max_tran_ns: float | None = None) -> ProbeResult:
     """Simulate the route as `n_stages` stages, or return the cached probe.
 
-    With a `ledger`, an uncached key is admitted before either edge deck starts:
+    With a `ledger`, an uncached key is admitted before the cycle deck starts:
     admission reserves the launch against the run's cap, and a second in-process
     request for the same key waits for the first one's outcome instead of launching
     a duplicate probe. `executor` runs the admitted probe's decks (local by
@@ -717,7 +705,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
 def _publish(tech: Tech, route: RouteInputs, staging: Path, final: Path, probes: Path,
              key: str, n_stages: int, resolved_end: EndSpec, result: ProbeResult,
              outcome, parts: dict) -> ProbeResult:
-    """Journal and atomically publish one measured probe, lumped or active."""
+    """Journal and atomically publish one measured probe."""
     try:
         _refuse_stale_inputs(tech)  # nothing is published under a superseded identity
     except ConfigError:
@@ -758,149 +746,21 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
            cancel: CancelToken | None, log, *,
            executor: ProbeExecutor, progress: Callable[[str], None] | None = None,
            max_tran_ns: float | None = None, parts: dict) -> ProbeResult:
-    """Run both edge decks of an admitted probe and publish the measurements."""
+    """Run the cycle deck of one probe and publish its measurements.
+
+    Energies are the victim rail's window charge times VDD, leakage included.
+    A cycle that cannot settle inside its windows publishes as infeasible and
+    is cached like any result.
+    """
+    from longhaul.active_deck import CYCLE, CycleTiming, derive_cycle, edge_view
+
     log.debug("N=%d %s/%s %s L=%g: simulating (key %s)", n_stages, route.vth,
               route.family, route.layer, route.length_um, key[:12])
     log.verbose("deck written to %s", final.name)
-
     probes.mkdir(parents=True, exist_ok=True)
     staging = probes / f".staging-{key}-{uuid.uuid4().hex}"
     staging.mkdir()
     start = time.monotonic()
-    if route.sides.active:
-        return _probe_active(tech, route, n_stages, resolved_end, wire, netlists, key,
-                             final, probes, cancel, log, executor=executor,
-                             progress=progress, max_tran_ns=max_tran_ns,
-                             staging=staging, start=start, parts=parts)
-
-    def make_deck(edge: str, tstop_s: float | None):
-        return tech.transient_backend.build_deck(
-            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-            tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
-
-    job = ProbeJob(key=key, make_deck=make_deck,
-                   backend_identity=tech.transient_backend.identity,
-                   simulator_identity=tech.transient_backend.simulator_identity)
-    try:
-        outcome = executor.run_probe(job, staging, progress=progress, cancel=cancel)
-    except EdgeFailure as failure:
-        if cancel is not None and cancel.cancelled:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise Cancelled("cancelled") from None
-        failed = _move_to_failed(staging, probes, key)
-        failed_edge = failure.edge
-        logs = sorted(failed.glob("*.log"),
-                      key=lambda p: (p.name != f"{failed_edge}.log", p.name))
-        raise SimulationFailed(f"{failure.edge}-input deck: {failure.error}", logs) from None
-    except Cancelled:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    except SimulationFailed as error:
-        # A farm failure is not an electrical one, and its scheduler log is the
-        # evidence: keep what the executor reported and quarantine the staging.
-        failed = _move_to_failed(staging, probes, f"{key}-executor")
-        logs = [*error.log_paths, *sorted(failed.glob("*.log"))]
-        raise SimulationFailed(str(error), logs) from None
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    rise_deck, rise = outcome.edges["rise"].deck, outcome.edges["rise"].output
-    fall_deck, fall = outcome.edges["fall"].deck, outcome.edges["fall"].output
-    if outcome.farm is not None:
-        log.info("N=%d: %s", n_stages, outcome.farm.text())
-
-    cell = tech.catalog.get(route.vth, route.family, route.drive)
-    rise_sigmas = stage_sigmas(
-        tech, route, n_stages, wire, resolved_end, rise_deck, rise,
-        input_slew_s(cell, tech.th, "rise", max_tran_ns))
-    fall_sigmas = stage_sigmas(
-        tech, route, n_stages, wire, resolved_end, fall_deck, fall,
-        input_slew_s(cell, tech.th, "fall", max_tran_ns))
-
-    def trans(deck, out):
-        # Every transition the deck measured: the N stage ends, plus tr_{N+1} at
-        # the restorer's output when there is one, so worst_tran_s() sees it.
-        return tuple(out.values[name] / deck.derate
-                     for name in deck.names if name.startswith("tr_"))
-
-    vdd = tech.pvt.voltage
-    edge_energy = {}
-    for edge, (deck, out) in (("rise", (rise_deck, rise)), ("fall", (fall_deck, fall))):
-        settle = out.values["t_settle"]
-        charge = out.values["q_route"]
-        i_init = out.values["i_init"]
-        if not settle > QUIET_S:
-            raise _failed(edge, f"t_settle {settle:.3g} s is not after the input edge", staging,
-                          probes, key)
-        # Charge can be near zero, or slightly negative, when a local body-diode
-        # current cancels the supply current: an inverter driven at N=1 does
-        # that. Only reject a value too negative to be physical.
-        if charge < -1e-13:
-            raise _failed(edge, f"q_route {charge:.3g} C is implausibly negative", staging,
-                          probes, key)
-        if not math.isfinite(i_init):
-            raise _failed(edge, f"i_init {i_init!r} is not finite", staging, probes, key)
-        edge_energy[edge] = (settle, charge, i_init)
-
-    def energy(edge: str) -> float:
-        # Leakage subtraction the way cell characterization does it: subtract the
-        # mean of this deck's initial current and the other deck's, over the
-        # integration window. The other deck starts in this deck's final state.
-        settle, charge, i_init = edge_energy[edge]
-        other = edge_energy["fall" if edge == "rise" else "rise"][2]
-        return vdd * charge - vdd * (i_init + other) / 2.0 * (settle - QUIET_S)
-
-    restorer_cell = resolved_end.cell if resolved_end.kind == "restorer" else None
-    stage_rise: list[float | None] = [None] * ir_cells(n_stages, restorer_cell is not None)
-    stage_fall: list[float | None] = [None] * len(stage_rise)
-    for edge, deck, out in (("rise", rise_deck, rise), ("fall", fall_deck, fall)):
-        drops = ir_drops(deck, out.values, vdd,
-                         measured_arrivals(cell, n_stages, edge, restorer_cell))
-        for k, (direction, drop) in drops.items():
-            (stage_rise if direction == "rise" else stage_fall)[k - 1] = drop
-    elapsed = time.monotonic() - start
-    log.debug("N=%d: %.2f s, %d ngspice run(s), rise %.4g ns fall %.4g ns", n_stages,
-              elapsed, rise.runs + fall.runs, rise.values["delay"] * 1e9,
-              fall.values["delay"] * 1e9)
-    result = ProbeResult(
-        key=key, n_stages=n_stages, stage_length_um=route.length_um / n_stages,
-        delay_rise_s=rise.values["delay"], delay_fall_s=fall.values["delay"],
-        tran_rise_s=trans(rise_deck, rise), tran_fall_s=trans(fall_deck, fall),
-        run_dir=final, seconds=time.monotonic() - start,
-        ngspice_runs=rise.runs + fall.runs, cached=False,
-        end_kind=resolved_end.kind,
-        end_cell=resolved_end.cell.name if resolved_end.cell is not None else None,
-        end_fanout=resolved_end.fanout,
-        energy_rise_j=energy("rise"), energy_fall_j=energy("fall"),
-        i_init_rise_a=edge_energy["rise"][2], i_init_fall_a=edge_energy["fall"][2],
-        t_settle_rise_s=edge_energy["rise"][0], t_settle_fall_s=edge_energy["fall"][0],
-        tran_step_ps=rise_deck.tran_step_ps,
-        stage_delay_rise_s=stage_delays(rise_deck, rise),
-        stage_delay_fall_s=stage_delays(fall_deck, fall),
-        stage_sigma_rise_early_s=rise_sigmas[0],
-        stage_sigma_rise_late_s=rise_sigmas[1],
-        stage_sigma_fall_early_s=fall_sigmas[0],
-        stage_sigma_fall_late_s=fall_sigmas[1],
-        stage_ir_out_rise_v=tuple(stage_rise),
-        stage_ir_out_fall_v=tuple(stage_fall))
-    return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
-                    result, outcome, parts)
-
-
-def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
-                  wire, netlists: Mapping[str, Path], key: str, final: Path, probes: Path,
-                  cancel: CancelToken | None, log, *,
-                  executor: ProbeExecutor, progress: Callable[[str], None] | None = None,
-                  max_tran_ns: float | None = None, staging: Path, start: float,
-                  parts: dict) -> ProbeResult:
-    """Run the one cycle deck of an active probe and publish its measurements.
-
-    Admission, staging and publication are shared with the lumped probe; only the
-    job (one deck, no retries) and the derivation differ. Energies are the victim
-    rail's window charge times VDD, leakage included. A cycle that cannot settle
-    inside its windows publishes as infeasible and is cached like any result.
-    """
-    from longhaul.active_deck import CYCLE, CycleTiming, derive_cycle, edge_view
 
     def make_deck(edge: str, tstop_s: float | None):
         return tech.transient_backend.build_deck(
@@ -959,7 +819,7 @@ def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: E
             run_dir=final, seconds=seconds, ngspice_runs=out.runs, cached=False,
             end_kind=resolved_end.kind, end_cell=end_cell, end_fanout=resolved_end.fanout,
             i_init_rise_a=derived.i_init_a, i_init_fall_a=derived.i_init_a,
-            tran_step_ps=deck.tran_step_ps, mode="active",
+            tran_step_ps=deck.tran_step_ps,
             infeasible=derived.infeasible)
         return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
                         result, outcome, parts)
@@ -999,7 +859,6 @@ def _probe_active(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: E
         stage_delay_rise_s=stage_delay["rise"], stage_delay_fall_s=stage_delay["fall"],
         stage_sigma_rise_early_s=sigmas["rise"][0], stage_sigma_rise_late_s=sigmas["rise"][1],
         stage_sigma_fall_early_s=sigmas["fall"][0], stage_sigma_fall_late_s=sigmas["fall"][1],
-        stage_ir_out_rise_v=ir["rise"], stage_ir_out_fall_v=ir["fall"],
-        mode="active")
+        stage_ir_out_rise_v=ir["rise"], stage_ir_out_fall_v=ir["fall"])
     return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
                     result, outcome, parts)

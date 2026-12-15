@@ -67,7 +67,7 @@ def test_dialog_is_modeless_and_round_trips(qtbot):
     assert not dialog.isModal()
     emitted = []
     dialog.changed.connect(lambda: emitted.append(1))
-    entered = SideRoutes(False, 12.5, Aggressor("same", 90.0, 0.25), Aggressor("shield"))
+    entered = SideRoutes(12.5, Aggressor("same", 90.0, 0.25), Aggressor("shield"))
     dialog.set_settings(entered)
     assert emitted == []
     assert dialog.settings() == entered

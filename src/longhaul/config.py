@@ -123,7 +123,6 @@ class Config:
     via_cuts_default: int
     width_factor: Range
     spacing_factor: Range
-    pull_ohms: float
     magic_tech: Path | None
     magicrc: Path | None
     magic_style: str | None
@@ -745,9 +744,6 @@ def _check_values(cfg: Config) -> None:
     if cfg.via_cuts_default not in cfg.via_cut_choices:
         raise ConfigError(f"config key wire.via_cuts.default must be one of "
                           f"{list(cfg.via_cut_choices)}, got {cfg.via_cuts_default}")
-    if not (math.isfinite(cfg.pull_ohms) and cfg.pull_ohms >= 0):
-        raise ConfigError(f"config key experimental.pull_ohms must be finite and at least 0, "
-                          f"got {cfg.pull_ohms}")
     if cfg.tc_reference_c is not None and not math.isfinite(cfg.tc_reference_c):
         raise ConfigError(f"config key rc.tc_reference_c must be finite, "
                           f"got {cfg.tc_reference_c}")
@@ -777,6 +773,10 @@ def load_config(path: Path) -> Config:
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
 
+    if isinstance(root.get("experimental"), dict) and "pull_ohms" in root["experimental"]:
+        raise ConfigError(
+            "experimental.pull_ohms was removed in 0.10.0: side routes are "
+            "always simulated; delete [experimental]")
     if not isinstance(root.get("spice", {}), dict):
         raise ConfigError(f"config key spice must be a table, got {root['spice']!r}")
     if "netlist_source" in root.get("spice", {}):
@@ -849,7 +849,6 @@ def load_config(path: Path) -> Config:
         via_cuts_default=_scalar(root, "wire.via_cuts.default", "int"),
         width_factor=_range(root, "wire.width_factor"),
         spacing_factor=_range(root, "wire.spacing_factor"),
-        pull_ohms=_scalar(root, "experimental.pull_ohms", "float"),
         shield_tap_um=_optional_positive(root, "side_routes.shield_tap_um", 50.0),
         magic_tech=(_asset(_scalar(root, "rc.magic_tech", "str"), base) if magic_keys
                     else _optional_asset(root, "rc.magic_tech", base)),

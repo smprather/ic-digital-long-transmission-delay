@@ -266,7 +266,7 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
     netlists = {c.name: pdk.cfg.netlists[0] for c in cells if c is not None}
     lumped = deck.build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 2, "rise",
                              end=end, netlists=netlists)
-    sides = SideRoutes(True, 20.0, Aggressor("opposite", 0.0, 0.25), Aggressor("shield"))
+    sides = SideRoutes(20.0, Aggressor("opposite", 0.0, 0.25), Aggressor("shield"))
     active_route = replace(r, sides=sides)
     active_wire = fake_tech.wire(active_route)
     active_end = end_spec(pdk.cfg, pdk.catalog, active_route)
@@ -281,11 +281,11 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
                                  pdk.catalog, r, wire, 2, "rise", end=end,
                                  netlists=netlists, max_tran_ns=0.5)
     expected = {
-        "lumped": (101, "246a433e77da0d35bba4742be6be00eb3773eebcf151bd36f56f1c96878ae806"),
+        "cycle": (495, "b06d32d18a6c24690045c989f8f73da93bb68e06738a158f6fcf7c23b995f3d3"),
         "active": (1641, "19243d42d1457f7a27a02d40a060d7f16dfe72775a70456e75bcb09555a6d306"),
-        "spectre": (79, "6fc2986aa60e3bcec62b96890a0f1e3a16f26a4dd3da9b369edde8d4d9746eb2"),
+        "spectre": (456, "75e81c47e8e35d393f3647b42882fcf663438d79b66e6d84f1a471e2f708190c"),
     }
-    for name, built in (("lumped", lumped), ("active", active), ("spectre", spectre)):
+    for name, built in (("cycle", lumped), ("active", active), ("spectre", spectre)):
         text = uncommented(portable(built.text))
         lines = text.splitlines()
         count, digest = expected[name]
@@ -330,48 +330,32 @@ def _sides_route(pdk, sides):
     return route(pdk, sides=sides)
 
 
-def test_active_and_lumped_keys_differ(pdk, fake_tech):
-    from longhaul.sides import SideRoutes
-
-    r = route(pdk)
-    assert probe_key(fake_tech, r, 3) != probe_key(
-        fake_tech, _sides_route(pdk, SideRoutes(active=True)), 3)
-
-
-def test_inactive_keys_ignore_the_dialog_settings(pdk, fake_tech):
+def test_keys_follow_every_side_setting(pdk, fake_tech):
     from longhaul.sides import Aggressor, SideRoutes
 
-    r = route(pdk)
-    inactive = _sides_route(pdk, SideRoutes(False, 7.0, Aggressor("same", 30.0, 0.2)))
-    assert probe_key(fake_tech, inactive, 3) == probe_key(fake_tech, r, 3)
-
-
-def test_active_keys_follow_every_setting(pdk, fake_tech):
-    from longhaul.sides import Aggressor, SideRoutes
-
-    base = _sides_route(pdk, SideRoutes(active=True, period_ns=5.0))
+    base = _sides_route(pdk, SideRoutes(period_ns=5.0))
     before = probe_key(fake_tech, base, 3)
     variants = [
-        SideRoutes(active=True, period_ns=6.0),
-        SideRoutes(active=True, left=Aggressor("same")),
-        SideRoutes(active=True, right=Aggressor("same")),
-        SideRoutes(active=True, left=Aggressor("opposite", phase_deg=45.0)),
-        SideRoutes(active=True, right=Aggressor("opposite", stagger=0.25)),
+        SideRoutes(period_ns=6.0),
+        SideRoutes(left=Aggressor("same")),
+        SideRoutes(right=Aggressor("same")),
+        SideRoutes(left=Aggressor("opposite", phase_deg=45.0)),
+        SideRoutes(right=Aggressor("opposite", stagger=0.25)),
     ]
     for sides in variants:
         assert probe_key(fake_tech, _sides_route(pdk, sides), 3) != before, sides
 
 
-def test_ignored_fields_do_not_split_active_keys(pdk, fake_tech):
+def test_ignored_fields_do_not_split_keys(pdk, fake_tech):
     from longhaul.sides import Aggressor, SideRoutes
 
     shield_phase = _sides_route(pdk, SideRoutes(
-        active=True, left=Aggressor("shield", phase_deg=90.0, stagger=0.3)))
-    shield_plain = _sides_route(pdk, SideRoutes(active=True, left=Aggressor("shield")))
+        left=Aggressor("shield", phase_deg=90.0, stagger=0.3)))
+    shield_plain = _sides_route(pdk, SideRoutes(left=Aggressor("shield")))
     assert probe_key(fake_tech, shield_phase, 3) == probe_key(fake_tech, shield_plain, 3)
     static_phase = _sides_route(pdk, SideRoutes(
-        active=True, right=Aggressor("static0", phase_deg=90.0)))
-    static_plain = _sides_route(pdk, SideRoutes(active=True, right=Aggressor("static0")))
+        right=Aggressor("static0", phase_deg=90.0)))
+    static_plain = _sides_route(pdk, SideRoutes(right=Aggressor("static0")))
     assert probe_key(fake_tech, static_phase, 3) == probe_key(fake_tech, static_plain, 3)
 
 
@@ -415,13 +399,13 @@ def test_probe_key_tracks_extracted_cap(pdk, tmp_path):
     assert probe_key(other, r, 3) != base
 
 
-def test_probe_key_ignores_limit_search_bound_and_stop_time(pdk, tmp_path, monkeypatch):
+def test_probe_key_ignores_limit_search_bound_and_stop_time(pdk, tmp_path):
     r = route(pdk)
     base = probe_key(tech_with(pdk, tmp_path), r, 3)
     assert probe_key(tech_with(pdk, tmp_path, default_max_tran_ns=1.5), r, 3) == base
     assert probe_key(tech_with(pdk, tmp_path, max_stages=7), r, 3) == base
-    monkeypatch.setattr(deck, "initial_tstop", lambda *a, **k: 123e-9)
-    assert probe_key(tech_with(pdk, tmp_path), r, 3) == base
+    # The cycle deck's stop time is fixed by the period, so no stop-time
+    # input exists for the key to split on.
 
 
 def test_probe_key_accepts_a_precomputed_wire(pdk, fake_tech):
@@ -822,8 +806,8 @@ def test_the_key_is_the_digest_of_its_parts(pdk, fake_tech):
     assert parts["key_version"] == PROBE_KEY_VERSION
     assert parts["longhaul"] == longhaul.__version__
     assert parts["simulator"] == fake_tech.transient_backend.identity
-    assert set(parts["decks"]) == {"rise", "fall"}
-    assert set(parts["decks"]["rise"]) == {
+    assert set(parts["decks"]) == {"cycle"}
+    assert set(parts["decks"]["cycle"]) == {
         "sha256", "derate", "names", "optional", "tran_step_ps", "measures", "waveform"}
     assert set(parts["post"]) >= {
         "route", "n_stages", "max_tran_ns", "pvt", "th", "wire", "end", "cells"}
@@ -964,19 +948,19 @@ def test_a_spectre_measure_threshold_changes_the_key_with_the_text_unchanged(pdk
             deck = backend.build_deck(*args, **kwargs)
             measures = list(deck.measures)
             for i, measure in enumerate(measures):
-                if measure.kind == "trig_targ" and measure.targ is not None:
+                if measure.kind == "when" and measure.targ is not None:
                     measures[i] = replace(
                         measure, targ=replace(measure.targ, level=measure.targ.level + 0.01))
                     break
             else:
-                raise AssertionError("no trig_targ measure in the spectre deck")
+                raise AssertionError("no when measure in the spectre deck")
             return replace(deck, measures=tuple(measures))
 
     edited = _tech_copy(tech, transient_backend=_Edited())
     base_parts = probe_key_parts(tech, r, 3)
     edited_parts = probe_key_parts(edited, r, 3)
-    assert edited_parts["decks"]["rise"]["sha256"] == base_parts["decks"]["rise"]["sha256"]
-    assert edited_parts["decks"]["rise"]["measures"] != base_parts["decks"]["rise"]["measures"]
+    assert edited_parts["decks"]["cycle"]["sha256"] == base_parts["decks"]["cycle"]["sha256"]
+    assert edited_parts["decks"]["cycle"]["measures"] != base_parts["decks"]["cycle"]["measures"]
     assert probe_key(edited, r, 3) != probe_key(tech, r, 3)
 
 

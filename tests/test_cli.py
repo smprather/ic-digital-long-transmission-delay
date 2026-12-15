@@ -4,6 +4,7 @@ import json
 import sys
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -76,18 +77,37 @@ def test_solve_reports_the_cuts_chosen_for_an_implicit_default(capsys):
     assert "via_cuts: 1 is below the 2 needed" in capsys.readouterr().err
 
 
+def _fast_config(tmp_path: Path) -> Path:
+    # pi_per_span=1: these tests check CLI plumbing (labels, registry, sweep
+    # files), not wire accuracy; one pi segment per span is far fewer mesh
+    # nodes and the assertions (presence/status/sorted order) survive it.
+    text = CONFIG.read_text().replace("pi_per_span = 8", "pi_per_span = 1", 1)
+    assert "pi_per_span = 1" in text
+    # The demo config's asset paths are relative to its own directory.
+    for name in ("ihp-sg13cmos5l", "bin"):
+        link = tmp_path / name
+        if not link.exists():
+            link.symlink_to(CONFIG.parent / name, target_is_directory=True)
+    path = tmp_path / "demo-fast.toml"
+    path.write_text(text)
+    return path
+
+
 @pytest.mark.slow
-def test_summary_has_the_headline_metrics(capsys):
-    assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000"]) == 0
+def test_summary_has_the_headline_metrics(capsys, tmp_path):
+    assert main(["solve", "--config", str(_fast_config(tmp_path)),
+                 "--set", "length_um=2000"]) == 0
     out = capsys.readouterr().out
     for label in ("Rise delay", "Worst nominal delay", "Base delay / length",
-                  "Worst transition", "Stages", "Energy / cycle", "Energy vs ideal"):
+                  "Worst transition", "Stages",
+                  "Victim supply energy / cycle, incl. leakage", "Energy vs ideal"):
         assert label in out
 
 
 @pytest.mark.slow
-def test_json_carries_every_registry_name(capsys):
-    assert main(["solve", "--config", str(CONFIG), "--set", "length_um=2000", "--json"]) == 0
+def test_json_carries_every_registry_name(capsys, tmp_path):
+    assert main(["solve", "--config", str(_fast_config(tmp_path)),
+                 "--set", "length_um=2000", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
     assert set(outputs.names()) <= set(doc)
 
@@ -110,7 +130,6 @@ max_tran_ns = 0.4
 sigma = 2.5
 
 [sides]
-active = true
 period_ns = 5.0
 left = { mode = "same", phase_deg = 0.0, stagger = 0.0 }
 right = { mode = "shield", phase_deg = 0.0, stagger = 0.0 }
@@ -142,7 +161,7 @@ def test_cli_solve_reads_a_solve_file(fake_solve_cli):
     assert len(fake_solve_cli.calls) == 1
     route_, max_tran_ns, sigma = fake_solve_cli.calls[0]
     assert route_.layer == "Metal3"
-    assert route_.sides.active is True
+    assert route_.sides.period_ns == 5.0 and route_.sides.left.mode == "same"
     assert max_tran_ns == 0.4
     assert sigma == 2.5
 
@@ -330,29 +349,34 @@ def test_ctrl_c_cancels_and_keeps_the_partial_results(fake_cli, monkeypatch, cap
 @pytest.mark.slow
 def test_cli_sweep_end_to_end(tmp_path):
     sweep = tmp_path / "s.toml"
+    # 500..1000 um at a 12 ns period (half-window 6 ns): every point's delay
+    # (~5.3 ns worst, drive=1 at 1000 um) settles inside it, so all six meet;
+    # cannot-meet sweep rows are covered by the fake-solver sweep tests.
     sweep.write_text('[sweep]\nname = "e2e"\nmax_points = 6\n'
-                     'x = { param = "length_um", from = 1000.0, to = 2000.0 }\n'
+                     'x = { param = "length_um", from = 500.0, to = 1000.0 }\n'
                      'group_by = [{ param = "drive", values = [1, 4] }]\n'
-                     '[sweep.fixed]\nmax_tran_ns = 0.5\n')
+                     '[sweep.fixed]\nmax_tran_ns = 0.5\n'
+                     '\n[sides]\nperiod_ns = 12.0\n')
     out = tmp_path / "out"
-    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(sweep), "--out", str(out),
-                 "--html"]) == 0
+    assert main(["sweep", "--config", str(_fast_config(tmp_path)), "--sweep", str(sweep),
+                 "--out", str(out), "--html"]) == 0
     rows = list(csv.DictReader((out / "points.csv").open()))
     assert len(rows) == 6 and {r["status"] for r in rows} == {"met"}
     for drive in ("1", "4"):
-        delays = [float(r["delay_worst_s"]) for r in rows if r["drive"] == drive]
+        delays = [float(r["delay_worst_s"]) for r in rows
+                  if r["drive"] == drive and r["status"] == "met"]
         assert delays == sorted(delays)
     assert {p.stem for p in out.glob("*.png")} == set(outputs.plottable_names())
     assert (out / "index.html").exists()
 
 
-def test_cli_sweep_runs_an_active_file(fake_cli):
-    fake_cli.sweep.write_text(SWEEP + "\n[sides]\nactive = true\nperiod_ns = 5.0\n")
+def test_cli_sweep_runs_a_sides_file(fake_cli):
+    fake_cli.sweep.write_text(SWEEP + "\n[sides]\nperiod_ns = 5.0\n")
 
     assert main(["sweep", "--config", str(CONFIG), "--sweep", str(fake_cli.sweep),
                  "--out", str(fake_cli.out)]) == 0
     assert fake_cli.calls
-    assert all(route.sides.active for route in fake_cli.calls)
+    assert all(route.sides.period_ns == 5.0 for route in fake_cli.calls)
 
 
 def test_out_dot_names_the_sweep_after_the_directory(fake_cli, monkeypatch):

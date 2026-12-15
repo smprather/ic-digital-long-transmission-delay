@@ -202,15 +202,23 @@ def test_analytical_backend_reports_both_neighbors(pdk):
 
 
 def _values(deck):
-    base = 1e-9 if deck.edge == "rise" else 2e-9
-    values = {"delay": base}
-    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
-        values[name] = 1e-10 * k
-    for k, name in enumerate((n for n in deck.names if n.startswith("tr_")), start=1):
-        values[name] = base * k * deck.derate
-    values["t_settle"] = 4e-10
-    values["q_route"] = 2e-13
-    values["i_init"] = 1e-6
+    from longhaul.deck import QUIET_S
+
+    period = (deck.tstop_s - QUIET_S) / 2
+    measured = deck.n_stages + (1 if deck.end is not None
+                                 and deck.end.kind == "restorer" else 0)
+    values = {"q_rise": 2e-13, "q_fall": 1.8e-13, "i_init": 1e-6}
+    for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
+        values[f"a_{edge}"] = base + 40e-12
+        for k in range(1, measured + 1):
+            at = base + 40e-12 + k * 80e-12
+            values[f"lo{k}_{edge}"] = at - 8e-12
+            values[f"hi{k}_{edge}"] = at + 8e-12
+            values[f"at{k}_{edge}"] = at
+            values[f"irs_{k}_{edge}"] = base + 20e-12
+            values[f"ire_{k}_{edge}"] = base + 120e-12
+            values[f"irp_{k}_{edge}"] = 1.08 - 0.01 * k
+            values[f"irg_{k}_{edge}"] = 0.005 * k
     return values
 
 
@@ -236,9 +244,9 @@ def test_probe_builds_and_runs_through_the_backend(pdk, tmp_path, monkeypatch):
     monkeypatch.setattr(backend, "build_deck", build_deck)
     monkeypatch.setattr(backend, "run_with_retry", run_with_retry)
     p = simulate(tech, make_route(pdk), 1)
-    assert not p.cached and p.ngspice_runs == 2
-    # Both the key's two decks and the probe's two decks go through the backend.
-    assert calls.count("build") == 4 and calls.count("run") == 2
+    assert not p.cached and p.ngspice_runs == 1
+    # Both the key's deck and the probe's deck go through the backend.
+    assert calls.count("build") == 2 and calls.count("run") == 1
 
 
 def test_solve_rejects_a_plane_the_backend_cannot_model(pdk, tmp_path):

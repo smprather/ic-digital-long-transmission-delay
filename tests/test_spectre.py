@@ -7,7 +7,7 @@ import pytest
 from helpers import assert_ir_drops_match, fake_cap, route
 
 from longhaul.deck import build_circuit, render_ngspice, render_shared, spice_signal
-from longhaul.errors import ConfigError, MeasurementMissing, SimulationFailed
+from longhaul.errors import ConfigError, SimulationFailed
 from longhaul.measure import saved_signals
 from longhaul.model import end_spec, wire_model
 from longhaul.psf import write_psf_ascii
@@ -126,30 +126,50 @@ def _spectre_deck(pdk, r=None):
     cells = [pdk.catalog.get(r.vth, r.family, r.drive)]
     if end.cell is not None:
         cells.append(end.cell)
-    return build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "rise", end=end,
+    return build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "cycle", end=end,
                               netlists={c.name: cfg.netlists[0] for c in cells})
 
 
-def _ideal_psf(pdk, tmp_path, held=False):
-    """Ideal ramps: v(in) 0->VDD over [100 ps, 150 ps], stage k delayed 10k ps."""
+def _ideal_psf(pdk, tmp_path, held=False, deck=None):
+    """Ideal cycle ramps: in rises at 20.1 ns and falls at 30.1 ns, each over
+    50 ps, stage k delayed 10k ps in both windows."""
     vdd = pdk.pvt.voltage
-    times = [i * 1e-12 for i in range(301)]
+    times = [i * 1e-12 for i in range(41001)]
 
-    def ramp(delay_ps):
-        start = (100 + delay_ps) * 1e-12
+    def ramp(delay_ps, edge):
+        base = 20.1e-9 if edge == "rise" else 30.1e-9
+        start = base + delay_ps * 1e-12
         stop = start + 50e-12
-        return [0.0 if t <= start else vdd if t >= stop
-                else vdd * (t - start) / (50e-12) for t in times]
+        if edge == "rise":
+            return [0.0 if t <= start else vdd if t >= stop
+                    else vdd * (t - start) / (50e-12) for t in times]
+        return [vdd if t <= start else 0.0 if t >= stop
+                else vdd * (stop - t) / (50e-12) for t in times]
 
-    traces = {"in": ramp(0), "p1": ramp(10), "p2": ramp(20), "p3": ramp(30),
-              "eo": ramp(40), "vsense:p": [1e-6] * len(times)}
-    # The IR measures read each cell's own output pin and its two rail nodes.
+    def both(delay_ps):
+        rise = ramp(delay_ps, "rise")
+        fall = ramp(delay_ps, "fall")
+        return [r if t < 30.1e-9 else f for t, r, f in zip(times, rise, fall)]
+
+    traces = {"in": both(0), "p1": both(10), "p2": both(20), "p3": both(30),
+              "eo": both(40), "vsense:p": [1e-6] * len(times)}
+    # The IR measures read each cell's own output pin and its two rail nodes;
+    # the cycle deck's waveform also carries the neighbor runs.
     for k in (1, 2, 3):
-        traces[f"o{k}"] = ramp(10 * k)
+        traces[f"o{k}"] = both(10 * k)
         traces[f"vp{k}"] = [vdd - 0.01 * k] * len(times)
         traces[f"vg{k}"] = [0.005 * k] * len(times)
+    for name in ("lsrc", "lw3", "rsrc", "rw3"):
+        traces[name] = both(10)
+    if deck is not None:
+        for signal in deck.waveform:
+            traces.setdefault(signal.name, both(10))
     if held:
-        for name in ("p1", "p2", "p3", "eo", "o1", "o2", "o3"):
+        held_names = ["p1", "p2", "p3", "eo", "o1", "o2", "o3", "lsrc", "lw3",
+                      "rsrc", "rw3"]
+        if deck is not None:
+            held_names += [s.name for s in deck.waveform]
+        for name in held_names:
             traces[name] = [0.0] * len(times)
     path = tmp_path / "ideal.tran"
     write_psf_ascii(path, times, traces)
@@ -157,47 +177,51 @@ def _ideal_psf(pdk, tmp_path, held=False):
 
 
 def _run_ideal(pdk, tmp_path, monkeypatch, out_name="timeSweep.tran", held=False):
-    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path, held), out_name=out_name)
+    deck = _spectre_deck(pdk)
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path, held, deck),
+                  out_name=out_name)
     work = tmp_path / "work"
-    out = SpectreTransientBackend("fake").run_deck(_spectre_deck(pdk), work, None)
+    out = SpectreTransientBackend("fake").run_deck(deck, work, None)
     return out, work
 
 
 def test_a_spectre_run_measures_from_the_psf_waveforms(pdk, tmp_path, monkeypatch):
     out, work = _run_ideal(pdk, tmp_path, monkeypatch)
-    assert out.values["d_1"] == pytest.approx(10e-12, rel=1e-6)
+    assert out.values["at1_rise"] - out.values["a_rise"] == pytest.approx(10e-12, rel=1e-6)
     assert out.values["i_init"] == pytest.approx(1e-6)
-    assert (work / "rise_wave_full.dat").read_text().splitlines()[0].split()[0] == "time"
+    assert (work / "cycle_wave_full.dat").read_text().splitlines()[0].split()[0] == "time"
 
 
 def test_spectre_wave_file_has_every_waveform_signal(pdk, tmp_path, monkeypatch):
     from longhaul.measure import Signal
 
-    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path))
-    deck = replace(_spectre_deck(pdk), waveform=_spectre_deck(pdk).waveform
-                   + (Signal("v", "p2"),))
+    base = _spectre_deck(pdk)
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path, deck=base))
+    deck = replace(base, waveform=base.waveform + (Signal("v", "p2"),))
     work = tmp_path / "work"
     SpectreTransientBackend("fake").run_deck(deck, work, None)
-    lines = (work / "rise_wave_full.dat").read_text().splitlines()
-    assert lines[0].split() == ["time", "v(in)", "v(p3)", "v(p2)"]
-    assert all(len(line.split()) == 4 for line in lines[1:])
+    lines = (work / "cycle_wave_full.dat").read_text().splitlines()
+    assert lines[0].split() == ["time"] + [f"{s.kind}({s.name})" for s in deck.waveform]
+    assert all(len(line.split()) == len(deck.waveform) + 1 for line in lines[1:])
 
 
 def test_the_newer_output_name_is_read_too(pdk, tmp_path, monkeypatch):
     out, _work = _run_ideal(pdk, tmp_path, monkeypatch, out_name="timeSweep.tran.tran")
-    assert out.values["d_1"] == pytest.approx(10e-12, rel=1e-6)
+    assert out.values["at1_rise"] - out.values["a_rise"] == pytest.approx(10e-12, rel=1e-6)
     assert out.values["i_init"] == pytest.approx(1e-6)
 
 
 def test_an_earlier_attempts_output_is_never_measured(pdk, tmp_path, monkeypatch):
     work = tmp_path / "work"
-    stale = work / "rise.raw" / "timeSweep.tran.tran"
+    stale = work / "cycle.raw" / "timeSweep.tran.tran"
     stale.parent.mkdir(parents=True)
     write_psf_ascii(stale, [0.0, 1e-12], {"in": [0.0, 1.0], "p1": [0.0, 0.0],
                                           "p2": [0.0, 0.0], "p3": [0.0, 0.0],
-                                          "eo": [0.0, 0.0], "vsense:p": [0.0, 0.0]})
+                                          "eo": [0.0, 0.0], "vsense:p": [0.0, 0.0],
+                                          "o1": [0.0, 0.0], "o2": [0.0, 0.0],
+                                          "o3": [0.0, 0.0]})
     out, _work = _run_ideal(pdk, tmp_path, monkeypatch)
-    assert out.values["d_1"] == pytest.approx(10e-12, rel=1e-6)
+    assert out.values["at1_rise"] - out.values["a_rise"] == pytest.approx(10e-12, rel=1e-6)
     assert not stale.exists()
 
 
@@ -206,18 +230,21 @@ def test_a_missing_output_file_lists_the_raw_directory(pdk, tmp_path, monkeypatc
         _run_ideal(pdk, tmp_path, monkeypatch, out_name="other.tran")
 
 
-def test_a_missing_crossing_retries_with_a_longer_stop_time(pdk, tmp_path, monkeypatch):
-    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path, held=True))
-    backend = SpectreTransientBackend("fake")
+def test_a_missing_optional_crossing_is_omitted_not_retried(pdk, tmp_path, monkeypatch):
     deck = _spectre_deck(pdk)
-    with pytest.raises(MeasurementMissing, match=r"after 2 runs"):
-        backend.run_with_retry(lambda t: replace(deck, tstop_s=t) if t else deck,
-                               tmp_path / "work", None, retries=1)
+    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path, held=True, deck=deck))
+    backend = SpectreTransientBackend("fake")
+    _used, out = backend.run_with_retry(
+        lambda t: replace(deck, tstop_s=t) if t else deck,
+        tmp_path / "work", None, retries=1)
+    # Cycle crossings are optional: a held stage omits them in one run.
+    assert "at1_rise" not in out.values and out.runs == 1
 
 
 def test_a_failing_spectre_names_its_log(pdk, tmp_path, monkeypatch):
-    _fake_spectre(tmp_path, monkeypatch, _ideal_psf(pdk, tmp_path), code=3)
-    with pytest.raises(SimulationFailed, match=r"spectre exited with status 3.*rise\.log"):
+    _fake_spectre(tmp_path, monkeypatch,
+                   _ideal_psf(pdk, tmp_path, deck=_spectre_deck(pdk)), code=3)
+    with pytest.raises(SimulationFailed, match=r"spectre exited with status 3.*cycle\.log"):
         SpectreTransientBackend("fake").run_deck(_spectre_deck(pdk), tmp_path / "work", None)
 
 
@@ -267,7 +294,7 @@ def test_spectre_output_built_from_ngspice_waveforms_measures_like_ngspice(pdk, 
     if end.cell is not None:
         cells.append(end.cell)
     netlists = {c.name: cfg.netlists[0] for c in cells}
-    ng_deck = build_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "rise", end=end,
+    ng_deck = build_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "cycle", end=end,
                          netlists=netlists)
     signals = saved_signals(ng_deck.measures, ng_deck.waveform)
     lines = ng_deck.text.replace("set wr_singlescale",
@@ -302,7 +329,7 @@ def test_spectre_output_built_from_ngspice_waveforms_measures_like_ngspice(pdk, 
         # ngspice snaps a window's ends to its data points; the evaluating
         # backend interpolates them. The ground rail can sit near 0 V.
         rail = name.startswith(("irp_", "irg_"))
-        rel = 0.0 if rail else 1e-2 if name in ("i_init", "q_route") else 1e-3
+        rel = 0.0 if rail else 1e-2 if name in ("i_init", "q_rise", "q_fall") else 1e-3
         assert sp_out.values[name] == pytest.approx(
             ng_out.values[name], rel=rel, abs=5e-4 if rail else 0.0), name
     assert_ir_drops_match(sp_out.values, ng_out.values, pdk.pvt.voltage)
@@ -315,7 +342,7 @@ def test_spectre_measures_an_active_cycle_like_ngspice(pdk, tmp_path, monkeypatc
     from longhaul.sides import Aggressor, SideRoutes
 
     cfg = pdk.cfg
-    sides = SideRoutes(active=True, period_ns=20.0,
+    sides = SideRoutes(period_ns=20.0,
                        left=Aggressor("opposite", stagger=0.25),
                        right=Aggressor("shield"))
     r = route(pdk, length_um=2000.0, family="buf", drive=4, supply_pin_ohms=10.0,
@@ -387,8 +414,8 @@ def test_a_spectre_deck_lists_every_measurement_as_a_comment(pdk):
         expected = "*   " + NGSPICE.render(measure)
         assert expected.startswith("*   meas tran ")
         assert lines.count(expected) == 1, measure.name
-    assert any(line.startswith("* tr_k: transition at each stage end") for line in lines)
-    assert any(line.startswith("* delay: in at 50% to the target") for line in lines)
+    assert any(line.startswith("* a_<edge>: in at 50%") for line in lines)
+    assert any(line.startswith("* q_rise/q_fall: route supply charge") for line in lines)
     assert any(line.startswith("* IR self-drop of cell k:") for line in lines)
     probe = next(i for i, line in enumerate(lines) if line.startswith(".option probe"))
     assert lines.index("* Saved signals: every node and current a measurement or the "

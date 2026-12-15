@@ -67,12 +67,12 @@ def load_limit_f(cell: Cell, max_tran_s: float) -> float | None:
 
 
 def coupling_factor(aggressor: Aggressor) -> float:
-    """The factor the estimate applies to one active neighbor's coupling cap.
+    """The factor the estimate applies to one neighbor's coupling cap.
 
     A neighbor that switches the same way as the victim, with its repeaters
     aligned (no stagger) and no phase lag, moves with the victim stage for
-    stage: its coupling cap carries no charge (0x). Every other active
-    neighbor counts as an opposite switch (2x).
+    stage: its coupling cap carries no charge (0x). Every other neighbor
+    counts as an opposite switch (2x).
     """
     if aggressor.mode == "same" and aggressor.stagger == 0 and aggressor.phase_deg == 0:
         return 0.0
@@ -99,10 +99,7 @@ def stage_seed(cell: Cell, wire: WireModel | None, route: RouteInputs,
                          "Liberty transition table")
     # Each neighbor carries half the wire's lateral coupling cap.
     factors = (coupling_factor(route.sides.left), coupling_factor(route.sides.right))
-    if route.sides.active:
-        c_eff = wire.c_ground_f_per_um + sum(factors) * wire.c_couple_f_per_um / 2
-    else:
-        c_eff = wire.c_f_per_um
+    c_eff = wire.c_ground_f_per_um + sum(factors) * wire.c_couple_f_per_um / 2
     c_in = cell.input_cap_f
     if limit <= c_in:
         return StageSeed(
@@ -112,8 +109,7 @@ def stage_seed(cell: Cell, wire: WireModel | None, route: RouteInputs,
     n = min(max_stages, max(1, math.ceil(c_eff * route.length_um / (limit - c_in))))
     note = (f"starting at N={n}: {cell.name} reaches {max_tran_ns:g} ns "
             f"at {limit * 1e15:.0f} fF; wire {c_eff * 1e18:.0f} aF/um")
-    if route.sides.active:
-        left, right = factors
-        note += (f" (neighbor coupling x{left:g})" if left == right
-                 else f" (neighbor coupling x{left:g} left, x{right:g} right)")
+    left, right = factors
+    note += (f" (neighbor coupling x{left:g})" if left == right
+             else f" (neighbor coupling x{left:g} left, x{right:g} right)")
     return StageSeed(n, limit, c_eff, note)

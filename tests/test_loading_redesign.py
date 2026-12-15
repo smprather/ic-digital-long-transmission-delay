@@ -459,7 +459,7 @@ def test_deck_wire_header_states_each_scale(pdk):
     assert "on the cap to" not in plain_text
 
 
-def _facts_result(pdk, *, below_scale=1.0, above_scale=1.0, active=False):
+def _facts_result(pdk, *, below_scale=1.0, above_scale=1.0):
     from longhaul.probe import ProbeResult
     from longhaul.solve import SolveResult
 
@@ -472,8 +472,7 @@ def _facts_result(pdk, *, below_scale=1.0, above_scale=1.0, active=False):
         key="k", n_stages=4, stage_length_um=route.length_um / 4,
         delay_rise_s=1e-9, delay_fall_s=1e-9,
         tran_rise_s=(1e-10,) * 4, tran_fall_s=(1e-10,) * 4,
-        run_dir=Path("/tmp"), seconds=1.0, ngspice_runs=1, cached=False,
-        mode="active" if active else "lumped")
+        run_dir=Path("/tmp"), seconds=1.0, ngspice_runs=1, cached=False)
     return SolveResult(
         route=route, max_tran_s=0.5e-9, status="met", n_stages=4, probe=probe,
         best_n=4, best_worst_tran_s=1e-10, probe_keys=(), simulated=1, cached=0,
@@ -487,18 +486,11 @@ def test_rc_detail_closing_line_names_scaled_planes(pdk):
     both = detail(_facts_result(pdk, below_scale=1.2, above_scale=1.1))
     assert both is not None
     assert both.splitlines()[-1] == (
-        "under x 1.2, over x 1.1; substrate and coupling as extracted")
-    active = detail(_facts_result(pdk, below_scale=1.2, above_scale=1.1, active=True))
-    assert active is not None
-    assert active.splitlines()[-1] == (
         "under x 1.2, over x 1.1; substrate and coupling as extracted; "
-        "the active deck simulates the neighbors")
+        "the cycle deck simulates the neighbors")
     plain = detail(_facts_result(pdk))
-    assert plain is not None and plain.splitlines()[-1] == "as extracted"
-    plain_active = detail(_facts_result(pdk, active=True))
-    assert plain_active is not None
-    assert plain_active.splitlines()[-1] == (
-        "as extracted; the active deck simulates the neighbors")
+    assert plain is not None and plain.splitlines()[-1] == (
+        "as extracted; the cycle deck simulates the neighbors")
     # The effective rows scale under/over only; coupling and substrate stay extracted.
     values = outputs.values(_facts_result(pdk, below_scale=1.2, above_scale=1.1))
     stage = 5000.0 / 4
@@ -516,7 +508,7 @@ def test_scale_labels_are_shared_and_cap_multiplier_is_gone():
     assert "cap_multiplier" not in labels.SETTING_LABELS
 
 
-def test_lumped_deck_at_scale_one_uses_no_multiplier(pdk):
+def test_cycle_deck_at_scale_one_uses_no_multiplier(pdk):
     route = make_route(pdk, family="buf", drive=4)
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_split_cap)
     end = end_spec(pdk.cfg, pdk.catalog, route)
@@ -529,6 +521,6 @@ def test_lumped_deck_at_scale_one_uses_no_multiplier(pdk):
     assert "cap multiplier" not in deck.text
     caps = []
     for line in deck.text.splitlines():
-        if re.match(r"^C[ab]\d+_\d+ ", line):
+        if re.match(r"^Cgvw\d+[ab] |^Cl[lr]w\d+[ab] ", line):
             caps.append(float(line.split()[-1]))
     assert sum(caps) == pytest.approx(wire.c_f_per_um * route.length_um, rel=1e-6, abs=0.0)

@@ -32,8 +32,7 @@ def _fake_simulate(errors_by_drive, calls=None, *, delay_rise=GOLDEN_DELAY_RISE,
         if calls is not None:
             calls.append(SimpleNamespace(
                 drive=route.drive, m=tech.cfg.pi_per_span, n_stages=n_stages,
-                length_um=route.length_um, period_ns=route.sides.period_ns,
-                active=route.sides.active))
+                length_um=route.length_um, period_ns=route.sides.period_ns))
         if cancel_on_call is not None and calls is not None and token is not None \
                 and len(calls) == cancel_on_call:
             token.cancel()
@@ -120,9 +119,10 @@ def test_golden_count_caps_the_search(pdk):
     golden_step = drive.steps[-1]
     assert (golden_step.delay_err_pct, golden_step.tran_err_pct) == (0.0, 0.0)
     assert golden_step.passed
-    # The golden count itself was simulated once (for the golden values),
-    # never re-simulated as a search step.
-    assert len([c for c in calls if c.drive == 4 and c.m == 2]) == 1
+    # The golden count was simulated for the golden values, and rerun once
+    # at the period its own delay raised (10 x 2.45 ns > 20 ns), never as a
+    # search step.
+    assert len([c for c in calls if c.drive == 4 and c.m == 2]) == 2
 
 
 def test_cancel_stops_without_an_answer(pdk):
@@ -142,15 +142,51 @@ def test_calibration_uses_one_stage_over_the_full_length(pdk):
     assert all(c.n_stages == 1 and c.length_um == 4321.0 for c in calls)
 
 
-def test_period_is_raised_for_active_routes(pdk):
+def test_period_is_raised_from_the_golden_delay(pdk):
     calls = []
     fake = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)}, calls,
                           delay_rise=3e-9)
-    sides = SideRoutes(active=True, period_ns=20.0, left=Aggressor("opposite"))
+    sides = SideRoutes(period_ns=20.0, left=Aggressor("opposite"))
     _calibrate(pdk, fake, _route(pdk, sides=sides))
-    # One lumped golden sizes the period: 10 x its 3 ns slower delay.
-    assert calls[0].active is False
-    assert all(c.period_ns == pytest.approx(30.0) for c in calls if c.active)
+    # The golden runs at the route's period, then 10 x its 3 ns slower
+    # delay sizes every later run.
+    assert calls[0].period_ns == pytest.approx(20.0)
+    assert all(c.period_ns == pytest.approx(30.0) for c in calls[1:])
+
+
+def test_calibration_doubles_an_infeasible_goldens_period(pdk):
+    calls = []
+    base = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)}, calls,
+                          delay_rise=1e-9)
+
+    def fake(tech, route, n_stages, cancel=None, max_tran_ns=None):
+        if route.sides.period_ns < 40.0:
+            calls.append(SimpleNamespace(period_ns=route.sides.period_ns))
+            return SimpleNamespace(infeasible="does not settle inside its window",
+                                   delay_rise_s=0.0, delay_fall_s=0.0,
+                                   tran_rise_s=(), tran_fall_s=())
+        return base(tech, route, n_stages, cancel=cancel, max_tran_ns=max_tran_ns)
+
+    _calibrate(pdk, fake, _route(pdk, sides=SideRoutes(period_ns=20.0)))
+    periods = [c.period_ns for c in calls]
+    assert periods[:2] == [pytest.approx(20.0), pytest.approx(40.0)]
+    assert all(period >= 40.0 for period in periods[1:])
+
+
+def test_calibration_gives_up_after_six_doublings(pdk):
+    from longhaul.errors import RouteError
+
+    periods = []
+
+    def fake(tech, route, n_stages, cancel=None, max_tran_ns=None):
+        periods.append(route.sides.period_ns)
+        return SimpleNamespace(infeasible="does not settle inside its window",
+                               delay_rise_s=0.0, delay_fall_s=0.0,
+                               tran_rise_s=(), tran_fall_s=())
+
+    with pytest.raises(RouteError, match=r"calibrate: the golden run is infeasible"):
+        _calibrate(pdk, fake, _route(pdk, sides=SideRoutes(period_ns=20.0)))
+    assert periods == [20.0 * 2**k for k in range(7)]
 
 
 def test_cli_calibrate_prints_the_record(pdk, tmp_path, monkeypatch, capsys):
@@ -235,7 +271,10 @@ def test_cli_calibrate_table_has_a_header_and_aligned_columns(pdk, tmp_path,
 
 @pytest.mark.slow
 def test_real_demo_route_calibration(tech):
-    route = _route(tech, length_um=1000.0)  # Metal4 by config default
+    # Period 4 ns: the 1-stage golden over 1000 um delays ~0.8 ns, so the
+    # sizing run settles in a 2 ns half-window and the 10x rule then raises
+    # the period to ~8 ns for the remaining runs, all far under 20 ns.
+    route = _route(tech, length_um=1000.0, sides=SideRoutes(period_ns=4.0))  # Metal4 by config default
     result = calibrate_pi(
         tech, route, 0.5, target_pct=1.0,
         golden_um=smallest_cell_width_um(tech.catalog))

@@ -209,17 +209,24 @@ def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path, monkeypatch):
 
 
 def _values(deck):
-    base = 1e-9 if deck.edge == "rise" else 2e-9
-    vals = {"delay": base}
-    first = 1e-10 if deck.edge == "rise" else 4e-10
-    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
-        vals[name] = first + (k - 1) * 1e-10
-    for k, name in enumerate((n for n in deck.names if n.startswith("tr_")), start=1):
-        vals[name] = base * k * deck.derate
-    vals["t_settle"] = 4e-10 if deck.edge == "rise" else 4.2e-10
-    vals["q_route"] = 2e-13 if deck.edge == "rise" else 1.8e-13
-    vals["i_init"] = 1e-6 if deck.edge == "rise" else 3e-6
-    return vals
+    from longhaul.deck import QUIET_S
+
+    period = (deck.tstop_s - QUIET_S) / 2
+    measured = deck.n_stages + (1 if deck.end is not None
+                                 and deck.end.kind == "restorer" else 0)
+    values = {"q_rise": 2e-13, "q_fall": 1.8e-13, "i_init": 1e-6}
+    for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
+        values[f"a_{edge}"] = base + 40e-12
+        for k in range(1, measured + 1):
+            at = base + 40e-12 + k * 80e-12
+            values[f"lo{k}_{edge}"] = at - 8e-12
+            values[f"hi{k}_{edge}"] = at + 8e-12
+            values[f"at{k}_{edge}"] = at
+            values[f"irs_{k}_{edge}"] = base + 20e-12
+            values[f"ire_{k}_{edge}"] = base + 120e-12
+            values[f"irp_{k}_{edge}"] = 1.07
+            values[f"irg_{k}_{edge}"] = 0.005
+    return values
 
 
 def counting_runner(calls, lock, fail=False):
@@ -248,8 +255,8 @@ def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jo
     patch_runner(monkeypatch, tech, counting_runner(calls, lock, fail=True))
     with Schedule(tech, jobs=jobs) as schedule:
         wave = run_wave(schedule, [(r, 0.5) for r in four_routes(pdk)], budget=1)
-    # One probe: a rise and a fall deck, and the three other candidates never launched.
-    assert sorted(calls) == ["fall", "rise"]
+    # One probe: the one cycle deck, and the three other candidates never launched.
+    assert sorted(calls) == ["cycle"]
     assert (wave.simulated, wave.cached) == (1, 0)
     assert sorted(r.status for r in wave.rows) == ["budget"] * 3 + ["failed"]
 
@@ -265,10 +272,10 @@ def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, job
     ledger = probe.ProbeLedger()
     with Schedule(tech, jobs=jobs) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
-    # Every candidate passes at its first probed count, so one probe - two decks - apiece.
+    # Every candidate passes at its first probed count, so one probe apiece.
     assert [r.status for r in wave.rows] == ["met"] * 4
     assert (wave.simulated, wave.cached) == (ledger.launched, 0) == (4, 0)
-    assert len(calls) == 2 * wave.simulated
+    assert len(calls) == wave.simulated
 
 
 @pytest.mark.slow
@@ -292,7 +299,7 @@ def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypat
     assert wave.rows[-1].cached == 1 and wave.rows[-1].simulated == 0
     assert (ledger.launched, ledger.hits) == (1, 1)
     assert (wave.simulated, wave.cached) == (1, 1)
-    assert len(calls) == 2 * ledger.launched
+    assert len(calls) == ledger.launched
 
 
 @pytest.mark.slow
@@ -312,7 +319,7 @@ def test_a_partial_wave_keeps_the_candidate_that_completed(pdk, tmp_path, monkey
     assert done[0].n_stages is not None
     assert done[0].delay_worst_s is not None and done[0].energy_cycle_j is not None
     assert [r.status for r in wave.rows].count("budget") == 3
-    assert len(calls) == 2 * ledger.launched == 2
+    assert len(calls) == ledger.launched == 1
 
 
 def test_a_wave_stops_reporting_progress_once_cancelled():

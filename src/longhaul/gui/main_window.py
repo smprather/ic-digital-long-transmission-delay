@@ -99,6 +99,7 @@ from longhaul.gui.widgets import (
     format_length,
     read_length,
     side_routes_row,
+    side_routes_summary,
 )
 from longhaul.liberty import find_libraries
 from longhaul.model import (
@@ -328,30 +329,6 @@ class _EdgeTrace:
     delay_s: float
 
 
-WAVE_PAD = 0.05  # the axis runs this fraction past node B's settle
-
-
-def _wave_right_ns(probe, traces: list[_EdgeTrace]) -> float | None:
-    """The waveform's right edge in ns: just past where node B finishes its
-    transition, so the plot shows the whole of both edges.
-
-    Each deck's settle is where node B reaches 99% of its swing (the deck's
-    t_settle measure). The later of the two, padded by WAVE_PAD, sets the edge,
-    never beyond the simulated trace. A probe without settle times shows each
-    trace to its end.
-    """
-    settles = {"rise": probe.t_settle_rise_s, "fall": probe.t_settle_fall_s}
-    right = None
-    for trace in traces:
-        if not trace.times:
-            continue
-        settle = settles[trace.edge]
-        end = trace.times[-1]
-        reach = end if settle is None else min((1.0 + WAVE_PAD) * settle * 1e9, end)
-        right = reach if right is None else max(right, reach)
-    return right
-
-
 class SolveWorker(QThread):
     """Runs one solve. Every exception is captured in `error`, never raised."""
 
@@ -535,7 +512,7 @@ class MainWindow(QMainWindow):
         self._labelled_row(primary, setting_label("via_cuts"), cuts_row)
 
         self._section(primary, "Same layer")
-        self.side_check, self.side_button, side_row = side_routes_row()
+        self.side_label, self.side_button, side_row = side_routes_row()
         self._labelled_row(primary, "", side_row)
 
         self._section(primary, "Below")
@@ -769,7 +746,6 @@ class MainWindow(QMainWindow):
         self.supply_slider.valueChanged.connect(self._schedule)
         self._cut_group.buttonToggled.connect(self._schedule)
         self.end_load_check.toggled.connect(self._schedule)
-        self.side_check.toggled.connect(self._on_side_toggled)
         self.side_button.clicked.connect(self.open_side_dialog)
         self.layer_slider.changed.connect(self._refresh_side_plan)
         self.width_slider.valueChanged.connect(self._refresh_side_plan)
@@ -878,10 +854,9 @@ class MainWindow(QMainWindow):
         return None if value == self.tech.cfg.variation_sigma else value
 
     def side_settings(self) -> SideRoutes:
-        """The dialog's entered settings with `active` from the checkbox."""
-        entered = (self._side_dialog.settings() if self._side_dialog is not None
-                   else self._side_settings)
-        return replace(entered, active=self.side_check.isChecked())
+        """The dialog's entered settings (side routes are always simulated)."""
+        return (self._side_dialog.settings() if self._side_dialog is not None
+                else self._side_settings)
 
     def open_side_dialog(self) -> SideRoutesDialog:
         """Show the one modeless side-routes dialog, creating it on first use."""
@@ -956,13 +931,10 @@ class MainWindow(QMainWindow):
                 tab.tech.cfg = adopted
         self._schedule()
 
-    def _on_side_toggled(self, *_args) -> None:
-        self._schedule()
-        self._refresh_side_plan()
-
     def _on_side_settings_changed(self) -> None:
         if self._side_dialog is not None:
             self._side_settings = self._side_dialog.settings()
+            self.side_label.setText(side_routes_summary(self._side_settings))
         self._schedule()
         self._refresh_side_plan()
 
@@ -1029,13 +1001,10 @@ class MainWindow(QMainWindow):
                 self.cut_buttons[route.via_cuts].setChecked(True)
             self.supply_slider.setValue(route.supply_pin_ohms, preserve_exact=True)
             self.end_load_check.setChecked(route.end_load)
-            # An inactive route carries only the default settings, so it keeps
-            # what the dialog holds; an active one brings its own.
-            if route.sides.active:
-                self._side_settings = route.sides
-                if self._side_dialog is not None:
-                    self._side_dialog.set_settings(route.sides)
-            self.side_check.setChecked(route.sides.active)
+            self._side_settings = route.sides
+            self.side_label.setText(side_routes_summary(route.sides))
+            if self._side_dialog is not None:
+                self._side_dialog.set_settings(route.sides)
             self._refresh_tran_bounds()
             self.tran_slider.setValue(max_tran_ns, preserve_exact=True)
         finally:
@@ -1045,7 +1014,7 @@ class MainWindow(QMainWindow):
 
     def solve_file(self) -> SolveFile:
         """The tab as a SolveFile: every route scalar, the limit, sigma, and
-        the entered neighbor settings with the checkbox's `active`."""
+        the entered neighbor settings."""
         current = self.route()
         values = {name: getattr(current, name) for name in ROUTE_SCALAR_FIELDS}
         values["max_tran_ns"] = self.max_tran_ns()
@@ -1057,13 +1026,13 @@ class MainWindow(QMainWindow):
 
         `show_route` rejects a route no control can show before any control
         moves; the file's entered settings then win over the route's
-        effective ones, even while inactive. Schedules one solve.
+        effective ones. Schedules one solve.
         """
         route = f.route(self.route())
         limit = f.values.get("max_tran_ns", self.max_tran_ns())
         self.show_route(route, limit)
         self._side_settings = f.sides
-        self.side_check.setChecked(f.sides.active)
+        self.side_label.setText(side_routes_summary(f.sides))
         if self._side_dialog is not None:
             self._side_dialog.set_settings(f.sides)
         if "sigma" in f.values:
@@ -1917,7 +1886,7 @@ class MainWindow(QMainWindow):
         self.wave_figure.clear()
         self.side_axes = None
         vdd = result.facts.vdd if result.facts is not None else tech.pvt.voltage
-        if probe is not None and probe.mode == "active":
+        if probe is not None:
             # The victim above, its side routes below, on one time axis.
             ax, side_ax = self.wave_figure.subplots(2, 1, sharex=True,
                                                     height_ratios=(3, 2))
@@ -1928,64 +1897,8 @@ class MainWindow(QMainWindow):
             return
         ax = self.wave_figure.add_subplot()
         self.wave_axes = ax
-        if probe is None:
-            apply_style(self.wave_figure, ax, style)
-            _blank_wave(ax, style)
-            self.wave_figure.set_layout_engine("constrained")
-            self.wave_canvas.draw_idle()
-            return
-        traces: list[_EdgeTrace] = []
-        notes: list[str] = []
-        for edge in ("rise", "fall"):
-            rows = _read_wave(probe.run_dir / f"{edge}_wave.dat")
-            if not rows:
-                continue
-            times = [r[0] * 1e9 for r in rows]
-            v_in = [r[1] for r in rows]
-            v_end = [r[2] for r in rows]
-            arrival = self._arrival_edge(result, edge, tech)
-            level_in = self._input_level(tech, edge, vdd)
-            delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
-            t_in = _first_crossing(times, v_in, level_in, edge)
-            if t_in is None:
-                notes.append(f"{edge} input: node A never crosses {level_in:.3g} V, "
-                             f"so no {edge} delay is marked")
-            traces.append(_EdgeTrace(
-                edge=edge, times=times, v_in=v_in, v_end=v_end, arrival=arrival,
-                level_in=level_in, level_out=delay_target_level(tech.cfg, vdd, arrival),
-                t_in=t_in, t_out=None if t_in is None else t_in + delay * 1e9, delay_s=delay))
         apply_style(self.wave_figure, ax, style)
-        alpha = None
-        for index, trace in enumerate(traces):
-            colour = style.series[index % len(style.series)]
-            ax.plot(trace.times, trace.v_in, color=colour, linestyle="--", linewidth=1.0,
-                    alpha=alpha, label=f"{trace.edge} input", gid=f"trace:{trace.edge}:A",
-                    zorder=2)
-            ax.plot(trace.times, trace.v_end, color=colour, linestyle="-", linewidth=1.6,
-                    alpha=alpha, label=f"{trace.edge} end of line",
-                    gid=f"trace:{trace.edge}:B", zorder=3)
-        if not traces:
-            _blank_wave(ax, style)
-        else:
-            # The levels are named in the legend, so nothing inside the axes can
-            # collide with them.
-            for level, roles in self._thresholds(tech, result, vdd):
-                ax.axhline(level, color=style.muted, linestyle=":", linewidth=0.8,
-                           gid="threshold", zorder=1,
-                           label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
-            self._mark_crossings(ax, traces, style, bool(notes))
-            right = _wave_right_ns(probe, traces)
-            if right is not None:
-                ax.set_xlim(0.0, right)
-            ax.set_xlabel("Time (ns)")
-            ax.set_ylabel("Voltage (V)")
-            # The legend sits outside the axes, so it can never cover a trace.
-            handles, labels = ax.get_legend_handles_labels()
-            self.wave_figure.legend(handles, labels, loc="outside lower center", ncols=2,
-                                    frameon=False, fontsize="small", labelcolor=style.ink)
-            if notes:
-                ax.text(0.01, 0.01, "\n".join(notes), transform=ax.transAxes, ha="left",
-                        va="bottom", color=style.muted, fontsize="small")
+        _blank_wave(ax, style)
         self.wave_figure.set_layout_engine("constrained")
         self.wave_canvas.draw_idle()
 

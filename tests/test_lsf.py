@@ -1031,16 +1031,7 @@ def test_a_probe_job_deadline_overrides_the_settings(tmp_path):
 
 
 def _values(deck: Deck) -> dict:
-    base = 1e-9 if deck.edge == "rise" else 2e-9
-    values = {"delay": base}
-    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
-        values[name] = 1e-10 * k
-    for k, name in enumerate((n for n in deck.names if n.startswith("tr_")), start=1):
-        values[name] = base * k * deck.derate
-    values["t_settle"] = 4e-10 if deck.edge == "rise" else 4.2e-10
-    values["q_route"] = 2e-13 if deck.edge == "rise" else 1.8e-13
-    values["i_init"] = 1e-6 if deck.edge == "rise" else 3e-6
-    return values
+    return _cycle_values(deck)
 
 
 def fake_run(deck, workdir, cancel):
@@ -1121,6 +1112,10 @@ def _cycle_values(deck: Deck, *, drop=None) -> dict:
             values[f"lo{k}_{edge}"] = at - 8e-12
             values[f"hi{k}_{edge}"] = at + 8e-12
             values[f"at{k}_{edge}"] = at
+            values[f"irs_{k}_{edge}"] = base + 20e-12
+            values[f"ire_{k}_{edge}"] = base + 120e-12
+            values[f"irp_{k}_{edge}"] = 1.08 - (0.010 if edge == "rise" else 0.020) * k
+            values[f"irg_{k}_{edge}"] = (0.005 if edge == "rise" else 0.004) * k
     if drop is not None:
         values.pop(drop, None)
     return values
@@ -1142,7 +1137,7 @@ def _active_route(pdk):
     from longhaul.sides import SideRoutes
 
     return route(pdk, length_um=2000.0,
-                 sides=SideRoutes(active=True, period_ns=5.0))
+                 sides=SideRoutes(period_ns=5.0))
 
 
 def test_farm_and_local_execution_publish_the_same_active_probe(pdk, tmp_path, monkeypatch):
@@ -1184,7 +1179,7 @@ def test_farm_and_local_execution_publish_the_same_active_probe(pdk, tmp_path, m
     assert [item["edge"] for item in submitted[0]["edges"]] == ["cycle"]
     assert farm.key == local.key  # scheduler metadata is not in the key
     assert not local.cached and not farm.cached
-    assert farm.mode == "active" and farm.infeasible is None
+    assert farm.infeasible is None
     assert dataclasses.replace(local, run_dir=farm.run_dir, seconds=0.0) == \
         dataclasses.replace(farm, seconds=0.0)
     assert (farm_tech.cache_dir / "probes" / farm.key / "result.json").is_file()
@@ -1206,7 +1201,6 @@ def test_an_infeasible_active_probe_comes_back_from_the_farm(pdk, tmp_path):
     # The worker kept the run despite the missing optional crossing, the
     # submitter validated the response, and the infeasible result published.
     assert len(sched.requests) == 1
-    assert result.mode == "active"
     assert result.infeasible is not None and "fall" in result.infeasible
     assert result.delay_rise_s == 0.0 and result.energy_rise_j is None
     assert again.cached and again.infeasible == result.infeasible

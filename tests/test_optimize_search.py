@@ -821,14 +821,12 @@ def test_spent_budget_can_find_a_cached_alternative(pdk, tmp_path, monkeypatch):
         (workdir / f"{deck.edge}.sp").write_text(deck.text)
         (workdir / f"{deck.edge}.log").write_text("ok")
         values = _deck_values(deck)
-        cap = float(re.search(r"^Ca1_0 \S+ \S+ ([\d.eE+-]+)$",
-                              deck.text, re.M).group(1))
-        # The narrow width: its transition misses the limit. Its first
-        # segment cap is 8.25e-14 (pi_per_span=8 over one 5000 um stage);
-        # the wide width's is 1.5e-13.
-        if cap < 1.1e-13:
-            for name in (n for n in deck.names if n.startswith("tr_")):
-                values[name] = 9e-10 * deck.derate
+        cap = sum(float(line.split()[-1]) for line in deck.text.splitlines()
+                  if re.match(r"^Cl[lr]w\d+[ab] ", line))
+        # The narrow width: its transition misses the limit. Its total lateral
+        # mesh cap is half the wide width's, so one threshold separates them.
+        if cap < 1.5e-12:
+            _widen(values, deck)
         return deck, RunOutput(values, "ok", 0.1, runs=1)
 
     patch_runner(monkeypatch, tech, width_aware_runner)
@@ -840,7 +838,7 @@ def test_spent_budget_can_find_a_cached_alternative(pdk, tmp_path, monkeypatch):
     with Schedule(tech, jobs=2) as schedule:
         found = search(schedule, p)
     assert found.best is not None and found.best.route.width_factor == 2.0
-    assert found.best.delay_worst_s == 1.2e-9
+    assert found.best.delay_worst_s == pytest.approx(80e-12, rel=1e-9, abs=0.0)
     assert (found.simulated, found.cached) == (1, 1)
     # Width 1 was the only launch, and it spent the whole budget.
     assert (found.rows[0].route.width_factor, found.rows[0].simulated) == (1.0, 1)
@@ -855,9 +853,7 @@ def test_a_spent_budget_does_not_walk_the_entire_fallback_domain(pdk, tmp_path, 
     def runner(make_deck, workdir, cancel, retries=3):
         deck, outcome = counting_runner(calls, threading.Lock())(
             make_deck, workdir, cancel, retries)
-        for key in outcome.values:
-            if key.startswith("tr_"):
-                outcome.values[key] = 9e-10 * deck.derate
+        _widen(outcome.values, deck)
         return deck, outcome
 
     patch_runner(monkeypatch, tech, runner)
@@ -865,7 +861,7 @@ def test_a_spent_budget_does_not_walk_the_entire_fallback_domain(pdk, tmp_path, 
     p = problem(free={"width_factor": widths}, budget_sims=1, seed_max=2)
     with Schedule(tech, jobs=2) as schedule:
         found = search(schedule, p)
-    assert len(calls) == 2 and found.simulated == 1
+    assert len(calls) == 1 and found.simulated == 1
     assert [(r.route.width_factor, r.status) for r in found.rows] == [
         (1.0, "cannot_meet"), (1.1, "budget"), (1.2, "budget")]
 
@@ -874,15 +870,34 @@ def test_a_spent_budget_does_not_walk_the_entire_fallback_domain(pdk, tmp_path, 
 
 
 def _deck_values(deck):
-    vals = {"delay": 1e-9 if deck.edge == "rise" else 1.2e-9}
-    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
-        vals[name] = 1e-10 * k
-    for name in (n for n in deck.names if n.startswith("tr_")):
-        vals[name] = 1e-11 * deck.derate  # every count meets the limit
-    vals["t_settle"] = 4e-10
-    vals["q_route"] = 2e-13
-    vals["i_init"] = 1e-6
-    return vals
+    from longhaul.deck import QUIET_S
+
+    period = (deck.tstop_s - QUIET_S) / 2
+    measured = deck.n_stages + (1 if deck.end is not None
+                                 and deck.end.kind == "restorer" else 0)
+    values = {"q_rise": 2e-13, "q_fall": 1.8e-13, "i_init": 1e-6}
+    for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
+        values[f"a_{edge}"] = base + 40e-12
+        for k in range(1, measured + 1):
+            at = base + 40e-12 + k * 80e-12
+            values[f"lo{k}_{edge}"] = at - 8e-12
+            values[f"hi{k}_{edge}"] = at + 8e-12
+            values[f"at{k}_{edge}"] = at
+            values[f"irs_{k}_{edge}"] = base + 20e-12
+            values[f"ire_{k}_{edge}"] = base + 120e-12
+            values[f"irp_{k}_{edge}"] = 1.07
+            values[f"irg_{k}_{edge}"] = 0.005
+    return values
+
+
+def _widen(values, deck):
+    # Every count misses the limit: widen each slew band to 0.9 ns / derate.
+    for name in list(values):
+        if name.startswith("at") and "_" in name:
+            k, edge = name[2:].split("_")
+            values[f"lo{k}_{edge}"] = values[name] - 450e-12 * deck.derate
+            values[f"hi{k}_{edge}"] = values[name] + 450e-12 * deck.derate
+    return values
 
 
 def counting_runner(calls, lock):
@@ -905,9 +920,9 @@ def test_a_run_reports_the_probes_it_admitted(pdk, tmp_path, monkeypatch, jobs):
     p = problem(free={"width_factor": (1.0, 2.0)}, budget_sims=5)
     with Schedule(tech, jobs=jobs) as schedule:
         found = search(schedule, p, ledger=ledger)
-    # Every probe is one rise and one fall deck; the report is the launches, not the
+    # Every probe is the one cycle deck; the report is the launches, not the
     # rows that happened to finish.
-    assert len(calls) == 2 * ledger.launched
+    assert len(calls) == ledger.launched
     assert found.simulated == ledger.launched
     assert found.simulated + found.cached == ledger.launched + ledger.hits
     assert found.simulated <= p.budget_sims
@@ -924,7 +939,7 @@ def test_a_budget_exhausted_run_keeps_the_candidates_it_finished(pdk, tmp_path,
     p = problem(free={"width_factor": (1.0, 2.0, 3.0, 4.0)}, budget_sims=2)
     with Schedule(tech, jobs=2) as schedule:
         found = search(schedule, p, ledger=ledger)
-    assert ledger.launched == 2 and len(calls) == 4
+    assert ledger.launched == 2 and len(calls) == 2
     assert found.simulated == 2
     finished = [r for r in found.rows if r.status == "met"]
     assert finished and found.best is not None

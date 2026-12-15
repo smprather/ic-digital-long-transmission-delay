@@ -18,12 +18,11 @@ def plan(pdk, catalog=None, backend=None, **sweep):
 def test_sweep_routes_carry_the_sides(pdk):
     spec = parse_sweep({
         "sweep": {"x": {"param": "length_um", "values": [1000.0, 2000.0]}},
-        "sides": {"active": True, "period_ns": 5.0,
+        "sides": {"period_ns": 5.0,
                   "left": {"mode": "same", "phase_deg": 30.0, "stagger": 0.1}}})
     planned = plan_sweep(spec, pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
 
     assert planned.routes
-    assert all(route.sides.active for route in (r.route for r in planned.routes))
     assert all(route.sides == spec.sides.effective()
                for route in (r.route for r in planned.routes))
 

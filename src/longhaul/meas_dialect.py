@@ -144,18 +144,14 @@ HSPICE = HspiceDialect()
 _V = Signal("v", "x")
 _VO = Signal("v", "o1")
 _I = Signal("i", "VSENSE")
-# One of every shape the lumped and active deck builders emit.
+# One of every shape the cycle deck builder emits.
 REPRESENTATIVE: tuple[Measure, ...] = (
-    Measure("tr_1", "trig_targ", trig=Crossing(_V, 0.2, "rise"),
-            targ=Crossing(_V, 0.8, "rise")),
-    Measure("delay", "trig_targ", trig=Crossing(_V, 0.54, "rise", after_s=1e-10),
-            targ=Crossing(_VO, 0.54, "fall")),
     Measure("a_rise", "when", targ=Crossing(_V, 0.54, "rise", after_s=1e-10)),
-    Measure("t_settle", "when", targ=Crossing(_VO, 0.99, "rise")),
+    Measure("lo1_rise", "when", targ=Crossing(_VO, 0.2, "rise", after_s=1e-10)),
     Measure("i_init", "avg", signal=_I, start_s=0.0, stop_s=1e-10),
-    Measure("irp_1", "avg", signal=_VO, start_at="irs_1", stop_at="ire_1"),
-    Measure("q_route", "integ", signal=_I, start_s=1e-10, stop_at="t_settle"),
-    Measure("q_fixed", "integ", signal=_I, start_s=0.0, stop_s=2e-10),
+    Measure("irp_1_rise", "avg", signal=_VO, start_at="irs_1_rise",
+            stop_at="ire_1_rise"),
+    Measure("q_rise", "integ", signal=_I, start_s=1e-10, stop_s=2e-10),
 )
 
 

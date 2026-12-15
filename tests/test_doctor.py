@@ -12,11 +12,12 @@ from helpers import route as make_route
 
 from longhaul.cache import probe_key
 from longhaul.config import LsfSettings
-from longhaul.deck import Deck, end_spec
+from longhaul.deck import Deck
 from longhaul.doctor import Check, run_doctor
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.execution import FarmStats, LocalExecutor, ProbeOutcome
 from longhaul.farm_worker import run_request
+from longhaul.model import end_spec
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.probe import probe_job
 from longhaul.sides import Aggressor, SideRoutes
@@ -32,15 +33,15 @@ def test_probe_job_matches_simulate_key(tech):
                          max_tran_ns=0.5)
     job = probe_job(tech, route, 1, max_tran_ns=0.5)
     assert job.key == expected
-    assert job.decks == ("rise", "fall")
+    assert job.decks == ("cycle",) and job.retries == 0
 
 
-def test_probe_job_refuses_an_active_route(pdk, tmp_path):
+def test_probe_job_builds_a_cycle_job_for_any_route(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path / "cache")
     route = replace(make_route(pdk), sides=SideRoutes(
-        active=True, left=Aggressor("opposite")))
-    with pytest.raises(ValueError, match="lumped"):
-        probe_job(tech, route, 1)
+        left=Aggressor("opposite")))
+    job = probe_job(tech, route, 1)
+    assert job.decks == ("cycle",) and job.retries == 0
 
 
 def test_probe_job_touches_no_cache(pdk, tmp_path):
@@ -50,7 +51,7 @@ def test_probe_job_touches_no_cache(pdk, tmp_path):
     staging = tmp_path / "staging"
     staging.mkdir()
     outcome = LocalExecutor(tech.transient_backend).run_probe(job, staging)
-    assert outcome.edges["rise"].output.values["delay"] > 0
+    assert outcome.edges["cycle"].output.values["at1_rise"] > 0
     assert not (tmp_path / "cache" / "probes").exists()
     assert not (tmp_path / "cache" / "probes.jsonl").exists()
 
@@ -89,6 +90,11 @@ def test_farm_response_carries_the_host(tmp_path):
 def _demo_copy(tmp_path, *replacements, source="demo.toml"):
     demo_dir = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"
     text = (demo_dir / source).read_text()
+    # pi_per_span=1 unless the test itself replaces it: doctor checks plumbing
+    # (report lines, farm/local agreement), not wire accuracy, and one pi per
+    # span simulates far faster.
+    if not any("pi_per_span" in old for old, _new in replacements):
+        text = text.replace("pi_per_span = 8", "pi_per_span = 1", 1)
     for old, new in replacements:
         assert old in text
         text = text.replace(old, new, 1)

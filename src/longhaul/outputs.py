@@ -235,8 +235,7 @@ def _geometry_field(name: str) -> Callable[[SolveResult], Any]:
 
 
 def _rc_active(result: SolveResult) -> bool:
-    probe = getattr(result, "probe", None)
-    return probe is not None and probe.mode == "active"
+    return getattr(result, "probe", None) is not None
 
 
 def _rc_split(f) -> tuple[float, float, float] | None:
@@ -367,7 +366,7 @@ def _rc_components_detail(result: SolveResult, *, effective: bool,
         else:
             line = "as extracted"
         if _rc_active(result):
-            line += "; the active deck simulates the neighbors"
+            line += "; the cycle deck simulates the neighbors"
         lines.append(line)
     return "\n".join(lines)
 
@@ -580,9 +579,9 @@ def by_name(name: str) -> Output:
     return _BY_NAME[canonical_name(name)]
 
 
-# An active probe's energies are the victim rail's window charge, leakage
-# included, so the panel and the CLI say so instead of the lumped labels.
-_ACTIVE_LABELS = {
+# A probe's energies are the victim rail's window charge, leakage included,
+# so the panel and the CLI say so.
+_CYCLE_LABELS = {
     "energy_rise_j": "Victim E(0->1), incl. leakage",
     "energy_fall_j": "Victim E(1->0), incl. leakage",
     "energy_cycle_j": "Victim supply energy / cycle, incl. leakage",
@@ -590,10 +589,10 @@ _ACTIVE_LABELS = {
 
 
 def label(output: Output, result: "SolveResult") -> str:  # noqa: UP037
-    """The label `output` carries for `result`: active energies are renamed."""
+    """The label `output` carries for `result`: probe energies are renamed."""
     probe = getattr(result, "probe", None)
-    if probe is not None and probe.mode == "active" and output.name in _ACTIVE_LABELS:
-        return _ACTIVE_LABELS[output.name]
+    if probe is not None and output.name in _CYCLE_LABELS:
+        return _CYCLE_LABELS[output.name]
     route = getattr(result, "route", None)
     if route is not None:
         if output.name == "c_below_stage_f":

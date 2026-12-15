@@ -53,7 +53,6 @@
     "fanout": 3,
     "policy": "auto"
   },
-  "pull_ohms": 0.0,
   "pvt": {
     "corner": "SS",
     "temperature": 125.0,

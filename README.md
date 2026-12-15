@@ -292,11 +292,17 @@ problem and the old window stays exactly as it was, still usable.
 
 ### The deck
 
-Each solve writes two ngspice decks (a rising and a falling input) for `N`
-stages. A stage is one standard-cell instance driving one wire run of
-`length_um / N`, modelled as `path.pi_per_span` equal π
-sections. The deck also carries via resistance, the supply-pin resistance and
-the end structure: an open wire end, a load cell, or a restorer.
+Each probe writes one cycle deck for `N` stages: the victim wire and its
+two neighbor wires switch through two cycles (a quiet window, then the
+measured second cycle), and the rise and fall delays are read from the
+two windows. A stage is one standard-cell instance driving one wire run of
+`length_um / N`, modelled as `path.pi_per_span` mesh pieces (more where
+neighbor repeaters or shield taps land). The deck also carries via
+resistance, the supply-pin resistance, the neighbor repeaters and outer
+routes, and the end structure: an open wire end, a load cell, or a
+restorer. There is no lumped deck and no off switch for the neighbors:
+same-layer coupling is always simulated between explicit neighbor wires,
+never scaled.
 
 Every cell output is biased with a `.nodeset` at its settled pre-edge level
 (0 V for a node about to rise, VDD for one about to fall). That helps the
@@ -532,8 +538,8 @@ needs fewer.
 By default the search starts at an estimate instead of 1: the cell's Liberty
 transition tables give the largest load at which a stage driven with a
 `max_tran` input still meets `max_tran`, and spreading the route's capacitance
-over that load gives the estimate `N0`, the first candidate. With active
-neighbors, each neighbor's half of the coupling cap counts double, except for a
+over that load gives the estimate `N0`, the first candidate. Each
+neighbor's half of the coupling cap counts double, except for a
 neighbor that switches the same way with no stagger and no phase lag: it moves
 with the victim, so its half counts zero. Each round probes a candidate
 and the count below it, and the search ends when a count passes and the count
@@ -545,7 +551,7 @@ puts the next one close. `solve.probe_window` caps how many counts a round
 probes, and the optimizer probes one count at a time.
 
 Narrow rounds matter because probes near and above the answer are the costly
-ones, and with active neighbors a probe's cost climbs steeply as `N` grows: a
+ones, and a probe's cost climbs steeply as `N` grows: a
 wide first batch spends its CPU on counts the verdict then discards.
 `probe_window = 4` finishes sooner on idle cores and spends more CPU to do it.
 
@@ -697,20 +703,22 @@ cells that have mapped ports, so only those probes re-simulate.
 
 ### Energy
 
-Each deck carries two ideal supplies with 0 V sense sources: a **route** rail
-for the drive cell and repeaters (and the restorer), and a **load** rail for
-the end-load cell (or the restorer's fanout). Route energy integrates the route
-rail only, so the load cell's own supply is never counted:
+The cycle deck carries ideal supplies with 0 V sense sources: a **route**
+rail for the drive cell and repeaters (and the restorer), a **load** rail
+for the end-load cell (or the restorer's fanout), and a neighbor rail for
+the side-route repeaters. Route energy integrates the route rail only, so
+the load cell's own supply is never counted:
 
 ```
-E = VDD * q_route - VDD * (i_init_this + i_init_other) / 2 * (t_settle - t_edge)
+E_rise = VDD * q_rise
+E_fall = VDD * q_fall
 ```
 
-`q_route` is the charge the route rail delivers from the input edge to
-`t_settle` (99% of the swing); `i_init` is the mean route-rail current over the
-quiet interval before the edge, and the leakage term subtracts the mean of this
-deck's initial current and the other edge's, because that deck starts in this
-deck's final state. `ideal_ratio` compares the cycle energy to `c_sw · VDD²`,
+`q_rise` and `q_fall` are the charges the route rail delivers over the
+rise and fall half-cycle windows of the measured cycle; leakage during
+those windows is included. `i_init` is the mean route-rail current over
+the quiet window before the first cycle, recorded as both edges' initial
+current. `ideal_ratio` compares the cycle energy to `c_sw · VDD²`,
 where `c_sw` counts every input a route cell drives. On this hardware a 1–10 mm
 route measures about 1.03–1.2× ideal and a very short one 3–4×, because the
 driver cell's own switching charge dominates when the wire is negligible.
@@ -814,9 +822,12 @@ table has to be a table (`spice = 3` is refused naming `spice`), a value has to
 have its declared type, and every number that a solve divides by, counts with
 or measures against is range-checked and named in the error
 (`solve.max_stages`, `path.pi_per_span`, `path.default_length_um`,
-`cells.default_drive`, `wire.via_cuts.default`, `experimental.pull_ohms`,
+`cells.default_drive`, `wire.via_cuts.default`,
 `side_routes.shield_tap_um`, `rc.tc_reference_c`,
-`measure.delay_target_swing_pct`). The delay swing target
+`measure.delay_target_swing_pct`). A config still holding
+`[experimental] pull_ohms` is refused with
+`experimental.pull_ohms was removed in 0.10.0: side routes are always simulated; delete [experimental]`.
+The delay swing target
 must be finite and strictly between 0 and 100. `[variation] sigma` must be
 finite and at least 0 (`0` disables variation).
 
@@ -860,7 +871,7 @@ table with its comment above it.
 An inserted value is active and pinned: a later longhaul that changes a
 default leaves the value in this file alone; delete the line to follow the new
 default. Keys inside optional feature tables (`[execution.lsf]`,
-`[spice.lpe*]`, `[side_routes]`, `[experimental]`, `[variation]`) are never
+`[spice.lpe*]`, `[side_routes]`, `[variation]`) are never
 added, and neither are required keys.
 
 To be asked before an update:
@@ -993,7 +1004,6 @@ max_tran_ns = 0.5
 sigma = 3.0
 
 [sides]
-active = false
 period_ns = 20.0
 left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
 right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
@@ -1003,7 +1013,9 @@ Fields the file omits keep the config defaults. Neighbor settings cannot be
 set with `--set`; they come from a solve, sweep or optimize file. A
 `cap_multiplier` key is refused here as it is in Sweep and Optimize files:
 it was removed in 0.10.0 because coupling is never scaled — use
-`below_scale` and `above_scale` for the layers below and above.
+`below_scale` and `above_scale` for the layers below and above. An
+`active` key in `[sides]` is likewise refused, true or false, as removed
+in 0.10.0 — side routes are always simulated; delete the key.
 
 ### Calibrating the π count
 
@@ -1024,9 +1036,13 @@ uses `ceil(length / golden_um)` pi segments; `--golden-um` defaults to the
 smallest cell width in the catalog, so it scales with the node. Both the
 route's drive and its family's strongest drive are measured (the strongest
 span is the most wire-dominated, hence the worst transition error), and the
-answer is the larger count. An active route's cycle period is raised for
-the calibration runs only — at least ten times the lumped golden's slower
-delay — so the one long stage settles inside its windows. The printed
+answer is the larger count. The golden runs at the route's own period;
+while it is infeasible (the one long stage cannot settle inside a
+half-period), the period doubles and the golden reruns, at most six
+doublings, after which calibration refuses naming the golden run
+infeasible. Once it is feasible, if ten times its slower delay exceeds
+the period, the period is set to that ten-times value and the golden
+reruns at it; that period is used for every later calibration run. The printed
 answer line goes in the config's `[path]` table:
 
 ```toml
@@ -1073,9 +1089,9 @@ input pane is grouped by teal section headings: **Inputs**, **Geometry**,
 **Same layer**, **Below**, **Above**, **Load** and **Supply**. **Inputs**
 leads with **Length**, **Vth**, **Family**, **Drive**, **Routing layer**,
 **Max transition** and **N sigma**.
-**Geometry** holds Width, Spacing and Via cuts. **Same layer** holds the
-**Active side routes** checkbox and its gear button (see
-[Side routes](#side-routes) below). **Below** opens with a **Metal below**
+**Geometry** holds Width, Spacing and Via cuts. **Same layer** holds
+`Side routes`, a muted summary of the two neighbor modes, and its gear
+button (see [Side routes](#side-routes) below). **Below** opens with a **Metal below**
 checkbox and the layer combo on the same row, with **Below density** and
 **Below scale** under it; **Above** mirrors it with **Metal above**, the
 layer-above combo, **Above density** and **Above scale**. Each checkbox is
@@ -1147,13 +1163,10 @@ The results area has two tabs:
   delay** is the late-critical edge's nominal delay while **Worst nominal
   delay** is the larger nominal edge delay. The two worst IR-drop rows are
   **Worst IR drop** (mV) and **Worst IR drop / VDD** (%).
-- **End-of-line waveform**: both edges against time in ns, with the VDD/2 and
-  `[measure] delay_target_swing_pct` levels marked and each delay annotated at
-  the input's threshold crossing plus the delay, where its trace crosses the
-  swing level. For an active side-routes result the plot instead shows the
-  measured switching cycle over both windows, shaded and labelled, in two
-  panels on one time axis. The upper panel is the victim at both ends, with
-  each window's delay bracket read from the probe's own delays. The lower
+- **End-of-line waveform**: the measured switching cycle over both
+  windows, shaded and labelled, in two panels on one time axis, with the
+  VDD/2 and `[measure] delay_target_swing_pct` levels marked and each
+  window's delay bracket read from the probe's own delays. The upper panel is the victim at both ends. The lower
   panel is each driven neighbor at both ends (a shield neighbor is not
   drawn) beside the victim's end of line, with each same- or
   opposite-polarity neighbor's outer route far end drawn in the neighbor's
@@ -1188,15 +1201,13 @@ including a file loaded or saved as in the tab.
 window with the top-level SPICE deck(s) the solved design's chosen probe
 simulates, rebuilt through the active simulator's
 own deck builder with the include/lib paths a real run uses (not read from the
-probe cache, whose farm staging paths may be gone). A lumped route has `rise`
-and `fall` tabs; an active side route has one `cycle` tab. Each deck explains
+probe cache, whose farm staging paths may be gone). The deck explains
 itself: comments give the route, corner, input ramp and stop time, what each
 block of elements is, and what every measurement means. The window is titled
 with the solved design — not the current controls — and shows the simulator,
-edge and probe key under the text; **Save As...** writes the visible tab's deck
-byte for byte. The stop time in a rebuilt deck is the first-attempt estimate,
-so a deck that needed a retry's longer stop time can miss a measurement when run
-by hand; the window says so. If the technology has changed since the solve (a
+edge and probe key under the text; **Save As...** writes the
+visible deck byte for byte. The stop time in a rebuilt deck is the cycle's
+fixed stop (the quiet window plus two periods). If the technology has changed since the solve (a
 reloaded config, or a result loaded from elsewhere), the window still shows the
 deck the current technology would simulate and warns that its probe key differs
 from the solved one.
@@ -1252,16 +1263,16 @@ window's solves; the shipped config keeps its value until you edit it.
 
 #### Side routes
 
-All three tabs carry an **Active side routes** checkbox and a gear button
-(**Side-route settings**) that opens the side-routes dialog. In the Solve
-tab it sits in the **Same layer** section, with the tooltip "Off: the
-neighbors are quiet and grounded (the fast lumped deck). On: they switch
-as the side-route settings say." The Optimize tab's **Fixed parameters**
+All three tabs carry a **Side routes** summary and a gear button
+(**Side-route settings**) that opens the side-routes dialog. There is no
+on/off switch: the neighbors are always simulated, and each does what its
+mode says. In the Solve tab the summary sits in the **Same layer** section —
+a muted line naming the two modes, `Opposite polarity / Opposite
+polarity` by default — and the Optimize tab's **Fixed parameters**
 follow the same section order, Same layer included. In the Sweep tab it
 sits just above the parameter table, since that table lists only what a
-sweep can vary. With the checkbox off the neighbors are quiet and
-grounded and same-layer coupling is never scaled; the dialog holds, for
-each neighbor wire beside the victim:
+sweep can vary. The dialog holds, for each neighbor wire beside the
+victim:
 
 - **Mode**: switch with the victim, switch against it, hold at 0, or act as a
   grounded shield tied down every `shield_tap_um` of the config's
@@ -1303,14 +1314,14 @@ Neighbor settings are fixed inputs of a study: a sweep's axes and an optimize
 search's knobs never vary them, and in a file they live in the `[sides]`
 table. **Import Solve tab parameters** copies the Solve settings as entered
 into the Sweep and Optimize tabs; the copy is independent, so editing either
-tab's dialog afterwards does not change the other. With the checkbox off the
-entered values are still kept in the study (and in its file) for later.
+tab's dialog afterwards does not change the other. The entered values are
+kept in the study (and in its file) as entered.
 
 A stage count whose signals cannot settle inside the half-period windows is
 reported in the progress as `N=1: infeasible at 5 ns (...)` and skipped, not
 failed. If no count meets the limit the result warns
 `[sides] infeasible at the 5 ns period: N=...` with the counts that could not
-settle. Active energies are labelled **Victim E(0->1), incl. leakage** (and
+settle. Victim energies are labelled **Victim E(0->1), incl. leakage** (and
 the fall and cycle forms): the whole window's victim charge, leakage
 included, so a per-edge victim energy can be negative when coupled charge
 returns to the supply rail.
@@ -1354,7 +1365,6 @@ simulates them switching together with it:
 
 ```toml
 [sides]
-active = true               # simulate the neighbors (default false)
 period_ns = 20.0            # switching period of victim and neighbors
 timing = "launched"         # launched together, or "aligned" (below)
 left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
@@ -1371,8 +1381,11 @@ neighbor and outer-route repeater from the victim's same-stage signal instead
 of launching it at A, and needs `phase_deg` and `stagger` at 0 on every
 same/opposite side — see the GUI's Side routes section above for what each
 mode means and why aligned exists.
-Every key is optional, and a file without the table is inactive, exactly as
-before. Half the period must exceed the input ramp, and a stage count whose
+Every key is optional, and a file without the table gets the defaults:
+both neighbors `opposite`, no phase lag or stagger, `launched` timing
+and a 20 ns period. An `active` key, true or false, is refused as removed
+in 0.10.0 — side routes are always simulated; delete the key. Half the
+period must exceed the input ramp, and a stage count whose
 signals cannot settle inside a half-period window is reported infeasible
 rather than solved.
 
@@ -1505,8 +1518,9 @@ width_factor = { min = 1.0, max = 4.0, step = 0.5 }
 
 An optional `[sides]` table — the same one the Sweep file documents above —
 puts neighbor wires beside the victim wire in every candidate the search
-solves; a file without it is inactive. Active side routes need
-`experimental.pull_ohms = 0` in the config.
+solves; a file without it uses the defaults (both neighbors `opposite`,
+`launched`, 20 ns). An `active` key is refused as removed in 0.10.0, as in
+Sweep files.
 
 ```sh
 uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
@@ -1551,7 +1565,7 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
 
 ### How the search spends its budget
 
-- **New-probe budget.** A candidate reserves a probe before either edge deck
+- **New-probe budget.** A candidate reserves a probe before its cycle deck
   launches. Failed attempts count and cache hits are free. The budget caps
   launches for candidate selection. An out-of-domain normalization reference
   has separately reported probe costs.
@@ -1620,22 +1634,24 @@ The GUI's third tab does the same search:
 
 ![The Optimize tab after a search, with the Pareto result highlighted in the table and plot](docs/images/optimize-tab.png)
 
-- The base geometry is shown above the settings, with **Import Solve tab parameters** to
-  replace the snapshot explicitly. The settings scroll; **Run optimization**
+- The base geometry is shown above the settings — its base line names the
+  side routes by mode key, e.g. `side routes opposite/opposite` — with
+  **Import Solve tab parameters** to replace the snapshot explicitly. The
+  settings scroll; **Run optimization**
   stays pinned under them, and the file buttons and status line share the bottom
   bar with **Apply selected** and **Apply best**. The shared footer **Cancel**
   stops the run.
 - **Fixed parameters** is a heading over every anchored field, always shown,
   in the Solve tab's section order: length and N sigma (**Inputs**);
-  spacing and via cuts (**Geometry**); active side routes (**Same
-  layer**); **Metal below** with the layer below, below density and below
+  spacing and via cuts (**Geometry**); the side-routes summary and gear
+  (**Same layer**); **Metal below** with the layer below, below density and below
   scale (**Below**); **Metal above** with the layer above, above density
   and above scale (**Above**); end load (**Load**); supply-pin resistance
   (**Supply**). The Metal
   below/above checkboxes are views over `FOX`/`none` (the rules `fox`/`none`
   here): unchecked grays that plane's combo, density and scale. They are editable
   but never searched; Import replaces the route snapshot, and the line above
-  the settings confirms it, side routes on or off included. The detail
+  the settings confirms it, side routes included. The detail
   panel has no Cap mult row; its Below/above row shows the density and
   scale together, e.g. `Metal3 (0.3, ×1.2)`.
 - **Objective** has the hint `Weights; delay defaults to 1. Each term is divided
@@ -1732,7 +1748,7 @@ timeout_s = 900                  # per job, queue wait included
 Memory values are sent with an explicit `M` suffix, so the cluster's
 `LSF_UNIT_FOR_LIMITS` setting never has to be copied into this file.
 
-Each admitted, uncached probe is one `bsub` job with both edges in it; the
+Each admitted, uncached probe is one `bsub` job with its cycle deck in it; the
 coordinator keeps cache lookup, duplicate-probe sharing, the probe budget,
 measurement validation and publication. `bjobs` tracks the job and `bkill`
 cancels only jobs this study submitted, including on timeout and cancellation.
@@ -1805,13 +1821,11 @@ The **RC** group says what the route's wire presents, in two forms:
   applied.
 - **Effective C:** what the simulation uses. Only under and over are
   scaled — under by `below_scale` and over by `above_scale`; substrate and
-  coupling stay as extracted. In a lumped probe the coupling goes to
-  ground unscaled; in an active side-route probe it stays lateral between
-  the victim and the explicit neighbor wires, also unscaled. The
+  coupling stay as extracted. The coupling is lateral between the victim
+  and the explicit neighbor wires, also unscaled. The
   effective detail closes with the scales in force —
   `under x 1.2, over x 1.1; substrate and coupling as extracted`, naming
-  only the scales that are not 1, or just `as extracted` when both are 1 —
-  and an active probe appends `; the active deck simulates the neighbors`.
+  only the scales that are not 1, or just `as extracted` when both are 1.
 
 It lists both for the whole route (`Raw C, route`, `Effective C, route`) and per
 stage (`Raw C / stage`, `Effective C / stage`), where a stage is the route over
@@ -1990,8 +2004,8 @@ The slow convergence tests check that results do not change by more than 0.5%
 when the π-segment length or the transient time step is refined, at a long
 point (`buf_4`, 3000 µm) and a short one (`inv_4`, 50 µm).
 `tests/test_energy.py` checks the energy sanity bounds on real ngspice:
-positive energies that add up, the ideal ratio on a short and a long route, the
-leakage magnitude, and that `t_settle` is after each delay.
+positive energies that add up, the ideal ratio on a short and a long route, and
+the leakage magnitude.
 
 ## Project layout
 
@@ -1999,7 +2013,7 @@ leakage magnitude, and that `t_settle` is after each delay.
 src/longhaul/
   cli.py            command line: check, solve, sweep, gui
   solve.py          the smallest-passing-N search
-  probe.py          one probe: both decks, cache, waveform decimation
+  probe.py          one probe: the cycle deck, cache, waveform decimation
   deck.py           the ngspice deck builder
   model.py          RouteInputs, the π wire model, the Elmore estimate
   tech.py           config + catalog + stack + tool identities
@@ -2028,14 +2042,11 @@ docs/               design, plans and studies
   Transition variation and the moments-based groups (skewness, kurtosis,
   mean-shift) are not modelled. The bundled variation library is synthetic
   development data, not silicon characterization.
-- `[experimental] pull_ohms` is an experiment hook that adds a pull resistor
-  from each stage's ground to true ground. It is off (0) by default and is not
-  validated.
-- The first transient stop time is an estimate: the wire's RC plus the driver's
-  Liberty resistance charging each stage. When a measurement is missing, the
-  probe doubles the stop time, up to 64 times the estimate; the retry carries
-  the correctness, and a probe is accepted only when all delays and
-  transitions are finite and the transitions positive.
+- The cycle deck's stop time is fixed by the period: the quiet window plus
+  two periods. A stage count whose signals cannot settle inside a
+  half-period is infeasible at that period and is skipped, not retried
+  longer; a probe is accepted only when all delays and transitions are
+  finite and the transitions positive.
 - Wire capacitance comes from Magic extraction of a three-wire test structure,
   so it models a wire with neighbours on both sides, not an isolated one.
 - Every solve needs a reducer binary (`[spice.lpe.reduce] algorithm` other

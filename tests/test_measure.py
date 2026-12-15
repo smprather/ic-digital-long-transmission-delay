@@ -89,8 +89,8 @@ def test_avg_and_integ_use_the_trapezoid_with_interpolated_ends():
 
 def test_measures_round_trip_through_json(pdk):
     deck = _deck(pdk, route(pdk, family="buf", drive=4, length_um=2000.0,
-                            supply_pin_ohms=10.0, end_load=True), 3, "rise")
-    assert {"trig_targ", "when", "avg", "integ"} <= {m.kind for m in deck.measures}
+                            supply_pin_ohms=10.0, end_load=True), 3, "cycle")
+    assert {"when", "avg", "integ"} <= {m.kind for m in deck.measures}
     assert any(m.stop_at for m in deck.measures)
     for m in deck.measures:
         assert measure_from_json(json.loads(json.dumps(measure_to_json(m)))) == m
@@ -132,42 +132,6 @@ def _all_waveform_rows(path):
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize(("changes", "kind", "n", "edge"), [
-    ({"family": "buf", "drive": 4, "length_um": 2000.0, "supply_pin_ohms": 10.0,
-      "end_load": True}, None, 3, "rise"),
-    ({"family": "inv", "drive": 4, "length_um": 2000.0, "supply_pin_ohms": 10.0}, "restorer",
-     2, "fall"),
-])
-def test_the_python_engine_agrees_with_ngspice_meas(pdk, tmp_path, changes, kind, n, edge):
-    from dataclasses import replace
-
-    from longhaul.ngspice import run_with_retry
-
-    deck = _deck(pdk, route(pdk, **changes), n, edge, kind)
-    signals = saved_signals(deck.measures, deck.waveform)
-    lines = deck.text.replace("set wr_singlescale", "set wr_singlescale\nset numdgt=12").splitlines()
-    at = next(i for i, line in enumerate(lines) if line.startswith("wrdata "))
-    lines.insert(at + 1, "wrdata all.dat " + " ".join(_signal_text(s) for s in signals))
-    deck = replace(deck, text="\n".join(lines) + "\n")
-
-    # The extra wrdata is spliced into this one text, so a longer stop time would
-    # need a rebuilt deck: a missing measurement must fail here, not rerun the same text.
-    used, out = run_with_retry(lambda _: deck, tmp_path, None, retries=0)
-    rows = _all_waveform_rows(tmp_path / "all.dat")
-    times = [row[0] for row in rows]
-    columns = {signal: [row[i + 1] for row in rows] for i, signal in enumerate(signals)}
-    mine = evaluate(used.measures, times, columns)
-    for name in used.names:
-        # ngspice snaps a window's ends to its data points; a rail average over a
-        # short, steep window therefore differs from the interpolated Python one.
-        # The ground rail can sit near 0 V, so its comparison needs a floor.
-        rail = name.startswith(("irp_", "irg_"))
-        rel = (2e-2 if rail else 1e-2 if name in ("i_init", "q_route") else 1e-3)
-        assert mine[name] == pytest.approx(out.values[name], rel=rel,
-                                           abs=2e-5 if rail else 0.0), name
-
-
-@pytest.mark.slow
 @pytest.mark.parametrize(("changes", "kind", "n"), [
     ({"family": "buf", "drive": 4, "length_um": 2000.0, "supply_pin_ohms": 10.0}, None, 3),
     ({"family": "inv", "drive": 4, "length_um": 2000.0, "supply_pin_ohms": 10.0}, "restorer", 2),
@@ -180,11 +144,11 @@ def test_the_python_engine_agrees_with_ngspice_meas_on_the_cycle_deck(pdk, tmp_p
     from longhaul.sides import Aggressor, SideRoutes
 
     if kind is None:
-        sides = SideRoutes(active=True, period_ns=20.0,
+        sides = SideRoutes(period_ns=20.0,
                            left=Aggressor("opposite", stagger=0.25),
                            right=Aggressor("shield"))
     else:
-        sides = SideRoutes(active=True, period_ns=20.0,
+        sides = SideRoutes(period_ns=20.0,
                            left=Aggressor("same", phase_deg=90.0),
                            right=Aggressor("static0"))
     r = route(pdk, **{**changes, "sides": sides})

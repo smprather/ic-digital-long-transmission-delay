@@ -1,18 +1,28 @@
+import math
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
+from helpers import (
+    demo_cell_library,
+    fake_cap,
+    route,
+    six_port_config,
+    two_vth_catalog,
+    two_vth_models,
+)
 
 from longhaul.deck import (
-    SETTLE_TAIL, Deck, auto_tran_step_ps, build_deck, initial_tstop,
-    max_tran_ramp_seconds, ramp_seconds, stage_edges, stage_transition_estimates,
+    Deck,
+    auto_tran_step_ps,
+    build_deck,
+    max_tran_ramp_seconds,
+    ramp_seconds,
+    stage_edges,
+    stage_transition_estimates,
 )
 from longhaul.model import end_spec, wire_model
-
-from helpers import (
-    demo_cell_library, fake_cap, route, six_port_config, two_vth_catalog, two_vth_models,
-)
 
 SUFFIX = {"f": 1e-15, "p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3}
 
@@ -49,7 +59,7 @@ class Ctx:
     def wire(self, route):
         return wire_model(*self.pdk.model_args, route, cap_fn=fake_cap)
 
-    def deck(self, route, n_stages, edge="rise", cfg=None, th=None, **kw):
+    def deck(self, route, n_stages, edge="cycle", cfg=None, th=None, **kw):
         if "netlists" not in kw:
             # The route cell and its end cell, both mapped to the first PDK netlist.
             cfg_ = cfg or self.cfg
@@ -84,10 +94,8 @@ def test_the_input_ramp_follows_the_max_transition(ctx):
         rel=1e-9, abs=0.0)
     r = ctx.route()
     d = ctx.deck(r, 2, max_tran_ns=0.1)
-    assert f"PWL(0 0 1e-10 0 {1e-10 + ramp:.6g} 1.08)" in d.text
-    end_cap = cell_of(ctx, ctx.cfg.end_load_family, ctx.cfg.end_load_drive).input_cap_f
-    assert d.tstop_s == pytest.approx(initial_tstop(
-        ctx.wire(r), r, 2, ramp, cell_of(ctx, r.family, r.drive), end_cap))
+    assert f"{1e-10 + ramp:.6g}" in d.text
+    assert d.tstop_s == pytest.approx(100e-12 + 2 * r.sides.period_ns * 1e-9)
     # Without a limit the cell's own minimum slew still sets the ramp.
     assert f"{1e-10 + ramp_seconds(cell_of(ctx, r.family, r.drive), th, 'rise'):.6g}" in \
         ctx.deck(r, 2).text
@@ -116,22 +124,24 @@ def test_two_stage_buf_structure(ctx):
     d = ctx.deck(r, 2)
     t = d.text
     assert isinstance(d, Deck)
-    assert d.names == ("delay", "tr_1", "tr_2", "d_1", "d_2", "t_settle", "i_init",
-                       "q_route", "irs_1", "ire_1", "irp_1", "irg_1",
-                       "irs_2", "ire_2", "irp_2", "irg_2")
-    assert d.n_stages == 2
-    assert len(re.findall(r"^R1_\d+ ", t, re.M)) == 8
-    assert len(re.findall(r"^R2_\d+ ", t, re.M)) == 8
-    # The deck writes each value at ~6 significant digits, so a sum of 8 of
-    # them carries text-rounding noise (each value's last digit is a few
-    # 1e-6 relative); rel=1e-5 is the precision of the text, not a floor
-    # that would hide a wrong value.
-    assert sum_values(t, r"^R1_\d+ ") == pytest.approx(
-        w.r_ohm_per_um * 2500, rel=1e-5, abs=0.0)
-    assert sum_values(t, r"^C[ab]1_\d+ ") == pytest.approx(
-        w.c_f_per_um * 2500, rel=1e-5, abs=0.0)
-    assert re.search(r"^Rup1 o1 w1_0 60", t, re.M)
-    assert re.search(r"^Rdn2 w2_8 p2 60", t, re.M)
+    assert d.edge == "cycle" and d.n_stages == 2
+    for name in ("a_rise", "lo1_rise", "hi2_fall", "at2_fall", "q_rise", "q_fall",
+                 "i_init", "irs_1_rise", "ire_2_fall", "irp_2_rise", "irg_1_fall"):
+        assert name in d.names, name
+    assert not ({"delay", "t_settle", "q_route"} & set(d.names))
+    # The deck writes each value at ~6 significant digits, so a sum of the
+    # mesh pieces carries text-rounding noise; rel=1e-5 is the precision of
+    # the text, not a floor that would hide a wrong value. The victim mesh
+    # carries the whole route resistance, its ground caps the ground cap,
+    # and its lateral caps half the coupling (split with the outers' side).
+    assert sum_values(t, r"^Rvw\d+ ") == pytest.approx(
+        w.r_ohm_per_um * 5000, rel=1e-5, abs=0.0)
+    assert sum_values(t, r"^Cgvw\d+[ab] ") == pytest.approx(
+        w.c_ground_f_per_um * 5000, rel=1e-5, abs=0.0)
+    assert sum_values(t, r"^Cl[lr]w\d+[ab] ") == pytest.approx(
+        w.c_couple_f_per_um * 5000, rel=1e-5, abs=0.0)
+    assert re.search(r"^Rup1 o1 vw0b 60", t, re.M)
+    assert re.search(r"^Rdn2 vw\d+ p2 60", t, re.M)
     # Four route-cell supply resistors (two per stage) and the end load's two.
     assert len(re.findall(r"^Rv[pg]\d+ ", t, re.M)) == 4
     assert re.search(r"^RvpL vddl_r vpL ", t, re.M) and re.search(r"^RvgL vgL 0 ", t, re.M)
@@ -146,8 +156,8 @@ def test_two_stage_buf_structure(ctx):
 def test_pi_per_span_gives_four_segments_per_span(ctx):
     cfg = replace(ctx.cfg, pi_per_span=4)
     t = ctx.deck(ctx.route(length_um=3000.0), 3, cfg=cfg).text
-    for k in (1, 2, 3):
-        assert len(re.findall(rf"^R{k}_\d+ ", t, re.MULTILINE)) == 4
+    # The mesh pieces are pi_per_span per stage span, stagger-free here.
+    assert len(re.findall(r"^Rvw\d+ ", t, re.MULTILINE)) == 12
 
 
 def test_zero_supply_ohms_connects_directly(ctx):
@@ -158,20 +168,14 @@ def test_zero_supply_ohms_connects_directly(ctx):
 def test_delay_target_swing(ctx):
     cfg = replace(ctx.cfg, delay_target_swing_pct=90.0)
     r = ctx.route(family="inv", drive=4, end_load=True)
-    t = ctx.deck(r, 3, "rise", cfg=cfg).text
-    assert "targ v(p3) val=0.108 fall=1" in t
+    t = ctx.deck(r, 3, "cycle", cfg=cfg).text
+    assert "when v(p3)=0.108 fall=1" in t
 
 
 def test_no_end_load_ends_open(ctx):
     r = ctx.route(length_um=5000, end_load=False)
     d = ctx.deck(r, 1)
-    assert "Rdn1" not in d.text and "v(w1_8)" in d.text and "XL" not in d.text
-
-
-def test_pull_ohms_adds_stage_nodes(ctx):
-    t = ctx.deck(ctx.route(), 2, cfg=replace(ctx.cfg, pull_ohms=500.0)).text
-    assert re.search(r"^Rpull1 g1 0 500", t, re.M) and re.search(r"^Rpull2 g2 0 500", t, re.M)
-    assert re.search(r"^Ca1_0 w1_0 g1 ", t, re.M)
+    assert "Rdn1" not in d.text and "v(vw" in d.text and "XL" not in d.text
 
 
 def test_zero_vias_chain_directly(ctx):
@@ -179,51 +183,34 @@ def test_zero_vias_chain_directly(ctx):
                   length_um=1000, end_load=True)
     t = ctx.deck(r, 2).text
     assert "Rup" not in t and "Rdn" not in t
-    assert re.search(r"^X1 w1_0 in ", t, re.M) and re.search(r"^X2 w2_0 w1_\d+ ", t, re.M)
-    assert re.search(r"^XL w2_\d+ |^XL .* w2_\d+ ", t, re.M)
+    assert re.search(r"^X1 vw\d+b in ", t, re.M)
+    assert re.search(r"^X2 vw\d+b vw\d+ ", t, re.M)
+    assert re.search(r"^XL eo vw\d+ ", t, re.M)
 
 
-def test_falling_deck_and_tstop(ctx):
+def test_cycle_deck_timing(ctx):
     r = ctx.route()
     d = ctx.deck(r, 2, "fall")
-    assert d.edge == "fall" and re.search(r"^VIN in 0 PWL\(0 1.08 ", d.text, re.M)
-    w = ctx.wire(r)
-    cell = cell_of(ctx, r.family, r.drive)
-    ramp = ramp_seconds(cell, ctx.th, "fall")
-    end_cap = cell_of(ctx, ctx.cfg.end_load_family, ctx.cfg.end_load_drive).input_cap_f
-    assert d.tstop_s == pytest.approx(initial_tstop(w, r, 2, ramp, cell, end_cap))
-    assert ctx.deck(r, 2, tstop_s=3e-9).tstop_s == 3e-9
+    # Every deck is the cycle deck: the named edge and stop time do not
+    # change it, and the stop is the quiet window plus two cycles.
+    assert d.edge == "cycle"
+    assert d.tstop_s == pytest.approx(100e-12 + 2 * r.sides.period_ns * 1e-9)
+    assert ctx.deck(r, 2, tstop_s=3e-9).tstop_s == d.tstop_s
     with pytest.raises(ValueError):
         ctx.deck(r, 0)
-    with pytest.raises(ValueError):
-        ctx.deck(r, 1, "up")
-
-
-def test_initial_tstop_covers_the_driver(ctx):
-    # buf_1 on a wide (low-R) wire: the driver's R*C dominates the wire's own RC.
-    r = ctx.route(family="buf", drive=1, width_factor=10.0, via_cuts=2, end_load=True)
-    buf1, end = cell_of(ctx, "buf", 1), cell_of(ctx, "buf", 4)
-    c_wire = ctx.wire(r).c_f_per_um * r.length_um
-    one = ctx.deck(r, 1).tstop_s
-    assert one >= 5 * buf1.drive_ohms * (c_wire + end.input_cap_f)
-    # Every earlier stage adds about Rd * C_stage; the last one 5 * Rd * C_stage.
-    c4 = c_wire / 4
-    assert ctx.deck(r, 4).tstop_s >= buf1.drive_ohms * (
-        3 * (c4 + buf1.input_cap_f) + 5 * (c4 + end.input_cap_f))
-    assert ctx.deck(replace(r, end_load=False), 1).tstop_s < one
-    assert ctx.deck(replace(r, drive=4), 1).tstop_s < one
 
 
 def test_transition_meas_lines_follow_the_arriving_edge(ctx):
     th, vdd = ctx.th, ctx.pvt.voltage
-    t = ctx.deck(ctx.route(family="inv", drive=4, end_load=True), 2, "rise").text
+    t = ctx.deck(ctx.route(family="inv", drive=4, end_load=True), 2, "cycle").text
     lo_f, hi_f = th.slew_lower_fall / 100 * vdd, th.slew_upper_fall / 100 * vdd
     lo_r, hi_r = th.slew_lower_rise / 100 * vdd, th.slew_upper_rise / 100 * vdd
-    # Stage 1 of an inverter chain falls: trigger on the upper threshold, target the lower.
-    assert (f"meas tran tr_1 trig v(p1) val={hi_f:.6g} fall=1 "
-            f"targ v(p1) val={lo_f:.6g} fall=1") in t
-    assert (f"meas tran tr_2 trig v(p2) val={lo_r:.6g} rise=1 "
-            f"targ v(p2) val={hi_r:.6g} rise=1") in t
+    # Stage 1 of an inverter chain falls in the rise window: its slew band
+    # crossings are at the fall thresholds, windowed by td=.
+    assert f"meas tran lo1_rise when v(p1)={lo_f:.6g} fall=1 td=" in t
+    assert f"meas tran hi1_rise when v(p1)={hi_f:.6g} fall=1 td=" in t
+    assert f"meas tran lo2_rise when v(p2)={lo_r:.6g} rise=1 td=" in t
+    assert f"meas tran hi2_rise when v(p2)={hi_r:.6g} rise=1 td=" in t
 
 
 # --- Task 3: end structures, includes and the auto step -----------------------
@@ -238,6 +225,9 @@ def test_two_rails_and_sense_sources(ctx):
     # Route cells draw from the route rail, the end load from the load rail.
     assert re.search(r"^Rvp1 vdd_r vp1 ", t, re.M) and re.search(r"^Rvp2 vdd_r vp2 ", t, re.M)
     assert re.search(r"^RvpL vddl_r vpL ", t, re.M)
+    assert re.search(r"^VDDN vddn 0 1\.08$", t, re.M)
+    assert re.search(r"^Rvpl1 vddn vpl1 ", t, re.M)
+    assert re.search(r"^Rvpr1 vddn vpr1 ", t, re.M)
     assert not re.search(r"^Rvp\w+ vdd ", t, re.M)
 
 
@@ -261,11 +251,9 @@ def test_restorer_structure(ctx):
     assert re.search(r"^XF .* sg13cmos5l_inv_2 m=3$", t, re.M)
     assert re.search(r"^RvpF vddl_r vpF ", t, re.M)
     assert "XL" not in t
-    # The delay is measured to the restorer output, and its transition is checked too.
-    assert "targ v(ro)" in t
-    assert d.names[:5] == ("delay", "tr_1", "tr_2", "tr_3", "tr_4")
-    assert d.names[5:9] == ("d_1", "d_2", "d_3", "d_4")
-    assert re.search(r"meas tran tr_4 trig v\(ro\)", t)
+    # The delay target and the last transition are read at the restorer output.
+    assert "at4_rise" in d.names and "hi4_fall" in d.names
+    assert re.search(r"meas tran hi4_rise when v\(ro\)=", t)
 
 
 def test_restorer_delay_uses_the_restorer_output_edge(ctx):
@@ -273,8 +261,8 @@ def test_restorer_delay_uses_the_restorer_output_edge(ctx):
     # restorer inverts once more, so its output rises.
     r = ctx.route(family="inv", drive=4)
     end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
-    t = ctx.deck(r, 3, "rise", end=end).text
-    assert "targ v(ro) val=0.54 rise=1" in t
+    t = ctx.deck(r, 3, "cycle", end=end).text
+    assert "v(ro)=0.54 rise=1" in t
 
 
 def test_explicit_open_end_overrides_the_route_flag(ctx):
@@ -282,7 +270,7 @@ def test_explicit_open_end_overrides_the_route_flag(ctx):
     end = end_spec(ctx.cfg, ctx.catalog, r, "open")
     d = ctx.deck(r, 1, end=end)
     assert d.end.kind == "open" and "XL" not in d.text and "Rdn1" not in d.text
-    assert "v(w1_8)" in d.text
+    assert "v(vw" in d.text
 
 
 def test_a_deck_includes_exactly_its_cells_netlists(ctx):
@@ -360,77 +348,20 @@ def test_auto_step_matches_the_estimate(ctx):
 # --- Task 5: the first stop time covers the settle point ----------------------
 
 
-def test_settle_term_is_part_of_the_estimate(ctx, monkeypatch):
-    import longhaul.deck as deck_module
-
-    r = ctx.route(length_um=1000.0)
-    w, cell = ctx.wire(r), cell_of(ctx, "buf", 4)
-    load = cell_of(ctx, ctx.cfg.end_load_family, ctx.cfg.end_load_drive)
-    ramp = ramp_seconds(cell, ctx.th, "rise")
-    tstop = initial_tstop(w, r, 4, ramp, cell, load.input_cap_f)
-    monkeypatch.setattr(deck_module, "SETTLE_TAIL", 0.0)
-    without = initial_tstop(w, r, 4, ramp, cell, load.input_cap_f)
-    # The last stage drives the end load, the earlier ones a repeater's pin.
-    fastest = min(stage_transition_estimates(w, r, 4, cell, load.input_cap_f))
-    assert fastest > 0
-    assert tstop - without == pytest.approx(SETTLE_TAIL * fastest, rel=1e-9, abs=0.0)
-
-
-@pytest.mark.slow
-@pytest.mark.parametrize("family,length_um,n_stages", [
-    ("inv", 50.0, 2), ("buf", 3000.0, 10), ("buf", 10000.0, 20),
-])
-def test_first_tstop_covers_the_settle_point(ctx, family, length_um, n_stages, tmp_path):
-    from longhaul.ngspice import run_with_retry
-
-    r = ctx.route(family=family, length_um=length_um)
-    deck = ctx.deck(r, n_stages)
-    _, out = run_with_retry(lambda t: replace(deck, tstop_s=t) if t else deck, tmp_path, None)
-    assert out.runs == 1, "the first stop time was too short"
-    cell = cell_of(ctx, family, r.drive)
-    load = cell_of(ctx, ctx.cfg.end_load_family, ctx.cfg.end_load_drive)
-    estimate = initial_tstop(ctx.wire(r), r, n_stages,
-                             ramp_seconds(cell, ctx.th, "rise"), cell, load.input_cap_f)
-    settle = max(out.values["t_settle"], 0.0)
-    assert settle < estimate * 0.95
-
-
-def test_energy_meas_lines(ctx):
-    t = ctx.deck(ctx.route(), 2).text
-    vdd = ctx.pvt.voltage
-    settle = 0.99 * vdd
-    assert f"meas tran t_settle when v(p2)={settle:.6g} rise=1" in t
-    assert "meas tran i_init avg i(vsense) from=0 to=100p" in t
-    assert "meas tran q_route integ i(vsense) from=100p to=$&t_settle" in t
-
-
-def test_falling_deck_settle_threshold(ctx):
-    t = ctx.deck(ctx.route(), 2, "fall").text
-    assert f"meas tran t_settle when v(p2)={0.01 * ctx.pvt.voltage:.6g} fall=1" in t
-
-
-def test_settle_targets_the_end_of_line_node(ctx):
-    r = ctx.route(family="inv", drive=4)
-    end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
-    t = ctx.deck(r, 3, end=end).text
-    # The restorer output is the end-of-line node there.
-    assert "meas tran t_settle when v(ro)=" in t
-    open_end = ctx.deck(ctx.route(end_load=False), 1).text
-    assert "meas tran t_settle when v(w1_8)=" in open_end
-
-
 def test_energy_names_are_required(ctx):
-    assert {"t_settle", "q_route", "i_init"} <= set(ctx.deck(ctx.route(), 2).names)
+    names = set(ctx.deck(ctx.route(), 2).names)
+    assert {"q_rise", "q_fall", "i_init"} <= names
+    assert not ({"t_settle", "q_route", "delay"} & names)
 
 
 def test_waveform_line(ctx):
     t = ctx.deck(ctx.route(), 2).text
     assert "set wr_singlescale" in t and "set wr_vecnames" in t
-    assert "wrdata rise_wave_full.dat" in t
+    assert "wrdata cycle_wave_full.dat" in t
     wr = next(line for line in t.splitlines() if line.startswith("wrdata"))
     assert "v(in)" in wr and "v(p2)" in wr
     # Decimation happens in probe, so the measurements must come first.
-    assert t.index("meas tran delay") < t.index("wrdata")
+    assert t.index("meas tran a_rise") < t.index("wrdata")
 
 
 @pytest.mark.slow
@@ -443,12 +374,13 @@ def test_one_deck_measures_energy_and_writes_the_full_waveform(ctx, tmp_path):
     def make(tstop):
         return replace(deck, tstop_s=tstop) if tstop else deck
 
-    _, out = run_with_retry(make, tmp_path, None)
-    assert out.values["q_route"] > 0 and out.values["t_settle"] > 100e-12
+    _, out = run_with_retry(make, tmp_path, None, retries=0)
+    assert out.runs == 1
+    assert all(math.isfinite(out.values[name]) for name in ("q_rise", "q_fall", "i_init"))
     assert 0 < out.values["i_init"] < 1e-3
-    rows = (tmp_path / "rise_wave_full.dat").read_text().splitlines()
+    rows = (tmp_path / "cycle_wave_full.dat").read_text().splitlines()
     # wr_vecnames writes a header row per vector, then the samples.
-    samples = [row for row in rows if len(row.split()) == 3
+    samples = [row for row in rows if len(row.split()) == 9
                and all(part.replace(".", "").replace("-", "").replace("e", "")
                        .replace("+", "").isdigit() for part in row.split())]
     assert len(samples) >= 2
@@ -456,38 +388,7 @@ def test_one_deck_measures_energy_and_writes_the_full_waveform(ctx, tmp_path):
     assert first[0] == pytest.approx(0.0, abs=1e-15)
     # The first column is time, the second the input, the third the end of line.
     assert first[1] == pytest.approx(0.0, abs=1e-3)
-    assert not (tmp_path / "rise_wave.dat").exists()
-
-
-def _meas(deck, name):
-    return next(line for line in deck.text.splitlines() if line.startswith(f"meas tran {name} "))
-
-
-def _side(line, side):  # "trig v(n) val=... rise=1" -> that clause
-    return line.split(f" {side} ", 1)[1].split(" targ ")[0] if side == "trig" else line.split(" targ ", 1)[1]
-
-
-@pytest.mark.parametrize("family, n", [("buf", 3), ("inv", 3), ("inv", 2)])
-def test_stage_delays_chain_the_stage_ends(ctx, family, n):
-    for edge in ("rise", "fall"):
-        d = ctx.deck(ctx.route(family=family), n, edge)
-        names = d.names
-        assert names[1 + n:1 + 2 * n] == tuple(f"d_{k}" for k in range(1, n + 1))
-        assert _side(_meas(d, "d_1"), "trig") == _side(_meas(d, "delay"), "trig")
-        assert _side(_meas(d, f"d_{n}"), "targ") == _side(_meas(d, "delay"), "targ")
-        for k in range(2, n + 1):
-            # d_k starts where d_{k-1} ended: same node, level and edge.
-            assert _side(_meas(d, f"d_{k}"), "trig") == _side(_meas(d, f"d_{k - 1}"), "targ")
-            node = _meas(d, f"tr_{k}").split("trig ")[1].split(" ")[0]
-            assert _side(_meas(d, f"d_{k}"), "targ").startswith(node)
-
-
-def test_a_restorer_adds_its_own_stage_delay(ctx):
-    route = ctx.route(family="inv")
-    end = end_spec(ctx.cfg, ctx.catalog, route, "restorer")
-    d = ctx.deck(route, 3, "rise", end=end)
-    assert "d_4" in d.names and _side(_meas(d, "d_4"), "targ").startswith("v(ro)")
-    assert _side(_meas(d, "d_4"), "targ") == _side(_meas(d, "delay"), "targ")
+    assert not (tmp_path / "cycle_wave.dat").exists()
 
 
 def _hint_lines(deck):
@@ -501,32 +402,33 @@ def _hint(node, level):
 def test_no_line_starts_with_ic(ctx):
     r = ctx.route(family="inv")
     for end in ("end_load", "restorer", "open"):
-        d = ctx.deck(r, 2, "rise", end=end_spec(ctx.cfg, ctx.catalog, r, end))
+        d = ctx.deck(r, 2, "cycle", end=end_spec(ctx.cfg, ctx.catalog, r, end))
         assert not [line for line in d.text.splitlines() if line.lower().startswith(".ic")]
         assert _hint_lines(d)
 
 
 @pytest.mark.parametrize("family", ["buf", "inv"])
-@pytest.mark.parametrize("edge", ["rise", "fall"])
-def test_hint_sets_every_stage_output_to_its_pre_edge_level(ctx, family, edge):
+def test_hint_sets_every_stage_output_to_its_pre_edge_level(ctx, family):
     vdd = ctx.pvt.voltage
     r = ctx.route(family=family)
-    d = ctx.deck(r, 3, edge)
+    d = ctx.deck(r, 3, "cycle")
     cell = ctx.catalog.get(r.vth, r.family, r.drive)
-    arrivals = stage_edges(cell, 3, edge)
-    # A stage output arrives as a rise from 0 V, as a fall from VDD.
+    arrivals = stage_edges(cell, 3, "rise")
+    # A stage output arrives as a rise from 0 V, as a fall from VDD. The
+    # victim's hints come first; neighbor and outer hints follow.
     expected = [_hint(f"o{k}", 0.0 if arr == "rise" else vdd)
                 for k, arr in enumerate(arrivals, start=1)]
     load = end_spec(ctx.cfg, ctx.catalog, r).cell
     last = arrivals[-1] if not load.inverting else {"rise": "fall", "fall": "rise"}[arrivals[-1]]
     expected.append(_hint("eo", 0.0 if last == "rise" else vdd))
-    assert _hint_lines(d) == expected
+    assert _hint_lines(d)[:len(expected)] == expected
+    assert len(_hint_lines(d)) > len(expected)  # neighbor and outer outputs too
 
 
 def test_hint_at_an_open_end_has_only_stage_outputs(ctx):
     r = ctx.route(family="inv")
-    d = ctx.deck(r, 2, "rise", end=end_spec(ctx.cfg, ctx.catalog, r, "open"))
-    assert [line.split("=")[0] for line in _hint_lines(d)] == [
+    d = ctx.deck(r, 2, "cycle", end=end_spec(ctx.cfg, ctx.catalog, r, "open"))
+    assert [line.split("=")[0] for line in _hint_lines(d)][:2] == [
         ".nodeset v(o1)", ".nodeset v(o2)"]
 
 
@@ -534,26 +436,27 @@ def test_hint_at_a_restorer_end_includes_ro_and_its_fanout(ctx):
     vdd = ctx.pvt.voltage
     r = ctx.route(family="inv")
     end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
-    d = ctx.deck(r, 3, "rise", end=end)
+    d = ctx.deck(r, 3, "cycle", end=end)
     # Three inverters: o1 falls, o2 rises, o3 falls; ro rises; the fanout falls.
-    assert _hint_lines(d) == [_hint("o1", vdd), _hint("o2", 0.0),
-                              _hint("o3", vdd), _hint("ro", 0.0),
-                              _hint("eo", vdd)]
+    assert _hint_lines(d)[:5] == [_hint("o1", vdd), _hint("o2", 0.0),
+                                  _hint("o3", vdd), _hint("ro", 0.0),
+                                  _hint("eo", vdd)]
 
 
-def test_hint_names_w_k_0_when_there_is_no_up_via(ctx):
+def test_hint_names_mesh_nodes_when_there_is_no_up_via(ctx):
     r = ctx.route(layer="Metal1", below_layer="FOX", above_layer="Metal2",
                   length_um=1000, end_load=True)
-    d = ctx.deck(r, 2, "rise")
+    d = ctx.deck(r, 2, "cycle")
     assert "Rup" not in d.text
-    assert [line.split("=")[0] for line in _hint_lines(d)][:2] == [
-        ".nodeset v(w1_0)", ".nodeset v(w2_0)"]
+    hints = [line.split("=")[0] for line in _hint_lines(d)]
+    assert hints[0] == ".nodeset v(vw0b)"
+    assert hints[1].startswith(".nodeset v(vw") and hints[1].endswith("b)")
 
 
 def test_hint_lines_precede_the_tran_line_and_follow_the_elements(ctx):
     for end in ("end_load", "restorer", "open"):
         r = ctx.route(family="inv")
-        d = ctx.deck(r, 2, "fall", end=end_spec(ctx.cfg, ctx.catalog, r, end))
+        d = ctx.deck(r, 2, "cycle", end=end_spec(ctx.cfg, ctx.catalog, r, end))
         lines = d.text.splitlines()
         tran = next(i for i, line in enumerate(lines) if line.startswith(".tran "))
         hints = [i for i, line in enumerate(lines) if line.startswith((".ic ", ".nodeset "))]
@@ -613,7 +516,7 @@ def test_a_deck_with_spaced_asset_paths_runs(ctx, tmp_path):
     shutil.copy2(ctx.cfg.netlists[0], assets / "cells.spice")
     model = assets / "models" / f"spaced {ctx.cfg.models[0].path.name}"
     shutil.copy2(assets / "models" / ctx.cfg.models[0].path.name, model)
-    cfg = replace(ctx.cfg,
+    cfg = replace(ctx.cfg, pi_per_span=1,
                   models=(ModelLib(model, ctx.cfg.models[0].section),),
                   osdi=tuple(assets / "osdi" / f"spaced {p.name}" for p in ctx.cfg.osdi))
     r = ctx.route(length_um=1000.0, supply_pin_ohms=10.0)
@@ -626,7 +529,7 @@ def test_a_deck_with_spaced_asset_paths_runs(ctx, tmp_path):
     work = tmp_path / "run dir"
     work.mkdir()
     _, out = run_with_retry(lambda t: replace(deck, tstop_s=t) if t else deck, work, None)
-    assert out.values["delay"] > 0 and out.values["q_route"] > 0
+    assert "q_rise" in out.values and "q_fall" in out.values
 
 
 def test_a_non_inverting_restorer_keeps_the_edge(ctx):
@@ -635,7 +538,7 @@ def test_a_non_inverting_restorer_keeps_the_edge(ctx):
     r = ctx.route(family="buf")
     restorer = cell_of(ctx, "buf", 4)
     d = ctx.deck(r, 2, end=EndSpec("restorer", restorer, 3))
-    line = next(line for line in d.text.splitlines() if line.startswith("meas tran tr_3"))
+    line = next(line for line in d.text.splitlines() if line.startswith("meas tran hi3_rise"))
     assert "rise=1" in line and "fall=1" not in line
 
 
@@ -647,12 +550,14 @@ def _x(deck, tag):
     return line.split()
 
 
-def _six_deck(pdk, tmp_path, route, n, kind=None, edge="rise"):
+def _six_deck(pdk, tmp_path, route, n, kind=None, edge="cycle", pi_per_span=None):
     from longhaul.catalog import build_catalog
     from longhaul.config import load_config
     from longhaul.liberty import load_libraries
 
     cfg6 = load_config(six_port_config(tmp_path))
+    if pi_per_span is not None:
+        cfg6 = replace(cfg6, pi_per_span=pi_per_span)
     cat6 = build_catalog(cfg6, load_libraries(cfg6)[0])
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
     end = end_spec(cfg6, cat6, route, kind)
@@ -706,8 +611,10 @@ def test_a_six_port_cell_simulates_like_its_four_port_original(ctx, pdk, tmp_pat
 
     r = route(pdk, length_um=1000.0, family="buf", drive=4, supply_pin_ohms=10.0,
               end_load=True)
-    four = ctx.deck(r, 2)
-    six = _six_deck(pdk, tmp_path, r, 2)
+    # pi_per_span=1 on both decks: the comparison is six-vs-four agreement,
+    # which a single pi per span preserves at a fraction of the mesh.
+    four = ctx.deck(r, 2, cfg=replace(ctx.cfg, pi_per_span=1))
+    six = _six_deck(pdk, tmp_path, r, 2, pi_per_span=1)
     results = {}
     for name, deck in (("four", four), ("six", six)):
         work = tmp_path / name
@@ -715,7 +622,7 @@ def test_a_six_port_cell_simulates_like_its_four_port_original(ctx, pdk, tmp_pat
         _, out = run_with_retry(lambda t, d=deck: replace(d, tstop_s=t) if t else d,
                                 work, None)
         results[name] = out
-    for name in ("delay", "tr_1", "q_route"):
+    for name in ("at2_rise", "hi1_rise", "q_rise"):
         assert results["six"].values[name] == pytest.approx(
             results["four"].values[name], rel=1e-4)
 
@@ -727,8 +634,9 @@ def _libs(deck):
     return [line for line in deck.text.splitlines() if line.startswith(".lib ")]
 
 
-def _vth_deck(pdk, tmp_path, route, n, end=None, edge="rise"):
-    cfg = replace(pdk.cfg, models=two_vth_models(tmp_path))
+def _vth_deck(pdk, tmp_path, route, n, end=None, edge="cycle", pi_per_span=None):
+    cfg = replace(pdk.cfg, models=two_vth_models(tmp_path),
+                  **({"pi_per_span": pi_per_span} if pi_per_span else {}))
     cat = two_vth_catalog(pdk.catalog)
     wire = wire_model(pdk.cfg, pdk.pvt, cat, pdk.stack, pdk.rules, route, cap_fn=fake_cap)
     resolved = end if end is not None else end_spec(cfg, cat, route)
@@ -766,8 +674,8 @@ def test_a_two_section_vth_library_runs_in_ngspice(pdk, ctx, tmp_path):
     from longhaul.ngspice import run_with_retry
 
     r_std = route(pdk, length_um=1000.0, family="buf", drive=4, supply_pin_ohms=10.0)
-    std = ctx.deck(r_std, 2)
-    lvt = _vth_deck(pdk, tmp_path, replace(r_std, vth="lvt"), 2)
+    std = ctx.deck(r_std, 2, cfg=replace(ctx.cfg, pi_per_span=1))
+    lvt = _vth_deck(pdk, tmp_path, replace(r_std, vth="lvt"), 2, pi_per_span=1)
     results = {}
     for name, deck in (("std", std), ("lvt", lvt)):
         work = tmp_path / name
@@ -775,8 +683,8 @@ def test_a_two_section_vth_library_runs_in_ngspice(pdk, ctx, tmp_path):
         _, out = run_with_retry(lambda t, d=deck: replace(d, tstop_s=t) if t else d,
                                 work, None)
         results[name] = out
-    assert results["lvt"].values["delay"] == pytest.approx(
-        results["std"].values["delay"], rel=1e-4)
+    assert results["lvt"].values["at2_rise"] == pytest.approx(
+        results["std"].values["at2_rise"], rel=1e-4)
 
 
 @pytest.mark.slow
@@ -788,10 +696,11 @@ def test_a_library_view_simulates_like_its_per_cell_file(ctx, tmp_path):
                   end_load=True)
     cell = ctx.catalog.get("std", "buf", 4)
     per_cell = ctx.cfg.lpe_prebuilt[0] / "sg13cmos5l_buf_4.spice"
-    dir_deck = ctx.deck(r, 2, netlists={cell.name: per_cell})
+    fast = replace(ctx.cfg, pi_per_span=1)
+    dir_deck = ctx.deck(r, 2, cfg=fast, netlists={cell.name: per_cell})
     library = read_library(demo_cell_library(tmp_path))
     view = write_view(library, cell.name, cell.subckt_ports, tmp_path / "cache")
-    lib_deck = ctx.deck(r, 2, netlists={cell.name: view})
+    lib_deck = ctx.deck(r, 2, cfg=fast, netlists={cell.name: view})
     results = {}
     for name, deck in (("dir", dir_deck), ("lib", lib_deck)):
         work = tmp_path / name
@@ -799,8 +708,8 @@ def test_a_library_view_simulates_like_its_per_cell_file(ctx, tmp_path):
         _, out = run_with_retry(lambda t, d=deck: replace(d, tstop_s=t) if t else d,
                                 work, None)
         results[name] = out
-    assert results["lib"].values["delay"] == pytest.approx(
-        results["dir"].values["delay"], rel=1e-6)
+    assert results["lib"].values["at2_rise"] == pytest.approx(
+        results["dir"].values["at2_rise"], rel=1e-6)
 
 
 def test_the_ngspice_meas_lines_are_rendered_from_the_measures(ctx):
@@ -835,40 +744,40 @@ def _ir_measures(deck):
     return [m for m in deck.measures if m.name.startswith(("irs_", "ire_", "irp_", "irg_"))]
 
 
-def _output_node(ctx, route_, k):
-    return f"o{k}" if ctx.wire(route_).via_up_ohm > 0 else f"w{k}_0"
-
-
-def test_lumped_deck_ir_measures_buffer(ctx):
+def test_cycle_deck_ir_measures_buffer(ctx):
+    from longhaul.deck import QUIET_S
     from longhaul.measure import Signal
 
     r = ctx.route()
-    d = ctx.deck(r, 3, "rise")
+    d = ctx.deck(r, 3, "cycle")
     ir = _ir_measures(d)
-    assert len(ir) == 12  # four per route cell
+    assert len(ir) == 24  # four per route cell per window (rise and fall)
     by = {m.name: m for m in d.measures}
     vdd = ctx.pvt.voltage
-    assert by["irs_1"].targ.signal == Signal("v", "in")
-    assert by["irs_1"].targ.level == pytest.approx(0.10 * vdd)
-    assert by["irs_1"].targ.edge == "rise"
-    assert by["ire_1"].targ.signal == Signal("v", _output_node(ctx, r, 1))
-    assert by["ire_1"].targ.level == pytest.approx(0.75 * vdd)
-    assert by["ire_1"].targ.edge == "rise"
-    assert by["irp_1"].kind == "avg"
-    assert by["irp_1"].signal == Signal("v", "vp1")
-    assert (by["irp_1"].start_at, by["irp_1"].stop_at) == ("irs_1", "ire_1")
-    assert by["irg_1"].signal == Signal("v", "vg1")
-    assert set(d.optional) == {m.name for m in ir}
+    assert by["irs_1_rise"].targ.signal == Signal("v", "in")
+    assert by["irs_1_rise"].targ.level == pytest.approx(0.10 * vdd)
+    assert by["irs_1_rise"].targ.edge == "rise"
+    assert by["irs_1_rise"].targ.after_s == pytest.approx(QUIET_S + 20e-9)
+    assert by["ire_1_rise"].targ.signal == Signal("v", "o1")
+    assert by["ire_1_rise"].targ.level == pytest.approx(0.75 * vdd)
+    assert by["ire_1_rise"].targ.edge == "rise"
+    assert by["irp_1_rise"].kind == "avg"
+    assert by["irp_1_rise"].signal == Signal("v", "vp1")
+    assert (by["irp_1_rise"].start_at, by["irp_1_rise"].stop_at) == ("irs_1_rise", "ire_1_rise")
+    assert by["irg_1_rise"].signal == Signal("v", "vg1")
+    assert {m.name for m in ir} <= set(d.optional)
 
 
-def test_lumped_deck_ir_levels_follow_each_stages_arrival_edge(ctx):
-    d = ctx.deck(ctx.route(family="inv", drive=4), 3, "rise")
+def test_cycle_deck_ir_levels_follow_each_stages_arrival_edge(ctx):
+    d = ctx.deck(ctx.route(family="inv", drive=4), 3, "cycle")
     by = {m.name: m for m in d.measures}
     vdd = ctx.pvt.voltage
-    assert by["irs_2"].targ.edge == "fall"
-    assert by["irs_2"].targ.level == pytest.approx(0.90 * vdd)
-    assert by["ire_2"].targ.edge == "rise"
-    assert by["ire_2"].targ.level == pytest.approx(0.75 * vdd)
+    assert by["irs_2_rise"].targ.edge == "fall"
+    assert by["irs_2_rise"].targ.level == pytest.approx(0.90 * vdd)
+    assert by["ire_2_rise"].targ.edge == "rise"
+    assert by["ire_2_rise"].targ.level == pytest.approx(0.75 * vdd)
+    assert by["irs_2_fall"].targ.edge == "rise"
+    assert by["irs_2_fall"].targ.level == pytest.approx(0.10 * vdd)
 
 
 def test_restorer_is_measured_and_the_load_rail_is_not(ctx):
@@ -878,10 +787,10 @@ def test_restorer_is_measured_and_the_load_rail_is_not(ctx):
     end = end_spec(ctx.cfg, ctx.catalog, r, "restorer")
     d = ctx.deck(r, 3, end=end)
     by = {m.name: m for m in d.measures}
-    assert by["irp_4"].signal == Signal("v", "vpR")
-    assert by["irg_4"].signal == Signal("v", "vgR")
+    assert by["irp_4_rise"].signal == Signal("v", "vpR")
+    assert by["irg_4_rise"].signal == Signal("v", "vgR")
     # The restorer's input is the last stage's end (after its down-via).
-    assert by["irs_4"].targ.signal == Signal("v", "p3")
+    assert by["irs_4_rise"].targ.signal == Signal("v", "p3")
     nodes = set()
     for m in _ir_measures(d):
         for crossing in (m.trig, m.targ):
@@ -896,14 +805,14 @@ def test_restorer_is_measured_and_the_load_rail_is_not(ctx):
 def test_zero_pin_ohms_has_no_ir_measures(ctx):
     d = ctx.deck(ctx.route(supply_pin_ohms=0.0), 2)
     assert _ir_measures(d) == []
-    assert d.optional == ()
+    assert not [name for name in d.optional if name.startswith("ir")]
 
 
 # --- deck comments ------------------------------------------------------------
 
 
 def _comment_deck(ctx, route_, n, *, wire=None, cfg=None, th=None, end=None,
-                  max_tran_ns=None, edge="rise"):
+                  max_tran_ns=None, edge="cycle"):
     cfg = cfg or ctx.cfg
     wire = wire or ctx.wire(route_)
     resolved = end if end is not None else end_spec(cfg, ctx.catalog, route_)
@@ -948,7 +857,7 @@ def _element_nodes(text):
     return nodes
 
 
-def test_a_lumped_deck_explains_itself(ctx):
+def test_a_cycle_deck_explains_itself(ctx):
     import longhaul
 
     r = ctx.route(family="buf", drive=4, length_um=2000.0)
@@ -959,7 +868,7 @@ def test_a_lumped_deck_explains_itself(ctx):
     cell = ctx.catalog.get(r.vth, r.family, r.drive)
     assert lines[0].startswith("* longhaul ")
     assert f"* Generated by longhaul {longhaul.__version__}: one probe of a repeated " \
-           f"route, rise input edge." in lines
+           f"route, cycle input." in lines
     assert "* Comment lines are documentation only; the probe cache key ignores them." in lines
     assert f"* Route    {cell.name} ({r.family}, drive {r.drive}, vth {r.vth}), " \
            f"non-inverting" in lines
@@ -982,16 +891,27 @@ def test_a_lumped_deck_explains_itself(ctx):
     assert f"* End      restorer {end.cell.name}, driving a fanout load of " \
            f"{end.fanout} copies" in lines
     assert "* Corner   SS, 1.08 V, 125 C" in lines
-    ramp_ps = max_tran_ramp_seconds(ctx.th, "rise", 0.5) * 1e12
-    assert f"* Input    rise ramp over {ramp_ps:.4g} ps full swing: " \
-           f"20-80% takes 0.5 ns," in lines
-    assert "*          the max-transition limit (derate 1)" in lines
-    assert "* Measure  delay from in at 50% to the target ro at 50%; " \
+    ramp_rise_ps = max_tran_ramp_seconds(ctx.th, "rise", 0.5) * 1e12
+    ramp_fall_ps = max_tran_ramp_seconds(ctx.th, "fall", 0.5) * 1e12
+    assert f"* Input    rise ramp over {ramp_rise_ps:.4g} ps full swing, fall ramp over " \
+           f"{ramp_fall_ps:.4g} ps full swing:" in lines
+    assert "*          rise 20-80% and fall 20-80% each take 0.5 ns, the max-transition " \
+           "limit (derate 1)" in lines
+    assert "* Measure  delay from in at 50% to the target ro at 50% in each window; " \
            "transitions 20-80%" in lines
+    flat_early = " ".join(" ".join(line.lstrip("*").strip() for line in lines
+                                   if line.startswith("*")).split())
+    assert "50% duty square wave, period 20 ns: two cycles, measured in the second" \
+        in flat_early
+    assert "left: opposite, phase 0 deg, stagger 0; right: opposite, phase 0 deg, " \
+           "stagger 0" in flat_early
+    assert "timing launched (neighbors driven by their own sources)" in flat_early
+    assert "victim and neighbor wires share" in flat_early and "mesh points" in flat_early
     rows = _nodes_rows(d.text)
     assert [field for field, _desc in rows] == [
-        "in", "o<k>", "w<k>_<i>", "p<k>", "vp<k> vg<k>", "ro eo", "vdd_r vddl_r"]
-    assert "i = 0..8" in rows[2][1]
+        "in", "o<k>", "vw<j>", "p<k>", "lw<j> rw<j>", "lxw<j>", "rxw<j>",
+        "l<k>o r<k>o", "vp<k> vg<k>", "ro eo", "vddn", "vdd_r vddl_r"]
+    assert "victim wire mesh node" in rows[2][1]
 
     flat = " ".join(" ".join(line.lstrip("*").strip() for line in lines
                              if line.startswith("*")).split())
@@ -1011,49 +931,42 @@ def test_a_lumped_deck_explains_itself(ctx):
                   "PDK library", ".option TEMP")
     assert before("* Cell netlist for sg13cmos5l_buf_4, sg13cmos5l_inv_2", ".include ")
     assert before("* Supplies. VDD feeds the route cells", "VDD vdd 0 ")
-    assert before("* Stimulus: in holds 0 V for the 100 ps quiet window (i_init), "
-                  "then ramps to 1.08 V.", "VIN in 0 ")
+    assert before("* Stimulus: in holds 0 V", "VIN in 0 ")
     assert before("* Stage 1 of 2: X1 (sg13cmos5l_buf_4) drives 1000 um of Metal4 "
                   "from in.", "Rvp1 ")
     assert before("* Restorer XR (sg13cmos5l_inv_2) on the route rail restores the "
                   "polarity;", "RvpR ")
     assert before("* Operating-point hints: each cell output at its settled level "
                   "before the edge.", ".nodeset ")
-    assert before("* Transient: 10 ps step (auto: the fastest stage's estimated "
-                  "transition / 20, clamped to 1-10 ps)", ".tran ")
+    assert before("* Transient:", ".tran ")
     assert any(line.startswith("* stop ") for line in lines)
-    assert "estimated from the route; longhaul doubles it and reruns if a " \
-           "measurement is missing." in flat
+    assert "plus two cycles at 20 ns" in flat
     for note, measure in (
-            (("* tr_k: transition at each stage end (ro for the restorer), "
-              "20-80% of 1.08 V, seconds"), "meas tran tr_1 "),
-            (("* delay: in at 50% to the target ro at 50%; d_k: each stage's share, "
-              "they sum to delay"), "meas tran delay "),
-            ("* t_settle: when the target has covered 99% of its swing",
-             "meas tran t_settle "),
+            ("* a_<edge>: in at 50% in the measured window;",
+             "meas tran a_rise "),
+            ("* q_rise/q_fall: route supply charge over each half-cycle window",
+             "meas tran q_rise "),
             ("* i_init: mean route supply current over the quiet window (leakage), amps",
-             "meas tran i_init "),
-            (("* q_route: route supply charge from the edge to t_settle, coulombs; "
-              "energy = VDD x q_route less leakage"), "meas tran q_route ")):
+             "meas tran i_init ")):
         assert before(note, measure), note
-    assert before("* IR self-drop of cell k: irp_k/irg_k are the mean power/ground pin "
-                  "voltages", "meas tran irs_1 ")
+    assert before("* IR self-drop of cell k: irp_k_rise/irg_k_rise are the mean",
+                  "meas tran irs_1_rise ")
     assert before("* One thread per ngspice: longhaul runs several ngspice processes "
                   "at once.", "set num_threads=1")
     assert before("* Load the compiled (OSDI) transistor models.", "pre_osdi ")
     assert before("* Measurements: values in SI units, printed to the log as "
                   "name = value.", "meas tran ")
-    assert before("* The waveforms longhaul keeps: in and the delay target, "
-                  "undecimated.", "set wr_singlescale")
+    assert before("* The waveforms longhaul keeps: in, the delay target and the",
+                  "set wr_singlescale")
 
 
 @pytest.mark.parametrize("variant", [
-    "lumped", "restorer", "open", "no-limit", "fixed-step", "inverting"])
+    "cycle", "restorer", "open", "no-limit", "fixed-step", "inverting"])
 def test_comment_lines_are_ascii_and_short(ctx, variant):
     r = ctx.route()
     cfg = ctx.cfg
     kw = {}
-    if variant == "lumped":
+    if variant == "cycle":
         kw["max_tran_ns"] = 0.5
     elif variant == "restorer":
         kw["end"] = end_spec(cfg, ctx.catalog, r, "restorer")
@@ -1090,18 +1003,16 @@ def test_node_rows_list_only_nodes_in_the_deck(ctx):
 
     r = ctx.route(family="inv", drive=4)
     restorer = ctx.deck(r, 2, end=end_spec(ctx.cfg, ctx.catalog, r, "restorer"))
-    check(restorer, expect=("o<k>", "w<k>_<i>", "p<k>", "vp<k>", "ro", "eo"),
+    check(restorer, expect=("o<k>", "vw<j>", "p<k>", "vp<k>", "ro", "eo"),
           forbid=("g<k>",))
     open_deck = ctx.deck(ctx.route(end_load=False), 1)
-    check(open_deck, expect=("in", "w<k>_<i>"),
+    check(open_deck, expect=("in", "vw<j>"),
           forbid=("p<k>", "ro", "eo", "g<k>"))
     wire = replace(ctx.wire(r), via_up_ohm=0.0)
     no_up = _comment_deck(ctx, r, 2, wire=wire)
-    check(no_up, expect=("w<k>_<i>", "p<k>"), forbid=("o<k>",))
+    check(no_up, expect=("vw<j>", "p<k>"), forbid=("o<k>",))
     no_supply = ctx.deck(ctx.route(supply_pin_ohms=0.0), 2)
     check(no_supply, forbid=("vp<k>", "vg<k>"))
-    pulled = ctx.deck(ctx.route(), 2, cfg=replace(ctx.cfg, pull_ohms=500.0))
-    check(pulled, expect=("g<k>",))
 
 
 def test_stage_comments_scale_with_stages_not_sections(ctx):
@@ -1165,6 +1076,3 @@ def test_variant_comment_wording(ctx):
     assert "* Supply   cell supply pins tied straight to the rails" in \
         no_supply.splitlines()
 
-    pulled = ctx.deck(ctx.route(), 2, cfg=replace(ctx.cfg, pull_ohms=500.0)).text
-    assert any("Rpull1" in line and "500 ohm" in line
-               for line in pulled.splitlines())

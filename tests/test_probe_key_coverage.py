@@ -41,7 +41,6 @@ COVERAGE: dict[str, str] = {
     "via_cuts_default": "run",
     "width_factor": "run",
     "spacing_factor": "run",
-    "pull_ohms": "deck",
     "magic_tech": "post",
     "magicrc": "post",
     "magic_style": "post",
@@ -99,7 +98,6 @@ _RESTORER_FIELDS = {"restore_family", "restore_drive", "restore_fanout"}
 # Deck/post fields whose value on the demo technology changes the key.
 PERTURBATIONS: dict[str, object] = {
     "pi_per_span": 4,
-    "pull_ohms": 100.0,
     "shield_tap_um": 25.0,
     "tran_step_auto": False,
     "tran_step_ps": 5.0,
@@ -188,7 +186,7 @@ def _key(tech, r, field):
         wire = tech.wire(r, end_cell=end.cell)
         return probe_key(tech, r, 3, wire=wire, end=end)
     if field == "shield_tap_um":
-        active = replace(r, sides=SideRoutes(active=True, left=Aggressor("shield")))
+        active = replace(r, sides=SideRoutes(left=Aggressor("shield")))
         return probe_key(tech, active, 3)
     return probe_key(tech, r, 3)
 

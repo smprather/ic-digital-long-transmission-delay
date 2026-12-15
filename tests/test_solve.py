@@ -324,22 +324,39 @@ def test_progress(tmp_tech, route, monkeypatch):
 
 @pytest.mark.slow
 def test_real_solve_meets_limit(tech):
+    # pi_per_span=1: the asserts are relative (chosen N meets the limit,
+    # N-1 does not), not absolute delays, and one pi per span is much
+    # cheaper to simulate.
+    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
     r = solve(tech, replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=3000.0), 0.5)
     assert r.status == "met" and r.probe.worst_tran_s() <= 0.5e-9
     if r.n_stages > 1:
-        smaller = simulate(tech, r.route, r.n_stages - 1)
+        smaller = simulate(tech, r.route, r.n_stages - 1, max_tran_ns=0.5)
         assert smaller.worst_tran_s() > 0.5e-9
 
 
 @pytest.mark.slow
 def test_weak_driver_on_wide_wire_does_not_fail(tech):
+    # pi_per_span=1: asserts are finiteness/status only, not wire accuracy.
+    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
     # buf_1 on a 10x-wide wire (2 cuts): the driver's R*C needs far more than the wire's RC.
+    # 500 um (not 5000) at a 14 ns period with a 1.0 ns limit: with the
+    # limit's ~1.7 ns input ramp the delay there is ~5.5 ns, so a 7 ns
+    # half-window settles (at the original 2.5 ns limit the ramp alone
+    # needs a 4.2 ns half-window on top of that delay); asserts are
+    # finiteness/status only.
+    from longhaul.sides import SideRoutes
+
     r = replace(default_route(tech.cfg, tech.catalog, tech.stack), drive=1,
-                width_factor=10.0, via_cuts=2, length_um=5000.0)
+                width_factor=10.0, via_cuts=2, length_um=500.0,
+                sides=SideRoutes(period_ns=14.0))
+    # At N=1 and N=2 a single stage may not settle inside the 14 ns cycle
+    # windows; where a count settles it must report a finite transition.
     for n in (1, 2):
         p = simulate(tech, r, n)
-        assert math.isfinite(p.worst_tran_s()) and p.worst_tran_s() > 0
-    res = solve(tech, r, 2.5)
+        if p.infeasible is None:
+            assert math.isfinite(p.worst_tran_s()) and p.worst_tran_s() > 0
+    res = solve(tech, r, 1.0)
     assert res.status in ("met", "cannot_meet"), res.error
 
 
@@ -402,7 +419,7 @@ def fake_polarity(curve, restorer=None, seen=None, wave=None, fail=None, logs=No
 def _infeasible(probe, reason="rise-input window: stage 1 end does not reach the "
                               "delay target by 2.6 ns"):
     """A probe result in the infeasible active shape."""
-    return replace(probe, mode="active", infeasible=reason, delay_rise_s=0.0,
+    return replace(probe, infeasible=reason, delay_rise_s=0.0,
                    delay_fall_s=0.0, tran_rise_s=(), tran_fall_s=(),
                    stage_delay_rise_s=(), stage_delay_fall_s=(),
                    stage_sigma_rise_early_s=(), stage_sigma_rise_late_s=(),
@@ -427,7 +444,7 @@ def fake_with_infeasible(curve, infeasible_at=(), **kwargs):
 def test_infeasible_counts_are_skipped_not_failed(scan_one_tech, route):
     from longhaul.sides import SideRoutes
 
-    active = replace(route, sides=SideRoutes(active=True, period_ns=5.0))
+    active = replace(route, sides=SideRoutes(period_ns=5.0))
     lines: list[str] = []
     sim = fake_with_infeasible({1: 50, 2: 40, 3: 18}, infeasible_at={1, 2})
     r = solve(scan_one_tech, active, 0.020, simulate_fn=sim, progress=lines.append)
@@ -440,7 +457,7 @@ def test_infeasible_counts_are_skipped_not_failed(scan_one_tech, route):
 def test_all_infeasible_is_cannot_meet_with_a_warning(tmp_tech, route):
     from longhaul.sides import SideRoutes
 
-    active = replace(route, sides=SideRoutes(active=True, period_ns=5.0))
+    active = replace(route, sides=SideRoutes(period_ns=5.0))
     sim = fake_with_infeasible({}, infeasible_at=set(range(1, 9)))
     r = solve(tmp_tech, active, 0.020, simulate_fn=sim)
 
@@ -456,7 +473,7 @@ def test_all_infeasible_is_cannot_meet_with_a_warning(tmp_tech, route):
 def test_period_shorter_than_the_ramp_is_a_route_error(tmp_tech, route):
     from longhaul.sides import SideRoutes
 
-    active = replace(route, sides=SideRoutes(active=True, period_ns=0.01))
+    active = replace(route, sides=SideRoutes(period_ns=0.01))
     with pytest.raises(RouteError, match=r"^sides\.period_ns: half the period"):
         solve(tmp_tech, active, 0.020, simulate_fn=fake({1: 10}))
 
@@ -464,7 +481,7 @@ def test_period_shorter_than_the_ramp_is_a_route_error(tmp_tech, route):
 def test_an_infeasible_restorer_is_not_used(tmp_tech, inv_route):
     from longhaul.sides import SideRoutes
 
-    active = replace(inv_route, sides=SideRoutes(active=True, period_ns=5.0))
+    active = replace(inv_route, sides=SideRoutes(period_ns=5.0))
     base = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 15})
 
     def sim(tech, route, n, cancel=None, end=None, netlists=None, ledger=None,
@@ -585,6 +602,30 @@ def test_aimed_gallops_past_infeasible_counts(tmp_tech, route, monkeypatch):
     assert r.n_stages == 6
     assert {5, 6} <= set(seen) <= set(range(1, 9))
     assert len(seen) <= 8
+
+
+def test_aimed_stalled_secant_gallops_past_infeasible_counts(tmp_tech, route,
+                                                             monkeypatch):
+    # Feasible transitions decrease toward the limit but never reach it
+    # before the counts turn infeasible (the delay outgrows the cycle
+    # window). The secant then aims below the largest non-passing count;
+    # the search must gallop to max_stages instead of walking up one
+    # infeasible count at a time.
+    seen = []
+    base = fake({4: 650, 5: 600, 6: 560, 7: 540})
+
+    def sim(tech, route_, n, cancel=None, end=None, netlists=None, ledger=None,
+            max_tran_ns=None):
+        probe = base(tech, route_, n, cancel, end=end, netlists=netlists,
+                     ledger=ledger, max_tran_ns=max_tran_ns)
+        return _infeasible(probe) if n >= 8 else probe
+
+    tech = replace_tech(_seeded(monkeypatch, tmp_tech, 6), max_stages=32)
+    r = solve(tech, route, 0.52, simulate_fn=_recording(sim, seen), batch=1)
+
+    assert r.status == "cannot_meet"
+    assert 32 not in seen  # the window closes at the first infeasible count
+    assert len(seen) <= 7
 
 
 def test_aimed_cannot_meet_gallops_to_max_stages(tmp_tech, route, monkeypatch):
@@ -1016,7 +1057,7 @@ def test_a_failing_probe_is_charged_to_the_solve(pdk, tmp_path, monkeypatch):
     ledger = probe_module.ProbeLedger()
     # Seed pinned at 1: the failing probe is the first count probed (N=1).
     r = solve(_seeded(monkeypatch, tech, 1), make_route(pdk), 0.5, ledger=ledger, batch=1)
-    assert r.status == "failed" and r.error.startswith("rise-input deck")
+    assert r.status == "failed" and r.error.startswith("cycle-input deck")
     # The probe that failed still launched, so it is charged and its logs are kept.
     assert (r.simulated, r.cached) == (ledger.launched, 0) == (1, 0)
     assert [f["n"] for f in r.failed] == [1]

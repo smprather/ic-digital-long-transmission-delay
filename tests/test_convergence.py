@@ -1,7 +1,6 @@
 """Numerical convergence: results must not depend on discretisation settings."""
 
 import dataclasses
-import math
 
 import pytest
 
@@ -29,27 +28,41 @@ def conv_tech(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def route(conv_tech):
+    from longhaul.sides import SideRoutes
+
     r = default_route(conv_tech.cfg, conv_tech.catalog, conv_tech.stack)
     # 3200 um, not the schematic-era 3000: the extracted cells are slower, which put
     # N*-1 at 3000 um 0.3% over the limit, inside the 0.5% clearance the baseline
-    # demands. At 3200 um N* = 8 with 6% clearance on N* and 7% on N*-1.
-    return dataclasses.replace(r, length_um=3200.0)
+    # demands. Period 12 ns: the largest total delay here is ~5.26 ns (rise at
+    # N=11), so a 6 ns half-window still settles with the identical measured
+    # delays/transitions as at 20 ns (verified), at ~0.65x the sim time.
+    return dataclasses.replace(r, length_um=3200.0, sides=SideRoutes(period_ns=12.0))
 
 
 @pytest.fixture(scope="module")
 def short_route(conv_tech):
+    from longhaul.sides import SideRoutes
+
     r = default_route(conv_tech.cfg, conv_tech.catalog, conv_tech.stack)
-    return dataclasses.replace(r, family="inv", drive=4, length_um=50.0)
+    # Period 2 ns: the largest total delay here is ~0.49 ns (fall at N=8), so
+    # a 1 ns half-window settles with delays identical to 20 ns and worst
+    # transitions within 0.15% (step-grid alignment), at ~1/8 the sim time.
+    return dataclasses.replace(r, family="inv", drive=4, length_um=50.0,
+                               sides=SideRoutes(period_ns=2.0))
 
 
 @pytest.fixture(scope="module")
 def baseline(conv_tech, route):
+    # Measured with the same input ramp the solve uses (max_tran_ns=0.5):
+    # at 3200 um the worst transitions read ~0.527 ns at 10 stages and
+    # ~0.481 ns at 11, so the solve's N*=11 straddles the 0.5 ns limit
+    # with clear margins on both sides.
     res = solve(conv_tech, route, 0.5)
     assert res.status == "met", res.status
     n = res.n_stages
     assert n >= 2
-    at_n = simulate(conv_tech, route, n)
-    at_nm1 = simulate(conv_tech, route, n - 1)
+    at_n = simulate(conv_tech, route, n, max_tran_ns=0.5)
+    at_nm1 = simulate(conv_tech, route, n - 1, max_tran_ns=0.5)
     # Precondition: both worst transitions are clear of the limit.
     assert abs(at_n.worst_tran_s() - MAX_TRAN_S) > 0.005 * MAX_TRAN_S
     assert abs(at_nm1.worst_tran_s() - MAX_TRAN_S) > 0.005 * MAX_TRAN_S
@@ -64,8 +77,8 @@ def baseline(conv_tech, route):
 def test_variant_matches_baseline(conv_tech, route, baseline, changes):
     n, base_n, _ = baseline
     var = _variant(conv_tech, **changes)
-    v_n = simulate(var, route, n)
-    v_nm1 = simulate(var, route, n - 1)
+    v_n = simulate(var, route, n, max_tran_ns=0.5)
+    v_nm1 = simulate(var, route, n - 1, max_tran_ns=0.5)
     assert not v_n.cached and not v_nm1.cached
     assert v_n.worst_tran_s() == pytest.approx(base_n.worst_tran_s(), rel=REL, abs=0.0)
     assert v_n.delay_rise_s == pytest.approx(base_n.delay_rise_s, rel=REL, abs=0.0)
@@ -75,18 +88,10 @@ def test_variant_matches_baseline(conv_tech, route, baseline, changes):
     assert v_nm1.worst_tran_s() > MAX_TRAN_S
 
 
-def test_pull_ohms_experiment_runs(conv_tech, route, baseline):
-    n = baseline[0]
-    res = simulate(_variant(conv_tech, pull_ohms=500.0), route, n)
-    assert math.isfinite(res.delay_rise_s)
-    assert math.isfinite(res.delay_fall_s)
-
-
-# The short point: `inv_4` over 50 um, where a stage is only a few time constants.
-# At the plan's 0.5 ns limit the smallest passing count is N=1, so N*-1 does not
-# exist and the "the chosen N stays N*" precondition cannot hold. With the
-# removed 1.1 cap multiplier, 0.0525 ns puts N*=2 (~52.0 ps) with N*=1 (~55.1 ps)
-# failing, clear of both endpoints.
+# The short point: `inv_4` over 50 um, where a stage is only a few time
+# constants and the plan's 0.5 ns limit would pass at N=1 (so N*-1 would
+# not exist); 0.0525 ns instead puts N*=8 over N*-1=7, measured with the
+# solve's own ramp at ~51.0 ps and ~54.0 ps, both clear of the limit.
 SHORT_MAX_TRAN_NS = 0.0525
 
 
@@ -97,8 +102,8 @@ def short_baseline(conv_tech, short_route):
     assert res.status == "met", res.status
     n = res.n_stages
     assert n >= 2
-    at_n = simulate(conv_tech, short_route, n)
-    at_nm1 = simulate(conv_tech, short_route, n - 1)
+    at_n = simulate(conv_tech, short_route, n, max_tran_ns=SHORT_MAX_TRAN_NS)
+    at_nm1 = simulate(conv_tech, short_route, n - 1, max_tran_ns=SHORT_MAX_TRAN_NS)
     assert abs(at_n.worst_tran_s() - limit_s) > 0.005 * limit_s
     assert abs(at_nm1.worst_tran_s() - limit_s) > 0.005 * limit_s
     assert at_n.worst_tran_s() <= limit_s < at_nm1.worst_tran_s()
@@ -109,8 +114,8 @@ def test_short_point_halving_the_step_matches_baseline(conv_tech, short_route, s
     limit_s = SHORT_MAX_TRAN_NS * 1e-9
     n, base_n, _ = short_baseline
     var = _variant(conv_tech, tran_step_scale=0.5)
-    v_n = simulate(var, short_route, n)
-    v_nm1 = simulate(var, short_route, n - 1)
+    v_n = simulate(var, short_route, n, max_tran_ns=SHORT_MAX_TRAN_NS)
+    v_nm1 = simulate(var, short_route, n - 1, max_tran_ns=SHORT_MAX_TRAN_NS)
     assert not v_n.cached and not v_nm1.cached
     assert v_n.tran_step_ps == pytest.approx(base_n.tran_step_ps / 2.0)
     assert v_n.worst_tran_s() == pytest.approx(base_n.worst_tran_s(), rel=REL, abs=0.0)

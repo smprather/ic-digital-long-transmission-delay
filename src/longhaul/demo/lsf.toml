@@ -132,12 +132,6 @@ max = 2.0
 # Sliders snap to step, and a tick marks every step.
 step = 0.05
 
-# Not in the GUI. For the experiment on whether the coupled nets' pulling
-# strength matters: when above 0, each stage's wire caps join one node that
-# goes to ground through this resistance. 0 grounds every cap directly.
-[experimental]
-pull_ohms = 0.0
-
 [side_routes]
 # Ground-tie spacing along a grounded shield neighbor wire, in um.
 shield_tap_um = 50.0

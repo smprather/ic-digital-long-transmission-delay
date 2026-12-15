@@ -258,6 +258,18 @@ def _aimed_met(done: dict[int, ProbeResult], max_tran_s: float) -> bool:
     return hi is not None and (hi == 1 or hi - 1 == lo)
 
 
+def _aimed_window_closed(done: dict[int, ProbeResult]) -> bool:
+    """True when the count just above the largest feasible one is probed
+    infeasible: the total delay has passed its minimum (it rises with N
+    from here), so still larger counts cannot settle in the window
+    either."""
+    feasible = [n for n, probe in done.items() if probe.infeasible is None]
+    if not feasible:
+        return False
+    nxt = max(feasible) + 1
+    return nxt in done and done[nxt].infeasible is not None
+
+
 def _aimed_candidate(done: dict[int, ProbeResult], lo: int, hi: int | None,
                      max_tran_s: float, max_stages: int) -> int:
     """The next count to probe, aimed from the measured transitions.
@@ -281,9 +293,26 @@ def _aimed_candidate(done: dict[int, ProbeResult], lo: int, hi: int | None,
     elif len(usable) == 1:
         m, s = usable[0]
         candidate = max(1, math.ceil(m * s / max_tran_s - 1e-9))
-    if candidate is None:
+    if candidate is None or candidate <= lo:
+        # A secant aimed at or below the largest non-passing count cannot
+        # resolve anything new (every count it names is already probed);
+        # gallop instead while nothing passes, bisect once something does.
+        # Infeasible counts above the feasible ones stall the secant this
+        # way: without the gallop the search would walk up one count at a
+        # time to max_stages.
         if hi is None:
-            candidate = min(2 * max(done, default=0), max_stages)
+            feasible = [n for n, probe in done.items()
+                        if probe.infeasible is None]
+            if feasible and done.get(lo) is not None \
+                    and done[lo].infeasible is not None:
+                gaps = [n for n in range(max(feasible) + 1, lo + 1)
+                        if n not in done]
+                if gaps:
+                    # The first unprobed count above the feasible ones:
+                    # probing it decides whether the window has closed.
+                    return gaps[0]
+            else:
+                candidate = min(2 * max(done, default=0), max_stages)
         else:
             candidate = (lo + hi + 1) // 2
     top = hi if hi is not None else max_stages
@@ -348,6 +377,11 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
             return ("failed", None, str(failures[n]),
                     tuple(str(x) for x in failures[n].log_paths))
         if hi is None and max_stages in done:
+            return "cannot_meet", None, None, ()
+        if hi is None and _aimed_window_closed(done):
+            # Every count above the largest feasible one is infeasible: the
+            # delay has passed its minimum (it grows with N from here), so
+            # larger counts cannot settle either and none can pass.
             return "cannot_meet", None, None, ()
         candidate = _aimed_candidate(done, lo, hi, max_tran_s, max_stages)
 
@@ -491,10 +525,9 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     reports `"cancelled"`."""
     validate_route(tech.cfg, tech.catalog, tech.stack, route,
                    wire_rc_backend=getattr(tech, "wire_rc_backend", None))
-    if route.sides.active:
-        from longhaul.active_deck import check_period
+    from longhaul.active_deck import check_period
 
-        check_period(tech, route, max_tran_ns)
+    check_period(tech, route, max_tran_ns)
     geometry = track_geometry(tech.stack, route)
     start = time.monotonic()
     max_tran_s = max_tran_ns * 1e-9

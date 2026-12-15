@@ -225,7 +225,6 @@ def _config_settings(tech: "Tech") -> dict:
     """The config-only settings and tool identities that change a simulation."""
     cfg = tech.cfg
     return {
-        "pull_ohms": cfg.pull_ohms,
         "below_scale": dataclasses.asdict(cfg.below_scale),
         "above_scale": dataclasses.asdict(cfg.above_scale),
         "shield_tap_um": cfg.shield_tap_um,
@@ -472,8 +471,7 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     decks: dict[str, dict] = {}
     spice_references_paths: list[Path] = []
     osdi_paths: list[Path] = []
-    # An active route runs the one cycle deck; a lumped route runs both edges.
-    edges = ("cycle",) if route.sides.active else ("rise", "fall")
+    edges = ("cycle",)
     for edge in edges:
         deck = tech.transient_backend.build_deck(
             tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,

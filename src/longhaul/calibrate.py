@@ -17,7 +17,6 @@ from longhaul.errors import RouteError
 from longhaul.model import RouteInputs
 from longhaul.ngspice import raise_if_cancelled
 from longhaul.probe import simulate
-from longhaul.sides import SideRoutes
 from longhaul.tech import Tech
 
 
@@ -117,11 +116,13 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
     its family's strongest.
 
     Every simulation is one stage over the route's full length through
-    `simulate_fn`, with `pi_per_span` set on a copy of the tech. For an
-    active route the cycle period is first raised to at least ten times
-    the lumped golden's slower delay, for these runs only, so the one
-    long stage settles inside its windows. `progress`, when given, is
-    called with each step and its drive as steps are measured.
+    `simulate_fn`, with `pi_per_span` set on a copy of the tech. The golden
+    first runs at the route's period; while it is infeasible the period
+    doubles (at most six doublings), and once it is feasible a period under
+    ten times the golden's slower delay is raised to ten times that delay,
+    for these runs only, so the one long stage settles inside its windows.
+    `progress`, when given, is called with each step and its drive as steps
+    are measured.
     """
     if not (math.isfinite(target_pct) and target_pct > 0):
         raise ValueError(
@@ -136,21 +137,32 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
         return simulate_fn(_with_pi(tech, m), one_route, 1,
                            cancel=cancel, max_tran_ns=max_tran_ns)
 
-    if route.sides.active:
-        lumped = replace(route, sides=SideRoutes())
-        lumped_golden = probe(lumped, golden_count)
-        if lumped_golden.infeasible is not None:
-            raise RouteError(
-                f"calibrate: the golden run is infeasible ({lumped_golden.infeasible})")
-        slower_ns = max(lumped_golden.delay_rise_s, lumped_golden.delay_fall_s) * 1e9
-        if 10 * slower_ns > route.sides.period_ns:
-            route = replace(route, sides=replace(route.sides,
-                                                 period_ns=10 * slower_ns))
+    period_ns = route.sides.period_ns
+    golden = None
+    for _attempt in range(7):
+        golden_route = replace(route, sides=replace(route.sides,
+                                                    period_ns=period_ns))
+        golden = probe(golden_route, golden_count)
+        if golden.infeasible is None:
+            break
+        period_ns *= 2
+    else:
+        raise RouteError(
+            f"calibrate: the golden run is infeasible ({golden.infeasible})")
+    golden_period_ns = period_ns
+    slower_ns = max(golden.delay_rise_s, golden.delay_fall_s) * 1e9
+    period_ns = max(period_ns, 10 * slower_ns)
+    if period_ns != route.sides.period_ns:
+        route = replace(route, sides=replace(route.sides, period_ns=period_ns))
+    # The sizing golden is the route drive's golden when the period never
+    # moved; a moved period reruns it at the new period in _calibrate_drive.
+    sized_golden = golden if period_ns == golden_period_ns else None
 
     strongest = max(tech.catalog.drives(route.vth, route.family))
     drives = (route.drive,) if route.drive == strongest else (route.drive, strongest)
     calibrated = tuple(
-        _calibrate_drive(drive, route, golden_count, target_pct, probe, progress, cancel)
+        _calibrate_drive(drive, route, golden_count, target_pct, probe, progress, cancel,
+                         golden=sized_golden if drive == route.drive else None)
         for drive in drives)
     return PiCalibration(
         target_pct=target_pct, golden_um=golden_um, golden_count=golden_count,
@@ -160,9 +172,10 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
 def _calibrate_drive(drive: int, route: RouteInputs, golden_count: int,
                      target_pct: float, probe,
                      progress: Callable[[PiStep, int], None] | None,
-                     cancel) -> DriveCalibration:
+                     cancel, *, golden=None) -> DriveCalibration:
     driven = replace(route, drive=drive)
-    golden = probe(driven, golden_count)
+    if golden is None:
+        golden = probe(driven, golden_count)
     if golden.infeasible is not None:
         raise RouteError(
             f"calibrate: the golden run at drive {drive} is infeasible "

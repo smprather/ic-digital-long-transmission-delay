@@ -67,15 +67,19 @@ def _wire(c_f_per_um=514.5e-18, ground=70.5e-18, couple_unscaled=403.6e-18):
 
 
 def test_seed_plain_route(pdk):
+    # A plain route still carries its two neighbor routes (opposite by
+    # default), so the seed counts their coupling like any other route.
     seed = stage_seed(_seed_cell(pdk), _wire(), route(pdk, length_um=5000.0),
                       0.5, 64)
-    assert seed.n == 9
-    assert seed.note.startswith("starting at N=9: ")
+    assert seed.n == 15
+    assert seed.note.startswith("starting at N=15: ")
     assert "308 fF" in seed.note
+    assert seed.note.endswith(" (neighbor coupling x2)")
+    assert seed.c_per_um_f == pytest.approx(70.5e-18 + 2 * 403.6e-18)
 
 
 def test_seed_doubles_coupling_for_active_sides(pdk):
-    sides = SideRoutes(active=True)
+    sides = SideRoutes()
     seed = stage_seed(_seed_cell(pdk), _wire(), route(pdk, length_um=5000.0,
                                                       sides=sides), 0.5, 64)
     assert seed.n == 15
@@ -85,7 +89,7 @@ def test_seed_doubles_coupling_for_active_sides(pdk):
 
 
 def _active(pdk, left, right):
-    sides = SideRoutes(active=True, left=left, right=right)
+    sides = SideRoutes(left=left, right=right)
     return stage_seed(_seed_cell(pdk), _wire(), route(pdk, length_um=5000.0, sides=sides),
                       0.5, 64)
 

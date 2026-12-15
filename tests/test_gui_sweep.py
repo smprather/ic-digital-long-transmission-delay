@@ -203,7 +203,7 @@ def test_a_loaded_sweep_keeps_its_sides(win):
     from longhaul.sweep_spec import parse_sweep
 
     tab = win.sweep_tab
-    sides = SideRoutes(active=True, period_ns=9.0, left=Aggressor("same"))
+    sides = SideRoutes(period_ns=9.0, left=Aggressor("same"))
     loaded = parse_sweep({"sweep": {"x": {"param": "drive"}}})
     tab.set_spec(replace(loaded, sides=sides))
     assert tab.spec().sides == sides
@@ -211,7 +211,7 @@ def test_a_loaded_sweep_keeps_its_sides(win):
 
 def test_the_tab_has_its_own_side_dialog(win):
     tab = win.sweep_tab
-    assert tab.side_check.text() == "Active side routes"
+    assert tab.side_label.text() == "Side routes: opposite / opposite"
     assert tab.side_button.toolTip() == "Side-route settings"
     assert tab.side_button.accessibleName() == "Side-route settings"
 
@@ -232,9 +232,9 @@ def test_spec_carries_the_entered_settings(win):
     combo.setCurrentIndex(combo.findData("same"))
     dialog.phase_spin["left"].setValue(45.0)
 
-    # The checkbox stays off: the entered values still land in the spec.
+    # The entered values land in the spec: side routes are always simulated.
     assert tab.spec().sides == SideRoutes(
-        active=False, left=Aggressor("same", 45.0, 0.0))
+        left=Aggressor("same", 45.0, 0.0))
 
 
 def test_loading_a_study_sets_the_dialog(win):
@@ -242,11 +242,11 @@ def test_loading_a_study_sets_the_dialog(win):
     from longhaul.sweep_spec import parse_sweep
 
     tab = win.sweep_tab
-    sides = SideRoutes(active=True, period_ns=9.0, left=Aggressor("same", 45.0, 0.1))
+    sides = SideRoutes(period_ns=9.0, left=Aggressor("same", 45.0, 0.1))
     tab.set_spec(replace(parse_sweep({"sweep": {"x": {"param": "drive"}}}),
                          sides=sides))
 
-    assert tab.side_check.isChecked()
+    assert tab.side_label.text() == "Side routes: same / opposite"
     dialog = tab.open_side_dialog()
     assert dialog.settings().left == Aggressor("same", 45.0, 0.1)
     assert dialog.period_spin.value() == 9.0
@@ -257,12 +257,11 @@ def test_import_copies_the_solve_settings(win):
     dialog = win.open_side_dialog()
     combo = dialog.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
-    win.side_check.setChecked(True)
 
     tab.copy_from_main()
 
     assert tab.side_settings() == win.side_settings()
-    assert tab.side_check.isChecked()
+    assert tab.side_label.text() == win.side_label.text()
 
 
 def test_edits_after_import_stay_in_their_tab(win):
@@ -289,9 +288,6 @@ def test_a_side_edit_is_a_draft_edit(win):
     configure(tab)
     before = tab.revision
 
-    tab.side_check.setChecked(True)
-    assert tab.revision != before
-
     dialog = tab.open_side_dialog()
     dialog.period_spin.setValue(9.0)
     assert tab.revision != before
@@ -305,13 +301,11 @@ def test_study_file_round_trip_through_the_tab(win, tmp_path):
     combo = dialog.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
     dialog.phase_spin["left"].setValue(45.0)
-    tab.side_check.setChecked(True)
     saved = tab.spec().sides
     path = tmp_path / "sweep.toml"
     tab.save_to(path)
 
     combo.setCurrentIndex(combo.findData("shield"))
-    tab.side_check.setChecked(False)
     tab.load_from(path)
     assert tab.spec().sides == saved
 

@@ -689,10 +689,16 @@ def test_cancelled_worker_does_not_update_result(qtbot, gui_tech):
 
 @pytest.mark.slow
 def test_real_solve_in_gui(qtbot, tech):
+    # pi_per_span=1: asserts only that the window solves to "met".
+    tech = dataclasses.replace(tech, cfg=dataclasses.replace(tech.cfg, pi_per_span=1))
     w = MainWindow(tech, debounce_ms=0)
+    # 2000 um at a 10 ns period: the solved delay there is ~3.3 ns, so a
+    # 5 ns half-window settles in about half the sim time per probe.
+    w.length_edit.setText("2000")
+    w.open_side_dialog().period_spin.setValue(10.0)
     qtbot.addWidget(keep_alive(w))
     qtbot.waitUntil(lambda: w.last_result is not None and w.last_result.status == "met",
-                    timeout=30000)
+                    timeout=240000)
     assert int(w.last_result.probe.n_stages) >= 1
 
 
@@ -892,10 +898,11 @@ def canned_with(tmp_path, *, warn=None, wave=True, facts=True, flat_input=False,
                 delays=None):
     """A canned result whose probe points at `tmp_path`, optionally with waveforms.
 
-    Each deck ramps node A between 0.1 and 0.13 ns and node B across its own arrival
-    edge, so that B crosses the midpoint at the input crossing plus the canned delay.
-    `flat_input` leaves A at its starting level, so it never crosses its threshold.
-    `delays` (rise, fall in s) replaces the canned delays before the waves are drawn."""
+    The cycle file ramps node A in each window (20.1 ns and 30.1 ns at the
+    default period) and node B across its own arrival edge, so B crosses the
+    midpoint at the input crossing plus the canned delay. `flat_input` leaves
+    A at 0, so it never crosses either threshold. `delays` (rise, fall in s)
+    replaces the canned delays before the waves are drawn."""
     from longhaul.model import RouteFacts
 
     def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
@@ -905,30 +912,44 @@ def canned_with(tmp_path, *, warn=None, wave=True, facts=True, flat_input=False,
                 result.probe, delay_rise_s=delays[0], delay_fall_s=delays[1]))
         wave_dir = tmp_path if wave else tmp_path / "missing"
         wave_dir.mkdir(parents=True, exist_ok=True)
-        settle = {}  # s: B reaches 99% of its 0.2 ns linear swing
-        for edge in ("rise", "fall"):
-            delay_ns = (result.probe.delay_rise_s if edge == "rise"
-                        else result.probe.delay_fall_s) * 1e9
-            settle[edge] = (0.115 + delay_ns - 0.1 + 0.198) * 1e-9
         if wave:
             vdd = 1.08
-            for edge in ("rise", "fall"):
-                delay_ns = (result.probe.delay_rise_s if edge == "rise"
-                            else result.probe.delay_fall_s) * 1e9
+            period = result.route.sides.period_ns
+            w_rise = 0.1 + period        # ns: rise window start
+            w_fall = 0.1 + 1.5 * period  # ns: fall window start
+            t_end = 0.1 + 2 * period + 1.0
+            th = tech.th
+            points = []  # (t_ns, v_in, v_end)
+
+            def window_points(base, edge, delay_s):
                 arrival = _arrival(tech, route, result.probe.n_stages, edge)
                 in_lo, in_hi = (0.0, vdd) if edge == "rise" else (vdd, 0.0)
                 lo, hi = (0.0, vdd) if arrival == "rise" else (vdd, 0.0)
-                a = [in_lo] * 4 if flat_input else [in_lo, in_lo, in_hi, in_hi]
-                start = 0.115 + delay_ns - 0.1  # ns: B crosses VDD/2 at 0.115 + delay
-                rows = ["time v(in) v(x)", f"0 {a[0]} {lo}", f"1e-10 {a[1]} {lo}",
-                        f"1.3e-10 {a[2]} {lo}", f"{start * 1e-9:.6e} {a[3]} {lo}",
-                        f"{(start + 0.2) * 1e-9:.6e} {a[3]} {hi}", f"4e-09 {a[3]} {hi}"]
-                (wave_dir / f"{edge}_wave.dat").write_text("\n".join(rows) + "\n")
+                frac = (th.input_rise / 100 if edge == "rise"
+                        else 1 - th.input_fall / 100)
+                t_in = base + 0.03 * frac
+                t_out = t_in + delay_s * 1e9
+                if flat_input:
+                    return [(base + 0.001, 0.0, lo), (base + 0.03, 0.0, lo),
+                            (t_out - 0.1, 0.0, lo), (t_out + 0.1, 0.0, hi)]
+                return [(base + 0.001, in_lo, lo), (base + 0.03, in_hi, lo),
+                        (t_out - 0.1, in_hi, lo), (t_out + 0.1, in_hi, hi)]
+
+            rise_pts = window_points(w_rise, "rise", result.probe.delay_rise_s)
+            fall_pts = window_points(w_fall, "fall", result.probe.delay_fall_s)
+            points.append((0.0, 0.0, rise_pts[0][2]))
+            points.extend(rise_pts)
+            points.append((w_fall + 0.001, vdd if not flat_input else 0.0, fall_pts[0][2]))
+            points.extend(fall_pts[1:])
+            points.append((t_end, points[-1][1], points[-1][2]))
+            lines = ["time v(in) v(end) v(lsrc) v(lw) v(rsrc) v(rw)"]
+            for t_ns, v_in, v_end in points:
+                lines.append(f"{t_ns * 1e-9:.10e} {v_in:.10g} {v_end:.10g} 0 0 0 0")
+            (wave_dir / "cycle_wave.dat").write_text("\n".join(lines) + "\n")
         probe = dataclasses.replace(
             result.probe, run_dir=wave_dir, end_kind="end_load",
             energy_rise_j=2.0e-14, energy_fall_j=1.8e-14,
             i_init_rise_a=1e-6, i_init_fall_a=3e-6,
-            t_settle_rise_s=settle["rise"], t_settle_fall_s=settle["fall"],
             tran_step_ps=10.0)
         route_facts = RouteFacts(
             vdd=1.08, r_ohm_per_um=0.69, c_f_per_um=5.9e-16, c_ground_f_per_um=3e-16,
@@ -965,16 +986,17 @@ def test_a_missing_energy_value_is_an_em_dash(qtbot, gui_tech, tmp_path):
     assert "R / µm" not in w.panel_values()
 
 
-def test_the_waveform_tab_plots_both_edges(qtbot, gui_tech, tmp_path):
+def test_the_waveform_tab_plots_both_windows(qtbot, gui_tech, tmp_path):
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     ax = w.wave_axes
     assert len(ax.lines) >= 2
-    assert ax.get_xlabel() == "Time (ns)" and ax.get_ylabel() == "Voltage (V)"
+    assert ax.get_ylabel() == "Victim (V)" and w.side_axes.get_ylabel() == "Side routes (V)"
+    assert w.side_axes.get_xlabel() == "Time (ns)"
     # Node A and node B are told apart by line style as well as by colour.
-    assert _lines(ax, "trace:rise:A")[0].get_linestyle() == "--"
-    assert _lines(ax, "trace:rise:B")[0].get_linestyle() == "-"
-    assert _lines(ax, "trace:fall:B")[0].get_color() != _lines(ax, "trace:rise:B")[0].get_color()
+    assert _lines(ax, "trace:victim:A")[0].get_linestyle() == "--"
+    assert _lines(ax, "trace:victim:B")[0].get_linestyle() == "-"
+    assert ax.get_xlim() == pytest.approx((20.1, 40.1))
     # Each delay is marked with a line and annotated with its value.
     labels = [t.get_text() for t in ax.texts]
     assert any(t.startswith("rise delay") for t in labels)
@@ -1036,21 +1058,33 @@ def test_the_delay_markers_sit_at_the_input_crossing_plus_the_delay(qtbot, gui_t
 
     def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
         result = write_canned(tech, route, max_tran_ns, cancel, progress)
-        for edge, (lo, hi) in (("rise", (0.0, vdd)), ("fall", (vdd, 0.0))):
-            rows = ["time v(in) v(x)", f"0 {lo} {lo}", f"1e-10 {lo} {lo}",
-                    f"1.3e-10 {hi} {lo}", f"3e-09 {hi} {hi}"]
-            (tmp_path / f"{edge}_wave.dat").write_text("\n".join(rows) + "\n")
+        # The canned cycle file already crosses in each window; rewrite it
+        # with step traces so the crossings sit exactly at base + offset.
+        th = gui_tech.th
+        rows = ["time v(in) v(end) v(lsrc) v(lw) v(rsrc) v(rw)",
+                "0 0 0 0 0 0 0"]
+        for base, lo, hi, frac, delay in (
+                (20.1, 0.0, vdd, th.input_rise / 100, 1.2),
+                (30.1, vdd, 0.0, 1 - th.input_fall / 100, 1.3)):
+            t_out = base + 0.03 * frac + delay
+            rows.append(f"{(base + 0.001) * 1e-9:.6e} {lo} {lo} 0 0 0 0")
+            rows.append(f"{(base + 0.03) * 1e-9:.6e} {hi} {lo} 0 0 0 0")
+            rows.append(f"{(t_out - 0.1) * 1e-9:.6e} {hi} {lo} 0 0 0 0")
+            rows.append(f"{(t_out + 0.1) * 1e-9:.6e} {hi} {hi} 0 0 0 0")
+        rows.append("41e-09 0.0 0.0 0 0 0 0")
+        (tmp_path / "cycle_wave.dat").write_text("\n".join(rows) + "\n")
         return result
 
     w = window(qtbot, gui_tech, solve_fn=solve_fn)
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
     th = gui_tech.th
     ax = w.wave_axes
-    # (input crossing, arrival crossing): the canned delays are 1.2 ns and 1.3 ns.
-    expected = {"rise": (0.1 + 0.03 * th.input_rise / 100,
-                         0.1 + 0.03 * th.input_rise / 100 + 1.2),
-                "fall": (0.1 + 0.03 * (1 - th.input_fall / 100),
-                         0.1 + 0.03 * (1 - th.input_fall / 100) + 1.3)}
+    # (input crossing, arrival crossing): the canned delays are 1.2 ns and 1.3 ns,
+    # read in the cycle windows starting at 20.1 ns and 30.1 ns.
+    expected = {"rise": (20.101 + 0.029 * th.input_rise / 100,
+                         20.101 + 0.029 * th.input_rise / 100 + 1.2),
+                "fall": (30.101 + 0.029 * (1 - th.input_fall / 100),
+                         30.101 + 0.029 * (1 - th.input_fall / 100) + 1.3)}
     for edge, (t_in, t_out) in expected.items():
         assert _lines(ax, f"crossing:{edge}:A")[0].get_xdata()[0] == pytest.approx(t_in)
         assert _lines(ax, f"crossing:{edge}:B")[0].get_xdata()[0] == pytest.approx(t_out)
@@ -1087,8 +1121,8 @@ def test_a_missing_waveform_crossing_is_reported_and_never_invented_at_zero(qtbo
     assert not any(label.startswith(("rise delay", "fall delay")) for label in labels)
     assert any("never crosses" in label for label in labels)
     # The traces and the axes still say what was measured.
-    assert _lines(ax, "trace:rise:B") and _lines(ax, "trace:fall:B")
-    assert ax.get_xlabel() == "Time (ns)" and ax.get_ylabel() == "Voltage (V)"
+    assert _lines(ax, "trace:victim:B") and _lines(ax, "trace:victim:A")
+    assert w.side_axes.get_xlabel() == "Time (ns)" and ax.get_ylabel() == "Victim (V)"
 
 
 def test_the_waveform_merges_coincident_thresholds_into_one_entry(qtbot, gui_tech, tmp_path):
@@ -1118,46 +1152,6 @@ def test_the_waveform_merges_coincident_thresholds_into_one_entry(qtbot, gui_tec
     qtbot.waitUntil(lambda: w2.last_result is not None, timeout=3000)
     levels = sorted(line.get_ydata()[0] for line in _lines(w2.wave_axes, "threshold"))
     assert levels == pytest.approx([0.2 * 1.08, 0.54, 0.8 * 1.08])
-
-
-def _settled_right(probe):
-    """The axis edge the waveform should show: node B's later 99% settle, padded 5%."""
-    return 1.05 * max(probe.t_settle_rise_s, probe.t_settle_fall_s) * 1e9
-
-
-def test_the_wave_axis_runs_until_node_b_settles(qtbot, gui_tech, tmp_path):
-    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    probe = w.accepted_result.probe
-    assert w.wave_axes.get_xlim() == pytest.approx((0.0, _settled_right(probe)))
-
-
-def test_the_wave_axis_keeps_a_fast_arrival_in_view(qtbot, gui_tech, tmp_path):
-    """Issue #14: a delay shorter than node A's own crossing time put B's crossing
-    past 2 * delay. Running the axis to B's settle keeps the arrival, both delay
-    brackets and the end of B's transition in view."""
-    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path, delays=(5e-11, 6e-11)))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    probe = w.accepted_result.probe
-    ax = w.wave_axes
-    left, right = ax.get_xlim()
-    assert (left, right) == pytest.approx((0.0, _settled_right(probe)))
-    for edge in ("rise", "fall"):
-        assert _lines(ax, f"point:{edge}:B")[0].get_xdata()[0] < right
-
-
-def test_the_wave_axis_shows_the_whole_trace_without_a_settle_time(qtbot, gui_tech,
-                                                                    tmp_path):
-    canned_fn = canned_with(tmp_path)
-
-    def solve_fn(*args, **kwargs):
-        result = canned_fn(*args, **kwargs)
-        return dataclasses.replace(result, probe=dataclasses.replace(
-            result.probe, t_settle_rise_s=None, t_settle_fall_s=None))
-
-    w = window(qtbot, gui_tech, solve_fn=solve_fn)
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert w.wave_axes.get_xlim() == pytest.approx((0.0, 4.0))  # the canned trace end
 
 
 def test_the_waveform_tags_node_b_on_an_inverted_arrival(qtbot, gui_tech, tmp_path):
@@ -1214,8 +1208,8 @@ def test_the_waveform_stays_dark_under_either_host_palette(qtbot, gui_tech, tmp_
             assert max(surface) < 0.25
             assert _lightness(ax.xaxis.label.get_color()) > 150
             assert _lightness(ax.yaxis.label.get_color()) > 150
-            rise = _lines(ax, "trace:rise:B")[0].get_color()
-            fall = _lines(ax, "trace:fall:B")[0].get_color()
+            rise = _lines(ax, "trace:victim:B")[0].get_color()
+            fall = _lines(w.side_axes, "trace:left:B")[0].get_color()
             threshold = _lines(ax, "threshold")[0].get_color()
             assert rise != fall and _lightness(threshold) > 100
             styles.append((surface, w.wave_figure.get_facecolor(), rise, fall, threshold))
@@ -1234,12 +1228,13 @@ def test_the_empty_and_pending_waveform_states_stay_informative(qtbot, gui_tech,
     ax = w.wave_axes
     assert ax.get_xlabel() == "Time (ns)" and ax.get_ylabel() == "Voltage (V)"
     assert "no result yet" in " ".join(t.get_text() for t in ax.texts)
-    assert not _lines(ax, "trace:rise:B")
+    assert not _lines(ax, "trace:victim:B")
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
     w._mark_stale()
     # The old waveform goes with the old result; the empty state says why.
     assert w.solve_state == "pending" and w.accepted_result is None
-    assert not _lines(w.wave_axes, "trace:rise:B")
+    assert w.side_axes is None
+    assert not _lines(w.wave_axes, "trace:victim:B")
     assert "waiting for the inputs to settle" in " ".join(
         t.get_text() for t in w.wave_axes.texts)
 def test_a_changed_input_clears_results_and_waveform(qtbot, gui_tech, tmp_path):
@@ -1658,8 +1653,8 @@ def test_the_summary_leads_with_delay_per_length_and_details_keep_the_edge(
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=3000)
     summary = w.summary_metrics_text()
-    for label in ("Base delay", "Base delay / length", "Stages", "Energy / cycle",
-                  "Area"):
+    for label in ("Base delay", "Base delay / length", "Stages",
+                  "Victim supply energy / cycle, incl. leakage", "Area"):
         assert label in summary
     # The worst transition moved to Details, where its stage and edge stay visible.
     assert "Worst transition" not in summary
@@ -2100,27 +2095,29 @@ def test_old_cap_multiplier_preload_is_refused_without_crashing(
     assert capsys.readouterr().err.startswith("error:")
 
 
-def test_side_toggle_reaches_the_route(qtbot, gui_tech):
+def test_side_routes_reach_the_route(qtbot, gui_tech):
     from longhaul.sides import SideRoutes
 
     w = window(qtbot, gui_tech)
-    assert w.side_check.text() == "Active side routes"
+    assert w.side_label.text() == "Side routes: opposite / opposite"
     assert w.route().sides == SideRoutes()
-    w.side_check.setChecked(True)
-    assert w.route().sides.active is True
+    dialog = w.open_side_dialog()
+    combo = dialog.mode_combo["left"]
+    combo.setCurrentIndex(combo.findData("same"))
+    assert w.route().sides.left.mode == "same"
     qtbot.waitUntil(lambda: w.status_text() != "")
     assert "not simulated yet" not in w.status_text()
 
 
-def test_showing_an_active_route_brings_its_settings(qtbot, gui_tech):
+def test_showing_a_route_brings_its_settings(qtbot, gui_tech):
     from longhaul.sides import Aggressor, SideRoutes
 
     w = window(qtbot, gui_tech)
     dialog = w.open_side_dialog()
-    sides = SideRoutes(active=True, period_ns=10.0, right=Aggressor(mode="shield"))
+    sides = SideRoutes(period_ns=10.0, right=Aggressor(mode="shield"))
     w.show_route(dataclasses.replace(w.route(), sides=sides), 0.5)
 
-    assert w.side_check.isChecked()
+    assert w.side_label.text() == "Side routes: opposite / shield"
     assert w.route().sides == sides.effective()
     assert dialog.period_spin.value() == 10.0
 
@@ -2135,7 +2132,6 @@ def test_solve_tab_round_trips_its_file(qtbot, gui_tech, tmp_path):
     combo.setCurrentIndex(combo.findData("same"))
     dialog.phase_spin["left"].setValue(45.0)
     dialog.period_spin.setValue(9.0)
-    w.side_check.setChecked(True)
     w.sigma_slider.setValue(2.5, preserve_exact=True)
     path = tmp_path / "solve.toml"
     w.save_to(path)
@@ -2146,11 +2142,11 @@ def test_solve_tab_round_trips_its_file(qtbot, gui_tech, tmp_path):
     assert load_solve(path) == w.solve_file()
 
 
-def test_loading_keeps_entered_settings_while_inactive(qtbot, gui_tech, tmp_path):
+def test_loading_keeps_entered_settings(qtbot, gui_tech, tmp_path):
     from longhaul.sides import Aggressor, SideRoutes
     from longhaul.solve_file import SolveFile, dump_solve
 
-    entered = SideRoutes(active=False, period_ns=9.0,
+    entered = SideRoutes(period_ns=9.0,
                          left=Aggressor("same", 45.0, 0.0))
     path = tmp_path / "solve.toml"
     path.write_text(dump_solve(SolveFile({"length_um": 4000.0}, entered)))
@@ -2158,12 +2154,10 @@ def test_loading_keeps_entered_settings_while_inactive(qtbot, gui_tech, tmp_path
 
     w.load_from(path)
 
-    assert not w.side_check.isChecked()
     assert w.side_settings().left == Aggressor("same", 45.0, 0.0)
     assert w.side_settings().period_ns == 9.0
-    w.side_check.setChecked(True)
-    assert w.route().sides.active is True
     assert w.route().sides.left == Aggressor("same", 45.0, 0.0)
+    assert w.side_label.text() == "Side routes: same / opposite"
 
 
 def test_a_solve_file_with_aligned_timing_preloads_and_saves(qtbot, gui_tech, tmp_path):
@@ -2171,7 +2165,7 @@ def test_a_solve_file_with_aligned_timing_preloads_and_saves(qtbot, gui_tech, tm
 
     path = tmp_path / "solve.toml"
     path.write_text(
-        "[solve]\nlength_um = 4000.0\n\n[sides]\nactive = true\n"
+        "[solve]\nlength_um = 4000.0\n\n[sides]\n"
         'timing = "aligned"\nperiod_ns = 20.0\n'
         'left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }\n'
         'right = { mode = "same", phase_deg = 0.0, stagger = 0.0 }\n')
@@ -2205,13 +2199,13 @@ def test_a_file_the_tab_cannot_show_changes_nothing(qtbot, gui_tech, tmp_path):
 
 def test_gui_preloads_a_solve_file(launch):
     path = launch.write("solve.toml",
-                        "[solve]\nlength_um = 4321.0\n\n[sides]\nactive = true\n"
+                        "[solve]\nlength_um = 4321.0\n\n[sides]\n"
                         "period_ns = 9.0\n"
                         'left = { mode = "same", phase_deg = 45.0, stagger = 0.0 }\n')
     assert launch.run("--solve", path) == 0
     assert launch.errors == []
     w = launch.windows[0]
-    assert w.route().sides.active is True
+    assert w.route().sides.left.mode == "same"
     assert w.route().length_um == 4321.0
     assert w.side_settings().left.mode == "same"
 
@@ -2247,14 +2241,14 @@ def _cycle_wave_text(amplitude=None, vdd=1.08, outer=False):
 def _active_result(result, run_dir, amplitude=None, outer=False):
     from longhaul.sides import Aggressor, SideRoutes
 
-    sides = SideRoutes(active=True, period_ns=20.0, left=Aggressor("opposite"),
+    sides = SideRoutes(period_ns=20.0, left=Aggressor("opposite"),
                        right=Aggressor("shield"))
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "cycle_wave.dat").write_text(_cycle_wave_text(amplitude, outer=outer))
     return dataclasses.replace(
         result,
         route=dataclasses.replace(result.route, sides=sides),
-        probe=dataclasses.replace(result.probe, mode="active", run_dir=run_dir,
+        probe=dataclasses.replace(result.probe, run_dir=run_dir,
                                   delay_rise_s=0.3e-9, delay_fall_s=0.35e-9))
 
 
@@ -2331,13 +2325,6 @@ def test_the_side_panel_names_the_outer_lead(qtbot, gui_tech, tmp_path, result):
                 f"victim tran {tran_ps[edge]:.0f} ps") in title
 
 
-def test_a_lumped_waveform_has_no_side_panel(qtbot, gui_tech, tmp_path):
-    w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
-    qtbot.waitUntil(lambda: w.last_result is not None, timeout=3000)
-    assert w.side_axes is None
-    assert len(w.wave_figure.axes) == 1
-
-
 def test_active_delay_brackets_start_in_their_windows(qtbot, gui_tech, tmp_path, result):
     active = _active_result(result, tmp_path)
     w = window(qtbot, gui_tech)
@@ -2405,31 +2392,26 @@ def test_plan_view_follows_width_spacing_and_layer(qtbot, gui_tech):
     assert "0.26 µm ≥ 0.18 µm" in view.texts()
 
 
-def test_dialog_settings_survive_the_toggle(qtbot, gui_tech):
-    from longhaul.sides import SideRoutes
-
+def test_dialog_settings_reach_the_route(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     dialog = w.open_side_dialog()
     combo = dialog.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
-    w.side_check.setChecked(False)
-    assert w.route().sides == SideRoutes()
-    w.side_check.setChecked(True)
     assert w.route().sides.left.mode == "same"
+    assert w.side_label.text() == "Side routes: same / opposite"
 
 
-def test_showing_an_inactive_route_keeps_the_entered_settings(qtbot, gui_tech):
+def test_showing_a_route_replaces_the_entered_settings(qtbot, gui_tech):
     from longhaul.sides import SideRoutes
 
     w = window(qtbot, gui_tech)
     dialog = w.open_side_dialog()
     combo = dialog.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
-    w.side_check.setChecked(True)
-    inactive = dataclasses.replace(w.route(), sides=SideRoutes())
-    w.show_route(inactive, 0.5)
-    assert not w.side_check.isChecked()
-    assert dialog.settings().left.mode == "same"  # the entered value survives
+    w.show_route(dataclasses.replace(w.route(), sides=SideRoutes()), 0.5)
+    # The shown route's settings win, and the label says so.
+    assert dialog.settings().left.mode == "opposite"
+    assert w.side_label.text() == "Side routes: opposite / opposite"
 
 
 def test_plan_view_shows_a_route_error(qtbot, gui_tech):
@@ -2516,7 +2498,7 @@ def test_panel_shows_rc_group_with_tooltip(qtbot, gui_tech, result):
     assert rows, "no Effective C / stage row"
     tooltip = table.item(rows[0], 1).toolTip()
     assert "  Under: Metal3 at 30%:" in tooltip
-    assert tooltip.splitlines()[-1] == "as extracted"
+    assert tooltip.splitlines()[-1].endswith("the cycle deck simulates the neighbors")
 
 
 def _write_solve_file(path, length=4000.0):

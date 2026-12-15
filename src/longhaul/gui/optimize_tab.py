@@ -101,6 +101,7 @@ from longhaul.gui.widgets import (
     locale_number,
     read_length,
     side_routes_row,
+    side_routes_summary,
 )
 from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
@@ -801,7 +802,7 @@ class OptimizeTab(QWidget):
                                  sigma_high, 0.5))
         self.sigma_slider.setValue(tech.cfg.variation_sigma, preserve_exact=True)
         self.end_load_check = QCheckBox("End load")
-        self.side_check, self.side_button, sides_row = side_routes_row(stretch=True)
+        self.side_label, self.side_button, sides_row = side_routes_row(stretch=True)
         fixed_box = QWidget()
         fixed_layout = QVBoxLayout(fixed_box)
         fixed_layout.setContentsMargins(0, 0, 0, 0)
@@ -851,7 +852,6 @@ class OptimizeTab(QWidget):
             lambda value: self._set_fixed("above_scale", value))
         self.end_load_check.toggled.connect(
             lambda checked: self._set_fixed("end_load", bool(checked)))
-        self.side_check.toggled.connect(lambda _checked: self._show_base())
 
         # -- search ----------------------------------------------------------------
         self.name_edit = QLineEdit("optimize")
@@ -1290,17 +1290,16 @@ class OptimizeTab(QWidget):
                  below_txt, above_txt,
                  gui_format.count_noun(fixed["via_cuts"], "cut"),
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
-                 f"side routes {'on' if self.side_check.isChecked() else 'off'}",
+                 f"side routes {self._sides.left.mode}/{self._sides.right.mode}",
                  f"end load {'on' if fixed['end_load'] else 'off'}"]
         self.base_label.setText(f"Fixed geometry from {self._base_source}: " + ", ".join(parts))
 
     # -- state ---------------------------------------------------------------------
 
     def side_settings(self) -> SideRoutes:
-        """The dialog's entered settings with `active` from the checkbox."""
-        entered = (self._side_dialog.settings() if self._side_dialog is not None
-                   else self._sides)
-        return replace(entered, active=self.side_check.isChecked())
+        """The dialog's entered settings (side routes are always simulated)."""
+        return (self._side_dialog.settings() if self._side_dialog is not None
+                else self._sides)
 
     def open_side_dialog(self) -> SideRoutesDialog:
         """Show the tab's one modeless side-routes dialog, creating it on first use."""
@@ -1315,13 +1314,14 @@ class OptimizeTab(QWidget):
     def _on_side_dialog_changed(self) -> None:
         if self._side_dialog is not None:
             self._sides = self._side_dialog.settings()
+            self.side_label.setText(side_routes_summary(self._sides))
+            self._show_base()
 
     def _set_sides(self, sides: SideRoutes) -> None:
         """Store entered settings and show them; problem() reads the result."""
         self._sides = sides
-        self.side_check.blockSignals(True)
-        self.side_check.setChecked(sides.active)
-        self.side_check.blockSignals(False)
+        self.side_label.setText(side_routes_summary(sides))
+        self._show_base()
         if self._side_dialog is not None:
             self._side_dialog.set_settings(sides)
 

@@ -467,8 +467,6 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         if f.type in (float, "float") and not math.isfinite(value):
             raise RouteError(f"{f.name}: must be finite, got {value}")
     validate_sides(route.sides)
-    if route.sides.active and cfg.pull_ohms > 0:
-        raise RouteError("sides: active side routes need experimental.pull_ohms = 0")
     if not route.length_um > 0:
         raise RouteError(f"length_um: must be positive, got {route.length_um}")
     for name in ("width_factor", "spacing_factor", "below_scale", "above_scale",

@@ -43,16 +43,16 @@ def _backend(run_with_retry):
     return SimpleNamespace(run_with_retry=run_with_retry)
 
 
-def test_local_executor_runs_both_edges():
+def test_local_executor_runs_the_cycle_deck():
     def run_with_retry(make_deck, work_dir, cancel, retries=6):
         deck = make_deck(None)
         return deck, SimulationOutput({name: 1.0 for name in deck.names}, "log", 0.1, 1)
 
     outcome = LocalExecutor(_backend(run_with_retry)).run_probe(_job(), Path("/tmp"))
 
-    assert set(outcome.edges) == {"rise", "fall"}
-    assert outcome.edges["rise"].deck.edge == "rise"
-    assert outcome.edges["fall"].output.values == {"delay": 1.0}
+    assert set(outcome.edges) == {"cycle"}
+    assert outcome.edges["cycle"].deck.edge == "cycle"
+    assert outcome.edges["cycle"].output.values == {"delay": 1.0}
     assert outcome.farm is None
 
 
@@ -69,9 +69,9 @@ def test_local_executor_keeps_the_retried_deck():
     outcome = LocalExecutor(_backend(run_with_retry)).run_probe(_job(), Path("/tmp"))
 
     # Each edge runs at its own pace; only the order within one edge is fixed.
-    assert attempts == {"rise": [1e-9, 2e-9], "fall": [1e-9, 2e-9]}
-    assert outcome.edges["rise"].deck.tstop_s == 2e-9
-    assert outcome.edges["fall"].output.runs == 2
+    assert attempts == {"cycle": [1e-9, 2e-9]}
+    assert outcome.edges["cycle"].deck.tstop_s == 2e-9
+    assert outcome.edges["cycle"].output.runs == 2
 
 
 def test_local_executor_runs_only_the_named_decks():
@@ -93,29 +93,14 @@ def test_local_executor_runs_only_the_named_decks():
     assert set(outcome.edges) == {"cycle"}
 
 
-def test_local_executor_names_the_first_failing_edge():
+def test_local_executor_names_the_failing_deck():
     def run_with_retry(make_deck, work_dir, cancel, retries=6):
-        deck = make_deck(None)
-        if deck.edge == "rise":
-            raise SimulationFailed("rise broke")
-        raise SimulationFailed("fall broke")
+        raise SimulationFailed("cycle broke")
 
     with pytest.raises(EdgeFailure) as caught:
         LocalExecutor(_backend(run_with_retry)).run_probe(_job(), Path("/tmp"))
-    assert caught.value.edge == "rise"
-    assert "rise broke" in str(caught.value)
-
-
-def test_local_executor_reports_one_failing_edge():
-    def run_with_retry(make_deck, work_dir, cancel, retries=6):
-        deck = make_deck(None)
-        if deck.edge == "fall":
-            raise SimulationFailed("fall broke")
-        return deck, SimulationOutput({name: 1.0 for name in deck.names}, "log", 0.1, 1)
-
-    with pytest.raises(EdgeFailure) as caught:
-        LocalExecutor(_backend(run_with_retry)).run_probe(_job(), Path("/tmp"))
-    assert caught.value.edge == "fall"
+    assert caught.value.edge == "cycle"
+    assert "cycle broke" in str(caught.value)
 
 
 def test_study_executor_is_off_without_settings(monkeypatch):
@@ -182,8 +167,10 @@ def test_local_executor_takes_one_slot_per_edge_deck():
         both_in.wait(timeout=5)
         return deck, SimulationOutput({name: 1.0 for name in deck.names}, "log", 0.1, 1)
 
+    job = ProbeJob(key="k", make_deck=lambda edge, tstop: _deck(edge, tstop or 1e-9),
+                   decks=("rise", "fall"))
     outcome = LocalExecutor(_backend(run_with_retry), client=client).run_probe(
-        _job(), Path("/tmp"))
+        job, Path("/tmp"))
 
     assert set(outcome.edges) == {"rise", "fall"}
     assert sorted(held_seen) == [1, 2]

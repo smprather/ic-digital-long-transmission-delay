@@ -17,14 +17,17 @@ from PyQt6.QtWidgets import QCheckBox, QLabel
 from longhaul.gui.labels import setting_label
 from longhaul.gui.main_window import MainWindow
 from longhaul.gui.optimize_tab import hover_card
-from longhaul.gui.widgets import DENSITY_UNSUPPORTED_HELP, SectionHeading
+from longhaul.gui.widgets import (
+    DENSITY_UNSUPPORTED_HELP,
+    SIDE_ROUTES_HELP,
+    SectionHeading,
+)
 from longhaul.optimize import CandidateRow, scored_view
 from longhaul.optimize_spec import load_problem
 from longhaul.sweep_spec import parse_sweep
 from longhaul.wire_rc import AnalyticalWireRCBackend
 
-SIDE_HELP = ("Off: the neighbors are quiet and grounded (the fast lumped deck). "
-             "On: they switch as the side-route settings say.")
+SIDE_HELP = SIDE_ROUTES_HELP
 SHIPPED_PROBLEM = REFERENCE_CONFIG.parent / "delay-example.optimize.toml"
 
 
@@ -67,7 +70,7 @@ def test_solve_sections_and_plane_rows(qtbot, pdk, tmp_path):
              w.above_scale_slider._name_label]
     positions = [grid.getItemPosition(grid.indexOf(widget))[:2] for widget in order]
     assert positions == sorted(positions)
-    assert w.side_check.toolTip() == SIDE_HELP
+    assert w.side_label.toolTip() == SIDE_HELP
     assert w.side_button.toolTip() == "Side-route settings"
     assert w.side_button.accessibleName() == "Side-route settings"
 
@@ -186,7 +189,7 @@ def test_optimize_fixed_sections_and_plane_controls(qtbot, pdk, tmp_path):
     assert headings[:7] == ["Inputs", "Geometry", "Same layer", "Below", "Above", "Load", "Supply"]
     assert tab.below_check.text() == "Metal below"
     assert tab.above_check.text() == "Metal above"
-    assert tab.side_check.toolTip() == SIDE_HELP
+    assert tab.side_label.toolTip() == SIDE_HELP
     assert tab.side_button.toolTip() == "Side-route settings"
     assert tab.side_button.accessibleName() == "Side-route settings"
     assert _combo_texts(tab.below_combo)[:2] == ["One below", "Metal1"]
@@ -274,7 +277,7 @@ def test_sweep_rule_checkboxes_round_trip(qtbot, pdk, tmp_path):
     tab.x_combo.setCurrentIndex(tab.x_combo.findData("layer"))
     assert tab.below_check.text() == "Metal below"
     assert tab.above_check.text() == "Metal above"
-    assert tab.side_check.toolTip() == SIDE_HELP
+    assert tab.side_label.toolTip() == SIDE_HELP
     assert tab.below_check.isChecked() and tab.above_check.isChecked()
     assert tab.below_combo.currentData() == "one_below"
     assert tab.above_combo.currentData() == "one_above"
@@ -370,7 +373,7 @@ def test_shared_setting_labels_and_side_help_are_used(qtbot, pdk, tmp_path):
     assert {"Below scale", "Above scale"} <= labels
     assert setting_label("below_scale") == "Below scale"
     for tab in (w, w.optimize_tab, w.sweep_tab):
-        assert tab.side_check.toolTip() == SIDE_HELP
+        assert tab.side_label.toolTip() == SIDE_HELP
 
 
 def test_the_scale_sliders_say_what_the_scale_stands_for(qtbot, pdk, tmp_path):

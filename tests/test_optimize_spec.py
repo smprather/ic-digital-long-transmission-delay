@@ -169,20 +169,27 @@ def test_problem_candidates_carry_the_sides(pdk, tmp_path):
     from longhaul.sides import Aggressor, SideRoutes
 
     tech = fake_tech(pdk, tmp_path)
-    text = BASE + '\n[sides]\nactive = true\nperiod_ns = 5.0\n' \
+    text = BASE + '\n[sides]\nperiod_ns = 5.0\n' \
         'left = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
     problem = load_problem(write(tmp_path, text))
     check_problem(problem, tech)
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
-    assert problem.sides == SideRoutes(active=True, period_ns=5.0,
+    assert problem.sides == SideRoutes(period_ns=5.0,
                                        left=Aggressor("same", 30.0, 0.1))
     assert base.sides == problem.sides.effective()
 
 
-def test_inactive_study_keeps_the_settings_in_its_file(tmp_path):
+def test_the_active_key_is_refused_in_an_optimize_file(tmp_path):
+    from longhaul.errors import PlanError
+
+    with pytest.raises(PlanError, match=r"sides\.active was removed in 0\.10\.0"):
+        load_problem(write(tmp_path, BASE + "\n[sides]\nactive = false\n"))
+
+
+def test_study_keeps_the_settings_in_its_file(tmp_path):
     from longhaul.sides import Aggressor, SideRoutes
 
-    entered = SideRoutes(False, 7.0, Aggressor("same", 30.0, 0.2))
+    entered = SideRoutes(7.0, Aggressor("same", 30.0, 0.2))
     problem = replace(load_problem(write(tmp_path, BASE)), sides=entered)
     text = dump_problem(problem)
     assert "[sides]" in text

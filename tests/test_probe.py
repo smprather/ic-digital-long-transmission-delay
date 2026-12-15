@@ -16,7 +16,7 @@ from longhaul.cache import probe_key, run_settings
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import FarmStats, LocalExecutor, ProbeOutcome
 from longhaul.model import default_route, end_spec
-from longhaul.ngspice import CancelToken, RunOutput, parse_measurements
+from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.probe import ProbeResult, simulate
 from longhaul.solve import solve
 
@@ -40,32 +40,6 @@ def test_wave_rows_keep_every_column(tmp_path):
     assert float(body[-1].split()[0]) == pytest.approx(9e-12)
 
 
-def _values(deck):
-    base = 1e-9 if deck.edge == "rise" else 2e-9
-    vals = {"delay": base}
-    # Per-stage delays: 1e-10 * (1, 2, 3, ...) on the rise deck, 4e-10 * ... offsets on fall.
-    first = 1e-10 if deck.edge == "rise" else 4e-10
-    for k, name in enumerate((n for n in deck.names if n.startswith("d_")), start=1):
-        vals[name] = first + (k - 1) * 1e-10
-    # Every transition the deck measures, including tr_{N+1} at a restorer.
-    for k, name in enumerate((n for n in deck.names if n.startswith("tr_")), start=1):
-        vals[name] = base * k * deck.derate
-    # The energy measurements the deck now requires. rise and fall differ so a
-    # test can tell the two decks' i_init apart.
-    vals["t_settle"] = 4e-10 if deck.edge == "rise" else 4.2e-10
-    vals["q_route"] = 2e-13 if deck.edge == "rise" else 1.8e-13
-    vals["i_init"] = 1e-6 if deck.edge == "rise" else 3e-6
-    # Self-drop: the rise deck's stages drop 0.015 V per stage index, the fall
-    # deck's 0.024 V; the split between the rails varies by stage.
-    measured = sum(1 for n in deck.names if n.startswith("tr_"))
-    for k in range(1, measured + 1):
-        vals[f"irs_{k}"] = 1e-10 + k * 1e-11
-        vals[f"ire_{k}"] = vals[f"irs_{k}"] + 1e-10
-        vals[f"irp_{k}"] = 1.08 - (0.010 if deck.edge == "rise" else 0.020) * k
-        vals[f"irg_{k}"] = (0.005 if deck.edge == "rise" else 0.004) * k
-    return vals
-
-
 def good_runner(calls=None, waves=True):
     def run(make_deck, workdir, cancel, retries=3):
         deck = make_deck(None)
@@ -77,16 +51,14 @@ def good_runner(calls=None, waves=True):
             rows = ["time v(in) v(x)"]
             rows += [f"{i * 1e-12:.6e} 0.0 {i * 1e-3:.6e}" for i in range(5000)]
             (workdir / f"{deck.edge}_wave_full.dat").write_text("\n".join(rows) + "\n")
-        return deck, RunOutput(_values(deck), "ok", 0.1, runs=1)
+        return deck, RunOutput(_cycle_values(deck), "ok", 0.1, runs=1)
     return run
 
 
 def failing_runner(make_deck, workdir, cancel, retries=3):
     deck = make_deck(None)
     (workdir / f"{deck.edge}.log").write_text("boom")
-    if deck.edge == "fall":
-        raise SimulationFailed("measurement missing", [workdir / "fall.log"])
-    return deck, RunOutput(_values(deck), "ok", 0.1)
+    raise SimulationFailed("measurement missing", [workdir / f"{deck.edge}.log"])
 
 
 def _prebuilt_tech(pdk, tmp_path):
@@ -163,8 +135,7 @@ def test_a_0_2_0_probe_on_disk_is_a_miss_not_a_crash(tmp_path):
 
 @pytest.mark.parametrize("name", [
     "end_kind", "end_cell", "end_fanout", "energy_rise_j", "energy_fall_j",
-    "i_init_rise_a", "i_init_fall_a", "t_settle_rise_s", "t_settle_fall_s",
-    "tran_step_ps", "mode", "infeasible",
+    "i_init_rise_a", "i_init_fall_a", "tran_step_ps", "infeasible",
     "stage_delay_rise_s", "stage_delay_fall_s",
     "stage_sigma_rise_early_s", "stage_sigma_rise_late_s",
     "stage_sigma_fall_early_s", "stage_sigma_fall_late_s",
@@ -225,7 +196,7 @@ def cycle_runner(calls=None, decks=None, **values_changes):
 def _active_route(pdk):
     from longhaul.sides import SideRoutes
 
-    return route(pdk, length_um=2000.0, sides=SideRoutes(active=True, period_ns=5.0))
+    return route(pdk, length_um=2000.0, sides=SideRoutes(period_ns=5.0))
 
 
 def test_active_probe_runs_one_cycle_deck_and_measures_both_edges(pdk, tmp_path, monkeypatch):
@@ -237,7 +208,7 @@ def test_active_probe_runs_one_cycle_deck_and_measures_both_edges(pdk, tmp_path,
     result = simulate(tech, _active_route(pdk), 2)
 
     assert calls == ["cycle"]
-    assert result.mode == "active" and result.infeasible is None
+    assert result.infeasible is None
     assert result.delay_rise_s == pytest.approx(160e-12, rel=1e-9, abs=0.0)
     assert result.delay_fall_s == pytest.approx(160e-12, rel=1e-9, abs=0.0)
     assert result.tran_rise_s == pytest.approx(
@@ -245,7 +216,6 @@ def test_active_probe_runs_one_cycle_deck_and_measures_both_edges(pdk, tmp_path,
     assert result.stage_delay_rise_s == pytest.approx((80e-12, 80e-12), rel=1e-9, abs=0.0)
     assert result.stage_delay_fall_s == pytest.approx((80e-12, 80e-12), rel=1e-9, abs=0.0)
     assert result.i_init_rise_a == result.i_init_fall_a == 1e-6
-    assert result.t_settle_rise_s is None and result.t_settle_fall_s is None
     assert result.tran_step_ps == decks[0].tran_step_ps
     assert result.ngspice_runs == 1
 
@@ -285,13 +255,12 @@ def test_an_infeasible_probe_is_cached_and_round_trips(pdk, tmp_path, monkeypatc
 
     assert calls == ["cycle"]  # the second simulate is a cache hit
     assert second.cached
-    assert first.mode == "active" and first.infeasible is not None
+    assert first.infeasible is not None
     assert "fall" in first.infeasible
     assert first.delay_rise_s == 0.0 and first.delay_fall_s == 0.0
     assert first.tran_rise_s == () and first.tran_fall_s == ()
     assert first.stage_delay_rise_s == () and first.stage_sigma_rise_early_s == ()
     assert first.energy_rise_j is None and first.energy_fall_j is None
-    assert first.t_settle_rise_s is None
     assert first.i_init_rise_a == first.i_init_fall_a == 1e-6
     assert first.worst_tran_s() == math.inf
     assert second.infeasible == first.infeasible
@@ -301,7 +270,6 @@ def test_infeasible_shape_is_validated():
     from longhaul.probe import ProbeResult as PR
 
     good = PR("k", 2, 100.0, 0.0, 0.0, (), (), Path("/x"), 0.5, 1, False,
-              mode="active",
               infeasible="rise-input window: stage 1 end does not reach the "
                          "delay target by 2.6 ns",
               i_init_rise_a=1e-6, i_init_fall_a=1e-6)
@@ -347,7 +315,7 @@ def test_inconsistent_result_json_is_a_cache_miss(pdk, tmp_path, monkeypatch,
     calls.clear()
     again = simulate(tech, r, 2)
     assert not again.cached
-    assert sorted(calls) == ["fall", "rise"]
+    assert calls == ["cycle"]
     assert again.key == first.key and again.run_dir == first.run_dir
     # The recomputed record replaced the corrupt one in place.
     assert json.loads(path.read_text())["delay_rise_s"] == first.delay_rise_s
@@ -425,12 +393,13 @@ def test_simulate_computes_publishes_and_caches(pdk, tmp_path, monkeypatch):
     r = route(pdk, length_um=2000.0)
     p = simulate(tech, r, 2)
     key = probe_key(tech, r, 2)
-    assert sorted(calls) == ["fall", "rise"]
+    assert calls == ["cycle"]
     assert not p.cached and p.key == key and p.run_dir == tmp_path / "probes" / key
-    assert p.ngspice_runs == 2 and p.stage_length_um == 1000.0
-    assert p.delay_rise_s == 1e-9 and p.delay_fall_s == 2e-9
-    assert p.tran_rise_s == pytest.approx((1e-9, 2e-9)) and len(p.tran_fall_s) == 2
-    assert (p.run_dir / "rise.sp").exists() and (p.run_dir / "fall.log").exists()
+    assert p.ngspice_runs == 1 and p.stage_length_um == 1000.0
+    assert p.delay_rise_s == pytest.approx(160e-12) and p.delay_fall_s == pytest.approx(160e-12)
+    assert p.tran_rise_s == pytest.approx((16e-12 / tech.th.slew_derate,) * 2)
+    assert len(p.tran_fall_s) == 2
+    assert (p.run_dir / "cycle.sp").exists() and (p.run_dir / "cycle.log").exists()
     rec = json.loads((p.run_dir / "result.json").read_text())
     assert rec["route"] == dataclasses.asdict(r) and "timestamp" in rec
     assert rec["settings"] == run_settings(tech)
@@ -456,23 +425,19 @@ def test_simulate_runs_decks_inside_the_run_client_slot(pdk, tmp_path, monkeypat
     tech.compute_client = client
     entered: list[str] = []
     held_seen: list[int] = []
-    both_in = threading.Event()
     base = good_runner()
 
     def runner(make_deck, workdir, cancel, retries=3):
         deck = make_deck(None)
         entered.append(deck.edge)
         held_seen.append(client.held(LOCAL))
-        if len(entered) == 2:
-            both_in.set()
-        both_in.wait(timeout=5)
         return base(make_deck, workdir, cancel, retries)
 
     patch_runner(monkeypatch, tech, runner)
     result = simulate(tech, route(pdk, length_um=2000.0), 2)
 
     assert not result.cached
-    assert sorted(held_seen) == [1, 2]
+    assert entered == ["cycle"] and held_seen == [1]
     assert client.held(LOCAL) == 0
 
 
@@ -501,60 +466,45 @@ def test_the_probe_carries_its_stage_delays(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     patch_runner(monkeypatch, tech, good_runner())
     p = simulate(tech, route(pdk, length_um=2000.0), 3)
-    assert p.stage_delay_rise_s == (1e-10, 2e-10, 3e-10)
-    assert p.stage_delay_fall_s == (4e-10, 5e-10, 6e-10)
+    assert p.stage_delay_rise_s == pytest.approx((80e-12,) * 3)
+    assert p.stage_delay_fall_s == pytest.approx((80e-12,) * 3)
     rec = json.loads((p.run_dir / "result.json").read_text())
-    assert rec["stage_delay_rise_s"] == [1e-10, 2e-10, 3e-10]
+    assert rec["stage_delay_rise_s"] == pytest.approx([80e-12] * 3)
     line = json.loads((tmp_path / "probes.jsonl").read_text().splitlines()[0])
-    assert line["stage_delay_fall_s"] == [4e-10, 5e-10, 6e-10]
+    assert line["stage_delay_fall_s"] == pytest.approx([80e-12] * 3)
     patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))
     again = simulate(tech, route(pdk, length_um=2000.0), 3)
-    assert again.cached and again.stage_delay_rise_s == (1e-10, 2e-10, 3e-10)
-    assert again.stage_delay_fall_s == (4e-10, 5e-10, 6e-10)
+    assert again.cached and again.stage_delay_rise_s == pytest.approx((80e-12,) * 3)
+    assert again.stage_delay_fall_s == pytest.approx((80e-12,) * 3)
 
 
-def test_a_missing_stage_delay_fails_the_probe(pdk, tmp_path, monkeypatch):
+def test_a_missing_crossing_publishes_infeasible(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     base = good_runner()
 
     def runner(make_deck, workdir, cancel, retries=3):
         deck, out = base(make_deck, workdir, cancel, retries)
-        stdout = "\n".join(f"{k} = {v:e}" for k, v in out.values.items() if k != "d_2")
-        parse_measurements(stdout, deck.names)  # raises MeasurementMissing for d_2
-        return deck, out
+        values = {k: v for k, v in out.values.items() if k != "at2_rise"}
+        return deck, replace(out, values=values)
 
     patch_runner(monkeypatch, tech, runner)
-    with pytest.raises(SimulationFailed, match="d_2"):
-        simulate(tech, route(pdk), 3)
-    assert not (tmp_path / "probes.jsonl").exists()
+    result = simulate(tech, route(pdk), 3)
+    assert result.infeasible is not None and "rise" in result.infeasible
+    assert (tmp_path / "probes.jsonl").exists()  # published like any other probe
 
 
 def test_failed_probe_not_published(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     patch_runner(monkeypatch, tech, failing_runner)
-    with pytest.raises(SimulationFailed, match="fall-input deck: measurement missing") as exc:
+    with pytest.raises(SimulationFailed, match="cycle-input deck: measurement missing") as exc:
         simulate(tech, route(pdk), 1)
     probes = tmp_path / "probes"
     assert [d.name for d in probes.iterdir()] == ["failed"]
     failed = list((probes / "failed").iterdir())
     assert len(failed) == 1
-    assert [p.name for p in exc.value.log_paths] == ["fall.log", "rise.log"]
+    assert [p.name for p in exc.value.log_paths] == ["cycle.log"]
     assert all(p.parent == failed[0] for p in exc.value.log_paths)
     assert not (tmp_path / "probes.jsonl").exists()
-
-
-def test_both_edges_failing_reports_rise_first(pdk, tmp_path, monkeypatch):
-    tech = fake_tech(pdk, tmp_path)
-
-    def both_fail(make_deck, workdir, cancel, retries=3):
-        deck = make_deck(None)
-        (workdir / f"{deck.edge}.log").write_text("boom")
-        raise SimulationFailed(f"{deck.edge} broke", [workdir / f"{deck.edge}.log"])
-
-    patch_runner(monkeypatch, tech, both_fail)
-    with pytest.raises(SimulationFailed, match="rise-input deck: rise broke") as exc:
-        simulate(tech, route(pdk), 1)
-    assert [p.name for p in exc.value.log_paths] == ["rise.log", "fall.log"]
 
 
 @pytest.mark.parametrize("content", ["{not json", "{}", None])
@@ -646,12 +596,14 @@ def test_losing_publish_race_appends_nothing(pdk, tmp_path, monkeypatch):
 
 
 @pytest.mark.slow
-def test_probe_runs_both_edges_and_caches(tech):
+def test_probe_runs_the_cycle_deck_and_caches(tech):
+    # pi_per_span=1: asserts are bounds/cache behavior, not wire accuracy.
+    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
     r = replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=2000.0)
     p = simulate(tech, r, 2)
-    assert not p.cached and p.ngspice_runs >= 2 and len(p.tran_rise_s) == len(p.tran_fall_s) == 2
+    assert not p.cached and p.ngspice_runs >= 1 and len(p.tran_rise_s) == len(p.tran_fall_s) == 2
     assert 0 < p.delay_rise_s < 5e-9 and 0 < p.delay_fall_s < 5e-9
-    assert (p.run_dir / "rise.sp").exists() and (p.run_dir / "fall.sp").exists()
+    assert (p.run_dir / "cycle.sp").exists() and (p.run_dir / "cycle.log").exists()
     again = simulate(tech, r, 2)
     assert again.cached and again.delay_rise_s == p.delay_rise_s
 
@@ -665,34 +617,30 @@ def exact(value):
     return pytest.approx(value, rel=1e-9, abs=0.0)
 
 
-def test_energy_uses_this_decks_charge_and_the_mean_leakage(pdk, tmp_path, monkeypatch):
+def test_energy_is_the_window_charge_times_vdd(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     patch_runner(monkeypatch, tech, good_runner())
     p = simulate(tech, route(pdk), 1)
     vdd = pdk.pvt.voltage
-    # rise: q=2e-13, t_settle=4e-10, i_init=1e-6; fall: 1.8e-13, 4.2e-10, 3e-6.
-    rise = vdd * 2e-13 - vdd * (1e-6 + 3e-6) / 2 * (4e-10 - 100e-12)
-    fall = vdd * 1.8e-13 - vdd * (3e-6 + 1e-6) / 2 * (4.2e-10 - 100e-12)
-    assert p.energy_rise_j == exact(rise)
-    assert p.energy_fall_j == exact(fall)
-    assert p.i_init_rise_a == 1e-6 and p.i_init_fall_a == 3e-6
-    assert p.t_settle_rise_s == 4e-10 and p.t_settle_fall_s == 4.2e-10
+    # No leakage subtraction: each window's charge times VDD, leakage included.
+    assert p.energy_rise_j == exact(vdd * 2e-13)
+    assert p.energy_fall_j == exact(vdd * 1.8e-13)
+    assert p.i_init_rise_a == 1e-6 and p.i_init_fall_a == 1e-6
     assert p.end_kind == "end_load" and p.end_cell == "sg13cmos5l_buf_4"
     assert p.tran_step_ps is not None
 
 
-def test_a_settle_time_before_the_edge_fails_the_probe(pdk, tmp_path, monkeypatch):
+def test_a_nonfinite_charge_fails_the_probe(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
 
     def bad(make_deck, workdir, cancel, retries=3):
         deck = make_deck(None)
         (workdir / f"{deck.edge}.log").write_text("ok")
-        values = _values(deck)
-        values["t_settle"] = 5e-11  # before the 100 ps edge
+        values = _cycle_values(deck, q_rise=math.inf)
         return deck, RunOutput(values, "ok", 0.1, runs=1)
 
     patch_runner(monkeypatch, tech, bad)
-    with pytest.raises(SimulationFailed, match="t_settle"):
+    with pytest.raises(SimulationFailed, match="q_rise"):
         simulate(tech, route(pdk), 1)
     assert list((tmp_path / "probes" / "failed").iterdir())
 
@@ -705,8 +653,7 @@ def test_a_charge_near_zero_is_accepted(pdk, tmp_path, monkeypatch):
     def near_zero(make_deck, workdir, cancel, retries=3):
         deck = make_deck(None)
         (workdir / f"{deck.edge}.log").write_text("ok")
-        values = _values(deck)
-        values["q_route"] = -2.21e-15
+        values = _cycle_values(deck, q_rise=-2.21e-15)
         return deck, RunOutput(values, "ok", 0.1, runs=1)
 
     patch_runner(monkeypatch, tech, near_zero)
@@ -714,18 +661,17 @@ def test_a_charge_near_zero_is_accepted(pdk, tmp_path, monkeypatch):
     assert p.energy_rise_j is not None
 
 
-def test_an_implausibly_negative_charge_fails_the_probe(pdk, tmp_path, monkeypatch):
+def test_a_nonfinite_leakage_fails_the_probe(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
 
     def bad(make_deck, workdir, cancel, retries=3):
         deck = make_deck(None)
         (workdir / f"{deck.edge}.log").write_text("ok")
-        values = _values(deck)
-        values["q_route"] = -1e-12
+        values = _cycle_values(deck, i_init=math.inf)
         return deck, RunOutput(values, "ok", 0.1, runs=1)
 
     patch_runner(monkeypatch, tech, bad)
-    with pytest.raises(SimulationFailed, match="q_route"):
+    with pytest.raises(SimulationFailed, match="i_init"):
         simulate(tech, route(pdk), 1)
 
 
@@ -733,13 +679,11 @@ def test_waveforms_are_decimated_and_the_full_file_removed(pdk, tmp_path, monkey
     tech = fake_tech(pdk, tmp_path)
     patch_runner(monkeypatch, tech, good_runner())
     p = simulate(tech, route(pdk), 1)
-    for edge in ("rise", "fall"):
-        lines = (p.run_dir / f"{edge}_wave.dat").read_text().splitlines()
-        # wr_vecnames' header has three tokens too; it survives as the first line.
-        assert lines[0] == "time v(in) v(x)"
-        rows = lines[1:]
-        assert len(rows) == probe.MAX_WAVE_POINTS
-        assert not (p.run_dir / f"{edge}_wave_full.dat").exists()
+    lines = (p.run_dir / "cycle_wave.dat").read_text().splitlines()
+    assert lines[0] == "time v(in) v(x)"
+    rows = lines[1:]
+    assert len(rows) == probe.MAX_WAVE_POINTS
+    assert not (p.run_dir / "cycle_wave_full.dat").exists()
     # The first and last samples survive the decimation.
     first = [float(x) for x in rows[0].split()]
     assert first[0] == 0.0
@@ -753,11 +697,11 @@ def test_short_waveforms_are_kept_whole(pdk, tmp_path, monkeypatch):
         (workdir / f"{deck.edge}.log").write_text("ok")
         rows = ["time v(in) v(x)"] + [f"{i:.6e} 0.0 0.0" for i in range(3)]
         (workdir / f"{deck.edge}_wave_full.dat").write_text("\n".join(rows) + "\n")
-        return deck, RunOutput(_values(deck), "ok", 0.1, runs=1)
+        return deck, RunOutput(_cycle_values(deck), "ok", 0.1, runs=1)
 
     patch_runner(monkeypatch, tech, short)
     p = simulate(tech, route(pdk), 1)
-    lines = (p.run_dir / "rise_wave.dat").read_text().splitlines()
+    lines = (p.run_dir / "cycle_wave.dat").read_text().splitlines()
     assert lines == ["time v(in) v(x)"] + [f"{i:.6e} 0.0 0.0" for i in range(3)]
 
 
@@ -766,8 +710,8 @@ def test_a_missing_waveform_is_not_a_failure(pdk, tmp_path, monkeypatch):
     patch_runner(monkeypatch, tech, good_runner(waves=False))
     p = simulate(tech, route(pdk), 1)
     assert not p.cached
-    assert not (p.run_dir / "rise_wave.dat").exists()
-    assert not (p.run_dir / "rise_wave_full.dat").exists()
+    assert not (p.run_dir / "cycle_wave.dat").exists()
+    assert not (p.run_dir / "cycle_wave_full.dat").exists()
 
 
 def test_restorer_probe_keeps_its_end_structure(pdk, tmp_path, monkeypatch):
@@ -782,16 +726,17 @@ def test_restorer_probe_keeps_its_end_structure(pdk, tmp_path, monkeypatch):
 
 @pytest.mark.slow
 def test_probe_publishes_energy_and_decimated_waveforms(tech):
+    # pi_per_span=1: asserts are sign/shape/cache behavior, not wire accuracy.
+    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
     r = replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=2000.0)
     p = simulate(tech, r, 2)
     assert p.energy_rise_j > 0 and p.energy_fall_j > 0
-    assert p.t_settle_rise_s > 100e-12 and p.tran_step_ps is not None
-    for edge in ("rise", "fall"):
-        assert (p.run_dir / f"{edge}_wave.dat").exists()
-        assert not (p.run_dir / f"{edge}_wave_full.dat").exists()
-        rows = [line for line in (p.run_dir / f"{edge}_wave.dat").read_text().splitlines()
-                if len(line.split()) == 3]
-        assert 2 <= len(rows) <= probe.MAX_WAVE_POINTS
+    assert p.tran_step_ps is not None
+    assert (p.run_dir / "cycle_wave.dat").exists()
+    assert not (p.run_dir / "cycle_wave_full.dat").exists()
+    rows = [line for line in (p.run_dir / "cycle_wave.dat").read_text().splitlines()
+            if len(line.split()) == 9 and not line.lstrip().startswith("time")]
+    assert 2 <= len(rows) <= probe.MAX_WAVE_POINTS
     again = simulate(tech, r, 2)
     assert again.cached and again.energy_rise_j == p.energy_rise_j
 
@@ -805,8 +750,10 @@ def test_the_restorer_output_transition_reaches_the_probe(pdk, tmp_path, monkeyp
 
     def slow_restorer(make_deck, workdir, cancel, retries=3):
         deck, out = base(make_deck, workdir, cancel, retries)
-        assert f"tr_{deck.n_stages + 1}" in deck.names
-        values = dict(out.values, **{f"tr_{deck.n_stages + 1}": 50e-9 * deck.derate})
+        assert "hi4_rise" in deck.names
+        values = dict(out.values)
+        values["lo4_rise"] = values["at4_rise"] - 49.9e-9 * deck.derate
+        values["hi4_rise"] = values["at4_rise"] + 0.1e-9 * deck.derate
         return deck, replace(out, values=values)
 
     patch_runner(monkeypatch, tech, slow_restorer)
@@ -820,6 +767,8 @@ def test_the_restorer_output_transition_reaches_the_probe(pdk, tmp_path, monkeyp
 @pytest.mark.parametrize("family, n, restorer", [("buf", 3, False), ("inv", 3, False),
                                                    ("inv", 3, True)])
 def test_stage_delays_sum_to_the_route_delay(tech, family, n, restorer):
+    # pi_per_span=1: stage delays sum to the total by construction at any pi.
+    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
     route = replace(default_route(tech.cfg, tech.catalog, tech.stack), family=family,
                     length_um=3000.0)
     end = end_spec(tech.cfg, tech.catalog, route, "restorer") if restorer else None
@@ -857,7 +806,7 @@ def held_runner(calls, lock, started, release, fail=False):
         assert release.wait(20), "the held probe was never released"
         if fail:
             raise SimulationFailed("measurement missing", [workdir / f"{deck.edge}.log"])
-        return deck, RunOutput(_values(deck), "ok", 0.1, runs=1)
+        return deck, RunOutput(_cycle_values(deck), "ok", 0.1, runs=1)
     return run
 
 
@@ -876,12 +825,12 @@ def test_a_denied_probe_never_starts_its_decks(pdk, tmp_path, monkeypatch):
     ledger = probe.ProbeLedger(cap=1)
     r = route(pdk)
     simulate(tech, r, 2, ledger=ledger)
-    assert sorted(calls) == ["fall", "rise"] and ledger.launched == 1
+    assert calls == ["cycle"] and ledger.launched == 1
     assert ledger.exhausted and not ledger.hits
     with pytest.raises(probe.BudgetExhausted):
         simulate(tech, replace(r, length_um=r.length_um + 100.0), 2, ledger=ledger)
     # The refused probe wrote no deck and left no staging behind.
-    assert sorted(calls) == ["fall", "rise"] and ledger.launched == 1
+    assert calls == ["cycle"] and ledger.launched == 1
     assert not list((tmp_path / "probes").glob(".staging-*"))
 
 
@@ -943,8 +892,8 @@ def test_concurrent_requests_at_one_limit_share_a_cold_probe(pdk, tmp_path, monk
     for thread in threads:
         thread.join(20)
         assert not thread.is_alive()
-    # One rise/fall pair for two requests at the same route, N and limit.
-    assert sorted(calls) == ["fall", "rise"]
+    # One cycle deck for two requests at the same route, N and limit.
+    assert calls == ["cycle"]
     assert ledger.launched == 1 and ledger.shared == 1
     first, second = out[0], out[1]
     assert first.status == second.status == outcome
@@ -1024,7 +973,7 @@ def test_a_cancelled_waiter_leaves_the_shared_probe_alone(pdk, tmp_path, monkeyp
     first.join(20)
     assert not first.is_alive()
     assert out["leader"].status == "met" and out["leader"].n_stages == 1
-    assert sorted(calls) == ["fall", "rise"] and ledger.launched == 1
+    assert calls == ["cycle"] and ledger.launched == 1
 
 
 # --- per-stage variation ------------------------------------------------------
@@ -1074,9 +1023,10 @@ def test_each_stage_is_looked_up_at_its_own_slew_and_unscaled_load(pdk, tmp_path
     assert last and all(c[2] == pytest.approx(seg_f + end_cap, rel=1e-9, abs=0.0)
                         for c in last)
     # The second stage's input slew is the first stage's measured transition,
-    # per deck: 1 ns on the rise deck, 2 ns on the fall deck.
-    assert calls[1][1] == pytest.approx(1e-9, rel=1e-12, abs=0.0)
-    assert calls[3][1] == pytest.approx(2e-9, rel=1e-12, abs=0.0)
+    # per window: 16 ps / derate in each.
+    derate = pdk.th.slew_derate
+    assert calls[1][1] == pytest.approx(16e-12 / derate, rel=1e-12, abs=0.0)
+    assert calls[3][1] == pytest.approx(16e-12 / derate, rel=1e-12, abs=0.0)
     assert p.stage_sigma_rise_early_s == (1e-12, 1e-12)
     assert p.stage_sigma_rise_late_s == (2e-12, 2e-12)
 
@@ -1175,11 +1125,11 @@ def test_ir_pairing_inverter(pdk, tmp_path, monkeypatch):
     patch_runner(monkeypatch, tech, good_runner())
     result = simulate(tech, route(pdk, family="inv", length_um=2000.0), 2)
 
-    # The rise deck's stage 1 outputs a fall (0.015 V) and stage 2 a rise
-    # (0.030 V); the fall deck fills the other windows.
-    assert result.stage_ir_out_fall_v[0] == pytest.approx(0.015, rel=1e-9, abs=0.0)
+    # Drops are stored per measured window: the rise window's stage drops are
+    # 0.015 V per stage index, the fall window's 0.024 V.
+    assert result.stage_ir_out_rise_v[0] == pytest.approx(0.015, rel=1e-9, abs=0.0)
     assert result.stage_ir_out_rise_v[1] == pytest.approx(0.030, rel=1e-9, abs=0.0)
-    assert result.stage_ir_out_rise_v[0] == pytest.approx(0.024, rel=1e-9, abs=0.0)
+    assert result.stage_ir_out_fall_v[0] == pytest.approx(0.024, rel=1e-9, abs=0.0)
     assert result.stage_ir_out_fall_v[1] == pytest.approx(0.048, rel=1e-9, abs=0.0)
     # Each drop is VDD - (avg V(vp) - avg V(vg)).
     assert result.stage_ir_out_rise_v[1] == pytest.approx(
@@ -1193,9 +1143,8 @@ def test_ir_missing_window_is_none_and_probe_succeeds(pdk, tmp_path, monkeypatch
         deck = make_deck(None)
         (workdir / f"{deck.edge}.sp").write_text(deck.text)
         (workdir / f"{deck.edge}.log").write_text("ok")
-        values = _values(deck)
-        if deck.edge == "rise":
-            values.pop("ire_2", None)  # the stage-2 output crossing never happened
+        values = _cycle_values(deck)
+        values.pop("ire_2_rise", None)  # the stage-2 output crossing never happened
         return deck, RunOutput(values, "ok", 0.1, runs=1)
 
     patch_runner(monkeypatch, tech, runner)
@@ -1274,11 +1223,11 @@ def test_probe_decks_match_what_a_probe_runs(pdk, tmp_path):
     built = probe_decks(tech, r, 2, end_kind="end_load", max_tran_ns=0.25)
     assert built.key == probe_key(tech, r, 2, max_tran_ns=0.25)
     assert built.simulator == tech.transient_backend.identity
-    assert list(built.decks) == ["rise", "fall"]
+    assert list(built.decks) == ["cycle"]
     job = probe_job(tech, r, 2, max_tran_ns=0.25)
-    for edge in ("rise", "fall"):
-        assert built.decks[edge].text == job.make_deck(edge, None).text
-        assert built.decks[edge].tstop_s == job.make_deck(edge, None).tstop_s
+    assert job.decks == ("cycle",) and job.retries == 0
+    assert built.decks["cycle"].text == job.make_deck("cycle", None).text
+    assert built.decks["cycle"].tstop_s == job.make_deck("cycle", None).tstop_s
 
 
 def test_probe_decks_build_the_restorer_end(pdk, tmp_path):
@@ -1297,12 +1246,12 @@ def test_probe_decks_build_the_restorer_end(pdk, tmp_path):
         assert "XR " in deck.text
 
 
-def test_probe_decks_build_one_cycle_deck_for_an_active_route(pdk, tmp_path):
+def test_probe_decks_build_one_cycle_deck_for_every_route(pdk, tmp_path):
     from longhaul.probe import probe_decks
     from longhaul.sides import SideRoutes
 
     tech = fake_tech(pdk, tmp_path)
-    r = route(pdk, sides=SideRoutes(active=True, period_ns=20.0))
+    r = route(pdk, sides=SideRoutes(period_ns=20.0))
     built = probe_decks(tech, r, 2, end_kind="end_load", max_tran_ns=None)
     assert list(built.decks) == ["cycle"]
     assert built.key == probe_key(tech, r, 2)

@@ -23,7 +23,7 @@ def _route(tech, sides, length_um=1000.0, **changes):
 
 
 def _both(mode, period_ns=20.0, **aggressor):
-    return SideRoutes(active=True, period_ns=period_ns,
+    return SideRoutes(period_ns=period_ns,
                       left=Aggressor(mode, **aggressor),
                       right=Aggressor(mode, **aggressor))
 
@@ -31,7 +31,7 @@ def _both(mode, period_ns=20.0, **aggressor):
 def test_both_edges_from_one_transient(tech):
     result = simulate(tech, _route(tech, _both("same")), 2)
 
-    assert result.mode == "active" and result.infeasible is None
+    assert result.infeasible is None
     assert (result.run_dir / "cycle.sp").exists()
     assert result.delay_rise_s > 0 and result.delay_fall_s > 0
     assert result.ngspice_runs == 1
@@ -109,7 +109,7 @@ def test_odd_inverter_count_restores_in_active_mode(tech):
 
     assert result.status == "met"
     assert result.polarity_fix in ("restorer", "even")
-    assert result.probe is not None and result.probe.mode == "active"
+    assert result.probe is not None
     assert result.probe.infeasible is None
 
 
@@ -140,12 +140,16 @@ def test_aligned_neighbors_stay_with_the_victim(tech):
     from longhaul.active_deck import CycleTiming
     from longhaul.deck import QUIET_S
 
-    # 2 mm at the default 20 ns period. Launched neighbors drift about
+    # 2 mm at a 12 ns period with pi_per_span=1 (the solved delay is
+    # ~4.6 ns, so a 6 ns half-window settles; one pi per span preserves the
+    # alignment construction and only widens the transition tolerance).
+    # Launched neighbors drift about
     # 0.83 ns from the victim at the far end at this length (measured by hand
     # at the same N=8), over three times the ~0.25 ns end-of-line transition;
     # aligned neighbors stay within one transition. (At 5 mm the aligned
     # delay misses the 20 ns windows entirely, and the solve takes minutes.)
-    sides = SideRoutes(active=True, period_ns=20.0, timing="aligned",
+    tech = dataclasses.replace(tech, cfg=dataclasses.replace(tech.cfg, pi_per_span=1))
+    sides = SideRoutes(period_ns=12.0, timing="aligned",
                        left=Aggressor("opposite"), right=Aggressor("opposite"))
     result = solve(tech, _route(tech, sides, length_um=2000.0), 0.5, batch=2)
 
@@ -173,7 +177,7 @@ def test_aligned_neighbors_stay_with_the_victim(tech):
             return t0 + (level - v0) * (t1 - t0) / (v1 - v0)
         return None
 
-    timing = CycleTiming(QUIET_S, 20e-9)
+    timing = CycleTiming(QUIET_S, result.route.sides.period_ns * 1e-9)
     # Columns: 2 victim end of line, 4 left far end, 6 right far end.
     for edge, tran in (("rise", probe.tran_rise_s[-1]),
                        ("fall", probe.tran_fall_s[-1])):
@@ -186,16 +190,14 @@ def test_aligned_neighbors_stay_with_the_victim(tech):
             assert abs(neighbor - victim) <= tran
 
 
-def test_lumped_mode_still_matches(tech):
+def test_entered_side_settings_are_simulated(tech):
     plain = _route(tech, SideRoutes(), length_um=1000.0)
     entered = dataclasses.replace(
-        plain, sides=SideRoutes(False, 7.0, Aggressor("same", 30.0, 0.2)))
+        plain, sides=SideRoutes(7.0, Aggressor("same", 30.0, 0.2)))
     first = simulate(tech, entered, 2)
     second = simulate(tech, plain, 2)
 
-    assert first.mode == "lumped"
-    assert second.cached  # the inactive entered settings canonicalize away
-    assert second.delay_rise_s == first.delay_rise_s
-    assert second.delay_fall_s == first.delay_fall_s
-    assert second.energy_rise_j == first.energy_rise_j
-    assert second.worst_tran_s() == first.worst_tran_s()
+    # Side routes are always simulated: entered settings answer a different
+    # probe instead of canonicalizing away.
+    assert not second.cached
+    assert second.key != first.key
