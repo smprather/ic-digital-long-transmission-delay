@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from math import ceil
 from pathlib import Path
 
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -1813,6 +1813,41 @@ def _resolve_colors(theme_mode: str | None, palette: QPalette | None) -> Schemat
     if theme_mode == "dark":
         return SchematicColors.dark()
     return SchematicColors.from_palette(palette)
+
+
+def render_schematic_svg(
+    data: RouteDiagramData,
+    *,
+    selected_stage: int | None = None,
+    width: int = EXPORT_WIDTH,
+    height: int = EXPORT_HEIGHT,
+    theme_mode: str | None = "dark",
+    palette: QPalette | None = None,
+    font: QFont | None = None,
+) -> tuple[str, SchematicScene]:
+    """Render the schematic to an in-memory SVG string using `QSvgGenerator`."""
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    generator = QSvgGenerator()
+    generator.setOutputDevice(buf)
+    generator.setSize(QSize(width, height))
+    generator.setViewBox(QRectF(0, 0, width, height))
+    generator.setTitle(f"{data.title} - {data.subtitle}")
+    generator.setDescription(data.aria_label)
+
+    colors = _resolve_colors(theme_mode, palette)
+    painter = QPainter(generator)
+    try:
+        scene = draw_schematic(
+            painter, data, QRectF(0.0, 0.0, float(width), float(height)), colors,
+            selected_stage=selected_stage, font=font,
+            show_header=True, fill_background=True, interactive_hint=False,
+        )
+    finally:
+        painter.end()
+    buf.close()
+    svg_text = bytes(buf.data()).decode("utf-8")
+    return svg_text, scene
 
 
 def export_schematic_svg(

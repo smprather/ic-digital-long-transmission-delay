@@ -1288,7 +1288,46 @@ filters, **SVG — dark theme**, **SVG — light theme**, **PNG — dark theme**
 and **PNG — light theme**: SVG is scalable vector output, PNG is rendered at
 twice the slide size, and the theme choice is independent of the app's own
 dark/light setting (the file name defaults to
-`<layer>_<family><drive>_L<length>_N<stages>_schematic.svg`).
+`<layer>_<family><drive>_L<length>_N<stages>_schematic.svg`). **Open after
+saving** is checked by default, remembers its choice for the rest of the
+session, and launches the exported SVG or PNG in the desktop's default viewer;
+the status bar then reports a clickable `file://` link to the written file.
+
+**Export HTML report...** in the Solve tab's bottom bar (beside Copy text, Copy
+JSON, View netlist and Export schematic...; enabled whenever there is a current
+result and no solve is running) writes a single self-contained offline HTML
+report. The Save As dialog offers two filters, **HTML report — dark theme** and
+**HTML report — light theme**, choosing the report's initial theme; the file
+name defaults to `<layer>_<family><drive>_L<length>_N<n>_report.html` (without
+`_N<n>` when no stage count was selected). **Open in browser after saving** is
+checked by default, remembers its choice for the rest of the session, and
+launches the saved file through the desktop's default HTML/browser opener; the
+status bar reports a clickable `file://` link to it. The report contains, in
+order:
+
+1. **Route Schematic** — a scalable SVG of the Overview + Zoom schematic at the
+   currently selected zoom stage, with both dark and light variants embedded and
+   a **Download SVG** button.
+2. **Inputs & Simulation Setup** — multi-column tables for everything that went
+   into the shown result: Route & Cell, Wire, Stack & Geometry, Same-Layer Side
+   Routes, Supply & Operating Point, Simulator & Extraction, and Provenance &
+   Thresholds (including Liberty thresholds).
+3. **Results** — headline KPI summary cards, the full output-registry tables,
+   collapsible metric breakdown notes, and a per-stage breakdown table that
+   highlights the worst delay, transition and IR drop and marks the schematic
+   zoom stage.
+4. **End-of-Line Waveform** — a scalable SVG with both dark and light variants
+   embedded and a **Download SVG** button.
+5. **SPICE Netlist** — an interactive, zero-dependency, syntax-highlighted code
+   viewer at the bottom: line numbers, click/Shift-click line selection, live
+   search with match navigation, case-sensitive (`Aa`) and regex (`.*`)
+   toggles, a matching-lines-only `Filter`, `:line` jump, a section jump-to
+   menu, word wrap (`Wrap`), expand/compact height, `Copy`, and `Download .sp`,
+   plus the stop-time note and the technology-changed warning when applicable.
+
+The top bar carries a Dark/Light theme toggle and **Print / PDF**, which prints
+in light theme with the light SVGs automatically. Everything is inline with no
+external CDN or network dependencies.
 
 The Sweep tab shows the plan's total point count as the draft changes; it does
 not expose a planning budget, so nothing is thinned silently. A large plan is

@@ -13,7 +13,6 @@ from typing import cast
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from matplotlib.transforms import blended_transform_factory
 from PyQt6.QtCore import (
     QCoreApplication,
     QEvent,
@@ -59,15 +58,14 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul import config_update, outputs
-from longhaul.active_deck import CycleTiming
 from longhaul.calibrate import calibrate_pi
 from longhaul.compute import FARM, LOCAL, window_budget
 from longhaul.config import Range
-from longhaul.deck import QUIET_S, delay_target_level, stage_edges
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
 from longhaul.gui.calibrate_dialog import CalibrateDialog
+from longhaul.gui.desktop import open_in_desktop_browser, open_with_desktop_handler
 from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
 from longhaul.gui.labels import error_text as gui_error_text
 from longhaul.gui.labels import setting_label, vdd_boost_readout, vdd_boost_tooltip
@@ -77,6 +75,8 @@ from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
 from longhaul.gui.session import LoadWorker, format_log_link, study_log_dir
 from longhaul.gui.side_routes import SideRoutesEditor
+from longhaul.gui.solve_report import default_report_filename, export_solve_report
+from longhaul.gui.solve_waveform import draw_solve_waveform
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
@@ -106,7 +106,6 @@ from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RouteInputs,
-    applied_vdd,
     default_route,
     paired_above_choices,
     paired_below_choices,
@@ -151,16 +150,6 @@ SUMMARY_NAMES = frozenset(name for _label, name in SUMMARY_METRICS)
 # Narrower than this the input rows cannot show a slider track wide enough to label
 # every choice, so the splitter never squeezes the input pane below it.
 INPUTS_MIN_WIDTH = 430
-# The delay brackets live in a band above the traces, as a fraction of the traces'
-# own span, so the delay text never sits on a curve.
-WAVE_BAND = 0.42
-WAVE_NOTE_BAND = 0.20  # the room below the traces that missing-data notes are written in
-# Levels this close are one threshold: at a 50% swing target the midpoint, both input
-# thresholds and both delay targets are numerically the same line.
-LEVEL_TOLERANCE = 1e-9
-THRESHOLD_ROLES = ("midpoint", "A input", "B delay target",
-                   "rise slew low", "rise slew high",
-                   "fall slew low", "fall slew high")
 
 
 @dataclass(frozen=True)
@@ -243,94 +232,6 @@ def _log_links(logs) -> str:
         else:
             parts.append(f"log: {html.escape(str(path))}")
     return ", ".join(parts)
-
-
-def _read_cycle_wave(path: Path) -> list[tuple[float, ...]]:
-    """The numeric samples of a decimated cycle waveform, or empty.
-
-    Seven columns (time, victim at A and B, each neighbor's source and far
-    end), or nine with both outer far ends appended. One width per file:
-    the first numeric row sets it and rows of the other width are skipped.
-    """
-    try:
-        text = path.read_text()
-    except OSError:
-        return []
-    rows = []
-    width: int | None = None
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) not in (7, 9):
-            continue
-        if width is None:
-            width = len(parts)
-        elif len(parts) != width:
-            continue
-        try:
-            rows.append(tuple(float(part) for part in parts))
-        except ValueError:
-            continue
-    return rows
-
-
-def _blank_wave(ax, style) -> None:
-    """The empty waveform state: no ticks, the one muted sentence."""
-    ax.set_xticks([])
-    ax.set_yticks([])
-    ax.set_xlabel("Time (ns)")
-    ax.set_ylabel("Voltage (V)")
-    ax.text(0.5, 0.5, "no waveform recorded", ha="center", va="center",
-            transform=ax.transAxes, color=style.muted)
-
-
-def _read_wave(path: Path) -> list[tuple[float, float, float]]:
-    """The numeric samples of a decimated waveform, or an empty list."""
-    try:
-        text = path.read_text()
-    except OSError:
-        return []
-    rows = []
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) != 3:
-            continue
-        try:
-            rows.append((float(parts[0]), float(parts[1]), float(parts[2])))
-        except ValueError:
-            continue
-    return rows
-
-
-def _first_crossing(times: list[float], values: list[float], level: float,
-                    direction: str | None = None) -> float | None:
-    """The first time `values` crosses `level` in `direction`, interpolated linearly,
-    or None when it never does. Never guesses a crossing."""
-    for t0, v0, t1, v1 in zip(times, values, times[1:], values[1:]):
-        if v0 == v1:
-            continue
-        if direction == "rise" and v1 < v0:
-            continue
-        if direction == "fall" and v1 > v0:
-            continue
-        if (v0 - level) * (v1 - level) <= 0:
-            return t0 + (level - v0) * (t1 - t0) / (v1 - v0)
-    return None
-
-
-@dataclass(frozen=True)
-class _EdgeTrace:
-    """One input edge's deck: both traces and the two crossings its delay spans."""
-
-    edge: str
-    times: list[float]  # ns
-    v_in: list[float]  # node A
-    v_end: list[float]  # node B
-    arrival: str  # the edge that reaches node B
-    level_in: float
-    level_out: float
-    t_in: float | None  # where node A crosses its threshold, if it ever does
-    t_out: float | None  # where node B crosses its delay target
-    delay_s: float
 
 
 class SolveWorker(QThread):
@@ -430,6 +331,8 @@ class MainWindow(QMainWindow):
         self._wave_flush_scheduled = False
         self._tail_cache: tuple[Path, int, int, str] | None = None
         self._calibrate_dialog: CalibrateDialog | None = None
+        self._open_schematic_after_save = True
+        self._open_report_in_browser = True
         self.current_path: Path | None = None
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
@@ -673,6 +576,12 @@ class MainWindow(QMainWindow):
         self.export_schematic_button.setToolTip(
             "Export the route schematic as a presentation-ready SVG or PNG.")
         self.export_schematic_button.clicked.connect(self._export_schematic_dialog)
+        self.export_report_button = QPushButton("Export HTML report...")
+        self.export_report_button.setEnabled(False)
+        self.export_report_button.setToolTip(
+            "Export a self-contained HTML report with inputs, results, waveform, "
+            "schematic, and SPICE netlist.")
+        self.export_report_button.clicked.connect(self._export_report_dialog)
 
         panel = QWidget()
         self.panel = panel
@@ -738,7 +647,7 @@ class MainWindow(QMainWindow):
         self.bottom_bar = bottom_bar(
             self.save_now_button, self.save_button, self.load_button,
             (self.copy_text_button, self.copy_json_button, self.netlist_button,
-             self.export_schematic_button),
+             self.export_schematic_button, self.export_report_button),
             self.status_label)
         central_column.addLayout(self.bottom_bar)
         self.main_tabs = QTabWidget()
@@ -1797,6 +1706,8 @@ class MainWindow(QMainWindow):
             result is not None and result.status == "met" and result.probe is not None
             and self.jobs.job(SOLVE) is None)
         self.export_schematic_button.setEnabled(self.diagram.data is not None)
+        self.export_report_button.setEnabled(
+            has_current and self.jobs.job(SOLVE) is None)
         text = self.activity_text
         if self.activity_label.text() != text:
             self.activity_label.setText(text)
@@ -2213,270 +2124,9 @@ class MainWindow(QMainWindow):
         Every level and every crossing comes from the result's own data and from the
         deck's own definitions, so this plot and the schematic describe one design."""
         self._wave_state = ("result", (result, tech))
-        probe = result.probe
-        style = PLOT_STYLE
-        self.wave_figure.clear()
-        self.side_axes = None
-        vdd = (result.facts.vdd if result.facts is not None else
-               applied_vdd(tech.pvt.voltage, result.route.vdd_boost_pct))
-        if probe is not None:
-            # The victim above, its side routes below, on one time axis.
-            ax, side_ax = self.wave_figure.subplots(2, 1, sharex=True,
-                                                    height_ratios=(3, 2))
-            self.wave_axes, self.side_axes = ax, side_ax
-            self._draw_active_waveform(result, tech, probe, ax, side_ax, style, vdd)
-            self._apply_wave_layout()
-            return
-        ax = self.wave_figure.add_subplot()
-        self.wave_axes = ax
-        apply_style(self.wave_figure, ax, style)
-        _blank_wave(ax, style)
+        self.wave_axes, self.side_axes, _has_data = draw_solve_waveform(
+            self.wave_figure, result, tech, PLOT_STYLE)
         self._apply_wave_layout()
-
-    def _draw_active_waveform(self, result: SolveResult, tech, probe, ax, side_ax,
-                              style, vdd: float) -> None:
-        """The measured cycle over both windows: the victim on `ax`, with each
-        window's delay bracket read from the probe's own delays, and its driven
-        neighbors on `side_ax`, with the victim's end of line for reference.
-
-        Columns of `cycle_wave.dat`: time, victim at A, victim end of line,
-        then each neighbor's source and far end and, on a 9-column file, each
-        outer far end. A shield side is not drawn: its columns are the deck's
-        constant-zero placeholders.
-        """
-        timing = CycleTiming(QUIET_S, result.route.sides.period_ns * 1e-9)
-        rows = _read_cycle_wave(probe.run_dir / "cycle_wave.dat")
-        apply_style(self.wave_figure, ax, style)
-        if not rows:
-            side_ax.remove()
-            self.side_axes = None
-            _blank_wave(ax, style)
-            return
-        apply_style(self.wave_figure, side_ax, style)
-        times = [row[0] * 1e9 for row in rows]
-        columns = [[row[i] for row in rows] for i in range(len(rows[0]))]
-        traces: list[_EdgeTrace] = []
-        notes: list[str] = []
-        for edge in ("rise", "fall"):
-            start_s, _end_s = timing.window(edge)
-            level_in = self._input_level(tech, edge, vdd)
-            arrival = self._arrival_edge(result, edge, tech)
-            delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
-            inside = [i for i, t in enumerate(times) if t >= start_s * 1e9]
-            t_in = _first_crossing([times[i] for i in inside],
-                                   [columns[1][i] for i in inside], level_in, edge)
-            if t_in is None:
-                notes.append(f"{edge} input: node A never crosses {level_in:.3g} V, "
-                             f"so no {edge} delay is marked")
-            traces.append(_EdgeTrace(
-                edge=edge, times=times, v_in=columns[1], v_end=columns[2],
-                arrival=arrival, level_in=level_in,
-                level_out=delay_target_level(tech.cfg, vdd, arrival),
-                t_in=t_in, t_out=None if t_in is None else t_in + delay * 1e9,
-                delay_s=delay))
-        victim_colour = style.series[0]
-        ax.plot(times, columns[1], color=victim_colour, linestyle="--", linewidth=1.0,
-                label="victim at A", gid="trace:victim:A", zorder=2)
-        ax.plot(times, columns[2], color=victim_colour, linestyle="-", linewidth=1.6,
-                label="victim end of line", gid="trace:victim:B", zorder=3)
-        side_ax.plot(times, columns[2], color=style.muted, linewidth=1.0,
-                     label="victim end of line, for reference", gid="trace:victim:ref",
-                     zorder=2)
-        for side, source, far, colour in (
-                ("left", columns[3], columns[4], style.series[1]),
-                ("right", columns[5], columns[6], style.series[2])):
-            if getattr(result.route.sides, side).mode == "shield":
-                continue
-            side_ax.plot(times, source, color=colour, linestyle="--", linewidth=1.0,
-                         label=f"{side} neighbor at A", gid=f"trace:{side}:A", zorder=2)
-            side_ax.plot(times, far, color=colour, linewidth=1.6,
-                         label=f"{side} neighbor at B", gid=f"trace:{side}:B", zorder=3)
-        for side, column, colour in (("left", 7, style.series[1]),
-                                     ("right", 8, style.series[2])):
-            if len(columns) <= column:
-                continue
-            if getattr(result.route.sides, side).mode not in ("same", "opposite"):
-                continue
-            letter = side[0]
-            side_ax.plot(times, columns[column], color=colour, linestyle="-.",
-                         linewidth=1.0, label=f"outer {side} route at B",
-                         gid=f"trace:{letter}x:B", zorder=3)
-        top = blended_transform_factory(ax.transData, ax.transAxes)
-        for edge, colour in (("rise", style.series[0]), ("fall", style.series[1])):
-            start_s, end_s = timing.window(edge)
-            for panel in (ax, side_ax):
-                panel.axvspan(start_s * 1e9, end_s * 1e9, color=colour, alpha=0.08,
-                              zorder=0)
-            # Above the frame, so the delay brackets inside never meet it.
-            ax.text((start_s + end_s) / 2 * 1e9, 1.01, f"{edge} window",
-                    ha="center", va="bottom", transform=top, color=style.muted,
-                    fontsize="small", clip_on=False)
-        side_ax.axhline(vdd / 2, color=style.muted, linestyle=":", linewidth=0.8,
-                        gid="threshold", zorder=1)
-        self._mark_leads(side_ax, times, columns, result, probe, timing, style, vdd)
-        for level, roles in self._thresholds(tech, result, vdd):
-            ax.axhline(level, color=style.muted, linestyle=":", linewidth=0.8,
-                       gid="threshold", zorder=1,
-                       label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
-        self._mark_crossings(ax, traces, style, bool(notes))
-        ax.set_xlim(timing.window("rise")[0] * 1e9, timing.window("fall")[1] * 1e9)
-        ax.set_ylabel("Victim (V)")
-        side_ax.set_xlabel("Time (ns)")
-        side_ax.set_ylabel("Side routes (V)")
-        handles, labels = ax.get_legend_handles_labels()
-        side_handles, side_labels = side_ax.get_legend_handles_labels()
-        handles, labels = handles + side_handles, labels + side_labels
-        self.wave_figure.legend(handles, labels, loc="outside lower center", ncols=2,
-                                frameon=False, fontsize="small", labelcolor=style.ink)
-        if notes:
-            ax.text(0.01, 0.01, "\n".join(notes), transform=ax.transAxes, ha="left",
-                    va="bottom", color=style.muted, fontsize="small")
-
-    def _mark_leads(self, ax, times: list[float], columns: list[list[float]],
-                    result: SolveResult, probe, timing: CycleTiming, style,
-                    vdd: float) -> None:
-        """How far each switching neighbor's far end runs ahead of the victim's,
-        both read at VDD/2 inside each window, named in the panel title beside the
-        victim's own end-of-line transition. A neighbor that leads by about that
-        transition has finished switching before the victim does, so it no longer
-        couples into the victim's edge."""
-        half = vdd / 2
-        rows: list[str] = []
-        for edge in ("rise", "fall"):
-            start_s, end_s = timing.window(edge)
-            inside = [i for i, t in enumerate(times) if start_s * 1e9 <= t <= end_s * 1e9]
-            window_times = [times[i] for i in inside]
-            crossing = {column: _first_crossing(window_times,
-                                                [columns[column][i] for i in inside], half)
-                        for column in range(len(columns)) if column >= 2}
-            t_victim = crossing[2]
-            parts: list[str] = []
-            for side, column, colour in (("left", 4, style.series[1]),
-                                         ("right", 6, style.series[2])):
-                if getattr(result.route.sides, side).mode == "shield":
-                    continue
-                t_far = crossing[column]
-                if t_victim is None or t_far is None:
-                    continue
-                ax.plot([t_far], [half], marker="o", linestyle="none", color=colour,
-                        gid=f"lead:{side}:{edge}", zorder=4)
-                lead_ps = (t_victim - t_far) * 1e3
-                word = "leads" if lead_ps >= 0 else "trails"
-                parts.append(f"{side} {word} by {abs(lead_ps):.0f} ps")
-            for side, column, colour in (("left", 7, style.series[1]),
-                                         ("right", 8, style.series[2])):
-                if len(columns) <= column:
-                    continue
-                if getattr(result.route.sides, side).mode not in ("same", "opposite"):
-                    continue
-                t_outer = crossing[column]
-                if t_victim is None or t_outer is None:
-                    continue
-                ax.plot([t_outer], [half], marker="o", linestyle="none", color=colour,
-                        gid=f"lead:{side[0]}x:{edge}", zorder=4)
-                lead_ps = (t_victim - t_outer) * 1e3
-                word = "leads" if lead_ps >= 0 else "trails"
-                parts.append(f"outer {side} {word} by {abs(lead_ps):.0f} ps")
-            if not parts:
-                continue
-            ax.plot([t_victim], [half], marker="o", linestyle="none", color=style.muted,
-                    gid=f"lead:victim:{edge}", zorder=4)
-            trans = probe.tran_rise_s if edge == "rise" else probe.tran_fall_s
-            if trans:
-                parts.append(f"victim tran {trans[-1] * 1e12:.0f} ps")
-            rows.append(f"{edge} window: " + ", ".join(parts))
-        if rows:
-            ax.set_title("\n".join(rows), loc="left", color=style.ink, fontsize="small")
-
-    def _mark_crossings(self, ax, traces: list[_EdgeTrace], style, noted: bool) -> None:
-        """The input and arrival crossings, the tags naming the node and the edge that
-        reaches it, and the bracket that spans the delay between them."""
-        values = [v for trace in traces for v in (*trace.v_in, *trace.v_end)]
-        lo, hi = min(values), max(values)
-        span = (hi - lo) or 1.0
-        bottom = lo - (WAVE_NOTE_BAND if noted else 0.04) * span
-        top = hi + WAVE_BAND * span
-        ax.set_ylim(bottom, top)
-        # The markers span the traces only, so they stop short of the bracket band.
-        ymin = (lo - bottom) / (top - bottom)
-        ymax = (hi + 0.04 * span - bottom) / (top - bottom)
-        for index, trace in enumerate(traces):
-            if trace.t_in is None or trace.t_out is None:
-                continue
-            colour = style.series[index % len(style.series)]
-            ax.axvline(trace.t_in, ymin=ymin, ymax=ymax, color=colour, linestyle=":",
-                       linewidth=1.0, gid=f"crossing:{trace.edge}:A", zorder=2)
-            ax.axvline(trace.t_out, ymin=ymin, ymax=ymax, color=colour, linestyle="--",
-                       linewidth=1.0, gid=f"crossing:{trace.edge}:B", zorder=2)
-            ax.plot([trace.t_in], [trace.level_in], marker="o", markersize=5, color=colour,
-                    linestyle="none", gid=f"point:{trace.edge}:A", zorder=4)
-            ax.plot([trace.t_out], [trace.level_out], marker="s", markersize=5, color=colour,
-                    linestyle="none", gid=f"point:{trace.edge}:B", zorder=4)
-            self._tag(ax, f"A {trace.edge}s", trace.t_in, trace.level_in, trace.edge, colour)
-            self._tag(ax, f"B {trace.arrival}s", trace.t_out, trace.level_out,
-                      trace.arrival, colour)
-            y = hi + (0.12 + 0.14 * index) * span
-            cap = 0.03 * span
-            ax.plot([trace.t_in, trace.t_in, trace.t_out, trace.t_out],
-                    [y - cap, y, y, y - cap], color=colour, linewidth=1.0,
-                    gid=f"bracket:{trace.edge}", zorder=3)
-            ax.annotate(f"{trace.edge} delay {outputs.format_si(trace.delay_s, 's')}",
-                        ((trace.t_in + trace.t_out) / 2, y), xytext=(0, 4),
-                        textcoords="offset points", ha="center", va="bottom", color=colour,
-                        fontsize="small")
-
-    @staticmethod
-    def _tag(ax, text: str, x: float, y: float, edge: str, colour: str) -> None:
-        """A crossing's tag, on the side of the crossing its trace has left."""
-        up = edge == "rise"
-        ax.annotate(text, (x, y), xytext=(6, -6 if up else 6), textcoords="offset points",
-                    ha="left", va="top" if up else "bottom", color=colour, fontsize="small")
-
-    def _input_level(self, tech, edge: str, vdd: float) -> float:
-        """The level the deck triggers the input edge at: the Liberty input threshold
-        for that edge, as a fraction of VDD."""
-        pct = tech.th.input_rise if edge == "rise" else tech.th.input_fall
-        return pct / 100 * vdd
-
-    def _arrival_edge(self, result: SolveResult, edge: str, tech) -> str:
-        """The edge that reaches node B for the deck driven by `edge`. Every inverting
-        stage flips it and a restorer end flips it once more, exactly as the deck does."""
-        probe = result.probe
-        cell = tech.catalog.get(result.route.vth, result.route.family,
-                                result.route.drive)
-        arrivals = list(stage_edges(cell, probe.n_stages, edge))
-        if probe.end_kind == "restorer":
-            arrivals.append("fall" if arrivals[-1] == "rise" else "rise")
-        return arrivals[-1]
-
-    def _thresholds(self, tech, result: SolveResult,
-                    vdd: float) -> list[tuple[float, tuple[str, ...]]]:
-        """The levels the plot marks, merged numerically: at a 50% swing target the
-        midpoint, both input thresholds and both delay targets are one entry.
-
-        The rise and fall slew thresholds are marked too, so the levels the
-        transition measurements use are visible, not just the delay crossings."""
-        entries = [(vdd / 2, "midpoint")]
-        for edge in ("rise", "fall"):
-            entries.append((self._input_level(tech, edge, vdd), "A input"))
-            entries.append((delay_target_level(tech.cfg, vdd,
-                                               self._arrival_edge(result, edge, tech)),
-                            "B delay target"))
-        for edge, low, high in (
-                ("rise", tech.th.slew_lower_rise, tech.th.slew_upper_rise),
-                ("fall", tech.th.slew_lower_fall, tech.th.slew_upper_fall)):
-            entries.append((low / 100.0 * vdd, f"{edge} slew low"))
-            entries.append((high / 100.0 * vdd, f"{edge} slew high"))
-        merged: list[list] = []
-        for level, role in entries:
-            for group in merged:
-                if abs(level - group[0]) <= LEVEL_TOLERANCE * max(1.0, abs(vdd)):
-                    group[1].add(role)
-                    break
-            else:
-                merged.append([level, {role}])
-        return [(level, tuple(r for r in THRESHOLD_ROLES if r in roles))
-                for level, roles in sorted(merged, key=lambda group: group[0])]
 
     def _copy_text(self) -> None:
         """The current result's text rendering, from the snapshot that produced it."""
@@ -2520,6 +2170,59 @@ class MainWindow(QMainWindow):
             lambda *_args, made=window: self._forget_netlist(made))
         window.show()
 
+    def _make_save_export_dialog(
+        self,
+        title: str,
+        default: str,
+        filters: str,
+        *,
+        checkbox_label: str,
+        checkbox_tooltip: str,
+        checked: bool,
+        default_suffix: str | None = None,
+    ) -> tuple[QFileDialog, QCheckBox]:
+        """Build a non-native Save As dialog with an auto-open checkbox at the bottom."""
+        dialog = QFileDialog(self, title, "", filters)
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setFileMode(QFileDialog.FileMode.AnyFile)
+        dialog.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        if default_suffix:
+            dialog.setDefaultSuffix(default_suffix)
+        dialog.selectFile(default)
+        open_check = QCheckBox(checkbox_label, dialog)
+        open_check.setChecked(checked)
+        open_check.setToolTip(checkbox_tooltip)
+        layout = dialog.layout()
+        if isinstance(layout, QGridLayout):
+            layout.addWidget(open_check, layout.rowCount(), 0, 1, layout.columnCount())
+        elif layout is not None:
+            layout.addWidget(open_check)
+        return dialog, open_check
+
+    def _make_export_schematic_dialog(self, default: str) -> tuple[QFileDialog, QCheckBox]:
+        """Build the Export schematic dialog with an enabled-by-default auto-open checkbox."""
+        filters = (
+            "SVG — dark theme (*.svg);;"
+            "SVG — light theme (*.svg);;"
+            "PNG — dark theme (*.png);;"
+            "PNG — light theme (*.png)"
+        )
+        return self._make_save_export_dialog(
+            "Export schematic", default, filters,
+            checkbox_label="Open after saving",
+            checkbox_tooltip="Launch the exported schematic in the desktop default viewer.",
+            checked=self._open_schematic_after_save,
+        )
+
+    def _ask_schematic_export(self, default: str) -> tuple[str, str, bool]:
+        """Show the Export schematic dialog; returns `(path, selected_filter, open_after)`."""
+        dialog, open_check = self._make_export_schematic_dialog(default)
+        if dialog.exec() != QFileDialog.DialogCode.Accepted:
+            return "", "", open_check.isChecked()
+        selected_files = dialog.selectedFiles()
+        chosen = selected_files[0] if selected_files else ""
+        return chosen, dialog.selectedNameFilter(), open_check.isChecked()
+
     def export_schematic_to(self, path: Path | str, *, theme_mode: str | None = None) -> None:
         """Export the current schematic to `path` (SVG or PNG)."""
         self.diagram.export_schematic(path, theme_mode=theme_mode)
@@ -2534,16 +2237,10 @@ class MainWindow(QMainWindow):
             default = f"{r.layer}_{r.family}{r.drive}_L{r.length_um:g}_N{data.n_stages}_schematic.svg"
         else:
             default = "schematic.svg"
-        filters = (
-            "SVG — dark theme (*.svg);;"
-            "SVG — light theme (*.svg);;"
-            "PNG — dark theme (*.png);;"
-            "PNG — light theme (*.png)"
-        )
-        path, selected = QFileDialog.getSaveFileName(
-            self, "Export schematic", default, filters)
+        path, selected, open_after = self._ask_schematic_export(default)
         if not path:
             return
+        self._open_schematic_after_save = open_after
         dest = Path(path)
         if not dest.suffix:
             dest = dest.with_suffix(".png" if "PNG" in selected else ".svg")
@@ -2553,7 +2250,86 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as exc:
             self.status_label.setText(str(exc))
             return
-        self._set_status(f"Exported {dest.resolve()}")
+        resolved = dest.resolve()
+        opened_note = ""
+        if open_after and not open_with_desktop_handler(resolved):
+            opened_note = " (could not launch viewer)"
+        self._set_status(
+            f'Exported <a href="{resolved.as_uri()}">{html.escape(str(resolved))}</a>{opened_note}',
+            rich=True,
+        )
+
+    def export_report_to(self, path: Path | str, *, theme_mode: str = "dark") -> Path:
+        """Export the current Solve result as a self-contained HTML report."""
+        result = self._accepted
+        request = self._accepted_request
+        if result is None or request is None:
+            raise ValueError("no current solve result to export")
+        tech = self._accepted_tech or self.tech
+        selected_stage = (self.diagram.selected_stage
+                          if self.diagram.data is not None else None)
+        return export_solve_report(
+            path, tech, result,
+            max_tran_ns=request.max_tran_ns,
+            sigma=result.sigma_multiplier,
+            selected_stage=selected_stage,
+            theme_mode=theme_mode,
+            font=self.diagram.font(),
+        )
+
+    def _make_export_report_dialog(self, default: str) -> tuple[QFileDialog, QCheckBox]:
+        """Build the Save As HTML dialog with an enabled-by-default browser-launch checkbox."""
+        filters = (
+            "HTML report — dark theme (*.html);;"
+            "HTML report — light theme (*.html)"
+        )
+        return self._make_save_export_dialog(
+            "Export HTML report", default, filters,
+            checkbox_label="Open in browser after saving",
+            checkbox_tooltip="Launch the saved HTML report in the desktop default web browser.",
+            checked=self._open_report_in_browser,
+            default_suffix="html",
+        )
+
+    def _ask_report_export(self, default: str) -> tuple[str, str, bool]:
+        """Show the Save As HTML dialog; returns `(path, selected_filter, open_in_browser)`."""
+        dialog, open_check = self._make_export_report_dialog(default)
+        if dialog.exec() != QFileDialog.DialogCode.Accepted:
+            return "", "", open_check.isChecked()
+        selected_files = dialog.selectedFiles()
+        chosen = selected_files[0] if selected_files else ""
+        return chosen, dialog.selectedNameFilter(), open_check.isChecked()
+
+    def _export_report_dialog(self) -> None:
+        result = self._accepted
+        request = self._accepted_request
+        if result is None or request is None:
+            return
+        default = default_report_filename(result)
+        path, selected, open_after = self._ask_report_export(default)
+        if not path:
+            return
+        self._open_report_in_browser = open_after
+        dest = Path(path)
+        if not dest.suffix:
+            dest = dest.with_suffix(".html")
+        theme_mode = "light" if "light" in selected.lower() else "dark"
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            written = self.export_report_to(dest, theme_mode=theme_mode)
+        except Exception as exc:  # noqa: BLE001 - report any export failure in status bar
+            self._set_status(f"cannot export report: {exc}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        resolved = written.resolve()
+        opened_note = ""
+        if open_after and not open_in_desktop_browser(resolved):
+            opened_note = " (could not launch browser)"
+        self._set_status(
+            f'Exported <a href="{resolved.as_uri()}">{html.escape(str(resolved))}</a>{opened_note}',
+            rich=True,
+        )
 
     def _busy_for_reload(self) -> bool:
         """Anything a reload would stop: a running job, a live worker, a preview."""

@@ -1,0 +1,399 @@
+"""Shared Solve-tab end-of-line waveform renderer (GUI canvas + HTML report SVG)."""
+
+from __future__ import annotations
+
+import io
+from dataclasses import dataclass
+from pathlib import Path
+
+from matplotlib.backends.backend_svg import FigureCanvasSVG
+from matplotlib.figure import Figure
+from matplotlib.transforms import blended_transform_factory
+
+from longhaul import outputs
+from longhaul.active_deck import CycleTiming
+from longhaul.deck import QUIET_S, delay_target_level, stage_edges
+from longhaul.gui.theme import PLOT_STYLE
+from longhaul.model import applied_vdd
+from longhaul.solve import SolveResult
+from longhaul.sweep_plot import PlotStyle, apply_style
+
+# The delay brackets live in a band above the traces, as a fraction of the traces'
+# own span, so the delay text never sits on a curve.
+WAVE_BAND = 0.42
+WAVE_NOTE_BAND = 0.20  # the room below the traces that missing-data notes are written in
+# Levels this close are one threshold: at a 50% swing target the midpoint, both input
+# thresholds and both delay targets are numerically the same line.
+LEVEL_TOLERANCE = 1e-9
+THRESHOLD_ROLES = (
+    "midpoint", "A input", "B delay target",
+    "rise slew low", "rise slew high",
+    "fall slew low", "fall slew high",
+)
+
+# High-contrast light plot style aligned with SchematicColors.light().
+LIGHT_PLOT_STYLE = PlotStyle(
+    figure="#ffffff",
+    surface="#f4f7fb",
+    ink="#141e2e",
+    muted="#47576e",
+    grid="#cbd5e1",
+    accent="#0b7a6b",
+    series=("#0b7a6b", "#c05621", "#2354b5", "#6b46c1", "#b83280",
+            "#2f855a", "#975a16", "#2b6cb0"),
+    failed="#c53030",
+)
+
+
+def read_cycle_wave(path: Path) -> list[tuple[float, ...]]:
+    """The numeric samples of a decimated cycle waveform, or empty.
+
+    Seven columns (time, victim at A and B, each neighbor's source and far
+    end), or nine with both outer far ends appended. One width per file:
+    the first numeric row sets it and rows of the other width are skipped.
+    """
+    try:
+        text = path.read_text()
+    except OSError:
+        return []
+    rows = []
+    width: int | None = None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) not in (7, 9):
+            continue
+        if width is None:
+            width = len(parts)
+        elif len(parts) != width:
+            continue
+        try:
+            rows.append(tuple(float(part) for part in parts))
+        except ValueError:
+            continue
+    return rows
+
+
+def blank_wave(ax, style: PlotStyle) -> None:
+    """The empty waveform state: no ticks, the one muted sentence."""
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_xlabel("Time (ns)")
+    ax.set_ylabel("Voltage (V)")
+    ax.text(0.5, 0.5, "no waveform recorded", ha="center", va="center",
+            transform=ax.transAxes, color=style.muted)
+
+
+def first_crossing(times: list[float], values: list[float], level: float,
+                   direction: str | None = None) -> float | None:
+    """The first time `values` crosses `level` in `direction`, interpolated linearly,
+    or None when it never does. Never guesses a crossing."""
+    for t0, v0, t1, v1 in zip(times, values, times[1:], values[1:]):
+        if v0 == v1:
+            continue
+        if direction == "rise" and v1 < v0:
+            continue
+        if direction == "fall" and v1 > v0:
+            continue
+        if (v0 - level) * (v1 - level) <= 0:
+            return t0 + (level - v0) * (t1 - t0) / (v1 - v0)
+    return None
+
+
+@dataclass(frozen=True)
+class EdgeTrace:
+    """One input edge's deck: both traces and the two crossings its delay spans."""
+
+    edge: str
+    times: list[float]  # ns
+    v_in: list[float]  # node A
+    v_end: list[float]  # node B
+    arrival: str  # the edge that reaches node B
+    level_in: float
+    level_out: float
+    t_in: float | None  # where node A crosses its threshold, if it ever does
+    t_out: float | None  # where node B crosses its delay target
+    delay_s: float
+
+
+def _input_level(tech, edge: str, vdd: float) -> float:
+    """The level the deck triggers the input edge at: the Liberty input threshold
+    for that edge, as a fraction of VDD."""
+    pct = tech.th.input_rise if edge == "rise" else tech.th.input_fall
+    return pct / 100 * vdd
+
+
+def _arrival_edge(result: SolveResult, edge: str, tech) -> str:
+    """The edge that reaches node B for the deck driven by `edge`. Every inverting
+    stage flips it and a restorer end flips it once more, exactly as the deck does."""
+    probe = result.probe
+    assert probe is not None
+    cell = tech.catalog.get(result.route.vth, result.route.family,
+                            result.route.drive)
+    arrivals = list(stage_edges(cell, probe.n_stages, edge))
+    if probe.end_kind == "restorer":
+        arrivals.append("fall" if arrivals[-1] == "rise" else "rise")
+    return arrivals[-1]
+
+
+def _thresholds(tech, result: SolveResult,
+                vdd: float) -> list[tuple[float, tuple[str, ...]]]:
+    """The levels the plot marks, merged numerically: at a 50% swing target the
+    midpoint, both input thresholds and both delay targets are one entry.
+
+    The rise and fall slew thresholds are marked too, so the levels the
+    transition measurements use are visible, not just the delay crossings."""
+    entries = [(vdd / 2, "midpoint")]
+    for edge in ("rise", "fall"):
+        entries.append((_input_level(tech, edge, vdd), "A input"))
+        entries.append((delay_target_level(tech.cfg, vdd,
+                                           _arrival_edge(result, edge, tech)),
+                        "B delay target"))
+    for edge, low, high in (
+            ("rise", tech.th.slew_lower_rise, tech.th.slew_upper_rise),
+            ("fall", tech.th.slew_lower_fall, tech.th.slew_upper_fall)):
+        entries.append((low / 100.0 * vdd, f"{edge} slew low"))
+        entries.append((high / 100.0 * vdd, f"{edge} slew high"))
+    merged: list[list] = []
+    for level, role in entries:
+        for group in merged:
+            if abs(level - group[0]) <= LEVEL_TOLERANCE * max(1.0, abs(vdd)):
+                group[1].add(role)
+                break
+        else:
+            merged.append([level, {role}])
+    return [(level, tuple(r for r in THRESHOLD_ROLES if r in roles))
+            for level, roles in sorted(merged, key=lambda group: group[0])]
+
+
+def _tag(ax, text: str, x: float, y: float, edge: str, colour: str) -> None:
+    """A crossing's tag, on the side of the crossing its trace has left."""
+    up = edge == "rise"
+    ax.annotate(text, (x, y), xytext=(6, -6 if up else 6), textcoords="offset points",
+                ha="left", va="top" if up else "bottom", color=colour, fontsize="small")
+
+
+def _mark_crossings(ax, traces: list[EdgeTrace], style: PlotStyle, noted: bool) -> None:
+    """The input and arrival crossings, the tags naming the node and the edge that
+    reaches it, and the bracket that spans the delay between them."""
+    values = [v for trace in traces for v in (*trace.v_in, *trace.v_end)]
+    lo, hi = min(values), max(values)
+    span = (hi - lo) or 1.0
+    bottom = lo - (WAVE_NOTE_BAND if noted else 0.04) * span
+    top = hi + WAVE_BAND * span
+    ax.set_ylim(bottom, top)
+    # The markers span the traces only, so they stop short of the bracket band.
+    ymin = (lo - bottom) / (top - bottom)
+    ymax = (hi + 0.04 * span - bottom) / (top - bottom)
+    for index, trace in enumerate(traces):
+        if trace.t_in is None or trace.t_out is None:
+            continue
+        colour = style.series[index % len(style.series)]
+        ax.axvline(trace.t_in, ymin=ymin, ymax=ymax, color=colour, linestyle=":",
+                   linewidth=1.0, gid=f"crossing:{trace.edge}:A", zorder=2)
+        ax.axvline(trace.t_out, ymin=ymin, ymax=ymax, color=colour, linestyle="--",
+                   linewidth=1.0, gid=f"crossing:{trace.edge}:B", zorder=2)
+        ax.plot([trace.t_in], [trace.level_in], marker="o", markersize=5, color=colour,
+                linestyle="none", gid=f"point:{trace.edge}:A", zorder=4)
+        ax.plot([trace.t_out], [trace.level_out], marker="s", markersize=5, color=colour,
+                linestyle="none", gid=f"point:{trace.edge}:B", zorder=4)
+        _tag(ax, f"A {trace.edge}s", trace.t_in, trace.level_in, trace.edge, colour)
+        _tag(ax, f"B {trace.arrival}s", trace.t_out, trace.level_out,
+             trace.arrival, colour)
+        y = hi + (0.12 + 0.14 * index) * span
+        cap = 0.03 * span
+        ax.plot([trace.t_in, trace.t_in, trace.t_out, trace.t_out],
+                [y - cap, y, y, y - cap], color=colour, linewidth=1.0,
+                gid=f"bracket:{trace.edge}", zorder=3)
+        ax.annotate(f"{trace.edge} delay {outputs.format_si(trace.delay_s, 's')}",
+                    ((trace.t_in + trace.t_out) / 2, y), xytext=(0, 4),
+                    textcoords="offset points", ha="center", va="bottom", color=colour,
+                    fontsize="small")
+
+
+def _mark_leads(ax, times: list[float], columns: list[list[float]],
+                result: SolveResult, probe, timing: CycleTiming, style: PlotStyle,
+                vdd: float) -> None:
+    """How far each switching neighbor's far end runs ahead of the victim's,
+    both read at VDD/2 inside each window, named in the panel title beside the
+    victim's own end-of-line transition."""
+    half = vdd / 2
+    rows: list[str] = []
+    for edge in ("rise", "fall"):
+        start_s, end_s = timing.window(edge)
+        inside = [i for i, t in enumerate(times) if start_s * 1e9 <= t <= end_s * 1e9]
+        window_times = [times[i] for i in inside]
+        crossing = {column: first_crossing(window_times,
+                                           [columns[column][i] for i in inside], half)
+                    for column in range(len(columns)) if column >= 2}
+        t_victim = crossing[2]
+        parts: list[str] = []
+        for side, column, colour in (("left", 4, style.series[1]),
+                                     ("right", 6, style.series[2])):
+            if getattr(result.route.sides, side).mode == "shield":
+                continue
+            t_far = crossing[column]
+            if t_victim is None or t_far is None:
+                continue
+            ax.plot([t_far], [half], marker="o", linestyle="none", color=colour,
+                    gid=f"lead:{side}:{edge}", zorder=4)
+            lead_ps = (t_victim - t_far) * 1e3
+            word = "leads" if lead_ps >= 0 else "trails"
+            parts.append(f"{side} {word} by {abs(lead_ps):.0f} ps")
+        for side, column, colour in (("left", 7, style.series[1]),
+                                     ("right", 8, style.series[2])):
+            if len(columns) <= column:
+                continue
+            if getattr(result.route.sides, side).mode not in ("same", "opposite"):
+                continue
+            t_outer = crossing[column]
+            if t_victim is None or t_outer is None:
+                continue
+            ax.plot([t_outer], [half], marker="o", linestyle="none", color=colour,
+                    gid=f"lead:{side[0]}x:{edge}", zorder=4)
+            lead_ps = (t_victim - t_outer) * 1e3
+            word = "leads" if lead_ps >= 0 else "trails"
+            parts.append(f"outer {side} {word} by {abs(lead_ps):.0f} ps")
+        if not parts:
+            continue
+        ax.plot([t_victim], [half], marker="o", linestyle="none", color=style.muted,
+                gid=f"lead:victim:{edge}", zorder=4)
+        trans = probe.tran_rise_s if edge == "rise" else probe.tran_fall_s
+        if trans:
+            parts.append(f"victim tran {trans[-1] * 1e12:.0f} ps")
+        rows.append(f"{edge} window: " + ", ".join(parts))
+    if rows:
+        ax.set_title("\n".join(rows), loc="left", color=style.ink, fontsize="small")
+
+
+def draw_solve_waveform(
+    figure: Figure,
+    result: SolveResult,
+    tech,
+    style: PlotStyle = PLOT_STYLE,
+) -> tuple[object, object | None, bool]:
+    """Draw the Solve waveform onto `figure`.
+
+    Returns `(wave_axes, side_axes, has_data)`. Does not call `draw_idle()` or
+    set the layout engine so hidden Qt canvases can defer layout safely.
+    """
+    probe = result.probe
+    figure.clear()
+    vdd = (result.facts.vdd if result.facts is not None else
+           applied_vdd(tech.pvt.voltage, result.route.vdd_boost_pct))
+    if probe is None:
+        ax = figure.add_subplot()
+        apply_style(figure, ax, style)
+        blank_wave(ax, style)
+        return ax, None, False
+
+    ax, side_ax = figure.subplots(2, 1, sharex=True, height_ratios=(3, 2))
+    timing = CycleTiming(QUIET_S, result.route.sides.period_ns * 1e-9)
+    rows = read_cycle_wave(probe.run_dir / "cycle_wave.dat")
+    apply_style(figure, ax, style)
+    if not rows:
+        side_ax.remove()
+        blank_wave(ax, style)
+        return ax, None, False
+
+    apply_style(figure, side_ax, style)
+    times = [row[0] * 1e9 for row in rows]
+    columns = [[row[i] for row in rows] for i in range(len(rows[0]))]
+    traces: list[EdgeTrace] = []
+    notes: list[str] = []
+    for edge in ("rise", "fall"):
+        start_s, _end_s = timing.window(edge)
+        level_in = _input_level(tech, edge, vdd)
+        arrival = _arrival_edge(result, edge, tech)
+        delay = probe.delay_rise_s if edge == "rise" else probe.delay_fall_s
+        inside = [i for i, t in enumerate(times) if t >= start_s * 1e9]
+        t_in = first_crossing([times[i] for i in inside],
+                              [columns[1][i] for i in inside], level_in, edge)
+        if t_in is None:
+            notes.append(f"{edge} input: node A never crosses {level_in:.3g} V, "
+                         f"so no {edge} delay is marked")
+        traces.append(EdgeTrace(
+            edge=edge, times=times, v_in=columns[1], v_end=columns[2],
+            arrival=arrival, level_in=level_in,
+            level_out=delay_target_level(tech.cfg, vdd, arrival),
+            t_in=t_in, t_out=None if t_in is None else t_in + delay * 1e9,
+            delay_s=delay))
+
+    victim_colour = style.series[0]
+    ax.plot(times, columns[1], color=victim_colour, linestyle="--", linewidth=1.0,
+            label="victim at A", gid="trace:victim:A", zorder=2)
+    ax.plot(times, columns[2], color=victim_colour, linestyle="-", linewidth=1.6,
+            label="victim end of line", gid="trace:victim:B", zorder=3)
+    side_ax.plot(times, columns[2], color=style.muted, linewidth=1.0,
+                 label="victim end of line, for reference", gid="trace:victim:ref",
+                 zorder=2)
+    for side, source, far, colour in (
+            ("left", columns[3], columns[4], style.series[1]),
+            ("right", columns[5], columns[6], style.series[2])):
+        if getattr(result.route.sides, side).mode == "shield":
+            continue
+        side_ax.plot(times, source, color=colour, linestyle="--", linewidth=1.0,
+                     label=f"{side} neighbor at A", gid=f"trace:{side}:A", zorder=2)
+        side_ax.plot(times, far, color=colour, linewidth=1.6,
+                     label=f"{side} neighbor at B", gid=f"trace:{side}:B", zorder=3)
+    for side, column, colour in (("left", 7, style.series[1]),
+                                 ("right", 8, style.series[2])):
+        if len(columns) <= column:
+            continue
+        if getattr(result.route.sides, side).mode not in ("same", "opposite"):
+            continue
+        letter = side[0]
+        side_ax.plot(times, columns[column], color=colour, linestyle="-.",
+                     linewidth=1.0, label=f"outer {side} route at B",
+                     gid=f"trace:{letter}x:B", zorder=3)
+
+    top = blended_transform_factory(ax.transData, ax.transAxes)
+    for edge, colour in (("rise", style.series[0]), ("fall", style.series[1])):
+        start_s, end_s = timing.window(edge)
+        for panel in (ax, side_ax):
+            panel.axvspan(start_s * 1e9, end_s * 1e9, color=colour, alpha=0.08,
+                          zorder=0)
+        ax.text((start_s + end_s) / 2 * 1e9, 1.01, f"{edge} window",
+                ha="center", va="bottom", transform=top, color=style.muted,
+                fontsize="small", clip_on=False)
+
+    side_ax.axhline(vdd / 2, color=style.muted, linestyle=":", linewidth=0.8,
+                    gid="threshold", zorder=1)
+    _mark_leads(side_ax, times, columns, result, probe, timing, style, vdd)
+    for level, roles in _thresholds(tech, result, vdd):
+        ax.axhline(level, color=style.muted, linestyle=":", linewidth=0.8,
+                   gid="threshold", zorder=1,
+                   label=f"{level / vdd * 100:.4g}% of VDD: " + ", ".join(roles))
+    _mark_crossings(ax, traces, style, bool(notes))
+    ax.set_xlim(timing.window("rise")[0] * 1e9, timing.window("fall")[1] * 1e9)
+    ax.set_ylabel("Victim (V)")
+    side_ax.set_xlabel("Time (ns)")
+    side_ax.set_ylabel("Side routes (V)")
+    handles, labels = ax.get_legend_handles_labels()
+    side_handles, side_labels = side_ax.get_legend_handles_labels()
+    handles, labels = handles + side_handles, labels + side_labels
+    figure.legend(handles, labels, loc="outside lower center", ncols=2,
+                  frameon=False, fontsize="small", labelcolor=style.ink)
+    if notes:
+        ax.text(0.01, 0.01, "\n".join(notes), transform=ax.transAxes, ha="left",
+                va="bottom", color=style.muted, fontsize="small")
+    return ax, side_ax, True
+
+
+def render_waveform_svg(
+    result: SolveResult,
+    tech,
+    *,
+    theme_mode: str = "dark",
+    figsize: tuple[float, float] = (10.5, 5.4),
+) -> str | None:
+    """Render the Solve waveform to an SVG string, or None when no waveform exists."""
+    style = LIGHT_PLOT_STYLE if theme_mode == "light" else PLOT_STYLE
+    figure = Figure(figsize=figsize, dpi=110)
+    FigureCanvasSVG(figure)
+    _ax, _side_ax, has_data = draw_solve_waveform(figure, result, tech, style)
+    if not has_data:
+        return None
+    figure.set_layout_engine("constrained")
+    buf = io.StringIO()
+    figure.savefig(buf, format="svg", facecolor=style.figure)
+    return buf.getvalue()

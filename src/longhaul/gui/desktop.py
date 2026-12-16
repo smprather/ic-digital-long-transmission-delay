@@ -24,11 +24,21 @@ it can name a plugin the wheel does not carry.
 """
 
 import os
+import shutil
+import subprocess
+import sys
+import webbrowser
 from collections.abc import Mapping, MutableMapping
+from pathlib import Path
 
 # libdbus rejects the "disabled" transport, so the connection fails at once
 # without any fallback: no $XDG_RUNTIME_DIR/bus, no X11 autolaunch.
 NO_BUS = "disabled:"
+# Saved before isolate_from_desktop() overwrites DBUS_SESSION_BUS_ADDRESS so an
+# explicit user action (launching a saved HTML report in the desktop browser)
+# can hand the real desktop bus back to xdg-open without touching this process.
+_ORIGINAL_DBUS_ADDRESS: str | None = None
+_DBUS_WAS_SET: bool = False
 
 
 def is_remote_display(environ: Mapping[str, str] = os.environ) -> bool:
@@ -74,10 +84,85 @@ def sync_display() -> None:
 def isolate_from_desktop(environ: MutableMapping[str, str] = os.environ) -> None:
     """Cut the GUI off the session bus and the desktop theme. Call it before
     the QApplication exists: Qt reads all of this while constructing it."""
+    global _ORIGINAL_DBUS_ADDRESS, _DBUS_WAS_SET
     from PyQt6.QtGui import QGuiApplication
 
+    if environ is os.environ and not _DBUS_WAS_SET:
+        prior = environ.get("DBUS_SESSION_BUS_ADDRESS")
+        if prior and prior != NO_BUS:
+            _ORIGINAL_DBUS_ADDRESS = prior
+        _DBUS_WAS_SET = True
     environ["DBUS_SESSION_BUS_ADDRESS"] = NO_BUS
     # Set, it would send Qt's accessibility bridge straight to that bus.
     environ.pop("AT_SPI_BUS_ADDRESS", None)
     environ.pop("QT_QPA_PLATFORMTHEME", None)
     QGuiApplication.setDesktopSettingsAware(False)
+
+
+def _desktop_launch_env(environ: Mapping[str, str] = os.environ) -> dict[str, str]:
+    """Environment for an explicit desktop opener subprocess (e.g. xdg-open).
+
+    Restores the original DBUS_SESSION_BUS_ADDRESS (or removes NO_BUS) so
+    desktop file openers like gio/kde-open can open a tab in an existing browser.
+    """
+    env = dict(environ)
+    if env.get("DBUS_SESSION_BUS_ADDRESS") == NO_BUS:
+        if _ORIGINAL_DBUS_ADDRESS:
+            env["DBUS_SESSION_BUS_ADDRESS"] = _ORIGINAL_DBUS_ADDRESS
+        else:
+            env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    return env
+
+
+def open_with_desktop_handler(path: Path | str) -> bool:
+    """Open a local file (HTML, SVG, PNG, …) with the desktop's default opener.
+
+    Uses `xdg-open` on Linux (`open` on macOS, `os.startfile` on Windows) with
+    the pre-isolation D-Bus address restored for that detached subprocess, and
+    falls back to `webbrowser.open_new_tab` when no desktop opener is available.
+    Returns True when a launcher started successfully, False otherwise.
+    Never blocks the GUI event loop.
+    """
+    resolved = Path(path).expanduser().resolve()
+    uri = resolved.as_uri()
+    target = uri if resolved.suffix.lower() in (".html", ".htm") else str(resolved)
+    env = _desktop_launch_env()
+    try:
+        if sys.platform.startswith("linux"):
+            opener = shutil.which("xdg-open")
+            if opener:
+                subprocess.Popen(
+                    [opener, target],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True
+        elif sys.platform == "darwin":
+            opener = shutil.which("open")
+            if opener:
+                subprocess.Popen(
+                    [opener, str(resolved)],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True
+        elif sys.platform == "win32":
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+            return True
+    except OSError:
+        pass
+    try:
+        return bool(webbrowser.open_new_tab(uri))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def open_in_desktop_browser(path: Path | str) -> bool:
+    """Open a local HTML file with the desktop's default HTML/browser handler."""
+    return open_with_desktop_handler(path)
