@@ -87,6 +87,8 @@ COVERAGE: dict[str, str] = {
     "rail_pins": "deck",
     "lpe_prebuilt_libraries": "path",
     "simulator": "deck",
+    "simulator_args": "post",
+    "deck_lines": "deck",
     "rc_backend": "post",
     "shield_tap_um": "deck",
     "scan_start": "run",
@@ -119,6 +121,8 @@ PERTURBATIONS: dict[str, object] = {
     "rc_corner": "lrlc",
     "models": lambda cfg: (replace(cfg.models[0], section=cfg.models[0].section + "_x"),),
     "osdi": lambda cfg: (cfg.osdi[1],),
+    "simulator_args": ("-n",),
+    "deck_lines": (".option reltol=1e-4",),
 }
 
 # Deck/post fields a config-only perturbation of the fixed demo technology

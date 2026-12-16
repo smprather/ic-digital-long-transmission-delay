@@ -8,9 +8,12 @@ this module has yet been run against a real Spectre installation; see
 """
 
 import hashlib
+import json
 import os
+import re
+import shlex
 import shutil
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from longhaul.catalog import Catalog
@@ -62,8 +65,20 @@ def render_spectre(circuit: Circuit) -> str:
                "ngspice's."),
               "simulator lang=spectre",
               'lhopts options precision="%.12g"',
-              "simulator lang=spice",
-              ".end"]
+              "simulator lang=spice"]
+    if circuit.deck_lines:
+        lines.append("* User-configured deck lines (spice.deck_lines).")
+        lines += list(circuit.deck_lines)
+        # If the user switched language mode (e.g. `simulator lang=spectre`)
+        # without switching back, return to SPICE mode before `.end`.
+        lang = "spice"
+        for line in circuit.deck_lines:
+            match = re.match(r"^\s*simulator\s+lang\s*=\s*(\S+)", line, re.IGNORECASE)
+            if match:
+                lang = match.group(1).lower()
+        if lang != "spice":
+            lines.append("simulator lang=spice")
+    lines.append(".end")
     return "\n".join(lines) + "\n"
 
 
@@ -129,7 +144,8 @@ def _values(deck: Deck, waveforms: Waveforms) -> dict[str, float]:
                               deck.names, deck.optional)
 
 
-def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = None) -> RunOutput:
+def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = None,
+                     simulator_args: Sequence[str] = ()) -> RunOutput:
     """Run `spectre -format psfascii` on a deck and measure the PSF waveforms.
 
     Not yet run against a real Spectre installation; see `docs/spectre-bringup.md`.
@@ -143,15 +159,17 @@ def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = Non
     if raw_dir.exists():
         shutil.rmtree(raw_dir)  # a retry must never measure an earlier attempt's output
     raise_if_cancelled(cancel)
+    extra = tuple(simulator_args)
     log_it = logger("spectre")
-    log_it.verbose("%s: spectre start, tstop %.4g ns, step %s ps",
+    log_it.verbose("%s: spectre start, tstop %.4g ns, step %s ps%s",
                    deck.edge, deck.tstop_s * 1e9,
-                   "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}")
+                   "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}",
+                   f", args {shlex.join(extra)}" if extra else "")
     phase = f"the {deck.edge} deck"
     try:
         out = run_tool(
             ["spectre", "-format", "psfascii", "-raw", f"{deck.edge}.raw",
-             "+log", f"{deck.edge}.spectre.log", sp.name],
+             "+log", f"{deck.edge}.spectre.log", *extra, sp.name],
             cwd=workdir, timeout_s=DECK_TIMEOUT_S, cancel=cancel, tool="spectre",
             phase=phase, log=log)
     except SimulationFailed as e:
@@ -183,8 +201,9 @@ class SpectreTransientBackend(TransientSimBackend):
     requires_tools = True
     tool = "spectre"
 
-    def __init__(self, spectre_id: str) -> None:
+    def __init__(self, spectre_id: str, simulator_args: Sequence[str] = ()) -> None:
         self.spectre_id = spectre_id
+        self.simulator_args = tuple(simulator_args)
 
     @property
     def name(self) -> str:
@@ -192,7 +211,10 @@ class SpectreTransientBackend(TransientSimBackend):
 
     @property
     def identity(self) -> str:
-        return f"spectre:{self.spectre_id}"
+        base = f"spectre:{self.spectre_id}"
+        if self.simulator_args:
+            return f"{base}:args={json.dumps(list(self.simulator_args))}"
+        return base
 
     @property
     def simulator_identity(self) -> str:
@@ -226,7 +248,8 @@ class SpectreTransientBackend(TransientSimBackend):
         work_dir: Path,
         cancel: CancelToken | None,
     ) -> SimulationOutput:
-        out = run_spectre_deck(deck, work_dir, cancel)
+        out = (run_spectre_deck(deck, work_dir, cancel, simulator_args=self.simulator_args)
+               if self.simulator_args else run_spectre_deck(deck, work_dir, cancel))
         return SimulationOutput(out.values, out.stdout, out.seconds, out.runs)
 
     def parse_output(self, work_dir: Path, deck: Deck) -> SimulationOutput:

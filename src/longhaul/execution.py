@@ -42,6 +42,7 @@ class ProbeJob:
     decks: tuple[str, ...] = ("cycle",)
     backend_identity: str = ""
     simulator_identity: str = ""
+    simulator_args: tuple[str, ...] = ()
     timeout_s: float | None = None  # None: the executor's configured deadline
 
     def retry_count(self, default: int = DEFAULT_RETRIES) -> int:
@@ -153,8 +154,11 @@ def _lsf_executor(settings: "LsfSettings", tech: "Tech",
     client_of = getattr(tech, "client", None)
     # Farm jobs always stage under this tech's run's own farm directory.
     work_dir = getattr(tech, "farm_dir", None)
+    sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
+        getattr(tech.cfg, "simulator_args", ()))
     return LsfExecutor(settings, simulator_id=tech.transient_backend.simulator_identity,
                        backend_identity=tech.transient_backend.identity,
+                       simulator_args=sim_args,
                        explain_pending=explain_pending, work_dir=work_dir,
                        client=client_of() if client_of is not None else None)
 

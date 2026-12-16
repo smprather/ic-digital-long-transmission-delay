@@ -257,6 +257,8 @@ def _config_settings(tech: "Tech") -> dict:
         # Resolved sections reach the key via the deck text; contents via file_hashes.
         "models": [{"path": str(m.path), "section": m.section,
                     "corners": list(m.corners), "vths": list(m.vths)} for m in cfg.models],
+        "simulator_args": list(cfg.simulator_args),
+        "deck_lines": list(cfg.deck_lines),
         "pvt": dataclasses.asdict(tech.pvt),
         "ngspice_id": tech.ngspice_id,
         "magic_id": tech.magic_id,
@@ -276,7 +278,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 8  # bumped when backend input files joined the file hashes
+TECH_REVISION_VERSION = 9  # bumped for spice.simulator_args and spice.deck_lines
 
 
 def technology_revision(tech: "Tech") -> str:
@@ -368,7 +370,7 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
 # Bumped whenever what the probe key covers, or any post-processing code, changes.
-PROBE_KEY_VERSION = 4  # bumped for the applied-supply (vdd_boost_pct) post fields
+PROBE_KEY_VERSION = 5  # bumped for spice.simulator_args in post
 
 
 def deck_digest(text: str) -> str:
@@ -527,6 +529,7 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
         # the key must say so twice over rather than once by accident.
         "vdd_boost_pct": route.vdd_boost_pct,
         "applied_vdd": applied_vdd(tech.pvt.voltage, route.vdd_boost_pct),
+        "simulator_args": list(getattr(tech.cfg, "simulator_args", ())),
         "n_stages": n_stages,
         "max_tran_ns": max_tran_ns,
         "pvt": dataclasses.asdict(tech.pvt),

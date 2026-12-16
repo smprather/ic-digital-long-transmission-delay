@@ -1057,3 +1057,55 @@ def test_liberty_skip_kinds_must_be_a_list_of_strings(tmp_path, line):
     path = _config_with_skip_kinds(tmp_path, line)
     with pytest.raises(ConfigError, match="liberty.skip_kinds"):
         load_config(path)
+
+
+def _config_with_spice_extra(tmp_path, extra: str):
+    import re
+
+    text = CONFIG.read_text()
+    text = re.sub(r"simulator_args = \[\]\n", "", text, count=1)
+    text = re.sub(r"deck_lines = \[\]\n", "", text, count=1)
+    text = text.replace('simulator = "ngspice"', f'simulator = "ngspice"\n{extra}', 1)
+    path = tmp_path / "config_spice_extra.toml"
+    path.write_text(text)
+    return path
+
+
+def test_spice_simulator_args_and_deck_lines_default_empty(tmp_path):
+    cfg = load_config(_config_with_spice_extra(tmp_path, ""))
+    assert cfg.simulator_args == ()
+    assert cfg.deck_lines == ()
+
+
+def test_spice_simulator_args_and_deck_lines_parse(tmp_path):
+    path = _config_with_spice_extra(
+        tmp_path,
+        'simulator_args = ["+aps", "+mt=4"]\n'
+        'deck_lines = [".option reltol=1e-4", "simulator lang=spectre\\nmyopts options errpreset=conservative"]',
+    )
+    cfg = load_config(path)
+    assert cfg.simulator_args == ("+aps", "+mt=4")
+    assert cfg.deck_lines == (
+        ".option reltol=1e-4",
+        "simulator lang=spectre",
+        "myopts options errpreset=conservative",
+    )
+
+
+@pytest.mark.parametrize("line", [
+    'simulator_args = "+aps"',
+    "simulator_args = [1]",
+    'simulator_args = [""]',
+])
+def test_spice_simulator_args_validation(tmp_path, line):
+    with pytest.raises(ConfigError, match=r"spice\.simulator_args"):
+        load_config(_config_with_spice_extra(tmp_path, line))
+
+
+@pytest.mark.parametrize("line", [
+    'deck_lines = ".option reltol=1e-4"',
+    "deck_lines = [42]",
+])
+def test_spice_deck_lines_validation(tmp_path, line):
+    with pytest.raises(ConfigError, match=r"spice\.deck_lines"):
+        load_config(_config_with_spice_extra(tmp_path, line))

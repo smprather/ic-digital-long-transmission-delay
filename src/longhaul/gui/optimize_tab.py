@@ -44,6 +44,7 @@ from longhaul.errors import (
 )
 from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
+from longhaul.gui.desktop import is_remote_display, sync_display
 from longhaul.gui.filter_popup import DiscretePopup, FilterHeader, RangePopup
 from longhaul.gui.jobs import OPTIMIZE, Job
 from longhaul.gui.labels import (
@@ -142,8 +143,10 @@ from longhaul.optimize_spec import (
 from longhaul.sides import SideRoutes
 
 LEFT_WIDTH = 470
-REFRESH_MS = 120  # the baseline pace at which a burst of waves rebuilds the table and plot
+REFRESH_MS = 400  # the baseline pace at which a burst of waves rebuilds the table and plot
+REMOTE_REFRESH_MS = 1000  # calmer baseline over forwarded/remote X11 displays
 MAX_REFRESH_MS = 2000  # the slowest adaptive pace on a loaded machine
+PROGRESS_MS = 250  # minimum interval between progress-only status_label repaints
 MAX_SHOWN_CHOICES = 6  # a list knob's choice box scrolls past this many rows
 FILTERS = ("Feasible", "Failed", "All")
 RESIZE_ROWS = 200  # columns fit the widest text among this many rows, not every row
@@ -695,12 +698,16 @@ class OptimizeTab(QWidget):
         self._problem: Problem | None = None
         self._points: list[ScoredCandidate] = []  # what the scatter draws, in its order
         self._worker: OptimizeWorker | None = None
+        self._log_path: Path | None = None
         self._refs: dict[str, float] = {}
         # Running counters, maintained in O(1) per drained row so a status
         # tick never rescans every row seen so far.
         self._max_wave = 0
         self._simulated_total = 0
         self._last_refresh_ms = 0.0  # wall time of the last table+plot rebuild
+        self._refresh_pending = False  # deferred live refresh while tab is hidden
+        self._last_status_at = 0.0
+        self._pending_progress: str | None = None
         self._columns_fitted = False  # live ticks skip the costly column fit
         # The typed problem a file supplied: its seed cap and provenance have no
         # editor, and its geometry is the source of truth for the fixed fields.
@@ -989,6 +996,8 @@ class OptimizeTab(QWidget):
         header = FilterHeader(Qt.Orientation.Horizontal, self.results)
         self.results.setHorizontalHeader(header)
         self.results.setAlternatingRowColors(True)
+        self.results.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.results.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.results.verticalHeader().setVisible(False)
         self.results.setSortingEnabled(True)
         # Fit the columns once per fill: ResizeToContents re-measures every row on
@@ -1066,6 +1075,10 @@ class OptimizeTab(QWidget):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(REFRESH_MS)
         self._refresh_timer.timeout.connect(self._refresh)
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setSingleShot(True)
+        self._progress_timer.setInterval(PROGRESS_MS)
+        self._progress_timer.timeout.connect(self._flush_progress)
         self.main.jobs.changed.connect(self._on_jobs_changed)
         self._refresh_density_enabled()
         self._sync_plot_choices()
@@ -1504,6 +1517,10 @@ class OptimizeTab(QWidget):
                 f"busy: {active.mode} is running" if active is not None else "closing")
             return
         self._refresh_timer.stop()
+        self._progress_timer.stop()
+        self._pending_progress = None
+        self._refresh_pending = False
+        self._last_status_at = 0.0
         self.rows = []
         self.views = []
         self.result = None
@@ -1532,6 +1549,7 @@ class OptimizeTab(QWidget):
         worker.updated.connect(self._on_updated)
         worker.finished.connect(self._on_finished)
         self._worker = worker
+        self._log_path = worker.log_path
         self.log_label.setToolTip("")
         self.log_label.setText(format_log_link(worker.log_path))
         self.log_label.setVisible(True)
@@ -1550,7 +1568,10 @@ class OptimizeTab(QWidget):
         thread on intermediate redraws, and let no later "running" tick
         overwrite the cancelling state."""
         self._refresh_timer.stop()
-        self.status_label.setText(
+        self._progress_timer.stop()
+        self._pending_progress = None
+        self._refresh_pending = False
+        self._set_status_text(
             f"cancelling: {gui_format.count_noun(len(self.rows), 'candidate')} so far")
 
     def _on_jobs_changed(self) -> None:
@@ -1560,10 +1581,33 @@ class OptimizeTab(QWidget):
         if worker is not None and worker.token.cancelled:
             self._show_cancelling()
 
+    def _is_front_tab(self) -> bool:
+        tabs = getattr(self.main, "main_tabs", None)
+        return tabs is None or tabs.currentWidget() is self
+
+    def flush_pending_refresh(self) -> None:
+        """Rebuild once when the user switches back to Optimize during a live run."""
+        if self._refresh_pending:
+            self._refresh_pending = False
+            self._refresh()
+
+    def _set_status_text(self, text: str) -> None:
+        if self.status_label.text() != text:
+            self.status_label.setText(text)
+        self._last_status_at = time.monotonic()
+
+    def _flush_progress(self) -> None:
+        message, self._pending_progress = self._pending_progress, None
+        worker = self._worker
+        if message is None or worker is None or worker.token.cancelled:
+            return
+        self._set_status_text(f"running: {message}")
+
     def _next_refresh_delay(self) -> int:
         """Adaptive pace: a rebuild that took T ms earns 4T ms of calm after it,
-        so the main thread keeps most of its time for mouse input."""
-        return min(MAX_REFRESH_MS, max(REFRESH_MS, int(self._last_refresh_ms * 4)))
+        so the main thread (and any remote display) keeps room for mouse input."""
+        floor = REMOTE_REFRESH_MS if is_remote_display() else REFRESH_MS
+        return min(MAX_REFRESH_MS, max(floor, int(self._last_refresh_ms * 4)))
 
     def _on_updated(self) -> None:
         worker = self.sender()
@@ -1592,13 +1636,28 @@ class OptimizeTab(QWidget):
         if worker.token.cancelled:
             return new_rows
         if new_rows:
+            self._pending_progress = None
+            self._progress_timer.stop()
             self._update_running_status()
         elif progress is not None:
-            self.status_label.setText(f"running: {progress}")
+            now = time.monotonic()
+            elapsed_ms = (now - self._last_status_at) * 1000.0
+            if elapsed_ms >= PROGRESS_MS:
+                self._pending_progress = None
+                self._progress_timer.stop()
+                self._set_status_text(f"running: {progress}")
+            else:
+                self._pending_progress = progress
+                if not self._progress_timer.isActive():
+                    self._progress_timer.start(max(1, int(PROGRESS_MS - elapsed_ms)))
         if arm and new_rows and not self._refresh_timer.isActive():
             # A burst rebuilds the table and plot once per paced interval,
-            # not once per row; the finish flushes the last one.
-            self._refresh_timer.start(self._next_refresh_delay())
+            # not once per row; the finish flushes the last one. Skip hidden
+            # rebuilds while another main tab is in front.
+            if self._is_front_tab():
+                self._refresh_timer.start(self._next_refresh_delay())
+            else:
+                self._refresh_pending = True
         return new_rows
 
     # Kept for callers that drove the tab row-by-row: they now feed the
@@ -1616,7 +1675,7 @@ class OptimizeTab(QWidget):
             self.drain()
 
     def _update_running_status(self) -> None:
-        self.status_label.setText(
+        self._set_status_text(
             f"running: wave {self._max_wave} · "
             f"{gui_format.count_noun(len(self.rows), 'candidate')} · "
             f"{gui_format.count_noun(self._simulated_total, 'new probe')}")
@@ -1633,6 +1692,9 @@ class OptimizeTab(QWidget):
         if worker is not self._worker:
             return  # a late finish from a run this tab has already left behind
         self._refresh_timer.stop()
+        self._progress_timer.stop()
+        self._pending_progress = None
+        self._refresh_pending = False
         # Flush anything still buffered: the last coalesced `updated` may
         # not have been delivered yet, and its rows are kept either way.
         self.drain(worker, arm=False)
@@ -1671,6 +1733,9 @@ class OptimizeTab(QWidget):
                 self._refresh()
                 self._show_summary()
         self.run_button.setEnabled(True)
+        save_state = getattr(self.main, "save_session_state", None)
+        if save_state is not None:
+            save_state()
 
     def _show_summary(self) -> None:
         result = self.result
@@ -1844,6 +1909,15 @@ class OptimizeTab(QWidget):
         """
         started = time.monotonic()
         self.drain(arm=False)
+        if self._worker is not None and not resize_columns and not self._is_front_tab():
+            self._refresh_pending = True
+            return
+        self._refresh_pending = False
+        if self._worker is not None:
+            # Wait for the X11 server to finish the previous frame before
+            # building the next one, so a fast compute host never pipelines
+            # frames into a weak remote desktop VM.
+            sync_display()
         problem = self._problem
         pruned = False
         if problem is not None:
@@ -1868,6 +1942,7 @@ class OptimizeTab(QWidget):
             self._fill_table(self.views)
         self._draw(self.views)
         self._sync_filter_controls()
+        self.apply_button.setEnabled(self.shown_best is not None)
         self._update_selection_mark()
         self._update_filter_status(self.results.rowCount())
         if self.result is not None and self._worker is None:
@@ -2246,6 +2321,175 @@ class OptimizeTab(QWidget):
         problem = load_problem(Path(path))
         check_problem(problem, self.tech)
         self.set_problem(problem)
+
+    # -- session resume ------------------------------------------------------------
+
+    def capture_state(self) -> dict:
+        """Snapshot setup controls, evaluated candidates, filters, sort and plot state."""
+        from longhaul.gui.state import (
+            candidate_row_to_json,
+            column_filter_to_json,
+            optimize_result_to_json,
+        )
+
+        setup_toml: str | None = None
+        try:
+            setup_toml = dump_problem(self.problem())
+        except (PlanError, RouteError):
+            setup_toml = None
+
+        selected_index: int | None = None
+        selected = self.selected_candidate()
+        if selected is not None:
+            for idx, row in enumerate(self.rows):
+                if row is selected.row or row.identity == selected.identity:
+                    selected_index = idx
+                    break
+
+        run_data = None
+        if self._problem is not None and (self.rows or self.result is not None):
+            run_data = {
+                "problem_toml": dump_problem(self._problem),
+                "rows": [candidate_row_to_json(row) for row in self.rows],
+                "refs": dict(self._refs),
+                "result": (optimize_result_to_json(self.result, self.rows)
+                           if self.result is not None else None),
+                "log_path": str(self._log_path) if self._log_path is not None else None,
+                "status_text": self.status_label.text(),
+                "run_text": self.run_label.text(),
+            }
+
+        return {
+            "current_path": str(self.current_path) if self.current_path is not None else None,
+            "setup_problem_toml": setup_toml,
+            "sigma": self.sigma(),
+            "run": run_data,
+            "ui": {
+                "filter_mode": self.filter_combo.currentText(),
+                "column_filters": {
+                    header: column_filter_to_json(cf)
+                    for header, cf in self._column_filters.items()
+                },
+                "plot": {
+                    "x": self.x_combo.currentData(),
+                    "y": self.y_combo.currentData(),
+                    "color": self.color_combo.currentData(),
+                    "size": self.size_combo.currentData(),
+                    "log_x": self.log_x.isChecked(),
+                    "log_y": self.log_y.isChecked(),
+                },
+                "sort": {
+                    "user_sorted": self._user_sorted,
+                    "section": self._sort_section,
+                    "order": ("desc"
+                              if self._sort_order == Qt.SortOrder.DescendingOrder
+                              else "asc"),
+                },
+                "selected_index": selected_index,
+            },
+        }
+
+    def restore_state(self, data: dict) -> None:
+        """Restore setup controls, evaluated results, filters, sort and plot state."""
+        import tomllib
+
+        from longhaul.gui.state import (
+            candidate_row_from_json,
+            column_filter_from_json,
+            optimize_result_from_json,
+        )
+        from longhaul.optimize_spec import parse_problem
+
+        setup_toml = data.get("setup_problem_toml")
+        if isinstance(setup_toml, str) and setup_toml:
+            try:
+                problem = parse_problem(tomllib.loads(setup_toml))
+                check_problem(problem, self.tech)
+                self.set_problem(problem)
+            except (PlanError, RouteError, ValueError):
+                pass
+        if data.get("sigma") is not None:
+            self._set_sigma(float(data["sigma"]))
+        if data.get("current_path"):
+            self._set_current_path(Path(data["current_path"]))
+
+        ui = data.get("ui") or {}
+        run_data = data.get("run")
+        if isinstance(run_data, dict) and isinstance(run_data.get("problem_toml"), str):
+            self._problem = parse_problem(tomllib.loads(run_data["problem_toml"]))
+            self.rows = [candidate_row_from_json(r) for r in run_data.get("rows", ())]
+            self._refs = {str(k): float(v) for k, v in (run_data.get("refs") or {}).items()}
+            self._max_wave = max((r.wave for r in self.rows), default=0)
+            self._simulated_total = sum(r.simulated for r in self.rows)
+            raw_result = run_data.get("result")
+            self.result = (optimize_result_from_json(raw_result, self.rows)
+                           if isinstance(raw_result, dict) else None)
+            raw_log = run_data.get("log_path")
+            self._log_path = Path(raw_log) if raw_log else None
+            if self._log_path is not None and self._log_path.is_file():
+                self.log_label.setToolTip("")
+                self.log_label.setText(format_log_link(self._log_path))
+                self.log_label.setVisible(True)
+
+            filter_mode = ui.get("filter_mode")
+            if isinstance(filter_mode, str) and self.filter_combo.findText(filter_mode) >= 0:
+                self.filter_combo.blockSignals(True)
+                self.filter_combo.setCurrentText(filter_mode)
+                self.filter_combo.blockSignals(False)
+
+            restored_filters = {}
+            for header, raw_filter in (ui.get("column_filters") or {}).items():
+                if isinstance(raw_filter, dict):
+                    parsed = column_filter_from_json(raw_filter)
+                    if parsed is not None:
+                        restored_filters[str(header)] = parsed
+            self._column_filters = restored_filters
+
+            sort_info = ui.get("sort") or {}
+            if sort_info.get("user_sorted"):
+                self._user_sorted = True
+                self._sort_section = int(sort_info.get("section", 0))
+                self._sort_order = (
+                    Qt.SortOrder.DescendingOrder
+                    if sort_info.get("order") == "desc"
+                    else Qt.SortOrder.AscendingOrder
+                )
+
+            self._refresh(resize_columns=True)
+
+            plot_info = ui.get("plot") or {}
+            for combo, key in ((self.x_combo, "x"), (self.y_combo, "y"),
+                               (self.color_combo, "color"), (self.size_combo, "size")):
+                value = plot_info.get(key)
+                if value is not None:
+                    idx = combo.findData(value)
+                    if idx >= 0:
+                        combo.blockSignals(True)
+                        combo.setCurrentIndex(idx)
+                        combo.blockSignals(False)
+            for box, key in ((self.log_x, "log_x"), (self.log_y, "log_y")):
+                if key in plot_info:
+                    box.blockSignals(True)
+                    box.setChecked(bool(plot_info[key]))
+                    box.blockSignals(False)
+            self._draw(self.views)
+            self.plot.fit()
+
+            if self.result is None:
+                if isinstance(run_data.get("status_text"), str):
+                    self.status_label.setText(run_data["status_text"])
+                if isinstance(run_data.get("run_text"), str):
+                    self.run_label.setText(run_data["run_text"])
+
+            sel_idx = ui.get("selected_index")
+            if isinstance(sel_idx, int) and 0 <= sel_idx < len(self.rows):
+                target_id = self.rows[sel_idx].identity
+                for row in range(self.results.rowCount()):
+                    item = self.results.item(row, 0)
+                    cand = None if item is None else item.data(Qt.ItemDataRole.UserRole)
+                    if cand is not None and cand.identity == target_id:
+                        self.results.setCurrentCell(row, 0)
+                        break
 
     def save_now(self) -> None:
         if self.current_path is None:

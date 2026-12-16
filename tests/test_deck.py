@@ -1109,3 +1109,17 @@ def test_variant_comment_wording(ctx):
     assert "* Supply   cell supply pins tied straight to the rails" in \
         no_supply.splitlines()
 
+
+def test_ngspice_deck_inserts_user_deck_lines_after_tran_and_before_run(ctx):
+    plain_lines = ctx.deck(ctx.route(), 2).text.splitlines()
+    assert "* User-configured deck lines (spice.deck_lines)." not in plain_lines
+
+    cfg = replace(ctx.cfg, deck_lines=(".option reltol=1e-4", ".option method=gear"))
+    lines = _comment_deck(ctx, ctx.route(), 2, cfg=cfg).text.splitlines()
+    tran_idx = next(i for i, line in enumerate(lines) if line.startswith(".tran "))
+    run_idx = lines.index("run")
+    note_idx = lines.index("* User-configured deck lines (spice.deck_lines).")
+    assert tran_idx < note_idx < run_idx
+    assert lines[note_idx + 1] == ".option reltol=1e-4"
+    assert lines[note_idx + 2] == ".option method=gear"
+

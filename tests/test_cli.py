@@ -991,3 +991,22 @@ def test_cli_sweep_defaults_into_run_sweeps_dir_with_log(pdk, tmp_path, monkeypa
     text = sweep_log.read_text()
     assert "sweep verbose length=" in text
     assert (run_dir / "logs" / "sweep.log").is_file()
+
+
+def test_check_reports_simulator_args_and_deck_lines(pdk, tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from helpers import fake_tech
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(
+        tech.cfg,
+        simulator_args=("+aps", "+mt=2"),
+        deck_lines=(".option reltol=1e-4", ".option method=gear"),
+    )
+    monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: tech)
+
+    assert main(["check", "--config", str(CONFIG)]) == 0
+    out = capsys.readouterr().out
+    assert "simulator args: +aps +mt=2" in out
+    assert "deck lines: 2 line(s)" in out

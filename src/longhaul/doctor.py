@@ -292,6 +292,10 @@ def run_doctor(config: Path, *, local_only: bool = False,
             for warning in tech.catalog.warnings:
                 warn(warning)
             ok(f"simulator: {_identity_line(tech.transient_backend.simulator_identity)}")
+            if cfg.simulator_args:
+                ok(f"simulator args: {shlex.join(cfg.simulator_args)}")
+            if cfg.deck_lines:
+                ok(f"deck lines: {len(cfg.deck_lines)} extra line(s)")
             backend = tech.wire_rc_backend
             backend_summary = backend.summary(tech.cfg)
             ok(f"Wire RC: {backend.name} — {backend_summary}"

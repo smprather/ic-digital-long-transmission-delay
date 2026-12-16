@@ -49,7 +49,13 @@ from longhaul.optimize_io import (
 )
 from longhaul.optimize_io import write_html as write_optimize_html
 from longhaul.optimize_spec import check_problem, load_problem, parse_value
-from longhaul.run_dir import RunPaths, create_run_paths, current_run_paths, set_run_paths
+from longhaul.run_dir import (
+    RunPaths,
+    create_run_paths,
+    current_run_paths,
+    open_run_paths,
+    set_run_paths,
+)
 from longhaul.solve import SolveResult, solve
 from longhaul.solve_file import load_solve
 from longhaul.sweep import (
@@ -217,6 +223,10 @@ def _check(args) -> int:
     for layer in tech.stack.routing:
         spacing = layer.min_spacing(layer.min_width_um)
         print(f"  {layer.name} min_width={layer.min_width_um:g} min_spacing={spacing:g}")
+    if tech.cfg.simulator_args:
+        print(f"simulator args: {shlex.join(tech.cfg.simulator_args)}")
+    if tech.cfg.deck_lines:
+        print(f"deck lines: {len(tech.cfg.deck_lines)} line(s)")
     lsf = getattr(tech.cfg, "execution_lsf", None)
     if lsf is not None and lsf.enabled:
         from longhaul.lsf import job_spec, submit_argv
@@ -697,7 +707,8 @@ def _gui(args) -> int:
                          sweep_path=getattr(args, "sweep", None),
                          opt_path=getattr(args, "opt", None),
                          run=getattr(args, "_run", None),
-                         log_path=getattr(args, "_log_path", None))
+                         log_path=getattr(args, "_log_path", None),
+                         resume_state=getattr(args, "_resume_state", None))
     try:
         session.start()
         code = app.exec()
@@ -733,7 +744,9 @@ def _parser() -> argparse.ArgumentParser:
         ("gui", _gui, "open the GUI"),
     ):
         p = sub.add_parser(name, help=help_text)
-        p.add_argument("--config", type=Path, required=True, help="path to the TOML config")
+        p.add_argument("--config", type=Path, required=(name != "gui"), default=None,
+                       help="path to the TOML config"
+                            + (" (optional with --resume)" if name == "gui" else ""))
         p.add_argument("--root", type=Path, default=None,
                        help="launch-directory workspace umbrella "
                             "(default: $LONGHAUL_ROOT or ./longhaul)")
@@ -788,6 +801,8 @@ def _parser() -> argparse.ArgumentParser:
                            help="refuse a replay whose settings changed")
             p.add_argument("--json", action="store_true", help="print the best design as JSON")
         if name == "gui":
+            p.add_argument("--resume", type=Path, default=None, metavar="RUN_DIR",
+                           help="resume a previous GUI run directory (requires matching version)")
             p.add_argument("--solve", type=Path, default=None,
                            help="load this Solve TOML into the Solve tab at startup")
             p.add_argument("--sweep", type=Path, default=None,
@@ -811,7 +826,18 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command == "gui":
+        if args.resume is None and args.config is None:
+            parser.error("the following arguments are required: --config (or --resume)")
+        if args.resume is not None:
+            conflicts = [flag for flag, val in (
+                ("--root", args.root), ("--solve", args.solve),
+                ("--sweep", args.sweep), ("--opt", args.opt),
+            ) if val is not None]
+            if conflicts:
+                parser.error(f"--resume cannot be combined with {', '.join(conflicts)}")
     previous_run = None
     run_pinned = False
     log_path = None
@@ -819,7 +845,16 @@ def main(argv: list[str] | None = None) -> int:
         # Creating the run umbrella can itself fail (a read-only launch
         # directory or --root): that is an ordinary OSError exit below,
         # never a traceback before the error handling is in place.
-        run = create_run_paths(root=getattr(args, "root", None), activate=False)
+        if args.command == "gui" and args.resume is not None:
+            from longhaul.gui.state import load_gui_state
+
+            snapshot = load_gui_state(args.resume)
+            args._resume_state = snapshot
+            if args.config is None:
+                args.config = Path(snapshot["config_path"])
+            run = open_run_paths(args.resume, activate=False)
+        else:
+            run = create_run_paths(root=getattr(args, "root", None), activate=False)
         run.configure_matplotlib_env()
         previous_run = set_run_paths(run)
         run_pinned = True

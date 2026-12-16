@@ -1,0 +1,344 @@
+"""Persist and restore GUI session state inside a run directory (`gui_state.json`).
+
+Enables `longhaul gui --resume <run-directory>` to reopen a previous GUI run
+with its Solve, Sweep, and Optimize tabs (including evaluated results, column
+filters, scatter-plot choices, selection, and window layout) while reusing the
+run directory's probe and extraction cache. Exact package version matching is
+enforced so persisted records never decode across schema changes.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import longhaul
+from longhaul.errors import ConfigError
+from longhaul.gui.table_filter import ColumnFilter, Excluded
+from longhaul.gui.table_filter import Range as FilterRange
+from longhaul.model import RouteFacts, RouteInputs, TrackGeometry
+from longhaul.optimize import CandidateRow, OptimizeResult
+from longhaul.probe import ProbeResult
+from longhaul.sides import Aggressor, SideRoutes
+from longhaul.solve import SolveResult
+from longhaul.sweep import Point, PointResult
+
+GUI_STATE_FILENAME = "gui_state.json"
+GUI_STATE_VERSION = 1
+
+
+def state_path(run_dir: Path | str) -> Path:
+    return Path(run_dir) / GUI_STATE_FILENAME
+
+
+def save_gui_state(run_dir: Path | str, payload: dict[str, Any]) -> Path:
+    """Atomically write `gui_state.json` inside `run_dir`."""
+    directory = Path(run_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / GUI_STATE_FILENAME
+    document = {
+        "format_version": GUI_STATE_VERSION,
+        "longhaul_version": longhaul.__version__,
+        "saved_at": datetime.now(UTC).isoformat(),
+        **payload,
+    }
+    tmp = directory / f".{GUI_STATE_FILENAME}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
+def load_gui_state(run_dir: Path | str) -> dict[str, Any]:
+    """Read and validate `<run_dir>/gui_state.json` for `--resume`."""
+    directory = Path(run_dir).expanduser().resolve()
+    if not directory.is_dir():
+        raise ConfigError(f"cannot resume {directory}: run directory does not exist")
+    path = directory / GUI_STATE_FILENAME
+    if not path.is_file():
+        raise ConfigError(
+            f"cannot resume {directory}: no {GUI_STATE_FILENAME} found "
+            "(only a GUI session that shut down cleanly or finished a study can be resumed)"
+        )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"cannot resume {directory}: unreadable {GUI_STATE_FILENAME}: {exc}") from None
+    if not isinstance(data, dict):
+        raise ConfigError(f"cannot resume {directory}: {GUI_STATE_FILENAME} must be a JSON object")
+    saved_version = data.get("longhaul_version")
+    if saved_version != longhaul.__version__:
+        raise ConfigError(
+            f"cannot resume {directory}: saved by longhaul {saved_version!r}, "
+            f"current version is {longhaul.__version__!r}"
+        )
+    fmt = data.get("format_version")
+    if fmt != GUI_STATE_VERSION:
+        raise ConfigError(
+            f"cannot resume {directory}: unsupported GUI state format {fmt!r} "
+            f"(expected {GUI_STATE_VERSION})"
+        )
+    if not isinstance(data.get("config_path"), str) or not data["config_path"]:
+        raise ConfigError(f"cannot resume {directory}: {GUI_STATE_FILENAME} has no config_path")
+    return data
+
+
+# -- dataclass codecs ----------------------------------------------------------
+
+
+def route_to_json(route: RouteInputs) -> dict[str, Any]:
+    data = dataclasses.asdict(route)
+    data["sides"] = route.sides.to_json()
+    return data
+
+
+def route_from_json(data: Mapping[str, Any]) -> RouteInputs:
+    sides_raw = data.get("sides") or {}
+    left_raw = sides_raw.get("left") or {}
+    right_raw = sides_raw.get("right") or {}
+    sides = SideRoutes(
+        period_ns=float(sides_raw.get("period_ns", 20.0)),
+        left=Aggressor(
+            mode=str(left_raw.get("mode", "opposite")),
+            phase_deg=float(left_raw.get("phase_deg", 0.0)),
+            stagger=float(left_raw.get("stagger", 0.0)),
+        ),
+        right=Aggressor(
+            mode=str(right_raw.get("mode", "opposite")),
+            phase_deg=float(right_raw.get("phase_deg", 0.0)),
+            stagger=float(right_raw.get("stagger", 0.0)),
+        ),
+        timing=str(sides_raw.get("timing", "launched")),
+    )
+    return RouteInputs(
+        vth=str(data["vth"]),
+        family=str(data["family"]),
+        drive=int(data["drive"]),
+        length_um=float(data["length_um"]),
+        layer=str(data["layer"]),
+        below_layer=str(data["below_layer"]),
+        above_layer=str(data["above_layer"]),
+        width_factor=float(data["width_factor"]),
+        spacing_factor=float(data["spacing_factor"]),
+        via_cuts=int(data["via_cuts"]),
+        supply_pin_ohms=float(data["supply_pin_ohms"]),
+        end_load=bool(data["end_load"]),
+        below_density=float(data.get("below_density", 0.3)),
+        above_density=float(data.get("above_density", 0.3)),
+        below_scale=float(data.get("below_scale", 1.0)),
+        above_scale=float(data.get("above_scale", 1.0)),
+        vdd_boost_pct=float(data.get("vdd_boost_pct", 0.0)),
+        sides=sides,
+    )
+
+
+def candidate_row_to_json(row: CandidateRow) -> dict[str, Any]:
+    data = {f.name: getattr(row, f.name) for f in dataclasses.fields(CandidateRow)
+            if f.name != "route"}
+    data["route"] = route_to_json(row.route)
+    return data
+
+
+def candidate_row_from_json(data: Mapping[str, Any]) -> CandidateRow:
+    kwargs: dict[str, Any] = {"route": route_from_json(data["route"])}
+    for f in dataclasses.fields(CandidateRow):
+        if f.name == "route":
+            continue
+        if f.name in data:
+            kwargs[f.name] = data[f.name]
+    return CandidateRow(**kwargs)
+
+
+def _probe_to_json(probe: ProbeResult) -> dict[str, Any]:
+    data = probe.to_json()
+    data["run_dir"] = str(probe.run_dir)
+    data["cached"] = bool(probe.cached)
+    return data
+
+
+def _probe_from_json(data: Mapping[str, Any]) -> ProbeResult:
+    return ProbeResult.from_json(
+        dict(data),
+        run_dir=Path(data["run_dir"]),
+        cached=bool(data.get("cached", True)),
+    )
+
+
+def solve_result_to_json(result: SolveResult) -> dict[str, Any]:
+    return {
+        "route": route_to_json(result.route),
+        "max_tran_s": result.max_tran_s,
+        "status": result.status,
+        "n_stages": result.n_stages,
+        "probe": _probe_to_json(result.probe) if result.probe is not None else None,
+        "best_n": result.best_n,
+        "best_worst_tran_s": result.best_worst_tran_s,
+        "probe_keys": list(result.probe_keys),
+        "simulated": result.simulated,
+        "cached": result.cached,
+        "ngspice_runs": result.ngspice_runs,
+        "seconds": result.seconds,
+        "cell_count": result.cell_count,
+        "cell_area_um2": result.cell_area_um2,
+        "error": result.error,
+        "error_logs": list(result.error_logs),
+        "settings": result.settings,
+        "facts": dataclasses.asdict(result.facts) if result.facts is not None else None,
+        "geometry": dataclasses.asdict(result.geometry) if result.geometry is not None else None,
+        "polarity_fix": result.polarity_fix,
+        "polarity_delay_even_s": result.polarity_delay_even_s,
+        "polarity_delay_restorer_s": result.polarity_delay_restorer_s,
+        "warnings": list(result.warnings),
+        "sweep_id": result.sweep_id,
+        "failed": list(result.failed),
+        "sigma_multiplier": result.sigma_multiplier,
+        "start_n": result.start_n,
+    }
+
+
+def solve_result_from_json(data: Mapping[str, Any]) -> SolveResult:
+    facts_raw = data.get("facts")
+    geom_raw = data.get("geometry")
+    probe_raw = data.get("probe")
+    return SolveResult(
+        route=route_from_json(data["route"]),
+        max_tran_s=float(data["max_tran_s"]),
+        status=str(data["status"]),
+        n_stages=data.get("n_stages"),
+        probe=_probe_from_json(probe_raw) if probe_raw is not None else None,
+        best_n=data.get("best_n"),
+        best_worst_tran_s=data.get("best_worst_tran_s"),
+        probe_keys=tuple(data.get("probe_keys", ())),
+        simulated=int(data.get("simulated", 0)),
+        cached=int(data.get("cached", 0)),
+        ngspice_runs=int(data.get("ngspice_runs", 0)),
+        seconds=float(data.get("seconds", 0.0)),
+        cell_count=data.get("cell_count"),
+        cell_area_um2=data.get("cell_area_um2"),
+        error=data.get("error"),
+        error_logs=tuple(data.get("error_logs", ())),
+        settings=data.get("settings"),
+        facts=RouteFacts(**facts_raw) if facts_raw is not None else None,
+        geometry=TrackGeometry(**geom_raw) if geom_raw is not None else None,
+        polarity_fix=data.get("polarity_fix"),
+        polarity_delay_even_s=data.get("polarity_delay_even_s"),
+        polarity_delay_restorer_s=data.get("polarity_delay_restorer_s"),
+        warnings=tuple(data.get("warnings", ())),
+        sweep_id=data.get("sweep_id"),
+        failed=tuple(data.get("failed", ())),
+        sigma_multiplier=float(data.get("sigma_multiplier", 0.0)),
+        start_n=int(data.get("start_n", 1)),
+    )
+
+
+def point_result_to_json(pr: PointResult) -> dict[str, Any]:
+    return {
+        "route": route_to_json(pr.route),
+        "point": {
+            "max_tran_ns": pr.point.max_tran_ns,
+            "x": pr.point.x,
+            "curve": [[k, v] for k, v in pr.point.curve],
+            "sigma": pr.point.sigma,
+        },
+        "result": solve_result_to_json(pr.result) if pr.result is not None else None,
+        "error": pr.error,
+        "aborted": bool(pr.aborted),
+    }
+
+
+def point_result_from_json(data: Mapping[str, Any]) -> PointResult:
+    pt = data["point"]
+    curve = tuple((str(pair[0]), pair[1]) for pair in pt.get("curve", ()))
+    return PointResult(
+        route=route_from_json(data["route"]),
+        point=Point(
+            max_tran_ns=float(pt["max_tran_ns"]),
+            x=pt["x"],
+            curve=curve,
+            sigma=pt.get("sigma"),
+        ),
+        result=(solve_result_from_json(data["result"])
+                if data.get("result") is not None else None),
+        error=data.get("error"),
+        aborted=bool(data.get("aborted", False)),
+    )
+
+
+def column_filter_to_json(column_filter: ColumnFilter) -> dict[str, Any]:
+    if isinstance(column_filter, Excluded):
+        return {"kind": "excluded", "values": sorted(column_filter.values)}
+    return {
+        "kind": "range",
+        "lo": column_filter.lo,
+        "hi": column_filter.hi,
+        "keep_missing": column_filter.keep_missing,
+    }
+
+
+def column_filter_from_json(data: Mapping[str, Any]) -> ColumnFilter | None:
+    kind = data.get("kind")
+    if kind == "excluded":
+        values = data.get("values")
+        if isinstance(values, list):
+            return Excluded(frozenset(str(v) for v in values))
+        return None
+    if kind == "range":
+        return FilterRange(
+            lo=data.get("lo"),
+            hi=data.get("hi"),
+            keep_missing=bool(data.get("keep_missing", False)),
+        )
+    return None
+
+
+def optimize_result_to_json(result: OptimizeResult, rows: list[CandidateRow]) -> dict[str, Any]:
+    def ref_row(target: CandidateRow | None) -> dict[str, Any] | None:
+        if target is None:
+            return None
+        for idx, row in enumerate(rows):
+            if row is target or row == target:
+                return {"index": idx}
+        return {"row": candidate_row_to_json(target)}
+
+    return {
+        "refs": dict(result.refs),
+        "waves": result.waves,
+        "simulated": result.simulated,
+        "cached": result.cached,
+        "stopped": result.stopped,
+        "reference_simulated": result.reference_simulated,
+        "reference_cached": result.reference_cached,
+        "best": ref_row(result.best),
+        "aborted_by": ref_row(result.aborted_by),
+    }
+
+
+def optimize_result_from_json(
+    data: Mapping[str, Any], rows: list[CandidateRow],
+) -> OptimizeResult:
+    def resolve(ref: Mapping[str, Any] | None) -> CandidateRow | None:
+        if not ref:
+            return None
+        if "index" in ref:
+            idx = int(ref["index"])
+            return rows[idx] if 0 <= idx < len(rows) else None
+        if "row" in ref:
+            return candidate_row_from_json(ref["row"])
+        return None
+
+    return OptimizeResult(
+        rows=list(rows),
+        best=resolve(data.get("best")),
+        refs={str(k): float(v) for k, v in (data.get("refs") or {}).items()},
+        waves=int(data.get("waves", 0)),
+        simulated=int(data.get("simulated", 0)),
+        cached=int(data.get("cached", 0)),
+        stopped=str(data.get("stopped", "converged")),
+        reference_simulated=int(data.get("reference_simulated", 0)),
+        reference_cached=int(data.get("reference_cached", 0)),
+        aborted_by=resolve(data.get("aborted_by")),
+    )

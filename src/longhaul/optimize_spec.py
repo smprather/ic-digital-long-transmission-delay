@@ -732,6 +732,11 @@ def load_problem(path: Path) -> Problem:
         raise PlanError(f"{path}: optimizer problem must be UTF-8") from None
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise PlanError(f"{path}: {e}") from None
+    return parse_problem(doc)
+
+
+def parse_problem(doc: dict) -> Problem:
+    """Parse and validate a decoded TOML optimizer problem table."""
     if "constraints" in doc:
         raise PlanError(
             "the [constraints] table was removed; energy and area caps are no longer "

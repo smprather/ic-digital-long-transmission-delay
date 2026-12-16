@@ -830,13 +830,154 @@ class MainWindow(QMainWindow):
         if problem_path is not None:
             self.optimize_tab._set_current_path(problem_path)
 
+    def capture_state(self) -> dict:
+        """Snapshot the window, Solve, Sweep, and Optimize tabs for `--resume`."""
+        from longhaul.gui.state import solve_result_to_json
+        from longhaul.solve_file import dump_solve
+
+        solve_toml: str | None = None
+        try:
+            solve_toml = dump_solve(self.solve_file())
+        except RouteError:
+            solve_toml = None
+
+        rect = self.geometry()
+        accepted_data = None
+        if self._accepted is not None:
+            try:
+                accepted_data = solve_result_to_json(self._accepted)
+            except (TypeError, ValueError):
+                accepted_data = None
+
+        config_path = (str(self.session.config_path.resolve())
+                       if self.session is not None
+                       else str(self.tech.cfg.path.resolve()))
+        return {
+            "config_path": config_path,
+            "technology_revision": getattr(self.tech, "revision", None),
+            "window": {
+                "geometry": [rect.x(), rect.y(), rect.width(), rect.height()],
+                "maximized": bool(self.isMaximized()),
+                "current_tab": self.main_tabs.currentIndex(),
+                "sweep_opened": bool(self._sweep_opened),
+                "optimize_opened": bool(self._optimize_opened),
+            },
+            "solve": {
+                "current_path": (str(self.current_path)
+                                 if self.current_path is not None else None),
+                "solve_toml": solve_toml,
+                "results_tab": self.tabs.currentIndex(),
+                "accepted_result": accepted_data,
+            },
+            "sweep": self.sweep_tab.capture_state(),
+            "optimize": self.optimize_tab.capture_state(),
+        }
+
+    def save_session_state(self) -> Path | None:
+        """Persist `gui_state.json` into the active session's run directory."""
+        if (self.session is None
+                or getattr(self.session, "window", None) is not self
+                or self.session.run.run_dir is None):
+            return None
+        from longhaul.gui.state import save_gui_state
+
+        try:
+            return save_gui_state(self.session.run.run_dir, self.capture_state())
+        except Exception as exc:  # noqa: BLE001 - never block shutdown on state write
+            logger("gui").warning("failed to save gui_state.json: %s", exc)
+            return None
+
+    def restore_state(self, snapshot: dict) -> None:
+        """Restore window, Solve, Sweep, and Optimize state from a saved snapshot."""
+        import tomllib
+
+        from longhaul.gui.state import solve_result_from_json
+        from longhaul.solve_file import parse_solve
+
+        win_data = snapshot.get("window") or {}
+        sweep_data = snapshot.get("sweep")
+        opt_data = snapshot.get("optimize")
+        has_sweep = bool(win_data.get("sweep_opened")) or bool(
+            isinstance(sweep_data, dict) and sweep_data.get("run"))
+        has_opt = bool(win_data.get("optimize_opened")) or bool(
+            isinstance(opt_data, dict) and opt_data.get("run"))
+        # Mark opened tabs before restoring so switching tabs does not overwrite
+        # restored Sweep/Optimize controls with copy_from_main().
+        self._sweep_opened = has_sweep
+        self._optimize_opened = has_opt
+
+        solve_data = snapshot.get("solve") or {}
+        solve_toml = solve_data.get("solve_toml")
+        if isinstance(solve_toml, str) and solve_toml:
+            try:
+                self.set_solve_file(parse_solve(tomllib.loads(solve_toml)))
+            except (RouteError, PlanError, ValueError):
+                pass
+        if solve_data.get("current_path"):
+            self._set_current_path(Path(solve_data["current_path"]))
+        results_tab = solve_data.get("results_tab")
+        if isinstance(results_tab, int) and 0 <= results_tab < self.tabs.count():
+            self.tabs.setCurrentIndex(results_tab)
+
+        # If the saved SolveResult belongs to this exact technology revision,
+        # display it immediately without triggering a redundant startup solve.
+        accepted_raw = solve_data.get("accepted_result")
+        if (isinstance(accepted_raw, dict)
+                and snapshot.get("technology_revision") == getattr(self.tech, "revision", None)):
+            try:
+                restored = solve_result_from_json(accepted_raw)
+                current_route = self.route()
+                current_limit = self.max_tran_ns()
+            except (RouteError, ValueError, KeyError, TypeError):
+                restored = None
+            else:
+                if (restored.route == current_route
+                        and math.isclose(restored.max_tran_s, current_limit * 1e-9, rel_tol=1e-9)):
+                    self._timer.stop()
+                    self._accepted = restored
+                    self._accepted_request = SolveRequest(
+                        revision=self._revision,
+                        route=current_route,
+                        max_tran_ns=current_limit,
+                        sigma=self.sigma_override(),
+                    )
+                    self._accepted_tech = self.tech
+                    self._notice = None
+                    self._state = (restored.status
+                                   if restored.status in SOLVE_STATES else "failed")
+                    if restored.status == "failed":
+                        self._failure = (f"error: {restored.error}",
+                                         tuple(restored.error_logs))
+                    elif restored.status == "budget":
+                        logs = tuple(
+                            log for entry in restored.failed
+                            for log in entry.get("logs", ()))
+                        self._failure = ("the probe budget ran out", logs)
+                    else:
+                        self._failure = None
+                    self._render()
+
+        if has_sweep and isinstance(sweep_data, dict):
+            self.sweep_tab.restore_state(sweep_data)
+
+        if has_opt and isinstance(opt_data, dict):
+            self.optimize_tab.restore_state(opt_data)
+
+        current_tab = win_data.get("current_tab")
+        if isinstance(current_tab, int) and 0 <= current_tab < self.main_tabs.count():
+            self.main_tabs.setCurrentIndex(current_tab)
+
     def _on_main_tab_changed(self, index: int) -> None:
         if index == 1 and not self._sweep_opened:
             self._sweep_opened = True
             self.sweep_tab.copy_from_main()
+        elif index == 1:
+            self.sweep_tab.flush_pending_redraw()
         if index == 2 and not self._optimize_opened:
             self._optimize_opened = True
             self.optimize_tab.copy_from_main()
+        elif index == 2:
+            self.optimize_tab.flush_pending_refresh()
         if index == 0 and self._wave_dirty \
                 and self.tabs.currentWidget() is self.wave_canvas:
             # A solve finished while another main tab was in front: repaint
@@ -1408,7 +1549,9 @@ class MainWindow(QMainWindow):
         status while a solve is running), never the whole render."""
         if self._building:
             return
-        self.activity_label.setText(self.activity_text)
+        text = self.activity_text
+        if self.activity_label.text() != text:
+            self.activity_label.setText(text)
         if self.jobs.job(SOLVE) is not None and self._state == "running":
             text, rich = self._status()
             self._set_status(text, rich)
@@ -1654,7 +1797,9 @@ class MainWindow(QMainWindow):
             result is not None and result.status == "met" and result.probe is not None
             and self.jobs.job(SOLVE) is None)
         self.export_schematic_button.setEnabled(self.diagram.data is not None)
-        self.activity_label.setText(self.activity_text)
+        text = self.activity_text
+        if self.activity_label.text() != text:
+            self.activity_label.setText(text)
         front = self.jobs.job(self._front_mode())
         cancelling = front is not None and (front.cancelling or front.token.cancelled)
         self.cancel_button.setVisible(front is not None)
@@ -2553,6 +2698,7 @@ class MainWindow(QMainWindow):
             return
         for window in list(self.netlist_windows):
             window.close()
+        self.save_session_state()
         super().closeEvent(event)
         if self.session is not None and getattr(self.session, "window", None) is self:
             self.session.close()

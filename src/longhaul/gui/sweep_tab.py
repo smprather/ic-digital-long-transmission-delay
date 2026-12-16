@@ -48,6 +48,7 @@ from longhaul.errors import (
     SimulationFailed,
 )
 from longhaul.gui import format as gui_format
+from longhaul.gui.desktop import is_remote_display, sync_display
 from longhaul.gui.jobs import SWEEP, Job
 from longhaul.gui.labels import (
     SETTING_UNITS,
@@ -119,7 +120,8 @@ from longhaul.sweep_spec import (
 
 NONE_ITEM = "(none)"
 LEFT_WIDTH = 400
-REDRAW_MS = 200  # live plots redraw at most this often, on an unloaded machine
+REDRAW_MS = 400  # live plots redraw at most this often, on an unloaded machine
+REMOTE_REDRAW_MS = 1000  # calmer baseline over forwarded/remote X11 displays
 MAX_REDRAW_MS = 2000  # the slowest adaptive redraw pace on a loaded machine
 PLOT_MIN_HEIGHT = 240
 DIALOG_SIZE = (900, 600)
@@ -637,6 +639,8 @@ class SweepTab(QWidget):
         self._run: RunSnapshot | None = None  # the newest attempt
         self._shown: RunSnapshot | None = None  # the run the plots describe
         self._export_run: RunSnapshot | None = None  # the run Export writes
+        self._log_path: Path | None = None
+        self._redraw_pending = False
         self._displayed_plan: SweepPlan | None = None
         self._solve_ranges: dict[str, tuple[float, float]] = {}
         self._capture_solve_ranges()
@@ -1604,6 +1608,97 @@ class SweepTab(QWidget):
     def load_from(self, path) -> None:
         self.set_spec(load_sweep(Path(path)))
 
+    # -- session resume ------------------------------------------------------------
+
+    def capture_state(self) -> dict:
+        """Snapshot sweep setup controls and the displayed sweep run."""
+        from longhaul.gui.state import point_result_to_json
+
+        setup_toml: str | None = None
+        try:
+            setup_toml = dump_sweep(self.spec())
+        except (PlanError, RouteError):
+            setup_toml = None
+
+        run_data = None
+        shown = self._shown
+        if shown is not None and shown.points:
+            run_data = {
+                "spec_toml": dump_sweep(shown.spec),
+                "directory": str(shown.directory),
+                "points": [point_result_to_json(pr) for pr in shown.points],
+                "error": shown.error,
+                "cancelled": shown.cancelled,
+                "finished": shown.finished,
+                "elapsed": shown.elapsed,
+                "status_text": self.status_label.text(),
+                "log_path": str(self._log_path) if self._log_path is not None else None,
+            }
+
+        return {
+            "current_path": str(self.current_path) if self.current_path is not None else None,
+            "setup_spec_toml": setup_toml,
+            "run": run_data,
+        }
+
+    def restore_state(self, data: dict) -> None:
+        """Restore sweep setup controls and the displayed sweep run and plots."""
+        import tomllib
+
+        from longhaul.gui.state import point_result_from_json
+        from longhaul.sweep_spec import parse_sweep
+
+        setup_toml = data.get("setup_spec_toml")
+        if isinstance(setup_toml, str) and setup_toml:
+            try:
+                self.set_spec(parse_sweep(tomllib.loads(setup_toml)))
+            except (PlanError, RouteError, ValueError):
+                pass
+        if data.get("current_path"):
+            self._set_current_path(Path(data["current_path"]))
+
+        run_data = data.get("run")
+        if isinstance(run_data, dict) and isinstance(run_data.get("spec_toml"), str):
+            try:
+                spec = parse_sweep(tomllib.loads(run_data["spec_toml"]))
+                precheck = (partial(rc_precheck, self.tech)
+                            if hasattr(self.tech, "rc_memo") else None)
+                plan = plan_sweep(spec, self.tech.cfg, self.tech.catalog,
+                                  self.tech.stack, self.tech.th,
+                                  wire_rc_backend=self.tech.wire_rc_backend,
+                                  rc_precheck=precheck)
+                points = [point_result_from_json(p) for p in run_data.get("points", ())]
+            except (PlanError, RouteError, ValueError, KeyError):
+                return
+            snapshot = RunSnapshot(
+                plan=plan,
+                spec=spec,
+                directory=Path(run_data["directory"]),
+                points=points,
+                error=run_data.get("error"),
+                cancelled=bool(run_data.get("cancelled", False)),
+                finished=bool(run_data.get("finished", True)),
+                elapsed=float(run_data.get("elapsed", 0.0)),
+            )
+            self._run = self._shown = self._export_run = snapshot
+            self._total = plan.point_count
+            self._display_plan(plan)
+            self._build_plots(spec.outputs)
+            self.export_button.setEnabled(True)
+            self.enlarge_button.setEnabled(bool(self.plot_canvases))
+            self.enlarge_combo.setEnabled(bool(self.plot_canvases))
+            if isinstance(run_data.get("status_text"), str):
+                self.status_label.setText(run_data["status_text"])
+            raw_log = run_data.get("log_path")
+            self._log_path = Path(raw_log) if raw_log else None
+            if self._log_path is not None and self._log_path.is_file():
+                self.log_label.setToolTip("")
+                self.log_label.setText(format_log_link(self._log_path))
+                self.log_label.setVisible(True)
+            self._refresh_summary()
+            self._refresh_draft()
+            self._redraw()
+
     def save_now(self) -> None:
         if self.current_path is None:
             return
@@ -1732,6 +1827,7 @@ class SweepTab(QWidget):
         worker.updated.connect(self._on_updated)
         worker.finished.connect(self._on_finished)
         self._worker = worker
+        self._log_path = worker.log_path
         self.log_label.setToolTip("")
         self.log_label.setText(format_log_link(worker.log_path))
         self.log_label.setVisible(True)
@@ -1784,9 +1880,20 @@ class SweepTab(QWidget):
                 f"{self._finished_count()} of "
                 f"{gui_format.count_noun(self._total, 'point')}")
 
+    def _is_front_tab(self) -> bool:
+        tabs = getattr(self.main, "main_tabs", None)
+        return tabs is None or tabs.currentWidget() is self
+
+    def flush_pending_redraw(self) -> None:
+        """Redraw once when the user switches back to Sweep during a live run."""
+        if self._redraw_pending:
+            self._redraw_pending = False
+            self._redraw()
+
     def _next_redraw_delay(self) -> int:
         """Adaptive pace: a redraw that took T ms earns 4T ms of calm after it."""
-        return min(MAX_REDRAW_MS, max(REDRAW_MS, int(self._last_redraw_ms * 4)))
+        floor = REMOTE_REDRAW_MS if is_remote_display() else REDRAW_MS
+        return min(MAX_REDRAW_MS, max(floor, int(self._last_redraw_ms * 4)))
 
     def _on_updated(self) -> None:
         worker = self.sender()
@@ -1812,7 +1919,10 @@ class SweepTab(QWidget):
         if points:
             self._set_running_status()
             if arm and not self._redraw_timer.isActive():
-                self._redraw_timer.start(self._next_redraw_delay())
+                if self._is_front_tab():
+                    self._redraw_timer.start(self._next_redraw_delay())
+                else:
+                    self._redraw_pending = True
         return points
 
     # Kept for callers that drove the tab point-by-point: they now feed the
@@ -1907,6 +2017,10 @@ class SweepTab(QWidget):
         self._refresh_summary()
         self._refresh_draft()
         self._redraw()
+        if flush:
+            save_state = getattr(self.main, "save_session_state", None)
+            if save_state is not None:
+                save_state()
 
     def shutdown(self) -> None:
         """Cancel a running sweep and wait for its thread."""
@@ -2053,6 +2167,12 @@ class SweepTab(QWidget):
 
     def _redraw(self) -> None:
         started = time.monotonic()
+        if self._worker is not None and not self._is_front_tab():
+            self._redraw_pending = True
+            return
+        self._redraw_pending = False
+        if self._worker is not None:
+            sync_display()
         run = self._shown
         if run is None:
             self.legend_canvas.setVisible(False)

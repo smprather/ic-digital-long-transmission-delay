@@ -187,6 +187,8 @@ class Config:
     liberty_workers: int = 0  # liberty.workers: 0 = automatic (memory-sized pool)
     liberty_skip_kinds: tuple[str, ...] = DEFAULT_LIBERTY_SKIP_KINDS
     simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
+    simulator_args: tuple[str, ...] = ()  # spice.simulator_args: extra simulator CLI options
+    deck_lines: tuple[str, ...] = ()  # spice.deck_lines: extra SPICE lines inserted in every deck
     rc_backend: str = "magic"  # rc.backend: "magic" or a "module:callable" site factory
     shield_tap_um: float = 50.0  # side_routes.shield_tap_um
     # solve.scan_start: where the stage scan starts; not part of the probe key.
@@ -853,6 +855,35 @@ def _simulator(root: dict) -> str:
     return _enum(root, "spice.simulator", ("ngspice", "spectre"))
 
 
+def _simulator_args(root: dict) -> tuple[str, ...]:
+    """`spice.simulator_args`: optional extra command-line tokens for the simulator."""
+    spice = root.get("spice")
+    if not isinstance(spice, dict) or "simulator_args" not in spice:
+        return ()
+    args: list[str] = []
+    for item in _list(root, "spice.simulator_args"):
+        token = _typed(item, "str", "spice.simulator_args")
+        if not token:
+            raise ConfigError("config key spice.simulator_args must not contain empty strings")
+        args.append(token)
+    return tuple(args)
+
+
+def _deck_lines(root: dict) -> tuple[str, ...]:
+    """`spice.deck_lines`: optional extra lines inserted into every simulated deck."""
+    spice = root.get("spice")
+    if not isinstance(spice, dict) or "deck_lines" not in spice:
+        return ()
+    lines: list[str] = []
+    for item in _list(root, "spice.deck_lines"):
+        text = _typed(item, "str", "spice.deck_lines")
+        if "\n" in text or "\r" in text:
+            lines.extend(text.splitlines())
+        else:
+            lines.append(text)
+    return tuple(lines)
+
+
 def _model_key_list(entry: dict, key: str, where: str) -> tuple[str, ...]:
     """A model entry's corner/vth key: absent (), a string, or a non-empty list."""
     if key not in entry:
@@ -1126,6 +1157,8 @@ def load_config(path: Path) -> Config:
         reduce_binary=_reducer(root, base),
         osdi=_paths(root, "spice.osdi", base),
         simulator=_simulator(root),
+        simulator_args=_simulator_args(root),
+        deck_lines=_deck_lines(root),
         rc_backend=rc_backend,
         models=tuple(models),
         variation_sigma=_variation_sigma(root),

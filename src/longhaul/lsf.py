@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -606,7 +606,9 @@ class LsfExecutor(ProbeExecutor):
     """
 
     def __init__(self, settings: LsfSettings, *, simulator_id: str = "",
-                 backend_identity: str = "", scheduler: Scheduler | None = None,
+                 backend_identity: str = "",
+                 simulator_args: Sequence[str] = (),
+                 scheduler: Scheduler | None = None,
                  study_id: str | None = None, client: ComputeClient | None = None,
                  explain_pending: bool = False, work_dir: Path | None = None,
                  sleep: Callable[[float], None] = time.sleep,
@@ -620,6 +622,7 @@ class LsfExecutor(ProbeExecutor):
         self.explain_pending = explain_pending
         self.simulator_id = simulator_id
         self.backend_identity = backend_identity
+        self.simulator_args = tuple(simulator_args)
         self.scheduler = scheduler if scheduler is not None else LsfScheduler()
         self.study_id = study_id or uuid.uuid4().hex[:8]
         self.sleep = sleep
@@ -1035,10 +1038,13 @@ class LsfExecutor(ProbeExecutor):
                     "sha256": hashlib.sha256(text.encode()).hexdigest()})
                 tstop = deck.tstop_s * 2
             edges.append({"edge": edge, "attempts": attempts})
+        sim_args = job.simulator_args or self.simulator_args
         request = {"version": REQUEST_VERSION, "key": job.key,
                    "backend": job.backend_identity or self.backend_identity,
                    "simulator": job.simulator_identity or self.simulator_id,
                    "edges": edges}
+        if sim_args:
+            request["simulator_args"] = list(sim_args)
         _write_atomic(directory / "request.json", json.dumps(request, indent=2))
         self._write_environment(directory)
         script = directory / "job.sh"

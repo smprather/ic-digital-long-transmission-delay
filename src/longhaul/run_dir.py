@@ -131,6 +131,17 @@ def create_run_paths(root: Path | str | None = None, *,
     return paths
 
 
+def open_run_paths(run_dir: Path | str, *, activate: bool = True) -> RunPaths:
+    """Open an existing run directory (e.g. for `gui --resume`) without creating a new one."""
+    resolved = Path(run_dir).expanduser().resolve()
+    root = (resolved.parent.parent if resolved.parent.name == "runs"
+            else resolved.parent)
+    paths = RunPaths(root=root, run_id=resolved.name, run_dir=resolved)
+    if activate:
+        set_run_paths(paths)
+    return paths
+
+
 _lock = threading.Lock()
 _pinned: RunPaths | None = None
 _auto: RunPaths | None = None

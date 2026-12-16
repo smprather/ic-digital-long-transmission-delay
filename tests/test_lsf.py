@@ -1689,3 +1689,20 @@ def test_prep_slot_wait_wakes_on_cancel(tmp_path, monkeypatch):
     finally:
         exec_._prep_slots.release()
         thread.join(5)
+
+
+def test_executor_writes_simulator_args_into_farm_request(tmp_path):
+    from dataclasses import replace
+
+    sched = FakeScheduler(["done"])
+    seen = []
+
+    def submit(spec_, job_id):
+        directory = Path(spec_.cwd)
+        seen.append(json.loads((directory / "request.json").read_text()))
+        write_response(directory)
+
+    sched.on_submit = submit
+    job = replace(probe_job(), simulator_args=("+aps", "+mt=4"))
+    executor(tmp_path, sched).run_probe(job, work_dir(tmp_path))
+    assert seen[0]["simulator_args"] == ["+aps", "+mt=4"]

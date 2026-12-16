@@ -77,6 +77,16 @@ OPTIONS: tuple[Option, ...] = (
     Option(
         "spice.simulator", "ngspice",
         'The transient simulator: "ngspice" or "spectre".'),
+    Option(
+        "spice.simulator_args", [],
+        "Extra command-line arguments passed verbatim to the simulator\n"
+        '(for example ["+aps", "+mt=4"] for Spectre). Longhaul still owns\n'
+        "batch/format/raw/log flags and the deck filename."),
+    Option(
+        "spice.deck_lines", [],
+        "Extra lines inserted into every simulated SPICE deck before the\n"
+        "analysis runs (for example .option cards or Spectre simulator\n"
+        "options blocks)."),
 )
 
 

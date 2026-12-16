@@ -510,3 +510,25 @@ def test_no_snapshot_when_no_retry_follows(tmp_path, monkeypatch):
     with pytest.raises(MeasurementMissing):
         run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, None, retries=0)
     assert not (tmp_path / "rise.attempt0.log").exists()
+
+
+def test_ngspice_backend_passes_simulator_args_and_keys_identity(tmp_path, monkeypatch):
+    from longhaul.ngspice import ToolOutput
+    from longhaul.transient import NgspiceTransientBackend
+
+    plain = NgspiceTransientBackend("ng-1")
+    tuned = NgspiceTransientBackend("ng-1", simulator_args=("-n", "-D", "foo=1"))
+    assert plain.identity == "ngspice:ng-1"
+    assert tuned.identity != plain.identity
+    assert tuned.identity.startswith("ngspice:ng-1:")
+    assert tuned.simulator_identity == "ng-1"
+
+    seen = []
+
+    def fake_run_tool(argv, **kwargs):
+        seen.append(list(argv))
+        return ToolOutput(0, "delay = 1.2e-10\ntr_1 = 2.0e-11\n", "", 0.01)
+
+    monkeypatch.setattr(ngspice, "run_tool", fake_run_tool)
+    tuned.run_deck(_deck(1e-9), tmp_path, None)
+    assert seen == [["ngspice", "-b", "-n", "-D", "foo=1", "rise.sp"]]

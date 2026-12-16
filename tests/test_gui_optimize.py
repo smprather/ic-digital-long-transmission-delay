@@ -2924,3 +2924,113 @@ def test_vdd_boost_is_a_locked_fixed_parameter_with_a_voltage_readout(win):
     tab.copy_from_main()
     assert tab.problem().locked["vdd_boost_pct"] == 3.0
     assert tab.vdd_boost_slider.value() == 3.0
+
+
+def test_apply_buttons_are_live_during_optimization(qtbot, pdk, tmp_path):
+    from longhaul.gui.table_filter import Excluded
+
+    first_batch = threading.Event()
+    second_batch = threading.Event()
+    finish = threading.Event()
+    emitted: list[CandidateRow] = []
+
+    def gated_search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+                     on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        infeasible = CandidateRow(
+            route=apply_knob(problem, tech.stack, base, layer="Metal1"),
+            status="cannot_meet", n_stages=None, delay_worst_s=None,
+            delay_base_s=None, delay_late_s=None, window_s=None,
+            worst_tran_s=None, energy_cycle_j=None, area_um2=None,
+            wave=1, max_tran_ns=problem.max_tran_ns,
+            reason="cannot meet transition",
+        )
+        on_row(infeasible)
+        emitted.append(infeasible)
+        first_batch.set()
+        assert second_batch.wait(5), "test never released second batch"
+
+        good_slow = a_row(apply_knob(problem, tech.stack, base, layer="Metal2"),
+                          delay=3.0e-9, energy=2.0e-12, area=60.0,
+                          max_tran_ns=problem.max_tran_ns)
+        good_fast = a_row(apply_knob(problem, tech.stack, base, layer="Metal3"),
+                          delay=1.5e-9, energy=1.0e-12, area=40.0,
+                          max_tran_ns=problem.max_tran_ns)
+        if refs is not None:
+            refs.update({"delay": 3.0e-9, "energy": 2.0e-12, "area": 60.0})
+        on_row(good_slow)
+        on_row(good_fast)
+        emitted.extend([good_slow, good_fast])
+        assert finish.wait(5), "test never released finish"
+        return OptimizeResult(
+            rows=list(emitted), best=good_fast,
+            refs={"delay": 3.0e-9, "energy": 2.0e-12, "area": 60.0},
+            waves=2, simulated=3, cached=0, stopped="converged",
+        )
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake(), debounce_ms=0,
+                   optimize_search_fn=gated_search)
+    qtbot.addWidget(keep_alive(w))
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    tab._set_free("layer", True)
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
+    tab.filter_combo.setCurrentText("All")
+    tab.run()
+
+    try:
+        # After only an infeasible row, Apply best stays disabled while running.
+        assert first_batch.wait(5)
+        qtbot.waitUntil(lambda: len(tab.all_views) == 1, timeout=3000)
+        assert tab.running
+        assert not tab.apply_button.isEnabled()
+
+        # Once feasible candidates arrive, Apply best goes live mid-run.
+        second_batch.set()
+        qtbot.waitUntil(lambda: len(tab.all_views) == 3, timeout=3000)
+        assert tab.running
+        assert tab.apply_button.isEnabled()
+        assert tab.shown_best is not None
+        assert tab.shown_best.route.layer == "Metal3"
+
+        # Applying best mid-run pushes it to the Solve tab while Optimize keeps running.
+        tab.apply_button.click()
+        assert w.main_tabs.currentIndex() == 0
+        assert w.route().layer == "Metal3"
+        assert tab.running
+
+        # Selecting another row mid-run enables Apply selected and applies it too.
+        w.main_tabs.setCurrentIndex(2)
+        metal2_row = next(
+            r for r in range(tab.results.rowCount())
+            if tab.results.item(r, 0).data(Qt.ItemDataRole.UserRole).route.layer == "Metal2"
+        )
+        tab.results.setCurrentCell(metal2_row, 0)
+        assert tab.apply_selected_button.isEnabled()
+        # Selecting a cell highlights the entire row across every column.
+        assert all(
+            tab.results.item(metal2_row, c).isSelected()
+            for c in range(tab.results.columnCount())
+        )
+        assert not any(
+            tab.results.item(r, 0).isSelected()
+            for r in range(tab.results.rowCount()) if r != metal2_row
+        )
+        tab.apply_selected_button.click()
+        assert w.main_tabs.currentIndex() == 0
+        assert w.route().layer == "Metal2"
+        assert tab.running
+
+        # Filtering out all feasible designs mid-run disables Apply best, clearing re-enables it.
+        w.main_tabs.setCurrentIndex(2)
+        tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal2", "Metal3"})))
+        assert not tab.apply_button.isEnabled()
+        tab.remove_filters()
+        assert tab.apply_button.isEnabled()
+    finally:
+        second_batch.set()
+        finish.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.apply_button.isEnabled()

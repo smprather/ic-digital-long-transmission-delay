@@ -292,3 +292,30 @@ def test_a_missing_optional_crossing_keeps_the_run(tmp_path):
     assert out["version"] == 3
     assert out["edges"]["cycle"]["attempt"] == 0
     assert out["edges"]["cycle"]["values"] == {"delay": 1.5}
+
+
+def test_farm_worker_forwards_simulator_args_and_refuses_bad_ones(tmp_path):
+    doc = {"version": 3, "key": "k", "backend": "spectre:test:args=[\"+aps\"]",
+           "simulator": "spectre-test",
+           "simulator_args": ["+aps", "+mt=2"],
+           "edges": [{"edge": "cycle", "attempts": [_attempt("cycle", 1e-9)]}]}
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(doc))
+    response = tmp_path / "response.json"
+    seen = []
+
+    def run(deck, workdir, cancel, simulator_args=()):
+        seen.append(simulator_args)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+        return RunOutput({"delay": 1.5}, "ok", 0.1, runs=1)
+
+    assert run_request(request, response,
+                       backends={"spectre": (run, lambda: "spectre-test")}) == 0
+    assert seen == [("+aps", "+mt=2")]
+
+    bad = tmp_path / "bad_request.json"
+    bad.write_text(json.dumps({**doc, "simulator_args": "+aps"}))
+    assert run_request(bad, tmp_path / "bad_response.json",
+                       backends={"spectre": (run, lambda: "spectre-test")}) == 2

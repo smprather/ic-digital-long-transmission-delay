@@ -305,6 +305,13 @@ files = [
 
 [spice]
 simulator = "ngspice"
+# Extra command-line options passed verbatim to the simulator (e.g.
+# ["+aps", "+mt=4"] for Spectre). Longhaul owns batch/format/raw/log flags
+# and the deck filename.
+simulator_args = []
+# Extra lines inserted into every simulated SPICE deck before the analysis
+# runs (e.g. ".option reltol=1e-4" or Spectre simulator options blocks).
+deck_lines = []
 
 # Transistor netlists: the catalog's cells and their `.subckt` port order; decks
 # include the extracted netlists, never these. Every selectable cell needs a

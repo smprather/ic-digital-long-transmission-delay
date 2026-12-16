@@ -721,11 +721,14 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
 
     if transient_backend is None:
         if cfg.simulator == "spectre":
-            transient_backend = SpectreTransientBackend(spectre_module.spectre_identity())
+            transient_backend = SpectreTransientBackend(
+                spectre_module.spectre_identity(),
+                simulator_args=cfg.simulator_args)
             ngspice_id = ""
         else:
             ngspice_id = ngspice_identity()
-            transient_backend = NgspiceTransientBackend(ngspice_id)
+            transient_backend = NgspiceTransientBackend(
+                ngspice_id, simulator_args=cfg.simulator_args)
     elif transient_backend.requires_tools and transient_backend.tool == "ngspice":
         ngspice_id = ngspice_identity()
     else:

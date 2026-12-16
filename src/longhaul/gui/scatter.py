@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from longhaul.gui.desktop import is_remote_display
 from longhaul.gui.theme import ACCENT_HOVER, BORDER, CONTROL, PLOT_STYLE
 
 DOT_PX = 8.0  # every dot's diameter when nothing sets the size
@@ -581,7 +582,7 @@ class ScatterView(QWidget):
     def __init__(self, hover_html: Callable[[object], str] | None = None,
                  parent: QWidget | None = None):
         super().__init__(parent)
-        pg.setConfigOptions(useOpenGL=False, antialias=True)
+        pg.setConfigOptions(useOpenGL=False, antialias=not is_remote_display())
         self.hover_html = hover_html or (lambda item: str(item))
         self.scene = Scene()
         self._xs = np.zeros(0)  # view coordinates (log10 on a log axis)
@@ -589,6 +590,9 @@ class ScatterView(QWidget):
         self._view_key = None  # the axes a user view belongs to
         self._user_view = False  # the user zoomed or panned; a redraw keeps it
         self._fit = ((0.0, 1.0), (0.0, 1.0))
+        self._shown_labels: dict[str, str | None] = {"bottom": None, "left": None}
+        self._log_modes = {"bottom": False, "left": False}
+        self._shown_empty: bool | None = None
         self._hovered: int | None = None
         self._selected: int | None = None
         self._pressed = False  # a button is down on the plot: no hover while dragging
@@ -678,10 +682,13 @@ class ScatterView(QWidget):
             self._user_view = False
             self._view_key = view_key
         label_style = {"color": PLOT_STYLE.ink, "font-size": "9pt"}
-        self.plot_item.setLabel("bottom", scene.x_label if scene.items else "",
-                                **label_style)
-        self.plot_item.setLabel("left", scene.y_label if scene.items else "",
-                                **label_style)
+        labels = {"bottom": scene.x_label if scene.items else "",
+                  "left": scene.y_label if scene.items else ""}
+        for name in ("bottom", "left"):
+            label = labels[name]
+            if self._shown_labels[name] != label:
+                self.plot_item.setLabel(name, label, **label_style)
+                self._shown_labels[name] = label
 
         brushes = _brushes(scene.colours)
         self._dots.setData(x=self._xs, y=self._ys, size=list(scene.sizes) or DOT_PX,
@@ -702,36 +709,40 @@ class ScatterView(QWidget):
         # axis at 10^308, so a linear range set while it is still log is cut to
         # 308; and an axis turned log before its range would be asked to label
         # a linear range's ticks, 10 to the power of thousands.
-        axes = ((self.plot_item.getAxis("bottom"), scene.log_x),
-                (self.plot_item.getAxis("left"), scene.log_y))
-        for axis, log in axes:
-            if not log:
+        axes = (("bottom", self.plot_item.getAxis("bottom"), scene.log_x),
+                ("left", self.plot_item.getAxis("left"), scene.log_y))
+        for name, axis, log in axes:
+            if not log and self._log_modes[name]:
                 axis.setLogMode(False)
+                self._log_modes[name] = False
         self._fit = self._fit_range()
         self._apply_limits()
         if not self._user_view:
             self._show(self._fit)
-        for axis, log in axes:
-            if log:
+        for name, axis, log in axes:
+            if log and not self._log_modes[name]:
                 axis.setLogMode(True)
+                self._log_modes[name] = True
         empty = not bool(scene.items)
-        for name in ("left", "bottom"):
-            axis = self.plot_item.getAxis(name)
-            if isinstance(axis, _Axis):
-                axis.set_blank(empty)
-            axis.setStyle(showValues=not empty)
-            if empty:
-                axis.hide()
-            else:
-                axis.show()
-        self.plot_item.showGrid(x=not empty, y=not empty, alpha=1.0)
-        for k, (vertical, line) in enumerate(self._empty_grid_lines):
-            if empty:
-                frac = (k % 4 + 1) / 5
-                (x0, x1), (y0, y1) = self._fit
-                line.setPos((x0 + (x1 - x0) * frac) if vertical
-                            else (y0 + (y1 - y0) * frac))
-            line.setVisible(empty)
+        if empty != self._shown_empty:
+            for name in ("left", "bottom"):
+                axis = self.plot_item.getAxis(name)
+                if isinstance(axis, _Axis):
+                    axis.set_blank(empty)
+                axis.setStyle(showValues=not empty)
+                if empty:
+                    axis.hide()
+                else:
+                    axis.show()
+            self.plot_item.showGrid(x=not empty, y=not empty, alpha=1.0)
+            self._shown_empty = empty
+            for k, (vertical, line) in enumerate(self._empty_grid_lines):
+                if empty:
+                    frac = (k % 4 + 1) / 5
+                    (x0, x1), (y0, y1) = self._fit
+                    line.setPos((x0 + (x1 - x0) * frac) if vertical
+                                else (y0 + (y1 - y0) * frac))
+                line.setVisible(empty)
         if empty:
             self._message.setText(scene.message)
             (x0, x1), (y0, y1) = self._fit

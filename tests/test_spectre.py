@@ -492,3 +492,67 @@ def test_spectre_retry_snapshots_attempt_files(tmp_path):
     assert (tmp_path / "cycle.attempt0.sp").read_text() == "deck 1e-09"
     assert (tmp_path / "cycle.attempt0.log").read_text() == "log 1e-09"
     assert (tmp_path / "cycle.attempt0.spectre.log").read_text() == "spectre 1e-09"
+
+
+def test_spectre_deck_inserts_user_deck_lines_and_restores_spice_lang(pdk):
+    r = route(pdk)
+    wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
+    end = end_spec(pdk.cfg, pdk.catalog, r)
+    netlists = {c.name: pdk.cfg.netlists[0] for c in (
+        pdk.catalog.get(r.vth, r.family, r.drive), end.cell) if c is not None}
+
+    spice_only = replace(pdk.cfg, osdi=(), deck_lines=(".option reltol=1e-4",))
+    lines = build_spectre_deck(
+        spice_only, pdk.pvt, pdk.th, pdk.catalog, r, wire, 2, "cycle",
+        end=end, netlists=netlists).text.splitlines()
+    at = lines.index("* User-configured deck lines (spice.deck_lines).")
+    assert lines[at - 1] == "simulator lang=spice"
+    assert lines[at + 1:] == [".option reltol=1e-4", ".end"]
+
+    switched = replace(pdk.cfg, osdi=(), deck_lines=(
+        "simulator lang=spectre",
+        "useropts options errpreset=conservative",
+    ))
+    lines2 = build_spectre_deck(
+        switched, pdk.pvt, pdk.th, pdk.catalog, r, wire, 2, "cycle",
+        end=end, netlists=netlists).text.splitlines()
+    at2 = lines2.index("* User-configured deck lines (spice.deck_lines).")
+    assert lines2[at2 + 1:] == [
+        "simulator lang=spectre",
+        "useropts options errpreset=conservative",
+        "simulator lang=spice",
+        ".end",
+    ]
+
+
+def test_spectre_backend_passes_simulator_args_and_keys_identity(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from longhaul import spectre as spectre_mod
+    from longhaul.deck import Deck
+    from longhaul.measure import Signal
+    from longhaul.ngspice import ToolOutput
+
+    plain = SpectreTransientBackend("sp-1")
+    tuned = SpectreTransientBackend("sp-1", simulator_args=("+aps", "+mt=4"))
+    assert plain.identity == "spectre:sp-1"
+    assert tuned.identity != plain.identity
+    assert tuned.identity.startswith("spectre:sp-1:")
+    assert tuned.simulator_identity == "sp-1"
+
+    seen = []
+
+    def fake_run_tool(argv, *, cwd, **kwargs):
+        seen.append(list(argv))
+        raw = Path(cwd) / "cycle.raw"
+        raw.mkdir(exist_ok=True)
+        write_psf_ascii(raw / "timeSweep.tran", [0.0, 1e-9], {"in": [0.0, 1.0]})
+        return ToolOutput(0, "ok\n", "", 0.01)
+
+    monkeypatch.setattr(spectre_mod, "run_tool", fake_run_tool)
+    deck = Deck("* test\n", "cycle", 1, 1e-9, (), 1.0, waveform=(Signal("v", "in"),))
+    tuned.run_deck(deck, tmp_path, None)
+    assert seen == [[
+        "spectre", "-format", "psfascii", "-raw", "cycle.raw",
+        "+log", "cycle.spectre.log", "+aps", "+mt=4", "cycle.sp",
+    ]]

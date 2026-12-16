@@ -7,8 +7,9 @@ backend uses ngspice; alternate backends can use other simulators.
 from __future__ import annotations
 
 import dataclasses
+import json
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -51,6 +52,8 @@ class TransientSimBackend(ABC):
     tool: str | None = None  # the external simulator executable, when there is one
     # The native measurement dialect, or None to evaluate Measure specs in Python.
     meas_dialect: MeasDialect | None = None
+    # Extra command-line options forwarded verbatim to the simulator.
+    simulator_args: tuple[str, ...] = ()
 
     @property
     def simulator_identity(self) -> str:
@@ -159,8 +162,9 @@ class NgspiceTransientBackend(TransientSimBackend):
     tool = "ngspice"
     meas_dialect = NGSPICE
 
-    def __init__(self, ngspice_id: str) -> None:
+    def __init__(self, ngspice_id: str, simulator_args: Sequence[str] = ()) -> None:
         self.ngspice_id = ngspice_id
+        self.simulator_args = tuple(simulator_args)
 
     @property
     def name(self) -> str:
@@ -168,7 +172,10 @@ class NgspiceTransientBackend(TransientSimBackend):
 
     @property
     def identity(self) -> str:
-        return f"ngspice:{self.ngspice_id}"
+        base = f"ngspice:{self.ngspice_id}"
+        if self.simulator_args:
+            return f"{base}:args={json.dumps(list(self.simulator_args))}"
+        return base
 
     @property
     def simulator_identity(self) -> str:
@@ -208,7 +215,8 @@ class NgspiceTransientBackend(TransientSimBackend):
     ) -> SimulationOutput:
         from longhaul.ngspice import run_deck
 
-        out = run_deck(deck, work_dir, cancel)
+        out = (run_deck(deck, work_dir, cancel, simulator_args=self.simulator_args)
+               if self.simulator_args else run_deck(deck, work_dir, cancel))
         return SimulationOutput(out.values, out.stdout, out.seconds, out.runs)
 
     def parse_output(self, work_dir: Path, deck: Deck) -> SimulationOutput:

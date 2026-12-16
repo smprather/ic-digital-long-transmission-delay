@@ -378,18 +378,21 @@ def parse_measurements(stdout: str, names: Sequence[str],
     return check_measurements(found, names, optional)
 
 
-def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput:
-    """Run `ngspice -b <edge>.sp` in `workdir`; the output goes to `<edge>.log`."""
+def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None,
+             simulator_args: Sequence[str] = ()) -> RunOutput:
+    """Run `ngspice -b [simulator_args...] <edge>.sp` in `workdir`; output goes to `<edge>.log`."""
     sp, log = workdir / f"{deck.edge}.sp", workdir / f"{deck.edge}.log"
     sp.write_text(deck.text)
     raise_if_cancelled(cancel)
+    extra = tuple(simulator_args)
     log_it = logger("ngspice")
-    log_it.verbose("%s: simulator start, tstop %.4g ns, step %s ps",
+    log_it.verbose("%s: simulator start, tstop %.4g ns, step %s ps%s",
                    deck.edge, deck.tstop_s * 1e9,
-                   "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}")
+                   "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}",
+                   f", args {shlex.join(extra)}" if extra else "")
     phase = f"the {deck.edge} deck"
     try:
-        out = run_tool(["ngspice", "-b", sp.name], cwd=workdir, timeout_s=DECK_TIMEOUT_S,
+        out = run_tool(["ngspice", "-b", *extra, sp.name], cwd=workdir, timeout_s=DECK_TIMEOUT_S,
                        cancel=cancel, tool="ngspice", phase=phase, log=log)
     except SimulationFailed as e:
         if isinstance(e, Cancelled):

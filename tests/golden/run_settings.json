@@ -11,6 +11,7 @@
     "min": 0.0,
     "step": 0.05
   },
+  "deck_lines": [],
   "delay_target_swing_pct": 50.0,
   "end_load": {
     "drive": 4,
@@ -70,6 +71,7 @@
     "tau": 1e-14
   },
   "shield_tap_um": 50.0,
+  "simulator_args": [],
   "tc1_ppm_per_k": {
     "Metal1": 3400.0,
     "Metal2": 3500.0,

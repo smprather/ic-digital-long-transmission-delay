@@ -349,6 +349,35 @@ a missing one is refused by name (`"<tool> is not on the PATH"`).
 `spice.osdi` must be empty under Spectre, because OSDI modules load only
 through ngspice; a non-empty list is refused, naming the key.
 
+Two optional `[spice]` lists let you fine-tune simulator settings directly
+from the config (and both participate in the probe cache key, technology
+revision, and LSF farm jobs):
+
+- `spice.simulator_args = []` — extra command-line tokens passed verbatim
+  to the simulator executable before the deck filename (for example
+  `["+aps", "+mt=4", "+preset=cx"]` for Spectre, or `["-D", "foo=1"]` for
+  ngspice). Longhaul still owns `-b` (ngspice), `-format`/`-raw`/`+log`
+  (Spectre), and the deck filename.
+- `spice.deck_lines = []` — extra lines inserted verbatim into every
+  simulated SPICE deck right after `.tran` (before ngspice's `.control`
+  run block, or after Spectre's `lhopts` block and before `.end`). Use
+  this for `.option` cards, `.param` overrides, or Spectre
+  `simulator lang=spectre` option blocks (if your lines leave Spectre in
+  non-SPICE language mode, Longhaul switches back to `simulator lang=spice`
+  before `.end`).
+
+```toml
+[spice]
+simulator = "spectre"
+simulator_args = ["+aps", "+mt=2"]
+deck_lines = [
+  ".option reltol=1e-4 abstol=1e-12",
+  "simulator lang=spectre",
+  "useropts options errpreset=conservative",
+  "simulator lang=spice",
+]
+```
+
 `[rc] backend` selects where wire RC and via resistance come from:
 `"magic"` (the default; Magic extraction, as in the demo config) or
 `"<module>:<callable>"`, a site factory on `PYTHONPATH` that takes the
@@ -1119,6 +1148,7 @@ See [Sweeps](#sweeps).
 ```sh
 uv run longhaul gui --config X
 uv run longhaul gui --config X --solve solve.toml --sweep sweep.toml --opt optimize.toml
+uv run longhaul gui --resume ./longhaul/runs/<run-id>
 ```
 
 `--solve` loads a Solve file into the Solve tab at startup, before any
@@ -1129,6 +1159,16 @@ route, then the file loads over it. The window opens on the last tab loaded,
 and nothing runs until you press Run in that tab. A file that does not parse,
 or that this config cannot satisfy, stops the GUI with the error before the
 window opens.
+
+`--resume <run-directory>` reopens a previous GUI run directory in place,
+restoring the Solve, Sweep, and Optimize tabs as they were left after clean
+shutdown (or after a study completed): controls, evaluated candidates and
+sweep results, Optimize column filters, sort order, scatter-plot axes,
+selected row, active tab, and window geometry — while reusing the run
+directory's existing probe and extraction cache. `--config` is optional with
+`--resume` (the saved config path is reused unless overridden). Exact
+Longhaul version matching is required; a snapshot from a different version is
+refused with a clear error before opening the window.
 
 The menu bar holds **File** (Load…, Save, Save as…, Reload config, Quit),
 **Tools** (Calibrate π segments…, below) and **Help** (About longhaul).

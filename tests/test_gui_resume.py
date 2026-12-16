@@ -1,0 +1,344 @@
+"""GUI session persistence and `longhaul gui --resume <run-directory>`."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from helpers import canned_result, fake_tech, keep_alive
+from test_gui_sweep import configure as configure_sweep
+
+import longhaul
+from longhaul.cli import main
+from longhaul.errors import ConfigError
+from longhaul.gui.main_window import MainWindow
+from longhaul.gui.session import GuiSession
+from longhaul.gui.state import (
+    GUI_STATE_FILENAME,
+    GUI_STATE_VERSION,
+    load_gui_state,
+    save_gui_state,
+)
+from longhaul.gui.table_filter import Excluded
+from longhaul.gui.table_filter import Range as FilterRange
+from longhaul.optimize import CandidateRow, OptimizeResult
+from longhaul.optimize import apply as apply_knob
+from longhaul.run_dir import create_run_paths, open_run_paths
+
+CONFIG = Path(__file__).parents[1] / "src/longhaul/demo/demo.toml"
+
+
+def _row(route, *, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages=3):
+    return CandidateRow(
+        route=route,
+        status="met",
+        n_stages=n_stages,
+        delay_worst_s=delay,
+        delay_base_s=delay,
+        delay_late_s=delay,
+        window_s=0.0,
+        worst_tran_s=1e-10,
+        energy_cycle_j=energy,
+        area_um2=area,
+        wave=1,
+        max_tran_ns=max_tran_ns,
+    )
+
+
+def _fake_search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+                 on_wave=None, on_row=None, refs=None):
+    tech = schedule.tech
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    m2 = apply_knob(problem, tech.stack, base, layer="Metal2")
+    m3 = apply_knob(problem, tech.stack, base, layer="Metal3")
+    rows = [
+        _row(base, delay=2.5e-9, energy=2.5e-12, area=120.0, max_tran_ns=problem.max_tran_ns),
+        _row(m2, delay=2.0e-9, energy=1.8e-12, area=90.0, max_tran_ns=problem.max_tran_ns),
+        _row(m3, delay=1.4e-9, energy=1.2e-12, area=60.0, max_tran_ns=problem.max_tran_ns),
+    ]
+    scale = {"delay": 2.5e-9, "energy": 2.5e-12, "area": 120.0}
+    if refs is not None:
+        refs.update(scale)
+    if on_row is not None:
+        for row in rows:
+            on_row(row)
+    return OptimizeResult(
+        rows=rows,
+        best=rows[2],
+        refs=scale,
+        waves=1,
+        simulated=3,
+        cached=0,
+        stopped="converged",
+    )
+
+
+# -- state codec & validation --------------------------------------------------
+
+
+def test_load_gui_state_validates_presence_and_exact_version(tmp_path):
+    with pytest.raises(ConfigError, match="does not exist"):
+        load_gui_state(tmp_path / "missing")
+
+    empty = tmp_path / "empty_run"
+    empty.mkdir()
+    with pytest.raises(ConfigError, match=GUI_STATE_FILENAME):
+        load_gui_state(empty)
+
+    save_gui_state(empty, {"config_path": str(CONFIG)})
+    loaded = load_gui_state(empty)
+    assert loaded["longhaul_version"] == longhaul.__version__
+    assert loaded["format_version"] == GUI_STATE_VERSION
+    assert loaded["config_path"] == str(CONFIG)
+
+    state_file = empty / GUI_STATE_FILENAME
+    doc = json.loads(state_file.read_text())
+    doc["longhaul_version"] = "0.0.1-old"
+    state_file.write_text(json.dumps(doc))
+    with pytest.raises(ConfigError, match="0.0.1-old"):
+        load_gui_state(empty)
+
+    doc["longhaul_version"] = longhaul.__version__
+    doc["format_version"] = 999
+    state_file.write_text(json.dumps(doc))
+    with pytest.raises(ConfigError, match="format"):
+        load_gui_state(empty)
+
+
+# -- full GUI save & resume round-trip -----------------------------------------
+
+
+def test_clean_shutdown_saves_and_resume_restores_all_tabs_and_cache(qtbot, pdk, tmp_path):
+    run = create_run_paths(root=tmp_path / "umbrella", activate=False)
+    tech = fake_tech(pdk, run.cache_dir)
+    tech.run = run
+    tech.revision = "rev-1"
+    session = GuiSession(CONFIG, run=run)
+    solve_calls: list = []
+
+    def counting_solve(t, route, max_tran_ns, **kwargs):
+        solve_calls.append(route)
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    try:
+        w = session.open_window(
+            loaded=(tech, None, None, None),
+            solve_fn=counting_solve,
+            debounce_ms=0,
+            optimize_search_fn=_fake_search,
+        )
+        qtbot.addWidget(keep_alive(w))
+
+        # 1. Solve tab: customize controls and wait for the solve to settle.
+        w.length_edit.setText("3000")
+        w.vdd_boost_slider.setValue(4.0)
+        qtbot.waitUntil(
+            lambda: w.last_result is not None and w.last_result.route.length_um == 3000.0,
+            timeout=5000,
+        )
+
+        # 2. Sweep tab: run a small sweep so SweepTab has points and plots.
+        w.main_tabs.setCurrentIndex(1)
+        sweep = w.sweep_tab
+        configure_sweep(sweep)
+        sweep.run_button.click()
+        qtbot.waitUntil(lambda: not sweep.running and len(sweep.points) > 0, timeout=5000)
+        sweep_point_count = len(sweep.points)
+
+        # 3. Optimize tab: run optimization, apply a filter, change plot choices,
+        #    and select a row.
+        w.main_tabs.setCurrentIndex(2)
+        opt = w.optimize_tab
+        opt._set_free("layer", True)
+        opt.below_combo.setCurrentText("one_below")
+        opt.above_combo.setCurrentText("one_above")
+        opt.run_button.click()
+        qtbot.waitUntil(lambda: not opt.running and opt.result is not None, timeout=5000)
+        area_header = next(c.header for c in opt._specs() if c.header.startswith("Area"))
+        opt.set_column_filter("Routing layer", Excluded(frozenset({"Metal4"})))
+        opt.set_column_filter(area_header, FilterRange(lo=None, hi=100.0))
+        opt.log_x.setChecked(True)
+        opt.results.setCurrentCell(1, 0)
+        selected_layer = opt.selected_candidate().route.layer
+        assert opt.apply_button.isEnabled()
+        assert opt.apply_selected_button.isEnabled()
+
+        # 4. Clean shutdown saves gui_state.json inside the run directory.
+        w.close()
+        qtbot.waitUntil(lambda: not w.isVisible(), timeout=5000)
+    finally:
+        session.close()
+
+    snapshot = load_gui_state(run.run_dir)
+    assert snapshot["window"]["current_tab"] == 2
+    assert snapshot["optimize"]["run"] is not None
+    assert snapshot["sweep"]["run"] is not None
+
+    # 5. Resume into the exact same run directory!
+    resumed_run = open_run_paths(run.run_dir, activate=False)
+    assert resumed_run.cache_dir == run.cache_dir
+    resumed_tech = fake_tech(pdk, resumed_run.cache_dir)
+    resumed_tech.run = resumed_run
+    resumed_tech.revision = tech.revision
+    resumed_calls: list = []
+
+    def resumed_solve(t, route, max_tran_ns, **kwargs):
+        resumed_calls.append(route)
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    session2 = GuiSession(CONFIG, run=resumed_run, resume_state=snapshot)
+    try:
+        w2 = session2.open_window(
+            loaded=(resumed_tech, None, None, None),
+            solve_fn=resumed_solve,
+            debounce_ms=0,
+            optimize_search_fn=_fake_search,
+        )
+        qtbot.addWidget(keep_alive(w2))
+        qtbot.wait(30)
+
+        # Active tab and Solve state restored immediately with no redundant solve!
+        assert w2.main_tabs.currentIndex() == 2
+        assert w2.route().length_um == 3000.0
+        assert w2.route().vdd_boost_pct == 4.0
+        assert w2.last_result is not None
+        assert w2.last_result.route.length_um == 3000.0
+        assert resumed_calls == []
+
+        # Optimize tab: rows, filters, plot log toggle, selection, and Apply buttons intact!
+        opt2 = w2.optimize_tab
+        assert len(opt2.rows) == 3
+        assert opt2.result is not None and opt2.result.stopped == "converged"
+        assert opt2.column_filters()["Routing layer"] == Excluded(frozenset({"Metal4"}))
+        assert opt2.column_filters()[area_header] == FilterRange(lo=None, hi=100.0)
+        assert opt2.log_x.isChecked()
+        assert opt2.selected_candidate() is not None
+        assert opt2.selected_candidate().route.layer == selected_layer
+        assert opt2.apply_button.isEnabled()
+        assert opt2.apply_selected_button.isEnabled()
+
+        # Sweep tab: points, plots, and export button intact!
+        sweep2 = w2.sweep_tab
+        assert len(sweep2.points) == sweep_point_count
+        assert sweep2.export_button.isEnabled()
+        assert bool(sweep2.plot_canvases)
+
+        # Applying best from the resumed Optimize tab works right away.
+        opt2.apply_button.click()
+        assert w2.main_tabs.currentIndex() == 0
+        assert w2.route().layer == "Metal3"
+
+        w2.close()
+        qtbot.waitUntil(lambda: not w2.isVisible(), timeout=5000)
+    finally:
+        session2.close()
+
+
+def test_resume_preserves_partial_cancelled_optimize_rows(qtbot, pdk, tmp_path):
+    run = create_run_paths(root=tmp_path / "umbrella", activate=False)
+    tech = fake_tech(pdk, run.cache_dir)
+    tech.run = run
+    tech.revision = "rev-1"
+
+    def simple_solve(t, route, max_tran_ns, **kwargs):
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    w = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                   optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    opt = w.optimize_tab
+    opt._set_free("layer", True)
+    opt.below_combo.setCurrentText("one_below")
+    opt.above_combo.setCurrentText("one_above")
+    problem = opt.problem()
+    base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    opt._problem = problem
+    opt.rows = [_row(base, delay=2.1e-9, max_tran_ns=problem.max_tran_ns)]
+    opt._refs = {"delay": 2.1e-9}
+    opt.result = None  # simulates a cancelled mid-run state
+    opt._refresh()
+    opt.status_label.setText("cancelled: 1 candidate kept")
+    opt.run_label.setText("run 'optimize': cancelled")
+
+    snapshot = w.capture_state()
+    w.close()
+
+    w2 = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                    optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w2))
+    w2.restore_state(snapshot)
+    assert len(w2.optimize_tab.rows) == 1
+    assert w2.optimize_tab.result is None
+    assert w2.optimize_tab.status_label.text() == "cancelled: 1 candidate kept"
+    assert w2.optimize_tab.apply_button.isEnabled()
+    w2.close()
+
+
+# -- CLI --resume wiring -------------------------------------------------------
+
+
+def test_cli_gui_resume_argument_validation(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["gui"])
+    assert exc.value.code == 2
+    assert "--config" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        main(["gui", "--resume", str(tmp_path), "--root", str(tmp_path)])
+    assert exc.value.code == 2
+    assert "--root" in capsys.readouterr().err
+
+
+def test_cli_gui_resume_rejects_version_mismatch_without_creating_new_run(tmp_path, capsys):
+    run_dir = tmp_path / "runs" / "20261216-000000-1"
+    save_gui_state(run_dir, {"config_path": str(CONFIG)})
+    sf = run_dir / GUI_STATE_FILENAME
+    doc = json.loads(sf.read_text())
+    doc["longhaul_version"] = "0.1.0"
+    sf.write_text(json.dumps(doc))
+
+    code = main(["gui", "--resume", str(run_dir)])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "0.1.0" in err and longhaul.__version__ in err
+    # No extra run directories created beside the resumed one.
+    assert [p.name for p in (tmp_path / "runs").iterdir()] == ["20261216-000000-1"]
+
+
+def test_cli_gui_resume_reuses_run_dir_and_config(tmp_path, monkeypatch):
+    run_dir = tmp_path / "umbrella" / "runs" / "20261216-000000-42"
+    save_gui_state(run_dir, {"config_path": str(CONFIG), "window": {"current_tab": 2}})
+
+    captured: dict = {}
+
+    def fake_gui(args):
+        captured["config"] = args.config
+        captured["run_dir"] = args._run.run_dir
+        captured["resume_state"] = args._resume_state
+        return 0
+
+    monkeypatch.setattr("longhaul.cli._gui", fake_gui)
+    # _parser() binds _gui at build time, so patch the default handler via _parser.
+    orig_parser = longhaul.cli._parser
+
+    def patched_parser():
+        parser = orig_parser()
+        for action in parser._subparsers._actions:
+            if hasattr(action, "choices") and action.choices and "gui" in action.choices:
+                action.choices["gui"].set_defaults(handler=fake_gui)
+        return parser
+
+    monkeypatch.setattr("longhaul.cli._parser", patched_parser)
+
+    assert main(["gui", "--resume", str(run_dir)]) == 0
+    assert captured["config"] == CONFIG
+    assert captured["run_dir"] == run_dir.resolve()
+    assert captured["resume_state"]["window"]["current_tab"] == 2
+    assert (run_dir / "logs" / "gui.log").is_file()
+
+    # Optional --config override works too (e.g. if config file was relocated).
+    other_cfg = tmp_path / "other.toml"
+    assert main(["gui", "--resume", str(run_dir), "--config", str(other_cfg)]) == 0
+    assert captured["config"] == other_cfg

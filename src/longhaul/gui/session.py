@@ -55,11 +55,14 @@ class GuiSession:
                  liberty_cache: LibertyCache | None = None,
                  root: Path | str | None = None,
                  run: RunPaths | None = None,
-                 log_path: Path | None = None) -> None:
+                 log_path: Path | None = None,
+                 resume_state: dict | None = None) -> None:
         self.config_path = Path(config_path)
         self.solve_path = Path(solve_path) if solve_path is not None else None
         self.sweep_path = Path(sweep_path) if sweep_path is not None else None
         self.opt_path = Path(opt_path) if opt_path is not None else None
+        self._resume_state: dict | None = resume_state
+        self._resume_window_layout: dict | None = None
         self.liberty_cache = liberty_cache if liberty_cache is not None else LibertyCache()
         self._closing = False
         if run is not None:
@@ -152,9 +155,15 @@ class GuiSession:
             notice = self._start_config_notice
             self._start_config_notice = None
         window = MainWindow(tech, session=self, **window_kwargs)
-        window.preload(solve=solve_file, sweep=sweep, problem=problem,
-                       solve_path=self.solve_path, sweep_path=self.sweep_path,
-                       problem_path=self.opt_path)
+        if self._resume_state is not None:
+            snapshot, self._resume_state = self._resume_state, None
+            window.restore_state(snapshot)
+            win_layout = snapshot.get("window")
+            self._resume_window_layout = win_layout if isinstance(win_layout, dict) else None
+        else:
+            window.preload(solve=solve_file, sweep=sweep, problem=problem,
+                           solve_path=self.solve_path, sweep_path=self.sweep_path,
+                           problem_path=self.opt_path)
         if notice:
             window.show_config_notice(notice)
         self.window = window
@@ -250,11 +259,23 @@ class GuiSession:
                 self._fail_start(error, loading)
                 return
             assert loading is not None
-            window.setGeometry(loading.geometry())
-            if loading.isMaximized():
-                window.showMaximized()
+            layout = self._resume_window_layout
+            self._resume_window_layout = None
+            geom = layout.get("geometry") if isinstance(layout, dict) else None
+            if (isinstance(geom, list) and len(geom) == 4
+                    and all(isinstance(v, int) for v in geom)
+                    and geom[2] > 0 and geom[3] > 0):
+                window.setGeometry(geom[0], geom[1], geom[2], geom[3])
+                if layout.get("maximized"):
+                    window.showMaximized()
+                else:
+                    window.show()
             else:
-                window.show()
+                window.setGeometry(loading.geometry())
+                if loading.isMaximized():
+                    window.showMaximized()
+                else:
+                    window.show()
             loading.close_finished()
 
     def _fail_start(self, error, loading) -> None:

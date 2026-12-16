@@ -121,6 +121,108 @@ def test_opengl_stays_off(view):
     assert "OpenGL" not in type(view.plot.viewport()).__name__
 
 
+def test_repeated_scenes_do_not_reinvalidate_unchanged_axes_and_grid(view, monkeypatch):
+    bottom = view.plot_item.getAxis("bottom")
+    left = view.plot_item.getAxis("left")
+    # Put the widget on its log axes first: the repeated scene below is unchanged.
+    view.set_scene(a_scene(log_x=True, log_y=True))
+    calls = []
+
+    def record(key, obj, name):
+        original = getattr(obj, name)
+
+        def spy(*args, **kwargs):
+            calls.append((key, args, kwargs))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(obj, name, spy)
+
+    record("label", view.plot_item, "setLabel")
+    record("grid", view.plot_item, "showGrid")
+    for name, axis in (("bottom", bottom), ("left", left)):
+        record(f"{name}_style", axis, "setStyle")
+        record(f"{name}_log", axis, "setLogMode")
+        record(f"{name}_blank", axis, "set_blank")
+    # New points on the same axes, labels, log mode and non-empty state.
+    view.set_scene(a_scene(xs=(50.0, 150.0, 250.0, 350.0),
+                           ys=(1.0, 2.0, 3.0, 4.0), log_x=True, log_y=True))
+    assert calls == []
+
+
+def test_labels_empty_and_log_transitions_still_update_the_axes(view, monkeypatch):
+    bottom = view.plot_item.getAxis("bottom")
+    left = view.plot_item.getAxis("left")
+    calls = []
+
+    def record(key, obj, name):
+        original = getattr(obj, name)
+
+        def spy(*args, **kwargs):
+            calls.append((key, args, kwargs))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(obj, name, spy)
+
+    record("label", view.plot_item, "setLabel")
+    record("grid", view.plot_item, "showGrid")
+    for name, axis in (("bottom", bottom), ("left", left)):
+        record(f"{name}_style", axis, "setStyle")
+        record(f"{name}_log", axis, "setLogMode")
+        record(f"{name}_blank", axis, "set_blank")
+
+    # Changed labels are applied once; repeating them is quiet.
+    view.set_scene(a_scene(x_label="Area (um2)", y_label="Window (ps)"))
+    assert [(key, args[:2]) for key, args, _kwargs in calls if key == "label"] == [
+        ("label", ("bottom", "Area (um2)")), ("label", ("left", "Window (ps)"))]
+    calls.clear()
+    view.set_scene(a_scene(xs=(10.0, 20.0, 30.0, 40.0),
+                           x_label="Area (um2)", y_label="Window (ps)"))
+    assert calls == []
+
+    # Linear -> log applies only to the axis that changed; log -> linear turns
+    # it off before the fit range is shown.
+    view.set_scene(a_scene(x_label="Area (um2)", y_label="Window (ps)", log_x=True))
+    assert [(key, args) for key, args, _kwargs in calls if key.endswith("_log")] \
+        == [("bottom_log", (True,))]
+    calls.clear()
+    view.set_scene(a_scene(xs=(11.0, 21.0, 31.0, 41.0),
+                           x_label="Area (um2)", y_label="Window (ps)", log_x=True))
+    assert calls == []
+    view.set_scene(a_scene(x_label="Area (um2)", y_label="Window (ps)", log_x=False))
+    assert [(key, args) for key, args, _kwargs in calls if key.endswith("_log")] \
+        == [("bottom_log", (False,))]
+
+    # Non-empty -> empty hides the axes and clears their labels once.
+    calls.clear()
+    view.set_scene(sc.Scene(message="nothing yet"))
+    assert {key for key, _args, _kwargs in calls if key.endswith("_blank")} == {
+        "bottom_blank", "left_blank"}
+    assert all(args == (True,) for key, args, _kwargs in calls
+               if key.endswith("_blank"))
+    assert all(kwargs == {"showValues": False} for key, _args, kwargs in calls
+               if key.endswith("_style"))
+    assert any(key == "grid" and kwargs == {"x": False, "y": False, "alpha": 1.0}
+               for key, _args, kwargs in calls)
+    assert not bottom.isVisible() and not left.isVisible()
+
+    # Repeating the empty scene does not touch the axes again.
+    calls.clear()
+    view.set_scene(sc.Scene(message="still nothing"))
+    assert calls == []
+
+    # Empty -> non-empty shows the axes and their labels again.
+    view.set_scene(a_scene(x_label="Area (um2)", y_label="Window (ps)"))
+    assert all(args == (False,) for key, args, _kwargs in calls
+               if key.endswith("_blank"))
+    assert all(kwargs == {"showValues": True} for key, _args, kwargs in calls
+               if key.endswith("_style"))
+    assert any(key == "grid" and kwargs == {"x": True, "y": True, "alpha": 1.0}
+               for key, _args, kwargs in calls)
+    assert bottom.isVisible() and left.isVisible()
+    assert [(key, args[:2]) for key, args, _kwargs in calls if key == "label"] == [
+        ("label", ("bottom", "Area (um2)")), ("label", ("left", "Window (ps)"))]
+
+
 def test_the_fit_is_zero_based_with_headroom_above_and_right(view):
     (x0, x1), (y0, y1) = view.view_range()
     assert x0 == 0 and y0 == 0

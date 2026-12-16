@@ -647,10 +647,13 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
                 tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
 
+    sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
+        getattr(tech.cfg, "simulator_args", ()))
     return ProbeJob(
         key=key, make_deck=make_deck, retries=0, decks=("cycle",),
         backend_identity=tech.transient_backend.identity,
-        simulator_identity=tech.transient_backend.simulator_identity)
+        simulator_identity=tech.transient_backend.simulator_identity,
+        simulator_args=sim_args)
 
 
 def simulate(tech: Tech, route: RouteInputs, n_stages: int,
@@ -771,9 +774,12 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
                 tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
 
+    sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
+        getattr(tech.cfg, "simulator_args", ()))
     job = ProbeJob(key=key, make_deck=make_deck, retries=0, decks=(CYCLE,),
                    backend_identity=tech.transient_backend.identity,
-                   simulator_identity=tech.transient_backend.simulator_identity)
+                   simulator_identity=tech.transient_backend.simulator_identity,
+                   simulator_args=sim_args)
     try:
         outcome = executor.run_probe(job, staging, progress=progress, cancel=cancel)
     except EdgeFailure as failure:

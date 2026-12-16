@@ -65,6 +65,7 @@ class Circuit:
     nodeset_note: tuple[str, ...] = ()
     tran_note: tuple[str, ...] = ()
     measure_notes: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    deck_lines: tuple[str, ...] = ()
 
 
 def deck_from_circuit(circuit: Circuit, text: str) -> Deck:
@@ -673,6 +674,9 @@ def render_ngspice(circuit: Circuit, osdi: Sequence[Path]) -> str:
         lines += [f"pre_osdi {spice_token(p)}" for p in osdi]
     lines.append(".endc")
     lines += shared
+    if circuit.deck_lines:
+        lines.append("* User-configured deck lines (spice.deck_lines).")
+        lines += list(circuit.deck_lines)
     lines += [".control", "run",
               "* Measurements: values in SI units, printed to the log as name = value."]
     note_map = dict(circuit.measure_notes)

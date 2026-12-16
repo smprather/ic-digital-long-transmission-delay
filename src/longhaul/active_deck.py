@@ -758,7 +758,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         header=tuple(header), include_notes=include_notes, model_note=model_note,
         nodeset_note=_nodeset_note(),
         tran_note=_tran_note(cfg, step, timing.tstop_s, period_ns=sides.period_ns),
-        measure_notes=_active_measure_notes(cfg, th, route.supply_pin_ohms > 0))
+        measure_notes=_active_measure_notes(cfg, th, route.supply_pin_ohms > 0),
+        deck_lines=cfg.deck_lines)
 
 
 @dataclass(frozen=True)

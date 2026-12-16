@@ -41,7 +41,8 @@ def _copy(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
-def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn) -> dict:
+def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn,
+              simulator_args: tuple[str, ...] = ()) -> dict:
     """Run one edge's attempts in order, keeping the first that measures fully."""
     edge = item["edge"]
     for index, attempt in enumerate(item["attempts"]):
@@ -50,7 +51,8 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn) -> dict:
         if digest != attempt["sha256"]:
             raise SimulationFailed(f"{edge}: the deck text does not match its digest")
         try:
-            output = run_deck_fn(deck, scratch, None)
+            output = (run_deck_fn(deck, scratch, None, simulator_args=simulator_args)
+                      if simulator_args else run_deck_fn(deck, scratch, None))
         except MeasurementMissing:
             # Keep the failed attempt's deck and logs, then retry longer.
             for suffix in ("sp", "log", "spectre.log"):
@@ -106,6 +108,11 @@ def run_request(request_path: Path, response_path: Path, *, backends=None) -> in
         print(f"longhaul farm worker: unsupported backend {request.get('backend')!r}; "
               f"this worker runs {', '.join(backends)}", file=sys.stderr)
         return 2
+    raw_args = request.get("simulator_args", ())
+    if not isinstance(raw_args, list | tuple) or not all(isinstance(a, str) for a in raw_args):
+        print("longhaul farm worker: invalid simulator_args in request", file=sys.stderr)
+        return 2
+    sim_args = tuple(raw_args)
     run_deck_fn, identity_fn = backends[prefix]
     result_dir = request_path.parent / "result"
     result_dir.mkdir(exist_ok=True)
@@ -115,7 +122,7 @@ def run_request(request_path: Path, response_path: Path, *, backends=None) -> in
     try:
         with ThreadPoolExecutor(max_workers=len(request["edges"]) or 1) as pool:
             futures = {item["edge"]: pool.submit(
-                _run_edge, item, scratch, result_dir, run_deck_fn)
+                _run_edge, item, scratch, result_dir, run_deck_fn, sim_args)
                 for item in request["edges"]}
         edges = {edge: future.result() for edge, future in futures.items()}
         # This host's own identity, computed here and not echoed from the request.

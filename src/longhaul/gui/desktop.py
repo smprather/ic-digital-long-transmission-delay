@@ -24,11 +24,51 @@ it can name a plugin the wheel does not carry.
 """
 
 import os
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 
 # libdbus rejects the "disabled" transport, so the connection fails at once
 # without any fallback: no $XDG_RUNTIME_DIR/bus, no X11 autolaunch.
 NO_BUS = "disabled:"
+
+
+def is_remote_display(environ: Mapping[str, str] = os.environ) -> bool:
+    """Whether the GUI is drawing to a remote X11/forwarded display.
+
+    `LONGHAUL_REMOTE_DISPLAY=1` (or `0`) overrides detection explicitly.
+    Otherwise SSH sessions (`SSH_CONNECTION` / `SSH_CLIENT`) and TCP X11
+    `DISPLAY` values with a host before `:` (e.g. `localhost:10.0`,
+    `vm:0.0`) count as remote; Unix-socket displays (`:0`) are local.
+    """
+    override = environ.get("LONGHAUL_REMOTE_DISPLAY", "").strip().lower()
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+    if environ.get("SSH_CONNECTION") or environ.get("SSH_CLIENT"):
+        return True
+    display = environ.get("DISPLAY", "").strip()
+    if ":" in display:
+        host = display.split(":", 1)[0]
+        if host:
+            return True
+    return False
+
+
+def sync_display() -> None:
+    """Wait for the X11 server to finish pending paints on xcb platforms.
+
+    On a fast compute host drawing to a slow remote desktop VM, X11 draw
+    requests are asynchronous: without a round-trip sync after a live
+    table/plot rebuild, frames pile up in the X server queue and starve
+    the remote desktop's input events. Calling `sync()` on `xcb` provides
+    backpressure and lets adaptive refresh timers measure actual display
+    cost. On `offscreen` and non-xcb platforms this is a no-op.
+    """
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is not None and app.platformName() == "xcb":
+        app.sync()
 
 
 def isolate_from_desktop(environ: MutableMapping[str, str] = os.environ) -> None:
