@@ -113,7 +113,7 @@ def test_the_window_shows_the_rebuilt_cycle_deck(qtbot, pdk, tmp_path):
     assert editor.isReadOnly()
     assert editor.lineWrapMode() == QPlainTextEdit.LineWrapMode.NoWrap
     assert built.decks["cycle"].text.startswith(editor.toPlainText())
-    assert "first-attempt estimate" in window.note_label.text()
+    assert "fixed stop window" in window.note_label.text()
     assert "technology has changed" not in window.note_label.text()
     window.close()
 
@@ -224,7 +224,7 @@ def test_a_changed_technology_shows_the_key_warning(qtbot, pdk, tmp_path, monkey
     w.netlist_button.click()
     window = w.netlist_windows[0]
     note = window.note_label.text()
-    assert "first-attempt estimate" in note
+    assert "fixed stop window" in note
     assert (f"The technology has changed since this solve: this is the deck it "
             f"would simulate now (probe {expected.key[:12]}, solved {old_key[:12]})."
             in note)

@@ -1,0 +1,466 @@
+# Longhaul `config.toml` Authoring & PDK Bring-Up Guide
+
+This guide is the complete, source-verified reference for writing, migrating, and validating a `longhaul` technology config (`config.toml`) for any PDK, cell library, simulator, wire-RC source, or LSF farm—written for both engineers and coding agents.
+
+Start from a working reference in the repository:
+- Full PDK example (ngspice + Magic + IHP SG13CMOS5L): [`configs/sg13cmos5l_slow.toml`](../configs/sg13cmos5l_slow.toml)
+- Self-contained packaged demo (no external PDK, prebuilt LPE): [`src/longhaul/demo/demo.toml`](../src/longhaul/demo/demo.toml)
+- Optimizer study template: [`configs/delay-example.optimize.toml`](../configs/delay-example.optimize.toml)
+
+---
+
+## 1. Agent Bring-Up Workflow (Copy -> Check -> Doctor)
+
+1. **Always isolate test runs with `--root`** (or `LONGHAUL_ROOT`): every CLI command creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (logs, cache, assets, temp files). Using `--root /tmp/lh-test` avoids creating `./longhaul/` artifacts inside a repo or workspace.
+2. **Author `config.toml`** starting from [`configs/sg13cmos5l_slow.toml`](../configs/sg13cmos5l_slow.toml) or one of the templates in [Section 4](#4-minimal-starter-templates).
+3. **Validate schema, file discovery, LEF/Liberty matching, and defaults** (fast, no ngspice/Spectre sims):
+   ```sh
+   uv run longhaul check --root /tmp/lh-check --config path/to/config.toml
+   ```
+   If migrating an older config that lacks recently added optional keys in the updater registry, preview or add them safely (writes a `.bak` backup first):
+   ```sh
+   uv run longhaul check --root /tmp/lh-check --config path/to/config.toml --update
+   ```
+4. **Run a local 1-stage sample probe and deck-staging check** (verifies simulator, models, OSDI/LPE/reducer, and companion files):
+   ```sh
+   uv run longhaul doctor --root /tmp/lh-doctor --local --config path/to/config.toml
+   ```
+5. **If `[execution.lsf] enabled = true`**, run the full doctor (adds farm submission, comparison within 0.1%, and `bkill` checks):
+   ```sh
+   uv run longhaul doctor --root /tmp/lh-doctor --config path/to/config.toml
+   ```
+   `doctor` exits `0` only when there are zero `FAIL` items.
+
+---
+
+## 2. Critical Rules & Common Traps (Read Before Writing)
+
+### 2.1 Path Resolution & Special Characters
+- Every path key expands `~` and `$ENV_VAR`, then resolves relative paths **against the directory containing `config.toml`** (not the shell's current working directory).
+- Example: a config kept in `configs/` reaches a repo-root binary with `"../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"`.
+- Setting `LONGHAUL_REDUCER=/abs/path/to/spice-subckt-rc-reduce` overrides `[spice.lpe.reduce] binary` without editing `config.toml`.
+- Paths with spaces or quotes (`'`, `"`, `$`, braces) are symlink-aliased by `asset_alias` under `<run>/assets/<sha256(dir)[:16]>`, falling back to a host-local temp directory if `--root` itself contains spaces (`stage_inputs = false` farm jobs cannot read host-local fallbacks). **Caveat:** relative includes that walk *out* of an aliased directory (`../other_dir/...`) cannot traverse an alias, so avoid spaces/quotes in PDK directory names when possible.
+
+### 2.2 `[liberty]`: `pvt_regex` vs `[[liberty.sources]]`
+Two different regexes inspect two different strings:
+1. `[[liberty.sources]]`: `regex` is `re.search()`ed against each `.lib` file's **full resolved path** (`search_paths` accepts files or directories, traversed recursively, sorted by path; **first** matching source wins its `vth`).
+2. `[liberty] pvt_regex`: `re.search()`ed against `doc.library_name` — **the `library (<name>) { ... }` header inside the `.lib` file, NOT the filename!**
+   - Must define three named capture groups: `corner`, `voltage`, `temperature`.
+   - `voltage`: replaces `p` with `.` (e.g. `1p08` -> `1.08`).
+   - `temperature`: leading `m` parses negative (e.g. `m40` -> `-40.0`).
+   - `[liberty.corner_names]` must map the captured `corner` token to a canonical corner string (e.g. `slow = "SS"`).
+   - Parsed voltage and temperature are cross-checked within `1e-4` against the `.lib` file's `nom_voltage` and `nom_temperature`.
+   - Every matched Liberty file loaded by one config must agree on `(corner, voltage, temperature)`; only `vth` may vary across files.
+
+**Multi-file memory & speed:**
+- `workers = 0` auto-sizes the parallel Liberty parse pool from available RAM/cgroup headroom.
+- `skip_kinds` skips unused table families at byte scan level. Set `skip_kinds = []` only if debugging Liberty ingestion; keep the default list for production.
+
+### 2.3 `[cells]` & `[cells.rail_pins]`
+- `cells.regex` is matched with `re.fullmatch()` against every cell name in loaded Liberty files.
+  - Optional named groups: `(?P<family>...)` (falls back to Liberty `cell_footprint`), `(?P<drive>...)` (falls back to trailing digits `(\d+)$`), `(?P<vth>...)` (overrides `[[liberty.sources]]`'s `vth`).
+- Catalog eligibility filters (non-matching cells emit a catalog warning and are dropped, not fatal):
+  - Exactly **1 input pin** and **1 output pin**, output not `three_state`.
+  - Boolean `function` classifies as non-inverting buffer or inverter of the single input pin.
+- **LEF macro requirements (fatal if violated on a matched cell):**
+  - Input and output LEF pin rectangles must lie on **one single routing layer** (all cells do not have to share the same pin layer, but one cell's in/out pins must).
+  - Power and ground pins are read from LEF `USE POWER` and `USE GROUND` pins (IHP `.lib` files lack `pg_pin` groups, so LEF is authoritative):
+    - If a cell has **1 `USE POWER` pin** and **1 `USE GROUND` pin**, leave `[cells.rail_pins]` empty or absent.
+    - If a multi-rail / well-tap / back-gate cell has **more than one** `USE POWER` or `USE GROUND` pin in LEF (e.g. `VDD`, `VPW`, `VSS`, `VNW`), you **must** map every auxiliary pin in `[cells.rail_pins]` (`VPW = "ground"`, `VNW = "power"`), leaving **exactly one** unmapped primary power pin and **one** unmapped primary ground pin. Mapping a `USE POWER` pin as `"ground"` (or vice versa) is refused.
+- **`[end_load]` and `[polarity]` cross-Vth checks:** at load time, `longhaul` checks that `end_load` (`family`, `drive`) and `polarity` (`restore_family`, `restore_drive`) exist for **every** `vth` in the catalog, and that `restore_family` is an **inverting** cell.
+- **SPICE `.subckt` requirement:** every matched cell must have a matching `.subckt <cell>` in `[spice] netlists` (case-insensitive) to establish schematic port count and order (`lpe_library` and Magic LPE reorder extracted views to match it).
+
+### 2.4 `[lef]`: Layer Ordering & `ignore_layers`
+- `[lef] files` must list the **tech LEF first** (defining routing and cut layers), followed by cell macro LEFs.
+- Routing layers and cut layers must alternate strictly `ROUTING -> CUT -> ROUTING -> CUT ...` in tech-LEF order (`layer_stack`).
+- If a non-signal layer (e.g. `AP`, `RDL`, a dummy/poly routing layer, or a metal with missing/extra cuts) breaks strict alternation, add it to `[lef] ignore_layers = ["AP"]`. You cannot ignore any layer used by the configured default `[wire]` route (`layer`, `below_layer`, `above_layer`, including resolved `one_below`/`one_above`).
+- Every cut layer between metal layers must have a resistance source: either Magic `[rc.magic_vias]` (when `rc.backend = "magic"`) or LEF `RESISTANCE` (or overridden by a custom `WireRCBackend.via_cut_ohm`).
+
+### 2.5 `[rc]`: Magic vs Custom `module:callable` Backend
+- **`rc.backend = "magic"` (default when omitted):** requires `rc.magic_tech`, `rc.magicrc`, `rc.magic_style`, `rc.corner`, `rc.tc_reference_c`, `[rc.magic_layers]`, `[rc.magic_vias]`, and `[rc.tc1_ppm_per_k]`.
+  - `[rc.magic_layers]` must map **every** routing layer kept in the LEF stack to its Magic extract layer name (plus optionally `FOX = "substrate"`).
+  - `[rc.magic_vias]` must map **every** cut layer kept between routing layers in the LEF stack to its Magic contact name.
+  - `[rc.tc1_ppm_per_k]` must supply TC1 (ppm/K) for **every** routing layer in the LEF stack.
+- **`rc.backend = "my_pkg.wire_rc:make_backend"` (custom site factory):**
+  - The callable receives `(cfg: Config)` and must return a `longhaul.wire_rc.WireRCBackend` subclass.
+  - All 8 Magic-specific `[rc]` keys become **optional** (only `rc.magicrc` + `magic` on `PATH` remain required if GDS LPE extraction is still needed for any cell).
+  - `[rc.options]` is stored raw and read-only as `cfg.rc_options` (included in the technology revision hash). Call `cfg.resolve_path(val)` inside your backend for any file paths inside `rc.options`!
+
+### 2.6 `[spice]`: Simulator, Models, OSDI, & Cell LPE
+- `spice.simulator`: `"ngspice"` (default) or `"spectre"`.
+  - Under `"spectre"`, **`spice.osdi` MUST be `[]`** (`ngspice` `pre_osdi` modules are refused under Spectre).
+- `[[spice.models]]` entries emit `.lib <path> <section>` in declared order (deduplicating identical `(path, section)` pairs).
+  - `{corner}` inside `section` expands to `pvt.corner.lower()` (e.g. `"SS"` -> `"ss"`).
+  - Optional `corner` (string or non-empty list) filters by **mapped canonical corner** (`corner_names` output, exact case-sensitive, e.g. `"SS"`), NOT raw regex token (`"slow"`).
+  - Optional `vth` (string or non-empty list) filters by cell Vth flavor (leave empty/omitted for common includes needed by all Vths; when any entry specifies `vth`, every catalog Vth must have coverage at the active corner).
+- **Cell LPE view lookup order (per cell):**
+  1. `[spice.lpe] prebuilt`: directory list searched for `<dir>/<cell>.spice` (exact cell-named file).
+  2. `[spice.lpe] prebuilt_libraries`: multi-cell extracted SPICE/DSPF files (`read_library` splits into per-cell views + transitive helpers + carried `.include`/`.lib`/`.param`/`.global`/`.model` cards). Only one library may define a given cell.
+  3. `[spice.lpe] gds`: Magic LPE extraction from GDS (requires `rc.magicrc` and `magic` on `PATH`). Omit `gds` (or ensure every catalog cell is in `prebuilt` / `prebuilt_libraries`) to run completely without Magic LPE!
+- `[spice.lpe.reduce]`: `"lump"` (most reduced, default on shipped config), `"ticer"`, `"merge"`, or `"none"`. Any algorithm other than `"none"` requires a runnable `spice-subckt-rc-reduce` binary (unless disabled cleanly with `"none"`).
+
+---
+
+## 3. Complete `config.toml` Schema Reference
+
+All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are listed below. `"Required?"` states whether omitting the key raises `ConfigError` at load time (`*` = conditionally required when `rc.backend = "magic"`). `"Update?"` marks the 12 keys tracked and inserted by `longhaul check --update` (`src/longhaul/config_update.py`).
+
+### `[liberty]` and `[[liberty.sources]]`
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `liberty.search_paths` | Yes | `list[str]` | paths expanded relative to config | Files or directories scanned recursively for `.lib` / `.lib.gz` | — |
+| `liberty.pvt_regex` | Yes | `str` | regex w/ `(?P<corner>)`, `(?P<voltage>)`, `(?P<temperature>)` | Matched against `.lib` `library (<name>)` header | — |
+| `liberty.corner_names` | Yes | `table[str -> str]` | e.g. `slow = "SS"` | Maps `pvt_regex` `corner` group to canonical corner | — |
+| `liberty.sources` | Yes | `list[table]` | non-empty `[[liberty.sources]]` | Each entry has required `regex: str` (path match) and `vth: str` | — |
+| `liberty.workers` | No | `int` | `0` (`>= 0`) | `0` = auto memory-sized pool; `>0` = pinned worker count | Yes |
+| `liberty.skip_kinds` | No | `list[str]` | 11 unused table families | Empty `[]` loads all tables; validated against `liberty_tools` | Yes |
+
+### `[cells]` and `[cells.rail_pins]`
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `cells.regex` | Yes | `str` | `fullmatch` regex | Optional named groups: `family`, `drive`, `vth` | — |
+| `cells.default_family` | Yes | `str` | non-empty | Default buffer/inverter family in CLI & GUI | — |
+| `cells.default_drive` | Yes | `int` | `>= 1` | Default drive integer (falls back to nearest drive in Vth) | — |
+| `cells.rail_pins` | No | `table[str -> str]` | `{}` (`"power"` or `"ground"`) | Maps auxiliary LEF supply pins so 1 primary power + 1 primary ground remain | — |
+
+### `[path]`
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `path.default_length_um` | Yes | `float` | finite `> 0` | Default route length (um) | — |
+| `path.length_step_um` | Yes | `float` | finite `> 0` | Snap grid for sweep lengths (um) | — |
+| `path.pi_per_span` | Yes | `int` | `>= 1` | Pi RC segments per wire span between driver and receiver | — |
+
+### `[wire]` and `[side_routes]`
+
+Every Range table requires `default`, `min`, `max`, `step` (`float`, `step > 0`, `min < max`, `min <= default <= max`, `(max - min)` and `(default - min)` multiples of `step`).
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `wire.layer` | Yes | `str` | must exist in `[lef]` stack | Default victim/route routing layer | — |
+| `wire.below_layer` | Yes | `str` | `"one_below"`, `"FOX"`, or metal layer below | Replaced removed `ground_plane` | — |
+| `wire.above_layer` | Yes | `str` | `"one_above"`, `"none"`, or metal layer above | Replaced removed `over_layer` | — |
+| `wire.below_density` | No | Range | `default=0.3, min=0.1, max=1.0, step=0.1` (`0 < min < max <= 1`) | Plane track occupancy below | — |
+| `wire.above_density` | No | Range | `default=0.3, min=0.1, max=1.0, step=0.1` (`0 < min < max <= 1`) | Plane track occupancy above | — |
+| `wire.below_scale` | No | Range | `default=1.0, min=0.0, max=2.0, step=0.05` | Effective Miller factor on cap to below layer | — |
+| `wire.above_scale` | No | Range | `default=1.0, min=0.0, max=2.0, step=0.05` | Effective Miller factor on cap to above layer | — |
+| `wire.via_cuts.choices` | Yes | `list[int]` | non-empty positive ints, e.g. `[1, 2, 4]` | Valid radio choices | — |
+| `wire.via_cuts.default` | Yes | `int` | must be in `choices` | Default via cut count | — |
+| `wire.width_factor` | Yes | Range | `min > 0`, `default > 0` | Multiple of layer `min_width` | — |
+| `wire.spacing_factor` | Yes | Range | standard Range | Multiple of LEF min spacing at chosen width | — |
+| `side_routes.shield_tap_um` | No | `float` | `50.0` (finite `> 0`) | Ground-tie period along `shield` neighbors (um) | — |
+
+### `[rc]` and `[rc.options]`
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `rc.backend` | No | `str` | `"magic"` (`"magic"` or `"module:callable"`) | Site RC backend factory path | Yes |
+| `rc.magic_tech` | `*` | `str` | path | Required if `rc.backend = "magic"` | — |
+| `rc.magicrc` | `*` | `str` | path | Required if `rc.backend = "magic"` **or** GDS LPE runs | — |
+| `rc.magic_style` | `*` | `str` | e.g. `"ngspice"` | Magic extraction style `<style>(<corner>)` | — |
+| `rc.corner` | `*` | `str` | e.g. `"hrhc"`, `""` | Magic extraction corner inside `extract style` | — |
+| `rc.tc_reference_c` | `*` | `float` | finite, e.g. `26.85` | Metal R reference temperature (deg C) | — |
+| `rc.magic_layers` | `*` | `table[str -> str]` | all stack routing layers (`FOX` optional) | LEF routing layer -> Magic extract layer | — |
+| `rc.magic_vias` | `*` | `table[str -> str]` | all stack cut layers | LEF cut layer -> Magic contact name | — |
+| `rc.tc1_ppm_per_k` | `*` | `table[str -> float]` | all stack routing layers | Linear temperature coeff (ppm/K) | — |
+| `rc.options` | No | `table` | `{}` | Arbitrary table passed raw to custom `rc.backend` via `cfg.rc_options` | — |
+
+### `[supply]`
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `supply.pin_ohms` | Yes | Range | `min >= 0` allowed | Series resistance on VDD & VSS pins per cell (`Rvp`, `Rvg`) | — |
+| `supply.vdd_boost_pct` | No | Range | `default=0.0, min=-10.0, max=20.0, step=1.0` (`min > -100`) | Supply voltage percentage offset relative to Liberty voltage | — |
+
+### `[solve]`, `[measure]`, `[end_load]`, `[polarity]`, `[variation]`
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `solve.default_max_tran_ns` | Yes | `float` | finite `> 0` | Default max-transition limit (ns) | — |
+| `solve.max_tran_step_ns` | Yes | `float` | finite `> 0` | Slider snap step (ns) | — |
+| `solve.max_stages` | Yes | `int` | `>= 1` | Upper limit on stage-count search | — |
+| `solve.scan_start` | No | `str` | `"liberty"` (`"liberty"` or `"one"`) | Stage-search start heuristic | Yes |
+| `solve.probe_window` | No | `int` | `2` (`>= 1`) | Concurrent stage counts probed per aimed search wave | Yes |
+| `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"` clamps estimate/20 to `1..10 ps` | — |
+| `solve.tran_step_scale` | No | `float` | `1.0` (finite `> 0`) | Scale factor on auto transient step | Yes |
+| `measure.delay_target_swing_pct` | Yes | `float` | `0 < val < 100` (e.g. `50.0`) | Target node crossing % for delay measurement | — |
+| `measure.ir_drop.window_start_pct` | No | `float` | `10.0` (`0 <= start < end <= 100`) | Input crossing % starting IR self-drop window | Yes |
+| `measure.ir_drop.window_end_pct` | No | `float` | `75.0` (`0 <= start < end <= 100`) | Output crossing % ending IR self-drop window | Yes |
+| `end_load.enabled` | Yes | `bool` | `true` / `false` | Terminate route in loading cell vs open wire end | — |
+| `end_load.family` | Yes | `str` | must exist for every Vth | Loading cell family | — |
+| `end_load.drive` | Yes | `int` | must exist for every Vth | Loading cell drive | — |
+| `polarity.policy` | Yes | `str` | `"auto"`, `"even"`, `"restorer"` | How odd-stage inverter inversion is resolved | — |
+| `polarity.restore_family` | Yes | `str` | must exist & be **inverting** for every Vth | Restorer cell family | — |
+| `polarity.restore_drive` | Yes | `int` | `>= 1`, must exist for every Vth | Restorer cell drive | — |
+| `polarity.restore_fanout` | Yes | `int` | `>= 1` | Restorer `m=` fanout load count | — |
+| `variation.sigma` | No | `float` | `3.0` (`>= 0`, `0` disables) | Sigma multiplier for early/late bounds (reporting only; not in probe key) | — |
+
+### `[lef]`, `[spice]`, `[spice.lpe]`, `[spice.lpe.reduce]`, `[[spice.models]]`
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `lef.files` | Yes | `list[str]` | non-empty paths | **Tech LEF first**, then macro LEFs | — |
+| `lef.ignore_layers` | No | `list[str]` | `[]` | Tech-LEF layer names to exclude from stack | — |
+| `spice.simulator` | No | `str` | `"ngspice"` (`"ngspice"` or `"spectre"`) | Transient simulator backend | Yes |
+| `spice.simulator_args` | No | `list[str]` | `[]` (no empty strings) | Extra simulator CLI flags (e.g. `["+aps", "+mt=4"]`) | Yes |
+| `spice.deck_lines` | No | `list[str]` | `[]` | Extra SPICE/Spectre lines injected before `.tran`/analysis | Yes |
+| `spice.netlists` | Yes | `list[str]` | path list | Schematic cell `.subckt` files defining port order | — |
+| `spice.osdi` | Yes | `list[str]` | `[]` when unused; **must be `[]` under Spectre** | Compiled Verilog-A modules (`pre_osdi` in ngspice) | — |
+| `spice.models` | Yes | `list[table]` | `[[spice.models]]` | Allowed keys ONLY: `path`, `section`, `corner` (opt), `vth` (opt) | — |
+| `spice.lpe.gds` | No | `str` | `None` (required if any cell lacks prebuilt view) | Standard-cell GDS for Magic extraction | — |
+| `spice.lpe.prebuilt` | No | `list[str]` | `[]` | Directories checked for `<cell>.spice` first | — |
+| `spice.lpe.prebuilt_libraries` | No | `list[str]` | `[]` | Multi-cell extracted SPICE/DSPF libraries | — |
+| `spice.lpe.reduce.algorithm` | Yes | `str` | `"none"`, `"ticer"`, `"merge"`, `"lump"` | RC reduction mode per cell netlist | — |
+| `spice.lpe.reduce.tau` | Yes | `float` | finite `> 0` (e.g. `1e-14`) | Time-constant cutoff for `"ticer"` | — |
+| `spice.lpe.reduce.max_fill` | Yes | `int` | `>= 0` (e.g. `6`) | Max node fill degree for `"ticer"` | — |
+| `spice.lpe.reduce.r_threshold` | Yes | `float` | `>= 0.0` | Series merge resistance threshold (ohm) for `"merge"` | — |
+| `spice.lpe.reduce.short_body_to_rail` | Yes | `bool` | `true` / `false` | Collapse high-R body/well nets in `"lump"` | — |
+| `spice.lpe.reduce.binary` | No | `str` | `None` (or `$LONGHAUL_REDUCER`) | Required when `algorithm != "none"` and env var unset | — |
+
+### `[execution]` and `[execution.lsf]`
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `execution.abort_on_failure` | No | `bool` | `false` | Stop sweep/optimize on first failed point/candidate | Yes |
+| `execution.lsf` | No | `table` | `None` | If present, **validated even when `enabled = false`** | — |
+| `execution.lsf.enabled` | if table | `bool` | — | Enables LSF farm dispatch for sweeps/optimize | — |
+| `execution.lsf.queue` | if table | `str` | non-empty | `-q` LSF queue | — |
+| `execution.lsf.max_jobs` | if table | `int` | `>= 1` | Concurrent pending+running farm jobs | — |
+| `execution.lsf.memory_mb` | if table | `int` | `>= 1` | `-R rusage[mem=...]` reservation (MB) | — |
+| `execution.lsf.timeout_s` | if table | `float` | finite `> 0` | Per-job timeout including queue wait | — |
+| `execution.lsf.project` | No | `str` | `None` | Optional `-P` LSF project | — |
+| `execution.lsf.slots` | No | `int` | `2` (`>= 1`) | Edge slots (`-n`, `-R span[hosts=1]`) | — |
+| `execution.lsf.memory_limit_mb` | No | `int` | `None` (`>= 1`) | Optional `-M` hard memory limit (MB) | — |
+| `execution.lsf.poll_interval_s` | No | `float` | `5.0` (`> 0`) | `bjobs` poll interval | — |
+| `execution.lsf.grace_s` | No | `float` | `60.0` (`>= 0`) | Wait after `DONE` for shared-FS log/wave visibility | — |
+| `execution.lsf.env` | No | `list[str]` | `[]` | Env **var names** only (`[A-Za-z_][A-Za-z0-9_]*`), never values | — |
+| `execution.lsf.select` | No | `str` | `None` | Bare LSF select expr (`"type==X86_64"`, **no** `select[...]`) | — |
+| `execution.lsf.stage_inputs` | No | `bool` | `true` | `true` stages inputs under run's `farm/`; `false` reads in place | — |
+
+### Removed Keys (Hard Errors If Present)
+- `[config] prompt_before_overwrite` (removed in `0.10.0`)
+- `[experimental] pull_ohms` (removed in `0.10.0`)
+- `[wire] ground_plane` -> use `wire.below_layer`; `[wire] over_layer` -> use `wire.above_layer`
+- `[wire] cap_multiplier` (removed in `0.10.0` -> use `wire.below_scale` / `wire.above_scale`)
+- `[path] max_pi_segment_um` -> use `path.pi_per_span`
+- `[solve] tran_step_ps` -> use `solve.tran_step`
+- `[spice] netlist_source` (removed in `0.4.0` -> configure `[spice.lpe]` + `[spice.lpe.reduce]`)
+- `[execution.lsf] work_dir` (removed -> jobs always stage under `<run>/farm/`)
+
+---
+
+## 4. Minimal Starter Templates
+
+### Template A: ngspice + Magic (Standard PDK)
+Copy [`configs/sg13cmos5l_slow.toml`](../configs/sg13cmos5l_slow.toml) and update:
+1. `[liberty]` `search_paths`, `pvt_regex`, `[liberty.corner_names]`, and `[[liberty.sources]]`.
+2. `[cells]` `regex`, `default_family`, `default_drive`, plus `[cells.rail_pins]` if multi-rail cells exist.
+3. `[lef] files` (tech LEF first!), plus `ignore_layers` if non-signal layers break metal/cut alternation.
+4. `[wire]` layer names (`layer`, `below_layer`, `above_layer`, `via_cuts`).
+5. `[rc]` (`magic_tech`, `magicrc`, `magic_style`, `corner`, `tc_reference_c`, `[rc.magic_layers]`, `[rc.magic_vias]`, `[rc.tc1_ppm_per_k]`).
+6. `[end_load]` and `[polarity]` (`restore_family` must invert).
+7. `[spice]` (`netlists`, `osdi`, `[spice.lpe]` + `reduce.binary`, `[[spice.models]]`).
+
+### Template B: Spectre + Custom Site RC + Prebuilt LPE + Multi-Vth + Multi-Rail + LSF
+Notice what you **omit** here: Magic paths and `[rc.magic_*]` tables are unnecessary when `rc.backend` is a site Python factory and `[spice.lpe]` supplies prebuilt views (`prebuilt` or `prebuilt_libraries`).
+
+```toml
+[liberty]
+workers = 0
+search_paths = ["/pdk/tech/lib"]
+pvt_regex = '_(?P<corner>ssg|tt|ffg)_(?P<voltage>\d+p\d+)v_(?P<temperature>m?\d+)c$'
+
+[liberty.corner_names]
+ssg = "SS"
+tt  = "TT"
+ffg = "FF"
+
+[[liberty.sources]]
+regex = '/stdcells_hvt_.*\.lib(\.gz)?$'
+vth = "hvt"
+
+[[liberty.sources]]
+regex = '/stdcells_svt_.*\.lib(\.gz)?$'
+vth = "svt"
+
+[cells]
+regex = '^(?P<family>BUFF|INV)D(?P<drive>\d+)(?:LVT|SVT|HVT)$'
+default_family = "BUFF"
+default_drive = 4
+
+# Only if LEF macros define extra USE POWER / USE GROUND pins besides primary VDD/VSS:
+[cells.rail_pins]
+VNW = "power"
+VPW = "ground"
+
+[path]
+default_length_um = 3000.0
+length_step_um = 100.0
+pi_per_span = 8
+
+[wire]
+layer = "M4"
+below_layer = "one_below"
+above_layer = "one_above"
+
+[wire.via_cuts]
+choices = [1, 2, 4]
+default = 2
+
+[wire.width_factor]
+default = 1.0
+min = 1.0
+max = 8.0
+step = 0.5
+
+[wire.spacing_factor]
+default = 1.0
+min = 1.0
+max = 8.0
+step = 0.5
+
+[rc]
+backend = "site_longhaul.rc:build_rc_backend"
+
+[rc.options]
+rc_table = "./site_wire_rc.json"   # resolved inside backend via cfg.resolve_path(...)
+corner = "cmax"
+
+[supply.pin_ohms]
+default = 50.0
+min = 0.0
+max = 200.0
+step = 10.0
+
+[solve]
+default_max_tran_ns = 0.3
+max_tran_step_ns = 0.05
+max_stages = 64
+tran_step = "auto"
+
+[measure]
+delay_target_swing_pct = 50.0
+
+[end_load]
+enabled = true
+family = "BUFF"
+drive = 4
+
+[polarity]
+policy = "auto"
+restore_family = "INV"
+restore_drive = 2
+restore_fanout = 3
+
+[lef]
+files = ["/pdk/tech/lef/tech.lef", "/pdk/tech/lef/stdcells.lef"]
+ignore_layers = ["AP", "MTOP"]   # drop RDL/non-signal layers if needed
+
+[spice]
+simulator = "spectre"
+simulator_args = ["+aps", "+mt=4"]
+deck_lines = []
+netlists = ["/pdk/tech/spice/stdcells.spi"]
+osdi = []   # MUST be [] under Spectre
+
+[spice.lpe]
+prebuilt_libraries = ["/pdk/tech/dspf/stdcells_cmax.dspf"]
+
+[spice.lpe.reduce]
+algorithm = "none"   # or "lump" with binary = "../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
+tau = 1e-14
+max_fill = 6
+r_threshold = 0.0
+short_body_to_rail = true
+
+[[spice.models]]
+path = "/pdk/tech/spectre/models.scs"
+section = "top_{corner}"
+
+[[spice.models]]
+path = "/pdk/tech/spectre/hvt.scs"
+section = "hvt_{corner}"
+corner = "SS"
+vth = "hvt"
+
+[execution]
+abort_on_failure = false
+
+[execution.lsf]
+enabled = true
+queue = "normal"
+max_jobs = 32
+memory_mb = 2048
+timeout_s = 600.0
+slots = 2
+select = "type==LINUX64"
+env = ["CDS_LIC_FILE", "SPECTRE_DEFAULTS"]
+stage_inputs = true
+```
+
+---
+
+## 5. Custom Site `WireRCBackend` Recipe
+
+When `[rc] backend = "my_mod:make_backend"` is set, `my_mod:make_backend(cfg)` returns a subclass of [`WireRCBackend`](../src/longhaul/wire_rc.py#L47):
+
+```python
+from pathlib import Path
+from longhaul.wire_rc import RCPerUm, WireRCBackend
+
+class SiteWireRC(WireRCBackend):
+    requires_tools = False  # True only if calling an external binary in rc_per_um
+
+    def __init__(self, table_path: Path, digest: str) -> None:
+        self._table_path = table_path
+        self._digest = digest
+
+    @property
+    def name(self) -> str:
+        return "site-rc"
+
+    @property
+    def identity(self) -> str:
+        return self._digest   # MUST change whenever RC data/options change!
+
+    def supports_over_under_planes(self) -> bool:
+        return True
+
+    def input_files(self):
+        return ((self._table_path, "rc.options.rc_table"),)
+
+    def rc_per_um(self, cfg, pvt, layer, width_um, spacing_um,
+                  below_layer, above_layer, below_density=1.0,
+                  above_density=1.0, rules=None, stack=None, cancel=None) -> RCPerUm:
+        ...  # Return RCPerUm(r_ohm_per_um, c_f_per_um, c_ground_f_per_um, c_couple_f_per_um)
+
+    # Optional overrides:
+    # - supports_layer_density() -> bool (default False)
+    # - below_layer_choices(stack, layer) / above_layer_choices(stack, layer)
+    # - supports_plane_pair(stack, layer, below_layer, above_layer) -> bool
+    # - via_cut_ohm(cfg, pvt, cut_layer, stack, rules=None) -> float (defaults to tech LEF RESISTANCE)
+    # - summary(cfg) -> str | None
+
+def make_backend(cfg):
+    table = cfg.resolve_path(cfg.rc_options["rc_table"])
+    return SiteWireRC(table, digest=...)
+```
+
+Remember: `c_f_per_um` must equal `c_ground_f_per_um + c_couple_f_per_um`, where `c_couple_f_per_um` is the total capacitance to **both** same-layer neighbors combined.
+
+---
+
+## 6. Fast Troubleshooting Index
+
+| Error from `check` / `doctor` | Root Cause & Fix |
+|---|---|
+| `library name '...' does not match pvt_regex` | `pvt_regex` matches the `library (<name>)` token inside the `.lib`, not the file basename. Adjust `pvt_regex` or check the `.lib` header. |
+| `expected one cut layer between X and Y, found [...]` | A non-signal routing/RDL/poly layer sits in the tech LEF stack. Add it to `[lef] ignore_layers = [...]`. |
+| `LEF has several unmapped power/ground pins` | Multi-rail cell macros have >1 `USE POWER` or `USE GROUND` pin. Map the non-primary rail pins in `[cells.rail_pins]`. |
+| `spice.osdi must be empty under Spectre` | Remove OSDI entries (`osdi = []`) when `spice.simulator = "spectre"`. |
+| `no [[spice.models]] entry for Vth X at corner Y` | A `[[spice.models]]` entry filters on `vth`, leaving Vth `X` uncovered at `Y`. Add a matching model entry or omit `vth` on shared models. |
+| `... does not invert; the restorer must be an inverting cell` | `[polarity] restore_family` points to a buffer (`buf`) instead of an inverter (`inv`). |
+| `the tech LEF ... gives cut layer X no RESISTANCE, and wire RC backend ... supplies none` | Supply `via_cut_ohm()` on your site `WireRCBackend` or add `RESISTANCE` in the tech LEF. |
+| `config key execution.lsf.select takes the bare expression` | Strip `select[...]` wrapper (`select = "type==LINUX64"`). |

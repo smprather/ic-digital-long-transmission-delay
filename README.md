@@ -14,8 +14,10 @@ longhaul builds an ngspice deck of an ASIC route on the IHP SG13CMOS5L
 standard cells, simulates it, and searches for the smallest number of buffer
 stages whose worst stage transition meets a limit you set. It reports delay,
 every stage's transition and delay, energy, cell area and the end-of-line
-waveform. Wire R and C come from Magic extraction of the real stack, and every
-result is cached, so asking again is instant.
+waveform. Wire R and C come from Magic extraction (or a configured wire-RC
+backend) of the real stack. Probes are cached within a run and reused by a GUI
+session or `longhaul gui --resume`; separate CLI invocations get fresh isolated
+run directories and do not share probes across invocations.
 
 ```
 A ──▶ [buf 1] ──wire L/N── [buf 2] ──wire L/N── … ── [buf N] ──wire L/N── B ──▶ [load]
@@ -35,12 +37,13 @@ designs in batches to find the best layer, width and driver for a route.
 
 - [What it answers](#what-it-answers)
 - [Quick start](#quick-start)
+- [Config authoring guide](docs/config-guide.md)
 - [How it works](#how-it-works)
 - [Commands](#commands)
 - [Sweeps](#sweeps)
 - [Optimizing a route](#optimizing-a-route)
 - [Results and JSON](#results-and-json)
-- [Cache](#cache)
+- [Cache and run directories](#cache-and-run-directories)
 - [Tests](#tests)
 - [Project layout](#project-layout)
 - [Known limitations](#known-limitations)
@@ -71,18 +74,19 @@ designs in batches to find the best layer, width and driver for a route.
   8.10+). PyQt6 is capped below 6.10 because Qt 6.10 needs glibc 2.34; every
   other dependency already runs on 2.28.
 - Nothing extra for
-  [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools):
-  it is not published on PyPI, so `pyproject.toml` pins it by exact git
-  commit (`c7f598442923bfaa82c8d5a8b37756a7fded22c2`) and both the
-  development install and the wheel install fetch and build it from GitHub.
-  That first build needs network access and Rust/cargo on `PATH`.
+  [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools) or
+  [`lsf-emulator`](https://github.com/smprather/lsf-emulator): pre-built wheels
+  (`2026.12.16` EL8 `manylinux_2_28` for Python 3.14 and 3.15, and `0.3.0` pure
+  Python) live in `vendor/wheels/` and are wired into `[tool.uv] find-links` in
+  `pyproject.toml`, so neither development syncs nor airgapped builds need
+  GitHub access or Rust/cargo at install time.
 - ngspice 46 and Magic 8.3
 - The IHP Open PDK at `~/pdk` (not needed for the packaged demo, which vendors
   the subset it reads)
 - The OSDI files in `~/SG13CMOS5L-custom-cells/tech/osdi` (the demo vendors its
   own)
-- Rust and cargo, to build `open-eda-file-tools` from its pinned git source
-  and to rebuild the RC reducer (a prebuilt reducer binary ships)
+- Rust and cargo only if you need to rebuild the vendored RC reducer (a prebuilt
+  reducer binary ships)
 
 **GUI on RHEL 8.10.** Qt's X11 plugin needs `libxcb-cursor.so.0`, which RHEL 8
 ships only in EPEL (`xcb-util-cursor`). Longhaul carries the EPEL 8 build of that
@@ -132,14 +136,31 @@ uv run --python 3.14 pytest
 
 ```sh
 uv sync
-uv sync --reinstall-package open-eda-file-tools   # after bumping the pinned commit in pyproject.toml
 ```
 
-`uv sync` installs the dev group, so the GUI and plotting stack are present and
-the whole test suite runs. For the bare CLI without Qt or plotting packages:
+`uv sync` resolves `open-eda-file-tools` and `lsf-emulator` directly from
+`vendor/wheels/` and installs the dev group, so the GUI and plotting stack are
+present and the whole test suite runs. For the bare CLI without Qt or plotting
+packages:
 
 ```sh
 uv sync --no-dev
+```
+
+For an airgapped host with a pre-staged PyPI wheel mirror directory
+`/path/to/wheelhouse` (or a warm `uv` cache), install completely offline without
+consulting any index or Git remote:
+
+```sh
+uv sync --offline --no-index --find-links /path/to/wheelhouse
+```
+
+When installing a built `longhaul-*.whl` standalone outside the checkout, point
+`--find-links` at `vendor/wheels/` (or a directory holding the downloaded
+`open-eda-file-tools` release wheel plus any offline mirror):
+
+```sh
+uv pip install --offline --no-index --find-links vendor/wheels --find-links /path/to/wheelhouse "$(echo longhaul-*.whl)[gui,plots]"
 ```
 
 The RC reducer every LPE cell netlist uses ships prebuilt at
@@ -154,10 +175,10 @@ cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 ```
 
 The wheel is tagged `py3-none-linux_x86_64` for the bundled reducer and demo
-OSDI modules. To run from source on a different architecture, `uv sync`
-resolves the pinned `open-eda-file-tools` commit on its own; build the
-reducer locally, set `$LONGHAUL_REDUCER` to its path, and use a config that
-names native OSDI modules for your host. Then run
+OSDI modules. To run from source on a different architecture, build
+`open-eda-file-tools==2026.12.16` from its `v2026.12.16` release source
+archive (`maturin`), build the reducer locally, set `$LONGHAUL_REDUCER` to its
+path, and use a config that names native OSDI modules for your host. Then run
 `PYTHONPATH=src python -m longhaul.cli solve --config X` from the source tree.
 
 The command-line core, `check` and `solve` never import Qt, matplotlib, plotly
@@ -177,20 +198,21 @@ reducer source, use the checkout or the sdist (`uv build --sdist`).
 
 ### Clean install smoke check
 
-`scripts/smoke_install.sh` builds a wheel and sdist, installs the wheel
-into a fresh virtual environment (resolving the pinned
-`open-eda-file-tools` git dependency), then runs the bare CLI `check`,
-`solve`, and
+`scripts/smoke_install.sh` builds a wheel and sdist, installs the wheel into a
+fresh virtual environment (resolving `open-eda-file-tools` from
+`vendor/wheels/`), then runs the bare CLI `check`, `solve`, and
 `optimize --json` from outside the checkout before installing the `gui` and
-`plots` extras. It also verifies that a plain CLI import loads no Qt or plotting
-module, that the sdist carries the sample config, and that the reducer is
-runnable. It probes the committed reducer with `-h`; if that fails it rebuilds
+`plots` extras. Set `OFFLINE=1` (and `WHEELHOUSE=/path/to/pypi-wheels` when the
+`uv` cache is cold) to run the entire build and install check with
+`--offline --no-index`. It also verifies that a plain CLI import loads no Qt or
+plotting module, that the sdist carries the sample config, and that the reducer
+is runnable. It probes the committed reducer with `-h`; if that fails it rebuilds
 the vendored reducer and validates the fallback the same way, then exports the
 absolute path as `LONGHAUL_REDUCER` before any config is loaded. Override
 `PYTHON` or `SMOKE_DIR` if the interpreter or scratch location differs. The
-script also runs the installed `demo --gui`
-entry point and checks its dark palette and completed solve under offscreen Qt
-and, when available, X11. The artifacts are kept for inspection.
+script also runs the installed `demo --gui` entry point and checks its dark
+palette and completed solve under offscreen Qt and, when available, X11. The
+artifacts are kept for inspection.
 
 ### Check the setup
 
@@ -198,9 +220,13 @@ and, when available, X11. The artifacts are kept for inspection.
 uv run longhaul check --config configs/sg13cmos5l_slow.toml
 ```
 
-It prints the PVT corner, the Liberty libraries, every catalog cell and the
-routing layers. The shipped config simulates the slow corner (SS, 1.08 V,
-125 °C). Only cells matching `[cells] regex` are parsed from each library, in
+It prints the PVT corner, the `Wire RC` backend summary, the Liberty
+libraries, every catalog cell, catalog warnings and the routing layers, plus
+`simulator args` / `deck lines` when those are set, an LSF `bsub command:`
+preview when `[execution.lsf]` is enabled, and a `log:` path. The shipped
+config simulates the slow corner (SS, 1.08 V, 125 °C). See the
+[Config authoring guide](docs/config-guide.md) for the complete `config.toml`
+and PDK bring-up reference, including for coding agents. Only cells matching `[cells] regex` are parsed from each library, in
 one pass, so a cell the regex misses is absent from the catalog, not just
 unused. The libraries parse in parallel up to a memory-sized pool — the
 largest estimated peaks (about 3.6x each file's decompressed size, 8x the
@@ -218,11 +244,12 @@ level in the first place — by default everything longhaul never reads
 doctor prints the active list.
 
 While the technology loads, every CLI command run on a terminal shows a
-progress bar on stderr: the Liberty read fills as each file parses, naming the
-files in flight, then the catalog, tech LEF, tool and input-hash steps each
-show a spinner, and one summary line stays, e.g. `loaded in 45.2 s: Liberty 8
-files, 4.5 GB in 42.1 s (2 reused)`. Redirected stderr gets nothing, so
-scripted output is unchanged. The GUI opens at once with the same progress in
+progress bar on stderr, except `doctor` (whose `load_tech` call does not pass a
+progress bar): the Liberty read fills as each file parses, naming the files in
+flight, then the catalog, tech LEF, tool and input-hash steps each show a
+spinner, and one summary line stays, e.g. `loaded in 45.2 s: Liberty 8 files,
+4.5 GB in 42.1 s (2 reused)`. Redirected stderr gets nothing, so scripted
+output is unchanged. The GUI opens at once with the same progress in
 a loading window, replaced by the main window when the load is done; its
 Cancel button, or closing it, stops the load even mid-file and exits with code
 130. File > Reload config shows the same panel over the window.
@@ -233,38 +260,63 @@ Cancel button, or closing it, stops the load even mid-file and exits with code
 uv run longhaul solve --config configs/sg13cmos5l_slow.toml --set length_um=3000
 ```
 
-```
+```text
+log: /path/to/longhaul/runs/<run-id>/logs/solve.log
 status: met
+geometry:
+  Requested min space: 0.18 um
+  Actual space: 0.26 um
+  Track pitch: 0.4 um
 timing:
+  Worst nominal delay: 4.86 ns
   Rise delay: 4.86 ns
   Fall delay: 4.05 ns
-  Worst nominal delay: 4.86 ns
   Base delay / length: 1620 ps/mm
   Worst transition: 441 ps
   Elmore estimate (unrepeated): 4.18 ns
   Worst transition stage: 7
   Worst transition edge: rise
-repeaters:
+variation:
+  Early variation delay: 4.71 ns
+  Base delay: 4.86 ns
+  Late variation delay: 5.01 ns
+  Critical edge: rise
+  Early sigma: 25 ps
+  Late sigma: 25 ps
+  Arrival window: 300 ps
+structure:
   Stages: 8
-  Repeaters: 7
   Stage length: 375 um
   Cells: 8
   Area: 116 um2
   Area / mm: 38.7 um2/mm
 energy:
-  E(0->1): 2.32 pJ
-  E(1->0): 167 fJ
-  Energy / cycle: 2.49 pJ
+  Victim E(0->1), incl. leakage: 2.32 pJ
+  Victim E(1->0), incl. leakage: 167 fJ
+  Victim supply energy / cycle, incl. leakage: 2.49 pJ
   Power / frequency: 2.49 mW/GHz
   Energy / mm: 830 fJ/mm
   Energy vs ideal: 1.13x ideal
   Leakage power: 13.2 nW
+supply:
+  Supply VDD: 1.08 V
+  Cell pin VDD (worst): 1.073 V
+  IR drop (worst): 0.65 % of VDD
+  IR drop (worst): 7.0 mV
+  IR drop, output rise: 0.65 %
+  IR drop, output fall: 0.42 %
+rc:
+  Raw C, route: 2.53 pF
+  Effective C, route: 2.52 pF
+  ...
 simulated: 0, cached: 12, seconds: 0.03431
 ```
 
-That run reused twelve cached probes. Change any route input with `--set`
-(repeatable), set the limit with `--max-tran-ns`, and ask for the full result
-with `--json`:
+(The numbers above are illustrative; labels and group order match the current
+text summary.) Within one run, probes are cached and reused; separate CLI
+invocations create isolated run directories. Change any scalar `RouteInputs`
+field with `--set` (repeatable), set the limit with `--max-tran-ns`, and ask
+for the full result with `--json`:
 
 ```sh
 uv run longhaul solve --config configs/sg13cmos5l_slow.toml \
@@ -384,23 +436,6 @@ deck_lines = [
 `Config` and returns an instance of a `longhaul.wire_rc.WireRCBackend`
 subclass (anything else is refused, naming `rc.backend`) with:
 
-A site backend's own settings live in an optional `[rc.options]` table
-(any TOML values), read through `Config.rc_options` (a read-only mapping,
-empty when the table is absent) and recorded in the technology revision.
-Paths inside it resolve relative to the config file with
-`Config.resolve_path(value)` (`~` and `$VARS` expanded), so a backend
-module needs no knowledge of where it was launched from. An `[rc]` table
-holding only `options` still means the `magic` backend.
-
-`[lef] ignore_layers = [...]` drops named layers from the tech LEF before
-the routing/cut order is built — for auxiliary backside, pad or bump
-`TYPE ROUTING` layers that have no single inter-metal cut connecting them
-to the signal stack (the `expected one cut layer between …` error hints
-at this). A name that is not in the LEF, or a layer the default route
-uses (`wire.layer`/`wire.below_layer`/`wire.above_layer`, resolved rules
-included), is refused naming both. No layer is ever dropped automatically
-by its LEF58 type.
-
 - `rc_per_um(...)` returning per-micron resistance (ohm/um) and
   capacitances (F/um: total, to ground, and coupling) in SI units. The
   coupling is the total to both same-layer neighbors, at the edge-to-edge
@@ -458,6 +493,24 @@ by its LEF58 type.
   printed by `longhaul check` and `doctor` as
   `Wire RC: <name> — <summary>` (just the name when it returns `None`).
   The Magic backend summarises its style and magicrc path.
+
+A site backend's own settings live in an optional `[rc.options]` table
+(any TOML values), read through `Config.rc_options` (a read-only mapping,
+empty when the table is absent) and recorded in the technology revision.
+A backend that stores paths in `rc.options` calls `Config.resolve_path(value)`
+explicitly (`~` and `$VARS` expanded, relative paths resolved against the
+config file's directory), so the backend module needs no knowledge of where it
+was launched from. An `[rc]` table holding only `options` still means the
+`magic` backend.
+
+`[lef] ignore_layers = [...]` drops named layers from the tech LEF before
+the routing/cut order is built — for auxiliary backside, pad or bump
+`TYPE ROUTING` layers that have no single inter-metal cut connecting them
+to the signal stack (the `expected one cut layer between …` error hints
+at this). A name that is not in the LEF, or a layer the default route
+uses (`wire.layer`/`wire.below_layer`/`wire.above_layer`, resolved rules
+included), is refused naming both. No layer is ever dropped automatically
+by its LEF58 type.
 
 Backends that tabulate via resistance by cut size can read the sizes from
 `LayerStack.cut_size(cut)`: the smallest `LEF58_CUTCLASS` cut
@@ -520,15 +573,16 @@ Every other `[rc]` key — `magicrc`, `magic_tech`, `magic_style`, `corner`,
 `tc_reference_c`, `magic_layers`, `magic_vias` and `tc1_ppm_per_k` — is
 Magic's, and is needed only when Magic runs: the magic wire backend, or
 GDS extraction from `[spice.lpe] gds`, which additionally needs
-`rc.magicrc` and `magic` on PATH. A site-backend config needs none of
-them, and a key a run does need is refused by name when it is missing.
+`rc.magicrc` and the `magic` executable on PATH. A site-backend config with
+prebuilt cell views needs none of them, and a key a run does need is refused
+by name when it is missing.
 
 Farm workers run either simulator: the request's backend prefix
 (`ngspice:` or `spectre:`) selects the runner on the worker, and the
 response carries the worker's own simulator identity, which the submitter
 compares exactly. A worker running a different simulator build — for
-Spectre, one whose `SPECTRE_DEFAULTS` environment differs — is refused
-rather than mixed in.
+Spectre, one whose `spectre_DEFAULTS` or `SPECTRE_DEFAULTS` environment differs
+— is refused rather than mixed in.
 
 ### Device model sections
 
@@ -761,7 +815,9 @@ rise and fall half-cycle windows of the measured cycle; leakage during
 those windows is included. `i_init` is the mean route-rail current over
 the quiet window before the first cycle, recorded as both edges' initial
 current. `ideal_ratio` compares the cycle energy to `c_sw · VDD²`,
-where `c_sw` counts every input a route cell drives. On this hardware a 1–10 mm
+where `c_sw` is the switched capacitance: the total wire capacitance plus the
+driven cell input capacitances,
+`c_total + (n_stages - 1) * cell.input_cap_f + end_input_cap`. On this hardware a 1–10 mm
 route measures about 1.03–1.2× ideal and a very short one 3–4×, because the
 driver cell's own switching charge dominates when the wire is negligible.
 
@@ -839,13 +895,15 @@ output. `result.json` and `probes.jsonl` carry the per-stage delays as
 
 ### End-of-line waveform
 
-Each deck writes the full end-of-line waveform (`wrdata` with the input and the
-delay-target node), and a probe keeps the first and last sample of at most 2000
-rows, writing `<edge>_wave.dat` and deleting the full file. A published probe
-directory holds `rise.sp`, `fall.sp`, the logs, the decimated `rise_wave.dat`
-and `fall_wave.dat`, and `result.json`; it never holds a `_wave_full.dat`. A
-missing or unparsable waveform leaves the decimated file absent; it does not
-fail the probe, and the GUI's waveform tab says "no waveform recorded".
+The single cycle deck writes the full end-of-line waveform (`wrdata` with the
+input, the delay target, and the neighbor/outer-route source and far-end
+signals — 8 signals in all), and a probe keeps the first and last sample of at
+most 2000 rows, writing `cycle_wave.dat` and deleting `cycle_wave_full.dat`. A
+published probe directory holds `cycle.sp`, `cycle.log`, the decimated
+`cycle_wave.dat`, `result.json`, and `key.json`; it never holds a
+`*_wave_full.dat`. A missing or unparsable waveform leaves the decimated file
+absent; it does not fail the probe, and the GUI's waveform tab says "no
+waveform recorded".
 
 ### Transient step
 
@@ -857,10 +915,19 @@ after the clamp; only the convergence tests change it.
 
 ## Commands
 
-All commands take `--config`; the shipped config is
-`configs/sg13cmos5l_slow.toml`.
+All commands accept `--config` (required except `demo`, which defaults to the
+packaged config, and `gui`, where it is optional with `--resume` when the saved
+snapshot carries `config_path`), and `--root PATH` for the workspace umbrella
+(default `$LONGHAUL_ROOT`, else `<launch-dir>/longhaul`). The shipped config is
+`configs/sg13cmos5l_slow.toml`. The
+[Config authoring guide](docs/config-guide.md) is the complete `config.toml` and
+PDK bring-up reference.
 
 ### Config paths
+
+See the [Config authoring guide](docs/config-guide.md) for the complete
+`config.toml` and PDK bring-up reference (including Liberty naming rules,
+cell/rail mappings, backend interfaces, and starter templates).
 
 Every path a config names — Liberty search paths, LEF files, SPICE netlists,
 OSDI files, model libraries, the Magic tech file and `.magicrc`, the LPE GDS
@@ -891,14 +958,19 @@ binary = "../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
 Paths may contain spaces. They are quoted for the language that receives them:
 ngspice quotes `.include`, and `.lib`, `pre_osdi` and Magic's own argument
 parsing — which split on whitespace and keep quote characters — are reached
-through a space-free alias directory of symlinks under the system temp
-directory. The alias is named after the real directory, so a deck's text, and
-the probe key hashed from it, do not move between runs. A relative include that
-leaves an asset's own directory cannot resolve through such an alias.
+through a space-free alias directory of symlinks under the run's assets tree,
+`<run>/assets/<sha256(dir)[:16]>` (falling back to a private per-process temp
+directory only when the umbrella path itself contains unsafe characters). The
+deck text therefore embeds the current run's alias path, but `dealias_text`
+canonicalizes those aliases back to source paths when computing the probe key,
+so keys stay stable across runs. A relative include that leaves an asset's own
+directory cannot resolve through such an alias.
 
 ### Config validation
 
-A config is validated as a whole before anything runs: a key that must be a
+See the [Config authoring guide](docs/config-guide.md) for the complete schema
+and verification workflow. A config is validated as a whole before anything
+runs: a key that must be a
 table has to be a table (`spice = 3` is refused naming `spice`), a value has to
 have its declared type, and every number that a solve divides by, counts with
 or measures against is range-checked and named in the error
@@ -912,10 +984,10 @@ The delay swing target
 must be finite and strictly between 0 and 100. `[variation] sigma` must be
 finite and at least 0 (`0` disables variation).
 
-Command-line overrides are checked the same way, before any tool starts, any
-candidate is scheduled and any run directory is written: `--max-tran-ns` must be
-finite and above 0, and `--jobs`, `--budget-sims` and `--max-points` must be
-integers of at least 1.
+Command-line overrides are checked the same way, before any tool runs or
+candidate is scheduled (a fresh run directory and log are created by `main` at
+invocation time): `--max-tran-ns` must be finite and above 0, and `--jobs`,
+`--budget-sims` and `--max-points` must be integers of at least 1.
 
 A tool that cannot be started, exits non-zero or does not answer `--version` in
 time is a typed startup error naming the executable, the exit status or the
@@ -924,32 +996,43 @@ carries the same excerpt beside its log path.
 
 | Command | What it does |
 |---|---|
-| `longhaul demo` | Solve the packaged demo route; needs no PDK install. |
-| `longhaul check` | Validate the config, tools, PDK and catalog. `--update` adds the options the file lacks at their defaults (the only command that writes the config). |
-| `longhaul doctor` | Diagnose a config: every missing path, the full load, a local sample probe, and (when enabled) the same probe on the farm. |
+| `longhaul demo` | Solve the packaged demo route; needs no PDK install. Flags: `--config PATH` (defaults to the packaged demo), `--root PATH`, `--gui`, `--set KEY=VALUE` (repeatable), `--max-tran-ns T`, `--json`. |
+| `longhaul check` | Validate the config, tools, PDK and catalog. `--update` adds tracked missing optional options at their defaults (the only command that writes the config). |
+| `longhaul doctor` | Diagnose a config: missing paths, full load, local sample probe, staged-input check, and (when enabled) the same probe on the farm. |
 | `longhaul solve` | Find the repeater count and the delay for one route. |
+| `longhaul calibrate` | Measure the `path.pi_per_span` accuracy target for the route/config. |
 | `longhaul sweep` | Solve a grid of routes and plot the outputs. |
 | `longhaul optimize` | Search designs by simulation: layer, width, driver, N. |
-| `longhaul gui` | Open the PyQt6 interface. |
+| `longhaul gui` | Open the PyQt6 interface. `--resume RUN_DIR` makes `--config` optional when the snapshot carries `config_path`; it rejects `--root`/`--solve`/`--sweep`/`--opt` together with `--resume`. |
 
 `longhaul demo` reads the config and PDK subset inside the installed package
 (Liberty, LEF, Magic tech files, ngspice models, OSDI and full-accuracy
 extracted cell netlists), reduces the netlists to one lump at runtime and
 solves. It needs ngspice and Magic but no PDK checkout; `longhaul demo --gui`
-opens the GUI on the same config.
+opens the GUI on the same config (`--set`, `--max-tran-ns` and `--json` are
+accepted by the demo parser and consumed only in non-GUI mode).
 
 ### Config updates
 
-Runs never write the config. When a main config file lacks options that a
-newer longhaul added, each missing option takes its default for the run, and
-the CLI prints `<file> was not updated. This run uses the default value for
-each missing option:` with the list, followed by the command that adds them;
-the GUI shows the same notice in its status bar. Only the main config file
-(`--config`, or the GUI's config) is concerned; sweep, optimize and solve
-files are not.
+Runs never write the config. The updater tracks an explicit registry of 12
+optional keys (`config_update.OPTIONS`): `liberty.skip_kinds`,
+`liberty.workers`, `execution.abort_on_failure`,
+`measure.ir_drop.window_start_pct`, `measure.ir_drop.window_end_pct`,
+`rc.backend`, `solve.scan_start`, `solve.probe_window`,
+`solve.tran_step_scale`, `spice.simulator`, `spice.simulator_args`, and
+`spice.deck_lines`. When a main config file lacks one of those, it takes its
+default for the run, and the CLI prints `<file> was not updated. This run uses
+the default value for each missing option:` with the list, followed by the
+command that adds them; the GUI shows the same notice in its status bar. Only
+the main config file (`--config`, or the GUI's config) is concerned; sweep,
+optimize and solve files are not. Other optional tables/keys — for example
+`supply.vdd_boost_pct`, `side_routes.shield_tap_um`, `lef.ignore_layers`,
+`rc.options`, `cells.rail_pins`, `spice.lpe.gds`/`prebuilt`/`prebuilt_libraries`
+and `variation.sigma` — silently take their parser defaults and are neither
+reported nor added by the updater.
 
 `longhaul check --config <file> --update` is the only command that writes the
-config: it adds each missing option at its default — so loading the file
+config: it adds each missing tracked key at its default — so loading the file
 afterwards behaves exactly as it would have before — keeping a backup of the
 old text beside it as `<name>.bak` (for example `myconfig.toml.bak`),
 replacing an older backup, and prints
@@ -961,10 +1044,10 @@ An inserted value is active and pinned: a later longhaul that changes a
 default leaves the value in this file alone; delete the line to follow the new
 default. Keys inside optional feature tables (`[execution.lsf]`,
 `[spice.lpe*]`, `[side_routes]`, `[variation]`) are never added, and neither
-are required keys.
+are required keys or the other untracked optional keys listed above.
 
-`longhaul check` without `--update` reports the missing options and never
-writes. A config that fails validation is never updated: `check --update`
+`longhaul check` without `--update` reports the missing tracked options and
+never writes. A config that fails validation is never updated: `check --update`
 shows the existing error instead. Whenever a command stops on a bad config it
 prints the error followed by:
 
@@ -1005,36 +1088,48 @@ so reloading the config in the GUI applies it to the next run.
 uv run longhaul doctor --config X [--local]
 ```
 
-`longhaul doctor` prints a checklist in three sections. **config** names
-every file the config references that does not exist (in one pass, where
-`check` stops at the first load error), then runs the full load and reports
-the PVT, the catalog, the simulator and Magic identities and a writable
-cache directory. **local simulation** runs one sample probe — the default
-route at 1 mm or less, one stage — and prints its rise and fall delay and
-worst transition; it never reads or writes the probe cache, so a second
-doctor run simulates again. **farm**, when `[execution.lsf]` is enabled,
-checks `bsub`/`bjobs`/`bkill` on the PATH, that the run's farm directory
-(`longhaul/runs/<run-id>/farm`) is writable (with a warning when its
-filesystem looks local, which execution hosts usually cannot see), and that
-every configured `env` name is set here, then runs
-the same sample probe as a real LSF job and prints its job id, execution
-host, queue wait and run time beside the local values: `match` when every
-value is within 0.1% of local, otherwise a warning with the differences.
-It also prints the exact `bsub` line a probe job would use, says whether
-inputs are staged into each job or read in place (`stage_inputs = false`,
-which needs the same absolute paths on the execution hosts), reports how
-long the response took to become visible after the scheduler said DONE
-(a warning, with a hint to raise `grace_s`, when that lag passes half the
-grace period), and finally proves `bkill` works by submitting a sleeping
-job of its own and killing it. While the farm job waits in the queue the
-doctor also explains why it is pending (at most one explanation per 10 s),
-and a job that never starts fails naming that reason. A failed farm job
-reports the kept job directory and the scheduler log tail instead of a
-traceback. Every line is `ok`, `warn` or `FAIL` (each
-FAIL with a one-line hint); the exit status is 0 with no FAIL, 1 with any
-FAIL and 130 on Ctrl-C. `--local` skips the farm section. Without an
-enabled `[execution.lsf]` the farm section is one "not configured" line and
-the exit status is decided by the other sections.
+`longhaul doctor` prints four sections: **config**, **local simulation**,
+**staged inputs**, and **farm**. It does not show the rich terminal load
+progress bar (`doctor` calls `load_tech` without passing one).
+
+- **config** names every parsed `Path` the config references that does not
+  exist (in one pass, where `check` stops at the first load error), then runs
+  the full load and reports the PVT, catalog (and warnings), simulator and
+  Magic identities, `Wire RC` summary, simulator args/deck lines, a writable
+  cache directory, and the Liberty pool sizing and active `skip_kinds`.
+- **local simulation** runs one sample probe — the default route truncated to
+  at most 1 mm, one stage — and prints its rise and fall delay and worst
+  transition; it never reads or writes the probe cache, so a second doctor run
+  simulates again.
+- **staged inputs** checks that every relative companion file named by a staged
+  deck resolves beside its staged copy (the same staging the farm uses), and
+  reports any unresolved companion as a `FAIL`.
+- **farm**, when `[execution.lsf]` is enabled, checks `bsub`/`bjobs`/`bkill` on
+  the PATH, that the run's farm directory
+  (`<root>/runs/<run-id>/farm`) is writable (with a warning when its
+  filesystem looks local, which execution hosts usually cannot see), and that
+  every configured `env` name is set here, then runs the same sample probe as a
+  real LSF job and prints its job id, execution host, queue wait and run time
+  beside the local values: `match` when every value is within 0.1% of local,
+  otherwise a warning with the differences. It also prints the exact `bsub`
+  line a probe job would use, says whether inputs are staged into each job or
+  read in place (`stage_inputs = false`, which needs the same absolute paths on
+  the execution hosts), reports how long the response took to become visible
+  after the scheduler said DONE (a warning, with a hint to raise `grace_s`,
+  when that lag passes half the grace period), and finally proves `bkill`
+  works by submitting a sleeping job of its own and killing it. While the farm
+  job waits in the queue the doctor also explains why it is pending (at most
+  one explanation per 10 s), and a job that never starts fails naming that
+  reason. A failed farm job reports the kept job directory and the scheduler
+  log tail instead of a traceback.
+
+Finding lines are `ok`, `warn` or `FAIL` (each `FAIL` with a one-line hint);
+section headers, `bsub command:`, sample-route and progress lines are plain
+text. The exit status is 0 with no `FAIL`, 1 with any `FAIL` and 130 on
+Ctrl-C. `--local` skips the farm section (the `farm` section prints
+`skipped (--local)`); otherwise without an enabled `[execution.lsf]` the farm
+section is one `not configured` line and the exit status is decided by the
+other sections.
 
 ### `longhaul solve`
 
@@ -1042,18 +1137,21 @@ the exit status is decided by the other sections.
 uv run longhaul solve --config X [--solve FILE] [--set KEY=VALUE ...] [--max-tran-ns T] [--json]
 ```
 
-`--set` overrides any `RouteInputs` field: `vth`, `family`, `drive`,
+`--set` overrides any scalar `RouteInputs` field except `sides` (the neighbor
+settings come from a solve file or config defaults): `vth`, `family`, `drive`,
 `length_um`, `layer`, `below_layer`, `above_layer`, `below_density`,
 `above_density`, `below_scale`, `above_scale`, `width_factor`,
-`spacing_factor`, `via_cuts`, `supply_pin_ohms`, `end_load`.
+`spacing_factor`, `via_cuts`, `supply_pin_ohms`, `vdd_boost_pct`, `end_load`.
 Values are read with the same typed parsers the GUI uses, so a non-finite number
 is refused here too. When you omit `via_cuts`, Solve can raise the configured
 default to the smallest available count allowed for the wire width. The result
 reports the count used. An explicit override below the minimum is rejected.
-`--json` prints the full result, a flat document whose keys
-are the output registry names below; the human summary then goes to stderr, so
-`json.loads(stdout)` always works. Exit code 0 for `met` or `cannot_meet`, 1 for
-a failed simulation, 2 for a bad input, 130 on Ctrl-C.
+`--json` prints the result object: flat output-registry keys alongside nested
+objects such as `route`, `probe`, `settings`, `facts`, `geometry`, `variation`,
+`probe_keys`, and `failed`; the human summary and log line then go to stderr, so
+`json.loads(stdout)` always works. Exit code 0 for `met` or `cannot_meet`, 1
+for a failed simulation (or a `ConfigError`), 2 for a bad input / `RouteError` /
+`PlanError` / `OSError` / argparse error, 130 on Ctrl-C/cancellation.
 
 ### Solve file
 
@@ -1081,6 +1179,7 @@ below_scale = 1.0
 above_scale = 1.0
 via_cuts = 1
 supply_pin_ohms = 50.0
+vdd_boost_pct = 0.0
 end_load = true
 max_tran_ns = 0.5
 sigma = 3.0
@@ -1134,6 +1233,9 @@ pi_per_span = 8
 
 `--json` prints the full record: target, golden length and count, the
 golden delays and transitions and every step per drive, and the answer.
+Exit codes: 0 on success, 1 for a `ConfigError`, 2 for invalid flags
+(`--target-pct`, `--golden-um`, `--max-tran-ns`) or a `RouteError`/`PlanError`/
+`OSError`, and 130 on Ctrl-C/cancellation.
 
 ### `longhaul sweep`
 
@@ -1146,10 +1248,14 @@ See [Sweeps](#sweeps).
 ### `longhaul gui`
 
 ```sh
-uv run longhaul gui --config X
+uv run longhaul gui --config X [--root PATH]
 uv run longhaul gui --config X --solve solve.toml --sweep sweep.toml --opt optimize.toml
-uv run longhaul gui --resume ./longhaul/runs/<run-id>
+uv run longhaul gui --resume ./longhaul/runs/<run-id> [--config X]
 ```
+
+`--root` chooses the workspace umbrella. `--resume` cannot be combined with
+`--root`, `--solve`, `--sweep` or `--opt`; with `--resume`, `--config` is
+optional when the saved snapshot carries `config_path` (pass it to override).
 
 `--solve` loads a Solve file into the Solve tab at startup, before any
 `--sweep`/`--opt` file, so those tabs' first-open Import sees it. `--sweep`
@@ -1312,10 +1418,11 @@ the status bar then reports a clickable `file://` link to the written file.
 **Export HTML report...** in the Solve tab's bottom bar (beside Copy text, Copy
 JSON, View netlist and Export schematic...; enabled whenever there is a current
 result and no solve is running) writes a single self-contained offline HTML
-report. The Save As dialog offers two filters, **HTML report — dark theme** and
-**HTML report — light theme**, choosing the report's initial theme; the file
-name defaults to `<layer>_<family><drive>_L<length>_N<n>_report.html` (without
-`_N<n>` when no stage count was selected). **Open in browser after saving** is
+report. The Save As dialog offers two filters, **HTML report — dark theme
+(*.html)** and **HTML report — light theme (*.html)**, choosing the report's
+initial theme; the file name defaults to
+`<layer>_<family><drive>_L<length>_N<n>_report.html` (without `_N<n>` when no
+stage count was selected). **Open in browser after saving** is
 checked by default, remembers its choice for the rest of the session, and
 launches the saved file through the desktop's default HTML/browser opener; the
 status bar reports a clickable `file://` link to it. The report contains, in
@@ -1329,9 +1436,9 @@ order:
    Routes, Supply & Operating Point, Simulator & Extraction, and Provenance &
    Thresholds (including Liberty thresholds).
 3. **Results** — headline KPI summary cards, the full output-registry tables,
-   collapsible metric breakdown notes, and a per-stage breakdown table that
-   highlights the worst delay, transition and IR drop and marks the schematic
-   zoom stage.
+   the per-stage breakdown table (highlighting the worst delay, transition and
+   IR drop and marking the schematic zoom stage), and collapsible metric
+   breakdown notes.
 4. **End-of-Line Waveform** — a scalable SVG with both dark and light variants
    embedded and a **Download SVG** button.
 5. **SPICE Netlist** — an interactive, zero-dependency, syntax-highlighted code
@@ -1360,8 +1467,8 @@ The results area has two tabs:
   result tables stay hidden. Reachable results lead with base delay, late
   variation delay, arrival window, base delay / length, stages, energy per cycle
   and area, followed by grouped tables for the remaining registry values
-  (timing, variation, structure, energy, supply, RC), formatted through the
-  output registry; a value the result does not carry is left out, and the
+  (timing, variation, structure, energy, supply, RC, wire, polarity), formatted
+  through the output registry; a value the result does not carry is left out, and the
   polarity group appears only when the solve applied, or tried to apply, a
   polarity fix. Summary labels match the table labels; in particular **Base
   delay** is the late-critical edge's nominal delay while **Worst nominal
@@ -1439,7 +1546,7 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
   legend sits above the plots when there is more than one series. Click a plot,
   or pick it beside **Enlarge**, to open it enlarged in its own window; the
   Enlarge picker is disabled with the placeholder **Plot** until plots exist.
-- The run is recorded under the cache directory's `sweeps` folder, like the CLI.
+- The run is recorded under the run directory's `sweeps` folder, like the CLI.
 - **Save**, **Save as...** and **Load...** write and read a sweep file;
   **Export** copies `points.csv` and `sweep.toml` and writes a PNG per output
   and `index.html`.
@@ -1556,9 +1663,13 @@ family = "buf"
 max_tran_ns = 0.5
 ```
 
-Any `RouteInputs` field, and `max_tran_ns`, can be the x axis or a group-by
-parameter, but not both. Output names are the field names of `longhaul solve
---json`, so the CSV columns, the sweep file and the plots share one vocabulary.
+Any scalar `RouteInputs` field, `max_tran_ns`, and `sigma`, can be the x axis
+or a group-by parameter, but not both. Output names are the field names of
+`longhaul solve --json`, so the CSV columns, the sweep file and the plots share
+one vocabulary; `outputs` accepts only `outputs.plottable_names()` (panel-only
+names are rejected) plus legacy aliases such as `gap_um`/`min_gap_um`. Numeric
+ranges on `max_tran_ns` or `length_um` require both `from` and `to` (their grids
+have no finite upper bound).
 
 An optional `[sides]` table puts neighbor wires beside the victim wire and
 simulates them switching together with it:
@@ -1629,21 +1740,25 @@ and the message names the two fixes: raise the budget or group by fewer values.
 A numeric x axis given only `from` and `to` gets
 `min(grid size, max_points // curves)` values spread evenly over its range,
 endpoints included, snapped to the slider grid. A `max_tran_ns` x axis is the
-exception: it uses every value in its grid, because limits share one physical
-route, up to a limit of 1,000,000 plotted points. An explicit `count` or `step`
-is never thinned: if its sampling would exceed `max_points`, the plan is
-refused with the requested sample count, the resulting route count and the
-budget, before any sample list is built. A categorical x axis is never thinned.
-Before running, the command prints the plan with the number of cached routes
-and an estimated time.
+exception: it uses every value in its `from`/`to` grid, because limits share
+one physical route, up to a limit of 1,000,000 plotted points. An explicit
+`count` or `step` is never thinned: if its sampling would exceed `max_points`,
+the plan is refused with the requested sample count, the resulting route count
+and the budget, before any sample list is built. A categorical x axis is never
+thinned. The planner refuses a plan that would draw more than 32 curves
+(`MAX_CURVES = 32`); it does not truncate them. Before running, the command
+prints the plan with the number of cached routes and an estimated time.
 
 ### The run directory
 
-Without `--out` the run goes to `<cache>/sweeps/<timestamp>-<name>/`. The
-directory name is the run's `sweep_id`, which every solve record carries.
+Without `--out` the run goes to
+`<root>/runs/<run-id>/sweeps/<timestamp>-<name>/` (under the launch-directory
+umbrella root described in [Cache and run directories](#cache-and-run-directories)).
+The directory name is the run's
+`sweep_id`, which every solve record carries.
 
 - `sweep.toml`: the sweep as run, with a `[provenance]` table (config path,
-  version, setting digests, x values, curves, skipped points)
+  version, sweep_id, setting digests, x values, curves, skipped points)
 - `points.csv`: one row per point, written as each point finishes
 - `<output>.png`: one plot per output
 - `index.html`: all plots on one interactive page (`--html`)
@@ -1653,7 +1768,8 @@ directory name is the run's `sweep_id`, which every solve record carries.
 A `sweep.toml` from a run directory is itself a sweep file. On a replay the
 recorded setting digests are compared with the current ones; a difference
 prints `warning: settings changed since this run was recorded: ...`, and
-`--strict` turns that warning into exit 2. A plot draws at most 32 curves.
+`--strict` turns that warning into exit 2. A plan with more than 32 curves is
+refused before plotting (`MAX_CURVES = 32`).
 
 The recorded settings hold the probe identity **and**, beside it, a versioned
 `run_fingerprint`: the stage-scan settings, the inherited defaults, the grids a
@@ -1668,10 +1784,11 @@ refuses it.
 ### Exit codes
 
 - 0: every point finished as `met` or `cannot_meet`
-- 1: at least one point failed
-- 2: a sweep file, config or plan error, an out-of-domain override, an `--out`
-  directory that already holds a `points.csv`, or `--strict` refusing a changed
-  or unverifiable replay
+- 1: at least one point failed, `abort_on_failure` stopped the run, or a
+  `ConfigError` stopped the command
+- 2: a sweep file/`PlanError`, `RouteError`, `OSError`, an argparse error, an
+  out-of-domain override, an `--out` directory that already holds a
+  `points.csv`, or `--strict` refusing a changed or unverifiable replay
 - 130: Ctrl-C; the run is cancelled and the partial results are written
 
 ## Optimizing a route
@@ -1685,57 +1802,110 @@ candidate (the reference solve included), cancels the work in flight, and
 keeps the rows and best design evaluated so far.
 
 Say the length, the transition limit, the spacing and the plane/over rules are
-fixed, and the layer, the driver and the wire width are yours to choose. Then:
+fixed, and the layer, the driver and the wire width are yours to choose. The
+shipped example leaves `# layer = "all"` commented out (uncomment it to search
+layers too) and searches drive and width:
 
 ```toml
 # configs/delay-example.optimize.toml (the shipped copy)
 [optimize]
 name = "delay-example"
 budget_sims = 400     # newly simulated probes; cached ones are free
+jobs = 12             # candidates in flight; default is half the machine's workers
 
 [objective]
-delay = 1.0           # late variation delay, window, energy, area, or a weighted blend
+# The score is sum(weight * metric / the locked base design's metric).
+# delay is the late variation delay; window is late - early.
+delay = 1.0
 window = 0.0
+energy = 0.0
+area = 0.0
 
 [lock]
+# Omitted RouteInputs fields inherit config.toml defaults; `max_tran_ns` must
+# appear in either [lock] or [free].
 length_um = 5000.0
 max_tran_ns = 0.4
 spacing_factor = 1.0
+# Relative rules: the layer below follows one layer down and the layer above
+# one layer up, so every candidate layer is compared like for like (FOX / none
+# at the stack's ends).
 below_layer = "one_below"
 above_layer = "one_above"
 below_density = 0.3
 above_density = 0.3
+below_scale = 1.0
+above_scale = 1.0
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
+vdd_boost_pct = 0.0
 via_cuts = 1
 
 [free]
-layer = "all"
+# "all" expands to every routing layer / catalog value; a list names values; a
+# { min, max, step } table is a range on the slider grid.
+#
+# max_tran_ns can be searched too, as a list or a range, instead of locked above.
+# It is the one knob whose delay response is U-shaped: a loose limit selects fewer
+# stages and a tight one selects more, and neither end is usually the fastest.
+# layer = "all"
 drive = [1, 2, 4, 8, 16]
 width_factor = { min = 1.0, max = 4.0, step = 0.5 }
+
+[search]
+tol = 0.001           # relative improvement that counts as a move
+restarts = 1          # independent descents from the best distinct seeds
+seed_max = 64         # the seed factorial's candidate budget
+
+# Neighbor wires beside the victim wire, always simulated. Uncomment to change
+# them (see the README's Sweep file section for what each key means).
+# [sides]
+# period_ns = 20.0
+# timing = "launched"
+# left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
+# right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
 ```
 
-An optional `[sides]` table — the same one the Sweep file documents above —
-puts neighbor wires beside the victim wire in every candidate the search
-solves; a file without it uses the defaults (both neighbors `opposite`,
-`launched`, 20 ns). An `active` key is refused as removed in 0.10.0, as in
-Sweep files.
+Omitted `[lock]` fields inherit config defaults; only `max_tran_ns` must appear
+in `[lock]` or `[free]`. Only `vth`, `family`, `drive`, `layer`, `width_factor`
+and `max_tran_ns` are valid `[free]` knobs (the other route fields are anchored
+and monotonically better at a bound). The optional `[search]` table sets `tol`
+(default 0.001, `0 < tol < 1`), `restarts` (default 1) and `seed_max` (default
+64); `[optimize] sigma` overrides the config's N-sigma for the study (default
+uses `variation.sigma`). An optional `[sides]` table — the same one the Sweep
+file documents above — puts neighbor wires beside the victim wire in every
+candidate the search solves; a file without it uses the defaults (both
+neighbors `opposite`, `launched`, 20 ns). An `active` key is refused as removed
+in 0.10.0, as in Sweep files.
 
 ```sh
 uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
-  --opt configs/delay-example.optimize.toml --html
+  --opt configs/delay-example.optimize.toml \
+  [--jobs N] [--budget-sims N] [--out DIR] [--html] [--strict] [--json]
 ```
 
-It prints each wave as it finishes and the winning design:
+`--jobs` overrides candidates in flight (default `farm_max_jobs(tech) or
+tech.workers // 2`), `--budget-sims` overrides the file's `budget_sims`,
+`--out` chooses the output directory (refusing one that already holds
+`candidates.csv`), `--html` adds `optimize.html`, `--strict` refuses a replay
+whose recorded settings changed or lack a fingerprint, and `--json` prints only
+the best-design document to stdout.
+
+It prints each wave as it finishes and the winning design (illustrative
+numbers; the current output also includes `log:`, `stop reason:` and `wrote`
+lines):
 
 ```
+log: /path/to/longhaul/runs/<run-id>/logs/optimize.log
 wave 1 (reference): 1 candidates, 0 new probes, 15 cached
 wave 2 (seed): 24 candidates, 87 new probes, 425 cached, best 1174.1 ps N=3 TopMetal1 buf_16 w=1
 reference: N=15 Metal4 buf_4 w=1 s=1 late variation delay 8.56 ns window 0 ps energy 4.218 pJ area 217.7 um2
 best: N=3 TopMetal1 buf_16 w=1 s=1 | late variation delay 1.174 ns, window 0 ps, energy 2.237 pJ, area 136.1 um2, objective 0.1372
 rows: 25, new probes: 87, cached: 440, waves: 2, stopped: budget
+stop reason: the probe budget ran out
 pareto: 2 designs
+wrote /path/to/longhaul/runs/<run-id>/optimizations/<timestamp>-delay-example
 ```
 
 `max_tran_ns` can be locked (above) or searched, like any other knob: put it under
@@ -1769,8 +1939,8 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
   launches. Failed attempts count and cache hits are free. The budget caps
   launches for candidate selection. An out-of-domain normalization reference
   has separately reported probe costs.
-- **Candidates run in waves.** One pool holds `jobs` candidates (default: half
-  the machine's workers) and each candidate's stage-count scan runs with
+- **Candidates run in waves.** One pool holds `jobs` candidates (default:
+  `farm_max_jobs(tech) or tech.workers // 2`) and each candidate's stage-count scan runs with
   `batch = 1`, so a probe is the unit of parallelism and the machine is never
   oversubscribed. Candidates still in the current wave can finish entirely from
   cache after the budget is spent. Candidates that need another launch report
@@ -1810,7 +1980,8 @@ marks those rows in bold.
 
 ### The run directory
 
-Without `--out` a run goes to `<cache>/optimizations/<timestamp>-<name>/`:
+Without `--out` a run goes to
+`<root>/runs/<run-id>/optimizations/<timestamp>-<name>/`:
 
 - `optimize.toml`: the problem as run, with provenance (config, version,
   setting digests and the run fingerprint, candidate count)
@@ -1824,9 +1995,13 @@ Without `--out` a run goes to `<cache>/optimizations/<timestamp>-<name>/`:
 line, wave summary and run path goes to stderr. A run cancelled before a winner
 exists writes no document at all and still exits 130.
 
-Exit codes: 0 when a feasible design was found, 1 when none was, 2 for a bad
-problem file, an out-of-domain override or a refused replay, 130 on Ctrl-C or a
-cancelled search, winner or not.
+Exit codes: 0 when a feasible winner was found and the run was not cancelled or
+aborted; 1 when no feasible design was found, when `abort_on_failure` stopped
+the run as `"aborted"` (even if a winner exists), or for a `ConfigError`; 2 for
+a bad problem file/`PlanError`, an out-of-domain `RouteError`, `OSError`, an
+argparse error, an `--out` directory that already holds `candidates.csv`, or a
+refused replay under `--strict`; 130 on Ctrl-C or a cancelled search, winner or
+not.
 
 ### The Optimize tab
 
@@ -1977,8 +2152,9 @@ workers however large `max_jobs` is, and only the probes scale with the farm.
 
 The farm needs `bsub`, `bjobs` and `bkill` on the submit host and the same
 Python environment and simulator on the execution hosts. Farm jobs always
-stage under the run's own farm directory, `longhaul/runs/<run-id>/farm`
-below the launch umbrella — there is no configurable staging directory any
+stage under the run's own farm directory, `<root>/runs/<run-id>/farm`
+under the launch umbrella (`--root`/`$LONGHAUL_ROOT`, default
+`<launch-dir>/longhaul`) — there is no configurable staging directory any
 more (naming one in `[execution.lsf]` is a config error) — so launch from a
 directory on a shared filesystem mounted at the same absolute path on the submit
 and execution hosts: the request points the worker at staged input files by
@@ -2015,9 +2191,14 @@ account.
 a function from a `SolveResult` to a value — that the results panel, the CLI
 summary, the JSON and the sweep tool all read. That keeps them from disagreeing
 about what a number means. Every name is a flat top-level key in `longhaul
-solve --json`, so a script never parses the summary text. The panel-only
-entries (Elmore estimate, wire R/C, worst-transition stage and edge, polarity)
-are marked `plottable = False`.
+solve --json`, alongside nested objects (`route`, `probe`, `settings`,
+`facts`, `geometry`, `variation`, `probe_keys`, `failed`, etc.), so a script
+never parses the summary text. Entries marked `plottable = False` are
+panel/JSON-only (not sweep outputs); these include `delay_worst_s`,
+`critical_edge`, `elmore_delay_s`, `worst_tran_stage`/`worst_tran_edge`, wire
+`r_ohm_per_um`/`c_*_f_per_um`/`r_total_ohm`, `min_space_um`/`track_pitch_um`,
+`vdd_v`, `ir_drop_v`/`ir_drop_stage`/`ir_drop_edge`, the RC component rows,
+`via_r_stage_ohm`, and the polarity entries.
 
 ### RC
 
@@ -2032,7 +2213,8 @@ The **RC** group says what the route's wire presents, in two forms:
   and the explicit neighbor wires, also unscaled. The
   effective detail closes with the scales in force —
   `under x 1.2, over x 1.1; substrate and coupling as extracted`, naming
-  only the scales that are not 1, or just `as extracted` when both are 1.
+  only the scales that are not 1, or `as extracted` when both are 1; whenever
+  a probe is active it also appends `; the cycle deck simulates the neighbors`.
 
 It lists both for the whole route (`Raw C, route`, `Effective C, route`) and per
 stage (`Raw C / stage`, `Effective C / stage`), where a stage is the route over
@@ -2069,31 +2251,55 @@ The names are:
 |---|---|
 | timing | `delay_rise_s`, `delay_fall_s`, `delay_worst_s`, `delay_per_um_s`, `worst_tran_s`, `elmore_delay_s`, `worst_tran_stage`, `worst_tran_edge` |
 | variation | `delay_base_s`, `delay_early_s`, `delay_late_s`, `sigma_early_s`, `sigma_late_s`, `window_s`, `critical_edge` |
-| repeaters | `n_stages`, `repeaters`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2` |
+| structure | `n_stages`, `stage_length_um`, `cells`, `area_um2`, `area_per_mm_um2` |
 | energy | `energy_rise_j`, `energy_fall_j`, `energy_cycle_j`, `power_per_ghz_w`, `energy_per_mm_j`, `ideal_ratio`, `leakage_w` |
+| supply | `vdd_v`, `cell_vdd_min_v`, `ir_drop_pct`, `ir_drop_v`, `ir_drop_rise_pct`, `ir_drop_fall_pct`, `ir_drop_stage`, `ir_drop_edge` |
 | rc | `c_raw_total_f`, `c_total_f`, `c_raw_stage_f`, `c_stage_f`, `c_couple_stage_f`, `c_below_stage_f`, `c_above_stage_f`, `c_sub_stage_f`, `c_ground_stage_f`, `load_stage_f`, `r_stage_ohm`, `via_r_stage_ohm` |
 | wire | `r_ohm_per_um`, `c_f_per_um`, `c_ground_f_per_um`, `c_couple_f_per_um`, `r_total_ohm`, `min_space_um`, `space_um`, `track_pitch_um` |
 | polarity | `polarity_fix`, `polarity_alt_delay_s` |
 
-Sweep files written before the rename may still list `gap_um` or `min_gap_um`;
-they load and plot the new `space_um` and `min_space_um` names.
+Sweep files written before the rename may still list `gap_um` or `min_gap_um`
+in their `outputs` list; they load and plot the new `space_um` and
+`min_space_um` names (axis/fixed parameter names do not accept the old
+aliases).
 
-## Cache
+## Cache and run directories
 
-Simulation results live in `$XDG_CACHE_HOME/longhaul/`, or
-`~/.cache/longhaul/` when that is unset, empty or relative. It holds:
+Every CLI invocation creates a fresh run workspace under an umbrella root taken
+from `--root PATH`, else `$LONGHAUL_ROOT`, else `<launch-dir>/longhaul`:
+
+```
+<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/
+  cache/          # probes.jsonl, solves.jsonl, probes/<key>/, magic/, lpe/, lpe_views/, lpe_reduced/
+  logs/           # one log per invocation (<command>.log); GUI uses gui.log + study logs
+  tmp/            # scratch, matplotlib config, doctor staging
+  assets/         # space-free symlink aliases for paths containing spaces
+  farm/           # LSF job directories
+  sweeps/         # timestamp-name sweep run directories
+  optimizations/  # timestamp-name optimize run directories
+```
+
+`run_dir.py` consults neither `$XDG_CACHE_HOME` nor `~/.cache`. Separate CLI
+invocations get separate run directories and therefore isolated probe caches;
+cache reuse happens within one invocation (e.g. repeated probes in a
+solve/sweep/optimize run), within a GUI session, or via `longhaul gui --resume`
+(which reopens the existing run directory and cache). The `cache/` directory
+holds:
 
 - `probes.jsonl`: one line per newly simulated probe (route, settings, N,
-  delays, transitions, energy)
+  delays, transitions, energy, plus farm execution provenance when applicable)
 - `solves.jsonl`: one line per solve that returns, including cancelled and
   failed ones (route, limit, status, settings, and the key of every probe used
   and whether it came from cache). A route rejected as invalid, or a solve that
   **raises** before returning (for example a Magic timeout during the warm-up),
   is not recorded.
 - `probes/<key>/`: the run directory of each probe, with `probes/failed/` for
-  rejected runs and unreadable entries
+  rejected runs and unreadable entries (published probe files: `cycle.sp`,
+  `cycle.log`, `cycle_wave.dat`, `result.json`, `key.json`; farm runs add
+  scheduler/packrat artifacts)
 - `magic/<key>.json`: extracted wire capacitances
 - `lpe/<key>.spice`: LPE cell netlists extracted by Magic, one per cell
+- `lpe_views/`: per-cell views split from `spice.lpe.prebuilt_libraries`
 - `lpe_reduced/<key>.spice`: the same netlists after RC reduction
 
 The settings recorded with each probe and solve are the config-only inputs,
@@ -2194,7 +2400,7 @@ uv run pytest -n0 --pdb       # serially, to debug one failure
 
 The suite runs in parallel (pytest-xdist), one worker per physical core the
 process may use (`tests/conftest.py`). On a 12-core desktop the fast tier
-(`-m "not slow"`, about 2370 tests) takes about 35 seconds and both tiers
+(`-m "not slow"`, about 2640 tests) takes about 25 seconds and both tiers
 together about 3 minutes; the slow tier is the simulation-backed tests (real
 solves, calibration, convergence, energy). Run the fast tier while editing and
 both before a commit. Any single test is stopped after 900 seconds
@@ -2207,9 +2413,11 @@ tests still shell out to ngspice and Magic.
 
 `tests/test_packaging.py` checks that importing the CLI pulls in no Qt or
 plotting module, that those packages stay optional, that the locked PyQt6
-wheels are tagged for glibc 2.28, and that every vendored binary stays within
-that floor. The separate clean-install check, including the `xvfb-run` xcb
-window check, is `scripts/smoke_install.sh`, described under
+wheels are tagged for glibc 2.28, that every vendored binary stays within that
+floor, that `vendor/wheels/` carries the pinned offline wheels and the built
+sdist includes the wheelhouse, and that the wheel carries the expected native
+platform tag/assets. The separate clean-install check, including the
+`xvfb-run` xcb window check, is `scripts/smoke_install.sh`, described under
 [Quick start](#quick-start).
 
 The slow convergence tests check that results do not change by more than 0.5%
@@ -2223,29 +2431,45 @@ the leakage magnitude.
 
 ```
 src/longhaul/
-  cli.py            command line: check, solve, sweep, gui
+  cli.py            command line: check, solve, calibrate, doctor, sweep, optimize, gui, demo
   solve.py          the smallest-passing-N search
   probe.py          one probe: the cycle deck, cache, waveform decimation
-  deck.py           the ngspice deck builder
+  deck.py           shared SPICE/deck rendering helpers
+  active_deck.py    the cycle deck circuit (victim, neighbors, outer routes)
+  transient.py      transient backend interface and retry machinery
+  spectre.py        Spectre deck/runner/PSF backend
+  psf.py            PSF ASCII parser
+  meas_dialect.py   native measurement renderers (ngspice, HSPICE)
+  measure.py        measurement evaluation and waveform signals
   model.py          RouteInputs, the π wire model, the Elmore estimate
+  sides.py          side-route settings and validation
   tech.py           config + catalog + stack + tool identities
   config.py         the TOML schema and validation
+  config_update.py  tracked-option reporting and `check --update`
+  run_dir.py        launch umbrella and per-run workspace layout
   catalog.py        Liberty → selectable cells
   liberty.py        find and load Liberty sources
   techlef.py        LEF layers and vias
   magic_cap.py      wire R/C from Magic extraction
   magic_rules.py    Magic tech rules
   lpe.py            cell extraction and RC reduction
+  lpe_library.py    multi-cell prebuilt library splitting
   reduce.py         the vendored reducer's interface
   ngspice.py        run decks, parse measurements, cancel
+  execution.py      local/LSF probe executor seam
+  lsf.py            LSF scheduler client/executor
   outputs.py        one vocabulary for every number
-  sweep*.py         sweep file, planner, runner, plots
-  optimize*.py      optimizer search, problem file, run exports
-  gui/              PyQt6 interface, Solve, Sweep and Optimize tabs
+  sweep.py          sweep planner/runner; sweep_spec.py schema; sweep_io.py exports
+  optimize.py       optimizer search; optimize_spec.py schema; optimize_io.py exports
+  calibrate.py      π-per-span calibration
+  doctor.py         config/load/probe/farm diagnostics
+  variation.py      LVF sigma and variation summaries
+  gui/              PyQt6 interface, Solve, Sweep and Optimize tabs, report assets
+  demo/             packaged demo config, PDK subset, OSDI and reducer binary
 tests/              fast and slow tests
-configs/            shipped TOML config
-vendor/             the pinned RC reducer subtree
-docs/               design, plans and studies
+configs/            shipped TOML configs (including delay-example.optimize.toml)
+vendor/             pinned RC reducer subtree and vendor/wheels/ offline wheelhouse
+docs/               config-guide.md, spectre-bringup.md, design, plans and studies
 ```
 
 ## Known limitations
@@ -2259,8 +2483,10 @@ docs/               design, plans and studies
   half-period is infeasible at that period and is skipped, not retried
   longer; a probe is accepted only when all delays and transitions are
   finite and the transitions positive.
-- Wire capacitance comes from Magic extraction of a three-wire test structure,
-  so it models a wire with neighbours on both sides, not an isolated one.
+- With the default `magic` wire-RC backend, wire capacitance comes from Magic
+  extraction of a three-wire test structure, so it models a wire with
+  neighbours on both sides, not an isolated one. A site `rc.backend` supplies
+  its own RC model instead.
 - Every solve needs a reducer binary (`[spice.lpe.reduce] algorithm` other
   than `none`). One ships prebuilt in `vendor/`; `$LONGHAUL_REDUCER` or the
   config's `binary` can point at another, and the subtree rebuilds as shown

@@ -8,7 +8,7 @@ When a step is confirmed, record the Spectre version (`spectre -W`) next to it i
 
 ## How longhaul drives Spectre
 
-- **Deck:** `spectre.render_spectre` writes `<edge>.sp`, read in Spectre's SPICE mode. `tests/golden/spectre_buf4_end_load_n3_rise.sp` shows a complete one.
+- **Deck:** `spectre.render_spectre` returns the deck text, which `spectre.run_spectre_deck` writes as `<edge>.sp`; it is read in Spectre's SPICE mode. `tests/golden/spectre_active_buf4_n3.sp` shows a complete one.
   - **Shared with ngspice:** `deck.render_shared` writes the cards both simulators read, character for character the same in both decks:
     - `.option TEMP=<C>`;
     - `.lib <file> <section>`, with the path unquoted;
@@ -21,10 +21,10 @@ When a step is confirmed, record the Spectre version (`spectre -W`) next to it i
     - `.end`.
 
   The design rule: a card both simulators read stays shared, and anything only Spectre needs goes in `render_spectre`, in the Spectre language if SPICE mode has no card for it.
-- **Command:** `spectre.run_spectre_deck` runs `spectre -format psfascii -raw <edge>.raw +log <edge>.spectre.log <edge>.sp`. A non-zero exit status is a failure.
+- **Command:** `spectre.run_spectre_deck` runs `spectre -format psfascii -raw <edge>.raw +log <edge>.spectre.log [*spice.simulator_args] <edge>.sp`; any configured `spice.simulator_args` (`*extra`) are inserted after `+log` and before the deck filename. A non-zero exit status is a failure.
 - **Output:** `<edge>.raw/timeSweep.tran.tran` if it exists, else `<edge>.raw/timeSweep.tran`: the name Spectre gives the first SPICE `.tran`. `psf.read_psf_ascii` reads it.
 - **Measurements:** computed in Python (`measure.evaluate`) from the saved waveforms, with ngspice `meas` semantics: first crossing, linear interpolation, trapezoid integrals.
-- **Identity:** the output of `spectre -W`, the sha256 of the `spectre` on the PATH, and the value of `spectre_DEFAULTS` or `SPECTRE_DEFAULTS` when either is set (`spectre.spectre_identity`). It is part of every probe key, so cached results never mix Spectre versions or site default options.
+- **Identity:** the output of `spectre -W`, the sha256 of the `spectre` on the PATH, and both `spectre_DEFAULTS` and `SPECTRE_DEFAULTS` independently when present (`spectre.spectre_identity`). It is part of every probe key, so cached results never mix Spectre versions or site default options.
 
 ## Keep proprietary data out of this repository
 
@@ -39,7 +39,7 @@ Foundry models, site wire RC and via data stay in the overlay.
 - **Check:** run `spectre -W` and `spectre -V`. Find out whether the `spectre` on the PATH is a wrapper script.
 - **Expect:** `-W` prints a stable line that changes with every release and ISR. It returns quickly and checks out no license. Spectre 24.1.0.078 prints that line on stderr and nothing on stdout; `tool_version` reads stderr when stdout is empty.
 - **If not:** change `spectre_identity`.
-  - If `-W` is slow or takes a license, that is acceptable, because it already runs only once per run, in `Tech.begin_run`. Say so in its docstring.
+  - If `-W` is slow or takes a license, that is acceptable, because it runs only at startup/run boundaries: `load_tech` calls `spectre_identity()` when constructing the backend, and `refresh_identity()` / `Tech.begin_run` re-identifies it for each logical run. Say so in its docstring.
   - If the wrapper's sha256 never changes between versions, that is fine as long as the `-W` text does.
 - **Also check site defaults.** Spectre prepends options from `%S_DEFAULTS` (`%S` is the name it runs as) or else `SPECTRE_DEFAULTS`, and a wrapper script can add more. Read the command line Spectre echoes at the top of its log.
   - The two environment variables are already in the identity.
@@ -90,7 +90,7 @@ Foundry models, site wire RC and via data stay in the overlay.
 - **If not:**
   - `run_spectre_deck` chooses the file, and `read_psf_ascii` parses it.
   - Add a trimmed copy of the real layout, rebuilt from synthetic values, as a fixture under `tests/fixtures/spectre/`, with a test.
-- **Then decide whether probes keep the PSF.** A local run leaves `<edge>.raw/` and `<edge>.spectre.log` in the published probe directory, at full resolution; ngspice probes keep only the decimated waveform. A farm run keeps neither, because the worker copies back only the deck, the log and the waveform file.
+- **Then decide whether probes keep the PSF.** A local run leaves `<edge>.raw/` and `<edge>.spectre.log` in the published probe directory, at full resolution; ngspice probes keep only the decimated waveform. A farm run does not keep `<edge>.raw/`, but `farm_worker.py` copies back `<edge>.sp`, `<edge>.log`, `<edge>.spectre.log`, and `<edge>_wave_full.dat` (so `spectre.log` is kept too).
   - **Check:** the size of one probe directory after a typical route.
   - **If it is large:** delete `<edge>.raw/` in `run_spectre_deck` once the waveform file is written, so local and farm probes match. `SpectreTransientBackend.parse_output` re-reads that PSF, but nothing in longhaul calls it; drop it or make it read the waveform file.
   - **If it is small and useful:** keep it while bring-up lasts, and decide again afterwards.
@@ -137,7 +137,7 @@ Spectre's SPICE mode also accepts HSPICE `.measure` statements. Use them once as
 - **If not:**
   - If Spectre exits 0 after errors, make `run_spectre_deck` read the log's final `spectre completes with N errors` line and fail when N > 0.
   - Decide whether "no license" should fail at once or wait. A long license queue can run into `DECK_TIMEOUT_S` (600 s).
-- **Check the retry:** set `max_tran_ns` too short for one route. The first run must end with a missing measurement, and the retry with a doubled stop time must succeed.
+- **Check an infeasible cycle:** set `max_tran_ns` too short for one route. Cycle probes set `retries=0` and use the fixed `CycleTiming.tstop_s` (quiet window plus two periods), so an unsettled cycle does not retry with a doubled stop time: it returns `infeasible` with its reason and is cached like any other probe result.
 
 ## 8. The farm
 
@@ -160,10 +160,14 @@ Spectre's SPICE mode also accepts HSPICE `.measure` statements. Use them once as
 The overlay selects its backend with `[rc] backend = "<module>:<callable>"`. The callable takes the `Config` and returns a `WireRCBackend`.
 
 - **Contract:**
-  - `rc_per_um` returns ohm/um and F/um. `c_f_per_um` must equal ground plus coupling.
+  - `rc_per_um` returns ohm/um and F/um. `c_f_per_um` must equal ground plus coupling; coupling is the total to both same-layer neighbors and is never scaled. It may return an `RCPerUm` with all three of `c_below_f_per_um`, `c_above_f_per_um`, and `c_sub_f_per_um` set (summing to `c_ground_f_per_um`) or all three `None` (no plane scaling possible).
   - `via_cut_ohm` is optional. It defaults to the tech LEF's cut-layer `RESISTANCE`, and a cut layer with none is refused at load.
-  - `identity` must change whenever the backend's data changes, because it is part of every probe key. A stale identity silently reuses old results.
+  - `name` is used in refusal messages; `identity` must change whenever the backend's data changes, because it is part of every probe key and the technology revision. A stale identity silently reuses old results.
   - `requires_tools = False`, unless the backend runs a tool that `Tech.begin_run` must re-identify.
   - `supports_over_under_planes()` says whether ground and over planes may be chosen.
+  - `supports_layer_density()` (default `False`) says whether `rc_per_um` models normalized `below_density`/`above_density` on adjacent routing layers; when false, density controls are disabled and density cannot be swept.
+  - `below_layer_choices(stack, layer)` and `above_layer_choices(stack, layer)` (optional, default `None` = the adjacent choices) return the planes a layer really offers; a tuple in stack order names `FOX` or a metal below / a metal above or `none`. A backend whose offered planes are not freely combinable overrides `supports_plane_pair(stack, layer, below_layer, above_layer)` to say which resolved pairs it models.
+  - `input_files()` (optional, default `()`) returns `(path, config_key)` pairs the backend reads; they are checked at load, hashed into the technology revision/input hashes, and deduplicated against config files. `refresh(cancel=None)` (optional no-op) is called at every `begin_run` to re-identify tools and drop stale caches. `summary(cfg)` (optional, default `None`) supplies the one-line `Wire RC: <name> — <summary>` text for `check`/`doctor`.
+  - A site backend's own settings live in optional `[rc.options]` (any TOML values), read through `Config.rc_options` (read-only mapping) and recorded in the technology revision. The backend resolves any path-valued options explicitly with `Config.resolve_path(value)`; longhaul does not rewrite the table.
 - **Check:** for one route, compare R and C per um, and the via resistance from pin layer to route layer, against an extraction from the site flow.
-- **Check that no Magic setting is needed:** with `[rc]` holding only `backend`, the config must load. Magic and `rc.magicrc` are needed only if a cell has no prebuilt view and must be extracted from GDS.
+- **Check that no Magic setting is needed:** with `[rc]` holding only `backend` and prebuilt views covering every cell, the config must load without Magic keys. `rc.magicrc` and the `magic` executable are still needed if GDS extraction runs (`spice.lpe.gds` for a cell with no prebuilt view).

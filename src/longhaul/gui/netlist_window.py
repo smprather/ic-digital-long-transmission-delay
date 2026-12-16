@@ -21,8 +21,8 @@ from longhaul.probe import ProbeDecks
 from longhaul.solve import SolveResult
 
 STOP_TIME_NOTE = (
-    "The stop time is the first-attempt estimate; if this probe needed a longer "
-    "stop time on a retry, a hand run of this deck can miss a measurement.")
+    "The stop time is the cycle deck's fixed stop window (quiet settle "
+    "plus two half-periods).")
 
 
 def _ask_path(parent: QWidget | None, default: str) -> str:

@@ -1,0 +1,22 @@
+# Agent Guide for `longhaul`
+
+## Setting Up `config.toml` or Onboarding a PDK
+Read [`docs/config-guide.md`](docs/config-guide.md) first. It has the complete key-by-key TOML schema, Liberty `pvt_regex` / `sources` rules, `[cells.rail_pins]` multi-rail mapping, `[lef] ignore_layers`, Magic vs custom `[rc] backend` (`module:callable` + `WireRCBackend`), ngspice vs Spectre + `[spice.lpe]`, starter templates, and `check` / `doctor` troubleshooting.
+
+Validate every config change without polluting the repo:
+```sh
+uv run longhaul check --root /tmp/lh-run --config path/to/config.toml
+uv run longhaul doctor --root /tmp/lh-run --local --config path/to/config.toml
+```
+
+## Run Directories (`--root` / `$LONGHAUL_ROOT`)
+Every CLI invocation creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (`cache/`, `logs/`, `tmp/`, `assets/`, `farm/`, `sweeps/`, `optimizations/`), defaulting to `./longhaul` in the launch directory. Always pass `--root <tmp>` (or export `LONGHAUL_ROOT`) when automating CLI runs so you don't create `./longhaul/` in the workspace and so you know where logs and study outputs land. Separate CLI runs do not share probe caches; reuse happens within one invocation, a GUI session, or `gui --resume`.
+
+## Offline Installs & Environment
+- Private dependencies (`open-eda-file-tools==2026.12.16` EL8 wheels for Python 3.14/3.15 and `lsf-emulator==0.3.0`) live in [`vendor/wheels/`](vendor/wheels/) and are wired via `[tool.uv] find-links` in [`pyproject.toml`](pyproject.toml). See [`vendor/PINNED.md`](vendor/PINNED.md) for checksums and provenance.
+- `uv sync` works without GitHub access for those packages; airgapped builds work with `uv sync --offline --no-index --find-links /path/to/wheelhouse`.
+
+## Test Tiers & Repo Hygiene
+- Fast iteration: `.venv/bin/pytest -q -m "not slow"` (~25 s; excludes ngspice/Magic).
+- Full verification: `.venv/bin/pytest -q` (includes ngspice, Magic, and LSF daemon tests; avoid overlapping heavy ngspice runs on 32 GB hosts).
+- Never commit or revert user-owned scratch files if present in the working tree (e.g. `.commandcode/`, root `solve.toml` / `optimize.toml` / exported report SVGs/HTMLs).
