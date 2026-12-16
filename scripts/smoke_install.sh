@@ -169,7 +169,7 @@ else
 fi
 
 test -d "$LONGHAUL_ROOT/runs" || fail "LONGHAUL_ROOT/runs was not created"
-find "$LONGHAUL_ROOT/runs" -name "*.log" | grep -q . || fail "no run logs were written under LONGHAUL_ROOT"
+[ -n "$(find "$LONGHAUL_ROOT/runs" -name "*.log" -print -quit)" ] || fail "no run logs were written under LONGHAUL_ROOT"
 
 echo "smoke: clean install OK"
 echo "smoke: artifacts: $SCRATCH"
