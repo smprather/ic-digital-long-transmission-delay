@@ -30,9 +30,11 @@ class Runner:
     def __init__(self, *outputs):
         self.outputs = list(outputs)
         self.calls = []
+        self.kwargs = []
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
+        self.kwargs.append(kwargs)
         return self.outputs.pop(0)
 
 
@@ -42,7 +44,7 @@ def test_submit_arguments_and_job_id():
     assert runner.calls == [[
         "bsub", "-q", "batch", "-P", "proj", "-J", "longhaul-abc-1", "-n", "2",
         "-R", "span[hosts=1] rusage[mem=1024M]", "-M", "2048M", "-W", "15",
-        "-o", "/shared/j/scheduler.log", "-e", "/shared/j/scheduler.log",
+        "-oo", "/shared/j/scheduler.log",
         "/bin/sh", "/shared/j/job.sh"]]
 
 
@@ -52,7 +54,7 @@ def test_submit_omits_unset_project_and_memory_limit():
     assert runner.calls[0] == [
         "bsub", "-q", "batch", "-J", "longhaul-abc-1", "-n", "2",
         "-R", "span[hosts=1] rusage[mem=1024M]", "-W", "15",
-        "-o", "/shared/j/scheduler.log", "-e", "/shared/j/scheduler.log",
+        "-oo", "/shared/j/scheduler.log",
         "/bin/sh", "/shared/j/job.sh"]
 
 
@@ -62,8 +64,22 @@ def test_select_goes_first_in_the_resource_string():
     assert runner.calls[0] == [
         "bsub", "-q", "batch", "-P", "proj", "-J", "longhaul-abc-1", "-n", "2",
         "-R", "select[type==X86_64] span[hosts=1] rusage[mem=1024M]", "-M", "2048M",
-        "-W", "15", "-o", "/shared/j/scheduler.log", "-e", "/shared/j/scheduler.log",
+        "-W", "15", "-oo", "/shared/j/scheduler.log",
         "/bin/sh", "/shared/j/job.sh"]
+
+
+def test_submit_disables_mail_and_logs_verbosely(caplog):
+    import os
+
+    runner = Runner(ToolOutput(0, "Job <123> is submitted to queue <batch>.\n", "", 0.1))
+    with caplog.at_level(5, logger="longhaul.lsf"):
+        assert LsfScheduler(runner).submit(spec()) == "123"
+
+    env = runner.kwargs[0].get("env") or {}
+    assert env.get("LSB_JOB_REPORT_MAIL") == "N"
+    assert env.get("PATH") == os.environ["PATH"]
+    messages = [r.getMessage() for r in caplog.records if r.levelno == 5]
+    assert any("bsub" in m and "exit 0" in m for m in messages)
 
 
 def test_no_select_keeps_todays_resource_string():
@@ -726,7 +742,8 @@ def test_lsf_sweep_points_overlap_within_max_jobs(pdk, tmp_path):
     deadline = time.monotonic() + 4.0
     while time.monotonic() < deadline and len(entered) < 2:
         time.sleep(0.01)
-    assert len(entered) >= 2, "second point never started while the first was queued"
+    assert len(entered) >= 2, (f"second point never started while the first was "
+                               f"queued: entered={entered} errors={errors!r}")
     deadline = time.monotonic() + 4.0
     while time.monotonic() < deadline and len(sched.submitted) < 2:
         time.sleep(0.01)
@@ -1290,6 +1307,69 @@ def test_a_failed_farm_probe_brings_back_the_failed_deck_and_logs(pdk, tmp_path)
     # The quarantined staging holds the failed deck as well as its logs.
     (quarantine,) = (tech.cache_dir / "probes" / "failed").iterdir()
     assert (quarantine / "rise.failed.sp").read_text() == "* the failed deck\n"
+
+
+def test_executor_packrats_scheduler_and_request_response_on_success(tmp_path):
+    sched = FakeScheduler(["done"])
+
+    def submit(spec_, job_id):
+        directory = Path(spec_.cwd)
+        (directory / "scheduler.log").write_text("bsub said so\n")
+        write_response(directory)
+
+    sched.on_submit = submit
+    work = work_dir(tmp_path)
+    executor(tmp_path, sched).run_probe(probe_job(), work)
+
+    assert (work / "scheduler.log").read_text() == "bsub said so\n"
+    assert (work / "farm_request.json").is_file()
+    assert (work / "farm_response.json").is_file()
+    assert (work / "rise.sp").is_file()
+
+
+def test_executor_packrats_failed_artifacts_and_puts_scheduler_log_first(tmp_path):
+    sched = FakeScheduler(["failed"])
+
+    def submit(spec_, job_id):
+        directory = Path(spec_.cwd)
+        result = directory / "result"
+        result.mkdir(exist_ok=True)
+        (result / "rise.failed.sp").write_text("* failed deck\n")
+        (result / "rise.failed.spectre.log").write_text("ERROR\n")
+        (result / "rise.attempt0.log").write_text("attempt zero\n")
+        (directory / "scheduler.log").write_text("Job <100>: exited\n")
+        (directory / "response.json").write_text("{}\n")
+
+    sched.on_submit = submit
+    work = work_dir(tmp_path)
+    with pytest.raises(SimulationFailed) as caught:
+        executor(tmp_path, sched).run_probe(probe_job(), work)
+
+    assert caught.value.log_paths[0] == work / "scheduler.log"
+    assert (work / "rise.failed.sp").read_text() == "* failed deck\n"
+    assert (work / "rise.failed.spectre.log").read_text() == "ERROR\n"
+    assert (work / "rise.attempt0.log").read_text() == "attempt zero\n"
+    assert (work / "farm_request.json").is_file()
+    assert (work / "farm_response.json").read_text() == "{}\n"
+    # A plain successful-edge deck is never brought back from a failed job:
+    # that is what keeps a rejected response's artifacts out of the work dir.
+    assert not (work / "rise.sp").exists()
+
+
+def test_executor_defaults_to_the_run_farm_dir(tmp_path, monkeypatch):
+    from longhaul.run_dir import current_run_paths, reset_run_paths
+
+    umbrella = tmp_path / "umbrella"
+    monkeypatch.setenv("LONGHAUL_ROOT", str(umbrella))
+    reset_run_paths()
+    try:
+        exec_ = LsfExecutor(settings(tmp_path, work_dir=None),
+                            scheduler=FakeScheduler(), study_id="study1")
+        assert exec_._work_dir == current_run_paths().farm_dir
+        directory, _name, _request = exec_._prepare(probe_job())
+    finally:
+        reset_run_paths()
+    assert directory.parents[3] == umbrella.resolve()
 
 
 @pytest.mark.slow

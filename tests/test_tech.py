@@ -1401,3 +1401,22 @@ def test_a_look_around_cell_regex_builds_the_same_catalog(
     assert filtered.catalog.cells == tech.catalog.cells
     assert not [r for r in caplog.records if "unfiltered" in r.getMessage()]
     assert len([r for r in caplog.records if "look-around" in r.getMessage()]) == 1
+
+
+def test_load_tech_uses_active_run_paths_and_sets_mplconfigdir(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    from longhaul.run_dir import create_run_paths
+
+    umbrella = tmp_path / "umbrella"
+    monkeypatch.setenv("LONGHAUL_ROOT", str(umbrella))
+    run = create_run_paths(root=umbrella)
+    loaded = load_tech(CONFIG)
+    assert loaded.run == run
+    assert loaded.cache_dir == run.cache_dir.resolve()
+    assert loaded.sweeps_dir == run.sweeps_dir
+    assert loaded.optimizations_dir == run.optimizations_dir
+    assert loaded.tmp_dir == run.tmp_dir
+    assert loaded.farm_dir == run.farm_dir
+    assert Path(os.environ["MPLCONFIGDIR"]) == run.mpl_config_dir

@@ -55,6 +55,7 @@ from longhaul.model import (
 )
 from longhaul.ngspice import CancelToken, ngspice_identity, raise_if_cancelled
 from longhaul.reduce import reduced_cell_netlist
+from longhaul.run_dir import RunPaths, current_run_paths, set_run_paths
 from longhaul.spectre import SpectreTransientBackend
 from longhaul.spice_read import first_subckt, parse_spice
 from longhaul.techlef import LayerStack, layer_stack
@@ -90,6 +91,32 @@ class Tech:
     # The parsed-Liberty memo, kept across run copies so a `begin_run`
     # rebuild reuses unchanged documents.
     liberty_cache: LibertyCache = field(default_factory=LibertyCache)
+    run: RunPaths | None = None
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.run.logs_dir if self.run is not None else self.cache_dir / "logs"
+
+    @property
+    def tmp_dir(self) -> Path:
+        return self.run.tmp_dir if self.run is not None else self.cache_dir / "tmp"
+
+    @property
+    def assets_dir(self) -> Path:
+        return self.run.assets_dir if self.run is not None else self.cache_dir / "assets"
+
+    @property
+    def farm_dir(self) -> Path:
+        return self.run.farm_dir if self.run is not None else self.cache_dir / "farm"
+
+    @property
+    def sweeps_dir(self) -> Path:
+        return self.run.sweeps_dir if self.run is not None else self.cache_dir / "sweeps"
+
+    @property
+    def optimizations_dir(self) -> Path:
+        return (self.run.optimizations_dir
+                if self.run is not None else self.cache_dir / "optimizations")
 
     def __post_init__(self) -> None:
         self.revision = technology_revision(self)
@@ -210,7 +237,7 @@ class Tech:
         if self.cfg.magic_style is None:
             raise ConfigError("rc.magic_style is required for Magic capacitance extraction")
         return extract_cap_per_um(geom, self.cfg.magicrc, self.cfg.magic_style, self.cache_dir,
-                                  self.magic_id, cancel=cancel)
+                                  self.magic_id, cancel=cancel, tmp_dir=self.tmp_dir)
 
     def wire(self, route: RouteInputs, end_cell: Cell | None = None,
              cancel: CancelToken | None = None) -> WireModel:
@@ -307,7 +334,7 @@ class Tech:
                 "rc.magicrc is required for GDS extraction (spice.lpe.gds)")
         generated = extract_cell_lpe(
             name, self.cfg.lpe_gds, self.cfg.magicrc, self.cache_dir,
-            self.magic_id, cell.subckt_ports, cancel=cancel)
+            self.magic_id, cell.subckt_ports, cancel=cancel, tmp_dir=self.tmp_dir)
         # A cancelled extraction must not start the reduction.
         raise_if_cancelled(cancel)
         return _wired_netlist(
@@ -629,14 +656,26 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
               transient_backend: TransientSimBackend | None = None,
               liberty_cache: LibertyCache | None = None,
               progress: LoadProgress | None = None,
-              cancel: CancelToken | None = None) -> Tech:
+              cancel: CancelToken | None = None,
+              *,
+              run: RunPaths | None = None) -> Tech:
     """Load the technology, constructing the default backends only when none is given.
 
     An injected backend that declares `requires_tools = False` runs without the
     corresponding executable on the PATH, so a tool-free backend is a real
     alternative, not just a test stand-in.
     """
-    cfg = load_config(config_path)
+    active_run = current_run_paths() if run is None and cache_dir is None else run
+    if active_run is not None:
+        active_run.configure_matplotlib_env()
+    if run is not None:
+        previous_run = set_run_paths(run)
+        try:
+            cfg = load_config(config_path)
+        finally:
+            set_run_paths(previous_run)
+    else:
+        cfg = load_config(config_path)
     if wire_rc_backend is not None:
         _check_rc_backend_signature(wire_rc_backend)
     check_configured_files(cfg)
@@ -651,7 +690,10 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Identifying tools")
-    cache_dir = default_cache_dir() if cache_dir is None else Path(cache_dir).resolve()
+    cache_dir = (active_run.cache_dir.resolve()
+                 if cache_dir is None and active_run is not None
+                 else (default_cache_dir() if cache_dir is None
+                       else Path(cache_dir).resolve()))
     remove_stale_staging(cache_dir / "probes")
 
     if transient_backend is None:
@@ -684,8 +726,11 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
             raise ConfigError("rc.magicrc is required for the magic wire RC backend")
         if cfg.magic_style is None:
             raise ConfigError("rc.magic_style is required for the magic wire RC backend")
-        wire_rc_backend = MagicWireRCBackend(cfg.magicrc, cfg.magic_style, magic_id, cache_dir,
-                                             magic_tech=cfg.magic_tech)
+        wire_rc_backend = MagicWireRCBackend(
+            cfg.magicrc, cfg.magic_style, magic_id, cache_dir,
+            magic_tech=cfg.magic_tech,
+            tmp_dir=(active_run.tmp_dir if active_run is not None
+                     else cache_dir / "tmp"))
     check_configured_files(cfg, wire_rc_backend)
     _check_defaults(cfg, catalog, stack, wire_rc_backend)
     _check_vias(cfg, pvt, stack, rules, wire_rc_backend)
@@ -699,7 +744,8 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
 
     tech = Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,
                 cache_dir, resolved_workers,
-                wire_rc_backend, transient_backend, liberty_cache=cache)
+                wire_rc_backend, transient_backend, liberty_cache=cache,
+                run=active_run)
     if progress is not None:
         progress.finished()
     return tech

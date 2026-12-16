@@ -16,6 +16,38 @@ from longhaul.gui.session import GuiSession
 from longhaul.load_progress import LibertyFile
 
 
+@pytest.fixture(autouse=True)
+def _close_sessions_after_test(qtbot, monkeypatch):
+    """Close every GuiSession window and wait out its threads before GC runs."""
+    created: list[GuiSession] = []
+    real_init = GuiSession.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(GuiSession, "__init__", tracking_init)
+    yield
+    for session in reversed(created):
+        if session._cancel_token is not None:
+            session._cancel_token.cancel()
+        if session._load_worker is not None and session._load_worker.isRunning():
+            session._load_worker.wait(5000)
+        for w in [session.window, *session._retired]:
+            if w is not None:
+                reload_worker = getattr(w, "_reload_worker", None)
+                if reload_worker is not None and reload_worker.isRunning():
+                    reload_worker.wait(5000)
+                w.close()
+        if session.window is not None or session._retired:
+            qtbot.waitUntil(
+                lambda s=session: not s._retired
+                and (s.window is None or not s.window.jobs.busy),
+                timeout=10000,
+            )
+        session.close()
+
+
 def _demo_copy(tmp_path):
     demo_dir = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"
     cfg = tmp_path / "loading.toml"

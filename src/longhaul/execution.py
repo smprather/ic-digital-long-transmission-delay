@@ -8,6 +8,7 @@ committing its queue, resource or filesystem settings to the rest of Longhaul.
 
 from __future__ import annotations
 
+import contextvars
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -123,7 +124,8 @@ class LocalExecutor:
         outcomes: dict[str, EdgeOutcome] = {}
         errors: dict[str, SimulationFailed] = {}
         with ThreadPoolExecutor(max_workers=len(job.decks)) as pool:
-            futures = {edge: pool.submit(run, edge) for edge in job.decks}
+            futures = {edge: pool.submit(contextvars.copy_context().run, run, edge)
+                       for edge in job.decks}
         # The pool context waited for both futures.
         for edge, future in futures.items():
             try:

@@ -5,13 +5,14 @@ import hashlib
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import threading
 import time
 import weakref
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -188,11 +189,43 @@ def _lower_priority(proc: subprocess.Popen) -> None:
         pass
 
 
-def _write_log(log: Path | None, stdout: str, stderr: str) -> None:
+def _write_log(log: Path | None, stdout: str, stderr: str, *,
+               argv: Sequence[str] | None = None, cwd: Path | None = None,
+               code: int | None = None, seconds: float | None = None) -> None:
+    """Write one tool run's output to `log`, headed by what ran and how it ended
+    when the caller supplies that metadata."""
     if log is None:
         return
+    header = ""
+    if argv is not None:
+        header += f"argv: {shlex.join([str(a) for a in argv])}\n"
+    if cwd is not None:
+        header += f"cwd: {cwd}\n"
+    if code is not None:
+        header += f"exit_code: {code}\n"
+    if seconds is not None:
+        header += f"elapsed_s: {seconds:.3f}\n"
     log.parent.mkdir(parents=True, exist_ok=True)
-    log.write_text(f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
+    log.write_text(f"{header}--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n")
+
+
+def _decode_output(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode(errors="replace")
+    return str(value)
+
+
+def _log_tool_run(argv: Sequence[str], cwd: Path | None, log: Path | None,
+                  tool: str, phase: str, code: int | None, seconds: float,
+                  stdout: str, stderr: str) -> None:
+    """Packrat one finished tool run (headered log) and say so at VERBOSE."""
+    _write_log(log, stdout, stderr, argv=argv, cwd=cwd, code=code, seconds=seconds)
+    logger("tool").verbose(
+        "%s %s: exit %s in %.3f s (stdout %d chars, stderr %d chars%s)",
+        tool or (str(argv[0]) if argv else "?"), phase, code, seconds,
+        len(stdout), len(stderr), f"; log {log}" if log is not None else "")
 
 
 def stderr_excerpt(text: str, limit: int = STDERR_EXCERPT_CHARS) -> str:
@@ -219,7 +252,11 @@ def tool_version(exe: str, tool: str, cancel: CancelToken | None = None,
     except Cancelled:
         raise
     except SimulationFailed as e:
+        logger("tool").verbose("%s %s: probe failed: %s", tool, joined, e)
         raise ConfigError(str(e)) from None
+    logger("tool").verbose("%s %s: exit %d in %.3f s stdout=%r stderr=%r",
+                           tool, joined, out.code, out.seconds,
+                           out.stdout.strip(), out.stderr.strip())
     if out.code != 0:
         raise ConfigError(f"{tool} {joined} exited with status {out.code}: "
                           f"{stderr_excerpt(out.stderr or out.stdout)}; "
@@ -229,12 +266,14 @@ def tool_version(exe: str, tool: str, cancel: CancelToken | None = None,
 
 def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
              timeout_s: float | None = None, cancel: CancelToken | None = None,
-             tool: str = "", phase: str = "", log: Path | None = None) -> ToolOutput:
+             tool: str = "", phase: str = "", log: Path | None = None,
+             env: Mapping[str, str] | None = None) -> ToolOutput:
     """Run one external tool with a deadline and a cancel token.
 
-    Returns its exit code and captured output; `log` receives both streams whether
-    the run succeeded or not. The whole process group dies with the deadline or
-    the token and is reaped before the typed error is raised.
+    Returns its exit code and captured output; `log` receives both streams —
+    under an argv/cwd/exit-code/elapsed header — whether the run succeeded,
+    timed out or was cancelled. The whole process group dies with the deadline
+    or the token and is reaped before the typed error is raised.
     """
     raise_if_cancelled(cancel)
     start = time.monotonic()
@@ -242,8 +281,11 @@ def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
     try:
         proc = subprocess.Popen(list(argv), cwd=cwd, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                start_new_session=True)
+                                start_new_session=True,
+                                env=dict(env) if env is not None else None)
     except OSError as e:
+        _log_tool_run(argv, cwd, log, tool, phase, None, time.monotonic() - start,
+                      "", str(e))
         raise ConfigError(f"cannot start {tool or argv[0]}: {e}") from None
     _lower_priority(proc)
     if cancel is not None:
@@ -256,26 +298,57 @@ def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
             stdout, stderr = proc.communicate(timeout=0.5)
         except subprocess.TimeoutExpired as e:
             # A descendant that escaped the session can still own a pipe.
-            stdout = (e.stdout or b"").decode(errors="replace")
-            stderr = (e.stderr or b"").decode(errors="replace")
-            proc.stdout.close()
-            proc.stderr.close()
+            stdout = _decode_output(e.stdout)
+            stderr = _decode_output(e.stderr)
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except (OSError, ValueError):
+                    pass
             proc.wait()
-        _write_log(log, stdout, stderr)
+        _log_tool_run(argv, cwd, log, tool, phase, proc.returncode,
+                      time.monotonic() - start, stdout, stderr)
         raise SimulationFailed(
             f"{tool or argv[0]} timed out after {timeout_s:g} s during {phase}"
             + (f"; log {log}" if log is not None else "")) from None
     except BaseException:
+        # Cancelled (or interrupted) mid-run: kill and reap, then packrat
+        # whatever the pipes already hold before the error propagates, so an
+        # interrupted run never loses its captured output.
+        stdout = stderr = ""
         _kill(proc)
-        proc.wait()
+        try:
+            stdout, stderr = proc.communicate(timeout=0.5)
+        except subprocess.TimeoutExpired as e:
+            stdout = _decode_output(e.stdout)
+            stderr = _decode_output(e.stderr)
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except (OSError, ValueError):
+                    pass
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+        except (OSError, ValueError):
+            try:
+                proc.wait(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        _log_tool_run(argv, cwd, log, tool, phase, proc.returncode,
+                      time.monotonic() - start, stdout, stderr)
         raise
     finally:
         if cancel is not None:
             cancel.untrack(proc)
-    _write_log(log, stdout, stderr)
+    elapsed = time.monotonic() - start
+    _log_tool_run(argv, cwd, log, tool, phase, proc.returncode, elapsed, stdout, stderr)
     if cancel is not None and cancel.cancelled:
         raise Cancelled("cancelled", [log] if log is not None else None)
-    return ToolOutput(proc.returncode, stdout, stderr, time.monotonic() - start)
+    return ToolOutput(proc.returncode, stdout, stderr, elapsed)
 
 
 @dataclass(frozen=True)
@@ -336,6 +409,15 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
     return RunOutput(values, text, out.seconds)
 
 
+def snapshot_attempt(workdir: Path, edge: str, attempt: int) -> None:
+    """Keep one failed attempt's deck and logs as `<edge>.attempt<N>.*` beside
+    the live files the next attempt is about to overwrite."""
+    for suffix in ("sp", "log", "spectre.log"):
+        source = workdir / f"{edge}.{suffix}"
+        if source.is_file():
+            shutil.copy2(source, workdir / f"{edge}.attempt{attempt}.{suffix}")
+
+
 def run_with_retry(make_deck: Callable[[float | None], Deck], workdir: Path,
                    cancel: CancelToken | None, retries: int = 6) -> tuple[Deck, RunOutput]:
     """Run the deck. While measurements are missing, rebuild it with twice the stop time, up
@@ -351,6 +433,7 @@ def run_with_retry(make_deck: Callable[[float | None], Deck], workdir: Path,
                 raise MeasurementMissing(
                     f"{e} after {attempt + 1} runs, last stop time {deck.tstop_s:.3g} s",
                     e.log_paths) from None
+            snapshot_attempt(workdir, deck.edge, attempt)
             deck = make_deck(deck.tstop_s * 2)
         else:
             return deck, dataclasses.replace(out, runs=attempt + 1)

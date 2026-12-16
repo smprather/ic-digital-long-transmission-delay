@@ -786,7 +786,21 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         raise
     except SimulationFailed as error:
         failed = _move_to_failed(staging, probes, f"{key}-executor")
-        logs = [*error.log_paths, *sorted(failed.glob("*.log"))]
+        # Point every log the executor named at its quarantined copy (the
+        # staging paths it handed back no longer exist), dedupe in order,
+        # and keep scheduler.log first when the job left one.
+        remapped: list[Path] = []
+        for path in error.log_paths:
+            try:
+                path = failed / path.relative_to(staging)
+            except ValueError:
+                pass
+            remapped.append(path)
+        logs: list[Path] = []
+        for path in [*remapped, *sorted(failed.glob("*.log"))]:
+            if path not in logs:
+                logs.append(path)
+        logs.sort(key=lambda p: p.name != "scheduler.log")
         raise SimulationFailed(str(error), logs) from None
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)

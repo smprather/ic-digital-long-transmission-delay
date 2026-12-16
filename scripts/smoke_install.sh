@@ -86,7 +86,8 @@ echo "smoke: sdist carries configs/sg13cmos5l_slow.toml"
 
 select_reducer
 
-export XDG_CACHE_HOME="$SCRATCH/core cache"
+unset XDG_CACHE_HOME MPLCONFIGDIR
+export LONGHAUL_ROOT="$SCRATCH/core root"
 config="$ROOT/configs/sg13cmos5l_slow.toml"
 ./venv/bin/longhaul check --config "$config" > check.txt
 head -1 check.txt
@@ -118,7 +119,6 @@ print("smoke: bare solve and optimizer produced JSON and Pareto CSV")
 PY
 
 uv pip install --python "$SCRATCH/venv/bin/python" "${longhaul_wheel}[gui,plots]" >/dev/null
-export MPLCONFIGDIR="$SCRATCH/matplotlib"
 
 check_gui() {
     "$@" ./venv/bin/python - <<'PY'
@@ -165,6 +165,9 @@ if command -v xvfb-run >/dev/null; then
 else
     echo "smoke: xvfb-run not found; skipped the xcb window check"
 fi
+
+test -d "$LONGHAUL_ROOT/runs" || fail "LONGHAUL_ROOT/runs was not created"
+find "$LONGHAUL_ROOT/runs" -name "*.log" | grep -q . || fail "no run logs were written under LONGHAUL_ROOT"
 
 echo "smoke: clean install OK"
 echo "smoke: artifacts: $SCRATCH"

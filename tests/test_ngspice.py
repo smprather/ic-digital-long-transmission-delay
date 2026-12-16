@@ -427,3 +427,86 @@ def test_run_tool_tolerates_a_proc_without_a_usable_pid(monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: HugePidProc())
     assert run_tool(["tool"], timeout_s=5).stdout == "out\n"
+
+
+# --- packratted tool logs ------------------------------------------------------
+
+
+def test_run_tool_log_carries_a_header_and_a_verbose_line(tmp_path, caplog):
+    from longhaul.ngspice import run_tool
+
+    log = tmp_path / "tool.log"
+    with caplog.at_level(5, logger="longhaul.tool"):
+        out = run_tool(["/bin/sh", "-c", "echo hello; echo oops >&2"],
+                       cwd=tmp_path, tool="fake", phase="diddling", log=log)
+
+    assert out.code == 0
+    text = log.read_text()
+    assert "argv:" in text and "/bin/sh" in text
+    assert f"cwd: {tmp_path}" in text
+    assert "exit_code: 0" in text
+    assert "elapsed_s:" in text
+    assert "--- stdout ---\nhello\n" in text
+    assert "oops" in text
+    messages = [r.getMessage() for r in caplog.records if r.levelno == 5]
+    assert any("fake" in m and "diddling" in m and "exit 0" in m for m in messages)
+
+
+def test_run_tool_timeout_still_packrats_its_output(tmp_path):
+    from longhaul.errors import SimulationFailed
+    from longhaul.ngspice import run_tool
+
+    log = tmp_path / "tool.log"
+    with pytest.raises(SimulationFailed, match="timed out"):
+        run_tool(["/bin/sh", "-c", "echo starting; sleep 30"], cwd=tmp_path,
+                 timeout_s=0.3, tool="fake", phase="hanging", log=log)
+
+    text = log.read_text()
+    assert "argv:" in text and "--- stdout ---" in text and "starting" in text
+
+
+def test_run_tool_cancelled_run_still_packrats_its_output(tmp_path):
+    import threading
+
+    from longhaul.errors import Cancelled
+    from longhaul.ngspice import run_tool
+
+    log = tmp_path / "tool.log"
+    token = CancelToken()
+    threading.Timer(0.3, token.cancel).start()
+    with pytest.raises(Cancelled):
+        run_tool(["/bin/sh", "-c", "echo starting; sleep 30"], cwd=tmp_path,
+                 timeout_s=30, cancel=token, tool="fake", phase="hanging", log=log)
+
+    text = log.read_text()
+    assert "starting" in text and "elapsed_s:" in text
+
+
+def test_retry_snapshots_each_attempt_before_overwriting(tmp_path, monkeypatch):
+    def fake_run(deck, workdir, cancel):
+        (workdir / f"{deck.edge}.sp").write_text(f"deck {deck.tstop_s}")
+        (workdir / f"{deck.edge}.log").write_text(f"log {deck.tstop_s}")
+        (workdir / f"{deck.edge}.spectre.log").write_text(f"spectre {deck.tstop_s}")
+        if deck.tstop_s < 2e-9:
+            raise MeasurementMissing("short")
+        return RunOutput({"delay": 1e-10}, "", 0.0)
+
+    monkeypatch.setattr(ngspice, "run_deck", fake_run)
+    deck, _out = run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, None)
+
+    assert deck.tstop_s == pytest.approx(2e-9)
+    assert (tmp_path / "rise.attempt0.sp").read_text() == "deck 1e-09"
+    assert (tmp_path / "rise.attempt0.log").read_text() == "log 1e-09"
+    assert (tmp_path / "rise.attempt0.spectre.log").read_text() == "spectre 1e-09"
+    assert (tmp_path / "rise.log").read_text() == "log 2e-09"
+
+
+def test_no_snapshot_when_no_retry_follows(tmp_path, monkeypatch):
+    def fake_run(deck, workdir, cancel):
+        (workdir / f"{deck.edge}.log").write_text("boom")
+        raise MeasurementMissing("always", [workdir / f"{deck.edge}.log"])
+
+    monkeypatch.setattr(ngspice, "run_deck", fake_run)
+    with pytest.raises(MeasurementMissing):
+        run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, None, retries=0)
+    assert not (tmp_path / "rise.attempt0.log").exists()

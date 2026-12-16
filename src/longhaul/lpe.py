@@ -7,11 +7,13 @@ The PDK ships no LPE netlists, so they are made at runtime. The flow mirrors
 """
 
 import hashlib
+import inspect
 import json
 import os
 import re
 import shutil
 import tempfile
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +22,7 @@ from longhaul.config import magic_path, tcl_token
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.magic_cap import _tech_digest
 from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
+from longhaul.run_dir import current_run_paths
 
 # Bumped whenever the generated Tcl or the identity in the key changes, so a
 # cached netlist cannot outlive the flow that made it. 2: the requested port
@@ -139,15 +142,52 @@ def _script(gds: Path, cell: str, out: Path) -> str:
     ]) + "\n"
 
 
+def _accepts_keyword(fn, keyword: str) -> bool:
+    """Whether `fn` can be called with `keyword=...` (a parameter or **kwargs)."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    named = parameters.get(keyword)
+    if named is not None and named.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD
+               for parameter in parameters.values())
+
+
+def _preserve_failed(work: Path, log: Path, failed_dir: Path | None) -> None:
+    """Copy a failed extraction's scratch tree (and a copy of its log) aside."""
+    if failed_dir is None:
+        return
+    failed_dir = Path(failed_dir)
+    failed_dir.mkdir(parents=True, exist_ok=True)
+    for entry in work.iterdir():
+        destination = failed_dir / entry.name
+        if entry.is_dir():
+            shutil.copytree(entry, destination, dirs_exist_ok=True)
+        elif entry.is_file() and not destination.exists():
+            shutil.copy2(entry, destination)
+    if log.is_file():
+        destination = failed_dir / log.name
+        if destination != log:
+            shutil.copy2(log, destination)
+
+
 def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float, log: Path,
-               cancel: CancelToken | None = None) -> str:
+               cancel: CancelToken | None = None, *, tmp_dir: Path | None = None,
+               failed_dir: Path | None = None) -> str:
     """Run the LPE flow, returning the raw netlist text.
 
     Magic's output goes to `log`, next to the cached netlist, so the log an
-    error names still exists after the scratch directory is removed.
+    error names still exists after the scratch directory is removed. On
+    failure (not cancellation) the scratch tree is preserved at `failed_dir`
+    when given; the scratch tree itself is always removed.
     """
     log.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="longhaul-lpe-"))
+    base_tmp = Path(tmp_dir) if tmp_dir is not None else current_run_paths().tmp_dir
+    base_tmp.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="longhaul-lpe-", dir=base_tmp))
+    kept = f"kept at {failed_dir}; " if failed_dir is not None else ""
     try:
         out = work / f"{cell}.spice"
         script = work / "lpe.tcl"
@@ -161,12 +201,14 @@ def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float, log: Path,
         except SimulationFailed as e:
             if isinstance(e, Cancelled):
                 raise
+            _preserve_failed(work, log, failed_dir)
             raise ConfigError(
                 f"LPE extraction of {cell} timed out after {timeout_s:g} s; "
-                f"log {log}") from None
+                f"{kept}log {log}") from None
         if run.code != 0 or not out.exists():
+            _preserve_failed(work, log, failed_dir)
             raise ConfigError(
-                f"LPE extraction of {cell} failed (exit {run.code}); log {log}")
+                f"LPE extraction of {cell} failed (exit {run.code}); {kept}log {log}")
         return out.read_text()
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -202,7 +244,8 @@ def _read_cached(netlist: Path, sidecar: Path, identity: dict) -> str | None:
 def extract_cell_lpe(cell: str, gds: Path, magicrc: Path, cache_dir: Path, magic_id: str,
                      ports: Sequence[str],
                      timeout_s: float = LPE_TIMEOUT_S,
-                     cancel: CancelToken | None = None) -> Path:
+                     cancel: CancelToken | None = None, *,
+                     tmp_dir: Path | None = None) -> Path:
     """Extract `cell` to `cache_dir/lpe/<key>.spice`, with ports reordered.
 
     A cache hit returns at once. Everything that changes the netlist is in the
@@ -222,8 +265,14 @@ def extract_cell_lpe(cell: str, gds: Path, magicrc: Path, cache_dir: Path, magic
         return netlist
 
     raise_if_cancelled(cancel)
+    kwargs = {}
+    if _accepts_keyword(_run_magic, "tmp_dir"):
+        kwargs["tmp_dir"] = tmp_dir
+    if _accepts_keyword(_run_magic, "failed_dir"):
+        kwargs["failed_dir"] = (cache_dir / "lpe" / "failed"
+                                / f"{key}-{uuid.uuid4().hex[:8]}")
     raw = _run_magic(gds, cell, Path(magicrc).expanduser(), timeout_s,
-                     cache_dir / "lpe" / f"{key}.log", cancel)
+                     cache_dir / "lpe" / f"{key}.log", cancel, **kwargs)
     raise_if_cancelled(cancel)  # a cancelled extraction publishes nothing
     text = reorder_subckt_ports(raw, cell, ports)
     resistors, capacitors, devices = count_elements(text)

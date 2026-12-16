@@ -341,16 +341,27 @@ def _parse_files(
         with ThreadPoolExecutor(max_workers=plan.pool) as pool:
             return list(pool.map(parse_one, paths))
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        try:
-            return run_all()
-        finally:
-            for warning in caught:
-                if (issubclass(warning.category, UserWarning)
-                        and "look-around" in str(warning.message)):
+    caught_records: list[warnings.WarningMessage] = []
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                return run_all()
+            finally:
+                caught_records = list(caught)
+    finally:
+        logged = False
+        for warning in caught_records:
+            if (issubclass(warning.category, UserWarning)
+                    and "look-around" in str(warning.message)):
+                if not logged:
                     logger("liberty").warning("%s", warning.message)
-                    break
+                    logged = True
+            else:
+                # Captured only so look-around can be deduplicated;
+                # anything else belongs to the caller, as if never caught.
+                warnings.warn_explicit(warning.message, warning.category,
+                                       warning.filename, warning.lineno)
 
 
 def liberty_cell_pattern(cfg: Config) -> str:

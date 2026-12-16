@@ -565,6 +565,12 @@ def test_lsf_missing_key_names_it(tmp_path):
         load_config(_config_with_lsf(tmp_path, body))
 
 
+def test_lsf_work_dir_is_optional(tmp_path):
+    body = "\n".join(line for line in _lsf_body().splitlines()
+                     if not line.startswith("work_dir = "))
+    assert load_config(_config_with_lsf(tmp_path, body)).execution_lsf.work_dir is None
+
+
 def test_lsf_work_dir_must_be_a_directory(tmp_path):
     not_a_dir = tmp_path / "file"
     not_a_dir.write_text("x")
@@ -585,6 +591,60 @@ def test_lsf_settings_do_not_enter_the_probe_identity(pdk, tmp_path):
         enabled=True, queue="q", project=None, work_dir=tmp_path, max_jobs=1,
         memory_mb=1, timeout_s=1.0))
     assert run_settings(tech) == before
+
+
+# --- asset aliases under the run umbrella ------------------------------------
+
+
+def test_asset_alias_links_under_the_current_run_assets(tmp_path, monkeypatch):
+    import tempfile
+
+    from longhaul.config import UNSAFE_IN_A_TOKEN, asset_alias
+    from longhaul.run_dir import current_run_paths, reset_run_paths
+
+    spaced_dir = tmp_path / "with space"
+    spaced_dir.mkdir()
+    asset = spaced_dir / "model.lib"
+    asset.write_text("* model\n")
+    monkeypatch.setenv("LONGHAUL_ROOT", str(tmp_path / "umbrella"))
+    reset_run_paths()
+    try:
+        got = asset_alias(asset, UNSAFE_IN_A_TOKEN)
+        assets = current_run_paths().assets_dir
+    finally:
+        reset_run_paths()
+
+    assert got.is_relative_to(assets.resolve())
+    assert not got.is_relative_to(
+        (Path(tempfile.gettempdir()) / "longhaul-assets").resolve())
+    assert got.resolve() == asset.resolve()
+    assert got.read_text() == "* model\n"
+
+
+def test_asset_alias_falls_back_to_tmp_only_when_the_base_is_unsafe(tmp_path):
+    import tempfile
+
+    from longhaul.config import UNSAFE_IN_A_TOKEN, asset_alias
+
+    spaced_dir = tmp_path / "with space"
+    spaced_dir.mkdir()
+    asset = spaced_dir / "model.lib"
+    asset.write_text("* model\n")
+    unsafe_base = tmp_path / "base with space"
+
+    got = asset_alias(asset, UNSAFE_IN_A_TOKEN, assets_dir=unsafe_base)
+
+    assert got.is_relative_to((Path(tempfile.gettempdir()) / "longhaul-assets").resolve())
+    assert got.resolve() == asset.resolve()
+
+
+def test_asset_alias_leaves_a_safe_path_alone(tmp_path):
+    from longhaul.config import UNSAFE_IN_A_TOKEN, asset_alias
+
+    asset = tmp_path / "model.lib"
+    asset.write_text("* model\n")
+    assert asset_alias(asset, UNSAFE_IN_A_TOKEN,
+                       assets_dir=tmp_path / "base with space") == asset
 
 
 # --- the variation multiplier ------------------------------------------------

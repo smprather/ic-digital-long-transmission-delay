@@ -942,6 +942,55 @@ def test_farm_provenance_is_recorded_beside_the_probe_not_in_it(pdk, tmp_path, m
     assert again.cached and again.key == result.key
 
 
+class _PackratingFarm(LocalExecutor):
+    """Local run that leaves farm provenance files in the probe work dir."""
+
+    def __init__(self, backend, *, error=None):
+        super().__init__(backend)
+        self.error = error
+
+    def run_probe(self, job, work_dir, *, progress=None, cancel=None):
+        (work_dir / "scheduler.log").write_text("scheduler\n")
+        (work_dir / "farm_request.json").write_text("{}")
+        (work_dir / "farm_response.json").write_text("{}")
+        (work_dir / "cycle.attempt0.log").write_text("attempt zero\n")
+        if self.error is not None:
+            (work_dir / "cycle.log").write_text("boom\n")
+            raise SimulationFailed("the farm job died",
+                                   [work_dir / "scheduler.log",
+                                    work_dir / "cycle.log"])
+        return super().run_probe(job, work_dir, progress=progress, cancel=cancel)
+
+
+def test_farm_artifacts_are_published_with_the_probe(pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner())
+    result = simulate(tech, route(pdk, length_um=2000.0), 2,
+                      executor=_PackratingFarm(tech.transient_backend))
+
+    assert (result.run_dir / "scheduler.log").read_text() == "scheduler\n"
+    assert (result.run_dir / "farm_request.json").is_file()
+    assert (result.run_dir / "farm_response.json").is_file()
+    assert (result.run_dir / "cycle.attempt0.log").read_text() == "attempt zero\n"
+
+
+def test_farm_artifacts_are_quarantined_and_scheduler_log_comes_first(
+        pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, good_runner())
+    with pytest.raises(SimulationFailed) as caught:
+        simulate(tech, route(pdk, length_um=2000.0), 2,
+                 executor=_PackratingFarm(tech.transient_backend, error=True))
+
+    assert caught.value.log_paths[0].name == "scheduler.log"
+    (quarantine,) = (tech.cache_dir / "probes" / "failed").iterdir()
+    assert all(p.parent == quarantine for p in caught.value.log_paths)
+    assert (quarantine / "scheduler.log").is_file()
+    assert (quarantine / "farm_request.json").is_file()
+    assert (quarantine / "farm_response.json").is_file()
+    assert (quarantine / "cycle.attempt0.log").read_text() == "attempt zero\n"
+
+
 def test_a_cancelled_waiter_leaves_the_shared_probe_alone(pdk, tmp_path, monkeypatch):
     tech = cancellable(fake_tech(pdk, tmp_path))
     _seed_one(monkeypatch)

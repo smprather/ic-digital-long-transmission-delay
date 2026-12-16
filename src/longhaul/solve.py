@@ -1,5 +1,6 @@
 """Stage-count solve: the smallest passing N, from a Liberty-seeded batched scan."""
 
+import contextvars
 import math
 import time
 from collections.abc import Callable, Iterable
@@ -169,7 +170,8 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                     if end is not None:
                         extra["end"] = end
                     token = CancelToken(cancel)
-                    future = pool.submit(simulate_fn, tech, route, n, token, **extra)
+                    future = pool.submit(contextvars.copy_context().run,
+                                         simulate_fn, tech, route, n, token, **extra)
                     pending[n] = future, token
                     first = n if first is None else first
                     last = n

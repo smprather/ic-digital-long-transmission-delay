@@ -46,8 +46,18 @@ REFERENCE_CONFIG = ROOT / "configs/sg13cmos5l_slow.toml"
 
 @pytest.fixture(autouse=True)
 def _isolated_cache_home(tmp_path_factory, monkeypatch):
-    """Keep every test out of the user's real results store."""
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("xdg-cache")))
+    """Keep every test inside an isolated LONGHAUL_ROOT under pytest's tempdir."""
+    from longhaul.run_dir import reset_run_paths
+
+    root = tmp_path_factory.mktemp("longhaul-root")
+    monkeypatch.setenv("LONGHAUL_ROOT", str(root))
+    monkeypatch.delenv("MPLCONFIGDIR", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    reset_run_paths()
+    try:
+        yield
+    finally:
+        reset_run_paths()
 
 
 @pytest.fixture(autouse=True)

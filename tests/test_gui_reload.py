@@ -13,6 +13,34 @@ from longhaul.gui.session import GuiSession
 from longhaul.ngspice import CancelToken
 
 
+@pytest.fixture(autouse=True)
+def _close_sessions_after_test(qtbot, monkeypatch):
+    """Close every GuiSession window and wait out its threads before GC runs."""
+    created: list[GuiSession] = []
+    real_init = GuiSession.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(GuiSession, "__init__", tracking_init)
+    yield
+    for session in reversed(created):
+        for w in [session.window, *session._retired]:
+            if w is not None:
+                reload_worker = getattr(w, "_reload_worker", None)
+                if reload_worker is not None and reload_worker.isRunning():
+                    reload_worker.wait(5000)
+                w.close()
+        if session.window is not None or session._retired:
+            qtbot.waitUntil(
+                lambda s=session: not s._retired
+                and (s.window is None or not s.window.jobs.busy),
+                timeout=10000,
+            )
+        session.close()
+
+
 def _demo_copy(tmp_path, text=None):
     demo_dir = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"
     if text is None:
@@ -45,6 +73,7 @@ def _open(qtbot, tmp_path):
     window = session.open_window(solve_fn=fake_solve, debounce_ms=0)
     keep_alive(window)
     window.show()
+    qtbot.waitUntil(lambda: not window.jobs.busy, timeout=5000)
     return session, window
 
 
@@ -139,6 +168,7 @@ def test_reload_twice_destroys_both_replaced_windows(qtbot, tmp_path):
     _reload_action(first).trigger()
     second = _reloaded(qtbot, session, first)
     second.destroyed.connect(lambda *_a: destroyed.append(second))
+    qtbot.waitUntil(lambda: not second.jobs.busy, timeout=5000)
 
     _reload_action(second).trigger()
     third = _reloaded(qtbot, session, second)
@@ -325,7 +355,7 @@ def test_the_gui_reports_missing_options_again_on_reload(
     loaded = _fake_loaded(pdk, tmp_path)
     session = GuiSession(path)
     monkeypatch.setattr(session, "load", lambda *a, **k: loaded)
-    window = session.open_window(solve_fn=fake_solve, debounce_ms=0)
+    window = session.open_window(solve_fn=fake_solve, debounce_ms=5000)
     keep_alive(window)
     assert results[0] and "was not updated" in results[0]
     assert "was not updated" in window.status_text()
@@ -341,9 +371,12 @@ def test_the_gui_reports_missing_options_again_on_reload(
 
 def test_a_bad_config_startup_error_names_the_check_commands(
         tmp_path, monkeypatch):
+    from PyQt6.QtCore import QCoreApplication
+
     from longhaul.errors import ConfigError
 
     shown = []
+    monkeypatch.setattr(QCoreApplication, "exit", lambda *_a: None)
     monkeypatch.setattr("longhaul.gui.show_startup_error", shown.append)
     session = GuiSession(tmp_path / "cfg.toml")
     session._fail_start(ConfigError("bogus"), None)

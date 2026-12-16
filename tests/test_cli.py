@@ -784,3 +784,94 @@ def test_a_bad_config_ends_with_both_check_commands(tmp_path, capsys, mutate):
     assert lines[-1] == (f"run: longhaul check --config {path} --update   "
                          "(adds the missing options at their defaults; needs a config "
                          "that otherwise validates)")
+
+
+@pytest.mark.parametrize("subcmd", ["check", "solve", "sweep", "optimize", "gui", "demo"])
+@pytest.mark.parametrize("flag", ["-v", "--verbose", "--debug"])
+def test_removed_verbose_and_debug_flags(subcmd, flag):
+    from longhaul.cli import _parser
+
+    parser = _parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args([subcmd, "--config", str(CONFIG), flag])
+
+
+def test_cli_root_always_writes_verbose_log_and_keeps_json_clean(
+        pdk, tmp_path, monkeypatch, capsys):
+    import os
+
+    from helpers import fake_tech
+
+    from longhaul import cli
+    from longhaul.logging_setup import logger
+
+    umbrella = tmp_path / "umbrella"
+    monkeypatch.setattr("longhaul.cli.report_missing_cli" if hasattr(cli, "report_missing_cli") else "longhaul.config_update.report_missing_cli", lambda *a: None)
+
+    seen_roots = []
+
+    def fake_load(cfg_path, **kwargs):
+        seen_roots.append(kwargs.get("cache_dir"))
+        return fake_tech(pdk, kwargs["cache_dir"])
+
+    def fake_solve(tech, route, max_tran_ns, cancel=None, progress=None, sigma=None):
+        logger("test.solve").verbose("verbose trace for %s", route.length_um)
+        return canned_result(route, max_tran_ns)
+
+    monkeypatch.setattr("longhaul.cli.load_tech", fake_load)
+    monkeypatch.setattr("longhaul.cli.solve", fake_solve)
+
+    assert main(["solve", "--config", str(CONFIG), "--root", str(umbrella),
+                 "--set", "length_um=1234", "--json"]) == 0
+    captured = capsys.readouterr()
+    doc = json.loads(captured.out)
+    assert doc["route"]["length_um"] == 1234.0
+    assert "log:" in captured.err
+    assert "verbose trace for 1234.0" not in captured.err
+    assert os.environ["MPLCONFIGDIR"].startswith(str(umbrella))
+
+    assert main(["solve", "--config", str(CONFIG), "--root", str(umbrella),
+                 "--set", "length_um=1500", "--json"]) == 0
+    _ = capsys.readouterr()
+
+    run_dirs = sorted((umbrella / "runs").iterdir())
+    assert len(run_dirs) == 2
+    assert len(seen_roots) == 2 and seen_roots[0] != seen_roots[1]
+    solve_log = run_dirs[0] / "logs" / "solve.log"
+    assert solve_log.is_file()
+    assert "verbose trace for 1234.0" in solve_log.read_text()
+
+
+def test_cli_sweep_defaults_into_run_sweeps_dir_with_log(pdk, tmp_path, monkeypatch, capsys):
+    from longhaul.logging_setup import logger
+
+    umbrella = tmp_path / "umbrella"
+    monkeypatch.setattr("longhaul.config_update.report_missing_cli", lambda *a: None)
+
+    def fake_load(cfg_path, **kwargs):
+        from helpers import fake_tech
+
+        t = fake_tech(pdk, kwargs["cache_dir"])
+        t.run = kwargs["run"]
+        return t
+
+    def fake_solve(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        logger("test.sweep").verbose("sweep verbose length=%s", route.length_um)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    monkeypatch.setattr("longhaul.cli.load_tech", fake_load)
+    monkeypatch.setattr("longhaul.cli.solve", fake_solve)
+
+    sweep_file = tmp_path / "s.toml"
+    sweep_file.write_text(SWEEP)
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(sweep_file),
+                 "--root", str(umbrella)]) == 0
+    out = capsys.readouterr().out
+    assert "log:" in out
+    (run_dir,) = list((umbrella / "runs").iterdir())
+    (sweep_dir,) = list((run_dir / "sweeps").iterdir())
+    sweep_log = sweep_dir / "sweep.log"
+    assert sweep_log.is_file()
+    text = sweep_log.read_text()
+    assert "sweep verbose length=" in text
+    assert (run_dir / "logs" / "sweep.log").is_file()

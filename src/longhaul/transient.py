@@ -128,7 +128,7 @@ class TransientSimBackend(ABC):
         missing (up to `retries` times). Any other failure is raised at once."""
         from longhaul.errors import MeasurementMissing
         from longhaul.logging_setup import logger
-        from longhaul.ngspice import raise_if_cancelled
+        from longhaul.ngspice import raise_if_cancelled, snapshot_attempt
 
         deck = make_deck(None)
         for attempt in range(retries + 1):
@@ -143,6 +143,7 @@ class TransientSimBackend(ABC):
                     raise MeasurementMissing(
                         f"{e} after {attempt + 1} runs, last stop time {deck.tstop_s:.3g} s",
                         e.log_paths) from None
+                snapshot_attempt(work_dir, deck.edge, attempt)
                 deck = make_deck(deck.tstop_s * 2)
             else:
                 # Each earlier attempt ran at least one deck; a backend that

@@ -1,0 +1,183 @@
+import io
+import logging
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+
+from longhaul import logging_setup
+from longhaul.logging_setup import (
+    VERBOSE,
+    attach_file_log,
+    configure,
+    current_study_tags,
+    log_tail,
+    logger,
+    run_log_context,
+    study_log_context,
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_logger():
+    log = logger()
+    saved_handlers = list(log.handlers)
+    saved_level = log.level
+    saved_propagate = log.propagate
+    yield
+    for handler in list(log.handlers):
+        if handler not in saved_handlers:
+            log.removeHandler(handler)
+            handler.close()
+    log.handlers[:] = saved_handlers
+    log.setLevel(saved_level)
+    log.propagate = saved_propagate
+
+
+def _handlers_by_type(log):
+    streams = [h for h in log.handlers
+               if isinstance(h, logging.StreamHandler)
+               and not isinstance(h, logging.FileHandler)]
+    files = [h for h in log.handlers if isinstance(h, logging.FileHandler)]
+    return streams, files
+
+
+def test_configure_file_is_verbose_while_console_defaults_to_warning(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("LONGHAUL_LOG", raising=False)
+    stream = io.StringIO()
+
+    path = configure(stream=stream, log_dir=tmp_path / "logs")
+
+    log = logger()
+    streams, files = _handlers_by_type(log)
+    assert path == tmp_path / "logs" / "longhaul.log"
+    assert [h.level for h in streams] == [logging.WARNING]
+    assert [h.level for h in files] == [VERBOSE]
+    assert log.level == VERBOSE
+
+    log.log(VERBOSE, "deck-level detail")
+    log.warning("something failed")
+    console = stream.getvalue()
+    assert "deck-level detail" not in console
+    assert "something failed" in console
+    text = path.read_text()
+    assert "deck-level detail" in text
+    assert "something failed" in text
+
+
+def test_configure_longhaul_log_env_sets_console_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("LONGHAUL_LOG", "debug")
+    stream = io.StringIO()
+
+    configure(stream=stream, log_dir=tmp_path / "logs")
+
+    log = logger()
+    streams, files = _handlers_by_type(log)
+    assert [h.level for h in streams] == [logging.DEBUG]
+    assert [h.level for h in files] == [VERBOSE]
+    assert log.level == VERBOSE
+
+
+def test_configure_verbosity_argument_beats_the_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("LONGHAUL_LOG", "warning")
+    stream = io.StringIO()
+
+    configure(verbosity="verbose", stream=stream)
+
+    log = logger()
+    streams, files = _handlers_by_type(log)
+    assert [h.level for h in streams] == [VERBOSE]
+    assert files == []
+    assert log.level == VERBOSE
+
+
+def test_configure_debug_true_never_creates_the_tmp_log_dir(tmp_path):
+    stream = io.StringIO()
+
+    assert not hasattr(logging_setup, "DEBUG_LOG_DIR")
+    path = configure(stream=stream, debug=True)
+
+    assert path is None
+    _streams, files = _handlers_by_type(logger())
+    assert files == []
+    assert not (Path(tempfile.gettempdir()) / "longhaul-logs").exists() or not files
+
+
+def test_configure_rejects_an_unknown_verbosity():
+    with pytest.raises(ValueError, match="unknown verbosity"):
+        configure(verbosity="shouty", stream=io.StringIO())
+
+
+def test_attach_file_log_is_scoped_additive_and_detaches_cleanly(tmp_path):
+    session = tmp_path / "session.log"
+    configure(stream=io.StringIO(), log_dir=session.parent, name=session.name)
+    session_handlers = list(logger().handlers)
+
+    handler, detach = attach_file_log(tmp_path / "study.log")
+    assert handler in logger().handlers
+    assert handler.level == VERBOSE
+    assert handler.study_tag
+
+    with run_log_context(handler.study_tag):
+        assert current_study_tags() == (handler.study_tag,)
+        logger().log(VERBOSE, "scoped detail")
+    logger().warning("unscoped warning")
+
+    detach()
+    assert handler not in logger().handlers
+    assert list(logger().handlers) == session_handlers
+
+    text = (tmp_path / "study.log").read_text()
+    assert "scoped detail" in text
+    assert "unscoped warning" not in text
+    assert "scoped detail" in session.read_text()
+
+
+def test_study_log_context_yields_its_tag_and_restores_the_stack(tmp_path):
+    configure(stream=io.StringIO())
+
+    with study_log_context(tmp_path / "a.log") as tag:
+        assert current_study_tags() == (tag,)
+        logger().warning("inside the study")
+    assert current_study_tags() == ()
+
+    assert "inside the study" in (tmp_path / "a.log").read_text()
+
+
+def test_two_concurrent_study_logs_do_not_clobber_each_other(tmp_path):
+    session_dir = tmp_path / "session"
+    configure(stream=io.StringIO(), log_dir=session_dir)
+    session_handlers = list(logger().handlers)
+    barrier = Barrier(2)
+
+    def work(name, message):
+        with study_log_context(tmp_path / f"{name}.log"):
+            barrier.wait(timeout=10)
+            logger().log(VERBOSE, message)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(work, "one", "only-in-one"),
+                   pool.submit(work, "two", "only-in-two")]
+        for future in futures:
+            future.result(timeout=30)
+
+    one = (tmp_path / "one.log").read_text()
+    two = (tmp_path / "two.log").read_text()
+    session = (session_dir / "longhaul.log").read_text()
+    assert "only-in-one" in one and "only-in-two" not in one
+    assert "only-in-two" in two and "only-in-one" not in two
+    assert "only-in-one" in session and "only-in-two" in session
+    assert list(logger().handlers) == session_handlers
+
+
+def test_log_tail_reads_last_lines_and_tolerates_missing_files(tmp_path):
+    path = tmp_path / "x.log"
+    path.write_text("one\ntwo\nthree\n")
+
+    assert log_tail(path, 2) == "two\nthree\n"
+    assert log_tail(path) == "one\ntwo\nthree\n"
+    assert log_tail(tmp_path / "missing.log") == ""
+    assert log_tail(path, 0) == ""

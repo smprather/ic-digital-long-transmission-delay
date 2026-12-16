@@ -19,7 +19,7 @@ from longhaul.calibrate import calibrate_pi, smallest_cell_width_um
 from longhaul.doctor import Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
-from longhaul.logging_setup import configure
+from longhaul.logging_setup import attach_file_log, configure, logger
 from longhaul.model import (
     RouteInputs,
     default_route,
@@ -48,6 +48,7 @@ from longhaul.optimize_io import (
 )
 from longhaul.optimize_io import write_html as write_optimize_html
 from longhaul.optimize_spec import check_problem, load_problem, parse_value
+from longhaul.run_dir import RunPaths, create_run_paths, current_run_paths
 from longhaul.solve import SolveResult, solve
 from longhaul.solve_file import load_solve
 from longhaul.sweep import (
@@ -95,7 +96,7 @@ def _load_progress():
     return RichLoadProgress(Console(stderr=True))
 
 
-def _load(config, *, report: bool = True) -> Tech:
+def _load(config, *, report: bool = True, run: RunPaths | None = None) -> Tech:
     """load_tech with the stderr progress bar when there is a terminal.
 
     A run never writes the config; with `report` it only names the missing
@@ -103,7 +104,28 @@ def _load(config, *, report: bool = True) -> Tech:
     them). `check --update` is the only writer."""
     if report:
         config_update.report_missing_cli(Path(config))
+    if run is not None:
+        return load_tech(config, cache_dir=run.cache_dir,
+                         progress=_load_progress(), run=run)
     return load_tech(config, progress=_load_progress())
+
+
+def _active_run(args) -> RunPaths:
+    return getattr(args, "_run", None) or current_run_paths()
+
+
+def _active_log(args) -> Path | None:
+    return getattr(args, "_log_path", None)
+
+
+def _run_subdir(tech: Tech, attr: str, subdir: str) -> Path:
+    value = getattr(tech, attr, None)
+    if value is not None:
+        return Path(value)
+    run = getattr(tech, "run", None)
+    if run is not None:
+        return Path(getattr(run, attr))
+    return Path(tech.cache_dir) / subdir
 
 
 def _fail(message: str) -> int:
@@ -177,7 +199,7 @@ def _check(args) -> int:
         config_update.update_config_cli(Path(args.config))
     else:
         config_update.report_config_cli(Path(args.config))
-    tech = _load(args.config, report=False)
+    tech = _load(args.config, report=False, run=getattr(args, "_run", None))
     pvt = tech.pvt
     print(f"PVT: {pvt.corner} {pvt.voltage:g} V {pvt.temperature:.1f} C")
     backend = tech.wire_rc_backend
@@ -198,6 +220,8 @@ def _check(args) -> int:
     for layer in tech.stack.routing:
         spacing = layer.min_spacing(layer.min_width_um)
         print(f"  {layer.name} min_width={layer.min_width_um:g} min_spacing={spacing:g}")
+    if (log_path := _active_log(args)) is not None:
+        print(f"log: {log_path}")
     return 0
 
 
@@ -209,6 +233,8 @@ def _doctor(args) -> int:
         else:
             print(item)
 
+    if (log_path := _active_log(args)) is not None:
+        emit(f"log: {log_path}")
     return run_doctor(args.config, local_only=args.local, emit=emit)
 
 
@@ -286,7 +312,7 @@ def _solve(args) -> int:
         return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
     solve_path = getattr(args, "solve", None)
     solve_file = load_solve(solve_path) if solve_path is not None else None
-    tech = _load(args.config)
+    tech = _load(args.config, run=getattr(args, "_run", None))
     _begin_run(tech)
     route = default_route(tech.cfg, tech.catalog, tech.stack)
     sigma = None
@@ -304,6 +330,8 @@ def _solve(args) -> int:
         route = promote_via_cuts(tech.cfg, tech.stack, route)
     result, interrupted = _run_solve(tech, route, max_tran_ns, sigma=sigma)
     # JSON mode keeps stdout to one document; the human rendering goes to stderr.
+    if (log_path := _active_log(args)) is not None:
+        print(f"log: {log_path}", file=sys.stderr if args.json else sys.stdout)
     if args.json and result is not None:
         print(json.dumps(result.to_json(), indent=2))
     if result is not None:
@@ -324,7 +352,7 @@ def _calibrate(args) -> int:
                                              and args.max_tran_ns > 0):
         return _fail(f"--max-tran-ns must be a finite number above 0, got {args.max_tran_ns}")
     solve_file = load_solve(args.solve) if args.solve is not None else None
-    tech = _load(args.config)
+    tech = _load(args.config, run=getattr(args, "_run", None))
     _begin_run(tech)
     route = default_route(tech.cfg, tech.catalog, tech.stack)
     max_tran_ns = args.max_tran_ns if args.max_tran_ns is not None else tech.cfg.default_max_tran_ns
@@ -337,6 +365,8 @@ def _calibrate(args) -> int:
         else smallest_cell_width_um(tech.catalog)
     result = calibrate_pi(tech, route, max_tran_ns,
                           target_pct=args.target_pct, golden_um=golden_um)
+    if (log_path := _active_log(args)) is not None:
+        print(f"log: {log_path}", file=sys.stderr if args.json else sys.stdout)
     if args.json:
         print(json.dumps(result.to_json(), indent=2))
     else:
@@ -428,7 +458,7 @@ def _sweep(args) -> int:
     _require_extra("sweep PNG export", "plots", "matplotlib")
     if args.html:
         _require_extra("sweep --html", "plots", "plotly")
-    tech = _load(args.config)
+    tech = _load(args.config, run=getattr(args, "_run", None))
     _begin_run(tech)
     if (code := _replay_guard(spec.provenance.settings if spec.provenance else None,
                               tech, args.strict)):
@@ -445,17 +475,24 @@ def _sweep(args) -> int:
             return _fail(f"{directory} already holds a sweep (points.csv)")
         directory.mkdir(parents=True, exist_ok=True)
     else:
-        directory = new_sweep_dir(tech.cache_dir / "sweeps", spec.name)
+        sweeps_base = _run_subdir(tech, "sweeps_dir", "sweeps")
+        directory = new_sweep_dir(sweeps_base, spec.name)
     sweep_id = directory.resolve().name
     write_sweep_toml(directory, plan, tech, sweep_id)
-    with PointsCsv(directory / "points.csv") as csv_out:
-        points, interrupted = _run_points(tech, plan, sweep_id, csv_out)
-    # Matplotlib is a plot extra: importing it here keeps check and solve light.
-    from longhaul.sweep_plot import write_html, write_pngs
+    study_log = directory / "sweep.log"
+    _log_handler, detach_log = attach_file_log(study_log, scoped=False)
+    try:
+        print(f"log: {study_log}")
+        with PointsCsv(directory / "points.csv") as csv_out:
+            points, interrupted = _run_points(tech, plan, sweep_id, csv_out)
+        # Matplotlib is a plot extra: importing it here keeps check and solve light.
+        from longhaul.sweep_plot import write_html, write_pngs
 
-    write_pngs(directory, plan, points, spec.outputs)
-    if args.html:
-        write_html(directory / "index.html", plan, points, spec.outputs)
+        write_pngs(directory, plan, points, spec.outputs)
+        if args.html:
+            write_html(directory / "index.html", plan, points, spec.outputs)
+    finally:
+        detach_log()
     count = {status: sum(p.status == status for p in points)
              for status in ("met", "cannot_meet", "failed", "cancelled")}
     print(f"points: met {count['met']}, cannot meet {count['cannot_meet']}, "
@@ -508,7 +545,7 @@ def _optimize(args) -> int:
     problem = load_problem(args.opt)
     if args.html:
         _require_extra("optimize --html", "plots", "plotly")
-    tech = _load(args.config)
+    tech = _load(args.config, run=getattr(args, "_run", None))
     _begin_run(tech)
     check_problem(problem, tech)
     if args.jobs is not None:
@@ -524,7 +561,8 @@ def _optimize(args) -> int:
             return _fail(f"{directory} already holds an optimization (candidates.csv)")
         directory.mkdir(parents=True, exist_ok=True)
     else:
-        directory = new_optimization_dir(tech.cache_dir / "optimizations", problem.name)
+        opt_base = _run_subdir(tech, "optimizations_dir", "optimizations")
+        directory = new_optimization_dir(opt_base, problem.name)
     # The journal header lands as soon as the run directory is known (and the
     # refusal above has passed), before anything can wait on a simulation, so
     # a watcher sees the file the run will fill. A run that fails before its
@@ -533,11 +571,12 @@ def _optimize(args) -> int:
     journal = CandidatesCsv(directory / "candidates.csv", problem)
     result = None
     interrupted = False
+    detach_log = None
     try:
-        # A verbose flag raises the level; the run's log always exists, so the run can be
-        # watched from another shell without the user arranging anything.
-        log_path = configure("verbose" if args.debug else "debug" if args.verbose else "info",
-                             log_dir=directory, name="optimize.log", debug=args.debug)
+        # Both the CLI run log and the study's own `optimize.log` receive VERBOSE
+        # records so either file is self-contained for debugging.
+        log_path = directory / "optimize.log"
+        _log_handler, detach_log = attach_file_log(log_path, scoped=False)
         # JSON mode keeps stdout to one document; everything a person reads goes to stderr.
         human = sys.stderr if args.json else sys.stdout
 
@@ -565,6 +604,8 @@ def _optimize(args) -> int:
             journal.path.unlink(missing_ok=True)
         raise
     finally:
+        if detach_log is not None:
+            detach_log()
         journal.close()
     if interrupted and not journal.rows:
         journal.path.unlink(missing_ok=True)
@@ -645,9 +686,13 @@ def _gui(args) -> int:
     # No window local: the session owns the window, so a reload can free it.
     session = GuiSession(args.config, solve_path=getattr(args, "solve", None),
                          sweep_path=getattr(args, "sweep", None),
-                         opt_path=getattr(args, "opt", None))
-    session.start()
-    code = app.exec()
+                         opt_path=getattr(args, "opt", None),
+                         run=getattr(args, "_run", None))
+    try:
+        session.start()
+        code = app.exec()
+    finally:
+        session.close()
     if code == 130:  # the user cancelled the launch load: exit quietly
         return 130
     if code:
@@ -679,10 +724,9 @@ def _parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--config", type=Path, required=True, help="path to the TOML config")
-        p.add_argument("-v", "--verbose", action="store_true",
-                       help="log each wave and each stage-count probe")
-        p.add_argument("--debug", action="store_true",
-                       help="also log every ngspice run and cache hit")
+        p.add_argument("--root", type=Path, default=None,
+                       help="launch-directory workspace umbrella "
+                            "(default: $LONGHAUL_ROOT or ./longhaul)")
         p.set_defaults(handler=handler)
         if name == "check":
             p.add_argument("--update", action="store_true",
@@ -741,41 +785,61 @@ def _parser() -> argparse.ArgumentParser:
     p = sub.add_parser("demo", help="solve the packaged demo route, offline")
     p.add_argument("--config", type=Path, default=DEMO_CONFIG,
                    help="path to the TOML config (default: the packaged demo)")
+    p.add_argument("--root", type=Path, default=None,
+                   help="launch-directory workspace umbrella "
+                        "(default: $LONGHAUL_ROOT or ./longhaul)")
     p.add_argument("--gui", action="store_true", help="open the GUI on the demo config")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                    help="override a RouteInputs field (repeatable)")
     p.add_argument("--max-tran-ns", type=float, default=None,
                    help="maximum stage transition in ns (default: from config)")
     p.add_argument("--json", action="store_true", help="print the full result as JSON")
-    p.add_argument("-v", "--verbose", action="store_true",
-                   help="log each wave and each stage-count probe")
-    p.add_argument("--debug", action="store_true",
-                   help="also log every ngspice run and cache hit")
     p.set_defaults(handler=_demo)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    configure("verbose" if getattr(args, "debug", False)
-              else "info" if getattr(args, "verbose", False) else None,
-              debug=getattr(args, "debug", False))
+    run = create_run_paths(root=getattr(args, "root", None))
+    run.configure_matplotlib_env()
+    log_path = configure(log_dir=run.logs_dir, name=f"{args.command}.log")
+    args._run = run
+    args._log_path = log_path
+    logger("cli").verbose("start command=%s run_id=%s root=%s log=%s argv=%s",
+                          args.command, run.run_id, run.root, log_path,
+                          sys.argv[1:] if argv is None else argv)
     try:
-        return args.handler(args)
+        code = args.handler(args)
+        logger("cli").verbose("finish command=%s exit=%d", args.command, code)
+        return code
     except KeyboardInterrupt:
+        logger("cli").info("interrupted by user (KeyboardInterrupt)")
         return 130
     except Cancelled:
+        logger("cli").info("cancelled")
         return 130
     except ConfigError as e:
-        print(f"error: {e}", file=sys.stderr)
+        logger("cli").info("config error: %s", e, exc_info=True)
+        print(f"error: {e}" + (f" (log: {log_path})" if log_path is not None else ""),
+              file=sys.stderr)
         config_path = getattr(args, "config", None)
         if config_path is not None:
             print(config_update.config_hint(Path(config_path)), file=sys.stderr)
         return 1
     except (RouteError, PlanError) as e:
+        logger("cli").info("plan/route error: %s", e, exc_info=True)
+        if log_path is not None:
+            return _fail(f"{e} (log: {log_path})")
         return _fail(str(e))
     except OSError as e:
-        return _fail(f"cannot read or write {e.filename or 'a file'}: {e.strerror or e}")
+        logger("cli").info("I/O error: %s", e, exc_info=True)
+        detail = f"cannot read or write {e.filename or 'a file'}: {e.strerror or e}"
+        if log_path is not None:
+            return _fail(f"{detail} (log: {log_path})")
+        return _fail(detail)
+    except Exception:
+        logger("cli").exception("unhandled exception during longhaul %s", args.command)
+        raise
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from longhaul.config import ConfigError, load_config
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.execution import LocalExecutor, ProbeOutcome, _lsf_executor
 from longhaul.liberty import find_libraries, liberty_pool_plan
+from longhaul.logging_setup import logger
 from longhaul.lsf import (
     _COMPANION_OPTION,
     DONE,
@@ -39,6 +40,7 @@ from longhaul.model import default_route, end_spec
 from longhaul.ngspice import CancelToken
 from longhaul.outputs import format_si
 from longhaul.probe import probe_job
+from longhaul.run_dir import RunPaths, current_run_paths
 from longhaul.tech import load_tech
 
 JOB_NAME_PLACEHOLDER = "<job name>"
@@ -129,15 +131,17 @@ class _Farm:
     env: tuple[str, ...]
 
 
-def _farm_settings(cfg, tech, config: Path) -> _Farm | None:
+def _farm_settings(cfg, tech, config: Path, run: RunPaths) -> _Farm | None:
     """The farm's static-check inputs: the loaded tech's settings when the
     load succeeded, else the raw `[execution.lsf]` table (the static checks
-    still run after a load failure)."""
+    still run after a load failure). An omitted work_dir means the run's
+    farm directory."""
     if tech is not None:
         settings = tech.cfg.execution_lsf
         if settings is None:
             return None
-        return _Farm(settings.enabled, settings.work_dir, settings.env)
+        work_dir = settings.work_dir if settings.work_dir is not None else run.farm_dir
+        return _Farm(settings.enabled, work_dir, settings.env)
     try:
         root = tomllib.loads(Path(config).read_text())
     except (OSError, tomllib.TOMLDecodeError):
@@ -146,7 +150,7 @@ def _farm_settings(cfg, tech, config: Path) -> _Farm | None:
     if not isinstance(table, dict):
         return None
     work = table.get("work_dir")
-    work_dir = None
+    work_dir = run.farm_dir
     if work is not None:
         work_dir = Path(os.path.expandvars(str(work))).expanduser()
         if not work_dir.is_absolute():
@@ -224,30 +228,53 @@ def _unresolved_companions(job, staging: Path) -> list[str]:
     return missing
 
 
+def _doctor_staging(run: RunPaths) -> Path:
+    """A fresh doctor staging directory under the run's tmp tree (never /tmp)."""
+    run.tmp_dir.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="longhaul-doctor-", dir=run.tmp_dir))
+
+
+def _preserve_doctor_staging(staging: Path, run: RunPaths, kind: str) -> Path:
+    """Copy a failed sample's staging tree into the run's logs for inspection."""
+    preserved = run.logs_dir / f"doctor-{kind}-failed-{uuid.uuid4().hex[:8]}"
+    shutil.copytree(staging, preserved)
+    return preserved
+
+
 def run_doctor(config: Path, *, local_only: bool = False,
                emit: Callable[[Check | str], None],
-               cancel: CancelToken | None = None) -> int:
+               cancel: CancelToken | None = None,
+               run: RunPaths | None = None) -> int:
     """Diagnose `config`, emitting checks and section lines; the exit status.
 
     0 with no FAIL, 1 with any FAIL, 130 when cancelled.
     """
     failed = False
+    run = current_run_paths() if run is None else run
+    log = logger("doctor")
 
     def ok(text: str) -> None:
         emit(Check("ok", text))
+        log.info("ok: %s", text)
 
     def warn(text: str, hint: str = "") -> None:
         emit(Check("warn", text, hint))
+        log.warning("warn: %s", text)
 
     def fail(text: str, hint: str = "") -> None:
         nonlocal failed
         failed = True
         emit(Check("FAIL", text, hint))
+        log.error("FAIL: %s", text)
+
+    def section(text: str) -> None:
+        emit(text)
+        log.info("%s", text)
 
     try:
         cfg = None
         tech = None
-        emit("config")
+        section("config")
         try:
             cfg = load_config(config)
         except ConfigError as e:
@@ -306,13 +333,14 @@ def run_doctor(config: Path, *, local_only: bool = False,
                      "memory available to this host (a pinned [liberty] workers "
                      "does not raise the ceiling)")
 
-        emit("local simulation")
+        section("local simulation")
         local_values = None
         job = None
         if tech is None:
             emit("skipped (config failed to load)")
         else:
             assert cfg is not None  # a loaded tech implies a loaded config
+            preserved_local = None
             try:
                 route = replace(
                     default_route(cfg, tech.catalog, tech.stack),
@@ -322,11 +350,23 @@ def run_doctor(config: Path, *, local_only: bool = False,
                      f"max tran {cfg.default_max_tran_ns:g} ns")
                 job = probe_job(tech, route, 1,
                                 max_tran_ns=cfg.default_max_tran_ns, cancel=cancel)
-                with tempfile.TemporaryDirectory(prefix="longhaul-doctor-") as staging:
+                staging = _doctor_staging(run)
+                preserved_local = None
+                try:
                     started = time.monotonic()
                     outcome = LocalExecutor(tech.transient_backend).run_probe(
-                        job, Path(staging), cancel=cancel)
+                        job, staging, cancel=cancel)
                     wall = time.monotonic() - started
+                except BaseException as run_error:
+                    if not isinstance(run_error, Cancelled):
+                        try:
+                            preserved_local = _preserve_doctor_staging(
+                                staging, run, "local")
+                        except OSError:
+                            preserved_local = None
+                    raise
+                finally:
+                    shutil.rmtree(staging, ignore_errors=True)
                 local_values = _measure(outcome, route,
                                         end_spec(cfg, tech.catalog, route))
                 rise, fall, worst = local_values
@@ -335,18 +375,20 @@ def run_doctor(config: Path, *, local_only: bool = False,
             except Cancelled:
                 raise
             except (SimulationFailed, RouteError, ValueError, OSError) as e:
-                fail(f"local sample failed: {e}",
+                fail(f"local sample failed: {e}"
+                     + (f"; staging kept at {preserved_local}"
+                        if preserved_local else ""),
                      "the message names the failing tool or file")
 
-        emit("staged inputs")
+        section("staged inputs")
         if tech is None:
             emit("skipped (config failed to load)")
         elif job is None:
             emit("skipped (sample deck failed to build)")
         else:
+            staging = _doctor_staging(run)
             try:
-                with tempfile.TemporaryDirectory(prefix="longhaul-doctor-") as staging:
-                    unresolved = _unresolved_companions(job, Path(staging))
+                unresolved = _unresolved_companions(job, staging)
             except Cancelled:
                 raise
             except (SimulationFailed, RouteError, ValueError, OSError) as e:
@@ -360,12 +402,14 @@ def run_doctor(config: Path, *, local_only: bool = False,
                              "(staging copies it from there) or fix the option")
                 else:
                     ok("staged inputs: every companion resolves beside its staged copy")
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
 
-        emit("farm")
+        section("farm")
         if local_only:
             emit("skipped (--local)")
             return 1 if failed else 0
-        farm = _farm_settings(cfg, tech, config)
+        farm = _farm_settings(cfg, tech, config, run)
         if farm is None or not farm.enabled:
             emit("not configured")
             return 1 if failed else 0
@@ -402,7 +446,7 @@ def run_doctor(config: Path, *, local_only: bool = False,
             emit("skipped (local sample failed)")
             return 1 if failed else 0
         _farm_sample(tech, job, local_values, farm, emit, ok, warn, fail, cancel,
-                     route, end_spec(cfg, tech.catalog, route))
+                     route, end_spec(cfg, tech.catalog, route), run)
     except Cancelled:
         emit("cancelled")
         return 130
@@ -410,7 +454,7 @@ def run_doctor(config: Path, *, local_only: bool = False,
 
 
 def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
-                 cancel, route, end) -> None:
+                 cancel, route, end, run: RunPaths) -> None:
     """Run the sample probe on the farm and compare it with the local one."""
     settings = tech.cfg.execution_lsf
     assert settings is not None
@@ -425,21 +469,30 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
                      command=("/bin/sh", "<job script>"),
                      directory=(farm.work_dir or Path(".")) / JOB_NAME_PLACEHOLDER,
                      timeout_s=settings.timeout_s)
-    emit(f"bsub command: {shlex.join(submit_argv(shown))}")
+    bsub_line = f"bsub command: {shlex.join(submit_argv(shown))}"
+    emit(bsub_line)
+    logger("doctor").info("%s", bsub_line)
     executor = _lsf_executor(settings, tech, explain_pending=True)
     before = set(farm.work_dir.iterdir()) if farm.work_dir is not None \
         and farm.work_dir.is_dir() else set()
+    staging = _doctor_staging(run)
+    outcome = None
+    preserved = None
     try:
-        with tempfile.TemporaryDirectory(prefix="longhaul-doctor-") as staging:
-            outcome = executor.run_probe(job, Path(staging),
-                                         progress=lambda m: emit(m), cancel=cancel)
+        outcome = executor.run_probe(job, staging,
+                                     progress=lambda m: emit(m), cancel=cancel)
     except Cancelled:
         raise
     except SimulationFailed as e:
+        try:
+            preserved = _preserve_doctor_staging(staging, run, "farm")
+        except OSError:
+            preserved = None
         kept = _kept_job_dir(farm.work_dir, before)
         tail = _log_tail(kept)
         named = ([f"farm sample job failed: {e}"]
                  + ([f"(kept in {kept})"] if kept is not None else [])
+                 + ([f"staging kept at {preserved}"] if preserved else [])
                  + ([f"scheduler log:\n{tail}"] if tail else []))
         message = str(e)
         if "pending" in message:
@@ -453,8 +506,10 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
                 hint += (", or an input is not at the same path there "
                          "(stage_inputs = false)")
         fail(" ".join(named), hint)
-        _bkill_check(settings, ok, fail, cancel)
+        _bkill_check(settings, ok, fail, cancel, work_dir=farm.work_dir, run=run)
         return
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     stats = outcome.farm
     assert stats is not None
     if stats.transfer_s > settings.grace_s / 2:
@@ -480,10 +535,11 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
             differs = ", ".join(f"{name} {d:+.3g}%" for name, d in zip(names, diffs))
             warn(f"{text} - differs from local: {differs}",
                  "a different simulator or models on the execution host")
-    _bkill_check(settings, ok, fail, cancel)
+    _bkill_check(settings, ok, fail, cancel, work_dir=farm.work_dir, run=run)
 
 
-def _bkill_check(settings, ok, fail, cancel) -> None:
+def _bkill_check(settings, ok, fail, cancel, *, work_dir: Path | None = None,
+                 run: RunPaths | None = None) -> None:
     """Submit a sleeping job and prove bkill ends it.
 
     Runs after the sample job, pass or fail, when all three scheduler
@@ -493,11 +549,14 @@ def _bkill_check(settings, ok, fail, cancel) -> None:
     """
     if any(shutil.which(command) is None for command in SCHEDULER_COMMANDS):
         return
+    resolved_run = current_run_paths() if run is None else run
+    target = work_dir or settings.work_dir or resolved_run.farm_dir
     try:
+        target.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="longhaul-doctor-kill-",
-                                          dir=settings.work_dir))
+                                          dir=target))
     except OSError as e:
-        fail(f"bkill check: cannot create a job directory under {settings.work_dir} ({e})",
+        fail(f"bkill check: cannot create a job directory under {target} ({e})",
              "point work_dir at a directory shared with the execution hosts")
         return
     scheduler = LsfScheduler()

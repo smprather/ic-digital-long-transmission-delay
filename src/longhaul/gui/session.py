@@ -7,6 +7,7 @@ inputs in the old window are not carried over; geometry, maximized state
 and the current tab are.
 """
 
+import html
 from pathlib import Path
 
 from PyQt6.QtCore import QCoreApplication, Qt, QThread, pyqtSignal
@@ -15,11 +16,34 @@ from longhaul import config_update
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import LibertyCache
 from longhaul.load_progress import LoadProgress
+from longhaul.logging_setup import attach_file_log, logger
 from longhaul.ngspice import CancelToken
 from longhaul.optimize_spec import Problem, load_problem
+from longhaul.run_dir import (
+    RunPaths,
+    create_run_paths,
+    current_run_paths,
+    set_run_paths,
+)
 from longhaul.solve_file import SolveFile, load_solve
 from longhaul.sweep_spec import SweepSpec, load_sweep
 from longhaul.tech import Tech, load_tech
+
+
+def study_log_dir(tech) -> Path:
+    """Best-effort logs directory for one loaded or fake Tech."""
+    logs_dir = getattr(tech, "logs_dir", None)
+    if logs_dir is not None:
+        return Path(logs_dir)
+    cache_dir = getattr(tech, "cache_dir", None)
+    if cache_dir is not None:
+        return Path(cache_dir) / "logs"
+    return current_run_paths().logs_dir
+
+
+def format_log_link(path: Path) -> str:
+    """Clickable HTML file:// link for one study or session log."""
+    return f'log: <a href="{path.resolve().as_uri()}">{html.escape(str(path))}</a>'
 
 Loaded = tuple[Tech, "SolveFile | None", "SweepSpec | None", "Problem | None"]
 
@@ -28,12 +52,24 @@ class GuiSession:
     """Owns one GUI launch: config/study paths, the Liberty cache, the window."""
 
     def __init__(self, config_path, solve_path=None, sweep_path=None, opt_path=None,
-                 liberty_cache: LibertyCache | None = None) -> None:
+                 liberty_cache: LibertyCache | None = None,
+                 root: Path | str | None = None,
+                 run: RunPaths | None = None) -> None:
         self.config_path = Path(config_path)
         self.solve_path = Path(solve_path) if solve_path is not None else None
         self.sweep_path = Path(sweep_path) if sweep_path is not None else None
         self.opt_path = Path(opt_path) if opt_path is not None else None
         self.liberty_cache = liberty_cache if liberty_cache is not None else LibertyCache()
+        if run is not None:
+            self.run = run
+            set_run_paths(run)
+            self.log_path = self.run.logs_dir / "gui.log"
+            self._detach_log = None
+        else:
+            self.run = create_run_paths(root=root)
+            self.log_path = self.run.logs_dir / "gui.log"
+            _handler, self._detach_log = attach_file_log(self.log_path, scoped=False)
+        self.run.configure_matplotlib_env()
         self.window = None
         # Replaced windows, held until Qt destroys them: a retired window's
         # threads may outlive its close, and destroying a running QThread
@@ -51,6 +87,16 @@ class GuiSession:
         self.startup_error: str | None = None
         self._start_config_notice: str | None = None
 
+    def close(self) -> None:
+        """Detach and close the session-owned log handler, if any."""
+        if self._cancel_token is not None:
+            self._cancel_token.cancel()
+        if self._load_worker is not None and self._load_worker.isRunning():
+            self._load_worker.wait(5000)
+        detach, self._detach_log = self._detach_log, None
+        if detach is not None:
+            detach()
+
     def load(self, progress: LoadProgress | None = None,
              cancel: CancelToken | None = None) -> Loaded:
         """Re-read the study files, then the config and everything it names.
@@ -61,14 +107,19 @@ class GuiSession:
         solve_file = load_solve(self.solve_path) if self.solve_path is not None else None
         sweep = load_sweep(self.sweep_path) if self.sweep_path is not None else None
         problem = load_problem(self.opt_path) if self.opt_path is not None else None
-        tech = load_tech(self.config_path, liberty_cache=self.liberty_cache,
-                         progress=progress, cancel=cancel)
+        tech = load_tech(self.config_path, cache_dir=self.run.cache_dir,
+                         liberty_cache=self.liberty_cache,
+                         progress=progress, cancel=cancel, run=self.run)
         return tech, solve_file, sweep, problem
 
     def open_window(self, loaded: Loaded | None = None, **window_kwargs):
         """Build the window for `loaded` (loading first when not given), preload it."""
         from longhaul.gui.main_window import MainWindow
 
+        if window_kwargs:
+            self._window_kwargs = dict(window_kwargs)
+        else:
+            window_kwargs = dict(self._window_kwargs)
         notice = None
         if loaded is None:
             notice = config_update.config_notice_gui(self.config_path)
@@ -92,7 +143,7 @@ class GuiSession:
         Geometry, maximized state and the current tab carry over; the old
         window's close path cancels any running jobs.
         """
-        new = self.open_window(loaded)
+        new = self.open_window(loaded, **self._window_kwargs)
         new.setGeometry(window.geometry())
         new.main_tabs.setCurrentIndex(window.main_tabs.currentIndex())
         if window.isMaximized():
@@ -215,4 +266,5 @@ class LoadWorker(QThread):
         try:
             self.done.emit(self._session.load(self._progress, self._cancel))
         except Exception as error:  # noqa: BLE001 - any failure is shown; session kept
+            logger("gui").info("startup load failed: %s", error, exc_info=True)
             self.failed.emit(error)

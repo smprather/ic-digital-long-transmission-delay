@@ -1,0 +1,141 @@
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from longhaul.run_dir import (
+    RunPaths,
+    create_run_paths,
+    current_run_paths,
+    reset_run_paths,
+    resolve_umbrella,
+    set_run_paths,
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_run_state():
+    reset_run_paths()
+    yield
+    reset_run_paths()
+
+
+def test_resolve_umbrella_priority_root_then_env_then_launch(tmp_path):
+    launch = tmp_path / "launch"
+    env = {"LONGHAUL_ROOT": str(tmp_path / "from-env")}
+    explicit = tmp_path / "explicit"
+    assert resolve_umbrella(explicit, launch_dir=launch, environ=env) == explicit.resolve()
+    assert resolve_umbrella(None, launch_dir=launch, environ=env) == (
+        tmp_path / "from-env").resolve()
+    assert resolve_umbrella(None, launch_dir=launch, environ={}) == (
+        launch / "longhaul").resolve()
+
+
+def test_resolve_umbrella_ignores_empty_env_and_xdg(tmp_path):
+    launch = tmp_path / "launch"
+    env = {"LONGHAUL_ROOT": "", "XDG_CACHE_HOME": str(tmp_path / "xdg")}
+    assert resolve_umbrella(None, launch_dir=launch, environ=env) == (
+        launch / "longhaul").resolve()
+
+
+def test_resolve_umbrella_relative_values_anchor_to_launch_dir(tmp_path):
+    launch = tmp_path / "launch"
+    assert resolve_umbrella("mine", launch_dir=launch, environ={}) == (
+        launch / "mine").resolve()
+    assert resolve_umbrella(Path("a/../b"), launch_dir=launch, environ={}) == (
+        launch / "b").resolve()
+    env = {"LONGHAUL_ROOT": "env-root"}
+    assert resolve_umbrella(None, launch_dir=launch, environ=env) == (
+        launch / "env-root").resolve()
+
+
+def test_run_paths_layout(tmp_path):
+    paths = RunPaths(root=tmp_path / "umbrella", run_id="run-1")
+    assert paths.run_dir == tmp_path / "umbrella" / "runs" / "run-1"
+    assert paths.cache_dir == paths.run_dir / "cache"
+    assert paths.logs_dir == paths.run_dir / "logs"
+    assert paths.tmp_dir == paths.run_dir / "tmp"
+    assert paths.assets_dir == paths.run_dir / "assets"
+    assert paths.farm_dir == paths.run_dir / "farm"
+    assert paths.sweeps_dir == paths.run_dir / "sweeps"
+    assert paths.optimizations_dir == paths.run_dir / "optimizations"
+    assert paths.mpl_config_dir == paths.run_dir / "tmp" / "matplotlib"
+
+
+def test_create_run_paths_creates_unique_run_dir_and_activates(tmp_path):
+    root = tmp_path / "umbrella"
+    paths = create_run_paths(root, now=datetime(2026, 12, 15, 1, 2, 3,
+                                                tzinfo=UTC))
+    assert paths.run_id == f"20261215-010203-{os.getpid()}"
+    assert paths.run_dir.is_dir()
+    assert current_run_paths() is paths
+
+
+def test_create_run_paths_never_collides_in_the_same_second(tmp_path):
+    root = tmp_path / "umbrella"
+    now = datetime(2026, 12, 15, 1, 2, 3, tzinfo=UTC)
+    base = f"20261215-010203-{os.getpid()}"
+    (root / "runs" / base).mkdir(parents=True)
+    (root / "runs" / f"{base}-1").mkdir(parents=True)
+
+    paths = create_run_paths(root, now=now, activate=False)
+
+    assert paths.run_id == f"{base}-2"
+    assert paths.run_dir.is_dir()
+
+
+def test_current_run_paths_auto_resets_when_longhaul_root_changes(tmp_path, monkeypatch):
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    monkeypatch.setenv("LONGHAUL_ROOT", str(first_root))
+    first = current_run_paths()
+    assert first.root == first_root.resolve()
+
+    monkeypatch.setenv("LONGHAUL_ROOT", str(second_root))
+    second = current_run_paths()
+    assert second is not first
+    assert second.root == second_root.resolve()
+
+
+def test_set_and_reset_run_paths(tmp_path):
+    one = RunPaths(root=tmp_path / "one", run_id="a")
+    two = RunPaths(root=tmp_path / "two", run_id="b")
+    assert set_run_paths(one) is None
+    assert current_run_paths() is one
+    assert set_run_paths(two) is one
+    assert set_run_paths(None) is two
+    reset_run_paths()
+    assert current_run_paths() is not two
+
+
+def test_configure_matplotlib_env_sets_run_local_dir(tmp_path):
+    paths = RunPaths(root=tmp_path / "umbrella", run_id="run-1")
+    environ = {}
+
+    got = paths.configure_matplotlib_env(environ)
+
+    assert got == paths.mpl_config_dir
+    assert environ["MPLCONFIGDIR"] == str(paths.mpl_config_dir)
+    assert paths.mpl_config_dir.is_dir()
+
+
+def test_configure_matplotlib_env_keeps_a_dir_inside_the_run(tmp_path):
+    paths = RunPaths(root=tmp_path / "umbrella", run_id="run-1")
+    inside = paths.run_dir / "custom-mpl"
+    other = paths.root / "shared-mpl"
+    for kept in (inside, other):
+        environ = {"MPLCONFIGDIR": str(kept)}
+        got = paths.configure_matplotlib_env(environ)
+        assert environ["MPLCONFIGDIR"] == str(kept)
+        assert got == kept
+
+
+def test_configure_matplotlib_env_replaces_a_dir_outside_the_run(tmp_path):
+    paths = RunPaths(root=tmp_path / "umbrella", run_id="run-1")
+    environ = {"MPLCONFIGDIR": str(tmp_path / "elsewhere")}
+
+    got = paths.configure_matplotlib_env(environ)
+
+    assert got == paths.mpl_config_dir
+    assert environ["MPLCONFIGDIR"] == str(paths.mpl_config_dir)

@@ -1,5 +1,6 @@
 """Plan a sweep: turn a sweep spec into routes to solve and the points to plot."""
 
+import contextvars
 import itertools
 import json
 import math
@@ -875,7 +876,8 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
             for route, point, refusal in points:
                 if refusal is not None:
                     yield PointResult(route, point, None, refusal)
-            futures = [pool.submit(solve_point, route, point)
+            futures = [pool.submit(contextvars.copy_context().run,
+                                   solve_point, route, point)
                        for route, point, refusal in points if refusal is None]
             stopping = False
             for future in as_completed(futures):

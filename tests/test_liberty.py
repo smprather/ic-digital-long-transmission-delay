@@ -589,3 +589,28 @@ def test_the_cache_keys_documents_by_skip_kinds(monkeypatch, tmp_path):
     cache.parse([path], workers=1, cell_regex="^(?:synthetic_cell)$",
                 skip_kinds=("ccsn",))
     assert len(calls) == 2
+
+
+def test_unrelated_warnings_are_reemitted_while_lookaround_is_logged_once(
+        tmp_path, monkeypatch, caplog):
+    import logging
+    import warnings
+
+    from longhaul import liberty
+
+    def fake(path, **kwargs):
+        warnings.warn("look-around narrowed upstream", UserWarning, stacklevel=2)
+        warnings.warn("some unrelated parse oddity", UserWarning, stacklevel=2)
+        return object()
+
+    monkeypatch.setattr(liberty_tools, "parse_file", fake)
+    paths = [_sparse(tmp_path, f"{c}.lib", 10) for c in "ab"]
+    with warnings.catch_warnings(record=True) as escaped, \
+            caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
+        warnings.simplefilter("always")
+        liberty._parse_files(paths, None)
+    unrelated = [w for w in escaped if "unrelated" in str(w.message)]
+    assert len(unrelated) == 2  # one per file, re-emitted not swallowed
+    logged = [r for r in caplog.records if "look-around" in r.getMessage()]
+    assert len(logged) == 1
+    assert not [w for w in escaped if "look-around" in str(w.message)]

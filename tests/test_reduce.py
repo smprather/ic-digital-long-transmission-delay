@@ -213,6 +213,52 @@ def test_relocated_reduction_resolves_the_original_relative_directives(tmp_path,
     assert "v(out) = 6.666667e-01" in out.stdout
 
 
+def test_reduce_netlist_packrats_its_log(tmp_path):
+    src = tmp_path / "in.spice"
+    src.write_text("* x\n")
+    dst = tmp_path / "out.spice"
+    binary = script_binary(tmp_path / "reduce",
+                           'echo reducing; echo warn >&2; : > "$OUT"')
+    log = tmp_path / "reduce.log"
+
+    reduce_netlist(binary, "lump", LUMP, src, dst, log=log)
+
+    text = log.read_text()
+    assert "argv:" in text and "exit_code: 0" in text
+    assert "reducing" in text and "warn" in text
+
+
+def test_reduced_netlist_publishes_its_log_beside_it(tmp_path):
+    binary = script_binary(tmp_path / "reduce", 'cp "$1" "$OUT"')
+    cfg = replace(load_config(CONFIG), reduce_algorithm="lump",
+                  reduce_binary=str(binary))
+    src = tmp_path / "in.spice"
+    src.write_text("* body\n")
+
+    final = reduced_cell_netlist(cfg, tmp_path / "cache", src)
+
+    published_log = final.parent / f"{final.stem}.log"
+    assert published_log.is_file() and "argv:" in published_log.read_text()
+    assert not list(final.parent.glob(".staging-*"))
+
+
+def test_a_failed_reduction_keeps_its_log_under_failed(tmp_path):
+    binary = script_binary(tmp_path / "reduce", "echo cannot-reduce >&2; exit 1")
+    cfg = replace(load_config(CONFIG), reduce_algorithm="lump",
+                  reduce_binary=str(binary))
+    src = tmp_path / "in.spice"
+    src.write_text("* body\n")
+
+    with pytest.raises(SimulationFailed) as e:
+        reduced_cell_netlist(cfg, tmp_path / "cache", src)
+
+    parent = tmp_path / "cache" / "lpe_reduced"
+    kept = list((parent / "failed").glob("*.log"))
+    assert len(kept) == 1 and "cannot-reduce" in kept[0].read_text()
+    assert kept[0] in e.value.log_paths
+    assert not list(parent.glob(".staging-*")) and not list(parent.glob("*.tmp"))
+
+
 def test_ticer_keeps_the_cell_working(tmp_path):
     cfg = load_config(CONFIG)
     out = reduced_cell_netlist(replace(cfg, reduce_algorithm="ticer"), tmp_path, VENDORED)

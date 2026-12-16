@@ -393,6 +393,55 @@ def test_farm_sample_failure_shows_job_dir_and_log_tail(pdk, tmp_path, monkeypat
     assert "log line 1\n" not in failed
 
 
+def test_doctor_stages_under_the_run_and_packrats_a_failed_farm_sample(
+        pdk, tmp_path, monkeypatch, caplog):
+    from longhaul.run_dir import RunPaths
+
+    run = RunPaths(root=tmp_path / "umbrella", run_id="doctor-test")
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
+
+    class FailingFarm(FakeFarm):
+        def run_probe(self, job, work_dir, *, progress=None, cancel=None):
+            (Path(work_dir) / "staging-marker.txt").write_text("keep me\n")
+            raise SimulationFailed("the farm job produced no response")
+
+    monkeypatch.setattr("longhaul.doctor._lsf_executor",
+                        lambda settings, tech, **k: FailingFarm(tech.transient_backend))
+    with caplog.at_level(5, logger="longhaul.doctor"):
+        code, lines, _r = _run(_demo_copy(tmp_path), run=run)
+
+    assert code == 1
+    failed = next(c.text for c in _checks(lines, "FAIL") if "no response" in c.text)
+    assert "staging kept at" in failed
+    preserved = [p for p in run.logs_dir.iterdir()
+                 if p.is_dir() and p.name.startswith("doctor-farm-failed-")]
+    assert len(preserved) == 1 and preserved[0].parent == run.logs_dir
+    assert (preserved[0] / "staging-marker.txt").read_text() == "keep me\n"
+    assert str(preserved[0]) in failed
+    # Every doctor check is also in the VERBOSE doctor log.
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("farm sample job failed" in m for m in messages)
+    assert any("local simulation" in m for m in messages)
+
+
+def test_doctor_defaults_a_missing_work_dir_to_the_run_farm_dir(
+        pdk, tmp_path, monkeypatch):
+    from longhaul.run_dir import RunPaths
+
+    run = RunPaths(root=tmp_path / "umbrella", run_id="doctor-test")
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(None))
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(None))
+
+    code, lines, _r = _run(_demo_copy(tmp_path), run=run)
+
+    assert code == 0
+    assert any(str(run.farm_dir) in c.text and "writable" in c.text
+               for c in _checks(lines, "ok"))
+    farm_line = next(c.text for c in _checks(lines, "ok") if "job 77" in c.text)
+    assert "match" in farm_line
+    assert run.farm_dir.is_dir()
+
+
 class FakeKillScheduler:
     """A scripted LsfScheduler for the bkill round-trip: job 55, canned states."""
 
@@ -639,7 +688,7 @@ def test_doctor_end_to_end_on_the_emulator(tmp_path, monkeypatch):
         work = tmp_path / "work"
         cfg = _demo_copy(
             tmp_path,
-            ('work_dir = "/tmp/longhaul-lsf-work"', f'work_dir = "{work}"'),
+            ('queue = "normal"', f'queue = "normal"\nwork_dir = "{work}"'),
             source="lsf.toml")
         before = probe_cache_snapshot()
         code, lines, _rendered = _run(cfg)
@@ -654,7 +703,7 @@ def test_doctor_end_to_end_on_the_emulator(tmp_path, monkeypatch):
         # The unstaged variant: jobs read the vendored files in place.
         demo_dir = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"
         text = (demo_dir / "lsf.toml").read_text()
-        text = text.replace('work_dir = "/tmp/longhaul-lsf-work"', f'work_dir = "{work}"')
+        text = text.replace('queue = "normal"', f'queue = "normal"\nwork_dir = "{work}"')
         text = text.replace("poll_interval_s = 0.5",
                             "poll_interval_s = 0.5\nstage_inputs = false")
         unstaged = tmp_path / "doctor-unstaged.toml"
@@ -762,7 +811,7 @@ def _assert_no_pending_jobs(bindir):
 def _emulated_cfg(tmp_path, work, *extra):
     return _demo_copy(
         tmp_path,
-        ('work_dir = "/tmp/longhaul-lsf-work"', f'work_dir = "{work}"'),
+        ('queue = "normal"', f'queue = "normal"\nwork_dir = "{work}"'),
         *extra, source="lsf.toml")
 
 

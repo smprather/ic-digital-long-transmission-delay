@@ -193,3 +193,101 @@ def test_a_valid_capacitance_record_is_still_a_hit(tmp_path, monkeypatch):
      ).write_text('{"couple_af": 1.0, "down_af": 2.0, "up_af": 3.0, "sub_af": 4.0}')
     cap = extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp_path, "magic-test")
     assert (cap.couple_af, cap.down_af, cap.up_af, cap.sub_af) == (1.0, 2.0, 3.0, 4.0)
+
+
+# --- packratted logs, zero system /tmp -------------------------------------------
+
+
+def _fake_magic(tmp_path, monkeypatch, body):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "magic"
+    script.write_text("#!/bin/sh\n" + body)
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    return script
+
+
+def test_run_magic_success_keeps_log_outside_the_scratch_dir(tmp_path, monkeypatch):
+    _fake_magic(tmp_path, monkeypatch,
+                "echo extracting\n"
+                "printf 'C0 sig nl 1.0f\\nC1 sig sub 2.0f\\n' > capt.spice\n")
+    magicrc = tmp_path / "x.magicrc"
+    magicrc.write_text("")
+    g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
+    run_tmp = tmp_path / "run-tmp"
+    log = tmp_path / "cache" / "magic" / "k-short.log"
+
+    buckets = magic_cap._run_magic(g, 100.0, magicrc, "ngspice", None,
+                                   tmp_dir=run_tmp, log=log,
+                                   failed_dir=tmp_path / "failed")
+
+    assert buckets == {"couple": 1.0, "down": 0.0, "up": 0.0, "sub": 2.0}
+    assert "extracting" in log.read_text()
+    assert list(run_tmp.iterdir()) == []  # the scratch dir is gone, nothing in /tmp
+
+
+def test_run_magic_failure_preserves_the_work_dir_and_ends_with_log(
+        tmp_path, monkeypatch):
+    _fake_magic(tmp_path, monkeypatch, "echo magic-broke >&2\nexit 3\n")
+    magicrc = tmp_path / "x.magicrc"
+    magicrc.write_text("")
+    g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
+    run_tmp = tmp_path / "run-tmp"
+    failed_dir = tmp_path / "cache" / "magic" / "failed" / "k-short-abcd1234"
+
+    with pytest.raises(ConfigError) as e:
+        magic_cap._run_magic(g, 100.0, magicrc, "ngspice", None, tmp_dir=run_tmp,
+                             log=tmp_path / "cache" / "magic" / "k-short.log",
+                             failed_dir=failed_dir)
+
+    message = e.value.args[0]
+    assert message.endswith(f"log {failed_dir / 'magic.log'}")
+    assert (failed_dir / "ext.tcl").is_file()
+    kept_log = (failed_dir / "magic.log").read_text()
+    assert "magic-broke" in kept_log and "exit_code: 3" in kept_log
+    assert list(run_tmp.iterdir()) == []
+
+
+def test_lpe_failure_preserves_work_and_uses_run_tmp(tmp_path, monkeypatch):
+    from longhaul import lpe
+
+    _fake_magic(tmp_path, monkeypatch, "echo lpe-broke >&2\nexit 2\n")
+    magicrc = tmp_path / "x.magicrc"
+    magicrc.write_text("")
+    gds = tmp_path / "cell.gds"
+    gds.write_bytes(b"fake gds")
+    run_tmp = tmp_path / "run-tmp"
+    failed_dir = tmp_path / "cache" / "lpe" / "failed" / "k-abcd1234"
+    log = tmp_path / "cache" / "lpe" / "k.log"
+
+    with pytest.raises(ConfigError, match="kept at") as e:
+        lpe._run_magic(gds, "cell", magicrc, 30.0, log, None,
+                       tmp_dir=run_tmp, failed_dir=failed_dir)
+
+    assert f"kept at {failed_dir}" in e.value.args[0]
+    assert (failed_dir / "lpe.tcl").is_file()
+    assert "lpe-broke" in (failed_dir / "k.log").read_text()
+    assert "lpe-broke" in log.read_text()
+    assert list(run_tmp.iterdir()) == []
+
+
+def test_extract_passes_log_and_failed_dir_to_a_new_signature(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_run(geom, length_um, magicrc, style, cancel=None, *, tmp_dir=None,
+                 log=None, failed_dir=None):
+        seen.append((length_um, tmp_dir, log, failed_dir))
+        return {"couple": 1.0, "down": 0.5, "up": 0.25, "sub": 0.125}
+
+    monkeypatch.setattr(magic_cap, "_run_magic", fake_run)
+    cfg = load_config(CONFIG)
+    g = CapGeometry("metal4", 0.2, 0.21, "metal3", None, "hrhc")
+    extract_cap_per_um(g, cfg.magicrc, cfg.magic_style, tmp_path, "magic-test")
+
+    assert len(seen) == 2
+    for _length, _tmp_dir, log, failed_dir in seen:
+        assert log.parent == tmp_path / "magic"
+        assert failed_dir.parent == tmp_path / "magic" / "failed"
+    assert seen[0][2].name.endswith("-short.log")
+    assert seen[1][2].name.endswith("-long.log")

@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import inspect
 import json
 import math
 import os
 import re
 import shutil
 import tempfile
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from longhaul.config import magic_path
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
+from longhaul.run_dir import current_run_paths
 
 if TYPE_CHECKING:  # the deck's model imports this module, so the import must be deferred
     from longhaul.ngspice import CancelToken
@@ -280,55 +283,125 @@ def _parse_spice(text: str) -> dict[str, float]:
     return buckets
 
 
+def _accepts_keyword(fn, keyword: str) -> bool:
+    """Whether `fn` can be called with `keyword=...` (a parameter or **kwargs)."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    named = parameters.get(keyword)
+    if named is not None and named.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD
+               for parameter in parameters.values())
+
+
+def _preserve_failed(tmp: Path, log: Path, failed_dir: Path | None) -> Path:
+    """Copy a failed extraction's scratch tree (and its log) aside.
+
+    Returns the log path to name in the error: the preserved copy when
+    `failed_dir` was given, else the log itself (its scratch tree stays).
+    """
+    if failed_dir is None:
+        return log
+    failed_dir = Path(failed_dir)
+    failed_dir.mkdir(parents=True, exist_ok=True)
+    for entry in tmp.iterdir():
+        destination = failed_dir / entry.name
+        if entry.is_dir():
+            shutil.copytree(entry, destination, dirs_exist_ok=True)
+        elif entry.is_file() and not destination.exists():
+            shutil.copy2(entry, destination)
+    preserved = failed_dir / "magic.log"
+    if log.is_file() and log != preserved:
+        shutil.copy2(log, preserved)
+    return preserved
+
+
 def _run_magic(geom: CapGeometry, length_um: float, magicrc: Path, style: str,
-               cancel: CancelToken | None = None) -> dict[str, float]:
+               cancel: CancelToken | None = None, *, tmp_dir: Path | None = None,
+               log: Path | None = None, failed_dir: Path | None = None) -> dict[str, float]:
     from longhaul.ngspice import run_tool, stderr_excerpt
 
-    tmp = Path(tempfile.mkdtemp(prefix="longhaul-magic-"))
+    base_tmp = Path(tmp_dir) if tmp_dir is not None else current_run_paths().tmp_dir
+    base_tmp.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix="longhaul-magic-", dir=base_tmp))
     script = tmp / "ext.tcl"
     script.write_text(_script(geom, length_um, style))
-    log = tmp / "magic.log"
+    log_path = Path(log) if log is not None else tmp / "magic.log"
     try:
         out = run_tool(
             ["magic", "-dnull", "-noconsole", "-rcfile", str(magic_path(magicrc)),
              str(script)],
             cwd=tmp, timeout_s=MAGIC_TIMEOUT_S, cancel=cancel, tool="magic",
-            phase="capacitance extraction", log=log)
+            phase="capacitance extraction", log=log_path)
     except SimulationFailed as e:
         if isinstance(e, Cancelled):
             shutil.rmtree(tmp, ignore_errors=True)
             raise
+        kept_log = _preserve_failed(tmp, log_path, failed_dir)
+        kept = failed_dir if failed_dir is not None else tmp
+        if failed_dir is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
         raise ConfigError(f"Magic capacitance extraction timed out after {MAGIC_TIMEOUT_S:g} s; "
-                          f"work directory kept at {tmp}, log {log}") from None
+                          f"work directory kept at {kept}, log {kept_log}") from None
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
     spice = tmp / "capt.spice"
     if out.code != 0 or not spice.exists():
         excerpt = stderr_excerpt(out.stderr or out.stdout)
+        kept_log = _preserve_failed(tmp, log_path, failed_dir)
+        kept = failed_dir if failed_dir is not None else tmp
+        if failed_dir is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
         raise ConfigError(f"Magic capacitance extraction failed (exit {out.code}); "
-                          f"work directory kept at {tmp}, log {log}"
-                          + (f"; stderr: {excerpt}" if excerpt else ""))
+                          f"work directory kept at {kept}"
+                          + (f"; stderr: {excerpt}" if excerpt else "")
+                          + f"; log {kept_log}")
     try:
         buckets = _parse_spice(spice.read_text())
     except ValueError as e:
-        raise ConfigError(f"Magic capacitance extraction: {e}; work directory kept at {tmp}, "
-                          f"log {log}") from None
+        kept_log = _preserve_failed(tmp, log_path, failed_dir)
+        kept = failed_dir if failed_dir is not None else tmp
+        if failed_dir is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise ConfigError(f"Magic capacitance extraction: {e}; work directory kept at {kept}, "
+                          f"log {kept_log}") from None
     shutil.rmtree(tmp)
     return buckets
 
 
 def extract_cap_per_um(geom: CapGeometry, magicrc: Path, style: str, cache_dir: Path,
-                       magic_id: str, cancel: CancelToken | None = None) -> CapPerUm:
+                       magic_id: str, cancel: CancelToken | None = None, *,
+                       tmp_dir: Path | None = None) -> CapPerUm:
     from longhaul.ngspice import raise_if_cancelled
 
     geom = _rounded(geom)
-    cache_file = cache_dir / "magic" / f"{_cache_key(geom, magicrc, style, magic_id)}.json"
+    key = _cache_key(geom, magicrc, style, magic_id)
+    cache_file = cache_dir / "magic" / f"{key}.json"
     cached = _read_cached(cache_file)
     if cached is not None:
         return cached
     raise_if_cancelled(cancel)
     l1, l2 = _extraction_lengths(geom)
-    short = _run_magic(geom, l1, magicrc, style, cancel)
+
+    def run_one(length_um: float, label: str) -> dict[str, float]:
+        # Only pass the packrat locations when this _run_magic accepts them,
+        # so a plain (geom, length, magicrc, style, cancel) double still works.
+        kwargs = {}
+        if _accepts_keyword(_run_magic, "tmp_dir"):
+            kwargs["tmp_dir"] = tmp_dir
+        if _accepts_keyword(_run_magic, "log"):
+            kwargs["log"] = cache_dir / "magic" / f"{key}-{label}.log"
+        if _accepts_keyword(_run_magic, "failed_dir"):
+            kwargs["failed_dir"] = (cache_dir / "magic" / "failed"
+                                    / f"{key}-{label}-{uuid.uuid4().hex[:8]}")
+        return _run_magic(geom, length_um, magicrc, style, cancel, **kwargs)
+
+    short = run_one(l1, "short")
     raise_if_cancelled(cancel)  # the second length is a separate Magic run
-    long = _run_magic(geom, l2, magicrc, style, cancel)
+    long = run_one(l2, "long")
     span = l2 - l1
     # fF/um -> aF/um is a factor of 1000.
     values = {key: (long[key] - short[key]) / span * 1000.0 for key in short}

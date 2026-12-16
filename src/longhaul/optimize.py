@@ -1,5 +1,6 @@
 """Simulation-only route optimizer: batched candidate waves and a pattern search."""
 
+import contextvars
 import itertools
 import math
 import time
@@ -142,7 +143,7 @@ class Schedule:
         self._pool = ThreadPoolExecutor(max_workers=self.jobs)
 
     def submit(self, fn, *args, **kwargs):
-        return self._pool.submit(fn, *args, **kwargs)
+        return self._pool.submit(contextvars.copy_context().run, fn, *args, **kwargs)
 
     def shutdown(self, wait: bool = True) -> None:
         self._pool.shutdown(wait=wait)

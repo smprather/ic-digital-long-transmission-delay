@@ -1,7 +1,9 @@
 """The Sweep tab: plan, geometry, run and plots in one view."""
 
+import html
 import threading
 import time
+import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -58,6 +60,7 @@ from longhaul.gui.labels import (
 from longhaul.gui.labels import (
     error_text as gui_error_text,
 )
+from longhaul.gui.session import format_log_link
 from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
@@ -73,6 +76,7 @@ from longhaul.gui.widgets import (
     side_routes_row,
     side_routes_summary,
 )
+from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import rc_precheck
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.sides import SideRoutes
@@ -207,34 +211,43 @@ class SweepWorker(QThread):
 
     def run(self) -> None:
         sweep_id = self.directory.name
-        try:
-            tech = self.job.technology(self._tech)
-            plan = self._plan
-            if tech is not self._tech:
-                try:
-                    verified = plan_sweep(plan.spec, tech.cfg, tech.catalog, tech.stack, tech.th,
-                                          wire_rc_backend=tech.wire_rc_backend,
-                                          rc_precheck=partial(rc_precheck, tech))
-                except PlanError as exc:
-                    raise PlanError(f"technology changed the sweep plan: {exc}") from exc
-                if verified != plan:
-                    raise PlanError("technology changed the sweep plan. Reopen Longhaul "
-                                    "to plan with the current technology.")
-            self.estimated.emit(_estimate(tech, plan, self.token))
-            raise_if_cancelled(self.token)
-            write_sweep_toml(self.directory, plan, tech, sweep_id, sigma=self.sigma)
-            with PointsCsv(self.directory / "points.csv") as csv_out:
-                self.has_output = True
-                for result in run_sweep(tech, plan, sweep_id,
-                                        cancel=self.token, solve_fn=self._solve_fn,
-                                        sigma=self.sigma):
-                    csv_out.write(result, sweep_id)
-                    self.on_point(result)
-        except Cancelled:
-            self.token.cancel()
-        except Exception as e:  # noqa: BLE001 - an exception escaping QThread.run is fatal
-            known = isinstance(e, (ConfigError, RouteError, SimulationFailed, PlanError))
-            self.error = str(e) if known else f"{type(e).__name__}: {e}"
+        log_path = self.directory / "sweep.log"
+        self.log_path = log_path
+        with study_log_context(log_path):
+            log_it = logger("gui.sweep")
+            log_it.verbose("sweep start id=%s dir=%s points=%d",
+                           sweep_id, self.directory, self._plan.point_count)
+            try:
+                tech = self.job.technology(self._tech)
+                plan = self._plan
+                if tech is not self._tech:
+                    try:
+                        verified = plan_sweep(plan.spec, tech.cfg, tech.catalog, tech.stack, tech.th,
+                                              wire_rc_backend=tech.wire_rc_backend,
+                                              rc_precheck=partial(rc_precheck, tech))
+                    except PlanError as exc:
+                        raise PlanError(f"technology changed the sweep plan: {exc}") from exc
+                    if verified != plan:
+                        raise PlanError("technology changed the sweep plan. Reopen Longhaul "
+                                        "to plan with the current technology.")
+                self.estimated.emit(_estimate(tech, plan, self.token))
+                raise_if_cancelled(self.token)
+                write_sweep_toml(self.directory, plan, tech, sweep_id, sigma=self.sigma)
+                with PointsCsv(self.directory / "points.csv") as csv_out:
+                    self.has_output = True
+                    for result in run_sweep(tech, plan, sweep_id,
+                                            cancel=self.token, solve_fn=self._solve_fn,
+                                            sigma=self.sigma):
+                        csv_out.write(result, sweep_id)
+                        self.on_point(result)
+                log_it.verbose("sweep finished id=%s", sweep_id)
+            except Cancelled:
+                self.token.cancel()
+                log_it.info("sweep cancelled id=%s", sweep_id)
+            except Exception as e:  # noqa: BLE001 - an exception escaping QThread.run is fatal
+                log_it.info("sweep failed id=%s: %s", sweep_id, e, exc_info=True)
+                known = isinstance(e, (ConfigError, RouteError, SimulationFailed, PlanError))
+                self.error = str(e) if known else f"{type(e).__name__}: {e}"
 
 
 class PreviewWorker(QThread):
@@ -785,6 +798,10 @@ class SweepTab(QWidget):
         self.preview_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.status_label = QLabel("")
+        self.log_label = QLabel("")
+        self.log_label.setOpenExternalLinks(True)
+        self.log_label.setWordWrap(True)
+        self.log_label.setVisible(False)
 
         controls = QWidget()
         left = QVBoxLayout(controls)
@@ -890,6 +907,7 @@ class SweepTab(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 8)
         outer.addLayout(content, 1)
+        outer.addWidget(self.log_label)
         outer.addLayout(self.bottom_bar)
 
         self.x_combo.currentIndexChanged.connect(self._on_x_changed)
@@ -1668,7 +1686,8 @@ class SweepTab(QWidget):
         if plan is None:
             return
         try:
-            directory = new_sweep_dir(self.tech.cache_dir / "sweeps", plan.spec.name)
+            sweeps_base = getattr(self.tech, "sweeps_dir", self.tech.cache_dir / "sweeps")
+            directory = new_sweep_dir(sweeps_base, plan.spec.name)
         except OSError as exc:
             self.status_label.setText(f"error: {exc}")
             return
@@ -1688,11 +1707,15 @@ class SweepTab(QWidget):
         self._redraw()
         worker = SweepWorker(self.solve_fn, self.tech, plan, directory, job,
                              sigma=self.sigma_override())
+        worker.log_path = directory / "sweep.log"
         job.worker = worker
         worker.estimated.connect(self._on_run_preview)
         worker.updated.connect(self._on_updated)
         worker.finished.connect(self._on_finished)
         self._worker = worker
+        self.log_label.setToolTip("")
+        self.log_label.setText(format_log_link(worker.log_path))
+        self.log_label.setVisible(True)
         self.run_button.setEnabled(False)
         self.export_button.setEnabled(False)
         self.enlarge_button.setEnabled(False)
@@ -1831,6 +1854,17 @@ class SweepTab(QWidget):
                     f"({simulated} simulated, "
                     f"{gui_format.count_noun(cached, 'cache hit')})")
         self.status_label.setText(text)
+        log_path = getattr(worker, "log_path", None)
+        if log_path is not None and (worker.error is not None or aborted is not None):
+            tail = log_tail(log_path, 20)
+            self.log_label.setToolTip(tail)
+            if tail:
+                self.log_label.setText(
+                    f"{format_log_link(log_path)}<pre>{html.escape(tail)}</pre>"
+                )
+            self.status_label.setToolTip(tail)
+        else:
+            self.status_label.setToolTip("")
         if run is not None:
             run.error = worker.error
             run.cancelled = worker.token.cancelled
@@ -1950,7 +1984,10 @@ class SweepTab(QWidget):
             if handles:
                 fig.legend(handles, labels, loc="outside right upper", frameon=False,
                            labelcolor=style.ink)
-        fig.set_layout_engine("constrained")
+        canvas = fig.canvas
+        if (canvas is not None and canvas.isVisible()
+                and canvas.width() > 0 and canvas.height() > 0):
+            fig.set_layout_engine("constrained")
 
     def _redraw(self) -> None:
         started = time.monotonic()
@@ -1961,7 +1998,9 @@ class SweepTab(QWidget):
             return
         for name, canvas in self.plot_canvases.items():
             self._paint(canvas.figure, name, legend=False)
-            canvas.draw_idle()
+            if (canvas.isVisible() and canvas.width() > 0
+                    and canvas.height() > 0):
+                canvas.draw_idle()
         style = PLOT_STYLE
         fig = self.legend_figure
         fig.clear()
@@ -1973,7 +2012,9 @@ class SweepTab(QWidget):
         if handles:
             fig.legend(handles, labels, loc="center", ncols=max(1, min(len(labels), 4)),
                        frameon=False, labelcolor=style.ink)
-        self.legend_canvas.draw_idle()
+        if (self.legend_canvas.isVisible() and self.legend_canvas.width() > 0
+                and self.legend_canvas.height() > 0):
+            self.legend_canvas.draw_idle()
         for _dialog, dfig, name in self._dialogs:
             self._paint(dfig, name, legend=True)
             dfig.canvas.draw_idle()

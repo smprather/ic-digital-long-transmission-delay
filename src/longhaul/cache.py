@@ -25,6 +25,7 @@ from longhaul.liberty import LibertyCache, find_libraries, liberty_cell_pattern
 from longhaul.magic_cap import technology_files
 from longhaul.measure import measure_to_json, signal_to_json
 from longhaul.model import RouteInputs, WireModel, end_spec
+from longhaul.run_dir import current_run_paths
 from longhaul.spice_read import parse_spice, spice_references
 
 if TYPE_CHECKING:
@@ -543,11 +544,10 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
 
 
 def default_cache_dir() -> Path:
-    """`$XDG_CACHE_HOME/longhaul`, absolute. An unset, empty or relative XDG_CACHE_HOME
-    means `~/.cache`, as the XDG spec says."""
-    xdg = Path(os.environ.get("XDG_CACHE_HOME", "")).expanduser()
-    base = xdg if xdg.is_absolute() else Path.home() / ".cache"
-    return (base / "longhaul").resolve()
+    """The current run's cache directory under the launch umbrella
+    (`<umbrella>/runs/<run-id>/cache`). XDG and the home cache are never
+    consulted."""
+    return current_run_paths().cache_dir.resolve()
 
 
 STALE_STAGING_S = 3600.0

@@ -4,6 +4,7 @@ import html
 import math
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -66,6 +67,7 @@ from longhaul.gui.scatter import (
     heat_colours,
     size_key,
 )
+from longhaul.gui.session import format_log_link, study_log_dir
 from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.table_filter import (
     ColumnFilter,
@@ -103,6 +105,7 @@ from longhaul.gui.widgets import (
     side_routes_row,
     side_routes_summary,
 )
+from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
     CandidateRow,
@@ -587,7 +590,7 @@ class OptimizeWorker(QThread):
     progress = pyqtSignal(str)
 
     def __init__(self, search_fn, tech, problem: Problem, job: Job,
-                 sigma: float | None = None):
+                 sigma: float | None = None, log_path: Path | None = None):
         super().__init__()
         self.search_fn = search_fn
         self.tech = tech
@@ -595,6 +598,9 @@ class OptimizeWorker(QThread):
         self.job = job
         self.token = job.token
         self.sigma = sigma
+        self.log_path: Path = log_path or (
+            study_log_dir(tech) / f"optimize-{job.id}-{uuid.uuid4().hex[:6]}.log"
+        )
         self.refs: dict[str, float] = {}
         self.result: OptimizeResult | None = None
         self.error: str | None = None
@@ -646,21 +652,30 @@ class OptimizeWorker(QThread):
             return bool(self._mailbox) or self._latest_progress is not None
 
     def run(self) -> None:
-        try:
-            tech = self.job.technology(self.tech)
-            if tech is not self.tech:
-                check_problem(self.problem, tech)
-            with Schedule(tech, self.problem.jobs) as schedule:
-                extra = {"sigma": self.sigma} if self.sigma is not None else {}
-                self.result = self.search_fn(
-                    schedule, self.problem, cancel=self.token,
-                    on_row=self.on_row, progress=self.on_progress, refs=self.refs,
-                    **extra)
-        except Cancelled:
-            self.token.cancel()
-        except Exception as e:  # noqa: BLE001 - a QThread.run exception is fatal
-            known = isinstance(e, (ConfigError, RouteError, PlanError, SimulationFailed))
-            self.error = str(e) if known else f"{type(e).__name__}: {e}"
+        with study_log_context(self.log_path):
+            log_it = logger("gui.optimize")
+            log_it.verbose("optimize start name=%s budget_sims=%s",
+                           self.problem.name, self.problem.budget_sims)
+            try:
+                tech = self.job.technology(self.tech)
+                if tech is not self.tech:
+                    check_problem(self.problem, tech)
+                with Schedule(tech, self.problem.jobs) as schedule:
+                    extra = {"sigma": self.sigma} if self.sigma is not None else {}
+                    self.result = self.search_fn(
+                        schedule, self.problem, cancel=self.token,
+                        on_row=self.on_row, progress=self.on_progress, refs=self.refs,
+                        **extra)
+                log_it.verbose("optimize finished stopped=%s rows=%d",
+                               self.result.stopped if self.result is not None else None,
+                               len(self.result.rows) if self.result is not None else 0)
+            except Cancelled:
+                self.token.cancel()
+                log_it.info("optimize cancelled")
+            except Exception as e:
+                log_it.info("optimize failed: %s", e, exc_info=True)
+                known = isinstance(e, (ConfigError, RouteError, PlanError, SimulationFailed))
+                self.error = str(e) if known else f"{type(e).__name__}: {e}"
 
 
 class OptimizeTab(QWidget):
@@ -939,6 +954,10 @@ class OptimizeTab(QWidget):
         self.summary_label.setWordWrap(True)
         self.run_label = QLabel("")
         self.run_label.setWordWrap(True)
+        self.log_label = QLabel("")
+        self.log_label.setOpenExternalLinks(True)
+        self.log_label.setWordWrap(True)
+        self.log_label.setVisible(False)
         self.filter_combo = QComboBox()
         self.filter_combo.addItems(FILTERS)
         self.filter_combo.currentTextChanged.connect(
@@ -985,6 +1004,7 @@ class OptimizeTab(QWidget):
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.addWidget(self.run_label)
+        right_layout.addWidget(self.log_label)
         right_layout.addWidget(self.summary_label)
         right_layout.addLayout(result_actions)
         plot_actions = QHBoxLayout()
@@ -1507,6 +1527,9 @@ class OptimizeTab(QWidget):
         worker.updated.connect(self._on_updated)
         worker.finished.connect(self._on_finished)
         self._worker = worker
+        self.log_label.setToolTip("")
+        self.log_label.setText(format_log_link(worker.log_path))
+        self.log_label.setVisible(True)
         self.run_button.setEnabled(False)
         self.status_label.setText("running: wave 0")
         worker.start()
@@ -1615,6 +1638,12 @@ class OptimizeTab(QWidget):
             self.status_label.setText(f"error: {worker.error}")
             self.summary_label.setText(f"error: {worker.error}")
             self.run_label.setText(f"run {name!r}: failed")
+            tail = log_tail(worker.log_path, 20)
+            self.log_label.setToolTip(tail)
+            if tail:
+                self.log_label.setText(
+                    f"{format_log_link(worker.log_path)}<pre>{html.escape(tail)}</pre>"
+                )
             self._refresh()
         elif worker.token.cancelled and worker.result is None:
             self.status_label.setText(
@@ -1627,6 +1656,13 @@ class OptimizeTab(QWidget):
             self.result = worker.result
             self._refs = worker.result.refs if worker.result is not None else self._refs
             if self.result is not None:
+                if self.result.stopped == "aborted":
+                    tail = log_tail(worker.log_path, 20)
+                    self.log_label.setToolTip(tail)
+                    if tail:
+                        self.log_label.setText(
+                            f"{format_log_link(worker.log_path)}<pre>{html.escape(tail)}</pre>"
+                        )
                 self._refresh()
                 self._show_summary()
         self.run_button.setEnabled(True)

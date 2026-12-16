@@ -14,7 +14,7 @@ from longhaul.gui.theme import MONO_FONTS, UI_FONTS, UI_POINT_SIZE
 
 
 @pytest.fixture(scope="module")
-def started():
+def started(tmp_path_factory):
     """`demo --gui` through the real entry point, up to the event loop. A subprocess,
     because desktop awareness is process-wide and must precede the QApplication."""
     code = textwrap.dedent("""
@@ -42,7 +42,8 @@ def started():
         raise SystemExit(cli.main(["demo", "--gui"]))
         """)
     env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QPA_PLATFORMTHEME": "gtk3",
-           "AT_SPI_BUS_ADDRESS": "unix:path=/nonexistent"}
+           "AT_SPI_BUS_ADDRESS": "unix:path=/nonexistent",
+           "LONGHAUL_ROOT": str(tmp_path_factory.mktemp("gui-desktop-root"))}
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                             env=env, timeout=120, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -124,6 +124,59 @@ def test_a_failed_edge_keeps_its_deck_and_logs(tmp_path, capsys):
     assert f"kept in {result}" in capsys.readouterr().err
 
 
+def test_every_attempt_and_the_spectre_log_are_packratted(tmp_path):
+    scratches = []
+
+    def run(deck, workdir, cancel):
+        scratches.append(workdir)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text(f"{deck.edge} log {deck.tstop_s}")
+        (workdir / f"{deck.edge}.spectre.log").write_text(
+            f"{deck.edge} spectre {deck.tstop_s}")
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+        if deck.edge == "rise" and deck.tstop_s < 2e-9:
+            raise MeasurementMissing("short")
+        return RunOutput({name: 1.5 for name in deck.names}, "ok", 0.1, runs=1)
+
+    request = _request(tmp_path / "request.json")
+    response = tmp_path / "response.json"
+    assert run_request(request, response,
+                       backends={"ngspice": (run, lambda: "ngspice-test")}) == 0
+
+    result = tmp_path / "result"
+    assert (result / "rise.attempt0.sp").read_text() == "rise deck 1e-09"
+    assert (result / "rise.attempt0.log").read_text() == "rise log 1e-09"
+    assert (result / "rise.attempt0.spectre.log").read_text() == "rise spectre 1e-09"
+    assert (result / "rise.spectre.log").read_text() == "rise spectre 2e-09"
+    # Scratch lives in the shared job directory, never in the system temp dir.
+    assert scratches and all(s == tmp_path / "scratch" for s in scratches)
+    assert not (tmp_path / "scratch").exists()
+
+
+def test_exhausted_attempts_keep_the_last_attempt_as_failed(tmp_path):
+    def run(deck, workdir, cancel):
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text(f"{deck.edge} log {deck.tstop_s}")
+        (workdir / f"{deck.edge}.spectre.log").write_text(
+            f"{deck.edge} spectre {deck.tstop_s}")
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+        if deck.edge == "rise":
+            raise MeasurementMissing("always short")
+        return RunOutput({name: 1.5 for name in deck.names}, "ok", 0.1, runs=1)
+
+    request = _request(tmp_path / "request.json")
+    response = tmp_path / "response.json"
+    assert run_request(request, response,
+                       backends={"ngspice": (run, lambda: "ngspice-test")}) == 1
+
+    result = tmp_path / "result"
+    assert not response.exists()
+    assert (result / "rise.failed.sp").read_text() == "rise deck 2e-09"
+    assert (result / "rise.failed.log").read_text() == "rise log 2e-09"
+    assert (result / "rise.failed.spectre.log").read_text() == "rise spectre 2e-09"
+    assert (result / "rise.attempt1.log").read_text() == "rise log 2e-09"
+
+
 def test_a_failure_with_nothing_to_keep_adds_no_hint(tmp_path, capsys):
     def bare_failure(deck, workdir, cancel):
         raise SimulationFailed("ngspice is not installed")

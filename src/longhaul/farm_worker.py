@@ -14,7 +14,6 @@ import os
 import shutil
 import socket
 import sys
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -53,8 +52,10 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn) -> dict:
         try:
             output = run_deck_fn(deck, scratch, None)
         except MeasurementMissing:
-            # Keep the failed attempt's log, then retry with a longer stop time.
-            _copy(scratch / f"{edge}.log", result_dir / f"{edge}.attempt{index}.log")
+            # Keep the failed attempt's deck and logs, then retry longer.
+            for suffix in ("sp", "log", "spectre.log"):
+                _copy(scratch / f"{edge}.{suffix}",
+                      result_dir / f"{edge}.attempt{index}.{suffix}")
             continue
         except BaseException:
             # The scratch directory is deleted with the request: keep what the
@@ -64,12 +65,17 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn) -> dict:
             raise
         _copy(scratch / f"{edge}.sp", result_dir / f"{edge}.sp")
         _copy(scratch / f"{edge}.log", result_dir / f"{edge}.log")
+        _copy(scratch / f"{edge}.spectre.log", result_dir / f"{edge}.spectre.log")
         _copy(scratch / f"{edge}_wave_full.dat",
               result_dir / f"{edge}_wave_full.dat")
         return {"attempt": index, "tstop_s": deck.tstop_s,
                 "deck_sha256": digest, "values": output.values,
                 # Every failed attempt ran a deck too.
                 "runs": index + output.runs, "seconds": output.seconds}
+    # Every attempt missed a measurement: keep the last attempt's deck and
+    # logs as the failed artifacts before giving up.
+    for suffix in ("sp", "log", "spectre.log"):
+        _copy(scratch / f"{edge}.{suffix}", result_dir / f"{edge}.failed.{suffix}")
     raise SimulationFailed(f"{edge}: every attempt missed a measurement")
 
 
@@ -103,7 +109,9 @@ def run_request(request_path: Path, response_path: Path, *, backends=None) -> in
     run_deck_fn, identity_fn = backends[prefix]
     result_dir = request_path.parent / "result"
     result_dir.mkdir(exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix="longhaul-probe-"))
+    # Scratch inside the shared job directory: never the execution host's /tmp.
+    scratch = request_path.parent / "scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
     try:
         with ThreadPoolExecutor(max_workers=len(request["edges"]) or 1) as pool:
             futures = {item["edge"]: pool.submit(

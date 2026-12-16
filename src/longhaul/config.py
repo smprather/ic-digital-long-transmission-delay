@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import Any
 
 from longhaul.errors import ConfigError
+from longhaul.run_dir import current_run_paths
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,7 @@ class LsfSettings:
     enabled: bool
     queue: str
     project: str | None
-    work_dir: Path  # shared by the submit and execution hosts
+    work_dir: Path | None  # shared by the submit and execution hosts; None = the run's farm dir
     max_jobs: int  # pending plus running probe jobs: the window's total in the GUI, one study's in the CLI
     memory_mb: int
     timeout_s: float  # per job, queue wait included
@@ -320,13 +321,17 @@ UNSAFE_IN_QUOTES = re.compile(r"""["'$]""")
 UNSAFE_IN_TCL_BRACES = re.compile(r"""[{}"\\$\[\]]""")
 
 
-def asset_alias(path: Path, unsafe: re.Pattern[str]) -> Path:
+def asset_alias(path: Path, unsafe: re.Pattern[str], *,
+              assets_dir: Path | None = None) -> Path:
     """`path` with none of the characters `unsafe` matches, or `path` itself.
 
     The alias is a directory of symlinks onto the entries of the real directory,
-    under the system temp directory and named after that directory. It is
-    therefore the same from run to run, so the text of a deck or a Magic script
-    that names it - and the cache key hashed from that text - does not move.
+    under the current run's assets directory (`assets_dir`, defaulting to it)
+    and named after that directory. Only when that base itself contains an
+    unsafe character does the alias fall back to the system temp directory.
+    Within one run it is therefore the same from call to call, so the text of
+    a deck or a Magic script that names it - and the cache key hashed from
+    that text - does not move.
 
     The directory is real rather than a symlink to the real one: Magic resolves
     a symlinked directory back to the path it points at, and its technology-file
@@ -338,7 +343,10 @@ def asset_alias(path: Path, unsafe: re.Pattern[str]) -> Path:
     directory = path.parent
     if not directory.is_dir():
         return path
-    alias = Path(tempfile.gettempdir()) / "longhaul-assets" / hashlib.sha256(
+    base = current_run_paths().assets_dir if assets_dir is None else Path(assets_dir)
+    alias_root = (Path(tempfile.gettempdir()) / "longhaul-assets"
+                  if unsafe.search(str(base)) else base)
+    alias = alias_root / hashlib.sha256(
         str(directory).encode()).hexdigest()[:16]
     name = path.name
     if unsafe.search(name):
@@ -569,8 +577,9 @@ def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
     project = table.get("project")
     if project is not None:
         project = _typed(project, "str", f"{prefix}.project").strip() or None
-    work_dir = _asset(_typed(_get(table, "work_dir", prefix), "str", f"{prefix}.work_dir"), base)
-    if work_dir.exists() and not work_dir.is_dir():
+    work_dir = (_asset(_typed(table["work_dir"], "str", f"{prefix}.work_dir"), base)
+                if "work_dir" in table else None)
+    if work_dir is not None and work_dir.exists() and not work_dir.is_dir():
         raise ConfigError(f"config key {prefix}.work_dir must be a directory, got {work_dir}")
     env_items = table.get("env", [])
     if not isinstance(env_items, list):

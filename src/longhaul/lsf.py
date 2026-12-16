@@ -42,6 +42,7 @@ from longhaul.execution import (
 from longhaul.logging_setup import logger
 from longhaul.measure import measure_to_json, signal_to_json
 from longhaul.ngspice import CancelToken, ToolOutput, raise_if_cancelled, run_tool
+from longhaul.run_dir import current_run_paths
 from longhaul.spice_read import parse_spice
 from longhaul.transient import SimulationOutput
 
@@ -174,7 +175,23 @@ class LsfScheduler:
         kwargs = dict(timeout_s=timeout_s, tool="LSF", phase=phase)
         if cancel is not None and _accepts_keyword(self.runner, "cancel"):
             kwargs["cancel"] = cancel
-        return self.runner(argv, **kwargs)
+        if argv and Path(argv[0]).name == "bsub" \
+                and _accepts_keyword(self.runner, "env"):
+            # LSF must never email job-completion reports about our jobs.
+            kwargs["env"] = {**os.environ, "LSB_JOB_REPORT_MAIL": "N"}
+        started = time.monotonic()
+        try:
+            out = self.runner(argv, **kwargs)
+        except BaseException as error:
+            logger("lsf").verbose("LSF %s (%s): failed after %.3f s: %s; argv=%r",
+                                  argv[0] if argv else "?", phase,
+                                  time.monotonic() - started, error, argv)
+            raise
+        logger("lsf").verbose(
+            "LSF %s (%s): exit %d in %.3f s; argv=%r stdout=%r stderr=%r",
+            argv[0] if argv else "?", phase, out.code,
+            time.monotonic() - started, argv, out.stdout, out.stderr)
+        return out
 
     def submit(self, spec: JobSpec, cancel: CancelToken | None = None) -> str:
         out = self._call(submit_argv(spec), "submission", cancel=cancel)
@@ -275,7 +292,7 @@ def submit_argv(spec: JobSpec) -> list[str]:
     if spec.memory_limit_mb is not None:
         argv += ["-M", f"{spec.memory_limit_mb}M"]
     argv += ["-W", str(spec.wall_minutes),
-             "-o", str(spec.log_path), "-e", str(spec.log_path),
+             "-oo", str(spec.log_path),
              *spec.command]
     return argv
 
@@ -574,10 +591,13 @@ class LsfExecutor(ProbeExecutor):
     def __init__(self, settings: LsfSettings, *, simulator_id: str = "",
                  backend_identity: str = "", scheduler: Scheduler | None = None,
                  study_id: str | None = None, client: ComputeClient | None = None,
-                 explain_pending: bool = False,
+                 explain_pending: bool = False, work_dir: Path | None = None,
                  sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self.settings = settings
+        self._work_dir = (Path(work_dir) if work_dir is not None else
+                          Path(settings.work_dir) if settings.work_dir is not None else
+                          current_run_paths().farm_dir)
         # Only the doctor turns this on: studies never pay for the extra
         # bjobs calls a pending explanation needs.
         self.explain_pending = explain_pending
@@ -640,19 +660,32 @@ class LsfExecutor(ProbeExecutor):
         except SimulationFailed as error:
             if isinstance(error, Cancelled):
                 raise
-            # A worker whose simulator failed keeps that deck and its logs in
-            # result/ as <edge>.failed.*: bring only those back, so the probe's
-            # quarantine and log list carry them. A rejected response's
-            # artifacts are never copied.
+            # Packrat what the worker left behind: its failed/attempt decks
+            # and logs, plus the scheduler log and the request/response pair.
+            # A plain <edge>.sp / waveform from a *rejected* response is never
+            # copied (the run that produced it was refused), but the failed
+            # job's own .failed.* and .attempt* artifacts always come back.
+            result_dir = directory / "result"
             try:
-                for path in (directory / "result").glob("*.failed.*"):
-                    if path.is_file():
-                        shutil.copy2(path, work_dir / path.name)
+                if result_dir.is_dir():
+                    for path in sorted(result_dir.iterdir()):
+                        if not path.is_file():
+                            continue
+                        if ".failed." in path.name or ".attempt" in path.name \
+                                or path.name.endswith(".log"):
+                            shutil.copy2(path, work_dir / path.name)
             except OSError:
                 pass
-            log = directory / "scheduler.log"
-            if log.is_file():
-                error.log_paths.append(log)
+            copied_scheduler = self._copy_best_effort(
+                directory / "scheduler.log", work_dir / "scheduler.log")
+            self._copy_best_effort(directory / "request.json",
+                                   work_dir / "farm_request.json")
+            self._copy_best_effort(directory / "response.json",
+                                   work_dir / "farm_response.json")
+            if copied_scheduler:
+                error.log_paths.insert(0, work_dir / "scheduler.log")
+            elif (directory / "scheduler.log").is_file():
+                error.log_paths.append(directory / "scheduler.log")
             raise
 
     def _run_job(self, job: ProbeJob, work_dir: Path,
@@ -754,6 +787,14 @@ class LsfExecutor(ProbeExecutor):
         except OSError as error:
             raise SimulationFailed(
                 f"cannot copy the LSF job's artifacts back: {error}") from None
+        # The scheduler log and the exact request/response pair ride along, so
+        # a published probe dir carries its farm provenance files too.
+        self._copy_best_effort(directory / "scheduler.log",
+                               work_dir / "scheduler.log")
+        self._copy_best_effort(directory / "request.json",
+                               work_dir / "farm_request.json")
+        self._copy_best_effort(directory / "response.json",
+                               work_dir / "farm_response.json")
         received = self.clock()
         # A job whose RUN was never observed (the poll interval outlasted it)
         # reports its whole life as runtime and no queue wait.
@@ -858,9 +899,10 @@ class LsfExecutor(ProbeExecutor):
         now = self.clock()
         if now - self._last_cleanup > CLEANUP_INTERVAL_S:
             self._last_cleanup = now
-            _remove_stale_jobs(self.settings.work_dir)
+            _remove_stale_jobs(self._work_dir)
+        self._work_dir.mkdir(parents=True, exist_ok=True)
         name = f"{self._prefix}{job.key[:8]}-{uuid.uuid4().hex[:6]}"
-        directory = self.settings.work_dir / name
+        directory = self._work_dir / name
         directory.mkdir(parents=True, exist_ok=True)
         # A private job directory: request, inputs and response are the study's.
         # Unstaged jobs reference the original files by absolute path instead
@@ -986,6 +1028,17 @@ class LsfExecutor(ProbeExecutor):
                 values, "", float(seconds), runs))
         host = response.get("host")
         return edges, host if isinstance(host, str) else ""
+
+    @staticmethod
+    def _copy_best_effort(source: Path, destination: Path) -> bool:
+        """Copy one packrat file, returning whether it landed (never raises)."""
+        try:
+            if source.is_file():
+                shutil.copy2(source, destination)
+                return True
+        except OSError:
+            pass
+        return False
 
     @staticmethod
     def _copy_back(source: Path, work_dir: Path) -> None:

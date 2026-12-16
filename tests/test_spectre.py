@@ -439,3 +439,31 @@ def test_spectre_comments_stay_in_spice_language(pdk):
     assert lines[at:] == ["simulator lang=spectre",
                           'lhopts options precision="%.12g"',
                           "simulator lang=spice", ".end"]
+
+
+def test_spectre_retry_snapshots_attempt_files(tmp_path):
+    """The shared TransientSimBackend.run_with_retry snapshots each failed
+    attempt (deck, longhaul log and Spectre's own log) before overwriting."""
+    from longhaul.deck import Deck
+    from longhaul.errors import MeasurementMissing
+    from longhaul.transient import SimulationOutput
+
+    class Flaky(SpectreTransientBackend):
+        def run_deck(self, deck, work_dir, cancel):
+            (work_dir / f"{deck.edge}.sp").write_text(f"deck {deck.tstop_s}")
+            (work_dir / f"{deck.edge}.log").write_text(f"log {deck.tstop_s}")
+            (work_dir / f"{deck.edge}.spectre.log").write_text(
+                f"spectre {deck.tstop_s}")
+            if deck.tstop_s < 2e-9:
+                raise MeasurementMissing("short")
+            return SimulationOutput({"delay": 1e-10}, "ok", 0.0)
+
+    def make_deck(tstop_s):
+        return Deck("* x\n", "cycle", 1, tstop_s or 1e-9, ("delay",), 1.0)
+
+    deck, out = Flaky("fake").run_with_retry(make_deck, tmp_path, None, retries=2)
+
+    assert deck.tstop_s == pytest.approx(2e-9) and out.runs == 2
+    assert (tmp_path / "cycle.attempt0.sp").read_text() == "deck 1e-09"
+    assert (tmp_path / "cycle.attempt0.log").read_text() == "log 1e-09"
+    assert (tmp_path / "cycle.attempt0.spectre.log").read_text() == "spectre 1e-09"

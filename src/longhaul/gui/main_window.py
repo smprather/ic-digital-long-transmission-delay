@@ -6,6 +6,7 @@ import json
 import math
 import re
 import time
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -73,7 +74,7 @@ from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
 from longhaul.gui.netlist_window import NetlistWindow
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
-from longhaul.gui.session import LoadWorker
+from longhaul.gui.session import LoadWorker, format_log_link, study_log_dir
 from longhaul.gui.side_routes import SideRoutesDialog
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.theme import PLOT_STYLE
@@ -102,6 +103,7 @@ from longhaul.gui.widgets import (
     side_routes_summary,
 )
 from longhaul.liberty import find_libraries
+from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RouteInputs,
@@ -346,23 +348,32 @@ class SolveWorker(QThread):
         # The technology snapshot this run actually used, kept with its result so
         # the waveform and schematic describe the same run, not later metadata.
         self.run_tech: Tech | None = None
+        self.log_path: Path = (
+            study_log_dir(tech) / f"solve-{job.id}-{uuid.uuid4().hex[:6]}.log"
+        )
         self._solve_fn = solve_fn
         self._args = (tech, request.route, request.max_tran_ns, request.sigma)
 
     def run(self) -> None:
-        try:
+        with study_log_context(self.log_path):
+            log_it = logger("gui.solve")
             tech, route, limit, sigma = self._args
-            tech = self.job.technology(tech)
-            self.run_tech = tech
-            # Only an override is forwarded; the default is already in the config.
-            extra = {"sigma": sigma} if sigma is not None else {}
-            # progress runs on pool threads; emitting a signal is the only thing it does.
-            self.result = self._solve_fn(tech, route, limit, cancel=self.token,
-                                         progress=self.progress.emit, **extra)
-        except Exception as e:
-            known = isinstance(e, (ConfigError, RouteError, SimulationFailed))
-            self.error = str(e) if known else f"{type(e).__name__}: {e}"
-            self.error_logs = tuple(str(p) for p in getattr(e, "log_paths", ()))
+            log_it.verbose("solve start route=%s max_tran_ns=%s", route, limit)
+            try:
+                tech = self.job.technology(tech)
+                self.run_tech = tech
+                # Only an override is forwarded; the default is already in the config.
+                extra = {"sigma": sigma} if sigma is not None else {}
+                # progress runs on pool threads; emitting a signal is the only thing it does.
+                self.result = self._solve_fn(tech, route, limit, cancel=self.token,
+                                             progress=self.progress.emit, **extra)
+                log_it.verbose("solve finished status=%s",
+                               self.result.status if self.result is not None else None)
+            except Exception as e:
+                log_it.info("solve failed: %s", e, exc_info=True)
+                known = isinstance(e, (ConfigError, RouteError, SimulationFailed))
+                self.error = str(e) if known else f"{type(e).__name__}: {e}"
+                self.error_logs = tuple(str(p) for p in getattr(e, "log_paths", ()))
 
 
 def _title(tech) -> str:
@@ -410,6 +421,7 @@ class MainWindow(QMainWindow):
         self._config_notice: str | None = None  # a config update was written
         self._progress: str | None = None
         self._failure: tuple[str, tuple[str, ...]] | None = None  # message, simulator logs
+        self._solve_log_path: Path | None = None
         self._drawn: tuple[int, bool] | None = None  # what the panel and plots show
         self._drawn_diagram: SolveResult | None = None
         self._side_dialog: SideRoutesDialog | None = None
@@ -605,6 +617,10 @@ class MainWindow(QMainWindow):
         self.logs_label.setOpenExternalLinks(True)
         self.logs_label.setWordWrap(True)
         self.logs_label.setVisible(False)
+        self.study_log_label = QLabel("")
+        self.study_log_label.setOpenExternalLinks(True)
+        self.study_log_label.setWordWrap(True)
+        self.study_log_label.setVisible(False)
         self.summary_metrics = _SummaryMetrics()
         self.diagram = RouteDiagramWidget()
         self.diagram_heading = QLabel()
@@ -617,7 +633,10 @@ class MainWindow(QMainWindow):
             label.setWordWrap(True)
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.hide()
-        self.wave_figure = Figure(figsize=(6, 2.5), tight_layout=True)
+        self.wave_figure = Figure(figsize=(6, 2.5))
+        # What the waveform last drew, so showing its tab can redraw it once
+        # (see _apply_wave_layout: a hidden canvas must not be laid out).
+        self._wave_state: tuple[str, object] = ("blank", "no result yet")
         self.wave_canvas = FigureCanvasQTAgg(self.wave_figure)
         self.status_label = QLabel("")
         self.status_label.setOpenExternalLinks(True)
@@ -657,12 +676,14 @@ class MainWindow(QMainWindow):
         results_column.setContentsMargins(8, 8, 8, 8)
         results_column.addWidget(self.summary_label)
         results_column.addWidget(self.logs_label)
+        results_column.addWidget(self.study_log_label)
         results_column.addWidget(self.summary_metrics)
         results_column.addWidget(scroll, 1)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(results, "Results")
         self.tabs.addTab(self.wave_canvas, "End-of-line waveform")
+        self.tabs.currentChanged.connect(self._on_wave_tab_changed)
         # The results are the point of the tab: keep them a readable height even when
         # the window is short, and let the control block scroll instead of squeezing
         # the results into a few rows.
@@ -1425,6 +1446,7 @@ class MainWindow(QMainWindow):
         self._accepted = self._accepted_request = self._accepted_tech = None
         self._submitted = request
         worker = SolveWorker(self._solve_fn, self.tech, request, job)
+        self._solve_log_path = worker.log_path
         job.worker = worker
         worker.progress.connect(self._on_progress)
         worker.finished.connect(self._on_finished)
@@ -1547,6 +1569,24 @@ class MainWindow(QMainWindow):
         logs = self.error_logs
         self.logs_label.setText(f"simulator logs: {_log_links(logs)}" if logs else "")
         self.logs_label.setVisible(bool(logs))
+        active_log = self._solve_log_path or (
+            getattr(self.session, "log_path", None) if self.session is not None else None
+        )
+        if active_log is not None:
+            tail = ""
+            if self._state == "failed":
+                tail_path = Path(logs[0]) if logs and Path(logs[0]).is_file() else active_log
+                tail = log_tail(tail_path, 20)
+            self.study_log_label.setToolTip(tail)
+            link = format_log_link(active_log)
+            self.study_log_label.setText(
+                f"{link}<pre>{html.escape(tail)}</pre>" if tail else link
+            )
+            self.study_log_label.setVisible(True)
+        else:
+            self.study_log_label.setToolTip("")
+            self.study_log_label.setText("")
+            self.study_log_label.setVisible(False)
         # The table keeps the same text colour while a solve runs and after it
         # finishes: the stale label, not a palette flip, says which snapshot it is.
         self.panel.setEnabled(True)
@@ -1694,7 +1734,35 @@ class MainWindow(QMainWindow):
             lines.append(f"  {label}: {shown}")
         return "\n".join(lines)
 
+    def _on_wave_tab_changed(self, _index: int) -> None:
+        if self.tabs.currentWidget() is self.wave_canvas:
+            # Deferred one tick so the layout has sized the canvas first.
+            QTimer.singleShot(0, self._redraw_wave)
+
+    def _redraw_wave(self) -> None:
+        kind, payload = self._wave_state
+        if kind == "result":
+            result, tech = payload  # type: ignore[misc]
+            self._draw_waveform(result, tech)
+        else:
+            self._blank_results(str(payload))
+
+    def _apply_wave_layout(self) -> None:
+        """Constrained layout + draw, only on a canvas laid out at a real size.
+
+        The waveform tab starts hidden with no geometry: laying out there
+        collapses the axes to zero and matplotlib warns
+        (`constrained_layout not applied...`). Skipping leaves the figure
+        for the tab-change redraw above (or Qt's own resize draw) to paint
+        cleanly once shown."""
+        canvas = self.wave_canvas
+        if not canvas.isVisible() or canvas.width() <= 0 or canvas.height() <= 0:
+            return
+        self.wave_figure.set_layout_engine("constrained")
+        canvas.draw_idle()
+
     def _blank_results(self, note: str = "no result yet") -> None:
+        self._wave_state = ("blank", note)
         self._panel_pairs = []
         for table in self.panel_tables:
             self._fill_table(table, [])
@@ -1715,8 +1783,7 @@ class MainWindow(QMainWindow):
         apply_style(self.wave_figure, ax, style)
         self.wave_axes = ax
         self.side_axes = None
-        self.wave_figure.set_layout_engine("constrained")
-        self.wave_canvas.draw_idle()
+        self._apply_wave_layout()
 
     def _empty_note(self) -> str:
         """What the empty waveform says: why it holds nothing, and which snapshot any
@@ -1884,6 +1951,7 @@ class MainWindow(QMainWindow):
 
         Every level and every crossing comes from the result's own data and from the
         deck's own definitions, so this plot and the schematic describe one design."""
+        self._wave_state = ("result", (result, tech))
         probe = result.probe
         style = PLOT_STYLE
         self.wave_figure.clear()
@@ -1895,15 +1963,13 @@ class MainWindow(QMainWindow):
                                                     height_ratios=(3, 2))
             self.wave_axes, self.side_axes = ax, side_ax
             self._draw_active_waveform(result, tech, probe, ax, side_ax, style, vdd)
-            self.wave_figure.set_layout_engine("constrained")
-            self.wave_canvas.draw_idle()
+            self._apply_wave_layout()
             return
         ax = self.wave_figure.add_subplot()
         self.wave_axes = ax
         apply_style(self.wave_figure, ax, style)
         _blank_wave(ax, style)
-        self.wave_figure.set_layout_engine("constrained")
-        self.wave_canvas.draw_idle()
+        self._apply_wave_layout()
 
     def _draw_active_waveform(self, result: SolveResult, tech, probe, ax, side_ax,
                               style, vdd: float) -> None:
@@ -2315,6 +2381,8 @@ class MainWindow(QMainWindow):
         for window in list(self.netlist_windows):
             window.close()
         super().closeEvent(event)
+        if self.session is not None and getattr(self.session, "window", None) is self:
+            self.session.close()
 
     def _drain(self, workers: list[QThread]) -> bool:
         """Keep the event loop turning until every cancelled worker has exited.

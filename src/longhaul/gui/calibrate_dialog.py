@@ -5,7 +5,10 @@ table live. The measured answer can be applied to every tab's future
 solves, or copied as a config line.
 """
 
+import html
+import uuid
 from collections.abc import Callable
+from pathlib import Path
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QGuiApplication
@@ -38,6 +41,8 @@ from longhaul.errors import (
 from longhaul.gui import format as gui_format
 from longhaul.gui.jobs import CALIBRATE, Job, JobCoordinator
 from longhaul.gui.labels import error_text as gui_error_text
+from longhaul.gui.session import format_log_link, study_log_dir
+from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import RouteInputs
 from longhaul.tech import Tech
 
@@ -55,24 +60,34 @@ class CalibrateWorker(QThread):
         self.job = job
         self._calibrate_fn = calibrate_fn
         self._args = (tech, route, max_tran_ns, target_pct, golden_um)
+        self.log_path: Path = (
+            study_log_dir(tech) / f"calibrate-{job.id}-{uuid.uuid4().hex[:6]}.log"
+        )
         self.result: PiCalibration | None = None
         self.error: str | None = None
         self.was_cancelled = False
 
     def run(self) -> None:
-        try:
+        with study_log_context(self.log_path):
+            log_it = logger("gui.calibrate")
             tech, route, limit, target_pct, golden_um = self._args
-            tech = self.job.technology(tech)
-            self.result = self._calibrate_fn(
-                tech, route, limit, target_pct=target_pct, golden_um=golden_um,
-                cancel=self.job.token, progress=self._progress)
-        except Cancelled:
-            self.was_cancelled = True
-        except Exception as e:  # noqa: BLE001 - a QThread.run exception is fatal
-            known = isinstance(e, (ConfigError, RouteError, PlanError, SimulationFailed))
-            self.error = str(e) if known else f"{type(e).__name__}: {e}"
-        finally:
-            self.done.emit()
+            log_it.verbose("calibrate start target_pct=%g golden_um=%g",
+                           target_pct, golden_um)
+            try:
+                tech = self.job.technology(tech)
+                self.result = self._calibrate_fn(
+                    tech, route, limit, target_pct=target_pct, golden_um=golden_um,
+                    cancel=self.job.token, progress=self._progress)
+                log_it.verbose("calibrate done")
+            except Cancelled:
+                self.was_cancelled = True
+                log_it.info("calibrate cancelled")
+            except Exception as e:
+                log_it.info("calibration failed: %s", e, exc_info=True)
+                known = isinstance(e, (ConfigError, RouteError, PlanError, SimulationFailed))
+                self.error = str(e) if known else f"{type(e).__name__}: {e}"
+            finally:
+                self.done.emit()
 
     def _progress(self, step: PiStep, drive: int) -> None:
         # Runs on the worker thread; emitting a signal is the only thing it does.
@@ -150,6 +165,12 @@ class CalibrateDialog(QDialog):
         self.answer_label.setWordWrap(True)
         layout.addWidget(self.answer_label)
 
+        self.log_label = QLabel("")
+        self.log_label.setOpenExternalLinks(True)
+        self.log_label.setWordWrap(True)
+        self.log_label.setVisible(False)
+        layout.addWidget(self.log_label)
+
         buttons = QHBoxLayout()
         self.start_button = QPushButton("Run calibration")
         self.start_button.clicked.connect(self._start)
@@ -210,6 +231,9 @@ class CalibrateDialog(QDialog):
         worker.done.connect(self._on_done)
         self._worker = worker
         self._job = job
+        self.log_label.setToolTip("")
+        self.log_label.setText(format_log_link(worker.log_path))
+        self.log_label.setVisible(True)
         self.start_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
         worker.start()
@@ -247,6 +271,12 @@ class CalibrateDialog(QDialog):
             self.answer_label.setText("Cancelled")
         elif worker.error is not None:
             self.answer_label.setText(f"error: {worker.error}")
+            tail = log_tail(worker.log_path, 20)
+            self.log_label.setToolTip(tail)
+            if tail:
+                self.log_label.setText(
+                    f"{format_log_link(worker.log_path)}<pre>{html.escape(tail)}</pre>"
+                )
         elif worker.result is not None:
             self._result = worker.result
             self.answer_label.setText(f"Answer: {worker.result.config_line()}")

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import tempfile
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -100,7 +101,7 @@ def _rebase_references(src: Path, dst: Path) -> None:
 
 def reduce_netlist(binary: Path, algorithm: str, settings: ReduceSettings, src: Path,
                    dst: Path, timeout_s: float = REDUCE_TIMEOUT_S,
-                   cancel: CancelToken | None = None) -> Path:
+                   cancel: CancelToken | None = None, log: Path | None = None) -> Path:
     """Reduce `src` into `dst` with `algorithm`. Raises rather than half-writing."""
     binary, src, dst = Path(binary), Path(src), Path(dst)
     if not (binary.is_file() and os.access(binary, os.X_OK)):
@@ -113,7 +114,8 @@ def reduce_netlist(binary: Path, algorithm: str, settings: ReduceSettings, src: 
     raise_if_cancelled(cancel)
     try:
         run = run_tool(_argv(binary, algorithm, settings, src, dst), timeout_s=timeout_s,
-                       cancel=cancel, tool=binary.name, phase=f"reducing {src.name}")
+                       cancel=cancel, tool=binary.name, phase=f"reducing {src.name}",
+                       log=log)
     except SimulationFailed as e:
         if isinstance(e, Cancelled):
             raise
@@ -159,11 +161,33 @@ def reduced_cell_netlist(cfg, cache_dir: Path, src: Path,
     fd, staging_name = tempfile.mkstemp(dir=final.parent, suffix=".tmp")
     os.close(fd)
     staging = Path(staging_name)
+    fd, staging_log_name = tempfile.mkstemp(dir=final.parent, prefix=".staging-",
+                                            suffix=".log")
+    os.close(fd)
+    staging_log = Path(staging_log_name)
     try:
-        reduce_netlist(binary, algorithm, settings, Path(src), staging, cancel=cancel)
+        reduce_netlist(binary, algorithm, settings, Path(src), staging,
+                       cancel=cancel, log=staging_log)
         raise_if_cancelled(cancel)  # nothing half-reduced is ever published
         os.replace(staging, final)
+        os.replace(staging_log, final.parent / f"{key}.log")
+    except Cancelled:
+        staging.unlink(missing_ok=True)
+        staging_log.unlink(missing_ok=True)
+        raise
+    except SimulationFailed as e:
+        staging.unlink(missing_ok=True)
+        failed_log = (final.parent / "failed"
+                      / f"{key}-{uuid.uuid4().hex[:8]}.log")
+        try:
+            failed_log.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staging_log, failed_log)
+            e.log_paths.append(failed_log)
+        except OSError:
+            staging_log.unlink(missing_ok=True)
+        raise
     except BaseException:
         staging.unlink(missing_ok=True)
+        staging_log.unlink(missing_ok=True)
         raise
     return final

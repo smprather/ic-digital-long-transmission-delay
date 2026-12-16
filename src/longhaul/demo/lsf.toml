@@ -325,7 +325,7 @@ section = "mos_{corner}"
 [execution.lsf]
 enabled = true
 queue = "normal"
-work_dir = "/tmp/longhaul-lsf-work"
+# work_dir = "..."  # defaults to <run-dir>/farm inside the launch-directory umbrella
 max_jobs = 20
 memory_mb = 1024
 timeout_s = 600

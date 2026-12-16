@@ -56,8 +56,11 @@ def tech_with(pdk, tmp_path, **cfg_changes):
 def test_cache_home_is_isolated(tmp_path_factory):
     import os
 
-    home = Path(os.environ["XDG_CACHE_HOME"])
-    assert home.is_relative_to(tmp_path_factory.getbasetemp())
+    from longhaul.cache import default_cache_dir
+
+    root = Path(os.environ["LONGHAUL_ROOT"])
+    assert root.is_relative_to(tmp_path_factory.getbasetemp())
+    assert default_cache_dir().is_relative_to(tmp_path_factory.getbasetemp())
 
 
 def test_closure_follows_model_includes():
@@ -516,21 +519,40 @@ def test_remove_stale_staging(tmp_path):
     remove_stale_staging(tmp_path / "missing")
 
 
-@pytest.mark.parametrize("xdg", [None, "", "relative/cache"])
-def test_default_cache_dir_falls_back_to_home(tmp_path, monkeypatch, xdg):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    if xdg is None:
-        monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
-    else:
-        monkeypatch.setenv("XDG_CACHE_HOME", xdg)
-    assert default_cache_dir() == (tmp_path / ".cache/longhaul").resolve()
+def test_default_cache_dir_ignores_xdg_and_home(tmp_path, monkeypatch):
+    from longhaul.run_dir import current_run_paths, reset_run_paths
+
+    umbrella = tmp_path / "umbrella"
+    monkeypatch.setenv("LONGHAUL_ROOT", str(umbrella))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    reset_run_paths()
+    try:
+        got = default_cache_dir()
+        paths = current_run_paths()
+    finally:
+        reset_run_paths()
+    assert paths.root == umbrella.resolve()
+    assert got == paths.cache_dir.resolve()
+    assert got.parent.parent.parent == umbrella.resolve()
+    assert not got.is_relative_to((tmp_path / "xdg").resolve())
+    assert not got.is_relative_to((tmp_path / "home").resolve())
 
 
-def test_default_cache_dir_uses_absolute_xdg_resolved(tmp_path, monkeypatch):
-    (tmp_path / "x").mkdir()
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "x" / ".." / "y"))
-    got = default_cache_dir()
-    assert got == (tmp_path / "y/longhaul").resolve() and got.is_absolute()
+def test_default_cache_dir_is_the_current_runs_cache(tmp_path, monkeypatch):
+    from longhaul.run_dir import create_run_paths, reset_run_paths
+
+    umbrella = tmp_path / "umbrella"
+    monkeypatch.setenv("LONGHAUL_ROOT", str(umbrella))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    reset_run_paths()
+    try:
+        paths = create_run_paths(umbrella)
+        got = default_cache_dir()
+    finally:
+        reset_run_paths()
+    assert got == paths.cache_dir.resolve()
+    assert got == (umbrella / "runs" / paths.run_id / "cache").resolve()
 
 
 # --- Task 4: one technology revision per logical run --------------------------
