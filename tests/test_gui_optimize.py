@@ -1613,16 +1613,16 @@ def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path)
     options = {tab.x_combo.itemText(i) for i in range(tab.x_combo.count())}
     assert {"Stages", "Base delay (ns)", "Late variation delay (ns)", "Window (ps)", "Sigma early (ps)",
-            "Sigma late (ps)", "Delay / length (ps/µm)", "Energy (pJ)", "Area (µm²)", "Objective"} <= options
+            "Sigma late (ps)", "Delay / length (ps/mm)", "Energy (pJ)", "Area (µm²)", "Objective"} <= options
     assert "Routing layer" not in options  # categorical columns are not axes
 
-    tab.x_combo.setCurrentText("Delay / length (ps/µm)")
+    tab.x_combo.setCurrentText("Delay / length (ps/mm)")
     tab.y_combo.setCurrentText("Area (µm²)")
     scene = tab.plot.scene
-    assert scene.x_label == "Delay / length (ps/µm)"
+    assert scene.x_label == "Delay / length (ps/mm)"
     assert scene.y_label == "Area (µm²)"
     view = tab.views[0]
-    assert view.delay_worst_s / view.route.length_um * 1e12 in [
+    assert view.delay_worst_s / view.route.length_um * 1e15 in [
         pytest.approx(x) for x in scene.xs]
 
 
@@ -1732,8 +1732,8 @@ def test_sigma_is_not_an_optimizer_knob(win):
     assert "sigma" not in win.optimize_tab.knobs
 
 
-def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
-    from longhaul.gui.optimize_tab import _delay_per_um, hover_card
+def test_hover_base_delay_and_delay_per_mm_match_their_definitions(win):
+    from longhaul.gui.optimize_tab import _delay_per_mm, hover_card
     from longhaul.optimize import CandidateRow, scored_view
 
     win.optimize_tab.copy_from_main()
@@ -1748,8 +1748,8 @@ def test_hover_base_delay_and_delay_per_um_match_their_definitions(win):
     text = hover_card(view, problem, True).text()
     assert "Base delay 900 ps" in text
     assert "Late variation delay 1.02 ns" in text
-    assert "Delay / length 0.500 ps/µm" in text
-    assert _delay_per_um(view) == pytest.approx(1.0e-9 / 2000.0 * 1e12)
+    assert "Delay / length 500.0 ps/mm" in text
+    assert _delay_per_mm(view) == pytest.approx(1.0e-9 / 2000.0 * 1e15)
 
 
 def test_every_fixed_parameter_is_editable_in_one_place(win):

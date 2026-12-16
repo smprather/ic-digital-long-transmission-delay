@@ -153,15 +153,15 @@ RESIZE_ROWS = 200  # columns fit the widest text among this many rows, not every
 
 MEASUREMENT_COLUMNS = ("Stages", "Base delay (ps)", "Late variation delay (ps)",
                        "Window (ps)", "Sigma early (ps)", "Sigma late (ps)",
-                       "Delay / length (ps/µm)", "Energy (pJ)", "Area (µm²)",
+                       "Delay / length (ps/mm)", "Energy (pJ)", "Area (µm²)",
                        "Objective")
 
 
-def _delay_per_um(view: ScoredCandidate) -> float | None:
-    """The nominal delay divided by the route length, in ps per micron, matching outputs.py."""
+def _delay_per_mm(view: ScoredCandidate) -> float | None:
+    """The nominal delay divided by the route length, in ps per mm, matching outputs.py."""
     if view.delay_worst_s is None or not view.route.length_um:
         return None
-    return view.delay_worst_s / view.route.length_um * 1e12
+    return view.delay_worst_s / view.route.length_um * 1e15
 
 
 @dataclass(frozen=True)
@@ -254,9 +254,9 @@ def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
         _time_column("Window", lambda v: v.window_s, views),
         _time_column("Sigma early", lambda v: v.sigma_early_s, views, heat=False),
         _time_column("Sigma late", lambda v: v.sigma_late_s, views, heat=False),
-        _Column("Delay / length (ps/µm)",
-                lambda v: "" if _delay_per_um(v) is None else f"{_delay_per_um(v):.3f}",
-                _delay_per_um, _delay_per_um, heat=True, lower_better=True),
+        _Column("Delay / length (ps/mm)",
+                lambda v: "" if _delay_per_mm(v) is None else f"{_delay_per_mm(v):.1f}",
+                _delay_per_mm, _delay_per_mm, heat=True, lower_better=True),
         _Column("Energy (pJ)", lambda v: display_text("energy", v.energy_cycle_j, ".3g"),
                 lambda v: v.energy_cycle_j,
                 lambda v: None if v.energy_cycle_j is None else v.energy_cycle_j * 1e12,
@@ -2628,14 +2628,14 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
     r = view.route
     free = set(problem.free_knobs) if problem is not None else set()
     base = view.delay_worst_s if view.delay_base_s is None else view.delay_base_s
-    per_um = _delay_per_um(view)
+    per_mm = _delay_per_mm(view)
     measured = [
         ("Late variation delay", _shown(view.delay_late_s, "delay")),
         ("Base delay", _shown(base, "delay")),
         ("Window", _shown(view.window_s, "window")),
         ("Sigma early", _shown(view.sigma_early_s, "delay")),
         ("Sigma late", _shown(view.sigma_late_s, "delay")),
-        ("Delay / length", "n/a ps/µm" if per_um is None else f"{per_um:.3f} ps/µm"),
+        ("Delay / length", "n/a ps/mm" if per_mm is None else f"{per_mm:.1f} ps/mm"),
         ("Energy", _shown(view.energy_cycle_j, "energy")),
         ("Area", _shown(view.area_um2, "area")),
         ("Stages", f"{view.n_stages}"

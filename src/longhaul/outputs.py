@@ -481,7 +481,7 @@ REGISTRY: tuple[Output, ...] = (
     Output("window_s", "Arrival window", "s", "variation", _variation_field("window_s")),
     Output("delay_per_um_s", "Base delay / length", "s/um", "timing",
            lambda r: None if _base_delay(r) is None else _base_delay(r) / r.route.length_um,
-           display=("ps/um", 1e12)),
+           display=("ps/mm", 1e15)),
     Output("worst_tran_s", "Worst transition", "s", "timing", _worst_tran),
     Output("elmore_delay_s", "Elmore estimate (unrepeated)", "s", "timing", _elmore,
            plottable=False),

@@ -239,7 +239,7 @@ timing:
   Rise delay: 4.86 ns
   Fall delay: 4.05 ns
   Worst nominal delay: 4.86 ns
-  Base delay / length: 1.62 ps/um
+  Base delay / length: 1620 ps/mm
   Worst transition: 441 ps
   Elmore estimate (unrepeated): 4.18 ns
   Worst transition stage: 7

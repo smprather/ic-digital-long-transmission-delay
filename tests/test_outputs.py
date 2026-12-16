@@ -190,7 +190,7 @@ def test_format_si_none_is_a_dash():
 
 
 def test_format_output_display_and_template():
-    assert outputs.format_output(outputs.by_name("delay_per_um_s"), 1.2e-12) == "1.20 ps/um"
+    assert outputs.format_output(outputs.by_name("delay_per_um_s"), 1.2e-12) == "1200 ps/mm"
     assert outputs.format_output(outputs.by_name("ideal_ratio"), 1.337) == "1.34x ideal"
     assert outputs.format_output(outputs.by_name("polarity_fix"), "restorer") == "restorer"
     assert outputs.format_output(outputs.by_name("cells"), 12.0) == "12"
