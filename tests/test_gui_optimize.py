@@ -1433,9 +1433,16 @@ def test_failed_rows_expose_their_reason_under_a_filter(qtbot, pdk, tmp_path):
     labels = [tab.filter_combo.itemText(i) for i in range(tab.filter_combo.count())]
     assert labels == ["Feasible", "Failed", "All"]
     assert tab.results.rowCount() == 1
+    # Feasible cells carry full-text tooltips so narrowed columns remain readable.
+    feasible_item = tab.results.item(0, 0)
+    assert feasible_item is not None
+    assert feasible_item.text() in feasible_item.toolTip()
     tab.filter_combo.setCurrentText("Failed")
     assert tab.results.rowCount() == 1
-    assert "no stage count met" in tab.results.item(0, 0).toolTip()
+    failed_item = tab.results.item(0, 0)
+    assert failed_item is not None
+    assert failed_item.text() in failed_item.toolTip()
+    assert "no stage count met" in failed_item.toolTip()
     tab.filter_combo.setCurrentText("All")
     assert tab.results.rowCount() == 2
 

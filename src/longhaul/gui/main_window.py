@@ -1864,9 +1864,11 @@ class MainWindow(QMainWindow):
         if watched is self.wave_canvas and self._wave_dirty and event.type() in (
                 QEvent.Type.Show, QEvent.Type.Resize):
             self._schedule_wave_flush()
-        elif watched in self.panel_tables and event.type() in (
-                QEvent.Type.Show, QEvent.Type.Resize):
-            watched._fit_columns()
+        elif event.type() in (QEvent.Type.Show, QEvent.Type.Resize):
+            for table in self.panel_tables:
+                if watched is table.viewport():
+                    table._fit_columns()
+                    break
         return super().eventFilter(watched, event)
 
     def _schedule_wave_flush(self) -> None:
@@ -1963,7 +1965,8 @@ class MainWindow(QMainWindow):
         table.verticalHeader().setVisible(False)
         table.setShowGrid(False)
         table.setAlternatingRowColors(True)
-        table.setWordWrap(False)
+        table.setWordWrap(True)
+        table.setTextElideMode(Qt.TextElideMode.ElideNone)
         table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -1973,39 +1976,62 @@ class MainWindow(QMainWindow):
         header.setFixedHeight(0)
         table.verticalHeader().setMinimumSectionSize(0)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        table.installEventFilter(self)
+        table.viewport().installEventFilter(self)
 
         def fit_columns() -> None:
             """Keep values immediately right of labels when wide, and never
             let a long label squeeze numeric values into ellipses when narrow."""
             fm = table.fontMetrics()
-            pad = 16
+            pad = 20
             lbl_w = 0
             val_w = 0
+            model = table.model()
             for r in range(table.rowCount()):
                 if table.columnSpan(r, 0) > 1:
                     continue
                 lbl_item = table.item(r, 0)
                 val_item = table.item(r, 1)
                 if lbl_item is not None and lbl_item.text():
-                    lbl_w = max(lbl_w, fm.horizontalAdvance(lbl_item.text()) + pad)
+                    hint = table.sizeHintForIndex(model.index(r, 0)).width() + 10
+                    lbl_w = max(lbl_w, fm.horizontalAdvance(lbl_item.text()) + pad, hint)
                 if val_item is not None and val_item.text():
-                    val_w = max(val_w, fm.horizontalAdvance(val_item.text()) + pad)
+                    hint = table.sizeHintForIndex(model.index(r, 1)).width() + 10
+                    val_w = max(val_w, fm.horizontalAdvance(val_item.text()) + pad, hint)
             avail = table.viewport().width()
-            if avail <= 0:
-                table.setColumnWidth(0, max(60, lbl_w))
+            live = table.isVisible() and avail > 0
+            if not live:
+                col0 = max(60, lbl_w)
             else:
                 # Guarantee room for the widest value before giving space to labels.
                 max_lbl = max(60, avail - val_w)
-                table.setColumnWidth(0, min(lbl_w, max_lbl))
+                col0 = min(lbl_w, max_lbl)
+                # Sync the header geometry to the live viewport before sizing
+                # columns so the stretched column 1 reflects `avail - col0`
+                # immediately (not the stale pre-resize width).
+                table.updateGeometries()
+            table.setColumnWidth(0, col0)
+
+            # Recompute row heights for the live column widths: 1 line when wide,
+            # wrapping onto extra lines (instead of ellipsizing) when narrow.
+            # sizeHintForRow uses Qt's own delegate wrapping and style margins.
+            line_h = fm.height() + PANEL_ROW_PAD
+            total_h = 0
+            for r in range(table.rowCount()):
+                row_h = max(line_h, table.sizeHintForRow(r)) if live else line_h
+                table.setRowHeight(r, row_h)
+                total_h += row_h
+            new_h = max(line_h, total_h) + 2 * table.frameWidth() + 2
+            if new_h != table.height():
+                table.setFixedHeight(new_h)
+                table.updateGeometry()
 
         table._fit_columns = fit_columns
 
         def content_height() -> int:
             """The height every row needs, so the table never scrolls itself."""
-            metrics = table.fontMetrics()
-            row = metrics.height() + PANEL_ROW_PAD
-            return row * max(1, table.rowCount()) + 2 * table.frameWidth() + 2
+            line_h = table.fontMetrics().height() + PANEL_ROW_PAD
+            total = sum(table.rowHeight(r) for r in range(table.rowCount()))
+            return max(line_h, total) + 2 * table.frameWidth() + 2
 
         table._content_height = content_height
         table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -2049,6 +2075,13 @@ class MainWindow(QMainWindow):
         self.summary_metrics.set_rows(self._summary_rows(result))
         self.summary_metrics.setVisible(True)
         self.panel.adjustSize()
+        self._fit_panel_tables()
+        QTimer.singleShot(0, self._fit_panel_tables)
+
+    def _fit_panel_tables(self) -> None:
+        for table in self.panel_tables:
+            if table.isVisible():
+                table._fit_columns()
 
     @staticmethod
     def _balanced_columns(blocks: list) -> list[list]:
@@ -2069,6 +2102,8 @@ class MainWindow(QMainWindow):
 
     def _fill_table(self, table: QTableWidget, blocks: list[tuple[str, list]]) -> None:
         rows = sum(1 + len(entries) for _heading, entries in blocks)
+        table.clearSpans()
+        table.clearContents()
         table.setRowCount(max(rows, 1))
         # Use the paired foreground and background roles for the table bands.
         palette = table.palette()
@@ -2087,6 +2122,7 @@ class MainWindow(QMainWindow):
             head.setBackground(heading_fill)
             head.setForeground(text)
             head.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            head.setToolTip(heading)
             table.setItem(r, 0, head)
             table.setSpan(r, 0, 1, 2)
             r += 1
@@ -2094,14 +2130,13 @@ class MainWindow(QMainWindow):
                 name = QTableWidgetItem(label)
                 name.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 name.setForeground(label_colour)
-                name.setToolTip(label)
+                name.setToolTip(label.strip())
                 amount = QTableWidgetItem(shown)
                 amount.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 amount.setForeground(text)
                 amount.setTextAlignment(Qt.AlignmentFlag.AlignLeft
                                         | Qt.AlignmentFlag.AlignVCenter)
-                if detail:
-                    amount.setToolTip(detail)
+                amount.setToolTip(f"{shown}\n\n{detail}" if detail else shown)
                 table.setItem(r, 0, name)
                 table.setItem(r, 1, amount)
                 r += 1
@@ -2111,10 +2146,6 @@ class MainWindow(QMainWindow):
                 item.setFlags(Qt.ItemFlag.NoItemFlags)
                 table.setItem(r, c, item)
             r += 1
-        row_height = table.fontMetrics().height() + PANEL_ROW_PAD
-        for i in range(table.rowCount()):
-            table.setRowHeight(i, row_height)
-        table.setFixedHeight(table._content_height())
         table._fit_columns()
 
     def _draw_waveform(self, result: SolveResult, tech) -> None:

@@ -2030,11 +2030,12 @@ class OptimizeTab(QWidget):
                 # setItem; reused items take only what actually changed.
                 # Every cell still remembers its candidate, so sorting
                 # cannot pair a row with another design when Apply reads it.
+                tip = f"{text}\n{reason}" if (reason and text) else (reason or text)
                 item = None if columns_changed else self.results.item(r, c)
                 if item is None or not isinstance(item, _ResultItem):
                     item = _ResultItem(text, sort_value)
                     item.setFlags(flags)
-                    item.setToolTip(reason)
+                    item.setToolTip(tip)
                     if pareto:
                         item.setFont(self._bold_font)
                     item.setData(Qt.ItemDataRole.UserRole, view)
@@ -2044,8 +2045,8 @@ class OptimizeTab(QWidget):
                     item.setText(text)
                 if item._sort_value != sort_value:
                     item._sort_value = sort_value
-                if item.toolTip() != reason:
-                    item.setToolTip(reason)
+                if item.toolTip() != tip:
+                    item.setToolTip(tip)
                 if item.font().bold() != pareto:
                     # Bold is the shared prebuilt font; non-bold returns to
                     # a fresh default font (built only on this transition).

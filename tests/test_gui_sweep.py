@@ -1364,6 +1364,17 @@ def test_the_plan_button_explains_itself(win):
     assert "nothing runs" in tab.plan_button.toolTip()
 
 
+def test_fixed_table_cells_carry_full_text_tooltips(win):
+    tab = win.sweep_tab
+    for r in range(tab.fixed_table.rowCount()):
+        label = tab.fixed_table.item(r, 0)
+        value = tab.fixed_table.item(r, 1)
+        assert label is not None and label.toolTip() == label.text()
+        assert value is not None
+        if value.text():
+            assert value.text() in value.toolTip()
+
+
 def test_the_done_summary_counts_points_not_probes(qtbot, pdk, tmp_path):
     from dataclasses import replace
 

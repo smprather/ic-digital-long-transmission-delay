@@ -245,6 +245,7 @@ class CalibrateDialog(QDialog):
                   f"{step.tran_err_pct:.3f}", "yes" if step.passed else "no"]
         for column, value in enumerate(values):
             item = QTableWidgetItem(value)
+            item.setToolTip(value)
             if column < 4:  # the numeric columns, Drive included
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(row, column, item)

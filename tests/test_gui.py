@@ -1298,6 +1298,119 @@ def test_the_results_columns_start_at_the_top_of_a_tall_pane(qtbot, gui_tech):
         assert top <= 4, f"the first row starts {top} px below the pane"
 
 
+def test_results_panel_widens_label_column_when_room_exists_and_clears_spans(
+    qtbot, gui_tech,
+):
+    """Regression: filling hidden results tables and showing them must not leave
+    column 0 stuck at a narrow pre-layout width, and refilling with a different
+    group layout must not leak heading spans onto data rows."""
+    from longhaul.model import RouteFacts
+
+    w = window(qtbot, gui_tech)
+    w.resize(1700, 1200)
+    w.show()
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
+
+    r_bare = canned(w.route(), 0.5)
+    rf = RouteFacts(
+        vdd=1.08, r_ohm_per_um=0.692, c_f_per_um=4.26e-16,
+        c_ground_f_per_um=0.92e-16, c_couple_f_per_um=3.34e-16,
+        r_total_ohm=3460.0, c_total_f=2.13e-12, c_sw_f=2.13e-12,
+        drive_ohms=80.0, via_up_ohm=60.0, via_down_ohm=60.0, via_down_end_ohm=60.0,
+        end_input_cap_f=3.7e-15, cell_name="sg13cmos5l_buf_4",
+        cell_width_um=3.0, cell_height_um=4.8, restorer_cell=None,
+        c_couple_raw_f_per_um=3.34e-16, c_ground_raw_f_per_um=0.92e-16,
+        c_below_raw_f_per_um=0.45e-16, c_above_raw_f_per_um=0.32e-16,
+        c_sub_raw_f_per_um=0.15e-16, n_stages=12, stage_input_cap_f=3.7e-15,
+        end_kind="end_load",
+    )
+    r_full = dataclasses.replace(r_bare, facts=rf)
+
+    # Transition from hidden -> full -> bare -> full to exercise both layout and span clearing.
+    w._blank_results("pending")
+    w._build_panel(r_full)
+    qtbot.wait(20)
+    w._build_panel(r_bare)
+    w._build_panel(r_full)
+    qtbot.wait(20)
+
+    for table in w.panel_tables:
+        model = table.model()
+        for row in range(table.rowCount()):
+            span = table.columnSpan(row, 0)
+            i0, i1 = table.item(row, 0), table.item(row, 1)
+            if span > 1:
+                assert i1 is None or not i1.text()
+            elif i0 is not None and i0.text():
+                needed = table.sizeHintForIndex(model.index(row, 0)).width()
+                assert table.columnWidth(0) >= needed, (
+                    f"{i0.text()!r} clipped: col0={table.columnWidth(0)} < {needed}"
+                )
+
+
+def test_results_panel_wraps_when_narrow_and_unwraps_when_widened_with_tooltips(
+    qtbot, gui_tech,
+):
+    """Shrinking the Solve results panel must wrap long labels instead of
+    eliding them with '...', grow row/table heights cleanly, restore single-line
+    rows when widened again, and put full-text tooltips on every cell."""
+    from longhaul.model import RouteFacts
+
+    w = window(qtbot, gui_tech)
+    w.resize(1300, 900)
+    w.show()
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
+
+    r_bare = canned(w.route(), 0.5)
+    rf = RouteFacts(
+        vdd=1.08, r_ohm_per_um=0.692, c_f_per_um=4.26e-16,
+        c_ground_f_per_um=0.92e-16, c_couple_f_per_um=3.34e-16,
+        r_total_ohm=3460.0, c_total_f=2.13e-12, c_sw_f=2.13e-12,
+        drive_ohms=80.0, via_up_ohm=60.0, via_down_ohm=60.0, via_down_end_ohm=60.0,
+        end_input_cap_f=3.7e-15, cell_name="sg13cmos5l_buf_4",
+        cell_width_um=3.0, cell_height_um=4.8, restorer_cell=None,
+        c_couple_raw_f_per_um=3.34e-16, c_ground_raw_f_per_um=0.92e-16,
+        c_below_raw_f_per_um=0.45e-16, c_above_raw_f_per_um=0.32e-16,
+        c_sub_raw_f_per_um=0.15e-16, n_stages=12, stage_input_cap_f=3.7e-15,
+        end_kind="end_load",
+    )
+    w._build_panel(dataclasses.replace(r_bare, facts=rf))
+    qtbot.wait(20)
+
+    wide_heights = [t.height() for t in w.panel_tables]
+    for table in w.panel_tables:
+        assert table.wordWrap() is True
+        assert table.textElideMode() == Qt.TextElideMode.ElideNone
+        for row in range(table.rowCount()):
+            i0, i1 = table.item(row, 0), table.item(row, 1)
+            if i0 is not None and i0.text():
+                assert i0.text().strip() in i0.toolTip()
+            if i1 is not None and i1.text():
+                assert i1.text() in i1.toolTip()
+
+    # Shrink the panel narrow so long labels must wrap onto multiple lines.
+    w.panel.setFixedWidth(400)
+    qtbot.wait(20)
+    wrapped_rows = 0
+    for table in w.panel_tables:
+        single_h = table.fontMetrics().height()
+        row_sum = sum(table.rowHeight(r) for r in range(table.rowCount()))
+        assert table.height() >= row_sum
+        wrapped_rows += sum(
+            1 for r in range(table.rowCount()) if table.rowHeight(r) > single_h
+        )
+    assert wrapped_rows >= 4
+
+    # Widen back: rows unwrap cleanly to their original single-line heights.
+    w.panel.setMinimumWidth(0)
+    w.panel.setMaximumWidth(16_777_215)
+    qtbot.wait(20)
+    for table, expected_h in zip(w.panel_tables, wide_heights):
+        single_h = table.fontMetrics().height()
+        assert all(table.rowHeight(r) == single_h for r in range(table.rowCount()))
+        assert table.height() == expected_h
+
+
 
 def test_the_result_headings_follow_the_palette(qtbot, gui_tech):
     """A dark theme must not put a light band behind dark text: the heading fill and

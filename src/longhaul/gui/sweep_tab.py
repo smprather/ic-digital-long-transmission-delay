@@ -766,9 +766,11 @@ class SweepTab(QWidget):
         self._fixed_row = {name: r for r, name in enumerate(PARAMS)}
         self._fixed_text: dict[str, str] = {"sigma": _text(tech.cfg.variation_sigma)}
         for r, name in enumerate(PARAMS):
-            label = QTableWidgetItem(setting_label(name))
+            label_text = setting_label(name)
+            label = QTableWidgetItem(label_text)
             label.setData(Qt.ItemDataRole.UserRole, name)
             label.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            label.setToolTip(label_text)
             self.fixed_table.setItem(r, 0, label)
             self.fixed_table.setItem(r, 1, QTableWidgetItem(""))
         self.fixed_table.setFixedHeight(
@@ -1219,21 +1221,26 @@ class SweepTab(QWidget):
                                    or self._scale_disabled_reason(name, swept))
                 if name in axes:
                     edit, with_count = axes[name]
-                    item.setText(self._edit_text(name, edit, with_count))
+                    text = self._edit_text(name, edit, with_count)
+                    item.setText(text)
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                     item.setForeground(muted)
-                    item.setToolTip("swept by the plan")
+                    item.setToolTip(
+                        f"{text}\nswept by the plan" if text else "swept by the plan")
                 elif disabled_reason is not None:
-                    item.setText(self._fixed_text.get(name, ""))
+                    text = self._fixed_text.get(name, "")
+                    item.setText(text)
                     item.setFlags(Qt.ItemFlag.NoItemFlags)
                     item.setForeground(muted)
-                    item.setToolTip(disabled_reason)
+                    item.setToolTip(
+                        f"{text}\n{disabled_reason}" if text else disabled_reason)
                 else:
-                    item.setText(self._fixed_text.get(name, ""))
+                    text = self._fixed_text.get(name, "")
+                    item.setText(text)
                     item.setFlags(Qt.ItemFlag.ItemIsEnabled
                                   | Qt.ItemFlag.ItemIsEditable)
                     item.setData(Qt.ItemDataRole.ForegroundRole, None)
-                    item.setToolTip("")
+                    item.setToolTip(text)
         finally:
             self.fixed_table.blockSignals(False)
         self._update_vdd_boost_voltage()
@@ -1270,7 +1277,13 @@ class SweepTab(QWidget):
             return
         name = self.fixed_table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
         if name not in self._swept():
-            self._fixed_text[name] = item.text()
+            text = item.text()
+            self._fixed_text[name] = text
+            self.fixed_table.blockSignals(True)
+            try:
+                item.setToolTip(text)
+            finally:
+                self.fixed_table.blockSignals(False)
         if name in ("below_layer", "above_layer"):
             self._refresh_params_table()
         elif name == "vdd_boost_pct":
