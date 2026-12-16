@@ -148,7 +148,9 @@ def check_result():
 poll = QTimer()
 poll.timeout.connect(check_result)
 poll.start(50)
-QTimer.singleShot(45_000, app.closeAllWindows)
+# Side routes are always simulated now, so the default 5 mm demo solve
+# takes ~50-60 s on a cold cache; allow 180 s for slower hosts.
+QTimer.singleShot(180_000, app.closeAllWindows)
 assert main(["demo", "--gui"]) == 0
 assert completed, "the packaged GUI did not finish its startup solve"
 status, lightness = completed[0]
