@@ -249,6 +249,32 @@ def test_log_tail_splits_strictly_on_newlines(tmp_path):
     assert log_tail(trailing, 1) == "d\n"
 
 
+def test_a_simulator_run_log_names_no_other_simulator(tmp_path, monkeypatch):
+    """A spectre run's log must not mention ngspice anywhere."""
+    from longhaul import spectre
+    from longhaul.deck import Deck
+    from longhaul.errors import SimulationFailed
+    from longhaul.ngspice import ToolOutput
+
+    log_dir = tmp_path / "logs"
+    configure(stream=io.StringIO(), log_dir=log_dir)
+
+    def fake_run_tool(argv, **kwargs):
+        assert argv[0] == "spectre"
+        return ToolOutput(1, "", "spectre exploded", 0.01)
+
+    monkeypatch.setattr(spectre, "run_tool", fake_run_tool)
+    deck = Deck(text="* x\n", edge="cycle", n_stages=1, tstop_s=1e-9,
+                names=("delay",), derate=1.0)
+    with pytest.raises(SimulationFailed, match="spectre exited"):
+        spectre.run_spectre_deck(deck, tmp_path / "work")
+
+    text = (log_dir / "longhaul.log").read_text()
+    assert "spectre start" in text
+    assert "spectre exit 1" in text
+    assert "ngspice" not in text.lower()
+
+
 def test_log_tail_handles_crlf_and_short_files(tmp_path):
     crlf = tmp_path / "crlf.log"
     crlf.write_bytes("one\r\ncafé\r\nthree\r\n".encode())

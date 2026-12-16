@@ -384,7 +384,7 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
     sp.write_text(deck.text)
     raise_if_cancelled(cancel)
     log_it = logger("ngspice")
-    log_it.verbose("%s: ngspice start, tstop %.4g ns, step %s ps",
+    log_it.verbose("%s: simulator start, tstop %.4g ns, step %s ps",
                    deck.edge, deck.tstop_s * 1e9,
                    "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}")
     phase = f"the {deck.edge} deck"
@@ -395,7 +395,7 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None) -> RunOutput
         if isinstance(e, Cancelled):
             raise
         raise type(e)(str(e), [log]) from None
-    log_it.verbose("%s: ngspice exit %d in %.2f s", deck.edge, out.code, out.seconds)
+    log_it.verbose("%s: simulator exit %d in %.2f s", deck.edge, out.code, out.seconds)
     text = out.stdout + out.stderr
     if out.code != 0:
         excerpt = stderr_excerpt(out.stderr or out.stdout)

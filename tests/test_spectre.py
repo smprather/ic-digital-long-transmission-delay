@@ -4,7 +4,7 @@ import os
 from dataclasses import replace
 
 import pytest
-from helpers import assert_ir_drops_match, fake_cap, route
+from helpers import assert_ir_drops_match, fake_cap, fake_tech, route
 
 from longhaul.deck import build_circuit, render_ngspice, render_shared, spice_signal
 from longhaul.errors import ConfigError, SimulationFailed
@@ -183,6 +183,31 @@ def _run_ideal(pdk, tmp_path, monkeypatch, out_name="timeSweep.tran", held=False
     work = tmp_path / "work"
     out = SpectreTransientBackend("fake").run_deck(deck, work, None)
     return out, work
+
+
+def test_a_spectre_probe_log_file_never_names_ngspice(pdk, tmp_path, monkeypatch):
+    # A Spectre run's log (the study file every logger writes to) must not
+    # mention ngspice anywhere: not in probe/solve lines, not in the tool
+    # runner's verbose lines, not in logger names. The serialized
+    # `ngspice_runs` field is a record schema, not logging, and stays.
+    from longhaul.logging_setup import study_log_context
+    from longhaul.probe import simulate
+    from longhaul.sides import SideRoutes
+
+    r = route(pdk, family="buf", drive=4, sides=SideRoutes(period_ns=20.0))
+    _fake_spectre(tmp_path, monkeypatch,
+                  _ideal_psf(pdk, tmp_path, deck=_spectre_deck(pdk, r)))
+    tech = fake_tech(pdk, tmp_path / "cache")
+    tech.cfg = replace(pdk.cfg, osdi=(), simulator="spectre")
+    tech.transient_backend = SpectreTransientBackend("fake")
+    log_path = tmp_path / "study.log"
+    with study_log_context(log_path):
+        result = simulate(tech, r, 3)
+    assert result.infeasible is None
+    text = log_path.read_text()
+    assert text  # the run really logged
+    assert "spectre" in text.lower()  # through the Spectre path, not a stub
+    assert "ngspice" not in text.lower()
 
 
 def test_a_spectre_run_measures_from_the_psf_waveforms(pdk, tmp_path, monkeypatch):

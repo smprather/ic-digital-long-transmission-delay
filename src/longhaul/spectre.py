@@ -25,6 +25,7 @@ from longhaul.deck import (
 )
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.liberty import Pvt, Thresholds
+from longhaul.logging_setup import logger
 from longhaul.meas_dialect import NGSPICE
 from longhaul.measure import check_measurements, evaluate, saved_signals
 from longhaul.model import EndSpec, RouteInputs, WireModel
@@ -142,6 +143,10 @@ def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = Non
     if raw_dir.exists():
         shutil.rmtree(raw_dir)  # a retry must never measure an earlier attempt's output
     raise_if_cancelled(cancel)
+    log_it = logger("spectre")
+    log_it.verbose("%s: spectre start, tstop %.4g ns, step %s ps",
+                   deck.edge, deck.tstop_s * 1e9,
+                   "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}")
     phase = f"the {deck.edge} deck"
     try:
         out = run_tool(
@@ -153,6 +158,7 @@ def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = Non
         if isinstance(e, Cancelled):
             raise
         raise type(e)(str(e), [log]) from None
+    log_it.verbose("%s: spectre exit %d in %.2f s", deck.edge, out.code, out.seconds)
     if out.code != 0:
         excerpt = stderr_excerpt(out.stderr or out.stdout)
         raise SimulationFailed(

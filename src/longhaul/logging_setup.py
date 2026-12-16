@@ -6,7 +6,7 @@ output goes. The levels are chosen so a stuck run can be diagnosed:
   WARNING  something the user must know (a discarded polarity fix, a failed probe)
   INFO     per phase: one line per candidate, per wave, per mark
   DEBUG    per probe: its N, limit, cache hit, seconds and probe count
-  VERBOSE  per deck: ngspice start/finish, retries, stop-time growth, cancel
+  VERBOSE  per deck: simulator start/finish, retries, stop-time growth, cancel
 
 Set `LONGHAUL_LOG=INFO` (or `DEBUG` / `VERBOSE`) to adjust the console
 level. A run's log file always records VERBOSE, whatever the console shows:

@@ -911,7 +911,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
                          measured_arrivals(cell, n_stages, edge, restorer_cell),
                          suffix=f"_{edge}")
         ir[edge] = tuple(drops[k][1] for k in range(1, measured + 1))
-    log.debug("N=%d: %.2f s, %d ngspice run(s), rise %.4g ns fall %.4g ns", n_stages,
+    log.debug("N=%d: %.2f s, %d simulator run(s), rise %.4g ns fall %.4g ns", n_stages,
               seconds, out.runs, derived.edges["rise"]["delay"] * 1e9,
               derived.edges["fall"]["delay"] * 1e9)
     result = ProbeResult(
