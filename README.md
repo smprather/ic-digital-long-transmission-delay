@@ -1239,10 +1239,26 @@ is drawn in two stacked parts, **Overview** on top and **Zoom** below it:
   `STAGE k OF N · <stage length> of <layer>`, followed by that stage's delay
   (tagged `worst delay` or `worst IR …` when that is why the stage was
   chosen, see below). Each interconnect is a pi model: the stage's repeater
-  triangle, then the wire resistance labelled `R …` (with `(+ … via)`
-  appended on the victim row when the stage's via resistance is nonzero),
-  and a `Cg/2 …` capacitor to ground at each end of the resistor — the
-  solder dots sit at those two pi endpoints. A footnote at the top right of
+  triangle, then the wire resistance labelled `R …` on the victim row (wire
+  only, with no via term), and a `Cg/2 …` capacitor to ground at each end of
+  the resistor — the solder dots sit at those two pi endpoints. When the
+  stage's via resistance is nonzero, the via is drawn as separate compact
+  via-pillar resistors in series: one at the driver output before the left
+  `Cg/2` node, labelled `Rvia …` with sublabel
+  `<N>-via pillar <pin_layer>→<route_layer>` (the cell's LEF pin layer to the
+  route layer, with effective cut count `N`), and one at the receiver input
+  after the right `Cg/2` node, labelled `Rvia …` with sublabel
+  `<N>-via pillar <route_layer>→<receiver_pin_layer>` (using the end cell's
+  LEF pin layer on the last stage with an end load or restorer; omitted on an
+  open last stage). Each active stage driver and receiver (victim and driven
+  neighbors, including an end load or restorer; not a grounded shield or open
+  end) also carries vertical supply and ground rail taps: a top VDD bar
+  (labelled `VDD <applied V>` on the victim driver, reflecting any VDD boost)
+  and a ground symbol at the bottom, drawn symbols-only on receivers and driven
+  neighbors. When `supply_pin_ohms > 0`, compact two-wiggle series resistors
+  sit on both taps, labelled with the resistance on the victim driver (matching
+  the netlist's `Rvp`/`Rvg`); at zero, straight taps run directly to the rail
+  and ground. A footnote at the top right of
   the zoom box splits the stage's `Cg` to ground into its plane parts (for
   example `Cg = under Metal3 …`, `+ over TopMetal1 …`, `+ substrate …`,
   `(per stage, to ground)`; with no split available it reads

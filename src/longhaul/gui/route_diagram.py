@@ -38,7 +38,7 @@ from PyQt6.QtWidgets import QSizePolicy, QWidget
 from longhaul import outputs
 from longhaul.gui import format as gui_format
 from longhaul.gui.theme import MONO_FONTS, UI_FONTS
-from longhaul.model import wire_geometry
+from longhaul.model import applied_vdd, wire_geometry
 from longhaul.sides import SideRoutes
 
 # Legacy single-row elision constants (kept for `_needed`/`_fit` compatibility).
@@ -386,6 +386,14 @@ class RouteDiagramData:
     sides: SideRoutes = field(default_factory=SideRoutes)
     r_stage_ohm: float | None = None
     via_r_stage_ohm: float | None = None
+    via_up_ohm: float | None = None
+    via_down_ohm: float | None = None
+    via_down_end_ohm: float | None = None
+    via_cuts: int | None = None
+    pin_layer: str = ""
+    end_pin_layer: str | None = None
+    vdd_v: float | None = None
+    supply_pin_ohms: float | None = None
     cg_stage_f: float | None = None
     cg_split: tuple[tuple[str, float], ...] = ()
     cc_side_stage_f: float | None = None
@@ -394,6 +402,34 @@ class RouteDiagramData:
     stage_ir_v: tuple[float | None, ...] = ()
     default_stage: int = 1
     default_stage_reason: str | None = None
+
+    def resolved_via_up_ohm(self) -> float | None:
+        """Driver-output up-via resistance for a stage, or None when absent/zero."""
+        if self.via_up_ohm is not None:
+            return self.via_up_ohm if self.via_up_ohm > 0 else None
+        if self.via_r_stage_ohm is not None and self.via_r_stage_ohm > 0:
+            return self.via_r_stage_ohm / 2.0
+        return None
+
+    def resolved_via_down_ohm(self, stage: int, *, is_victim: bool = True) -> float | None:
+        """Receiver-input down-via resistance for `stage`, or None when absent/zero."""
+        if is_victim and stage == self.n_stages:
+            if self.end_kind == "open":
+                return None
+            if self.via_down_end_ohm is not None:
+                return self.via_down_end_ohm if self.via_down_end_ohm > 0 else None
+        if self.via_down_ohm is not None:
+            return self.via_down_ohm if self.via_down_ohm > 0 else None
+        if self.via_r_stage_ohm is not None and self.via_r_stage_ohm > 0:
+            return self.via_r_stage_ohm / 2.0
+        return None
+
+    def via_pillar_label(self, from_layer: str, to_layer: str) -> str:
+        """Human-readable label describing the N-via pillar between two metal layers."""
+        prefix = f"{self.via_cuts}-via pillar" if self.via_cuts is not None else "via pillar"
+        if from_layer and to_layer:
+            return f"{prefix} {from_layer}\u2192{to_layer}"
+        return prefix
 
     @property
     def left_has_outer(self) -> bool:
@@ -478,6 +514,9 @@ class RouteDiagramData:
         )
         r_stage, via_r, cg_stage, cg_split, cc_side_stage, cc_side_route = _extract_rc(result)
         delays, irs, default_stage, default_reason = _extract_stage_metrics(probe, n)
+        rf = getattr(result, "facts", None)
+        vdd_val = (rf.vdd if rf is not None
+                   else applied_vdd(tech.pvt.voltage, route.vdd_boost_pct))
         return cls(
             parts=tuple(parts), n_stages=n, end_kind=probe.end_kind,
             route_length_um=route.length_um,
@@ -491,6 +530,14 @@ class RouteDiagramData:
             end_fanout=probe.end_fanout,
             sides=route.sides,
             r_stage_ohm=r_stage, via_r_stage_ohm=via_r,
+            via_up_ohm=None if rf is None else rf.via_up_ohm,
+            via_down_ohm=None if rf is None else rf.via_down_ohm,
+            via_down_end_ohm=None if rf is None else rf.via_down_end_ohm,
+            via_cuts=cuts,
+            pin_layer=cell.pin_layer,
+            end_pin_layer=None if end_cell is None else end_cell.pin_layer,
+            vdd_v=vdd_val,
+            supply_pin_ohms=route.supply_pin_ohms,
             cg_stage_f=cg_stage, cg_split=cg_split,
             cc_side_stage_f=cc_side_stage, cc_side_route_f=cc_side_route,
             stage_delays_s=delays, stage_ir_v=irs,
@@ -530,6 +577,9 @@ class RouteDiagramData:
         aria = (f"Best attempt: input A drives {n} {cell.name} {stage_word} over "
                 f"{route.length_um:.4g} micrometers of {route.layer}.")
         r_stage, via_r, cg_stage, cg_split, cc_side_stage, cc_side_route = _extract_rc(result)
+        rf = getattr(result, "facts", None)
+        vdd_val = (rf.vdd if rf is not None
+                   else applied_vdd(tech.pvt.voltage, route.vdd_boost_pct))
         return cls(
             parts=tuple(parts), n_stages=n, end_kind="best",
             route_length_um=route.length_um,
@@ -540,6 +590,13 @@ class RouteDiagramData:
             cell_name=cell.name, cell_inverting=cell.inverting,
             sides=route.sides,
             r_stage_ohm=r_stage, via_r_stage_ohm=via_r,
+            via_up_ohm=None if rf is None else rf.via_up_ohm,
+            via_down_ohm=None if rf is None else rf.via_down_ohm,
+            via_down_end_ohm=None if rf is None else rf.via_down_end_ohm,
+            via_cuts=cuts,
+            pin_layer=cell.pin_layer,
+            vdd_v=vdd_val,
+            supply_pin_ohms=route.supply_pin_ohms,
             cg_stage_f=cg_stage, cg_split=cg_split,
             cc_side_stage_f=cc_side_stage, cc_side_route_f=cc_side_route,
             default_stage=min(2, n),
@@ -1084,8 +1141,15 @@ def build_schematic_scene(
     z_end_x = max(z_rep_x + z_tri_total + 120.0, zoom_x0 + zoom_w - z_pad_x - z_right_margin)
     z_wire_span = z_end_x - (z_rep_x + z_tri_total)
 
-    z_xa = z_rep_x + z_tri_total + z_wire_span * 0.15
-    z_xb = z_end_x - z_wire_span * 0.15
+    via_up_ohm = data.resolved_via_up_ohm()
+    has_any_via = (
+        via_up_ohm is not None
+        or data.resolved_via_down_ohm(stage, is_victim=True) is not None
+        or data.resolved_via_down_ohm(stage, is_victim=False) is not None
+    )
+    via_span_frac = 0.21 if has_any_via else 0.15
+    z_xa = z_rep_x + z_tri_total + z_wire_span * via_span_frac
+    z_xb = z_end_x - z_wire_span * via_span_frac
     z_cap_drop = max(14.0, min(26.0, z_row_gap * 0.34))
     z_max_shift = min(z_wire_span * 0.24, 52.0)
 
@@ -1097,8 +1161,6 @@ def build_schematic_scene(
         return min(z_max_shift, (aggr.stagger / 0.5) * z_max_shift)
 
     r_text = (f"R {_fmt_ohm(data.r_stage_ohm)}" if data.r_stage_ohm is not None else "R")
-    if data.via_r_stage_ohm is not None and data.via_r_stage_ohm > 0:
-        r_text += f" (+ {_fmt_ohm(data.via_r_stage_ohm)} via)"
     cg_half_text = (f"Cg/2 {_fmt_cap(data.cg_stage_f / 2.0)}"
                     if data.cg_stage_f is not None else "Cg/2")
     cc_text = (f"Cc {_fmt_cap(data.cc_side_stage_f)}"
@@ -1111,6 +1173,39 @@ def build_schematic_scene(
     # and the dotted Cc coupling never crosses the resistor or its label.
     res_frac = 0.38
     cc_frac = 0.62
+
+    has_supply = (
+        data.vdd_v is not None
+        or (data.supply_pin_ohms is not None and data.supply_pin_ohms > 0)
+    )
+    supply_drop = min(33.0, max(14.0, z_row_gap * 0.36))
+    edge_dy = (z_tri_h * 0.5) * (1.0 - 0.36)
+    r_sup = (
+        data.supply_pin_ohms
+        if (data.supply_pin_ohms is not None and data.supply_pin_ohms > 0)
+        else 0.0
+    )
+
+    def _append_supply(
+        cell_x: float, cell_y: float, lane: str, role: str,
+        *, labelled: bool, receiver: bool,
+    ) -> None:
+        if not has_supply:
+            return
+        tap_x = cell_x + z_tri_w * 0.36
+        vdd_lbl = (f"VDD {data.vdd_v:.4g} V"
+                   if (labelled and data.vdd_v is not None) else "")
+        r_sup_lbl = _fmt_ohm(r_sup) if (labelled and r_sup > 0) else ""
+        items.append(SceneItem(
+            kind="driver_supply",
+            x=tap_x, y=cell_y - supply_drop, x2=tap_x, y2=cell_y + supply_drop,
+            width=z_tri_w, height=edge_dy,
+            label=vdd_lbl, sublabel=r_sup_lbl,
+            role=role, stage=stage,
+            meta=(("lane", lane), ("vdd_v", data.vdd_v),
+                  ("supply_pin_ohms", r_sup), ("row_gap", z_row_gap),
+                  ("receiver", receiver), ("zoom", True)),
+        ))
 
     for row_key, ry in (("left", z_y_left), ("victim", z_y_vic), ("right", z_y_right)):
         is_vic = row_key == "victim"
@@ -1155,8 +1250,12 @@ def build_schematic_scene(
 
         z_dx = 0.0 if is_vic else zoom_shift_px(row_key)
         rep_x = z_rep_x + z_dx
+        rep_out = rep_x + z_tri_total
+        end_x = z_end_x + (min(z_dx * 0.5, 16.0) if not is_vic else 0.0)
+        via_down_ohm = data.resolved_via_down_ohm(stage, is_victim=is_vic)
         xa = z_xa + z_dx
-        xb = min(z_end_x - 8.0, z_xb + z_dx)
+        right_pad = 36.0 if via_down_ohm is not None else 8.0
+        xb = min(end_x - right_pad, z_xb + z_dx)
         zoom_anchors[row_key] = xa + (xb - xa) * cc_frac
 
         if mode == "static0" and stage == 1:
@@ -1173,11 +1272,24 @@ def build_schematic_scene(
             meta=(("lane", row_key), ("inverting", data.cell_inverting),
                   ("mode", mode), ("zoom", True), ("shift_px", z_dx)),
         ))
-        # Lead wire from repeater output to pi left node xa
-        items.append(SceneItem(
-            kind="wire", x=rep_x + z_tri_total, y=ry, x2=xa, y2=ry,
-            role=c_role, stage=stage, meta=(("lane", row_key), ("zoom", True)),
-        ))
+        _append_supply(rep_x, ry, row_key, c_role, labelled=is_vic, receiver=False)
+        # Driver-output via pillar resistor (or plain wire when no up-via)
+        if via_up_ohm is not None:
+            items.append(SceneItem(
+                kind="via_resistor", x=rep_out, y=ry, x2=xa, y2=ry,
+                label=f"Rvia {_fmt_ohm(via_up_ohm)}" if is_vic else "",
+                sublabel=(data.via_pillar_label(data.pin_layer, data.layer)
+                          if is_vic else ""),
+                role=c_role, stage=stage,
+                meta=(("lane", row_key), ("side", "up"), ("cuts", data.via_cuts),
+                      ("from_layer", data.pin_layer), ("to_layer", data.layer),
+                      ("ohm", via_up_ohm), ("zoom", True)),
+            ))
+        else:
+            items.append(SceneItem(
+                kind="wire", x=rep_out, y=ry, x2=xa, y2=ry,
+                role=c_role, stage=stage, meta=(("lane", row_key), ("zoom", True)),
+            ))
         # Wire resistor (pi middle) from xa to xb, compact zigzag at res_frac
         items.append(SceneItem(
             kind="resistor", x=xa, y=ry, x2=xb, y2=ry,
@@ -1193,12 +1305,28 @@ def build_schematic_scene(
                 meta=(("lane", row_key), ("zoom", True),
                       ("label_left", side_idx == 1)),
             ))
-        # Lead wire from pi right node xb to next stage / termination
-        end_x = z_end_x + (min(z_dx * 0.5, 16.0) if not is_vic else 0.0)
-        items.append(SceneItem(
-            kind="wire", x=xb, y=ry, x2=end_x, y2=ry,
-            role=c_role, stage=stage, meta=(("lane", row_key), ("zoom", True)),
-        ))
+        # Receiver-input via pillar resistor (or plain wire on open end / zero via R)
+        if via_down_ohm is not None:
+            rx_pin = (
+                (data.end_pin_layer or data.pin_layer)
+                if (is_vic and stage == n and data.end_kind in ("end_load", "restorer"))
+                else data.pin_layer
+            )
+            items.append(SceneItem(
+                kind="via_resistor", x=xb, y=ry, x2=end_x, y2=ry,
+                label=f"Rvia {_fmt_ohm(via_down_ohm)}" if is_vic else "",
+                sublabel=(data.via_pillar_label(data.layer, rx_pin)
+                          if is_vic else ""),
+                role=c_role, stage=stage,
+                meta=(("lane", row_key), ("side", "down"), ("cuts", data.via_cuts),
+                      ("from_layer", data.layer), ("to_layer", rx_pin),
+                      ("ohm", via_down_ohm), ("zoom", True)),
+            ))
+        else:
+            items.append(SceneItem(
+                kind="wire", x=xb, y=ry, x2=end_x, y2=ry,
+                role=c_role, stage=stage, meta=(("lane", row_key), ("zoom", True)),
+            ))
 
         if is_vic and stage == n:
             if data.end_kind == "restorer":
@@ -1206,8 +1334,10 @@ def build_schematic_scene(
                     kind="end_cell", x=end_x, y=ry, width=z_tri_w, height=z_tri_h,
                     label="Restorer", role="victim",
                     meta=(("cell_role", "restorer"), ("inverting", data.end_cell_inverting),
-                          ("zoom", True), ("label_above", True)),
+                          ("zoom", True), ("label_above", True),
+                          ("label_clearance", supply_drop if has_supply else 0.0)),
                 ))
+                _append_supply(end_x, ry, row_key, "victim", labelled=False, receiver=True)
                 r_out = end_x + z_tri_w + (2 * z_bubble_r + 1.0 if data.end_cell_inverting else 0.0)
                 b_x = r_out + 24.0
                 items.append(SceneItem(
@@ -1233,8 +1363,10 @@ def build_schematic_scene(
                     kind="end_cell", x=el_x, y=ry, width=z_tri_w, height=z_tri_h,
                     label="End load", role="victim",
                     meta=(("cell_role", "end_load"), ("inverting", data.end_cell_inverting),
-                          ("zoom", True), ("label_above", True)),
+                          ("zoom", True), ("label_above", True),
+                          ("label_clearance", supply_drop if has_supply else 0.0)),
                 ))
+                _append_supply(el_x, ry, row_key, "victim", labelled=False, receiver=True)
             else:
                 items.append(SceneItem(
                     kind="node_b", x=end_x + 8.0, y=ry, label="B", sublabel="Delay target",
@@ -1248,6 +1380,7 @@ def build_schematic_scene(
                 meta=(("lane", row_key), ("inverting", data.cell_inverting),
                       ("mode", mode), ("zoom", True), ("next_stage", True)),
             ))
+            _append_supply(end_x, ry, row_key, c_role, labelled=False, receiver=True)
 
     # Zoom inter-row coupling capacitors Cc (NO solder dots; slanted dotted leads when staggered!).
     for top_row, bot_row, y_top, y_bot in (
@@ -1313,6 +1446,48 @@ def _make_font(base: QFont | None, scale: float, *, bold: bool = False,
     return font
 
 
+def _draw_vdd_symbol(painter: QPainter, x: float, y: float,
+                     color: QColor, scale: float = 1.0) -> None:
+    """Draw a clean horizontal VDD supply rail bar at (x, y)."""
+    half = 5.5 * scale
+    pen = QPen(color, 1.7 * scale)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    painter.drawLine(QPointF(x - half, y), QPointF(x + half, y))
+
+
+def _draw_resistor_vertical(painter: QPainter, x: float, y0: float, y1: float,
+                            color: QColor, lw: float, *, n_wiggles: int = 2) -> tuple[float, float]:
+    """Draw a compact vertical resistor with `n_wiggles` zigzags between y0 and y1."""
+    top_y, bot_y = (y0, y1) if y0 <= y1 else (y1, y0)
+    span = max(6.0, bot_y - top_y)
+    body_h = max(5.5, min(14.0, span * 0.60))
+    amp = max(2.0, min(3.2, body_h / 4.0))
+    cy = (top_y + bot_y) / 2.0
+    by0 = cy - body_h / 2.0
+    by1 = cy + body_h / 2.0
+
+    # Each wiggle = one left+right peak pair (2 peaks per wiggle -> 4 half-steps for 2 wiggles).
+    n_peaks = max(2, n_wiggles * 2)
+    step = body_h / n_peaks
+    path = QPainterPath(QPointF(x, top_y))
+    path.lineTo(x, by0)
+    for i in range(n_peaks):
+        py = by0 + (i + 0.5) * step
+        px = x + (-amp if i % 2 == 0 else amp)
+        path.lineTo(px, py)
+    path.lineTo(x, by1)
+    path.lineTo(x, bot_y)
+
+    pen = QPen(color, lw)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(path)
+    return by0, by1
+
+
 def _draw_ground_symbol(painter: QPainter, x: float, y: float,
                         color: QColor, scale: float = 1.0) -> None:
     pen = QPen(color, 1.3 * scale)
@@ -1342,16 +1517,18 @@ def _draw_triangle(painter: QPainter, x: float, y: float, w: float, h: float,
 
 
 def _draw_resistor(painter: QPainter, x0: float, x1: float, y: float,
-                   color: QColor, lw: float, *, body_frac: float = 0.5) -> tuple[float, float]:
+                   color: QColor, lw: float, *, body_frac: float = 0.5,
+                   max_body: float = 52.0, min_body: float = 24.0,
+                   n_peaks: int = 6) -> tuple[float, float]:
     """Draw a compact textbook IEEE ~60° zigzag resistor with straight wire leads."""
-    span = max(24.0, x1 - x0)
-    body_w = max(24.0, min(52.0, span * 0.42))
-    amp = max(4.5, min(6.8, body_w / 7.2))
+    span = max(min_body, x1 - x0)
+    body_w = max(min_body, min(max_body, span * 0.42))
+    amp = max(3.8, min(6.8, body_w / 7.2))
     cx = x0 + span * body_frac
-    bx0 = max(x0 + 6.0, min(x1 - body_w - 6.0, cx - body_w / 2.0))
+    pad = min(6.0, max(2.0, (span - body_w) / 2.0))
+    bx0 = max(x0 + pad, min(x1 - body_w - pad, cx - body_w / 2.0))
     bx1 = bx0 + body_w
 
-    n_peaks = 6
     step = body_w / n_peaks
     path = QPainterPath(QPointF(x0, y))
     path.lineTo(bx0, y)
@@ -1580,6 +1757,45 @@ def draw_schematic(
                     item.label,
                 )
 
+        elif item.kind == "via_resistor" and item.x2 is not None and item.y2 is not None:
+            bx0, bx1 = _draw_resistor(
+                painter, item.x, item.x2, item.y, col, lw * 0.92,
+                body_frac=0.5, max_body=34.0, min_body=16.0, n_peaks=4,
+            )
+            if item.label or item.sublabel:
+                bcx = (bx0 + bx1) / 2.0
+                fm_sub = QFontMetrics(f_tiny)
+                fm_lbl = QFontMetrics(f_small)
+                sub_h = fm_sub.height() + 2.0 if item.sublabel else 0.0
+                lbl_h = fm_lbl.height() + 2.0 if item.label else 0.0
+                sub_w = fm_sub.horizontalAdvance(item.sublabel) + 10.0 if item.sublabel else 0.0
+                lbl_w = fm_lbl.horizontalAdvance(item.label) + 10.0 if item.label else 0.0
+                tw = max(bx1 - bx0, sub_w, lbl_w)
+                side = meta.get("side")
+                tx = bcx - tw / 2.0
+                if side == "up":
+                    tx = max(item.x + 2.0, tx)
+                elif side == "down":
+                    tx = min(item.x2 - tw - 2.0, tx)
+                bottom_y = item.y - 7.0
+                if item.sublabel:
+                    painter.setFont(f_tiny)
+                    painter.setPen(colors.muted)
+                    painter.drawText(
+                        QRectF(tx, bottom_y - sub_h, tw, sub_h),
+                        Qt.AlignmentFlag.AlignCenter,
+                        item.sublabel,
+                    )
+                    bottom_y -= sub_h
+                if item.label:
+                    painter.setFont(f_small)
+                    painter.setPen(colors.ink)
+                    painter.drawText(
+                        QRectF(tx, bottom_y - lbl_h, tw, lbl_h),
+                        Qt.AlignmentFlag.AlignCenter,
+                        item.label,
+                    )
+
         elif item.kind == "resistor" and item.x2 is not None and item.y2 is not None:
             body_frac = float(meta.get("body_frac", 0.5))
             bx0, bx1 = _draw_resistor(painter, item.x, item.x2, item.y, col, lw,
@@ -1603,6 +1819,73 @@ def draw_schematic(
                     Qt.AlignmentFlag.AlignCenter,
                     item.label,
                 )
+
+        elif item.kind == "driver_supply" and item.x2 is not None and item.y2 is not None:
+            # item.y = VDD bar y, item.y2 = GND symbol y, item.height = triangle edge_dy.
+            cy = (item.y + item.y2) / 2.0
+            edge_dy = item.height
+            top_edge_y = cy - edge_dy
+            bot_edge_y = cy + edge_dy
+            r_sup = float(meta.get("supply_pin_ohms") or 0.0)
+            row_gap = float(meta.get("row_gap") or 80.0)
+            tap_lw = max(1.0, lw * 0.72)
+
+            if r_sup > 0:
+                t_by0, t_by1 = _draw_resistor_vertical(
+                    painter, item.x, item.y, top_edge_y, col, tap_lw, n_wiggles=2)
+                b_by0, b_by1 = _draw_resistor_vertical(
+                    painter, item.x, bot_edge_y, item.y2, col, tap_lw, n_wiggles=2)
+            else:
+                pen = QPen(col, tap_lw)
+                painter.setPen(pen)
+                painter.drawLine(QPointF(item.x, item.y), QPointF(item.x, top_edge_y))
+                painter.drawLine(QPointF(item.x, bot_edge_y), QPointF(item.x, item.y2))
+                t_by0, t_by1 = item.y, top_edge_y
+                b_by0, b_by1 = bot_edge_y, item.y2
+
+            _draw_vdd_symbol(painter, item.x, item.y, col, scale=0.95)
+            _draw_ground_symbol(painter, item.x, item.y2, col, scale=0.68)
+
+            top_r_top = (t_by0 + t_by1) / 2.0
+            if item.sublabel:
+                painter.setFont(f_small if row_gap >= 66.0 else f_tiny)
+                painter.setPen(colors.ink)
+                fm_r = QFontMetrics(painter.font())
+                r_w = fm_r.horizontalAdvance(item.sublabel) + 6.0
+                r_h = fm_r.height() + 2.0
+                top_r_top = (t_by0 + t_by1) / 2.0 - r_h / 2.0
+                # Top and bottom series-R labels sit cleanly to the left of the taps,
+                # clearing the driver-side via-pillar label on the right.
+                painter.drawText(
+                    QRectF(item.x - r_w - 6.0, top_r_top, r_w, r_h),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                    item.sublabel,
+                )
+                painter.drawText(
+                    QRectF(item.x - r_w - 6.0, (b_by0 + b_by1) / 2.0 - r_h / 2.0, r_w, r_h),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                    item.sublabel,
+                )
+            if item.label:
+                vdd_font = f_small if row_gap >= 66.0 else f_tiny
+                painter.setFont(vdd_font)
+                painter.setPen(colors.ink)
+                fm_vdd = QFontMetrics(vdd_font)
+                vdd_w = fm_vdd.horizontalAdvance(item.label) + 8.0
+                vdd_h = fm_vdd.height() + 2.0
+                if row_gap >= 66.0:
+                    painter.drawText(
+                        QRectF(item.x - vdd_w / 2.0, item.y - vdd_h - 2.0, vdd_w, vdd_h),
+                        Qt.AlignmentFlag.AlignCenter,
+                        item.label,
+                    )
+                else:
+                    vdd_y = min(item.y - vdd_h / 2.0, top_r_top - vdd_h)
+                    painter.drawText(
+                        QRectF(item.x - vdd_w - 8.0, vdd_y, vdd_w, vdd_h),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                        item.label,
+                    )
 
         elif item.kind == "ground_cap" and item.x2 is not None and item.y2 is not None:
             _draw_cap_vertical(painter, item.x, item.y, item.y2, col, 1.25, plate_half=5.2, gap=2.6)
@@ -1663,7 +1946,9 @@ def draw_schematic(
                 painter.setPen(colors.muted)
                 lh = QFontMetrics(f_end).height() + 2.0
                 if meta.get("label_above"):
-                    ly_txt = item.y - item.height / 2.0 - lh - 1.0
+                    clearance = float(meta.get("label_clearance") or 0.0)
+                    above_top = max(item.height / 2.0, clearance)
+                    ly_txt = item.y - above_top - lh - 2.0
                 else:
                     ly_txt = item.y + item.height / 2.0 + 2.0
                 painter.drawText(

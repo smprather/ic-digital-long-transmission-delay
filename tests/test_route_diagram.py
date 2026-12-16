@@ -88,7 +88,11 @@ def make_data(n=3, *, left=None, right=None, end_kind="open",
         end_fanout=end_fanout,
         sides=SideRoutes(left=left or Aggressor("opposite"),
                          right=right or Aggressor("opposite")),
-        r_stage_ohm=12.0, via_r_stage_ohm=2.0, cg_stage_f=40e-15,
+        r_stage_ohm=12.0, via_r_stage_ohm=2.0,
+        via_up_ohm=1.0, via_down_ohm=1.0, via_down_end_ohm=1.0,
+        via_cuts=2, pin_layer="Metal1", end_pin_layer="Metal1",
+        vdd_v=1.08, supply_pin_ohms=5.0,
+        cg_stage_f=40e-15,
         cg_split=(("under Metal3", 25e-15), ("over TopMetal1", 10e-15),
                   ("substrate", 5e-15)),
         cc_side_stage_f=cc_side_stage_f,
@@ -409,6 +413,161 @@ def test_open_end_has_no_end_cell():
                for i in items(scene, "end_cell"))
     assert any(i.kind == "node_b" and i.label == "B" for i in items(scene, "node_b"))
     assert any(i.kind == "node_a" and i.label == "A" for i in items(scene, "node_a"))
+
+
+def test_zoom_separates_driver_and_receiver_via_pillar_resistors():
+    data = make_data(4, end_kind="end_load", end_cell_name=CELL,
+                     default_stage=2)
+    scene = scene_for(data)
+
+    # Middle pi resistor carries only the metal wire resistance (no lumped via text).
+    vic_res = [i for i in items(scene, "resistor")
+               if i.meta_dict().get("lane") == "victim"]
+    assert len(vic_res) == 1
+    assert vic_res[0].label == "R 12.0 \u03a9"
+    assert "via" not in vic_res[0].label.lower()
+
+    # Victim gets both a driver-output up-via resistor and a receiver-input down-via resistor.
+    vic_vias = [i for i in items(scene, "via_resistor")
+                if i.meta_dict().get("lane") == "victim"]
+    assert len(vic_vias) == 2
+    by_side = {i.meta_dict()["side"]: i for i in vic_vias}
+    up, down = by_side["up"], by_side["down"]
+    assert up.label == "Rvia 1.00 \u03a9"
+    assert up.sublabel == "2-via pillar Metal1\u2192Metal4"
+    assert up.meta_dict()["from_layer"] == "Metal1"
+    assert up.meta_dict()["to_layer"] == "Metal4"
+    assert up.meta_dict()["cuts"] == 2
+
+    assert down.label == "Rvia 1.00 \u03a9"
+    assert down.sublabel == "2-via pillar Metal4\u2192Metal1"
+    assert down.meta_dict()["from_layer"] == "Metal4"
+    assert down.meta_dict()["to_layer"] == "Metal1"
+
+    # Electrical ordering in X: driver -> up-via -> wire R -> down-via -> next receiver.
+    vic_reps = sorted(lane_items(scene, "repeater", "victim", zoom=True), key=lambda i: i.x)
+    assert len(vic_reps) == 2
+    assert vic_reps[0].x < up.x and up.x2 == pytest.approx(vic_res[0].x)
+    assert vic_res[0].x2 == pytest.approx(down.x) and down.x2 == pytest.approx(vic_reps[1].x)
+
+    # Active neighbor rows also draw unlabelled via resistors; shield rows draw none.
+    left_vias = [i for i in items(scene, "via_resistor")
+                 if i.meta_dict().get("lane") == "left"]
+    assert len(left_vias) == 2 and all(i.label == "" for i in left_vias)
+
+    shield_scene = scene_for(make_data(3, left=Aggressor("shield"), right=Aggressor("opposite")))
+    assert [i for i in items(shield_scene, "via_resistor")
+            if i.meta_dict().get("lane") == "left"] == []
+
+
+def test_zoom_via_resistors_open_end_custom_end_cell_and_zero_via():
+    # Open end on the last stage omits the receiver-side down-via resistor.
+    open_data = make_data(4, end_kind="open", default_stage=4)
+    open_scene = scene_for(open_data)
+    open_vias = [i for i in items(open_scene, "via_resistor")
+                 if i.meta_dict().get("lane") == "victim"]
+    assert [i.meta_dict()["side"] for i in open_vias] == ["up"]
+
+    # Last stage with distinct end_pin_layer and via_down_end_ohm uses them on the receiver side.
+    end_data = dataclasses.replace(
+        make_data(4, end_kind="end_load", end_cell_name=CELL, default_stage=4),
+        via_up_ohm=60.0, via_down_ohm=60.0, via_down_end_ohm=45.0,
+        via_cuts=3, pin_layer="Metal1", end_pin_layer="Metal2",
+    )
+    end_scene = scene_for(end_data)
+    end_vias = {i.meta_dict()["side"]: i for i in items(end_scene, "via_resistor")
+                if i.meta_dict().get("lane") == "victim"}
+    assert end_vias["up"].label == "Rvia 60.0 \u03a9"
+    assert end_vias["up"].sublabel == "3-via pillar Metal1\u2192Metal4"
+    assert end_vias["down"].label == "Rvia 45.0 \u03a9"
+    assert end_vias["down"].sublabel == "3-via pillar Metal4\u2192Metal2"
+
+    # Zero via resistance (e.g., routing on the pin layer) omits via resistors altogether.
+    zero_data = dataclasses.replace(
+        make_data(3, default_stage=2),
+        layer="Metal1",
+        via_r_stage_ohm=0.0, via_up_ohm=0.0, via_down_ohm=0.0, via_down_end_ohm=0.0,
+    )
+    zero_scene = scene_for(zero_data)
+    assert items(zero_scene, "via_resistor") == ()
+
+
+def test_from_result_populates_via_pillar_fields_from_lef_and_facts(pdk):
+    from longhaul.model import RouteFacts
+
+    base = make_result(pdk, 4, end_kind="end_load", end_cell=CELL, length_um=2000.0)
+    rf = RouteFacts(
+        vdd=1.08, r_ohm_per_um=0.5, c_f_per_um=2e-16,
+        c_ground_f_per_um=1e-16, c_couple_f_per_um=1e-16,
+        r_total_ohm=1000.0, c_total_f=4e-13, c_sw_f=4e-13,
+        drive_ohms=80.0, via_up_ohm=60.0, via_down_ohm=60.0, via_down_end_ohm=55.0,
+        end_input_cap_f=3e-15, cell_name=CELL, cell_width_um=3.0, cell_height_um=4.8,
+        restorer_cell=None, n_stages=4, stage_input_cap_f=3e-15, end_kind="end_load",
+    )
+    data = RouteDiagramData.from_result(pdk, dataclasses.replace(base, facts=rf))
+    assert data is not None
+    cell = pdk.catalog.get(base.route.vth, base.route.family, base.route.drive)
+    assert data.pin_layer == cell.pin_layer
+    assert data.end_pin_layer == cell.pin_layer
+    assert data.via_cuts == base.route.via_cuts
+    assert data.via_up_ohm == 60.0
+    assert data.via_down_ohm == 60.0
+    assert data.via_down_end_ohm == 55.0
+    assert data.vdd_v == 1.08
+    assert data.supply_pin_ohms == base.route.supply_pin_ohms
+
+
+def test_zoom_driver_supply_rails_with_and_without_series_resistance():
+    # With supply_pin_ohms > 0: victim driver shows VDD voltage + top/bottom series R,
+    # active neighbor drivers and all receivers get unlabelled taps, shield gets none.
+    data = dataclasses.replace(
+        make_data(3, left=Aggressor("shield"), right=Aggressor("opposite")),
+        vdd_v=1.134, supply_pin_ohms=5.0,
+    )
+    scene = scene_for(data)
+    drivers = {i.meta_dict()["lane"]: i for i in items(scene, "driver_supply")
+               if not i.meta_dict().get("receiver")}
+    receivers = {i.meta_dict()["lane"]: i for i in items(scene, "driver_supply")
+                 if i.meta_dict().get("receiver")}
+    assert set(drivers) == {"victim", "right"}
+    assert set(receivers) == {"victim", "right"}
+    vic = drivers["victim"]
+    assert vic.label == "VDD 1.134 V"
+    assert vic.sublabel == "5.00 \u03a9"
+    assert vic.meta_dict()["supply_pin_ohms"] == 5.0
+    assert drivers["right"].label == "" and drivers["right"].sublabel == ""
+    assert receivers["victim"].label == "" and receivers["victim"].sublabel == ""
+    assert receivers["right"].label == "" and receivers["right"].sublabel == ""
+
+    # Open last stage has no victim receiver cell, so no victim receiver supply tap.
+    open_last = dataclasses.replace(
+        make_data(3, end_kind="open", default_stage=3),
+        vdd_v=1.08, supply_pin_ohms=5.0,
+    )
+    open_rx = [i for i in items(scene_for(open_last), "driver_supply")
+               if i.meta_dict().get("lane") == "victim" and i.meta_dict().get("receiver")]
+    assert open_rx == []
+
+    # Last stage with end_load or restorer draws unlabelled supply taps on the end cell.
+    for end_kind in ("end_load", "restorer"):
+        end_data = dataclasses.replace(
+            make_data(3, end_kind=end_kind, end_cell_name=CELL, default_stage=3),
+            vdd_v=1.08, supply_pin_ohms=5.0,
+        )
+        end_rx = [i for i in items(scene_for(end_data), "driver_supply")
+                  if i.meta_dict().get("lane") == "victim" and i.meta_dict().get("receiver")]
+        assert len(end_rx) == 1
+        assert end_rx[0].label == "" and end_rx[0].sublabel == ""
+
+    # With supply_pin_ohms == 0: straight VDD/GND taps (VDD voltage stays, no resistor label).
+    ideal_data = dataclasses.replace(data, supply_pin_ohms=0.0, vdd_v=1.08)
+    ideal_scene = scene_for(ideal_data)
+    ideal_vic = next(i for i in items(ideal_scene, "driver_supply")
+                     if i.meta_dict().get("lane") == "victim"
+                     and not i.meta_dict().get("receiver"))
+    assert ideal_vic.label == "VDD 1.08 V"
+    assert ideal_vic.sublabel == ""
+    assert ideal_vic.meta_dict()["supply_pin_ohms"] == 0.0
 
 
 # ---------------------------------------------------------------------------
