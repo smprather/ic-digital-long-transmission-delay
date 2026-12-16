@@ -352,7 +352,7 @@ wheels = [
 
 [[package]]
 name = "longhaul"
-version = "0.11.0"
+version = "2026.12.1"
 source = { editable = "." }
 dependencies = [
     { name = "open-eda-file-tools" },
