@@ -65,3 +65,30 @@ loader then hands it to Qt's plugin by soname.
 
 `scripts/fetch_xcb_cursor.sh` downloads and unpacks the same RPM in an
 `almalinux:8.10` container, checks both hashes and writes the two files back.
+
+# Wheelhouse: `vendor/wheels/`
+
+Private/GitHub-only Python dependencies are pre-built and stored in
+`vendor/wheels/` so `uv sync` and offline `--offline --no-index` builds
+never need GitHub access or a Rust toolchain at install time (`pyproject.toml`
+configures `[tool.uv] find-links = ["vendor/wheels"]`, and the sdist includes
+`/vendor`).
+
+## `open-eda-file-tools` (`2026.12.16`)
+
+- **Upstream:** https://github.com/smprather/open-eda-file-tools
+- **Tag / Release:** `v2026.12.16` (`a75d99b`), EL8 (`manylinux_2_28_x86_64`)
+  wheels built in `almalinux:8.10` (`--network none`, `GLIBC <= 2.28`),
+  matching the release assets attached to `v2026.12.16`:
+  - `open_eda_file_tools-2026.12.16-cp314-cp314-manylinux_2_28_x86_64.whl`
+    sha256: `ef4b567fd23376672095df6d2c95f154fa235fbbdcf407710d90deed950d897e`
+  - `open_eda_file_tools-2026.12.16-cp315-cp315-manylinux_2_28_x86_64.whl`
+    sha256: `88de2db2b8712af8a4ab6b21b677745cc7a336c16f07e64417dd2910978f8e93`
+
+## `lsf-emulator` (`0.3.0`)
+
+- **Upstream:** https://github.com/smprather/lsf-emulator
+- **Tag / Release:** `v0.3.0` (`1301cea`), pure-Python dev dependency used by
+  the real-daemon LSF tests, matching the release asset attached to `v0.3.0`:
+  - `lsf_emulator-0.3.0-py3-none-any.whl`
+    sha256: `78a1243ccbf47e9fab807c39b313d572ee45968b41ab2027e4f6f7dd4a603d60`

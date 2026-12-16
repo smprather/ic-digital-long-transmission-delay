@@ -1,6 +1,6 @@
 [project]
 name = "longhaul"
-version = "2026.12.2"
+version = "2026.12.3"
 description = "Repeater count and delay for long ASIC routes, simulated with ngspice"
 requires-python = ">=3.14"
 classifiers = [
@@ -8,8 +8,8 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
-    # Unpublished; the exact commit is the pin (see vendor-style note in README).
-    "open-eda-file-tools @ git+https://github.com/smprather/open-eda-file-tools@04abac261296b6ffc0a9f0d5dcf289e2571f90e5",
+    # Pre-built EL8 wheels live in vendor/wheels (see vendor/PINNED.md and [tool.uv]).
+    "open-eda-file-tools==2026.12.16",
     # The CLI load progress bar (stderr only; nothing renders off a terminal).
     "rich",
     # Format-preserving TOML edits for the config updater (pure Python).
@@ -50,23 +50,20 @@ dev = [
     "plotly>=7.2.0",
     "pyqtgraph>=0.14,<0.15",
     "numpy>=1.25",
-    # Real-daemon LSF client tests (slow); the fake scheduler covers the rest.
-    "lsf-emulator",
+    # Real-daemon LSF client tests (slow); wheel lives in vendor/wheels.
+    "lsf-emulator==0.3.0",
     "pytest-xdist>=3.9.0",
     "pytest-timeout>=2.3",
 ]
 
-[tool.uv.sources]
-lsf-emulator = { git = "https://github.com/smprather/lsf-emulator", rev = "61dba724d89eaf06589be1c7e732bd2905b15140" }
+[tool.uv]
+# Resolve open-eda-file-tools and lsf-emulator from the committed wheelhouse so
+# neither development installs nor airgapped builds need GitHub access.
+find-links = ["vendor/wheels"]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
-
-[tool.hatch.metadata]
-# The open-eda-file-tools dependency is a direct git reference; allow it into
-# the wheel and sdist metadata so pip installs resolve the same commit.
-allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/longhaul"]
@@ -86,7 +83,9 @@ include = [
     "/configs",
     "/scripts",
     "/vendor",
+    "/docs/config-guide.md",
     "/docs/images",
+    "/AGENTS.md",
     "/README.md",
     "/LICENSE",
     "/pyproject.toml",

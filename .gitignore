@@ -224,3 +224,7 @@ __marimo__/
 
 # Longhaul launch-directory run umbrella
 /longhaul/
+
+# Vendored offline wheelhouse (must stay tracked and enter the sdist despite `wheels/` above)
+!vendor/wheels/
+!vendor/wheels/*

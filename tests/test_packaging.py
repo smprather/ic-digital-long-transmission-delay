@@ -56,21 +56,72 @@ def test_the_source_archive_carries_the_configs_and_reducer():
     assert "vendor/spice-subckt-rc-reduce/target" in excluded
 
 
-def test_open_eda_dependency_is_pinned_to_an_exact_git_commit():
-    """A bare name resolves nowhere (unpublished) and a path source needs a sibling."""
+def test_no_git_pins_and_vendored_wheels_cover_supported_pythons():
+    """Airgapped/offline builds require version-pinned deps plus vendor/wheels."""
     import re
 
     parsed = tomllib.loads(PYPROJECT.read_text())
-    dep = next(d for d in parsed["project"]["dependencies"]
-               if d.startswith("open-eda-file-tools"))
-    match = re.fullmatch(
-        r"open-eda-file-tools @ "
-        r"git\+https://github\.com/smprather/open-eda-file-tools@([0-9a-f]{40})",
-        dep)
-    assert match, f"dependency must pin an exact git commit, got {dep!r}"
+    all_specs = [
+        *parsed["project"]["dependencies"],
+        *(spec for group in parsed["project"].get("optional-dependencies", {}).values()
+          for spec in group),
+        *(spec for group in parsed.get("dependency-groups", {}).values()
+          for spec in group),
+    ]
+    for spec in all_specs:
+        assert "git+" not in spec and "://" not in spec, (
+            f"direct/git URL breaks offline wheelhouse builds: {spec!r}"
+        )
+
     sources = parsed["tool"].get("uv", {}).get("sources", {})
-    assert "path" not in sources.get("open-eda-file-tools", {}), (
-        "the sibling-checkout path source must go; the commit is the pin")
+    for pkg, src in sources.items():
+        assert "git" not in src and "url" not in src and "path" not in src, (
+            f"non-registry uv source for {pkg!r} breaks offline builds: {src!r}"
+        )
+
+    find_links = parsed.get("tool", {}).get("uv", {}).get("find-links", [])
+    assert "vendor/wheels" in find_links, (
+        "pyproject.toml [tool.uv] must set find-links = ['vendor/wheels']"
+    )
+
+    eda_dep = next(d for d in parsed["project"]["dependencies"]
+                   if d.startswith("open-eda-file-tools"))
+    eda_match = re.fullmatch(r"open-eda-file-tools==([^\s;]+)", eda_dep)
+    assert eda_match, f"open-eda-file-tools must be exact-pinned, got {eda_dep!r}"
+    eda_ver = eda_match.group(1)
+
+    lsf_dep = next(d for d in parsed["dependency-groups"]["dev"]
+                   if d.startswith("lsf-emulator"))
+    lsf_match = re.fullmatch(r"lsf-emulator==([^\s;]+)", lsf_dep)
+    assert lsf_match, f"lsf-emulator must be exact-pinned, got {lsf_dep!r}"
+    lsf_ver = lsf_match.group(1)
+
+    wheelhouse = ROOT / "vendor/wheels"
+    assert wheelhouse.is_dir(), "vendor/wheels wheelhouse directory missing"
+    for py_tag in ("cp314", "cp315"):
+        whl = wheelhouse / f"open_eda_file_tools-{eda_ver}-{py_tag}-{py_tag}-manylinux_2_28_x86_64.whl"
+        assert whl.is_file(), f"missing vendored EL8 wheel: {whl.name}"
+    lsf_whl = wheelhouse / f"lsf_emulator-{lsf_ver}-py3-none-any.whl"
+    assert lsf_whl.is_file(), f"missing vendored wheel: {lsf_whl.name}"
+
+
+def test_vendored_wheels_native_extensions_run_on_glibc_2_28(tmp_path):
+    """Any compiled extension inside vendor/wheels must satisfy the EL8.10 floor."""
+    wheelhouse = ROOT / "vendor/wheels"
+    checked = 0
+    for whl in sorted(wheelhouse.glob("*.whl")):
+        with zipfile.ZipFile(whl) as archive:
+            for member in archive.namelist():
+                if not member.endswith(".so"):
+                    continue
+                extracted = tmp_path / f"{whl.stem}_{Path(member).name}"
+                extracted.write_bytes(archive.read(member))
+                versions = _glibc_versions(extracted)
+                assert not versions or max(versions) <= (2, 28), (
+                    f"{whl.name}:{member} needs glibc {max(versions)}"
+                )
+                checked += 1
+    assert checked >= 2, "expected native .so extensions in vendored cp314/cp315 wheels"
 
 
 def _glibc_versions(binary: Path) -> set[tuple[int, int]]:
@@ -163,6 +214,31 @@ def test_the_built_wheel_carries_its_platform_tag_and_theme(tmp_path):
         # RHEL 8 has libxcb-cursor only in EPEL; the GUI carries its own.
         assert "longhaul/gui/native/libxcb-cursor.so.0" in names
         assert "longhaul/gui/native/COPYING.xcb-util-cursor" in names
+        assert not any(name.startswith("vendor/wheels/") for name in names)
+
+
+def test_the_built_sdist_carries_the_vendored_wheelhouse(tmp_path):
+    """The source archive must ship vendor/wheels so offline builds work from sdist."""
+    import tarfile
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not installed")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    result = subprocess.run(
+        [uv, "build", "--sdist", "--out-dir", str(dist), str(ROOT)],
+        capture_output=True, text=True, timeout=300, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (sdist,) = dist.glob("longhaul-*.tar.gz")
+    with tarfile.open(sdist, "r:gz") as archive:
+        names = archive.getnames()
+    for py_tag in ("cp314", "cp315"):
+        assert any(
+            n.endswith(f"vendor/wheels/open_eda_file_tools-2026.12.16-{py_tag}-{py_tag}-manylinux_2_28_x86_64.whl")
+            for n in names
+        ), f"missing {py_tag} open-eda-file-tools wheel in sdist"
+    assert any(n.endswith("vendor/wheels/lsf_emulator-0.3.0-py3-none-any.whl") for n in names)
 
 
 def _write_reducer_stub(path: Path, exit_code: int) -> None:

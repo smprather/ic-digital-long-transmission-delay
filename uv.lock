@@ -352,7 +352,7 @@ wheels = [
 
 [[package]]
 name = "longhaul"
-version = "2026.12.2"
+version = "2026.12.3"
 source = { editable = "." }
 dependencies = [
     { name = "open-eda-file-tools" },
@@ -400,7 +400,7 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.10" },
     { name = "numpy", marker = "extra == 'all'", specifier = ">=1.25" },
     { name = "numpy", marker = "extra == 'gui'", specifier = ">=1.25" },
-    { name = "open-eda-file-tools", git = "https://github.com/smprather/open-eda-file-tools?rev=04abac261296b6ffc0a9f0d5dcf289e2571f90e5" },
+    { name = "open-eda-file-tools", specifier = "==2026.12.16" },
     { name = "plotly", marker = "extra == 'all'", specifier = ">=7.2.0" },
     { name = "plotly", marker = "extra == 'plots'", specifier = ">=7.2.0" },
     { name = "pyqt6", marker = "extra == 'all'", specifier = ">=6.9,<6.10" },
@@ -414,7 +414,7 @@ provides-extras = ["gui", "plots", "all"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "lsf-emulator", git = "https://github.com/smprather/lsf-emulator?rev=61dba724d89eaf06589be1c7e732bd2905b15140" },
+    { name = "lsf-emulator", specifier = "==0.3.0" },
     { name = "matplotlib", specifier = ">=3.10" },
     { name = "numpy", specifier = ">=1.25" },
     { name = "plotly", specifier = ">=7.2.0" },
@@ -428,8 +428,11 @@ dev = [
 
 [[package]]
 name = "lsf-emulator"
-version = "0.2.0"
-source = { git = "https://github.com/smprather/lsf-emulator?rev=61dba724d89eaf06589be1c7e732bd2905b15140#61dba724d89eaf06589be1c7e732bd2905b15140" }
+version = "0.3.0"
+source = { registry = "vendor/wheels" }
+wheels = [
+    { path = "lsf_emulator-0.3.0-py3-none-any.whl" },
+]
 
 [[package]]
 name = "markdown-it-py"
@@ -561,14 +564,18 @@ wheels = [
 
 [[package]]
 name = "open-eda-file-tools"
-version = "2026.11.20"
-source = { git = "https://github.com/smprather/open-eda-file-tools?rev=04abac261296b6ffc0a9f0d5dcf289e2571f90e5#04abac261296b6ffc0a9f0d5dcf289e2571f90e5" }
+version = "2026.12.16"
+source = { registry = "vendor/wheels" }
 dependencies = [
     { name = "click" },
     { name = "fastapi" },
     { name = "polars" },
     { name = "rich-click" },
     { name = "uvicorn", extra = ["standard"] },
+]
+wheels = [
+    { path = "open_eda_file_tools-2026.12.16-cp314-cp314-manylinux_2_28_x86_64.whl" },
+    { path = "open_eda_file_tools-2026.12.16-cp315-cp315-manylinux_2_28_x86_64.whl" },
 ]
 
 [[package]]
