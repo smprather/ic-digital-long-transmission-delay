@@ -18,7 +18,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-from longhaul.config import magic_path, tcl_token
+from longhaul.config import UNSAFE_IN_TCL_BRACES, magic_path, tcl_token
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.magic_cap import _tech_digest
 from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
@@ -119,10 +119,23 @@ def reorder_subckt_ports(text: str, cell: str, ports: Sequence[str]) -> str:
     raise ConfigError(f"LPE netlist has no .subckt {cell}")
 
 
-def _script(gds: Path, cell: str, out: Path) -> str:
-    """The Magic Tcl, with the paths inlined so no environment is needed."""
+def _script(gds: Path, cell: str, out: Path, *,
+            assets_dir: Path | None = None) -> str:
+    """The Magic Tcl, with the paths inlined so no environment is needed.
+
+    The output is named by its bare filename, never through `asset_alias`:
+    Magic runs with ``cwd`` at the output's directory, and the file does not
+    exist yet, so aliasing it would send Magic's output into an alias tree
+    while the caller looks beside the script. A filename containing a
+    Tcl-brace-unsafe character cannot be braced safely and is refused.
+    """
+    out_name = Path(out).name
+    if UNSAFE_IN_TCL_BRACES.search(out_name):
+        raise ConfigError(
+            f"LPE output filename {out_name!r} contains Tcl-unsafe characters; "
+            "cannot name it safely in the Magic script")
     return "\n".join([
-        f"gds read {tcl_token(gds)}",
+        f"gds read {tcl_token(gds, assets_dir=assets_dir)}",
         f"load {cell}",
         "select top cell",
         "extresist threshold 0",
@@ -137,7 +150,7 @@ def _script(gds: Path, cell: str, out: Path) -> str:
         "ext2spice cthresh 0",
         "ext2spice subcircuit top on",
         "ext2spice format ngspice",
-        f"ext2spice -o {tcl_token(out)}",
+        f"ext2spice -o {{{out_name}}}",
         "quit -noprompt",
     ]) + "\n"
 
@@ -175,7 +188,8 @@ def _preserve_failed(work: Path, log: Path, failed_dir: Path | None) -> None:
 
 def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float, log: Path,
                cancel: CancelToken | None = None, *, tmp_dir: Path | None = None,
-               failed_dir: Path | None = None) -> str:
+               failed_dir: Path | None = None,
+               assets_dir: Path | None = None) -> str:
     """Run the LPE flow, returning the raw netlist text.
 
     Magic's output goes to `log`, next to the cached netlist, so the log an
@@ -191,10 +205,11 @@ def _run_magic(gds: Path, cell: str, magicrc: Path, timeout_s: float, log: Path,
     try:
         out = work / f"{cell}.spice"
         script = work / "lpe.tcl"
-        script.write_text(_script(gds, cell, out))
+        script.write_text(_script(gds, cell, out, assets_dir=assets_dir))
         try:
             run = run_tool(
-                ["magic", "-dnull", "-noconsole", "-rcfile", str(magic_path(magicrc)),
+                ["magic", "-dnull", "-noconsole", "-rcfile",
+                 str(magic_path(magicrc, assets_dir=assets_dir)),
                  str(script)],
                 cwd=work, timeout_s=timeout_s, cancel=cancel, tool="magic",
                 phase=f"LPE extraction of {cell}", log=log)
@@ -245,7 +260,8 @@ def extract_cell_lpe(cell: str, gds: Path, magicrc: Path, cache_dir: Path, magic
                      ports: Sequence[str],
                      timeout_s: float = LPE_TIMEOUT_S,
                      cancel: CancelToken | None = None, *,
-                     tmp_dir: Path | None = None) -> Path:
+                     tmp_dir: Path | None = None,
+                     assets_dir: Path | None = None) -> Path:
     """Extract `cell` to `cache_dir/lpe/<key>.spice`, with ports reordered.
 
     A cache hit returns at once. Everything that changes the netlist is in the
@@ -271,6 +287,8 @@ def extract_cell_lpe(cell: str, gds: Path, magicrc: Path, cache_dir: Path, magic
     if _accepts_keyword(_run_magic, "failed_dir"):
         kwargs["failed_dir"] = (cache_dir / "lpe" / "failed"
                                 / f"{key}-{uuid.uuid4().hex[:8]}")
+    if _accepts_keyword(_run_magic, "assets_dir"):
+        kwargs["assets_dir"] = assets_dir
     raw = _run_magic(gds, cell, Path(magicrc).expanduser(), timeout_s,
                      cache_dir / "lpe" / f"{key}.log", cancel, **kwargs)
     raise_if_cancelled(cancel)  # a cancelled extraction publishes nothing

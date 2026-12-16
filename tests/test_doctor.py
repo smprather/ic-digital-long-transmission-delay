@@ -192,6 +192,24 @@ def test_load_failure_skips_sims_keeps_farm_static_checks(tmp_path):
     assert len([r for r in rendered if "skipped" in r]) >= 2
 
 
+def test_run_doctor_passes_its_explicit_run_to_load_tech(pdk, tmp_path, monkeypatch):
+    from longhaul.run_dir import RunPaths
+
+    tech = _patch_tech(monkeypatch, pdk, tmp_path)
+    seen = {}
+
+    def recording_load_tech(config, **kwargs):
+        seen.update(kwargs)
+        return tech
+
+    monkeypatch.setattr("longhaul.doctor.load_tech", recording_load_tech)
+    explicit = RunPaths(root=tmp_path / "umbrella", run_id="doctor-run")
+    code, _lines, _rendered = _run(_demo_copy(tmp_path), local_only=True,
+                                   run=explicit)
+    assert code == 0
+    assert seen.get("run") is explicit
+
+
 def test_doctor_prints_the_wire_rc_line(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path)
     code, _lines, rendered = _run(_demo_copy(tmp_path), local_only=True)

@@ -51,6 +51,8 @@ from longhaul.gui.labels import (
     layer_choice_label,
     layer_rule_prose,
     setting_label,
+    vdd_boost_readout,
+    vdd_boost_tooltip,
 )
 from longhaul.gui.labels import (
     error_text as gui_error_text,
@@ -805,6 +807,13 @@ class OptimizeTab(QWidget):
             setting_label("via_cuts"), [str(cut) for cut in tech.cfg.via_cut_choices])
         self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
                                          tech.cfg.supply_pin_ohms)
+        self.vdd_boost_slider = FloatSlider(
+            setting_label("vdd_boost_pct"), "%", tech.cfg.vdd_boost_pct,
+            editable_max=False)
+        self.vdd_boost_slider.setToolTip(vdd_boost_tooltip(tech.pvt.voltage))
+        self.vdd_boost_voltage_label = QLabel("")
+        self.vdd_boost_voltage_label.setWordWrap(True)
+        self.vdd_boost_voltage_label.setToolTip(vdd_boost_tooltip(tech.pvt.voltage))
         self.below_scale_slider = FloatSlider(
             setting_label("below_scale"), "×", tech.cfg.below_scale)
         self.above_scale_slider = FloatSlider(
@@ -846,6 +855,8 @@ class OptimizeTab(QWidget):
         content_layout.addWidget(self.end_load_check)
         content_layout.addWidget(SectionHeading("Supply"))
         content_layout.addWidget(self.supply_slider)
+        content_layout.addWidget(self.vdd_boost_slider)
+        content_layout.addWidget(self.vdd_boost_voltage_label)
         fixed_layout.addWidget(fixed_content)
         self.fixed_content = fixed_content
         self.length_edit.editingFinished.connect(self._on_length_edited)
@@ -861,6 +872,10 @@ class OptimizeTab(QWidget):
             lambda text: self._set_fixed("via_cuts", int(text)))
         self.supply_slider.valueChanged.connect(
             lambda value: self._set_fixed("supply_pin_ohms", value))
+        self.vdd_boost_slider.valueChanged.connect(
+            lambda value: self._set_fixed("vdd_boost_pct", value))
+        self.vdd_boost_slider.valueChanged.connect(self._update_vdd_boost_voltage)
+        self._update_vdd_boost_voltage()
         self.below_scale_slider.valueChanged.connect(
             lambda value: self._set_fixed("below_scale", value))
         self.above_scale_slider.valueChanged.connect(
@@ -1159,6 +1174,15 @@ class OptimizeTab(QWidget):
         self._fixed[name] = value
         self._show_base()
 
+    def _update_vdd_boost_voltage(self, value: float | None = None) -> None:
+        """Show the supply the VDD boost applies, warning above the Liberty V."""
+        if value is None:
+            value = self.vdd_boost_slider.value()
+        self.vdd_boost_voltage_label.setText(
+            vdd_boost_readout(self.tech.pvt.voltage, value))
+        self.vdd_boost_voltage_label.setStyleSheet(
+            "font-weight: bold;" if value > 0 else "")
+
     def _commit_length(self) -> bool:
         """Commit the length editor text, or show its field error and refuse."""
         try:
@@ -1223,6 +1247,7 @@ class OptimizeTab(QWidget):
         widgets = (self.length_edit,
                    self.below_density_slider, self.above_density_slider,
                    self.spacing_slider, self.via_slider, self.supply_slider,
+                   self.vdd_boost_slider,
                    self.below_scale_slider, self.above_scale_slider,
                    self.end_load_check)
         for widget in widgets:
@@ -1239,11 +1264,13 @@ class OptimizeTab(QWidget):
         self.spacing_slider.setValue(fixed["spacing_factor"], preserve_exact=True)
         self.via_slider.setValue(str(fixed["via_cuts"]))
         self.supply_slider.setValue(fixed["supply_pin_ohms"], preserve_exact=True)
+        self.vdd_boost_slider.setValue(fixed["vdd_boost_pct"], preserve_exact=True)
         self.below_scale_slider.setValue(fixed["below_scale"], preserve_exact=True)
         self.above_scale_slider.setValue(fixed["above_scale"], preserve_exact=True)
         self.end_load_check.setChecked(fixed["end_load"])
         for widget in widgets:
             widget.blockSignals(False)
+        self._update_vdd_boost_voltage()
         if self._fixed is not None:
             self._fixed["below_layer"] = self.below_plane.value()
             self._fixed["above_layer"] = self.above_plane.value()
@@ -1312,6 +1339,8 @@ class OptimizeTab(QWidget):
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
                  f"side routes {self._sides.left.mode}/{self._sides.right.mode}",
                  f"end load {'on' if fixed['end_load'] else 'off'}"]
+        if fixed["vdd_boost_pct"] != 0:
+            parts.append(f"VDD boost {format_value(fixed['vdd_boost_pct'])}%")
         self.base_label.setText(f"Fixed geometry from {self._base_source}: " + ", ".join(parts))
 
     # -- state ---------------------------------------------------------------------
@@ -2415,6 +2444,9 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
         (setting_label("supply_pin_ohms"), f"{r.supply_pin_ohms:g} ohm"),
         (setting_label("length_um"), gui_format.format_si(r.length_um, "um")),
     ]
+    if r.vdd_boost_pct != 0:
+        fixed.append((setting_label("vdd_boost_pct"),
+                      f"{r.vdd_boost_pct:g}%"))
     live = measured + [(label, value) for knob, label, value in knobs if knob in free]
     locked = [(label, value) for knob, label, value in knobs if knob not in free] + fixed
     by_label = dict(live)

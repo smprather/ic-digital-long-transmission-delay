@@ -52,6 +52,7 @@ COVERAGE: dict[str, str] = {
     "magic_vias": "post",
     "tc1_ppm_per_k": "post",
     "supply_pin_ohms": "run",
+    "vdd_boost_pct": "run",
     "default_max_tran_ns": "run",
     "max_tran_step_ns": "run",
     "max_stages": "run",
@@ -165,6 +166,7 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "width_factor": Range(2.0, 1.0, 10.0, 0.5),
     "spacing_factor": Range(2.0, 1.0, 10.0, 0.5),
     "supply_pin_ohms": Range(20.0, 0.0, 200.0, 10.0),
+    "vdd_boost_pct": Range(5.0, -10.0, 20.0, 1.0),
     "default_max_tran_ns": 0.9,
     "max_tran_step_ns": 0.1,
     "max_stages": 32,
@@ -226,6 +228,23 @@ def test_a_deck_or_post_field_changes_the_key(pdk, tmp_path, field, value):
     changed = fake_tech(pdk, tmp_path)
     _apply(changed, field, value)
     assert _key(changed, r, field) != base
+
+
+def test_a_route_vdd_boost_changes_the_key(pdk, tmp_path):
+    # The Config range is a run default ("run" above), but the route's own
+    # boost is part of the simulation: 0% and +6% are different decks.
+    from longhaul.cache import probe_key_parts
+    from longhaul.model import applied_vdd
+
+    tech = fake_tech(pdk, tmp_path)
+    r = route(pdk)
+    assert r.vdd_boost_pct == 0.0
+    base = probe_key(tech, r, 3)
+    boosted = replace(r, vdd_boost_pct=6.0)
+    assert probe_key(tech, boosted, 3) != base
+    parts = probe_key_parts(tech, boosted, 3)
+    assert parts["post"]["vdd_boost_pct"] == 6.0
+    assert parts["post"]["applied_vdd"] == applied_vdd(tech.pvt.voltage, 6.0)
 
 
 @pytest.mark.parametrize("field,value", sorted(RUN_PERTURBATIONS.items()))

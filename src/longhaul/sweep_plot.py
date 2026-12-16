@@ -37,7 +37,7 @@ GRID = {False: "#e7e7e7", True: "#303030"}
 _FIX_MARKER = {"none": "o", "even": "s", "restorer": "^"}
 _PLOTLY_DASH = {"-": "solid", "--": "dash", ":": "dot", "-.": "dashdot"}
 _X_LABELS = {"length_um": "Length (µm)", "max_tran_ns": "Max transition (ns)",
-             "supply_pin_ohms": "Supply R (ohm)"}
+             "supply_pin_ohms": "Supply R (ohm)", "vdd_boost_pct": "VDD boost (%)"}
 _LINE_WIDTH = 1.5
 _MARKER_SIZE = 6
 # A plot narrower than this cannot show its axis labels and title, so the grid adds

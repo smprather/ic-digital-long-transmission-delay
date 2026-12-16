@@ -758,6 +758,45 @@ natively when it declares a `meas_dialect` (ngspice does); one without a
 dialect, such as Spectre today, has longhaul evaluate the same specs in Python
 from the saved waveforms.
 
+### Supply voltage (`vdd_boost_pct`)
+
+The applied supply is the Liberty library voltage raised by a percentage of
+itself:
+
+```
+applied = liberty_voltage * (1 + vdd_boost_pct / 100)
+```
+
+`vdd_boost_pct` is a route setting, everywhere the other supply settings
+live: the Solve tab and `longhaul solve --set vdd_boost_pct=6` (or a Solve
+file), a Sweep axis or a Sweep file's `fixed` table, and an Optimize
+`[lock]` entry (it is part of the problem statement there, never a search
+knob). Its slider range is `[supply.vdd_boost_pct]` in the config
+(default 0, from −10 % to +20 %; a negative value is a droop below the
+library voltage). The default, 0, reproduces the library-voltage decks
+exactly.
+
+All three deck rails follow the applied supply — the route rail, the load
+rail and the neighbor rail — as do the input stimulus, the neighbor square
+waves, the nodeset levels and every percentage threshold (crossings, slew
+band, delay target, IR windows): the boost models the operating rail
+running above the characterized voltage, every cell shares the same
+supply-pin drop, and the aligned-neighbor copies need the neighbor rail to
+track the victim's. Energy (`VDD * q`) and the IR drops are likewise
+reckoned at the applied supply.
+
+The Liberty delay, transition and capacitance tables are **not**
+re-characterized: they stay read at the library voltage, so simulating
+above it is an extrapolation. A positive boost prints a warning saying so
+(the applied voltage and the library voltage, in `longhaul solve` on
+stderr so `--json` stays one document, and in the probe log).
+
+Two supply outputs report the result: `vdd_v` ("Supply VDD") is the applied
+supply behind the series resistance, and `cell_vdd_min_v` ("Cell pin VDD
+(worst)") subtracts the worst measured self-drop from it — the lowest
+supply any cell pin actually saw. With `supply_pin_ohms = 0` the two are
+the same number.
+
 ### What each deck measures
 
 Besides `delay` (the input threshold crossing to the last node's delay-target

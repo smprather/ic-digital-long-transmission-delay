@@ -1,10 +1,13 @@
 """Load and validate the TOML config into a frozen Config."""
 
+import atexit
 import hashlib
 import math
 import os
 import re
+import shutil
 import tempfile
+import threading
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
@@ -148,6 +151,7 @@ class Config:
     magic_vias: dict[str, str]
     tc1_ppm_per_k: dict[str, float]
     supply_pin_ohms: Range
+    vdd_boost_pct: Range
     default_max_tran_ns: float
     max_tran_step_ns: float
     max_stages: int
@@ -321,6 +325,137 @@ UNSAFE_IN_QUOTES = re.compile(r"""["'$]""")
 UNSAFE_IN_TCL_BRACES = re.compile(r"""[{}"\\$\[\]]""")
 
 
+# -- alias registry and the host-local fallback --------------------------------
+#
+# Every alias `asset_alias` creates is registered (alias directory -> real
+# directory, alias file -> real file), thread-safely. `dealias_path` /
+# `dealias_text` map a created alias back to its canonical source path, so a
+# cache key computed from deck text or file lists does not embed the per-run
+# `<run-id>/assets/` location: two runs sharing one cache directory key the
+# same inputs identically while their on-disk alias trees stay isolated.
+
+_ALIAS_LOCK = threading.Lock()
+_ALIAS_DIRS: dict[str, Path] = {}
+_ALIAS_FILES: dict[str, Path] = {}
+
+_FALLBACK_LOCK = threading.Lock()
+_FALLBACK_ROOT: Path | None = None
+
+
+def _register_alias(alias_dir: Path, directory: Path, alias_file: Path,
+                    original: Path) -> None:
+    with _ALIAS_LOCK:
+        _ALIAS_DIRS[str(alias_dir)] = Path(directory).resolve()
+        _ALIAS_FILES[str(alias_file)] = Path(original).resolve()
+
+
+def _local_asset_fallback_root() -> Path:
+    """The per-user, per-process private fallback alias root.
+
+    Used only when the run's assets directory itself contains an unsafe
+    character (e.g. a space in the umbrella root). Never the shared fixed
+    ``<tmp>/longhaul-assets``: that collided across users on shared hosts and
+    escaped the umbrella. Created with `mkdtemp` (0700) and removed at exit
+    on a best-effort basis; it sits on this host only, so `stage_inputs =
+    false` farm jobs cannot read through it (see `is_local_asset_fallback`).
+    """
+    global _FALLBACK_ROOT
+    with _FALLBACK_LOCK:
+        if _FALLBACK_ROOT is None:
+            root = Path(tempfile.mkdtemp(
+                prefix=f"longhaul-assets-{os.getuid()}-"))
+            _FALLBACK_ROOT = root
+            atexit.register(shutil.rmtree, root, ignore_errors=True)
+        return _FALLBACK_ROOT
+
+
+def is_local_asset_fallback(path: Path) -> bool:
+    """Whether `path` points into a host-local alias fallback directory.
+
+    Such a directory exists only on the submit host (under the system temp
+    directory), so a remote LSF execution host cannot read through it. Detects
+    this process's fallback root and, for paths minted by another process, the
+    ``longhaul-assets-<uid>-...`` directory directly under the temp directory.
+    """
+    candidate = Path(path)
+    with _FALLBACK_LOCK:
+        root = _FALLBACK_ROOT
+    variants = [candidate]
+    try:
+        variants.append(candidate.resolve())
+    except OSError:
+        pass
+    for variant in variants:
+        if root is not None:
+            try:
+                variant.relative_to(root)
+                return True
+            except ValueError:
+                pass
+        tmp = Path(tempfile.gettempdir())
+        for ancestor in variant.parents:
+            if ancestor.parent == tmp and ancestor.name.startswith("longhaul-assets-"):
+                return True
+    return False
+
+
+def _looks_like_alias_dir(parent: Path) -> bool:
+    """A directory shaped like an alias directory on disk (16-hex name under a
+    run's ``assets`` or a fallback root), whether registered here or not."""
+    name = parent.name
+    if len(name) != 16 or any(c not in "0123456789abcdef" for c in name):
+        return False
+    grandparent = parent.parent.name
+    return grandparent == "assets" or grandparent.startswith("longhaul-assets")
+
+
+def dealias_path(path: Path) -> Path:
+    """`path` with any created alias prefix replaced by its real source path.
+
+    Registered aliases win (longest directory prefix, then per-file entries
+    for hashed names); a symlinked alias entry found on disk under an
+    alias-shaped directory resolves to its target. Anything else is returned
+    unchanged, symlinks included: only aliases asset_alias created (or alias
+    entries on disk) are rewritten.
+    """
+    candidate = Path(path)
+    with _ALIAS_LOCK:
+        dirs = dict(_ALIAS_DIRS)
+        files = dict(_ALIAS_FILES)
+    original = files.get(str(candidate))
+    if original is not None:
+        return original
+    for alias_dir, directory in sorted(dirs.items(), key=lambda item: -len(item[0])):
+        try:
+            relative = candidate.relative_to(alias_dir)
+        except ValueError:
+            continue
+        return directory / relative
+    try:
+        if candidate.is_symlink() and _looks_like_alias_dir(candidate.parent):
+            return candidate.resolve()
+    except OSError:
+        pass
+    return candidate
+
+
+def dealias_text(text: str) -> str:
+    """`text` with every registered alias path replaced by its real source path.
+
+    Longest aliases first, so a file alias is rewritten whole before the
+    directory prefix that contains it. This is the canonicalisation a cache
+    key applies to deck text: identical inputs key identically under any run.
+    """
+    with _ALIAS_LOCK:
+        files = dict(_ALIAS_FILES)
+        dirs = dict(_ALIAS_DIRS)
+    replacements = [(alias, str(original)) for alias, original in files.items()]
+    replacements += [(alias, str(directory)) for alias, directory in dirs.items()]
+    for alias, original in sorted(replacements, key=lambda item: -len(item[0])):
+        text = text.replace(alias, original)
+    return text
+
+
 def asset_alias(path: Path, unsafe: re.Pattern[str], *,
               assets_dir: Path | None = None) -> Path:
     """`path` with none of the characters `unsafe` matches, or `path` itself.
@@ -328,10 +463,12 @@ def asset_alias(path: Path, unsafe: re.Pattern[str], *,
     The alias is a directory of symlinks onto the entries of the real directory,
     under the current run's assets directory (`assets_dir`, defaulting to it)
     and named after that directory. Only when that base itself contains an
-    unsafe character does the alias fall back to the system temp directory.
-    Within one run it is therefore the same from call to call, so the text of
-    a deck or a Magic script that names it - and the cache key hashed from
-    that text - does not move.
+    unsafe character does the alias fall back to a private per-process
+    directory under the system temp directory (see
+    `_local_asset_fallback_root`). Within one run it is therefore the same
+    from call to call, so the text of a deck or a Magic script that names it
+    does not move; `dealias_text`/`dealias_path` map it back to the real
+    source for cache keys, so the per-run location never enters a key.
 
     The directory is real rather than a symlink to the real one: Magic resolves
     a symlinked directory back to the path it points at, and its technology-file
@@ -344,7 +481,7 @@ def asset_alias(path: Path, unsafe: re.Pattern[str], *,
     if not directory.is_dir():
         return path
     base = current_run_paths().assets_dir if assets_dir is None else Path(assets_dir)
-    alias_root = (Path(tempfile.gettempdir()) / "longhaul-assets"
+    alias_root = (_local_asset_fallback_root()
                   if unsafe.search(str(base)) else base)
     alias = alias_root / hashlib.sha256(
         str(directory).encode()).hexdigest()[:16]
@@ -371,27 +508,28 @@ def asset_alias(path: Path, unsafe: re.Pattern[str], *,
                 pass  # another process linked it first
     except OSError as e:
         raise ConfigError(f"cannot reach {path} through a space-free alias: {e}") from None
+    _register_alias(alias, directory, alias / name, path)
     return alias / name
 
 
-def spice_include(path: Path) -> str:
+def spice_include(path: Path, *, assets_dir: Path | None = None) -> str:
     """`path` as the argument of an ngspice `.include` card, which accepts quotes."""
-    return '"' + str(asset_alias(path, UNSAFE_IN_QUOTES)) + '"'
+    return '"' + str(asset_alias(path, UNSAFE_IN_QUOTES, assets_dir=assets_dir)) + '"'
 
 
-def spice_token(path: Path) -> str:
+def spice_token(path: Path, *, assets_dir: Path | None = None) -> str:
     """`path` as an ngspice `.lib` or `pre_osdi` argument, which cannot be quoted."""
-    return str(asset_alias(path, UNSAFE_IN_A_TOKEN))
+    return str(asset_alias(path, UNSAFE_IN_A_TOKEN, assets_dir=assets_dir))
 
 
-def tcl_token(path: Path) -> str:
+def tcl_token(path: Path, *, assets_dir: Path | None = None) -> str:
     """`path` as a Magic script argument: braced, so Tcl substitutes nothing."""
-    return "{" + str(asset_alias(path, UNSAFE_IN_TCL_BRACES)) + "}"
+    return "{" + str(asset_alias(path, UNSAFE_IN_TCL_BRACES, assets_dir=assets_dir)) + "}"
 
 
-def magic_path(path: Path) -> Path:
+def magic_path(path: Path, *, assets_dir: Path | None = None) -> Path:
     """`path` for Magic's own argument parsing, which splits on whitespace."""
-    return asset_alias(path, UNSAFE_IN_A_TOKEN)
+    return asset_alias(path, UNSAFE_IN_A_TOKEN, assets_dir=assets_dir)
 
 
 def _positive(root: dict, dotted: str) -> float:
@@ -512,6 +650,7 @@ def _optional_table(root: dict, dotted: str) -> dict | None:
 
 DEFAULT_DENSITY_RANGE = Range(default=0.3, min=0.1, max=1.0, step=0.1)
 DEFAULT_SCALE_RANGE = Range(default=1.0, min=0.0, max=2.0, step=0.05)
+DEFAULT_VDD_BOOST_RANGE = Range(default=0.0, min=-10.0, max=20.0, step=1.0)
 
 
 def _optional_density_range(root: dict, dotted: str) -> Range:
@@ -530,6 +669,17 @@ def _optional_scale_range(root: dict, dotted: str) -> Range:
     if _optional_table(root, dotted) is None:
         return DEFAULT_SCALE_RANGE
     return _range(root, dotted)
+
+
+def _optional_vdd_boost_range(root: dict, dotted: str) -> Range:
+    if _optional_table(root, dotted) is None:
+        return DEFAULT_VDD_BOOST_RANGE
+    rng = _range(root, dotted)
+    if rng.min <= -100.0:
+        raise ConfigError(
+            f"config key {dotted}: min must be strictly above -100%, "
+            f"got {rng.min!r}")
+    return rng
 
 
 def _wire_neighbor_layer(root: dict, key: str, old_key: str) -> str:
@@ -940,6 +1090,7 @@ def load_config(path: Path) -> Config:
         tc1_ppm_per_k=(_str_map(root, "rc.tc1_ppm_per_k", "float") if magic_keys
                        else _optional_str_map(root, "rc.tc1_ppm_per_k", "float")),
         supply_pin_ohms=_range(root, "supply.pin_ohms"),
+        vdd_boost_pct=_optional_vdd_boost_range(root, "supply.vdd_boost_pct"),
         default_max_tran_ns=_positive(root, "solve.default_max_tran_ns"),
         max_tran_step_ns=_positive(root, "solve.max_tran_step_ns"),
         max_stages=_scalar(root, "solve.max_stages", "int"),

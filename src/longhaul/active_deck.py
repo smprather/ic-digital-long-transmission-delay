@@ -46,7 +46,14 @@ from longhaul.deck import (
 from longhaul.errors import RouteError
 from longhaul.liberty import Pvt, Thresholds
 from longhaul.measure import Crossing, Measure, Signal, check_measure_names
-from longhaul.model import GRID_PER_UM, EndSpec, RouteInputs, WireModel, end_spec
+from longhaul.model import (
+    GRID_PER_UM,
+    EndSpec,
+    RouteInputs,
+    WireModel,
+    applied_vdd,
+    end_spec,
+)
 from longhaul.sides import Aggressor, SideRoutes
 
 CYCLE = "cycle"
@@ -265,7 +272,14 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     restorer = resolved_end.cell if resolved_end.kind == "restorer" else None
     end_cell = resolved_end.cell
     last_cap = 0.0 if end_cell is None else end_cell.input_cap_f
-    vdd = pvt.voltage
+    # Every rail follows the applied supply, not the Liberty voltage: the
+    # boost models the operating rail raised above the library's characterized
+    # voltage, all cells share the same supply_pin_ohms drop, and aligned
+    # opposite mode copies the victim through `E{side}a ... vddn {victim_in} 1`,
+    # which needs vddn == vdd. Liberty delay/capacitance tables stay read at
+    # pvt.voltage (they are not re-characterized); only the stimulus, rails,
+    # nodesets and thresholds (percentages of the swing) use the applied vdd.
+    vdd = applied_vdd(pvt.voltage, route.vdd_boost_pct)
     ramp_rise = _ramp(cell, th, "rise", max_tran_ns)
     ramp_fall = _ramp(cell, th, "fall", max_tran_ns)
     cells = [cell] if resolved_end.cell is None else [cell, resolved_end.cell]
@@ -716,7 +730,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         *_route_header(route, wire, cfg, cell, n_stages),
         *_wire_header(route, wire),
         *_vias_header(route, wire, resolved_end, n_stages),
-        *_supply_header(route),
+        *_supply_header(route, pvt),
         *_end_header(resolved_end),
         *_corner_header(pvt),
         *_active_input_header(cell, th, ramp_rise, ramp_fall, max_tran_ns),

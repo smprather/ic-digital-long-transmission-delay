@@ -320,7 +320,8 @@ def _preserve_failed(tmp: Path, log: Path, failed_dir: Path | None) -> Path:
 
 def _run_magic(geom: CapGeometry, length_um: float, magicrc: Path, style: str,
                cancel: CancelToken | None = None, *, tmp_dir: Path | None = None,
-               log: Path | None = None, failed_dir: Path | None = None) -> dict[str, float]:
+               log: Path | None = None, failed_dir: Path | None = None,
+               assets_dir: Path | None = None) -> dict[str, float]:
     from longhaul.ngspice import run_tool, stderr_excerpt
 
     base_tmp = Path(tmp_dir) if tmp_dir is not None else current_run_paths().tmp_dir
@@ -331,7 +332,8 @@ def _run_magic(geom: CapGeometry, length_um: float, magicrc: Path, style: str,
     log_path = Path(log) if log is not None else tmp / "magic.log"
     try:
         out = run_tool(
-            ["magic", "-dnull", "-noconsole", "-rcfile", str(magic_path(magicrc)),
+            ["magic", "-dnull", "-noconsole", "-rcfile",
+             str(magic_path(magicrc, assets_dir=assets_dir)),
              str(script)],
             cwd=tmp, timeout_s=MAGIC_TIMEOUT_S, cancel=cancel, tool="magic",
             phase="capacitance extraction", log=log_path)
@@ -374,7 +376,8 @@ def _run_magic(geom: CapGeometry, length_um: float, magicrc: Path, style: str,
 
 def extract_cap_per_um(geom: CapGeometry, magicrc: Path, style: str, cache_dir: Path,
                        magic_id: str, cancel: CancelToken | None = None, *,
-                       tmp_dir: Path | None = None) -> CapPerUm:
+                       tmp_dir: Path | None = None,
+                       assets_dir: Path | None = None) -> CapPerUm:
     from longhaul.ngspice import raise_if_cancelled
 
     geom = _rounded(geom)
@@ -397,6 +400,8 @@ def extract_cap_per_um(geom: CapGeometry, magicrc: Path, style: str, cache_dir: 
         if _accepts_keyword(_run_magic, "failed_dir"):
             kwargs["failed_dir"] = (cache_dir / "magic" / "failed"
                                     / f"{key}-{label}-{uuid.uuid4().hex[:8]}")
+        if _accepts_keyword(_run_magic, "assets_dir"):
+            kwargs["assets_dir"] = assets_dir
         return _run_magic(geom, length_um, magicrc, style, cancel, **kwargs)
 
     short = run_one(l1, "short")

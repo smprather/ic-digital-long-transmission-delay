@@ -34,6 +34,7 @@ from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 #   spacing_factor   more spacing lowers coupling, delay, energy and spread
 #   via_cuts         more cuts is less resistance, so always better
 #   supply_pin_ohms  more pin resistance is always more delay and energy
+#   vdd_boost_pct    supply voltage is part of the problem statement, not a knob
 #   below_scale      a larger scale is always more capacitance
 #   above_scale      a larger scale is always more capacitance
 #   end_load         the endpoint is part of the problem statement; a load is worse
@@ -42,8 +43,8 @@ from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 #   below_density    lower metal density below only lowers capacitance
 #   above_density    lower metal density above only lowers capacitance
 FIXED_FIELDS = ("length_um", "spacing_factor", "via_cuts", "supply_pin_ohms",
-                "below_scale", "above_scale", "end_load", "below_layer",
-                "above_layer", "below_density", "above_density")
+                "vdd_boost_pct", "below_scale", "above_scale", "end_load",
+                "below_layer", "above_layer", "below_density", "above_density")
 KNOBS = tuple(name for name in ROUTE_SCALAR_FIELDS if name not in FIXED_FIELDS) \
     + ("max_tran_ns",)
 # Every field a [lock] may name: the searched knobs plus the anchored geometry.
@@ -797,6 +798,10 @@ def load_problem(path: Path) -> Problem:
         if scale_knob in free:
             raise PlanError(
                 f"free.{scale_knob}: a larger scale is always more capacitance")
+    if "vdd_boost_pct" in free:
+        raise PlanError(
+            "free.vdd_boost_pct: supply voltage is always locked; it is part "
+            "of the problem statement, not a search knob")
     _only(free, KNOBS, "free")
     both = sorted(set(lock) & set(free))
     if both:

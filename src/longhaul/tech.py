@@ -55,7 +55,12 @@ from longhaul.model import (
 )
 from longhaul.ngspice import CancelToken, ngspice_identity, raise_if_cancelled
 from longhaul.reduce import reduced_cell_netlist
-from longhaul.run_dir import RunPaths, current_run_paths, set_run_paths
+from longhaul.run_dir import (
+    RunPaths,
+    current_run_paths,
+    pinned_run_paths,
+    set_run_paths,
+)
 from longhaul.spectre import SpectreTransientBackend
 from longhaul.spice_read import first_subckt, parse_spice
 from longhaul.techlef import LayerStack, layer_stack
@@ -196,9 +201,13 @@ class Tech:
     def _begin_run(self, cancel: CancelToken | None = None) -> str:
         raise_if_cancelled(cancel)
         previous = self.revision
-        self.file_hashes = input_file_hashes(
-            self.cfg, liberty_cache=self.liberty_cache,
-            wire_rc_backend=self.wire_rc_backend)
+        # Refresh both backends BEFORE hashing: a dynamic backend whose
+        # refresh() re-discovers its input files (added, removed, renamed)
+        # must have that post-refresh set hashed, or the first probe trips
+        # _refuse_stale_inputs() on a footprint frozen before the refresh.
+        transient_refresh = getattr(self.transient_backend, "refresh", None)
+        if callable(transient_refresh):
+            transient_refresh(cancel)
         if getattr(self.transient_backend, "requires_tools", False):
             self.transient_backend.refresh_identity(cancel)
             self.ngspice_id = getattr(self.transient_backend, "ngspice_id", "")
@@ -207,6 +216,10 @@ class Tech:
         if isinstance(self.wire_rc_backend, MagicWireRCBackend):
             # LPE/GDS extraction keys on Tech.magic_id, not the backend's copy.
             self.magic_id = self.wire_rc_backend.magic_id
+        raise_if_cancelled(cancel)
+        self.file_hashes = input_file_hashes(
+            self.cfg, liberty_cache=self.liberty_cache,
+            wire_rc_backend=self.wire_rc_backend)
         raise_if_cancelled(cancel)
         revision = technology_revision(self)
         if revision != previous:
@@ -237,14 +250,19 @@ class Tech:
         if self.cfg.magic_style is None:
             raise ConfigError("rc.magic_style is required for Magic capacitance extraction")
         return extract_cap_per_um(geom, self.cfg.magicrc, self.cfg.magic_style, self.cache_dir,
-                                  self.magic_id, cancel=cancel, tmp_dir=self.tmp_dir)
+                                  self.magic_id, cancel=cancel, tmp_dir=self.tmp_dir,
+                                  assets_dir=self.assets_dir)
 
     def wire(self, route: RouteInputs, end_cell: Cell | None = None,
              cancel: CancelToken | None = None) -> WireModel:
         """Compute the wire model using the configured wire RC backend."""
-        return wire_from_backend(self.cfg, self.pvt, self.catalog, self.stack, self.rules,
-                                 self.wire_rc_backend, route, end_cell=end_cell,
-                                 cancel=cancel, rc_memo=self.rc_memo)
+        # Pin this tech's explicit run: the backend's own asset lookups
+        # (Magic paths in capacitance extraction) read the ambient run, and
+        # an explicit `run=` must not leak into another run's assets tree.
+        with pinned_run_paths(self.run):
+            return wire_from_backend(self.cfg, self.pvt, self.catalog, self.stack, self.rules,
+                                     self.wire_rc_backend, route, end_cell=end_cell,
+                                     cancel=cancel, rc_memo=self.rc_memo)
 
     def rc_refusal(self, route: RouteInputs) -> str | None:
         """The plan-time refusal for `route`'s geometry, if the backend gives one.
@@ -334,7 +352,8 @@ class Tech:
                 "rc.magicrc is required for GDS extraction (spice.lpe.gds)")
         generated = extract_cell_lpe(
             name, self.cfg.lpe_gds, self.cfg.magicrc, self.cache_dir,
-            self.magic_id, cell.subckt_ports, cancel=cancel, tmp_dir=self.tmp_dir)
+            self.magic_id, cell.subckt_ports, cancel=cancel, tmp_dir=self.tmp_dir,
+            assets_dir=self.assets_dir)
         # A cancelled extraction must not start the reduction.
         raise_if_cancelled(cancel)
         return _wired_netlist(
@@ -368,7 +387,11 @@ class Tech:
                     with self._netlists_lock:
                         generation = self._netlists_generation
                     cell = next(c for c in cells if c.name == name)
-                    built = self._build_cell_netlist(name, cell, cancel)
+                    # Pin this tech's run: extraction passes assets_dir
+                    # explicitly, and reduction's own asset lookups read the
+                    # ambient run.
+                    with pinned_run_paths(self.run):
+                        built = self._build_cell_netlist(name, cell, cancel)
                     with self._netlists_lock:
                         # A revision clear while this build ran must not be
                         # undone by storing its (now stale) result; the
@@ -738,8 +761,8 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Hashing input files")
+    # No compute workers: the Liberty pool is [liberty] workers / memory-sized.
     file_hashes = input_file_hashes(cfg, liberty_cache=cache,
-                                    workers=resolved_workers,
                                     wire_rc_backend=wire_rc_backend)
 
     tech = Tech(cfg, pvt, th, catalog, stack, rules, file_hashes, ngspice_id, magic_id,

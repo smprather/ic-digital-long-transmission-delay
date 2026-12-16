@@ -335,6 +335,7 @@ def synthetic_tech(workers=2):
         below_density=SimpleNamespace(min=0.1, max=1.0),
         above_density=SimpleNamespace(min=0.1, max=1.0),
         supply_pin_ohms=SimpleNamespace(min=0.0),
+        vdd_boost_pct=SimpleNamespace(default=0.0, min=-10.0, max=20.0, step=1.0),
         via_cut_choices=(1, 2))
     cell = SimpleNamespace(name="synthetic_buf_1", inverting=False)
     return SimpleNamespace(

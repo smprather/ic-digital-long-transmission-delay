@@ -16,6 +16,7 @@ from matplotlib.figure import Figure
 from matplotlib.transforms import blended_transform_factory
 from PyQt6.QtCore import (
     QCoreApplication,
+    QEvent,
     QEventLoop,
     Qt,
     QThread,
@@ -69,7 +70,7 @@ from longhaul.gui import format as gui_format
 from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
 from longhaul.gui.labels import error_text as gui_error_text
-from longhaul.gui.labels import setting_label
+from longhaul.gui.labels import setting_label, vdd_boost_readout, vdd_boost_tooltip
 from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
 from longhaul.gui.netlist_window import NetlistWindow
 from longhaul.gui.optimize_tab import OptimizeTab
@@ -107,6 +108,7 @@ from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RouteInputs,
+    applied_vdd,
     default_route,
     paired_above_choices,
     paired_below_choices,
@@ -115,6 +117,7 @@ from longhaul.model import (
     tran_bounds_ns,
     validate_route,
 )
+from longhaul.ngspice import CancelToken
 from longhaul.optimize import search
 from longhaul.optimize_spec import Problem
 from longhaul.probe import probe_decks
@@ -397,6 +400,7 @@ class MainWindow(QMainWindow):
         # Reload config re-reads through it. None in tests and embeddings.
         self.session = session
         self._reload_worker: LoadWorker | None = None
+        self._reload_cancel: CancelToken | None = None
         self._reload_loaded = None
         self._reload_error = None
         self._reload_config_notice: str | None = None
@@ -424,6 +428,9 @@ class MainWindow(QMainWindow):
         self._solve_log_path: Path | None = None
         self._drawn: tuple[int, bool] | None = None  # what the panel and plots show
         self._drawn_diagram: SolveResult | None = None
+        self._wave_dirty = False  # a waveform paint was skipped while hidden/un-sized
+        self._wave_flush_scheduled = False
+        self._tail_cache: tuple[Path, int, int, str] | None = None
         self._side_dialog: SideRoutesDialog | None = None
         self._calibrate_dialog: CalibrateDialog | None = None
         self._side_settings = SideRoutes()
@@ -571,6 +578,15 @@ class MainWindow(QMainWindow):
         self._section(primary, "Supply")
         self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
                                          cfg.supply_pin_ohms, grid, primary.take())
+        self.vdd_boost_slider = FloatSlider(
+            setting_label("vdd_boost_pct"), "%", cfg.vdd_boost_pct, grid,
+            primary.take(), editable_max=False)
+        self.vdd_boost_slider.setToolTip(vdd_boost_tooltip(tech.pvt.voltage))
+        self.vdd_boost_voltage_label = QLabel("")
+        self.vdd_boost_voltage_label.setWordWrap(True)
+        self.vdd_boost_voltage_label.setToolTip(vdd_boost_tooltip(tech.pvt.voltage))
+        self._labelled_row(primary, "", self.vdd_boost_voltage_label)
+        self._update_vdd_boost_voltage()
         grid.setRowStretch(primary.take(), 1)
 
         control_scroll = self.settings_scroll = QScrollArea()
@@ -638,6 +654,7 @@ class MainWindow(QMainWindow):
         # (see _apply_wave_layout: a hidden canvas must not be laid out).
         self._wave_state: tuple[str, object] = ("blank", "no result yet")
         self.wave_canvas = FigureCanvasQTAgg(self.wave_figure)
+        self.wave_canvas.installEventFilter(self)
         self.status_label = QLabel("")
         self.status_label.setOpenExternalLinks(True)
         self.copy_text_button = QPushButton("Copy text")
@@ -766,6 +783,8 @@ class MainWindow(QMainWindow):
         self.below_scale_slider.valueChanged.connect(self._schedule)
         self.above_scale_slider.valueChanged.connect(self._schedule)
         self.supply_slider.valueChanged.connect(self._schedule)
+        self.vdd_boost_slider.valueChanged.connect(self._update_vdd_boost_voltage)
+        self.vdd_boost_slider.valueChanged.connect(self._schedule)
         self._cut_group.buttonToggled.connect(self._schedule)
         self.end_load_check.toggled.connect(self._schedule)
         self.side_button.clicked.connect(self.open_side_dialog)
@@ -808,6 +827,12 @@ class MainWindow(QMainWindow):
         if index == 2 and not self._optimize_opened:
             self._optimize_opened = True
             self.optimize_tab.copy_from_main()
+        if index == 0 and self._wave_dirty \
+                and self.tabs.currentWidget() is self.wave_canvas:
+            # A solve finished while another main tab was in front: repaint
+            # the waveform now that its tab is shown again (deferred a tick
+            # so the layout has sized the canvas first).
+            self._schedule_wave_flush()
         self._refresh_file_menu()
         if not self._building:
             self._render()  # the footer Cancel follows the front tab
@@ -838,6 +863,15 @@ class MainWindow(QMainWindow):
 
     # -- public state -------------------------------------------------------------
 
+    def _update_vdd_boost_voltage(self, value: float | None = None) -> None:
+        """Show the supply the VDD boost applies, warning above the Liberty V."""
+        if value is None:
+            value = self.vdd_boost_slider.value()
+        self.vdd_boost_voltage_label.setText(
+            vdd_boost_readout(self.tech.pvt.voltage, value))
+        self.vdd_boost_voltage_label.setStyleSheet(
+            "font-weight: bold;" if value > 0 else "")
+
     def route(self) -> RouteInputs:
         try:
             length = read_length(self.length_edit.text())
@@ -852,7 +886,9 @@ class MainWindow(QMainWindow):
             above_layer=self.above_plane.value(),
             width_factor=self.width_slider.value(), spacing_factor=self.spacing_slider.value(),
             via_cuts=cuts,
-            supply_pin_ohms=self.supply_slider.value(), end_load=self.end_load_check.isChecked(),
+            supply_pin_ohms=self.supply_slider.value(),
+            vdd_boost_pct=self.vdd_boost_slider.value(),
+            end_load=self.end_load_check.isChecked(),
             below_density=self.below_density_slider.value(),
             above_density=self.above_density_slider.value(),
             below_scale=self.below_scale_slider.value(),
@@ -1022,6 +1058,8 @@ class MainWindow(QMainWindow):
             if route.via_cuts in self.cut_buttons:
                 self.cut_buttons[route.via_cuts].setChecked(True)
             self.supply_slider.setValue(route.supply_pin_ohms, preserve_exact=True)
+            self.vdd_boost_slider.setValue(route.vdd_boost_pct, preserve_exact=True)
+            self._update_vdd_boost_voltage()
             self.end_load_check.setChecked(route.end_load)
             self._side_settings = route.sides
             self.side_label.setText(side_routes_summary(route.sides))
@@ -1550,6 +1588,24 @@ class MainWindow(QMainWindow):
             return None, result.status
         return None, "no_design"
 
+    def _cached_log_tail(self, path: Path) -> str:
+        """The last lines of `path`, re-read only when the file changed.
+
+        `_render()` runs on every tab switch and jobs change; the tail
+        lookup is keyed by (path, mtime, size) so an unchanged log is not
+        re-read from disk each time.
+        """
+        try:
+            stat = path.stat()
+        except OSError:
+            return ""
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        if self._tail_cache is not None and self._tail_cache[:3] == key:
+            return self._tail_cache[3]
+        tail = log_tail(path, 20)
+        self._tail_cache = (*key, tail)
+        return tail
+
     def _render(self) -> None:
         result, request, current = self._displayed()
         # The empty state is keyed by what it says, so a new reason redraws it.
@@ -1574,14 +1630,25 @@ class MainWindow(QMainWindow):
         )
         if active_log is not None:
             tail = ""
+            tail_path = active_log
             if self._state == "failed":
                 tail_path = Path(logs[0]) if logs and Path(logs[0]).is_file() else active_log
-                tail = log_tail(tail_path, 20)
+                tail = self._cached_log_tail(tail_path)
             self.study_log_label.setToolTip(tail)
             link = format_log_link(active_log)
-            self.study_log_label.setText(
-                f"{link}<pre>{html.escape(tail)}</pre>" if tail else link
-            )
+            if tail_path != active_log:
+                # The tail came from a simulator log, not the study log:
+                # name its own file instead of passing it off as this one.
+                tail_link = format_log_link(tail_path)
+                self.study_log_label.setText(
+                    f"{link}<br/>Last lines of {tail_link}:"
+                    f"<pre>{html.escape(tail)}</pre>" if tail
+                    else f"{link}<br/>{tail_link}"
+                )
+            else:
+                self.study_log_label.setText(
+                    f"{link}<pre>{html.escape(tail)}</pre>" if tail else link
+                )
             self.study_log_label.setVisible(True)
         else:
             self.study_log_label.setToolTip("")
@@ -1739,6 +1806,23 @@ class MainWindow(QMainWindow):
             # Deferred one tick so the layout has sized the canvas first.
             QTimer.singleShot(0, self._redraw_wave)
 
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.wave_canvas and self._wave_dirty and event.type() in (
+                QEvent.Type.Show, QEvent.Type.Resize):
+            self._schedule_wave_flush()
+        return super().eventFilter(watched, event)
+
+    def _schedule_wave_flush(self) -> None:
+        if self._wave_flush_scheduled:
+            return
+        self._wave_flush_scheduled = True
+        QTimer.singleShot(0, self._flush_wave)
+
+    def _flush_wave(self) -> None:
+        self._wave_flush_scheduled = False
+        if self._wave_dirty:
+            self._redraw_wave()
+
     def _redraw_wave(self) -> None:
         kind, payload = self._wave_state
         if kind == "result":
@@ -1757,9 +1841,11 @@ class MainWindow(QMainWindow):
         cleanly once shown."""
         canvas = self.wave_canvas
         if not canvas.isVisible() or canvas.width() <= 0 or canvas.height() <= 0:
+            self._wave_dirty = True
             return
         self.wave_figure.set_layout_engine("constrained")
         canvas.draw_idle()
+        self._wave_dirty = False
 
     def _blank_results(self, note: str = "no result yet") -> None:
         self._wave_state = ("blank", note)
@@ -1956,7 +2042,8 @@ class MainWindow(QMainWindow):
         style = PLOT_STYLE
         self.wave_figure.clear()
         self.side_axes = None
-        vdd = result.facts.vdd if result.facts is not None else tech.pvt.voltage
+        vdd = (result.facts.vdd if result.facts is not None else
+               applied_vdd(tech.pvt.voltage, self.vdd_boost_slider.value()))
         if probe is not None:
             # The victim above, its side routes below, on one time axis.
             ax, side_ax = self.wave_figure.subplots(2, 1, sharex=True,
@@ -2300,7 +2387,8 @@ class MainWindow(QMainWindow):
         self._position_reload_panel()
         panel.show()
         panel.raise_()
-        worker = LoadWorker(self.session, progress)
+        self._reload_cancel = CancelToken()
+        worker = LoadWorker(self.session, progress, cancel=self._reload_cancel)
         worker.done.connect(self._on_reload_done)
         worker.failed.connect(self._on_reload_failed)
         worker.finished.connect(self._on_reload_finished)
@@ -2344,7 +2432,14 @@ class MainWindow(QMainWindow):
 
     def _on_reload_finished(self) -> None:
         self._reload_worker = None
+        cancel, self._reload_cancel = self._reload_cancel, None
         self._clear_reload_panel()
+        if cancel is not None and cancel.cancelled:
+            # Cancelled (the window is closing): never swap in its result.
+            self._reload_loaded = None
+            self._reload_error = None
+            self._reload_config_notice = None
+            return
         if self._closing or self.session is None:
             return  # the user quit while the config loaded; stay closed
         if self._reload_error is not None:
@@ -2369,13 +2464,22 @@ class MainWindow(QMainWindow):
         self.jobs.close()  # cancels every job and refuses new ones
         for worker in list(self._workers):
             worker.token.cancel()
-        pending = list(self._workers)
+        pending: list[QThread] = list(self._workers)
         pending.extend(self.sweep_tab.stop_previews())
         for job in self.jobs.jobs():
             if job.worker is not None and job.worker not in pending:
                 pending.append(job.worker)
+        reload_worker = self._reload_worker
+        if reload_worker is not None:
+            if self._reload_cancel is not None:
+                self._reload_cancel.cancel()
+            if reload_worker.isRunning() and reload_worker not in pending:
+                pending.append(reload_worker)
         if not self._drain(pending):
             event.ignore()
+            if reload_worker is not None and reload_worker.isRunning():
+                reload_worker.finished.connect(
+                    self._try_finish_close, type=Qt.ConnectionType.UniqueConnection)
             QTimer.singleShot(100, self.close)
             return
         for window in list(self.netlist_windows):
@@ -2383,6 +2487,14 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
         if self.session is not None and getattr(self.session, "window", None) is self:
             self.session.close()
+
+    def _try_finish_close(self) -> None:
+        """A deferred close lands once the reload worker has finished."""
+        if not self._closing:
+            return
+        if self._reload_worker is not None and self._reload_worker.isRunning():
+            return
+        self.close()
 
     def _drain(self, workers: list[QThread]) -> bool:
         """Keep the event loop turning until every cancelled worker has exited.

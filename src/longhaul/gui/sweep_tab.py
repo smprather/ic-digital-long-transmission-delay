@@ -56,6 +56,8 @@ from longhaul.gui.labels import (
     param_label,
     setting_label,
     translate_text,
+    vdd_boost_readout,
+    vdd_boost_tooltip,
 )
 from longhaul.gui.labels import (
     error_text as gui_error_text,
@@ -772,6 +774,10 @@ class SweepTab(QWidget):
             header.sizeHint().height() + sum(
                 self.fixed_table.rowHeight(r) for r in range(self.fixed_table.rowCount()))
             + 2 * self.fixed_table.frameWidth() + 2)
+        self.vdd_boost_voltage_label = QLabel("")
+        self.vdd_boost_voltage_label.setWordWrap(True)
+        _lib_v = getattr(getattr(tech, "pvt", None), "voltage", 1.08)
+        self.vdd_boost_voltage_label.setToolTip(vdd_boost_tooltip(_lib_v))
 
         self.plan_button = QPushButton("Plan")
         self.plan_button.setToolTip(
@@ -818,6 +824,7 @@ class SweepTab(QWidget):
         left.addWidget(QLabel("Parameters and values"))
         left.addLayout(sides_row)
         left.addWidget(self.fixed_table)
+        left.addWidget(self.vdd_boost_voltage_label)
         left.addStretch(1)
 
         scroll = self.controls_scroll = self.settings_scroll = QScrollArea()
@@ -858,6 +865,8 @@ class SweepTab(QWidget):
         column.addLayout(bottom)
 
         self.plot_canvases: dict[str, FigureCanvasQTAgg] = {}
+        self._plots_dirty = False
+        self._flush_scheduled = False
         self._columns = 1
         self._worker: SweepWorker | None = None
         self._preview_worker: PreviewWorker | None = None
@@ -959,6 +968,7 @@ class SweepTab(QWidget):
                 ("below_density", "below_density_slider"),
                 ("above_density", "above_density_slider"),
                 ("supply_pin_ohms", "supply_slider"),
+                ("vdd_boost_pct", "vdd_boost_slider"),
                 ("max_tran_ns", "tran_slider"),
                 ("sigma", "sigma_slider")):
             slider = getattr(self.main, attr, None)
@@ -1223,6 +1233,22 @@ class SweepTab(QWidget):
                     item.setToolTip("")
         finally:
             self.fixed_table.blockSignals(False)
+        self._update_vdd_boost_voltage()
+
+    def _update_vdd_boost_voltage(self) -> None:
+        """Show the supply the fixed VDD boost applies (bold above Liberty)."""
+        label = getattr(self, "vdd_boost_voltage_label", None)
+        if label is None:
+            return
+        raw = str(self._fixed_text.get("vdd_boost_pct", "")).strip()
+        default = self.tech.cfg.vdd_boost_pct.default
+        try:
+            value = float(raw) if raw else default
+        except ValueError:
+            value = default
+        lib = getattr(getattr(self.tech, "pvt", None), "voltage", 1.08)
+        label.setText(vdd_boost_readout(lib, value))
+        label.setStyleSheet("font-weight: bold;" if value > 0 else "")
 
     def _on_fixed_changed(self, item) -> None:
         if item.column() != 1:
@@ -1232,6 +1258,8 @@ class SweepTab(QWidget):
             self._fixed_text[name] = item.text()
         if name in ("below_layer", "above_layer"):
             self._refresh_params_table()
+        elif name == "vdd_boost_pct":
+            self._update_vdd_boost_voltage()
         self._mark_changed()
 
     def side_settings(self) -> SideRoutes:
@@ -1967,6 +1995,25 @@ class SweepTab(QWidget):
         super().resizeEvent(event)
         if plot_columns(self.plot_viewport_width(), len(self.plot_canvases)) != self._columns:
             self._relayout_plots()
+        if self._plots_dirty:
+            self._schedule_flush()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._plots_dirty:
+            self._schedule_flush()
+
+    def _schedule_flush(self) -> None:
+        if self._flush_scheduled:
+            return
+        self._flush_scheduled = True
+        QTimer.singleShot(0, self._flush_dirty_plots)
+
+    def _flush_dirty_plots(self) -> None:
+        self._flush_scheduled = False
+        if not self._plots_dirty or not self.isVisible():
+            return
+        self._redraw()
 
     def _on_click(self, event, name: str) -> None:
         if event.button == 1:
@@ -1988,6 +2035,10 @@ class SweepTab(QWidget):
         if (canvas is not None and canvas.isVisible()
                 and canvas.width() > 0 and canvas.height() > 0):
             fig.set_layout_engine("constrained")
+        elif canvas is not None and canvas in self.plot_canvases.values():
+            # Hidden or not yet sized: the paint above made the figure but
+            # could not lay it out; it must be repainted once shown/sized.
+            self._plots_dirty = True
 
     def _redraw(self) -> None:
         started = time.monotonic()
@@ -1996,29 +2047,40 @@ class SweepTab(QWidget):
             self.legend_canvas.setVisible(False)
             self._last_redraw_ms = (time.monotonic() - started) * 1000.0
             return
+        # Cleared up front and re-set by every skip below (and by _paint for
+        # a hidden/zero-size canvas): dirty means "not actually painted yet",
+        # so the show/resize flush owes this redraw another attempt.
+        self._plots_dirty = False
         for name, canvas in self.plot_canvases.items():
             self._paint(canvas.figure, name, legend=False)
             if (canvas.isVisible() and canvas.width() > 0
                     and canvas.height() > 0):
                 canvas.draw_idle()
+            else:
+                self._plots_dirty = True
         style = PLOT_STYLE
         fig = self.legend_figure
         fig.clear()
         fig.set_facecolor(style.figure)
         handles, labels = legend_handles(run.plan, run.points, style=style)
         # Nothing to say yet, or only one series to name: the strip takes no space.
-        self.legend_canvas.setVisible(
-            bool(labels) and bool(run.points) and len(run.plan.curves) > 1)
+        legend_shown = bool(labels) and bool(run.points) and len(run.plan.curves) > 1
+        self.legend_canvas.setVisible(legend_shown)
         if handles:
             fig.legend(handles, labels, loc="center", ncols=max(1, min(len(labels), 4)),
                        frameon=False, labelcolor=style.ink)
         if (self.legend_canvas.isVisible() and self.legend_canvas.width() > 0
                 and self.legend_canvas.height() > 0):
+            fig.set_layout_engine("constrained")
             self.legend_canvas.draw_idle()
+        elif legend_shown:
+            self._plots_dirty = True
         for _dialog, dfig, name in self._dialogs:
             self._paint(dfig, name, legend=True)
             dfig.canvas.draw_idle()
         self._last_redraw_ms = (time.monotonic() - started) * 1000.0
+        if self._plots_dirty and self.isVisible():
+            self._schedule_flush()
         # Points that landed while this redraw ran earn an adaptively paced
         # next one, so a slow paint cannot saturate the main thread.
         worker = self._worker
@@ -2041,8 +2103,17 @@ class SweepTab(QWidget):
         self._dialogs.append(entry)
         dialog.destroyed.connect(lambda *_: self._dialogs.remove(entry)
                                  if entry in self._dialogs else None)
-        self._paint(fig, name, legend=True)
+        # Show first: painting before the dialog is visible would skip the
+        # constrained layout the outside legend needs (zero-size canvas).
+        # The deferred paint runs one tick later, once sized and visible.
         dialog.show()
+
+        def paint_enlarged() -> None:
+            if dialog.isVisible():
+                self._paint(fig, name, legend=True)
+                canvas.draw_idle()
+
+        QTimer.singleShot(0, paint_enlarged)
         return dialog
 
     def enlarge_selected(self) -> QDialog | None:

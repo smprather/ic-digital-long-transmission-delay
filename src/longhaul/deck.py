@@ -17,7 +17,7 @@ from longhaul.errors import ConfigError
 from longhaul.liberty import Pvt, Thresholds
 from longhaul.meas_dialect import NGSPICE
 from longhaul.measure import Crossing, Measure, Signal
-from longhaul.model import EndSpec, RouteInputs, WireModel
+from longhaul.model import EndSpec, RouteInputs, WireModel, applied_vdd
 
 QUIET_S = 100e-12
 
@@ -237,13 +237,27 @@ def _vias_header(route: RouteInputs, wire: WireModel, end: EndSpec,
     return _header_block("Vias", [text])
 
 
-def _supply_header(route: RouteInputs) -> list[str]:
+def _supply_header(route: RouteInputs, pvt: Pvt | None = None) -> list[str]:
     if route.supply_pin_ohms > 0:
         text = (f"{_fmt_res(route.supply_pin_ohms)} in series with every cell's power "
                 f"pin and ground pin")
     else:
         text = "cell supply pins tied straight to the rails"
-    return _header_block("Supply", [text])
+    lines = [text]
+    if route.vdd_boost_pct != 0.0:
+        # Only a boosted route gets this line: at 0% the header (and the
+        # whole deck) stays byte-for-byte what it was before the boost.
+        if pvt is not None:
+            lines.append(
+                f"supply boosted {_fmt_g(route.vdd_boost_pct)}% above the Liberty "
+                f"voltage: applied {_fmt_g(applied_vdd(pvt.voltage, route.vdd_boost_pct))} V "
+                f"(Liberty characterized at {_fmt_g(pvt.voltage)} V; "
+                f"Liberty tables extrapolated, not re-characterized)")
+        else:
+            lines.append(
+                f"supply boosted {_fmt_g(route.vdd_boost_pct)}% above the Liberty "
+                f"voltage (Liberty tables extrapolated, not re-characterized)")
+    return _header_block("Supply", lines)
 
 
 def _end_cell_name(end: EndSpec) -> str:

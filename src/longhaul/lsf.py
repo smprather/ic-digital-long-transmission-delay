@@ -29,7 +29,7 @@ import spice_tools
 
 from longhaul.cache import _PRE_OSDI, spice_file_reference
 from longhaul.compute import FARM, ComputeBudget, ComputeClient
-from longhaul.config import LsfSettings
+from longhaul.config import LsfSettings, is_local_asset_fallback
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import (
@@ -61,6 +61,11 @@ SCHED_CALL_TIMEOUT_S = 60.0
 BKILL_TIMEOUT_S = 15.0
 # How often an explaining executor may ask why a job is still pending.
 PENDING_REASON_INTERVAL_S = 10.0
+# Post-exit flush window for the `-oo` scheduler log: LSF writes it
+# asynchronously after the job ends and NFS visibility lags the response
+# file, so packratting must wait briefly for it (bounded by the remaining
+# grace period) instead of copying whatever exists at exit.
+LOG_FLUSH_S = 5.0
 
 PENDING, RUNNING, DONE, FAILED, GONE, UNKNOWN = (
     "pending", "running", "done", "failed", "gone", "unknown")
@@ -572,8 +577,20 @@ def absolute_inputs(text: str, base: Path | None = None) -> str:
     for line in text.splitlines(keepends=True):
         pieces, cursor = [], 0
         for start, end, path, _follow in _references(line):
+            resolved = _resolve(path, base)
+            if is_local_asset_fallback(resolved):
+                # A host-local alias under the submit host's temp directory:
+                # no execution host can read it, and this unstaged path
+                # copies nothing that could fix that.
+                raise ConfigError(
+                    f"stage_inputs = false cannot reference the host-local "
+                    f"aliased input {resolved}: it lives in this host's "
+                    "private temp fallback (the umbrella root contains "
+                    "characters the simulator cannot take in a path), which "
+                    "execution hosts cannot read. Enable stage_inputs or "
+                    "move the run root to a path without those characters")
             pieces.append(line[cursor:start])
-            pieces.append(_replacement(line[start:end], _resolve(path, base)))
+            pieces.append(_replacement(line[start:end], resolved))
             cursor = end
         pieces.append(line[cursor:])
         lines.append("".join(pieces))
@@ -593,7 +610,8 @@ class LsfExecutor(ProbeExecutor):
                  study_id: str | None = None, client: ComputeClient | None = None,
                  explain_pending: bool = False, work_dir: Path | None = None,
                  sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 log_flush_s: float | None = None) -> None:
         self.settings = settings
         self._work_dir = (Path(work_dir) if work_dir is not None else
                           Path(settings.work_dir) if settings.work_dir is not None else
@@ -607,6 +625,7 @@ class LsfExecutor(ProbeExecutor):
         self.study_id = study_id or uuid.uuid4().hex[:8]
         self.sleep = sleep
         self.clock = clock
+        self.log_flush_s = LOG_FLUSH_S if log_flush_s is None else float(log_flush_s)
         self._prefix = f"{_PREFIX}{self.study_id}-"
         # The farm cap is a slot in the run's compute budget. With no shared
         # client (a direct construction) this executor keeps today's private
@@ -660,6 +679,15 @@ class LsfExecutor(ProbeExecutor):
         except SimulationFailed as error:
             if isinstance(error, Cancelled):
                 raise
+            # LSF flushes `-oo` output asynchronously (and `bkill` is async):
+            # give the scheduler log a bounded window to become visible on
+            # the shared filesystem before packratting. The job directory
+            # stays intact either way; when the log never arrives its path
+            # is named in error.log_paths below, where LSF will still
+            # deliver it.
+            self._wait_for_scheduler_log(
+                directory, cancel,
+                self.clock() + self._flush_window_s(self.settings.grace_s))
             # Packrat what the worker left behind: its failed/attempt decks
             # and logs, plus the scheduler log and the request/response pair.
             # A plain <edge>.sp / waveform from a *rejected* response is never
@@ -684,7 +712,9 @@ class LsfExecutor(ProbeExecutor):
                                    work_dir / "farm_response.json")
             if copied_scheduler:
                 error.log_paths.insert(0, work_dir / "scheduler.log")
-            elif (directory / "scheduler.log").is_file():
+            else:
+                # Not copied (the flush never arrived in time): name where
+                # LSF will still deliver it, in the kept job directory.
                 error.log_paths.append(directory / "scheduler.log")
             raise
 
@@ -787,6 +817,17 @@ class LsfExecutor(ProbeExecutor):
         except OSError as error:
             raise SimulationFailed(
                 f"cannot copy the LSF job's artifacts back: {error}") from None
+        received = self.clock()
+        # `response.json` is written before the worker exits, but LSF flushes
+        # the `-oo` scheduler log asynchronously after exit: wait out the
+        # remaining grace (bounded by the short flush timeout) for a
+        # non-empty log before copying it and removing the job directory,
+        # or the log is lost with the directory. Transfer time above stays
+        # the response's visibility lag, unpolluted by this wait.
+        self._wait_for_scheduler_log(
+            directory, cancel,
+            min(grace_end, self.clock()
+                + self._flush_window_s(grace_end - self.clock())))
         # The scheduler log and the exact request/response pair ride along, so
         # a published probe dir carries its farm provenance files too.
         self._copy_best_effort(directory / "scheduler.log",
@@ -795,7 +836,6 @@ class LsfExecutor(ProbeExecutor):
                                work_dir / "farm_request.json")
         self._copy_best_effort(directory / "response.json",
                                work_dir / "farm_response.json")
-        received = self.clock()
         # A job whose RUN was never observed (the poll interval outlasted it)
         # reports its whole life as runtime and no queue wait.
         started = submitted if run_start is None else run_start
@@ -817,6 +857,48 @@ class LsfExecutor(ProbeExecutor):
             cancel.wait(self.settings.poll_interval_s)
         else:
             self.sleep(self.settings.poll_interval_s)
+
+    def _flush_window_s(self, remaining_s: float) -> float:
+        """The post-exit log-flush wait: at most the remaining grace period
+        and at most the short flush timeout."""
+        return max(0.0, min(remaining_s, self.log_flush_s))
+
+    @staticmethod
+    def _nonempty_file(path: Path) -> bool:
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except OSError:
+            return False
+
+    def _wait_for_scheduler_log(self, directory: Path,
+                                cancel: CancelToken | None,
+                                deadline: float) -> bool:
+        """Wait until `directory/scheduler.log` is present and non-empty.
+
+        Bounded by `deadline` on this executor's clock and, because a
+        scripted test clock may never advance while its `sleep` is a no-op,
+        by an iteration cap derived from the poll interval and the window
+        (a fake clock then terminates in a bounded number of polls instead
+        of spinning). Returns whether a non-empty log arrived. Cancellation
+        raises `Cancelled`, as the other waits do.
+        """
+        log = directory / "scheduler.log"
+        if self._nonempty_file(log):
+            return True
+        window = max(0.0, deadline - self.clock())
+        interval = self.settings.poll_interval_s
+        max_polls = int(window / interval) + 2 if interval > 0 else 2
+        polls = 0
+        while polls < max_polls:
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+            if self.clock() >= deadline:
+                break
+            polls += 1
+            self._wait_poll(cancel)
+            if self._nonempty_file(log):
+                return True
+        return self._nonempty_file(log)
 
     def _pending_reason(self, job_id: str,
                         cancel: CancelToken | None = None) -> str | None:

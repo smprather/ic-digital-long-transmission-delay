@@ -68,6 +68,38 @@ def current_study_tags() -> tuple[str, ...]:
     return _study_tags.get()
 
 
+class _DetachableFileHandler(logging.FileHandler):
+    """A FileHandler that stays closed once detached.
+
+    Stdlib FileHandler(mode="a") re-opens its file on the next emit after
+    close(), leaking an FD and resurrecting a log a cancelling study just
+    detached while its worker threads were still running. Once closed
+    here, emit() is a no-op: a record raced in by a dying thread goes
+    nowhere instead of reopening the file.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._detached = False
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            self._detached = True
+            super().close()
+        finally:
+            self.release()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.acquire()
+        try:
+            if self._detached:
+                return
+            super().emit(record)
+        finally:
+            self.release()
+
+
 class _StudyTagFilter(logging.Filter):
     """Pass only records emitted while this handler's tag is active."""
 
@@ -93,8 +125,8 @@ def attach_file_log(log_path: Path, *, scoped: bool = True,
     path = Path(log_path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        handler: logging.Handler = logging.FileHandler(path, mode="a",
-                                                       encoding="utf-8")
+        handler: logging.Handler = _DetachableFileHandler(path, mode="a",
+                                                          encoding="utf-8")
     except OSError:
         handler = logging.NullHandler()  # an unwritable log must not break the run
     else:
@@ -155,14 +187,28 @@ def run_log_context(tag: str) -> Generator[str]:
 
 
 def log_tail(path: Path, lines: int = 20) -> str:
-    """The last `lines` lines of a log file, or "" when it cannot be read."""
+    """The last `lines` lines of a log file, or "" when it cannot be read.
+
+    Reads backwards from EOF in 64 KiB chunks and decodes the assembled
+    tail once, so memory is O(tail size) however large the VERBOSE log is
+    (and a multi-byte character split across a chunk boundary survives).
+    """
     if lines <= 0:
         return ""
     try:
-        with Path(path).open(encoding="utf-8", errors="replace") as handle:
-            return "".join(handle.readlines()[-lines:])
+        target = Path(path)
+        position = target.stat().st_size
+        data = b""
+        with target.open("rb") as handle:
+            while position > 0 and data.count(b"\n") <= lines:
+                step = min(65536, position)
+                position -= step
+                handle.seek(position)
+                data = handle.read(step) + data
     except OSError:
         return ""
+    text = data.decode(encoding="utf-8", errors="replace")
+    return "".join(text.splitlines(keepends=True)[-lines:])
 
 
 class _StderrHandler(logging.StreamHandler):
@@ -213,7 +259,7 @@ def configure(verbosity: str | None = None, stream=None, log_dir=None,
             directory = Path(log_dir)
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / name
-            file_handler = logging.FileHandler(path, mode="a", encoding="utf-8")
+            file_handler = _DetachableFileHandler(path, mode="a", encoding="utf-8")
         except OSError:
             path = None  # a read-only log location must not break the run
         else:

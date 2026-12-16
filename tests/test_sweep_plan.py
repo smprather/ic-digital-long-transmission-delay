@@ -473,6 +473,34 @@ def test_a_sweep_range_may_leave_the_slider_bounds(pdk):
     assert len(p.x_values) == 100
 
 
+def test_vdd_boost_axis_plans_boosted_routes(pdk):
+    p = plan(pdk, x={"param": "vdd_boost_pct", "values": [0.0, 6.0, 12.0]})
+    assert p.x_values == (0.0, 6.0, 12.0)
+    assert [r.route.vdd_boost_pct for r in p.routes] == [0.0, 6.0, 12.0]
+
+
+def test_vdd_boost_default_axis_spans_the_configured_range(pdk):
+    # No from/to: the axis is the whole [supply.vdd_boost_pct] range.
+    p = plan(pdk, x={"param": "vdd_boost_pct"}, max_points=100)
+    assert p.x_values[0] == pdk.cfg.vdd_boost_pct.min
+    assert p.x_values[-1] == pdk.cfg.vdd_boost_pct.max
+
+
+@pytest.mark.parametrize("boost", [25.0, -11.0])
+def test_a_fixed_vdd_boost_outside_the_range_is_refused(pdk, boost):
+    with pytest.raises(PlanError, match=r"sweep\.fixed\.vdd_boost_pct.*lies outside"):
+        plan(pdk, x={"param": "length_um", "values": [1000.0]},
+             fixed={"vdd_boost_pct": boost})
+
+
+def test_a_vdd_boost_axis_value_outside_the_range_is_skipped(pdk):
+    # Both bounds are enforced (validate_route, as for the densities): the
+    # in-range point plans, the out-of-range one is recorded as skipped.
+    p = plan(pdk, x={"param": "vdd_boost_pct", "values": [0.0, 25.0]})
+    assert [r.route.vdd_boost_pct for r in p.routes] == [0.0]
+    assert any("vdd_boost_pct" in s for s in p.skipped)
+
+
 def test_a_step_samples_both_endpoints(pdk):
     p = plan(pdk, x={"param": "supply_pin_ohms", "from": 10.0, "to": 200.0,
                      "step": 25.0}, max_points=200)

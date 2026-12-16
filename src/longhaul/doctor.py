@@ -287,7 +287,7 @@ def run_doctor(config: Path, *, local_only: bool = False,
                     fail(f"{key}: {path} does not exist",
                          "create the file or fix the path in the config")
             try:
-                tech = load_tech(config)
+                tech = load_tech(config, run=run)
                 begin = getattr(tech, "begin_run", None)
                 if begin is not None:
                     begin()

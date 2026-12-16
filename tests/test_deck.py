@@ -15,6 +15,7 @@ from helpers import (
 
 from longhaul.deck import (
     Deck,
+    _supply_header,
     auto_tran_step_ps,
     build_deck,
     max_tran_ramp_seconds,
@@ -75,6 +76,28 @@ class Ctx:
 @pytest.fixture
 def ctx(pdk):
     return Ctx(pdk)
+
+
+def test_supply_header_is_unchanged_at_zero_boost(ctx):
+    plain = route(ctx.pdk)
+    assert plain.vdd_boost_pct == 0.0
+    lines = _supply_header(plain, ctx.pvt)
+    assert "boosted" not in " ".join(lines)
+    # The pre-boost wording, byte for byte (the demo route has 50 ohm pins).
+    assert plain.supply_pin_ohms == 50.0
+    assert " ".join("\n".join(lines).split()) == (
+        "* Supply 50 ohm in series with every cell's power pin and ground pin")
+    # And a passed pvt changes nothing at zero boost.
+    assert _supply_header(plain) == lines
+
+
+def test_supply_header_reports_the_applied_supply_when_boosted(ctx):
+    boosted = replace(route(ctx.pdk), vdd_boost_pct=6.0)
+    text = " ".join("\n".join(_supply_header(boosted, ctx.pvt)).split())
+    assert "boosted 6%" in text
+    assert "1.1448 V" in text  # applied: 1.08 V at +6%
+    assert "Liberty characterized at" in text and "1.08 V;" in text
+    assert "extrapolat" in text
 
 
 def cell_of(ctx, family, drive=4):

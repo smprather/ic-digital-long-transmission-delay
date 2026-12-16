@@ -5,7 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from helpers import FakeWireRCBackend, canned_result, fake_tech, keep_alive
+from helpers import FakeWireRCBackend, canned_result, fake_solve, fake_tech, keep_alive
 
 from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.main_window import MainWindow
@@ -157,6 +157,65 @@ def test_concurrent_studies_isolate_thread_pool_logs(tmp_path):
     assert "BETA" not in a_text
     assert "outer-BETA" in b_text and "pool-BETA-0" in b_text and "pool-BETA-1" in b_text
     assert "ALPHA" not in b_text
+
+
+def test_failed_render_attributes_the_tail_to_the_simulator_log_and_caches(
+        qtbot, pdk, tmp_path, monkeypatch):
+    from longhaul.gui import main_window as main_window_module
+    from longhaul.logging_setup import log_tail as real_log_tail
+
+    tech = _gui_tech(pdk, tmp_path / "cache")
+    cycle_log = tmp_path / "cycle.log"
+    cycle_log.write_text("".join(f"cycle line {i}\n" for i in range(30)))
+    study_log = tmp_path / "solve.log"
+    study_log.write_text("study line\n")
+
+    win = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(win))
+    win.show()
+    win._state = "failed"
+    win._failure = ("error: boom", (str(cycle_log),))
+    win._solve_log_path = study_log
+
+    calls = []
+
+    def counting_tail(path, lines=20):
+        calls.append(Path(path))
+        return real_log_tail(path, lines)
+
+    monkeypatch.setattr(main_window_module, "log_tail", counting_tail)
+    win._render()
+    win._render()
+
+    text = win.study_log_label.text()
+    assert "cycle.log" in text
+    assert "Last lines of" in text
+    assert "cycle line 29" in text
+    assert "study line" not in text.split("Last lines of", 1)[1]
+    assert calls == [cycle_log]
+
+
+def test_direct_session_with_a_run_attaches_its_gui_log(tmp_path):
+    from conftest import CONFIG
+
+    from longhaul.run_dir import RunPaths
+
+    run = RunPaths(root=tmp_path / "umbrella", run_id="direct-session")
+    session = GuiSession(CONFIG, run=run)
+    try:
+        assert session.log_path == run.logs_dir / "gui.log"
+        assert session.log_path.is_file()
+        logger("gui.test").warning("direct session marker")
+        assert "direct session marker" in session.log_path.read_text()
+        attached = session._detach_log
+        assert attached is not None
+        session.close()
+        assert session._detach_log is None
+        logger("gui.test").warning("after close marker")
+        assert "after close marker" not in session.log_path.read_text()
+        assert attached is not None
+    finally:
+        session.close()
 
 
 def test_gui_session_uses_root_and_passes_run_paths(pdk, tmp_path, monkeypatch):

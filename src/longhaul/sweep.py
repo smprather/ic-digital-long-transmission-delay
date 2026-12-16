@@ -51,7 +51,7 @@ BELOW_RULES = ("one_below", "fox")
 ABOVE_RULES = ("one_above", "none")
 
 _RANGE_PARAMS = ("width_factor", "spacing_factor", "below_density", "above_density",
-                 "below_scale", "above_scale", "supply_pin_ohms")
+                 "below_scale", "above_scale", "supply_pin_ohms", "vdd_boost_pct")
 _CURVE = tuple[tuple[str, Any], ...]
 
 

@@ -22,11 +22,13 @@ from longhaul.sides import Aggressor, SideRoutes
 
 
 def _circuit(pdk, sides, n=3, length=300.0, layer="Metal4", width_factor=1.0,
-             below_scale=1.0, above_scale=1.0, cfg=None, kind=None, max_tran_ns=None):
+             below_scale=1.0, above_scale=1.0, cfg=None, kind=None, max_tran_ns=None,
+             vdd_boost_pct=0.0):
     cfg = cfg or pdk.cfg
     route = replace(make_route(pdk), layer=layer, length_um=length,
                     width_factor=width_factor, below_scale=below_scale,
-                    above_scale=above_scale, sides=sides)
+                    above_scale=above_scale, sides=sides,
+                    vdd_boost_pct=vdd_boost_pct)
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
     end = end_spec(pdk.cfg, pdk.catalog, route, kind)
     cells = [pdk.catalog.get(route.vth, route.family, route.drive)]
@@ -281,6 +283,56 @@ def test_opposite_polarity_inverts_the_source(pdk):
     assert [t for t, _v in aggressor] == pytest.approx([t for t, _v in victim])
     assert [v for _t, v in aggressor] == pytest.approx(
         [pdk.pvt.voltage - v for _t, v in victim])
+
+
+def test_a_boosted_supply_raises_every_rail_source_and_threshold(pdk):
+    from longhaul.model import applied_vdd
+
+    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("same"))
+    plain, _w = _circuit(pdk, sides)
+    boosted, _w2 = _circuit(pdk, sides, vdd_boost_pct=6.0)
+    applied = applied_vdd(pdk.pvt.voltage, 6.0)
+    assert applied == pytest.approx(1.06 * pdk.pvt.voltage)
+
+    def rail_value(circuit, name):
+        (line,) = [e for e in circuit.elements if e.split()[0] == name]
+        return float(line.split()[-1])
+
+    for name in ("VDD", "VDDL", "VDDN"):
+        assert rail_value(boosted, name) == pytest.approx(applied, rel=1e-9)
+        assert rail_value(plain, name) == pytest.approx(pdk.pvt.voltage, rel=1e-9)
+    # The stimulus and both launched neighbor sources swing to the applied
+    # supply (the opposite neighbor inverts, so it starts there).
+    for prefix in ("VIN", "Vlsrc", "Vrsrc"):
+        line = next(e for e in boosted.elements if e.startswith(prefix + " "))
+        levels = [v for _t, v in _pwl_points(line)]
+        assert max(levels) == pytest.approx(applied, rel=1e-4)
+    # Nodesets sit at the applied levels the arrivals imply.
+    plain_levels = {lv for _n, lv in plain.nodesets}
+    boosted_levels = {lv for _n, lv in boosted.nodesets}
+    assert boosted_levels == {0.0, applied}
+    assert plain_levels == {0.0, pdk.pvt.voltage}
+    # Every crossing threshold scales with the swing.
+    plain_levels_by_name = {m.name: m.targ.level for m in plain.measures
+                            if m.targ is not None}
+    for m in boosted.measures:
+        if m.targ is not None:
+            assert m.targ.level == pytest.approx(
+                1.06 * plain_levels_by_name[m.name], rel=1e-9)
+    # The header says so, with the Liberty voltage beside the applied one
+    # (whitespace-normalised: the comment wrapper may break lines).
+    header = " ".join("\n".join(boosted.header).split())
+    assert "boosted 6%" in header
+    assert "1.1448 V" in header and "1.08 V" in header
+    assert "extrapolat" in header
+
+
+def test_an_unboosted_supply_header_is_unchanged(pdk):
+    sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("same"))
+    plain, _w = _circuit(pdk, sides)
+    assert "boosted" not in "\n".join(plain.header)
+    (vdd,) = [e for e in plain.elements if e.split()[0] == "VDD"]
+    assert float(vdd.split()[-1]) == pytest.approx(pdk.pvt.voltage, rel=1e-9)
 
 
 def test_measures_are_windowed_and_optional(pdk):

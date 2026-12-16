@@ -1,5 +1,6 @@
 """Find and load Liberty sources; check PVT and threshold agreement."""
 
+import contextvars
 import os
 import re
 import threading
@@ -191,13 +192,76 @@ def _cgroup_headroom_bytes(limit_text: str, current_text: str) -> int | None:
         return None
 
 
-def _cgroup_headroom() -> int | None:
+def _ancestors(start: Path, root: Path) -> list[Path]:
+    """`start` and each parent up to and including `root` (never above it)."""
+    chain = [start]
+    current = start
+    while current != root and root in current.parents:
+        current = current.parent
+        chain.append(current)
+    return chain
+
+
+def _read_text_or_none(path: Path) -> str | None:
     try:
-        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
-        current = Path("/sys/fs/cgroup/memory.current").read_text().strip()
+        return path.read_text().strip()
     except OSError:
         return None
-    return _cgroup_headroom_bytes(limit, current)
+
+
+def _cgroup_headroom(proc_cgroup: Path | str = "/proc/self/cgroup",
+                     cgroup_root: Path | str = "/sys/fs/cgroup") -> int | None:
+    """The tightest memory headroom any ancestor cgroup leaves this process.
+
+    Parses ``/proc/self/cgroup``: for cgroup v2 (``0::/<rel>``) walks from
+    ``<cgroup_root>/<rel>`` up to the root reading ``memory.max`` /
+    ``memory.current``; for cgroup v1 (``...memory...:/<rel>``) walks
+    ``<cgroup_root>/memory/<rel>`` up to ``<cgroup_root>/memory`` reading
+    ``memory.limit_in_bytes`` / ``memory.usage_in_bytes`` (sentinels at or
+    above 2**60 are unlimited). The minimum headroom across constrained
+    ancestors, or None when unconstrained or unreadable. Both paths are
+    injectable so tests can build a fake cgroup tree.
+    """
+    root = Path(cgroup_root)
+    try:
+        lines = Path(proc_cgroup).read_text().splitlines()
+    except OSError:
+        return None
+    headrooms: list[int] = []
+    for line in lines:
+        _hierarchy, subsystems, relative = (line.split(":", 2) + ["", "", ""])[:3] \
+            if line.count(":") >= 2 else ("", "", "")
+        rel = relative.strip("/").strip()
+        if not subsystems:
+            # cgroup v2: the unified hierarchy.
+            start = root / rel if rel else root
+            for directory in _ancestors(start, root):
+                limit = _read_text_or_none(directory / "memory.max")
+                if limit is None or limit == "max":
+                    continue
+                current = _read_text_or_none(directory / "memory.current")
+                if current is None:
+                    continue
+                headroom = _cgroup_headroom_bytes(limit, current)
+                if headroom is not None:
+                    headrooms.append(headroom)
+        elif "memory" in subsystems.split(","):
+            # cgroup v1: the memory controller's own subtree.
+            base = root / "memory"
+            start = base / rel if rel else base
+            for directory in _ancestors(start, base):
+                limit_text = _read_text_or_none(directory / "memory.limit_in_bytes")
+                usage_text = _read_text_or_none(directory / "memory.usage_in_bytes")
+                if limit_text is None or usage_text is None:
+                    continue
+                try:
+                    limit, usage = int(limit_text), int(usage_text)
+                except ValueError:
+                    continue
+                if limit >= 1 << 60:
+                    continue  # the "unlimited" sentinel
+                headrooms.append(max(0, limit - usage))
+    return min(headrooms) if headrooms else None
 
 
 def available_memory() -> int | None:
@@ -228,9 +292,14 @@ def liberty_pool_plan(paths: list[Path], pinned: int | None) -> PoolPlan:
     peaks = sorted((_estimated_peak(path) for path in paths), reverse=True)
     largest = peaks[0] if peaks else 0
     available = available_memory()
-    ceiling = int(available * 0.9) if available else None
-    if ceiling is not None and ceiling <= 0:
-        ceiling = None
+    if available is None:
+        ceiling = None  # unknown memory: no ceiling can be derived
+    elif available <= 0:
+        # Known to be exhausted (e.g. a cgroup at its limit): enforce a
+        # minimal positive ceiling rather than going unbounded.
+        ceiling = 1
+    else:
+        ceiling = max(1, int(available * 0.9))
     if not paths:
         pool = 0
     elif pinned:
@@ -248,6 +317,11 @@ def liberty_pool_plan(paths: list[Path], pinned: int | None) -> PoolPlan:
         pool = min(len(paths), os.cpu_count() or 1)
     return PoolPlan(pool=pool, largest_peak=largest, available=available,
                     ceiling=ceiling)
+
+
+# `warnings.catch_warnings` mutates process-global filter/showwarning state
+# and is not thread-safe: one parse at a time may hold it (see _parse_files).
+_WARNINGS_LOCK = threading.Lock()
 
 
 def _parse_files(
@@ -339,29 +413,47 @@ def _parse_files(
         if plan.pool <= 1:
             return [parse_one(path) for path in paths]
         with ThreadPoolExecutor(max_workers=plan.pool) as pool:
-            return list(pool.map(parse_one, paths))
+            # A fresh context copy per task: pool threads otherwise lose the
+            # caller's contextvars (study log tags), and sharing one Context
+            # across threads raises RuntimeError.
+            futures = [pool.submit(contextvars.copy_context().run, parse_one, path)
+                       for path in paths]
+            return [future.result() for future in futures]
 
     caught_records: list[warnings.WarningMessage] = []
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            try:
-                return run_all()
-            finally:
-                caught_records = list(caught)
-    finally:
-        logged = False
-        for warning in caught_records:
-            if (issubclass(warning.category, UserWarning)
-                    and "look-around" in str(warning.message)):
-                if not logged:
-                    logger("liberty").warning("%s", warning.message)
-                    logged = True
-            else:
-                # Captured only so look-around can be deduplicated;
-                # anything else belongs to the caller, as if never caught.
-                warnings.warn_explicit(warning.message, warning.category,
-                                       warning.filename, warning.lineno)
+    result: list[liberty_tools.LibertyDocument] | None = None
+    error: BaseException | None = None
+    # Serialised: catch_warnings mutates global state, so two concurrent
+    # parses must not hold it at once. The filter is narrow (look-around
+    # only) instead of process-wide "always", and non-look-around warnings
+    # are re-emitted below, outside both the lock and the context, so they
+    # reach the caller's handlers as if never caught (never inside, which
+    # would recurse).
+    with _WARNINGS_LOCK, warnings.catch_warnings(record=True) as caught:
+        warnings.filterwarnings(
+            "always", message=".*look-around.*", category=UserWarning)
+        try:
+            result = run_all()
+        except BaseException as exc:  # noqa: BLE001 - re-raised after re-emission below
+            error = exc
+        finally:
+            caught_records = list(caught)
+    logged = False
+    for warning in caught_records:
+        if (issubclass(warning.category, UserWarning)
+                and "look-around" in str(warning.message)):
+            if not logged:
+                logger("liberty").warning("%s", warning.message)
+                logged = True
+        else:
+            # Captured only so look-around can be deduplicated;
+            # anything else belongs to the caller, as if never caught.
+            warnings.warn_explicit(warning.message, warning.category,
+                                   warning.filename, warning.lineno)
+    if error is not None:
+        raise error
+    assert result is not None
+    return result
 
 
 def liberty_cell_pattern(cfg: Config) -> str:

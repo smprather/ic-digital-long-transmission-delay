@@ -90,6 +90,32 @@ def test_sweep_redraw_on_a_hidden_tab_emits_no_constrained_layout_warning(
     assert _constrained(caught) == []
 
 
+def test_waveform_completed_on_another_main_tab_redraws_when_solve_returns(
+        qtbot, gui_tech):
+    from helpers import canned
+    from matplotlib.layout_engine import ConstrainedLayoutEngine
+
+    w = window(qtbot, gui_tech)
+    w.show()
+    _pump(qtbot, 50)
+    w.tabs.setCurrentWidget(w.wave_canvas)  # the inner waveform tab is selected
+    w.main_tabs.setCurrentIndex(1)  # ...but the Sweep main tab is in front
+    _pump(qtbot, 50)
+
+    # A solve completes while its waveform tab is hidden behind Sweep.
+    result = canned(w.route(), 0.5)
+    w._draw_waveform(result, gui_tech)
+    assert w._wave_dirty
+
+    w.main_tabs.setCurrentIndex(0)
+    qtbot.waitUntil(
+        lambda: isinstance(w.wave_figure.get_layout_engine(),
+                           ConstrainedLayoutEngine)
+        and not w._wave_dirty,
+        timeout=5000)
+    assert w._wave_state[0] == "result"
+
+
 def test_blank_waveform_at_zero_size_applies_no_constrained_layout(
         qtbot, gui_tech):
     from matplotlib.layout_engine import ConstrainedLayoutEngine

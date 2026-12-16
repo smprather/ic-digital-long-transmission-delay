@@ -742,8 +742,9 @@ def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_
     # The study keeps the geometry it was saved with, not the Solve tab's 3 mm.
     assert out.locked["length_um"] == 5000.0
     assert {k: v for k, v in out.fixed.items()
-            if k not in ("below_scale", "above_scale")} == problem.fixed
+            if k not in ("below_scale", "above_scale", "vdd_boost_pct")} == problem.fixed
     assert (out.fixed["below_scale"], out.fixed["above_scale"]) == (1.0, 1.0)
+    assert out.fixed["vdd_boost_pct"] == 0.0  # the shipped file predates the field
     assert out.locked["max_tran_ns"] == problem.max_tran_ns == 0.4
     assert out.weights == problem.weights
     assert out.seed_max == problem.seed_max
@@ -2915,3 +2916,28 @@ def test_an_exclusion_hidden_by_another_filter_survives_its_popup(qtbot, pdk, tm
     assert "Metal1 (0)" in [item.text() for item in popup.items()]
     popup.apply_button.click()
     assert tab.column_filters()["Routing layer"] == Excluded(frozenset({"Metal1"}))
+
+
+def test_vdd_boost_is_a_locked_fixed_parameter_with_a_voltage_readout(win):
+    from longhaul.model import applied_vdd
+
+    tab = win.optimize_tab
+    lib = tab.tech.pvt.voltage
+    win.main_tabs.setCurrentIndex(2)
+    assert tab.vdd_boost_slider.value() == 0.0
+    assert tab.vdd_boost_voltage_label.text() == f"{lib:.4g} V"
+
+    tab.vdd_boost_slider.setValue(6.0)
+    problem = tab.problem()
+    assert problem.locked["vdd_boost_pct"] == 6.0
+    assert "vdd_boost_pct" not in problem.free
+    text = tab.vdd_boost_voltage_label.text()
+    assert f"{applied_vdd(lib, 6.0):.4g} V" in text
+    assert "extrapolation" in text
+    assert "VDD boost" in tab.base_label.text() or "+6" in tab.base_label.text()
+
+    tab.copy_from_main()
+    win.vdd_boost_slider.setValue(3.0)
+    tab.copy_from_main()
+    assert tab.problem().locked["vdd_boost_pct"] == 3.0
+    assert tab.vdd_boost_slider.value() == 3.0

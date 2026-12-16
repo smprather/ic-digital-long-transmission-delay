@@ -197,6 +197,21 @@ max = 200.0
 # Sliders snap to step, and a tick marks every step.
 step = 10.0
 
+# Applied supply as a percentage of the Liberty library voltage: the deck's
+# supply sources (and everything reckoned from them: stimulus, thresholds,
+# stored energy, IR drops) run at liberty_voltage * (1 + vdd_boost_pct / 100),
+# so a route can be simulated at the supply a design actually runs at even
+# when that is above what the library was characterized at. The Liberty
+# delay, transition and capacitance tables stay read at the library voltage:
+# above it the results are an extrapolation, not a re-characterization.
+# Default 0 reproduces the library-voltage decks exactly. A negative value
+# is a droop below the library voltage.
+[supply.vdd_boost_pct]
+default = 0.0
+min = -10.0
+max = 20.0
+step = 1.0
+
 [solve]
 # Max-transition slider default, in ns. The slider's range runs from the
 # smallest to the largest input-slew index of the selected cell's Liberty

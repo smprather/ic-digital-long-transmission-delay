@@ -173,6 +173,35 @@ def test_two_concurrent_study_logs_do_not_clobber_each_other(tmp_path):
     assert list(logger().handlers) == session_handlers
 
 
+def test_a_detached_handler_never_reopens_its_file(tmp_path):
+    configure(stream=io.StringIO())
+    handler, detach = attach_file_log(tmp_path / "study.log", scoped=False)
+    logger().warning("before detach")
+    before = (tmp_path / "study.log").read_text()
+    assert "before detach" in before
+
+    detach()
+    record = logging.LogRecord("longhaul", logging.WARNING, __file__, 1,
+                               "after detach", (), None)
+    handler.emit(record)
+
+    assert handler.stream is None
+    assert (tmp_path / "study.log").read_text() == before
+
+
+def test_configure_file_handler_is_detachable_too(tmp_path):
+    configure(stream=io.StringIO(), log_dir=tmp_path / "logs")
+    _streams, files = _handlers_by_type(logger())
+    assert len(files) == 1
+    handler = files[0]
+    handler.close()
+    record = logging.LogRecord("longhaul", logging.WARNING, __file__, 1,
+                               "after close", (), None)
+    handler.emit(record)
+    assert handler.stream is None
+    assert "after close" not in (tmp_path / "logs" / "longhaul.log").read_text()
+
+
 def test_log_tail_reads_last_lines_and_tolerates_missing_files(tmp_path):
     path = tmp_path / "x.log"
     path.write_text("one\ntwo\nthree\n")
@@ -181,3 +210,35 @@ def test_log_tail_reads_last_lines_and_tolerates_missing_files(tmp_path):
     assert log_tail(path) == "one\ntwo\nthree\n"
     assert log_tail(tmp_path / "missing.log") == ""
     assert log_tail(path, 0) == ""
+
+
+def test_log_tail_bounds_reads_on_a_large_file_with_utf8(tmp_path):
+    import tracemalloc
+
+    path = tmp_path / "big.log"
+    lines = [f"line {i} " + "x" * 100 for i in range(3000)]
+    lines[-1] = "last café line"
+    lines[-2] = "second-to-last ☃ snowman"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert path.stat().st_size > 128 * 1024
+
+    tracemalloc.start()
+    try:
+        tail = log_tail(path, 2)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert tail == "second-to-last ☃ snowman\nlast café line\n"
+    assert peak < 1024 * 1024
+
+
+def test_log_tail_handles_crlf_and_short_files(tmp_path):
+    crlf = tmp_path / "crlf.log"
+    crlf.write_bytes("one\r\ncafé\r\nthree\r\n".encode())
+
+    assert log_tail(crlf, 2) == "café\r\nthree\r\n"
+    assert log_tail(crlf, 99) == "one\r\ncafé\r\nthree\r\n"
+    empty = tmp_path / "empty.log"
+    empty.write_text("")
+    assert log_tail(empty) == ""

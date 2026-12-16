@@ -631,6 +631,55 @@ def test_closing_the_window_mid_sweep_cancels_it(qtbot, pdk, tmp_path):
     assert worker.isFinished() and worker.token.cancelled
 
 
+def test_enlarged_plot_applies_constrained_layout_once_shown(win, qtbot):
+    import warnings
+
+    from matplotlib.layout_engine import ConstrainedLayoutEngine
+
+    win.show()
+    win.main_tabs.setCurrentIndex(1)
+    configure(win.sweep_tab)
+    win.sweep_tab.add_metric("n_stages")
+    win.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
+    name = "n_stages"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        dialog = win.sweep_tab.enlarge(name)
+        qtbot.waitUntil(
+            lambda: isinstance(dialog.layout().itemAt(0).widget()
+                               .figure.get_layout_engine(),
+                               ConstrainedLayoutEngine),
+            timeout=5000)
+    assert not [w for w in caught if "constrained_layout" in str(w.message)]
+    dialog.close()
+
+
+def test_sweep_finished_on_a_hidden_tab_redraws_when_shown(win, qtbot):
+    from matplotlib.layout_engine import ConstrainedLayoutEngine
+
+    win.show()
+    win.main_tabs.setCurrentIndex(1)
+    configure(win.sweep_tab)
+    win.sweep_tab.run_button.click()
+    win.main_tabs.setCurrentIndex(0)  # leave the sweep running behind Solve
+    qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
+    qtbot.wait(100)
+
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+
+    def all_constrained():
+        figures = [c.figure for c in tab.plot_canvases.values()]
+        figures.append(tab.legend_figure)
+        return bool(tab.plot_canvases) and all(
+            isinstance(f.get_layout_engine(), ConstrainedLayoutEngine)
+            for f in figures)
+
+    qtbot.waitUntil(all_constrained, timeout=5000)
+    assert not tab._plots_dirty
+
+
 def test_clicking_a_plot_enlarges_it(win, qtbot):
     win.main_tabs.setCurrentIndex(1)
     configure(win.sweep_tab)
@@ -1634,3 +1683,42 @@ def test_a_failed_load_keeps_the_current_file(win, tmp_path, monkeypatch):
     tab.load_button.click()
     assert tab.current_path == good.resolve()
     assert tab.status_label.text()
+
+
+def test_vdd_boost_is_a_sweep_axis_and_an_editable_fixed(win):
+    from longhaul.model import applied_vdd
+
+    tab = win.sweep_tab
+    lib = tab.tech.pvt.voltage
+    win.main_tabs.setCurrentIndex(1)
+    assert tab.x_combo.findData("vdd_boost_pct") >= 0
+    assert tab.group_rows[0].param.findData("vdd_boost_pct") >= 0
+
+    choose(tab.x_combo, "vdd_boost_pct")
+    assert tab._x_param() == "vdd_boost_pct"
+    assert tab._x.start.text().strip() not in ("", "0")
+    assert tab.fixed_values()["vdd_boost_pct"] == 0.0
+
+    choose(tab.x_combo, "length_um")
+    item = tab.fixed_table.item(tab._fixed_row["vdd_boost_pct"], 1)
+    assert item.flags() & Qt.ItemFlag.ItemIsEditable
+    item.setText("6")
+    tab._on_fixed_changed(item)
+    assert tab.fixed_values()["vdd_boost_pct"] == 6.0
+    text = tab.vdd_boost_voltage_label.text()
+    assert f"{applied_vdd(lib, 6.0):.4g} V" in text
+    assert "extrapolation" in text
+
+
+def test_vdd_boost_copies_from_solve_and_round_trips_a_sweep_file(win, tmp_path):
+    tab = win.sweep_tab
+    win.vdd_boost_slider.setValue(4.0)
+    tab.copy_from_main()
+    assert tab.fixed_values()["vdd_boost_pct"] == 4.0
+
+    configure(tab)
+    saved = tab.spec()
+    assert saved.fixed["vdd_boost_pct"] == 4.0
+    tab.set_fixed({"vdd_boost_pct": 0.0})
+    tab.set_spec(saved)
+    assert tab.fixed_values()["vdd_boost_pct"] == 4.0

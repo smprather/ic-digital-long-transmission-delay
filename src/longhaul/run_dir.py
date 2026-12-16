@@ -10,7 +10,8 @@ consults ``XDG_CACHE_HOME``, ``TMPDIR`` or ``~/.cache``.
 
 import os
 import threading
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Generator, Mapping, MutableMapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,11 +25,11 @@ def resolve_umbrella(root: Path | str | None = None, *,
     """The umbrella directory: explicit root, else $LONGHAUL_ROOT, else
     ``<launch dir>/longhaul``. A relative root resolves against the launch
     directory, never the process's current directory."""
-    launch = LAUNCH_DIR if launch_dir is None else Path(launch_dir)
+    launch = LAUNCH_DIR if launch_dir is None else Path(launch_dir).expanduser()
     chosen = root if root else environ.get("LONGHAUL_ROOT")
     if not chosen:
         return (launch / "longhaul").resolve()
-    path = Path(chosen)
+    path = Path(chosen).expanduser()
     return (path if path.is_absolute() else launch / path).resolve()
 
 
@@ -136,12 +137,30 @@ _auto: RunPaths | None = None
 
 def set_run_paths(paths: RunPaths | None) -> RunPaths | None:
     """Pin `paths` as the active run (or clear the pin with None).
-    Returns the previously active paths, if any."""
+    Returns the previously pinned paths, if any. The lazily created auto
+    run is never returned: restoring it would promote it to a permanent pin
+    and break `current_run_paths()`'s umbrella-change reset."""
     global _pinned
     with _lock:
-        previous = _pinned if _pinned is not None else _auto
+        previous = _pinned
         _pinned = paths
         return previous
+
+
+@contextmanager
+def pinned_run_paths(paths: RunPaths | None) -> Generator[None]:
+    """Pin `paths` as the active run for the block, restoring the prior pin.
+
+    With None the ambient state is left untouched, so callers holding an
+    explicit run can simply wrap their work in this."""
+    if paths is None:
+        yield
+        return
+    previous = set_run_paths(paths)
+    try:
+        yield
+    finally:
+        set_run_paths(previous)
 
 
 def reset_run_paths() -> None:

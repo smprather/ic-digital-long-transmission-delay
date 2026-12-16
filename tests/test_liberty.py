@@ -512,6 +512,98 @@ def test_memory_readers_parse_meminfo_and_cgroup_texts():
     assert _cgroup_headroom_bytes("junk", "250") is None
 
 
+def _cgroup_tree(tmp_path, entries):
+    """A fake cgroup root + /proc/self/cgroup, from {relpath: {name: text}}."""
+    root = tmp_path / "cgroup"
+    for relpath, files in entries.items():
+        directory = root / relpath
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, text in files.items():
+            (directory / name).write_text(text)
+    return root
+
+
+def test_cgroup_v2_headroom_walks_to_the_tightest_ancestor(tmp_path):
+    from longhaul.liberty import _cgroup_headroom
+
+    root = _cgroup_tree(tmp_path, {
+        "": {"memory.max": "10000", "memory.current": "1000"},
+        "user.slice": {"memory.max": "4000", "memory.current": "1500"},
+        "user.slice/job.scope": {"memory.max": "max", "memory.current": "500"},
+    })
+    proc = tmp_path / "self-cgroup"
+    proc.write_text("0::/user.slice/job.scope\n")
+    # Root leaves 9000, the slice leaves 2500, the scope is unconstrained.
+    assert _cgroup_headroom(proc, root) == 2500
+
+
+def test_cgroup_v1_headroom_reads_the_memory_subtree(tmp_path):
+    from longhaul.liberty import _cgroup_headroom
+
+    root = _cgroup_tree(tmp_path, {
+        "memory": {"memory.limit_in_bytes": str(1 << 62),
+                   "memory.usage_in_bytes": "100"},
+        "memory/docker": {"memory.limit_in_bytes": "8000",
+                          "memory.usage_in_bytes": "3000"},
+        "memory/docker/abc": {"memory.limit_in_bytes": str((1 << 60) + 5),
+                              "memory.usage_in_bytes": "999999"},
+    })
+    proc = tmp_path / "self-cgroup"
+    proc.write_text("7:memory:/docker/abc\n0::/docker/abc\n")
+    # The >= 2**60 sentinels are unlimited; only docker's 5000 constrains.
+    # (The v2 line finds no memory.max under the fake root and adds nothing.)
+    assert _cgroup_headroom(proc, root) == 5000
+
+
+def test_cgroup_headroom_is_none_when_unconstrained_or_unreadable(tmp_path):
+    from longhaul.liberty import _cgroup_headroom
+
+    root = _cgroup_tree(tmp_path, {
+        "": {"memory.max": "max", "memory.current": "10"},
+    })
+    proc = tmp_path / "self-cgroup"
+    proc.write_text("0::/\n")
+    assert _cgroup_headroom(proc, root) is None
+    assert _cgroup_headroom(tmp_path / "missing-proc", root) is None
+
+
+def test_pool_plan_zero_available_still_enforces_a_ceiling(tmp_path, monkeypatch):
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 0)
+    paths = [_sparse(tmp_path, f"{c}.lib", 10_000_000) for c in "abc"]
+    plan = liberty.liberty_pool_plan(paths, None)
+    assert plan.available == 0
+    assert plan.ceiling == 1  # minimal positive, never unbounded None
+    assert plan.pool == 1
+
+
+def test_parse_pool_propagates_contextvars(tmp_path, monkeypatch):
+    import contextvars
+
+    from longhaul import liberty
+
+    tag = contextvars.ContextVar("longhaul-test-tag")
+    seen = []
+
+    def recording(path, **kwargs):
+        seen.append(tag.get("unset"))
+        return object()
+
+    monkeypatch.setattr(liberty_tools, "parse_file", recording)
+    monkeypatch.setattr(liberty, "available_memory", lambda: 10**12)
+    paths = [_sparse(tmp_path, f"{c}.lib", 10) for c in "ab"]
+    # Two threads + pool 2 (huge fake memory): parse_one runs off-thread and
+    # must still see the caller's contextvar.
+    token = tag.set("study-7")
+    try:
+        # workers=2 pins the pool at the path count here.
+        liberty._parse_files(paths, 2)
+    finally:
+        tag.reset(token)
+    assert seen == ["study-7", "study-7"]
+
+
 def test_liberty_workers_config_pins_the_pool(tmp_path, monkeypatch):
     from dataclasses import replace
 

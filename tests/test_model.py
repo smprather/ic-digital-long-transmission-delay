@@ -10,6 +10,7 @@ from longhaul.model import (
     RouteInputs,
     WireModel,
     above_choices,
+    applied_vdd,
     below_choices,
     default_route,
     end_spec,
@@ -44,6 +45,45 @@ def test_end_spec_variants(pdk):
     assert (rest.kind, rest.cell.name, rest.fanout) == ("restorer", "sg13cmos5l_inv_2", 3)
     with pytest.raises(ValueError):
         end_spec(cfg, catalog, r, "nope")
+
+
+def test_applied_vdd_scales_the_liberty_voltage():
+    assert applied_vdd(1.08, 0.0) == exact(1.08)
+    assert applied_vdd(1.08, 6.0) == exact(1.08 * 1.06)
+    assert applied_vdd(0.675, 6.0) == exact(0.7155)
+    assert applied_vdd(1.08, -10.0) == exact(1.08 * 0.9)
+
+
+@pytest.mark.parametrize("boost", [25.0, -15.0])
+def test_validate_route_rejects_an_out_of_range_boost(pdk, boost):
+    cfg = pdk.cfg
+    r = replace(route(pdk), vdd_boost_pct=boost)
+    with pytest.raises(RouteError, match="vdd_boost_pct"):
+        validate_route(cfg, pdk.catalog, pdk.stack, r)
+
+
+@pytest.mark.parametrize("boost", [float("inf"), float("nan")])
+def test_validate_route_rejects_a_non_finite_boost(pdk, boost):
+    r = replace(route(pdk), vdd_boost_pct=boost)
+    with pytest.raises(RouteError, match="vdd_boost_pct.*finite"):
+        validate_route(pdk.cfg, pdk.catalog, pdk.stack, r)
+
+
+def test_route_facts_record_applied_and_liberty_supply(pdk):
+    cfg, catalog = pdk.cfg, pdk.catalog
+    boosted = replace(route(pdk), vdd_boost_pct=6.0)
+    wire = wire_model(*pdk.model_args, boosted, cap_fn=fake_cap)
+    f = route_facts(cfg, pdk.pvt, catalog, boosted, wire,
+                    end_spec(cfg, catalog, boosted), 4)
+    assert f.vdd == exact(applied_vdd(pdk.pvt.voltage, 6.0))
+    assert f.liberty_vdd == exact(pdk.pvt.voltage)
+    # At the default boost the two supplies are the same number.
+    plain = route(pdk)
+    f0 = route_facts(cfg, pdk.pvt, catalog, plain,
+                     wire_model(*pdk.model_args, plain, cap_fn=fake_cap),
+                     end_spec(cfg, catalog, plain), 4)
+    assert plain.vdd_boost_pct == 0.0
+    assert f0.vdd == f0.liberty_vdd == exact(pdk.pvt.voltage)
 
 
 def test_route_facts_splits_and_c_sw(pdk):

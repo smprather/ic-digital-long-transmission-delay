@@ -68,6 +68,19 @@ def test_solve_json(capsys):
 
 
 @pytest.mark.slow
+def test_solve_set_vdd_boost_warns_on_stderr_and_keeps_json_valid(capsys, tmp_path):
+    code = main(["solve", "--config", str(_fast_config(tmp_path)),
+                 "--set", "length_um=2000", "--set", "vdd_boost_pct=6", "--json"])
+    assert code == 0
+    captured = capsys.readouterr()
+    doc = json.loads(captured.out)  # stdout is still one JSON document
+    assert doc["route"]["vdd_boost_pct"] == 6.0
+    assert doc["vdd_v"] == pytest.approx(1.08 * 1.06, rel=1e-9)
+    assert "extrapolat" in captured.err
+    assert "1.145" in captured.err  # the applied supply, %.4g of 1.1448 V
+
+
+@pytest.mark.slow
 def test_solve_reports_the_cuts_chosen_for_an_implicit_default(capsys):
     args = ["solve", "--config", str(CONFIG), "--set", "length_um=50",
             "--set", "width_factor=10", "--json"]
@@ -287,6 +300,67 @@ def test_sweep_requires_the_plotting_packages_before_loading_tools(
     err = capsys.readouterr().err
     assert missing in err and "longhaul[plots]" in err
     assert not out.exists()
+
+
+def test_an_unwritable_root_exits_2_without_a_traceback(tmp_path, capsys):
+    from longhaul.run_dir import RunPaths, current_run_paths, set_run_paths
+
+    previous = RunPaths(root=tmp_path / "previous", run_id="previous-run")
+    set_run_paths(previous)
+    root_file = tmp_path / "root-is-a-file"
+    root_file.write_text("x")
+    try:
+        code = main(["check", "--config", str(CONFIG), "--root", str(root_file)])
+    finally:
+        restored = current_run_paths()
+        set_run_paths(None)
+
+    assert code == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: cannot read or write")
+    assert "Traceback" not in err
+    assert restored is previous
+
+
+def test_sweep_and_optimize_help_describe_the_run_defaults(capsys):
+    for command, expected in (("sweep", "sweeps directory"),
+                              ("optimize", "optimizations directory")):
+        with pytest.raises(SystemExit) as exited:
+            main([command, "--help"])
+        assert exited.value.code == 0
+        out = capsys.readouterr().out
+        assert expected in out
+        assert "under the cache" not in out
+
+
+def test_demo_gui_passes_the_demo_log_path_to_the_session(qtbot, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QApplication
+
+    captured = {}
+
+    class FakeSession:
+        def __init__(self, config, **kwargs):
+            captured["config"] = config
+            captured.update(kwargs)
+            self.log_path = kwargs.get("log_path")
+            self.startup_error = None
+
+        def start(self):
+            from PyQt6.QtCore import QTimer
+
+            QTimer.singleShot(0, lambda: QApplication.instance().exit(0))
+
+        def close(self):
+            captured["closed"] = True
+
+    monkeypatch.setattr("longhaul.gui.session.GuiSession", FakeSession)
+    root = tmp_path / "umbrella"
+
+    assert main(["demo", "--gui", "--root", str(root)]) == 0
+
+    run = captured["run"]
+    assert captured["log_path"] == run.logs_dir / "demo.log"
+    assert captured.get("closed") is True
 
 
 def test_gui_reports_the_missing_gui_extra(monkeypatch, capsys):
@@ -595,7 +669,8 @@ def test_cli_summary_lists_supply(result, capsys):
                 facts=replace(result.facts, vdd=1.2))
     _print_summary(r)
     out = capsys.readouterr().out
-    assert "\nSupply:\n  IR drop (worst): 2.50 % of VDD\n  IR drop (worst): 30.0 mV\n" in out
+    assert ("\nSupply:\n  Supply VDD: 1.20 V\n  Cell pin VDD (worst): 1.17 V\n"
+            "  IR drop (worst): 2.50 % of VDD\n  IR drop (worst): 30.0 mV\n") in out
     assert "IR drop, output rise: 2.50 %" in out
     assert "IR drop, output fall: 1.67 %" in out
     assert "IR drop worst stage: 2" in out

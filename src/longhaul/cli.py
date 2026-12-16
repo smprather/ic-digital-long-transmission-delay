@@ -22,6 +22,7 @@ from longhaul.liberty import find_libraries
 from longhaul.logging_setup import attach_file_log, configure, logger
 from longhaul.model import (
     RouteInputs,
+    applied_vdd,
     default_route,
     promote_via_cuts,
     rc_precheck,
@@ -48,7 +49,7 @@ from longhaul.optimize_io import (
 )
 from longhaul.optimize_io import write_html as write_optimize_html
 from longhaul.optimize_spec import check_problem, load_problem, parse_value
-from longhaul.run_dir import RunPaths, create_run_paths, current_run_paths
+from longhaul.run_dir import RunPaths, create_run_paths, set_run_paths
 from longhaul.solve import SolveResult, solve
 from longhaul.solve_file import load_solve
 from longhaul.sweep import (
@@ -108,10 +109,6 @@ def _load(config, *, report: bool = True, run: RunPaths | None = None) -> Tech:
         return load_tech(config, cache_dir=run.cache_dir,
                          progress=_load_progress(), run=run)
     return load_tech(config, progress=_load_progress())
-
-
-def _active_run(args) -> RunPaths:
-    return getattr(args, "_run", None) or current_run_paths()
 
 
 def _active_log(args) -> Path | None:
@@ -328,6 +325,13 @@ def _solve(args) -> int:
     if ("via_cuts" not in overrides
             and not (solve_file is not None and "via_cuts" in solve_file.values)):
         route = promote_via_cuts(tech.cfg, tech.stack, route)
+    if route.vdd_boost_pct > 0:
+        # To stderr always: --json keeps stdout to one JSON document.
+        print(f"warning: applied supply "
+              f"{applied_vdd(tech.pvt.voltage, route.vdd_boost_pct):.4g} V "
+              f"(+{route.vdd_boost_pct:g}%) exceeds the Liberty library's "
+              f"characterized voltage ({tech.pvt.voltage:g} V); "
+              f"Liberty tables are extrapolated", file=sys.stderr)
     result, interrupted = _run_solve(tech, route, max_tran_ns, sigma=sigma)
     # JSON mode keeps stdout to one document; the human rendering goes to stderr.
     if (log_path := _active_log(args)) is not None:
@@ -687,7 +691,8 @@ def _gui(args) -> int:
     session = GuiSession(args.config, solve_path=getattr(args, "solve", None),
                          sweep_path=getattr(args, "sweep", None),
                          opt_path=getattr(args, "opt", None),
-                         run=getattr(args, "_run", None))
+                         run=getattr(args, "_run", None),
+                         log_path=getattr(args, "_log_path", None))
     try:
         session.start()
         code = app.exec()
@@ -758,7 +763,8 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--max-points", type=int, default=None,
                            help="route budget (overrides the sweep file)")
             p.add_argument("--out", type=Path, default=None,
-                           help="run directory (default: a new one under the cache)")
+                           help="run directory (default: a new one under the "
+                                "run's sweeps directory)")
             p.add_argument("--html", action="store_true", help="also write index.html")
             p.add_argument("--strict", action="store_true",
                            help="refuse a replay whose settings changed")
@@ -770,7 +776,8 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--budget-sims", type=int, default=None,
                            help="newly simulated probes allowed (overrides the file)")
             p.add_argument("--out", type=Path, default=None,
-                           help="run directory (default: a new one under the cache)")
+                           help="run directory (default: a new one under the "
+                                "run's optimizations directory)")
             p.add_argument("--html", action="store_true", help="also write optimize.html")
             p.add_argument("--strict", action="store_true",
                            help="refuse a replay whose settings changed")
@@ -800,15 +807,23 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    run = create_run_paths(root=getattr(args, "root", None))
-    run.configure_matplotlib_env()
-    log_path = configure(log_dir=run.logs_dir, name=f"{args.command}.log")
-    args._run = run
-    args._log_path = log_path
-    logger("cli").verbose("start command=%s run_id=%s root=%s log=%s argv=%s",
-                          args.command, run.run_id, run.root, log_path,
-                          sys.argv[1:] if argv is None else argv)
+    previous_run = None
+    run_pinned = False
+    log_path = None
     try:
+        # Creating the run umbrella can itself fail (a read-only launch
+        # directory or --root): that is an ordinary OSError exit below,
+        # never a traceback before the error handling is in place.
+        run = create_run_paths(root=getattr(args, "root", None), activate=False)
+        run.configure_matplotlib_env()
+        previous_run = set_run_paths(run)
+        run_pinned = True
+        log_path = configure(log_dir=run.logs_dir, name=f"{args.command}.log")
+        args._run = run
+        args._log_path = log_path
+        logger("cli").verbose("start command=%s run_id=%s root=%s log=%s argv=%s",
+                              args.command, run.run_id, run.root, log_path,
+                              sys.argv[1:] if argv is None else argv)
         code = args.handler(args)
         logger("cli").verbose("finish command=%s exit=%d", args.command, code)
         return code
@@ -840,6 +855,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         logger("cli").exception("unhandled exception during longhaul %s", args.command)
         raise
+    finally:
+        if run_pinned:
+            set_run_paths(previous_run)
 
 
 if __name__ == "__main__":

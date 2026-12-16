@@ -272,6 +272,38 @@ def test_lpe_failure_preserves_work_and_uses_run_tmp(tmp_path, monkeypatch):
     assert list(run_tmp.iterdir()) == []
 
 
+def test_lpe_script_names_its_output_relatively(tmp_path):
+    # The output file does not exist yet and Magic runs in its directory, so
+    # the script must name the bare filename: aliasing the full output path
+    # would send Magic's output into an alias tree the caller never reads
+    # whenever the scratch path holds a Tcl-unsafe character.
+    from longhaul import lpe
+
+    out = tmp_path / "job[1]" / "work" / "buf_4.spice"
+    script = lpe._script(tmp_path / "cells.gds", "buf_4", out)
+    assert "ext2spice -o {buf_4.spice}" in script
+    assert "job[1]" not in script
+
+
+def test_lpe_run_magic_writes_output_under_a_bracketed_tmp_dir(tmp_path, monkeypatch):
+    from longhaul import lpe
+
+    _fake_magic(tmp_path, monkeypatch,
+                "printf '* fake cell\\n' > cell.spice\n")
+    magicrc = tmp_path / "x.magicrc"
+    magicrc.write_text("")
+    gds = tmp_path / "cell.gds"
+    gds.write_bytes(b"fake gds")
+    run_tmp = tmp_path / "job[1]" / "run-tmp"
+
+    text = lpe._run_magic(gds, "cell", magicrc, 30.0,
+                          tmp_path / "cache" / "lpe" / "k.log", None,
+                          tmp_dir=run_tmp)
+
+    assert text == "* fake cell\n"
+    assert list(run_tmp.iterdir()) == []  # nothing stranded in an alias tree
+
+
 def test_extract_passes_log_and_failed_dir_to_a_new_signature(tmp_path, monkeypatch):
     seen = []
 

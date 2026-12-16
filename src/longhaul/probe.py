@@ -26,8 +26,9 @@ from longhaul.deck import QUIET_S, Deck, measured_arrivals
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import EdgeFailure, LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
-from longhaul.model import EndSpec, RouteInputs, end_spec
+from longhaul.model import EndSpec, RouteInputs, applied_vdd, end_spec
 from longhaul.ngspice import CancelToken, raise_if_cancelled
+from longhaul.run_dir import pinned_run_paths
 from longhaul.tech import Tech
 
 # The GUI and any later consumer read at most this many waveform samples.
@@ -578,6 +579,12 @@ def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
 
     Shared by `simulate` and `probe_job`, so both derive the identical key.
     """
+    if route.vdd_boost_pct > 0:
+        vdd = applied_vdd(tech.pvt.voltage, route.vdd_boost_pct)
+        logger("probe").warning(
+            "applied supply %.4g V (+%g%%) exceeds the Liberty library's "
+            "characterized voltage (%g V); Liberty tables are extrapolated",
+            vdd, route.vdd_boost_pct, tech.pvt.voltage)
     _refuse_stale_inputs(tech)
     resolved_end = end if end is not None else end_spec(tech.cfg, tech.catalog, route)
     cancellable = {"cancel": cancel} if cancel is not None else {}
@@ -618,9 +625,10 @@ def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
     edges = ("cycle",)
     decks: dict[str, Deck] = {}
     for edge in edges:
-        decks[edge] = tech.transient_backend.build_deck(
-            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-            None, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
+        with pinned_run_paths(getattr(tech, "run", None)):
+            decks[edge] = tech.transient_backend.build_deck(
+                tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+                None, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
     return ProbeDecks(key=key, simulator=tech.transient_backend.identity,
                       simulator_name=tech.cfg.simulator, decks=decks)
 
@@ -640,9 +648,10 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
         end=None, netlists=None)
 
     def make_deck(edge: str, tstop_s: float | None):
-        return tech.transient_backend.build_deck(
-            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-            tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
+        with pinned_run_paths(getattr(tech, "run", None)):
+            return tech.transient_backend.build_deck(
+                tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+                tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
 
     return ProbeJob(
         key=key, make_deck=make_deck, retries=0, decks=("cycle",),
@@ -763,9 +772,10 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     start = time.monotonic()
 
     def make_deck(edge: str, tstop_s: float | None):
-        return tech.transient_backend.build_deck(
-            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-            tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
+        with pinned_run_paths(getattr(tech, "run", None)):
+            return tech.transient_backend.build_deck(
+                tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+                tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
 
     job = ProbeJob(key=key, make_deck=make_deck, retries=0, decks=(CYCLE,),
                    backend_identity=tech.transient_backend.identity,
@@ -812,7 +822,9 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     restorer = resolved_end.kind == "restorer"
     measured = n_stages + (1 if restorer else 0)
     derived = derive_cycle(out.values, timing, measured, restorer=restorer)
-    vdd = tech.pvt.voltage
+    # Energies and IR drops are reckoned at the applied supply (the rail the
+    # deck actually drove), which is the Liberty voltage raised by the boost.
+    vdd = applied_vdd(tech.pvt.voltage, route.vdd_boost_pct)
     if not math.isfinite(derived.i_init_a):
         raise _failed(CYCLE, f"i_init {derived.i_init_a!r} is not finite", staging, probes, key)
     # A window's charge may be negative: an aggressor that switches before the

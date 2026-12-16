@@ -429,6 +429,38 @@ def test_probe_key_follows_the_included_netlist(pdk, fake_tech, tmp_path):
     assert k1 != probe_key(fake_tech, route(pdk), 2)
 
 
+def test_probe_key_does_not_embed_the_runs_alias_location(pdk, fake_tech, tmp_path):
+    # The netlist name needs aliasing ($ is unsafe in a quoted include), so
+    # each run's deck names that run's own assets tree. Two runs sharing one
+    # cache must still compute the same probe key for the same input.
+    from longhaul.run_dir import RunPaths
+
+    net = tmp_path / "cell$x.spice"
+    net.write_text("* a\n")
+    netlists = {"sg13cmos5l_buf_4": net}
+    fake_tech.run = RunPaths(root=tmp_path / "umbrella-a", run_id="run-a")
+    key_a = probe_key(fake_tech, route(pdk), 2, netlists=netlists)
+    fake_tech.run = RunPaths(root=tmp_path / "umbrella-b", run_id="run-b")
+    key_b = probe_key(fake_tech, route(pdk), 2, netlists=netlists)
+    assert key_a == key_b
+
+
+def test_probe_key_and_fingerprint_track_vdd_boost(pdk, fake_tech, tmp_path):
+    from longhaul.cache import run_fingerprint
+    from longhaul.config import Range
+
+    r = route(pdk)
+    base = probe_key(fake_tech, r, 3)
+    assert probe_key(fake_tech, replace(r, vdd_boost_pct=6.0), 3) != base
+    assert probe_key(fake_tech, replace(r, vdd_boost_pct=-5.0), 3) != base
+    # The config slider range is a run identity (like supply_pin_ohms): it
+    # moves the fingerprint, recorded beside the probe identity.
+    before = run_fingerprint(fake_tech)
+    fake_tech.cfg = replace(fake_tech.cfg,
+                            vdd_boost_pct=Range(5.0, -10.0, 20.0, 1.0))
+    assert run_fingerprint(fake_tech) != before
+
+
 def test_run_settings_is_the_key_payload_without_route_and_n(pdk, fake_tech):
     s = run_settings(fake_tech)
     assert "route" not in s and "n_stages" not in s and "file_hashes" not in s

@@ -35,6 +35,7 @@ class RouteInputs:
     above_density: float = 0.3
     below_scale: float = 1.0
     above_scale: float = 1.0
+    vdd_boost_pct: float = 0.0
     sides: SideRoutes = field(default_factory=SideRoutes)
 
     def __post_init__(self) -> None:
@@ -113,6 +114,12 @@ class RouteFacts:
     stage_input_cap_f: float = 0.0
     end_kind: str = ""
     temperature_c: float | None = None
+    liberty_vdd: float | None = None
+
+
+def applied_vdd(liberty_voltage: float, vdd_boost_pct: float) -> float:
+    """The applied supply voltage: Liberty voltage raised by `vdd_boost_pct`%."""
+    return liberty_voltage * (1.0 + vdd_boost_pct / 100.0)
 
 
 def end_spec(cfg: Config, catalog: Catalog, route: RouteInputs,
@@ -150,7 +157,8 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
         end_input_cap = 0.0
     c_sw = c_total + (n_stages - 1) * cell.input_cap_f + end_input_cap
     return RouteFacts(
-        vdd=pvt.voltage,
+        vdd=applied_vdd(pvt.voltage, route.vdd_boost_pct),
+        liberty_vdd=pvt.voltage,
         r_ohm_per_um=wire.r_ohm_per_um,
         c_f_per_um=wire.c_f_per_um,
         c_ground_f_per_um=wire.c_ground_f_per_um,
@@ -350,6 +358,7 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
         above_density=cfg.above_density.default,
         below_scale=cfg.below_scale.default,
         above_scale=cfg.above_scale.default,
+        vdd_boost_pct=cfg.vdd_boost_pct.default,
     )
     # The config's default width is an automatic choice, so its LEF floor is
     # promoted here; an explicit route value is still validated, not promoted.
@@ -496,7 +505,7 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         low = getattr(cfg, name).min
         if getattr(route, name) < low:
             raise RouteError(f"{name}: {getattr(route, name)} is below the minimum {low}")
-    for name in ("below_density", "above_density"):
+    for name in ("below_density", "above_density", "vdd_boost_pct"):
         rng = getattr(cfg, name)
         val = getattr(route, name)
         if not (rng.min <= val <= rng.max):

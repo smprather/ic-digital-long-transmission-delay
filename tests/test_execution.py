@@ -258,6 +258,40 @@ def test_study_executor_passes_the_run_client(monkeypatch):
     assert captured["client"] is None
 
 
+def test_lsf_executor_uses_the_tech_farm_dir_when_no_work_dir_configured(
+        monkeypatch, tmp_path):
+    captured = {}
+
+    class FakeLsfExecutor:
+        def __init__(self, *args, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("longhaul.lsf.LsfExecutor", FakeLsfExecutor)
+    backend = SimpleNamespace(simulator_identity="sim", identity="id")
+    settings = _settings()
+    assert settings.work_dir is not None
+    # Configured work_dir wins over the tech's farm dir.
+    tech = SimpleNamespace(cfg=SimpleNamespace(execution_lsf=settings),
+                           transient_backend=backend,
+                           farm_dir=tmp_path / "tech-farm")
+    study_executor(tech)
+    assert captured["work_dir"] == settings.work_dir
+    # Without one, the executor must use tech.farm_dir (the explicit run's),
+    # not the ambient current run's farm dir.
+    from dataclasses import replace
+
+    tech.cfg = SimpleNamespace(
+        execution_lsf=replace(settings, work_dir=None))
+    study_executor(tech)
+    assert captured["work_dir"] == tmp_path / "tech-farm"
+    # A stand-in tech with no farm_dir at all keeps the ambient fallback.
+    bare = SimpleNamespace(cfg=SimpleNamespace(
+        execution_lsf=replace(settings, work_dir=None)),
+        transient_backend=backend)
+    study_executor(bare)
+    assert captured["work_dir"] is None
+
+
 def test_solve_stays_local_with_lsf_enabled(pdk, tmp_path, monkeypatch):
     from dataclasses import replace
 

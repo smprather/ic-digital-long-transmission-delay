@@ -2702,6 +2702,44 @@ def test_no_button_scrolls_with_the_settings(qtbot, gui_tech):
             assert allowed, f"{tab} settings scroll contains {button.text()!r}"
 
 
+def test_vdd_boost_slider_defaults_and_updates_route_and_readout(qtbot, gui_tech):
+    from longhaul.model import applied_vdd
+
+    w = window(qtbot, gui_tech)
+    lib = gui_tech.pvt.voltage
+    assert w.vdd_boost_slider.value() == 0.0
+    assert w.route().vdd_boost_pct == 0.0
+    assert w.vdd_boost_voltage_label.text() == f"{lib:.4g} V"
+
+    w.vdd_boost_slider.setValue(6.0)
+    assert w.route().vdd_boost_pct == 6.0
+    text = w.vdd_boost_voltage_label.text()
+    assert f"{applied_vdd(lib, 6.0):.4g} V" in text
+    assert "extrapolation" in text
+    assert "font-weight" in w.vdd_boost_voltage_label.styleSheet()
+
+    w.vdd_boost_slider.setValue(-5.0)
+    text = w.vdd_boost_voltage_label.text()
+    assert f"{applied_vdd(lib, -5.0):.4g} V" in text
+    assert "below" in text
+
+    w.vdd_boost_slider.setValue(0.0)
+    assert w.vdd_boost_voltage_label.text() == f"{lib:.4g} V"
+
+
+def test_vdd_boost_survives_a_solve_file_round_trip(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    w.vdd_boost_slider.setValue(6.0)
+    saved = w.solve_file()
+    assert saved.values["vdd_boost_pct"] == 6.0
+
+    fresh = window(qtbot, gui_tech)
+    fresh.set_solve_file(saved)
+    assert fresh.vdd_boost_slider.value() == 6.0
+    assert fresh.route().vdd_boost_pct == 6.0
+    assert "extrapolation" in fresh.vdd_boost_voltage_label.text()
+
+
 def test_run_buttons_name_their_tab(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     assert w.run_button.text() == "Run solve"

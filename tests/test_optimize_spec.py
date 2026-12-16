@@ -527,6 +527,40 @@ def test_spacing_is_always_locked(tmp_path):
         load_problem(write(tmp_path, text))
 
 
+def test_vdd_boost_is_always_locked_not_a_free_knob(tmp_path):
+    from longhaul.optimize_spec import FIXED_FIELDS, KNOBS
+
+    assert "vdd_boost_pct" in FIXED_FIELDS
+    assert "vdd_boost_pct" not in KNOBS
+    text = BASE.replace("[free]\n", "[free]\nvdd_boost_pct = [0, 6]\n")
+    with pytest.raises(PlanError, match=r"free\.vdd_boost_pct.*always locked"):
+        load_problem(write(tmp_path, text))
+
+
+def test_vdd_boost_lock_applies_and_round_trips(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    text = BASE.replace('supply_pin_ohms = 50.0\n',
+                        'supply_pin_ohms = 50.0\nvdd_boost_pct = 6.0\n')
+    problem = load_problem(write(tmp_path, text))
+    assert problem.locked["vdd_boost_pct"] == 6.0
+    assert problem.fixed["vdd_boost_pct"] == 6.0
+    check_problem(problem, tech)
+    route = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+    assert route.vdd_boost_pct == 6.0
+    again = load_problem(write(tmp_path, dump_problem(problem), "boost-again.toml"))
+    assert again.locked["vdd_boost_pct"] == 6.0
+
+
+@pytest.mark.parametrize("boost", [25.0, -11.0])
+def test_a_vdd_boost_lock_outside_the_range_is_refused(pdk, tmp_path, boost):
+    tech = fake_tech(pdk, tmp_path)
+    text = BASE.replace('supply_pin_ohms = 50.0\n',
+                        f'supply_pin_ohms = 50.0\nvdd_boost_pct = {boost}\n')
+    problem = load_problem(write(tmp_path, text))
+    with pytest.raises(PlanError, match=r"lock\.vdd_boost_pct.*lies outside"):
+        check_problem(problem, tech)
+
+
 def test_sigma_round_trips_through_the_problem_file(tmp_path):
     text = BASE.replace('[optimize]\nname = "t"\n',
                         '[optimize]\nname = "t"\nsigma = 1.5\n')

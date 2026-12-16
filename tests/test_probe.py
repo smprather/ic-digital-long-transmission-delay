@@ -233,6 +233,71 @@ def test_active_energy_is_the_victim_rail_with_leakage(pdk, tmp_path, monkeypatc
         tech.pvt.voltage * 1.8e-13, rel=1e-9, abs=0.0)
 
 
+def test_a_boosted_probe_uses_the_applied_supply_and_warns(
+        pdk, tmp_path, monkeypatch, caplog):
+    import logging
+
+    from longhaul.model import applied_vdd
+
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, cycle_runner())
+    boosted = replace(_active_route(pdk), vdd_boost_pct=6.0)
+    applied = applied_vdd(tech.pvt.voltage, 6.0)
+
+    with caplog.at_level(logging.WARNING, logger="longhaul.probe"):
+        result = simulate(tech, boosted, 2)
+
+    # Energy and IR drops are reckoned at the applied supply, not the
+    # Liberty voltage the canned measurements were written around.
+    assert result.energy_rise_j == pytest.approx(applied * 2e-13, rel=1e-9, abs=0.0)
+    assert result.energy_fall_j == pytest.approx(applied * 1.8e-13, rel=1e-9, abs=0.0)
+    # Stage 1 rise: vp - vg = (1.08 - 0.010) - 0.005 = 1.065 V in the canned values.
+    assert result.stage_ir_out_rise_v[0] == pytest.approx(applied - 1.065,
+                                                          rel=1e-9, abs=0.0)
+    warnings = [r.getMessage() for r in caplog.records
+                if r.levelno == logging.WARNING]
+    assert any("extrapolat" in w and "1.145" in w or "1.1448" in w for w in warnings), warnings
+    assert any("+6%" in w for w in warnings), warnings
+
+
+def test_an_unboosted_probe_logs_no_extrapolation_warning(
+        pdk, tmp_path, monkeypatch, caplog):
+    import logging
+
+    tech = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech, cycle_runner())
+    with caplog.at_level(logging.WARNING, logger="longhaul.probe"):
+        simulate(tech, _active_route(pdk), 2)
+    assert not [r for r in caplog.records if "extrapolat" in r.getMessage()]
+
+
+def test_probe_job_pins_the_explicit_run_during_deck_build(
+        pdk, tmp_path, monkeypatch):
+    from longhaul.probe import probe_job
+    from longhaul.run_dir import RunPaths, current_run_paths, reset_run_paths
+
+    tech = fake_tech(pdk, tmp_path)
+    explicit = RunPaths(root=tmp_path / "explicit", run_id="pinned-run")
+    tech.run = explicit
+    seen = []
+    original = tech.transient_backend.build_deck
+
+    def spy(*args, **kwargs):
+        seen.append(current_run_paths())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tech.transient_backend, "build_deck", spy)
+    reset_run_paths()
+    try:
+        job = probe_job(tech, _active_route(pdk), 2)
+        job.make_deck("cycle", None)
+        ambient_after = current_run_paths()
+    finally:
+        reset_run_paths()
+    assert seen and all(s is explicit for s in seen)
+    assert ambient_after is not explicit
+
+
 def test_active_window_charge_may_be_negative(pdk, tmp_path, monkeypatch):
     # Coupled charge returned to the victim rail is physical, not a failure.
     tech = fake_tech(pdk, tmp_path)

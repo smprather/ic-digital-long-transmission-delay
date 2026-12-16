@@ -110,6 +110,39 @@ def test_config_dir_and_resolve_path():
     assert cfg.resolve_path("~/data.txt") == Path.home() / "data.txt"
 
 
+def test_vdd_boost_pct_defaults_when_the_table_is_omitted():
+    # The demo config names no [supply.vdd_boost_pct]: the applied supply is
+    # then exactly the Liberty voltage.
+    assert load_config(CONFIG).vdd_boost_pct == Range(0.0, -10.0, 20.0, 1.0)
+
+
+def test_vdd_boost_pct_reads_the_configured_range(tmp_path):
+    path = tmp_path / "boost.toml"
+    path.write_text(_demo_text() + """
+[supply.vdd_boost_pct]
+default = 6.0
+min = -5.0
+max = 15.0
+step = 0.5
+""")
+    assert load_config(path).vdd_boost_pct == Range(6.0, -5.0, 15.0, 0.5)
+
+
+@pytest.mark.parametrize("minimum", [-100.0, -150.0])
+def test_vdd_boost_pct_min_must_stay_above_minus_100(tmp_path, minimum):
+    # At -100% the applied supply would be 0 V (and negative below it).
+    path = tmp_path / "boost.toml"
+    path.write_text(_demo_text() + f"""
+[supply.vdd_boost_pct]
+default = 0.0
+min = {minimum}
+max = 20.0
+step = 1.0
+""")
+    with pytest.raises(ConfigError, match=r"supply\.vdd_boost_pct.*above -100"):
+        load_config(path)
+
+
 def test_shield_tap_defaults_to_50_um(tmp_path):
     path = _config_copy(tmp_path, r"\[side_routes\]\n(?:#[^\n]*\n)?shield_tap_um = 50\.0\n", "")
     assert load_config(path).shield_tap_um == 50.0
@@ -622,9 +655,14 @@ def test_asset_alias_links_under_the_current_run_assets(tmp_path, monkeypatch):
 
 
 def test_asset_alias_falls_back_to_tmp_only_when_the_base_is_unsafe(tmp_path):
+    import os
     import tempfile
 
-    from longhaul.config import UNSAFE_IN_A_TOKEN, asset_alias
+    from longhaul.config import (
+        UNSAFE_IN_A_TOKEN,
+        asset_alias,
+        is_local_asset_fallback,
+    )
 
     spaced_dir = tmp_path / "with space"
     spaced_dir.mkdir()
@@ -633,9 +671,70 @@ def test_asset_alias_falls_back_to_tmp_only_when_the_base_is_unsafe(tmp_path):
     unsafe_base = tmp_path / "base with space"
 
     got = asset_alias(asset, UNSAFE_IN_A_TOKEN, assets_dir=unsafe_base)
+    again = asset_alias(asset, UNSAFE_IN_A_TOKEN, assets_dir=unsafe_base)
 
-    assert got.is_relative_to((Path(tempfile.gettempdir()) / "longhaul-assets").resolve())
+    # Per-user, per-process private fallback: under the temp directory with
+    # the uid in its name, never the shared fixed `longhaul-assets` root two
+    # users (or two processes) would collide in.
+    fallback_root = got.parent.parent
+    assert got.is_relative_to(Path(tempfile.gettempdir()).resolve())
+    assert fallback_root.name.startswith(f"longhaul-assets-{os.getuid()}-")
+    assert fallback_root.name != "longhaul-assets"
+    assert again == got  # memoized per process: the same fallback root
+    assert is_local_asset_fallback(got)
     assert got.resolve() == asset.resolve()
+
+
+def test_dealias_maps_two_runs_aliases_back_to_the_one_source(tmp_path):
+    from longhaul.config import (
+        UNSAFE_IN_A_TOKEN,
+        asset_alias,
+        dealias_path,
+        dealias_text,
+        is_local_asset_fallback,
+    )
+
+    spaced_dir = tmp_path / "with space"
+    spaced_dir.mkdir()
+    asset = spaced_dir / "model.lib"
+    asset.write_text("* model\n")
+    run_a = tmp_path / "umbrella" / "runs" / "run-a" / "assets"
+    run_b = tmp_path / "umbrella" / "runs" / "run-b" / "assets"
+
+    alias_a = asset_alias(asset, UNSAFE_IN_A_TOKEN, assets_dir=run_a)
+    alias_b = asset_alias(asset, UNSAFE_IN_A_TOKEN, assets_dir=run_b)
+
+    assert alias_a != alias_b  # per-run alias trees stay isolated on disk
+    assert dealias_path(alias_a) == asset.resolve()
+    assert dealias_path(alias_b) == asset.resolve()
+    text_a = f".lib {alias_a} Corner_SS\n"
+    text_b = f".lib {alias_b} Corner_SS\n"
+    assert dealias_text(text_a) == dealias_text(text_b) == f".lib {asset.resolve()} Corner_SS\n"
+    # A plain (non-alias) symlink is not rewritten: only created aliases are.
+    plain_link = tmp_path / "plain.lib"
+    plain_link.symlink_to(asset)
+    assert dealias_path(plain_link) == plain_link
+    assert not is_local_asset_fallback(alias_a)
+
+
+def test_dealias_handles_a_hashed_alias_filename(tmp_path):
+    from longhaul.config import (
+        UNSAFE_IN_A_TOKEN,
+        asset_alias,
+        dealias_path,
+        dealias_text,
+    )
+
+    spaced_dir = tmp_path / "with space"
+    spaced_dir.mkdir()
+    asset = spaced_dir / "my model.lib"
+    asset.write_text("* model\n")
+
+    alias = asset_alias(asset, UNSAFE_IN_A_TOKEN, assets_dir=tmp_path / "assets")
+
+    assert alias.name != asset.name  # the space in the name was hashed away
+    assert dealias_path(alias) == asset.resolve()
+    assert dealias_text(f".lib {alias} S\n") == f".lib {asset.resolve()} S\n"
 
 
 def test_asset_alias_leaves_a_safe_path_alone(tmp_path):

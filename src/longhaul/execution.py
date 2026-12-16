@@ -151,9 +151,13 @@ def _lsf_executor(settings: "LsfSettings", tech: "Tech",
     from longhaul.lsf import LsfExecutor
 
     client_of = getattr(tech, "client", None)
+    # An explicit settings.work_dir wins; otherwise the farm directory is
+    # this tech's run's, never the ambient current run's.
+    work_dir = settings.work_dir if settings.work_dir is not None \
+        else getattr(tech, "farm_dir", None)
     return LsfExecutor(settings, simulator_id=tech.transient_backend.simulator_identity,
                        backend_identity=tech.transient_backend.identity,
-                       explain_pending=explain_pending,
+                       explain_pending=explain_pending, work_dir=work_dir,
                        client=client_of() if client_of is not None else None)
 
 

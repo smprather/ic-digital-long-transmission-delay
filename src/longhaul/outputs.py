@@ -128,6 +128,23 @@ def _ir_worst(result: SolveResult) -> tuple[float | None, int | None, str | None
     return worst if worst is not None else (None, None, None)
 
 
+def _cell_vdd_min(result: SolveResult) -> float | None:
+    """The worst cell-pin supply: the applied source minus the worst self-drop.
+
+    None without facts/probe; the applied supply itself when there is no
+    supply-pin resistance to drop across (or the measured drops are all
+    exactly that case, reported as a 0.0 worst drop).
+    """
+    if result.facts is None or result.probe is None:
+        return None
+    worst = _ir_worst(result)[0]
+    if worst is not None:
+        return result.facts.vdd - worst
+    if result.route.supply_pin_ohms == 0:
+        return result.facts.vdd
+    return None
+
+
 def _ir_pct(result: SolveResult, volts: float | None) -> float | None:
     f = result.facts
     if volts is None or f is None or f.vdd <= 0:
@@ -490,6 +507,10 @@ REGISTRY: tuple[Output, ...] = (
            template="{value:.2f}x ideal"),
     Output("leakage_w", "Leakage power", "W", "energy", _leakage),
     # Supply (self-drop through supply.pin_ohms; not a grid analysis)
+    Output("vdd_v", "Supply VDD", "V", "supply", _fact("vdd"),
+           display=("V", 1.0), plottable=False),
+    Output("cell_vdd_min_v", "Cell pin VDD (worst)", "V", "supply", _cell_vdd_min,
+           display=("V", 1.0)),
     Output("ir_drop_pct", "IR drop (worst)", "%", "supply", _ir_worst_pct,
            template="{value:.2f} % of VDD", detail=_ir_detail),
     Output("ir_drop_v", "IR drop (worst)", "V", "supply",

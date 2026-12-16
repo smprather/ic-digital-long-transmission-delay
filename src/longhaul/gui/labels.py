@@ -19,6 +19,7 @@ SETTING_LABELS = {
     "above_scale": "Above scale",
     "via_cuts": "Via cuts",
     "supply_pin_ohms": "Supply R",
+    "vdd_boost_pct": "VDD boost",
     "sigma": "N sigma",
     "end_load": "End load",
 }
@@ -29,6 +30,7 @@ SETTING_UNITS = {
     "width_factor": "× min",
     "spacing_factor": "× min",
     "supply_pin_ohms": "ohm",
+    "vdd_boost_pct": "%",
 }
 
 _LAYER_RULE_LABELS = {
@@ -61,6 +63,24 @@ def setting_choice_label(name: str) -> str:
 
 def param_label(name: str) -> str:
     return setting_choice_label(name)
+
+
+def vdd_boost_readout(liberty_v: float, boost_pct: float) -> str:
+    """The applied supply a VDD boost produces, against the Liberty voltage."""
+    from longhaul.model import applied_vdd
+
+    applied = applied_vdd(liberty_v, boost_pct)
+    if boost_pct > 0:
+        return f"{applied:.4g} V (above {liberty_v:g} V lib — extrapolation)"
+    if boost_pct < 0:
+        return f"{applied:.4g} V (below {liberty_v:g} V lib)"
+    return f"{applied:.4g} V"
+
+
+def vdd_boost_tooltip(liberty_v: float) -> str:
+    """Why applying more than the characterized voltage is extrapolation."""
+    return (f"Liberty tables remain characterized at {liberty_v:g} V; "
+            "above that the applied voltage extrapolates beyond them.")
 
 
 def layer_choice_label(token: str) -> str:

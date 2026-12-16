@@ -54,19 +54,25 @@ class GuiSession:
     def __init__(self, config_path, solve_path=None, sweep_path=None, opt_path=None,
                  liberty_cache: LibertyCache | None = None,
                  root: Path | str | None = None,
-                 run: RunPaths | None = None) -> None:
+                 run: RunPaths | None = None,
+                 log_path: Path | None = None) -> None:
         self.config_path = Path(config_path)
         self.solve_path = Path(solve_path) if solve_path is not None else None
         self.sweep_path = Path(sweep_path) if sweep_path is not None else None
         self.opt_path = Path(opt_path) if opt_path is not None else None
         self.liberty_cache = liberty_cache if liberty_cache is not None else LibertyCache()
+        self._closing = False
         if run is not None:
             self.run = run
             set_run_paths(run)
-            self.log_path = self.run.logs_dir / "gui.log"
-            self._detach_log = None
         else:
             self.run = create_run_paths(root=root)
+        if log_path is not None:
+            # The CLI already configured this file handler in main(); attaching
+            # a second one would duplicate every record.
+            self.log_path = Path(log_path)
+            self._detach_log = None
+        else:
             self.log_path = self.run.logs_dir / "gui.log"
             _handler, self._detach_log = attach_file_log(self.log_path, scoped=False)
         self.run.configure_matplotlib_env()
@@ -87,15 +93,32 @@ class GuiSession:
         self.startup_error: str | None = None
         self._start_config_notice: str | None = None
 
+    def _detach_log_now(self) -> None:
+        detach, self._detach_log = self._detach_log, None
+        if detach is not None:
+            detach()
+
+    def _retired_destroyed(self, window) -> None:
+        if window in self._retired:
+            self._retired.remove(window)
+        if self._closing and not self._retired:
+            self._detach_log_now()
+
     def close(self) -> None:
-        """Detach and close the session-owned log handler, if any."""
+        """Detach and close the session-owned log handler, if any.
+
+        While a replaced window is still draining in `_retired`, detaching
+        is deferred until Qt destroys it: its threads may still log, and
+        closing their handler under them loses (or races) that record.
+        """
         if self._cancel_token is not None:
             self._cancel_token.cancel()
         if self._load_worker is not None and self._load_worker.isRunning():
             self._load_worker.wait(5000)
-        detach, self._detach_log = self._detach_log, None
-        if detach is not None:
-            detach()
+        if self._retired:
+            self._closing = True
+            return
+        self._detach_log_now()
 
     def load(self, progress: LoadProgress | None = None,
              cancel: CancelToken | None = None) -> Loaded:
@@ -155,7 +178,7 @@ class GuiSession:
         # session holds it in _retired until then.
         window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self._retired.append(window)
-        window.destroyed.connect(lambda *_a, w=window: self._retired.remove(w))
+        window.destroyed.connect(lambda *_a, w=window: self._retired_destroyed(w))
         window.close()
         return new
 

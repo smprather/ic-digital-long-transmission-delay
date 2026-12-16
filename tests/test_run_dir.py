@@ -8,6 +8,7 @@ from longhaul.run_dir import (
     RunPaths,
     create_run_paths,
     current_run_paths,
+    pinned_run_paths,
     reset_run_paths,
     resolve_umbrella,
     set_run_paths,
@@ -48,6 +49,16 @@ def test_resolve_umbrella_relative_values_anchor_to_launch_dir(tmp_path):
     env = {"LONGHAUL_ROOT": "env-root"}
     assert resolve_umbrella(None, launch_dir=launch, environ=env) == (
         launch / "env-root").resolve()
+
+
+def test_resolve_umbrella_expands_tilde_in_root_and_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    launch = tmp_path / "launch"
+    assert resolve_umbrella("~/runs", launch_dir=launch, environ={}) == (
+        tmp_path / "home" / "runs").resolve()
+    assert resolve_umbrella(None, launch_dir=launch,
+                            environ={"LONGHAUL_ROOT": "~/env-runs"}) == (
+        tmp_path / "home" / "env-runs").resolve()
 
 
 def test_run_paths_layout(tmp_path):
@@ -107,6 +118,36 @@ def test_set_and_reset_run_paths(tmp_path):
     assert set_run_paths(None) is two
     reset_run_paths()
     assert current_run_paths() is not two
+
+
+def test_set_run_paths_never_promotes_the_auto_run_to_pinned(tmp_path, monkeypatch):
+    # The restore pattern load_tech uses: set an explicit run, then restore
+    # "previous". When nothing was pinned, previous must be None, never the
+    # lazily created auto run - otherwise the auto run becomes a permanent
+    # pin and LONGHAUL_ROOT changes stop moving the umbrella.
+    first_root = tmp_path / "first"
+    second_root = tmp_path / "second"
+    monkeypatch.setenv("LONGHAUL_ROOT", str(first_root))
+    auto = current_run_paths()  # lazily created, not pinned
+    explicit = RunPaths(root=tmp_path / "explicit", run_id="x")
+    previous = set_run_paths(explicit)
+    assert previous is None
+    assert set_run_paths(previous) is explicit
+    monkeypatch.setenv("LONGHAUL_ROOT", str(second_root))
+    moved = current_run_paths()
+    assert moved is not auto and moved is not explicit
+    assert moved.root == second_root.resolve()
+
+
+def test_pinned_run_paths_restores_the_prior_pin(tmp_path):
+    one = RunPaths(root=tmp_path / "one", run_id="a")
+    two = RunPaths(root=tmp_path / "two", run_id="b")
+    set_run_paths(one)
+    with pinned_run_paths(two):
+        assert current_run_paths() is two
+    assert current_run_paths() is one
+    with pinned_run_paths(None):
+        assert current_run_paths() is one
 
 
 def test_configure_matplotlib_env_sets_run_local_dir(tmp_path):

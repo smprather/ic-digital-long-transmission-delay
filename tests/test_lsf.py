@@ -1356,6 +1356,97 @@ def test_executor_packrats_failed_artifacts_and_puts_scheduler_log_first(tmp_pat
     assert not (work / "rise.sp").exists()
 
 
+def test_done_waits_for_the_scheduler_log_flush(tmp_path):
+    # LSF flushes `-oo` after the worker exits: the response is already
+    # visible when the executor copies, but the log lands a beat later.
+    # The copy (and the job-directory removal) must wait for it.
+    sched = FakeScheduler(["done"])
+
+    def submit(spec_, job_id):
+        directory = Path(spec_.cwd)
+        write_response(directory)
+
+        def flush_later():
+            time.sleep(0.05)
+            (directory / "scheduler.log").write_text("Job <100>: done\n")
+
+        threading.Thread(target=flush_later).start()
+
+    sched.on_submit = submit
+    work = work_dir(tmp_path)
+    executor(tmp_path, sched, grace_s=0.5).run_probe(probe_job(), work)
+
+    assert (work / "scheduler.log").read_text() == "Job <100>: done\n"
+    assert not list((tmp_path / "shared").iterdir())  # job directory removed
+
+
+def test_done_without_a_scheduler_log_still_completes_and_cleans_up(tmp_path):
+    sched = FakeScheduler(["done"])
+    sched.on_submit = lambda spec_, job_id: write_response(Path(spec_.cwd))
+    work = work_dir(tmp_path)
+    executor(tmp_path, sched, grace_s=0.05).run_probe(probe_job(), work)
+
+    assert (work / "rise.sp").is_file()
+    assert not (work / "scheduler.log").exists()
+    assert not list((tmp_path / "shared").iterdir())
+
+
+def test_failed_waits_for_the_scheduler_log_flush(tmp_path):
+    sched = FakeScheduler(["failed"])
+
+    def submit(spec_, job_id):
+        directory = Path(spec_.cwd)
+
+        def flush_later():
+            time.sleep(0.05)
+            (directory / "scheduler.log").write_text("Job <100>: exited\n")
+
+        threading.Thread(target=flush_later).start()
+
+    sched.on_submit = submit
+    work = work_dir(tmp_path)
+    with pytest.raises(SimulationFailed) as caught:
+        executor(tmp_path, sched, grace_s=0.5).run_probe(probe_job(), work)
+
+    assert caught.value.log_paths[0] == work / "scheduler.log"
+    assert (work / "scheduler.log").read_text() == "Job <100>: exited\n"
+    assert list((tmp_path / "shared").iterdir())  # kept, as on failure today
+
+
+def test_failed_without_a_scheduler_log_names_the_job_directory(tmp_path):
+    sched = FakeScheduler(["failed"])
+    sched.on_submit = lambda spec_, job_id: None
+    with pytest.raises(SimulationFailed) as caught:
+        executor(tmp_path, sched, grace_s=0.05).run_probe(
+            probe_job(), work_dir(tmp_path))
+
+    named = [p for p in caught.value.log_paths if p.name == "scheduler.log"]
+    assert len(named) == 1
+    assert named[0].parent.parent == tmp_path / "shared"
+
+
+def test_absolute_inputs_refuses_a_host_local_alias_fallback(tmp_path):
+    from longhaul.config import UNSAFE_IN_A_TOKEN, asset_alias, is_local_asset_fallback
+    from longhaul.errors import ConfigError
+    from longhaul.lsf import absolute_inputs
+
+    spaced = tmp_path / "with space"
+    spaced.mkdir()
+    asset = spaced / "model.lib"
+    asset.write_text("* model\n")
+    alias = asset_alias(asset, UNSAFE_IN_A_TOKEN,
+                        assets_dir=tmp_path / "base with space")
+    assert is_local_asset_fallback(alias)
+
+    with pytest.raises(ConfigError, match="stage_inputs"):
+        absolute_inputs(f".include {alias}\n", base=tmp_path)
+    # An ordinary absolute input is untouched by the refusal.
+    plain = tmp_path / "plain.lib"
+    plain.write_text("* plain\n")
+    assert absolute_inputs(f".include {plain}\n", base=tmp_path) == \
+        f".include {plain}\n"
+
+
 def test_executor_defaults_to_the_run_farm_dir(tmp_path, monkeypatch):
     from longhaul.run_dir import current_run_paths, reset_run_paths
 

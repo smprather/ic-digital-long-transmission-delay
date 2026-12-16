@@ -15,7 +15,7 @@ SWEEP_NAMES = {
     "cells", "area_um2", "area_per_mm_um2", "energy_rise_j", "energy_fall_j",
     "energy_cycle_j", "power_per_ghz_w", "energy_per_mm_j", "ideal_ratio", "leakage_w",
     "delay_early_s", "delay_late_s", "sigma_early_s", "sigma_late_s", "window_s",
-    "space_um", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct",
+    "space_um", "ir_drop_pct", "ir_drop_rise_pct", "ir_drop_fall_pct", "cell_vdd_min_v",
     "c_raw_total_f", "c_total_f", "c_raw_stage_f", "c_stage_f", "load_stage_f",
     "r_stage_ohm",
 }
@@ -24,7 +24,7 @@ PANEL_ONLY_NAMES = {
     "critical_edge", "delay_worst_s", "elmore_delay_s", "worst_tran_stage", "worst_tran_edge", "r_ohm_per_um",
     "c_f_per_um", "c_ground_f_per_um", "c_couple_f_per_um", "r_total_ohm",
     "polarity_fix", "polarity_alt_delay_s",
-    "min_space_um", "track_pitch_um", "ir_drop_v", "ir_drop_stage", "ir_drop_edge",
+    "min_space_um", "track_pitch_um", "ir_drop_v", "ir_drop_stage", "ir_drop_edge", "vdd_v",
     "c_couple_stage_f", "c_below_stage_f", "c_above_stage_f", "c_sub_stage_f",
     "c_ground_stage_f", "via_r_stage_ohm",
 }
@@ -304,6 +304,50 @@ def test_ir_outputs_worst_and_where(result):
     assert outputs.format_output(outputs.by_name("ir_drop_pct"), 2.5) == (
         "2.50 % of VDD")
     assert outputs.format_output(outputs.by_name("ir_drop_v"), 0.030) == "30.0 mV"
+
+
+def test_supply_outputs_report_source_and_worst_cell_pin(result):
+    # vdd_v is the applied source behind the series resistance (panel-only:
+    # one number per route, not a sweep curve); cell_vdd_min_v is that
+    # minus the worst measured self-drop, and it is plottable.
+    r = _ir_result(result)  # facts.vdd = 1.2, worst drop 0.030 V (rise, stage 2)
+    v = outputs.values(r)
+    assert v["vdd_v"] == exact(1.2)
+    assert v["cell_vdd_min_v"] == exact(1.2 - 0.030)
+    assert "cell_vdd_min_v" in outputs.plottable_names()
+    assert "vdd_v" not in outputs.plottable_names()
+    assert outputs.format_output(outputs.by_name("vdd_v"), 1.1448) == "1.14 V"
+
+
+def test_cell_vdd_min_without_supply_resistance_is_the_source(result):
+    # No pin resistance: no drop to subtract, so the pin sees the source.
+    # The probe still carries per-stage drops here, so use a probe with none.
+    probe = replace(result.probe, stage_ir_out_rise_v=(), stage_ir_out_fall_v=())
+    r = replace(result, probe=probe,
+                route=replace(result.route, supply_pin_ohms=0.0))
+    assert outputs.values(r)["cell_vdd_min_v"] == exact(result.facts.vdd)
+    no_probe = replace(r, probe=None)
+    assert outputs.values(no_probe)["cell_vdd_min_v"] is None
+    assert outputs.values(replace(r, facts=None))["cell_vdd_min_v"] is None
+
+
+def test_boosted_derived_values_use_the_applied_supply(result):
+    # facts.vdd is the applied supply: with the same charges and switched
+    # capacitance, energy_cycle_j (already VDD*q at the probe) and the
+    # vdd-reckoned derivations follow it.
+    boosted = replace(result, facts=replace(result.facts, vdd=1.08 * 1.06))
+    v = outputs.values(boosted)
+    assert v["vdd_v"] == exact(1.08 * 1.06)
+    assert v["ideal_ratio"] == exact(
+        v["energy_cycle_j"] / (result.facts.c_sw_f * (1.08 * 1.06) ** 2))
+    assert v["leakage_w"] == exact(
+        (1.08 * 1.06) * (result.probe.i_init_rise_a + result.probe.i_init_fall_a) / 2)
+    # A 0.030 V drop is a smaller percentage of the raised supply.
+    dropped = replace(boosted, probe=replace(
+        result.probe, stage_ir_out_rise_v=(0.030,), stage_ir_out_fall_v=(0.010,)))
+    dv = outputs.values(dropped)
+    assert dv["ir_drop_pct"] == exact(100 * 0.030 / (1.08 * 1.06))
+    assert dv["cell_vdd_min_v"] == exact(1.08 * 1.06 - 0.030)
 
 
 def test_ir_outputs_absent_without_probe(result):

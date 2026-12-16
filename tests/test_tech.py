@@ -138,6 +138,33 @@ def test_begin_run_refreshes_any_wire_rc_backend(tmp_path):
     assert backend.refreshed == [None]
 
 
+def test_begin_run_hashes_the_post_refresh_input_set(tmp_path):
+    # A dynamic backend whose refresh() discovers a new input file: the
+    # hashed set must be the post-refresh one, or the first probe of the new
+    # run refuses its own technology as stale.
+    discovered = tmp_path / "discovered.txt"
+
+    class DiscoveringBackend(SiteWireRCBackend):
+        def __init__(self):
+            self.files = []
+
+        def input_files(self):
+            return [(p, "rcbackend") for p in self.files]
+
+        def refresh(self, cancel=None):
+            discovered.write_text("new input\n")
+            if discovered not in self.files:
+                self.files.append(discovered)
+
+    backend = DiscoveringBackend()
+    tech = load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=backend,
+                     transient_backend=FixedTransientBackend())
+    assert str(discovered.resolve()) not in tech.file_hashes
+    tech.begin_run()
+    assert str(discovered.resolve()) in tech.file_hashes
+    assert tech.changed_inputs() == ()
+
+
 @pytest.mark.parametrize("ignored", ["Metal4", "Metal3", "TopMetal1"])
 def test_ignoring_a_layer_the_default_route_uses_is_refused_at_load(tmp_path, ignored):
     from helpers import _config_copy
@@ -1401,6 +1428,26 @@ def test_a_look_around_cell_regex_builds_the_same_catalog(
     assert filtered.catalog.cells == tech.catalog.cells
     assert not [r for r in caplog.records if "unfiltered" in r.getMessage()]
     assert len([r for r in caplog.records if "look-around" in r.getMessage()]) == 1
+
+
+def test_load_tech_explicit_run_is_kept_without_pinning_it_globally(
+        tmp_path, monkeypatch):
+    from longhaul.run_dir import RunPaths, current_run_paths, reset_run_paths
+
+    reset_run_paths()
+    monkeypatch.setenv("LONGHAUL_ROOT", str(tmp_path / "ambient"))
+    explicit = RunPaths(root=tmp_path / "explicit", run_id="r1")
+    try:
+        loaded = load_tech(CONFIG, run=explicit)
+        assert loaded.run == explicit
+        assert loaded.cache_dir == explicit.cache_dir.resolve()
+        assert loaded.farm_dir == explicit.farm_dir
+        assert loaded.assets_dir == explicit.assets_dir
+        # The explicit run belongs to this tech; the ambient pin is untouched
+        # (and was not promoted: a LONGHAUL_ROOT change still moves it).
+        assert current_run_paths().root == (tmp_path / "ambient").resolve()
+    finally:
+        reset_run_paths()
 
 
 def test_load_tech_uses_active_run_paths_and_sets_mplconfigdir(tmp_path, monkeypatch):

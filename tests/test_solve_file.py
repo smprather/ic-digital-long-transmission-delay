@@ -12,7 +12,7 @@ FULL_VALUES = {
     "length_um": 5000.0, "width_factor": 1.0, "spacing_factor": 1.0,
     "below_density": 0.3, "above_density": 0.3,
     "below_scale": 1.2, "above_scale": 1.1,
-    "supply_pin_ohms": 50.0, "max_tran_ns": 0.5,
+    "supply_pin_ohms": 50.0, "vdd_boost_pct": 6.0, "max_tran_ns": 0.5,
     "sigma": 3.0, "vth": "std", "family": "buf", "drive": 4, "layer": "Metal4",
     "below_layer": "Metal3", "above_layer": "TopMetal1", "via_cuts": 1,
     "end_load": True,
@@ -74,9 +74,10 @@ def test_route_applies_the_file_over_a_base(pdk):
     entered = SideRoutes(period_ns=9.0,
                          left=Aggressor("shield", phase_deg=90.0, stagger=0.3))
     solved = SolveFile({"length_um": 3000.0, "family": "inv", "max_tran_ns": 0.4,
-                        "sigma": 2.0}, entered).route(base)
+                        "sigma": 2.0, "vdd_boost_pct": 6.0}, entered).route(base)
 
     assert solved.length_um == 3000.0 and solved.family == "inv"
+    assert solved.vdd_boost_pct == 6.0
     assert solved.layer == base.layer and solved.drive == base.drive
     assert solved.width_factor == base.width_factor
     assert solved.sides == entered.effective()  # the route applies the effective value

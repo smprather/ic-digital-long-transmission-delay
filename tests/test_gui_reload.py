@@ -264,6 +264,97 @@ def test_reload_action_disabled_without_a_session(qtbot, pdk, tmp_path):
     assert not _reload_action(window).isEnabled()
 
 
+def test_closing_during_a_reload_defers_until_the_worker_finishes(
+        qtbot, tmp_path, monkeypatch):
+    import threading
+
+    from longhaul.gui.session import LoadWorker
+
+    session, window = _open(qtbot, tmp_path)
+    gate = threading.Event()
+    emitted = threading.Event()
+    close_calls = []
+    real_close = session.close
+    monkeypatch.setattr(
+        session, "close",
+        lambda: (close_calls.append(1), real_close())[1])
+
+    def held_run(self):
+        self.done.emit(self._session.load())
+        emitted.set()
+        gate.wait(30)
+
+    monkeypatch.setattr(LoadWorker, "run", held_run)
+    monkeypatch.setattr("longhaul.gui.main_window.SHUTDOWN_TIMEOUT_S", 0.2)
+    _reload_action(window).trigger()
+    qtbot.waitUntil(emitted.is_set, timeout=20000)
+    qtbot.wait(200)
+    assert window._reload_worker is not None and window._reload_worker.isRunning()
+    assert getattr(window, "_reload_cancel", None) is not None
+
+    window.close()
+
+    # The close was refused while the reload load was still in flight, and
+    # the session was not closed out from under the worker.
+    assert window.isVisible()
+    assert close_calls == []
+    assert window._reload_cancel.cancelled
+
+    gate.set()
+    qtbot.waitUntil(lambda: not window.isVisible(), timeout=10000)
+    assert close_calls
+
+
+def test_session_close_defers_log_detach_while_a_retired_window_drains(
+        qtbot, tmp_path, monkeypatch):
+    import logging
+    import threading
+
+    from PyQt6.QtCore import QThread
+
+    from longhaul.logging_setup import logger as _logger
+
+    class Blocked(QThread):
+        def __init__(self, gate):
+            super().__init__()
+            self._gate = gate
+            self.token = CancelToken()
+
+        def run(self):
+            self._gate.wait(30)
+
+    session, window = _open(qtbot, tmp_path)
+    gate = threading.Event()
+    blocked = Blocked(gate)
+    window._workers.append(blocked)
+    blocked.start()
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes))
+    monkeypatch.setattr("longhaul.gui.main_window.SHUTDOWN_TIMEOUT_S", 0.2)
+    try:
+        _reload_action(window).trigger()
+        qtbot.waitUntil(lambda: session.window is not window, timeout=20000)
+        qtbot.wait(300)
+        assert window in session._retired
+
+        session.close()
+
+        handlers = [h for h in _logger().handlers
+                    if isinstance(h, logging.FileHandler)
+                    and Path(h.baseFilename) == session.log_path.resolve()]
+        assert handlers, "gui.log handler detached while a retired window drains"
+        assert session._detach_log is not None
+    finally:
+        gate.set()
+        blocked.wait(10000)
+    qtbot.waitUntil(lambda: not session._retired, timeout=20000)
+    assert session._detach_log is None
+    handlers = [h for h in _logger().handlers
+                if isinstance(h, logging.FileHandler)
+                and Path(h.baseFilename) == session.log_path.resolve()]
+    assert handlers == []
+
+
 # --- config updates on open and reload ----------------------------------------
 
 _DEMO_DIR = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"

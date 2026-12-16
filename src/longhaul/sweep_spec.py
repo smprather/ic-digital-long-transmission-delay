@@ -13,7 +13,7 @@ from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 
 NUMERIC = ("length_um", "width_factor", "spacing_factor",
            "below_density", "above_density", "below_scale", "above_scale",
-           "supply_pin_ohms", "max_tran_ns", "sigma")
+           "supply_pin_ohms", "vdd_boost_pct", "max_tran_ns", "sigma")
 CATEGORICAL = ("vth", "family", "drive", "layer", "below_layer", "above_layer",
                "via_cuts", "end_load")
 PARAMS = NUMERIC + CATEGORICAL

@@ -18,14 +18,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import longhaul
-from longhaul.config import Config
+from longhaul.config import Config, dealias_path, dealias_text
 from longhaul.errors import ConfigError
 from longhaul.lef_read import lef_digests
 from longhaul.liberty import LibertyCache, find_libraries, liberty_cell_pattern
 from longhaul.magic_cap import technology_files
 from longhaul.measure import measure_to_json, signal_to_json
-from longhaul.model import RouteInputs, WireModel, end_spec
-from longhaul.run_dir import current_run_paths
+from longhaul.model import RouteInputs, WireModel, applied_vdd, end_spec
+from longhaul.run_dir import current_run_paths, pinned_run_paths
 from longhaul.spice_read import parse_spice, spice_references
 
 if TYPE_CHECKING:
@@ -302,9 +302,10 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
     """The files whose content no longer matches the snapshot the run's technology
     revision was taken from, transitive includes included. A file that appeared
     inside the closure counts as changed; so does one that left it."""
+    # No compute `workers` here: input_file_hashes must honour [liberty]
+    # workers and the memory-sized pool, not the study's width.
     live = input_file_hashes(
         tech.cfg, liberty_cache=getattr(tech, "liberty_cache", None),
-        workers=getattr(tech, "workers", None),
         wire_rc_backend=getattr(tech, "wire_rc_backend", None))
     frozen = tech.file_hashes
     changed = {path for path, digest in live.items() if frozen.get(path) != digest}
@@ -314,7 +315,7 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
 
 # Bumped when what a run fingerprint covers changes, so a fingerprint taken by an
 # older longhaul is never compared with one taken by a newer one.
-RUN_FINGERPRINT_VERSION = 4
+RUN_FINGERPRINT_VERSION = 5  # bumped for the vdd_boost_pct slider range in the grid
 
 
 def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
@@ -358,6 +359,7 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
             "below_density": dataclasses.asdict(cfg.below_density),
             "above_density": dataclasses.asdict(cfg.above_density),
             "supply_pin_ohms": dataclasses.asdict(cfg.supply_pin_ohms),
+            "vdd_boost_pct": dataclasses.asdict(cfg.vdd_boost_pct),
         },
     })
 
@@ -366,7 +368,7 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
 # Bumped whenever what the probe key covers, or any post-processing code, changes.
-PROBE_KEY_VERSION = 3  # bumped for file digests from the parsers' BLAKE3
+PROBE_KEY_VERSION = 4  # bumped for the applied-supply (vdd_boost_pct) post fields
 
 
 def deck_digest(text: str) -> str:
@@ -476,11 +478,15 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     osdi_paths: list[Path] = []
     edges = ("cycle",)
     for edge in edges:
-        deck = tech.transient_backend.build_deck(
-            tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-            _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns)
+        # Pin the tech's explicit run while the deck is built, so asset
+        # aliases land under its assets_dir, never the ambient run's. The
+        # digest below dealiases anyway: the run-id must not key the probe.
+        with pinned_run_paths(getattr(tech, "run", None)):
+            deck = tech.transient_backend.build_deck(
+                tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
+                _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns)
         decks[edge] = {
-            "sha256": deck_digest(deck.text),
+            "sha256": deck_digest(dealias_text(deck.text)),
             "derate": deck.derate,
             "names": list(deck.names),
             "optional": list(deck.optional),
@@ -492,10 +498,15 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
         spice_references_paths += spice_paths
         osdi_paths += osdi
     files: dict[str, str] = {}
-    for path in file_closure(spice_references_paths):
-        files[str(path)] = parse_spice(path).digest if path.is_file() else "missing"
+    # Canonicalise aliased references to their real sources before keying:
+    # the alias location carries a per-run id that must not enter the key.
+    canonical_refs = [dealias_path(path) for path in spice_references_paths]
+    for path in file_closure(canonical_refs):
+        canonical = dealias_path(path)
+        files[str(canonical)] = parse_spice(canonical).digest \
+            if canonical.is_file() else "missing"
     for path in osdi_paths:
-        normalized = path.parent.resolve() / path.name
+        normalized = dealias_path(path.parent.resolve() / path.name)
         files.setdefault(str(normalized), _raw_digest(normalized))
     files = dict(sorted(files.items()))
 
@@ -511,6 +522,11 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
         wire_post.pop(name, None)
     post = {
         "route": dataclasses.asdict(route),
+        # The applied supply is also named outright (it is already in the
+        # route dict): the deck at a boost is a different simulation, and
+        # the key must say so twice over rather than once by accident.
+        "vdd_boost_pct": route.vdd_boost_pct,
+        "applied_vdd": applied_vdd(tech.pvt.voltage, route.vdd_boost_pct),
         "n_stages": n_stages,
         "max_tran_ns": max_tran_ns,
         "pvt": dataclasses.asdict(tech.pvt),
