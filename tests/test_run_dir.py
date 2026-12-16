@@ -1,4 +1,5 @@
 import os
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -148,6 +149,53 @@ def test_pinned_run_paths_restores_the_prior_pin(tmp_path):
     assert current_run_paths() is one
     with pinned_run_paths(None):
         assert current_run_paths() is one
+
+
+def test_pinned_run_paths_are_isolated_across_concurrent_threads(tmp_path):
+    # Two threads inside pinned_run_paths at once (barrier-synchronised, so
+    # their entries and exits overlap): each must see only its own run, and
+    # neither exit may clear the other's pin or leak into the process-wide
+    # pin. A global-_pinned implementation fails all three observations.
+    from longhaul import run_dir
+
+    one = RunPaths(root=tmp_path / "one", run_id="a")
+    two = RunPaths(root=tmp_path / "two", run_id="b")
+    barrier = threading.Barrier(2)
+    seen: dict[int, RunPaths] = {}
+    errors: list[BaseException] = []
+
+    def worker(paths):
+        try:
+            with pinned_run_paths(paths):
+                barrier.wait(timeout=10)  # both threads inside at once
+                seen[paths.run_id] = current_run_paths()
+                barrier.wait(timeout=10)  # still inside after the other saw its run
+                assert current_run_paths() is paths
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(p,)) for p in (one, two)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(15)
+        assert not thread.is_alive()
+    assert not errors
+    assert seen == {"a": one, "b": two}
+    # The process-wide pin was never touched by the context pins.
+    assert run_dir._pinned is None
+    assert current_run_paths() not in (one, two)
+
+
+def test_pinned_run_paths_nest_and_restore_in_one_thread(tmp_path):
+    one = RunPaths(root=tmp_path / "one", run_id="a")
+    two = RunPaths(root=tmp_path / "two", run_id="b")
+    with pinned_run_paths(one):
+        assert current_run_paths() is one
+        with pinned_run_paths(two):
+            assert current_run_paths() is two
+        assert current_run_paths() is one
+    assert current_run_paths() is not one
 
 
 def test_configure_matplotlib_env_sets_run_local_dir(tmp_path):

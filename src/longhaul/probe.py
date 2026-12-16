@@ -9,6 +9,7 @@ import shutil
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -572,6 +573,48 @@ def _decimate_waveforms(staging: Path) -> None:
         full.unlink()
 
 
+# The extrapolated-supply warning fires once per (technology revision, boost)
+# per tech: a study probes dozens of times at the same boost, and the CLI may
+# already have printed it. The record lives on the tech when it allows an
+# attribute (shared by shallow copies), else in a WeakKeyDictionary, else —
+# for objects that are neither settable nor weak-referenceable — keyed by id.
+_VDD_BOOST_WARN_LOCK = threading.Lock()
+_VDD_BOOST_WARNED_BY_TECH: weakref.WeakKeyDictionary[object, set[tuple[object, float]]] = \
+    weakref.WeakKeyDictionary()
+_VDD_BOOST_WARNED_BY_ID: set[tuple[int, object, float]] = set()
+
+
+def mark_vdd_boost_warned(tech, pct: float) -> bool:
+    """Record that the extrapolated-supply warning was emitted for `pct`
+    on `tech`'s current revision. True the first time, False after that."""
+    key = (getattr(tech, "revision", None), float(pct))
+    with _VDD_BOOST_WARN_LOCK:
+        seen = getattr(tech, "_vdd_boost_warned", None)
+        if seen is None:
+            try:
+                seen = set()
+                tech._vdd_boost_warned = seen  # may refuse (frozen/slots stand-ins)
+            except (AttributeError, TypeError):
+                seen = None
+        if seen is not None:
+            if key in seen:
+                return False
+            seen.add(key)
+            return True
+        try:
+            per_tech = _VDD_BOOST_WARNED_BY_TECH.setdefault(tech, set())
+        except TypeError:
+            ident = (id(tech), key[0], key[1])
+            if ident in _VDD_BOOST_WARNED_BY_ID:
+                return False
+            _VDD_BOOST_WARNED_BY_ID.add(ident)
+            return True
+        if key in per_tech:
+            return False
+        per_tech.add(key)
+        return True
+
+
 def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
                  max_tran_ns: float | None, cancel: CancelToken | None,
                  end: EndSpec | None, netlists: Mapping[str, Path] | None):
@@ -579,7 +622,7 @@ def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
 
     Shared by `simulate` and `probe_job`, so both derive the identical key.
     """
-    if route.vdd_boost_pct > 0:
+    if route.vdd_boost_pct > 0 and mark_vdd_boost_warned(tech, route.vdd_boost_pct):
         vdd = applied_vdd(tech.pvt.voltage, route.vdd_boost_pct)
         logger("probe").warning(
             "applied supply %.4g V (+%g%%) exceeds the Liberty library's "

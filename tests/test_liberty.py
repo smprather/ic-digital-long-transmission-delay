@@ -555,6 +555,19 @@ def test_cgroup_v1_headroom_reads_the_memory_subtree(tmp_path):
     assert _cgroup_headroom(proc, root) == 5000
 
 
+def test_cgroup_headroom_skips_blank_and_malformed_lines(tmp_path):
+    from longhaul.liberty import _cgroup_headroom
+
+    # A root limit exists (9000 of headroom) but no well-formed line names
+    # it: blank/garbage lines must not be read as a v2 root entry.
+    root = _cgroup_tree(tmp_path, {
+        "": {"memory.max": "10000", "memory.current": "1000"},
+    })
+    proc = tmp_path / "self-cgroup"
+    proc.write_text("\nnot-a-cgroup-line\nsingle:colon\n")
+    assert _cgroup_headroom(proc, root) is None
+
+
 def test_cgroup_headroom_is_none_when_unconstrained_or_unreadable(tmp_path):
     from longhaul.liberty import _cgroup_headroom
 

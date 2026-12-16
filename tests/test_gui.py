@@ -2740,6 +2740,25 @@ def test_vdd_boost_survives_a_solve_file_round_trip(qtbot, gui_tech):
     assert "extrapolation" in fresh.vdd_boost_voltage_label.text()
 
 
+def test_waveform_fallback_vdd_comes_from_the_result_route(qtbot, gui_tech,
+                                                          tmp_path, result):
+    w = window(qtbot, gui_tech)
+    active = _active_result(result, tmp_path)
+    active = dataclasses.replace(
+        active, facts=None,
+        route=dataclasses.replace(active.route, vdd_boost_pct=0.0))
+    w.vdd_boost_slider.setValue(10.0)
+
+    w._draw_waveform(active, gui_tech)
+
+    lib = gui_tech.pvt.voltage
+    levels = [line.get_ydata()[0] for line in w.wave_axes.get_lines()
+              if "of VDD" in line.get_label()]
+    assert levels, [line.get_label() for line in w.wave_axes.get_lines()]
+    assert any(abs(level - lib / 2) < 1e-12 for level in levels)
+    assert not any(abs(level - lib * 1.10 / 2) < 1e-12 for level in levels)
+
+
 def test_run_buttons_name_their_tab(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     assert w.run_button.text() == "Run solve"

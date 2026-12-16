@@ -785,11 +785,15 @@ supply-pin drop, and the aligned-neighbor copies need the neighbor rail to
 track the victim's. Energy (`VDD * q`) and the IR drops are likewise
 reckoned at the applied supply.
 
-The Liberty delay, transition and capacitance tables are **not**
+The Liberty delay, transition and capacitance tables — and the LVF
+variation (sigma) tables behind the reported spreads — are **not**
 re-characterized: they stay read at the library voltage, so simulating
-above it is an extrapolation. A positive boost prints a warning saying so
-(the applied voltage and the library voltage, in `longhaul solve` on
-stderr so `--json` stays one document, and in the probe log).
+either above it (a boost) or below it (a negative droop) is an
+extrapolation. Under a droop the base delay grows much faster than the
+sigma, which is still read at the library voltage. A positive boost prints
+a warning saying so (the applied voltage and the library voltage, in
+`longhaul solve` on stderr so `--json` stays one document, and in the
+probe log).
 
 Two supply outputs report the result: `vdd_v` ("Supply VDD") is the applied
 supply behind the series resistance, and `cell_vdd_min_v` ("Cell pin VDD

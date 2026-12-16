@@ -1,6 +1,7 @@
 """The Sweep tab: plan, geometry, run and plots in one view."""
 
 import html
+import math
 import threading
 import time
 import uuid
@@ -12,7 +13,7 @@ from typing import cast
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from PyQt6.QtCore import QMetaObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtCore import QEvent, QMetaObject, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
     QButtonGroup,
@@ -886,6 +887,7 @@ class SweepTab(QWidget):
 
         self.legend_figure = Figure(figsize=(6, 0.8), facecolor=PLOT_STYLE.figure)
         self.legend_canvas = FigureCanvasQTAgg(self.legend_figure)
+        self.legend_canvas.installEventFilter(self)
         self.legend_canvas.setFixedHeight(70)
         self.legend_canvas.setVisible(False)
         self._grid = QGridLayout()
@@ -1236,16 +1238,28 @@ class SweepTab(QWidget):
         self._update_vdd_boost_voltage()
 
     def _update_vdd_boost_voltage(self) -> None:
-        """Show the supply the fixed VDD boost applies (bold above Liberty)."""
+        """Show the supply the fixed VDD boost applies (bold above Liberty).
+
+        Hidden while `vdd_boost_pct` is swept (there is no single applied
+        voltage then), and cleared for an unparseable or impossible entry.
+        """
         label = getattr(self, "vdd_boost_voltage_label", None)
         if label is None:
             return
+        if "vdd_boost_pct" in self._swept():
+            label.setVisible(False)
+            return
+        label.setVisible(True)
         raw = str(self._fixed_text.get("vdd_boost_pct", "")).strip()
         default = self.tech.cfg.vdd_boost_pct.default
         try:
             value = float(raw) if raw else default
         except ValueError:
-            value = default
+            value = None
+        if value is None or not math.isfinite(value) or value <= -100.0:
+            label.setText("")
+            label.setStyleSheet("")
+            return
         lib = getattr(getattr(self.tech, "pvt", None), "voltage", 1.08)
         label.setText(vdd_boost_readout(lib, value))
         label.setStyleSheet("font-weight: bold;" if value > 0 else "")
@@ -1959,6 +1973,7 @@ class SweepTab(QWidget):
         self.plot_canvases = {}
         for name in names:
             canvas = FigureCanvasQTAgg(Figure(figsize=(4, 3), facecolor=PLOT_STYLE.figure))
+            canvas.installEventFilter(self)
             canvas.setMinimumSize(MIN_PLOT_WIDTH, PLOT_MIN_HEIGHT)
             canvas.mpl_connect("button_press_event",
                                lambda event, n=name: self._on_click(event, n))
@@ -1991,16 +2006,35 @@ class SweepTab(QWidget):
             self.enlarge_combo.setCurrentIndex(-1)
             self.enlarge_combo.setEnabled(False)
 
+    @staticmethod
+    def _canvas_ready(canvas) -> bool:
+        return (canvas is not None and canvas.isVisible()
+                and canvas.width() > 0 and canvas.height() > 0)
+
+    def _any_canvas_ready(self) -> bool:
+        canvases = list(self.plot_canvases.values())
+        if self.legend_canvas.isVisible():
+            canvases.append(self.legend_canvas)
+        return any(self._canvas_ready(c) for c in canvases)
+
+    def eventFilter(self, watched, event) -> bool:
+        if self._plots_dirty and event.type() in (
+                QEvent.Type.Show, QEvent.Type.Resize):
+            canvases = [*self.plot_canvases.values(), self.legend_canvas]
+            if watched in canvases and self._canvas_ready(watched):
+                self._schedule_flush()
+        return super().eventFilter(watched, event)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if plot_columns(self.plot_viewport_width(), len(self.plot_canvases)) != self._columns:
             self._relayout_plots()
-        if self._plots_dirty:
+        if self._plots_dirty and self._any_canvas_ready():
             self._schedule_flush()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self._plots_dirty:
+        if self._plots_dirty and self._any_canvas_ready():
             self._schedule_flush()
 
     def _schedule_flush(self) -> None:
@@ -2079,8 +2113,10 @@ class SweepTab(QWidget):
             self._paint(dfig, name, legend=True)
             dfig.canvas.draw_idle()
         self._last_redraw_ms = (time.monotonic() - started) * 1000.0
-        if self._plots_dirty and self.isVisible():
-            self._schedule_flush()
+        # No flush is scheduled from here: a still-collapsed canvas would
+        # re-trigger this on every 0 ms tick. The canvas Show/Resize event
+        # filter (and this tab's own show/resize) schedules the flush once
+        # a canvas is actually laid out at a real size.
         # Points that landed while this redraw ran earn an adaptively paced
         # next one, so a slow paint cannot saturate the main thread.
         worker = self._worker
@@ -2109,11 +2145,20 @@ class SweepTab(QWidget):
         dialog.show()
 
         def paint_enlarged() -> None:
-            if dialog.isVisible():
+            try:
+                if entry not in self._dialogs or not dialog.isVisible():
+                    return
                 self._paint(fig, name, legend=True)
                 canvas.draw_idle()
+            except RuntimeError:
+                return  # the dialog was deleted before the tick fired
 
-        QTimer.singleShot(0, paint_enlarged)
+        # Parented to the dialog: deleting it (close before the tick)
+        # destroys the timer with it instead of firing into a dead wrapper.
+        timer = QTimer(dialog)
+        timer.setSingleShot(True)
+        timer.timeout.connect(paint_enlarged)
+        timer.start(0)
         return dialog
 
     def enlarge_selected(self) -> QDialog | None:

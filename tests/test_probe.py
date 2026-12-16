@@ -271,6 +271,46 @@ def test_an_unboosted_probe_logs_no_extrapolation_warning(
     assert not [r for r in caplog.records if "extrapolat" in r.getMessage()]
 
 
+def test_the_boost_warning_is_logged_once_per_tech_and_boost(
+        pdk, tmp_path, monkeypatch, caplog):
+    import logging
+    from types import SimpleNamespace
+
+    from longhaul.probe import mark_vdd_boost_warned
+
+    tech = fake_tech(pdk, tmp_path)
+    assert mark_vdd_boost_warned(tech, 6.0) is True
+    assert mark_vdd_boost_warned(tech, 6.0) is False
+    assert mark_vdd_boost_warned(tech, 3.0) is True  # a different boost warns again
+    other = fake_tech(pdk, tmp_path)
+    assert mark_vdd_boost_warned(other, 6.0) is True  # a different tech warns again
+    stand_in = SimpleNamespace(revision="rev-1")
+    assert mark_vdd_boost_warned(stand_in, 6.0) is True
+    assert mark_vdd_boost_warned(stand_in, 6.0) is False
+
+    # A frozen, unhashable stand-in (neither settable nor weak-keyable)
+    # still deduplicates through the fallback.
+    import dataclasses
+
+    @dataclasses.dataclass(frozen=True)
+    class FrozenTech:
+        revision: str = "rev-1"
+
+    frozen = FrozenTech()
+    assert mark_vdd_boost_warned(frozen, 6.0) is True
+    assert mark_vdd_boost_warned(frozen, 6.0) is False
+
+    # End to end: two simulate calls (the second a cache hit) warn once.
+    tech2 = fake_tech(pdk, tmp_path)
+    patch_runner(monkeypatch, tech2, cycle_runner())
+    boosted = replace(_active_route(pdk), vdd_boost_pct=6.0)
+    with caplog.at_level(logging.WARNING, logger="longhaul.probe"):
+        simulate(tech2, boosted, 2)
+        simulate(tech2, boosted, 2)
+    hits = [r for r in caplog.records if "extrapolat" in r.getMessage()]
+    assert len(hits) == 1
+
+
 def test_probe_job_pins_the_explicit_run_during_deck_build(
         pdk, tmp_path, monkeypatch):
     from longhaul.probe import probe_job

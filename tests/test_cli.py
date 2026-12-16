@@ -78,6 +78,19 @@ def test_solve_set_vdd_boost_warns_on_stderr_and_keeps_json_valid(capsys, tmp_pa
     assert doc["vdd_v"] == pytest.approx(1.08 * 1.06, rel=1e-9)
     assert "extrapolat" in captured.err
     assert "1.145" in captured.err  # the applied supply, %.4g of 1.1448 V
+    # Exactly once: the CLI line marks the boost warned, so the probes do
+    # not repeat it on every setup.
+    assert captured.err.count("extrapolat") == 1
+
+
+@pytest.mark.slow
+def test_solve_set_vdd_boost_out_of_range_warns_never(capsys, tmp_path):
+    code = main(["solve", "--config", str(_fast_config(tmp_path)),
+                 "--set", "length_um=2000", "--set", "vdd_boost_pct=50"])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "vdd_boost_pct" in err and "lies outside" in err
+    assert "extrapolat" not in err  # no premature warning before validation
 
 
 @pytest.mark.slow
@@ -669,7 +682,7 @@ def test_cli_summary_lists_supply(result, capsys):
                 facts=replace(result.facts, vdd=1.2))
     _print_summary(r)
     out = capsys.readouterr().out
-    assert ("\nSupply:\n  Supply VDD: 1.20 V\n  Cell pin VDD (worst): 1.17 V\n"
+    assert ("\nSupply:\n  Supply VDD: 1.200 V\n  Cell pin VDD (worst): 1.170 V\n"
             "  IR drop (worst): 2.50 % of VDD\n  IR drop (worst): 30.0 mV\n") in out
     assert "IR drop, output rise: 2.50 %" in out
     assert "IR drop, output fall: 1.67 %" in out

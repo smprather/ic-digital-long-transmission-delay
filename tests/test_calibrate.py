@@ -16,7 +16,7 @@ from longhaul.calibrate import (
     calibrate_pi,
     smallest_cell_width_um,
 )
-from longhaul.errors import Cancelled
+from longhaul.errors import Cancelled, RouteError
 from longhaul.model import default_route
 from longhaul.ngspice import CancelToken
 from longhaul.sides import Aggressor, SideRoutes
@@ -62,6 +62,15 @@ def _calibrate(pdk, fake, route=None, **kwargs):
 
 def _drive(result, drive):
     return next(d for d in result.drives if d.drive == drive)
+
+
+@pytest.mark.parametrize("boost", [-100.0, -150.0, 50.0])
+def test_an_invalid_boost_is_refused_before_any_simulation(pdk, boost):
+    calls: list = []
+    fake = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)}, calls)
+    with pytest.raises(RouteError, match="vdd_boost_pct"):
+        _calibrate(pdk, fake, route=_route(pdk, vdd_boost_pct=boost))
+    assert calls == []  # no 0 V / negative-supply deck was ever built
 
 
 def test_one_pi_meeting_the_target_answers_one(pdk):

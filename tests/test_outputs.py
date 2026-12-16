@@ -316,7 +316,14 @@ def test_supply_outputs_report_source_and_worst_cell_pin(result):
     assert v["cell_vdd_min_v"] == exact(1.2 - 0.030)
     assert "cell_vdd_min_v" in outputs.plottable_names()
     assert "vdd_v" not in outputs.plottable_names()
-    assert outputs.format_output(outputs.by_name("vdd_v"), 1.1448) == "1.14 V"
+    # Four significant digits: a millivolt drop on a >= 1 V rail must not
+    # round away (and must match the CLI warning's %.4g rendering).
+    assert outputs.format_output(outputs.by_name("vdd_v"), 1.1448) == "1.145 V"
+    assert outputs.format_output(outputs.by_name("cell_vdd_min_v"), 1.076) == "1.076 V"
+    assert outputs.format_output(outputs.by_name("cell_vdd_min_v"), 1.08) == "1.080 V"
+    assert outputs.by_name("vdd_v").sig_digits == 4
+    assert outputs.by_name("cell_vdd_min_v").sig_digits == 4
+    assert outputs.by_name("ir_drop_pct").sig_digits == outputs.SIG_DIGITS
 
 
 def test_cell_vdd_min_without_supply_resistance_is_the_source(result):

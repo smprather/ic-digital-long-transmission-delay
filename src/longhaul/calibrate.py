@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 
 from longhaul.catalog import Catalog
 from longhaul.errors import RouteError
-from longhaul.model import RouteInputs
+from longhaul.model import RouteInputs, validate_route
 from longhaul.ngspice import raise_if_cancelled
 from longhaul.probe import simulate
 from longhaul.tech import Tech
@@ -124,6 +124,10 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
     `progress`, when given, is called with each step and its drive as steps
     are measured.
     """
+    # Validate before any deck is built: an out-of-range route (a
+    # vdd_boost_pct of -100% or worse, say) must refuse here rather than
+    # generate 0 V / negative-supply decks for the simulator to chew on.
+    validate_route(tech.cfg, tech.catalog, tech.stack, route)
     if not (math.isfinite(target_pct) and target_pct > 0):
         raise ValueError(
             f"calibrate: target_pct must be finite and above 0, got {target_pct!r}")

@@ -17,7 +17,7 @@ from longhaul.cache import file_closure, spice_file_reference
 from longhaul.config import spice_include, spice_token
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
-from longhaul.spice_read import parse_spice
+from longhaul.spice_read import parse_spice, spice_references
 
 REDUCE_TIMEOUT_S = 120.0
 # The reduced artifact now preserves access to the original relative includes.
@@ -129,7 +129,29 @@ def reduce_netlist(binary: Path, algorithm: str, settings: ReduceSettings, src: 
 
 
 def _read_cached(path: Path) -> Path | None:
-    return path if path.is_file() else None
+    """The cached reduced netlist, or None when it (or anything it
+    references) is gone.
+
+    A cached artifact's `.include`/`.lib` references were rebased to the
+    producing run's source paths — under a space-containing root those can
+    be alias symlinks into a per-process temp fallback that its owner's
+    exit removed. Serving such a file would hand the simulator a dangling
+    path, so a missing reference is a cache miss and the netlist is
+    regenerated cleanly.
+    """
+    if not path.is_file():
+        return None
+    try:
+        references = spice_references(parse_spice(path))
+    except (OSError, ValueError, ConfigError):
+        return None
+    for reference in references:
+        target = Path(reference)
+        if not target.is_absolute():
+            target = path.parent / target
+        if not target.exists():
+            return None
+    return path
 
 
 def reduced_cell_netlist(cfg, cache_dir: Path, src: Path,

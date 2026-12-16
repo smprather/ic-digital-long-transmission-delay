@@ -198,17 +198,29 @@ def log_tail(path: Path, lines: int = 20) -> str:
     try:
         target = Path(path)
         position = target.stat().st_size
-        data = b""
+        chunks: list[bytes] = []
+        newlines = 0
         with target.open("rb") as handle:
-            while position > 0 and data.count(b"\n") <= lines:
+            while position > 0 and newlines <= lines:
                 step = min(65536, position)
                 position -= step
                 handle.seek(position)
-                data = handle.read(step) + data
+                chunk = handle.read(step)
+                chunks.append(chunk)
+                newlines += chunk.count(b"\n")
     except OSError:
         return ""
-    text = data.decode(encoding="utf-8", errors="replace")
-    return "".join(text.splitlines(keepends=True)[-lines:])
+    text = b"".join(reversed(chunks)).decode(encoding="utf-8", errors="replace")
+    if not text:
+        return ""
+    # Split strictly on "\n": splitlines() also breaks on \r, \x0b, \x0c and
+    # Unicode line separators, which would return too few actual log lines.
+    parts = text.split("\n")
+    if parts and parts[-1] == "":
+        tail_lines = [part + "\n" for part in parts[:-1]]
+    else:
+        tail_lines = [part + "\n" for part in parts[:-1]] + [parts[-1]]
+    return "".join(tail_lines[-lines:])
 
 
 class _StderrHandler(logging.StreamHandler):

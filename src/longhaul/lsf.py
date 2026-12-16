@@ -674,20 +674,26 @@ class LsfExecutor(ProbeExecutor):
             directory, name, request = self._prepare(job, cancel)
         except OSError as error:
             raise SimulationFailed(f"cannot prepare the LSF job: {error}") from None
+        submitted_flag = [False]
         try:
-            return self._run_job(job, work_dir, progress, cancel, directory, name, request)
+            return self._run_job(job, work_dir, progress, cancel, directory, name, request,
+                                 submitted_flag)
         except SimulationFailed as error:
             if isinstance(error, Cancelled):
                 raise
-            # LSF flushes `-oo` output asynchronously (and `bkill` is async):
-            # give the scheduler log a bounded window to become visible on
-            # the shared filesystem before packratting. The job directory
-            # stays intact either way; when the log never arrives its path
-            # is named in error.log_paths below, where LSF will still
-            # deliver it.
-            self._wait_for_scheduler_log(
-                directory, cancel,
-                self.clock() + self._flush_window_s(self.settings.grace_s))
+            # A submission that never happened has no job and no `-oo` log
+            # to wait for.
+            submit_failed = not submitted_flag[0]
+            if not submit_failed:
+                # LSF flushes `-oo` output asynchronously (and `bkill` is
+                # async): give the scheduler log a bounded window to become
+                # visible on the shared filesystem before packratting. The
+                # job directory stays intact either way; when the log never
+                # arrives its path is named in error.log_paths below, where
+                # LSF will still deliver it.
+                self._wait_for_scheduler_log(
+                    directory, cancel,
+                    self.clock() + self._flush_window_s(self.settings.grace_s))
             # Packrat what the worker left behind: its failed/attempt decks
             # and logs, plus the scheduler log and the request/response pair.
             # A plain <edge>.sp / waveform from a *rejected* response is never
@@ -704,15 +710,21 @@ class LsfExecutor(ProbeExecutor):
                             shutil.copy2(path, work_dir / path.name)
             except OSError:
                 pass
-            copied_scheduler = self._copy_best_effort(
-                directory / "scheduler.log", work_dir / "scheduler.log")
+            # Only a non-empty log counts as arrived: an empty placeholder
+            # LSF created but has not flushed yet must not be copied into
+            # work_dir and ranked first among the logs.
+            copied_scheduler = (
+                not submit_failed
+                and self._nonempty_file(directory / "scheduler.log")
+                and self._copy_best_effort(
+                    directory / "scheduler.log", work_dir / "scheduler.log"))
             self._copy_best_effort(directory / "request.json",
                                    work_dir / "farm_request.json")
             self._copy_best_effort(directory / "response.json",
                                    work_dir / "farm_response.json")
             if copied_scheduler:
                 error.log_paths.insert(0, work_dir / "scheduler.log")
-            else:
+            elif not submit_failed:
                 # Not copied (the flush never arrived in time): name where
                 # LSF will still deliver it, in the kept job directory.
                 error.log_paths.append(directory / "scheduler.log")
@@ -720,7 +732,8 @@ class LsfExecutor(ProbeExecutor):
 
     def _run_job(self, job: ProbeJob, work_dir: Path,
                  progress: Callable[[str], None] | None, cancel: CancelToken | None,
-                 directory: Path, name: str, request: dict) -> ProbeOutcome:
+                 directory: Path, name: str, request: dict,
+                 submitted_flag: list[bool]) -> ProbeOutcome:
         timeout_s = job.timeout_s or self.settings.timeout_s
         spec = job_spec(self.settings, name=name,
                         command=("/bin/sh", str(directory / "job.sh")),
@@ -728,6 +741,7 @@ class LsfExecutor(ProbeExecutor):
         submitted = self.clock()
         raise_if_cancelled(cancel)
         job_id = self._submit(spec, name, cancel)
+        submitted_flag[0] = True
         self._say(progress, f"LSF job {job_id}: submitted as {name}")
         reported_name = name
         run_start = done_at = None
@@ -847,16 +861,26 @@ class LsfExecutor(ProbeExecutor):
         shutil.rmtree(directory, ignore_errors=True)
         return ProbeOutcome(edges, farm=stats)
 
-    def _wait_poll(self, cancel: CancelToken | None) -> None:
+    def _wait_poll(self, cancel: CancelToken | None,
+                   max_s: float | None = None) -> None:
         """Sleep one poll interval, waking at once when `cancel` fires.
+
+        `max_s` clamps the sleep so a wait bounded by a deadline never
+        oversleeps it by a whole poll interval; a non-positive budget
+        returns at once without sleeping.
 
         Only the real clock sleeps this way: a test-injected `sleep` keeps
         being called, so scripted tests observe the same pauses as before.
         """
+        duration = self.settings.poll_interval_s
+        if max_s is not None:
+            duration = min(duration, max(0.0, max_s))
+            if duration <= 0:
+                return
         if cancel is not None and self.sleep is time.sleep:
-            cancel.wait(self.settings.poll_interval_s)
+            cancel.wait(duration)
         else:
-            self.sleep(self.settings.poll_interval_s)
+            self.sleep(duration)
 
     def _flush_window_s(self, remaining_s: float) -> float:
         """The post-exit log-flush wait: at most the remaining grace period
@@ -895,7 +919,7 @@ class LsfExecutor(ProbeExecutor):
             if self.clock() >= deadline:
                 break
             polls += 1
-            self._wait_poll(cancel)
+            self._wait_poll(cancel, max_s=deadline - self.clock())
             if self._nonempty_file(log):
                 return True
         return self._nonempty_file(log)

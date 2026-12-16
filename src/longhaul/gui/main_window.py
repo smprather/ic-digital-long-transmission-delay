@@ -2043,7 +2043,7 @@ class MainWindow(QMainWindow):
         self.wave_figure.clear()
         self.side_axes = None
         vdd = (result.facts.vdd if result.facts is not None else
-               applied_vdd(tech.pvt.voltage, self.vdd_boost_slider.value()))
+               applied_vdd(tech.pvt.voltage, result.route.vdd_boost_pct))
         if probe is not None:
             # The victim above, its side routes below, on one time axis.
             ax, side_ax = self.wave_figure.subplots(2, 1, sharex=True,
@@ -2478,8 +2478,12 @@ class MainWindow(QMainWindow):
         if not self._drain(pending):
             event.ignore()
             if reload_worker is not None and reload_worker.isRunning():
-                reload_worker.finished.connect(
-                    self._try_finish_close, type=Qt.ConnectionType.UniqueConnection)
+                try:
+                    reload_worker.finished.connect(
+                        self._try_finish_close,
+                        type=Qt.ConnectionType.UniqueConnection)
+                except TypeError:
+                    pass  # already connected by an earlier close retry
             QTimer.singleShot(100, self.close)
             return
         for window in list(self.netlist_windows):

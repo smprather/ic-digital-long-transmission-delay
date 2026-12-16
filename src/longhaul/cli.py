@@ -49,6 +49,7 @@ from longhaul.optimize_io import (
 )
 from longhaul.optimize_io import write_html as write_optimize_html
 from longhaul.optimize_spec import check_problem, load_problem, parse_value
+from longhaul.probe import mark_vdd_boost_warned
 from longhaul.run_dir import RunPaths, create_run_paths, set_run_paths
 from longhaul.solve import SolveResult, solve
 from longhaul.solve_file import load_solve
@@ -325,7 +326,13 @@ def _solve(args) -> int:
     if ("via_cuts" not in overrides
             and not (solve_file is not None and "via_cuts" in solve_file.values)):
         route = promote_via_cuts(tech.cfg, tech.stack, route)
-    if route.vdd_boost_pct > 0:
+    boost_range = tech.cfg.vdd_boost_pct
+    if (route.vdd_boost_pct > 0 and math.isfinite(route.vdd_boost_pct)
+            and boost_range.min <= route.vdd_boost_pct <= boost_range.max
+            and mark_vdd_boost_warned(tech, route.vdd_boost_pct)):
+        # Only a finite, in-range boost warns here (an out-of-range --set is
+        # refused by validation below, with no premature warning), and
+        # marking it warned keeps the probes from repeating the line.
         # To stderr always: --json keeps stdout to one JSON document.
         print(f"warning: applied supply "
               f"{applied_vdd(tech.pvt.voltage, route.vdd_boost_pct):.4g} V "

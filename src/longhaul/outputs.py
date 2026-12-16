@@ -57,6 +57,9 @@ class Output:
     # Extra text for the panel's value cell tooltip (per-stage IR drop).
     detail: Callable[[SolveResult], str | None] | None = None
     listed: bool = True
+    # Significant digits when formatting: the supply voltages need four, or a
+    # millivolt drop on a >= 1 V rail rounds away to nothing at three.
+    sig_digits: int = SIG_DIGITS
 
 
 def _probe(result: "SolveResult"):
@@ -508,9 +511,9 @@ REGISTRY: tuple[Output, ...] = (
     Output("leakage_w", "Leakage power", "W", "energy", _leakage),
     # Supply (self-drop through supply.pin_ohms; not a grid analysis)
     Output("vdd_v", "Supply VDD", "V", "supply", _fact("vdd"),
-           display=("V", 1.0), plottable=False),
+           display=("V", 1.0), plottable=False, sig_digits=4),
     Output("cell_vdd_min_v", "Cell pin VDD (worst)", "V", "supply", _cell_vdd_min,
-           display=("V", 1.0)),
+           display=("V", 1.0), sig_digits=4),
     Output("ir_drop_pct", "IR drop (worst)", "%", "supply", _ir_worst_pct,
            template="{value:.2f} % of VDD", detail=_ir_detail),
     Output("ir_drop_v", "IR drop (worst)", "V", "supply",
@@ -670,8 +673,8 @@ def _render(mantissa: float, sig: int = SIG_DIGITS) -> str:
     return f"{rounded:.{decimals}f}"
 
 
-def format_si(value: float | None, unit: str) -> str:
-    """`value` with an SI prefix chosen from its magnitude, at 3 significant digits.
+def format_si(value: float | None, unit: str, sig: int = SIG_DIGITS) -> str:
+    """`value` with an SI prefix chosen from its magnitude, at `sig` significant digits.
 
     The leading unit token carries the prefix; a denominator such as `/um` or
     `/GHz` is left alone. A token that is not a prefixable SI unit renders
@@ -687,15 +690,15 @@ def format_si(value: float | None, unit: str) -> str:
     suffix = f"/{suffix}" if suffix else ""
     canonical = _CANONICAL.get(leading)
     if canonical is None:
-        return f"{_render(value)} {unit}"
+        return f"{_render(value, sig)} {unit}"
     symbol, scale = canonical
     base = value * scale
     index = max(-8, min(8, math.floor(math.log10(abs(base)) / 3)))
     mantissa = base / 10.0 ** (3 * index)
-    if float(f"{mantissa:.{SIG_DIGITS}g}") >= 1000.0:
+    if float(f"{mantissa:.{sig}g}") >= 1000.0:
         index += 1
         mantissa = base / 10.0 ** (3 * index)
-    return f"{_render(mantissa)} {_PREFIXES[index + 8]}{symbol}{suffix}"
+    return f"{_render(mantissa, sig)} {_PREFIXES[index + 8]}{symbol}{suffix}"
 
 
 def si_prefix(value: float, unit: str) -> tuple[float, str]:
@@ -729,5 +732,5 @@ def format_output(output: Output, value: Any) -> str:
         return f"{int(value)}"
     if output.display is not None:
         symbol, scale = output.display
-        return f"{_render(value * scale)} {symbol}"
-    return format_si(value, output.unit)
+        return f"{_render(value * scale, output.sig_digits)} {symbol}"
+    return format_si(value, output.unit, output.sig_digits)

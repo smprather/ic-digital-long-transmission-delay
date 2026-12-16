@@ -1425,6 +1425,49 @@ def test_failed_without_a_scheduler_log_names_the_job_directory(tmp_path):
     assert named[0].parent.parent == tmp_path / "shared"
 
 
+def test_the_log_flush_wait_never_oversleeps_its_deadline(tmp_path):
+    # poll_interval_s (30 s) dwarfs the 5 s flush window: every sleep the
+    # flush wait makes must be clamped to the remaining budget, not a full
+    # poll interval past the deadline.
+    sleeps: list[float] = []
+    sched = FakeScheduler(["done"])
+    sched.on_submit = lambda spec_, job_id: write_response(Path(spec_.cwd))
+    ex = executor(tmp_path, sched, grace_s=10.0, poll_interval_s=30.0,
+                  sleep=sleeps.append)
+    ex.run_probe(probe_job(), work_dir(tmp_path))
+    assert sleeps, "the flush wait never slept"
+    assert all(s <= 5.0 for s in sleeps), sleeps
+
+
+def test_a_failed_submission_never_waits_for_a_scheduler_log(tmp_path):
+    sleeps: list[float] = []
+    sched = FakeScheduler(["done"])
+
+    def refuse(spec_):
+        raise SimulationFailed("bsub: no such queue")
+
+    sched.submit = refuse
+    with pytest.raises(SimulationFailed, match="no such queue") as caught:
+        executor(tmp_path, sched, grace_s=5.0, sleep=sleeps.append).run_probe(
+            probe_job(), work_dir(tmp_path))
+    assert sleeps == []  # no flush window was waited out
+    assert not any(p.name == "scheduler.log" for p in caught.value.log_paths)
+    assert not (work_dir(tmp_path) / "scheduler.log").exists()
+
+
+def test_an_empty_scheduler_log_is_not_copied_as_arrived(tmp_path):
+    sched = FakeScheduler(["failed"])
+    sched.on_submit = lambda spec_, job_id: (
+        Path(spec_.cwd) / "scheduler.log").write_text("")
+    work = work_dir(tmp_path)
+    with pytest.raises(SimulationFailed) as caught:
+        executor(tmp_path, sched, grace_s=0.05).run_probe(probe_job(), work)
+    job_dir = Path(sched.submitted[0].cwd)
+    assert not (work / "scheduler.log").exists()
+    assert (job_dir / "scheduler.log") in caught.value.log_paths
+    assert caught.value.log_paths[0] != work / "scheduler.log"
+
+
 def test_absolute_inputs_refuses_a_host_local_alias_fallback(tmp_path):
     from longhaul.config import UNSAFE_IN_A_TOKEN, asset_alias, is_local_asset_fallback
     from longhaul.errors import ConfigError

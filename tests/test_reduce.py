@@ -175,6 +175,34 @@ def test_key_resolves_includes_relative_to_their_own_file(tmp_path):
     assert reduce_key(src, LUMP, "abc") != base
 
 
+def test_a_cached_reduction_with_a_missing_reference_is_a_miss(tmp_path):
+    from longhaul.reduce import _read_cached
+
+    cached = tmp_path / "cache" / "lpe_reduced" / "k.spice"
+    cached.parent.mkdir(parents=True)
+    target = tmp_path / "gone" / "inner.lib"
+    cached.write_text(f'.include "{target}"\n* body\n')
+    assert _read_cached(cached) is None  # dangling absolute reference
+
+    target.parent.mkdir(parents=True)
+    target.write_text("* inner\n")
+    assert _read_cached(cached) == cached
+
+    # A dangling symlink (a cleaned-up per-process alias fallback) misses too.
+    dangling = tmp_path / "alias" / "inner.lib"
+    dangling.parent.mkdir()
+    dangling.symlink_to(tmp_path / "no-such-target.lib")
+    cached.write_text(f'.include "{dangling}"\n* body\n')
+    assert _read_cached(cached) is None
+
+    # Relative references resolve beside the cached file.
+    cached.write_text('.include "rel.lib"\n* body\n')
+    assert _read_cached(cached) is None
+    (cached.parent / "rel.lib").write_text("* rel\n")
+    assert _read_cached(cached) == cached
+    assert _read_cached(tmp_path / "absent.spice") is None
+
+
 def test_reduction_cache_rebuilds_when_an_include_changes(tmp_path):
     binary = script_binary(tmp_path / "reduce", 'cp "$1" "$OUT"')
     cfg = replace(load_config(CONFIG), reduce_algorithm="lump",

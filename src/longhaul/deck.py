@@ -247,16 +247,21 @@ def _supply_header(route: RouteInputs, pvt: Pvt | None = None) -> list[str]:
     if route.vdd_boost_pct != 0.0:
         # Only a boosted route gets this line: at 0% the header (and the
         # whole deck) stays byte-for-byte what it was before the boost.
+        pct = route.vdd_boost_pct
+        if pct > 0:
+            headline = f"supply boosted {_fmt_g(pct)}% above the Liberty voltage"
+        else:
+            headline = f"supply drooped {_fmt_g(abs(pct))}% below the Liberty voltage"
         if pvt is not None:
             lines.append(
-                f"supply boosted {_fmt_g(route.vdd_boost_pct)}% above the Liberty "
-                f"voltage: applied {_fmt_g(applied_vdd(pvt.voltage, route.vdd_boost_pct))} V "
+                f"{headline}: applied "
+                f"{_fmt_g(applied_vdd(pvt.voltage, pct))} V "
                 f"(Liberty characterized at {_fmt_g(pvt.voltage)} V; "
                 f"Liberty tables extrapolated, not re-characterized)")
         else:
             lines.append(
-                f"supply boosted {_fmt_g(route.vdd_boost_pct)}% above the Liberty "
-                f"voltage (Liberty tables extrapolated, not re-characterized)")
+                f"{headline} "
+                f"(Liberty tables extrapolated, not re-characterized)")
     return _header_block("Supply", lines)
 
 

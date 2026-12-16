@@ -155,6 +155,34 @@ def test_views_are_content_addressed(tmp_path):
     assert write_view(changed, "BUF_X1", PORTS, tmp_path / "cache") != first
 
 
+def test_views_share_one_filename_across_runs_sharing_a_cache(tmp_path):
+    # The carried .include names a $-path, so each run's view text carries
+    # that run's own alias path. The filename must still agree (dealiased
+    # digest), and the second run must leave its own alias text on disk.
+    from longhaul.run_dir import RunPaths, pinned_run_paths
+
+    lib_dir = tmp_path / "lib dir"
+    (lib_dir / "inc").mkdir(parents=True)
+    (lib_dir / "inc" / "dev$ices.inc").write_text("* devices\n")
+    path = lib_dir / "lib.dspf"
+    path.write_text(SMALL.replace("inc/devices.inc", "inc/dev$ices.inc"))
+    cache = tmp_path / "cache"
+    run_a = RunPaths(root=tmp_path / "ua", run_id="a")
+    run_b = RunPaths(root=tmp_path / "ub", run_id="b")
+
+    with pinned_run_paths(run_a):
+        first = write_view(read_library(path), "BUF_X1", PORTS, cache)
+        text_a = first.read_text()
+    with pinned_run_paths(run_b):
+        second = write_view(read_library(path), "BUF_X1", PORTS, cache)
+
+    assert first == second
+    assert str(run_a.assets_dir) in text_a
+    assert str(run_b.assets_dir) in second.read_text()
+    assert second.read_text() != text_a
+    assert not list((cache / "lpe_views").glob("*.tmp"))
+
+
 def test_a_closing_end_card_ends_the_library(tmp_path):
     # Most SPICE and DSPF files close with .END; anything after it is not read.
     text = SMALL + ".END\n.option scale=1e-6\n"

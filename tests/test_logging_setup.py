@@ -233,6 +233,22 @@ def test_log_tail_bounds_reads_on_a_large_file_with_utf8(tmp_path):
     assert peak < 1024 * 1024
 
 
+def test_log_tail_splits_strictly_on_newlines(tmp_path):
+    path = tmp_path / "mixed.log"
+    path.write_text("a\x0cb\nc\rd\ne\x0bf\nlast-no-newline", encoding="utf-8")
+
+    assert log_tail(path, 1) == "last-no-newline"
+    assert log_tail(path, 2) == "e\x0bf\nlast-no-newline"
+    assert log_tail(path, 3) == "c\rd\ne\x0bf\nlast-no-newline"
+    assert log_tail(path, 99) == "a\x0cb\nc\rd\ne\x0bf\nlast-no-newline"
+
+    trailing = tmp_path / "trailing.log"
+    trailing.write_text("a\x0cb\nc\nd\n", encoding="utf-8")
+    assert log_tail(trailing, 2) == "c\nd\n"
+    assert log_tail(trailing, 3) == "a\x0cb\nc\nd\n"
+    assert log_tail(trailing, 1) == "d\n"
+
+
 def test_log_tail_handles_crlf_and_short_files(tmp_path):
     crlf = tmp_path / "crlf.log"
     crlf.write_bytes("one\r\ncafé\r\nthree\r\n".encode())

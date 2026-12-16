@@ -1710,6 +1710,92 @@ def test_vdd_boost_is_a_sweep_axis_and_an_editable_fixed(win):
     assert "extrapolation" in text
 
 
+def test_a_collapsed_canvas_never_spins_the_flush_timer(win, qtbot):
+    from matplotlib.layout_engine import ConstrainedLayoutEngine
+
+    win.show()
+    win.main_tabs.setCurrentIndex(1)
+    configure(win.sweep_tab)
+    win.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
+    tab = win.sweep_tab
+    canvas = next(iter(tab.plot_canvases.values()))
+    canvas.setMinimumSize(0, 0)
+    canvas.resize(0, 200)
+    assert canvas.width() == 0
+
+    redraws = []
+    real_redraw = tab._redraw
+
+    def counting_redraw():
+        redraws.append(1)
+        real_redraw()
+
+    tab._redraw = counting_redraw
+    tab._redraw()
+    assert tab._plots_dirty
+    for _ in range(5):
+        qtbot.wait(20)
+    assert not tab._flush_scheduled
+    settled = len(redraws)
+    assert settled <= 2, f"the flush timer spun _redraw {settled} times"
+    qtbot.wait(100)
+    assert len(redraws) == settled, "the flush timer kept spinning _redraw"
+    assert not tab._flush_scheduled
+
+    canvas.resize(400, 300)
+    qtbot.waitUntil(lambda: not tab._plots_dirty, timeout=5000)
+    assert isinstance(canvas.figure.get_layout_engine(),
+                      ConstrainedLayoutEngine)
+
+
+def test_enlarge_closed_before_its_deferred_paint_does_not_raise(win, qtbot):
+    from PyQt6.QtCore import QEvent, QTimer
+    from PyQt6.QtWidgets import QApplication
+
+    win.show()
+    win.main_tabs.setCurrentIndex(1)
+    configure(win.sweep_tab)
+    win.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: not win.sweep_tab.running, timeout=5000)
+
+    dialog = win.sweep_tab.enlarge("delay_base_s")
+    timers = dialog.findChildren(QTimer)
+    assert timers and all(t.isSingleShot() for t in timers)
+
+    dialog.close()
+    dialog.deleteLater()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+    qtbot.wait(50)
+    assert dialog not in [d for d, _fig, _name in win.sweep_tab._dialogs]
+    from PyQt6 import sip
+
+    assert sip.isdeleted(timers[0])  # destroyed with the dialog, never fired
+
+
+def test_vdd_boost_label_hides_while_swept_and_clears_when_invalid(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    assert not tab.vdd_boost_voltage_label.isHidden()
+
+    choose(tab.x_combo, "vdd_boost_pct")
+    assert tab.vdd_boost_voltage_label.isHidden()
+
+    choose(tab.x_combo, "length_um")
+    assert not tab.vdd_boost_voltage_label.isHidden()
+
+    item = tab.fixed_table.item(tab._fixed_row["vdd_boost_pct"], 1)
+    for invalid in ("inf", "-inf", "nan", "-100", "-150"):
+        item.setText("6")
+        tab._on_fixed_changed(item)
+        assert tab.vdd_boost_voltage_label.text()
+        item.setText(invalid)
+        tab._on_fixed_changed(item)
+        assert tab.vdd_boost_voltage_label.text() == "", invalid
+        assert tab.vdd_boost_voltage_label.styleSheet() == "", invalid
+
+
 def test_vdd_boost_copies_from_solve_and_round_trips_a_sweep_file(win, tmp_path):
     tab = win.sweep_tab
     win.vdd_boost_slider.setValue(4.0)

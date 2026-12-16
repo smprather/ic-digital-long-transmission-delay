@@ -100,6 +100,15 @@ def test_supply_header_reports_the_applied_supply_when_boosted(ctx):
     assert "extrapolat" in text
 
 
+def test_supply_header_words_a_droop_as_below_not_boosted_above(ctx):
+    drooped = replace(route(ctx.pdk), vdd_boost_pct=-5.0)
+    text = " ".join("\n".join(_supply_header(drooped, ctx.pvt)).split())
+    assert "supply drooped 5% below the Liberty voltage" in text
+    assert "boosted -5%" not in text
+    assert "1.026 V" in text  # applied: 1.08 V at -5%
+    assert "extrapolat" in text
+
+
 def cell_of(ctx, family, drive=4):
     return ctx.catalog.get(ctx.route().vth, family, drive)
 

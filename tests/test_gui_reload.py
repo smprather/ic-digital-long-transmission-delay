@@ -305,6 +305,36 @@ def test_closing_during_a_reload_defers_until_the_worker_finishes(
     assert close_calls
 
 
+def test_closing_twice_during_a_reload_never_crashes_on_reconnect(
+        qtbot, tmp_path, monkeypatch):
+    import threading
+
+    from longhaul.gui.session import LoadWorker
+
+    _session, window = _open(qtbot, tmp_path)
+    gate = threading.Event()
+    emitted = threading.Event()
+
+    def held_run(self):
+        self.done.emit(self._session.load())
+        emitted.set()
+        gate.wait(30)
+
+    monkeypatch.setattr(LoadWorker, "run", held_run)
+    monkeypatch.setattr("longhaul.gui.main_window.SHUTDOWN_TIMEOUT_S", 0.2)
+    _reload_action(window).trigger()
+    qtbot.waitUntil(emitted.is_set, timeout=20000)
+    qtbot.wait(200)
+    assert window._reload_worker is not None and window._reload_worker.isRunning()
+
+    window.close()
+    window.close()
+
+    assert window.isVisible()
+    gate.set()
+    qtbot.waitUntil(lambda: not window.isVisible(), timeout=10000)
+
+
 def test_session_close_defers_log_detach_while_a_retired_window_drains(
         qtbot, tmp_path, monkeypatch):
     import logging

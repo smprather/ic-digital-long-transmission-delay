@@ -8,6 +8,7 @@ concurrent studies never share a cache, log or temporary tree. Nothing here
 consults ``XDG_CACHE_HOME``, ``TMPDIR`` or ``~/.cache``.
 """
 
+import contextvars
 import os
 import threading
 from collections.abc import Generator, Mapping, MutableMapping
@@ -133,6 +134,13 @@ def create_run_paths(root: Path | str | None = None, *,
 _lock = threading.Lock()
 _pinned: RunPaths | None = None
 _auto: RunPaths | None = None
+# A context-local pin, checked before the process-wide `_pinned`:
+# `pinned_run_paths` sets this instead of mutating `_pinned`, so concurrent
+# worker threads (and contexts propagated through `copy_context().run`
+# pools) each see exactly their own run and can never clear or leak
+# another thread's pin on exit.
+_context_pinned: contextvars.ContextVar[RunPaths | None] = contextvars.ContextVar(
+    "longhaul_run_paths", default=None)
 
 
 def set_run_paths(paths: RunPaths | None) -> RunPaths | None:
@@ -149,18 +157,22 @@ def set_run_paths(paths: RunPaths | None) -> RunPaths | None:
 
 @contextmanager
 def pinned_run_paths(paths: RunPaths | None) -> Generator[None]:
-    """Pin `paths` as the active run for the block, restoring the prior pin.
+    """Pin `paths` as the active run for the block, in this context only.
 
-    With None the ambient state is left untouched, so callers holding an
-    explicit run can simply wrap their work in this."""
+    The pin lives in a `contextvars.ContextVar`, never in the process-wide
+    `_pinned` (which `set_run_paths` owns for CLI/GUI setup): concurrent
+    worker threads each see their own run, one thread's exit cannot clear
+    another's pin, and nothing leaks after the block. With None the ambient
+    state is left untouched, so callers holding an explicit run can simply
+    wrap their work in this."""
     if paths is None:
         yield
         return
-    previous = set_run_paths(paths)
+    token = _context_pinned.set(paths)
     try:
         yield
     finally:
-        set_run_paths(previous)
+        _context_pinned.reset(token)
 
 
 def reset_run_paths() -> None:
@@ -169,6 +181,7 @@ def reset_run_paths() -> None:
     with _lock:
         _pinned = None
         _auto = None
+    _context_pinned.set(None)
 
 
 def current_run_paths() -> RunPaths:
@@ -176,6 +189,9 @@ def current_run_paths() -> RunPaths:
     for the current umbrella. If the umbrella moved (e.g. LONGHAUL_ROOT was
     set after the first call), the auto-created run is replaced."""
     global _auto
+    context_pinned = _context_pinned.get()
+    if context_pinned is not None:
+        return context_pinned
     with _lock:
         if _pinned is not None:
             return _pinned

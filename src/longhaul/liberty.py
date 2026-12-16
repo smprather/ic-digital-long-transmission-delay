@@ -229,8 +229,9 @@ def _cgroup_headroom(proc_cgroup: Path | str = "/proc/self/cgroup",
         return None
     headrooms: list[int] = []
     for line in lines:
-        _hierarchy, subsystems, relative = (line.split(":", 2) + ["", "", ""])[:3] \
-            if line.count(":") >= 2 else ("", "", "")
+        if line.count(":") < 2:
+            continue  # blank/malformed: never read as a cgroup v2 root entry
+        _hierarchy, subsystems, relative = line.split(":", 2)
         rel = relative.strip("/").strip()
         if not subsystems:
             # cgroup v2: the unified hierarchy.

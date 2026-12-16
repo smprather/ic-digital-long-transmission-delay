@@ -16,7 +16,7 @@ from pathlib import Path
 
 import spice_tools
 
-from longhaul.config import spice_include, spice_token
+from longhaul.config import dealias_text, spice_include, spice_token
 from longhaul.errors import ConfigError
 from longhaul.lpe import reorder_subckt_ports
 from longhaul.spice_read import parse_spice
@@ -180,11 +180,17 @@ def find_cell(libraries: Sequence[CellLibrary], cell: str) -> CellLibrary | None
 
 def write_view(library: CellLibrary, cell: str, ports: Sequence[str],
                cache_dir: Path) -> Path:
-    """Write `cell`'s view under `cache_dir/lpe_views/`, keyed by its content."""
+    """Write `cell`'s view under `cache_dir/lpe_views/`, keyed by its content.
+
+    The digest is taken over the dealiased text: carried `.include`/`.lib`
+    cards name per-run alias paths, and two runs sharing one `cache_dir`
+    must land on the same view file (rewritten atomically below when the
+    active run's alias path differs from what is on disk).
+    """
     text = library.view(cell, ports)
     directory = Path(cache_dir) / "lpe_views"
     directory.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+    digest = hashlib.sha256(dealias_text(text).encode()).hexdigest()[:16]
     target = directory / f"{cell}-{digest}.spice"
     if target.is_file() and target.read_text() == text:
         return target
