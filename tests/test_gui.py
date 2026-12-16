@@ -95,7 +95,7 @@ def test_gui_startup_and_solve_need_no_scheduler(qtbot, gui_tech, monkeypatch, t
 
     gui_tech.cfg = dataclasses.replace(gui_tech.cfg, execution_lsf=LsfSettings(
         enabled=True, queue="example-batch", project=None,
-        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        max_jobs=2, memory_mb=64,
         timeout_s=10.0))
     monkeypatch.setattr("longhaul.lsf.LsfScheduler",
                         lambda *a, **k: pytest.fail("GUI startup built a scheduler"))
@@ -2702,7 +2702,8 @@ def test_vdd_boost_slider_defaults_and_updates_route_and_readout(qtbot, gui_tech
     assert w.route().vdd_boost_pct == 6.0
     text = w.vdd_boost_voltage_label.text()
     assert f"{applied_vdd(lib, 6.0):.4g} V" in text
-    assert "extrapolation" in text
+    assert "above" in text
+    assert "extrapolat" not in text.lower()
     assert "font-weight" in w.vdd_boost_voltage_label.styleSheet()
 
     w.vdd_boost_slider.setValue(-5.0)
@@ -2724,7 +2725,8 @@ def test_vdd_boost_survives_a_solve_file_round_trip(qtbot, gui_tech):
     fresh.set_solve_file(saved)
     assert fresh.vdd_boost_slider.value() == 6.0
     assert fresh.route().vdd_boost_pct == 6.0
-    assert "extrapolation" in fresh.vdd_boost_voltage_label.text()
+    assert "above" in fresh.vdd_boost_voltage_label.text()
+    assert "extrapolat" not in fresh.vdd_boost_voltage_label.text().lower()
 
 
 def test_waveform_fallback_vdd_comes_from_the_result_route(qtbot, gui_tech,

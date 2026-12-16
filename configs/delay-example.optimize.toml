@@ -32,9 +32,12 @@ below_layer = "one_below"
 above_layer = "one_above"
 below_density = 0.3
 above_density = 0.3
+below_scale = 1.0
+above_scale = 1.0
 family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
+vdd_boost_pct = 0.0
 via_cuts = 1
 
 [free]
@@ -57,5 +60,6 @@ seed_max = 64         # the seed factorial's candidate budget
 # them (see the README's Sweep file section for what each key means).
 # [sides]
 # period_ns = 20.0
+# timing = "launched"
 # left = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }
 # right = { mode = "opposite", phase_deg = 0.0, stagger = 0.0 }

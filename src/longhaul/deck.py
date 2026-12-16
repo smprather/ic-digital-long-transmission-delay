@@ -256,12 +256,9 @@ def _supply_header(route: RouteInputs, pvt: Pvt | None = None) -> list[str]:
             lines.append(
                 f"{headline}: applied "
                 f"{_fmt_g(applied_vdd(pvt.voltage, pct))} V "
-                f"(Liberty characterized at {_fmt_g(pvt.voltage)} V; "
-                f"Liberty tables extrapolated, not re-characterized)")
+                f"(Liberty tables read directly at {_fmt_g(pvt.voltage)} V)")
         else:
-            lines.append(
-                f"{headline} "
-                f"(Liberty tables extrapolated, not re-characterized)")
+            lines.append(f"{headline} (Liberty tables read directly at library voltage)")
     return _header_block("Supply", lines)
 
 

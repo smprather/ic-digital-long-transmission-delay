@@ -396,7 +396,7 @@ def test_a_lib_section_header_in_a_model_file_is_left_alone(tmp_path):
 
 
 def settings(tmp_path, **changes) -> LsfSettings:
-    base = dict(enabled=True, queue="batch", project=None, work_dir=tmp_path / "shared",
+    base = dict(enabled=True, queue="batch", project=None,
                 max_jobs=2, memory_mb=512, timeout_s=1.0,
                 poll_interval_s=0.01, grace_s=0.2)
     base.update(changes)
@@ -805,11 +805,11 @@ def test_a_transient_status_error_is_retried(tmp_path):
 
 def test_done_without_a_response_fails_after_the_grace(tmp_path):
     sched = FakeScheduler(["done"])
+    exec_ = executor(tmp_path, sched, grace_s=0.05)
     with pytest.raises(SimulationFailed, match="no response"):
-        executor(tmp_path, sched, grace_s=0.05).run_probe(
-            probe_job(), work_dir(tmp_path))
+        exec_.run_probe(probe_job(), work_dir(tmp_path))
     # The job directory is kept for its scheduler log.
-    assert list((tmp_path / "shared").iterdir())
+    assert list(exec_._work_dir.iterdir())
 
 
 def test_a_delayed_response_is_waited_for(tmp_path):
@@ -997,7 +997,9 @@ def test_the_environment_is_an_allowlist_not_the_submitter_s(tmp_path, monkeypat
 def test_an_unusable_work_dir_is_a_typed_failure(tmp_path):
     blocking = tmp_path / "not-a-dir"
     blocking.write_text("x")
-    exec_ = executor(tmp_path, FakeScheduler(), work_dir=blocking)
+    exec_ = LsfExecutor(settings(tmp_path), simulator_id="ngspice-test",
+                        backend_identity="ngspice:test", scheduler=FakeScheduler(),
+                        study_id="study1", work_dir=blocking)
     with pytest.raises(SimulationFailed, match="prepare the LSF job"):
         exec_.run_probe(probe_job(), work_dir(tmp_path))
 
@@ -1005,8 +1007,9 @@ def test_an_unusable_work_dir_is_a_typed_failure(tmp_path):
 def test_stale_job_directories_are_removed(tmp_path):
     import os
 
-    work = tmp_path / "shared"
-    work.mkdir()
+    ex = LsfExecutor(settings(tmp_path), scheduler=FakeScheduler(), clock=lambda: 60.0)
+    work = ex._work_dir
+    work.mkdir(parents=True, exist_ok=True)
     old = work / "longhaul-old-job"
     old.mkdir()
     fresh = work / "longhaul-fresh-job"
@@ -1020,7 +1023,6 @@ def test_stale_job_directories_are_removed(tmp_path):
 
     # The default clock is time.monotonic, seconds since boot: a submit host
     # booted a minute ago still cleans up on its first job.
-    ex = LsfExecutor(settings(tmp_path), scheduler=FakeScheduler(), clock=lambda: 60.0)
     ex._prepare(probe_job())
 
     assert not old.exists() and fresh.exists() and other.exists()
@@ -1374,21 +1376,23 @@ def test_done_waits_for_the_scheduler_log_flush(tmp_path):
 
     sched.on_submit = submit
     work = work_dir(tmp_path)
-    executor(tmp_path, sched, grace_s=0.5).run_probe(probe_job(), work)
+    exec_ = executor(tmp_path, sched, grace_s=0.5)
+    exec_.run_probe(probe_job(), work)
 
     assert (work / "scheduler.log").read_text() == "Job <100>: done\n"
-    assert not list((tmp_path / "shared").iterdir())  # job directory removed
+    assert not list(exec_._work_dir.iterdir())  # job directory removed
 
 
 def test_done_without_a_scheduler_log_still_completes_and_cleans_up(tmp_path):
     sched = FakeScheduler(["done"])
     sched.on_submit = lambda spec_, job_id: write_response(Path(spec_.cwd))
     work = work_dir(tmp_path)
-    executor(tmp_path, sched, grace_s=0.05).run_probe(probe_job(), work)
+    exec_ = executor(tmp_path, sched, grace_s=0.05)
+    exec_.run_probe(probe_job(), work)
 
     assert (work / "rise.sp").is_file()
     assert not (work / "scheduler.log").exists()
-    assert not list((tmp_path / "shared").iterdir())
+    assert not list(exec_._work_dir.iterdir())
 
 
 def test_failed_waits_for_the_scheduler_log_flush(tmp_path):
@@ -1405,24 +1409,25 @@ def test_failed_waits_for_the_scheduler_log_flush(tmp_path):
 
     sched.on_submit = submit
     work = work_dir(tmp_path)
+    exec_ = executor(tmp_path, sched, grace_s=0.5)
     with pytest.raises(SimulationFailed) as caught:
-        executor(tmp_path, sched, grace_s=0.5).run_probe(probe_job(), work)
+        exec_.run_probe(probe_job(), work)
 
     assert caught.value.log_paths[0] == work / "scheduler.log"
     assert (work / "scheduler.log").read_text() == "Job <100>: exited\n"
-    assert list((tmp_path / "shared").iterdir())  # kept, as on failure today
+    assert list(exec_._work_dir.iterdir())  # kept, as on failure today
 
 
 def test_failed_without_a_scheduler_log_names_the_job_directory(tmp_path):
     sched = FakeScheduler(["failed"])
     sched.on_submit = lambda spec_, job_id: None
+    exec_ = executor(tmp_path, sched, grace_s=0.05)
     with pytest.raises(SimulationFailed) as caught:
-        executor(tmp_path, sched, grace_s=0.05).run_probe(
-            probe_job(), work_dir(tmp_path))
+        exec_.run_probe(probe_job(), work_dir(tmp_path))
 
     named = [p for p in caught.value.log_paths if p.name == "scheduler.log"]
     assert len(named) == 1
-    assert named[0].parent.parent == tmp_path / "shared"
+    assert named[0].parent.parent == exec_._work_dir
 
 
 def test_the_log_flush_wait_never_oversleeps_its_deadline(tmp_path):
@@ -1497,7 +1502,7 @@ def test_executor_defaults_to_the_run_farm_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("LONGHAUL_ROOT", str(umbrella))
     reset_run_paths()
     try:
-        exec_ = LsfExecutor(settings(tmp_path, work_dir=None),
+        exec_ = LsfExecutor(settings(tmp_path),
                             scheduler=FakeScheduler(), study_id="study1")
         assert exec_._work_dir == current_run_paths().farm_dir
         directory, _name, _request = exec_._prepare(probe_job())

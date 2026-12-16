@@ -110,16 +110,16 @@ def test_config_dir_and_resolve_path():
     assert cfg.resolve_path("~/data.txt") == Path.home() / "data.txt"
 
 
-def test_vdd_boost_pct_defaults_when_the_table_is_omitted():
-    # The demo config names no [supply.vdd_boost_pct]: the applied supply is
-    # then exactly the Liberty voltage.
-    assert load_config(CONFIG).vdd_boost_pct == Range(0.0, -10.0, 20.0, 1.0)
+_VDD_BOOST_SECTION = r"\[supply\.vdd_boost_pct\]\n(?:[^\[]*\n)?"
+
+
+def test_vdd_boost_pct_defaults_when_the_table_is_omitted(tmp_path):
+    path = _config_copy(tmp_path, _VDD_BOOST_SECTION, "")
+    assert load_config(path).vdd_boost_pct == Range(0.0, -10.0, 20.0, 1.0)
 
 
 def test_vdd_boost_pct_reads_the_configured_range(tmp_path):
-    path = tmp_path / "boost.toml"
-    path.write_text(_demo_text() + """
-[supply.vdd_boost_pct]
+    path = _config_copy(tmp_path, _VDD_BOOST_SECTION, """[supply.vdd_boost_pct]
 default = 6.0
 min = -5.0
 max = 15.0
@@ -131,9 +131,7 @@ step = 0.5
 @pytest.mark.parametrize("minimum", [-100.0, -150.0])
 def test_vdd_boost_pct_min_must_stay_above_minus_100(tmp_path, minimum):
     # At -100% the applied supply would be 0 V (and negative below it).
-    path = tmp_path / "boost.toml"
-    path.write_text(_demo_text() + f"""
-[supply.vdd_boost_pct]
+    path = _config_copy(tmp_path, _VDD_BOOST_SECTION, f"""[supply.vdd_boost_pct]
 default = 0.0
 min = {minimum}
 max = 20.0
@@ -498,7 +496,7 @@ def test_pull_ohms_key_is_refused(tmp_path):
 def _lsf_body(**changes) -> str:
     values = {
         "enabled": "true", "queue": '"example-batch"', "project": '"example-project"',
-        "work_dir": '"./shared-study-work"', "max_jobs": "50", "memory_mb": "1024",
+        "max_jobs": "50", "memory_mb": "1024",
         "timeout_s": "900",
     }
     values.update({k: str(v) for k, v in changes.items()})
@@ -520,8 +518,6 @@ def test_lsf_execution_settings_parse(tmp_path):
     lsf = load_config(_config_with_lsf(tmp_path, _lsf_body())).execution_lsf
     assert lsf.enabled is True
     assert lsf.queue == "example-batch" and lsf.project == "example-project"
-    # A relative work directory follows the config file, like every other asset.
-    assert lsf.work_dir == (tmp_path / "shared-study-work").resolve()
     assert (lsf.max_jobs, lsf.memory_mb, lsf.timeout_s) == (50, 1024, 900.0)
     # The tuning knobs keep their documented defaults.
     assert (lsf.slots, lsf.memory_limit_mb) == (2, None)
@@ -598,17 +594,9 @@ def test_lsf_missing_key_names_it(tmp_path):
         load_config(_config_with_lsf(tmp_path, body))
 
 
-def test_lsf_work_dir_is_optional(tmp_path):
-    body = "\n".join(line for line in _lsf_body().splitlines()
-                     if not line.startswith("work_dir = "))
-    assert load_config(_config_with_lsf(tmp_path, body)).execution_lsf.work_dir is None
-
-
-def test_lsf_work_dir_must_be_a_directory(tmp_path):
-    not_a_dir = tmp_path / "file"
-    not_a_dir.write_text("x")
-    with pytest.raises(ConfigError, match=r"execution\.lsf\.work_dir"):
-        load_config(_config_with_lsf(tmp_path, _lsf_body(work_dir=f'"{not_a_dir}"')))
+def test_lsf_work_dir_is_rejected(tmp_path):
+    with pytest.raises(ConfigError, match=r"execution\.lsf\.work_dir was removed"):
+        load_config(_config_with_lsf(tmp_path, _lsf_body(work_dir='"./shared-study-work"')))
 
 
 def test_lsf_settings_do_not_enter_the_probe_identity(pdk, tmp_path):
@@ -621,7 +609,7 @@ def test_lsf_settings_do_not_enter_the_probe_identity(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     before = run_settings(tech)
     tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
-        enabled=True, queue="q", project=None, work_dir=tmp_path, max_jobs=1,
+        enabled=True, queue="q", project=None, max_jobs=1,
         memory_mb=1, timeout_s=1.0))
     assert run_settings(tech) == before
 

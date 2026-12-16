@@ -71,16 +71,19 @@ def vdd_boost_readout(liberty_v: float, boost_pct: float) -> str:
 
     applied = applied_vdd(liberty_v, boost_pct)
     if boost_pct > 0:
-        return f"{applied:.4g} V (above {liberty_v:g} V lib — extrapolation)"
+        return f"{applied:.4g} V (above {liberty_v:g} V lib)"
     if boost_pct < 0:
         return f"{applied:.4g} V (below {liberty_v:g} V lib)"
     return f"{applied:.4g} V"
 
 
 def vdd_boost_tooltip(liberty_v: float) -> str:
-    """Why applying more than the characterized voltage is extrapolation."""
-    return (f"Liberty tables remain characterized at {liberty_v:g} V; "
-            "above that the applied voltage extrapolates beyond them.")
+    """Explain how VDD boost compensates for supply_pin_ohms IR drop."""
+    return (f"Ideal supply source before supply_pin_ohms IR drop. Liberty tables "
+            f"are characterized with an ideal supply at {liberty_v:g} V "
+            "(representing the cell rail after IR drop), so boosting the source "
+            f"compensates for series IR drop while Liberty data is read directly at "
+            f"{liberty_v:g} V.")
 
 
 def layer_choice_label(token: str) -> str:

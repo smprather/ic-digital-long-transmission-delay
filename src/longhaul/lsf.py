@@ -614,7 +614,6 @@ class LsfExecutor(ProbeExecutor):
                  log_flush_s: float | None = None) -> None:
         self.settings = settings
         self._work_dir = (Path(work_dir) if work_dir is not None else
-                          Path(settings.work_dir) if settings.work_dir is not None else
                           current_run_paths().farm_dir)
         # Only the doctor turns this on: studies never pay for the extra
         # bjobs calls a pending explanation needs.

@@ -117,6 +117,23 @@ def test_solve_result_tables_fit_rows_and_scroll_as_one(qtbot, win):
         assert win.panel_scroll.isAncestorOf(table)
 
 
+def test_solve_result_tables_never_ellipsize_values_when_narrow(qtbot, win):
+    win.resize(1050, 750)
+    win.show()
+    qtbot.waitUntil(lambda: win.last_result is not None, timeout=15000)
+    qtbot.wait(20)
+    for table in win.panel_tables:
+        fm = table.fontMetrics()
+        widest_val = max(
+            (fm.horizontalAdvance(item.text())
+             for r in range(table.rowCount())
+             if table.columnSpan(r, 0) == 1
+             and (item := table.item(r, 1)) is not None),
+            default=0,
+        )
+        assert table.columnWidth(1) >= widest_val + 8
+
+
 # --- item 9: say things once --------------------------------------------------
 
 

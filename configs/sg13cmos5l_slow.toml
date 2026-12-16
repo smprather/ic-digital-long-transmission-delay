@@ -197,20 +197,26 @@ max = 200.0
 # Sliders snap to step, and a tick marks every step.
 step = 10.0
 
-# Applied supply as a percentage of the Liberty library voltage: the deck's
-# supply sources (and everything reckoned from them: stimulus, thresholds,
-# stored energy, IR drops) run at liberty_voltage * (1 + vdd_boost_pct / 100),
-# so a route can be simulated at the supply a design actually runs at even
-# when that is above what the library was characterized at. The Liberty
-# delay, transition and capacitance tables stay read at the library voltage:
-# above it the results are an extrapolation, not a re-characterization.
-# Default 0 reproduces the library-voltage decks exactly. A negative value
-# is a droop below the library voltage.
+# Applied ideal supply source as a percentage offset from the Liberty library
+# voltage: the deck's supply sources (and everything reckoned from them:
+# stimulus, thresholds, stored energy, IR drops) run at
+# liberty_voltage * (1 + vdd_boost_pct / 100). Slow-corner Liberty is
+# characterized with an ideal supply representing the rail after IR drop, so
+# boosting the source compensates for series IR drop through supply_pin_ohms;
+# Liberty delay, transition, capacitance and sigma tables are read directly at
+# the library voltage. Default 0 reproduces the library-voltage decks exactly.
+# A negative value droops the source below the library voltage.
 [supply.vdd_boost_pct]
 default = 0.0
 min = -10.0
 max = 20.0
 step = 1.0
+
+# Run policy for sweeps and optimizations. With abort_on_failure = true, the
+# first failed point or candidate stops the run (results so far are kept)
+# instead of continuing.
+[execution]
+abort_on_failure = false
 
 [solve]
 # Max-transition slider default, in ns. The slider's range runs from the
@@ -230,11 +236,11 @@ max_stages = 64
 
 # Where the stage count search starts: "liberty" (the default) estimates N from
 # the cell's transition tables; "one" scans from N=1 as before.
-# scan_start = "liberty"
+scan_start = "liberty"
 # Counts probed per round of the stage count search (at most half the
 # workers). 2 probes a candidate and the count below it; larger windows
 # finish sooner and use more CPU.
-# probe_window = 2
+probe_window = 2
 
 # ngspice transient step; written as both tstep and tmax in `.tran`.
 # "auto" sizes it from the fastest stage's estimated transition:
@@ -249,20 +255,18 @@ tran_step = "auto"
 # 1 ps step is not a no-op. Only the convergence tests change it.
 tran_step_scale = 1.0
 
-# Where the stage count search starts: "liberty" estimates it from the
-# tables; "one" scans from N=1.
-scan_start = "liberty"
-
-# Counts probed per round of the stage count search (at most half the
-# workers).
-probe_window = 2
-
 # Not in the GUI. Delay ends when the target (the final loading buffer's
 # input pin, or the open wire end) has completed this much of its swing:
 # X% of VDD on a rising edge, (100 - X)% of VDD on a falling edge. The start
 # is always the input ramp at 50%.
 [measure]
 delay_target_swing_pct = 50.0
+
+# Self-drop window: the input's start crossing to the output's end crossing,
+# as pg-grid-netlist-gen measures it. Falling edges mirror both percentages.
+[measure.ir_drop]
+window_start_pct = 10.0
+window_end_pct = 75.0
 
 # Final loading buffer at point B (a GUI checkbox). It is picked from the
 # cell catalog by family and drive and takes the selected cell's Vth.
@@ -348,16 +352,3 @@ binary = "../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
 [[spice.models]]
 path = "~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.tech/ngspice/models/cornerMOSlv.lib"
 section = "mos_{corner}"
-
-[execution]
-# Stop a sweep or optimize run at its first failure instead of
-# finishing the rest; results so far are kept.
-abort_on_failure = false
-
-[measure.ir_drop]
-# Start of the IR self-drop window, as the input's percentage of the
-# supply swing.
-window_start_pct = 10.0
-# End of the IR self-drop window, as the output's percentage of the
-# supply swing.
-window_end_pct = 75.0

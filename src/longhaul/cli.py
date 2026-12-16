@@ -6,6 +6,7 @@ import dataclasses
 import json
 import math
 import queue
+import shlex
 import signal
 import sys
 import threading
@@ -16,13 +17,12 @@ from pathlib import Path
 
 from longhaul import config_update, outputs
 from longhaul.calibrate import calibrate_pi, smallest_cell_width_um
-from longhaul.doctor import Check, run_doctor
+from longhaul.doctor import JOB_NAME_PLACEHOLDER, Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import attach_file_log, configure, logger
 from longhaul.model import (
     RouteInputs,
-    applied_vdd,
     default_route,
     promote_via_cuts,
     rc_precheck,
@@ -49,8 +49,7 @@ from longhaul.optimize_io import (
 )
 from longhaul.optimize_io import write_html as write_optimize_html
 from longhaul.optimize_spec import check_problem, load_problem, parse_value
-from longhaul.probe import mark_vdd_boost_warned
-from longhaul.run_dir import RunPaths, create_run_paths, set_run_paths
+from longhaul.run_dir import RunPaths, create_run_paths, current_run_paths, set_run_paths
 from longhaul.solve import SolveResult, solve
 from longhaul.solve_file import load_solve
 from longhaul.sweep import (
@@ -218,6 +217,18 @@ def _check(args) -> int:
     for layer in tech.stack.routing:
         spacing = layer.min_spacing(layer.min_width_um)
         print(f"  {layer.name} min_width={layer.min_width_um:g} min_spacing={spacing:g}")
+    lsf = getattr(tech.cfg, "execution_lsf", None)
+    if lsf is not None and lsf.enabled:
+        from longhaul.lsf import job_spec, submit_argv
+
+        run = getattr(args, "_run", None)
+        farm_dir = (getattr(tech, "farm_dir", None)
+                    or (run.farm_dir if run is not None else current_run_paths().farm_dir))
+        shown = job_spec(lsf, name=JOB_NAME_PLACEHOLDER,
+                         command=("/bin/sh", "<job script>"),
+                         directory=farm_dir / JOB_NAME_PLACEHOLDER,
+                         timeout_s=lsf.timeout_s)
+        print(f"bsub command: {shlex.join(submit_argv(shown))}")
     if (log_path := _active_log(args)) is not None:
         print(f"log: {log_path}")
     return 0
@@ -326,19 +337,6 @@ def _solve(args) -> int:
     if ("via_cuts" not in overrides
             and not (solve_file is not None and "via_cuts" in solve_file.values)):
         route = promote_via_cuts(tech.cfg, tech.stack, route)
-    boost_range = tech.cfg.vdd_boost_pct
-    if (route.vdd_boost_pct > 0 and math.isfinite(route.vdd_boost_pct)
-            and boost_range.min <= route.vdd_boost_pct <= boost_range.max
-            and mark_vdd_boost_warned(tech, route.vdd_boost_pct)):
-        # Only a finite, in-range boost warns here (an out-of-range --set is
-        # refused by validation below, with no premature warning), and
-        # marking it warned keeps the probes from repeating the line.
-        # To stderr always: --json keeps stdout to one JSON document.
-        print(f"warning: applied supply "
-              f"{applied_vdd(tech.pvt.voltage, route.vdd_boost_pct):.4g} V "
-              f"(+{route.vdd_boost_pct:g}%) exceeds the Liberty library's "
-              f"characterized voltage ({tech.pvt.voltage:g} V); "
-              f"Liberty tables are extrapolated", file=sys.stderr)
     result, interrupted = _run_solve(tech, route, max_tran_ns, sigma=sigma)
     # JSON mode keeps stdout to one document; the human rendering goes to stderr.
     if (log_path := _active_log(args)) is not None:

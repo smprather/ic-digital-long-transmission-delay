@@ -152,6 +152,10 @@ shield_tap_um = 50.0
 # the slow corner.
 magic_tech = "ihp-sg13cmos5l/magic/ihp-sg13cmos5l-extract.tech"
 corner = "hrhc"
+# backend: "magic" (the default) takes wire RC and via resistance from Magic, as
+# below. "<module>:<callable>" instead names a site factory that takes the Config
+# and returns a WireRCBackend; then none of the Magic keys below are needed.
+backend = "magic"
 
 # Wire capacitance per um comes from running Magic's own extraction on a
 # test structure, once per geometry (cached). Magic starts with this rc
@@ -199,6 +203,22 @@ max = 200.0
 # Sliders snap to step, and a tick marks every step.
 step = 10.0
 
+# Applied supply as a percentage of the Liberty library voltage: the deck's
+# supply sources (and everything reckoned from them: stimulus, thresholds,
+# stored energy, IR drops) run at liberty_voltage * (1 + vdd_boost_pct / 100).
+# Default 0 reproduces the library-voltage decks exactly.
+[supply.vdd_boost_pct]
+default = 0.0
+min = -10.0
+max = 20.0
+step = 1.0
+
+# Run policy for sweeps and optimizations. With abort_on_failure = true, the
+# first failed point or candidate stops the run (results so far are kept)
+# instead of continuing.
+[execution]
+abort_on_failure = false
+
 [solve]
 # Max-transition slider default, in ns. The slider's range runs from the
 # smallest to the largest input-slew index of the selected cell's Liberty
@@ -217,11 +237,11 @@ max_stages = 64
 
 # Where the stage count search starts: "liberty" (the default) estimates N from
 # the cell's transition tables; "one" scans from N=1 as before.
-# scan_start = "liberty"
+scan_start = "liberty"
 # Counts probed per round of the stage count search (at most half the
 # workers). 2 probes a candidate and the count below it; larger windows
 # finish sooner and use more CPU.
-# probe_window = 2
+probe_window = 2
 
 # ngspice transient step; written as both tstep and tmax in `.tran`.
 # "auto" sizes it from the fastest stage's estimated transition:
@@ -242,6 +262,12 @@ tran_step_scale = 1.0
 # is always the input ramp at 50%.
 [measure]
 delay_target_swing_pct = 50.0
+
+# Self-drop window: the input's start crossing to the output's end crossing,
+# as pg-grid-netlist-gen measures it. Falling edges mirror both percentages.
+[measure.ir_drop]
+window_start_pct = 10.0
+window_end_pct = 75.0
 
 # Final loading buffer at point B (a GUI checkbox). It is picked from the
 # cell catalog by family and drive and takes the selected cell's Vth.
@@ -317,7 +343,7 @@ section = "mos_{corner}"
 # --- Try the farm path -------------------------------------------------------
 # Same self-contained demo technology as demo.toml, with execution on LSF.
 # Needs bsub/bjobs/bkill on PATH (the lsf-emulator works) and a queue named
-# "normal". Job staging lands in work_dir; probes cache as usual, so a second
+# "normal". Job staging lands in <run-dir>/farm; probes cache as usual, so a second
 # run submits nothing. Try it with:
 #   longhaul check --config src/longhaul/demo/lsf.toml
 #   longhaul solve --config src/longhaul/demo/lsf.toml --set length_um=2000
@@ -325,7 +351,6 @@ section = "mos_{corner}"
 [execution.lsf]
 enabled = true
 queue = "normal"
-# work_dir = "..."  # defaults to <run-dir>/farm inside the launch-directory umbrella
 max_jobs = 20
 memory_mb = 1024
 timeout_s = 600

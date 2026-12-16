@@ -1398,7 +1398,7 @@ def test_a_gui_sweep_inherits_the_study_executor(qtbot, pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
         enabled=True, queue="example-batch", project=None,
-        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        max_jobs=2, memory_mb=64,
         timeout_s=10.0))
     seen = []
 
@@ -1693,7 +1693,8 @@ def test_vdd_boost_is_a_sweep_axis_and_an_editable_fixed(win):
     assert tab.fixed_values()["vdd_boost_pct"] == 6.0
     text = tab.vdd_boost_voltage_label.text()
     assert f"{applied_vdd(lib, 6.0):.4g} V" in text
-    assert "extrapolation" in text
+    assert "above" in text
+    assert "extrapolat" not in text.lower()
 
 
 def test_a_collapsed_canvas_never_spins_the_flush_timer(win, qtbot):

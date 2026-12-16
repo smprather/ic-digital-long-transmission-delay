@@ -90,7 +90,6 @@ class LsfSettings:
     enabled: bool
     queue: str
     project: str | None
-    work_dir: Path | None  # shared by the submit and execution hosts; None = the run's farm dir
     max_jobs: int  # pending plus running probe jobs: the window's total in the GUI, one study's in the CLI
     memory_mb: int
     timeout_s: float  # per job, queue wait included
@@ -727,10 +726,11 @@ def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
     project = table.get("project")
     if project is not None:
         project = _typed(project, "str", f"{prefix}.project").strip() or None
-    work_dir = (_asset(_typed(table["work_dir"], "str", f"{prefix}.work_dir"), base)
-                if "work_dir" in table else None)
-    if work_dir is not None and work_dir.exists() and not work_dir.is_dir():
-        raise ConfigError(f"config key {prefix}.work_dir must be a directory, got {work_dir}")
+    if "work_dir" in table:
+        raise ConfigError(
+            f"{prefix}.work_dir was removed: farm jobs always stage under "
+            "the run's own farm directory (longhaul/runs/<run-id>/farm); "
+            f"delete work_dir from [{prefix}]")
     env_items = table.get("env", [])
     if not isinstance(env_items, list):
         raise ConfigError(f"config key {prefix}.env must be a list")
@@ -749,7 +749,7 @@ def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
                 f"(no select[...] wrapper), e.g. 'type==X86_64', got {select!r}")
     stage_inputs = _typed(table.get("stage_inputs", True), "bool", f"{prefix}.stage_inputs")
     return LsfSettings(
-        enabled=enabled, queue=queue, project=project, work_dir=work_dir,
+        enabled=enabled, queue=queue, project=project,
         max_jobs=_count(table, "max_jobs", prefix, 1),
         memory_mb=_count(table, "memory_mb", prefix, 1),
         timeout_s=_positive_float(table, "timeout_s", prefix),

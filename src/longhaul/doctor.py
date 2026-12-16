@@ -134,14 +134,13 @@ class _Farm:
 def _farm_settings(cfg, tech, config: Path, run: RunPaths) -> _Farm | None:
     """The farm's static-check inputs: the loaded tech's settings when the
     load succeeded, else the raw `[execution.lsf]` table (the static checks
-    still run after a load failure). An omitted work_dir means the run's
-    farm directory."""
+    still run after a load failure). Farm jobs always stage under the run's
+    own farm directory."""
     if tech is not None:
         settings = tech.cfg.execution_lsf
         if settings is None:
             return None
-        work_dir = settings.work_dir if settings.work_dir is not None else run.farm_dir
-        return _Farm(settings.enabled, work_dir, settings.env)
+        return _Farm(settings.enabled, run.farm_dir, settings.env)
     try:
         root = tomllib.loads(Path(config).read_text())
     except (OSError, tomllib.TOMLDecodeError):
@@ -149,14 +148,8 @@ def _farm_settings(cfg, tech, config: Path, run: RunPaths) -> _Farm | None:
     table = root.get("execution", {}).get("lsf") if isinstance(root.get("execution"), dict) else None
     if not isinstance(table, dict):
         return None
-    work = table.get("work_dir")
-    work_dir = run.farm_dir
-    if work is not None:
-        work_dir = Path(os.path.expandvars(str(work))).expanduser()
-        if not work_dir.is_absolute():
-            work_dir = Path(config).parent / work_dir
     env = table.get("env", ())
-    return _Farm(bool(table.get("enabled", False)), work_dir,
+    return _Farm(bool(table.get("enabled", False)), run.farm_dir,
                  tuple(str(name) for name in env) if isinstance(env, (list, tuple)) else ())
 
 
@@ -281,8 +274,6 @@ def run_doctor(config: Path, *, local_only: bool = False,
             fail(str(e), "fix the config and rerun doctor")
         if cfg is not None:
             for key, path in _named_paths(cfg):
-                if key == "execution_lsf.work_dir":
-                    continue  # created by the farm section, not required to exist
                 if not path.exists():
                     fail(f"{key}: {path} does not exist",
                          "create the file or fix the path in the config")
@@ -426,15 +417,15 @@ def run_doctor(config: Path, *, local_only: bool = False,
                 probe = farm.work_dir / ".doctor-write-test"
                 probe.write_text("")
                 probe.unlink()
-                ok(f"work_dir {farm.work_dir} writable")
+                ok(f"farm dir {farm.work_dir} writable")
             except OSError as e:
-                fail(f"work_dir {farm.work_dir} is not writable ({e})",
-                     "point work_dir at a directory shared with the execution hosts")
+                fail(f"farm dir {farm.work_dir} is not writable ({e})",
+                     "launch from a directory shared with the execution hosts")
             fstype = _fs_type(farm.work_dir, _mounts_text())
             if fstype is not None and fstype not in NETWORK_FS:
-                warn(f"work_dir is on a local filesystem ({fstype}); "
+                warn(f"farm dir is on a local filesystem ({fstype}); "
                      "execution hosts usually cannot see it",
-                     "use a shared filesystem for work_dir")
+                     "launch from a shared filesystem visible to the execution hosts")
         for name in farm.env:
             if name not in os.environ:
                 warn(f"environment variable {name} is unset here; "
@@ -500,8 +491,8 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
         else:
             hint = ("a different simulator install on the execution host?"
                     if "simulator" in message or "backend" in message else
-                    "work_dir may not be shared with the execution hosts, "
-                    "or this Python may be missing there")
+                    "the run's farm directory may not be shared with the execution "
+                    "hosts, or this Python may be missing there")
             if not settings.stage_inputs:
                 hint += (", or an input is not at the same path there "
                          "(stage_inputs = false)")
@@ -550,14 +541,14 @@ def _bkill_check(settings, ok, fail, cancel, *, work_dir: Path | None = None,
     if any(shutil.which(command) is None for command in SCHEDULER_COMMANDS):
         return
     resolved_run = current_run_paths() if run is None else run
-    target = work_dir or settings.work_dir or resolved_run.farm_dir
+    target = work_dir or resolved_run.farm_dir
     try:
         target.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix="longhaul-doctor-kill-",
                                           dir=target))
     except OSError as e:
         fail(f"bkill check: cannot create a job directory under {target} ({e})",
-             "point work_dir at a directory shared with the execution hosts")
+             "launch from a directory shared with the execution hosts")
         return
     scheduler = LsfScheduler()
     job_id = None

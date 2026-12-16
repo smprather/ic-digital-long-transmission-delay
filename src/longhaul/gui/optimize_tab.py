@@ -1171,7 +1171,7 @@ class OptimizeTab(QWidget):
         self._show_base()
 
     def _update_vdd_boost_voltage(self, value: float | None = None) -> None:
-        """Show the supply the VDD boost applies, warning above the Liberty V."""
+        """Show the supply the VDD boost applies alongside the Liberty V."""
         if value is None:
             value = self.vdd_boost_slider.value()
         self.vdd_boost_voltage_label.setText(

@@ -203,6 +203,16 @@ max = 200.0
 # Sliders snap to step, and a tick marks every step.
 step = 10.0
 
+# Applied supply as a percentage of the Liberty library voltage: the deck's
+# supply sources (and everything reckoned from them: stimulus, thresholds,
+# stored energy, IR drops) run at liberty_voltage * (1 + vdd_boost_pct / 100).
+# Default 0 reproduces the library-voltage decks exactly.
+[supply.vdd_boost_pct]
+default = 0.0
+min = -10.0
+max = 20.0
+step = 1.0
+
 # Run policy for sweeps and optimizations. With abort_on_failure = true, the
 # first failed point or candidate stops the run (results so far are kept)
 # instead of continuing.

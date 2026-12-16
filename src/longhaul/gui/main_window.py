@@ -668,6 +668,11 @@ class MainWindow(QMainWindow):
         self.netlist_button = QPushButton("View netlist")
         self.netlist_button.setEnabled(False)
         self.netlist_button.clicked.connect(self._view_netlist)
+        self.export_schematic_button = QPushButton("Export schematic...")
+        self.export_schematic_button.setEnabled(False)
+        self.export_schematic_button.setToolTip(
+            "Export the route schematic as a presentation-ready SVG or PNG.")
+        self.export_schematic_button.clicked.connect(self._export_schematic_dialog)
 
         panel = QWidget()
         self.panel = panel
@@ -702,7 +707,8 @@ class MainWindow(QMainWindow):
         # the results into a few rows.
         self.tabs.setMinimumHeight(PANEL_MIN_HEIGHT)
 
-        # The schematic sits above the tab stack, so it stays visible in both views.
+        # The schematic sits above the tab stack in a vertical splitter so it
+        # stays visible in both views and can be dragged taller for presenting.
         right = QWidget()
         right_column = QVBoxLayout(right)
         right_column.setContentsMargins(0, 0, 0, 0)
@@ -712,11 +718,17 @@ class MainWindow(QMainWindow):
         schematic.setContentsMargins(11, 8, 11, 8)
         schematic.setSpacing(3)
         schematic.addWidget(self.diagram_heading)
-        schematic.addWidget(self.diagram)
+        schematic.addWidget(self.diagram, 1)
         schematic.addWidget(self.diagram_facts)
         schematic.addWidget(self.diagram_note)
-        right_column.addWidget(card)
-        right_column.addWidget(self.tabs, 1)
+        self.right_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.right_splitter.setChildrenCollapsible(False)
+        self.right_splitter.addWidget(card)
+        self.right_splitter.addWidget(self.tabs)
+        self.right_splitter.setStretchFactor(0, 0)
+        self.right_splitter.setStretchFactor(1, 1)
+        self.right_splitter.setSizes([72, 600])
+        right_column.addWidget(self.right_splitter, 1)
         self.splitter.addWidget(right)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
@@ -725,7 +737,8 @@ class MainWindow(QMainWindow):
 
         self.bottom_bar = bottom_bar(
             self.save_now_button, self.save_button, self.load_button,
-            (self.copy_text_button, self.copy_json_button, self.netlist_button),
+            (self.copy_text_button, self.copy_json_button, self.netlist_button,
+             self.export_schematic_button),
             self.status_label)
         central_column.addLayout(self.bottom_bar)
         self.main_tabs = QTabWidget()
@@ -861,7 +874,7 @@ class MainWindow(QMainWindow):
     # -- public state -------------------------------------------------------------
 
     def _update_vdd_boost_voltage(self, value: float | None = None) -> None:
-        """Show the supply the VDD boost applies, warning above the Liberty V."""
+        """Show the supply the VDD boost applies alongside the Liberty V."""
         if value is None:
             value = self.vdd_boost_slider.value()
         self.vdd_boost_voltage_label.setText(
@@ -1640,6 +1653,7 @@ class MainWindow(QMainWindow):
         self.netlist_button.setEnabled(
             result is not None and result.status == "met" and result.probe is not None
             and self.jobs.job(SOLVE) is None)
+        self.export_schematic_button.setEnabled(self.diagram.data is not None)
         self.activity_label.setText(self.activity_text)
         front = self.jobs.job(self._front_mode())
         cancelling = front is not None and (front.cancelling or front.token.cancelled)
@@ -1655,14 +1669,18 @@ class MainWindow(QMainWindow):
         shown, state = self._diagram_view()
         if shown is self._drawn_diagram and state == self.diagram.state:
             return
+        had_diagram = self.diagram.data is not None
         self._drawn_diagram = shown
         tech = self._accepted_tech or self.tech
         diagram = RouteDiagramData.from_result(tech, shown) if shown is not None else None
         self.diagram.set_data(diagram, state)
+        self.export_schematic_button.setEnabled(diagram is not None)
         if diagram is None:
             self.diagram_heading.hide()
             self.diagram_facts.hide()
             self.diagram_note.hide()
+            total_h = max(480, self.right_splitter.height())
+            self.right_splitter.setSizes([72, max(PANEL_MIN_HEIGHT, total_h - 72)])
             return
         if (state == "best_attempt" and shown is not None
                 and shown.best_n is not None):
@@ -1677,6 +1695,10 @@ class MainWindow(QMainWindow):
         self.diagram_heading.show()
         self.diagram_facts.show()
         self.diagram_note.setVisible(bool(diagram.notes))
+        if not had_diagram:
+            total_h = max(780, self.right_splitter.height())
+            wanted = min(430, max(360, int(total_h * 0.39)))
+            self.right_splitter.setSizes([wanted, max(PANEL_MIN_HEIGHT, total_h - wanted)])
 
     def summary_metrics_text(self) -> str:
         """The grouped summary the Solve pane leads with."""
@@ -1786,6 +1808,9 @@ class MainWindow(QMainWindow):
         if watched is self.wave_canvas and self._wave_dirty and event.type() in (
                 QEvent.Type.Show, QEvent.Type.Resize):
             self._schedule_wave_flush()
+        elif watched in self.panel_tables and event.type() in (
+                QEvent.Type.Show, QEvent.Type.Resize):
+            watched._fit_columns()
         return super().eventFilter(watched, event)
 
     def _schedule_wave_flush(self) -> None:
@@ -1887,11 +1912,38 @@ class MainWindow(QMainWindow):
         table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         header = table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setFixedHeight(0)
         table.verticalHeader().setMinimumSectionSize(0)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.installEventFilter(self)
+
+        def fit_columns() -> None:
+            """Keep values immediately right of labels when wide, and never
+            let a long label squeeze numeric values into ellipses when narrow."""
+            fm = table.fontMetrics()
+            pad = 16
+            lbl_w = 0
+            val_w = 0
+            for r in range(table.rowCount()):
+                if table.columnSpan(r, 0) > 1:
+                    continue
+                lbl_item = table.item(r, 0)
+                val_item = table.item(r, 1)
+                if lbl_item is not None and lbl_item.text():
+                    lbl_w = max(lbl_w, fm.horizontalAdvance(lbl_item.text()) + pad)
+                if val_item is not None and val_item.text():
+                    val_w = max(val_w, fm.horizontalAdvance(val_item.text()) + pad)
+            avail = table.viewport().width()
+            if avail <= 0:
+                table.setColumnWidth(0, max(60, lbl_w))
+            else:
+                # Guarantee room for the widest value before giving space to labels.
+                max_lbl = max(60, avail - val_w)
+                table.setColumnWidth(0, min(lbl_w, max_lbl))
+
+        table._fit_columns = fit_columns
 
         def content_height() -> int:
             """The height every row needs, so the table never scrolls itself."""
@@ -1986,6 +2038,7 @@ class MainWindow(QMainWindow):
                 name = QTableWidgetItem(label)
                 name.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 name.setForeground(label_colour)
+                name.setToolTip(label)
                 amount = QTableWidgetItem(shown)
                 amount.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 amount.setForeground(text)
@@ -2006,6 +2059,7 @@ class MainWindow(QMainWindow):
         for i in range(table.rowCount()):
             table.setRowHeight(i, row_height)
         table.setFixedHeight(table._content_height())
+        table._fit_columns()
 
     def _draw_waveform(self, result: SolveResult, tech) -> None:
         """Both decks against time in ns: node A's ramp, node B's arrival, the delay
@@ -2320,6 +2374,41 @@ class MainWindow(QMainWindow):
         window.destroyed.connect(
             lambda *_args, made=window: self._forget_netlist(made))
         window.show()
+
+    def export_schematic_to(self, path: Path | str, *, theme_mode: str | None = None) -> None:
+        """Export the current schematic to `path` (SVG or PNG)."""
+        self.diagram.export_schematic(path, theme_mode=theme_mode)
+
+    def _export_schematic_dialog(self) -> None:
+        data = self.diagram.data
+        if data is None:
+            return
+        shown = self._drawn_diagram
+        if shown is not None:
+            r = shown.route
+            default = f"{r.layer}_{r.family}{r.drive}_L{r.length_um:g}_N{data.n_stages}_schematic.svg"
+        else:
+            default = "schematic.svg"
+        filters = (
+            "SVG — dark theme (*.svg);;"
+            "SVG — light theme (*.svg);;"
+            "PNG — dark theme (*.png);;"
+            "PNG — light theme (*.png)"
+        )
+        path, selected = QFileDialog.getSaveFileName(
+            self, "Export schematic", default, filters)
+        if not path:
+            return
+        dest = Path(path)
+        if not dest.suffix:
+            dest = dest.with_suffix(".png" if "PNG" in selected else ".svg")
+        theme_mode = "light" if "light" in selected.lower() else "dark"
+        try:
+            self.export_schematic_to(dest, theme_mode=theme_mode)
+        except (OSError, ValueError) as exc:
+            self.status_label.setText(str(exc))
+            return
+        self._set_status(f"Exported {dest.resolve()}")
 
     def _busy_for_reload(self) -> bool:
         """Anything a reload would stop: a running job, a live worker, a preview."""

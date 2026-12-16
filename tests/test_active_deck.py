@@ -320,11 +320,12 @@ def test_a_boosted_supply_raises_every_rail_source_and_threshold(pdk):
             assert m.targ.level == pytest.approx(
                 1.06 * plain_levels_by_name[m.name], rel=1e-9)
     # The header says so, with the Liberty voltage beside the applied one
-    # (whitespace-normalised: the comment wrapper may break lines).
-    header = " ".join("\n".join(boosted.header).split())
+    # (comment-unwrapped: the comment wrapper may break lines).
+    header = " ".join(line.lstrip("*").strip() for line in boosted.header)
     assert "boosted 6%" in header
     assert "1.1448 V" in header and "1.08 V" in header
-    assert "extrapolat" in header
+    assert "Liberty tables read directly at 1.08 V" in header
+    assert "extrapolat" not in header.lower()
 
 
 def test_an_unboosted_supply_header_is_unchanged(pdk):

@@ -741,10 +741,9 @@ def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_
     out = tab.problem()
     # The study keeps the geometry it was saved with, not the Solve tab's 3 mm.
     assert out.locked["length_um"] == 5000.0
-    assert {k: v for k, v in out.fixed.items()
-            if k not in ("below_scale", "above_scale", "vdd_boost_pct")} == problem.fixed
+    assert out.fixed == problem.fixed
     assert (out.fixed["below_scale"], out.fixed["above_scale"]) == (1.0, 1.0)
-    assert out.fixed["vdd_boost_pct"] == 0.0  # the shipped file predates the field
+    assert out.fixed["vdd_boost_pct"] == 0.0
     assert out.locked["max_tran_ns"] == problem.max_tran_ns == 0.4
     assert out.weights == problem.weights
     assert out.seed_max == problem.seed_max
@@ -1685,7 +1684,7 @@ def test_a_gui_optimize_run_inherits_the_study_executor(qtbot, pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
     tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
         enabled=True, queue="example-batch", project=None,
-        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        max_jobs=2, memory_mb=64,
         timeout_s=10.0))
     seen = []
 
@@ -2916,7 +2915,8 @@ def test_vdd_boost_is_a_locked_fixed_parameter_with_a_voltage_readout(win):
     assert "vdd_boost_pct" not in problem.free
     text = tab.vdd_boost_voltage_label.text()
     assert f"{applied_vdd(lib, 6.0):.4g} V" in text
-    assert "extrapolation" in text
+    assert "above" in text
+    assert "extrapolat" not in text.lower()
     assert "VDD boost" in tab.base_label.text() or "+6" in tab.base_label.text()
 
     tab.copy_from_main()

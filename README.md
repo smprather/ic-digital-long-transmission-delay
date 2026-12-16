@@ -779,21 +779,17 @@ exactly.
 All three deck rails follow the applied supply — the route rail, the load
 rail and the neighbor rail — as do the input stimulus, the neighbor square
 waves, the nodeset levels and every percentage threshold (crossings, slew
-band, delay target, IR windows): the boost models the operating rail
-running above the characterized voltage, every cell shares the same
-supply-pin drop, and the aligned-neighbor copies need the neighbor rail to
-track the victim's. Energy (`VDD * q`) and the IR drops are likewise
-reckoned at the applied supply.
+band, delay target, IR windows): slow-corner Liberty is characterized with an
+ideal supply at the library voltage (representing the post-IR-drop signoff
+rail), so boosting the source before `supply_pin_ohms` compensates for the
+series IR drop, every cell shares the same supply-pin drop, and the
+aligned-neighbor copies need the neighbor rail to track the victim's. Energy
+(`VDD * q`) and the IR drops are likewise reckoned at the applied supply.
 
-The Liberty delay, transition and capacitance tables — and the LVF
-variation (sigma) tables behind the reported spreads — are **not**
-re-characterized: they stay read at the library voltage, so simulating
-either above it (a boost) or below it (a negative droop) is an
-extrapolation. Under a droop the base delay grows much faster than the
-sigma, which is still read at the library voltage. A positive boost prints
-a warning saying so (the applied voltage and the library voltage, in
-`longhaul solve` on stderr so `--json` stays one document, and in the
-probe log).
+The Liberty delay, transition, capacitance and LVF variation (sigma) tables
+are read directly at the library voltage — no voltage extrapolation is
+performed, because the cell's local rail after IR drop is intended to sit
+near the library voltage.
 
 Two supply outputs report the result: `vdd_v` ("Supply VDD") is the applied
 supply behind the series resistance, and `cell_vdd_min_v` ("Cell pin VDD
@@ -988,9 +984,10 @@ cache directory. **local simulation** runs one sample probe — the default
 route at 1 mm or less, one stage — and prints its rise and fall delay and
 worst transition; it never reads or writes the probe cache, so a second
 doctor run simulates again. **farm**, when `[execution.lsf]` is enabled,
-checks `bsub`/`bjobs`/`bkill` on the PATH, that `work_dir` is writable (with
-a warning when its filesystem looks local, which execution hosts usually
-cannot see), and that every configured `env` name is set here, then runs
+checks `bsub`/`bjobs`/`bkill` on the PATH, that the run's farm directory
+(`longhaul/runs/<run-id>/farm`) is writable (with a warning when its
+filesystem looks local, which execution hosts usually cannot see), and that
+every configured `env` name is set here, then runs
 the same sample probe as a real LSF job and prints its job id, execution
 host, queue wait and run time beside the local values: `match` when every
 value is within 0.1% of local, otherwise a warning with the differences.
@@ -1171,31 +1168,87 @@ across all three tabs. The CLI text, JSON, CSV and TOML keys keep their ASCII
 names and units.
 
 A route schematic sits at the top of the results pane, above the result views,
-so it stays visible in both. It is derived from the accepted result only:
+so it stays visible in both. It is derived from the accepted result only, and
+is drawn in two stacked parts, **Overview** on top and **Zoom** below it:
 
-- One left-to-right signal path. The actual cell name sits above each shown
-  triangle and an inverter gets a small output bubble; `Stage 1`, `Stage 2` and
-  the final stage sit below their symbols. Every stage is drawn when they fit;
-  a long route shows the first stages, an explicit omitted stage range and the
-  last stage.
-- Layer and physical length are printed on a representative interconnect span,
-  and the common width, spacing, reference layers and via cuts appear in one
-  compact line underneath.
-- The end treatment follows the selected probe. With an end load, node B and the
-  dashed boundary sit at the end-load input, after the last route span, and the
-  actual load cell follows B: its input loading is in the simulation and its
-  output is beyond the measured path. With a restorer, the boundary is the
-  restorer output, after the inversion bubble; the restorer is shown in the
-  timed path, the note **End load replaced by restorer** appears when that load
-  was requested, the configured restorer fanout follows B and the normal
-  end-load symbol is omitted. With an open end, the path ends at B with no
-  receiver symbol.
+- **Overview** shows every lane across the whole route, left to right: the
+  **VICTIM** lane in the centre, the left and right same-layer neighbors
+  beside it, and — only on a side whose neighbor is `same` or `opposite`
+  (the modes that have an outer route) — a dimmed **outer · secondary** lane
+  beyond that neighbor. A `static0` or `shield` side has no outer route and
+  gets no secondary lane. Each lane is labelled with its mode and, where
+  relevant, how far it is shifted (`shifted N µm` for a staggered neighbor),
+  `held 0` for `static0`, `grounded` for a shield, and the side's total
+  coupling (`Cc …`) in the overview. Node **A** (input) starts the victim
+  lane and node **B** (the delay target) ends it. The actual cell name sits
+  with each shown repeater and an inverter gets a small output bubble. Every
+  stage is drawn when they fit; a long route shows the first stages, an
+  explicit omitted stage range (for example `Stages 4–60`) and the last
+  stage. The layer, span length, width, spacing, reference layers and via
+  cuts appear in the heading and facts line above the drawing.
+- The end treatment follows the selected probe. With an end load, node B and
+  the dashed boundary sit at the end-load input, after the last route span,
+  and the actual load cell follows B: its input loading is in the simulation
+  and its output is beyond the measured path. With a restorer, the boundary
+  is the restorer output, after the inversion bubble; the restorer is shown
+  in the timed path, the note **End load replaced by restorer** appears when
+  that load was requested, the configured restorer fanout follows B and the
+  normal end-load symbol is omitted. With an open end, the path ends at B
+  with no receiver symbol.
+- **Zoom** redraws one selected stage large, under a heading of the form
+  `STAGE k OF N · <stage length> of <layer>`, followed by that stage's delay
+  (tagged `worst delay` or `worst IR …` when that is why the stage was
+  chosen, see below). Each interconnect is a pi model: the stage's repeater
+  triangle, then the wire resistance labelled `R …` (with `(+ … via)`
+  appended on the victim row when the stage's via resistance is nonzero),
+  and a `Cg/2 …` capacitor to ground at each end of the resistor — the
+  solder dots sit at those two pi endpoints. A footnote at the top right of
+  the zoom box splits the stage's `Cg` to ground into its plane parts (for
+  example `Cg = under Metal3 …`, `+ over TopMetal1 …`, `+ substrate …`,
+  `(per stage, to ground)`; with no split available it reads
+  `Cg = … / stage to ground`). Between the rows, dotted leads join solid
+  capacitor plates labelled `Cc …`: these coupling capacitors have **no
+  solder dots**, and their leads slant when the neighbor on that side is
+  staggered. When a neighbor has an outer aggressor, a short secondary
+  coupling stub labelled `Cc … · secondary` points from that neighbor
+  toward its dimmed outer lane. The zoom repeats the overview's lane labels
+  and mode glyphs for the three rows it draws (left neighbor, VICTIM,
+  right neighbor).
+- Reading the symbols: a triangle is a repeater, with a small bubble on its
+  output when the cell inverts. The small step glyph beside a lane label
+  shows its first edge — rising for the victim and for a `same` neighbor,
+  falling for an `opposite` neighbor. A `static0` neighbor's repeaters are
+  tied to ground (a `0` ground tie at its input). A `shield` neighbor is a
+  grounded wire with ground taps and no repeaters at all (labelled
+  `grounded shield` in the zoom). **A** is the input point
+  and **B** is the delay target the measured delay is read at.
+- Clicking a stage in the overview zooms that stage: the clicked column is
+  bracketed in the overview, connectors drop from the bracket to the zoom
+  box, and the zoom heading follows the selection (the overview heading
+  hints `click a stage to zoom` whenever there is more than one stage to
+  choose from). The stage zoomed by default is the worst-delay stage, or
+  the worst-IR-drop
+  stage when no per-stage delays are available, or stage 2 (stage 1 for a
+  single-stage route) when neither is; the heading tags it `worst delay` or
+  `worst IR …` accordingly. The zoom's right-hand repeater carries the
+  following stage into view (`stage k+1 →` on the victim row), except on
+  the last stage, where the end structure follows instead.
 - A result with no selected probe has no confirmed stage count or topology, so
   the pane shows an honest empty state. A polarity repair is never inferred from
   the config. When the solve cannot meet its limit, the schematic shows the best
   attempt under **best attempt · N stages · misses the limit**, or says
   **no design meets the limit** when no stage count was tried; it never reads
   awaiting after a result has arrived.
+
+**Export schematic...** in the Solve tab's bottom bar (beside Copy text, Copy
+JSON and View netlist; enabled once a schematic is shown) exports the current
+schematic — overview plus the currently zoomed stage, with its heading and
+facts line — as a presentation-ready slide. The save dialog offers four
+filters, **SVG — dark theme**, **SVG — light theme**, **PNG — dark theme**
+and **PNG — light theme**: SVG is scalable vector output, PNG is rendered at
+twice the slide size, and the theme choice is independent of the app's own
+dark/light setting (the file name defaults to
+`<layer>_<family><drive>_L<length>_N<stages>_schematic.svg`).
 
 The Sweep tab shows the plan's total point count as the draft changes; it does
 not expose a planning budget, so nothing is thinned silently. A large plan is
@@ -1788,7 +1841,6 @@ end, including a real sample job, before a study does.
 enabled = true
 queue = "example-batch"
 project = "example-project"       # optional
-work_dir = "./shared-study-work"  # must be shared by submit and execution hosts
 max_jobs = 50                    # pending plus running probe jobs: the window's total in the GUI, one study's in the CLI
 memory_mb = 1024                 # rusage[mem=...] reservation
 timeout_s = 900                  # per job, queue wait included
@@ -1829,9 +1881,13 @@ host (Magic, then the reducer); that local work is capped at half the machine's
 workers however large `max_jobs` is, and only the probes scale with the farm.
 
 The farm needs `bsub`, `bjobs` and `bkill` on the submit host and the same
-Python environment, simulator and shared `work_dir` on the execution hosts.
-`work_dir` must be mounted at the same absolute path on both: the request
-points the worker at staged input files by their absolute paths. Staging
+Python environment and simulator on the execution hosts. Farm jobs always
+stage under the run's own farm directory, `longhaul/runs/<run-id>/farm`
+below the launch umbrella — there is no configurable staging directory any
+more (naming one in `[execution.lsf]` is a config error) — so launch from a
+directory on a shared filesystem mounted at the same absolute path on the submit
+and execution hosts: the request points the worker at staged input files by
+their absolute paths under that farm directory. Staging
 copies every file a deck references into the job directory; with
 `stage_inputs = false` nothing is copied and decks point at the originals by
 absolute path instead, so every model file (and anything it includes) must be

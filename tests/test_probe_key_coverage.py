@@ -174,7 +174,7 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "polarity_policy": "even",
     "variation_sigma": 2.0,
     "execution_lsf": LsfSettings(
-        enabled=True, queue="other", project=None, work_dir=Path("/tmp/other-work"),
+        enabled=True, queue="other", project=None,
         max_jobs=2, memory_mb=64, timeout_s=10.0),
     "abort_on_failure": True,
     "scan_start": "one",

@@ -93,20 +93,21 @@ def test_supply_header_is_unchanged_at_zero_boost(ctx):
 
 def test_supply_header_reports_the_applied_supply_when_boosted(ctx):
     boosted = replace(route(ctx.pdk), vdd_boost_pct=6.0)
-    text = " ".join("\n".join(_supply_header(boosted, ctx.pvt)).split())
+    text = " ".join(line.lstrip("*").strip() for line in _supply_header(boosted, ctx.pvt))
     assert "boosted 6%" in text
     assert "1.1448 V" in text  # applied: 1.08 V at +6%
-    assert "Liberty characterized at" in text and "1.08 V;" in text
-    assert "extrapolat" in text
+    assert "Liberty tables read directly at 1.08 V" in text
+    assert "extrapolat" not in text.lower()
 
 
 def test_supply_header_words_a_droop_as_below_not_boosted_above(ctx):
     drooped = replace(route(ctx.pdk), vdd_boost_pct=-5.0)
-    text = " ".join("\n".join(_supply_header(drooped, ctx.pvt)).split())
+    text = " ".join(line.lstrip("*").strip() for line in _supply_header(drooped, ctx.pvt))
     assert "supply drooped 5% below the Liberty voltage" in text
     assert "boosted -5%" not in text
     assert "1.026 V" in text  # applied: 1.08 V at -5%
-    assert "extrapolat" in text
+    assert "Liberty tables read directly at 1.08 V" in text
+    assert "extrapolat" not in text.lower()
 
 
 def cell_of(ctx, family, drive=4):

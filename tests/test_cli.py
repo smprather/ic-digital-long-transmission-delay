@@ -24,7 +24,7 @@ def enable_lsf(tech, tmp_path, enabled=True):
     """Give a test tech an [execution.lsf] table without touching the PDK config."""
     tech.cfg = replace(tech.cfg, execution_lsf=LsfSettings(
         enabled=enabled, queue="example-batch", project=None,
-        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        max_jobs=2, memory_mb=64,
         timeout_s=10.0))
     return tech
 
@@ -35,6 +35,36 @@ def test_check_lists_catalog(capsys):
     out = capsys.readouterr().out
     assert "PVT: SS 1.08 V 125.0 C" in out and "std buf 4 sg13cmos5l_buf_4" in out and "TopMetal1" in out
     assert "Wire RC: magic" in out and "ngspice" in out and "magicrc" in out
+    assert "bsub command:" not in out
+
+
+def test_check_prints_sample_bsub_when_lsf_enabled(pdk, tmp_path, monkeypatch, capsys):
+    import shlex
+
+    from longhaul.doctor import JOB_NAME_PLACEHOLDER
+    from longhaul.lsf import job_spec, submit_argv
+
+    tech = enable_lsf(fake_tech(pdk, tmp_path), tmp_path, enabled=True)
+    tech.farm_dir = tmp_path / "run" / "farm"
+    monkeypatch.setattr("longhaul.cli._load", lambda *_a, **_kw: tech)
+
+    assert main(["check", "--config", str(CONFIG)]) == 0
+    out = capsys.readouterr().out
+    shown = job_spec(
+        tech.cfg.execution_lsf, name=JOB_NAME_PLACEHOLDER,
+        command=("/bin/sh", "<job script>"),
+        directory=tech.farm_dir / JOB_NAME_PLACEHOLDER,
+        timeout_s=tech.cfg.execution_lsf.timeout_s,
+    )
+    assert f"bsub command: {shlex.join(submit_argv(shown))}" in out
+
+
+def test_check_omits_sample_bsub_when_lsf_disabled(pdk, tmp_path, monkeypatch, capsys):
+    tech = enable_lsf(fake_tech(pdk, tmp_path), tmp_path, enabled=False)
+    monkeypatch.setattr("longhaul.cli._load", lambda *_a, **_kw: tech)
+
+    assert main(["check", "--config", str(CONFIG)]) == 0
+    assert "bsub command:" not in capsys.readouterr().out
 
 
 def test_unknown_set_key(capsys):
@@ -68,7 +98,8 @@ def test_solve_json(capsys):
 
 
 @pytest.mark.slow
-def test_solve_set_vdd_boost_warns_on_stderr_and_keeps_json_valid(capsys, tmp_path):
+def test_solve_set_vdd_boost_keeps_json_valid_without_extrapolation_warning(
+        capsys, tmp_path):
     code = main(["solve", "--config", str(_fast_config(tmp_path)),
                  "--set", "length_um=2000", "--set", "vdd_boost_pct=6", "--json"])
     assert code == 0
@@ -76,21 +107,18 @@ def test_solve_set_vdd_boost_warns_on_stderr_and_keeps_json_valid(capsys, tmp_pa
     doc = json.loads(captured.out)  # stdout is still one JSON document
     assert doc["route"]["vdd_boost_pct"] == 6.0
     assert doc["vdd_v"] == pytest.approx(1.08 * 1.06, rel=1e-9)
-    assert "extrapolat" in captured.err
-    assert "1.145" in captured.err  # the applied supply, %.4g of 1.1448 V
-    # Exactly once: the CLI line marks the boost warned, so the probes do
-    # not repeat it on every setup.
-    assert captured.err.count("extrapolat") == 1
+    assert "extrapolat" not in captured.err.lower()
+    assert "warning:" not in captured.err.lower()
 
 
 @pytest.mark.slow
-def test_solve_set_vdd_boost_out_of_range_warns_never(capsys, tmp_path):
+def test_solve_set_vdd_boost_out_of_range_fails(capsys, tmp_path):
     code = main(["solve", "--config", str(_fast_config(tmp_path)),
                  "--set", "length_um=2000", "--set", "vdd_boost_pct=50"])
     assert code == 2
     err = capsys.readouterr().err
     assert "vdd_boost_pct" in err and "lies outside" in err
-    assert "extrapolat" not in err  # no premature warning before validation
+    assert "extrapolat" not in err.lower()
 
 
 @pytest.mark.slow

@@ -105,8 +105,8 @@ def _demo_copy(tmp_path, *replacements, source="demo.toml"):
     return cfg
 
 
-def _lsf_settings(work_dir: Path, **changes) -> LsfSettings:
-    base = LsfSettings(enabled=True, queue="normal", project=None, work_dir=work_dir,
+def _lsf_settings(**changes) -> LsfSettings:
+    base = LsfSettings(enabled=True, queue="normal", project=None,
                        max_jobs=20, memory_mb=1024, timeout_s=600)
     return replace(base, **changes)
 
@@ -313,7 +313,7 @@ def test_lsf_disabled_says_not_configured(pdk, tmp_path, monkeypatch):
 
 
 def test_local_flag_skips_farm(pdk, tmp_path, monkeypatch):
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     code, _lines, rendered = _run(_demo_copy(tmp_path), local_only=True)
     assert code == 0
     assert any("skipped (--local)" in r for r in rendered)
@@ -321,7 +321,7 @@ def test_local_flag_skips_farm(pdk, tmp_path, monkeypatch):
 
 
 def test_missing_bsub_fails(pdk, tmp_path, monkeypatch):
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     monkeypatch.setattr("longhaul.doctor.shutil.which",
                         lambda name: None if name == "bsub" else f"/usr/bin/{name}")
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
@@ -331,22 +331,25 @@ def test_missing_bsub_fails(pdk, tmp_path, monkeypatch):
     assert any("bsub" in c.text for c in _checks(lines, "FAIL"))
 
 
-def test_unwritable_work_dir_fails(pdk, tmp_path, monkeypatch):
-    blocker = tmp_path / "blocker"
-    blocker.write_text("x")
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(blocker))
+def test_unwritable_farm_dir_fails(pdk, tmp_path, monkeypatch):
+    from longhaul.run_dir import RunPaths
+
+    run = RunPaths(root=tmp_path / "umbrella", run_id="doctor-test")
+    run.farm_dir.parent.mkdir(parents=True, exist_ok=True)
+    run.farm_dir.write_text("x")  # a file where the farm dir must be created
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
                         lambda settings, tech, **k: FakeFarm(tech.transient_backend))
-    code, lines, _rendered = _run(_demo_copy(tmp_path))
+    code, lines, _rendered = _run(_demo_copy(tmp_path), run=run)
     assert code == 1
-    assert any("work_dir" in c.text for c in _checks(lines, "FAIL"))
+    assert any("farm dir" in c.text for c in _checks(lines, "FAIL"))
 
 
 def test_unset_env_name_warns(pdk, tmp_path, monkeypatch):
     name = "LONGHAUL_DOCTOR_MISSING_XYZ"
     monkeypatch.delenv(name, raising=False)
     _patch_tech(monkeypatch, pdk, tmp_path,
-                lsf=_lsf_settings(tmp_path / "work", env=(name,)))
+                lsf=_lsf_settings(env=(name,)))
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
                         lambda settings, tech, **k: FakeFarm(tech.transient_backend))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
@@ -355,20 +358,23 @@ def test_unset_env_name_warns(pdk, tmp_path, monkeypatch):
 
 
 def test_local_filesystem_warns(pdk, tmp_path, monkeypatch):
-    work = tmp_path / "work"
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(work))
+    from longhaul.run_dir import RunPaths
+
+    run = RunPaths(root=tmp_path / "umbrella", run_id="doctor-test")
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     monkeypatch.setattr(
         "longhaul.doctor._mounts_text",
         lambda: f"proc /proc proc rw 0 0\n/dev/sda1 {tmp_path} ext4 rw 0 0\n")
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
                         lambda settings, tech, **k: FakeFarm(tech.transient_backend))
-    code, lines, _rendered = _run(_demo_copy(tmp_path))
+    code, lines, _rendered = _run(_demo_copy(tmp_path), run=run)
     assert code == 0
-    assert any("ext4" in c.text for c in _checks(lines, "warn"))
+    assert any("ext4" in c.text and "farm dir" in c.text
+               for c in _checks(lines, "warn"))
 
 
 def test_farm_sample_matches_local(pdk, tmp_path, monkeypatch):
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     monkeypatch.setattr("longhaul.doctor._lsf_executor",
                         lambda settings, tech_, **k: FakeFarm(tech_.transient_backend))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
@@ -378,7 +384,7 @@ def test_farm_sample_matches_local(pdk, tmp_path, monkeypatch):
 
 
 def test_farm_sample_mismatch_warns(pdk, tmp_path, monkeypatch):
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     monkeypatch.setattr(
         "longhaul.doctor._lsf_executor",
         lambda settings, tech, **k: FakeFarm(tech.transient_backend, scale=1.01))
@@ -389,12 +395,14 @@ def test_farm_sample_mismatch_warns(pdk, tmp_path, monkeypatch):
 
 
 def test_farm_sample_failure_shows_job_dir_and_log_tail(pdk, tmp_path, monkeypatch):
-    work = tmp_path / "work"
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(work))
+    from longhaul.run_dir import RunPaths
+
+    run = RunPaths(root=tmp_path / "umbrella", run_id="doctor-test")
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
 
     def fail(settings, tech, **kwargs):
         def on_run(cancel):
-            job_dir = work / "longhaul-doctor-kept"
+            job_dir = run.farm_dir / "longhaul-doctor-kept"
             job_dir.mkdir(parents=True, exist_ok=True)
             (job_dir / "scheduler.log").write_text(
                 "".join(f"log line {i}\n" for i in range(1, 26)))
@@ -403,7 +411,7 @@ def test_farm_sample_failure_shows_job_dir_and_log_tail(pdk, tmp_path, monkeypat
                         error=SimulationFailed("the farm job produced no response"))
 
     monkeypatch.setattr("longhaul.doctor._lsf_executor", fail)
-    code, lines, _rendered = _run(_demo_copy(tmp_path))
+    code, lines, _rendered = _run(_demo_copy(tmp_path), run=run)
     assert code == 1
     failed = next(c.text for c in _checks(lines, "FAIL") if "no response" in c.text)
     assert "longhaul-doctor-kept" in failed
@@ -416,7 +424,7 @@ def test_doctor_stages_under_the_run_and_packrats_a_failed_farm_sample(
     from longhaul.run_dir import RunPaths
 
     run = RunPaths(root=tmp_path / "umbrella", run_id="doctor-test")
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
 
     class FailingFarm(FakeFarm):
         def run_probe(self, job, work_dir, *, progress=None, cancel=None):
@@ -442,13 +450,11 @@ def test_doctor_stages_under_the_run_and_packrats_a_failed_farm_sample(
     assert any("local simulation" in m for m in messages)
 
 
-def test_doctor_defaults_a_missing_work_dir_to_the_run_farm_dir(
-        pdk, tmp_path, monkeypatch):
+def test_doctor_uses_the_run_farm_dir(pdk, tmp_path, monkeypatch):
     from longhaul.run_dir import RunPaths
 
     run = RunPaths(root=tmp_path / "umbrella", run_id="doctor-test")
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(None))
-    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(None))
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings())
 
     code, lines, _r = _run(_demo_copy(tmp_path), run=run)
 
@@ -500,28 +506,29 @@ def test_doctor_shows_the_bsub_command(pdk, tmp_path, monkeypatch):
     import shlex
 
     from longhaul.lsf import job_spec, submit_argv
+    from longhaul.run_dir import RunPaths
 
-    work = tmp_path / "work"
-    settings = _lsf_settings(work, select="type==X86_64")
+    run = RunPaths(root=tmp_path / "umbrella", run_id="doctor-test")
+    settings = _lsf_settings(select="type==X86_64")
     _patch_farm(monkeypatch, pdk, tmp_path, settings)
-    code, lines, _rendered = _run(_demo_copy(tmp_path))
+    code, lines, _rendered = _run(_demo_copy(tmp_path), run=run)
     assert code == 0
     expected = shlex.join(submit_argv(job_spec(
         settings, name="<job name>", command=("/bin/sh", "<job script>"),
-        directory=work / "<job name>", timeout_s=600)))
+        directory=run.farm_dir / "<job name>", timeout_s=600)))
     assert f"bsub command: {expected}" in lines
     assert "select[type==X86_64]" in expected
 
 
 def test_doctor_reports_the_staging_mode(pdk, tmp_path, monkeypatch):
     cfg = _demo_copy(tmp_path)
-    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(tmp_path / "work"))
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings())
     code, lines, _r = _run(cfg)
     assert code == 0
     assert any(c.text == "inputs staged into each job" for c in _checks(lines, "ok"))
 
     _patch_farm(monkeypatch, pdk, tmp_path,
-                _lsf_settings(tmp_path / "work", stage_inputs=False))
+                _lsf_settings(stage_inputs=False))
     code, lines, _r = _run(cfg)
     assert code == 0
     shown = next(c for c in _checks(lines, "ok")
@@ -530,14 +537,14 @@ def test_doctor_reports_the_staging_mode(pdk, tmp_path, monkeypatch):
 
 
 def test_sample_line_reports_filesystem_lag(pdk, tmp_path, monkeypatch):
-    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(tmp_path / "work"))
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings())
     code, lines, _r = _run(_demo_copy(tmp_path))
     assert code == 0
     assert any(c.text == "response visible 0.25 s after DONE" for c in _checks(lines, "ok"))
 
 
 def test_slow_filesystem_warns(pdk, tmp_path, monkeypatch):
-    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(tmp_path / "work", grace_s=60.0),
+    _patch_farm(monkeypatch, pdk, tmp_path, _lsf_settings(grace_s=60.0),
                 transfer_s=40.0)
     code, lines, _r = _run(_demo_copy(tmp_path))
     assert code == 0
@@ -545,12 +552,12 @@ def test_slow_filesystem_warns(pdk, tmp_path, monkeypatch):
     assert "40 s after DONE" in warned.text and "grace_s" in warned.hint
 
 
-def _kill_settings(tmp_path, **changes):
-    return _lsf_settings(tmp_path / "work", poll_interval_s=0.01, **changes)
+def _kill_settings(**changes):
+    return _lsf_settings(poll_interval_s=0.01, **changes)
 
 
 def test_bkill_check_kills_its_job(pdk, tmp_path, monkeypatch):
-    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings(tmp_path))
+    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings())
     sched = FakeKillScheduler(["running", "failed"])
     _patch_kill(monkeypatch, sched)
     code, lines, _r = _run(_demo_copy(tmp_path))
@@ -566,7 +573,7 @@ def test_bkill_check_kills_its_job(pdk, tmp_path, monkeypatch):
 def test_bkill_check_fails_when_the_job_survives(pdk, tmp_path, monkeypatch):
     import types
 
-    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings(tmp_path))
+    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings())
     sched = FakeKillScheduler()  # running forever
     _patch_kill(monkeypatch, sched)
     ticks = iter(range(0, 10_000, 10))
@@ -582,7 +589,7 @@ def test_bkill_check_fails_when_the_job_survives(pdk, tmp_path, monkeypatch):
 def test_bkill_check_cancel_still_kills(pdk, tmp_path, monkeypatch):
     import threading
 
-    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings(tmp_path))
+    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings())
     token = CancelToken()
     sched = FakeKillScheduler(on_submit=lambda spec: threading.Timer(0.05, token.cancel).start())
     _patch_kill(monkeypatch, sched)
@@ -592,7 +599,7 @@ def test_bkill_check_cancel_still_kills(pdk, tmp_path, monkeypatch):
 
 
 def test_bkill_check_runs_after_a_failed_sample(pdk, tmp_path, monkeypatch):
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_kill_settings(tmp_path))
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_kill_settings())
     monkeypatch.setattr(
         "longhaul.doctor._lsf_executor",
         lambda s, tech, **k: FakeFarm(tech.transient_backend,
@@ -605,7 +612,7 @@ def test_bkill_check_runs_after_a_failed_sample(pdk, tmp_path, monkeypatch):
 
 
 def test_bkill_check_skipped_without_bkill(pdk, tmp_path, monkeypatch):
-    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings(tmp_path))
+    _patch_farm(monkeypatch, pdk, tmp_path, _kill_settings())
     sched = FakeKillScheduler(["failed"])
     _patch_kill(monkeypatch, sched, present=("bsub", "bjobs"))
     _code, lines, _r = _run(_demo_copy(tmp_path))
@@ -614,7 +621,7 @@ def test_bkill_check_skipped_without_bkill(pdk, tmp_path, monkeypatch):
 
 
 def test_doctor_turns_pending_explanations_on(pdk, tmp_path, monkeypatch):
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     seen = []
 
     def make(settings, tech, explain_pending=False):
@@ -630,7 +637,7 @@ def test_doctor_turns_pending_explanations_on(pdk, tmp_path, monkeypatch):
 def test_doctor_cancel_kills_only_its_job(pdk, tmp_path, monkeypatch):
     import threading
 
-    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings(tmp_path / "work"))
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     farm = FakeFarm(None)
 
     def on_run(cancel):
@@ -703,11 +710,7 @@ def test_doctor_end_to_end_on_the_emulator(tmp_path, monkeypatch):
         if status != "done":
             pytest.skip(f"emulator probe job did not complete: {status}")
 
-        work = tmp_path / "work"
-        cfg = _demo_copy(
-            tmp_path,
-            ('queue = "normal"', f'queue = "normal"\nwork_dir = "{work}"'),
-            source="lsf.toml")
+        cfg = _demo_copy(tmp_path, source="lsf.toml")
         before = probe_cache_snapshot()
         code, lines, _rendered = _run(cfg)
         assert code == 0
@@ -721,7 +724,6 @@ def test_doctor_end_to_end_on_the_emulator(tmp_path, monkeypatch):
         # The unstaged variant: jobs read the vendored files in place.
         demo_dir = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"
         text = (demo_dir / "lsf.toml").read_text()
-        text = text.replace('queue = "normal"', f'queue = "normal"\nwork_dir = "{work}"')
         text = text.replace("poll_interval_s = 0.5",
                             "poll_interval_s = 0.5\nstage_inputs = false")
         unstaged = tmp_path / "doctor-unstaged.toml"
@@ -826,11 +828,8 @@ def _assert_no_pending_jobs(bindir):
     assert not stuck, stuck
 
 
-def _emulated_cfg(tmp_path, work, *extra):
-    return _demo_copy(
-        tmp_path,
-        ('queue = "normal"', f'queue = "normal"\nwork_dir = "{work}"'),
-        *extra, source="lsf.toml")
+def _emulated_cfg(tmp_path, *extra):
+    return _demo_copy(tmp_path, *extra, source="lsf.toml")
 
 
 def _farm_ok_line(lines):
@@ -842,7 +841,7 @@ def _farm_ok_line(lines):
 def test_doctor_emulated_host_runs_elsewhere(tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch)
     try:
-        code, lines, _r = _run(_emulated_cfg(tmp_path, tmp_path / "work"))
+        code, lines, _r = _run(_emulated_cfg(tmp_path))
         assert code == 0
         farm_line = _farm_ok_line(lines)
         assert "on exec01" in farm_line and "match" in farm_line
@@ -854,7 +853,7 @@ def test_doctor_emulated_host_runs_elsewhere(tmp_path, monkeypatch):
 def test_doctor_select_satisfied(tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch)
     try:
-        cfg = _emulated_cfg(tmp_path, tmp_path / "work",
+        cfg = _emulated_cfg(tmp_path,
                             ("poll_interval_s = 0.5",
                              'poll_interval_s = 0.5\nselect = "type==X86_64"'))
         code, lines, _r = _run(cfg)
@@ -870,7 +869,7 @@ def test_doctor_select_satisfied(tmp_path, monkeypatch):
 def test_doctor_select_unsatisfiable(tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch)
     try:
-        cfg = _emulated_cfg(tmp_path, tmp_path / "work",
+        cfg = _emulated_cfg(tmp_path,
                             ("timeout_s = 600", "timeout_s = 20"),
                             ("poll_interval_s = 0.5",
                              'poll_interval_s = 0.5\nselect = "type==SPARC"'))
@@ -890,16 +889,18 @@ def test_doctor_select_unsatisfiable(tmp_path, monkeypatch):
 
 
 @pytest.mark.slow
-def test_doctor_hidden_work_dir(tmp_path, monkeypatch):
-    work = tmp_path / "work"
-    work.mkdir(parents=True)
-    bindir = _emulated_env(tmp_path, monkeypatch, hidden=(work,))
+def test_doctor_hidden_farm_dir(tmp_path, monkeypatch):
+    from longhaul.run_dir import current_run_paths
+
+    farm_dir = current_run_paths().farm_dir
+    farm_dir.mkdir(parents=True, exist_ok=True)
+    bindir = _emulated_env(tmp_path, monkeypatch, hidden=(farm_dir,))
     try:
-        code, lines, rendered = _run(_emulated_cfg(tmp_path, work))
+        code, lines, rendered = _run(_emulated_cfg(tmp_path))
         assert code == 1
         failed = next(c for c in _checks(lines, "FAIL")
                       if "farm sample job failed" in c.text)
-        assert "work_dir" in failed.hint
+        assert "farm directory" in failed.hint
         assert not any("Traceback" in r for r in rendered)
         _assert_no_pending_jobs(bindir)
     finally:
@@ -915,7 +916,7 @@ def _vendored_pdk():
 def test_doctor_hidden_pdk_staged_passes(tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch, hidden=(_vendored_pdk(),))
     try:
-        cfg = _emulated_cfg(tmp_path, tmp_path / "work",
+        cfg = _emulated_cfg(tmp_path,
                             ("poll_interval_s = 0.5",
                              "poll_interval_s = 0.5\nstage_inputs = true"))
         code, lines, _r = _run(cfg)
@@ -929,7 +930,7 @@ def test_doctor_hidden_pdk_staged_passes(tmp_path, monkeypatch):
 def test_doctor_hidden_pdk_unstaged_fails(tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch, hidden=(_vendored_pdk(),))
     try:
-        cfg = _emulated_cfg(tmp_path, tmp_path / "work",
+        cfg = _emulated_cfg(tmp_path,
                             ("poll_interval_s = 0.5",
                              "poll_interval_s = 0.5\nstage_inputs = false"))
         code, lines, _r = _run(cfg)

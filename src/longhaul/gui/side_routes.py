@@ -177,8 +177,16 @@ class TrackPlanView(QWidget):
         # Centerline to centerline above the wires, on each side.
         dimension(left_rect.center().x(), victim_rect.center().x(), 24)
         dimension(victim_rect.center().x(), right_rect.center().x(), 24)
-        label(text.centerlines, (left_rect.center().x() + xs[len(xs) // 2]) / 2, 2)
-        label(text.centerlines, (victim_rect.center().x() + right_rect.center().x()) / 2, 2)
+        left_mid = (left_rect.center().x() + xs[len(xs) // 2]) / 2
+        right_mid = (victim_rect.center().x() + right_rect.center().x()) / 2
+        fm = painter.fontMetrics()
+        if fm.horizontalAdvance(text.centerlines) + 12 <= (right_mid - left_mid):
+            label(text.centerlines, left_mid, 2, max(80.0, right_mid - left_mid - 4))
+            label(text.centerlines, right_mid, 2, max(80.0, right_mid - left_mid - 4))
+        else:
+            # Both spans are symmetric; center one label when two would collide.
+            label(text.centerlines, victim_rect.center().x(), 2,
+                  max(220.0, self.width() - 16.0))
         # Captions under each wire.
         label("Left neighbor", left_rect.center().x(), bottom + 4, 160)
         label("Victim", victim_rect.center().x(), bottom + 4, 160)
@@ -186,8 +194,14 @@ class TrackPlanView(QWidget):
         # Wire edge to wire edge in each space.
         dimension(left_rect.right(), victim_rect.left(), bottom + 28)
         dimension(victim_rect.right(), right_rect.left(), bottom + 28)
-        label(text.space, (left_rect.right() + victim_rect.left()) / 2, bottom + 32)
-        label(text.space, (victim_rect.right() + right_rect.left()) / 2, bottom + 32)
+        space_left_mid = (left_rect.right() + victim_rect.left()) / 2
+        space_right_mid = (victim_rect.right() + right_rect.left()) / 2
+        if fm.horizontalAdvance(text.space) + 12 <= (space_right_mid - space_left_mid):
+            label(text.space, space_left_mid, bottom + 32)
+            label(text.space, space_right_mid, bottom + 32)
+        else:
+            label(text.space, victim_rect.center().x(), bottom + 32,
+                  max(220.0, self.width() - 16.0))
         # The requested clearance from each victim edge.
         scaled = self._scale()
         clearance_px = g.min_space_um * scaled[1] if scaled is not None else 0

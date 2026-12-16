@@ -385,7 +385,7 @@ def test_the_optimize_command_selects_the_study_executor(
 
     run_under.cfg = replace(run_under.cfg, execution_lsf=LsfSettings(
         enabled=True, queue="example-batch", project=None,
-        work_dir=tmp_path / "shared-study-work", max_jobs=2, memory_mb=64,
+        max_jobs=2, memory_mb=64,
         timeout_s=10.0))
     seen = []
 

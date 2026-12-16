@@ -1,24 +1,47 @@
-"""The route schematic: a data model derived from an accepted solve, and the widget
-that draws it.
+"""The Solve tab schematic: symbolic view of the whole simulation.
 
-The topology comes from the result alone - `result.route`, `result.n_stages` and the
-selected probe's `stage_length_um`, `end_kind`, `end_cell` and `end_fanout` - so the
-diagram always describes the design that actually ran. Nothing is inferred from the
-configuration: a result with no selected probe yields no model at all.
+Shows the victim chain, both same-layer neighbors, and any secondary (outer)
+aggressors in a two-part layout:
+  1. Overview (top): all active lanes across the route (eliding middle stages
+     when narrow), A/B markers, end structure, and dotted per-stage couplings.
+  2. Zoom (bottom): one selected stage drawn with each interconnect as a pi
+     model (R, via R, Cg/2 to ground, Cg plane-split footnote, and dotted Cc
+     coupling capacitors — slanted when a neighbor is staggered).
+
+`build_schematic_scene` produces a pure-data `SchematicScene` of `SceneItem`s,
+and `draw_schematic` renders it through `QPainter` so the on-screen widget and
+the PNG/SVG slide exports share a single vector drawing routine.
 """
 
-from dataclasses import dataclass, replace
-from math import ceil
+from __future__ import annotations
 
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
-from PyQt6.QtGui import QFont, QFontMetrics, QPainter, QPainterPath, QPalette, QPen
+import itertools
+import math
+from dataclasses import dataclass, field, replace
+from math import ceil
+from pathlib import Path
+
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+)
+from PyQt6.QtSvg import QSvgGenerator
 from PyQt6.QtWidgets import QSizePolicy, QWidget
 
+from longhaul import outputs
 from longhaul.gui import format as gui_format
-from longhaul.gui.theme import MONO_FONTS
+from longhaul.gui.theme import MONO_FONTS, UI_FONTS
 from longhaul.model import wire_geometry
+from longhaul.sides import SideRoutes
 
-# Layout constants, in pixels.
+# Legacy single-row elision constants (kept for `_needed`/`_fit` compatibility).
 GATE_WIDTH = 40
 GATE_HEIGHT = 22
 GATE_PAD = 3
@@ -27,12 +50,17 @@ NODE_PAD = 3
 WIRE_MIN = 8
 VERTICAL_PAD = 4
 SYMBOL_GAP = 4
-# The cell-name font shrinks through these scales before stages are elided, so a
-# route that fits keeps every stage at a slightly smaller label.
 NAME_SCALES = (1.0, 0.9, 0.8, 0.7)
 
-_POLARITY_WORDS = {"restorer": "polarity restored", "even": "polarity preserved",
-                   "none": "polarity not restored"}
+# Default presentation slide size for PNG/SVG exports.
+EXPORT_WIDTH = 1280
+EXPORT_HEIGHT = 760
+
+_POLARITY_WORDS = {
+    "restorer": "polarity restored",
+    "even": "polarity preserved",
+    "none": "polarity not restored",
+}
 _STATE_MESSAGES = {
     "awaiting": "awaiting a result \u2026",
     "no_design": "no design meets the limit",
@@ -92,8 +120,140 @@ class DiagramOmission:
         return f"Stages {self.first}\u2013{self.last}"
 
 
+@dataclass(frozen=True)
+class SchematicColors:
+    """Theme-aware colors shared by the widget and the PNG/SVG exports."""
+
+    bg: QColor
+    panel: QColor
+    panel_border: QColor
+    victim: QColor
+    neighbor: QColor
+    outer: QColor
+    shield: QColor
+    static0: QColor
+    coupling: QColor
+    outer_coupling: QColor
+    ink: QColor
+    muted: QColor
+    grid: QColor
+    is_dark: bool
+
+    @classmethod
+    def dark(cls) -> SchematicColors:
+        return cls(
+            bg=QColor("#101826"),
+            panel=QColor("#162235"),
+            panel_border=QColor("#73ead3"),
+            victim=QColor("#73ead3"),
+            neighbor=QColor("#7aa2f7"),
+            outer=QColor("#697e9c"),
+            shield=QColor("#8ca2bb"),
+            static0=QColor("#9aa8be"),
+            coupling=QColor("#f2b866"),
+            outer_coupling=QColor("#9e8355"),
+            ink=QColor("#e6edf7"),
+            muted=QColor("#a8bbd2"),
+            grid=QColor("#293a50"),
+            is_dark=True,
+        )
+
+    @classmethod
+    def light(cls) -> SchematicColors:
+        return cls(
+            bg=QColor("#ffffff"),
+            panel=QColor("#f4f7fb"),
+            panel_border=QColor("#0b7a6b"),
+            victim=QColor("#0b7a6b"),
+            neighbor=QColor("#2354b5"),
+            outer=QColor("#718096"),
+            shield=QColor("#526075"),
+            static0=QColor("#5b6b80"),
+            coupling=QColor("#b86206"),
+            outer_coupling=QColor("#9c7844"),
+            ink=QColor("#141e2e"),
+            muted=QColor("#47576e"),
+            grid=QColor("#cbd5e1"),
+            is_dark=False,
+        )
+
+    @classmethod
+    def from_palette(cls, palette: QPalette | None) -> SchematicColors:
+        if palette is None:
+            return cls.dark()
+        surface = palette.color(QPalette.ColorRole.Window)
+        return cls.dark() if surface.lightness() < 128 else cls.light()
+
+    def for_role(self, role: str) -> QColor:
+        if role == "victim":
+            return self.victim
+        if role in ("outer_left", "outer_right", "outer"):
+            return self.outer
+        if role == "shield":
+            return self.shield
+        if role == "static0":
+            return self.static0
+        if role in ("left", "right", "neighbor"):
+            return self.neighbor
+        if role == "coupling":
+            return self.coupling
+        if role == "outer_coupling":
+            return self.outer_coupling
+        return self.ink
+
+
+@dataclass(frozen=True)
+class SceneItem:
+    """One symbolic primitive in a laid-out schematic scene."""
+
+    kind: str
+    x: float
+    y: float
+    width: float = 0.0
+    height: float = 0.0
+    x2: float | None = None
+    y2: float | None = None
+    label: str = ""
+    sublabel: str = ""
+    role: str = ""
+    stage: int | None = None
+    meta: tuple[tuple[str, object], ...] = ()
+
+    def meta_dict(self) -> dict[str, object]:
+        return dict(self.meta)
+
+
+@dataclass(frozen=True)
+class SchematicScene:
+    """Complete scene description returned by `build_schematic_scene` / `draw_schematic`."""
+
+    width: float
+    height: float
+    selected_stage: int
+    shown_stages: tuple[int, ...]
+    omission: DiagramOmission | None
+    lanes: tuple[str, ...]
+    items: tuple[SceneItem, ...]
+    stage_hitboxes: tuple[tuple[int, QRectF], ...]
+
+    def by_kind(self, kind: str) -> tuple[SceneItem, ...]:
+        return tuple(item for item in self.items if item.kind == kind)
+
+
 def _um(value: float) -> str:
     return f"{value:.4g} \u00b5m"
+
+
+def _fmt_ohm(value: float | None) -> str:
+    if value is None:
+        return ""
+    return gui_format.format_si(value, "\u03a9")
+
+
+def _fmt_cap(value: float | None) -> str:
+    if value is None:
+        return ""
+    return gui_format.format_si(value, "F")
 
 
 def _end_cell(tech, result):
@@ -128,9 +288,83 @@ def _aria_label(result, cell, end_cell, n: int, span: float, route) -> str:
             f"open end of the wire.")
 
 
+def _extract_rc(result) -> tuple[
+    float | None,
+    float | None,
+    float | None,
+    tuple[tuple[str, float], ...],
+    float | None,
+    float | None,
+]:
+    """Pull per-stage R, via R, Cg, Cg plane split, and per-side Cc from `result.facts`."""
+    facts = getattr(result, "facts", None)
+    if facts is None:
+        return None, None, None, (), None, None
+    r_stage = outputs._r_stage(result)
+    via_r = outputs._via_r_stage(result)
+    values = outputs._rc_values(result, effective=True, stage=True)
+    if values is None:
+        return r_stage, via_r, None, (), None, None
+    cg_stage = values["ground"]
+    cc_side_stage = values["couple"] / 2.0
+    n = max(1, int(facts.n_stages))
+    cc_side_route = cc_side_stage * n
+    split_raw = outputs._rc_split(facts)
+    cg_split: list[tuple[str, float]] = []
+    if split_raw is not None:
+        route = result.route
+        if route.below_layer == "FOX":
+            cg_split.append(("FOX", values["below"] + values["sub"]))
+        else:
+            cg_split.append((f"under {route.below_layer}", values["below"]))
+        if route.above_layer != "none" or values["above"] != 0:
+            cg_split.append((f"over {route.above_layer}", values["above"]))
+        if route.below_layer != "FOX":
+            cg_split.append(("substrate", values["sub"]))
+    return r_stage, via_r, cg_stage, tuple(cg_split), cc_side_stage, cc_side_route
+
+
+def _extract_stage_metrics(probe, n: int) -> tuple[
+    tuple[float | None, ...],
+    tuple[float | None, ...],
+    int,
+    str | None,
+]:
+    """Per-stage worst delay and IR drop, plus the default stage to zoom."""
+    delays: list[float | None] = []
+    irs: list[float | None] = []
+    if probe is not None:
+        dr = getattr(probe, "stage_delay_rise_s", ())
+        df = getattr(probe, "stage_delay_fall_s", ())
+        for i in range(n):
+            vals = [v for seq in (dr, df) if i < len(seq) and (v := seq[i]) is not None
+                    and math.isfinite(v)]
+            delays.append(max(vals) if vals else None)
+        ir_r = getattr(probe, "stage_ir_out_rise_v", ())
+        ir_f = getattr(probe, "stage_ir_out_fall_v", ())
+        for i in range(n):
+            vals = [v for seq in (ir_r, ir_f) if i < len(seq) and (v := seq[i]) is not None
+                    and math.isfinite(v)]
+            irs.append(max(vals) if vals else None)
+    else:
+        delays = [None] * n
+        irs = [None] * n
+
+    # Default zoom stage: worst delay, else worst IR drop, else stage 2 (or 1 for N=1).
+    delay_pairs = [(v, i + 1) for i, v in enumerate(delays) if v is not None]
+    if delay_pairs:
+        _val, best_stage = max(delay_pairs, key=lambda pair: (pair[0], -pair[1]))
+        return tuple(delays), tuple(irs), best_stage, "worst delay"
+    ir_pairs = [(v, i + 1) for i, v in enumerate(irs) if v is not None]
+    if ir_pairs:
+        _val, best_stage = max(ir_pairs, key=lambda pair: (pair[0], -pair[1]))
+        return tuple(delays), tuple(irs), best_stage, "worst IR drop"
+    return tuple(delays), tuple(irs), min(2, n), None
+
+
 @dataclass(frozen=True)
 class RouteDiagramData:
-    """Everything the schematic shows, in signal order from A to the last symbol."""
+    """Everything the schematic shows, derived from an accepted solve result."""
 
     parts: tuple
     n_stages: int
@@ -141,9 +375,48 @@ class RouteDiagramData:
     facts: tuple[str, ...]
     notes: tuple[str, ...]
     aria_label: str
+    # Rich symbolic simulation fields (all have defaults for callers constructing bare data).
+    layer: str = ""
+    stage_length_um: float = 0.0
+    cell_name: str = ""
+    cell_inverting: bool = False
+    end_cell_name: str | None = None
+    end_cell_inverting: bool = False
+    end_fanout: int = 1
+    sides: SideRoutes = field(default_factory=SideRoutes)
+    r_stage_ohm: float | None = None
+    via_r_stage_ohm: float | None = None
+    cg_stage_f: float | None = None
+    cg_split: tuple[tuple[str, float], ...] = ()
+    cc_side_stage_f: float | None = None
+    cc_side_route_f: float | None = None
+    stage_delays_s: tuple[float | None, ...] = ()
+    stage_ir_v: tuple[float | None, ...] = ()
+    default_stage: int = 1
+    default_stage_reason: str | None = None
+
+    @property
+    def left_has_outer(self) -> bool:
+        return self.sides.left.mode in ("same", "opposite")
+
+    @property
+    def right_has_outer(self) -> bool:
+        return self.sides.right.mode in ("same", "opposite")
+
+    def cg_footnote_lines(self) -> tuple[str, ...]:
+        """Plain-text Cg plane-split lines for the zoom footnote and tooltip."""
+        if self.cg_split:
+            lines = [f"Cg = {self.cg_split[0][0]} {_fmt_cap(self.cg_split[0][1])}"]
+            for name, value in self.cg_split[1:]:
+                lines.append(f"+ {name} {_fmt_cap(value)}")
+            lines.append("(per stage, to ground)")
+            return tuple(lines)
+        if self.cg_stage_f is not None:
+            return (f"Cg = {_fmt_cap(self.cg_stage_f)} / stage to ground",)
+        return ()
 
     @classmethod
-    def from_result(cls, tech, result) -> "RouteDiagramData | None":
+    def from_result(cls, tech, result) -> RouteDiagramData | None:
         """The model of `result`: its selected probe, its best attempt, or None."""
         probe = result.probe
         if probe is None or result.n_stages is None:
@@ -165,7 +438,6 @@ class RouteDiagramData:
         end_cell = _end_cell(tech, result)
         notes: list[str] = []
         if probe.end_kind == "restorer" and end_cell is not None:
-            # The boundary is the restorer output, after its inversion bubble.
             parts.append(DiagramCell(end_cell.name, end_cell.inverting, "Restorer",
                                      "restorer"))
             parts.append(DiagramSpan("terminal"))
@@ -177,7 +449,6 @@ class RouteDiagramData:
             if route.end_load:
                 notes.append("End load replaced by restorer")
         elif probe.end_kind == "end_load" and end_cell is not None:
-            # The boundary is the end-load input; its output is beyond the measured path.
             parts.append(DiagramNode("B", "Delay target"))
             parts.append(DiagramSpan("terminal"))
             parts.append(DiagramCell(end_cell.name, end_cell.inverting, "End load",
@@ -185,8 +456,6 @@ class RouteDiagramData:
         else:
             parts.append(DiagramNode("B", "Delay target"))
 
-        # The representative span is the last route span: it carries the boundary, so it
-        # is never the collapsed continuation.
         for i in range(len(parts) - 1, -1, -1):
             part = parts[i]
             if isinstance(part, DiagramSpan) and part.kind == "route":
@@ -207,12 +476,26 @@ class RouteDiagramData:
             " \u00b7 ".join([below, above,
                              "1 via cut" if cuts == 1 else f"{cuts} via cuts"]),
         )
+        r_stage, via_r, cg_stage, cg_split, cc_side_stage, cc_side_route = _extract_rc(result)
+        delays, irs, default_stage, default_reason = _extract_stage_metrics(probe, n)
         return cls(
             parts=tuple(parts), n_stages=n, end_kind=probe.end_kind,
             route_length_um=route.length_um,
             title=f"{gui_format.format_si(route.length_um, 'um')} route",
             subtitle=subtitle, facts=facts, notes=tuple(notes),
-            aria_label=_aria_label(result, cell, end_cell, n, span, route))
+            aria_label=_aria_label(result, cell, end_cell, n, span, route),
+            layer=route.layer, stage_length_um=span,
+            cell_name=cell.name, cell_inverting=cell.inverting,
+            end_cell_name=None if end_cell is None else end_cell.name,
+            end_cell_inverting=False if end_cell is None else end_cell.inverting,
+            end_fanout=probe.end_fanout,
+            sides=route.sides,
+            r_stage_ohm=r_stage, via_r_stage_ohm=via_r,
+            cg_stage_f=cg_stage, cg_split=cg_split,
+            cc_side_stage_f=cc_side_stage, cc_side_route_f=cc_side_route,
+            stage_delays_s=delays, stage_ir_v=irs,
+            default_stage=default_stage, default_stage_reason=default_reason,
+        )
 
     @classmethod
     def _best_attempt(cls, tech, result) -> RouteDiagramData:
@@ -246,12 +529,21 @@ class RouteDiagramData:
         stage_word = "stage" if n == 1 else "stages"
         aria = (f"Best attempt: input A drives {n} {cell.name} {stage_word} over "
                 f"{route.length_um:.4g} micrometers of {route.layer}.")
+        r_stage, via_r, cg_stage, cg_split, cc_side_stage, cc_side_route = _extract_rc(result)
         return cls(
             parts=tuple(parts), n_stages=n, end_kind="best",
             route_length_um=route.length_um,
             title=f"{gui_format.format_si(route.length_um, 'um')} route",
             subtitle=gui_format.count_noun(n, "stage"), facts=facts, notes=(),
-            aria_label=aria)
+            aria_label=aria,
+            layer=route.layer, stage_length_um=span,
+            cell_name=cell.name, cell_inverting=cell.inverting,
+            sides=route.sides,
+            r_stage_ohm=r_stage, via_r_stage_ohm=via_r,
+            cg_stage_f=cg_stage, cg_split=cg_split,
+            cc_side_stage_f=cc_side_stage, cc_side_route_f=cc_side_route,
+            default_stage=min(2, n),
+        )
 
     @property
     def cells(self) -> tuple:
@@ -265,7 +557,7 @@ class RouteDiagramData:
     def omissions(self) -> tuple:
         return tuple(p for p in self.parts if isinstance(p, DiagramOmission))
 
-    def elided(self, budget: int) -> "RouteDiagramData":
+    def elided(self, budget: int) -> RouteDiagramData:
         """The model with at most `budget` stage symbols: the first stages, an explicit
         omitted range, and the last stage."""
         stages = [p for p in self.parts
@@ -287,7 +579,6 @@ class RouteDiagramData:
                     i += 2  # the stage and the span it drives
                     continue
                 if part.stage == head and head + 1 <= total - 1:
-                    # The span leaving the last shown stage is absorbed by the omission.
                     out.append(part)
                     i += 2
                     continue
@@ -298,8 +589,1327 @@ class RouteDiagramData:
         return replace(self, parts=tuple(out))
 
 
+# ---------------------------------------------------------------------------
+# Pure-data schematic layout (Overview + Zoom)
+# ---------------------------------------------------------------------------
+
+def _neighbor_for(data: RouteDiagramData, side: str):
+    return data.sides.left if side == "left" else data.sides.right
+
+
+def _neighbor_role(mode: str) -> str:
+    if mode == "shield":
+        return "shield"
+    if mode == "static0":
+        return "static0"
+    return "neighbor"
+
+
+def _shift_um(data: RouteDiagramData, side: str) -> float:
+    aggr = _neighbor_for(data, side)
+    if aggr.mode == "shield" or aggr.stagger <= 0.0:
+        return 0.0
+    return aggr.stagger * data.stage_length_um
+
+
+def _neighbor_row_labels(data: RouteDiagramData, side: str, *,
+                         include_cc_total: bool) -> tuple[str, str]:
+    aggr = _neighbor_for(data, side)
+    primary = f"{side} \u00b7 {aggr.mode}"
+    sub_parts: list[str] = []
+    shift = _shift_um(data, side)
+    if shift > 0.0:
+        sub_parts.append(f"shifted {_um(shift)}")
+    if aggr.mode == "static0":
+        sub_parts.append("held 0")
+    elif aggr.mode == "shield":
+        sub_parts.append("grounded")
+    if include_cc_total and data.cc_side_route_f is not None:
+        sub_parts.append(f"Cc {_fmt_cap(data.cc_side_route_f)}")
+    return primary, " \u00b7 ".join(sub_parts)
+
+
+def _edge_direction(role: str, mode: str) -> str | None:
+    if role == "victim" or mode == "outer":
+        return "rise"
+    if mode == "same":
+        return "rise"
+    if mode == "opposite":
+        return "fall"
+    return None
+
+
+def _overview_columns(data: RouteDiagramData, stages_w: float,
+                      shown_override: RouteDiagramData | None) -> tuple[
+    list[tuple[str, int | DiagramOmission]], tuple[int, ...], DiagramOmission | None
+]:
+    if shown_override is not None:
+        shown = shown_override
+    else:
+        min_slot = 46.0
+        budget = max(2, int(stages_w // min_slot))
+        shown = data.elided(budget)
+    cols: list[tuple[str, int | DiagramOmission]] = []
+    shown_stages: list[int] = []
+    omission: DiagramOmission | None = None
+    for part in shown.parts:
+        if isinstance(part, DiagramCell) and part.role == "stage" and part.stage is not None:
+            cols.append(("stage", part.stage))
+            shown_stages.append(part.stage)
+        elif isinstance(part, DiagramOmission):
+            cols.append(("omission", part))
+            omission = part
+    return cols, tuple(shown_stages), omission
+
+
+def build_schematic_scene(
+    data: RouteDiagramData,
+    width: float,
+    height: float,
+    *,
+    selected_stage: int | None = None,
+    show_header: bool = False,
+    interactive_hint: bool = False,
+    shown_override: RouteDiagramData | None = None,
+) -> SchematicScene:
+    """Compute every item's geometry and label for the Overview + Zoom schematic."""
+    n = max(1, data.n_stages)
+    stage = data.default_stage if selected_stage is None else selected_stage
+    stage = max(1, min(n, stage))
+
+    items: list[SceneItem] = []
+    hitboxes: list[tuple[int, QRectF]] = []
+
+    pad_x = max(10.0, min(20.0, width * 0.015))
+    pad_y = max(6.0, min(14.0, height * 0.018))
+    top_y = pad_y
+
+    if show_header:
+        header_h = max(42.0, min(58.0, height * 0.085))
+        header_title = f"{data.title} \u00b7 {data.subtitle} \u00b7 simulated as"
+        header_sub = " \u00b7 ".join(data.facts)
+        items.append(SceneItem(
+            kind="header", x=pad_x, y=top_y, width=width - 2 * pad_x, height=header_h,
+            label=header_title, sublabel=header_sub, role="header",
+        ))
+        top_y += header_h + 4.0
+
+    body_h = max(180.0, height - top_y - pad_y)
+    overview_h = max(92.0, body_h * 0.40)
+    connector_gap = max(10.0, min(20.0, body_h * 0.04))
+    zoom_y0 = top_y + overview_h + connector_gap
+    zoom_h = max(125.0, height - pad_y - zoom_y0)
+
+    # ---------------- Overview ----------------
+    lanes: list[str] = []
+    if data.left_has_outer:
+        lanes.append("outer_left")
+    lanes.extend(["left", "victim", "right"])
+    if data.right_has_outer:
+        lanes.append("outer_right")
+
+    ov_header_h = 15.0
+    ov_label = "OVERVIEW"
+    ov_sub = "click a stage to zoom" if interactive_hint and n > 1 else ""
+    items.append(SceneItem(
+        kind="annotation", x=pad_x, y=top_y, width=width - 2 * pad_x, height=ov_header_h,
+        label=ov_label, sublabel=ov_sub, role="overview_heading",
+    ))
+
+    ov_lanes_top = top_y + ov_header_h + 6.0
+    ov_lanes_bottom = top_y + overview_h - 10.0
+    lane_count = len(lanes)
+    lane_step = (ov_lanes_bottom - ov_lanes_top) / max(1, lane_count)
+    lane_ys = {name: ov_lanes_top + (idx + 0.5) * lane_step
+               for idx, name in enumerate(lanes)}
+
+    compact_lanes = lane_step < 28.0
+    label_w = max(150.0, min(235.0, width * (0.24 if compact_lanes else 0.21)))
+    route_x0 = pad_x + label_w + 8.0
+    route_x1 = width - pad_x - 8.0
+
+    a_w = 24.0
+    if data.end_kind == "restorer":
+        end_w = 142.0
+    elif data.end_kind == "end_load":
+        end_w = 96.0
+    else:
+        end_w = 52.0
+    stages_x0 = route_x0 + a_w
+    stages_x1 = max(stages_x0 + 60.0, route_x1 - end_w)
+    stages_w = stages_x1 - stages_x0
+
+    cols, shown_stages, omission = _overview_columns(data, stages_w, shown_override)
+
+    # Distribute stages_w across stage columns and any omission column.
+    n_stage_cols = sum(1 for k, _ in cols if k == "stage")
+    has_omission = omission is not None
+    omission_w = min(stages_w * 0.28, max(66.0, stages_w / max(3, n_stage_cols + 1))) if has_omission else 0.0
+    slot_w = (stages_w - omission_w) / max(1, n_stage_cols)
+
+    col_bounds: list[tuple[str, int | DiagramOmission, float, float]] = []
+    cx_cursor = stages_x0
+    for col_kind, payload in cols:
+        cw = omission_w if col_kind == "omission" else slot_w
+        col_bounds.append((col_kind, payload, cx_cursor, cx_cursor + cw))
+        cx_cursor += cw
+
+    tri_w = max(8.0, min(14.0, slot_w * 0.26))
+    tri_h = max(8.0, min(13.0, lane_step * 0.62))
+    bubble_r = 2.4 if data.cell_inverting else 0.0
+    tri_total = tri_w + (2 * bubble_r + 1.0 if data.cell_inverting else 0.0)
+
+    def lane_stagger_px(lane_name: str) -> float:
+        if lane_name in ("left", "right"):
+            aggr = _neighbor_for(data, lane_name)
+            if aggr.mode != "shield" and aggr.stagger > 0.0:
+                return aggr.stagger * slot_w * 0.65
+        return 0.0
+
+    def lane_color_role(lane_name: str) -> str:
+        if lane_name == "victim":
+            return "victim"
+        if lane_name in ("outer_left", "outer_right"):
+            return lane_name
+        return _neighbor_role(_neighbor_for(data, lane_name).mode)
+
+    # Track each lane's wire midpoint X per stage column so couplings slant cleanly.
+    wire_mid_x: dict[tuple[str, int], float] = {}
+
+    for lane_name in lanes:
+        ly = lane_ys[lane_name]
+        color_role = lane_color_role(lane_name)
+        mode = (
+            "victim" if lane_name == "victim"
+            else "outer" if lane_name in ("outer_left", "outer_right")
+            else _neighbor_for(data, lane_name).mode
+        )
+
+        # Row label + optional edge glyph
+        if lane_name == "victim":
+            primary, sub = "VICTIM", data.cell_name
+        elif lane_name in ("outer_left", "outer_right"):
+            primary, sub = "outer \u00b7 secondary", ""
+        else:
+            primary, sub = _neighbor_row_labels(data, lane_name, include_cc_total=True)
+
+        items.append(SceneItem(
+            kind="lane_label", x=pad_x, y=ly, width=label_w - 18.0, height=lane_step,
+            label=primary, sublabel=sub, role=color_role,
+            meta=(("lane", lane_name), ("mode", mode), ("compact", compact_lanes)),
+        ))
+
+        direction = _edge_direction(lane_name, mode)
+        if direction is not None:
+            items.append(SceneItem(
+                kind="edge_glyph", x=pad_x + label_w - 14.0, y=ly,
+                width=11.0, height=9.0, label=direction, role=color_role,
+                meta=(("lane", lane_name), ("direction", direction)),
+            ))
+
+        if mode == "shield":
+            items.append(SceneItem(
+                kind="shield_wire", x=stages_x0, y=ly, x2=stages_x1, y2=ly,
+                role=color_role, meta=(("lane", lane_name), ("mode", "shield")),
+            ))
+            for col_kind, payload, x0, x1 in col_bounds:
+                if col_kind == "stage" and isinstance(payload, int):
+                    # Align with the unshifted victim wire midpoint so coupling lines stay vertical.
+                    wire_mid_x[(lane_name, payload)] = (x0 + tri_total + x1) / 2.0
+                    items.append(SceneItem(
+                        kind="ground_tap", x=x0 + 4.0, y=ly, role=color_role,
+                        stage=payload, meta=(("lane", lane_name),),
+                    ))
+            items.append(SceneItem(
+                kind="ground_tap", x=stages_x1 - 4.0, y=ly, role=color_role,
+                meta=(("lane", lane_name),),
+            ))
+            continue
+
+        dx = lane_stagger_px(lane_name)
+        first_stage_drawn = False
+
+        # Victim A node before Stage 1
+        if lane_name == "victim":
+            ax = route_x0 + a_w * 0.42
+            items.append(SceneItem(
+                kind="node_a", x=ax, y=ly, label="A", sublabel="Input", role="victim",
+            ))
+            items.append(SceneItem(
+                kind="wire", x=ax, y=ly, x2=stages_x0, y2=ly, role="victim",
+                meta=(("lane", "victim"), ("segment", "input")),
+            ))
+
+        for col_idx, (col_kind, payload, x0, x1) in enumerate(col_bounds):
+            if col_kind == "omission" and isinstance(payload, DiagramOmission):
+                items.append(SceneItem(
+                    kind="omission", x=x0, y=ly, x2=x1, y2=ly,
+                    label=payload.label if lane_name == "victim" else "",
+                    role=color_role,
+                    meta=(("lane", lane_name), ("first", payload.first), ("last", payload.last)),
+                ))
+                continue
+
+            assert isinstance(payload, int)
+            rx = min(x1 - tri_total - 2.0, x0 + dx)
+            if not first_stage_drawn:
+                first_stage_drawn = True
+                if mode == "static0":
+                    items.append(SceneItem(
+                        kind="static0_tie", x=rx - 10.0, y=ly, x2=rx, y2=ly,
+                        label="0", role=color_role, meta=(("lane", lane_name),),
+                    ))
+                elif dx > 0.0:
+                    # Lead-in wire for shifted neighbor before stage 1 repeater
+                    items.append(SceneItem(
+                        kind="wire", x=x0, y=ly, x2=rx, y2=ly, role=color_role,
+                        meta=(("lane", lane_name), ("segment", "lead_in")),
+                    ))
+
+            rep_meta: tuple[tuple[str, object], ...] = (
+                ("lane", lane_name), ("inverting", data.cell_inverting),
+                ("mode", mode), ("shift_px", dx),
+            )
+            if lane_name == "victim" and lane_step < 26.0:
+                rep_meta = (*rep_meta, ("label_y", ov_lanes_bottom - 1.0))
+            items.append(SceneItem(
+                kind="repeater", x=rx, y=ly, width=tri_w, height=tri_h,
+                label=str(payload) if lane_name == "victim" else "",
+                role=color_role, stage=payload,
+                meta=rep_meta,
+            ))
+            if lane_name == "victim":
+                hitboxes.append((payload, QRectF(x0, ov_lanes_top - 4.0,
+                                                 x1 - x0, ov_lanes_bottom - ov_lanes_top + 8.0)))
+
+            wire_start = rx + tri_total
+            # End of this stage's wire reaches the next repeater (shifted by dx if next is a stage)
+            if col_idx + 1 < len(col_bounds) and col_bounds[col_idx + 1][0] == "stage":
+                next_x0 = col_bounds[col_idx + 1][2]
+                next_x1 = col_bounds[col_idx + 1][3]
+                wire_end = min(next_x1 - tri_total - 2.0, next_x0 + dx)
+            else:
+                wire_end = x1
+            wire_end = max(wire_start + 2.0, wire_end)
+            items.append(SceneItem(
+                kind="wire", x=wire_start, y=ly, x2=wire_end, y2=ly,
+                role=color_role, stage=payload,
+                meta=(("lane", lane_name), ("mode", mode)),
+            ))
+            wire_mid_x[(lane_name, payload)] = (wire_start + wire_end) / 2.0
+
+        # End structure on victim lane (A/B markers and delay target stay!)
+        if lane_name == "victim":
+            ex = stages_x1
+            if data.end_kind == "restorer":
+                r_x = ex + 8.0
+                items.append(SceneItem(
+                    kind="wire", x=ex, y=ly, x2=r_x, y2=ly, role="victim",
+                ))
+                items.append(SceneItem(
+                    kind="end_cell", x=r_x, y=ly, width=tri_w, height=tri_h,
+                    label="Restorer", role="victim",
+                    meta=(("cell_role", "restorer"), ("inverting", data.end_cell_inverting),
+                          ("cell_name", data.end_cell_name or ""), ("label_above", True)),
+                ))
+                r_out = r_x + tri_w + (2 * 2.4 + 1.0 if data.end_cell_inverting else 0.0)
+                bx = r_out + 34.0
+                items.append(SceneItem(
+                    kind="wire", x=r_out, y=ly, x2=bx, y2=ly, role="victim",
+                ))
+                items.append(SceneItem(
+                    kind="node_b", x=bx, y=ly, label="B", sublabel="Delay target",
+                    role="victim",
+                ))
+                fx = bx + 38.0
+                items.append(SceneItem(
+                    kind="wire", x=bx, y=ly, x2=fx, y2=ly, role="victim",
+                ))
+                items.append(SceneItem(
+                    kind="end_cell", x=fx, y=ly, width=tri_w, height=tri_h,
+                    label=f"\u00d7{data.end_fanout}", role="victim",
+                    meta=(("cell_role", "fanout"), ("inverting", data.end_cell_inverting),
+                          ("fanout", data.end_fanout), ("label_above", True)),
+                ))
+            elif data.end_kind == "end_load":
+                bx = ex + 18.0
+                items.append(SceneItem(
+                    kind="wire", x=ex, y=ly, x2=bx, y2=ly, role="victim",
+                ))
+                items.append(SceneItem(
+                    kind="node_b", x=bx, y=ly, label="B", sublabel="Delay target",
+                    role="victim",
+                ))
+                lx_end = bx + 42.0
+                items.append(SceneItem(
+                    kind="wire", x=bx, y=ly, x2=lx_end, y2=ly, role="victim",
+                ))
+                items.append(SceneItem(
+                    kind="end_cell", x=lx_end, y=ly, width=tri_w, height=tri_h,
+                    label="End load", role="victim",
+                    meta=(("cell_role", "end_load"), ("inverting", data.end_cell_inverting),
+                          ("cell_name", data.end_cell_name or ""), ("label_above", True)),
+                ))
+            else:
+                bx = ex + 20.0
+                items.append(SceneItem(
+                    kind="wire", x=ex, y=ly, x2=bx, y2=ly, role="victim",
+                ))
+                items.append(SceneItem(
+                    kind="node_b", x=bx, y=ly, label="B", sublabel="Delay target",
+                    role="victim",
+                ))
+
+    # Overview dotted coupling links between adjacent lanes (no solder dots!).
+    gap_v = max(2.5, lane_step * 0.14)
+    for lane_a, lane_b in itertools.pairwise(lanes):
+        touches_victim = "victim" in (lane_a, lane_b)
+        c_role = "coupling" if touches_victim else "outer_coupling"
+        ya, yb = lane_ys[lane_a], lane_ys[lane_b]
+        for col_kind, payload, _x0, _x1 in col_bounds:
+            if col_kind != "stage" or not isinstance(payload, int):
+                continue
+            xa = wire_mid_x.get((lane_a, payload))
+            xb = wire_mid_x.get((lane_b, payload))
+            if xa is None or xb is None:
+                continue
+            items.append(SceneItem(
+                kind="coupling_link",
+                x=xa, y=ya + gap_v, x2=xb, y2=yb - gap_v,
+                role=c_role, stage=payload,
+                meta=(("between", (lane_a, lane_b)), ("slanted", abs(xa - xb) > 0.5)),
+            ))
+
+    # Zoom highlight bracket around the selected stage (or the omission containing it).
+    bracket_bounds: tuple[float, float] | None = None
+    for col_kind, payload, x0, x1 in col_bounds:
+        if col_kind == "stage" and payload == stage:
+            bracket_bounds = (x0, x1)
+            break
+        if (col_kind == "omission" and isinstance(payload, DiagramOmission)
+                and payload.first <= stage <= payload.last):
+            bracket_bounds = (x0, x1)
+            break
+    if bracket_bounds is None and col_bounds:
+        bracket_bounds = (col_bounds[0][2], col_bounds[0][3])
+
+    zoom_x0 = pad_x
+    zoom_w = width - 2 * pad_x
+    if bracket_bounds is not None:
+        bx0 = bracket_bounds[0] - 2.0
+        bw = (bracket_bounds[1] - bracket_bounds[0]) + 4.0
+        by0 = ov_lanes_top - 4.0
+        bh = (ov_lanes_bottom - ov_lanes_top) + 8.0
+        items.append(SceneItem(
+            kind="zoom_bracket", x=bx0, y=by0, width=bw, height=bh,
+            role="victim", stage=stage,
+        ))
+        items.append(SceneItem(
+            kind="zoom_connector", x=bx0, y=by0 + bh, x2=zoom_x0 + 10.0, y2=zoom_y0,
+            role="victim", stage=stage,
+        ))
+        items.append(SceneItem(
+            kind="zoom_connector", x=bx0 + bw, y=by0 + bh,
+            x2=zoom_x0 + zoom_w - 10.0, y2=zoom_y0,
+            role="victim", stage=stage,
+        ))
+
+    # ---------------- Zoom (One Stage, Pi Models + Couplings) ----------------
+    items.append(SceneItem(
+        kind="zoom_box", x=zoom_x0, y=zoom_y0, width=zoom_w, height=zoom_h,
+        role="zoom", stage=stage,
+    ))
+
+    # Zoom heading (top-left) and Cg split footnote (top-right).
+    zoom_title = f"STAGE {stage} OF {n} \u00b7 {_um(data.stage_length_um)} of {data.layer}"
+    stage_delay = data.stage_delays_s[stage - 1] if stage - 1 < len(data.stage_delays_s) else None
+    stage_ir = data.stage_ir_v[stage - 1] if stage - 1 < len(data.stage_ir_v) else None
+    extras: list[str] = []
+    if stage_delay is not None:
+        tag = "worst delay " if (stage == data.default_stage
+                                 and data.default_stage_reason == "worst delay") else "delay "
+        extras.append(f"{tag}{gui_format.format_time(stage_delay)}")
+    if stage_ir is not None and stage == data.default_stage and data.default_stage_reason == "worst IR drop":
+        extras.append(f"worst IR {gui_format.format_si(stage_ir, 'V')}")
+    if extras:
+        zoom_title += " \u00b7 " + " \u00b7 ".join(extras)
+
+    z_pad_x = max(10.0, min(16.0, zoom_w * 0.015))
+    z_header_y = zoom_y0 + 7.0
+    items.append(SceneItem(
+        kind="annotation", x=zoom_x0 + z_pad_x, y=z_header_y,
+        width=zoom_w * 0.62, height=18.0,
+        label=zoom_title, role="zoom_heading", stage=stage,
+    ))
+
+    footnote_lines = data.cg_footnote_lines()
+    compact_zoom = zoom_h < 230.0
+    if footnote_lines:
+        if compact_zoom and len(footnote_lines) > 2:
+            # Collapse plane split onto two compact lines so it clears the top row.
+            fn_text = " ".join(footnote_lines[:-1]) + "\n" + footnote_lines[-1]
+            fn_lines = 2
+            fn_w = min(420.0, zoom_w * 0.52)
+        else:
+            fn_text = "\n".join(footnote_lines)
+            fn_lines = len(footnote_lines)
+            fn_w = min(300.0, zoom_w * 0.36)
+        items.append(SceneItem(
+            kind="footnote",
+            x=zoom_x0 + zoom_w - z_pad_x - fn_w,
+            y=z_header_y,
+            width=fn_w,
+            height=max(24.0, 18.0 * fn_lines),
+            label=fn_text,
+            role="muted",
+        ))
+
+    # Zoom row geometry (Left neighbor, VICTIM, Right neighbor).
+    z_top = zoom_y0 + max(36.0, min(48.0, zoom_h * 0.19))
+    z_bot = zoom_y0 + zoom_h - max(20.0, min(32.0, zoom_h * 0.13))
+    z_span_y = max(78.0, z_bot - z_top)
+    z_y_left = z_top + z_span_y * 0.13
+    z_y_vic = z_top + z_span_y * 0.50
+    z_y_right = z_top + z_span_y * 0.87
+    z_row_gap = z_y_vic - z_y_left
+
+    z_label_w = max(124.0, min(182.0, zoom_w * 0.18))
+    z_tri_w = max(14.0, min(22.0, zoom_w * 0.022))
+    z_tri_h = max(14.0, min(22.0, z_row_gap * 0.36))
+    z_bubble_r = 3.0 if data.cell_inverting else 0.0
+    z_tri_total = z_tri_w + (2 * z_bubble_r + 1.0 if data.cell_inverting else 0.0)
+
+    z_rep_x = zoom_x0 + z_pad_x + z_label_w + 8.0
+    z_right_margin = max(92.0, min(132.0, zoom_w * 0.13))
+    z_end_x = max(z_rep_x + z_tri_total + 120.0, zoom_x0 + zoom_w - z_pad_x - z_right_margin)
+    z_wire_span = z_end_x - (z_rep_x + z_tri_total)
+
+    z_xa = z_rep_x + z_tri_total + z_wire_span * 0.15
+    z_xb = z_end_x - z_wire_span * 0.15
+    z_cap_drop = max(14.0, min(26.0, z_row_gap * 0.34))
+    z_max_shift = min(z_wire_span * 0.24, 52.0)
+
+    def zoom_shift_px(side: str) -> float:
+        aggr = _neighbor_for(data, side)
+        if aggr.mode == "shield" or aggr.stagger <= 0.0:
+            return 0.0
+        # stagger is in [0, 0.5]; scale to a clear visual offset within the zoom box.
+        return min(z_max_shift, (aggr.stagger / 0.5) * z_max_shift)
+
+    r_text = (f"R {_fmt_ohm(data.r_stage_ohm)}" if data.r_stage_ohm is not None else "R")
+    if data.via_r_stage_ohm is not None and data.via_r_stage_ohm > 0:
+        r_text += f" (+ {_fmt_ohm(data.via_r_stage_ohm)} via)"
+    cg_half_text = (f"Cg/2 {_fmt_cap(data.cg_stage_f / 2.0)}"
+                    if data.cg_stage_f is not None else "Cg/2")
+    cc_text = (f"Cc {_fmt_cap(data.cc_side_stage_f)}"
+               if data.cc_side_stage_f is not None else "Cc")
+
+    zoom_anchors: dict[str, float] = {}
+
+    # Anchor Cc slightly right of center (0.62) while the compact resistor body
+    # sits slightly left of center (0.38), so R sits directly over its zigzag
+    # and the dotted Cc coupling never crosses the resistor or its label.
+    res_frac = 0.38
+    cc_frac = 0.62
+
+    for row_key, ry in (("left", z_y_left), ("victim", z_y_vic), ("right", z_y_right)):
+        is_vic = row_key == "victim"
+        mode = "victim" if is_vic else _neighbor_for(data, row_key).mode
+        c_role = "victim" if is_vic else _neighbor_role(mode)
+
+        if is_vic:
+            primary, sub = "VICTIM", data.cell_name
+        else:
+            primary, sub = _neighbor_row_labels(data, row_key, include_cc_total=False)
+
+        items.append(SceneItem(
+            kind="zoom_label", x=zoom_x0 + z_pad_x, y=ry, width=z_label_w - 16.0,
+            height=z_row_gap * 0.65, label=primary, sublabel=sub, role=c_role,
+            meta=(("lane", row_key), ("mode", mode)),
+        ))
+
+        direction = _edge_direction(row_key, mode)
+        if direction is not None:
+            items.append(SceneItem(
+                kind="edge_glyph", x=zoom_x0 + z_pad_x + z_label_w - 14.0, y=ry,
+                width=12.0, height=11.0, label=direction, role=c_role,
+                meta=(("lane", row_key), ("direction", direction), ("zoom", True)),
+            ))
+
+        if mode == "shield":
+            items.append(SceneItem(
+                kind="shield_wire", x=z_rep_x, y=ry, x2=z_end_x + z_tri_total, y2=ry,
+                label="grounded shield", role=c_role, stage=stage,
+                meta=(("lane", row_key), ("zoom", True)),
+            ))
+            items.append(SceneItem(
+                kind="ground_tap", x=z_xa, y=ry, role=c_role, stage=stage,
+                meta=(("lane", row_key), ("zoom", True)),
+            ))
+            items.append(SceneItem(
+                kind="ground_tap", x=z_xb, y=ry, role=c_role, stage=stage,
+                meta=(("lane", row_key), ("zoom", True)),
+            ))
+            zoom_anchors[row_key] = z_xa + (z_xb - z_xa) * cc_frac
+            continue
+
+        z_dx = 0.0 if is_vic else zoom_shift_px(row_key)
+        rep_x = z_rep_x + z_dx
+        xa = z_xa + z_dx
+        xb = min(z_end_x - 8.0, z_xb + z_dx)
+        zoom_anchors[row_key] = xa + (xb - xa) * cc_frac
+
+        if mode == "static0" and stage == 1:
+            items.append(SceneItem(
+                kind="static0_tie", x=rep_x - 14.0, y=ry, x2=rep_x, y2=ry,
+                label="0", role=c_role, stage=stage,
+                meta=(("lane", row_key), ("zoom", True)),
+            ))
+
+        # Left repeater of this stage
+        items.append(SceneItem(
+            kind="repeater", x=rep_x, y=ry, width=z_tri_w, height=z_tri_h,
+            role=c_role, stage=stage,
+            meta=(("lane", row_key), ("inverting", data.cell_inverting),
+                  ("mode", mode), ("zoom", True), ("shift_px", z_dx)),
+        ))
+        # Lead wire from repeater output to pi left node xa
+        items.append(SceneItem(
+            kind="wire", x=rep_x + z_tri_total, y=ry, x2=xa, y2=ry,
+            role=c_role, stage=stage, meta=(("lane", row_key), ("zoom", True)),
+        ))
+        # Wire resistor (pi middle) from xa to xb, compact zigzag at res_frac
+        items.append(SceneItem(
+            kind="resistor", x=xa, y=ry, x2=xb, y2=ry,
+            label=r_text if is_vic else "", role=c_role, stage=stage,
+            meta=(("lane", row_key), ("zoom", True), ("body_frac", res_frac)),
+        ))
+        # Pi ground capacitors Cg/2 at xa and xb (place xb's label inward to the left
+        # so it never collides with the next-stage repeater at narrow widths).
+        for side_idx, cap_x in enumerate((xa, xb)):
+            items.append(SceneItem(
+                kind="ground_cap", x=cap_x, y=ry, x2=cap_x, y2=ry + z_cap_drop,
+                label=cg_half_text if is_vic else "", role=c_role, stage=stage,
+                meta=(("lane", row_key), ("zoom", True),
+                      ("label_left", side_idx == 1)),
+            ))
+        # Lead wire from pi right node xb to next stage / termination
+        end_x = z_end_x + (min(z_dx * 0.5, 16.0) if not is_vic else 0.0)
+        items.append(SceneItem(
+            kind="wire", x=xb, y=ry, x2=end_x, y2=ry,
+            role=c_role, stage=stage, meta=(("lane", row_key), ("zoom", True)),
+        ))
+
+        if is_vic and stage == n:
+            if data.end_kind == "restorer":
+                items.append(SceneItem(
+                    kind="end_cell", x=end_x, y=ry, width=z_tri_w, height=z_tri_h,
+                    label="Restorer", role="victim",
+                    meta=(("cell_role", "restorer"), ("inverting", data.end_cell_inverting),
+                          ("zoom", True), ("label_above", True)),
+                ))
+                r_out = end_x + z_tri_w + (2 * z_bubble_r + 1.0 if data.end_cell_inverting else 0.0)
+                b_x = r_out + 24.0
+                items.append(SceneItem(
+                    kind="wire", x=r_out, y=ry, x2=b_x, y2=ry, role="victim",
+                    meta=(("zoom", True),),
+                ))
+                items.append(SceneItem(
+                    kind="node_b", x=b_x, y=ry, label="B", sublabel=f"Fanout \u00d7{data.end_fanout}",
+                    role="victim", meta=(("zoom", True),),
+                ))
+            elif data.end_kind == "end_load":
+                b_x = end_x + 8.0
+                items.append(SceneItem(
+                    kind="node_b", x=b_x, y=ry, label="B", sublabel="Delay target",
+                    role="victim", meta=(("zoom", True),),
+                ))
+                el_x = b_x + 36.0
+                items.append(SceneItem(
+                    kind="wire", x=b_x, y=ry, x2=el_x, y2=ry, role="victim",
+                    meta=(("zoom", True),),
+                ))
+                items.append(SceneItem(
+                    kind="end_cell", x=el_x, y=ry, width=z_tri_w, height=z_tri_h,
+                    label="End load", role="victim",
+                    meta=(("cell_role", "end_load"), ("inverting", data.end_cell_inverting),
+                          ("zoom", True), ("label_above", True)),
+                ))
+            else:
+                items.append(SceneItem(
+                    kind="node_b", x=end_x + 8.0, y=ry, label="B", sublabel="Delay target",
+                    role="victim", meta=(("zoom", True),),
+                ))
+        else:
+            items.append(SceneItem(
+                kind="repeater", x=end_x, y=ry, width=z_tri_w, height=z_tri_h,
+                label=(f"stage {stage + 1} \u2192" if is_vic and stage < n else ""),
+                role=c_role, stage=stage + 1 if stage < n else None,
+                meta=(("lane", row_key), ("inverting", data.cell_inverting),
+                      ("mode", mode), ("zoom", True), ("next_stage", True)),
+            ))
+
+    # Zoom inter-row coupling capacitors Cc (NO solder dots; slanted dotted leads when staggered!).
+    for top_row, bot_row, y_top, y_bot in (
+        ("left", "victim", z_y_left, z_y_vic),
+        ("victim", "right", z_y_vic, z_y_right),
+    ):
+        x_top = zoom_anchors[top_row]
+        x_bot = zoom_anchors[bot_row]
+        items.append(SceneItem(
+            kind="coupling_cap",
+            x=x_top, y=y_top + 6.0, x2=x_bot, y2=y_bot - 6.0,
+            label=cc_text, role="coupling", stage=stage,
+            meta=(("between", (top_row, bot_row)),
+                  ("slanted", abs(x_top - x_bot) > 0.5), ("zoom", True)),
+        ))
+
+    # Secondary (outer) coupling stubs in zoom when that neighbor has an outer aggressor.
+    stub_h = max(14.0, min(20.0, z_row_gap * 0.24))
+    if data.left_has_outer:
+        lx = zoom_anchors["left"]
+        items.append(SceneItem(
+            kind="coupling_cap",
+            x=lx, y=max(z_header_y + 18.0, z_y_left - stub_h), x2=lx, y2=z_y_left - 5.0,
+            label=f"{cc_text} \u00b7 secondary", role="outer_coupling", stage=stage,
+            meta=(("between", ("outer_left", "left")), ("outer_stub", True), ("zoom", True)),
+        ))
+    if data.right_has_outer:
+        rx = zoom_anchors["right"]
+        items.append(SceneItem(
+            kind="coupling_cap",
+            x=rx, y=z_y_right + 5.0,
+            x2=rx, y2=min(zoom_y0 + zoom_h - 6.0, z_y_right + stub_h),
+            label=f"{cc_text} \u00b7 secondary", role="outer_coupling", stage=stage,
+            meta=(("between", ("right", "outer_right")), ("outer_stub", True), ("zoom", True)),
+        ))
+
+    return SchematicScene(
+        width=width, height=height, selected_stage=stage,
+        shown_stages=shown_stages, omission=omission,
+        lanes=tuple(lanes), items=tuple(items),
+        stage_hitboxes=tuple(hitboxes),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Vector QPainter renderer (shared by widget and PNG/SVG export)
+# ---------------------------------------------------------------------------
+
+def _make_font(base: QFont | None, scale: float, *, bold: bool = False,
+               mono: bool = False) -> QFont:
+    font = QFont() if base is None else QFont(base)
+    if mono:
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setFamilies(list(MONO_FONTS))
+    else:
+        font.setStyleHint(QFont.StyleHint.SansSerif)
+        font.setFamilies(list(UI_FONTS))
+    pt = font.pointSizeF()
+    if pt <= 0:
+        pt = 9.0
+    font.setPointSizeF(max(6.5, pt * scale))
+    font.setBold(bold)
+    return font
+
+
+def _draw_ground_symbol(painter: QPainter, x: float, y: float,
+                        color: QColor, scale: float = 1.0) -> None:
+    pen = QPen(color, 1.3 * scale)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    for i, half_w in enumerate((5.5, 3.6, 1.7)):
+        yy = y + i * 2.4 * scale
+        painter.drawLine(QPointF(x - half_w * scale, yy), QPointF(x + half_w * scale, yy))
+
+
+def _draw_triangle(painter: QPainter, x: float, y: float, w: float, h: float,
+                   color: QColor, bg: QColor, *, inverting: bool, lw: float) -> None:
+    pen = QPen(color, lw)
+    pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+    painter.setPen(pen)
+    painter.setBrush(bg)
+    path = QPainterPath()
+    path.moveTo(x, y - h / 2.0)
+    path.lineTo(x, y + h / 2.0)
+    path.lineTo(x + w, y)
+    path.closeSubpath()
+    painter.drawPath(path)
+    if inverting:
+        r = max(2.2, min(3.2, h * 0.16))
+        painter.drawEllipse(QPointF(x + w + r + 0.5, y), r, r)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+
+def _draw_resistor(painter: QPainter, x0: float, x1: float, y: float,
+                   color: QColor, lw: float, *, body_frac: float = 0.5) -> tuple[float, float]:
+    """Draw a compact textbook IEEE ~60° zigzag resistor with straight wire leads."""
+    span = max(24.0, x1 - x0)
+    body_w = max(24.0, min(52.0, span * 0.42))
+    amp = max(4.5, min(6.8, body_w / 7.2))
+    cx = x0 + span * body_frac
+    bx0 = max(x0 + 6.0, min(x1 - body_w - 6.0, cx - body_w / 2.0))
+    bx1 = bx0 + body_w
+
+    n_peaks = 6
+    step = body_w / n_peaks
+    path = QPainterPath(QPointF(x0, y))
+    path.lineTo(bx0, y)
+    for i in range(n_peaks):
+        px = bx0 + (i + 0.5) * step
+        py = y + (-amp if i % 2 == 0 else amp)
+        path.lineTo(px, py)
+    path.lineTo(bx1, y)
+    path.lineTo(x1, y)
+
+    pen = QPen(color, lw)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(path)
+    return bx0, bx1
+
+
+def _draw_cap_vertical(painter: QPainter, x: float, y0: float, y1: float,
+                       color: QColor, lw: float, plate_half: float = 6.5,
+                       gap: float = 3.2) -> None:
+    mid = (y0 + y1) / 2.0
+    pen = QPen(color, lw)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    painter.drawLine(QPointF(x, y0), QPointF(x, mid - gap / 2.0))
+    painter.drawLine(QPointF(x, mid + gap / 2.0), QPointF(x, y1))
+    plate_pen = QPen(color, lw + 0.4)
+    plate_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(plate_pen)
+    painter.drawLine(QPointF(x - plate_half, mid - gap / 2.0),
+                     QPointF(x + plate_half, mid - gap / 2.0))
+    painter.drawLine(QPointF(x - plate_half, mid + gap / 2.0),
+                     QPointF(x + plate_half, mid + gap / 2.0))
+
+
+def _draw_edge_glyph(painter: QPainter, x: float, y: float, w: float, h: float,
+                     direction: str, color: QColor) -> None:
+    """Small rising or falling step waveform glyph."""
+    pen = QPen(color, 1.4)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    left = x
+    right = x + w
+    mid_l = x + w * 0.35
+    mid_r = x + w * 0.65
+    top = y - h * 0.42
+    bot = y + h * 0.42
+    path = QPainterPath()
+    if direction == "rise":
+        path.moveTo(left, bot)
+        path.lineTo(mid_l, bot)
+        path.lineTo(mid_r, top)
+        path.lineTo(right, top)
+    else:
+        path.moveTo(left, top)
+        path.lineTo(mid_l, top)
+        path.lineTo(mid_r, bot)
+        path.lineTo(right, bot)
+    painter.drawPath(path)
+
+
+def draw_schematic(
+    painter: QPainter,
+    data: RouteDiagramData,
+    rect: QRectF,
+    colors: SchematicColors,
+    *,
+    selected_stage: int | None = None,
+    font: QFont | None = None,
+    show_header: bool = False,
+    fill_background: bool = False,
+    interactive_hint: bool = False,
+    shown_override: RouteDiagramData | None = None,
+) -> SchematicScene:
+    """Render `data` into `rect` via `painter` and return the `SchematicScene`."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    painter.translate(rect.topLeft())
+
+    if fill_background:
+        painter.fillRect(QRectF(0.0, 0.0, rect.width(), rect.height()), colors.bg)
+
+    scene = build_schematic_scene(
+        data, rect.width(), rect.height(),
+        selected_stage=selected_stage,
+        show_header=show_header,
+        interactive_hint=interactive_hint,
+        shown_override=shown_override,
+    )
+
+    # Scale typography smoothly between compact widget (~300px tall) and slide (~760px tall).
+    scale = max(0.86, min(1.22, rect.height() / 360.0))
+    f_header = _make_font(font, 1.32 * scale, bold=True)
+    f_sub = _make_font(font, 0.88 * scale)
+    f_label = _make_font(font, 0.86 * scale)
+    f_label_bold = _make_font(font, 0.88 * scale, bold=True)
+    f_small = _make_font(font, 0.78 * scale)
+    f_annot = _make_font(font, 0.84 * scale)
+    f_zoom_head = _make_font(font, 0.94 * scale, bold=True)
+    f_tiny = _make_font(font, 0.72 * scale)
+
+    bg_fill = colors.bg if fill_background else colors.panel
+
+    # Draw in layered order: containers -> wires/couplings -> components -> text annotations.
+    # 1. Containers & brackets
+    for item in scene.items:
+        if item.kind == "zoom_box":
+            pen = QPen(colors.panel_border, 1.1)
+            painter.setPen(pen)
+            painter.setBrush(colors.panel)
+            painter.drawRoundedRect(QRectF(item.x, item.y, item.width, item.height), 6.0, 6.0)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        elif item.kind == "zoom_bracket":
+            pen = QPen(colors.panel_border, 1.1, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(QRectF(item.x, item.y, item.width, item.height), 3.0, 3.0)
+        elif item.kind == "zoom_connector" and item.x2 is not None and item.y2 is not None:
+            pen = QPen(colors.panel_border, 0.9, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(item.x, item.y), QPointF(item.x2, item.y2))
+
+    # 2. Couplings (underneath wires/components)
+    for item in scene.items:
+        if item.kind == "coupling_link" and item.x2 is not None and item.y2 is not None:
+            col = colors.for_role(item.role)
+            pen = QPen(col, 1.25, Qt.PenStyle.DotLine)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(item.x, item.y), QPointF(item.x2, item.y2))
+        elif item.kind == "coupling_cap" and item.x2 is not None and item.y2 is not None:
+            meta = item.meta_dict()
+            col = colors.for_role(item.role)
+            is_stub = bool(meta.get("outer_stub"))
+            cx = (item.x + item.x2) / 2.0
+            cy = (item.y + item.y2) / 2.0
+            gap = 3.0 if not is_stub else 2.2
+            plate_half = 7.0 if not is_stub else 4.5
+            top_plate_y = cy - gap / 2.0
+            bot_plate_y = cy + gap / 2.0
+            # Dotted lines from each wire (no solder dots!) to the capacitor plates.
+            dot_pen = QPen(col, 1.35 if not is_stub else 1.1, Qt.PenStyle.DotLine)
+            dot_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(dot_pen)
+            painter.drawLine(QPointF(item.x, item.y), QPointF(cx, top_plate_y))
+            painter.drawLine(QPointF(cx, bot_plate_y), QPointF(item.x2, item.y2))
+            # Solid parallel capacitor plates.
+            plate_pen = QPen(col, 1.8 if not is_stub else 1.3)
+            plate_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(plate_pen)
+            painter.drawLine(QPointF(cx - plate_half, top_plate_y),
+                             QPointF(cx + plate_half, top_plate_y))
+            painter.drawLine(QPointF(cx - plate_half, bot_plate_y),
+                             QPointF(cx + plate_half, bot_plate_y))
+            if item.label:
+                painter.setPen(col)
+                painter.setFont(f_annot if not is_stub else f_tiny)
+                painter.drawText(
+                    QRectF(cx + plate_half + 5.0, cy - 9.0, 140.0, 18.0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    item.label,
+                )
+
+    # 3. Wires, resistors, ground caps, shield wires, omissions, static0 ties
+    for item in scene.items:
+        col = colors.for_role(item.role)
+        meta = item.meta_dict()
+        in_zoom = bool(meta.get("zoom"))
+        lw = (2.0 if item.role == "victim" else 1.45) if in_zoom else (1.9 if item.role == "victim" else 1.25)
+
+        if item.kind == "wire" and item.x2 is not None and item.y2 is not None:
+            pen = QPen(col, lw)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(item.x, item.y), QPointF(item.x2, item.y2))
+
+        elif item.kind == "shield_wire" and item.x2 is not None and item.y2 is not None:
+            pen = QPen(col, lw)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(item.x, item.y), QPointF(item.x2, item.y2))
+            if item.label:
+                painter.setFont(f_small)
+                painter.setPen(colors.muted)
+                painter.drawText(
+                    QRectF(item.x, item.y - 17.0, item.x2 - item.x, 15.0),
+                    Qt.AlignmentFlag.AlignCenter,
+                    item.label,
+                )
+
+        elif item.kind == "ground_tap":
+            drop = 11.0 if in_zoom else 6.0
+            pen = QPen(col, 1.2)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(item.x, item.y), QPointF(item.x, item.y + drop))
+            _draw_ground_symbol(painter, item.x, item.y + drop, col, scale=0.85 if in_zoom else 0.55)
+
+        elif item.kind == "static0_tie" and item.x2 is not None and item.y2 is not None:
+            pen = QPen(col, 1.2)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(item.x, item.y), QPointF(item.x2, item.y2))
+            drop = 7.0 if in_zoom else 5.0
+            painter.drawLine(QPointF(item.x, item.y), QPointF(item.x, item.y + drop))
+            _draw_ground_symbol(painter, item.x, item.y + drop, col, scale=0.65 if in_zoom else 0.45)
+            painter.setFont(f_tiny)
+            painter.setPen(col)
+            painter.drawText(
+                QRectF(item.x - 10.0, item.y - 12.0, 20.0, 11.0),
+                Qt.AlignmentFlag.AlignCenter, "0",
+            )
+
+        elif item.kind == "omission" and item.x2 is not None and item.y2 is not None:
+            pen = QPen(col, 1.3, Qt.PenStyle.DotLine)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(item.x, item.y), QPointF(item.x2, item.y2))
+            if item.label:
+                painter.setFont(f_tiny)
+                painter.setPen(colors.muted)
+                painter.drawText(
+                    QRectF(item.x - 4.0, item.y + 5.0, (item.x2 - item.x) + 8.0, 14.0),
+                    Qt.AlignmentFlag.AlignCenter,
+                    item.label,
+                )
+
+        elif item.kind == "resistor" and item.x2 is not None and item.y2 is not None:
+            body_frac = float(meta.get("body_frac", 0.5))
+            bx0, bx1 = _draw_resistor(painter, item.x, item.x2, item.y, col, lw,
+                                      body_frac=body_frac)
+            # Solder dots at the pi endpoints (not on coupling caps!).
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(col)
+            painter.drawEllipse(QPointF(item.x, item.y), 2.8, 2.8)
+            painter.drawEllipse(QPointF(item.x2, item.y2), 2.8, 2.8)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if item.label:
+                painter.setFont(f_annot)
+                painter.setPen(colors.ink)
+                # Center directly above the compact resistor body.
+                fm = QFontMetrics(f_annot)
+                lh = fm.height() + 4.0
+                tw = max(bx1 - bx0, fm.horizontalAdvance(item.label) + 12.0)
+                bcx = (bx0 + bx1) / 2.0
+                painter.drawText(
+                    QRectF(bcx - tw / 2.0, item.y - lh - 7.0, tw, lh),
+                    Qt.AlignmentFlag.AlignCenter,
+                    item.label,
+                )
+
+        elif item.kind == "ground_cap" and item.x2 is not None and item.y2 is not None:
+            _draw_cap_vertical(painter, item.x, item.y, item.y2, col, 1.25, plate_half=5.2, gap=2.6)
+            _draw_ground_symbol(painter, item.x, item.y2, col, scale=0.75)
+            if item.label:
+                painter.setFont(f_small)
+                painter.setPen(colors.ink)
+                if meta.get("label_left"):
+                    painter.drawText(
+                        QRectF(item.x - 104.0, (item.y + item.y2) / 2.0 - 7.0, 96.0, 15.0),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                        item.label,
+                    )
+                else:
+                    painter.drawText(
+                        QRectF(item.x + 8.0, (item.y + item.y2) / 2.0 - 7.0, 96.0, 15.0),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                        item.label,
+                    )
+
+    # 4. Repeaters, end cells, A/B nodes, edge glyphs, labels, headers
+    for item in scene.items:
+        col = colors.for_role(item.role)
+        meta = item.meta_dict()
+        in_zoom = bool(meta.get("zoom"))
+        fill = colors.panel if in_zoom else bg_fill
+        lw = 1.6 if in_zoom else (1.5 if item.role == "victim" else 1.2)
+
+        if item.kind == "repeater":
+            inv = bool(meta.get("inverting"))
+            _draw_triangle(painter, item.x, item.y, item.width, item.height,
+                           col, fill, inverting=inv, lw=lw)
+            if item.label:
+                painter.setFont(f_tiny if not in_zoom else f_small)
+                painter.setPen(colors.muted)
+                if in_zoom and meta.get("next_stage"):
+                    bubble_pad = (2.0 * max(2.2, min(3.2, item.height * 0.16)) + 2.0) if inv else 0.0
+                    painter.drawText(
+                        QRectF(item.x + item.width + bubble_pad + 6.0, item.y - 10.0, 96.0, 20.0),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                        item.label,
+                    )
+                else:
+                    label_y = float(meta.get("label_y", item.y + item.height / 2.0 + 1.0))
+                    painter.drawText(
+                        QRectF(item.x - 4.0, label_y,
+                               item.width + 8.0, 14.0),
+                        Qt.AlignmentFlag.AlignCenter,
+                        item.label,
+                    )
+
+        elif item.kind == "end_cell":
+            _draw_triangle(painter, item.x, item.y, item.width, item.height,
+                           col, fill, inverting=bool(meta.get("inverting")), lw=lw)
+            if item.label:
+                f_end = f_tiny if not in_zoom else f_small
+                painter.setFont(f_end)
+                painter.setPen(colors.muted)
+                lh = QFontMetrics(f_end).height() + 2.0
+                if meta.get("label_above"):
+                    ly_txt = item.y - item.height / 2.0 - lh - 1.0
+                else:
+                    ly_txt = item.y + item.height / 2.0 + 2.0
+                painter.drawText(
+                    QRectF(item.x - 22.0, ly_txt, item.width + 44.0, lh),
+                    Qt.AlignmentFlag.AlignCenter,
+                    item.label,
+                )
+
+        elif item.kind == "node_a":
+            painter.setPen(col)
+            painter.setBrush(col)
+            painter.drawEllipse(QPointF(item.x, item.y), 3.0, 3.0)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setFont(f_label_bold)
+            painter.drawText(QRectF(item.x - 10.0, item.y - 17.0, 20.0, 14.0),
+                             Qt.AlignmentFlag.AlignCenter, item.label)
+
+        elif item.kind == "node_b":
+            painter.setPen(col)
+            painter.setBrush(col)
+            painter.drawEllipse(QPointF(item.x, item.y), 3.0, 3.0)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            dash = QPen(col, 1.0, Qt.PenStyle.DashLine)
+            painter.setPen(dash)
+            h_dash = 14.0 if in_zoom else 10.0
+            painter.drawLine(QPointF(item.x, item.y - h_dash),
+                             QPointF(item.x, item.y + h_dash))
+            painter.setPen(col)
+            painter.setFont(f_label_bold)
+            painter.drawText(QRectF(item.x - 10.0, item.y - h_dash - 13.0, 20.0, 13.0),
+                             Qt.AlignmentFlag.AlignCenter, item.label)
+            if item.sublabel:
+                painter.setPen(colors.muted)
+                painter.setFont(f_tiny)
+                painter.drawText(QRectF(item.x - 32.0, item.y + h_dash + 1.0, 64.0, 13.0),
+                                 Qt.AlignmentFlag.AlignCenter, item.sublabel)
+
+        elif item.kind == "edge_glyph":
+            _draw_edge_glyph(painter, item.x, item.y, item.width, item.height,
+                             item.label, col)
+
+        elif item.kind in ("lane_label", "zoom_label"):
+            is_vic = item.role == "victim"
+            compact = bool(meta.get("compact"))
+            f_main = f_label_bold if is_vic else f_label
+            fm_main = QFontMetrics(f_main)
+            fm_sub = QFontMetrics(f_tiny)
+            lh_main = fm_main.height() + 2.0
+            lh_sub = fm_sub.height() + 2.0
+            if item.sublabel and compact:
+                # Single-line compact label so 5 lanes never overlap in short widgets.
+                painter.setPen(col)
+                painter.setFont(f_main)
+                combined = f"{item.label} \u00b7 {item.sublabel}"
+                painter.drawText(
+                    QRectF(item.x, item.y - lh_main / 2.0, item.width + 2.0, lh_main),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    combined,
+                )
+            elif item.sublabel:
+                painter.setPen(col)
+                painter.setFont(f_main)
+                painter.drawText(
+                    QRectF(item.x, item.y - lh_main + 1.0, item.width + 8.0, lh_main),
+                    Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft,
+                    item.label,
+                )
+                painter.setPen(colors.muted)
+                painter.setFont(f_tiny)
+                painter.drawText(
+                    QRectF(item.x, item.y + 1.0, item.width + 22.0, lh_sub),
+                    Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft,
+                    item.sublabel,
+                )
+            else:
+                painter.setPen(col)
+                painter.setFont(f_main)
+                painter.drawText(
+                    QRectF(item.x, item.y - lh_main / 2.0, item.width + 8.0, lh_main),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    item.label,
+                )
+
+        elif item.kind == "header":
+            painter.setPen(colors.ink)
+            painter.setFont(f_header)
+            painter.drawText(
+                QRectF(item.x, item.y, item.width, item.height * 0.56),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                item.label,
+            )
+            if item.sublabel:
+                painter.setPen(colors.muted)
+                painter.setFont(f_sub)
+                painter.drawText(
+                    QRectF(item.x, item.y + item.height * 0.54, item.width, item.height * 0.44),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    item.sublabel,
+                )
+
+        elif item.kind == "annotation":
+            if item.role == "overview_heading":
+                painter.setPen(colors.muted)
+                painter.setFont(f_tiny)
+                painter.drawText(
+                    QRectF(item.x, item.y, item.width * 0.5, item.height),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    item.label,
+                )
+                if item.sublabel:
+                    painter.drawText(
+                        QRectF(item.x + item.width * 0.5, item.y, item.width * 0.5, item.height),
+                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                        item.sublabel,
+                    )
+            elif item.role == "zoom_heading":
+                painter.setPen(colors.victim)
+                painter.setFont(f_zoom_head)
+                painter.drawText(
+                    QRectF(item.x, item.y, item.width, item.height),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    item.label,
+                )
+
+        elif item.kind == "footnote":
+            painter.setPen(colors.muted)
+            painter.setFont(f_tiny)
+            fm_f = QFontMetrics(f_tiny)
+            n_lines = item.label.count("\n") + 1
+            painter.drawText(
+                QRectF(item.x, item.y, item.width, max(item.height, (fm_f.height() + 3.0) * n_lines)),
+                Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight,
+                item.label,
+            )
+
+    painter.restore()
+    return scene
+
+
+# ---------------------------------------------------------------------------
+# Slide-quality PNG and SVG exports (shared drawing routine)
+# ---------------------------------------------------------------------------
+
+def _resolve_colors(theme_mode: str | None, palette: QPalette | None) -> SchematicColors:
+    if theme_mode == "light":
+        return SchematicColors.light()
+    if theme_mode == "dark":
+        return SchematicColors.dark()
+    return SchematicColors.from_palette(palette)
+
+
+def export_schematic_svg(
+    data: RouteDiagramData,
+    path: Path | str,
+    *,
+    selected_stage: int | None = None,
+    width: int = EXPORT_WIDTH,
+    height: int = EXPORT_HEIGHT,
+    theme_mode: str | None = "dark",
+    palette: QPalette | None = None,
+    font: QFont | None = None,
+) -> SchematicScene:
+    """Export the schematic as a scalable SVG slide using `QSvgGenerator`."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    generator = QSvgGenerator()
+    generator.setFileName(str(dest))
+    generator.setSize(QSize(width, height))
+    generator.setViewBox(QRectF(0, 0, width, height))
+    generator.setTitle(f"{data.title} - {data.subtitle}")
+    generator.setDescription(data.aria_label)
+
+    colors = _resolve_colors(theme_mode, palette)
+    painter = QPainter(generator)
+    try:
+        return draw_schematic(
+            painter, data, QRectF(0.0, 0.0, float(width), float(height)), colors,
+            selected_stage=selected_stage, font=font,
+            show_header=True, fill_background=True, interactive_hint=False,
+        )
+    finally:
+        painter.end()
+
+
+def render_schematic_image(
+    data: RouteDiagramData,
+    *,
+    selected_stage: int | None = None,
+    width: int = EXPORT_WIDTH,
+    height: int = EXPORT_HEIGHT,
+    scale: float = 2.0,
+    theme_mode: str | None = "dark",
+    palette: QPalette | None = None,
+    font: QFont | None = None,
+) -> tuple[QImage, SchematicScene]:
+    """Render the schematic to a high-DPI `QImage` (for PNG export and pixel tests)."""
+    px_w = max(1, round(width * scale))
+    px_h = max(1, round(height * scale))
+    image = QImage(px_w, px_h, QImage.Format.Format_ARGB32)
+    image.setDevicePixelRatio(scale)
+    colors = _resolve_colors(theme_mode, palette)
+    image.fill(colors.bg)
+    painter = QPainter(image)
+    try:
+        scene = draw_schematic(
+            painter, data, QRectF(0.0, 0.0, float(width), float(height)), colors,
+            selected_stage=selected_stage, font=font,
+            show_header=True, fill_background=True, interactive_hint=False,
+        )
+    finally:
+        painter.end()
+    return image, scene
+
+
+def export_schematic_png(
+    data: RouteDiagramData,
+    path: Path | str,
+    *,
+    selected_stage: int | None = None,
+    width: int = EXPORT_WIDTH,
+    height: int = EXPORT_HEIGHT,
+    scale: float = 2.0,
+    theme_mode: str | None = "dark",
+    palette: QPalette | None = None,
+    font: QFont | None = None,
+) -> SchematicScene:
+    """Export the schematic as a high-DPI PNG slide."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    image, scene = render_schematic_image(
+        data, selected_stage=selected_stage, width=width, height=height,
+        scale=scale, theme_mode=theme_mode, palette=palette, font=font,
+    )
+    if not image.save(str(dest), "PNG"):
+        raise OSError(f"could not write PNG schematic to {dest}")
+    return scene
+
+
+# ---------------------------------------------------------------------------
+# Interactive Solve-tab widget
+# ---------------------------------------------------------------------------
+
 class RouteDiagramWidget(QWidget):
-    """The schematic itself: palette-aware, and named and described for a screen reader."""
+    """Interactive Overview + Zoom route schematic, theme-aware and accessible."""
+
+    stage_selected = pyqtSignal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -307,8 +1917,11 @@ class RouteDiagramWidget(QWidget):
         self._state = "awaiting"
         self._shown: RouteDiagramData | None = None
         self._name_scale = 1.0
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._selected_stage = 1
+        self._last_scene: SchematicScene | None = None
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
         self._sync()
 
     # -- public -------------------------------------------------------------------
@@ -318,11 +1931,15 @@ class RouteDiagramWidget(QWidget):
         self._data = data
         if data is None:
             self._state = "awaiting" if state == "current" else state
+            self._selected_stage = 1
+            self._last_scene = None
         else:
             self._state = state
+            self._selected_stage = data.default_stage
         self._name_scale = NAME_SCALES[-1]
         minimum = 120 if data is None else ceil(self._needed(data.elided(2)))
         self.setMinimumWidth(minimum)
+        self.updateGeometry()
         self._relayout()
         self._sync()
 
@@ -335,12 +1952,45 @@ class RouteDiagramWidget(QWidget):
         return self._state
 
     @property
+    def selected_stage(self) -> int:
+        return self._selected_stage
+
+    def select_stage(self, stage: int) -> None:
+        """Select a 1-indexed stage for the Zoom view."""
+        if self._data is None:
+            return
+        clamped = max(1, min(self._data.n_stages, int(stage)))
+        if clamped != self._selected_stage:
+            self._selected_stage = clamped
+            self.stage_selected.emit(clamped)
+            self.update()
+
+    @property
+    def scene(self) -> SchematicScene | None:
+        return self._last_scene
+
+    @property
     def parts(self) -> tuple:
         """The parts actually drawn, after any elision for the current width."""
         return () if self._shown is None else self._shown.parts
 
     def omissions(self) -> tuple:
         return () if self._shown is None else self._shown.omissions
+
+    def export_schematic(self, path: Path | str, *, theme_mode: str | None = None) -> SchematicScene:
+        """Export the current schematic to SVG or PNG (inferred from `path` suffix)."""
+        if self._data is None:
+            raise ValueError("no schematic to export")
+        dest = Path(path)
+        if dest.suffix.lower() == ".png":
+            return export_schematic_png(
+                self._data, dest, selected_stage=self._selected_stage,
+                theme_mode=theme_mode, palette=self.palette(), font=self.font(),
+            )
+        return export_schematic_svg(
+            self._data, dest, selected_stage=self._selected_stage,
+            theme_mode=theme_mode, palette=self.palette(), font=self.font(),
+        )
 
     # -- fonts and metrics --------------------------------------------------------
 
@@ -357,20 +2007,16 @@ class RouteDiagramWidget(QWidget):
         font.setPointSizeF(max(6.0, font.pointSizeF() * 0.85))
         return font
 
-    def _rows(self) -> tuple[float, float, float]:
-        """The heights of the name row, the symbol row and the caption row."""
-        return (2 * QFontMetrics(self._name_font(1.0)).height(),
-                float(GATE_HEIGHT + SYMBOL_GAP),
-                float(QFontMetrics(self._caption_font()).height()))
-
-    def _height(self) -> int:
-        return int(sum(self._rows()) + 2 * VERTICAL_PAD)
-
     def sizeHint(self) -> QSize:
-        return QSize(360, self._height())
+        if self._data is None:
+            return QSize(360, 56)
+        five_lanes = self._data.left_has_outer or self._data.right_has_outer
+        return QSize(780, 350 if five_lanes else 315)
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(120, self._height())
+        if self._data is None:
+            return QSize(120, 48)
+        return QSize(280, 240)
 
     def _min_px(self, part) -> float:
         names = QFontMetrics(self._name_font())
@@ -387,19 +2033,14 @@ class RouteDiagramWidget(QWidget):
             return max(captions.horizontalAdvance(line) for line in lines) + 2 * NODE_PAD
         return float(WIRE_MIN)
 
-    @staticmethod
-    def _weight(part) -> float:
-        return 0.0 if isinstance(part, (DiagramCell, DiagramNode)) else 1.0
-
     def _needed(self, data: RouteDiagramData) -> float:
         return sum(self._min_px(p) for p in data.parts)
 
     # -- layout -------------------------------------------------------------------
 
     def _fit(self) -> RouteDiagramData | None:
-        """The model drawn at this width: the whole route when a smaller cell name
-        makes it fit, otherwise the first stages, an explicit omitted range and the
-        last one."""
+        """The model drawn at this width: all stages when they fit, otherwise the
+        first stages, an explicit omitted range and the last one."""
         if self._data is None:
             return None
         total = sum(1 for p in self._data.parts
@@ -432,24 +2073,37 @@ class RouteDiagramWidget(QWidget):
         self.update()
         super().changeEvent(event)
 
-    def _rects(self, parts: tuple) -> list[tuple[float, float]]:
-        mins = [self._min_px(p) for p in parts]
-        weights = [self._weight(p) for p in parts]
-        extra = max(0.0, self.width() - sum(mins))
-        weight_sum = sum(weights)
-        out, x = [], 0.0
-        for minimum, weight in zip(mins, weights):
-            width = minimum + (extra * weight / weight_sum if weight_sum else 0.0)
-            out.append((x, width))
-            x += width
-        return out
+    # -- interaction (click a stage in the overview to zoom it) -------------------
+
+    def _stage_at(self, pos: QPointF) -> int | None:
+        if self._last_scene is None:
+            return None
+        for stage, box in self._last_scene.stage_hitboxes:
+            if box.contains(pos):
+                return stage
+        return None
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            hit = self._stage_at(event.position())
+            if hit is not None:
+                self.select_stage(hit)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        hit = self._stage_at(event.position())
+        self.setCursor(Qt.CursorShape.PointingHandCursor
+                       if hit is not None else Qt.CursorShape.ArrowCursor)
+        super().mouseMoveEvent(event)
 
     # -- accessibility ------------------------------------------------------------
 
     def _sync(self) -> None:
         if self._data is None:
-            message = _STATE_MESSAGES.get(self._state, "awaiting a result …")
-            self.setAccessibleName(f"Route schematic: {message.rstrip(' …')}")
+            message = _STATE_MESSAGES.get(self._state, "awaiting a result \u2026")
+            self.setAccessibleName(f"Route schematic: {message.rstrip(' \u2026')}")
             self.setAccessibleDescription(message)
             self.setToolTip("" if self._state == "awaiting" else message)
             return
@@ -461,6 +2115,9 @@ class RouteDiagramWidget(QWidget):
             word = "previous result, not the current inputs"
         self.setAccessibleName(f"Route schematic ({word}): {self._data.title}")
         description = self._data.aria_label
+        footnote = self._data.cg_footnote_lines()
+        if footnote:
+            description += "\n" + " ".join(footnote)
         if self._state not in ("current", "best_attempt"):
             description += " This is the previous result, not the current inputs."
         self.setAccessibleDescription(description)
@@ -471,113 +2128,18 @@ class RouteDiagramWidget(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        palette = self.palette()
-        ink = palette.color(QPalette.ColorRole.WindowText)
-        muted = palette.color(QPalette.ColorRole.PlaceholderText)
-        surface = palette.color(QPalette.ColorRole.Window)
-        if muted.alpha() == 0 or abs(muted.lightness() - surface.lightness()) < 85:
-            muted = ink
-        name_h, symbol_h, caption_h = self._rows()
-        top = float(VERTICAL_PAD)
-        mid = top + name_h + symbol_h / 2
-        if self._shown is None:
-            painter.setPen(muted)
+        colors = SchematicColors.from_palette(self.palette())
+        if self._data is None or self._shown is None:
+            painter.setPen(colors.muted)
             painter.drawText(QRectF(0, 0, self.width(), self.height()),
                              Qt.AlignmentFlag.AlignCenter,
                              _STATE_MESSAGES.get(self._state, "awaiting a result \u2026"))
             painter.end()
             return
-        for part, (x, w) in zip(self._shown.parts, self._rects(self._shown.parts)):
-            if isinstance(part, DiagramCell):
-                self._paint_cell(painter, part, x, w, top, name_h, mid, caption_h, ink, muted)
-            elif isinstance(part, DiagramNode):
-                self._paint_node(painter, part, x, w, top, name_h, mid, caption_h, ink, muted,
-                                 at_end=part is self._shown.parts[-1])
-            elif isinstance(part, DiagramOmission):
-                self._paint_omission(painter, part, x, w, mid, caption_h, ink, muted)
-            else:
-                self._paint_span(painter, part, x, w, top, name_h, mid, ink, muted)
+        self._last_scene = draw_schematic(
+            painter, self._data, QRectF(0.0, 0.0, float(self.width()), float(self.height())),
+            colors, selected_stage=self._selected_stage, font=self.font(),
+            show_header=False, fill_background=False, interactive_hint=True,
+            shown_override=self._shown,
+        )
         painter.end()
-
-    def _paint_span(self, painter, part, x, w, top, name_h, mid, ink, muted) -> None:
-        pen = QPen(ink)
-        pen.setWidthF(1.5)
-        painter.setPen(pen)
-        painter.drawLine(QPointF(x, mid), QPointF(x + w, mid))
-        if part.labelled:
-            painter.setPen(muted)
-            painter.setFont(self._caption_font())
-            painter.drawText(QRectF(x, top, w, name_h),
-                             Qt.AlignmentFlag.AlignCenter, part.label)
-
-    def _paint_omission(self, painter, part, x, w, mid, caption_h, ink, muted) -> None:
-        pen = QPen(ink)
-        pen.setWidthF(1.5)
-        pen.setStyle(Qt.PenStyle.DotLine)
-        painter.setPen(pen)
-        painter.drawLine(QPointF(x, mid), QPointF(x + w, mid))
-        painter.setPen(muted)
-        painter.setFont(self._caption_font())
-        painter.drawText(QRectF(x, mid + GATE_HEIGHT / 2 + SYMBOL_GAP / 2, w, caption_h),
-                         Qt.AlignmentFlag.AlignCenter, part.label)
-
-    def _paint_node(self, painter, part, x, w, top, name_h, mid, caption_h, ink,
-                    muted, *, at_end: bool) -> None:
-        centre = x + w / 2
-        pen = QPen(ink)
-        pen.setWidthF(1.5)
-        painter.setPen(pen)
-        start = centre if part.name == "A" else x
-        end = centre if at_end else x + w
-        painter.drawLine(QPointF(start, mid), QPointF(end, mid))
-        node_color = self.palette().color(QPalette.ColorRole.Accent)
-        painter.setPen(node_color)
-        painter.setBrush(node_color)
-        painter.drawEllipse(QRectF(centre - 3, mid - 3, 6, 6))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        if part.name == "B":  # the dashed measurement boundary runs through the node
-            dashed = QPen(node_color)
-            dashed.setWidthF(1.0)
-            dashed.setStyle(Qt.PenStyle.DashLine)
-            painter.setPen(dashed)
-            painter.drawLine(QPointF(centre, top + name_h + 1),
-                             QPointF(centre, top + name_h + GATE_HEIGHT + SYMBOL_GAP))
-        painter.setPen(node_color)
-        painter.setFont(self._caption_font())
-        painter.drawText(QRectF(x, top, w, name_h),
-                         Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter,
-                         part.name)
-        painter.setPen(muted)
-        painter.drawText(QRectF(x, top + name_h + GATE_HEIGHT + SYMBOL_GAP, w, caption_h),
-                         Qt.AlignmentFlag.AlignCenter, part.caption)
-
-    def _paint_cell(self, painter, part, x, w, top, name_h, mid, caption_h, ink,
-                    muted) -> None:
-        centre = x + w / 2
-        left = centre - GATE_WIDTH / 2
-        right = centre + GATE_WIDTH / 2
-        pen = QPen(ink)
-        pen.setWidthF(1.5)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawLine(QPointF(x, mid), QPointF(left, mid))
-        path = QPainterPath()
-        path.moveTo(left, mid - GATE_HEIGHT / 2)
-        path.lineTo(left, mid + GATE_HEIGHT / 2)
-        path.lineTo(right, mid)
-        path.closeSubpath()
-        painter.drawPath(path)
-        if part.inverting:  # an inverter gets a small output bubble
-            painter.drawEllipse(QRectF(right + 1, mid - BUBBLE_RADIUS,
-                                       2 * BUBBLE_RADIUS, 2 * BUBBLE_RADIUS))
-            right += 2 * BUBBLE_RADIUS + 1
-        painter.drawLine(QPointF(right, mid), QPointF(x + w, mid))
-        painter.setFont(self._name_font())
-        painter.setPen(ink)
-        painter.drawText(QRectF(x, top, w, name_h),
-                         Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter,
-                         part.name)
-        painter.setFont(self._caption_font())
-        painter.setPen(muted if part.role == "stage" else ink)
-        painter.drawText(QRectF(x, top + name_h + GATE_HEIGHT + SYMBOL_GAP, w, caption_h),
-                         Qt.AlignmentFlag.AlignCenter, part.caption)
