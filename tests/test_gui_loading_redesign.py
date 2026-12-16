@@ -70,9 +70,9 @@ def test_solve_sections_and_plane_rows(qtbot, pdk, tmp_path):
              w.above_scale_slider._name_label]
     positions = [grid.getItemPosition(grid.indexOf(widget))[:2] for widget in order]
     assert positions == sorted(positions)
-    assert w.side_label.toolTip() == SIDE_HELP
-    assert w.side_button.toolTip() == "Side-route settings"
-    assert w.side_button.accessibleName() == "Side-route settings"
+    assert w.side_routes.toolTip() == SIDE_HELP
+    assert w.side_routes.accessibleName() == "Side routes"
+    assert w.side_routes.plan_view is not None
 
 
 def test_solve_metal_checkbox_round_trip_and_graying(qtbot, pdk, tmp_path):
@@ -189,9 +189,9 @@ def test_optimize_fixed_sections_and_plane_controls(qtbot, pdk, tmp_path):
     assert headings[:7] == ["Inputs", "Geometry", "Same layer", "Below", "Above", "Load", "Supply"]
     assert tab.below_check.text() == "Metal below"
     assert tab.above_check.text() == "Metal above"
-    assert tab.side_label.toolTip() == SIDE_HELP
-    assert tab.side_button.toolTip() == "Side-route settings"
-    assert tab.side_button.accessibleName() == "Side-route settings"
+    assert tab.side_routes.toolTip() == SIDE_HELP
+    assert tab.side_routes.accessibleName() == "Side routes"
+    assert tab.side_routes.plan_view is None
     assert _combo_texts(tab.below_combo)[:2] == ["One below", "Metal1"]
     assert "FOX" not in _combo_texts(tab.below_combo)
     assert _combo_texts(tab.above_combo)[:2] == ["One above", "Metal1"]
@@ -277,7 +277,8 @@ def test_sweep_rule_checkboxes_round_trip(qtbot, pdk, tmp_path):
     tab.x_combo.setCurrentIndex(tab.x_combo.findData("layer"))
     assert tab.below_check.text() == "Metal below"
     assert tab.above_check.text() == "Metal above"
-    assert tab.side_label.toolTip() == SIDE_HELP
+    assert tab.side_routes.toolTip() == SIDE_HELP
+    assert tab.side_routes.plan_view is None
     assert tab.below_check.isChecked() and tab.above_check.isChecked()
     assert tab.below_combo.currentData() == "one_below"
     assert tab.above_combo.currentData() == "one_above"
@@ -373,7 +374,7 @@ def test_shared_setting_labels_and_side_help_are_used(qtbot, pdk, tmp_path):
     assert {"Below scale", "Above scale"} <= labels
     assert setting_label("below_scale") == "Below scale"
     for tab in (w, w.optimize_tab, w.sweep_tab):
-        assert tab.side_label.toolTip() == SIDE_HELP
+        assert tab.side_routes.toolTip() == SIDE_HELP
 
 
 def test_the_scale_sliders_say_what_the_scale_stands_for(qtbot, pdk, tmp_path):

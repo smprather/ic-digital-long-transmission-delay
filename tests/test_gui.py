@@ -695,7 +695,7 @@ def test_real_solve_in_gui(qtbot, tech):
     # 2000 um at a 10 ns period: the solved delay there is ~3.3 ns, so a
     # 5 ns half-window settles in about half the sim time per probe.
     w.length_edit.setText("2000")
-    w.open_side_dialog().period_spin.setValue(10.0)
+    w.side_routes.period_spin.setValue(10.0)
     qtbot.addWidget(keep_alive(w))
     qtbot.waitUntil(lambda: w.last_result is not None and w.last_result.status == "met",
                     timeout=240000)
@@ -2099,10 +2099,8 @@ def test_side_routes_reach_the_route(qtbot, gui_tech):
     from longhaul.sides import SideRoutes
 
     w = window(qtbot, gui_tech)
-    assert w.side_label.text() == "Side routes: opposite / opposite"
     assert w.route().sides == SideRoutes()
-    dialog = w.open_side_dialog()
-    combo = dialog.mode_combo["left"]
+    combo = w.side_routes.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
     assert w.route().sides.left.mode == "same"
     qtbot.waitUntil(lambda: w.status_text() != "")
@@ -2113,13 +2111,11 @@ def test_showing_a_route_brings_its_settings(qtbot, gui_tech):
     from longhaul.sides import Aggressor, SideRoutes
 
     w = window(qtbot, gui_tech)
-    dialog = w.open_side_dialog()
     sides = SideRoutes(period_ns=10.0, right=Aggressor(mode="shield"))
     w.show_route(dataclasses.replace(w.route(), sides=sides), 0.5)
 
-    assert w.side_label.text() == "Side routes: opposite / shield"
     assert w.route().sides == sides.effective()
-    assert dialog.period_spin.value() == 10.0
+    assert w.side_routes.period_spin.value() == 10.0
 
 
 def test_solve_tab_round_trips_its_file(qtbot, gui_tech, tmp_path):
@@ -2127,11 +2123,10 @@ def test_solve_tab_round_trips_its_file(qtbot, gui_tech, tmp_path):
 
     w = window(qtbot, gui_tech)
     w.length_edit.setText("4321")
-    dialog = w.open_side_dialog()
-    combo = dialog.mode_combo["left"]
+    combo = w.side_routes.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
-    dialog.phase_spin["left"].setValue(45.0)
-    dialog.period_spin.setValue(9.0)
+    w.side_routes.phase_spin["left"].setValue(45.0)
+    w.side_routes.period_spin.setValue(9.0)
     w.sigma_slider.setValue(2.5, preserve_exact=True)
     path = tmp_path / "solve.toml"
     w.save_to(path)
@@ -2157,7 +2152,6 @@ def test_loading_keeps_entered_settings(qtbot, gui_tech, tmp_path):
     assert w.side_settings().left == Aggressor("same", 45.0, 0.0)
     assert w.side_settings().period_ns == 9.0
     assert w.route().sides.left == Aggressor("same", 45.0, 0.0)
-    assert w.side_label.text() == "Side routes: same / opposite"
 
 
 def test_a_solve_file_with_aligned_timing_preloads_and_saves(qtbot, gui_tech, tmp_path):
@@ -2173,8 +2167,7 @@ def test_a_solve_file_with_aligned_timing_preloads_and_saves(qtbot, gui_tech, tm
 
     w.load_from(path)
 
-    dialog = w.open_side_dialog()
-    assert dialog.timing_combo.currentData() == "aligned"
+    assert w.side_routes.timing_combo.currentData() == "aligned"
     assert w.side_settings().timing == "aligned"
     out = tmp_path / "out.toml"
     w.save_to(out)
@@ -2383,11 +2376,10 @@ def test_no_probe_leaves_the_waveform_blank(qtbot, gui_tech, tmp_path, result):
     assert w.side_axes is None and len(w.wave_figure.axes) == 1
 
 
-def test_side_dialog_is_modeless_and_reused(qtbot, gui_tech):
+def test_side_routes_are_inline_with_plan_view(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    assert w.open_side_dialog() is w.open_side_dialog()
-    assert not w.open_side_dialog().isModal()
-    assert w.open_side_dialog().plan_view is not None
+    assert w.side_routes.plan_view is not None
+    assert w.side_routes.parentWidget() is not None
 
 
 def test_plan_view_follows_width_spacing_and_layer(qtbot, gui_tech):
@@ -2395,7 +2387,7 @@ def test_plan_view_follows_width_spacing_and_layer(qtbot, gui_tech):
     from longhaul.model import track_geometry
 
     w = window(qtbot, gui_tech)
-    view = w.open_side_dialog().plan_view
+    view = w.side_routes.plan_view
     assert "0.28 µm ≥ 0.21 µm" in view.texts()  # default Metal4 1.0x
     w.width_slider.setValue(1.5)
     assert "0.66 µm ≥ 0.21 µm" in view.texts()
@@ -2408,31 +2400,26 @@ def test_plan_view_follows_width_spacing_and_layer(qtbot, gui_tech):
     assert "0.26 µm ≥ 0.18 µm" in view.texts()
 
 
-def test_dialog_settings_reach_the_route(qtbot, gui_tech):
+def test_inline_settings_reach_the_route(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    dialog = w.open_side_dialog()
-    combo = dialog.mode_combo["left"]
+    combo = w.side_routes.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
     assert w.route().sides.left.mode == "same"
-    assert w.side_label.text() == "Side routes: same / opposite"
 
 
 def test_showing_a_route_replaces_the_entered_settings(qtbot, gui_tech):
     from longhaul.sides import SideRoutes
 
     w = window(qtbot, gui_tech)
-    dialog = w.open_side_dialog()
-    combo = dialog.mode_combo["left"]
+    combo = w.side_routes.mode_combo["left"]
     combo.setCurrentIndex(combo.findData("same"))
     w.show_route(dataclasses.replace(w.route(), sides=SideRoutes()), 0.5)
-    # The shown route's settings win, and the label says so.
-    assert dialog.settings().left.mode == "opposite"
-    assert w.side_label.text() == "Side routes: opposite / opposite"
+    assert w.side_routes.settings().left.mode == "opposite"
 
 
 def test_plan_view_shows_a_route_error(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    view = w.open_side_dialog().plan_view
+    view = w.side_routes.plan_view
     w.length_edit.setText("")
     w.width_slider.setValue(1.5)  # a refresh trigger with the length now invalid
     assert view.texts()[0].startswith("Length:")

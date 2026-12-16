@@ -1,11 +1,11 @@
-"""The track plan view and the side-routes dialog."""
+"""The track plan view and the inline side-routes editor."""
 
 from dataclasses import replace
 
 import pytest
 
 from longhaul.gui.side_routes import (
-    SideRoutesDialog,
+    SideRoutesEditor,
     TrackPlanView,
     plan_text,
 )
@@ -61,52 +61,51 @@ def test_plan_view_shows_an_error_instead_of_a_drawing(qtbot):
     assert view.track_xs() == ()
 
 
-def test_dialog_is_modeless_and_round_trips(qtbot):
-    dialog = SideRoutesDialog()
-    qtbot.addWidget(dialog)
-    assert not dialog.isModal()
+def test_editor_round_trips(qtbot):
+    editor = SideRoutesEditor()
+    qtbot.addWidget(editor)
     emitted = []
-    dialog.changed.connect(lambda: emitted.append(1))
+    editor.changed.connect(lambda: emitted.append(1))
     entered = SideRoutes(12.5, Aggressor("same", 90.0, 0.25), Aggressor("shield"))
-    dialog.set_settings(entered)
+    editor.set_settings(entered)
     assert emitted == []
-    assert dialog.settings() == entered
+    assert editor.settings() == entered
 
 
 def test_mode_enables_its_fields(qtbot):
-    dialog = SideRoutesDialog()
-    qtbot.addWidget(dialog)
+    editor = SideRoutesEditor()
+    qtbot.addWidget(editor)
 
     def pick(side, mode):
-        combo = dialog.mode_combo[side]
+        combo = editor.mode_combo[side]
         combo.setCurrentIndex(combo.findData(mode))
 
     pick("left", "shield")
-    assert not dialog.phase_spin["left"].isEnabled()
-    assert not dialog.stagger_spin["left"].isEnabled()
+    assert not editor.phase_spin["left"].isEnabled()
+    assert not editor.stagger_spin["left"].isEnabled()
     pick("left", "static0")
-    assert not dialog.phase_spin["left"].isEnabled()
-    assert dialog.stagger_spin["left"].isEnabled()
+    assert not editor.phase_spin["left"].isEnabled()
+    assert editor.stagger_spin["left"].isEnabled()
     pick("left", "same")
-    assert dialog.phase_spin["left"].isEnabled()
-    assert dialog.stagger_spin["left"].isEnabled()
+    assert editor.phase_spin["left"].isEnabled()
+    assert editor.stagger_spin["left"].isEnabled()
 
 
 def test_editing_emits_changed(qtbot):
-    dialog = SideRoutesDialog()
-    qtbot.addWidget(dialog)
+    editor = SideRoutesEditor()
+    qtbot.addWidget(editor)
     emitted = []
-    dialog.changed.connect(lambda: emitted.append(1))
-    dialog.period_spin.setValue(30.0)
+    editor.changed.connect(lambda: emitted.append(1))
+    editor.period_spin.setValue(30.0)
     assert emitted == [1]
-    combo = dialog.mode_combo["right"]
+    combo = editor.mode_combo["right"]
     combo.setCurrentIndex(combo.findData("same"))
     assert emitted == [1, 1]
 
 
-def test_dialog_tooltips(qtbot):
-    dialog = SideRoutesDialog()
-    qtbot.addWidget(dialog)
+def test_editor_tooltips(qtbot):
+    editor = SideRoutesEditor()
+    qtbot.addWidget(editor)
 
     mode_tip = ("What the neighbor wire does: switch with the victim, switch "
                 "against it, hold low, or act as a grounded shield tied down "
@@ -118,27 +117,27 @@ def test_dialog_tooltips(qtbot):
                    "the stretch before a shifted repeater switches with the "
                    "victim's wire.")
     for side in ("left", "right"):
-        assert dialog.mode_combo[side].toolTip() == mode_tip
-        assert dialog.phase_spin[side].toolTip() == phase_tip
-        assert dialog.stagger_spin[side].toolTip() == stagger_tip
-    assert dialog.period_spin.toolTip() == (
+        assert editor.mode_combo[side].toolTip() == mode_tip
+        assert editor.phase_spin[side].toolTip() == phase_tip
+        assert editor.stagger_spin[side].toolTip() == stagger_tip
+    assert editor.period_spin.toolTip() == (
         "Switching period of the victim and its neighbors. Half of it must "
         "exceed the input ramp; a stage count that cannot settle inside a "
         "half-period is reported infeasible.")
 
 
-def test_the_side_dialog_offers_neighbor_timing(qtbot):
+def test_the_side_editor_offers_neighbor_timing(qtbot):
     from PyQt6.QtWidgets import QLabel
 
-    dialog = SideRoutesDialog()
-    qtbot.addWidget(dialog)
-    assert [dialog.timing_combo.itemText(i)
-            for i in range(dialog.timing_combo.count())] == \
+    editor = SideRoutesEditor()
+    qtbot.addWidget(editor)
+    assert [editor.timing_combo.itemText(i)
+            for i in range(editor.timing_combo.count())] == \
         [TIMING_LABELS[t] for t in TIMINGS]
-    assert [dialog.timing_combo.itemData(i)
-            for i in range(dialog.timing_combo.count())] == list(TIMINGS)
-    assert "Neighbor timing" in [w.text() for w in dialog.findChildren(QLabel)]
-    assert dialog.timing_combo.toolTip() == (
+    assert [editor.timing_combo.itemData(i)
+            for i in range(editor.timing_combo.count())] == list(TIMINGS)
+    assert "Neighbor timing" in [w.text() for w in editor.findChildren(QLabel)]
+    assert editor.timing_combo.toolTip() == (
         "Launched together: every route starts at A at the same time and the "
         "simulation decides where the edges meet. This is the real answer for a "
         "bus whose bits launch together.\n\n"
@@ -149,34 +148,34 @@ def test_the_side_dialog_offers_neighbor_timing(qtbot):
         "why STA reports more crosstalk delay than SPICE. Needs phase and "
         "stagger at 0.")
     # Typed phase/stagger on switching sides, and a static0 right side.
-    dialog.phase_spin["left"].setValue(45.0)
-    dialog.stagger_spin["left"].setValue(0.3)
-    right_mode = dialog.mode_combo["right"]
+    editor.phase_spin["left"].setValue(45.0)
+    editor.stagger_spin["left"].setValue(0.3)
+    right_mode = editor.mode_combo["right"]
     right_mode.setCurrentIndex(right_mode.findData("static0"))
-    dialog.stagger_spin["right"].setValue(0.25)
+    editor.stagger_spin["right"].setValue(0.25)
 
-    dialog.timing_combo.setCurrentIndex(dialog.timing_combo.findData("aligned"))
-    assert dialog.settings().timing == "aligned"
-    assert dialog.settings().left.phase_deg == 0.0
-    assert dialog.settings().left.stagger == 0.0
-    assert not dialog.phase_spin["left"].isEnabled()
-    assert not dialog.stagger_spin["left"].isEnabled()
-    assert dialog.stagger_spin["right"].isEnabled()  # static0 side untouched
-    assert dialog.settings().right.stagger == 0.25
+    editor.timing_combo.setCurrentIndex(editor.timing_combo.findData("aligned"))
+    assert editor.settings().timing == "aligned"
+    assert editor.settings().left.phase_deg == 0.0
+    assert editor.settings().left.stagger == 0.0
+    assert not editor.phase_spin["left"].isEnabled()
+    assert not editor.stagger_spin["left"].isEnabled()
+    assert editor.stagger_spin["right"].isEnabled()  # static0 side untouched
+    assert editor.settings().right.stagger == 0.25
 
-    dialog.timing_combo.setCurrentIndex(dialog.timing_combo.findData("launched"))
-    assert dialog.settings().timing == "launched"
-    assert dialog.phase_spin["left"].isEnabled()
-    assert dialog.stagger_spin["left"].isEnabled()
-    assert dialog.phase_spin["left"].value() == 45.0
-    assert dialog.stagger_spin["left"].value() == 0.3
-    assert dialog.settings().left == Aggressor("opposite", 45.0, 0.3)
+    editor.timing_combo.setCurrentIndex(editor.timing_combo.findData("launched"))
+    assert editor.settings().timing == "launched"
+    assert editor.phase_spin["left"].isEnabled()
+    assert editor.stagger_spin["left"].isEnabled()
+    assert editor.phase_spin["left"].value() == 45.0
+    assert editor.stagger_spin["left"].value() == 0.3
+    assert editor.settings().left == Aggressor("opposite", 45.0, 0.3)
 
 
 def test_plan_view_only_when_asked(qtbot):
-    plain = SideRoutesDialog()
+    plain = SideRoutesEditor()
     qtbot.addWidget(plain)
     assert plain.plan_view is None
-    with_plan = SideRoutesDialog(plan=True)
+    with_plan = SideRoutesEditor(plan=True)
     qtbot.addWidget(with_plan)
     assert isinstance(with_plan.plan_view, TrackPlanView)

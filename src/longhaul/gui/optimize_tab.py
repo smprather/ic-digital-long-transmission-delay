@@ -70,7 +70,7 @@ from longhaul.gui.scatter import (
     size_key,
 )
 from longhaul.gui.session import format_log_link, study_log_dir
-from longhaul.gui.side_routes import SideRoutesDialog
+from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.table_filter import (
     ColumnFilter,
     Excluded,
@@ -104,8 +104,6 @@ from longhaul.gui.widgets import (
     labelled_row,
     locale_number,
     read_length,
-    side_routes_row,
-    side_routes_summary,
 )
 from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import RouteInputs, default_route
@@ -707,8 +705,6 @@ class OptimizeTab(QWidget):
         # The typed problem a file supplied: its seed cap and provenance have no
         # editor, and its geometry is the source of truth for the fixed fields.
         self._study: Problem | None = None
-        self._sides = SideRoutes()
-        self._side_dialog: SideRoutesDialog | None = None
         self._fixed: dict | None = None
         self._defaults: dict = {}
         self._base_source = "the Solve tab"
@@ -826,7 +822,7 @@ class OptimizeTab(QWidget):
                                  sigma_high, 0.5))
         self.sigma_slider.setValue(tech.cfg.variation_sigma, preserve_exact=True)
         self.end_load_check = QCheckBox("End load")
-        self.side_label, self.side_button, sides_row = side_routes_row(stretch=True)
+        self.side_routes = SideRoutesEditor(self, plan=False)
         fixed_box = QWidget()
         fixed_layout = QVBoxLayout(fixed_box)
         fixed_layout.setContentsMargins(0, 0, 0, 0)
@@ -842,7 +838,7 @@ class OptimizeTab(QWidget):
         content_layout.addWidget(self.spacing_slider)
         content_layout.addWidget(self.via_slider)
         content_layout.addWidget(SectionHeading("Same layer"))
-        content_layout.addLayout(sides_row)
+        content_layout.addWidget(self.side_routes)
         content_layout.addWidget(SectionHeading("Below"))
         content_layout.addWidget(self.below_plane)
         content_layout.addWidget(self.below_density_slider)
@@ -923,7 +919,7 @@ class OptimizeTab(QWidget):
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
         self.copy_button.clicked.connect(self.copy_from_main)
-        self.side_button.clicked.connect(self.open_side_dialog)
+        self.side_routes.changed.connect(self._show_base)
         self.run_button.clicked.connect(self.run)
         self.apply_button.clicked.connect(self.apply_best)
         self.apply_selected_button.clicked.connect(self.apply_selected)
@@ -1337,7 +1333,7 @@ class OptimizeTab(QWidget):
                  below_txt, above_txt,
                  gui_format.count_noun(fixed["via_cuts"], "cut"),
                  f"supply {format_value(fixed['supply_pin_ohms'])} ohm",
-                 f"side routes {self._sides.left.mode}/{self._sides.right.mode}",
+                 f"side routes {self.side_settings().left.mode}/{self.side_settings().right.mode}",
                  f"end load {'on' if fixed['end_load'] else 'off'}"]
         if fixed["vdd_boost_pct"] != 0:
             parts.append(f"VDD boost {format_value(fixed['vdd_boost_pct'])}%")
@@ -1346,33 +1342,13 @@ class OptimizeTab(QWidget):
     # -- state ---------------------------------------------------------------------
 
     def side_settings(self) -> SideRoutes:
-        """The dialog's entered settings (side routes are always simulated)."""
-        return (self._side_dialog.settings() if self._side_dialog is not None
-                else self._sides)
-
-    def open_side_dialog(self) -> SideRoutesDialog:
-        """Show the tab's one modeless side-routes dialog, creating it on first use."""
-        if self._side_dialog is None:
-            self._side_dialog = SideRoutesDialog(self, plan=False)
-            self._side_dialog.set_settings(self._sides)
-            self._side_dialog.changed.connect(self._on_side_dialog_changed)
-        self._side_dialog.show()
-        self._side_dialog.raise_()
-        return self._side_dialog
-
-    def _on_side_dialog_changed(self) -> None:
-        if self._side_dialog is not None:
-            self._sides = self._side_dialog.settings()
-            self.side_label.setText(side_routes_summary(self._sides))
-            self._show_base()
+        """The entered neighbor settings (side routes are always simulated)."""
+        return self.side_routes.settings()
 
     def _set_sides(self, sides: SideRoutes) -> None:
-        """Store entered settings and show them; problem() reads the result."""
-        self._sides = sides
-        self.side_label.setText(side_routes_summary(sides))
+        """Show entered settings; problem() reads the result."""
+        self.side_routes.set_settings(sides)
         self._show_base()
-        if self._side_dialog is not None:
-            self._side_dialog.set_settings(sides)
 
     def copy_from_main(self) -> None:
         """Explicitly replace the optimizer's base snapshot with the Solve tab's

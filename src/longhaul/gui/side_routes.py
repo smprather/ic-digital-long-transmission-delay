@@ -1,4 +1,4 @@
-"""The routing-track plan view and the side-routes settings dialog."""
+"""The routing-track plan view and the inline side-routes settings editor."""
 
 from dataclasses import dataclass
 
@@ -6,16 +6,17 @@ from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPalette, QPen
 from PyQt6.QtWidgets import (
     QComboBox,
-    QDialog,
     QDoubleSpinBox,
-    QFormLayout,
-    QGroupBox,
+    QGridLayout,
+    QLabel,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from longhaul.gui import format as gui_format
 from longhaul.gui import theme
+from longhaul.gui.widgets import SIDE_ROUTES_HELP
 from longhaul.model import TrackGeometry
 from longhaul.sides import (
     MODE_LABELS,
@@ -199,59 +200,81 @@ class TrackPlanView(QWidget):
         painter.end()
 
 
-class SideRoutesDialog(QDialog):
-    """The neighbor settings, kept modeless so the route stays editable."""
+class SideRoutesEditor(QWidget):
+    """Inline neighbor settings editor shared by all three tabs."""
 
     changed = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None, *, plan: bool = False) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Side routes")
-        self.setModal(False)
+        self.setAccessibleName("Side routes")
+        self.setToolTip(SIDE_ROUTES_HELP)
         self.mode_combo: dict[str, QComboBox] = {}
         self.phase_spin: dict[str, QDoubleSpinBox] = {}
         self.stagger_spin: dict[str, QDoubleSpinBox] = {}
         # Phase/stagger values typed before aligned timing zeroed them, kept
         # so switching back to launched restores them.
         self._saved_phase_stagger: dict[str, tuple[float, float]] = {}
-        self.timing_combo = QComboBox(self)
-        self.timing_combo.setToolTip(TIMING_TOOLTIP)
-        for timing in TIMINGS:
-            self.timing_combo.addItem(TIMING_LABELS[timing], timing)
-        self.timing_combo.currentIndexChanged.connect(
-            lambda _i: self._timing_changed())
+
         layout = QVBoxLayout(self)
-        for side, title in (("left", "Left neighbor"), ("right", "Right neighbor")):
-            group = QGroupBox(title)
-            form = QFormLayout(group)
-            combo = QComboBox(group)
-            combo.setToolTip(
-                "What the neighbor wire does: switch with the victim, switch "
-                "against it, hold low, or act as a grounded shield tied down "
-                "every shield_tap_um.")
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        sides_grid = QGridLayout()
+        sides_grid.setContentsMargins(0, 0, 0, 0)
+        sides_grid.setHorizontalSpacing(6)
+        sides_grid.setVerticalSpacing(4)
+        sides_grid.setColumnStretch(0, 0)
+        sides_grid.setColumnStretch(1, 1)
+        sides_grid.setColumnStretch(2, 1)
+
+        for row, label in ((1, "Mode"), (2, "Phase lag"), (3, "Stagger")):
+            sides_grid.addWidget(QLabel(label, self), row, 0)
+
+        mode_tip = (
+            "What the neighbor wire does: switch with the victim, switch "
+            "against it, hold low, or act as a grounded shield tied down "
+            "every shield_tap_um.")
+        phase_tip = (
+            "Delay of this neighbor's edges after the victim's, as a "
+            "fraction of the period: 180° is half a period.")
+        stagger_tip = (
+            "Shift of this neighbor's repeaters toward B, as a fraction "
+            "of a stage. Polarity is set at A, so in an inverter chain "
+            "the stretch before a shifted repeater switches with the "
+            "victim's wire.")
+
+        for col, (side, title) in enumerate(
+                (("left", "Left neighbor"), ("right", "Right neighbor")), start=1):
+            heading = QLabel(title, self)
+            heading.setProperty("role", "muted")
+            sides_grid.addWidget(heading, 0, col)
+
+            combo = QComboBox(self)
+            combo.setToolTip(mode_tip)
+            combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             for mode in MODES:
                 combo.addItem(MODE_LABELS[mode], mode)
-            form.addRow("Mode", combo)
-            phase = QDoubleSpinBox(group)
-            phase.setToolTip(
-                "Delay of this neighbor's edges after the victim's, as a "
-                "fraction of the period: 180° is half a period.")
+            sides_grid.addWidget(combo, 1, col)
+
+            phase = QDoubleSpinBox(self)
+            phase.setToolTip(phase_tip)
+            phase.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             phase.setRange(0.0, 180.0)
             phase.setDecimals(2)
             phase.setSingleStep(5.0)
             phase.setSuffix(" °")
-            form.addRow("Phase lag", phase)
-            stagger = QDoubleSpinBox(group)
-            stagger.setToolTip(
-                "Shift of this neighbor's repeaters toward B, as a fraction "
-                "of a stage. Polarity is set at A, so in an inverter chain "
-                "the stretch before a shifted repeater switches with the "
-                "victim's wire.")
+            sides_grid.addWidget(phase, 2, col)
+
+            stagger = QDoubleSpinBox(self)
+            stagger.setToolTip(stagger_tip)
+            stagger.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             stagger.setRange(0.0, 0.5)
             stagger.setDecimals(3)
             stagger.setSingleStep(0.05)
             stagger.setSuffix(" × stage")
-            form.addRow("Stagger", stagger)
+            sides_grid.addWidget(stagger, 3, col)
+
             self.mode_combo[side] = combo
             self.phase_spin[side] = phase
             self.stagger_spin[side] = stagger
@@ -259,24 +282,44 @@ class SideRoutesDialog(QDialog):
                 lambda _i, s=side: self._mode_changed(s))
             phase.valueChanged.connect(lambda _v: self.changed.emit())
             stagger.valueChanged.connect(lambda _v: self.changed.emit())
-            layout.addWidget(group)
-            self._update_fields(side)
-        timing_form = QFormLayout()
-        timing_form.addRow("Neighbor timing", self.timing_combo)
-        layout.addLayout(timing_form)
-        period_form = QFormLayout()
+        layout.addLayout(sides_grid)
+
+        shared_grid = QGridLayout()
+        shared_grid.setContentsMargins(0, 0, 0, 0)
+        shared_grid.setHorizontalSpacing(6)
+        shared_grid.setVerticalSpacing(4)
+        shared_grid.setColumnStretch(0, 0)
+        shared_grid.setColumnStretch(1, 1)
+
+        self.timing_combo = QComboBox(self)
+        self.timing_combo.setToolTip(TIMING_TOOLTIP)
+        self.timing_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        for timing in TIMINGS:
+            self.timing_combo.addItem(TIMING_LABELS[timing], timing)
+        self.timing_combo.currentIndexChanged.connect(
+            lambda _i: self._timing_changed())
+        timing_label = QLabel("Neighbor timing", self)
+        timing_label.setBuddy(self.timing_combo)
+        shared_grid.addWidget(timing_label, 0, 0)
+        shared_grid.addWidget(self.timing_combo, 0, 1)
+
         self.period_spin = QDoubleSpinBox(self)
         self.period_spin.setToolTip(
             "Switching period of the victim and its neighbors. Half of it must "
             "exceed the input ramp; a stage count that cannot settle inside a "
             "half-period is reported infeasible.")
+        self.period_spin.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.period_spin.setRange(0.0, 1_000_000.0)
         self.period_spin.setDecimals(3)
         self.period_spin.setSingleStep(1.0)
         self.period_spin.setSuffix(" ns")
         self.period_spin.valueChanged.connect(lambda _v: self.changed.emit())
-        period_form.addRow("Period", self.period_spin)
-        layout.addLayout(period_form)
+        period_label = QLabel("Period", self)
+        period_label.setBuddy(self.period_spin)
+        shared_grid.addWidget(period_label, 1, 0)
+        shared_grid.addWidget(self.period_spin, 1, 1)
+        layout.addLayout(shared_grid)
+
         self.plan_view: TrackPlanView | None = TrackPlanView(self) if plan else None
         if self.plan_view is not None:
             layout.addWidget(self.plan_view)

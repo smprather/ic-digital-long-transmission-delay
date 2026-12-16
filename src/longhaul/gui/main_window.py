@@ -76,7 +76,7 @@ from longhaul.gui.netlist_window import NetlistWindow
 from longhaul.gui.optimize_tab import OptimizeTab
 from longhaul.gui.route_diagram import RouteDiagramData, RouteDiagramWidget
 from longhaul.gui.session import LoadWorker, format_log_link, study_log_dir
-from longhaul.gui.side_routes import SideRoutesDialog
+from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.sweep_tab import SweepTab
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
@@ -100,8 +100,6 @@ from longhaul.gui.widgets import (
     bottom_bar,
     format_length,
     read_length,
-    side_routes_row,
-    side_routes_summary,
 )
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import log_tail, logger, study_log_context
@@ -431,9 +429,7 @@ class MainWindow(QMainWindow):
         self._wave_dirty = False  # a waveform paint was skipped while hidden/un-sized
         self._wave_flush_scheduled = False
         self._tail_cache: tuple[Path, int, int, str] | None = None
-        self._side_dialog: SideRoutesDialog | None = None
         self._calibrate_dialog: CalibrateDialog | None = None
-        self._side_settings = SideRoutes()
         self.current_path: Path | None = None
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
@@ -532,8 +528,8 @@ class MainWindow(QMainWindow):
         self._labelled_row(primary, setting_label("via_cuts"), cuts_row)
 
         self._section(primary, "Same layer")
-        self.side_label, self.side_button, side_row = side_routes_row()
-        self._labelled_row(primary, "", side_row)
+        self.side_routes = SideRoutesEditor(self, plan=True)
+        grid.addWidget(self.side_routes, primary.take(), 0, 1, GRID_COLUMNS)
 
         self._section(primary, "Below")
         self.below_plane = PlaneRow(
@@ -787,13 +783,14 @@ class MainWindow(QMainWindow):
         self.vdd_boost_slider.valueChanged.connect(self._schedule)
         self._cut_group.buttonToggled.connect(self._schedule)
         self.end_load_check.toggled.connect(self._schedule)
-        self.side_button.clicked.connect(self.open_side_dialog)
+        self.side_routes.changed.connect(self._on_side_settings_changed)
         self.layer_slider.changed.connect(self._refresh_side_plan)
         self.width_slider.valueChanged.connect(self._refresh_side_plan)
         self.spacing_slider.valueChanged.connect(self._refresh_side_plan)
 
         self._panel_pairs: list[tuple[str, str, str]] = []
         self._building = False
+        self._refresh_side_plan()
         self._schedule()
 
     def preload(self, solve: SolveFile | None = None,
@@ -912,20 +909,8 @@ class MainWindow(QMainWindow):
         return None if value == self.tech.cfg.variation_sigma else value
 
     def side_settings(self) -> SideRoutes:
-        """The dialog's entered settings (side routes are always simulated)."""
-        return (self._side_dialog.settings() if self._side_dialog is not None
-                else self._side_settings)
-
-    def open_side_dialog(self) -> SideRoutesDialog:
-        """Show the one modeless side-routes dialog, creating it on first use."""
-        if self._side_dialog is None:
-            self._side_dialog = SideRoutesDialog(self, plan=True)
-            self._side_dialog.set_settings(self._side_settings)
-            self._side_dialog.changed.connect(self._on_side_settings_changed)
-        self._side_dialog.show()
-        self._side_dialog.raise_()
-        self._refresh_side_plan()
-        return self._side_dialog
+        """The entered neighbor settings (side routes are always simulated)."""
+        return self.side_routes.settings()
 
     def _build_menu_bar(self) -> None:
         menu_bar = QMenuBar(self)
@@ -990,21 +975,17 @@ class MainWindow(QMainWindow):
         self._schedule()
 
     def _on_side_settings_changed(self) -> None:
-        if self._side_dialog is not None:
-            self._side_settings = self._side_dialog.settings()
-            self.side_label.setText(side_routes_summary(self._side_settings))
         self._schedule()
         self._refresh_side_plan()
 
     def _refresh_side_plan(self, *_args) -> None:
-        """Redraw the dialog's plan view from the current route, when visible.
+        """Redraw the inline track plan view from the current route.
 
         Refreshing never submits a solve; only the schedule does that.
         """
-        dialog = self._side_dialog
-        if dialog is None or not dialog.isVisible():
+        if self._building:
             return
-        view = dialog.plan_view
+        view = self.side_routes.plan_view
         if view is None:
             return
         try:
@@ -1061,14 +1042,12 @@ class MainWindow(QMainWindow):
             self.vdd_boost_slider.setValue(route.vdd_boost_pct, preserve_exact=True)
             self._update_vdd_boost_voltage()
             self.end_load_check.setChecked(route.end_load)
-            self._side_settings = route.sides
-            self.side_label.setText(side_routes_summary(route.sides))
-            if self._side_dialog is not None:
-                self._side_dialog.set_settings(route.sides)
+            self.side_routes.set_settings(route.sides)
             self._refresh_tran_bounds()
             self.tran_slider.setValue(max_tran_ns, preserve_exact=True)
         finally:
             self._building = False
+        self._refresh_side_plan()
         self._mark_stale()
         self._timer.start(0)
 
@@ -1093,10 +1072,7 @@ class MainWindow(QMainWindow):
                                       set(f.values))
         limit = f.values.get("max_tran_ns", self.max_tran_ns())
         self.show_route(route, limit)
-        self._side_settings = f.sides
-        self.side_label.setText(side_routes_summary(f.sides))
-        if self._side_dialog is not None:
-            self._side_dialog.set_settings(f.sides)
+        self.side_routes.set_settings(f.sides)
         if "sigma" in f.values:
             self.sigma_slider.setValue(f.values["sigma"], preserve_exact=True)
 

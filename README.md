@@ -1146,8 +1146,8 @@ input pane is grouped by teal section headings: **Inputs**, **Geometry**,
 leads with **Length**, **Vth**, **Family**, **Drive**, **Routing layer**,
 **Max transition** and **N sigma**.
 **Geometry** holds Width, Spacing and Via cuts. **Same layer** holds
-`Side routes`, a muted summary of the two neighbor modes, and its gear
-button (see [Side routes](#side-routes) below). **Below** opens with a **Metal below**
+the inline `Side routes` controls (see [Side routes](#side-routes) below)
+and, on the Solve tab, the track plan drawn to scale. **Below** opens with a **Metal below**
 checkbox and the layer combo on the same row, with **Below density** and
 **Below scale** under it; **Above** mirrors it with **Metal above**, the
 layer-above combo, **Above density** and **Above scale**. Each checkbox is
@@ -1319,16 +1319,12 @@ window's solves; the shipped config keeps its value until you edit it.
 
 #### Side routes
 
-All three tabs carry a **Side routes** summary and a gear button
-(**Side-route settings**) that opens the side-routes dialog. There is no
-on/off switch: the neighbors are always simulated, and each does what its
-mode says. In the Solve tab the summary sits in the **Same layer** section —
-a muted line naming the two modes, `Opposite polarity / Opposite
-polarity` by default — and the Optimize tab's **Fixed parameters**
-follow the same section order, Same layer included. In the Sweep tab it
-sits just above the parameter table, since that table lists only what a
-sweep can vary. The dialog holds, for each neighbor wire beside the
-victim:
+All three tabs inline the **Side routes** controls directly in the setup
+panel. There is no on/off switch: the neighbors are always simulated, and each
+does what its mode says. In the Solve and Optimize tabs the controls sit in the
+**Same layer** section; in the Sweep tab they sit just above the parameter
+table, since that table lists only what a sweep can vary. The controls hold, for
+each neighbor wire beside the victim:
 
 - **Mode**: switch with the victim, switch against it, hold at 0, or act as a
   grounded shield tied down every `shield_tap_um` of the config's
@@ -1357,7 +1353,7 @@ and two shared fields:
   those fields, and choosing launched again restores the values typed before.
   A static0 or shield side is untouched either way.
 
-The Solve tab's dialog also draws the track plan to scale: the victim on its
+The Solve tab's **Same layer** section also draws the track plan to scale: the victim on its
 track between the two neighbor centerlines, with the wire width, the space
 between the victim and a neighbor wire, and that space against the requested
 minimum space (`spacing_factor` times the LEF minimum spacing) —
@@ -1370,7 +1366,7 @@ Neighbor settings are fixed inputs of a study: a sweep's axes and an optimize
 search's knobs never vary them, and in a file they live in the `[sides]`
 table. **Import Solve tab parameters** copies the Solve settings as entered
 into the Sweep and Optimize tabs; the copy is independent, so editing either
-tab's dialog afterwards does not change the other. The entered values are
+tab's controls afterwards does not change the other. The entered values are
 kept in the study (and in its file) as entered.
 
 A stage count whose signals cannot settle inside the half-period windows is
@@ -1703,7 +1699,7 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   stops the run.
 - **Fixed parameters** is a heading over every anchored field, always shown,
   in the Solve tab's section order: length and N sigma (**Inputs**);
-  spacing and via cuts (**Geometry**); the side-routes summary and gear
+  spacing and via cuts (**Geometry**); the inline side-routes controls
   (**Same layer**); **Metal below** with the layer below, below density and below
   scale (**Below**); **Metal above** with the layer above, above density
   and above scale (**Above**); end load (**Load**); supply-pin resistance

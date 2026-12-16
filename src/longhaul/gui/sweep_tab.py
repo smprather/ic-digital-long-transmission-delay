@@ -64,7 +64,7 @@ from longhaul.gui.labels import (
     error_text as gui_error_text,
 )
 from longhaul.gui.session import format_log_link
-from longhaul.gui.side_routes import SideRoutesDialog
+from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.theme import PLOT_STYLE
 from longhaul.gui.widgets import (
     DENSITY_UNSUPPORTED_HELP,
@@ -76,8 +76,6 @@ from longhaul.gui.widgets import (
     SectionHeading,
     bottom_bar,
     read_length,
-    side_routes_row,
-    side_routes_summary,
 )
 from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import rc_precheck
@@ -634,8 +632,6 @@ class SweepTab(QWidget):
         self.current_path: Path | None = None
         self.plan: SweepPlan | None = None
         self._name = "sweep"
-        self._sides = SideRoutes()
-        self._side_dialog: SideRoutesDialog | None = None
         self._revision = 0
         self._loading = True
         self._run: RunSnapshot | None = None  # the newest attempt
@@ -750,7 +746,7 @@ class SweepTab(QWidget):
         self.outputs_list.setFixedHeight(
             row_h * list_rows + 2 * self.outputs_list.frameWidth())
         self.copy_button = QPushButton("Import Solve tab parameters")
-        self.side_label, self.side_button, sides_row = side_routes_row(stretch=True)
+        self.side_routes = SideRoutesEditor(self, plan=False)
         # One table: every parameter and its fixed value, or the values the sweep
         # will try. A swept row is read-only and greyed; its cell says what varies.
         # N sigma sits in PARAMS like any other axis; it is not a route field,
@@ -822,8 +818,9 @@ class SweepTab(QWidget):
         left.addLayout(budget)
         left.addWidget(QLabel("Metrics to plot"))
         left.addWidget(self.outputs_list)
+        left.addWidget(SectionHeading("Same layer"))
+        left.addWidget(self.side_routes)
         left.addWidget(QLabel("Parameters and values"))
-        left.addLayout(sides_row)
         left.addWidget(self.fixed_table)
         left.addWidget(self.vdd_boost_voltage_label)
         left.addStretch(1)
@@ -936,7 +933,7 @@ class SweepTab(QWidget):
         self.fixed_table.itemChanged.connect(self._on_fixed_changed)
         self.plan_button.clicked.connect(self.make_plan)
         self.copy_button.clicked.connect(self.copy_from_main)
-        self.side_button.clicked.connect(self.open_side_dialog)
+        self.side_routes.changed.connect(self._mark_changed)
         self.save_now_button.clicked.connect(self.save_now)
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button.clicked.connect(self._load_dialog)
@@ -1277,32 +1274,12 @@ class SweepTab(QWidget):
         self._mark_changed()
 
     def side_settings(self) -> SideRoutes:
-        """The dialog's entered settings (side routes are always simulated)."""
-        return (self._side_dialog.settings() if self._side_dialog is not None
-                else self._sides)
-
-    def open_side_dialog(self) -> SideRoutesDialog:
-        """Show the tab's one modeless side-routes dialog, creating it on first use."""
-        if self._side_dialog is None:
-            self._side_dialog = SideRoutesDialog(self, plan=False)
-            self._side_dialog.set_settings(self._sides)
-            self._side_dialog.changed.connect(self._on_side_dialog_changed)
-        self._side_dialog.show()
-        self._side_dialog.raise_()
-        return self._side_dialog
-
-    def _on_side_dialog_changed(self) -> None:
-        if self._side_dialog is not None:
-            self._sides = self._side_dialog.settings()
-            self.side_label.setText(side_routes_summary(self._sides))
-        self._mark_changed()
+        """The entered neighbor settings (side routes are always simulated)."""
+        return self.side_routes.settings()
 
     def _set_sides(self, sides: SideRoutes) -> None:
-        """Store entered settings and show them without marking a draft edit."""
-        self._sides = sides
-        self.side_label.setText(side_routes_summary(sides))
-        if self._side_dialog is not None:
-            self._side_dialog.set_settings(sides)
+        """Show entered settings without marking a draft edit."""
+        self.side_routes.set_settings(sides)
 
     def copy_from_main(self) -> None:
         try:

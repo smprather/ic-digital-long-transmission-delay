@@ -7,7 +7,7 @@ import threading
 import pytest
 from helpers import fake_solve, fake_sweep_solve, fake_tech, keep_alive
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QGroupBox, QLabel
+from PyQt6.QtWidgets import QLabel
 from test_gui import make_fake
 from test_gui_sweep import choose
 
@@ -16,7 +16,7 @@ from longhaul.config import Range
 from longhaul.gui import format as gui_format
 from longhaul.gui import scatter as sc
 from longhaul.gui.main_window import SUMMARY_METRICS, MainWindow
-from longhaul.gui.side_routes import SideRoutesDialog
+from longhaul.gui.side_routes import SideRoutesEditor
 from longhaul.gui.sweep_tab import PREVIEW_HEIGHT
 from longhaul.gui.widgets import (
     COL_TRACK,
@@ -311,18 +311,17 @@ def test_optimize_single_cut_is_singular(win, tmp_path):
 # --- item 13: dialogs ---------------------------------------------------------
 
 
-def test_side_dialog_says_period_and_keeps_group_right_edge(qtbot):
-    dialog = SideRoutesDialog(plan=True)
-    qtbot.addWidget(dialog)
-    dialog.show()
-    qtbot.waitExposed(dialog)
-    labels = {label.text() for label in dialog.findChildren(QLabel)}
+def test_side_editor_says_period_and_keeps_right_edge(qtbot):
+    editor = SideRoutesEditor(plan=True)
+    qtbot.addWidget(editor)
+    editor.resize(400, 420)
+    editor.show()
+    qtbot.waitExposed(editor)
+    labels = {label.text() for label in editor.findChildren(QLabel)}
     assert "Period" in labels and "Period (ns)" not in labels
-    groups = dialog.findChildren(QGroupBox)
-    assert groups
-    right = groups[0].geometry().right()
-    assert dialog.timing_combo.geometry().right() == right
-    assert dialog.period_spin.geometry().right() == right
+    right = editor.mode_combo["right"].geometry().right()
+    assert editor.timing_combo.geometry().right() == right
+    assert editor.period_spin.geometry().right() == right
 
 
 def test_calibration_dialog_runs_and_names_the_pi_count(qtbot, pdk, tmp_path):
