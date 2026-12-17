@@ -53,7 +53,8 @@ Two different regexes inspect two different strings:
    - Every matched Liberty file loaded by one config must agree on `(corner, voltage, temperature)`; only `vth` may vary across files.
 
 **Multi-file memory & speed:**
-- `workers = 0` auto-sizes the parallel Liberty parse pool from available RAM/cgroup headroom. A pin cannot raise the memory ceiling; a file whose decompressed text alone exceeds it is refused before parsing (`longhaul doctor` lists each file's estimate).
+- `workers = 0` auto-sizes the parallel Liberty parse pool from available RAM/cgroup headroom. A pin cannot raise the memory ceiling; a file whose decompressed text cannot fit under it streams instead, holding only the cells `cells.regex` selects (`longhaul doctor` lists each file's estimate and which files stream).
+- `index_dir` keeps a cell-range index per library: the first parse records where every cell lies, later parses read only the selected cells. Empty (default) = the run's cache; point it at a shared directory (relative paths resolve against the config) to reuse indexes across runs. An index is checked against the file's identity and rebuilt when the file changes.
 - `skip_kinds` skips unused table families at byte scan level. Set `skip_kinds = []` only if debugging Liberty ingestion; keep the default list for production.
 
 ### 2.3 `[cells]` & `[cells.rail_pins]`
@@ -115,6 +116,7 @@ All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are lis
 | `liberty.sources` | Yes | `list[table]` | non-empty `[[liberty.sources]]` | Each entry has required `regex: str` (path match) and `vth: str` | — |
 | `liberty.workers` | No | `int` | `0` (`>= 0`) | `0` = auto memory-sized pool; `>0` = pinned worker count (may exceed the memory fit, with a warning; never raises the per-process memory ceiling) | Yes |
 | `liberty.skip_kinds` | No | `list[str]` | 11 unused table families | Empty `[]` loads all tables; validated against `liberty_tools` | Yes |
+| `liberty.index_dir` | No | `str` | `""` (the run's cache) | Cell-range index directory; relative to the config; shared across runs when set | Yes |
 
 ### `[cells]` and `[cells.rail_pins]`
 

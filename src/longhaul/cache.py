@@ -154,7 +154,8 @@ def prebuilt_sources(cfg: Config) -> list[Path]:
 
 def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
                       workers: int | None = None,
-                      wire_rc_backend=None) -> dict[str, str]:
+                      wire_rc_backend=None,
+                      liberty_index_dir: Path | None = None) -> dict[str, str]:
     """Content digest of every file a simulation reads, keyed by absolute path.
 
     Liberty, LEF and SPICE collateral come from their parsers' BLAKE3 digests;
@@ -170,7 +171,8 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
     pinned = workers if workers else (cfg.liberty_workers or None)
     docs = cache.parse(liberty_paths, pinned,
                        cell_regex=liberty_cell_pattern(cfg),
-                       skip_kinds=cfg.liberty_skip_kinds)
+                       skip_kinds=cfg.liberty_skip_kinds,
+                       index_dir=liberty_index_dir)
     hashes: dict[str, str] = {}
     seen: set[Path] = set()
 
@@ -307,9 +309,13 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
     inside the closure counts as changed; so does one that left it."""
     # No compute `workers` here: input_file_hashes must honour [liberty]
     # workers and the memory-sized pool, not the study's width.
+    cache_dir = getattr(tech, "cache_dir", None)
     live = input_file_hashes(
         tech.cfg, liberty_cache=getattr(tech, "liberty_cache", None),
-        wire_rc_backend=getattr(tech, "wire_rc_backend", None))
+        wire_rc_backend=getattr(tech, "wire_rc_backend", None),
+        liberty_index_dir=(tech.cfg.liberty_index_dir
+                           or (Path(cache_dir) / "liberty-index"
+                               if cache_dir is not None else None)))
     frozen = tech.file_hashes
     changed = {path for path, digest in live.items() if frozen.get(path) != digest}
     changed |= {path for path in frozen if path not in live}

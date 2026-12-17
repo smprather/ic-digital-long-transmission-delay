@@ -24,6 +24,7 @@ COVERAGE: dict[str, str] = {
     "liberty_sources": "post",
     "liberty_workers": "run",
     "liberty_skip_kinds": "run",
+    "liberty_index_dir": "run",
     "pvt_regex": "post",
     "corner_names": "post",
     "cell_regex": "post",
@@ -199,6 +200,7 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "probe_window": 4,
     "liberty_workers": 3,
     "liberty_skip_kinds": ("ccsn",),
+    "liberty_index_dir": Path("/tmp/longhaul-liberty-index"),
 }
 
 

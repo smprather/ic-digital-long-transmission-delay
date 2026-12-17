@@ -96,16 +96,19 @@ never need GitHub access or a Rust toolchain at install time (`pyproject.toml`
 configures `[tool.uv] find-links = ["vendor/wheels"]`, and the sdist includes
 `/vendor`).
 
-## `open-eda-file-tools` (`2026.12.16`)
+## `open-eda-file-tools` (`2026.12.17`)
 
 - **Upstream:** https://github.com/smprather/open-eda-file-tools
-- **Tag / Release:** `v2026.12.16` (`a75d99b`), EL8 (`manylinux_2_28_x86_64`)
+- **Tag / Release:** `v2026.12.17` (`9abb294`), EL8 (`manylinux_2_28_x86_64`)
   wheels built in `almalinux:8.10` (`--network none`, `GLIBC <= 2.28`),
-  matching the release assets attached to `v2026.12.16`:
-  - `open_eda_file_tools-2026.12.16-cp314-cp314-manylinux_2_28_x86_64.whl`
-    sha256: `ef4b567fd23376672095df6d2c95f154fa235fbbdcf407710d90deed950d897e`
-  - `open_eda_file_tools-2026.12.16-cp315-cp315-manylinux_2_28_x86_64.whl`
-    sha256: `88de2db2b8712af8a4ab6b21b677745cc7a336c16f07e64417dd2910978f8e93`
+  matching the release assets attached to `v2026.12.17`:
+  - `open_eda_file_tools-2026.12.17-cp314-cp314-manylinux_2_28_x86_64.whl`
+    sha256: `1ed47a9890ef4c5ca3e680977624c409afbb808c1beb33a61314caa8f985e38e`
+  - `open_eda_file_tools-2026.12.17-cp315-cp315-manylinux_2_28_x86_64.whl`
+    sha256: `05a3202808cf45b68dbd88dff065d12ea2e5512dbab923ca47aabd216e8431b3`
+- **Why this pin:** Liberty memory (#53-#57): `input_info` sizing,
+  `memory="auto"` streaming of files too large to hold whole, and the
+  `index_dir` cell-range index.
 
 ## `lsf-emulator` (`0.3.0`)
 

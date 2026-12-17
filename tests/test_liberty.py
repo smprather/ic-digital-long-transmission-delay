@@ -189,10 +189,11 @@ def test_metadata_forwards_workers_to_load_libraries(monkeypatch):
     seen = []
     real_load = tech.load_libraries
 
-    def spy(cfg, workers=None, cache=None, progress=None, cancel=None):
+    def spy(cfg, workers=None, cache=None, progress=None, cancel=None,
+            index_dir=None):
         seen.append(workers)
         return real_load(cfg, workers=workers, cache=cache, progress=progress,
-                         cancel=cancel)
+                         cancel=cancel, index_dir=index_dir)
 
     monkeypatch.setattr(tech, "load_libraries", spy)
     tech._metadata(load_config(CONFIG))
@@ -423,14 +424,23 @@ def test_pool_plan_fits_peaks_in_eighty_percent_of_available(tmp_path, monkeypat
     assert plan.available == 100_000_000
 
 
-def test_pool_plan_counts_gzip_at_eight_times_and_honours_the_pin(
+def _gzipped(tmp_path, name, size):
+    """A real gzip file of `size` decompressed bytes (it compresses ~1000x)."""
+    import gzip
+
+    path = tmp_path / name
+    path.write_bytes(gzip.compress(b"\0" * size, compresslevel=1))
+    return path
+
+
+def test_pool_plan_sizes_gzip_by_its_decompressed_text_and_honours_the_pin(
         tmp_path, monkeypatch):
     from longhaul import liberty
 
     monkeypatch.setattr(liberty, "available_memory", lambda: 1_000_000_000)
-    paths = [_sparse(tmp_path, f"{c}.lib.gz", 10_000_000) for c in "ab"]
+    paths = [_gzipped(tmp_path, f"{c}.lib.gz", 80_000_000) for c in "ab"]
     plan = liberty.liberty_pool_plan(paths, None)
-    assert plan.largest_peak == 288_000_000
+    assert plan.largest_peak == 288_000_000  # 3.6x the text, from the trailer
     assert plan.pool == 2
     assert liberty.liberty_pool_plan(paths, 1).pool == 1
     assert liberty.liberty_pool_plan(paths, 99).pool == 2
@@ -526,32 +536,73 @@ def test_skip_kinds_lower_the_estimate_only_when_they_cover_the_defaults(
     from longhaul.config import DEFAULT_LIBERTY_SKIP_KINDS
 
     plain = _sparse(tmp_path, "a.lib", 10_000_000)
-    gz = _sparse(tmp_path, "b.lib.gz", 10_000_000)
+    gz = _gzipped(tmp_path, "b.lib.gz", 80_000_000)
     assert liberty._file_peak(plain).upper == 36_000_000
     assert liberty._file_peak(plain, DEFAULT_LIBERTY_SKIP_KINDS).upper == 27_000_000
     assert liberty._file_peak(plain, ("ccsn",)).upper == 36_000_000
     assert liberty._file_peak(plain).floor == 10_000_000  # held whole
     assert liberty._file_peak(gz, DEFAULT_LIBERTY_SKIP_KINDS).upper == 216_000_000
-    assert liberty._file_peak(gz).floor == 30_000_000  # gzip ratio >= 3
+    # The text plus the compressed bytes, exactly (liberty_tools.input_info).
+    assert liberty._file_peak(gz).floor == 80_000_000 + gz.stat().st_size
 
 
-def test_a_file_whose_floor_cannot_fit_is_refused_before_any_parse(
-        tmp_path, monkeypatch):
+def test_a_file_whose_floor_cannot_fit_streams_instead_of_being_refused(
+        tmp_path, monkeypatch, caplog):
+    import logging
+
     from longhaul import liberty
 
     monkeypatch.setattr(liberty, "available_memory", lambda: 10_000_000)
     monkeypatch.setattr(liberty, "_process_rss", lambda: 0)
     calls = []
     monkeypatch.setattr(liberty_tools, "parse_file",
-                        lambda path, **kwargs: calls.append(path))
+                        lambda path, **kwargs: calls.append((path, kwargs)))
     small = _sparse(tmp_path, "small.lib", 1_000)
-    big = _sparse(tmp_path, "big.lib.gz", 5_000_000)  # floor 15 MB > 9 MB
-    with pytest.raises(ConfigError) as excinfo:
-        liberty._parse_files([small, big], None)
-    message = str(excinfo.value)
-    assert str(big) in message and str(small) not in message
-    assert "No [liberty] workers value or cells.regex" in message
-    assert calls == []
+    big = _sparse(tmp_path, "big.lib", 50_000_000)  # floor 50 MB > 9 MB
+    plan = liberty.liberty_pool_plan([small, big], None)
+    assert [f.path for f in plan.streamed] == [big]
+    with caplog.at_level(logging.INFO, logger="longhaul.liberty"):
+        liberty._parse_files([small, big], None, cell_regex="^INV$")
+    # Every ceilinged parse lets the parser choose: big streams at parse time.
+    assert [path for path, _ in calls] == [small, big]
+    assert all(kw["memory"] == "auto" and kw["max_memory_bytes"] == 9_000_000
+               for _, kw in calls)
+    assert any("big.lib streams" in r.getMessage() for r in caplog.records)
+
+
+def test_filtered_parses_keep_their_index_in_index_dir(tmp_path, monkeypatch):
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 10**12)
+    calls = []
+    monkeypatch.setattr(liberty_tools, "parse_file",
+                        lambda path, **kwargs: calls.append(kwargs))
+    path = _sparse(tmp_path, "a.lib", 1_000)
+    index_dir = tmp_path / "idx"
+    liberty._parse_files([path], None, cell_regex="^INV$", index_dir=index_dir)
+    liberty._parse_files([path], None, index_dir=index_dir)  # unfiltered
+    assert calls[0]["index_dir"] == index_dir
+    assert "index_dir" not in calls[1]
+
+
+def test_a_changed_cells_regex_reads_the_index_and_matches_a_full_parse(
+        pdk, tmp_path):
+    """A real library through the index: a pattern change reloads from it."""
+    from longhaul import liberty
+
+    cfg = pdk.cfg
+    paths = [path for path, _vth in liberty.find_libraries(cfg)]
+    pattern = liberty.liberty_cell_pattern(cfg)
+    full = [liberty_tools.parse_file(path, cell_regex=pattern) for path in paths]
+    one = full[0].cells()[0]
+    index_dir = tmp_path / "idx"
+    cache = liberty.LibertyCache()
+    first = cache.parse(paths, None, cell_regex=f"^(?:{one})$", index_dir=index_dir)
+    assert first[0].cells() == [one]
+    assert len(list(index_dir.iterdir())) == len(paths)
+    indexed = cache.parse(paths, None, cell_regex=pattern, index_dir=index_dir)
+    assert [doc.cells() for doc in indexed] == [doc.cells() for doc in full]
+    assert [doc.digest for doc in indexed] == [doc.digest for doc in full]
 
 
 def test_a_pin_above_the_memory_fit_is_warned(tmp_path, monkeypatch, caplog):
@@ -676,7 +727,7 @@ def test_pool_plan_zero_available_still_enforces_a_ceiling(tmp_path, monkeypatch
     assert plan.available == 0
     assert plan.ceiling == 1  # minimal positive, never unbounded None
     assert plan.pool == 1
-    assert len(plan.blocked) == 3  # no room for any floor
+    assert len(plan.streamed) == 3  # no room to hold any file whole
 
 
 def test_parse_pool_propagates_contextvars(tmp_path, monkeypatch):

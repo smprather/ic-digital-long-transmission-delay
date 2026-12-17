@@ -150,8 +150,11 @@ def _pvt(cfg: Config, path: Path, doc) -> Pvt:
 class FilePeak:
     """One Liberty file's estimated parse memory, beyond what the process holds.
 
-    `upper` sizes the pool (errs high); `floor` is a lower bound on the
-    decompressed text the parser holds whole, whatever cells.regex selects.
+    `upper` sizes the pool (errs high); `floor` is what a whole-file parse
+    holds whatever cells.regex selects: the decompressed text, plus the
+    compressed bytes for gzip (liberty_tools.input_info, exact for plain
+    and gzip input). A file whose floor cannot fit streams instead
+    (memory="auto"), keeping only the selected cells.
     """
 
     path: Path
@@ -167,8 +170,9 @@ class PoolPlan:
     to every parse: the RSS `held` when planning plus 90% of `available`
     (None when memory cannot be read). `largest_peak` is the largest file's
     estimated (upper) peak; `fitted` is the pool memory alone would allow,
-    even when a pin overrides it. `blocked` lists the files whose floor alone
-    exceeds the growth the ceiling allows: no pool can parse them.
+    even when a pin overrides it. `streamed` lists the files whose floor
+    exceeds the growth the ceiling allows: they stream through a window
+    (liberty_tools memory="low") instead of being held whole.
     """
 
     pool: int
@@ -178,7 +182,7 @@ class PoolPlan:
     held: int = 0
     fitted: int | None = None
     files: tuple[FilePeak, ...] = ()
-    blocked: tuple[FilePeak, ...] = ()
+    streamed: tuple[FilePeak, ...] = ()
 
     @property
     def growth(self) -> int | None:
@@ -192,33 +196,38 @@ class PoolPlan:
 #   full parse                2.06x           3.27x           3.45x
 #   default skip_kinds        1.40x           2.44x           2.62x
 #   + regex selecting ~0      1.26x           1.00x           1.19x
-# The floor is the decompressed text, held whole while the cells parse, so
-# cells.regex trims only what lies above it. `.gz` ratios measured 4.0 (CCS)
-# to 5.4; NLDM-only libraries compress further.
+# The floor is the decompressed text (plus the compressed bytes for gzip),
+# held whole while the cells parse, so cells.regex trims only what lies
+# above it. The text size comes from liberty_tools.input_info (the gzip
+# trailer, exact); the factors already include the gzip buffer.
 _PEAK_FULL = 3.6        # no or partial skip_kinds
 _PEAK_SKIPPING = 2.7    # the default skip_kinds (or more), every cell selected
-_GZ_RATIO_UPPER = 8     # pool sizing errs high
-_GZ_RATIO_LOWER = 3     # no Liberty measured below 4: the fast-fail bound
+_GZ_RATIO_UPPER = 8     # only when input_info cannot size the text
 
 
 def _file_peak(path: Path, skip_kinds: tuple[str, ...] = ()) -> FilePeak:
-    """`path`'s estimated parse peak: upper for pool sizing, floor for refusal.
+    """`path`'s estimated parse peak: upper for pool sizing, floor for streaming.
 
     The upper estimate cannot see what share of cells `cells.regex` selects,
     so it assumes every cell (the selection moves the peak by at most ~1.4x
     of the decompressed size, measured). Skipping at least the default table
     kinds lowers it from 3.6x to 2.7x of the decompressed size.
     """
+    skipping = set(DEFAULT_LIBERTY_SKIP_KINDS) <= set(skip_kinds)
+    factor = _PEAK_SKIPPING if skipping else _PEAK_FULL
+    try:
+        info = liberty_tools.input_info(path)
+    except (OSError, ValueError):
+        info = None
+    if info is not None and info.text_bytes is not None and info.floor_bytes is not None:
+        return FilePeak(path, int(factor * info.text_bytes), info.floor_bytes)
     try:
         size = path.stat().st_size
     except OSError:
         return FilePeak(path, 0, 0)
-    upper_size, floor_size = size, size
-    if str(path).endswith(".gz"):
-        upper_size, floor_size = size * _GZ_RATIO_UPPER, size * _GZ_RATIO_LOWER
-    skipping = set(DEFAULT_LIBERTY_SKIP_KINDS) <= set(skip_kinds)
-    factor = _PEAK_SKIPPING if skipping else _PEAK_FULL
-    return FilePeak(path, int(factor * upper_size), floor_size)
+    # A custom opener (or an unreadable header): size from the file alone.
+    upper_size = size * _GZ_RATIO_UPPER if str(path).endswith(".gz") else size
+    return FilePeak(path, int(factor * upper_size), size)
 
 
 def _process_rss() -> int:
@@ -348,7 +357,9 @@ def liberty_pool_plan(paths: list[Path], pinned: int | None,
     parallel than memory holds is what OOM-aborted large libraries. When
     memory cannot be read, the old CPU-count limit. A positive pin wins.
     The ceiling is the RSS held now plus 90% of available memory: the
-    parser's limit counts the whole process.
+    parser's limit counts the whole process. A file whose floor exceeds the
+    growth that ceiling allows is listed in `streamed`: memory="auto" makes
+    the parser stream it rather than hold it whole.
     """
     files = tuple(_file_peak(path, skip_kinds) for path in paths)
     peaks = sorted((f.upper for f in files), reverse=True)
@@ -380,26 +391,13 @@ def liberty_pool_plan(paths: list[Path], pinned: int | None,
         pool = fitted
     else:
         pool = min(len(paths), os.cpu_count() or 1)
-    blocked: tuple[FilePeak, ...] = ()
+    streamed: tuple[FilePeak, ...] = ()
     if ceiling is not None:
         growth = max(0, ceiling - held)
-        blocked = tuple(f for f in files if f.floor > growth)
+        streamed = tuple(f for f in files if f.floor > growth)
     return PoolPlan(pool=pool, largest_peak=largest, available=available,
                     ceiling=ceiling, held=held, fitted=fitted, files=files,
-                    blocked=blocked)
-
-
-def _blocked_error(plan: PoolPlan) -> ConfigError:
-    """Refusal before any parse: some file's floor alone cannot fit."""
-    lines = []
-    for f in plan.blocked:
-        lines.append(f"{f.path}: its decompressed text alone (at least "
-                     f"{f.floor} bytes, held whole while parsing) exceeds the "
-                     f"{plan.growth} bytes this process may still grow")
-    return ConfigError(
-        "; ".join(lines) + f" (90% of {plan.available} bytes available). "
-        "No [liberty] workers value or cells.regex can change this: run on a "
-        "host with more memory. `longhaul doctor` lists each file's estimate.")
+                    streamed=streamed)
 
 
 # `warnings.catch_warnings` mutates process-global filter/showwarning state
@@ -410,7 +408,7 @@ _WARNINGS_LOCK = threading.Lock()
 def _parse_files(
     paths: list[Path], workers: int | None, progress: LoadProgress | None = None,
     cancel: CancelToken | None = None, cell_regex: str | None = None,
-    skip_kinds: tuple[str, ...] = (),
+    skip_kinds: tuple[str, ...] = (), index_dir: Path | None = None,
 ) -> list[liberty_tools.LibertyDocument]:
     # liberty_tools.parse_file releases the GIL and shares a bounded native
     # thread pool across concurrent calls, so a thread pool overlaps file I/O,
@@ -427,11 +425,19 @@ def _parse_files(
     # its Rust engine rejects falls back to an unfiltered parse with one
     # warning per load. The pool is memory-sized (see liberty_pool_plan) and
     # every parse gets the whole-process memory ceiling, so a wrong estimate
-    # ends as a MemoryError we name, not an OOM abort.
+    # ends as a MemoryError we name, not an OOM abort. Under a ceiling the
+    # parser picks its mode (memory="auto"): a file whose text cannot fit
+    # beside what the process holds at that moment streams through a window,
+    # keeping only the selected cells. With `index_dir`, filtered parses keep
+    # a cell-range index there, so a later parse with another pattern reads
+    # only the cells it selects.
     plan = liberty_pool_plan(paths, workers or None, skip_kinds)
     ceiling = plan.ceiling
-    if plan.blocked:
-        raise _blocked_error(plan)
+    for f in plan.streamed:
+        logger("liberty").info(
+            "%s streams: its whole-file floor of %d bytes exceeds the %d bytes "
+            "this process may still grow, so only the selected cells are held",
+            f.path, f.floor, plan.growth)
     if not workers and plan.available is not None:
         cpu_limit = min(len(paths), os.cpu_count() or 1)
         if plan.pool < cpu_limit:
@@ -466,6 +472,9 @@ def _parse_files(
             kwargs["cell_regex"] = pattern
         if ceiling is not None:
             kwargs["max_memory_bytes"] = ceiling
+            kwargs["memory"] = "auto"
+        if pattern is not None and index_dir is not None:
+            kwargs["index_dir"] = index_dir
         if skip_kinds:
             kwargs["skip_kinds"] = list(skip_kinds)
         return liberty_tools.parse_file(path, **kwargs)
@@ -499,10 +508,10 @@ def _parse_files(
                               "with more memory")
                 else:
                     remedy = ("[liberty] workers cannot help: this file alone does "
-                              "not fit. The parser holds the whole decompressed "
-                              "text (about 1.0-1.3x its size) plus the selected "
-                              "cells, so narrowing cells.regex trims only the "
-                              "latter; run on a host with more memory")
+                              "not fit, even streamed (a file too large to hold "
+                              "whole keeps only the cells cells.regex selects); "
+                              "narrow cells.regex or run on a host with more "
+                              "memory")
                 raise ConfigError(
                     f"{path}: Liberty parse exceeded {where}; {remedy}"
                 ) from exc
@@ -586,6 +595,7 @@ class LibertyCache:
               cancel: CancelToken | None = None,
               cell_regex: str | None = None,
               skip_kinds: tuple[str, ...] = (),
+              index_dir: Path | None = None,
               ) -> list[liberty_tools.LibertyDocument]:
         with self._lock:
             resolved = [path.resolve() for path in paths]
@@ -604,7 +614,7 @@ class LibertyCache:
                     LibertyFile(path, identities[path][2], path not in miss_set)
                     for path in resolved])
             parsed = (_parse_files(misses, workers, progress, cancel, cell_regex,
-                                   skip_kinds)
+                                   skip_kinds, index_dir)
                       if misses else [])
             for path, doc in zip(misses, parsed):
                 self._docs[(path, cell_regex, skip_kinds)] = (identities[path], doc)
@@ -618,7 +628,14 @@ class LibertyCache:
 def load_libraries(
     cfg: Config, workers: int | None = None, cache: LibertyCache | None = None,
     progress: LoadProgress | None = None, cancel: CancelToken | None = None,
+    index_dir: Path | None = None,
 ) -> tuple[list[LoadedLibrary], Pvt, Thresholds]:
+    """Parse the configured libraries and check they agree on PVT/thresholds.
+
+    `index_dir` keeps liberty_tools cell-range indexes (a run's
+    `cache/liberty-index`): a reload with a different cells.regex then reads
+    only the cells it selects instead of the whole library.
+    """
     found = find_libraries(cfg)
     if not found:
         raise ConfigError(
@@ -629,13 +646,13 @@ def load_libraries(
     pinned = workers if workers else (cfg.liberty_workers or None)
     if cache is not None:
         docs = cache.parse(paths, pinned, progress, cancel, cell_regex,
-                           cfg.liberty_skip_kinds)
+                           cfg.liberty_skip_kinds, index_dir)
     else:
         if progress is not None:
             progress.liberty_started([
                 LibertyFile(path, path.stat().st_size, False) for path in paths])
         docs = _parse_files(paths, pinned, progress, cancel, cell_regex,
-                            cfg.liberty_skip_kinds)
+                            cfg.liberty_skip_kinds, index_dir)
     libs: list[LoadedLibrary] = []
     pvts: list[Pvt] = []
     ths: list[Thresholds] = []

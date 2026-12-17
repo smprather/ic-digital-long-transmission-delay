@@ -1033,6 +1033,16 @@ def test_liberty_workers_must_be_a_nonnegative_integer(tmp_path, line):
         load_config(path)
 
 
+def test_liberty_index_dir_defaults_to_the_run_cache_and_resolves_paths(tmp_path):
+    assert load_config(CONFIG).liberty_index_dir is None
+    for line, want in [('index_dir = ""', None),
+                       ('index_dir = "idx"', tmp_path / "idx"),
+                       (f'index_dir = "{tmp_path}/abs"', tmp_path / "abs")]:
+        path = tmp_path / "config_copy.toml"
+        path.write_text(CONFIG.read_text().replace('index_dir = ""', line, 1))
+        assert load_config(path).liberty_index_dir == want, line
+
+
 def _config_with_skip_kinds(tmp_path, line):
     import re
 

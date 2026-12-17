@@ -14,6 +14,11 @@ workers = 0
 skip_kinds = ["ccsn", "output_current", "driver_waveform", "internal_power",
               "constraint", "ccst", "ccsp", "retaining", "receiver_capacitance",
               "electromigration", "dynamic_current"]
+# Directory for Liberty cell-range indexes: the first selective parse of
+# a library records where each cell lies, later ones read only the cells
+# cells.regex selects. Empty = this run's cache; a shared directory keeps
+# the index across runs (it is checked against each file's identity).
+index_dir = ""
 # Folders searched for Liberty files. A file is loaded when its full path
 # matches one of the [[liberty.sources]] regexes.
 search_paths = ["~/pdk/IHP-Open-PDK/ihp-sg13cmos5l/libs.ref/sg13cmos5l_stdcell/lib"]

@@ -186,6 +186,8 @@ class Config:
     lpe_prebuilt_libraries: tuple[Path, ...] = ()
     liberty_workers: int = 0  # liberty.workers: 0 = automatic (memory-sized pool)
     liberty_skip_kinds: tuple[str, ...] = DEFAULT_LIBERTY_SKIP_KINDS
+    # liberty.index_dir: shared cell-range index directory; None = the run's cache
+    liberty_index_dir: Path | None = None
     simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
     simulator_args: tuple[str, ...] = ()  # spice.simulator_args: extra simulator CLI options
     deck_lines: tuple[str, ...] = ()  # spice.deck_lines: extra SPICE lines inserted in every deck
@@ -1025,6 +1027,17 @@ def _liberty_workers(root: dict) -> int:
     return workers
 
 
+def _liberty_index_dir(root: dict, base: Path) -> Path | None:
+    """[liberty] index_dir: where liberty_tools keeps cell-range indexes.
+
+    Empty or absent means the run's own cache (`<run>/cache/liberty-index`),
+    which serves reloads within that run; a shared directory lets every run
+    read only the selected cells of an unchanged library. Relative paths
+    resolve against the config file, like the other paths."""
+    value = _optional_scalar(root, "liberty.index_dir", "str")
+    return _asset(value, base) if value else None
+
+
 def _liberty_skip_kinds(root: dict) -> tuple[str, ...]:
     """[liberty] skip_kinds: table kinds the parser skips at the byte level.
 
@@ -1193,6 +1206,7 @@ def load_config(path: Path) -> Config:
         liberty_sources=tuple(sources),
         liberty_workers=_liberty_workers(root),
         liberty_skip_kinds=_liberty_skip_kinds(root),
+        liberty_index_dir=_liberty_index_dir(root, base),
         pvt_regex=_scalar(root, "liberty.pvt_regex", "str"),
         corner_names=_str_map(root, "liberty.corner_names", "str"),
         cell_regex=_scalar(root, "cells.regex", "str"),

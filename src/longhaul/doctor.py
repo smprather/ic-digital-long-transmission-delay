@@ -90,12 +90,8 @@ def _bytes(n: int) -> str:
     return f"{n} B"
 
 
-def _liberty_memory(cfg, ok, warn, fail) -> bool:
-    """Report the Liberty parse pool and each file's memory estimate.
-
-    True when some file cannot fit at all (the load would refuse it), so the
-    caller skips loading the technology.
-    """
+def _liberty_memory(cfg, ok, warn) -> None:
+    """Report the Liberty parse pool and each file's memory estimate."""
     paths = [path for path, _vth in find_libraries(cfg)]
     plan = liberty_pool_plan(paths, cfg.liberty_workers or None,
                              cfg.liberty_skip_kinds)
@@ -114,21 +110,19 @@ def _liberty_memory(cfg, ok, warn, fail) -> bool:
         warn(f"[liberty] workers pins {plan.pool} parallel parses; only "
              f"{plan.fitted} fit in available memory",
              "set [liberty] workers = 0 (a pin cannot raise the ceiling)")
-    blocked = {f.path for f in plan.blocked}
+    streamed = {f.path for f in plan.streamed}
     for f in plan.files:
         text = (f"Liberty {f.path.name}: estimated peak {_bytes(f.upper)}, "
-                f"at least {_bytes(f.floor)} whatever cells.regex selects")
-        if f.path in blocked:
-            fail(f"{text}; cannot fit the {_bytes(growth or 0)} left for parsing",
-                 "run on a host with more memory; no [liberty] workers value or "
-                 "cells.regex can lower the floor")
+                f"{_bytes(f.floor)} to hold it whole")
+        if f.path in streamed:
+            ok(f"{text}; streams, holding only the cells cells.regex selects "
+               f"(more than the {_bytes(growth or 0)} left for parsing)")
         elif growth is not None and f.upper > growth:
             warn(f"{text}; may not fit the {_bytes(growth)} left for parsing",
                  "the estimate assumes every cell is selected: try it, or run "
                  "on a host with more memory")
         else:
             ok(text)
-    return bool(plan.blocked)
 
 
 def _identity_line(identity: str) -> str:
@@ -318,15 +312,14 @@ def run_doctor(config: Path, *, local_only: bool = False,
                 if not path.exists():
                     fail(f"{key}: {path} does not exist",
                          "create the file or fix the path in the config")
-            blocked = _liberty_memory(cfg, ok, warn, fail)
-            if not blocked:
-                try:
-                    tech = load_tech(config, run=run)
-                    begin = getattr(tech, "begin_run", None)
-                    if begin is not None:
-                        begin()
-                except (ConfigError, OSError) as e:
-                    fail(str(e), "fix the config and rerun doctor")
+            _liberty_memory(cfg, ok, warn)
+            try:
+                tech = load_tech(config, run=run)
+                begin = getattr(tech, "begin_run", None)
+                if begin is not None:
+                    begin()
+            except (ConfigError, OSError) as e:
+                fail(str(e), "fix the config and rerun doctor")
         if tech is not None:
             pvt = tech.pvt
             ok(f"PVT {pvt.corner} {pvt.voltage:g} V {pvt.temperature:g} C")

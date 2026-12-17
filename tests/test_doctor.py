@@ -310,7 +310,8 @@ def test_doctor_warns_when_a_file_estimate_exceeds_the_ceiling(
                for c in _checks(lines, "ok")), rendered
 
 
-def test_doctor_fails_a_file_whose_floor_cannot_fit(pdk, tmp_path, monkeypatch):
+def test_doctor_reports_a_file_too_large_to_hold_whole_as_streaming(
+        pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path)
     monkeypatch.setattr("longhaul.liberty.available_memory", lambda: 1_000_000)
     monkeypatch.setattr("longhaul.liberty._process_rss", lambda: 0)
@@ -318,10 +319,10 @@ def test_doctor_fails_a_file_whose_floor_cannot_fit(pdk, tmp_path, monkeypatch):
 
     code, lines, rendered = _run(config, local_only=True)
 
-    assert code == 1, rendered
-    fails = _checks(lines, "FAIL")
-    assert len(fails) == 1, rendered  # the refusal, not a second load failure
-    assert "cannot fit" in fails[0].text
+    assert code == 0, rendered
+    assert not _checks(lines, "FAIL"), rendered
+    assert any("streams" in c.text and "cells.regex selects" in c.text
+               for c in _checks(lines, "ok")), rendered
 
 
 def test_lsf_disabled_says_not_configured(pdk, tmp_path, monkeypatch):

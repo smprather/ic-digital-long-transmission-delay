@@ -400,7 +400,7 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.10" },
     { name = "numpy", marker = "extra == 'all'", specifier = ">=1.25" },
     { name = "numpy", marker = "extra == 'gui'", specifier = ">=1.25" },
-    { name = "open-eda-file-tools", specifier = "==2026.12.16" },
+    { name = "open-eda-file-tools", specifier = "==2026.12.17" },
     { name = "plotly", marker = "extra == 'all'", specifier = ">=7.2.0" },
     { name = "plotly", marker = "extra == 'plots'", specifier = ">=7.2.0" },
     { name = "pyqt6", marker = "extra == 'all'", specifier = ">=6.9,<6.10" },
@@ -564,7 +564,7 @@ wheels = [
 
 [[package]]
 name = "open-eda-file-tools"
-version = "2026.12.16"
+version = "2026.12.17"
 source = { registry = "vendor/wheels" }
 dependencies = [
     { name = "click" },
@@ -574,8 +574,8 @@ dependencies = [
     { name = "uvicorn", extra = ["standard"] },
 ]
 wheels = [
-    { path = "open_eda_file_tools-2026.12.16-cp314-cp314-manylinux_2_28_x86_64.whl" },
-    { path = "open_eda_file_tools-2026.12.16-cp315-cp315-manylinux_2_28_x86_64.whl" },
+    { path = "open_eda_file_tools-2026.12.17-cp314-cp314-manylinux_2_28_x86_64.whl" },
+    { path = "open_eda_file_tools-2026.12.17-cp315-cp315-manylinux_2_28_x86_64.whl" },
 ]
 
 [[package]]

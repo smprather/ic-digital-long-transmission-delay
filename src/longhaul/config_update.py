@@ -47,6 +47,12 @@ OPTIONS: tuple[Option, ...] = (
         "longhaul never reads (it keeps cell_delay, transition, ocv_sigma and\n"
         "pin capacitances). An empty list loads everything."),
     Option(
+        "liberty.index_dir", "",
+        "Directory for Liberty cell-range indexes: the first selective parse of\n"
+        "a library records where each cell lies, later ones read only the cells\n"
+        "cells.regex selects. Empty = this run's cache; a shared directory keeps\n"
+        "the index across runs (it is checked against each file's identity)."),
+    Option(
         "liberty.workers", 0,
         "Liberty parse pool size: 0 sizes it from available memory (the largest\n"
         "estimated peaks that fit in 80% of it); a positive integer pins it.\n"

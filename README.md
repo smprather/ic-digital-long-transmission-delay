@@ -76,7 +76,7 @@ designs in batches to find the best layer, width and driver for a route.
 - Nothing extra for
   [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools) or
   [`lsf-emulator`](https://github.com/smprather/lsf-emulator): pre-built wheels
-  (`2026.12.16` EL8 `manylinux_2_28` for Python 3.14 and 3.15, and `0.3.0` pure
+  (`2026.12.17` EL8 `manylinux_2_28` for Python 3.14 and 3.15, and `0.3.0` pure
   Python) live in `vendor/wheels/` and are wired into `[tool.uv] find-links` in
   `pyproject.toml`, so neither development syncs nor airgapped builds need
   GitHub access or Rust/cargo at install time.
@@ -176,7 +176,7 @@ cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 
 The wheel is tagged `py3-none-linux_x86_64` for the bundled reducer and demo
 OSDI modules. To run from source on a different architecture, build
-`open-eda-file-tools==2026.12.16` from its `v2026.12.16` release source
+`open-eda-file-tools==2026.12.17` from its `v2026.12.17` release source
 archive (`maturin`), build the reducer locally, set `$LONGHAUL_REDUCER` to its
 path, and use a config that names native OSDI modules for your host. Then run
 `PYTHONPATH=src python -m longhaul.cli solve --config X` from the source tree.
@@ -230,20 +230,23 @@ and PDK bring-up reference, including for coding agents. Only cells matching `[c
 one pass, so a cell the regex misses is absent from the catalog, not just
 unused. The libraries parse in parallel up to a memory-sized pool — the
 largest estimated peaks (2.7x each file's decompressed size with the default
-`skip_kinds`, 3.6x without; 8x the file size for `.gz`) that fit in 80% of
-the memory available to the process — under a whole-process ceiling of the
-memory the process already holds plus 90% of what is available, so a large
-library set cannot OOM the host. `[liberty] workers` pins the pool size
-instead (0 = automatic); a pin can run more parses than fit (a warning says
-so) but never raises the ceiling. The parser holds a file's whole
-decompressed text while it parses (measured 1.0-1.3x the decompressed size,
-whatever `cells.regex` selects), so a file whose text alone cannot fit — at
-least its size, or 3x it for `.gz` — is refused before any parse starts,
-naming the file; a parse that still crosses the ceiling stops with an error
-that names the remedy (fewer workers only when files parsed in parallel).
-`longhaul doctor` reports the pool size, the ceiling, and each file's
-estimated peak and floor, warning when an estimate exceeds the ceiling and
-failing when a floor does.
+`skip_kinds`, 3.6x without; the size of a `.gz` comes from its trailer) that
+fit in 80% of the memory available to the process — under a whole-process
+ceiling of the memory the process already holds plus 90% of what is
+available, so a large library set cannot OOM the host. `[liberty] workers`
+pins the pool size instead (0 = automatic); a pin can run more parses than
+fit (a warning says so) but never raises the ceiling. A parse normally holds
+the file's whole decompressed text (plus the compressed bytes for `.gz`)
+whatever `cells.regex` selects; a file whose text cannot fit beside what the
+process holds streams through a window instead, keeping only the selected
+cells. A parse that still crosses the ceiling stops with an error that names
+the remedy (fewer workers only when files parsed in parallel). Each library's
+first parse also records where every cell lies in a cell-range index
+(`[liberty] index_dir`; by default the run's cache, so a GUI session that
+changes `cells.regex` reloads only the cells it selects; a shared directory
+keeps it across runs). `longhaul doctor` reports the pool size, the ceiling,
+and each file's estimated peak and whole-file floor, warning when an estimate
+exceeds the ceiling and noting the files that will stream.
 `[liberty] skip_kinds` names the table kinds the parser skips at the byte
 level in the first place — by default everything longhaul never reads
 (`ccsn`, `output_current`, `driver_waveform`, `internal_power`,

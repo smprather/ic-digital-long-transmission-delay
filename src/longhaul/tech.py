@@ -219,7 +219,8 @@ class Tech:
         raise_if_cancelled(cancel)
         self.file_hashes = input_file_hashes(
             self.cfg, liberty_cache=self.liberty_cache,
-            wire_rc_backend=self.wire_rc_backend)
+            wire_rc_backend=self.wire_rc_backend,
+            liberty_index_dir=liberty_index_dir(self.cfg, self.cache_dir))
         raise_if_cancelled(cancel)
         revision = technology_revision(self)
         if revision != previous:
@@ -230,7 +231,8 @@ class Tech:
             with self._libraries_lock:
                 self._libraries = None
             self.pvt, self.th, self.catalog, self.stack, self.rules = _metadata(
-                self.cfg, liberty_cache=self.liberty_cache)
+                self.cfg, liberty_cache=self.liberty_cache,
+                index_dir=liberty_index_dir(self.cfg, self.cache_dir))
             _check_defaults(self.cfg, self.catalog, self.stack, self.wire_rc_backend)
             revision = technology_revision(self)
         _check_vias(self.cfg, self.pvt, self.stack, self.rules, self.wire_rc_backend)
@@ -257,7 +259,8 @@ class Tech:
             _check_lpe(cfg, self.catalog)
             hashes = input_file_hashes(
                 cfg, liberty_cache=self.liberty_cache,
-                wire_rc_backend=self.wire_rc_backend)
+                wire_rc_backend=self.wire_rc_backend,
+                liberty_index_dir=liberty_index_dir(cfg, self.cache_dir))
             raise_if_cancelled(cancel)
             self.cfg = cfg
             self.file_hashes = hashes
@@ -634,11 +637,20 @@ def _check_models(cfg: Config, pvt: Pvt, catalog: Catalog) -> None:
         resolve_models(cfg.models, pvt.corner, [vth])
 
 
+def liberty_index_dir(cfg: Config, cache_dir: Path) -> Path:
+    """Where liberty_tools cell-range indexes live (see load_libraries):
+    [liberty] index_dir, else the run's cache."""
+    if cfg.liberty_index_dir is not None:
+        return cfg.liberty_index_dir
+    return Path(cache_dir) / "liberty-index"
+
+
 def _metadata(
     cfg: Config,
     liberty_cache: LibertyCache | None = None,
     progress: LoadProgress | None = None,
     cancel: CancelToken | None = None,
+    index_dir: Path | None = None,
 ) -> tuple[Pvt, Thresholds, Catalog, LayerStack, MagicRules | None]:
     """Everything read from the config's files, checked against the config.
 
@@ -649,7 +661,8 @@ def _metadata(
     if progress is not None:
         progress.phase("Reading Liberty")
     libs, pvt, th = load_libraries(cfg, cache=liberty_cache,
-                                   progress=progress, cancel=cancel)
+                                   progress=progress, cancel=cancel,
+                                   index_dir=index_dir)
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Building the cell catalog")
@@ -745,15 +758,16 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
             "through ngspice's pre_osdi")
     resolved_workers = workers or os.cpu_count() or 1
     cache = LibertyCache() if liberty_cache is None else liberty_cache
-    pvt, th, catalog, stack, rules = _metadata(cfg, liberty_cache=cache,
-                                               progress=progress, cancel=cancel)
-    raise_if_cancelled(cancel)
-    if progress is not None:
-        progress.phase("Identifying tools")
     cache_dir = (active_run.cache_dir.resolve()
                  if cache_dir is None and active_run is not None
                  else (default_cache_dir() if cache_dir is None
                        else Path(cache_dir).resolve()))
+    pvt, th, catalog, stack, rules = _metadata(
+        cfg, liberty_cache=cache, progress=progress, cancel=cancel,
+        index_dir=liberty_index_dir(cfg, cache_dir))
+    raise_if_cancelled(cancel)
+    if progress is not None:
+        progress.phase("Identifying tools")
     remove_stale_staging(cache_dir / "probes")
 
     if transient_backend is None:

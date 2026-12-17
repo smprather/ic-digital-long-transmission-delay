@@ -1324,7 +1324,7 @@ def test_a_build_finishing_after_a_revision_clear_is_not_memoised(
         # revision moves, and the memo is cleared under it.
         monkeypatch.setattr(tech_module, "technology_revision", lambda _tech: "v2")
         monkeypatch.setattr(tech_module, "_metadata",
-                            lambda cfg, workers=None, liberty_cache=None: (
+                            lambda cfg, workers=None, liberty_cache=None, index_dir=None: (
                                 pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules))
         tech.begin_run()
     finally:
