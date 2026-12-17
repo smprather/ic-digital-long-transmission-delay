@@ -3,7 +3,6 @@
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFontDatabase
 from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -16,6 +15,7 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul.gui import format as gui_format
+from longhaul.gui.theme import mono_font
 from longhaul.model import RouteInputs
 from longhaul.probe import ProbeDecks
 from longhaul.solve import SolveResult
@@ -49,7 +49,7 @@ class NetlistWindow(QWidget):
             f"{gui_format.format_si(route.length_um, 'um')}, N={probe.n_stages}")
 
         self.tabs = QTabWidget()
-        fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        fixed = mono_font(self.font().pointSizeF())
         for edge, deck in built.decks.items():
             editor = QPlainTextEdit()
             editor.setReadOnly(True)

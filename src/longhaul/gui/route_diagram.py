@@ -37,7 +37,7 @@ from PyQt6.QtWidgets import QSizePolicy, QWidget
 
 from longhaul import outputs
 from longhaul.gui import format as gui_format
-from longhaul.gui.theme import MONO_FONTS, UI_FONTS
+from longhaul.gui.theme import MONO_FONTS, UI_FONTS, install_fonts
 from longhaul.model import applied_vdd, wire_geometry
 from longhaul.sides import SideRoutes
 
@@ -1443,6 +1443,7 @@ def _make_font(base: QFont | None, scale: float, *, bold: bool = False,
         pt = 9.0
     font.setPointSizeF(max(6.5, pt * scale))
     font.setBold(bold)
+    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
     return font
 
 
@@ -1607,6 +1608,7 @@ def draw_schematic(
     shown_override: RouteDiagramData | None = None,
 ) -> SchematicScene:
     """Render `data` into `rect` via `painter` and return the `SchematicScene`."""
+    install_fonts()
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
@@ -2157,15 +2159,23 @@ def export_schematic_svg(
     generator.setDescription(data.aria_label)
 
     colors = _resolve_colors(theme_mode, palette)
-    painter = QPainter(generator)
+    painter = QPainter()
+    if not painter.begin(generator):
+        raise OSError(f"could not write schematic SVG to {dest}")
+    ended = False
     try:
-        return draw_schematic(
+        scene = draw_schematic(
             painter, data, QRectF(0.0, 0.0, float(width), float(height)), colors,
             selected_stage=selected_stage, font=font,
             show_header=True, fill_background=True, interactive_hint=False,
         )
+        ended = painter.end()
     finally:
-        painter.end()
+        if painter.isActive():
+            painter.end()
+    if not ended:
+        raise OSError(f"could not write schematic SVG to {dest}")
+    return scene
 
 
 def render_schematic_image(
@@ -2233,6 +2243,7 @@ class RouteDiagramWidget(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        install_fonts()
         self._data: RouteDiagramData | None = None
         self._state = "awaiting"
         self._shown: RouteDiagramData | None = None

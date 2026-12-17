@@ -2390,8 +2390,10 @@ class OptimizeTab(QWidget):
             },
         }
 
-    def restore_state(self, data: dict) -> None:
+    def restore_state(self, data: dict, *, restore_run: bool = True) -> None:
         """Restore setup controls, evaluated results, filters, sort and plot state."""
+        if not isinstance(data, dict):
+            return
         import tomllib
 
         from longhaul.gui.state import (
@@ -2407,26 +2409,129 @@ class OptimizeTab(QWidget):
                 problem = parse_problem(tomllib.loads(setup_toml))
                 check_problem(problem, self.tech)
                 self.set_problem(problem)
-            except (PlanError, RouteError, ValueError):
-                pass
-        if data.get("sigma") is not None:
-            self._set_sigma(float(data["sigma"]))
-        if data.get("current_path"):
-            self._set_current_path(Path(data["current_path"]))
+            except (
+                tomllib.TOMLDecodeError,
+                ConfigError,
+                PlanError,
+                RouteError,
+                ValueError,
+                TypeError,
+            ) as exc:
+                logger("gui").warning("ignoring invalid optimize setup state: %s", exc)
 
-        ui = data.get("ui") or {}
+        sigma_val = data.get("sigma")
+        if sigma_val is not None:
+            try:
+                if isinstance(sigma_val, bool):
+                    raise TypeError(f"sigma must be numeric, got {sigma_val!r}")
+                sigma_float = float(sigma_val)
+                if not math.isfinite(sigma_float):
+                    raise ValueError(f"sigma must be finite, got {sigma_float!r}")
+            except (TypeError, ValueError) as exc:
+                logger("gui").warning("ignoring invalid optimize sigma state: %s", exc)
+            else:
+                self._set_sigma(sigma_float)
+
+        raw_path = data.get("current_path")
+        if isinstance(raw_path, str) and raw_path:
+            self._set_current_path(Path(raw_path))
+
+        ui = data.get("ui")
+        if not isinstance(ui, dict):
+            if ui is not None:
+                logger("gui").warning("ignoring invalid optimize UI state: %r", ui)
+            ui = {}
+
         run_data = data.get("run")
-        if isinstance(run_data, dict) and isinstance(run_data.get("problem_toml"), str):
-            self._problem = parse_problem(tomllib.loads(run_data["problem_toml"]))
-            self.rows = [candidate_row_from_json(r) for r in run_data.get("rows", ())]
-            self._refs = {str(k): float(v) for k, v in (run_data.get("refs") or {}).items()}
-            self._max_wave = max((r.wave for r in self.rows), default=0)
-            self._simulated_total = sum(r.simulated for r in self.rows)
-            raw_result = run_data.get("result")
-            self.result = (optimize_result_from_json(raw_result, self.rows)
-                           if isinstance(raw_result, dict) else None)
-            raw_log = run_data.get("log_path")
-            self._log_path = Path(raw_log) if raw_log else None
+        if restore_run and isinstance(run_data, dict) and isinstance(run_data.get("problem_toml"), str):
+            try:
+                problem = parse_problem(tomllib.loads(run_data["problem_toml"]))
+                check_problem(problem, self.tech)
+
+                rows_raw = run_data.get("rows", ())
+                if not isinstance(rows_raw, (list, tuple)) or not all(
+                    isinstance(r, dict) for r in rows_raw
+                ):
+                    raise TypeError("optimize rows must be a list or tuple of dicts")
+                for r in rows_raw:
+                    if not isinstance(r.get("route"), dict):
+                        raise TypeError("optimize row route must be a dict")
+                rows = [candidate_row_from_json(r) for r in rows_raw]
+
+                refs_raw = run_data.get("refs")
+                if refs_raw is None:
+                    refs_raw = {}
+                if not isinstance(refs_raw, dict):
+                    raise TypeError("optimize refs must be a dict")
+                refs = {str(k): float(v) for k, v in refs_raw.items()}
+
+                max_wave = max((r.wave for r in rows), default=0)
+                simulated_total = sum(r.simulated for r in rows)
+
+                raw_result = run_data.get("result")
+                if isinstance(raw_result, dict) and raw_result.get("refs") is not None and not isinstance(
+                    raw_result.get("refs"), dict
+                ):
+                    raise TypeError("optimize result refs must be a dict")
+                result = (optimize_result_from_json(raw_result, rows)
+                          if isinstance(raw_result, dict) else None)
+
+                raw_log = run_data.get("log_path")
+                if raw_log is not None and not isinstance(raw_log, str):
+                    raise TypeError("optimize log_path must be a string or None")
+                log_path = Path(raw_log) if isinstance(raw_log, str) and raw_log else None
+
+                raw_filters = ui.get("column_filters")
+                if raw_filters is not None and not isinstance(raw_filters, dict):
+                    raise TypeError("optimize column_filters must be a dict")
+                restored_filters = {}
+                for header, raw_filter in (raw_filters or {}).items():
+                    if isinstance(raw_filter, dict):
+                        parsed = column_filter_from_json(raw_filter)
+                        if parsed is not None:
+                            restored_filters[str(header)] = parsed
+
+                raw_sort = ui.get("sort")
+                if raw_sort is not None and not isinstance(raw_sort, dict):
+                    raise TypeError("optimize sort state must be a dict")
+                sort_info = raw_sort or {}
+                user_sorted = bool(sort_info.get("user_sorted"))
+                sort_section: int | None = None
+                sort_order: Qt.SortOrder | None = None
+                if user_sorted:
+                    raw_section = sort_info.get("section", 0)
+                    if isinstance(raw_section, bool) or not isinstance(raw_section, int):
+                        raise TypeError(f"optimize sort section must be an int, got {raw_section!r}")
+                    sort_section = int(raw_section)
+                    sort_order = (
+                        Qt.SortOrder.DescendingOrder
+                        if sort_info.get("order") == "desc"
+                        else Qt.SortOrder.AscendingOrder
+                    )
+
+                raw_plot = ui.get("plot")
+                if raw_plot is not None and not isinstance(raw_plot, dict):
+                    raise TypeError("optimize plot state must be a dict")
+                plot_info = raw_plot or {}
+            except (
+                tomllib.TOMLDecodeError,
+                ConfigError,
+                PlanError,
+                RouteError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as exc:
+                logger("gui").warning("ignoring invalid optimize run state: %s", exc)
+                return
+
+            self._problem = problem
+            self.rows = rows
+            self._refs = refs
+            self._max_wave = max_wave
+            self._simulated_total = simulated_total
+            self.result = result
+            self._log_path = log_path
             if self._log_path is not None and self._log_path.is_file():
                 self.log_label.setToolTip("")
                 self.log_label.setText(format_log_link(self._log_path))
@@ -2438,27 +2543,15 @@ class OptimizeTab(QWidget):
                 self.filter_combo.setCurrentText(filter_mode)
                 self.filter_combo.blockSignals(False)
 
-            restored_filters = {}
-            for header, raw_filter in (ui.get("column_filters") or {}).items():
-                if isinstance(raw_filter, dict):
-                    parsed = column_filter_from_json(raw_filter)
-                    if parsed is not None:
-                        restored_filters[str(header)] = parsed
             self._column_filters = restored_filters
 
-            sort_info = ui.get("sort") or {}
-            if sort_info.get("user_sorted"):
+            if user_sorted and sort_section is not None and sort_order is not None:
                 self._user_sorted = True
-                self._sort_section = int(sort_info.get("section", 0))
-                self._sort_order = (
-                    Qt.SortOrder.DescendingOrder
-                    if sort_info.get("order") == "desc"
-                    else Qt.SortOrder.AscendingOrder
-                )
+                self._sort_section = sort_section
+                self._sort_order = sort_order
 
             self._refresh(resize_columns=True)
 
-            plot_info = ui.get("plot") or {}
             for combo, key in ((self.x_combo, "x"), (self.y_combo, "y"),
                                (self.color_combo, "color"), (self.size_combo, "size")):
                 value = plot_info.get(key)
@@ -2483,7 +2576,11 @@ class OptimizeTab(QWidget):
                     self.run_label.setText(run_data["run_text"])
 
             sel_idx = ui.get("selected_index")
-            if isinstance(sel_idx, int) and 0 <= sel_idx < len(self.rows):
+            if (
+                isinstance(sel_idx, int)
+                and not isinstance(sel_idx, bool)
+                and 0 <= sel_idx < len(self.rows)
+            ):
                 target_id = self.rows[sel_idx].identity
                 for row in range(self.results.rowCount()):
                     item = self.results.item(row, 0)

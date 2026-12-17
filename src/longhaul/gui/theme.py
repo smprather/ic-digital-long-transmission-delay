@@ -1,7 +1,19 @@
 """Longhaul's fixed desktop palette, widget styling, and plot colors."""
 
+from pathlib import Path
+from weakref import WeakSet
+
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPalette, QPen
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QFontDatabase,
+    QGuiApplication,
+    QPainter,
+    QPainterPath,
+    QPalette,
+    QPen,
+)
 from PyQt6.QtWidgets import QApplication, QProxyStyle
 
 from longhaul.sweep_plot import PlotStyle
@@ -26,13 +38,69 @@ WARNING = "#f4c474"
 ERROR = "#ff8c9e"
 
 # Font fallback chains: Qt takes the first family installed, and for a glyph the
-# chosen font lacks it tries the rest in order. Noto is what the README
-# screenshots show. RHEL 8's desktop "Fonts" group installs DejaVu (BaseOS); Noto
-# Sans is in AppStream but not in that group. Liberation (BaseOS) comes next. The
-# fontconfig alias at the end hands a host with none of them to its own default.
+# chosen font lacks it tries the rest in order. Noto Sans and Noto Sans Mono
+# are bundled in gui/fonts/ and registered with Qt via install_fonts(), so the
+# GUI matches the screenshots even on hosts without system Noto (e.g. RHEL 8).
+# DejaVu Sans supplies the few symbols Noto Sans lacks (e.g. →, ≥, ★); on
+# minimal hosts without system DejaVu, install_fonts() registers matplotlib's
+# bundled copy as fallback.
 UI_FONTS = ("Noto Sans", "DejaVu Sans", "Liberation Sans", "Sans Serif")
 MONO_FONTS = ("Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "monospace")
 UI_POINT_SIZE = 9.0
+
+FONTS_DIR = Path(__file__).parent / "fonts"
+_BUNDLED_FONT_FILES = (
+    "NotoSans-Regular.ttf",
+    "NotoSans-Medium.ttf",
+    "NotoSans-Bold.ttf",
+    "NotoSans-Italic.ttf",
+    "NotoSans-BoldItalic.ttf",
+    "NotoSansMono-Regular.ttf",
+    "NotoSansMono-Bold.ttf",
+)
+_LOADED_APPS: WeakSet[QGuiApplication] = WeakSet()
+
+
+def _register_dejavu_fallback() -> None:
+    try:
+        import matplotlib
+    except ImportError:
+        return
+    ttf_dir = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+    for name in ("DejaVuSans.ttf", "DejaVuSans-Bold.ttf"):
+        path = ttf_dir / name
+        if path.is_file():
+            QFontDatabase.addApplicationFont(str(path))
+
+
+def install_fonts() -> bool:
+    """Register the bundled Noto fonts (and DejaVu glyph fallback if absent) in Qt.
+
+    Idempotent per QGuiApplication instance. Returns True if newly loaded,
+    False if no application exists yet or fonts were already registered for it.
+    """
+    app = QGuiApplication.instance()
+    if app is None or app in _LOADED_APPS:
+        return False
+    for name in _BUNDLED_FONT_FILES:
+        path = FONTS_DIR / name
+        if path.is_file():
+            QFontDatabase.addApplicationFont(str(path))
+    if "DejaVu Sans" not in QFontDatabase.families():
+        _register_dejavu_fallback()
+    _LOADED_APPS.add(app)
+    return True
+
+
+def mono_font(point_size: float = UI_POINT_SIZE) -> QFont:
+    """Return a monospace QFont using MONO_FONTS (registering bundled fonts)."""
+    install_fonts()
+    font = QFont()
+    font.setFamilies(list(MONO_FONTS))
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+    font.setPointSizeF(point_size if point_size > 0 else UI_POINT_SIZE)
+    return font
 
 PLOT_STYLE = PlotStyle(
     figure=WINDOW, surface=BASE, ink=INK, muted=MUTED, grid=GRID,
@@ -43,12 +111,14 @@ PLOT_STYLE = PlotStyle(
 
 def install_theme(app: QApplication) -> None:
     """Apply the same theme before constructing any windows or dialogs."""
+    install_fonts()
     app.setStyle(_LonghaulStyle("Fusion"))
     app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
     app.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
     font = QFont()
     font.setFamilies(list(UI_FONTS))
     font.setStyleHint(QFont.StyleHint.SansSerif)
+    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
     font.setPointSizeF(UI_POINT_SIZE)
     app.setFont(font)
 

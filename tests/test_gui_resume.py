@@ -342,3 +342,148 @@ def test_cli_gui_resume_reuses_run_dir_and_config(tmp_path, monkeypatch):
     other_cfg = tmp_path / "other.toml"
     assert main(["gui", "--resume", str(run_dir), "--config", str(other_cfg)]) == 0
     assert captured["config"] == other_cfg
+
+
+def test_restore_state_skips_corrupt_or_partial_sections_without_crashing(
+    qtbot, pdk, tmp_path, caplog,
+):
+    run = create_run_paths(root=tmp_path / "umbrella", activate=False)
+    tech = fake_tech(pdk, run.cache_dir)
+    tech.run = run
+    tech.revision = "rev-1"
+
+    def simple_solve(t, route, max_tran_ns, **kwargs):
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    w = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                   optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w))
+
+    corrupt_snapshot = {
+        "config_path": str(CONFIG),
+        "technology_revision": "rev-1",
+        "window": "not-a-dict",
+        "solve": {
+            "solve_toml": "[broken",
+            "current_path": 123,
+            "results_tab": True,
+            "accepted_result": {"route": "bad"},
+        },
+        "sweep": {
+            "setup_spec_toml": "[broken",
+            "current_path": 456,
+            "run": {
+                "spec_toml": "x_param = 'length_um'\nx_values = [1000.0]\n",
+                # Missing 'directory' and corrupt 'points'/'elapsed'
+                "points": "not-a-list",
+                "elapsed": "nan-bad",
+            },
+        },
+        "optimize": {
+            "setup_problem_toml": "[broken",
+            "sigma": "not-a-float",
+            "current_path": 789,
+            "ui": "not-a-dict",
+            "run": {
+                "problem_toml": "[broken",
+            },
+        },
+    }
+
+    with caplog.at_level("WARNING", logger="longhaul.gui"):
+        w.restore_state(corrupt_snapshot)
+
+    assert w._accepted is None
+    assert w.sweep_tab._run is None
+    assert w.optimize_tab.rows == []
+    assert w.optimize_tab.result is None
+    assert any("ignoring" in rec.message for rec in caplog.records)
+
+    # Valid problem_toml paired with corrupt sort/rows/refs also skips cleanly
+    # without leaving partial Optimize state.
+    w.optimize_tab.copy_from_main()
+    w.optimize_tab._set_free("layer", True)
+    valid_problem_toml = w.optimize_tab.capture_state()["setup_problem_toml"]
+    assert isinstance(valid_problem_toml, str) and valid_problem_toml
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="longhaul.gui"):
+        w.optimize_tab.restore_state({
+            "run": {
+                "problem_toml": valid_problem_toml,
+                "rows": ["bad-row"],
+            },
+            "ui": {"sort": {"user_sorted": True, "section": "bad"}},
+        })
+    assert w.optimize_tab.rows == []
+    assert any("ignoring invalid optimize run state" in rec.message for rec in caplog.records)
+    w.close()
+
+
+def test_restore_state_with_changed_technology_revision_drops_stale_runs(
+    qtbot, pdk, tmp_path, caplog,
+):
+    run = create_run_paths(root=tmp_path / "umbrella", activate=False)
+    tech = fake_tech(pdk, run.cache_dir)
+    tech.run = run
+    tech.revision = "rev-1"
+
+    def simple_solve(t, route, max_tran_ns, **kwargs):
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    w = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                   optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w))
+    w.run_button.click()
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=5000)
+
+    # Populate Sweep run
+    w.main_tabs.setCurrentIndex(1)
+    configure_sweep(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    qtbot.waitUntil(lambda: w.sweep_tab.export_button.isEnabled(), timeout=10000)
+
+    # Populate Optimize run
+    w.main_tabs.setCurrentIndex(2)
+    opt = w.optimize_tab
+    opt._set_free("layer", True)
+    opt.run_button.click()
+    qtbot.waitUntil(lambda: opt.result is not None, timeout=10000)
+
+    snapshot = w.capture_state()
+    w.close()
+
+    # Resume under a different technology_revision: draft controls restore, but
+    # Solve, Sweep, and Optimize simulation runs are NOT restored.
+    other_tech = fake_tech(pdk, run.cache_dir)
+    other_tech.run = run
+    other_tech.revision = "rev-2"
+
+    w2 = MainWindow(other_tech, solve_fn=simple_solve, debounce_ms=0,
+                    optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w2))
+    w2.restore_state(snapshot)
+
+    assert w2._accepted is None
+    assert w2.sweep_tab._run is None
+    assert not w2.sweep_tab.export_button.isEnabled()
+    assert w2.optimize_tab.rows == []
+    assert w2.optimize_tab.result is None
+    # Draft controls still restore when compatible with the new tech.
+    assert w2.optimize_tab._free("layer")
+
+    # Even if technology_revision matches, an Optimize run whose problem_toml
+    # fails check_problem() against self.tech is rejected cleanly.
+    bad_opt = dict(snapshot["optimize"])
+    bad_run = dict(bad_opt["run"])
+    assert 'family = "' in bad_run["problem_toml"]
+    bad_run["problem_toml"] = bad_run["problem_toml"].replace(
+        f'family = "{w.route().family}"', 'family = "NonExistentFamily99"',
+    )
+    bad_opt["run"] = bad_run
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="longhaul.gui"):
+        w2.optimize_tab.restore_state(bad_opt, restore_run=True)
+    assert w2.optimize_tab.rows == []
+    assert w2.optimize_tab.result is None
+    assert any("ignoring invalid optimize run state" in rec.message for rec in caplog.records)
+    w2.close()

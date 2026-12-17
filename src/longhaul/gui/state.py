@@ -96,10 +96,17 @@ def route_to_json(route: RouteInputs) -> dict[str, Any]:
     return data
 
 
+def _as_mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{name} must be a mapping, got {type(value).__name__}")
+    return value
+
+
 def route_from_json(data: Mapping[str, Any]) -> RouteInputs:
-    sides_raw = data.get("sides") or {}
-    left_raw = sides_raw.get("left") or {}
-    right_raw = sides_raw.get("right") or {}
+    data = _as_mapping(data, "route")
+    sides_raw = _as_mapping(data.get("sides") or {}, "route.sides")
+    left_raw = _as_mapping(sides_raw.get("left") or {}, "route.sides.left")
+    right_raw = _as_mapping(sides_raw.get("right") or {}, "route.sides.right")
     sides = SideRoutes(
         period_ns=float(sides_raw.get("period_ns", 20.0)),
         left=Aggressor(
@@ -144,6 +151,7 @@ def candidate_row_to_json(row: CandidateRow) -> dict[str, Any]:
 
 
 def candidate_row_from_json(data: Mapping[str, Any]) -> CandidateRow:
+    data = _as_mapping(data, "candidate_row")
     kwargs: dict[str, Any] = {"route": route_from_json(data["route"])}
     for f in dataclasses.fields(CandidateRow):
         if f.name == "route":
@@ -161,6 +169,7 @@ def _probe_to_json(probe: ProbeResult) -> dict[str, Any]:
 
 
 def _probe_from_json(data: Mapping[str, Any]) -> ProbeResult:
+    data = _as_mapping(data, "probe")
     return ProbeResult.from_json(
         dict(data),
         run_dir=Path(data["run_dir"]),
@@ -201,6 +210,7 @@ def solve_result_to_json(result: SolveResult) -> dict[str, Any]:
 
 
 def solve_result_from_json(data: Mapping[str, Any]) -> SolveResult:
+    data = _as_mapping(data, "solve_result")
     facts_raw = data.get("facts")
     geom_raw = data.get("geometry")
     probe_raw = data.get("probe")
@@ -222,8 +232,8 @@ def solve_result_from_json(data: Mapping[str, Any]) -> SolveResult:
         error=data.get("error"),
         error_logs=tuple(data.get("error_logs", ())),
         settings=data.get("settings"),
-        facts=RouteFacts(**facts_raw) if facts_raw is not None else None,
-        geometry=TrackGeometry(**geom_raw) if geom_raw is not None else None,
+        facts=RouteFacts(**_as_mapping(facts_raw, "facts")) if facts_raw is not None else None,
+        geometry=TrackGeometry(**_as_mapping(geom_raw, "geometry")) if geom_raw is not None else None,
         polarity_fix=data.get("polarity_fix"),
         polarity_delay_even_s=data.get("polarity_delay_even_s"),
         polarity_delay_restorer_s=data.get("polarity_delay_restorer_s"),
@@ -251,8 +261,17 @@ def point_result_to_json(pr: PointResult) -> dict[str, Any]:
 
 
 def point_result_from_json(data: Mapping[str, Any]) -> PointResult:
-    pt = data["point"]
-    curve = tuple((str(pair[0]), pair[1]) for pair in pt.get("curve", ()))
+    data = _as_mapping(data, "point_result")
+    pt = _as_mapping(data["point"], "point_result.point")
+    raw_curve = pt.get("curve", ())
+    if not isinstance(raw_curve, (list, tuple)):
+        raise TypeError("point.curve must be a sequence")
+    curve_items = []
+    for pair in raw_curve:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise ValueError("point.curve entry must have 2 elements")
+        curve_items.append((str(pair[0]), pair[1]))
+    curve = tuple(curve_items)
     return PointResult(
         route=route_from_json(data["route"]),
         point=Point(
@@ -320,20 +339,24 @@ def optimize_result_to_json(result: OptimizeResult, rows: list[CandidateRow]) ->
 def optimize_result_from_json(
     data: Mapping[str, Any], rows: list[CandidateRow],
 ) -> OptimizeResult:
-    def resolve(ref: Mapping[str, Any] | None) -> CandidateRow | None:
+    data = _as_mapping(data, "optimize_result")
+
+    def resolve(ref: Any) -> CandidateRow | None:
         if not ref:
             return None
-        if "index" in ref:
-            idx = int(ref["index"])
+        ref_map = _as_mapping(ref, "optimize_result.ref")
+        if "index" in ref_map:
+            idx = int(ref_map["index"])
             return rows[idx] if 0 <= idx < len(rows) else None
-        if "row" in ref:
-            return candidate_row_from_json(ref["row"])
+        if "row" in ref_map:
+            return candidate_row_from_json(ref_map["row"])
         return None
 
+    refs_raw = _as_mapping(data.get("refs") or {}, "optimize_result.refs")
     return OptimizeResult(
         rows=list(rows),
         best=resolve(data.get("best")),
-        refs={str(k): float(v) for k, v in (data.get("refs") or {}).items()},
+        refs={str(k): float(v) for k, v in refs_raw.items()},
         waves=int(data.get("waves", 0)),
         simulated=int(data.get("simulated", 0)),
         cached=int(data.get("cached", 0)),

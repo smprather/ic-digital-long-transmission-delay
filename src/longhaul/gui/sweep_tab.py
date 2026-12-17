@@ -1654,8 +1654,10 @@ class SweepTab(QWidget):
             "run": run_data,
         }
 
-    def restore_state(self, data: dict) -> None:
+    def restore_state(self, data: dict, *, restore_run: bool = True) -> None:
         """Restore sweep setup controls and the displayed sweep run and plots."""
+        if not isinstance(data, dict):
+            return
         import tomllib
 
         from longhaul.gui.state import point_result_from_json
@@ -1665,13 +1667,21 @@ class SweepTab(QWidget):
         if isinstance(setup_toml, str) and setup_toml:
             try:
                 self.set_spec(parse_sweep(tomllib.loads(setup_toml)))
-            except (PlanError, RouteError, ValueError):
-                pass
-        if data.get("current_path"):
-            self._set_current_path(Path(data["current_path"]))
+            except (
+                tomllib.TOMLDecodeError,
+                ConfigError,
+                PlanError,
+                RouteError,
+                ValueError,
+                TypeError,
+            ) as exc:
+                logger("gui").warning("ignoring invalid sweep setup state: %s", exc)
+        raw_path = data.get("current_path")
+        if isinstance(raw_path, str) and raw_path:
+            self._set_current_path(Path(raw_path))
 
         run_data = data.get("run")
-        if isinstance(run_data, dict) and isinstance(run_data.get("spec_toml"), str):
+        if restore_run and isinstance(run_data, dict) and isinstance(run_data.get("spec_toml"), str):
             try:
                 spec = parse_sweep(tomllib.loads(run_data["spec_toml"]))
                 precheck = (partial(rc_precheck, self.tech)
@@ -1680,19 +1690,45 @@ class SweepTab(QWidget):
                                   self.tech.stack, self.tech.th,
                                   wire_rc_backend=self.tech.wire_rc_backend,
                                   rc_precheck=precheck)
-                points = [point_result_from_json(p) for p in run_data.get("points", ())]
-            except (PlanError, RouteError, ValueError, KeyError):
+                raw_points = run_data.get("points", ())
+                if not isinstance(raw_points, (list, tuple)) or not all(
+                    isinstance(p, dict) for p in raw_points
+                ):
+                    raise TypeError("sweep points must be a list or tuple of dicts")
+                points = [point_result_from_json(p) for p in raw_points]
+                raw_directory = run_data["directory"]
+                if not isinstance(raw_directory, str) or not raw_directory:
+                    raise ValueError("sweep run directory must be a non-empty string")
+                directory = Path(raw_directory)
+                error = run_data.get("error")
+                if error is not None and not isinstance(error, str):
+                    raise TypeError("sweep run error must be a string or None")
+                elapsed = float(run_data.get("elapsed", 0.0))
+                raw_log = run_data.get("log_path")
+                if raw_log is not None and not isinstance(raw_log, str):
+                    raise TypeError("sweep log_path must be a string or None")
+                log_path = Path(raw_log) if isinstance(raw_log, str) and raw_log else None
+                snapshot = RunSnapshot(
+                    plan=plan,
+                    spec=spec,
+                    directory=directory,
+                    points=points,
+                    error=error,
+                    cancelled=bool(run_data.get("cancelled", False)),
+                    finished=bool(run_data.get("finished", True)),
+                    elapsed=elapsed,
+                )
+            except (
+                tomllib.TOMLDecodeError,
+                ConfigError,
+                PlanError,
+                RouteError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ) as exc:
+                logger("gui").warning("ignoring invalid sweep run state: %s", exc)
                 return
-            snapshot = RunSnapshot(
-                plan=plan,
-                spec=spec,
-                directory=Path(run_data["directory"]),
-                points=points,
-                error=run_data.get("error"),
-                cancelled=bool(run_data.get("cancelled", False)),
-                finished=bool(run_data.get("finished", True)),
-                elapsed=float(run_data.get("elapsed", 0.0)),
-            )
             self._run = self._shown = self._export_run = snapshot
             self._total = plan.point_count
             self._display_plan(plan)
@@ -1702,8 +1738,7 @@ class SweepTab(QWidget):
             self.enlarge_combo.setEnabled(bool(self.plot_canvases))
             if isinstance(run_data.get("status_text"), str):
                 self.status_label.setText(run_data["status_text"])
-            raw_log = run_data.get("log_path")
-            self._log_path = Path(raw_log) if raw_log else None
+            self._log_path = log_path
             if self._log_path is not None and self._log_path.is_file():
                 self.log_label.setToolTip("")
                 self.log_label.setText(format_log_link(self._log_path))

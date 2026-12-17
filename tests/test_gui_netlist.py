@@ -4,11 +4,13 @@ import threading
 from dataclasses import replace
 
 from helpers import canned, fake_tech, keep_alive
+from PyQt6.QtGui import QFontInfo
 from PyQt6.QtWidgets import QPlainTextEdit
 
 from longhaul.errors import ConfigError
 from longhaul.gui.main_window import MainWindow
 from longhaul.gui.netlist_window import NetlistWindow
+from longhaul.gui.theme import MONO_FONTS
 from longhaul.probe import probe_decks
 
 
@@ -112,6 +114,8 @@ def test_the_window_shows_the_rebuilt_cycle_deck(qtbot, pdk, tmp_path):
     assert isinstance(editor, QPlainTextEdit)
     assert editor.isReadOnly()
     assert editor.lineWrapMode() == QPlainTextEdit.LineWrapMode.NoWrap
+    assert editor.font().families() == list(MONO_FONTS)
+    assert QFontInfo(editor.font()).family() == "Noto Sans Mono"
     assert built.decks["cycle"].text.startswith(editor.toPlainText())
     assert "fixed stop window" in window.note_label.text()
     assert "technology has changed" not in window.note_label.text()

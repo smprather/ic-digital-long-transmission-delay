@@ -66,6 +66,28 @@ loader then hands it to Qt's plugin by soname.
 `scripts/fetch_xcb_cursor.sh` downloads and unpacks the same RPM in an
 `almalinux:8.10` container, checks both hashes and writes the two files back.
 
+# Bundled: Noto Sans & Noto Sans Mono fonts
+
+The GUI ships `Noto Sans` (Regular, Medium, Bold, Italic, BoldItalic) and
+`Noto Sans Mono` (Regular, Bold) at `src/longhaul/gui/fonts/` so RHEL 8 and
+minimal hosts without `google-noto-sans-fonts` render identically to the
+reference desktop. `longhaul/gui/theme.py` (`install_fonts()`) registers them
+in-process via `QFontDatabase.addApplicationFont`, and registers matplotlib's
+bundled `DejaVu Sans` as a glyph fallback (`→`, `≥`, `★`) if the host lacks a
+system copy.
+
+- **Upstream:** `notofonts/latin-greek-cyrillic` (`Noto Sans` v2.015,
+  `Noto Sans Mono` v2.014; `noto-fonts 1:2026.12.01-1`).
+- **License:** SIL Open Font License 1.1 (`src/longhaul/gui/fonts/LICENSE`).
+- **Files (sha256):**
+  - `NotoSans-Regular.ttf`: `478c558ea716033cd60c03438f628dfa75694dcf6b5f6d505a2f05fd2b4f3823`
+  - `NotoSans-Medium.ttf`: `635d93d1131d791f2576de90b3bb0f7cdf61929906e8420a61b5f7f8e76420bb`
+  - `NotoSans-Bold.ttf`: `1df075a380fc7cb898acf64c1f7b3b4dd780de3caa860178bf929de35817a913`
+  - `NotoSans-Italic.ttf`: `467e3f89eeca4108bb8710a2b9e0cf2281ac56d5b0609211a83776d0505eecb5`
+  - `NotoSans-BoldItalic.ttf`: `1b602a9d6353be42c91df097a4857b69fa2696f26703d7a33b54a15d87c2622c`
+  - `NotoSansMono-Regular.ttf`: `65b5e2b2c4a1fba9ae8be1f026cb35b03dcb8886d9b2a4147054fde12f7e767d`
+  - `NotoSansMono-Bold.ttf`: `a21ea0ba6ea49fda7b34ca39a504b487f1130885d36e1a4f9f4255b3ba6994bc`
+
 # Wheelhouse: `vendor/wheels/`
 
 Private/GitHub-only Python dependencies are pre-built and stored in

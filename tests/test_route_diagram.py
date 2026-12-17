@@ -741,6 +741,59 @@ def test_main_window_export_button_and_export_schematic_to(qtbot, gui_tech, tmp_
     assert dest_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
 
+def test_svg_export_raises_on_unwritable_path(qapp, tmp_path, pdk):
+    data = RouteDiagramData.from_result(pdk, make_result(pdk, 4))
+    dir_target = tmp_path / "existing_dir"
+    dir_target.mkdir()
+    with pytest.raises(OSError, match="could not write schematic SVG"):
+        export_schematic_svg(data, dir_target)
+
+    if os.geteuid() != 0:
+        ro_target = tmp_path / "readonly.svg"
+        ro_target.write_text("stale")
+        ro_target.chmod(0o444)
+        try:
+            with pytest.raises(OSError, match="could not write schematic SVG"):
+                export_schematic_svg(data, ro_target)
+            assert ro_target.read_text() == "stale"
+        finally:
+            ro_target.chmod(0o644)
+
+
+def test_export_schematic_dialog_resets_rich_text_on_error(qtbot, gui_tech, tmp_path, monkeypatch):
+    from PyQt6.QtCore import Qt
+
+    def solve_fn(tech, route, max_tran_ns, cancel=None, progress=None):
+        result = make_result(gui_tech, 3, end_kind="end_load",
+                             end_cell=CELL, length_um=route.length_um)
+        return dataclasses.replace(result, route=route)
+
+    w = MainWindow(gui_tech, solve_fn=solve_fn, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    w.show()
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
+
+    opened: list[Path] = []
+    monkeypatch.setattr("longhaul.gui.main_window.open_with_desktop_handler",
+                        lambda p: opened.append(Path(p)) or True)
+
+    good_dest = tmp_path / "good.svg"
+    monkeypatch.setattr(w, "_ask_schematic_export",
+                        lambda _default: (str(good_dest), "SVG — dark theme (*.svg)", True))
+    w._export_schematic_dialog()
+    assert w.status_label.textFormat() == Qt.TextFormat.RichText
+    assert len(opened) == 1
+
+    dir_dest = tmp_path / "unwritable_dir.svg"
+    dir_dest.mkdir()
+    monkeypatch.setattr(w, "_ask_schematic_export",
+                        lambda _default: (str(dir_dest), "SVG — dark theme (*.svg)", True))
+    w._export_schematic_dialog()
+    assert w.status_label.textFormat() == Qt.TextFormat.PlainText
+    assert "could not write schematic SVG" in w.status_label.text()
+    assert len(opened) == 1  # failed export must not launch desktop handler
+
+
 # ---------------------------------------------------------------------------
 # (6) golden pixel test for the demo solve
 # ---------------------------------------------------------------------------

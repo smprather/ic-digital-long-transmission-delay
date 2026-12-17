@@ -111,10 +111,10 @@ session D-Bus address that libdbus refuses, and it tells Qt to ignore the
 desktop's theme. Qt then does no portal or settings traffic, no accessibility
 (AT-SPI) traffic, and does not load GTK. A slow or missing session bus on a VM
 costs nothing, and the window looks the same on every desktop: the fixed dark
-theme at 9 pt in the first installed font of Noto Sans, DejaVu Sans, Liberation
-Sans, else fontconfig's sans-serif (Noto Sans Mono, DejaVu Sans Mono, Liberation
-Mono, monospace for the route diagram's labels). A RHEL 8 desktop install has
-DejaVu; `google-noto-sans-fonts` (AppStream) gives it the screenshots' Noto.
+theme at 9 pt in the bundled Noto Sans (with Noto Sans Mono for the route
+diagram's labels and netlist viewer, and DejaVu Sans as glyph fallback for symbols
+Noto lacks). No `google-noto-sans-fonts` RPM or `fc-cache` step is required on
+RHEL 8; see `vendor/PINNED.md` for the bundled font files and license.
 Screen readers cannot see the window. `dbus-libs` stays on the list above because
 Qt links it.
 

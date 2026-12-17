@@ -803,41 +803,58 @@ class MainWindow(QMainWindow):
         from longhaul.gui.state import solve_result_from_json
         from longhaul.solve_file import parse_solve
 
-        win_data = snapshot.get("window") or {}
+        win_raw = snapshot.get("window") if isinstance(snapshot, dict) else None
+        if win_raw is not None and not isinstance(win_raw, dict):
+            logger("gui").warning("ignoring malformed window section in gui_state.json")
+            win_data: dict = {}
+        else:
+            win_data = win_raw or {}
+        if not isinstance(snapshot, dict):
+            logger("gui").warning("ignoring non-object gui_state.json snapshot")
+            return
         sweep_data = snapshot.get("sweep")
         opt_data = snapshot.get("optimize")
+        same_tech = snapshot.get("technology_revision") == getattr(self.tech, "revision", None)
         has_sweep = bool(win_data.get("sweep_opened")) or bool(
-            isinstance(sweep_data, dict) and sweep_data.get("run"))
+            same_tech and isinstance(sweep_data, dict) and sweep_data.get("run"))
         has_opt = bool(win_data.get("optimize_opened")) or bool(
-            isinstance(opt_data, dict) and opt_data.get("run"))
+            same_tech and isinstance(opt_data, dict) and opt_data.get("run"))
         # Mark opened tabs before restoring so switching tabs does not overwrite
         # restored Sweep/Optimize controls with copy_from_main().
         self._sweep_opened = has_sweep
         self._optimize_opened = has_opt
 
-        solve_data = snapshot.get("solve") or {}
+        solve_raw = snapshot.get("solve")
+        if solve_raw is not None and not isinstance(solve_raw, dict):
+            logger("gui").warning("ignoring malformed solve section in gui_state.json")
+            solve_data: dict = {}
+        else:
+            solve_data = solve_raw or {}
         solve_toml = solve_data.get("solve_toml")
         if isinstance(solve_toml, str) and solve_toml:
             try:
                 self.set_solve_file(parse_solve(tomllib.loads(solve_toml)))
-            except (RouteError, PlanError, ValueError):
-                pass
-        if solve_data.get("current_path"):
-            self._set_current_path(Path(solve_data["current_path"]))
+            except (tomllib.TOMLDecodeError, ConfigError, RouteError, PlanError,
+                    ValueError, TypeError) as exc:
+                logger("gui").warning("ignoring unrestorable solve controls: %s", exc)
+        raw_path = solve_data.get("current_path")
+        if isinstance(raw_path, str) and raw_path:
+            self._set_current_path(Path(raw_path))
         results_tab = solve_data.get("results_tab")
-        if isinstance(results_tab, int) and 0 <= results_tab < self.tabs.count():
+        if (isinstance(results_tab, int) and not isinstance(results_tab, bool)
+                and 0 <= results_tab < self.tabs.count()):
             self.tabs.setCurrentIndex(results_tab)
 
         # If the saved SolveResult belongs to this exact technology revision,
         # display it immediately without triggering a redundant startup solve.
         accepted_raw = solve_data.get("accepted_result")
-        if (isinstance(accepted_raw, dict)
-                and snapshot.get("technology_revision") == getattr(self.tech, "revision", None)):
+        if isinstance(accepted_raw, dict) and same_tech:
             try:
                 restored = solve_result_from_json(accepted_raw)
                 current_route = self.route()
                 current_limit = self.max_tran_ns()
-            except (RouteError, ValueError, KeyError, TypeError):
+            except (RouteError, ValueError, KeyError, TypeError) as exc:
+                logger("gui").warning("ignoring unrestorable solve result: %s", exc)
                 restored = None
             else:
                 if (restored.route == current_route
@@ -860,20 +877,22 @@ class MainWindow(QMainWindow):
                     elif restored.status == "budget":
                         logs = tuple(
                             log for entry in restored.failed
+                            if isinstance(entry, dict)
                             for log in entry.get("logs", ()))
                         self._failure = ("the probe budget ran out", logs)
                     else:
                         self._failure = None
                     self._render()
 
-        if has_sweep and isinstance(sweep_data, dict):
-            self.sweep_tab.restore_state(sweep_data)
+        if isinstance(sweep_data, dict) and (has_sweep or sweep_data.get("setup_spec_toml")):
+            self.sweep_tab.restore_state(sweep_data, restore_run=same_tech)
 
-        if has_opt and isinstance(opt_data, dict):
-            self.optimize_tab.restore_state(opt_data)
+        if isinstance(opt_data, dict) and (has_opt or opt_data.get("setup_problem_toml")):
+            self.optimize_tab.restore_state(opt_data, restore_run=same_tech)
 
         current_tab = win_data.get("current_tab")
-        if isinstance(current_tab, int) and 0 <= current_tab < self.main_tabs.count():
+        if (isinstance(current_tab, int) and not isinstance(current_tab, bool)
+                and 0 <= current_tab < self.main_tabs.count()):
             self.main_tabs.setCurrentIndex(current_tab)
 
     def _on_main_tab_changed(self, index: int) -> None:
@@ -1182,7 +1201,7 @@ class MainWindow(QMainWindow):
         try:
             self.save_to(self.current_path)
         except (PlanError, OSError) as exc:
-            self.status_label.setText(str(exc))
+            self._set_status(str(exc))
             return
         self._set_status(f"Saved {self.current_path}")
 
@@ -1194,7 +1213,7 @@ class MainWindow(QMainWindow):
         try:
             self.save_to(path)
         except (PlanError, OSError) as exc:
-            self.status_label.setText(str(exc))
+            self._set_status(str(exc))
             return
         self._set_current_path(path)
         self._set_status(f"Saved {self.current_path}")
@@ -1206,7 +1225,7 @@ class MainWindow(QMainWindow):
         try:
             self.load_from(path)
         except (PlanError, RouteError, OSError) as exc:
-            self.status_label.setText(str(exc))
+            self._set_status(str(exc))
             return
         self._set_current_path(path)
 
@@ -2191,7 +2210,7 @@ class MainWindow(QMainWindow):
                 end_kind=result.probe.end_kind,
                 max_tran_ns=request.max_tran_ns)
         except Exception as exc:  # noqa: BLE001 - any rebuild failure is reported
-            self.status_label.setText(f"cannot rebuild the netlist: {exc}")
+            self._set_status(f"cannot rebuild the netlist: {exc}")
             return
         finally:
             QApplication.restoreOverrideCursor()
@@ -2279,7 +2298,7 @@ class MainWindow(QMainWindow):
         try:
             self.export_schematic_to(dest, theme_mode=theme_mode)
         except (OSError, ValueError) as exc:
-            self.status_label.setText(str(exc))
+            self._set_status(str(exc))
             return
         resolved = dest.resolve()
         opened_note = ""
