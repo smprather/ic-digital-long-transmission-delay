@@ -11,6 +11,7 @@
 [liberty]
 # Liberty parse pool size: 0 sizes it from available memory (the largest
 # estimated peaks that fit in 80% of it); a positive integer pins it.
+# A pin cannot raise the memory ceiling, which covers every parse.
 workers = 0
 # Table kinds the parser skips at the byte level: everything longhaul never
 # reads (it keeps cell_delay, transition, ocv_sigma and pin capacitances).

@@ -229,12 +229,21 @@ config simulates the slow corner (SS, 1.08 V, 125 °C). See the
 and PDK bring-up reference, including for coding agents. Only cells matching `[cells] regex` are parsed from each library, in
 one pass, so a cell the regex misses is absent from the catalog, not just
 unused. The libraries parse in parallel up to a memory-sized pool — the
-largest estimated peaks (about 3.6x each file's decompressed size, 8x the
-file size for `.gz`) that fit in 80% of the memory available to the process,
-under a whole-process ceiling of 90% of it — so a large library set cannot
-OOM the host; `[liberty] workers` pins the pool size instead (0 = automatic).
-`longhaul doctor` reports the pool size, the largest file's estimated peak
-and the available memory, and warns when one file alone exceeds the ceiling.
+largest estimated peaks (2.7x each file's decompressed size with the default
+`skip_kinds`, 3.6x without; 8x the file size for `.gz`) that fit in 80% of
+the memory available to the process — under a whole-process ceiling of the
+memory the process already holds plus 90% of what is available, so a large
+library set cannot OOM the host. `[liberty] workers` pins the pool size
+instead (0 = automatic); a pin can run more parses than fit (a warning says
+so) but never raises the ceiling. The parser holds a file's whole
+decompressed text while it parses (measured 1.0-1.3x the decompressed size,
+whatever `cells.regex` selects), so a file whose text alone cannot fit — at
+least its size, or 3x it for `.gz` — is refused before any parse starts,
+naming the file; a parse that still crosses the ceiling stops with an error
+that names the remedy (fewer workers only when files parsed in parallel).
+`longhaul doctor` reports the pool size, the ceiling, and each file's
+estimated peak and floor, warning when an estimate exceeds the ceiling and
+failing when a floor does.
 `[liberty] skip_kinds` names the table kinds the parser skips at the byte
 level in the first place — by default everything longhaul never reads
 (`ccsn`, `output_current`, `driver_waveform`, `internal_power`,

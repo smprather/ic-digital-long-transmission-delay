@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import liberty_tools
 
-from longhaul.config import Config
+from longhaul.config import DEFAULT_LIBERTY_SKIP_KINDS, Config
 from longhaul.errors import ConfigError
 from longhaul.load_progress import LibertyFile, LoadProgress
 from longhaul.logging_setup import logger
@@ -147,35 +147,92 @@ def _pvt(cfg: Config, path: Path, doc) -> Pvt:
 
 
 @dataclass(frozen=True)
+class FilePeak:
+    """One Liberty file's estimated parse memory, beyond what the process holds.
+
+    `upper` sizes the pool (errs high); `floor` is a lower bound on the
+    decompressed text the parser holds whole, whatever cells.regex selects.
+    """
+
+    path: Path
+    upper: int
+    floor: int
+
+
+@dataclass(frozen=True)
 class PoolPlan:
     """How many Liberty files to parse at once, and the process ceiling.
 
     `pool` files at a time; `ceiling` is the whole-process RSS ceiling handed
-    to every parse (None when memory cannot be read). `largest_peak` is the
-    largest file's estimated peak allocation.
+    to every parse: the RSS `held` when planning plus 90% of `available`
+    (None when memory cannot be read). `largest_peak` is the largest file's
+    estimated (upper) peak; `fitted` is the pool memory alone would allow,
+    even when a pin overrides it. `blocked` lists the files whose floor alone
+    exceeds the growth the ceiling allows: no pool can parse them.
     """
 
     pool: int
     largest_peak: int
     available: int | None
     ceiling: int | None
+    held: int = 0
+    fitted: int | None = None
+    files: tuple[FilePeak, ...] = ()
+    blocked: tuple[FilePeak, ...] = ()
+
+    @property
+    def growth(self) -> int | None:
+        """Bytes one parse may add before the ceiling stops it."""
+        return None if self.ceiling is None else max(0, self.ceiling - self.held)
 
 
-def _estimated_peak(path: Path) -> int:
-    """Estimated peak bytes of parsing `path`: about 3.6x its decompressed size.
+# Parse peak above the process baseline, as a multiple of the decompressed
+# size, measured 2026-12-17 (liberty_tools 2026.12.16, fresh process, VmHWM):
+#                         ASAP7 CCS .gz   synth 500 MB   synth 500 MB .gz
+#   full parse                2.06x           3.27x           3.45x
+#   default skip_kinds        1.40x           2.44x           2.62x
+#   + regex selecting ~0      1.26x           1.00x           1.19x
+# The floor is the decompressed text, held whole while the cells parse, so
+# cells.regex trims only what lies above it. `.gz` ratios measured 4.0 (CCS)
+# to 5.4; NLDM-only libraries compress further.
+_PEAK_FULL = 3.6        # no or partial skip_kinds
+_PEAK_SKIPPING = 2.7    # the default skip_kinds (or more), every cell selected
+_GZ_RATIO_UPPER = 8     # pool sizing errs high
+_GZ_RATIO_LOWER = 3     # no Liberty measured below 4: the fast-fail bound
 
-    A `.gz` library decompresses to roughly eight times its file size (the
-    upstream parser measured 3.1-3.6x of decompressed input). Skipping
-    table kinds ([liberty] skip_kinds) lowers the true peak below this
-    estimate; the constant stays, so the pool errs on the safe side.
+
+def _file_peak(path: Path, skip_kinds: tuple[str, ...] = ()) -> FilePeak:
+    """`path`'s estimated parse peak: upper for pool sizing, floor for refusal.
+
+    The upper estimate cannot see what share of cells `cells.regex` selects,
+    so it assumes every cell (the selection moves the peak by at most ~1.4x
+    of the decompressed size, measured). Skipping at least the default table
+    kinds lowers it from 3.6x to 2.7x of the decompressed size.
     """
     try:
         size = path.stat().st_size
     except OSError:
-        return 0
+        return FilePeak(path, 0, 0)
+    upper_size, floor_size = size, size
     if str(path).endswith(".gz"):
-        size *= 8
-    return int(3.6 * size)
+        upper_size, floor_size = size * _GZ_RATIO_UPPER, size * _GZ_RATIO_LOWER
+    skipping = set(DEFAULT_LIBERTY_SKIP_KINDS) <= set(skip_kinds)
+    factor = _PEAK_SKIPPING if skipping else _PEAK_FULL
+    return FilePeak(path, int(factor * upper_size), floor_size)
+
+
+def _process_rss() -> int:
+    """This process's resident memory (VmRSS), 0 when unreadable.
+
+    The parser's ceiling counts the whole process, while MemAvailable and
+    cgroup headroom leave out what it already holds: the ceiling adds it back.
+    """
+    try:
+        text = Path("/proc/self/status").read_text()
+    except OSError:
+        return 0
+    match = re.search(r"^VmRSS:\s+(\d+)\s+kB", text, re.MULTILINE)
+    return int(match.group(1)) * 1024 if match else 0
 
 
 def _mem_available_bytes(text: str) -> int | None:
@@ -282,42 +339,67 @@ def available_memory() -> int | None:
     return available if headroom is None else min(available, headroom)
 
 
-def liberty_pool_plan(paths: list[Path], pinned: int | None) -> PoolPlan:
+def liberty_pool_plan(paths: list[Path], pinned: int | None,
+                      skip_kinds: tuple[str, ...] = ()) -> PoolPlan:
     """The parse pool for `paths`: pinned, memory-fitted, or CPU-sized.
 
     Automatic (pinned None or 0): the largest number of estimated peaks
     fitting in 80% of available memory, at least 1 — parsing more in
     parallel than memory holds is what OOM-aborted large libraries. When
     memory cannot be read, the old CPU-count limit. A positive pin wins.
+    The ceiling is the RSS held now plus 90% of available memory: the
+    parser's limit counts the whole process.
     """
-    peaks = sorted((_estimated_peak(path) for path in paths), reverse=True)
+    files = tuple(_file_peak(path, skip_kinds) for path in paths)
+    peaks = sorted((f.upper for f in files), reverse=True)
     largest = peaks[0] if peaks else 0
     available = available_memory()
+    held = 0
     if available is None:
         ceiling = None  # unknown memory: no ceiling can be derived
-    elif available <= 0:
-        # Known to be exhausted (e.g. a cgroup at its limit): enforce a
-        # minimal positive ceiling rather than going unbounded.
-        ceiling = 1
     else:
-        ceiling = max(1, int(available * 0.9))
+        held = _process_rss()
+        # Known to be exhausted (e.g. a cgroup at its limit), the ceiling
+        # stays at what is held: minimal, never unbounded.
+        ceiling = max(1, held + int(max(0, available) * 0.9))
+    fitted: int | None = None
+    if paths and available is not None:
+        budget = int(available * 0.8)
+        fitted, total = 0, 0
+        for peak in peaks:
+            if fitted and total + peak > budget:
+                break
+            total += peak
+            fitted += 1
+        fitted = max(1, fitted)
     if not paths:
         pool = 0
     elif pinned:
         pool = max(1, min(len(paths), pinned))
-    elif available is not None:
-        budget = int(available * 0.8)
-        pool, total = 0, 0
-        for peak in peaks:
-            if pool and total + peak > budget:
-                break
-            total += peak
-            pool += 1
-        pool = max(1, pool)
+    elif fitted is not None:
+        pool = fitted
     else:
         pool = min(len(paths), os.cpu_count() or 1)
+    blocked: tuple[FilePeak, ...] = ()
+    if ceiling is not None:
+        growth = max(0, ceiling - held)
+        blocked = tuple(f for f in files if f.floor > growth)
     return PoolPlan(pool=pool, largest_peak=largest, available=available,
-                    ceiling=ceiling)
+                    ceiling=ceiling, held=held, fitted=fitted, files=files,
+                    blocked=blocked)
+
+
+def _blocked_error(plan: PoolPlan) -> ConfigError:
+    """Refusal before any parse: some file's floor alone cannot fit."""
+    lines = []
+    for f in plan.blocked:
+        lines.append(f"{f.path}: its decompressed text alone (at least "
+                     f"{f.floor} bytes, held whole while parsing) exceeds the "
+                     f"{plan.growth} bytes this process may still grow")
+    return ConfigError(
+        "; ".join(lines) + f" (90% of {plan.available} bytes available). "
+        "No [liberty] workers value or cells.regex can change this: run on a "
+        "host with more memory. `longhaul doctor` lists each file's estimate.")
 
 
 # `warnings.catch_warnings` mutates process-global filter/showwarning state
@@ -346,8 +428,10 @@ def _parse_files(
     # warning per load. The pool is memory-sized (see liberty_pool_plan) and
     # every parse gets the whole-process memory ceiling, so a wrong estimate
     # ends as a MemoryError we name, not an OOM abort.
-    plan = liberty_pool_plan(paths, workers or None)
+    plan = liberty_pool_plan(paths, workers or None, skip_kinds)
     ceiling = plan.ceiling
+    if plan.blocked:
+        raise _blocked_error(plan)
     if not workers and plan.available is not None:
         cpu_limit = min(len(paths), os.cpu_count() or 1)
         if plan.pool < cpu_limit:
@@ -355,6 +439,12 @@ def _parse_files(
                 "Liberty parse pool lowered to %d by available memory "
                 "(largest estimated peak %d bytes, available %d bytes)",
                 plan.pool, plan.largest_peak, plan.available)
+    elif workers and plan.fitted is not None and plan.pool > plan.fitted:
+        logger("liberty").warning(
+            "[liberty] workers pins %d parallel Liberty parses, but only %d fit "
+            "in available memory (largest estimated peak %d bytes, available "
+            "%d bytes); they share one process ceiling, so a pin cannot raise it",
+            plan.pool, plan.fitted, plan.largest_peak, plan.available)
     warn_lock = threading.Lock()
     warned = False
 
@@ -400,11 +490,21 @@ def _parse_files(
                             "(%s); parsing every cell unfiltered", cell_regex, exc)
                     return parse(path, None)
             except MemoryError as exc:
-                where = (f"the process memory ceiling of {ceiling} bytes"
+                where = (f"the process memory ceiling of {ceiling} bytes "
+                         f"({plan.held} held + 90% of {plan.available} available)"
                          if ceiling is not None else "the available process memory")
+                if plan.pool > 1:
+                    remedy = (f"lower [liberty] workers (the pool parsed {plan.pool} "
+                              "files at once), narrow cells.regex, or run on a host "
+                              "with more memory")
+                else:
+                    remedy = ("[liberty] workers cannot help: this file alone does "
+                              "not fit. The parser holds the whole decompressed "
+                              "text (about 1.0-1.3x its size) plus the selected "
+                              "cells, so narrowing cells.regex trims only the "
+                              "latter; run on a host with more memory")
                 raise ConfigError(
-                    f"{path}: Liberty parse exceeded {where}; lower "
-                    "[liberty] workers or narrow cells.regex to select fewer cells"
+                    f"{path}: Liberty parse exceeded {where}; {remedy}"
                 ) from exc
         finally:
             if progress is not None:

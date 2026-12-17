@@ -414,6 +414,7 @@ def test_pool_plan_fits_peaks_in_eighty_percent_of_available(tmp_path, monkeypat
     from longhaul import liberty
 
     monkeypatch.setattr(liberty, "available_memory", lambda: 100_000_000)
+    monkeypatch.setattr(liberty, "_process_rss", lambda: 0)
     paths = [_sparse(tmp_path, f"{c}.lib", 10_000_000) for c in "abc"]
     plan = liberty.liberty_pool_plan(paths, None)
     assert plan.largest_peak == 36_000_000
@@ -452,6 +453,7 @@ def test_every_parse_gets_the_memory_ceiling(tmp_path, monkeypatch):
     from longhaul import liberty
 
     monkeypatch.setattr(liberty, "available_memory", lambda: 100_000_000)
+    monkeypatch.setattr(liberty, "_process_rss", lambda: 0)
     seen = []
 
     def fake(path, **kwargs):
@@ -469,6 +471,7 @@ def test_a_memory_error_becomes_a_config_error_naming_the_remedies(
     from longhaul import liberty
 
     monkeypatch.setattr(liberty, "available_memory", lambda: 100_000_000)
+    monkeypatch.setattr(liberty, "_process_rss", lambda: 0)
 
     def boom(path, **kwargs):
         raise MemoryError("RSS above ceiling")
@@ -481,6 +484,89 @@ def test_a_memory_error_becomes_a_config_error_naming_the_remedies(
     assert str(path) in message
     assert "90000000" in message
     assert "cells.regex" in message
+    assert "workers cannot help" in message  # pool 1: the pin is not the knob
+
+
+def test_a_memory_error_in_a_parallel_pool_suggests_fewer_workers(
+        tmp_path, monkeypatch):
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 10**12)
+
+    def boom(path, **kwargs):
+        raise MemoryError("RSS above ceiling")
+
+    monkeypatch.setattr(liberty_tools, "parse_file", boom)
+    paths = [_sparse(tmp_path, f"{c}.lib", 10) for c in "ab"]
+    with pytest.raises(ConfigError, match=r"lower \[liberty\] workers"):
+        liberty._parse_files(paths, None)
+
+
+def test_the_ceiling_adds_back_the_memory_the_process_holds(
+        tmp_path, monkeypatch):
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 100_000_000)
+    monkeypatch.setattr(liberty, "_process_rss", lambda: 7_000_000)
+    plan = liberty.liberty_pool_plan([_sparse(tmp_path, "a.lib", 10)], None)
+    assert plan.held == 7_000_000
+    assert plan.ceiling == 97_000_000  # the parser's limit is whole-process RSS
+    assert plan.growth == 90_000_000
+
+
+def test_process_rss_reads_this_process():
+    from longhaul import liberty
+
+    assert liberty._process_rss() > 1_000_000
+
+
+def test_skip_kinds_lower_the_estimate_only_when_they_cover_the_defaults(
+        tmp_path):
+    from longhaul import liberty
+    from longhaul.config import DEFAULT_LIBERTY_SKIP_KINDS
+
+    plain = _sparse(tmp_path, "a.lib", 10_000_000)
+    gz = _sparse(tmp_path, "b.lib.gz", 10_000_000)
+    assert liberty._file_peak(plain).upper == 36_000_000
+    assert liberty._file_peak(plain, DEFAULT_LIBERTY_SKIP_KINDS).upper == 27_000_000
+    assert liberty._file_peak(plain, ("ccsn",)).upper == 36_000_000
+    assert liberty._file_peak(plain).floor == 10_000_000  # held whole
+    assert liberty._file_peak(gz, DEFAULT_LIBERTY_SKIP_KINDS).upper == 216_000_000
+    assert liberty._file_peak(gz).floor == 30_000_000  # gzip ratio >= 3
+
+
+def test_a_file_whose_floor_cannot_fit_is_refused_before_any_parse(
+        tmp_path, monkeypatch):
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 10_000_000)
+    monkeypatch.setattr(liberty, "_process_rss", lambda: 0)
+    calls = []
+    monkeypatch.setattr(liberty_tools, "parse_file",
+                        lambda path, **kwargs: calls.append(path))
+    small = _sparse(tmp_path, "small.lib", 1_000)
+    big = _sparse(tmp_path, "big.lib.gz", 5_000_000)  # floor 15 MB > 9 MB
+    with pytest.raises(ConfigError) as excinfo:
+        liberty._parse_files([small, big], None)
+    message = str(excinfo.value)
+    assert str(big) in message and str(small) not in message
+    assert "No [liberty] workers value or cells.regex" in message
+    assert calls == []
+
+
+def test_a_pin_above_the_memory_fit_is_warned(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from longhaul import liberty
+
+    monkeypatch.setattr(liberty, "available_memory", lambda: 50_000_000)
+    monkeypatch.setattr(liberty, "_process_rss", lambda: 0)
+    monkeypatch.setattr(liberty_tools, "parse_file", lambda path, **kw: object())
+    paths = [_sparse(tmp_path, f"{c}.lib", 10_000_000) for c in "abc"]
+    assert liberty.liberty_pool_plan(paths, 3).fitted == 1
+    with caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
+        liberty._parse_files(paths, 3)
+    assert any("cannot raise it" in r.getMessage() for r in caplog.records)
 
 
 def test_the_pool_reduction_is_logged_once(tmp_path, monkeypatch, caplog):
@@ -584,11 +670,13 @@ def test_pool_plan_zero_available_still_enforces_a_ceiling(tmp_path, monkeypatch
     from longhaul import liberty
 
     monkeypatch.setattr(liberty, "available_memory", lambda: 0)
+    monkeypatch.setattr(liberty, "_process_rss", lambda: 0)
     paths = [_sparse(tmp_path, f"{c}.lib", 10_000_000) for c in "abc"]
     plan = liberty.liberty_pool_plan(paths, None)
     assert plan.available == 0
     assert plan.ceiling == 1  # minimal positive, never unbounded None
     assert plan.pool == 1
+    assert len(plan.blocked) == 3  # no room for any floor
 
 
 def test_parse_pool_propagates_contextvars(tmp_path, monkeypatch):

@@ -53,7 +53,7 @@ Two different regexes inspect two different strings:
    - Every matched Liberty file loaded by one config must agree on `(corner, voltage, temperature)`; only `vth` may vary across files.
 
 **Multi-file memory & speed:**
-- `workers = 0` auto-sizes the parallel Liberty parse pool from available RAM/cgroup headroom.
+- `workers = 0` auto-sizes the parallel Liberty parse pool from available RAM/cgroup headroom. A pin cannot raise the memory ceiling; a file whose decompressed text alone exceeds it is refused before parsing (`longhaul doctor` lists each file's estimate).
 - `skip_kinds` skips unused table families at byte scan level. Set `skip_kinds = []` only if debugging Liberty ingestion; keep the default list for production.
 
 ### 2.3 `[cells]` & `[cells.rail_pins]`
@@ -113,7 +113,7 @@ All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are lis
 | `liberty.pvt_regex` | Yes | `str` | regex w/ `(?P<corner>)`, `(?P<voltage>)`, `(?P<temperature>)` | Matched against `.lib` `library (<name>)` header | — |
 | `liberty.corner_names` | Yes | `table[str -> str]` | e.g. `slow = "SS"` | Maps `pvt_regex` `corner` group to canonical corner | — |
 | `liberty.sources` | Yes | `list[table]` | non-empty `[[liberty.sources]]` | Each entry has required `regex: str` (path match) and `vth: str` | — |
-| `liberty.workers` | No | `int` | `0` (`>= 0`) | `0` = auto memory-sized pool; `>0` = pinned worker count | Yes |
+| `liberty.workers` | No | `int` | `0` (`>= 0`) | `0` = auto memory-sized pool; `>0` = pinned worker count (may exceed the memory fit, with a warning; never raises the per-process memory ceiling) | Yes |
 | `liberty.skip_kinds` | No | `list[str]` | 11 unused table families | Empty `[]` loads all tables; validated against `liberty_tools` | Yes |
 
 ### `[cells]` and `[cells.rail_pins]`

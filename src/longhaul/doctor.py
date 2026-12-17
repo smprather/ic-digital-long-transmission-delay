@@ -90,6 +90,47 @@ def _bytes(n: int) -> str:
     return f"{n} B"
 
 
+def _liberty_memory(cfg, ok, warn, fail) -> bool:
+    """Report the Liberty parse pool and each file's memory estimate.
+
+    True when some file cannot fit at all (the load would refuse it), so the
+    caller skips loading the technology.
+    """
+    paths = [path for path, _vth in find_libraries(cfg)]
+    plan = liberty_pool_plan(paths, cfg.liberty_workers or None,
+                             cfg.liberty_skip_kinds)
+    available_text = (_bytes(plan.available)
+                      if plan.available is not None else "unknown")
+    ok(f"Liberty pool: {plan.pool} of {len(paths)} files "
+       f"(largest estimated peak {_bytes(plan.largest_peak)}, "
+       f"available memory {available_text})")
+    ok(f"Liberty skip_kinds: {', '.join(cfg.liberty_skip_kinds) or '(none)'}")
+    growth = plan.growth
+    if growth is not None:
+        ok(f"Liberty memory ceiling: {_bytes(plan.ceiling or 0)} "
+           f"({_bytes(plan.held)} held + 90% of available), "
+           f"{_bytes(growth)} for parsing")
+    if plan.fitted is not None and plan.pool > plan.fitted:
+        warn(f"[liberty] workers pins {plan.pool} parallel parses; only "
+             f"{plan.fitted} fit in available memory",
+             "set [liberty] workers = 0 (a pin cannot raise the ceiling)")
+    blocked = {f.path for f in plan.blocked}
+    for f in plan.files:
+        text = (f"Liberty {f.path.name}: estimated peak {_bytes(f.upper)}, "
+                f"at least {_bytes(f.floor)} whatever cells.regex selects")
+        if f.path in blocked:
+            fail(f"{text}; cannot fit the {_bytes(growth or 0)} left for parsing",
+                 "run on a host with more memory; no [liberty] workers value or "
+                 "cells.regex can lower the floor")
+        elif growth is not None and f.upper > growth:
+            warn(f"{text}; may not fit the {_bytes(growth)} left for parsing",
+                 "the estimate assumes every cell is selected: try it, or run "
+                 "on a host with more memory")
+        else:
+            ok(text)
+    return bool(plan.blocked)
+
+
 def _identity_line(identity: str) -> str:
     """One line of a tool identity: a banner's first real line, plus its
     `sha256=...` token when the identity carries one."""
@@ -277,13 +318,15 @@ def run_doctor(config: Path, *, local_only: bool = False,
                 if not path.exists():
                     fail(f"{key}: {path} does not exist",
                          "create the file or fix the path in the config")
-            try:
-                tech = load_tech(config, run=run)
-                begin = getattr(tech, "begin_run", None)
-                if begin is not None:
-                    begin()
-            except (ConfigError, OSError) as e:
-                fail(str(e), "fix the config and rerun doctor")
+            blocked = _liberty_memory(cfg, ok, warn, fail)
+            if not blocked:
+                try:
+                    tech = load_tech(config, run=run)
+                    begin = getattr(tech, "begin_run", None)
+                    if begin is not None:
+                        begin()
+                except (ConfigError, OSError) as e:
+                    fail(str(e), "fix the config and rerun doctor")
         if tech is not None:
             pvt = tech.pvt
             ok(f"PVT {pvt.corner} {pvt.voltage:g} V {pvt.temperature:g} C")
@@ -311,22 +354,6 @@ def run_doctor(config: Path, *, local_only: bool = False,
             except OSError as e:
                 fail(f"cache: {tech.cache_dir} is not writable ({e})",
                      "make the cache directory writable")
-            paths = [path for path, _vth in find_libraries(cfg)]
-            plan = liberty_pool_plan(paths, cfg.liberty_workers or None)
-            available_text = (_bytes(plan.available)
-                              if plan.available is not None else "unknown")
-            ok(f"Liberty pool: {plan.pool} of {len(paths)} files "
-               f"(largest estimated peak {_bytes(plan.largest_peak)}, "
-               f"available memory {available_text})")
-            ok(f"Liberty skip_kinds: "
-               f"{', '.join(cfg.liberty_skip_kinds) or '(none)'}")
-            if plan.ceiling is not None and plan.largest_peak > plan.ceiling:
-                warn(f"largest Liberty file estimated peak "
-                     f"{_bytes(plan.largest_peak)} exceeds the "
-                     f"{_bytes(plan.ceiling)} process memory ceiling",
-                     "narrow cells.regex to select fewer cells, or raise the "
-                     "memory available to this host (a pinned [liberty] workers "
-                     "does not raise the ceiling)")
 
         section("local simulation")
         local_values = None

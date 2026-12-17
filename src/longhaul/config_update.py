@@ -49,7 +49,8 @@ OPTIONS: tuple[Option, ...] = (
     Option(
         "liberty.workers", 0,
         "Liberty parse pool size: 0 sizes it from available memory (the largest\n"
-        "estimated peaks that fit in 80% of it); a positive integer pins it."),
+        "estimated peaks that fit in 80% of it); a positive integer pins it.\n"
+        "A pin cannot raise the memory ceiling, which covers every parse."),
     Option(
         "execution.abort_on_failure", False,
         "Stop a sweep or optimize run at its first failure instead of\n"
