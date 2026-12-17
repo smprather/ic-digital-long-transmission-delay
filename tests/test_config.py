@@ -278,9 +278,9 @@ def test_netlist_source_key_was_removed(tmp_path):
 
 
 def test_version_is_2026_12_4():
-    # 2026.12.4 (CalVer YYYY.M.N): the version is part of every probe key, so
+    # 2026.12.5 (CalVer YYYY.M.N): the version is part of every probe key, so
     # records from 2026.12.3 miss and are simulated again.
-    assert longhaul.__version__ == "2026.12.4"
+    assert longhaul.__version__ == "2026.12.5"
     pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     assert pyproject["project"]["version"] == longhaul.__version__
 
@@ -779,19 +779,35 @@ def test_variation_sigma_defaults_to_three():
     assert load_config(CONFIG).variation_sigma == 3.0
 
 
+def _with_variation_sigma(tmp_path, value):
+    path = tmp_path / "v.toml"
+    path.write_text(CONFIG.read_text().replace("sigma = 3.0", f"sigma = {value!r}", 1))
+    return path
+
+
 @pytest.mark.parametrize("value, expected", [(1.5, 1.5), (0, 0.0)])
 def test_variation_sigma_parses(tmp_path, value, expected):
-    path = tmp_path / "v.toml"
-    path.write_text(CONFIG.read_text() + f"\n[variation]\nsigma = {value!r}\n")
-    assert load_config(path).variation_sigma == expected
+    assert load_config(_with_variation_sigma(tmp_path, value)).variation_sigma == expected
 
 
 @pytest.mark.parametrize("value", [-1, float("nan"), float("inf")])
 def test_bad_variation_sigma_names_its_key(tmp_path, value):
-    path = tmp_path / "v.toml"
-    path.write_text(CONFIG.read_text() + f"\n[variation]\nsigma = {value!r}\n")
     with pytest.raises(ConfigError, match=r"variation\.sigma"):
+        load_config(_with_variation_sigma(tmp_path, value))
+
+
+def test_variation_sigma_max_defaults_and_bounds_the_slider(tmp_path):
+    assert load_config(CONFIG).variation_sigma_max == 6.0
+    # An explicit max below sigma is refused by name.
+    path = tmp_path / "v.toml"
+    path.write_text(CONFIG.read_text().replace("sigma_max = 6.0", "sigma_max = 2.0", 1))
+    with pytest.raises(ConfigError, match=r"variation\.sigma_max"):
         load_config(path)
+    # A sigma above the default max raises the max with it when omitted.
+    path.write_text(CONFIG.read_text().replace("sigma = 3.0\nsigma_max = 6.0", "sigma = 8.0", 1))
+    cfg = load_config(path)
+    assert cfg.variation_sigma == 8.0
+    assert cfg.variation_sigma_max == 8.0
 
 
 def test_variation_sigma_does_not_enter_the_probe_identity(pdk, tmp_path):

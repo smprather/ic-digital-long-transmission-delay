@@ -823,7 +823,7 @@ def _parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--config", type=Path, required=(name != "gui"), default=None,
                        help="path to the TOML config"
-                            + (" (optional with --resume)" if name == "gui" else ""))
+                            + (" (optional with --resume / --resume-last)" if name == "gui" else ""))
         p.add_argument("--root", type=Path, default=None,
                        help="launch-directory workspace umbrella "
                             "(default: $LONGHAUL_ROOT or ./longhaul)")
@@ -880,6 +880,8 @@ def _parser() -> argparse.ArgumentParser:
         if name == "gui":
             p.add_argument("--resume", type=Path, default=None, metavar="RUN_DIR",
                            help="resume a previous GUI run directory (requires matching version)")
+            p.add_argument("--resume-last", action="store_true",
+                           help="resume the latest saved GUI session in the workspace runs directory")
             p.add_argument("--solve", type=Path, default=None,
                            help="load this Solve TOML into the Solve tab at startup")
             p.add_argument("--sweep", type=Path, default=None,
@@ -906,8 +908,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "gui":
-        if args.resume is None and args.config is None:
-            parser.error("the following arguments are required: --config (or --resume)")
+        if args.resume is None and not args.resume_last and args.config is None:
+            parser.error("the following arguments are required: --config (or --resume / --resume-last)")
+        if args.resume is not None and args.resume_last:
+            parser.error("--resume and --resume-last cannot be combined")
         if args.resume is not None:
             conflicts = [flag for flag, val in (
                 ("--root", args.root), ("--solve", args.solve),
@@ -915,6 +919,12 @@ def main(argv: list[str] | None = None) -> int:
             ) if val is not None]
             if conflicts:
                 parser.error(f"--resume cannot be combined with {', '.join(conflicts)}")
+        elif args.resume_last:
+            conflicts = [flag for flag, val in (
+                ("--solve", args.solve), ("--sweep", args.sweep), ("--opt", args.opt),
+            ) if val is not None]
+            if conflicts:
+                parser.error(f"--resume-last cannot be combined with {', '.join(conflicts)}")
     previous_run = None
     run_pinned = False
     log_path = None
@@ -922,14 +932,15 @@ def main(argv: list[str] | None = None) -> int:
         # Creating the run umbrella can itself fail (a read-only launch
         # directory or --root): that is an ordinary OSError exit below,
         # never a traceback before the error handling is in place.
-        if args.command == "gui" and args.resume is not None:
-            from longhaul.gui.state import load_gui_state
+        if args.command == "gui" and (args.resume is not None or args.resume_last):
+            from longhaul.gui.state import find_last_resumable_run, load_gui_state
 
-            snapshot = load_gui_state(args.resume)
+            resume_dir = find_last_resumable_run(args.root) if args.resume_last else args.resume
+            snapshot = load_gui_state(resume_dir)
             args._resume_state = snapshot
             if args.config is None:
                 args.config = Path(snapshot["config_path"])
-            run = open_run_paths(args.resume, activate=False)
+            run = open_run_paths(resume_dir, activate=False)
         else:
             run = create_run_paths(root=getattr(args, "root", None), activate=False)
         run.configure_matplotlib_env()

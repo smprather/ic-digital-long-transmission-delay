@@ -80,10 +80,16 @@ class CandidateRow:
     worst_tran_s: float | None = None
     energy_cycle_j: float | None = None
     area_um2: float | None = None
+    ir_drop_pct: float | None = None
     polarity_fix: str | None = None
     reason: str | None = None
     simulated: int = 0
     cached: int = 0
+    # The full result this row was scored from, kept so Solve best/selected can
+    # present it (probe, waveform, verdict, N-sigma) as the cache hit it is
+    # instead of re-solving the route. Excluded from equality and repr: rows
+    # compare by measured identity, and results are bulky.
+    result: SolveResult | None = field(default=None, compare=False, repr=False)
 
     @property
     def feasible(self) -> bool:
@@ -182,8 +188,9 @@ def _row(route: RouteInputs, result: SolveResult, wave: int,
         worst_tran_s=_derive(result, "worst_tran_s"),
         energy_cycle_j=_derive(result, "energy_cycle_j"),
         area_um2=_derive(result, "area_um2"),
+        ir_drop_pct=_derive(result, "ir_drop_pct"),
         polarity_fix=result.polarity_fix, reason=result.error,
-        simulated=result.simulated, cached=result.cached)
+        simulated=result.simulated, cached=result.cached, result=result)
 
 
 def _skipped(route: RouteInputs, message: str, wave: int,
@@ -548,6 +555,10 @@ class ScoredCandidate:
         return self.row.max_tran_ns
 
     @property
+    def result(self) -> SolveResult | None:
+        return self.row.result
+
+    @property
     def status(self) -> str:
         return self.row.status
 
@@ -598,6 +609,10 @@ class ScoredCandidate:
     @property
     def area_um2(self) -> float | None:
         return self.row.area_um2
+
+    @property
+    def ir_drop_pct(self) -> float | None:
+        return self.row.ir_drop_pct
 
     @property
     def polarity_fix(self) -> str | None:

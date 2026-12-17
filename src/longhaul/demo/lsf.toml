@@ -347,6 +347,11 @@ binary = "bin/spice-subckt-rc-reduce"
 path = "ihp-sg13cmos5l/ngspice/models/cornerMOSlv.lib"
 section = "mos_{corner}"
 
+[variation]
+# How many sigmas the early/late bounds report, and the GUI slider's max.
+sigma = 3.0
+sigma_max = 6.0
+
 # --- Try the farm path -------------------------------------------------------
 # Same self-contained demo technology as demo.toml, with execution on LSF.
 # Needs bsub/bjobs/bkill on PATH (the lsf-emulator works) and a queue named

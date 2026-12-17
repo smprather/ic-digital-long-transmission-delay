@@ -210,6 +210,7 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `polarity.restore_drive` | Yes | `int` | `>= 1`, must exist for every Vth | Restorer cell drive | — |
 | `polarity.restore_fanout` | Yes | `int` | `>= 1` | Restorer `m=` fanout load count | — |
 | `variation.sigma` | No | `float` | `3.0` (`>= 0`, `0` disables) | Sigma multiplier for early/late bounds (reporting only; not in probe key) | — |
+| `variation.sigma_max` | No | `float` | `6.0` (`> 0`, `>= sigma`) | GUI N-sigma slider maximum; omitted defaults to `max(6.0, sigma)` | — |
 
 ### `[lef]`, `[spice]`, `[spice.lpe]`, `[spice.lpe.reduce]`, `[[spice.models]]`
 
@@ -369,6 +370,10 @@ default_max_tran_ns = 0.3
 max_tran_step_ns = 0.05
 max_stages = 64
 tran_step = "auto"
+
+[variation]
+sigma = 3.0
+sigma_max = 6.0
 
 [measure]
 delay_target_swing_pct = 50.0

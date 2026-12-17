@@ -190,3 +190,29 @@ def test_exports_record_sigma_and_label_late_delay_axis(pdk, tmp_path):
     old_ax = pareto_figure(scored_view(problem, [old], {"delay": 1e-9})).axes[0]
     assert any(len(c.get_offsets()) == 1 for c in old_ax.collections)
 
+
+def test_ir_drop_pct_recorded_in_csv_pareto_and_best_json(pdk, tmp_path):
+    from longhaul.optimize_io import CSV_COLUMNS, PARETO_COLUMNS, RAW_COLUMNS
+
+    for columns in (RAW_COLUMNS, CSV_COLUMNS, PARETO_COLUMNS):
+        assert "ir_drop_pct" in columns
+
+    problem = a_problem()
+    row = CandidateRow(
+        route=make_route(pdk), status="met", n_stages=3,
+        delay_worst_s=1e-9, delay_base_s=1e-9, delay_late_s=1.1e-9,
+        ir_drop_pct=3.75, window_s=0.2e-9, energy_cycle_j=1e-12,
+        area_um2=50.0, max_tran_ns=0.5,
+    )
+    views = scored_view(problem, [row], {"delay": 1.1e-9})
+    assert views[0].ir_drop_pct == pytest.approx(3.75)
+    assert best_document(views[0], problem)["ir_drop_pct"] == pytest.approx(3.75)
+
+    publish_candidates(tmp_path / "candidates.csv", views)
+    cand_csv = next(csv.DictReader((tmp_path / "candidates.csv").open()))
+    assert float(cand_csv["ir_drop_pct"]) == pytest.approx(3.75)
+
+    write_pareto(tmp_path, views)
+    pareto_csv = next(csv.DictReader((tmp_path / "pareto.csv").open()))
+    assert float(pareto_csv["ir_drop_pct"]) == pytest.approx(3.75)
+

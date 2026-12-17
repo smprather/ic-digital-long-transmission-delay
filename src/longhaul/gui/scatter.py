@@ -23,12 +23,12 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QPushButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
+from pyqtgraph.graphicsItems.ScatterPlotItem import Symbols as PG_SYMBOLS
 
 from longhaul.gui.desktop import is_remote_display
 from longhaul.gui.theme import BORDER, CONTROL, PLOT_STYLE
@@ -48,6 +48,7 @@ KEY_WIDTH = 168  # the key column beside the plot
 # never blends into the #73ead3 Pareto front or best-design star.
 HEAT_STOPS = ("#4b6bff", "#9b5de5", "#f15bb5", "#ff924c", "#fee440")
 HEAT_LEVELS = 64  # heat colours are quantized so a large run shares brushes
+SYMBOL_SHAPES: tuple[str, ...] = ("o", "t1", "s", "d", "x", "+")  # circle, triangle, square, diamond, X, +/other
 LABELLED, UNLABELLED = 1.0, None  # a tick level's spacing tells _Axis to label it
 LOG_STEP_MIN_PX = 40.0  # a decade shorter than this gets no 2..9 lines
 LOG_MIN_TICKS = 3  # a zoom showing fewer lines than this counts in round steps
@@ -92,6 +93,14 @@ class SizeKey:
 
 
 @dataclass(frozen=True)
+class SymbolKey:
+    """One marker shape per category (or overflow 'other'), in legend order."""
+
+    title: str
+    entries: tuple[tuple[str, str], ...]  # (label, pyqtgraph symbol)
+
+
+@dataclass(frozen=True)
 class Scene:
     """Everything one drawing shows. Each per-point tuple has one entry per dot,
     in the same order; `keys` identify a dot across scenes (for selection and a
@@ -103,12 +112,14 @@ class Scene:
     ys: tuple[float, ...] = ()
     colours: tuple[str, ...] = ()
     sizes: tuple[float, ...] = ()  # diameters, px
+    symbols: tuple[str, ...] = ()
     x_label: str = ""
     y_label: str = ""
     log_x: bool = False
     log_y: bool = False
     colour_key: HeatKey | CategoryKey | None = None
     size_key: SizeKey | None = None
+    symbol_key: SymbolKey | None = None
     best: int | None = None  # index of the best design, when it is drawn
     front: tuple[int, ...] = ()  # indices on the plotted pair's front, by x
     hidden: int = 0  # dots left out because a log axis cannot show them
@@ -157,6 +168,28 @@ def category_colours(categories: Sequence, series: Sequence[str] = PLOT_STYLE.se
         rounds = i // len(series)
         out[category] = _mix(colour, toward, 1 - 0.6 ** rounds) if rounds else colour
     return out
+
+
+def category_symbols(
+    categories: Sequence[str],
+) -> tuple[dict[str, str], tuple[tuple[str, str], ...]]:
+    """Map ordered categories to marker shapes, grouping overflow past 5 into '+'."""
+    items = list(categories)
+    if not items:
+        return {}, ()
+    if len(items) <= len(SYMBOL_SHAPES):
+        mapping = {cat: SYMBOL_SHAPES[i] for i, cat in enumerate(items)}
+        entries = tuple((cat or "(none)", SYMBOL_SHAPES[i]) for i, cat in enumerate(items))
+        return mapping, entries
+    head = items[:5]
+    tail = items[5:]
+    mapping = {cat: SYMBOL_SHAPES[i] for i, cat in enumerate(head)}
+    for cat in tail:
+        mapping[cat] = SYMBOL_SHAPES[5]
+    entries = tuple((cat or "(none)", SYMBOL_SHAPES[i]) for i, cat in enumerate(head)) + (
+        (f"other ({len(tail)} more)", SYMBOL_SHAPES[5]),
+    )
+    return mapping, entries
 
 
 def dot_diameters(values: Sequence[float | None]) -> list[float]:
@@ -332,11 +365,13 @@ class _Axis(pg.AxisItem):
 
 
 class _Swatch(QWidget):
-    """A small drawn mark for the key: a dot, a ring, a star or a dashed line."""
+    """A small drawn mark for the key: a dot, symbol, ring, star, or dashed line."""
 
-    def __init__(self, kind: str, colour: str, diameter: float = DOT_PX):
+    def __init__(self, kind: str, colour: str, diameter: float = DOT_PX,
+                 symbol: str = "o"):
         super().__init__()
         self.kind, self.colour, self.diameter = kind, colour, diameter
+        self.symbol = symbol
         side = int(DOT_MAX_PX + 6)
         self.setFixedSize(QSize(side, max(14, int(diameter) + 4)))
 
@@ -350,6 +385,14 @@ class _Swatch(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(colour)
             painter.drawEllipse(centre, r, r)
+        elif self.kind == "symbol":
+            painter.save()
+            painter.translate(centre)
+            painter.scale(self.diameter, self.diameter)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(colour)
+            painter.drawPath(PG_SYMBOLS.get(self.symbol, PG_SYMBOLS["o"]))
+            painter.restore()
         elif self.kind == "ring":
             painter.setPen(QPen(colour, 2.0))
             painter.drawEllipse(centre, r, r)
@@ -437,7 +480,7 @@ class _KeyPanel(QScrollArea):
     """The column beside the plot: what colour, size and the marks mean, and how to
     move around. It never covers the data, and it scrolls when it is long."""
 
-    def __init__(self, on_fit: Callable[[], None]):
+    def __init__(self):
         super().__init__()
         self.setFixedWidth(KEY_WIDTH)
         self.setWidgetResizable(True)
@@ -448,16 +491,12 @@ class _KeyPanel(QScrollArea):
         self._layout.setContentsMargins(6, 2, 4, 2)
         self._layout.setSpacing(2)
         self.setWidget(self._body)
-        self.fit_button = QPushButton("Fit")
-        self.fit_button.setToolTip("Show every point again (double-click or F)")
-        self.fit_button.clicked.connect(on_fit)
         self.help = QLabel(NAVIGATION_HELP)
         self.help.setStyleSheet(f"color: {PLOT_STYLE.muted}; font-size: 8pt;")
         self._texts: list[str] = []
         self._dynamic: list[QWidget] = []
         self._signature: tuple | None = None  # what the shown key displays
         self._layout.addStretch(1)
-        self._layout.addWidget(self.fit_button)
         self._layout.addWidget(self.help)
 
     def texts(self) -> list[str]:
@@ -468,8 +507,9 @@ class _KeyPanel(QScrollArea):
         # A live refresh arrives many times with the same key: only the
         # keys, the marks' presence and the hidden count decide what is
         # drawn, so an unchanged signature keeps the existing widgets.
-        signature = (scene.colour_key, scene.size_key, bool(scene.items),
-                     scene.best is not None, bool(scene.front), scene.hidden)
+        signature = (scene.colour_key, scene.size_key, scene.symbol_key,
+                     bool(scene.items), scene.best is not None, bool(scene.front),
+                     scene.hidden)
         if signature == self._signature:
             return
         self._signature = signature
@@ -522,6 +562,10 @@ class _KeyPanel(QScrollArea):
             title(f"Size: {scene.size_key.title}")
             for text, diameter in scene.size_key.entries:
                 row(_Swatch("dot", PLOT_STYLE.muted, diameter), text)
+        if scene.symbol_key is not None:
+            title(f"Symbol: {scene.symbol_key.title}")
+            for label, sym in scene.symbol_key.entries:
+                row(_Swatch("symbol", PLOT_STYLE.ink, 10.0, symbol=sym), label)
         if scene.items:
             title("Marks")
             row(_Swatch("ring", PLOT_STYLE.ink, 12), "selected row")
@@ -654,7 +698,7 @@ class ScatterView(QWidget):
         for item in (self._front, self._dots, self._best, self._ring, self._message):
             self.plot_item.addItem(item)
 
-        self.key = _KeyPanel(self.fit)
+        self.key = _KeyPanel()
         self.card = _HoverCard(self)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -694,8 +738,14 @@ class ScatterView(QWidget):
                 self._shown_labels[name] = label
 
         brushes = _brushes(scene.colours)
+        symbols = (
+            list(scene.symbols)
+            if len(scene.symbols) == len(self._xs) and len(self._xs) > 0
+            else "o"
+        )
         self._dots.setData(x=self._xs, y=self._ys, size=list(scene.sizes) or DOT_PX,
-                           brush=brushes, pen=None, data=list(range(len(scene.items))))
+                           brush=brushes, pen=None, symbol=symbols,
+                           data=list(range(len(scene.items))))
         if scene.front:
             fx, fy = front_steps([self._xs[i] for i in scene.front],
                                  [self._ys[i] for i in scene.front])

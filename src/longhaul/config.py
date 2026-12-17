@@ -208,6 +208,7 @@ class Config:
     decap_pin_ohms: Range = field(
         default_factory=lambda: DEFAULT_DECAP_PIN_OHMS_RANGE)
     decap_neighbors_default: bool = False
+    variation_sigma_max: float = 6.0
 
     @property
     def config_dir(self) -> Path:
@@ -681,6 +682,7 @@ DEFAULT_SCALE_RANGE = Range(default=1.0, min=0.0, max=2.0, step=0.05)
 DEFAULT_VDD_BOOST_RANGE = Range(default=0.0, min=-10.0, max=20.0, step=1.0)
 DEFAULT_DECAP_COUNT_MAX = 8
 DEFAULT_DECAP_PIN_OHMS_RANGE = Range(default=0.0, min=0.0, max=500.0, step=50.0)
+DEFAULT_VARIATION_SIGMA_MAX = 6.0
 
 
 def _decap_pin_ohms_range(root: dict) -> Range:
@@ -1054,16 +1056,21 @@ def _liberty_skip_kinds(root: dict) -> tuple[str, ...]:
     return kinds
 
 
-def _variation_sigma(root: dict) -> float:
-    """The [variation] sigma multiplier: how many sigmas the bounds report.
+def _variation_settings(root: dict) -> tuple[float, float]:
+    """The [variation] sigma multiplier and GUI slider upper bound.
 
-    0 disables variation; it changes no simulation, so it is not part of the
-    probe identity.
+    `sigma` (default 3.0; 0 disables variation) changes no simulation, so it is
+    not part of the probe identity. `sigma_max` (default max(6.0, sigma)) sets
+    the initial GUI N-sigma slider maximum.
     """
     table = _optional_table(root, "variation")
-    if table is None or "sigma" not in table:
-        return 3.0
-    return _positive_float(table, "sigma", "variation", allow_zero=True)
+    if table is None:
+        return 3.0, DEFAULT_VARIATION_SIGMA_MAX
+    sigma = (_positive_float(table, "sigma", "variation", allow_zero=True)
+             if "sigma" in table else 3.0)
+    sigma_max = (_positive_float(table, "sigma_max", "variation", allow_zero=False)
+                 if "sigma_max" in table else max(DEFAULT_VARIATION_SIGMA_MAX, sigma))
+    return sigma, sigma_max
 
 
 def _check_values(cfg: Config) -> None:
@@ -1101,6 +1108,14 @@ def _check_values(cfg: Config) -> None:
             f"config key measure.ir_drop: window_start_pct and window_end_pct "
             f"must satisfy 0 <= start < end <= 100, got "
             f"{cfg.ir_window_start_pct!r} and {cfg.ir_window_end_pct!r}")
+    if not (math.isfinite(cfg.variation_sigma_max) and cfg.variation_sigma_max > 0):
+        raise ConfigError(
+            f"config key variation.sigma_max must be finite and above 0, "
+            f"got {cfg.variation_sigma_max}")
+    if cfg.variation_sigma > cfg.variation_sigma_max:
+        raise ConfigError(
+            f"config key variation.sigma ({cfg.variation_sigma:g}) cannot exceed "
+            f"variation.sigma_max ({cfg.variation_sigma_max:g})")
 
 
 def load_config(path: Path) -> Config:
@@ -1170,6 +1185,7 @@ def load_config(path: Path) -> Config:
     rc_backend = _rc_backend(root)
     magic_keys = rc_backend == "magic"
     decap_regex, decap_default_cell, decap_count_default, decap_count_max, decap_pin_ohms, decap_neighbors_default = _decap_settings(root)
+    variation_sigma, variation_sigma_max = _variation_settings(root)
 
     cfg = Config(
         path=path,
@@ -1254,7 +1270,8 @@ def load_config(path: Path) -> Config:
         deck_lines=_deck_lines(root),
         rc_backend=rc_backend,
         models=tuple(models),
-        variation_sigma=_variation_sigma(root),
+        variation_sigma=variation_sigma,
+        variation_sigma_max=variation_sigma_max,
         scan_start=_scan_start(root),
         probe_window=_probe_window(root),
         execution_lsf=_lsf_settings(root, base),

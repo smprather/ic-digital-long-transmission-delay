@@ -157,15 +157,20 @@ def test_setting_names_and_section_headings_are_shared(win):
             "Width", "Spacing", "Below density", "Above density", "Below scale",
             "Above scale", "Via cuts", "Supply R"} <= labels
     assert "Cell" not in labels and "Max tran" not in labels
-    assert win.width_slider._readout.text().endswith("× min")
+    # The unit sits outside the value box, never inside it.
+    assert win.width_slider._readout.text() == "1.0"
+    assert win.width_slider._unit_label.text() == "× min"
     win.main_tabs.setCurrentIndex(2)
     opt = win.optimize_tab
     headings = {h.text(): h for h in opt.findChildren(SectionHeading)}
-    assert {"Objective", "Knobs", "Fixed parameters", "Search"} <= headings.keys()
-    assert headings["Objective"].hint_text() == (
-        "Weights; delay defaults to 1. Each term is divided by the fixed "
-        "reference design's value.")
-    assert headings["Knobs"].hint_text() == "Locked = one value; Search = free to optimize."
+    assert {"Weighted Objectives", "Search Parameters", "Fixed Parameters", "Optimization Settings"} <= headings.keys()
+    # The setup section titles are set larger than the body labels they
+    # separate; the subsections inside Fixed Parameters stay at body size.
+    body = opt.summary_label.font().pointSizeF()
+    assert headings["Fixed Parameters"].title_label.font().pointSizeF() > body
+    assert headings["Weighted Objectives"].title_label.font().pointSizeF() > body
+    assert headings["Inputs"].title_label.font().pointSizeF() == body
+    assert headings["Geometry"].title_label.font().pointSizeF() == body
     assert opt.fixed_content.isVisibleTo(opt)
     assert not opt.findChildren(QGroupBox) and not win.sweep_tab.findChildren(QGroupBox)
 

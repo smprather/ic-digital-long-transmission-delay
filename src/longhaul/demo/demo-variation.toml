@@ -371,5 +371,6 @@ path = "ihp-sg13cmos5l/ngspice/models/cornerMOSlv.lib"
 section = "mos_{corner}"
 
 [variation]
-# How many sigmas the early/late bounds report.
+# How many sigmas the early/late bounds report, and the GUI slider's max.
 sigma = 3.0
+sigma_max = 6.0

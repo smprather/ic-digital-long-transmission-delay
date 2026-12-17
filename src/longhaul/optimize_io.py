@@ -21,7 +21,8 @@ GREY = "#9aa4b2"
 ROUTE_COLUMNS = ROUTE_SCALAR_FIELDS
 # Base delay first, then the variation-aware measurements the objectives read.
 MEASURE_COLUMNS = ("delay_worst_s", "delay_base_s", "delay_late_s", "window_s",
-                   "sigma_early_s", "sigma_late_s", "energy_cycle_j", "area_um2")
+                   "sigma_early_s", "sigma_late_s", "energy_cycle_j", "area_um2",
+                   "ir_drop_pct")
 RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
                                 "space_um", "track_pitch_um")
                + MEASURE_COLUMNS
@@ -35,7 +36,7 @@ PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "n_stages"
                                    "space_um", "track_pitch_um",
                                    "delay_worst_s", "delay_base_s", "delay_late_s",
                                    "window_s", "sigma_early_s", "sigma_late_s",
-                                   "energy_cycle_j", "area_um2", "objective"))
+                                   "energy_cycle_j", "area_um2", "ir_drop_pct", "objective"))
 
 
 def new_optimization_dir(root: Path, name: str) -> Path:
@@ -71,7 +72,8 @@ def _raw_document(row: CandidateRow) -> dict:
                window_s=row.window_s,
                sigma_early_s=row.sigma_early_s, sigma_late_s=row.sigma_late_s,
                worst_tran_s=row.worst_tran_s, energy_cycle_j=row.energy_cycle_j,
-               area_um2=row.area_um2, wave=row.wave, seconds=row.seconds,
+               area_um2=row.area_um2, ir_drop_pct=row.ir_drop_pct,
+               wave=row.wave, seconds=row.seconds,
                simulated=row.simulated, cached=row.cached)
     return doc
 
@@ -161,6 +163,7 @@ def best_document(candidate, problem: Problem, stopped: str | None = None) -> di
         "worst_tran_s": candidate.worst_tran_s,
         "energy_cycle_j": candidate.energy_cycle_j,
         "area_um2": candidate.area_um2,
+        "ir_drop_pct": getattr(candidate, "ir_drop_pct", None),
         "polarity_fix": candidate.polarity_fix,
         "objective": getattr(candidate, "score", None),
     }

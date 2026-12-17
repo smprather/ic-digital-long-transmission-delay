@@ -12,9 +12,23 @@ from decimal import Decimal
 from pathlib import Path
 from typing import cast
 
-from PyQt6.QtCore import QMetaObject, QPoint, Qt, QThread, QTimer, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QFont
+from PyQt6.QtCore import (
+    QEvent,
+    QMetaObject,
+    QObject,
+    QPoint,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    pyqtSignal,
+    pyqtSlot,
+)
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -28,6 +42,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QTableView,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -65,7 +80,9 @@ from longhaul.gui.scatter import (
     HeatKey,
     ScatterView,
     Scene,
+    SymbolKey,
     category_colours,
+    category_symbols,
     dot_diameters,
     front_indices,
     heat_colours,
@@ -85,7 +102,7 @@ from longhaul.gui.table_filter import (
 from longhaul.gui.table_filter import (
     Range as FilterRange,
 )
-from longhaul.gui.theme import PLOT_STYLE
+from longhaul.gui.theme import BORDER, PLOT_STYLE
 from longhaul.gui.widgets import (
     ABOVE_DENSITY_HELP,
     ABOVE_SCALE_HELP,
@@ -95,6 +112,7 @@ from longhaul.gui.widgets import (
     FOX_DENSITY_HELP,
     LAYER_ABOVE_HELP,
     LAYER_BELOW_HELP,
+    NAME_WIDTH,
     NONE_ABOVE_DENSITY_HELP,
     ChoiceSlider,
     FloatSlider,
@@ -152,10 +170,13 @@ MAX_SHOWN_CHOICES = 6  # a list knob's choice box scrolls past this many rows
 FILTERS = ("Feasible", "Failed", "All")
 RESIZE_ROWS = 200  # columns fit the widest text among this many rows, not every row
 
-MEASUREMENT_COLUMNS = ("Stages", "Base delay (ps)", "Late variation delay (ps)",
-                       "Window (ps)", "Sigma early (ps)", "Sigma late (ps)",
-                       "Delay / length (ps/mm)", "Energy (pJ)", "Area (µm²)",
-                       "Objective")
+MEASUREMENT_COLUMNS = ("Rank", "Stages", "Late variation delay (ps)",
+                       "IR drop (%)", "Energy (pJ)", "Area (µm²)", "Objective",
+                       "Window (ps)", "Base delay (ps)",
+                       "Delay / length (ps/mm)", "Sigma early (ps)",
+                       "Sigma late (ps)")
+_PRIMARY_KNOB_ORDER = ("family", "drive", "layer", "width_factor")
+_TRAILING_KNOB_ORDER = ("max_tran_ns", "vth")
 
 
 def _delay_per_mm(view: ScoredCandidate) -> float | None:
@@ -190,13 +211,14 @@ class _Column:
 #: The size choice that draws every dot the same size. It heads the list and
 #: is the default, so size means nothing until the user asks it to.
 _SIZE_NOTHING = "Nothing"
+_SYMBOL_NOTHING = "Nothing"
 
 #: Dot size measures a physical magnitude of the design: the measurements,
 #: plus drive strength and route width when those knobs are free. Discrete
 #: knobs (Vth, family, layer), stage counts, variation spreads and the
 #: dimensionless objective do not belong here; they already have colour and axes.
 _SIZE_MENUS = ("Area", "Energy", "Late variation delay", "Base delay", "Window",
-               "Drive", "Width")
+               "IR drop", "Drive", "Width")
 
 
 def _time_column(base: str, getter, views, *, heat: bool = True,
@@ -218,46 +240,54 @@ def _time_column(base: str, getter, views, *, heat: bool = True,
                    lower_better=lower_better)
 
 
+def _knob_column(knob: str) -> _Column | None:
+    if knob == "vth":
+        return _Column(setting_label("vth"), lambda v: v.route.vth)
+    if knob == "family":
+        return _Column(setting_label("family"), lambda v: v.route.family)
+    if knob == "drive":
+        return _Column(setting_label("drive"), lambda v: str(v.route.drive),
+                       lambda v: v.route.drive, lambda v: v.route.drive,
+                       discrete=True)
+    if knob == "layer":
+        return _Column(setting_label("layer"), lambda v: v.route.layer)
+    if knob == "width_factor":
+        return _Column("Width (× min)",
+                       lambda v: f"{v.route.width_factor:.1f}",
+                       lambda v: v.route.width_factor,
+                       lambda v: v.route.width_factor, heat=True)
+    if knob == "max_tran_ns":
+        return _Column("Max transition (ns)",
+                       lambda v: f"{v.max_tran_ns:.1f}",
+                       lambda v: v.max_tran_ns, lambda v: v.max_tran_ns,
+                       heat=True)
+    return None
+
+
 def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
     """The free knobs (minus spacing) and the measurements, in table order.
 
     Only a live parameter earns a column; a locked knob stays in the base
     summary. Stages counts route stages, not a restorer."""
+    free_set = set(problem.free_knobs) if problem is not None else set()
     specs: list[_Column] = []
-    for knob in (problem.free_knobs if problem is not None else ()):
-        if knob == "vth":
-            specs.append(_Column(setting_label("vth"), lambda v: v.route.vth))
-        elif knob == "family":
-            specs.append(_Column(setting_label("family"), lambda v: v.route.family))
-        elif knob == "drive":
-            specs.append(_Column(setting_label("drive"), lambda v: str(v.route.drive),
-                                 lambda v: v.route.drive, lambda v: v.route.drive,
-                                 discrete=True))
-        elif knob == "layer":
-            specs.append(_Column(setting_label("layer"), lambda v: v.route.layer))
-        elif knob == "width_factor":
-            specs.append(_Column("Width (× min)",
-                                 lambda v: f"{v.route.width_factor:.1f}",
-                                 lambda v: v.route.width_factor,
-                                 lambda v: v.route.width_factor, heat=True))
-        elif knob == "max_tran_ns":
-            specs.append(_Column("Max transition (ns)",
-                                 lambda v: f"{v.max_tran_ns:.1f}",
-                                 lambda v: v.max_tran_ns, lambda v: v.max_tran_ns,
-                                 heat=True))
+    for knob in _PRIMARY_KNOB_ORDER:
+        if knob in free_set:
+            col = _knob_column(knob)
+            if col is not None:
+                specs.append(col)
     # Stages is a count with an order, so it colours by a scale like a measurement.
     specs.append(_Column("Stages", lambda v: "" if v.n_stages is None else str(v.n_stages),
                          lambda v: v.n_stages, lambda v: v.n_stages, heat=True,
                          discrete=True, integer=True))
     specs.extend((
-        _time_column("Base delay", lambda v: v.delay_base_s, views),
         _time_column("Late variation delay", lambda v: v.delay_late_s, views),
-        _time_column("Window", lambda v: v.window_s, views),
-        _time_column("Sigma early", lambda v: v.sigma_early_s, views, heat=False),
-        _time_column("Sigma late", lambda v: v.sigma_late_s, views, heat=False),
-        _Column("Delay / length (ps/mm)",
-                lambda v: "" if _delay_per_mm(v) is None else f"{_delay_per_mm(v):.1f}",
-                _delay_per_mm, _delay_per_mm, heat=True, lower_better=True),
+        _Column("IR drop (%)",
+                lambda v: ("" if getattr(v, "ir_drop_pct", None) is None
+                           else f"{v.ir_drop_pct:.2f}"),
+                lambda v: getattr(v, "ir_drop_pct", None),
+                lambda v: getattr(v, "ir_drop_pct", None),
+                heat=True, lower_better=True),
         _Column("Energy (pJ)", lambda v: display_text("energy", v.energy_cycle_j, ".3g"),
                 lambda v: v.energy_cycle_j,
                 lambda v: None if v.energy_cycle_j is None else v.energy_cycle_j * 1e12,
@@ -267,7 +297,19 @@ def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
                 lower_better=True),
         _Column("Objective", lambda v: "" if v.score is None else score_text(v.score),
                 lambda v: v.score, lambda v: v.score, heat=True, lower_better=True),
+        _time_column("Window", lambda v: v.window_s, views),
+        _time_column("Base delay", lambda v: v.delay_base_s, views),
+        _Column("Delay / length (ps/mm)",
+                lambda v: "" if _delay_per_mm(v) is None else f"{_delay_per_mm(v):.1f}",
+                _delay_per_mm, _delay_per_mm, heat=True, lower_better=True),
+        _time_column("Sigma early", lambda v: v.sigma_early_s, views, heat=False),
+        _time_column("Sigma late", lambda v: v.sigma_late_s, views, heat=False),
     ))
+    for knob in _TRAILING_KNOB_ORDER:
+        if knob in free_set:
+            col = _knob_column(knob)
+            if col is not None:
+                specs.append(col)
     return specs
 
 
@@ -316,6 +358,57 @@ def _grid_default(knob: str, route: RouteInputs, cfg, main=None) -> str:
     return f"{rng.min:g}:{rng.max:g}:{rng.step:g}"
 
 
+_PADLOCK_ICONS: dict[bool, QIcon] = {}
+
+
+def _padlock_icon(open_: bool) -> QIcon:
+    """A hand-drawn padlock for the knob lock toggles: the closed one's shackle
+    legs sit in the body, the open one's swings clear of it, so the two states
+    are unmistakable at button size. Drawn rather than taken from the icon
+    theme, whose open/closed pair often differs by a hair (or is missing)."""
+    cached = _PADLOCK_ICONS.get(open_)
+    if cached is not None:
+        return cached
+    pix = QPixmap(48, 48)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    arc = QRectF(15, 7, 18, 18)  # circle centre (24, 16), radius 9
+
+    def draw_shackle(pen: QPen) -> None:
+        painter.setPen(pen)
+        if open_:
+            painter.drawArc(arc, 35 * 16, 145 * 16)  # over the top, free at right
+            painter.drawLine(15, 16, 15, 25)
+        else:
+            painter.drawArc(arc, 0, 180 * 16)
+            painter.drawLine(15, 16, 15, 25)
+            painter.drawLine(33, 16, 33, 25)
+
+    # A light shackle on a dark halo, so its top reads on a dark button face
+    # as well as a light one.
+    halo = QPen(QColor("#10151a"))
+    halo.setWidthF(7.0)
+    halo.setCapStyle(Qt.PenCapStyle.RoundCap)
+    draw_shackle(halo)
+    shackle = QPen(QColor("#f5f7f9"))
+    shackle.setWidthF(4.0)
+    shackle.setCapStyle(Qt.PenCapStyle.RoundCap)
+    draw_shackle(shackle)
+    body_colour = QColor("#12a594")  # same teal either state; the shackle shows it
+    painter.setPen(QPen(QColor("#10151a"), 2.5))
+    painter.setBrush(body_colour)
+    painter.drawRoundedRect(QRectF(12, 24, 24, 18), 3, 3)
+    painter.setPen(QPen(Qt.PenStyle.NoPen))
+    painter.setBrush(QColor("#10151a"))
+    painter.drawEllipse(QRectF(21, 28, 6, 6))
+    painter.drawPolygon(QPoint(23, 32), QPoint(25, 32), QPoint(24, 37))
+    painter.end()
+    icon = QIcon(pix)
+    _PADLOCK_ICONS[open_] = icon
+    return icon
+
+
 class KnobEdit(QWidget):
     """One knob: a Locked value, or a Search grid.
 
@@ -331,7 +424,8 @@ class KnobEdit(QWidget):
 
     changed = pyqtSignal(str)
 
-    def __init__(self, knob: str, default_spec, choices: tuple = ()) -> None:
+    def __init__(self, knob: str, default_spec, choices: tuple = (),
+                 *, padlock: bool = False) -> None:
         super().__init__()
         self.knob = knob
         self.numeric = knob not in CATEGORICAL
@@ -339,11 +433,31 @@ class KnobEdit(QWidget):
         self._sync = False
         self._searched = False  # a categorical knob ticks everything only once
         self._loaded: tuple | None = None  # a file's list, kept exactly while its ticks stand
+        # A padlock toggle stands in for the Locked/Search dropdown (the combo
+        # still holds the mode, hidden); an enumerated knob picks its locked
+        # value from its choices instead of typing it. The locked editor is
+        # greyed out, not hidden, while searching.
+        self._padlock = padlock
 
         self.mode = QComboBox()
         self.mode.addItems(["Locked", "Search"])
-        self.locked = QLineEdit()
+        if padlock and choices:
+            self.locked = QComboBox()
+            for value in choices:
+                self.locked.addItem(format_value(value), value)
+        else:
+            self.locked = QLineEdit()
         self.locked.setMinimumWidth(90)
+        self.lock_toggle: QPushButton | None = None
+        if padlock:
+            self.lock_toggle = QPushButton()
+            self.lock_toggle.setCheckable(True)
+            self.lock_toggle.setChecked(True)  # closed padlock = Locked
+            self.lock_toggle.setFixedSize(28, 28)
+            self.lock_toggle.setIconSize(QSize(24, 24))
+            self.lock_toggle.setToolTip("Locked: click to search")
+            self.lock_toggle.setAccessibleName(f"{setting_label(knob)} lock")
+            self.lock_toggle.toggled.connect(self._on_lock_toggle)
         self.kind = QComboBox()
         self.kind.addItems(["Range", "List"])
         self.lo = QLineEdit()
@@ -377,10 +491,6 @@ class KnobEdit(QWidget):
         for label, edit in (("Min", self.lo), ("Max", self.hi), ("Step", self.step)):
             range_row.addWidget(QLabel(label))
             range_row.addWidget(edit)
-        if unit:
-            self.range_unit = QLabel(unit)
-            self.range_unit.setProperty("role", "muted")
-            range_row.addWidget(self.range_unit)
         range_row.addStretch(1)
 
         self.free_box = QWidget()
@@ -395,17 +505,30 @@ class KnobEdit(QWidget):
         free_column.addWidget(self.range_box)
         free_column.addWidget(self.choices)
 
+        # The unit is factored out beside the name ("Width × min", the unit in
+        # muted grey) instead of trailing every editor on the row.
         name = QLabel(setting_label(knob))
         name.setMinimumWidth(108)
-        top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
-        top.addWidget(name)
-        top.addWidget(self.mode)
-        top.addWidget(self.locked, 1)
+        name_row = QHBoxLayout()
+        name_row.setContentsMargins(0, 0, 0, 0)
+        name_row.setSpacing(4)
+        name_row.addWidget(name)
+        self.unit_label = None
         if unit:
             self.unit_label = QLabel(unit)
             self.unit_label.setProperty("role", "muted")
-            top.addWidget(self.unit_label)
+            name_row.addWidget(self.unit_label)
+        name_row.addStretch(1)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        if self.lock_toggle is not None:
+            # The padlock leads the row, left of the knob's name.
+            top.addWidget(self.lock_toggle)
+            self.mode.setVisible(False)
+        top.addLayout(name_row)
+        if self.lock_toggle is None:
+            top.addWidget(self.mode)
+        top.addWidget(self.locked, 1)
 
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
@@ -416,7 +539,23 @@ class KnobEdit(QWidget):
         self.mode.currentTextChanged.connect(self._on_mode)
         self.kind.currentTextChanged.connect(self._on_kind)
         self.choices.itemChanged.connect(self._on_tick)
+        self._prefilled = False
         self._show_mode()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt override name
+        super().showEvent(event)
+        if not self._prefilled:
+            # The search editors are visible (greyed) while locked, so fill
+            # them with the default grid rather than leaving blank boxes.
+            # Deferred to first show: the default may consult the Solve tab,
+            # which does not exist yet while the window is being built.
+            self._prefilled = True
+            self._sync = True
+            try:
+                self._apply_text(self._default_spec(self.knob))
+            finally:
+                self._sync = False
+            self._show_mode()
 
     # -- state --------------------------------------------------------------------
 
@@ -433,10 +572,45 @@ class KnobEdit(QWidget):
         self._sync = True
         try:
             self.mode.setCurrentText("Locked")
-            self.locked.setText(format_value(value))
+            self._set_locked_value(value)
         finally:
             self._sync = False
         self._show_mode()
+
+    def locked_text(self) -> str:
+        """The locked editor's text form, for a typed entry or a dropdown alike."""
+        if isinstance(self.locked, QComboBox):
+            value = self.locked.currentData()
+            return format_value(value) if value is not None else self.locked.currentText()
+        return self.locked.text()
+
+    def set_locked_text(self, text: str) -> None:
+        if isinstance(self.locked, QComboBox):
+            index = self.locked.findText(text)
+            if index >= 0:
+                self.locked.setCurrentIndex(index)
+                return
+            self.locked.addItem(text, text)
+            self.locked.setCurrentIndex(self.locked.count() - 1)
+        else:
+            self.locked.setText(text)
+
+    def _set_locked_value(self, value) -> None:
+        if isinstance(self.locked, QComboBox):
+            index = self.locked.findData(value)
+            if index < 0:
+                # A loaded value this tech's choices don't list: keep it
+                # selectable rather than silently dropping it.
+                self.locked.addItem(format_value(value), value)
+                index = self.locked.count() - 1
+            self.locked.setCurrentIndex(index)
+        else:
+            self.locked.setText(format_value(value))
+
+    def _on_lock_toggle(self, locked: bool) -> None:
+        target = "Locked" if locked else "Search"
+        if self.mode.currentText() != target:
+            self.mode.setCurrentText(target)
 
     def set_spec(self, spec) -> None:
         """Show a typed free grid (a KnobRange, a tuple or "all")."""
@@ -561,21 +735,41 @@ class KnobEdit(QWidget):
 
     def _show_mode(self) -> None:
         free = self.free()
-        self.locked.setVisible(not free)
-        self.free_box.setVisible(free)
-        if not free:
-            return
+        if self.lock_toggle is not None:
+            # The locked dropdown stays (greyed out) while searching, so the
+            # row's shape does not jump; the padlock shows the mode instead.
+            self.locked.setVisible(True)
+            self.locked.setEnabled(not free)
+            self.lock_toggle.blockSignals(True)
+            try:
+                self.lock_toggle.setChecked(not free)
+                self.lock_toggle.setIcon(_padlock_icon(free))
+                self.lock_toggle.setText("")
+            finally:
+                self.lock_toggle.blockSignals(False)
+            self.lock_toggle.setToolTip(
+                "Searching: click to lock" if free
+                else "Locked: click to search")
+        else:
+            self.locked.setVisible(not free)
+        # With a padlock the search editors never disappear: locking greys
+        # them out in place, so the layout does not jump between modes.
+        self.free_box.setVisible(free or self.lock_toggle is not None)
         if not self.numeric:
             self.kind.setVisible(False)
             self.range_box.setVisible(False)
             self.values.setVisible(False)
             self.choices.setVisible(True)
-            return
-        self.choices.setVisible(False)
-        self.kind.setVisible(True)
-        ranged = self.kind.currentText() == "Range"
-        self.range_box.setVisible(ranged)
-        self.values.setVisible(not ranged)
+        else:
+            self.choices.setVisible(False)
+            self.kind.setVisible(True)
+            ranged = self.kind.currentText() == "Range"
+            self.range_box.setVisible(ranged)
+            self.values.setVisible(not ranged)
+        if self.lock_toggle is not None:
+            for widget in (self.kind, self.values, self.lo, self.hi, self.step,
+                           self.choices):
+                widget.setEnabled(free)
 
 
 class OptimizeWorker(QThread):
@@ -745,9 +939,7 @@ class OptimizeTab(QWidget):
         objective_layout = QVBoxLayout(objective_box)
         objective_layout.setContentsMargins(0, 0, 0, 0)
         objective_layout.addWidget(SectionHeading(
-            "Objective",
-            "Weights; delay defaults to 1. Each term is divided by the fixed "
-            "reference design's value."))
+            "Weighted Objectives", large=True))
         objective_layout.addWidget(self.weighted_box)
 
         # -- knobs -----------------------------------------------------------------
@@ -756,17 +948,16 @@ class OptimizeTab(QWidget):
         knob_layout = QVBoxLayout(knob_box)
         knob_layout.setContentsMargins(0, 0, 0, 0)
         knob_layout.addWidget(SectionHeading(
-            "Knobs", "Locked = one value; Search = free to optimize."))
-        for name in KNOBS:
+            "Search Parameters", large=True))
+        for index, name in enumerate(KNOBS):
             choices = knob_choices(tech, name) if name in CATEGORICAL else ()
-            row = KnobEdit(name, self._default_spec, choices)
+            row = KnobEdit(name, self._default_spec, choices, padlock=True)
             self.knobs[name] = row
+            if index:
+                # A knob's tick list / editors end flush against the next row;
+                # give every knob some air above it.
+                knob_layout.addSpacing(10)
             knob_layout.addWidget(row)
-        tip = QLabel("Search tries the ticked values of a list knob, or a comma list "
-                     "or min:max:step range of a number.")
-        tip.setWordWrap(True)
-        tip.setProperty("role", "muted")
-        knob_layout.addWidget(tip)
 
         # -- fixed geometry --------------------------------------------------------
         # Anchored fields can be set but never searched. The plane rules follow
@@ -799,21 +990,23 @@ class OptimizeTab(QWidget):
             sentinel_available=True, default="one_above")
         self.below_density_slider = FloatSlider(
             setting_label("below_density"), "", tech.cfg.below_density,
-            editable_max=False)
+            editable_max=False, editable_value=False)
         self.below_density_slider.setToolTip(BELOW_DENSITY_HELP)
         self.above_density_slider = FloatSlider(
             setting_label("above_density"), "", tech.cfg.above_density,
-            editable_max=False)
+            editable_max=False, editable_value=False)
         self.above_density_slider.setToolTip(ABOVE_DENSITY_HELP)
         self.spacing_slider = FloatSlider(setting_label("spacing_factor"), "× min",
-                                          tech.cfg.spacing_factor)
+                                          tech.cfg.spacing_factor,
+                                          editable_value=False)
         self.via_slider = ChoiceSlider(
             setting_label("via_cuts"), [str(cut) for cut in tech.cfg.via_cut_choices])
         self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
-                                         tech.cfg.supply_pin_ohms)
+                                         tech.cfg.supply_pin_ohms,
+                                         editable_value=False)
         self.vdd_boost_slider = FloatSlider(
             setting_label("vdd_boost_pct"), "%", tech.cfg.vdd_boost_pct,
-            editable_max=False)
+            editable_max=False, editable_value=False)
         self.vdd_boost_slider.setToolTip(vdd_boost_tooltip(tech.pvt.voltage))
         self.vdd_boost_voltage_label = QLabel("")
         self.vdd_boost_voltage_label.setWordWrap(True)
@@ -839,12 +1032,13 @@ class OptimizeTab(QWidget):
         self.decap_count_slider = FloatSlider(
             setting_label("decap_count"), "",
             Range(float(decap_default_count), 0.0, float(max(1, decap_max)), 1.0),
-            editable_max=False)
+            editable_max=False, editable_value=False)
         self.decap_count_slider.setValue(float(decap_default_count), preserve_exact=True)
         decap_pin_rng = getattr(
             tech.cfg, "decap_pin_ohms", Range(0.0, 0.0, 500.0, 50.0))
         self.decap_pin_slider = FloatSlider(
-            setting_label("decap_pin_ohms"), "ohm", decap_pin_rng)
+            setting_label("decap_pin_ohms"), "ohm", decap_pin_rng,
+            editable_value=False)
         self.decap_pin_slider.setToolTip(
             "VDD and VSS resistance between the driver and each decap cell instance"
         )
@@ -857,33 +1051,53 @@ class OptimizeTab(QWidget):
             self.decap_pin_slider.setEnabled(False)
             self.decap_neighbors_check.setEnabled(False)
         self.below_scale_slider = FloatSlider(
-            setting_label("below_scale"), "×", tech.cfg.below_scale)
+            setting_label("below_scale"), "×", tech.cfg.below_scale,
+            editable_value=False)
         self.above_scale_slider = FloatSlider(
-            setting_label("above_scale"), "×", tech.cfg.above_scale)
+            setting_label("above_scale"), "×", tech.cfg.above_scale,
+            editable_value=False)
         self.below_scale_slider.setToolTip(BELOW_SCALE_HELP)
         self.above_scale_slider.setToolTip(ABOVE_SCALE_HELP)
-        sigma_high = max(10.0, tech.cfg.variation_sigma)
+        sigma_high = max(tech.cfg.variation_sigma_max, tech.cfg.variation_sigma)
         self.sigma_slider = FloatSlider(
             "N sigma", "", Range(min(tech.cfg.variation_sigma, sigma_high), 0.0,
-                                 sigma_high, 0.5))
+                                 sigma_high, 0.5),
+            editable_value=False)
         self.sigma_slider.setValue(tech.cfg.variation_sigma, preserve_exact=True)
+        fixed_sliders = (
+            self.sigma_slider, self.spacing_slider, self.via_slider,
+            self.below_density_slider, self.below_scale_slider,
+            self.above_density_slider, self.above_scale_slider,
+            self.supply_slider, self.vdd_boost_slider,
+            self.decap_count_slider, self.decap_pin_slider,
+        )
+        fm = QFontMetrics(self.font())
+        fixed_label_w = max(
+            NAME_WIDTH,
+            *(s.label_width_hint() for s in fixed_sliders),
+            fm.horizontalAdvance(setting_label("length_um")),
+            fm.horizontalAdvance(setting_label("decap_cell")),
+        )
+        for s in fixed_sliders:
+            s.set_label_width(fixed_label_w)
         self.end_load_check = QCheckBox("End load")
         self.side_routes = SideRoutesEditor(self, plan=False)
         fixed_box = QWidget()
         fixed_layout = QVBoxLayout(fixed_box)
         fixed_layout.setContentsMargins(0, 0, 0, 0)
-        fixed_layout.addWidget(SectionHeading("Fixed parameters"))
+        fixed_layout.addWidget(SectionHeading("Fixed Parameters", large=True))
         fixed_content = QWidget()
         content_layout = QVBoxLayout(fixed_content)
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.addWidget(SectionHeading("Inputs"))
         content_layout.addLayout(labelled_row(
-            setting_label("length_um"), self.length_edit, "µm"))
+            setting_label("length_um"), self.length_edit, "µm",
+            label_width=fixed_label_w))
         content_layout.addWidget(self.sigma_slider)
         content_layout.addWidget(SectionHeading("Geometry"))
         content_layout.addWidget(self.spacing_slider)
         content_layout.addWidget(self.via_slider)
-        content_layout.addWidget(SectionHeading("Same layer"))
+        content_layout.addWidget(SectionHeading("Same Layer"))
         content_layout.addWidget(self.side_routes)
         content_layout.addWidget(SectionHeading("Below"))
         content_layout.addWidget(self.below_plane)
@@ -899,8 +1113,10 @@ class OptimizeTab(QWidget):
         content_layout.addWidget(self.supply_slider)
         content_layout.addWidget(self.vdd_boost_slider)
         content_layout.addWidget(self.vdd_boost_voltage_label)
+        content_layout.addWidget(SectionHeading("Decoupling Cap Cells"))
         content_layout.addLayout(labelled_row(
-            setting_label("decap_cell"), self.decap_combo))
+            setting_label("decap_cell"), self.decap_combo,
+            label_width=fixed_label_w))
         content_layout.addWidget(self.decap_count_slider)
         content_layout.addWidget(self.decap_pin_slider)
         content_layout.addWidget(self.decap_neighbors_check)
@@ -958,7 +1174,7 @@ class OptimizeTab(QWidget):
         search_box = QWidget()
         search_layout = QVBoxLayout(search_box)
         search_layout.setContentsMargins(0, 0, 0, 0)
-        search_layout.addWidget(SectionHeading("Search"))
+        search_layout.addWidget(SectionHeading("Optimization Settings", large=True))
         for label, widget in (("Name", self.name_edit),
                               ("Max new sims (cache hits are free)", self.budget),
                               ("Candidates in flight", self.jobs),
@@ -973,8 +1189,8 @@ class OptimizeTab(QWidget):
         self.run_button = QPushButton("Run optimization")
         self.run_button.setProperty("primary", True)
         self.copy_button = QPushButton("Import Solve tab parameters")
-        self.apply_button = QPushButton("Apply best")
-        self.apply_selected_button = QPushButton("Apply selected")
+        self.apply_button = QPushButton("Solve best")
+        self.apply_selected_button = QPushButton("Solve selected")
         self.remove_filters_button = QPushButton("Remove filters")
         self.remove_filters_button.setEnabled(False)
         self.save_now_button = QPushButton("Save")
@@ -1018,7 +1234,8 @@ class OptimizeTab(QWidget):
         left_column.setFixedWidth(LEFT_WIDTH)
         left_layout = QVBoxLayout(left_column)
         left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.addWidget(self.base_label)
+        # base_label is kept updated but not displayed: its fixed-geometry
+        # summary crowded the Import button.
         left_layout.addWidget(self.copy_button)
         left_layout.addWidget(self.settings_scroll, 1)
         actions = QHBoxLayout()
@@ -1031,6 +1248,7 @@ class OptimizeTab(QWidget):
         self.summary_label.setWordWrap(True)
         self.run_label = QLabel("")
         self.run_label.setWordWrap(True)
+        self.run_label.setVisible(False)  # holds no line until it has a message
         self.log_label = QLabel("")
         bind_log_links(self.log_label, self)
         self.log_label.setWordWrap(True)
@@ -1043,7 +1261,9 @@ class OptimizeTab(QWidget):
         self.y_combo = QComboBox()
         self.color_combo = QComboBox()
         self.size_combo = QComboBox()
-        for combo in (self.x_combo, self.y_combo, self.color_combo, self.size_combo):
+        self.symbol_combo = QComboBox()
+        for combo in (self.x_combo, self.y_combo, self.color_combo,
+                      self.size_combo, self.symbol_combo):
             combo.currentTextChanged.connect(self._on_plot_choice)
         self.log_x = QCheckBox("log")
         self.log_y = QCheckBox("log")
@@ -1054,6 +1274,7 @@ class OptimizeTab(QWidget):
         self.results.setHorizontalHeaderLabels(MEASUREMENT_COLUMNS)
         header = FilterHeader(Qt.Orientation.Horizontal, self.results)
         self.results.setHorizontalHeader(header)
+        header.set_filterable(set(range(1, len(MEASUREMENT_COLUMNS))))
         self.results.setAlternatingRowColors(True)
         self.results.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.results.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
@@ -1067,6 +1288,7 @@ class OptimizeTab(QWidget):
         header.sortIndicatorChanged.connect(self._on_sort_indicator)
         header.sectionClicked.connect(self._on_section_clicked)
         header.funnelClicked.connect(self._open_filter_popup)
+        self._init_frozen_rank_column()
         # Built once, shared by every bold (pareto) cell of every fill.
         self._bold_font = QFont()
         self._bold_font.setBold(True)
@@ -1084,23 +1306,34 @@ class OptimizeTab(QWidget):
         right_layout = QVBoxLayout(right)
         right_layout.addWidget(self.run_label)
         right_layout.addWidget(self.log_label)
-        right_layout.addWidget(self.summary_label)
+        # summary_label likewise stays updated but undisplayed: its text
+        # crowded the Show: row below it.
         right_layout.addLayout(result_actions)
-        plot_actions = QHBoxLayout()
-        plot_actions.setContentsMargins(0, 4, 0, 0)
+        plot_controls = QVBoxLayout()
+        plot_controls.setContentsMargins(0, 4, 0, 0)
+        plot_controls.setSpacing(4)
+        plot_row1 = QHBoxLayout()
+        plot_row1.setContentsMargins(0, 0, 0, 0)
         for label, combo, log in (("X:", self.x_combo, self.log_x),
-                                  ("Y:", self.y_combo, self.log_y),
-                                  ("Color by:", self.color_combo, None),
-                                  ("Size by:", self.size_combo, None)):
-            plot_actions.addWidget(QLabel(label))
-            plot_actions.addWidget(combo)
-            if log is not None:
-                plot_actions.addWidget(log)
-        plot_actions.addStretch(1)
+                                  ("Y:", self.y_combo, self.log_y)):
+            plot_row1.addWidget(QLabel(label))
+            plot_row1.addWidget(combo)
+            plot_row1.addWidget(log)
+        plot_row1.addStretch(1)
+        plot_row2 = QHBoxLayout()
+        plot_row2.setContentsMargins(0, 0, 0, 0)
+        for label, combo in (("Color:", self.color_combo),
+                             ("Size:", self.size_combo),
+                             ("Symbol:", self.symbol_combo)):
+            plot_row2.addWidget(QLabel(label))
+            plot_row2.addWidget(combo)
+        plot_row2.addStretch(1)
+        plot_controls.addLayout(plot_row1)
+        plot_controls.addLayout(plot_row2)
         plot_panel = QWidget()
         plot_layout = QVBoxLayout(plot_panel)
         plot_layout.setContentsMargins(0, 0, 0, 0)
-        plot_layout.addLayout(plot_actions)
+        plot_layout.addLayout(plot_controls)
         plot_layout.addWidget(self.plot, 1)
         self.filter_status = QLabel("")
         self.filter_status.setWordWrap(True)
@@ -1162,13 +1395,145 @@ class OptimizeTab(QWidget):
         if row.free():
             row.set_spec_text(text)
         else:
-            row.locked.setText(text)
+            row.set_locked_text(text)
 
     def _free(self, knob: str) -> bool:
         return self.knobs[knob].free()
 
     def _set_free(self, knob: str, free: bool) -> None:
         self.knobs[knob].set_mode("Search" if free else "Locked")
+
+    def _init_frozen_rank_column(self) -> None:
+        """Pin column 0 ('Rank') over the results table so it stays visible on scroll."""
+        overlay = QTableView(self.results)
+        overlay.setObjectName("frozenRankColumn")
+        overlay.setModel(self.results.model())
+        overlay.setSelectionModel(self.results.selectionModel())
+        overlay.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        overlay.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        overlay.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        overlay.setAlternatingRowColors(True)
+        overlay.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        overlay.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        overlay.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        overlay.setFrameShape(QFrame.Shape.NoFrame)
+        overlay.setStyleSheet(f"QTableView {{ border: none; border-right: 1px solid {BORDER}; }}")
+        overlay.verticalHeader().setVisible(False)
+
+        rank_hdr = overlay.horizontalHeader()
+        rank_hdr.setSectionsClickable(True)
+        rank_hdr.setHighlightSections(False)
+        rank_hdr.setSortIndicatorShown(False)
+        rank_hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        rank_hdr.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        rank_hdr.sectionClicked.connect(self._on_rank_header_clicked)
+        rank_hdr.sectionResized.connect(self._on_rank_resized)
+        overlay.doubleClicked.connect(lambda idx: self._apply_row(idx.row(), 0))
+
+        main_hdr = self.results.horizontalHeader()
+        main_hdr.sectionResized.connect(self._on_main_col_resized)
+        main_hdr.sortIndicatorChanged.connect(self._sync_rank_sort_indicator)
+
+        main_vsb = self.results.verticalScrollBar()
+        rank_vsb = overlay.verticalScrollBar()
+        main_vsb.valueChanged.connect(rank_vsb.setValue)
+        rank_vsb.valueChanged.connect(main_vsb.setValue)
+
+        self._rank_overlay = overlay
+        self._rank_resize_syncing = False
+        self._rank_event_filter = _FrozenRankFilter(self)
+        self.results.installEventFilter(self._rank_event_filter)
+        self.results.viewport().installEventFilter(self._rank_event_filter)
+        main_hdr.installEventFilter(self._rank_event_filter)
+        self._sync_frozen_rank()
+
+    def _on_rank_resized(self, section: int, _old: int, new: int) -> None:
+        if section != 0 or self._rank_resize_syncing:
+            return
+        self._rank_resize_syncing = True
+        try:
+            self.results.setColumnWidth(0, new)
+            self._sync_frozen_rank_geometry()
+        finally:
+            self._rank_resize_syncing = False
+
+    def _on_main_col_resized(self, section: int, _old: int, new: int) -> None:
+        if section != 0 or self._rank_resize_syncing:
+            return
+        self._rank_resize_syncing = True
+        try:
+            self._rank_overlay.setColumnWidth(0, new)
+            self._sync_frozen_rank_geometry()
+        finally:
+            self._rank_resize_syncing = False
+
+    def _on_rank_header_clicked(self, section: int) -> None:
+        if section != 0 or self._filling:
+            return
+        main_hdr = self.results.horizontalHeader()
+        if self.results.isSortingEnabled():
+            next_order = (
+                Qt.SortOrder.DescendingOrder
+                if (main_hdr.sortIndicatorSection() == 0
+                    and main_hdr.sortIndicatorOrder() == Qt.SortOrder.AscendingOrder)
+                else Qt.SortOrder.AscendingOrder
+            )
+            self.results.sortByColumn(0, next_order)
+        else:
+            self._on_section_clicked(0)
+
+    def _sync_rank_sort_indicator(self, section: int, order: Qt.SortOrder) -> None:
+        rank_hdr = self._rank_overlay.horizontalHeader()
+        rank_hdr.setSortIndicatorShown(section == 0)
+        if section == 0:
+            rank_hdr.setSortIndicator(0, order)
+
+    def _sync_frozen_rank(self) -> None:
+        overlay = getattr(self, "_rank_overlay", None)
+        if overlay is None:
+            return
+        for c in range(self.results.columnCount()):
+            overlay.setColumnHidden(c, c != 0)
+        main_hdr = self.results.horizontalHeader()
+        self._sync_rank_sort_indicator(
+            main_hdr.sortIndicatorSection(), main_hdr.sortIndicatorOrder())
+        self._sync_frozen_rank_geometry()
+
+    def _sync_frozen_rank_geometry(self) -> None:
+        overlay = getattr(self, "_rank_overlay", None)
+        if overlay is None or self.results.columnCount() < 1:
+            return
+        main_hdr = self.results.horizontalHeader()
+        rank_hdr = overlay.horizontalHeader()
+        w0 = self.results.columnWidth(0)
+        if not self._rank_resize_syncing:
+            w0 = max(w0, main_hdr.sectionSizeHint(0))
+        prev_sync = self._rank_resize_syncing
+        if not prev_sync and (
+            self.results.columnWidth(0) != w0 or overlay.columnWidth(0) != w0
+        ):
+            self._rank_resize_syncing = True
+            try:
+                if self.results.columnWidth(0) != w0:
+                    self.results.setColumnWidth(0, w0)
+                if overlay.columnWidth(0) != w0:
+                    overlay.setColumnWidth(0, w0)
+            finally:
+                self._rank_resize_syncing = prev_sync
+        elif overlay.columnWidth(0) != w0:
+            overlay.setColumnWidth(0, w0)
+        hdr_h = main_hdr.height()
+        if hdr_h > 0 and rank_hdr.height() != hdr_h:
+            rank_hdr.setFixedHeight(hdr_h)
+        row_h = self.results.verticalHeader().defaultSectionSize()
+        if overlay.verticalHeader().defaultSectionSize() != row_h:
+            overlay.verticalHeader().setDefaultSectionSize(row_h)
+        fw = self.results.frameWidth()
+        vp = self.results.viewport()
+        target = QRect(fw, fw, max(0, w0 + 1), max(0, vp.height() + hdr_h))
+        if overlay.geometry() != target:
+            overlay.setGeometry(target)
+            overlay.raise_()
 
     def _on_sort_indicator(self, section: int, order: Qt.SortOrder) -> None:
         if self._filling:
@@ -1527,7 +1892,7 @@ class OptimizeTab(QWidget):
         for knob in KNOBS:
             row = self.knobs[knob]
             if not row.free():
-                locked[knob] = parse_value(knob, row.locked.text(), number=locale_number)
+                locked[knob] = parse_value(knob, row.locked_text(), number=locale_number)
             elif not row.numeric:
                 free[knob] = row.chosen()
             elif row.kind.currentText() == "Range":
@@ -1577,6 +1942,11 @@ class OptimizeTab(QWidget):
         """The frozen input snapshot the shown rows were produced from."""
         return self._problem
 
+    def _set_run_label(self, text: str) -> None:
+        """Set the run line's text; an empty line holds no space in the layout."""
+        self.run_label.setText(text)
+        self.run_label.setVisible(bool(text))
+
     def run(self) -> None:
         if self.running:
             return
@@ -1620,7 +1990,7 @@ class OptimizeTab(QWidget):
         self.apply_button.setEnabled(False)
         self.apply_selected_button.setEnabled(False)
         self.summary_label.setText("")
-        self.run_label.setText(f"running {problem.name!r}...")
+        self._set_run_label(f"running {problem.name!r}...")
         worker = OptimizeWorker(self.search_fn, self.tech, problem, job,
                                 sigma=self.sigma_override())
         job.worker = worker
@@ -1782,7 +2152,7 @@ class OptimizeTab(QWidget):
         if worker.error is not None:
             self.status_label.setText(f"error: {worker.error}")
             self.summary_label.setText(f"error: {worker.error}")
-            self.run_label.setText(f"run {name!r}: failed")
+            self._set_run_label(f"run {name!r}: failed")
             tail = log_tail(worker.log_path, 20)
             self.log_label.setToolTip(tail)
             if tail:
@@ -1795,7 +2165,7 @@ class OptimizeTab(QWidget):
                 f"cancelled: {gui_format.count_noun(len(self.rows), 'candidate')} kept"
                 if self.rows else "cancelled before the first wave")
             self.summary_label.setText("")
-            self.run_label.setText(f"run {name!r}: cancelled")
+            self._set_run_label(f"run {name!r}: cancelled")
             self._refresh()
         else:
             self.result = worker.result
@@ -1835,7 +2205,7 @@ class OptimizeTab(QWidget):
                 text += f" · {result.aborted_by.reason}"
             self.status_label.setText(text)
         name = self._problem.name if self._problem is not None else "run"
-        self.run_label.setText(
+        self._set_run_label(
             f"run {name!r}: {gui_format.count_noun(len(result.rows), 'candidate')} · "
             f"{result.stopped}")
         filters = bool(self._column_filters)
@@ -1954,7 +2324,7 @@ class OptimizeTab(QWidget):
     def _sync_filter_controls(self) -> None:
         active = bool(self._column_filters)
         self.remove_filters_button.setEnabled(active)
-        self.apply_button.setText("Apply best shown" if active else "Apply best")
+        self.apply_button.setText("Solve best shown" if active else "Solve best")
         header = self.results.horizontalHeader()
         if isinstance(header, FilterHeader):
             header.set_filterable(set(range(1, self.results.columnCount())))
@@ -2160,6 +2530,8 @@ class OptimizeTab(QWidget):
                 self.results.resizeColumnsToContents()
                 if shown:
                     self._columns_fitted = True
+            self._sync_rank_sort_indicator(section, order)
+            self._sync_frozen_rank()
         finally:
             self.results.setUpdatesEnabled(True)
             self._filling = False
@@ -2202,6 +2574,8 @@ class OptimizeTab(QWidget):
         specs = self._specs()
         numeric = [c for c in specs if c.plot is not None]
         everything = specs
+        discrete = [_Column(_SYMBOL_NOTHING, lambda v: "")] + [
+            c for c in specs if c.plot is None or c.discrete]
         by_menu = {c.menu: c for c in specs}
         sized = [_Column(_SIZE_NOTHING, lambda v: "")] + [
             by_menu[menu] for menu in _SIZE_MENUS if menu in by_menu]
@@ -2209,18 +2583,15 @@ class OptimizeTab(QWidget):
                 (self.x_combo, numeric, "Late variation delay"),
                 (self.y_combo, numeric, "Energy"),
                 (self.color_combo, everything, "Stages"),
-                (self.size_combo, sized, None)):
+                (self.size_combo, sized, None),
+                (self.symbol_combo, discrete, None)):
             current = combo.currentData()
             current_menu = current.split(" (", 1)[0] if isinstance(current, str) else None
             combo.blockSignals(True)
             combo.clear()
             shown_columns = columns or specs
-            if shown_columns is sized:
-                for column in sized:
-                    combo.addItem(column.header, column.header)
-            else:
-                for column in shown_columns:
-                    combo.addItem(column.header, column.header)
+            for column in shown_columns:
+                combo.addItem(column.header, column.header)
             headers = [column.header for column in shown_columns]
             if current in headers:
                 combo.setCurrentIndex(headers.index(current))
@@ -2263,7 +2634,7 @@ class OptimizeTab(QWidget):
                 pick(self.color_combo, "Stages"))
 
     def _size_column(self) -> _Column | None:
-        """The chosen size column, or None when Size by is Nothing (uniform dots)."""
+        """The chosen size column, or None when Size is Nothing (uniform dots)."""
         data = self.size_combo.currentData()
         if data == _SIZE_NOTHING:
             return None
@@ -2274,6 +2645,18 @@ class OptimizeTab(QWidget):
                 or by_menu.get(data.split(" (", 1)[0] if isinstance(data, str) else "")
                 or by_menu.get("Area")
                 or specs[0])
+
+    def _symbol_column(self) -> _Column | None:
+        """The chosen symbol column, or None when Symbol is Nothing."""
+        data = self.symbol_combo.currentData()
+        if not data or data == _SYMBOL_NOTHING:
+            return None
+        specs = self._specs()
+        by_header = {c.header: c for c in specs}
+        by_menu = {c.menu: c for c in specs}
+        col = (by_header.get(data)
+               or by_menu.get(data.split(" (", 1)[0] if isinstance(data, str) else ""))
+        return col if (col is not None and (col.plot is None or col.discrete)) else None
 
     def _on_selection_changed(self) -> None:
         if self._filling:
@@ -2325,6 +2708,7 @@ class OptimizeTab(QWidget):
             values = [size_col.plot(v) for v in points]
             sizes, sizing = tuple(dot_diameters(values)), size_key(size_col.header, values)
         colours, colour_key = _colour_points(colour, points)
+        symbols, symbol_key = _symbol_points(self._symbol_column(), points)
         best = self.shown_best
         best_index = None if best is None else next(
             (i for i, v in enumerate(points) if v.identity == best.identity), None)
@@ -2340,9 +2724,11 @@ class OptimizeTab(QWidget):
             message = "no feasible candidate under this Show filter"
         self.plot.set_scene(Scene(
             items=tuple(points), keys=tuple(v.identity for v in points), xs=xs, ys=ys,
-            colours=colours, sizes=sizes, x_label=xcol.header, y_label=ycol.header,
+            colours=colours, sizes=sizes, symbols=symbols,
+            x_label=xcol.header, y_label=ycol.header,
             log_x=log_x, log_y=log_y, colour_key=colour_key, size_key=sizing,
-            best=best_index, front=front, hidden=hidden, message=message))
+            symbol_key=symbol_key, best=best_index, front=front, hidden=hidden,
+            message=message))
 
     def _hover_html(self, view: ScoredCandidate) -> str:
         """The hover card for one dot: the plotted pair first, then the rest."""
@@ -2360,7 +2746,7 @@ class OptimizeTab(QWidget):
     def apply_best(self) -> None:
         best = self.shown_best
         if best is None:
-            self.status_label.setText("no best design to apply")
+            self.status_label.setText("no best design to solve")
             return
         self._apply(best.row)
 
@@ -2373,7 +2759,10 @@ class OptimizeTab(QWidget):
 
     def _apply(self, candidate: CandidateRow) -> None:
         try:
-            self.main.show_route(candidate.route, candidate.max_tran_ns)
+            # The candidate's own result rides along: Solve best/selected
+            # presents it from the cache instead of re-solving the route.
+            self.main.show_route(candidate.route, candidate.max_tran_ns,
+                                 result=candidate.result)
         except RouteError as exc:
             self.status_label.setText(f"error: {gui_error_text(str(exc))}")
             return
@@ -2454,6 +2843,7 @@ class OptimizeTab(QWidget):
                     "y": self.y_combo.currentData(),
                     "color": self.color_combo.currentData(),
                     "size": self.size_combo.currentData(),
+                    "symbol": self.symbol_combo.currentData(),
                     "log_x": self.log_x.isChecked(),
                     "log_y": self.log_y.isChecked(),
                 },
@@ -2631,7 +3021,8 @@ class OptimizeTab(QWidget):
             self._refresh(resize_columns=True)
 
             for combo, key in ((self.x_combo, "x"), (self.y_combo, "y"),
-                               (self.color_combo, "color"), (self.size_combo, "size")):
+                               (self.color_combo, "color"), (self.size_combo, "size"),
+                               (self.symbol_combo, "symbol")):
                 value = plot_info.get(key)
                 if value is not None:
                     idx = combo.findData(value)
@@ -2651,7 +3042,7 @@ class OptimizeTab(QWidget):
                 if isinstance(run_data.get("status_text"), str):
                     self.status_label.setText(run_data["status_text"])
                 if isinstance(run_data.get("run_text"), str):
-                    self.run_label.setText(run_data["run_text"])
+                    self._set_run_label(run_data["run_text"])
 
             sel_idx = ui.get("selected_index")
             if (
@@ -2703,6 +3094,23 @@ class OptimizeTab(QWidget):
             self.status_label.setText(f"error: {gui_error_text(str(exc))}")
             return
         self._set_current_path(path)
+
+
+class _FrozenRankFilter(QObject):
+    """Keep the frozen Rank overlay aligned whenever `results` resizes or lays out."""
+
+    def __init__(self, tab: OptimizeTab) -> None:
+        super().__init__(tab)
+        self._tab = tab
+
+    def eventFilter(self, _obj, event) -> bool:
+        if event is not None and event.type() in (
+            QEvent.Type.Resize,
+            QEvent.Type.Show,
+            QEvent.Type.StyleChange,
+        ):
+            self._tab._sync_frozen_rank_geometry()
+        return False
 
 
 class _ResultItem(QTableWidgetItem):
@@ -2805,8 +3213,10 @@ def hover_card(view: ScoredCandidate, problem, is_best: bool,
     free = set(problem.free_knobs) if problem is not None else set()
     base = view.delay_worst_s if view.delay_base_s is None else view.delay_base_s
     per_mm = _delay_per_mm(view)
+    ir_drop = getattr(view, "ir_drop_pct", None)
     measured = [
         ("Late variation delay", _shown(view.delay_late_s, "delay")),
+        ("IR drop", "n/a %" if ir_drop is None else f"{ir_drop:.2f} %"),
         ("Base delay", _shown(base, "delay")),
         ("Window", _shown(view.window_s, "window")),
         ("Sigma early", _shown(view.sigma_early_s, "delay")),
@@ -2904,6 +3314,17 @@ def _colour_points(colour: _Column, points: list[ScoredCandidate]):
     palette = category_colours(categories)
     return (tuple(palette[label] for label in labels),
             CategoryKey(colour.header, tuple((c, palette[c]) for c in categories)))
+
+
+def _symbol_points(symbol_col: _Column | None, points: list[ScoredCandidate]):
+    """Each point's marker symbol and the legend explaining them."""
+    if symbol_col is None or not points:
+        return ("o",) * len(points), None
+    labels = [symbol_col.text(v) for v in points]
+    categories = sorted(set(labels), key=_category_key)
+    mapping, entries = category_symbols(categories)
+    return (tuple(mapping[label] for label in labels),
+            SymbolKey(symbol_col.header, entries))
 
 
 def _shown(value: float | None, metric: str) -> str:

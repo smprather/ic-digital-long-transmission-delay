@@ -410,10 +410,11 @@ class MainWindow(QMainWindow):
                                        grid, primary.take())
         # How many sigmas the variation bounds report; 0 disables variation. It is
         # a run setting, never an optimizer knob.
-        sigma_high = max(10.0, cfg.variation_sigma)
+        sigma_high = max(cfg.variation_sigma_max, cfg.variation_sigma)
         self.sigma_slider = FloatSlider(
             "N sigma", "", Range(min(cfg.variation_sigma, sigma_high), 0.0,
-                                 sigma_high, 0.5), grid, primary.take())
+                                 sigma_high, 0.5), grid, primary.take(),
+            editable_value=False)
         # The config may sit off the slider's half-step grid; keep it exactly so a
         # GUI run does not silently use a rounded N.
         self.sigma_slider.setValue(cfg.variation_sigma, preserve_exact=True)
@@ -423,7 +424,8 @@ class MainWindow(QMainWindow):
         self.width_slider = FloatSlider(setting_label("width_factor"), "× min",
                                         cfg.width_factor, grid, primary.take())
         self.spacing_slider = FloatSlider(setting_label("spacing_factor"), "× min",
-                                          cfg.spacing_factor, grid, primary.take())
+                                          cfg.spacing_factor, grid, primary.take(),
+                                          editable_value=False)
         self.cut_buttons: dict[int, QRadioButton] = {}
         self._cut_group = QButtonGroup(self)
         cuts_row = QHBoxLayout()
@@ -435,7 +437,7 @@ class MainWindow(QMainWindow):
         self.cut_buttons[start.via_cuts].setChecked(True)
         self._labelled_row(primary, setting_label("via_cuts"), cuts_row)
 
-        self._section(primary, "Same layer")
+        self._section(primary, "Same Layer")
         self.side_routes = SideRoutesEditor(self, plan=True)
         grid.addWidget(self.side_routes, primary.take(), 0, 1, GRID_COLUMNS)
 
@@ -449,7 +451,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.below_plane, primary.take(), 0, 1, GRID_COLUMNS)
         self.below_density_slider = FloatSlider(
             setting_label("below_density"), "", cfg.below_density, grid,
-            primary.take(), editable_max=False)
+            primary.take(), editable_max=False, editable_value=False)
         self.below_density_slider.setToolTip(BELOW_DENSITY_HELP)
         self.below_scale_slider = FloatSlider(setting_label("below_scale"), "×",
                                               cfg.below_scale, grid, primary.take())
@@ -465,7 +467,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(self.above_plane, primary.take(), 0, 1, GRID_COLUMNS)
         self.above_density_slider = FloatSlider(
             setting_label("above_density"), "", cfg.above_density, grid,
-            primary.take(), editable_max=False)
+            primary.take(), editable_max=False, editable_value=False)
         self.above_density_slider.setToolTip(ABOVE_DENSITY_HELP)
         self.above_scale_slider = FloatSlider(setting_label("above_scale"), "×",
                                               cfg.above_scale, grid, primary.take())
@@ -481,16 +483,18 @@ class MainWindow(QMainWindow):
 
         self._section(primary, "Supply")
         self.supply_slider = FloatSlider(setting_label("supply_pin_ohms"), "ohm",
-                                         cfg.supply_pin_ohms, grid, primary.take())
+                                         cfg.supply_pin_ohms, grid, primary.take(),
+                                         editable_value=False)
         self.vdd_boost_slider = FloatSlider(
             setting_label("vdd_boost_pct"), "%", cfg.vdd_boost_pct, grid,
-            primary.take(), editable_max=False)
+            primary.take(), editable_max=False, editable_value=False)
         self.vdd_boost_slider.setToolTip(vdd_boost_tooltip(tech.pvt.voltage))
         self.vdd_boost_voltage_label = QLabel("")
         self.vdd_boost_voltage_label.setWordWrap(True)
         self.vdd_boost_voltage_label.setToolTip(vdd_boost_tooltip(tech.pvt.voltage))
         self._labelled_row(primary, "", self.vdd_boost_voltage_label)
         self._update_vdd_boost_voltage()
+        self._section(primary, "Decoupling Cap Cells")
         decap_names = catalog.decap_names() if hasattr(catalog, "decap_names") else ()
         decap_max = int(getattr(cfg, "decap_count_max", 0))
         self.decap_combo = QComboBox()
@@ -508,13 +512,13 @@ class MainWindow(QMainWindow):
         self.decap_count_slider = FloatSlider(
             setting_label("decap_count"), "",
             Range(float(start.decap_count), 0.0, float(max(1, decap_max)), 1.0),
-            grid, primary.take(), editable_max=False)
+            grid, primary.take(), editable_max=False, editable_value=False)
         self.decap_count_slider.setValue(float(start.decap_count), preserve_exact=True)
         decap_pin_rng = getattr(
             cfg, "decap_pin_ohms", Range(0.0, 0.0, 500.0, 50.0))
         self.decap_pin_slider = FloatSlider(
             setting_label("decap_pin_ohms"), "ohm", decap_pin_rng,
-            grid, primary.take())
+            grid, primary.take(), editable_value=False)
         self.decap_pin_slider.setValue(
             float(start.decap_pin_ohms), preserve_exact=True)
         self.decap_pin_slider.setToolTip(
@@ -1245,11 +1249,18 @@ class MainWindow(QMainWindow):
                 f"{setting_label('max_tran_ns')}: must be finite and above 0, "
                 f"got {max_tran_ns}")
 
-    def show_route(self, route: RouteInputs, max_tran_ns: float) -> None:
-        """Set every control from a route, then solve. Used by Apply best.
+    def show_route(self, route: RouteInputs, max_tran_ns: float,
+                   result: SolveResult | None = None) -> None:
+        """Set every control from a route, then solve. Used by Solve best.
 
         The route and the limit come back from `route()` and `max_tran_ns()`
-        unchanged: nothing here rounds, snaps or re-picks a value."""
+        unchanged: nothing here rounds, snaps or re-picks a value.
+
+        With `result` — the candidate's own SolveResult from its Optimize run —
+        the controls (N-sigma included) are set from it and it is presented
+        directly: the probes and the waveform it points at are already in the
+        cache, so no new solve is launched. A result that does not describe
+        this route and limit falls back to solving as usual."""
         self._reject_unusable(route, max_tran_ns)
         self._building = True
         try:
@@ -1286,9 +1297,38 @@ class MainWindow(QMainWindow):
             self.side_routes.set_settings(route.sides)
             self._refresh_tran_bounds()
             self.tran_slider.setValue(max_tran_ns, preserve_exact=True)
+            if result is not None:
+                self.sigma_slider.setValue(result.sigma_multiplier, preserve_exact=True)
         finally:
             self._building = False
         self._refresh_side_plan()
+        if (result is not None and result.route == route
+                and result.status in SOLVE_STATES and result.status != "cancelled"
+                and math.isclose(result.max_tran_s, max_tran_ns * 1e-9, rel_tol=1e-9)):
+            # Present the cached result itself, as a finished worker would
+            # (`_on_finished`): no timer, no new solve.
+            self._timer.stop()
+            self._revision += 1
+            self._accepted = result
+            self._accepted_request = SolveRequest(
+                revision=self._revision, route=route, max_tran_ns=max_tran_ns,
+                sigma=self.sigma_override())
+            self._accepted_tech = self.tech
+            self._notice = None
+            self._progress = None
+            self._state = result.status if result.status in SOLVE_STATES else "failed"
+            if result.status == "failed":
+                self._failure = (f"error: {result.error}", tuple(result.error_logs))
+            elif result.status == "budget":
+                logs = tuple(log for entry in result.failed
+                             if isinstance(entry, dict)
+                             for log in entry.get("logs", ()))
+                self._failure = ("the probe budget ran out", logs)
+            else:
+                self._failure = None
+            self._drawn = None  # force the panel and waveform to rebuild
+            self._render()
+            return
         self._mark_stale()
         self._timer.start(0)
 

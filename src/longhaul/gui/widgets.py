@@ -79,16 +79,23 @@ def bottom_bar(save, save_as, load, extras: Sequence[QWidget], status: QLabel) -
     return bar
 
 
-def labelled_row(label: str, widget: QWidget, unit: str = "") -> QHBoxLayout:
-    """A named field row: label, widget, and an optional trailing unit."""
+def labelled_row(label: str, widget: QWidget, unit: str = "",
+                 *, label_width: int = NAME_WIDTH) -> QHBoxLayout:
+    """A named field row: fixed-width label, left-packed control, optional unit."""
     row = QHBoxLayout()
     row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
     name = QLabel(label)
+    name.setMinimumWidth(max(NAME_WIDTH, label_width))
+    name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     name.setBuddy(widget)
     row.addWidget(name)
-    row.addWidget(widget, 1)
+    row.addWidget(widget)
     if unit:
-        row.addWidget(QLabel(unit))
+        unit_label = QLabel(unit)
+        unit_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(unit_label)
+    row.addStretch(1)
     return row
 
 
@@ -96,7 +103,7 @@ class SectionHeading(QWidget):
     """The Solve tab's teal section heading, with an optional muted hint line."""
 
     def __init__(self, title: str, hint: str | None = None,
-                 parent: QWidget | None = None) -> None:
+                 parent: QWidget | None = None, *, large: bool = False) -> None:
         super().__init__(parent)
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
@@ -105,6 +112,12 @@ class SectionHeading(QWidget):
         self.title_label.setProperty("role", "heading")
         font = QFont(self.title_label.font())
         font.setBold(True)
+        if large:
+            # Only the labels separating the setup's main sections (Objective,
+            # Fixed Parameters, ...) get the bump; subsections below them keep
+            # the plain size and let the teal heading colour set them off.
+            size = font.pointSizeF()
+            font.setPointSizeF(size + 2.0 if size > 0 else 13.0)
         self.title_label.setFont(font)
         column.addWidget(self.title_label)
         self.hint_label = QLabel(hint or "")
@@ -677,14 +690,23 @@ class _Track(QWidget):
 class _Row:
     """Mixin: place the name, track and read-out widgets in a (possibly shared) grid."""
 
+    def set_label_width(self, width: int) -> None:
+        self._name_label.setMinimumWidth(max(NAME_WIDTH, width))
+
+    def label_width_hint(self) -> int:
+        return self._name_label.sizeHint().width()
+
     def _build_row(self, grid: QGridLayout | None, row: int, label: str,
-                   track: _Track, readout: QLabel | QLineEdit) -> QGridLayout:
+                   track: _Track, readout: QLabel | QLineEdit,
+                   *, unit_label: QLabel | None = None,
+                   label_width: int = NAME_WIDTH) -> QGridLayout:
         if grid is None:
             grid = QGridLayout(self)
             grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(6)
         grid.setColumnStretch(COL_TRACK, 1)
         name = QLabel(label)
-        name.setMinimumWidth(NAME_WIDTH)
+        name.setMinimumWidth(max(NAME_WIDTH, label_width))
         readout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         readout.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
@@ -693,11 +715,29 @@ class _Row:
         top = Qt.AlignmentFlag.AlignTop
         grid.addWidget(name, row, COL_NAME, alignment=top)
         grid.addWidget(track, row, COL_TRACK)
-        grid.addWidget(readout, row, COL_VALUE,
-                       alignment=Qt.AlignmentFlag.AlignLeft | top)
+        left_top = Qt.AlignmentFlag.AlignLeft | top
+        if unit_label is not None:
+            unit_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            unit_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            value_box = QHBoxLayout()
+            value_box.setContentsMargins(0, 0, 0, 0)
+            value_box.setSpacing(4)
+            value_box.addWidget(readout)
+            value_box.addWidget(unit_label)
+            grid.addLayout(value_box, row, COL_VALUE, alignment=left_top)
+        else:
+            grid.addWidget(readout, row, COL_VALUE, alignment=left_top)
         self._name_label = name
         self._fit_readout(readout, readout.text())
         return grid
+
+    @staticmethod
+    def _should_show_readout(strip: _TickStrip, *, force: bool = False) -> bool:
+        """Show the readout whenever any track stop is unlabelled or overridden."""
+        if force:
+            return True
+        total = len(strip._texts)
+        return total <= 0 or len(strip.labelled()) < total
 
     @staticmethod
     def _fit_readout(readout: QLabel | QLineEdit, text: str) -> None:
@@ -719,7 +759,8 @@ class FloatSlider(_Row, QWidget):
 
     def __init__(self, label: str, unit: str, rng: Range,
                  grid: QGridLayout | None = None, row: int = 0, *,
-                 editable_max: bool = True) -> None:
+                 editable_max: bool = True,
+                 editable_value: bool = True) -> None:
         super().__init__()
         self._unit = "× min" if unit == "x min" else unit
         self._step = rng.step
@@ -730,28 +771,43 @@ class FloatSlider(_Row, QWidget):
         self._idx = min(max(self._index(rng.default), self._lo), self._hi)
         self._exact: float | None = None  # a delivered value that is off the grid
         self._editable_max = editable_max
+        self._editable_value = editable_value
 
         self.track = _Track()
         self._track = self.track  # kept for the tests that reach into it
         self._slider = self.track.slider
         self._slider.setSingleStep(1)
-        self._readout = QLineEdit()
+        self._readout: QLabel | QLineEdit = QLineEdit() if editable_value else QLabel()
         self._readout.setAccessibleName(label)
-        self._readout.editingFinished.connect(self._on_value_edited)
+        self._unit_label: QLabel | None = (
+            QLabel(self._unit) if (editable_value and self._unit) else None)
+        if isinstance(self._readout, QLineEdit):
+            self._readout.editingFinished.connect(self._on_value_edited)
+            if self._unit_label is not None:
+                self._unit_label.setFixedHeight(self._readout.sizeHint().height())
         self._max_box = QLineEdit()
         self._max_box.setObjectName("max")
         self._max_box.setFixedWidth(MAX_BOX_WIDTH)
-        grid = self._build_row(grid, row, label, self._track, self._readout)
+        if not editable_value:
+            val_h = (self._max_box.sizeHint().height() if editable_max
+                     else self._slider.sizeHint().height())
+            self._readout.setFixedHeight(val_h)
+        grid = self._build_row(grid, row, label, self._track, self._readout,
+                               unit_label=self._unit_label)
         self._row_widgets: list[QWidget] = [self._name_label, self._track, self._readout]
+        if self._unit_label is not None:
+            self._row_widgets.append(self._unit_label)
         if editable_max:
             max_label = QLabel("Max")
-            max_label.setFixedHeight(self._slider.sizeHint().height())
+            max_label.setFixedHeight(self._max_box.sizeHint().height())
+            max_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
             top = Qt.AlignmentFlag.AlignTop
             grid.addWidget(max_label, row, COL_MAX_LABEL, alignment=top)
             grid.addWidget(self._max_box, row, COL_MAX_BOX, alignment=top)
             self._row_widgets.extend([max_label, self._max_box])
 
         self._slider.valueChanged.connect(self._on_slider)
+        self.track.strip.strideChanged.connect(lambda _stride: self._sync_readout_visibility())
         self._max_box.editingFinished.connect(self._on_max_edited)
         self._refresh()
 
@@ -835,9 +891,15 @@ class FloatSlider(_Row, QWidget):
         unit = f" {self._unit}" if self._unit else ""
         shown = repr(self._exact) if self._exact is not None \
             else f"{self.value():.{self._d}f}"
-        self._readout.setText(f"{shown}{unit}")
-        self._readout.setToolTip(f"{shown}{unit}")
-        self._fit_readout(self._readout, f"{shown}{unit}")
+        full = f"{shown}{unit}"
+        if isinstance(self._readout, QLineEdit):
+            self._readout.setText(shown)
+            self._readout.setToolTip(full)
+            self._fit_readout(self._readout, shown)
+        else:
+            self._readout.setText(full)
+            self._readout.setToolTip(full)
+            self._fit_readout(self._readout, full)
         self._max_box.setText(f"{self.maximum():.{self._d}f}")
         texts = [f"{self._at(self._lo + k):.{self._d}f}" for k in range(n + 1)]
         # Interior labels sit on absolute multiples of the label spacing (0.25,
@@ -849,11 +911,22 @@ class FloatSlider(_Row, QWidget):
         # PageUp/PageDown land on labelled values rather than a fixed stride.
         self._slider.set_page_positions(
             [k - self._lo for k in self.track.strip.labelled()])
+        self._sync_readout_visibility()
+
+    def _sync_readout_visibility(self) -> None:
+        show = (isinstance(self._readout, QLineEdit)
+                or self._exact is not None
+                or self._should_show_readout(self.track.strip))
+        self._readout.setVisible(show)
+        if self._unit_label is not None:
+            self._unit_label.setVisible(show)
 
     def _on_slider(self, pos: int) -> None:
         self.setValue(self._at(self._lo + pos))
 
     def _on_value_edited(self) -> None:
+        if not isinstance(self._readout, QLineEdit):
+            return
         text = self._readout.text().strip()
         if self._unit:
             text = text.removesuffix(self._unit).strip()
@@ -911,7 +984,9 @@ class ChoiceSlider(_Row, QWidget):
         self._slider = self.track.slider
         self._readout = QLabel()
         self._build_row(grid, row, label, self._track, self._readout)
+        self._readout.setFixedHeight(self._slider.sizeHint().height())
         self._slider.valueChanged.connect(self._on_slider)
+        self.track.strip.strideChanged.connect(lambda _stride: self._sync_readout_visibility())
         self._apply(0)
 
     def value(self) -> str:
@@ -938,6 +1013,10 @@ class ChoiceSlider(_Row, QWidget):
         self._fit_readout(self._readout, text)
         self.track.strip.set_model(list(self._choices), 0)
         self._slider.set_page_positions(self.track.strip.labelled())
+        self._sync_readout_visibility()
+
+    def _sync_readout_visibility(self) -> None:
+        self._readout.setVisible(self._should_show_readout(self.track.strip))
 
     def _on_slider(self, index: int) -> None:
         text = self._choices[index]

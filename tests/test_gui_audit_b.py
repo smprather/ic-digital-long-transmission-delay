@@ -46,8 +46,10 @@ def test_slider_value_boxes_shrink_and_discrete_values_align(qtbot, win):
     assert grid.columnStretch(COL_TRACK) == 1
     assert win.tran_slider.track.width() > win.tran_slider._readout.width()
     assert win.width_slider._readout.width() < 104
-    assert win.drive_slider._readout.x() == win.tran_slider._readout.x()
-    assert win.layer_slider._readout.x() == win.tran_slider._readout.x()
+    # Every Drive stop carries its own tick label, so its readout is hidden and
+    # has no column position to align; the shown readouts share one column.
+    assert not win.drive_slider._readout.isVisible()
+    qtbot.waitUntil(lambda: win.layer_slider._readout.x() == win.tran_slider._readout.x())
     assert win.drive_slider._readout.alignment() & Qt.AlignmentFlag.AlignLeft
     assert not win.drive_slider._readout.alignment() & Qt.AlignmentFlag.AlignRight
 

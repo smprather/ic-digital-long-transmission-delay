@@ -525,3 +525,34 @@ def test_the_key_is_not_rebuilt_for_an_unchanged_signature(view):
         "Layer", (("Metal1", "#111111"), ("Metal3", "#333333")))))
     assert view.key.texts()[:3] == ["Layer", "Metal1", "Metal3"]
     assert not any(new is old for new in view.key._dynamic for old in built)
+
+
+def test_key_panel_has_no_fit_button_and_keeps_fit_shortcut(view):
+    from PyQt6.QtWidgets import QPushButton
+
+    assert view.key.findChildren(QPushButton) == []
+    assert "Double-click or F: fit" in sc.NAVIGATION_HELP
+
+
+def test_symbol_key_encoding_and_legend_swatches(view):
+    assert sc.SYMBOL_SHAPES == ("o", "t1", "s", "d", "x", "+")
+    assert "star" not in sc.SYMBOL_SHAPES
+
+    small_map, small_entries = sc.category_symbols(["buf", "inv", "clk"])
+    assert [small_map[k] for k in ("buf", "inv", "clk")] == ["o", "t1", "s"]
+    assert small_entries == (("buf", "o"), ("inv", "t1"), ("clk", "s"))
+
+    many_cats = [f"d{i}" for i in range(8)]
+    big_map, big_entries = sc.category_symbols(many_cats)
+    assert [big_map[k] for k in many_cats[:5]] == ["o", "t1", "s", "d", "x"]
+    assert all(big_map[k] == "+" for k in many_cats[5:])
+    assert big_entries[-1] == ("other (3 more)", "+")
+
+    view.set_scene(a_scene(
+        symbols=("o", "t1", "s", "d"),
+        symbol_key=sc.SymbolKey("Drive", (("1", "o"), ("2", "t1"), ("4", "s"), ("8", "d"))),
+    ))
+    texts = view.key.texts()
+    assert "Symbol: Drive" in texts
+    assert {"1", "2", "4", "8"} <= set(texts)
+    assert list(view._dots.data["symbol"]) == ["o", "t1", "s", "d"]

@@ -129,10 +129,10 @@ def test_the_shipped_library_values_are_the_expected_percent(variation_pdk):
 def test_the_demo_variation_config_only_changes_the_liberty_source():
     base = (DEMO / "demo.toml").read_text()
     variation = VARIATION_CONFIG.read_text()
+    # Both configs carry the same [variation] block; only the Liberty source differs.
     expected = base.replace(
         'search_paths = ["ihp-sg13cmos5l/liberty"]',
         'search_paths = ["ihp-sg13cmos5l/liberty-variation"]')
-    expected = expected.rstrip() + "\n\n[variation]\n# How many sigmas the early/late bounds report.\nsigma = 3.0\n"
     assert variation == expected
 
 

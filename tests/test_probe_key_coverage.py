@@ -88,6 +88,7 @@ COVERAGE: dict[str, str] = {
     "osdi": "deck",
     "models": "deck",
     "variation_sigma": "run",
+    "variation_sigma_max": "run",
     "execution_lsf": "run",
     "abort_on_failure": "run",
     "rail_pins": "deck",
@@ -189,6 +190,7 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "end_load_enabled": False,
     "polarity_policy": "even",
     "variation_sigma": 2.0,
+    "variation_sigma_max": 9.0,
     "execution_lsf": LsfSettings(
         enabled=True, queue="other", project=None,
         max_jobs=2, memory_mb=64, timeout_s=10.0),

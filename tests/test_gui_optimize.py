@@ -1,4 +1,4 @@
-"""The Optimize tab: knobs, weights, the run and Apply best."""
+"""The Optimize tab: knobs, weights, the run and Solve best."""
 
 import threading
 import time
@@ -21,19 +21,23 @@ from helpers import (
     settle_layout,
 )
 from PyQt6.QtCore import QItemSelectionModel, QPoint, Qt, QTimer
-from test_gui import make_fake
+from PyQt6.QtWidgets import QApplication, QLabel
+from test_gui import _cycle_wave_text, make_fake
 from test_gui_sweep import configure
 
 from longhaul.errors import PlanError
 from longhaul.gui.jobs import Job
 from longhaul.gui.main_window import MainWindow
+from longhaul.gui.optimize_tab import hover_card
 from longhaul.gui.scatter import (
     DOT_MAX_PX,
     DOT_MIN_PX,
     DOT_PX,
+    SYMBOL_SHAPES,
     CategoryKey,
     HeatKey,
     Scene,
+    SymbolKey,
 )
 from longhaul.optimize import CandidateRow, OptimizeResult
 from longhaul.optimize import apply as apply_knob
@@ -205,6 +209,56 @@ def test_apply_best_sets_the_solve_tab(win, qtbot):
     assert win.route().layer == "Metal3"
 
 
+def test_solve_best_presents_the_cached_result_without_resolving(qtbot, pdk, tmp_path):
+    # The candidate was solved during the run, so Solve best is a cache hit: it
+    # presents that very result (controls, N-sigma and waveform included) and
+    # must not launch another solve.
+    calls = []
+
+    def counting_solve(tech, route, limit, cancel=None, progress=None, **_kw):
+        calls.append(route)
+        return canned_result(route, limit)
+
+    wave_dir = tmp_path / "probe"
+    wave_dir.mkdir()
+    (wave_dir / "cycle_wave.dat").write_text(_cycle_wave_text())
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        result = canned_result(base, problem.max_tran_ns)
+        result = replace(result, sigma_multiplier=4.5,
+                         probe=replace(result.probe, run_dir=wave_dir))
+        row = replace(a_row(base, max_tran_ns=problem.max_tran_ns), result=result)
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit([row], on_row)
+        return OptimizeResult(rows=[row], best=row, refs={"delay": 2e-9}, waves=1,
+                              simulated=1, cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=counting_solve, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=5000)
+    calls.clear()
+
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.apply_button.text() == "Solve best"
+    tab.apply_button.click()
+
+    assert w.main_tabs.currentIndex() == 0
+    assert calls == []  # no fresh solve: the run's result is presented as-is
+    assert w.last_result is not None and w.last_result.probe is not None
+    assert w.last_result.probe.run_dir == wave_dir
+    assert w.sigma() == 4.5
+    texts = [t.get_text() for t in w.wave_axes.texts]
+    assert "no waveform recorded" not in texts
+
+
 def test_a_bad_problem_shows_a_reason_and_runs_nothing(win):
     tab = win.optimize_tab
     tab.copy_from_main()
@@ -300,7 +354,7 @@ def test_size_by_offers_only_physical_magnitudes(qtbot, pdk, tmp_path):
     tab = _plot_window(qtbot, pdk, tmp_path, free=("drive", "width_factor"))
     items = [tab.size_combo.itemData(i) for i in range(tab.size_combo.count())]
     assert items == ["Nothing", "Area (µm²)", "Energy (pJ)", "Late variation delay (ns)",
-                     "Base delay (ns)", "Window (ps)", "Drive", "Width (× min)"]
+                     "Base delay (ns)", "Window (ps)", "IR drop (%)", "Drive", "Width (× min)"]
     assert tab.size_combo.currentData() == "Nothing"
 
 
@@ -808,13 +862,14 @@ def test_side_routes_sit_in_the_same_layer_section(win):
                 for i in range(layout.count())
                 if isinstance(layout.itemAt(i).widget(), SectionHeading)]
     assert [text for _i, text in headings] == [
-        "Inputs", "Geometry", "Same layer", "Below", "Above", "Load", "Supply"]
-    index = next(i for i, text in headings if text == "Same layer")
+        "Inputs", "Geometry", "Same Layer", "Below", "Above", "Load", "Supply",
+        "Decoupling Cap Cells"]
+    index = next(i for i, text in headings if text == "Same Layer")
     assert layout.itemAt(index + 1).widget() is tab.side_routes
 
 
 def test_the_fixed_line_shows_the_side_routes_state(win):
-    # Fixed parameters starts collapsed, so the line above it carries the state.
+    # Fixed Parameters starts collapsed, so the line above it carries the state.
     from longhaul.optimize_spec import load_problem
     from longhaul.sides import SideRoutes
 
@@ -1976,6 +2031,120 @@ def test_a_list_knob_keeps_its_ticks_through_locked_and_back(win):
     assert tab.problem().free["drive"] == (2, 4, 8)
 
 
+def test_the_drive_knob_prototypes_a_padlock_toggle_and_locked_dropdown(win, qtbot):
+    # Drive only, for now: a padlock toggle replaces the Locked/Search dropdown,
+    # and the locked value is chosen from its drive values, greyed out while
+    # the knob is unlocked (searching).
+    from PyQt6.QtWidgets import QComboBox
+
+    tab = win.optimize_tab
+    win.show()
+    qtbot.waitExposed(win)
+    win.main_tabs.setCurrentIndex(2)
+    tab.copy_from_main()
+    drive = tab.knobs["drive"]
+    assert drive.lock_toggle is not None and drive.lock_toggle.isVisible()
+    assert drive.mode.isHidden()
+    assert isinstance(drive.locked, QComboBox)
+    choices = [drive.locked.itemData(i) for i in range(drive.locked.count())]
+    assert choices and drive.locked.currentData() in choices
+
+    assert not drive.free()
+    # Locked: the tick list stays put (no layout jump), just greyed out.
+    assert drive.locked.isEnabled()
+    assert drive.choices.isVisible() and not drive.choices.isEnabled()
+    # The toggle is a square button left of the knob name, padlock filling it.
+    name_label = next(label for label in drive.findChildren(QLabel)
+                      if label.text() == "Drive")
+    assert drive.lock_toggle.width() == drive.lock_toggle.height()
+    assert drive.lock_toggle.x() < name_label.x()
+    locked_image = drive.lock_toggle.icon().pixmap(32).toImage()
+    drive.lock_toggle.click()
+    assert drive.free()
+    assert not drive.locked.isEnabled() and drive.choices.isVisible()
+    # Unlocking swaps the padlock image for the open one.
+    assert drive.lock_toggle.icon().pixmap(32).toImage() != locked_image
+    # The shackle's top must read against a dark button: light pixels up there.
+    from longhaul.gui.optimize_tab import _padlock_icon
+
+    for open_ in (False, True):
+        top = _padlock_icon(open_).pixmap(48).toImage().pixelColor(24, 8)
+        assert (top.red() + top.green() + top.blue()) / 3 > 160, (open_, top.getRgb())
+    # Only the shackle changes with state; the body stays the same teal.
+    body = {open_: _padlock_icon(open_).pixmap(48).toImage().pixelColor(17, 38)
+            for open_ in (False, True)}
+    assert body[False].getRgb() == body[True].getRgb(), body
+    drive.lock_toggle.click()
+    assert not drive.free()
+    assert drive.locked.isEnabled()
+    assert drive.choices.isVisible() and not drive.choices.isEnabled()
+
+    drive.set_mode("Search")
+    assert not drive.lock_toggle.isChecked()
+    drive.set_locked(choices[-1])
+    assert drive.lock_toggle.isChecked()
+    assert tab.problem().locked["drive"] == choices[-1]
+
+    # The padlock design is rolled out to every searchable knob: enumerated
+    # knobs pick their locked value from a dropdown, numeric ones keep the
+    # typed entry, greyed out (not hidden) while searching.
+    from PyQt6.QtWidgets import QLineEdit
+
+    for row in tab.knobs.values():
+        assert row.lock_toggle is not None
+        assert row.mode.isHidden()
+    layer = tab.knobs["layer"]
+    assert isinstance(layer.locked, QComboBox)
+    assert layer.locked.currentData() in [layer.locked.itemData(i)
+                                          for i in range(layer.locked.count())]
+    width = tab.knobs["width_factor"]
+    assert isinstance(width.locked, QLineEdit)
+    width.set_locked(1.5)
+    assert width.locked.isEnabled() and width.locked.isVisible()
+    # Numeric search editors likewise stay visible-but-greyed while locked.
+    assert width.range_box.isVisible() and not width.lo.isEnabled()
+    width.set_mode("Search")
+    assert width.lo.isEnabled()
+    assert width.locked.isVisible() and not width.locked.isEnabled()
+    assert tab.problem().free["width_factor"] is not None
+
+
+def test_every_knob_is_separated_from_the_one_above(win, qtbot):
+    # Each knob's tick list / editors run into the next row; every knob gets
+    # air above it, not just Drive.
+    from longhaul.optimize_spec import KNOBS
+
+    win.show()
+    qtbot.waitExposed(win)
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    rows = [tab.knobs[name] for name in KNOBS]
+    qtbot.waitUntil(lambda: rows[1].y() > rows[0].y() + rows[0].height())
+    for above, below in zip(rows, rows[1:]):
+        assert below.y() - (above.y() + above.height()) >= 8, below.knob
+
+
+def test_an_empty_run_label_takes_no_space_above_show(win, qtbot):
+    # The freed space above the Show row must actually be freed: a run label
+    # with nothing to say holds no line.
+    win.show()
+    qtbot.waitExposed(win)
+    win.main_tabs.setCurrentIndex(2)
+    assert not win.optimize_tab.run_label.isVisible()
+
+
+def test_the_width_unit_sits_beside_the_name_in_grey(win, qtbot):
+    win.show()
+    qtbot.waitExposed(win)
+    win.main_tabs.setCurrentIndex(2)
+    row = win.optimize_tab.knobs["width_factor"]
+    qtbot.waitUntil(lambda: row.locked.x() > 0)
+    units = [label for label in row.findChildren(QLabel) if label.text() == "× min"]
+    assert len(units) == 1  # factored out of the editors: one copy only
+    name = next(label for label in row.findChildren(QLabel) if label.text() == "Width")
+    assert name.x() < units[0].x() < row.locked.x()
+
+
 def test_a_list_knob_with_nothing_ticked_is_refused(win):
     tab = win.optimize_tab
     tab.copy_from_main()
@@ -2394,11 +2563,11 @@ def test_the_scatter_draws_only_matching_rows(qtbot, pdk, tmp_path):
     assert (scene.colour_key.low, scene.colour_key.high) == (4, 5)
 
 
-def test_the_star_and_apply_best_follow_the_pool_best(qtbot, pdk, tmp_path):
+def test_the_star_and_solve_best_follow_the_pool_best(qtbot, pdk, tmp_path):
     from longhaul.gui.table_filter import Excluded
 
     w, tab = _filter_window(qtbot, pdk, tmp_path, FILTER_ROWS)
-    assert tab.apply_button.text() == "Apply best"
+    assert tab.apply_button.text() == "Solve best"
     tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal1"})))
     best = tab.shown_best
     assert best is not None and best.route.layer == "Metal3"
@@ -2408,7 +2577,7 @@ def test_the_star_and_apply_best_follow_the_pool_best(qtbot, pdk, tmp_path):
     text = tab.summary_label.text()
     assert text.startswith("best of 3 matching the filters: Metal3 ")
     assert "the run's winner, Metal1 buf_4 w=1, is filtered out" in text
-    assert tab.apply_button.text() == "Apply best shown"
+    assert tab.apply_button.text() == "Solve best shown"
     assert tab.apply_button.isEnabled()
     tab.apply_button.click()
     assert w.main_tabs.currentIndex() == 0
@@ -2444,7 +2613,7 @@ def test_remove_filters_is_grey_without_filters_and_restores_everything(
     assert tab.filter_combo.currentText() == "All"
     assert snapshot() == before
     assert tab.summary_label.text() == summary
-    assert tab.apply_button.text() == "Apply best"
+    assert tab.apply_button.text() == "Solve best"
 
 
 def test_the_status_line_counts_rows_and_names_filters(qtbot, pdk, tmp_path):
@@ -2594,7 +2763,7 @@ def test_show_failed_lists_failures_without_changing_the_best(qtbot, pdk, tmp_pa
     assert best.identity is not None
     assert tab.shown_best is not None and tab.shown_best.identity == best.identity
     assert tab.summary_label.text() == summary
-    assert tab.apply_button.isEnabled() and tab.apply_button.text() == "Apply best"
+    assert tab.apply_button.isEnabled() and tab.apply_button.text() == "Solve best"
     tab.filter_combo.setCurrentText("All")
     assert tab.results.rowCount() == 2
     assert tab.shown_best is not None and tab.shown_best.identity == best.identity
@@ -2988,13 +3157,13 @@ def test_apply_buttons_are_live_during_optimization(qtbot, pdk, tmp_path):
     tab.run()
 
     try:
-        # After only an infeasible row, Apply best stays disabled while running.
+        # After only an infeasible row, Solve best stays disabled while running.
         assert first_batch.wait(5)
         qtbot.waitUntil(lambda: len(tab.all_views) == 1, timeout=3000)
         assert tab.running
         assert not tab.apply_button.isEnabled()
 
-        # Once feasible candidates arrive, Apply best goes live mid-run.
+        # Once feasible candidates arrive, Solve best goes live mid-run.
         second_batch.set()
         qtbot.waitUntil(lambda: len(tab.all_views) == 3, timeout=3000)
         assert tab.running
@@ -3008,7 +3177,7 @@ def test_apply_buttons_are_live_during_optimization(qtbot, pdk, tmp_path):
         assert w.route().layer == "Metal3"
         assert tab.running
 
-        # Selecting another row mid-run enables Apply selected and applies it too.
+        # Selecting another row mid-run enables Solve selected and solves it too.
         w.main_tabs.setCurrentIndex(2)
         metal2_row = next(
             r for r in range(tab.results.rowCount())
@@ -3030,7 +3199,7 @@ def test_apply_buttons_are_live_during_optimization(qtbot, pdk, tmp_path):
         assert w.route().layer == "Metal2"
         assert tab.running
 
-        # Filtering out all feasible designs mid-run disables Apply best, clearing re-enables it.
+        # Filtering out all feasible designs mid-run disables Solve best, clearing re-enables it.
         w.main_tabs.setCurrentIndex(2)
         tab.set_column_filter("Routing layer", Excluded(frozenset({"Metal2", "Metal3"})))
         assert not tab.apply_button.isEnabled()
@@ -3041,3 +3210,168 @@ def test_apply_buttons_are_live_during_optimization(qtbot, pdk, tmp_path):
         finish.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.apply_button.isEnabled()
+
+
+def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=fake_search)
+    qtbot.addWidget(keep_alive(w))
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    initial_headers = [tab.results.horizontalHeaderItem(c).text()
+                       for c in range(tab.results.columnCount())]
+    assert initial_headers[0] == "Rank"
+    assert [h.split(" (", 1)[0] for h in initial_headers] == [
+        "Rank", "Stages", "Late variation delay", "IR drop", "Energy",
+        "Area", "Objective", "Window", "Base delay", "Delay / length",
+        "Sigma early", "Sigma late",
+    ]
+
+    for knob in ("family", "drive", "layer", "width_factor", "max_tran_ns", "vth"):
+        tab._set_free(knob, True)
+    tab.run()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+    headers = [tab.results.horizontalHeaderItem(c).text()
+               for c in range(tab.results.columnCount())]
+    assert [h.split(" (", 1)[0] for h in headers] == [
+        "Rank", "Family", "Drive", "Routing layer", "Width",
+        "Stages", "Late variation delay", "IR drop", "Energy", "Area",
+        "Objective", "Window", "Base delay", "Delay / length",
+        "Sigma early", "Sigma late", "Max transition", "Vth",
+    ]
+
+    window = tab.window()
+    window.resize(450, 700)
+    window.show()
+    qtbot.waitExposed(window)
+    QApplication.processEvents()
+
+    overlay = tab._rank_overlay
+    qtbot.waitUntil(lambda: overlay.isVisible() and overlay.x() == tab.results.frameWidth(),
+                    timeout=3000)
+    assert not overlay.isColumnHidden(0)
+    for c in range(1, tab.results.columnCount()):
+        assert overlay.isColumnHidden(c)
+    assert overlay.x() == tab.results.frameWidth()
+    assert overlay.width() >= tab.results.columnWidth(0)
+
+    # Scrolling the table horizontally leaves the Rank overlay pinned on the left.
+    bar = tab.results.horizontalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(bar.maximum())
+    QApplication.processEvents()
+    assert overlay.isVisible()
+    assert overlay.x() == tab.results.frameWidth()
+
+    # Clicking the frozen Rank header sorts the table on column 0 and keeps the indicator synced.
+    overlay.horizontalHeader().sectionClicked.emit(0)
+    assert tab.results.horizontalHeader().sortIndicatorSection() == 0
+    assert overlay.horizontalHeader().isSortIndicatorShown()
+    assert (overlay.horizontalHeader().sortIndicatorOrder()
+            == tab.results.horizontalHeader().sortIndicatorOrder())
+
+
+def test_ir_drop_in_table_scatter_menus_and_hover_card(qtbot, pdk, tmp_path):
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        moved = apply_knob(problem, tech.stack, base, layer="Metal3")
+        rows = [
+            replace(a_row(base, delay=1.2e-9, energy=2.0e-12, max_tran_ns=problem.max_tran_ns),
+                    ir_drop_pct=5.0),
+            replace(a_row(moved, delay=2.0e-9, energy=1.0e-12, max_tran_ns=problem.max_tran_ns),
+                    ir_drop_pct=1.25),
+        ]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[1], refs={"delay": 2e-9}, waves=1,
+                              simulated=2, cached=0, stopped="converged")
+
+    tab = a_window(qtbot, pdk, tmp_path, search)
+    ir_col = _column(tab, "IR drop (%)")
+    shown = {tab.results.item(r, ir_col).text() for r in range(tab.results.rowCount())}
+    assert shown == {"5.00", "1.25"}
+
+    for combo in (tab.x_combo, tab.y_combo, tab.color_combo, tab.size_combo):
+        assert combo.findData("IR drop (%)") >= 0
+    assert tab.symbol_combo.findData("IR drop (%)") == -1
+
+    tab.x_combo.setCurrentIndex(tab.x_combo.findData("IR drop (%)"))
+    tab.y_combo.setCurrentIndex(tab.y_combo.findData("Late variation delay (ns)"))
+    assert sorted(tab.plot.scene.xs) == pytest.approx([1.25, 5.0])
+    # Neither dominates both delay (1.2 vs 2.0) and IR drop (5.0% vs 1.25%), so both sit on front.
+    assert len(tab.plot.scene.front) == 2
+
+    tab.color_combo.setCurrentIndex(tab.color_combo.findData("IR drop (%)"))
+    assert isinstance(tab.plot.scene.colour_key, HeatKey)
+    assert tab.plot.scene.colour_key.title == "IR drop (%)"
+
+    tab.size_combo.setCurrentIndex(tab.size_combo.findData("IR drop (%)"))
+    assert tab.plot.scene.size_key is not None
+    assert tab.plot.scene.size_key.title == "IR drop (%)"
+
+    card = hover_card(tab.plotted()[0], tab._problem, is_best=False, plotted=("IR drop",))
+    card_text = card.html()
+    assert "IR drop" in card_text and ("1.25 %" in card_text or "5.00 %" in card_text)
+
+
+def test_symbol_combo_categories_overflow_labels_and_state_round_trip(qtbot, pdk, tmp_path):
+    stages = (1, 2, 3, 4, 5, 6, 7)
+
+    def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
+               on_wave=None, on_row=None, refs=None):
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        rows = [
+            a_row(replace(base, length_um=1000.0 + 100.0 * i),
+                  n_stages=s, delay=1e-9 + 1e-10 * i, energy=1e-12 + 1e-13 * i)
+            for i, s in enumerate(stages)
+        ]
+        if refs is not None:
+            refs.update({"delay": 2e-9})
+        _emit(rows, on_row)
+        return OptimizeResult(rows=rows, best=rows[0], refs={"delay": 2e-9}, waves=1,
+                              simulated=len(rows), cached=0, stopped="converged")
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    tab._set_free("drive", True)
+    tab._set_free("layer", True)
+    tab.run()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+    # Labels dropped "by" while keeping ":"
+    label_texts = {lbl.text() for lbl in tab.findChildren(QLabel)}
+    assert {"X:", "Y:", "Color:", "Size:", "Symbol:"} <= label_texts
+    assert not any(t in label_texts for t in ("Color by:", "Size by:", "Symbol by:"))
+
+    sym_items = [tab.symbol_combo.itemData(i) for i in range(tab.symbol_combo.count())]
+    assert sym_items[0] == "Nothing"
+    assert {"Stages", "Drive", "Routing layer"} <= set(sym_items)
+    for continuous in ("Area (µm²)", "Energy (pJ)", "IR drop (%)", "Objective"):
+        assert continuous not in sym_items
+
+    tab.symbol_combo.setCurrentIndex(tab.symbol_combo.findData("Stages"))
+    scene = tab.plot.scene
+    assert isinstance(scene.symbol_key, SymbolKey)
+    assert scene.symbol_key.title == "Stages"
+    assert set(scene.symbols) == set(SYMBOL_SHAPES)
+    assert "star" not in scene.symbols
+    assert any("other (2 more)" in text for text in tab.plot.key.texts())
+
+    saved = tab.capture_state()
+    assert saved["ui"]["plot"]["symbol"] == "Stages"
+
+    w2 = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                    optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w2))
+    w2.optimize_tab.restore_state(saved)
+    assert w2.optimize_tab.symbol_combo.currentData() == "Stages"
+    w2.close()
+    w.close()

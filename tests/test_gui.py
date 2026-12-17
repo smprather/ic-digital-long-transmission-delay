@@ -262,7 +262,9 @@ def test_slider_readout_accepts_an_exact_typed_value(qtbot):
     slider._readout.setText("0.47")
     slider._readout.editingFinished.emit()
     assert slider.value() == 0.47
-    assert slider._readout.text() == "0.47 ns"
+    # The entry holds the bare number; the unit is its own label beside it.
+    assert slider._readout.text() == "0.47"
+    assert slider._unit_label.text() == "ns"
     slider._readout.setText("-1")
     slider._readout.editingFinished.emit()
     assert slider.value() == 0.47
@@ -2795,10 +2797,11 @@ def test_no_button_scrolls_with_the_settings(qtbot, gui_tech):
         content = scroll.widget()
         buttons = content.findChildren(QPushButton) + content.findChildren(QToolButton)
         for button in buttons:
-            # Sweep's per-row Remove, Add grouping and the side-route gear
-            # belong to items inside the scroll and stay.
+            # Sweep's per-row Remove, Add grouping, the side-route gear and a
+            # knob's padlock lock toggle belong to items inside the scroll and stay.
             allowed = (button.text() in {"Remove", "Add grouping"}
-                       or button.accessibleName() == "Side-route settings")
+                       or button.accessibleName() == "Side-route settings"
+                       or button.accessibleName().endswith(" lock"))
             assert allowed, f"{tab} settings scroll contains {button.text()!r}"
 
 

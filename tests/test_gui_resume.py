@@ -17,6 +17,7 @@ from longhaul.gui.session import GuiSession
 from longhaul.gui.state import (
     GUI_STATE_FILENAME,
     GUI_STATE_VERSION,
+    find_last_resumable_run,
     load_gui_state,
     save_gui_state,
 )
@@ -27,6 +28,28 @@ from longhaul.optimize import apply as apply_knob
 from longhaul.run_dir import create_run_paths, open_run_paths
 
 CONFIG = Path(__file__).parents[1] / "src/longhaul/demo/demo.toml"
+
+
+def test_candidate_row_state_round_trip_keeps_its_solve_result(pdk, tmp_path):
+    # A resumed session's Solve best must stay the instant cache hit it was
+    # live: the row's result (probe run_dir included) survives the state codec.
+    from dataclasses import replace as dc_replace
+
+    from helpers import route as make_route
+
+    from longhaul.gui.state import candidate_row_from_json, candidate_row_to_json
+
+    route = make_route(pdk)
+    result = canned_result(route, 0.5)
+    result = dc_replace(result, probe=dc_replace(
+        result.probe, run_dir=tmp_path / "probe"))
+    row = dc_replace(_row(route), result=result)
+    restored = candidate_row_from_json(candidate_row_to_json(row))
+    assert restored == row
+    assert restored.result is not None
+    assert restored.result.probe is not None
+    assert restored.result.probe.run_dir == tmp_path / "probe"
+    assert restored.result.route == route
 
 
 def _row(route, *, delay=2e-9, energy=2e-12, area=100.0, max_tran_ns=0.5, n_stages=3):
@@ -487,3 +510,86 @@ def test_restore_state_with_changed_technology_revision_drops_stale_runs(
     assert w2.optimize_tab.result is None
     assert any("ignoring invalid optimize run state" in rec.message for rec in caplog.records)
     w2.close()
+
+
+# -- CLI --resume-last ---------------------------------------------------------
+
+
+def test_find_last_resumable_run_picks_latest_and_skips_non_gui_runs(tmp_path):
+    with pytest.raises(ConfigError, match="no resumable GUI session"):
+        find_last_resumable_run(tmp_path)
+
+    runs_dir = tmp_path / "runs"
+    (runs_dir / "20261217-999999-99").mkdir(parents=True)  # CLI / crashed run without gui_state.json
+    old_run = runs_dir / "20261215-010000-1"
+    newer_run = runs_dir / "20261216-010000-2"
+    save_gui_state(old_run, {"config_path": str(CONFIG)})
+    save_gui_state(newer_run, {"config_path": str(CONFIG)})
+    # Ensure deterministic saved_at ordering even within the same microsecond.
+    for run_dir, stamp in ((old_run, "2026-12-15T01:00:00+00:00"),
+                           (newer_run, "2026-12-16T01:00:00+00:00")):
+        sf = run_dir / GUI_STATE_FILENAME
+        doc = json.loads(sf.read_text())
+        doc["saved_at"] = stamp
+        sf.write_text(json.dumps(doc))
+
+    assert find_last_resumable_run(tmp_path) == newer_run
+
+
+def test_cli_gui_resume_last_validation_and_launch(tmp_path, monkeypatch, capsys):
+    for bad in (
+        ["gui", "--resume-last", "--resume", str(tmp_path)],
+        ["gui", "--resume-last", "--solve", str(tmp_path / "s.toml")],
+        ["gui", "--resume-last", "--sweep", str(tmp_path / "w.toml")],
+        ["gui", "--resume-last", "--opt", str(tmp_path / "o.toml")],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main(bad)
+        assert exc.value.code == 2
+
+    # Missing resumable session exits cleanly with an error without creating a new run directory.
+    assert main(["gui", "--resume-last", "--root", str(tmp_path)]) == 1
+    assert "no resumable GUI session" in capsys.readouterr().err
+    assert not (tmp_path / "runs").exists()
+
+    older = tmp_path / "runs" / "20261215-000000-1"
+    latest = tmp_path / "runs" / "20261216-120000-2"
+    (tmp_path / "runs" / "20261217-120000-3").mkdir(parents=True)  # CLI run: ignored
+    save_gui_state(older, {"config_path": str(CONFIG), "window": {"current_tab": 0}})
+    save_gui_state(latest, {"config_path": str(CONFIG), "window": {"current_tab": 2}})
+    for run_dir, stamp in ((older, "2026-12-15T00:00:00+00:00"),
+                           (latest, "2026-12-16T12:00:00+00:00")):
+        sf = run_dir / GUI_STATE_FILENAME
+        doc = json.loads(sf.read_text())
+        doc["saved_at"] = stamp
+        sf.write_text(json.dumps(doc))
+
+    captured: dict = {}
+
+    def fake_gui(args):
+        captured["config"] = args.config
+        captured["run_dir"] = args._run.run_dir
+        captured["resume_state"] = args._resume_state
+        return 0
+
+    orig_parser = longhaul.cli._parser
+
+    def patched_parser():
+        parser = orig_parser()
+        for action in parser._subparsers._actions:
+            if hasattr(action, "choices") and action.choices and "gui" in action.choices:
+                action.choices["gui"].set_defaults(handler=fake_gui)
+        return parser
+
+    monkeypatch.setattr("longhaul.cli._parser", patched_parser)
+
+    assert main(["gui", "--resume-last", "--root", str(tmp_path)]) == 0
+    assert captured["config"] == CONFIG
+    assert captured["run_dir"] == latest.resolve()
+    assert captured["resume_state"]["window"]["current_tab"] == 2
+    assert (latest / "logs" / "gui.log").is_file()
+
+    # Optional --config override works with --resume-last too.
+    other_cfg = tmp_path / "other.toml"
+    assert main(["gui", "--resume-last", "--root", str(tmp_path), "--config", str(other_cfg)]) == 0
+    assert captured["config"] == other_cfg

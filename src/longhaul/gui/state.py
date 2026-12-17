@@ -24,6 +24,7 @@ from longhaul.gui.table_filter import Range as FilterRange
 from longhaul.model import RouteFacts, RouteInputs, TrackGeometry
 from longhaul.optimize import CandidateRow, OptimizeResult
 from longhaul.probe import ProbeResult
+from longhaul.run_dir import resolve_umbrella
 from longhaul.sides import Aggressor, SideRoutes
 from longhaul.solve import SolveResult
 from longhaul.sweep import Point, PointResult
@@ -85,6 +86,51 @@ def load_gui_state(run_dir: Path | str) -> dict[str, Any]:
     if not isinstance(data.get("config_path"), str) or not data["config_path"]:
         raise ConfigError(f"cannot resume {directory}: {GUI_STATE_FILENAME} has no config_path")
     return data
+
+
+def _saved_sort_key(state_file: Path, dir_name: str) -> tuple[float, float, str]:
+    """Order resumable sessions by `saved_at` timestamp, falling back to dir date / mtime."""
+    saved_ts: float | None = None
+    try:
+        raw = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("saved_at"), str):
+            dt = datetime.fromisoformat(raw["saved_at"])
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            saved_ts = dt.timestamp()
+    except (OSError, ValueError):
+        saved_ts = None
+    try:
+        mtime = state_file.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    dir_ts = 0.0
+    head = "-".join(dir_name.split("-")[:2])
+    try:
+        dir_ts = datetime.strptime(head, "%Y%m%d-%H%M%S").replace(tzinfo=UTC).timestamp()
+    except ValueError:
+        dir_ts = 0.0
+    primary = saved_ts if saved_ts is not None else max(dir_ts, mtime)
+    return (primary, dir_ts, dir_name)
+
+
+def find_last_resumable_run(root: Path | str | None = None) -> Path:
+    """Return the most recently saved resumable GUI run directory under `runs/`."""
+    runs_dir = resolve_umbrella(root) / "runs"
+    if not runs_dir.is_dir():
+        raise ConfigError(f"no resumable GUI session found under {runs_dir}")
+    candidates: list[tuple[tuple[float, float, str], Path]] = []
+    for entry in runs_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        marker = entry / GUI_STATE_FILENAME
+        if marker.is_file():
+            candidates.append((_saved_sort_key(marker, entry.name), entry))
+    if not candidates:
+        raise ConfigError(
+            f"no resumable GUI session found under {runs_dir} (no {GUI_STATE_FILENAME})")
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1][1]
 
 
 # -- dataclass codecs ----------------------------------------------------------
@@ -149,8 +195,12 @@ def route_from_json(data: Mapping[str, Any]) -> RouteInputs:
 
 def candidate_row_to_json(row: CandidateRow) -> dict[str, Any]:
     data = {f.name: getattr(row, f.name) for f in dataclasses.fields(CandidateRow)
-            if f.name != "route"}
+            if f.name not in ("route", "result")}
     data["route"] = route_to_json(row.route)
+    # The full solve result rides along so a resumed session's Solve best is
+    # still the instant cache hit it was live (its probe's waveform file is in
+    # the run's probe cache, beside the result record).
+    data["result"] = solve_result_to_json(row.result) if row.result is not None else None
     return data
 
 
@@ -158,10 +208,12 @@ def candidate_row_from_json(data: Mapping[str, Any]) -> CandidateRow:
     data = _as_mapping(data, "candidate_row")
     kwargs: dict[str, Any] = {"route": route_from_json(data["route"])}
     for f in dataclasses.fields(CandidateRow):
-        if f.name == "route":
+        if f.name in ("route", "result"):
             continue
         if f.name in data:
             kwargs[f.name] = data[f.name]
+    if data.get("result") is not None:
+        kwargs["result"] = solve_result_from_json(data["result"])
     return CandidateRow(**kwargs)
 
 

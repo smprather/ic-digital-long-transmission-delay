@@ -59,6 +59,21 @@ def test_schedule_defaults_to_the_farm_cap_when_lsf_is_enabled():
         assert schedule.jobs == 200
 
 
+def test_wave_rows_carry_the_solve_result_for_the_solve_tab():
+    # Solve best must be able to present the candidate's own SolveResult (probe,
+    # waveform location, verdict) without resolving the route.
+    tech = synthetic_tech()
+    routes = [synthetic_route()]
+    with Schedule(tech, jobs=1) as schedule:
+        wave = run_wave(schedule, [(routes[0], 0.5)],
+                        solve_fn=a_fake_solve({"now": 0, "max": 0}, delay=0))
+    row = wave.rows[0]
+    assert row.result is not None
+    assert row.result.route == row.route
+    assert row.result.probe is not None
+    assert row.result.status == row.status
+
+
 def test_a_wave_runs_every_candidate_and_bounds_concurrency():
     tech = synthetic_tech()
     state = {"now": 0, "max": 0}
