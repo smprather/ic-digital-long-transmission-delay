@@ -213,6 +213,25 @@ min = -10.0
 max = 20.0
 step = 1.0
 
+# Decoupling capacitance cells placed beside each stage driver (on the instance
+# side of supply.pin_ohms). `default_cell = "auto"` picks the first matched cell;
+# `count.default = 0` disables decaps until N > 0 is selected.
+[decap]
+regex = '^sg13cmos5l_decap_\d+$'
+default_cell = "auto"
+neighbors = false
+
+[decap.count]
+default = 0
+min = 0
+max = 8
+
+[decap.pin_ohms]
+default = 0.0
+min = 0.0
+max = 500.0
+step = 50.0
+
 # Run policy for sweeps and optimizations. With abort_on_failure = true, the
 # first failed point or candidate stops the run (results so far are kept)
 # instead of continuing.

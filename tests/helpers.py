@@ -594,9 +594,17 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap, wire_rc_backend=None):
     # Stands in for the extraction, which needs Magic: every cell maps to the first
     # PDK netlist, so a fake deck includes a real file with the cells' subckts.
     tech.cell_netlists = lambda cells, cancel=None: {c.name: pdk.cfg.netlists[0] for c in cells}
-    tech.cells_for = lambda route, end: tuple(dict.fromkeys(
-        c for c in (tech.catalog.get(route.vth, route.family, route.drive), end.cell)
-        if c is not None))
+    def _cells_for(route, end):
+        cells = [tech.catalog.get(route.vth, route.family, route.drive)]
+        if end.cell is not None:
+            cells.append(end.cell)
+        if getattr(route, "decap_count", 0) > 0 and getattr(tech.catalog, "decaps", None):
+            decap = tech.catalog.resolve_decap(getattr(route, "decap_cell", ""))
+            if decap is not None:
+                cells.append(decap)
+        return tuple(dict.fromkeys(cells))
+
+    tech.cells_for = _cells_for
     return tech
 
 

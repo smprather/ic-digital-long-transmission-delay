@@ -50,6 +50,7 @@ from longhaul.errors import (
 from longhaul.gui import format as gui_format
 from longhaul.gui.desktop import is_remote_display, sync_display
 from longhaul.gui.jobs import SWEEP, Job
+from longhaul.gui.log_viewer import bind_log_links
 from longhaul.gui.labels import (
     SETTING_UNITS,
     axis_error,
@@ -808,7 +809,7 @@ class SweepTab(QWidget):
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.status_label = QLabel("")
         self.log_label = QLabel("")
-        self.log_label.setOpenExternalLinks(True)
+        bind_log_links(self.log_label, self)
         self.log_label.setWordWrap(True)
         self.log_label.setVisible(False)
 
@@ -974,6 +975,7 @@ class SweepTab(QWidget):
                 ("above_density", "above_density_slider"),
                 ("supply_pin_ohms", "supply_slider"),
                 ("vdd_boost_pct", "vdd_boost_slider"),
+                ("decap_pin_ohms", "decap_pin_slider"),
                 ("max_tran_ns", "tran_slider"),
                 ("sigma", "sigma_slider")):
             slider = getattr(self.main, attr, None)

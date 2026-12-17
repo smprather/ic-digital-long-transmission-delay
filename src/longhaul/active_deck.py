@@ -282,7 +282,15 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     vdd = applied_vdd(pvt.voltage, route.vdd_boost_pct)
     ramp_rise = _ramp(cell, th, "rise", max_tran_ns)
     ramp_fall = _ramp(cell, th, "fall", max_tran_ns)
-    cells = [cell] if resolved_end.cell is None else [cell, resolved_end.cell]
+    decap = (catalog.resolve_decap(route.decap_cell)
+             if route.decap_count > 0 and catalog.decaps else None)
+    neighbor_decap = decap if route.decap_neighbors else None
+    neighbor_decap_count = route.decap_count if route.decap_neighbors else 0
+    cells: list = [cell]
+    if resolved_end.cell is not None and resolved_end.cell.name != cell.name:
+        cells.append(resolved_end.cell)
+    if decap is not None and decap.name not in {c.name for c in cells}:
+        cells.append(decap)
     for c in cells:
         if c.name not in netlists:
             raise ValueError(f"no netlist for cell {c.name}")
@@ -417,7 +425,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             f"C {_fmt_cap(wire.c_f_per_um * stage_um)}; {stage_via}",
             first="*   ", cont="*   ")
         elements += _cell_lines(cell, str(k), node_in, out,
-                                route.supply_pin_ohms, "vdd_r")
+                                route.supply_pin_ohms, "vdd_r",
+                                decap=decap, decap_count=route.decap_count,
+                                decap_ohms=route.decap_pin_ohms)
         drivers.append(out)
         if wire.via_up_ohm > 0:
             elements.append(f"Rup{k} {out} {start} {wire.via_up_ohm:.6g}")
@@ -437,7 +447,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                               if load.inverting else arrivals_rise[-1]))
     elif restorer is not None:
         elements += _cell_lines(restorer, "R", ends[-1], "ro",
-                                route.supply_pin_ohms, "vdd_r")
+                                route.supply_pin_ohms, "vdd_r",
+                                decap=decap, decap_count=route.decap_count,
+                                decap_ohms=route.decap_pin_ohms)
         elements += _cell_lines(restorer, "F", "ro", "eo",
                                 route.supply_pin_ohms, "vddl_r",
                                 m=resolved_end.fanout)
@@ -557,7 +569,10 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                 node_in = end_node(prefix, j)
             out = f"{side}{k + 1}o" if wire.via_up_ohm > 0 else start_node(prefix, j)
             elements += _cell_lines(cell, f"{side}{k + 1}", node_in, out,
-                                    route.supply_pin_ohms, "vddn")
+                                    route.supply_pin_ohms, "vddn",
+                                    decap=neighbor_decap,
+                                    decap_count=neighbor_decap_count,
+                                    decap_ohms=route.decap_pin_ohms)
             nodeset_nodes.append((out, arrivals[k]))
             if wire.via_up_ohm > 0:
                 elements.append(f"Rup{side}{k + 1} {out} {start_node(prefix, j)} "
@@ -594,7 +609,10 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             else:
                 cell_in = outer_in
             elements += _cell_lines(cell, f"{side}x{k}", cell_in, out,
-                                    route.supply_pin_ohms, "vddn")
+                                    route.supply_pin_ohms, "vddn",
+                                    decap=neighbor_decap,
+                                    decap_count=neighbor_decap_count,
+                                    decap_ohms=route.decap_pin_ohms)
             nodeset_nodes.append((out, arrivals_rise[k - 1]))
             if wire.via_up_ohm > 0:
                 elements.append(f"Rup{side}x{k} {out} {start} {wire.via_up_ohm:.6g}")
@@ -617,7 +635,10 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                                   if load.inverting else arrivals_rise[-1]))
         elif restorer is not None:
             elements += _cell_lines(restorer, f"{side}xR", outer_end, f"{side}xro",
-                                    route.supply_pin_ohms, "vddn")
+                                    route.supply_pin_ohms, "vddn",
+                                    decap=neighbor_decap,
+                                    decap_count=neighbor_decap_count,
+                                    decap_ohms=route.decap_pin_ohms)
             elements += _cell_lines(restorer, f"{side}xF", f"{side}xro",
                                     f"{side}xeo", route.supply_pin_ohms, "vddn",
                                     m=resolved_end.fanout)
@@ -730,7 +751,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         *_route_header(route, wire, cfg, cell, n_stages),
         *_wire_header(route, wire),
         *_vias_header(route, wire, resolved_end, n_stages),
-        *_supply_header(route, pvt),
+        *_supply_header(route, pvt, decap=decap),
         *_end_header(resolved_end),
         *_corner_header(pvt),
         *_active_input_header(cell, th, ramp_rise, ramp_fall, max_tran_ns),
@@ -745,7 +766,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     ]
     return Circuit(
         title=title, temperature_c=pvt.temperature, models=resolve_models(
-            cfg.models, pvt.corner, [c.vth for c in cells]),
+            cfg.models, pvt.corner, [c.vth for c in cells if getattr(c, "vth", None)]),
         includes=includes, elements=tuple(elements), nodesets=nodesets,
         step_ps=step,
         tstop_s=timing.tstop_s, measures=tuple(measures),

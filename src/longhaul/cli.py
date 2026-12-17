@@ -215,6 +215,11 @@ def _check(args) -> int:
     print("cells:")
     for (vth, family, drive), cell in sorted(tech.catalog.cells.items()):
         print(f"  {vth} {family} {drive} {cell.name}")
+    if tech.catalog.decaps:
+        print("decaps:")
+        for name in tech.catalog.decap_names():
+            decap = tech.catalog.decaps[name]
+            print(f"  {name} ({decap.width_um:g}x{decap.height_um:g} um)")
     if tech.catalog.warnings:
         print("warnings:")
         for warning in tech.catalog.warnings:
@@ -684,6 +689,77 @@ def _optimize(args) -> int:
     return 0 if result.best is not None else 1
 
 
+def _install_gui_sigint_handler(app, on_sigint):
+    """Wake the Qt event loop cleanly on SIGINT using `set_wakeup_fd` + `QSocketNotifier`."""
+    import contextlib
+    import socket
+    from PyQt6.QtCore import QSocketNotifier
+
+    @contextlib.contextmanager
+    def _managed():
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
+        rsock = wsock = notifier = None
+        prev_fd = None
+        prev_sig = None
+        wakeup_installed = False
+        sig_installed = False
+        triggered = False
+        try:
+            rsock, wsock = socket.socketpair()
+            rsock.setblocking(False)
+            wsock.setblocking(False)
+            prev_fd = signal.set_wakeup_fd(wsock.fileno(), warn_on_full_buffer=False)
+            wakeup_installed = True
+            # Keep a no-op Python SIGINT handler so Python never raises KeyboardInterrupt
+            # inside arbitrary Qt slots; `set_wakeup_fd` wakes `QSocketNotifier` instead.
+            prev_sig = signal.signal(signal.SIGINT, lambda _signum, _frame: None)
+            sig_installed = True
+            notifier = QSocketNotifier(rsock.fileno(), QSocketNotifier.Type.Read, app)
+
+            def _on_wakeup() -> None:
+                nonlocal triggered, sig_installed
+                received = bytearray()
+                try:
+                    while True:
+                        chunk = rsock.recv(64)
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+                except BlockingIOError:
+                    pass
+                if int(signal.SIGINT) not in received:
+                    return
+                if triggered:
+                    return
+                triggered = True
+                if sig_installed:
+                    signal.signal(signal.SIGINT, prev_sig)
+                    sig_installed = False
+                on_sigint()
+
+            notifier.activated.connect(_on_wakeup)
+            yield
+        finally:
+            if notifier is not None:
+                try:
+                    notifier.setEnabled(False)
+                    notifier.deleteLater()
+                except RuntimeError:
+                    pass
+            if sig_installed:
+                signal.signal(signal.SIGINT, prev_sig)
+            if wakeup_installed:
+                signal.set_wakeup_fd(prev_fd)
+            if rsock is not None:
+                rsock.close()
+            if wsock is not None:
+                wsock.close()
+
+    return _managed()
+
+
 def _gui(args) -> int:
     # Qt is imported here so check and solve never load it.
     _require_extra("gui", "gui", "PyQt6", "matplotlib", "pyqtgraph")
@@ -710,8 +786,9 @@ def _gui(args) -> int:
                          log_path=getattr(args, "_log_path", None),
                          resume_state=getattr(args, "_resume_state", None))
     try:
-        session.start()
-        code = app.exec()
+        with _install_gui_sigint_handler(app, getattr(session, "request_close", session.close)):
+            session.start()
+            code = app.exec()
     finally:
         session.close()
     if code == 130:  # the user cancelled the launch load: exit quietly

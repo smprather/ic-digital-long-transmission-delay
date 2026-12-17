@@ -199,6 +199,15 @@ class Config:
     # rc.options: backend-owned settings, read-only; {} when the table is absent.
     rc_options: Mapping[str, Any] = field(
         default_factory=lambda: MappingProxyType({}))
+    # Optional [decap] settings: regex matching decap cells, default cell ("auto"
+    # = first matched cell), and integer count bounds (min is always 0).
+    decap_regex: str = ""
+    decap_default_cell: str = "auto"
+    decap_count_default: int = 0
+    decap_count_max: int = 0
+    decap_pin_ohms: Range = field(
+        default_factory=lambda: DEFAULT_DECAP_PIN_OHMS_RANGE)
+    decap_neighbors_default: bool = False
 
     @property
     def config_dir(self) -> Path:
@@ -299,6 +308,24 @@ def _reducer(root: dict, base: Path) -> Path | None:
     if override:
         return _asset(override, base)
     return _optional_asset(root, "spice.lpe.reduce.binary", base)
+
+
+REDUCE_ALGORITHMS: tuple[str, ...] = ("none", "ticer", "merge", "lump")
+
+
+def resolve_reducer_binary(binary_text: str | None, base: Path) -> Path | None:
+    """Resolve `spice.lpe.reduce.binary`: `$LONGHAUL_REDUCER` when set, else `binary_text`.
+
+    Matches `_reducer` precedence so the GUI session applies the same binary
+    selection rule as `load_config()`.
+    """
+    override = os.environ.get("LONGHAUL_REDUCER", "").strip()
+    if override:
+        return _asset(override, base)
+    text = (binary_text or "").strip()
+    if text:
+        return _asset(text, base)
+    return None
 
 
 def _optional_asset(root: dict, dotted: str, base: Path) -> Path | None:
@@ -652,6 +679,71 @@ def _optional_table(root: dict, dotted: str) -> dict | None:
 DEFAULT_DENSITY_RANGE = Range(default=0.3, min=0.1, max=1.0, step=0.1)
 DEFAULT_SCALE_RANGE = Range(default=1.0, min=0.0, max=2.0, step=0.05)
 DEFAULT_VDD_BOOST_RANGE = Range(default=0.0, min=-10.0, max=20.0, step=1.0)
+DEFAULT_DECAP_COUNT_MAX = 8
+DEFAULT_DECAP_PIN_OHMS_RANGE = Range(default=0.0, min=0.0, max=500.0, step=50.0)
+
+
+def _decap_pin_ohms_range(root: dict) -> Range:
+    if _optional_table(root, "decap.pin_ohms") is None:
+        return DEFAULT_DECAP_PIN_OHMS_RANGE
+    rng = _range(root, "decap.pin_ohms")
+    if rng.min < 0:
+        raise ConfigError(
+            f"config key decap.pin_ohms.min must be >= 0, got {rng.min!r}")
+    return rng
+
+
+def _decap_settings(root: dict) -> tuple[str, str, int, int, Range, bool]:
+    """Parse optional [decap], [decap.count], and [decap.pin_ohms] settings."""
+    pin_ohms = _decap_pin_ohms_range(root)
+    table = _optional_table(root, "decap")
+    if table is None:
+        return "", "auto", 0, 0, pin_ohms, False
+    regex = ""
+    if "regex" in table:
+        regex = _typed(table["regex"], "str", "decap.regex")
+        if regex:
+            try:
+                re.compile(regex)
+            except re.error as exc:
+                raise ConfigError(f"config key decap.regex {regex!r}: {exc}") from None
+    default_cell = "auto"
+    if "default_cell" in table:
+        raw_cell = _typed(table["default_cell"], "str", "decap.default_cell").strip()
+        if not raw_cell:
+            raise ConfigError("config key decap.default_cell must be non-empty")
+        default_cell = "auto" if raw_cell == "no_preference" else raw_cell
+    neighbors = (
+        _typed(table["neighbors"], "bool", "decap.neighbors")
+        if "neighbors" in table else False
+    )
+    count_table = _optional_table(root, "decap.count")
+    if not regex:
+        if default_cell not in ("auto", "no_preference"):
+            raise ConfigError(
+                f"config key decap.default_cell {default_cell!r} requires decap.regex to be set")
+        if count_table is None:
+            return "", default_cell, 0, 0, pin_ohms, neighbors
+    if count_table is None:
+        return regex, default_cell, 0, (DEFAULT_DECAP_COUNT_MAX if regex else 0), pin_ohms, neighbors
+    if "min" in count_table:
+        low = _typed(count_table["min"], "int", "decap.count.min")
+        if low != 0:
+            raise ConfigError(f"config key decap.count.min must be 0, got {low!r}")
+    high = _scalar(root, "decap.count.max", "int")
+    if high < 0:
+        raise ConfigError(f"config key decap.count.max must be >= 0, got {high!r}")
+    if not regex and high > 0:
+        raise ConfigError("config key decap.count.max requires decap.regex to be set")
+    default = _scalar(root, "decap.count.default", "int")
+    if not 0 <= default <= high:
+        raise ConfigError(
+            f"config key decap.count.default {default!r} is outside 0..{high!r}")
+    if "step" in count_table:
+        step = _typed(count_table["step"], "int", "decap.count.step")
+        if step != 1:
+            raise ConfigError(f"config key decap.count.step must be 1, got {step!r}")
+    return regex, default_cell, default, high, pin_ohms, neighbors
 
 
 def _optional_density_range(root: dict, dotted: str) -> Range:
@@ -1077,6 +1169,7 @@ def load_config(path: Path) -> Config:
     tran_step_ps, tran_step_auto = _step_policy(root, "solve.tran_step")
     rc_backend = _rc_backend(root)
     magic_keys = rc_backend == "magic"
+    decap_regex, decap_default_cell, decap_count_default, decap_count_max, decap_pin_ohms, decap_neighbors_default = _decap_settings(root)
 
     cfg = Config(
         path=path,
@@ -1170,6 +1263,12 @@ def load_config(path: Path) -> Config:
         rail_pins=_rail_pins(root),
         lef_ignore_layers=_lef_ignore_layers(root),
         rc_options=_rc_options(root),
+        decap_regex=decap_regex,
+        decap_default_cell=decap_default_cell,
+        decap_count_default=decap_count_default,
+        decap_count_max=decap_count_max,
+        decap_pin_ohms=decap_pin_ohms,
+        decap_neighbors_default=decap_neighbors_default,
     )
     _check_values(cfg)
     return cfg

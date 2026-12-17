@@ -703,10 +703,17 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     if chosen is not None:
         restorer = tech.catalog.get(route.vth, tech.cfg.restore_family,
                                     tech.cfg.restore_drive) if polarity_fix == "restorer" else None
-        cell_count = chosen.n_stages + (1 if restorer is not None else 0)
+        driver_count = chosen.n_stages + (1 if restorer is not None else 0)
+        cell_count = driver_count
         cell_area = chosen.n_stages * cell.width_um * cell.height_um
         if restorer is not None:
             cell_area += restorer.width_um * restorer.height_um
+        if route.decap_count > 0 and tech.catalog.decaps:
+            decap = tech.catalog.resolve_decap(route.decap_cell)
+            if decap is not None:
+                total_decaps = driver_count * route.decap_count
+                cell_count += total_decaps
+                cell_area += total_decaps * decap.width_um * decap.height_um
 
     facts = None
     if chosen is not None:

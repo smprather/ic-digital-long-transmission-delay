@@ -202,6 +202,22 @@ class SchematicColors:
         return self.ink
 
 
+def _resolved_decap_name(tech, rf, route) -> str:
+    """Resolve the active decap cell name from facts, catalog defaults, or route."""
+    if rf is not None and rf.decap_cell:
+        return rf.decap_cell
+    catalog = getattr(tech, "catalog", None)
+    resolve = getattr(catalog, "resolve_decap", None)
+    if callable(resolve):
+        try:
+            decap = resolve(route.decap_cell)
+        except Exception:
+            decap = None
+        if decap is not None:
+            return decap.name
+    return "" if route.decap_cell in ("", "auto", "no_preference") else route.decap_cell
+
+
 @dataclass(frozen=True)
 class SceneItem:
     """One symbolic primitive in a laid-out schematic scene."""
@@ -394,6 +410,10 @@ class RouteDiagramData:
     end_pin_layer: str | None = None
     vdd_v: float | None = None
     supply_pin_ohms: float | None = None
+    decap_cell: str = ""
+    decap_count: int = 0
+    decap_pin_ohms: float | None = None
+    decap_neighbors: bool = False
     cg_stage_f: float | None = None
     cg_split: tuple[tuple[str, float], ...] = ()
     cc_side_stage_f: float | None = None
@@ -538,6 +558,11 @@ class RouteDiagramData:
             end_pin_layer=None if end_cell is None else end_cell.pin_layer,
             vdd_v=vdd_val,
             supply_pin_ohms=route.supply_pin_ohms,
+            decap_cell=_resolved_decap_name(tech, rf, route),
+            decap_count=(rf.decap_count if (rf is not None and rf.decap_count > 0)
+                         else route.decap_count),
+            decap_pin_ohms=route.decap_pin_ohms,
+            decap_neighbors=route.decap_neighbors,
             cg_stage_f=cg_stage, cg_split=cg_split,
             cc_side_stage_f=cc_side_stage, cc_side_route_f=cc_side_route,
             stage_delays_s=delays, stage_ir_v=irs,
@@ -597,6 +622,11 @@ class RouteDiagramData:
             pin_layer=cell.pin_layer,
             vdd_v=vdd_val,
             supply_pin_ohms=route.supply_pin_ohms,
+            decap_cell=_resolved_decap_name(tech, rf, route),
+            decap_count=(rf.decap_count if (rf is not None and rf.decap_count > 0)
+                         else route.decap_count),
+            decap_pin_ohms=route.decap_pin_ohms,
+            decap_neighbors=route.decap_neighbors,
             cg_stage_f=cg_stage, cg_split=cg_split,
             cc_side_stage_f=cc_side_stage, cc_side_route_f=cc_side_route,
             default_stage=min(2, n),
@@ -752,7 +782,7 @@ def build_schematic_scene(
         top_y += header_h + 4.0
 
     body_h = max(180.0, height - top_y - pad_y)
-    overview_h = max(92.0, body_h * 0.40)
+    overview_h = max(92.0, body_h * 0.39)
     connector_gap = max(10.0, min(20.0, body_h * 0.04))
     zoom_y0 = top_y + overview_h + connector_gap
     zoom_h = max(125.0, height - pad_y - zoom_y0)
@@ -1052,6 +1082,16 @@ def build_schematic_scene(
 
     zoom_x0 = pad_x
     zoom_w = width - 2 * pad_x
+    zoom_gap = max(10.0, min(22.0, zoom_w * 0.018))
+    avail = max(40.0, zoom_w - zoom_gap)
+    if avail < 450.0:
+        dz_w = avail * 0.44
+        stage_zoom_w = avail - dz_w
+    else:
+        dz_w = max(210.0, min(345.0, zoom_w * 0.285))
+        stage_zoom_w = max(0.0, zoom_x0 + zoom_w - (zoom_x0 + dz_w + zoom_gap))
+    dz_x0 = zoom_x0
+    stage_zoom_x0 = dz_x0 + dz_w + zoom_gap
     if bracket_bounds is not None:
         bx0 = bracket_bounds[0] - 2.0
         bw = (bracket_bounds[1] - bracket_bounds[0]) + 4.0
@@ -1062,18 +1102,61 @@ def build_schematic_scene(
             role="victim", stage=stage,
         ))
         items.append(SceneItem(
-            kind="zoom_connector", x=bx0, y=by0 + bh, x2=zoom_x0 + 10.0, y2=zoom_y0,
+            kind="zoom_connector", x=bx0, y=by0 + bh, x2=stage_zoom_x0 + 10.0, y2=zoom_y0,
             role="victim", stage=stage,
         ))
         items.append(SceneItem(
             kind="zoom_connector", x=bx0 + bw, y=by0 + bh,
-            x2=zoom_x0 + zoom_w - 10.0, y2=zoom_y0,
+            x2=stage_zoom_x0 + stage_zoom_w - 10.0, y2=zoom_y0,
             role="victim", stage=stage,
         ))
 
-    # ---------------- Zoom (One Stage, Pi Models + Couplings) ----------------
+    # ---------------- Driver Supply Zoom (Left) + Stage Zoom (Right) ----------------
     items.append(SceneItem(
-        kind="zoom_box", x=zoom_x0, y=zoom_y0, width=zoom_w, height=zoom_h,
+        kind="driver_zoom_box", x=dz_x0, y=zoom_y0, width=dz_w, height=zoom_h,
+        role="zoom", stage=stage,
+    ))
+    dz_pad_x = max(10.0, min(14.0, dz_w * 0.05))
+    z_header_y = zoom_y0 + 7.0
+    items.append(SceneItem(
+        kind="annotation", x=dz_x0 + dz_pad_x, y=z_header_y,
+        width=dz_w - 2 * dz_pad_x, height=18.0,
+        label=f"DRIVER SUPPLY \u00b7 stage {stage}", role="driver_zoom_heading", stage=stage,
+    ))
+    r_sup = (
+        data.supply_pin_ohms
+        if (data.supply_pin_ohms is not None and data.supply_pin_ohms >= 0)
+        else 0.0
+    )
+    r_decap = (
+        data.decap_pin_ohms
+        if (data.decap_pin_ohms is not None and data.decap_pin_ohms >= 0)
+        else 0.0
+    )
+    vdd_text = (f"VDD {data.vdd_v:.4g} V" if data.vdd_v is not None else "VDD")
+    r_sup_text = _fmt_ohm(r_sup)
+    decap_ohms_lbl = (
+        f"{_fmt_ohm(r_decap)}/ea"
+        if (data.decap_count > 1 and r_decap > 0)
+        else _fmt_ohm(r_decap)
+    )
+    items.append(SceneItem(
+        kind="driver_zoom_circuit",
+        x=dz_x0, y=zoom_y0, width=dz_w, height=zoom_h,
+        label=vdd_text, sublabel=r_sup_text, role="victim", stage=stage,
+        meta=(("vdd_v", data.vdd_v), ("supply_pin_ohms", r_sup),
+              ("heading", f"DRIVER SUPPLY \u00b7 stage {stage}"),
+              ("cell_name", data.cell_name), ("inverting", data.cell_inverting),
+              ("decap_cell", data.decap_cell), ("decap_count", data.decap_count),
+              ("decap_pin_ohms", r_decap), ("decap_ohms_label", decap_ohms_lbl),
+              ("decap_neighbors", data.decap_neighbors),
+              ("decap_scope_label",
+               "Victim and neighbors" if data.decap_neighbors else "Victim route only"),
+              ("zoom", True)),
+    ))
+
+    items.append(SceneItem(
+        kind="zoom_box", x=stage_zoom_x0, y=zoom_y0, width=stage_zoom_w, height=zoom_h,
         role="zoom", stage=stage,
     ))
 
@@ -1091,29 +1174,33 @@ def build_schematic_scene(
     if extras:
         zoom_title += " \u00b7 " + " \u00b7 ".join(extras)
 
-    z_pad_x = max(10.0, min(16.0, zoom_w * 0.015))
-    z_header_y = zoom_y0 + 7.0
-    items.append(SceneItem(
-        kind="annotation", x=zoom_x0 + z_pad_x, y=z_header_y,
-        width=zoom_w * 0.62, height=18.0,
-        label=zoom_title, role="zoom_heading", stage=stage,
-    ))
-
+    z_pad_x = max(10.0, min(16.0, stage_zoom_w * 0.018))
+    heading_x = stage_zoom_x0 + z_pad_x
     footnote_lines = data.cg_footnote_lines()
-    compact_zoom = zoom_h < 230.0
+    compact_zoom = zoom_h < 230.0 or stage_zoom_w < 740.0
     if footnote_lines:
         if compact_zoom and len(footnote_lines) > 2:
             # Collapse plane split onto two compact lines so it clears the top row.
             fn_text = " ".join(footnote_lines[:-1]) + "\n" + footnote_lines[-1]
             fn_lines = 2
-            fn_w = min(420.0, zoom_w * 0.52)
+            fn_w = min(380.0, stage_zoom_w * 0.48)
         else:
             fn_text = "\n".join(footnote_lines)
             fn_lines = len(footnote_lines)
-            fn_w = min(300.0, zoom_w * 0.36)
+            fn_w = min(300.0, stage_zoom_w * 0.36)
+        fn_x = stage_zoom_x0 + stage_zoom_w - z_pad_x - fn_w
+        heading_w = max(80.0, fn_x - heading_x - 8.0)
+    else:
+        heading_w = max(80.0, stage_zoom_w - 2 * z_pad_x)
+    items.append(SceneItem(
+        kind="annotation", x=heading_x, y=z_header_y,
+        width=heading_w, height=18.0,
+        label=zoom_title, role="zoom_heading", stage=stage,
+    ))
+    if footnote_lines:
         items.append(SceneItem(
             kind="footnote",
-            x=zoom_x0 + zoom_w - z_pad_x - fn_w,
+            x=fn_x,
             y=z_header_y,
             width=fn_w,
             height=max(24.0, 18.0 * fn_lines),
@@ -1130,15 +1217,16 @@ def build_schematic_scene(
     z_y_right = z_top + z_span_y * 0.87
     z_row_gap = z_y_vic - z_y_left
 
-    z_label_w = max(124.0, min(182.0, zoom_w * 0.18))
-    z_tri_w = max(14.0, min(22.0, zoom_w * 0.022))
+    z_label_w = max(106.0, min(148.0, stage_zoom_w * 0.175))
+    z_tri_w = max(14.0, min(22.0, stage_zoom_w * 0.025))
     z_tri_h = max(14.0, min(22.0, z_row_gap * 0.36))
     z_bubble_r = 3.0 if data.cell_inverting else 0.0
     z_tri_total = z_tri_w + (2 * z_bubble_r + 1.0 if data.cell_inverting else 0.0)
 
-    z_rep_x = zoom_x0 + z_pad_x + z_label_w + 8.0
-    z_right_margin = max(92.0, min(132.0, zoom_w * 0.13))
-    z_end_x = max(z_rep_x + z_tri_total + 120.0, zoom_x0 + zoom_w - z_pad_x - z_right_margin)
+    z_rep_x = stage_zoom_x0 + z_pad_x + z_label_w + 8.0
+    z_right_margin = max(84.0, min(116.0, stage_zoom_w * 0.13))
+    z_end_x = max(z_rep_x + z_tri_total + 110.0,
+                  stage_zoom_x0 + stage_zoom_w - z_pad_x - z_right_margin)
     z_wire_span = z_end_x - (z_rep_x + z_tri_total)
 
     via_up_ohm = data.resolved_via_up_ohm()
@@ -1174,38 +1262,25 @@ def build_schematic_scene(
     res_frac = 0.38
     cc_frac = 0.62
 
-    has_supply = (
-        data.vdd_v is not None
-        or (data.supply_pin_ohms is not None and data.supply_pin_ohms > 0)
-    )
-    supply_drop = min(33.0, max(14.0, z_row_gap * 0.36))
-    edge_dy = (z_tri_h * 0.5) * (1.0 - 0.36)
-    r_sup = (
-        data.supply_pin_ohms
-        if (data.supply_pin_ohms is not None and data.supply_pin_ohms > 0)
-        else 0.0
-    )
-
-    def _append_supply(
-        cell_x: float, cell_y: float, lane: str, role: str,
-        *, labelled: bool, receiver: bool,
-    ) -> None:
-        if not has_supply:
-            return
-        tap_x = cell_x + z_tri_w * 0.36
-        vdd_lbl = (f"VDD {data.vdd_v:.4g} V"
-                   if (labelled and data.vdd_v is not None) else "")
-        r_sup_lbl = _fmt_ohm(r_sup) if (labelled and r_sup > 0) else ""
-        items.append(SceneItem(
-            kind="driver_supply",
-            x=tap_x, y=cell_y - supply_drop, x2=tap_x, y2=cell_y + supply_drop,
-            width=z_tri_w, height=edge_dy,
-            label=vdd_lbl, sublabel=r_sup_lbl,
-            role=role, stage=stage,
-            meta=(("lane", lane), ("vdd_v", data.vdd_v),
-                  ("supply_pin_ohms", r_sup), ("row_gap", z_row_gap),
-                  ("receiver", receiver), ("zoom", True)),
-        ))
+    # Bracket around the victim driver in Stage Zoom -> Driver Supply Zoom on left.
+    db_x = z_rep_x - 5.0
+    db_y = z_y_vic - z_tri_h * 0.5 - 5.0
+    db_w = z_tri_total + 10.0
+    db_h = z_tri_h + 10.0
+    items.append(SceneItem(
+        kind="driver_zoom_bracket", x=db_x, y=db_y, width=db_w, height=db_h,
+        role="victim", stage=stage,
+    ))
+    items.append(SceneItem(
+        kind="driver_zoom_connector",
+        x=db_x, y=db_y, x2=dz_x0 + dz_w, y2=zoom_y0 + 12.0,
+        role="victim", stage=stage,
+    ))
+    items.append(SceneItem(
+        kind="driver_zoom_connector",
+        x=db_x, y=db_y + db_h, x2=dz_x0 + dz_w, y2=zoom_y0 + zoom_h - 12.0,
+        role="victim", stage=stage,
+    ))
 
     for row_key, ry in (("left", z_y_left), ("victim", z_y_vic), ("right", z_y_right)):
         is_vic = row_key == "victim"
@@ -1218,7 +1293,7 @@ def build_schematic_scene(
             primary, sub = _neighbor_row_labels(data, row_key, include_cc_total=False)
 
         items.append(SceneItem(
-            kind="zoom_label", x=zoom_x0 + z_pad_x, y=ry, width=z_label_w - 16.0,
+            kind="zoom_label", x=stage_zoom_x0 + z_pad_x, y=ry, width=z_label_w - 16.0,
             height=z_row_gap * 0.65, label=primary, sublabel=sub, role=c_role,
             meta=(("lane", row_key), ("mode", mode)),
         ))
@@ -1226,7 +1301,7 @@ def build_schematic_scene(
         direction = _edge_direction(row_key, mode)
         if direction is not None:
             items.append(SceneItem(
-                kind="edge_glyph", x=zoom_x0 + z_pad_x + z_label_w - 14.0, y=ry,
+                kind="edge_glyph", x=stage_zoom_x0 + z_pad_x + z_label_w - 14.0, y=ry,
                 width=12.0, height=11.0, label=direction, role=c_role,
                 meta=(("lane", row_key), ("direction", direction), ("zoom", True)),
             ))
@@ -1272,7 +1347,6 @@ def build_schematic_scene(
             meta=(("lane", row_key), ("inverting", data.cell_inverting),
                   ("mode", mode), ("zoom", True), ("shift_px", z_dx)),
         ))
-        _append_supply(rep_x, ry, row_key, c_role, labelled=is_vic, receiver=False)
         # Driver-output via pillar resistor (or plain wire when no up-via)
         if via_up_ohm is not None:
             items.append(SceneItem(
@@ -1334,10 +1408,8 @@ def build_schematic_scene(
                     kind="end_cell", x=end_x, y=ry, width=z_tri_w, height=z_tri_h,
                     label="Restorer", role="victim",
                     meta=(("cell_role", "restorer"), ("inverting", data.end_cell_inverting),
-                          ("zoom", True), ("label_above", True),
-                          ("label_clearance", supply_drop if has_supply else 0.0)),
+                          ("zoom", True), ("label_above", True)),
                 ))
-                _append_supply(end_x, ry, row_key, "victim", labelled=False, receiver=True)
                 r_out = end_x + z_tri_w + (2 * z_bubble_r + 1.0 if data.end_cell_inverting else 0.0)
                 b_x = r_out + 24.0
                 items.append(SceneItem(
@@ -1363,10 +1435,8 @@ def build_schematic_scene(
                     kind="end_cell", x=el_x, y=ry, width=z_tri_w, height=z_tri_h,
                     label="End load", role="victim",
                     meta=(("cell_role", "end_load"), ("inverting", data.end_cell_inverting),
-                          ("zoom", True), ("label_above", True),
-                          ("label_clearance", supply_drop if has_supply else 0.0)),
+                          ("zoom", True), ("label_above", True)),
                 ))
-                _append_supply(el_x, ry, row_key, "victim", labelled=False, receiver=True)
             else:
                 items.append(SceneItem(
                     kind="node_b", x=end_x + 8.0, y=ry, label="B", sublabel="Delay target",
@@ -1380,7 +1450,6 @@ def build_schematic_scene(
                 meta=(("lane", row_key), ("inverting", data.cell_inverting),
                       ("mode", mode), ("zoom", True), ("next_stage", True)),
             ))
-            _append_supply(end_x, ry, row_key, c_role, labelled=False, receiver=True)
 
     # Zoom inter-row coupling capacitors Cc (NO solder dots; slanted dotted leads when staggered!).
     for top_row, bot_row, y_top, y_bot in (
@@ -1461,9 +1530,15 @@ def _draw_resistor_vertical(painter: QPainter, x: float, y0: float, y1: float,
                             color: QColor, lw: float, *, n_wiggles: int = 2) -> tuple[float, float]:
     """Draw a compact vertical resistor with `n_wiggles` zigzags between y0 and y1."""
     top_y, bot_y = (y0, y1) if y0 <= y1 else (y1, y0)
-    span = max(6.0, bot_y - top_y)
-    body_h = max(5.5, min(14.0, span * 0.60))
-    amp = max(2.0, min(3.2, body_h / 4.0))
+    actual_span = max(0.0, bot_y - top_y)
+    if actual_span < 2.0:
+        pen = QPen(color, lw)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(x, top_y), QPointF(x, bot_y))
+        return top_y, bot_y
+    body_h = min(actual_span * 0.80, max(min(5.5, actual_span * 0.80), min(14.0, actual_span * 0.60)))
+    amp = max(1.4, min(3.2, body_h / 4.0))
     cy = (top_y + bot_y) / 2.0
     by0 = cy - body_h / 2.0
     by1 = cy + body_h / 2.0
@@ -1594,6 +1669,215 @@ def _draw_edge_glyph(painter: QPainter, x: float, y: float, w: float, h: float,
     painter.drawPath(path)
 
 
+def _draw_driver_zoom_circuit(
+    painter: QPainter,
+    item: SceneItem,
+    meta: dict,
+    colors: SchematicColors,
+    *,
+    f_small: QFont,
+    f_annot: QFont,
+    f_tiny: QFont,
+    f_zoom_head: QFont,
+) -> None:
+    """Draw the detailed driver supply circuit: VDD, always-present series R,
+    instance-side VDD/VSS buses, driver triangle, and connected decap cell."""
+    col = colors.victim
+    r_sup = float(meta.get("supply_pin_ohms") or 0.0)
+    inverting = bool(meta.get("inverting"))
+    cell_name = str(meta.get("cell_name") or "")
+    decap_cell = str(meta.get("decap_cell") or "")
+    decap_count = int(meta.get("decap_count") or 0)
+    decap_neighbors = bool(meta.get("decap_neighbors"))
+
+    pad_x = max(10.0, min(14.0, item.width * 0.05))
+    in_left = item.x + pad_x
+    in_right = item.x + item.width - pad_x
+
+    scope_lbl = str(
+        meta.get("decap_scope_label")
+        or ("Victim and neighbors" if decap_neighbors else "Victim route only")
+    )
+    heading_lbl = str(meta.get("heading") or f"DRIVER SUPPLY \u00b7 stage {item.stage or 1}")
+    head_w = QFontMetrics(f_zoom_head).horizontalAdvance(heading_lbl)
+    fm_annot = QFontMetrics(f_annot)
+    scope_w = fm_annot.horizontalAdvance(scope_lbl) + 4.0
+    fits_same_line = (head_w + 10.0 + scope_w) <= (in_right - in_left)
+    scope_y = item.y + 7.0 if fits_same_line else item.y + 24.0
+
+    in_top = item.y + (28.0 if fits_same_line else 44.0)
+    in_bot = item.y + item.height - 10.0
+
+    fm_small = QFontMetrics(f_small)
+    fm_tiny = QFontMetrics(f_tiny)
+    vdd_h = fm_small.height() + 2.0
+    vdd_y = in_top + vdd_h + 2.0
+    gnd_y = max(vdd_y + 24.0, in_bot - 12.0)
+    avail_v = max(24.0, gnd_y - vdd_y)
+
+    res_h = min(42.0, max(10.0, avail_v * 0.21))
+    vp_y = vdd_y + res_h
+    vg_y = gnd_y - res_h
+    mid_y = (vp_y + vg_y) / 2.0
+    inst_h = min(36.0, max(14.0, (vg_y - vp_y) * 0.42))
+
+    rail_x = item.x + item.width * 0.37
+    drv_w = max(16.0, min(26.0, item.width * 0.09))
+    drv_tap_x = max(in_left + 16.0, rail_x - max(24.0, item.width * 0.16))
+    drv_x = drv_tap_x - drv_w * 0.36
+    drv_edge_dy = (inst_h * 0.5) * (1.0 - 0.36)
+    bubble_r = 2.6 if inverting else 0.0
+    drv_out_x = drv_x + drv_w + (2.0 * bubble_r + 1.0 if inverting else 0.0)
+
+    decap_w = max(20.0, min(32.0, item.width * 0.11))
+    decap_x = min(in_right - 90.0, rail_x + max(28.0, item.width * 0.16))
+
+    lw = 1.6
+    # 1. Top and bottom series resistors (always drawn, even when 0 ohm).
+    t_by0, t_by1 = _draw_resistor_vertical(
+        painter, rail_x, vdd_y, vp_y, col, lw, n_wiggles=2)
+    b_by0, b_by1 = _draw_resistor_vertical(
+        painter, rail_x, vg_y, gnd_y, col, lw, n_wiggles=2)
+    _draw_vdd_symbol(painter, rail_x, vdd_y, col, scale=1.0)
+    _draw_ground_symbol(painter, rail_x, gnd_y, col, scale=0.75)
+
+    # Always label VDD value above the VDD bar and VSS beside ground.
+    if item.label:
+        painter.setFont(f_small)
+        painter.setPen(colors.ink)
+        vdd_w = fm_small.horizontalAdvance(item.label) + 10.0
+        painter.drawText(
+            QRectF(rail_x - vdd_w / 2.0, vdd_y - vdd_h - 1.0, vdd_w, vdd_h),
+            Qt.AlignmentFlag.AlignCenter,
+            item.label,
+        )
+    painter.setFont(f_tiny)
+    painter.setPen(colors.muted)
+    painter.drawText(
+        QRectF(rail_x - 36.0, gnd_y - 4.0, 28.0, fm_tiny.height() + 2.0),
+        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+        "VSS",
+    )
+
+    if item.sublabel:
+        painter.setFont(f_small)
+        painter.setPen(colors.ink)
+        r_w = fm_small.horizontalAdvance(item.sublabel) + 8.0
+        r_h = fm_small.height() + 2.0
+        painter.drawText(
+            QRectF(rail_x + 7.0, (t_by0 + t_by1) / 2.0 - r_h / 2.0, r_w, r_h),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            item.sublabel,
+        )
+        painter.drawText(
+            QRectF(rail_x + 7.0, (b_by0 + b_by1) / 2.0 - r_h / 2.0, r_w, r_h),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            item.sublabel,
+        )
+
+    # 2. Instance-side VDD (vp) and VSS (vg) buses connecting driver and decap.
+    bus_pen = QPen(col, lw)
+    bus_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(bus_pen)
+    painter.drawLine(QPointF(drv_tap_x, vp_y), QPointF(decap_x, vp_y))
+    painter.drawLine(QPointF(drv_tap_x, vg_y), QPointF(decap_x, vg_y))
+    painter.setBrush(col)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawEllipse(QPointF(rail_x, vp_y), 2.5, 2.5)
+    painter.drawEllipse(QPointF(rail_x, vg_y), 2.5, 2.5)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    # 3. Driver instance on the left branch (between vp_y and vg_y).
+    painter.setPen(bus_pen)
+    painter.drawLine(QPointF(drv_tap_x, vp_y), QPointF(drv_tap_x, mid_y - drv_edge_dy))
+    painter.drawLine(QPointF(drv_tap_x, mid_y + drv_edge_dy), QPointF(drv_tap_x, vg_y))
+    stub = max(8.0, min(14.0, drv_x - in_left))
+    painter.drawLine(QPointF(drv_x - stub, mid_y), QPointF(drv_x, mid_y))
+    painter.drawLine(QPointF(drv_out_x, mid_y), QPointF(drv_out_x + stub, mid_y))
+    _draw_triangle(painter, drv_x, mid_y, drv_w, inst_h, col, colors.panel,
+                   inverting=inverting, lw=lw)
+    if cell_name:
+        painter.setFont(f_tiny)
+        painter.setPen(colors.muted)
+        lbl_max_w = max(36.0, rail_x - in_left - 4.0)
+        lbl = fm_tiny.elidedText(cell_name, Qt.TextElideMode.ElideLeft, int(lbl_max_w))
+        painter.drawText(
+            QRectF(in_left, vp_y - fm_tiny.height() - 3.0, lbl_max_w, fm_tiny.height() + 2.0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            lbl,
+        )
+
+    # 4. Connected decap cell on the right branch (top/bottom series R + rectangle + cap).
+    decap_col = col if decap_count > 0 else colors.muted
+    rect_top = mid_y - inst_h / 2.0
+    rect_bot = mid_y + inst_h / 2.0
+    decap_pen = QPen(decap_col, lw)
+    decap_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(decap_pen)
+    dt_by0, dt_by1 = _draw_resistor_vertical(
+        painter, decap_x, vp_y, rect_top, decap_col, lw, n_wiggles=2)
+    db_by0, db_by1 = _draw_resistor_vertical(
+        painter, decap_x, rect_bot, vg_y, decap_col, lw, n_wiggles=2)
+    painter.setBrush(colors.panel)
+    painter.drawRect(QRectF(decap_x - decap_w / 2.0, rect_top, decap_w, inst_h))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    _draw_cap_vertical(
+        painter, decap_x, rect_top, rect_bot, decap_col, max(1.2, lw * 0.85),
+        plate_half=decap_w * 0.28, gap=max(3.0, inst_h * 0.16),
+    )
+    decap_ohms_label = str(meta.get("decap_ohms_label") or "")
+    if decap_ohms_label:
+        painter.setFont(f_tiny)
+        painter.setPen(colors.ink if decap_count > 0 else colors.muted)
+        dr_w = fm_tiny.horizontalAdvance(decap_ohms_label) + 8.0
+        dr_h = fm_tiny.height() + 2.0
+        painter.drawText(
+            QRectF(decap_x + 7.0, (dt_by0 + dt_by1) / 2.0 - dr_h / 2.0, dr_w, dr_h),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            decap_ohms_label,
+        )
+        painter.drawText(
+            QRectF(decap_x + 7.0, (db_by0 + db_by1) / 2.0 - dr_h / 2.0, dr_w, dr_h),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            decap_ohms_label,
+        )
+
+    text_x = decap_x + decap_w / 2.0 + 6.0
+    text_w = max(24.0, in_right - text_x)
+    n_font = QFont(f_annot)
+    n_font.setBold(True)
+    fm_n = QFontMetrics(n_font)
+    n_h = fm_n.height() + 2.0
+    tiny_h = fm_tiny.height() + 2.0
+    total_h = n_h + tiny_h
+    y0 = mid_y - total_h / 2.0
+    cell_lbl = decap_cell or "decap"
+    painter.setFont(n_font)
+    painter.setPen(colors.ink if decap_count > 0 else colors.muted)
+    painter.drawText(
+        QRectF(text_x, y0, text_w, n_h),
+        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+        f"N={decap_count}",
+    )
+    painter.setFont(f_tiny)
+    painter.setPen(colors.muted)
+    elided_decap = fm_tiny.elidedText(cell_lbl, Qt.TextElideMode.ElideMiddle, int(text_w))
+    painter.drawText(
+        QRectF(text_x, y0 + n_h, text_w, tiny_h),
+        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+        elided_decap,
+    )
+
+    # 5. Decap scope label in top-right of the Driver Supply zoom box.
+    painter.setFont(f_annot)
+    painter.setPen(colors.ink if decap_count > 0 else colors.muted)
+    painter.drawText(
+        QRectF(in_left, scope_y, in_right - in_left, 18.0),
+        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+        scope_lbl,
+    )
+
+
 def draw_schematic(
     painter: QPainter,
     data: RouteDiagramData,
@@ -1641,18 +1925,18 @@ def draw_schematic(
     # Draw in layered order: containers -> wires/couplings -> components -> text annotations.
     # 1. Containers & brackets
     for item in scene.items:
-        if item.kind == "zoom_box":
+        if item.kind in ("zoom_box", "driver_zoom_box"):
             pen = QPen(colors.panel_border, 1.1)
             painter.setPen(pen)
             painter.setBrush(colors.panel)
             painter.drawRoundedRect(QRectF(item.x, item.y, item.width, item.height), 6.0, 6.0)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-        elif item.kind == "zoom_bracket":
+        elif item.kind in ("zoom_bracket", "driver_zoom_bracket"):
             pen = QPen(colors.panel_border, 1.1, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(QRectF(item.x, item.y, item.width, item.height), 3.0, 3.0)
-        elif item.kind == "zoom_connector" and item.x2 is not None and item.y2 is not None:
+        elif item.kind in ("zoom_connector", "driver_zoom_connector") and item.x2 is not None and item.y2 is not None:
             pen = QPen(colors.panel_border, 0.9, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.drawLine(QPointF(item.x, item.y), QPointF(item.x2, item.y2))
@@ -1770,23 +2054,28 @@ def draw_schematic(
                 fm_lbl = QFontMetrics(f_small)
                 sub_h = fm_sub.height() + 2.0 if item.sublabel else 0.0
                 lbl_h = fm_lbl.height() + 2.0 if item.label else 0.0
-                sub_w = fm_sub.horizontalAdvance(item.sublabel) + 10.0 if item.sublabel else 0.0
-                lbl_w = fm_lbl.horizontalAdvance(item.label) + 10.0 if item.label else 0.0
-                tw = max(bx1 - bx0, sub_w, lbl_w)
+                avail_w = max(24.0, abs(item.x2 - item.x) - 4.0)
+                sub_text = (
+                    fm_sub.elidedText(item.sublabel, Qt.TextElideMode.ElideMiddle, int(avail_w))
+                    if item.sublabel else ""
+                )
+                sub_w = fm_sub.horizontalAdvance(sub_text) + 4.0 if sub_text else 0.0
+                lbl_w = fm_lbl.horizontalAdvance(item.label) + 6.0 if item.label else 0.0
+                tw = min(avail_w + 4.0, max(bx1 - bx0, sub_w, lbl_w))
                 side = meta.get("side")
                 tx = bcx - tw / 2.0
                 if side == "up":
-                    tx = max(item.x + 2.0, tx)
+                    tx = min(max(item.x + 2.0, tx), item.x2 - tw - 2.0)
                 elif side == "down":
-                    tx = min(item.x2 - tw - 2.0, tx)
+                    tx = max(item.x + 2.0, min(item.x2 - tw - 2.0, tx))
                 bottom_y = item.y - 7.0
-                if item.sublabel:
+                if sub_text:
                     painter.setFont(f_tiny)
                     painter.setPen(colors.muted)
                     painter.drawText(
                         QRectF(tx, bottom_y - sub_h, tw, sub_h),
                         Qt.AlignmentFlag.AlignCenter,
-                        item.sublabel,
+                        sub_text,
                     )
                     bottom_y -= sub_h
                 if item.label:
@@ -1822,72 +2111,12 @@ def draw_schematic(
                     item.label,
                 )
 
-        elif item.kind == "driver_supply" and item.x2 is not None and item.y2 is not None:
-            # item.y = VDD bar y, item.y2 = GND symbol y, item.height = triangle edge_dy.
-            cy = (item.y + item.y2) / 2.0
-            edge_dy = item.height
-            top_edge_y = cy - edge_dy
-            bot_edge_y = cy + edge_dy
-            r_sup = float(meta.get("supply_pin_ohms") or 0.0)
-            row_gap = float(meta.get("row_gap") or 80.0)
-            tap_lw = max(1.0, lw * 0.72)
-
-            if r_sup > 0:
-                t_by0, t_by1 = _draw_resistor_vertical(
-                    painter, item.x, item.y, top_edge_y, col, tap_lw, n_wiggles=2)
-                b_by0, b_by1 = _draw_resistor_vertical(
-                    painter, item.x, bot_edge_y, item.y2, col, tap_lw, n_wiggles=2)
-            else:
-                pen = QPen(col, tap_lw)
-                painter.setPen(pen)
-                painter.drawLine(QPointF(item.x, item.y), QPointF(item.x, top_edge_y))
-                painter.drawLine(QPointF(item.x, bot_edge_y), QPointF(item.x, item.y2))
-                t_by0, t_by1 = item.y, top_edge_y
-                b_by0, b_by1 = bot_edge_y, item.y2
-
-            _draw_vdd_symbol(painter, item.x, item.y, col, scale=0.95)
-            _draw_ground_symbol(painter, item.x, item.y2, col, scale=0.68)
-
-            top_r_top = (t_by0 + t_by1) / 2.0
-            if item.sublabel:
-                painter.setFont(f_small if row_gap >= 66.0 else f_tiny)
-                painter.setPen(colors.ink)
-                fm_r = QFontMetrics(painter.font())
-                r_w = fm_r.horizontalAdvance(item.sublabel) + 6.0
-                r_h = fm_r.height() + 2.0
-                top_r_top = (t_by0 + t_by1) / 2.0 - r_h / 2.0
-                # Top and bottom series-R labels sit cleanly to the left of the taps,
-                # clearing the driver-side via-pillar label on the right.
-                painter.drawText(
-                    QRectF(item.x - r_w - 6.0, top_r_top, r_w, r_h),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                    item.sublabel,
-                )
-                painter.drawText(
-                    QRectF(item.x - r_w - 6.0, (b_by0 + b_by1) / 2.0 - r_h / 2.0, r_w, r_h),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                    item.sublabel,
-                )
-            if item.label:
-                vdd_font = f_small if row_gap >= 66.0 else f_tiny
-                painter.setFont(vdd_font)
-                painter.setPen(colors.ink)
-                fm_vdd = QFontMetrics(vdd_font)
-                vdd_w = fm_vdd.horizontalAdvance(item.label) + 8.0
-                vdd_h = fm_vdd.height() + 2.0
-                if row_gap >= 66.0:
-                    painter.drawText(
-                        QRectF(item.x - vdd_w / 2.0, item.y - vdd_h - 2.0, vdd_w, vdd_h),
-                        Qt.AlignmentFlag.AlignCenter,
-                        item.label,
-                    )
-                else:
-                    vdd_y = min(item.y - vdd_h / 2.0, top_r_top - vdd_h)
-                    painter.drawText(
-                        QRectF(item.x - vdd_w - 8.0, vdd_y, vdd_w, vdd_h),
-                        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                        item.label,
-                    )
+        elif item.kind == "driver_zoom_circuit":
+            _draw_driver_zoom_circuit(
+                painter, item, meta, colors,
+                f_small=f_small, f_annot=f_annot, f_tiny=f_tiny,
+                f_zoom_head=f_zoom_head,
+            )
 
         elif item.kind == "ground_cap" and item.x2 is not None and item.y2 is not None:
             _draw_cap_vertical(painter, item.x, item.y, item.y2, col, 1.25, plate_half=5.2, gap=2.6)
@@ -2066,13 +2295,18 @@ def draw_schematic(
                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
                         item.sublabel,
                     )
-            elif item.role == "zoom_heading":
+            elif item.role in ("zoom_heading", "driver_zoom_heading"):
                 painter.setPen(colors.victim)
                 painter.setFont(f_zoom_head)
+                fm_zh = QFontMetrics(f_zoom_head)
+                heading_lbl = (
+                    fm_zh.elidedText(item.label, Qt.TextElideMode.ElideRight, int(item.width))
+                    if item.role == "zoom_heading" else item.label
+                )
                 painter.drawText(
                     QRectF(item.x, item.y, item.width, item.height),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    item.label,
+                    heading_lbl,
                 )
 
         elif item.kind == "footnote":
@@ -2342,7 +2576,7 @@ class RouteDiagramWidget(QWidget):
         if self._data is None:
             return QSize(360, 56)
         five_lanes = self._data.left_has_outer or self._data.right_has_outer
-        return QSize(780, 350 if five_lanes else 315)
+        return QSize(840, 380 if five_lanes else 345)
 
     def minimumSizeHint(self) -> QSize:
         if self._data is None:

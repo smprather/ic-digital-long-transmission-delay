@@ -110,6 +110,7 @@ def _errors(probe, golden) -> tuple[float, float]:
 def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
                  target_pct: float, golden_um: float, cancel=None,
                  progress: Callable[[PiStep, int], None] | None = None,
+                 on_status: Callable[[str], None] | None = None,
                  simulate_fn=simulate) -> PiCalibration:
     """The fewest pi segments per span keeping delay and transition errors
     within `target_pct` percent of the golden, at the route's drive and at
@@ -136,6 +137,10 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
             f"calibrate: golden_um must be finite and above 0, got {golden_um!r}")
     golden_count = max(1, math.ceil(route.length_um / golden_um - 1e-9))
 
+    def emit_status(msg: str) -> None:
+        if on_status is not None:
+            on_status(msg)
+
     def probe(one_route: RouteInputs, m: int):
         raise_if_cancelled(cancel)
         return simulate_fn(_with_pi(tech, m), one_route, 1,
@@ -144,6 +149,10 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
     period_ns = route.sides.period_ns
     golden = None
     for _attempt in range(7):
+        raise_if_cancelled(cancel)
+        emit_status(
+            f"Running fine golden reference (drive {route.drive}, "
+            f"{golden_count:,} π segments/route, T={period_ns:g} ns)…")
         golden_route = replace(route, sides=replace(route.sides,
                                                     period_ns=period_ns))
         golden = probe(golden_route, golden_count)
@@ -165,7 +174,8 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
     strongest = max(tech.catalog.drives(route.vth, route.family))
     drives = (route.drive,) if route.drive == strongest else (route.drive, strongest)
     calibrated = tuple(
-        _calibrate_drive(drive, route, golden_count, target_pct, probe, progress, cancel,
+        _calibrate_drive(drive, route, golden_count, target_pct, probe, progress,
+                         emit_status, cancel,
                          golden=sized_golden if drive == route.drive else None)
         for drive in drives)
     return PiCalibration(
@@ -176,9 +186,14 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
 def _calibrate_drive(drive: int, route: RouteInputs, golden_count: int,
                      target_pct: float, probe,
                      progress: Callable[[PiStep, int], None] | None,
+                     emit_status: Callable[[str], None],
                      cancel, *, golden=None) -> DriveCalibration:
     driven = replace(route, drive=drive)
     if golden is None:
+        raise_if_cancelled(cancel)
+        emit_status(
+            f"Running fine golden reference (drive {drive}, "
+            f"{golden_count:,} π segments/route, T={route.sides.period_ns:g} ns)…")
         golden = probe(driven, golden_count)
     if golden.infeasible is not None:
         raise RouteError(
@@ -194,6 +209,7 @@ def _calibrate_drive(drive: int, route: RouteInputs, golden_count: int,
         if m >= golden_count:
             measured = PiStep(m, 0.0, 0.0, True)
         else:
+            emit_status(f"Testing drive {drive}, π = {m} segments/span…")
             result = probe(driven, m)
             if result.infeasible is not None:
                 measured = PiStep(m, math.inf, math.inf, False)

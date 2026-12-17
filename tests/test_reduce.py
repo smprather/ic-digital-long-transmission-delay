@@ -292,3 +292,39 @@ def test_ticer_keeps_the_cell_working(tmp_path):
     out = reduced_cell_netlist(replace(cfg, reduce_algorithm="ticer"), tmp_path, VENDORED)
     resistors, capacitors, devices = count_elements(out.read_text())
     assert resistors > 0 and set(devices) == {"sg13_lv_nmos", "sg13_lv_pmos"}
+
+
+def test_vendored_decaps_reduce_with_same_settings_as_driver_cells(tmp_path):
+    from helpers import FakeWireRCBackend, FixedTransientBackend
+    from longhaul.tech import load_tech
+
+    lpe_dir = Path(__file__).parents[1] / "src/longhaul/demo/ihp-sg13cmos5l/lpe"
+    cfg = load_config(CONFIG)
+
+    raw4 = lpe_dir / "sg13cmos5l_decap_4.spice"
+    raw_r, _, _ = count_elements(raw4.read_text())
+    assert raw_r > 0
+
+    lumped4 = reduced_cell_netlist(cfg, tmp_path / "c1", raw4)
+    r4, c4, devs4 = count_elements(lumped4.read_text())
+    assert r4 == 0 and c4 == 1
+    assert set(devs4) == {"sg13_lv_nmos", "sg13_lv_pmos"}
+
+    tech = load_tech(
+        CONFIG, tmp_path / "cache",
+        wire_rc_backend=FakeWireRCBackend(),
+        transient_backend=FixedTransientBackend(),
+    )
+    driver = tech.catalog.get("std", "buf", 4)
+    decap = tech.catalog.resolve_decap("sg13cmos5l_decap_8")
+    assert decap is not None
+    first = tech.cell_netlists([driver, decap])
+    assert count_elements(first[driver.name].read_text())[0] == 0
+    assert count_elements(first[decap.name].read_text())[0] == 0
+
+    # Switching to "none" invalidates memoised netlists and exposes full extracted RCs.
+    tech.apply_cfg(replace(cfg, reduce_algorithm="none"))
+    unreduced = tech.cell_netlists([driver, decap])
+    assert unreduced[decap.name] == lpe_dir / "sg13cmos5l_decap_8.spice"
+    assert count_elements(unreduced[driver.name].read_text())[0] > 0
+    assert count_elements(unreduced[decap.name].read_text())[0] > 0

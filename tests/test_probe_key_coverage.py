@@ -27,6 +27,12 @@ COVERAGE: dict[str, str] = {
     "pvt_regex": "post",
     "corner_names": "post",
     "cell_regex": "post",
+    "decap_regex": "post",
+    "decap_default_cell": "run",
+    "decap_count_default": "run",
+    "decap_count_max": "run",
+    "decap_pin_ohms": "run",
+    "decap_neighbors_default": "run",
     "default_family": "run",
     "default_drive": "run",
     "default_length_um": "run",
@@ -133,6 +139,7 @@ EXCUSED: dict[str, str] = {
     "pvt_regex": "parses the PVT at load; the loaded pvt is keyed in post",
     "corner_names": "parses the PVT at load; the loaded pvt is keyed in post",
     "cell_regex": "selects catalog cells at load; the used cells' digests are keyed in post",
+    "decap_regex": "selects catalog decaps at load; the used decaps' digests are keyed in post",
     "magic_tech": "read into Magic rules at load; its effect on wire RC is keyed in post.wire",
     "magicrc": "read by Magic extraction at load; its effect on wire RC is keyed in post.wire",
     "magic_style": "only the Magic capacitance extraction reads it; the test backend supplies fixed C",
@@ -171,6 +178,11 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "spacing_factor": Range(2.0, 1.0, 10.0, 0.5),
     "supply_pin_ohms": Range(20.0, 0.0, 200.0, 10.0),
     "vdd_boost_pct": Range(5.0, -10.0, 20.0, 1.0),
+    "decap_default_cell": "sg13cmos5l_decap_8",
+    "decap_count_default": 2,
+    "decap_count_max": 16,
+    "decap_pin_ohms": Range(50.0, 0.0, 600.0, 50.0),
+    "decap_neighbors_default": True,
     "default_max_tran_ns": 0.9,
     "max_tran_step_ns": 0.1,
     "max_stages": 32,
@@ -249,6 +261,25 @@ def test_a_route_vdd_boost_changes_the_key(pdk, tmp_path):
     parts = probe_key_parts(tech, boosted, 3)
     assert parts["post"]["vdd_boost_pct"] == 6.0
     assert parts["post"]["applied_vdd"] == applied_vdd(tech.pvt.voltage, 6.0)
+
+
+def test_a_route_decap_changes_the_key(pdk, tmp_path):
+    from longhaul.cache import probe_key_parts
+
+    tech = fake_tech(pdk, tmp_path)
+    r = route(pdk)
+    assert r.decap_count == 0
+    base = probe_key(tech, r, 3)
+    with_decap = replace(r, decap_cell="sg13cmos5l_decap_4", decap_count=2)
+    assert probe_key(tech, with_decap, 3) != base
+    parts = probe_key_parts(tech, with_decap, 3)
+    assert parts["post"]["route"]["decap_cell"] == "sg13cmos5l_decap_4"
+    assert parts["post"]["route"]["decap_count"] == 2
+    assert "sg13cmos5l_decap_4" in parts["post"]["cells"]
+    with_decap_r = replace(with_decap, decap_pin_ohms=50.0)
+    assert probe_key(tech, with_decap_r, 3) != probe_key(tech, with_decap, 3)
+    with_decap_nbr = replace(with_decap, decap_neighbors=True)
+    assert probe_key(tech, with_decap_nbr, 3) != probe_key(tech, with_decap, 3)
 
 
 @pytest.mark.parametrize("field,value", sorted(RUN_PERTURBATIONS.items()))

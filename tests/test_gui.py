@@ -2870,3 +2870,281 @@ def test_run_buttons_name_their_tab(qtbot, gui_tech):
                         (w.sweep_tab, w.sweep_tab.settings_scroll),
                         (w.optimize_tab, w.optimize_tab.settings_scroll)):
         assert not scroll.isAncestorOf(tab.run_button)
+
+
+def test_decap_controls_round_trip_through_solve_file(qtbot, gui_tech):
+    w = window(qtbot, gui_tech)
+    assert [w.decap_combo.itemText(i) for i in range(w.decap_combo.count())] == [
+        "sg13cmos5l_decap_4", "sg13cmos5l_decap_8"]
+    w.decap_combo.setCurrentText("sg13cmos5l_decap_8")
+    w.decap_count_slider.setValue(4.0)
+    w.decap_pin_slider.setValue(150.0)
+    w.decap_neighbors_check.setChecked(True)
+    saved = w.solve_file()
+    assert saved.values["decap_cell"] == "sg13cmos5l_decap_8"
+    assert saved.values["decap_count"] == 4
+    assert saved.values["decap_pin_ohms"] == 150.0
+    assert saved.values["decap_neighbors"] is True
+
+    fresh = window(qtbot, gui_tech)
+    fresh.set_solve_file(saved)
+    assert fresh.decap_combo.currentText() == "sg13cmos5l_decap_8"
+    assert fresh.decap_count_slider.value() == 4.0
+    assert fresh.decap_pin_slider.value() == 150.0
+    assert fresh.decap_neighbors_check.isChecked() is True
+    r = fresh.route()
+    assert (r.decap_cell, r.decap_count, r.decap_pin_ohms, r.decap_neighbors) == (
+        "sg13cmos5l_decap_8", 4, 150.0, True)
+
+
+def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
+    from conftest import CONFIG as DEMO_CONFIG
+    from helpers import FakeWireRCBackend
+    from longhaul.config import load_config
+
+    demo_dir = DEMO_CONFIG.parent
+    for name in ("ihp-sg13cmos5l", "bin"):
+        (tmp_path / name).symlink_to(demo_dir / name)
+    copy_cfg = tmp_path / "demo.toml"
+    copy_cfg.write_text(DEMO_CONFIG.read_text())
+
+    tech = SimpleNamespace(
+        cfg=load_config(copy_cfg), catalog=pdk.catalog, stack=pdk.stack,
+        pvt=pdk.pvt, th=pdk.th, workers=2, cache_dir=tmp_path / "cache",
+        wire_rc_backend=FakeWireRCBackend())
+    calls = []
+
+    def fake_fn(t, route, max_tran_ns, cancel=None, progress=None):
+        calls.append(t.cfg.reduce_algorithm)
+        return diagram_result(route, 3)
+
+    w = MainWindow(tech, solve_fn=fake_fn, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
+
+    dlg = w.open_config_dialog()
+    qtbot.addWidget(dlg)
+    page = dlg.reduce_page
+    assert dlg.tabs.tabText(0) == "LPE Reducer"
+    assert page.algorithm_combo.currentData() == "lump"
+    assert not page.tau_edit.isEnabled()
+
+    # Switching to ticer enables tau & max_fill, disables r_threshold.
+    page.algorithm_combo.setCurrentIndex(page.algorithm_combo.findData("ticer"))
+    assert page.tau_edit.isEnabled() and page.max_fill_spin.isEnabled()
+    assert not page.r_threshold_edit.isEnabled()
+    page.tau_edit.setText("2e-13")
+    page.max_fill_spin.setValue(5)
+
+    # Apply updates active config and schedules a re-solve without writing disk.
+    before_disk = copy_cfg.read_text()
+    dlg.apply_button.click()
+    assert w.tech.cfg.reduce_algorithm == "ticer"
+    assert w.tech.cfg.reduce_tau == 2e-13
+    assert w.tech.cfg.reduce_max_fill == 5
+    assert copy_cfg.read_text() == before_disk
+    qtbot.waitUntil(lambda: "ticer" in calls, timeout=10000)
+
+    # Invalid tau refuses safely without changing config.
+    page.tau_edit.setText("-5")
+    dlg.save_button.click()
+    assert "Error:" in dlg.status_label.text()
+    assert copy_cfg.read_text() == before_disk
+
+    # Save writes to config.toml cleanly and persists on reload.
+    page.tau_edit.setText("5e-14")
+    page.algorithm_combo.setCurrentIndex(page.algorithm_combo.findData("merge"))
+    assert page.r_threshold_edit.isEnabled()
+    page.r_threshold_edit.setText("15")
+    page.short_body_check.setChecked(False)
+    dlg.save_button.click()
+    assert "Saved [spice.lpe.reduce]" in dlg.status_label.text()
+    reloaded = load_config(copy_cfg)
+    assert reloaded.reduce_algorithm == "merge"
+    assert reloaded.reduce_r_threshold == 15.0
+    assert reloaded.reduce_short_body_to_rail is False
+    assert w.tech.cfg.reduce_algorithm == "merge"
+
+
+def test_sigint_triggers_clean_window_close_and_saves_state(qtbot, qapp, pdk, tmp_path):
+    import signal
+    from PyQt6.QtCore import QTimer
+    from conftest import CONFIG
+    from longhaul.cli import _install_gui_sigint_handler
+    from longhaul.gui.session import GuiSession
+    from longhaul.run_dir import create_run_paths
+
+    run = create_run_paths(root=tmp_path / "root")
+    session = GuiSession(CONFIG, run=run)
+    tech = fake_tech(pdk, tmp_path / "cache")
+    w = MainWindow(tech, session=session, solve_fn=fake_solve, debounce_ms=0)
+    session.window = w
+    qtbot.addWidget(keep_alive(w))
+    w.show()
+    qtbot.waitUntil(lambda: w.solve_state == "met", timeout=10000)
+
+    with _install_gui_sigint_handler(qapp, session.request_close):
+        QTimer.singleShot(0, lambda: signal.raise_signal(signal.SIGINT))
+        qtbot.waitUntil(lambda: w._closing and not w.isVisible(), timeout=5000)
+
+    state_file = run.run_dir / "gui_state.json"
+    assert state_file.is_file()
+    session.close()
+
+
+def test_sigint_handler_ignores_other_signals_and_restores_handler(qtbot, qapp):
+    import signal
+    from PyQt6.QtCore import QTimer
+    from longhaul.cli import _install_gui_sigint_handler
+
+    calls = []
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    with _install_gui_sigint_handler(qapp, lambda: calls.append("sigint")):
+        signal.signal(signal.SIGUSR1, lambda _s, _f: None)
+        QTimer.singleShot(0, lambda: signal.raise_signal(signal.SIGUSR1))
+        qtbot.wait(50)
+        assert calls == []
+        QTimer.singleShot(0, lambda: signal.raise_signal(signal.SIGINT))
+        qtbot.waitUntil(lambda: calls == ["sigint"], timeout=5000)
+        # First SIGINT restores original SIGINT handler immediately.
+        assert signal.getsignal(signal.SIGINT) == orig_sigint
+    assert signal.getsignal(signal.SIGINT) == orig_sigint
+
+
+def test_gui_decap_auto_resolution_apply_pi_and_solve_report(qtbot, pdk, tmp_path, monkeypatch):
+    from conftest import CONFIG
+    from longhaul.gui.solve_report import build_solve_report_html
+    from longhaul.tech import load_tech
+
+    tech = load_tech(CONFIG, cache_dir=tmp_path / "cache")
+    rev_before = tech.revision
+    w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+
+    # Switching decap_combo away from first, then calling show_route with "auto" / "" resolves to first.
+    w.decap_combo.setCurrentText("sg13cmos5l_decap_8")
+    route_auto = dataclasses.replace(w.route(), decap_cell="auto", decap_count=2, decap_pin_ohms=50.0)
+    w.show_route(route_auto, w.max_tran_ns())
+    assert w.decap_combo.currentText() == "sg13cmos5l_decap_4"
+
+    # apply_pi_per_span updates tech.revision in sync with Tech.
+    w.apply_pi_per_span(4)
+    assert tech.cfg.pi_per_span == 4
+    assert tech.revision != rev_before
+
+    # solve_report: hidden detailed decap rows when N=0; accurate per-stage + total area when N>0.
+    r_zero = diagram_result(dataclasses.replace(w.route(), decap_count=0), 3)
+    html_zero = build_solve_report_html(tech, r_zero)
+    assert "0 (none)" in html_zero
+    assert "Decap cell" not in html_zero
+
+    decap = pdk.catalog.resolve_decap("sg13cmos5l_decap_4")
+    assert decap is not None
+    per_stage = 2 * decap.width_um * decap.height_um
+    route_active = dataclasses.replace(
+        w.route(), decap_cell="sg13cmos5l_decap_4", decap_count=2, end_load=False)
+    r_active = diagram_result(route_active, 3)
+    from longhaul.model import end_spec, route_facts
+    facts = route_facts(
+        tech.cfg, tech.pvt, tech.catalog, route_active,
+        tech.wire(route_active), end_spec(tech.cfg, tech.catalog, route_active), 3,
+    )
+    r_active = dataclasses.replace(r_active, facts=facts)
+    html_active = build_solve_report_html(tech, r_active)
+    assert "Decap cell" in html_active
+    assert f"{per_stage:.3g} µm² / stage" in html_active
+    assert f"{3 * per_stage:.3g} µm² total" in html_active
+
+
+def test_config_dialog_binary_preserved_atomic_save_and_disabled_fields(qtbot, pdk, tmp_path, monkeypatch):
+    from conftest import CONFIG as DEMO_CONFIG
+    from helpers import FakeWireRCBackend
+    from longhaul.config import load_config
+
+    demo_dir = DEMO_CONFIG.parent
+    for name in ("ihp-sg13cmos5l", "bin"):
+        (tmp_path / name).symlink_to(demo_dir / name)
+    copy_cfg = tmp_path / "demo.toml"
+    copy_cfg.write_text(DEMO_CONFIG.read_text())
+
+    tech = SimpleNamespace(
+        cfg=load_config(copy_cfg), catalog=pdk.catalog, stack=pdk.stack,
+        pvt=pdk.pvt, th=pdk.th, workers=2, cache_dir=tmp_path / "cache",
+        wire_rc_backend=FakeWireRCBackend())
+    w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    dlg = w.open_config_dialog()
+    qtbot.addWidget(dlg)
+
+    # Corrupt tau_edit in ticer, then switch to merge (tau disabled): values() uses stored tau.
+    dlg.reduce_page.algorithm_combo.setCurrentIndex(dlg.reduce_page.algorithm_combo.findData("ticer"))
+    dlg.reduce_page.tau_edit.setText("not-a-number")
+    dlg.reduce_page.algorithm_combo.setCurrentIndex(dlg.reduce_page.algorithm_combo.findData("merge"))
+    dlg.reduce_page.r_threshold_edit.setText("10")
+
+    alt_bin = tmp_path / "custom-reducer"
+    alt_bin.write_text("#!/bin/sh\nexit 0\n")
+    alt_bin.chmod(0o755)
+    dlg.reduce_page.binary_edit.setText("custom-reducer")
+    dlg.apply_button.click()
+    assert dlg.reduce_page.binary_edit.text() == "custom-reducer"
+    assert w.tech.cfg.reduce_binary == alt_bin.resolve()
+
+    # Atomic save: failure inside update_reduce_settings leaves session cfg untouched.
+    before_cfg = w.tech.cfg
+    monkeypatch.setattr(
+        "longhaul.gui.config_dialog.update_reduce_settings",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    dlg.reduce_page.r_threshold_edit.setText("25")
+    dlg.save_button.click()
+    assert "Error: disk full" in dlg.status_label.text()
+    assert w.tech.cfg is before_cfg
+
+
+def test_optimize_tab_and_spec_decap_support(qtbot, gui_tech, tmp_path):
+    from longhaul.errors import PlanError
+    from longhaul.optimize_spec import check_problem, dump_problem, load_problem, parse_problem
+
+    w = MainWindow(gui_tech, solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    w.decap_combo.setCurrentText("sg13cmos5l_decap_8")
+    w.decap_count_slider.setValue(3.0)
+    w.decap_pin_slider.setValue(100.0)
+    w.decap_neighbors_check.setChecked(True)
+    w.optimize_tab.copy_from_main()
+
+    problem = w.optimize_tab.problem()
+    assert problem.locked["decap_cell"] == "sg13cmos5l_decap_8"
+    assert problem.locked["decap_count"] == 3
+    assert problem.locked["decap_pin_ohms"] == 100.0
+    assert problem.locked["decap_neighbors"] is True
+
+    opt_path = tmp_path / "opt.toml"
+    opt_path.write_text(dump_problem(problem))
+    reloaded = load_problem(opt_path)
+    assert reloaded.locked["decap_count"] == 3
+    assert reloaded.locked["decap_cell"] == "sg13cmos5l_decap_8"
+
+    # auto decap_cell accepted by check_problem even when no decaps configured at N=0.
+    p_auto = dataclasses.replace(
+        problem,
+        locked={**problem.locked, "decap_cell": "auto", "decap_count": 0},
+    )
+    no_decap_tech = SimpleNamespace(
+        cfg=dataclasses.replace(gui_tech.cfg, decap_regex="", decap_count_max=0),
+        catalog=dataclasses.replace(gui_tech.catalog, decaps={}),
+        stack=gui_tech.stack,
+        pvt=gui_tech.pvt,
+        th=gui_tech.th,
+    )
+    check_problem(p_auto, no_decap_tech)
+
+    bad_free = {
+        "optimize": {"name": "test"},
+        "objective": {"area": 1.0},
+        "lock": {"max_tran_ns": 0.5},
+        "free": {"decap_count": [0, 4]},
+    }
+    with pytest.raises(PlanError, match=r"free\.decap_count"):
+        parse_problem(bad_free)

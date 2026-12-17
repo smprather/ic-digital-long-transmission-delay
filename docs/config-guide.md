@@ -174,6 +174,20 @@ Every Range table requires `default`, `min`, `max`, `step` (`float`, `step > 0`,
 | `supply.pin_ohms` | Yes | Range | `min >= 0` allowed | Series resistance on VDD & VSS pins per cell (`Rvp`, `Rvg`) | — |
 | `supply.vdd_boost_pct` | No | Range | `default=0.0, min=-10.0, max=20.0, step=1.0` (`min > -100`) | Supply voltage percentage offset relative to Liberty voltage | — |
 
+### `[decap]`
+
+Optional section configuring decoupling-capacitor cells placed on each repeater stage's instance-side VDD/VSS rails.
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `decap.regex` | No | `str` | `""` | Regex matching decap cell names in `[lef] files` / netlists (for example `^sg13cmos5l_decap_\d+$`) | — |
+| `decap.default_cell` | No | `str` | `"auto"` | `"auto"` / `"no_preference"` selects the first matched decap cell (naturally sorted); or an explicit matched cell name (requires `decap.regex`) | — |
+| `decap.count.default` | No | `int` | `0` (`0 <= default <= max`) | Default decaps per stage (`0` disables decaps); required if `[decap.count]` is present | — |
+| `decap.count.min` | No | `int` | `0` (`must be 0`) | Minimum decaps per stage (`0` = no decaps) | — |
+| `decap.count.max` | No | `int` | `8` when `decap.regex` is set, else `0` | Maximum decaps per stage allowed in the GUI; required if `[decap.count]` is present (`> 0` requires `decap.regex`) | — |
+| `decap.pin_ohms` | No | Range | `default=0.0, min=0.0, max=500.0, step=50.0` (`min >= 0`) | VDD and VSS resistance between driver and each decap cell instance | — |
+| `decap.neighbors` | No | `bool` | `false` | Default for connecting decaps to neighbor routes as well as victim | — |
+
 ### `[solve]`, `[measure]`, `[end_load]`, `[polarity]`, `[variation]`
 
 | Key | Req? | Type | Default / Constraint | Notes | Update? |
@@ -333,6 +347,22 @@ default = 50.0
 min = 0.0
 max = 200.0
 step = 10.0
+
+[decap]
+regex = '^DECAP_X\d+$'
+default_cell = "auto"
+neighbors = false
+
+[decap.count]
+default = 0
+min = 0
+max = 8
+
+[decap.pin_ohms]
+default = 0.0
+min = 0.0
+max = 500.0
+step = 50.0
 
 [solve]
 default_max_tran_ns = 0.3

@@ -847,7 +847,7 @@ def test_restorer_facts_use_the_selected_receivers_pin_layer(tmp_tech, inv_route
     cells = dict(tmp_tech.catalog.cells)
     cells[(restorer.vth, restorer.family, restorer.drive)] = dataclasses.replace(
         restorer, pin_layer="Metal3")
-    tmp_tech.catalog = Catalog(cells)
+    tmp_tech.catalog = Catalog(cells, decaps=tmp_tech.catalog.decaps)
     sim = fake_polarity({1: 50, 2: 40, **{n: 18 for n in range(3, 9)}}, restorer={3: 15},
                         wave={(3, "restorer"): (3e-10, 3.2e-10),
                               (4, "base"): (4e-10, 4.1e-10)})
@@ -1301,3 +1301,31 @@ def test_stop_on_failure_with_the_n1_scan_and_an_inverting_cell(scan_one_tech, i
               stop_on_failure=True)
     assert (r.status, r.error) == ("failed", "boom")
     assert time.monotonic() - t0 < 5
+
+
+def test_solve_decap_accounting_and_validation(tmp_tech, pdk, monkeypatch):
+    from longhaul.model import validate_route
+
+    base = make_route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_4")
+    r0 = solve(_seeded(monkeypatch, tmp_tech, 2), base, 0.020,
+               simulate_fn=fake({1: 50, 2: 10}))
+    assert r0.facts is not None
+    assert r0.facts.decap_cell == ""
+    assert r0.facts.decap_area_um2 == 0.0
+
+    with_decap = make_route(pdk, decap_count=3, decap_cell="auto", end_load=True)
+    r1 = solve(_seeded(monkeypatch, tmp_tech, 2), with_decap, 0.020,
+               simulate_fn=fake({1: 50, 2: 10}))
+    decap = pdk.catalog.resolve_decap("auto")
+    assert decap is not None
+    expected_decap_area = 2 * 3 * decap.width_um * decap.height_um
+    assert r1.facts is not None
+    assert r1.facts.decap_cell == decap.name
+    assert r1.facts.decap_count == 3
+    assert math.isclose(r1.facts.decap_area_um2, expected_decap_area)
+    assert r1.cell_count == r0.cell_count + 2 * 3
+    assert math.isclose(r1.cell_area_um2, r0.cell_area_um2 + expected_decap_area)
+
+    bad_decap = make_route(pdk, decap_cell="no_such_decap")
+    with pytest.raises(RouteError, match=r"^decap_cell:"):
+        validate_route(tmp_tech.cfg, tmp_tech.catalog, tmp_tech.stack, bad_decap)

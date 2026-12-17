@@ -247,6 +247,7 @@ def _config_settings(tech: "Tech") -> dict:
         "end_load": {"family": cfg.end_load_family, "drive": cfg.end_load_drive},
         "polarity": {"policy": cfg.polarity_policy, "family": cfg.restore_family,
                      "drive": cfg.restore_drive, "fanout": cfg.restore_fanout},
+        "decap_regex": cfg.decap_regex,
         "lpe_gds": str(cfg.lpe_gds),
         "lpe_prebuilt": [str(Path(d).resolve()) for d in cfg.lpe_prebuilt],
         "lpe_prebuilt_libraries": [str(p) for p in cfg.lpe_prebuilt_libraries],
@@ -278,7 +279,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 9  # bumped for spice.simulator_args and spice.deck_lines
+TECH_REVISION_VERSION = 10  # bumped for decap.regex in _config_settings
 
 
 def technology_revision(tech: "Tech") -> str:
@@ -317,7 +318,7 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
 
 # Bumped when what a run fingerprint covers changes, so a fingerprint taken by an
 # older longhaul is never compared with one taken by a newer one.
-RUN_FINGERPRINT_VERSION = 5  # bumped for the vdd_boost_pct slider range in the grid
+RUN_FINGERPRINT_VERSION = 6  # bumped for decap defaults and count range
 
 
 def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
@@ -350,6 +351,9 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
             "above_layer": cfg.above_layer,
             "via_cuts_default": cfg.via_cuts_default,
             "end_load_enabled": cfg.end_load_enabled,
+            "decap_default_cell": cfg.decap_default_cell,
+            "decap_count_default": cfg.decap_count_default,
+            "decap_neighbors_default": cfg.decap_neighbors_default,
         },
         "grid": {
             "length_step_um": cfg.length_step_um,
@@ -362,6 +366,8 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
             "above_density": dataclasses.asdict(cfg.above_density),
             "supply_pin_ohms": dataclasses.asdict(cfg.supply_pin_ohms),
             "vdd_boost_pct": dataclasses.asdict(cfg.vdd_boost_pct),
+            "decap_count_max": cfg.decap_count_max,
+            "decap_pin_ohms": dataclasses.asdict(cfg.decap_pin_ohms),
         },
     })
 
@@ -522,8 +528,17 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     for name in ("c_below_f_per_um", "c_above_f_per_um", "c_sub_f_per_um",
                  "below_scale", "above_scale"):
         wire_post.pop(name, None)
+    route_post = dataclasses.asdict(route)
+    if route.decap_count == 0:
+        route_post["decap_cell"] = ""
+        route_post["decap_pin_ohms"] = 0.0
+        route_post["decap_neighbors"] = False
+    else:
+        decap = tech.catalog.resolve_decap(route.decap_cell)
+        if decap is not None:
+            route_post["decap_cell"] = decap.name
     post = {
-        "route": dataclasses.asdict(route),
+        "route": route_post,
         # The applied supply is also named outright (it is already in the
         # route dict): the deck at a boost is a different simulation, and
         # the key must say so twice over rather than once by accident.

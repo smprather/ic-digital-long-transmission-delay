@@ -36,6 +36,10 @@ class RouteInputs:
     below_scale: float = 1.0
     above_scale: float = 1.0
     vdd_boost_pct: float = 0.0
+    decap_cell: str = ""
+    decap_count: int = 0
+    decap_pin_ohms: float = 0.0
+    decap_neighbors: bool = False
     sides: SideRoutes = field(default_factory=SideRoutes)
 
     def __post_init__(self) -> None:
@@ -115,6 +119,11 @@ class RouteFacts:
     end_kind: str = ""
     temperature_c: float | None = None
     liberty_vdd: float | None = None
+    decap_cell: str = ""
+    decap_count: int = 0
+    decap_pin_ohms: float = 0.0
+    decap_neighbors: bool = False
+    decap_area_um2: float = 0.0
 
 
 def applied_vdd(liberty_voltage: float, vdd_boost_pct: float) -> float:
@@ -156,6 +165,11 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
     else:
         end_input_cap = 0.0
     c_sw = c_total + (n_stages - 1) * cell.input_cap_f + end_input_cap
+    decap = (catalog.resolve_decap(route.decap_cell)
+             if route.decap_count > 0 and catalog.decaps else None)
+    driver_count = n_stages + (1 if end.kind == "restorer" else 0)
+    decap_area = (driver_count * route.decap_count * decap.width_um * decap.height_um
+                  if decap is not None else 0.0)
     return RouteFacts(
         vdd=applied_vdd(pvt.voltage, route.vdd_boost_pct),
         liberty_vdd=pvt.voltage,
@@ -187,6 +201,11 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
         stage_input_cap_f=cell.input_cap_f,
         end_kind=end.kind,
         temperature_c=pvt.temperature,
+        decap_cell=decap.name if decap is not None else "",
+        decap_count=route.decap_count if decap is not None else 0,
+        decap_pin_ohms=route.decap_pin_ohms if decap is not None else 0.0,
+        decap_neighbors=route.decap_neighbors if decap is not None else False,
+        decap_area_um2=decap_area,
     )
 
 
@@ -341,6 +360,7 @@ def resolve_above(stack: LayerStack, layer: str, value: str) -> str:
 
 def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInputs:
     vth = catalog.vths()[0]
+    default_decap = catalog.resolve_decap(getattr(cfg, "decap_default_cell", "auto"))
     route = RouteInputs(
         vth=vth,
         family=cfg.default_family,
@@ -359,6 +379,10 @@ def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInpu
         below_scale=cfg.below_scale.default,
         above_scale=cfg.above_scale.default,
         vdd_boost_pct=cfg.vdd_boost_pct.default,
+        decap_cell=default_decap.name if default_decap is not None else "",
+        decap_count=getattr(cfg, "decap_count_default", 0),
+        decap_pin_ohms=getattr(getattr(cfg, "decap_pin_ohms", None), "default", 0.0),
+        decap_neighbors=getattr(cfg, "decap_neighbors_default", False),
     )
     # The config's default width is an automatic choice, so its LEF floor is
     # promoted here; an explicit route value is still validated, not promoted.
@@ -505,6 +529,10 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
         low = getattr(cfg, name).min
         if getattr(route, name) < low:
             raise RouteError(f"{name}: {getattr(route, name)} is below the minimum {low}")
+    decap_pin_min = getattr(getattr(cfg, "decap_pin_ohms", None), "min", 0.0)
+    if route.decap_pin_ohms < decap_pin_min:
+        raise RouteError(
+            f"decap_pin_ohms: {route.decap_pin_ohms} is below the minimum {decap_pin_min}")
     for name in ("below_density", "above_density", "vdd_boost_pct"):
         rng = getattr(cfg, name)
         val = getattr(route, name)
@@ -512,6 +540,20 @@ def validate_route(cfg: Config, catalog: Catalog, stack: LayerStack, route: Rout
             raise RouteError(f"{name}: {val} lies outside [{rng.min}, {rng.max}]")
     if route.via_cuts not in cfg.via_cut_choices:
         raise RouteError(f"via_cuts: {route.via_cuts} is not one of {list(cfg.via_cut_choices)}")
+    if isinstance(route.decap_count, bool) or not isinstance(route.decap_count, int):
+        raise RouteError(f"decap_count: must be an integer, got {route.decap_count!r}")
+    decap_max = getattr(cfg, "decap_count_max", 0)
+    if not 0 <= route.decap_count <= decap_max:
+        raise RouteError(
+            f"decap_count: {route.decap_count} lies outside [0, {decap_max}]")
+    if route.decap_count > 0:
+        if not catalog.decaps:
+            raise RouteError("decap_count: no decap cells configured in [decap]")
+        catalog.resolve_decap(route.decap_cell)
+    elif route.decap_cell and route.decap_cell not in ("auto", "no_preference"):
+        if not catalog.decaps:
+            raise RouteError(f"decap_cell: no decap cells configured in [decap]")
+        catalog.resolve_decap(route.decap_cell)
     if route.layer not in stack.names():
         raise RouteError(f"layer: unknown routing layer {route.layer!r}")
     track_geometry(stack, route)

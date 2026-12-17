@@ -1,0 +1,23 @@
+* NGSPICE file created from sg13cmos5l_decap_4.ext - technology: ihp-sg13cmos5l
+
+.subckt sg13cmos5l_decap_4 VDD VSS
+X0 VDD.t2 VSS.t3 VDD.t1 VDD.t0 sg13_lv_pmos ad=0.34p pd=2.68u as=0 ps=0 w=1u l=1u
+X1 VSS.t2 VDD.t3 VSS.t1 VSS.t0 sg13_lv_nmos ad=0.1428p pd=1.52u as=0 ps=0 w=0.42u l=1u
+R0 VSS.n0 VSS 0.0254944
+R1 VSS.n0 VSS.t1 17.4287
+R2 VSS.n0 VSS.t0 1081.71
+R3 VSS.t3 VSS.n0 15.4899
+R4 VSS.t3 VSS.t2 2169.4
+R5 VSS.n0 VSS.t2 17.2571
+R6 VDD.t2 VDD 5.79949
+R7 VDD VDD.t3 15.4831
+R8 VDD.t2 VDD.t3 1661.87
+R9 VDD.t0 VDD 8.65569
+R10 VDD.t1 VDD 6.04711
+R11 VDD.t0 VDD.t2 1193.49
+C0 VDD VSS 0.26345f
+C1 VDD.t1 VSS 0.03663f ; **FLOATING
+C2 VDD.t0 VSS 0.61185f ; **FLOATING
+C3 VDD.t3 VSS 0.10136f ; **FLOATING
+C4 VDD.t2 VSS 0.03739f ; **FLOATING
+.ends

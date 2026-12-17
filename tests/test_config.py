@@ -1109,3 +1109,90 @@ def test_spice_simulator_args_validation(tmp_path, line):
 def test_spice_deck_lines_validation(tmp_path, line):
     with pytest.raises(ConfigError, match=r"spice\.deck_lines"):
         load_config(_config_with_spice_extra(tmp_path, line))
+
+
+def test_decap_settings_on_demo_config():
+    cfg = load_config(CONFIG)
+    assert cfg.decap_regex == r"^sg13cmos5l_decap_\d+$"
+    assert cfg.decap_default_cell == "auto"
+    assert cfg.decap_count_default == 0
+    assert cfg.decap_count_max == 8
+    assert cfg.decap_pin_ohms == Range(default=0.0, min=0.0, max=500.0, step=50.0)
+    assert cfg.decap_neighbors_default is False
+
+
+def test_decap_no_preference_and_absent_section(tmp_path):
+    no_pref = CONFIG.read_text().replace(
+        'default_cell = "auto"', 'default_cell = "no_preference"', 1).replace(
+        "neighbors = false", "neighbors = true", 1)
+    p1 = tmp_path / "nopref.toml"
+    p1.write_text(no_pref)
+    cfg1 = load_config(p1)
+    assert cfg1.decap_default_cell == "auto"
+    assert cfg1.decap_neighbors_default is True
+
+    stripped = re.sub(
+        r"^\[decap\].*?(?=^\[execution\])", "", CONFIG.read_text(),
+        count=1, flags=re.MULTILINE | re.DOTALL)
+    p2 = tmp_path / "nodecap.toml"
+    p2.write_text(stripped)
+    cfg2 = load_config(p2)
+    assert cfg2.decap_regex == ""
+    assert cfg2.decap_count_max == 0
+
+
+def test_decap_validation_errors(tmp_path):
+    bad_min = CONFIG.read_text().replace(
+        "[decap.count]\ndefault = 0\nmin = 0",
+        "[decap.count]\ndefault = 1\nmin = 1", 1)
+    p1 = tmp_path / "bad_count_min.toml"
+    p1.write_text(bad_min)
+    with pytest.raises(ConfigError, match=r"decap\.count\.min"):
+        load_config(p1)
+
+    bad_r = CONFIG.read_text().replace(
+        "[decap.pin_ohms]\ndefault = 0.0\nmin = 0.0\nmax = 500.0\nstep = 50.0",
+        "[decap.pin_ohms]\ndefault = 0.0\nmin = -50.0\nmax = 500.0\nstep = 50.0", 1)
+    p2 = tmp_path / "bad_pin_ohms.toml"
+    p2.write_text(bad_r)
+    with pytest.raises(ConfigError, match=r"decap\.pin_ohms\.min"):
+        load_config(p2)
+
+
+def test_decap_requires_regex_for_explicit_cell_or_nonzero_max(tmp_path):
+    no_rx = re.sub(
+        r"(^\[decap\][^\[]*?^regex\s*=\s*)[^\n]+",
+        r'\g<1>""',
+        CONFIG.read_text(),
+        count=1,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert '\nregex = ""\n' in no_rx
+    p1 = tmp_path / "bad_decap_cell.toml"
+    p1.write_text(
+        re.sub(
+            r"(\[decap\.count\][^\[]*?max\s*=\s*)\d+", r"\g<1>0",
+            no_rx.replace('\ndefault_cell = "auto"', '\ndefault_cell = "sg13cmos5l_decap_4"', 1),
+            count=1,
+            flags=re.DOTALL,
+        )
+    )
+    with pytest.raises(ConfigError, match=r"decap\.default_cell.*requires decap\.regex"):
+        load_config(p1)
+
+    p2 = tmp_path / "bad_decap_max.toml"
+    p2.write_text(no_rx)
+    with pytest.raises(ConfigError, match=r"decap\.count\.max requires decap\.regex"):
+        load_config(p2)
+
+
+def test_resolve_reducer_binary_matches_env_precedence(monkeypatch, tmp_path):
+    from longhaul.config import resolve_reducer_binary
+
+    env_bin = tmp_path / "env-reducer"
+    cfg_bin = tmp_path / "cfg-reducer"
+    monkeypatch.setenv("LONGHAUL_REDUCER", str(env_bin))
+    assert resolve_reducer_binary(str(cfg_bin), tmp_path) == env_bin.resolve()
+    monkeypatch.delenv("LONGHAUL_REDUCER")
+    assert resolve_reducer_binary("cfg-reducer", tmp_path) == cfg_bin.resolve()
+    assert resolve_reducer_binary("", tmp_path) is None

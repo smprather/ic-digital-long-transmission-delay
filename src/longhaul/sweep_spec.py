@@ -13,17 +13,19 @@ from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 
 NUMERIC = ("length_um", "width_factor", "spacing_factor",
            "below_density", "above_density", "below_scale", "above_scale",
-           "supply_pin_ohms", "vdd_boost_pct", "max_tran_ns", "sigma")
+           "supply_pin_ohms", "vdd_boost_pct", "decap_pin_ohms",
+           "max_tran_ns", "sigma")
 CATEGORICAL = ("vth", "family", "drive", "layer", "below_layer", "above_layer",
-               "via_cuts", "end_load")
+               "via_cuts", "end_load", "decap_cell", "decap_count",
+               "decap_neighbors")
 PARAMS = NUMERIC + CATEGORICAL
 
 MAX_GROUP_BY = 3
 DEFAULT_MAX_POINTS = 200
 DEFAULT_COUNT = 5
 
-_INT_PARAMS = ("drive", "via_cuts")
-_BOOL_PARAMS = ("end_load",)
+_INT_PARAMS = ("drive", "via_cuts", "decap_count")
+_BOOL_PARAMS = ("end_load", "decap_neighbors")
 
 
 @dataclass(frozen=True)

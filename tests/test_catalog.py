@@ -236,3 +236,13 @@ def test_a_subckt_missing_its_input_port_is_refused(tmp_path):
         ".subckt sg13cmos5l_buf_4 VPW X VDD VNW VSS"))
     with pytest.raises(ConfigError, match=r"sg13cmos5l_buf_4.*no port A"):
         _catalog(path)
+
+
+def test_decap_cells_discovered_in_natural_order(catalog):
+    assert catalog.decap_names() == ("sg13cmos5l_decap_4", "sg13cmos5l_decap_8")
+    assert catalog.resolve_decap("auto").name == "sg13cmos5l_decap_4"
+    assert catalog.resolve_decap("no_preference").name == "sg13cmos5l_decap_4"
+    decap8 = catalog.resolve_decap("sg13cmos5l_decap_8")
+    assert decap8.name == "sg13cmos5l_decap_8"
+    assert (decap8.power_pin, decap8.ground_pin) == ("VDD", "VSS")
+    assert decap8.width_um > 0 and decap8.height_um > 0

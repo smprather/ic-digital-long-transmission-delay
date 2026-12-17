@@ -75,8 +75,11 @@ def test_an_invalid_boost_is_refused_before_any_simulation(pdk, boost):
 
 def test_one_pi_meeting_the_target_answers_one(pdk):
     fake = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)})
-    result = _calibrate(pdk, fake)
+    statuses: list[str] = []
+    result = _calibrate(pdk, fake, on_status=statuses.append)
     assert result.answer == 1
+    assert any("Running fine golden reference" in s for s in statuses)
+    assert any("Testing drive 4, π = 1" in s for s in statuses)
     for drive in result.drives:
         assert [s.m for s in drive.steps] == [1]
         assert drive.answer == 1

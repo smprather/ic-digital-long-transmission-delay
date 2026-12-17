@@ -9,10 +9,10 @@ from pathlib import Path
 import lef_tools
 
 from longhaul.config import Config
-from longhaul.errors import ConfigError
+from longhaul.errors import ConfigError, RouteError
+from longhaul.liberty import LoadedLibrary, library_units
 from longhaul.spice_read import parse_spice
 from longhaul.variation import CellVariation, from_arc
-from longhaul.liberty import LoadedLibrary, library_units
 
 
 @dataclass(frozen=True)
@@ -52,10 +52,28 @@ class Cell:
     transition_tables: tuple[TransitionTable, ...] = ()
 
 
+@dataclass(frozen=True)
+class DecapCell:
+    name: str
+    power_pin: str
+    ground_pin: str
+    subckt_ports: tuple[str, ...]
+    width_um: float
+    height_um: float
+    aux_rails: tuple[tuple[str, str], ...] = ()
+    vth: str | None = None
+
+
+def _natural_sort_key(name: str) -> tuple[tuple[int, int | str], ...]:
+    return tuple((0, int(part)) if part.isdigit() else (1, part.lower())
+                 for part in re.split(r"(\d+)", name) if part)
+
+
 @dataclass
 class Catalog:
     cells: dict[tuple[str, str, int], Cell]
     warnings: list[str] = field(default_factory=list)
+    decaps: dict[str, DecapCell] = field(default_factory=dict)
 
     def vths(self) -> list[str]:
         return sorted({v for v, _, _ in self.cells})
@@ -65,6 +83,24 @@ class Catalog:
 
     def drives(self, vth: str, family: str) -> list[int]:
         return sorted(d for v, f, d in self.cells if v == vth and f == family)
+
+    def decap_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self.decaps, key=_natural_sort_key))
+
+    def decap(self, name: str) -> DecapCell:
+        try:
+            return self.decaps[name]
+        except KeyError:
+            raise RouteError(f"decap_cell: unknown decap cell {name!r}") from None
+
+    def resolve_decap(self, name: str | None) -> DecapCell | None:
+        """Resolve `name` (or 'auto'/'no_preference'/empty -> first decap), or None if no decaps."""
+        names = self.decap_names()
+        if not names:
+            return None
+        if not name or name in ("auto", "no_preference"):
+            return self.decaps[names[0]]
+        return self.decap(name)
 
     def get(self, vth: str, family: str, drive: int) -> Cell:
         try:
@@ -231,8 +267,7 @@ def _attributes(cfg: Config, lib: LoadedLibrary, name: str, cell, m) -> tuple[st
     return vth, family, int(drive_text)
 
 
-def _lef_details(name: str, macro, in_pin: str, out_pin: str,
-                 rail_pins: Mapping[str, str]):
+def _lef_rail_pins(name: str, macro, rail_pins: Mapping[str, str]) -> tuple[str, str]:
     pins = [(p.name, p.use) for p in macro.pins()]
     for pin_name, use in pins:
         if use in ("power", "ground") and rail_pins.get(pin_name, use) != use:
@@ -256,7 +291,12 @@ def _lef_details(name: str, macro, in_pin: str, out_pin: str,
                 f"map the auxiliary {use} pins in cells.rail_pins, "
                 f"leaving one primary {use} pin")
         primary[use] = remaining[0]
-    power, ground = primary["power"], primary["ground"]
+    return primary["power"], primary["ground"]
+
+
+def _lef_details(name: str, macro, in_pin: str, out_pin: str,
+                 rail_pins: Mapping[str, str]):
+    power, ground = _lef_rail_pins(name, macro, rail_pins)
     layers = set()
     for pin_name in (in_pin, out_pin):
         try:
@@ -366,4 +406,57 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
                 variation=_cell_variation(name, out, inp.name, time_s, cap_f),
                 aux_rails=aux_rails,
                 transition_tables=_transition_tables(out, inp.name, time_s, cap_f))
-    return Catalog(cells, warnings)
+    decaps = _build_decaps(cfg, lef, dup_macros, subckts, dup_subckts)
+    return Catalog(cells, warnings, decaps)
+
+
+def _build_decaps(
+    cfg: Config,
+    lef: lef_tools.LefLibrary,
+    dup_macros: set[str],
+    subckts: Mapping[str, tuple[str, ...]],
+    dup_subckts: set[str],
+) -> dict[str, DecapCell]:
+    if not cfg.decap_regex:
+        return {}
+    decap_rx = re.compile(cfg.decap_regex)
+    matched_names = [name for name in lef.macro_names() if decap_rx.fullmatch(name)]
+    if not matched_names:
+        raise ConfigError(
+            f"decap.regex {cfg.decap_regex!r} matched no LEF macros in "
+            f"{[str(p) for p in cfg.lef_files]}")
+    decaps: dict[str, DecapCell] = {}
+    for name in sorted(matched_names, key=_natural_sort_key):
+        if name in dup_macros:
+            raise ConfigError(f"{name}: LEF macro is defined more than once")
+        macro = lef.macro(name)
+        power, ground = _lef_rail_pins(name, macro, cfg.rail_pins)
+        if name.lower() in dup_subckts:
+            raise ConfigError(f"{name}: .subckt is defined more than once")
+        ports = subckts.get(name.lower())
+        if ports is None:
+            raise ConfigError(
+                f"{name}: no .subckt in {[str(p) for p in cfg.netlists]}")
+        for required in (power, ground):
+            if required not in ports:
+                raise ConfigError(f"{name}: .subckt has no port {required}")
+        known = {power, ground}
+        for port in ports:
+            if port not in known and port not in cfg.rail_pins:
+                raise ConfigError(
+                    f"{name}: .subckt port {port} is not a primary rail; map it to "
+                    f"\"power\" or \"ground\" in [cells.rail_pins] if it ties to a rail")
+        aux_rails = tuple((port, cfg.rail_pins[port]) for port in ports
+                          if port in cfg.rail_pins)
+        match = decap_rx.fullmatch(name)
+        vth = match.groupdict().get("vth") if match is not None else None
+        decaps[name] = DecapCell(
+            name=name, power_pin=power, ground_pin=ground, subckt_ports=ports,
+            width_um=macro.width_microns, height_um=macro.height_microns,
+            aux_rails=aux_rails, vth=vth,
+        )
+    if cfg.decap_default_cell not in ("auto", "no_preference") and cfg.decap_default_cell not in decaps:
+        raise ConfigError(
+            f"config key decap.default_cell {cfg.decap_default_cell!r} matched none of "
+            f"{list(decaps)}")
+    return decaps

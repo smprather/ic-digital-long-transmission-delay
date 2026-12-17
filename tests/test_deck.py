@@ -1123,3 +1123,76 @@ def test_ngspice_deck_inserts_user_deck_lines_after_tran_and_before_run(ctx):
     assert lines[note_idx + 1] == ".option reltol=1e-4"
     assert lines[note_idx + 2] == ".option method=gear"
 
+
+def test_decap_instances_and_per_instance_series_resistors(ctx):
+    r_direct = ctx.route(
+        decap_cell="sg13cmos5l_decap_4", decap_count=3, decap_pin_ohms=0.0)
+    cells = [ctx.catalog.get(r_direct.vth, r_direct.family, r_direct.drive),
+             ctx.catalog.resolve_decap("sg13cmos5l_decap_4")]
+    end = end_spec(ctx.cfg, ctx.catalog, r_direct)
+    if end.cell is not None and end.cell.name not in {c.name for c in cells}:
+        cells.append(end.cell)
+    netlists = {c.name: ctx.cfg.netlists[0] for c in cells}
+
+    d0 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_direct,
+                    ctx.wire(r_direct), 2, "cycle", end=end, netlists=netlists)
+    lines0 = d0.text.splitlines()
+    assert "Xd1 vp1 vg1 sg13cmos5l_decap_4 m=3" in lines0
+    assert not any(line.startswith("Rvdp1 ") for line in lines0)
+
+    r_ser = ctx.route(
+        decap_cell="sg13cmos5l_decap_4", decap_count=3, decap_pin_ohms=60.0)
+    d1 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_ser,
+                    ctx.wire(r_ser), 2, "cycle", end=end, netlists=netlists)
+    lines1 = d1.text.splitlines()
+    assert "Rvdp1 vp1 vdp1 20" in lines1
+    assert "Rvdg1 vdg1 vg1 20" in lines1
+    assert "Xd1 vdp1 vdg1 sg13cmos5l_decap_4 m=3" in lines1
+    assert not any(line.startswith(("Xdl", "Xdr")) for line in lines1)
+
+    r_nbr = replace(r_ser, decap_neighbors=True)
+    d2 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_nbr,
+                    ctx.wire(r_nbr), 2, "cycle", end=end, netlists=netlists)
+    lines2 = d2.text.splitlines()
+    assert any(line.startswith("Xdl1 ") for line in lines2)
+    assert any(line.startswith("Xdr1 ") for line in lines2)
+    assert any(line.startswith("Xdlx1 ") for line in lines2)
+
+    # N=1 omits m= multiplier and keeps raw decap_pin_ohms; supply_pin_ohms=0 ties directly.
+    r_one = ctx.route(
+        decap_cell="auto", decap_count=1, decap_pin_ohms=50.0, supply_pin_ohms=0.0)
+    d3 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_one,
+                    ctx.wire(r_one), 1, "cycle", end=end, netlists=netlists)
+    lines3 = d3.text.splitlines()
+    assert "Rvdp1 vdd_r vdp1 50" in lines3
+    assert "Rvdg1 vdg1 0 50" in lines3
+    assert "Xd1 vdp1 vdg1 sg13cmos5l_decap_4" in lines3
+    assert not any(" m=1" in line for line in lines3 if line.startswith("Xd1 "))
+    hdr = " ".join(line.lstrip("*").strip() for line in _supply_header(r_nbr, ctx.pvt, decap=cells[1]))
+    assert "3x sg13cmos5l_decap_4 decap per stage driver" in hdr
+    assert "60 ohm per rail/instance" in hdr
+    assert "(victim and neighbors)" in hdr
+
+
+def test_probe_key_parts_normalizes_decap_aliases_and_zero_count(pdk, tmp_path):
+    from conftest import CONFIG
+    from longhaul.cache import probe_key_parts
+    from longhaul.config import load_config
+    from longhaul.tech import load_tech
+
+    cfg = load_config(CONFIG)
+    real_tech = load_tech(cfg.path, cache_dir=tmp_path / "cache")
+    r_zero_a = route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_4",
+                     decap_pin_ohms=0.0, decap_neighbors=False)
+    r_zero_b = route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_8",
+                     decap_pin_ohms=250.0, decap_neighbors=True)
+    wire = real_tech.wire(r_zero_a)
+    end = end_spec(real_tech.cfg, real_tech.catalog, r_zero_a)
+    assert probe_key_parts(real_tech, r_zero_a, 2, wire, end, None) == probe_key_parts(
+        real_tech, r_zero_b, 2, wire, end, None)
+
+    r_auto = route(pdk, decap_count=2, decap_cell="auto")
+    r_explicit = route(pdk, decap_count=2, decap_cell="sg13cmos5l_decap_4")
+    assert probe_key_parts(real_tech, r_auto, 2, wire, end, None) == probe_key_parts(
+        real_tech, r_explicit, 2, wire, end, None)
+

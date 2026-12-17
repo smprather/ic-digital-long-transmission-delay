@@ -63,7 +63,8 @@ def test_menu_bar_offers_file_tools_and_help(qtbot, gui_tech):
     assert list(menus) == ["File", "Tools", "Help"]
     assert _menu_texts(menus["File"]) == ["Load…", "Save", "Save as…",
                                           "Reload config", "Quit"]
-    assert _menu_texts(menus["Tools"]) == ["Calibrate π segments…"]
+    assert _menu_texts(menus["Tools"]) == [
+        "Configure config.toml…", "Calibrate π segments…", "Log viewer…"]
     assert _menu_texts(menus["Help"]) == ["About longhaul"]
 
 
@@ -89,8 +90,11 @@ def test_start_runs_and_fills_the_table(qtbot, gui_tech):
     assert dialog.table.item(0, 0).text() == "4"
     assert dialog.table.item(0, 1).text() == "1"
     assert dialog.table.item(1, 4).text() == "yes"
+    assert dialog.apply_button.text() == "Apply to this session"
+    assert dialog.write_button.text() == "Write to config…"
+    assert dialog.current_pi_label.text().startswith("8 (this session)")
     assert dialog.apply_button.isEnabled()
-    assert dialog.copy_button.isEnabled()
+    assert dialog.write_button.isEnabled()
     assert w.jobs.job(CALIBRATE) is None  # slot released
 
 
@@ -116,6 +120,7 @@ def test_cancel_stops_the_calibration_and_releases_the_slot(qtbot, gui_tech):
     qtbot.mouseClick(dialog.start_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: started.is_set())
     assert w.jobs.job(CALIBRATE) is not None
+    assert "Running fine golden reference" in dialog.answer_label.text()
     qtbot.mouseClick(dialog.cancel_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: w.jobs.job(CALIBRATE) is None)
     assert "Cancelled" in dialog.answer_label.text()
@@ -166,15 +171,32 @@ def test_apply_sets_pi_per_span_everywhere_and_resolves(qtbot, gui_tech):
     assert w.tech.cfg.pi_per_span == 3
     assert w.sweep_tab.tech.cfg.pi_per_span == 3
     assert w.optimize_tab.tech.cfg.pi_per_span == 3
+    assert dialog.current_pi_label.text().startswith("3 (this session)")
     qtbot.waitUntil(lambda: seen and seen[-1] == 3)  # re-solve triggered
 
 
-def test_copy_config_line_puts_the_line_on_the_clipboard(qtbot, gui_tech):
-    w = make_window(qtbot, gui_tech)
+def test_write_to_config_updates_selected_toml_file(qtbot, pdk, tmp_path, monkeypatch):
+    from conftest import CONFIG
+    from longhaul.config import load_config
+
+    demo_dir = CONFIG.parent
+    for name in ("ihp-sg13cmos5l", "bin"):
+        (tmp_path / name).symlink_to(demo_dir / name)
+    copy_cfg = tmp_path / "demo.toml"
+    copy_cfg.write_text(CONFIG.read_text())
+
+    local_tech = SimpleNamespace(
+        cfg=load_config(copy_cfg), catalog=pdk.catalog, stack=pdk.stack,
+        pvt=pdk.pvt, th=pdk.th, workers=2,
+        wire_rc_backend=FakeWireRCBackend())
+    w = make_window(qtbot, local_tech)
     dialog = w.open_calibrate_dialog()
     qtbot.mouseClick(dialog.start_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: "pi_per_span = 3" in dialog.answer_label.text())
-    qtbot.mouseClick(dialog.copy_button, Qt.MouseButton.LeftButton)
-    clipboard = QGuiApplication.clipboard()
-    assert clipboard is not None
-    assert clipboard.text() == "pi_per_span = 3"
+    monkeypatch.setattr(dialog, "_ask_write_config", lambda: str(copy_cfg))
+    qtbot.mouseClick(dialog.write_button, Qt.MouseButton.LeftButton)
+    assert "wrote to demo.toml" in dialog.answer_label.text()
+    assert copy_cfg.with_name("demo.toml.bak").read_text() == CONFIG.read_text()
+    assert load_config(copy_cfg).pi_per_span == 3
+    assert w.tech.cfg.pi_per_span == 3
+    assert dialog.current_pi_label.text() == "3 (this session)"

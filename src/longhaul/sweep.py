@@ -51,7 +51,8 @@ BELOW_RULES = ("one_below", "fox")
 ABOVE_RULES = ("one_above", "none")
 
 _RANGE_PARAMS = ("width_factor", "spacing_factor", "below_density", "above_density",
-                 "below_scale", "above_scale", "supply_pin_ohms", "vdd_boost_pct")
+                 "below_scale", "above_scale", "supply_pin_ohms", "vdd_boost_pct",
+                 "decap_pin_ohms")
 _CURVE = tuple[tuple[str, Any], ...]
 
 
@@ -210,7 +211,11 @@ def _full_list(param: str, cfg: Config, catalog: Catalog, stack: LayerStack,
         return (*stack.names(), "none") if supports_planes else ("none",)
     if param == "via_cuts":
         return tuple(cfg.via_cut_choices)
-    return (False, True)  # end_load
+    if param == "decap_cell":
+        return catalog.decap_names() or ("",)
+    if param == "decap_count":
+        return tuple(range(getattr(cfg, "decap_count_max", 0) + 1))
+    return (False, True)  # end_load, decap_neighbors
 
 
 def _dedupe(values) -> list:

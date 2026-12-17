@@ -43,7 +43,8 @@ from longhaul.sides import SideRoutes, dump_sides_table, parse_sides_table
 #   below_density    lower metal density below only lowers capacitance
 #   above_density    lower metal density above only lowers capacitance
 FIXED_FIELDS = ("length_um", "spacing_factor", "via_cuts", "supply_pin_ohms",
-                "vdd_boost_pct", "below_scale", "above_scale", "end_load",
+                "vdd_boost_pct", "decap_cell", "decap_count", "decap_pin_ohms",
+                "decap_neighbors", "below_scale", "above_scale", "end_load",
                 "below_layer", "above_layer", "below_density", "above_density")
 KNOBS = tuple(name for name in ROUTE_SCALAR_FIELDS if name not in FIXED_FIELDS) \
     + ("max_tran_ns",)
@@ -376,6 +377,21 @@ def _domain_check(tech, knob: str, value, where: str) -> None:
     if knob == "via_cuts":
         if value not in cfg.via_cut_choices:
             raise PlanError(f"{where}: {value} is not one of {list(cfg.via_cut_choices)}")
+        return
+    if knob == "decap_count":
+        decap_max = getattr(cfg, "decap_count_max", 0)
+        if not 0 <= value <= decap_max:
+            raise PlanError(f"{where}: {value} lies outside [0, {decap_max}]")
+        if value > 0 and not catalog.decaps:
+            raise PlanError(f"{where}: no decap cells configured in [decap]")
+        return
+    if knob == "decap_cell":
+        if value in ("", "auto", "no_preference"):
+            return
+        if value not in catalog.decaps:
+            raise PlanError(
+                f"{where}: unknown decap cell {value!r}, "
+                f"expected one of {list(catalog.decap_names())}")
         return
     if knob == "max_tran_ns":
         if value <= 0:
@@ -807,6 +823,12 @@ def parse_problem(doc: dict) -> Problem:
         raise PlanError(
             "free.vdd_boost_pct: supply voltage is always locked; it is part "
             "of the problem statement, not a search knob")
+    for decap_knob in ("decap_cell", "decap_count", "decap_pin_ohms",
+                       "decap_neighbors"):
+        if decap_knob in free:
+            raise PlanError(
+                f"free.{decap_knob}: decap selection is always locked; it is part "
+                "of the problem statement, not a search knob")
     _only(free, KNOBS, "free")
     both = sorted(set(lock) & set(free))
     if both:

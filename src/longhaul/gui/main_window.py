@@ -60,11 +60,13 @@ from PyQt6.QtWidgets import (
 from longhaul import config_update, outputs
 from longhaul.calibrate import calibrate_pi
 from longhaul.compute import FARM, LOCAL, window_budget
-from longhaul.config import Range
+from longhaul.config import Range, resolve_reducer_binary
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
 from longhaul.gui.calibrate_dialog import CalibrateDialog
+from longhaul.gui.config_dialog import ConfigDialog
+from longhaul.gui.log_viewer import LogViewerWindow, bind_log_links
 from longhaul.gui.desktop import open_in_desktop_browser, open_with_desktop_handler
 from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
 from longhaul.gui.labels import error_text as gui_error_text
@@ -331,6 +333,9 @@ class MainWindow(QMainWindow):
         self._wave_flush_scheduled = False
         self._tail_cache: tuple[Path, int, int, str] | None = None
         self._calibrate_dialog: CalibrateDialog | None = None
+        self._config_dialog: ConfigDialog | None = None
+        self._applied_reduce_binary_text: str | None = None
+        self._log_viewer: LogViewerWindow | None = None
         self._open_schematic_after_save = True
         self._open_report_in_browser = True
         self.current_path: Path | None = None
@@ -486,6 +491,45 @@ class MainWindow(QMainWindow):
         self.vdd_boost_voltage_label.setToolTip(vdd_boost_tooltip(tech.pvt.voltage))
         self._labelled_row(primary, "", self.vdd_boost_voltage_label)
         self._update_vdd_boost_voltage()
+        decap_names = catalog.decap_names() if hasattr(catalog, "decap_names") else ()
+        decap_max = int(getattr(cfg, "decap_count_max", 0))
+        self.decap_combo = QComboBox()
+        if decap_names:
+            self.decap_combo.addItems(decap_names)
+            if start.decap_cell and start.decap_cell in decap_names:
+                self.decap_combo.setCurrentText(start.decap_cell)
+        else:
+            self.decap_combo.addItem("(none)")
+            self.decap_combo.setEnabled(False)
+        self.decap_combo.setToolTip(
+            "Decap cell instantiated per stage across the driver's instance-side VDD/VSS rails"
+        )
+        self._labelled_row(primary, setting_label("decap_cell"), self.decap_combo)
+        self.decap_count_slider = FloatSlider(
+            setting_label("decap_count"), "",
+            Range(float(start.decap_count), 0.0, float(max(1, decap_max)), 1.0),
+            grid, primary.take(), editable_max=False)
+        self.decap_count_slider.setValue(float(start.decap_count), preserve_exact=True)
+        decap_pin_rng = getattr(
+            cfg, "decap_pin_ohms", Range(0.0, 0.0, 500.0, 50.0))
+        self.decap_pin_slider = FloatSlider(
+            setting_label("decap_pin_ohms"), "ohm", decap_pin_rng,
+            grid, primary.take())
+        self.decap_pin_slider.setValue(
+            float(start.decap_pin_ohms), preserve_exact=True)
+        self.decap_pin_slider.setToolTip(
+            "VDD and VSS resistance between the driver and each decap cell instance"
+        )
+        self.decap_neighbors_check = QCheckBox("Connect to neighbor routes")
+        self.decap_neighbors_check.setChecked(start.decap_neighbors)
+        self.decap_neighbors_check.setToolTip(
+            "When checked, instantiate decaps on active neighbor and outer stages as well as the victim"
+        )
+        self._labelled_row(primary, "", self.decap_neighbors_check)
+        if not decap_names or decap_max <= 0:
+            self.decap_count_slider.setEnabled(False)
+            self.decap_pin_slider.setEnabled(False)
+            self.decap_neighbors_check.setEnabled(False)
         grid.setRowStretch(primary.take(), 1)
 
         control_scroll = self.settings_scroll = QScrollArea()
@@ -529,11 +573,11 @@ class MainWindow(QMainWindow):
         self.summary_label.setAlignment(
             Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
         self.logs_label = QLabel("")  # the simulator logs of the last failure
-        self.logs_label.setOpenExternalLinks(True)
+        bind_log_links(self.logs_label, self)
         self.logs_label.setWordWrap(True)
         self.logs_label.setVisible(False)
         self.study_log_label = QLabel("")
-        self.study_log_label.setOpenExternalLinks(True)
+        bind_log_links(self.study_log_label, self)
         self.study_log_label.setWordWrap(True)
         self.study_log_label.setVisible(False)
         self.summary_metrics = _SummaryMetrics()
@@ -703,6 +747,10 @@ class MainWindow(QMainWindow):
         self.supply_slider.valueChanged.connect(self._schedule)
         self.vdd_boost_slider.valueChanged.connect(self._update_vdd_boost_voltage)
         self.vdd_boost_slider.valueChanged.connect(self._schedule)
+        self.decap_combo.currentTextChanged.connect(self._schedule)
+        self.decap_count_slider.valueChanged.connect(self._schedule)
+        self.decap_pin_slider.valueChanged.connect(self._schedule)
+        self.decap_neighbors_check.toggled.connect(self._schedule)
         self._cut_group.buttonToggled.connect(self._schedule)
         self.end_load_check.toggled.connect(self._schedule)
         self.side_routes.changed.connect(self._on_side_settings_changed)
@@ -967,6 +1015,14 @@ class MainWindow(QMainWindow):
             via_cuts=cuts,
             supply_pin_ohms=self.supply_slider.value(),
             vdd_boost_pct=self.vdd_boost_slider.value(),
+            decap_cell=(self.decap_combo.currentText()
+                        if self.decap_combo.isEnabled() else ""),
+            decap_count=(int(round(self.decap_count_slider.value()))
+                         if self.decap_count_slider.isEnabled() else 0),
+            decap_pin_ohms=(self.decap_pin_slider.value()
+                            if self.decap_pin_slider.isEnabled() else 0.0),
+            decap_neighbors=(self.decap_neighbors_check.isChecked()
+                             if self.decap_neighbors_check.isEnabled() else False),
             end_load=self.end_load_check.isChecked(),
             below_density=self.below_density_slider.value(),
             above_density=self.above_density_slider.value(),
@@ -1023,7 +1079,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction("Quit", self.close)
         tools_menu = menu_bar.addMenu("Tools")
         assert tools_menu is not None
+        tools_menu.addAction("Configure config.toml…", self.open_config_dialog)
         tools_menu.addAction("Calibrate π segments…", self.open_calibrate_dialog)
+        tools_menu.addAction("Log viewer…", self.open_log_viewer)
         help_menu = menu_bar.addMenu("Help")
         assert help_menu is not None
         help_menu.addAction("About longhaul", self._about)
@@ -1047,13 +1105,106 @@ class MainWindow(QMainWindow):
         self._calibrate_dialog.raise_()
         return self._calibrate_dialog
 
-    def apply_pi_per_span(self, n: int) -> None:
-        """Use a calibrated pi count for every tab's future solves, and re-solve."""
-        adopted = replace(self.tech.cfg, pi_per_span=n)
-        self.tech.cfg = adopted
+    def open_config_dialog(self) -> ConfigDialog:
+        """Show the one modeless config.toml settings dialog, creating it on first use."""
+        if self._config_dialog is None:
+            self._config_dialog = ConfigDialog(
+                self, cfg=self.tech.cfg,
+                on_apply=self.apply_reduce_settings,
+                on_validate=self.validate_reduce_settings,
+            )
+        self._config_dialog.refresh_from(
+            self.tech.cfg, binary_text=self._applied_reduce_binary_text)
+        self._config_dialog.show()
+        self._config_dialog.raise_()
+        return self._config_dialog
+
+    def open_log_viewer(self, path: Path | None = None) -> LogViewerWindow:
+        """Show the modeless tabbed log viewer, opening `path` (or the active log)."""
+        if self._log_viewer is None:
+            self._log_viewer = LogViewerWindow(self)
+        target = Path(path) if path is not None else None
+        if target is None:
+            candidate = self._solve_log_path or (
+                getattr(self.session, "log_path", None)
+                if self.session is not None else None
+            )
+            if candidate is not None:
+                target = Path(candidate)
+        if target is not None:
+            self._log_viewer.open_log(target)
+        self._log_viewer.show()
+        self._log_viewer.raise_()
+        return self._log_viewer
+
+    def _adopted_reduce_config(self, settings: dict):
+        cfg = self.tech.cfg
+        binary = resolve_reducer_binary(settings.get("binary_text"), cfg.config_dir)
+        return replace(
+            cfg,
+            reduce_algorithm=str(settings["algorithm"]),
+            reduce_tau=float(settings["tau"]),
+            reduce_max_fill=int(settings["max_fill"]),
+            reduce_r_threshold=float(settings["r_threshold"]),
+            reduce_short_body_to_rail=bool(settings["short_body_to_rail"]),
+            reduce_binary=binary,
+        )
+
+    def validate_reduce_settings(self, settings: dict) -> None:
+        """Validate edited `[spice.lpe.reduce]` settings without mutating session state."""
+        from longhaul.tech import _check_lpe
+
+        adopted = self._adopted_reduce_config(settings)
+        _check_lpe(adopted, self.tech.catalog)
+
+    def apply_reduce_settings(self, settings: dict) -> None:
+        """Adopt edited `[spice.lpe.reduce]` settings, invalidate LPE netlists, and re-solve."""
+        from longhaul.tech import _check_lpe
+
+        raw_binary_text = str(settings.get("binary_text") or "").strip()
+        adopted = self._adopted_reduce_config(settings)
+        apply_cfg = getattr(self.tech, "apply_cfg", None)
+        if callable(apply_cfg):
+            apply_cfg(adopted)
+        else:
+            _check_lpe(adopted, self.tech.catalog)
+            self.tech.cfg = adopted
+        self._applied_reduce_binary_text = raw_binary_text
         for tab in (self.sweep_tab, self.optimize_tab):
             if tab.tech is not self.tech:
                 tab.tech.cfg = adopted
+                if hasattr(self.tech, "revision") and hasattr(tab.tech, "revision"):
+                    tab.tech.revision = self.tech.revision
+        if self._config_dialog is not None:
+            self._config_dialog.refresh_from(
+                self.tech.cfg, binary_text=raw_binary_text)
+        self._mark_stale()
+        self._schedule()
+
+    def apply_pi_per_span(self, n: int) -> None:
+        """Use a calibrated pi count for every tab's future solves, and re-solve."""
+        from longhaul.cache import technology_revision
+
+        apply_pi = getattr(self.tech, "apply_pi_per_span", None)
+        if callable(apply_pi):
+            apply_pi(n)
+            adopted = self.tech.cfg
+        else:
+            adopted = replace(self.tech.cfg, pi_per_span=n)
+            self.tech.cfg = adopted
+            if all(hasattr(self.tech, attr) for attr in ("revision", "ngspice_id", "magic_id", "file_hashes")):
+                self.tech.revision = technology_revision(self.tech)
+        for tab in (self.sweep_tab, self.optimize_tab):
+            if tab.tech is not self.tech:
+                tab_apply = getattr(tab.tech, "apply_pi_per_span", None)
+                if callable(tab_apply):
+                    tab_apply(n)
+                else:
+                    tab.tech.cfg = adopted
+                    if hasattr(self.tech, "revision") and hasattr(tab.tech, "revision"):
+                        tab.tech.revision = self.tech.revision
+        if self._calibrate_dialog is not None:
+            self._calibrate_dialog.refresh_route()
         self._schedule()
 
     def _on_side_settings_changed(self) -> None:
@@ -1123,6 +1274,14 @@ class MainWindow(QMainWindow):
             self.supply_slider.setValue(route.supply_pin_ohms, preserve_exact=True)
             self.vdd_boost_slider.setValue(route.vdd_boost_pct, preserve_exact=True)
             self._update_vdd_boost_voltage()
+            if self.decap_combo.isEnabled():
+                decap = self.tech.catalog.resolve_decap(route.decap_cell)
+                if decap is not None:
+                    self.decap_combo.setCurrentText(decap.name)
+            self.decap_count_slider.setValue(float(route.decap_count), preserve_exact=True)
+            self.decap_pin_slider.setValue(
+                float(route.decap_pin_ohms), preserve_exact=True)
+            self.decap_neighbors_check.setChecked(route.decap_neighbors)
             self.end_load_check.setChecked(route.end_load)
             self.side_routes.set_settings(route.sides)
             self._refresh_tran_bounds()
@@ -2402,7 +2561,7 @@ class MainWindow(QMainWindow):
                 "Reloading stops the running jobs. Reload anyway?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel)
-            if answer != QMessageBox.StandardButton.Yes:
+            if answer != QMessageBox.StandardButton.Yes or self._closing:
                 return
         self._reload_action.setEnabled(False)
         self._reload_config_notice = config_update.config_notice_gui(
@@ -2524,6 +2683,9 @@ class MainWindow(QMainWindow):
             return
         for window in list(self.netlist_windows):
             window.close()
+        for aux in (self._log_viewer, self._config_dialog, self._calibrate_dialog):
+            if aux is not None:
+                aux.close()
         self.save_session_state()
         super().closeEvent(event)
         if self.session is not None and getattr(self.session, "window", None) is self:

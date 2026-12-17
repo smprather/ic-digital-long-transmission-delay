@@ -517,57 +517,101 @@ def test_from_result_populates_via_pillar_fields_from_lef_and_facts(pdk):
     assert data.supply_pin_ohms == base.route.supply_pin_ohms
 
 
-def test_zoom_driver_supply_rails_with_and_without_series_resistance():
-    # With supply_pin_ohms > 0: victim driver shows VDD voltage + top/bottom series R,
-    # active neighbor drivers and all receivers get unlabelled taps, shield gets none.
+def test_zoom_driver_supply_rails_with_and_without_series_resistance(pdk):
+    # Mid-level stage zoom omits VDD/VSS taps now that the dedicated Driver Supply
+    # zoom always renders VDD, both series resistors (even 0 ohm), and the connected
+    # decap cell with N=<count> (even when N=0) and neighbor scope label.
     data = dataclasses.replace(
         make_data(3, left=Aggressor("shield"), right=Aggressor("opposite")),
         vdd_v=1.134, supply_pin_ohms=5.0,
+        decap_cell="sg13cmos5l_decap_8", decap_count=4, decap_pin_ohms=100.0,
+        decap_neighbors=True,
     )
     scene = scene_for(data)
-    drivers = {i.meta_dict()["lane"]: i for i in items(scene, "driver_supply")
-               if not i.meta_dict().get("receiver")}
-    receivers = {i.meta_dict()["lane"]: i for i in items(scene, "driver_supply")
-                 if i.meta_dict().get("receiver")}
-    assert set(drivers) == {"victim", "right"}
-    assert set(receivers) == {"victim", "right"}
-    vic = drivers["victim"]
-    assert vic.label == "VDD 1.134 V"
-    assert vic.sublabel == "5.00 \u03a9"
-    assert vic.meta_dict()["supply_pin_ohms"] == 5.0
-    assert drivers["right"].label == "" and drivers["right"].sublabel == ""
-    assert receivers["victim"].label == "" and receivers["victim"].sublabel == ""
-    assert receivers["right"].label == "" and receivers["right"].sublabel == ""
+    assert items(scene, "driver_supply") == ()
 
-    # Open last stage has no victim receiver cell, so no victim receiver supply tap.
-    open_last = dataclasses.replace(
-        make_data(3, end_kind="open", default_stage=3),
-        vdd_v=1.08, supply_pin_ohms=5.0,
+    dz_head = next(i for i in items(scene, "annotation")
+                   if i.role == "driver_zoom_heading")
+    assert dz_head.label == f"DRIVER SUPPLY \u00b7 stage {scene.selected_stage}"
+    dz = next(i for i in items(scene, "driver_zoom_circuit"))
+    assert dz.label == "VDD 1.134 V"
+    assert dz.sublabel == "5.00 \u03a9"
+    assert dz.meta_dict()["supply_pin_ohms"] == 5.0
+    assert dz.meta_dict()["decap_cell"] == "sg13cmos5l_decap_8"
+    assert dz.meta_dict()["decap_count"] == 4
+    assert dz.meta_dict()["decap_pin_ohms"] == 100.0
+    assert dz.meta_dict()["decap_ohms_label"] == "100 \u03a9/ea"
+    assert dz.meta_dict()["decap_neighbors"] is True
+    assert dz.meta_dict()["decap_scope_label"] == "Victim and neighbors"
+
+    # Even at nominal VDD, R=0 ohm, and N=0 decaps, Driver Supply zoom stays visible with
+    # VDD voltage, "0 ohm" series resistors, and connected decap cell labeled N=0.
+    ideal_data = dataclasses.replace(
+        data, supply_pin_ohms=0.0, vdd_v=1.08,
+        decap_cell="sg13cmos5l_decap_4", decap_count=0,
+        decap_pin_ohms=0.0, decap_neighbors=False,
     )
-    open_rx = [i for i in items(scene_for(open_last), "driver_supply")
-               if i.meta_dict().get("lane") == "victim" and i.meta_dict().get("receiver")]
-    assert open_rx == []
-
-    # Last stage with end_load or restorer draws unlabelled supply taps on the end cell.
-    for end_kind in ("end_load", "restorer"):
-        end_data = dataclasses.replace(
-            make_data(3, end_kind=end_kind, end_cell_name=CELL, default_stage=3),
-            vdd_v=1.08, supply_pin_ohms=5.0,
-        )
-        end_rx = [i for i in items(scene_for(end_data), "driver_supply")
-                  if i.meta_dict().get("lane") == "victim" and i.meta_dict().get("receiver")]
-        assert len(end_rx) == 1
-        assert end_rx[0].label == "" and end_rx[0].sublabel == ""
-
-    # With supply_pin_ohms == 0: straight VDD/GND taps (VDD voltage stays, no resistor label).
-    ideal_data = dataclasses.replace(data, supply_pin_ohms=0.0, vdd_v=1.08)
     ideal_scene = scene_for(ideal_data)
-    ideal_vic = next(i for i in items(ideal_scene, "driver_supply")
-                     if i.meta_dict().get("lane") == "victim"
-                     and not i.meta_dict().get("receiver"))
-    assert ideal_vic.label == "VDD 1.08 V"
-    assert ideal_vic.sublabel == ""
-    assert ideal_vic.meta_dict()["supply_pin_ohms"] == 0.0
+    ideal_dz = next(i for i in items(ideal_scene, "driver_zoom_circuit"))
+    assert ideal_dz.label == "VDD 1.08 V"
+    assert ideal_dz.sublabel == "0 \u03a9"
+    assert ideal_dz.meta_dict()["supply_pin_ohms"] == 0.0
+    assert ideal_dz.meta_dict()["decap_cell"] == "sg13cmos5l_decap_4"
+    assert ideal_dz.meta_dict()["decap_count"] == 0
+    assert ideal_dz.meta_dict()["decap_neighbors"] is False
+    assert ideal_dz.meta_dict()["decap_scope_label"] == "Victim route only"
+
+    # Result extraction propagates selected decap cell/count (resolving default when N=0,
+    # and resolving "auto" in both from_result and _best_attempt).
+    res_data = RouteDiagramData.from_result(pdk, make_result(pdk, 3))
+    assert res_data.decap_cell == "sg13cmos5l_decap_4"
+    assert res_data.decap_count == 0
+
+    r_auto = make_result(pdk, 3)
+    r_auto = dataclasses.replace(r_auto, route=dataclasses.replace(r_auto.route, decap_cell="auto"))
+    assert RouteDiagramData.from_result(pdk, r_auto).decap_cell == "sg13cmos5l_decap_4"
+
+    r_cannot = dataclasses.replace(
+        r_auto, status="cannot_meet", n_stages=None, probe=None, best_n=3, facts=None,
+    )
+    assert RouteDiagramData.from_result(pdk, r_cannot).decap_cell == "sg13cmos5l_decap_4"
+
+
+def test_driver_zoom_svg_annotations_and_layout_bounds(qapp, pdk):
+    from longhaul.gui.route_diagram import render_schematic_image, render_schematic_svg
+
+    rich = dataclasses.replace(
+        make_data(3, left=Aggressor("shield"), right=Aggressor("opposite")),
+        vdd_v=1.134, supply_pin_ohms=5.0,
+        decap_cell="sg13cmos5l_decap_8", decap_count=4, decap_pin_ohms=100.0,
+        decap_neighbors=True,
+    )
+    import re
+
+    svg = render_schematic_svg(rich, width=960, height=440)[0]
+    svg_text = " ".join(re.findall(r"<text[^>]*>(.*?)</text>", svg)).replace(" / ", "/")
+    # Qt SVG splits across '/' or middle ellipses: check concatenated text runs too.
+    svg_flat = "".join(re.findall(r"<text[^>]*>(.*?)</text>", svg))
+    for expected in (
+        "DRIVER SUPPLY", "VDD 1.134 V", "5.00 \u03a9", "100 \u03a9/ea",
+        "N=4", "sg13cm", "Victim and neighbors", "VSS",
+    ):
+        assert expected in svg_text or expected in svg_flat
+
+    empty_decap = dataclasses.replace(
+        rich, vdd_v=None, supply_pin_ohms=0.0,
+        decap_cell="", decap_count=0, decap_pin_ohms=0.0, decap_neighbors=False,
+    )
+    svg_empty = render_schematic_svg(empty_decap, width=840, height=380)[0]
+    svg_empty_flat = "".join(re.findall(r"<text[^>]*>(.*?)</text>", svg_empty))
+    for expected in ("VDD", "0 \u03a9", "N=0", "Victim route only"):
+        assert expected in svg_empty_flat
+
+    # Narrow/short canvas near minimumSizeHint stays in-bounds without crashing or clipping Stage Zoom.
+    img, scene = render_schematic_image(rich, width=280, height=240, scale=1.0)
+    assert (img.width(), img.height()) == (280, 240)
+    zoom_box = next(i for i in items(scene, "zoom_box"))
+    assert zoom_box.x + zoom_box.width <= 280.0
 
 
 # ---------------------------------------------------------------------------
@@ -683,6 +727,7 @@ def test_svg_export_is_valid_and_annotated(qapp, tmp_path, pdk):
     assert text.lstrip().startswith("<?xml")
     assert "<svg" in text
     assert "OVERVIEW" in text
+    assert "DRIVER SUPPLY" in text
     assert "STAGE" in text and "OF 4" in text
     assert scene.selected_stage == data.default_stage
 

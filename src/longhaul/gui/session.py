@@ -123,6 +123,29 @@ class GuiSession:
             return
         self._detach_log_now()
 
+    def request_close(self) -> None:
+        """Initiate the same clean shutdown as closing the active GUI window."""
+        from PyQt6.QtWidgets import QApplication
+
+        modal = QApplication.activeModalWidget()
+        if modal is not None:
+            modal.close()
+        if self.window is not None and self.window.isVisible():
+            self.window.close()
+            return
+        if self._loading_window is not None and self._loading_window.isVisible():
+            if self._load_worker is not None and self._cancel_token is not None:
+                self._loading_window.cancel_button.setEnabled(False)
+                self._loading_window.cancel_button.setText("Cancelling…")
+                self._cancel_token.cancel()
+                return
+            self._loading_window.close_finished()
+        if self._cancel_token is not None:
+            self._cancel_token.cancel()
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.quit()
+
     def load(self, progress: LoadProgress | None = None,
              cancel: CancelToken | None = None) -> Loaded:
         """Re-read the study files, then the config and everything it names.

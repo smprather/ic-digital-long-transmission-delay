@@ -9,6 +9,7 @@ never introduced.
 """
 
 import json
+import math
 import os
 import stat
 import sys
@@ -22,6 +23,7 @@ from typing import Any
 import tomlkit
 from tomlkit import comment as toml_comment
 from tomlkit import nl as toml_nl
+from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import AoT, InlineTable, Table, Whitespace
 
 from longhaul.config import load_config
@@ -407,3 +409,172 @@ def config_notice_gui(path: Path) -> str | None:
             f"run: longhaul check --config {path} --update   "
             "(adds the missing options at their defaults; needs a config that "
             "otherwise validates)")
+
+
+def read_raw_reduce_binary(path: Path) -> str:
+    """The literal `spice.lpe.reduce.binary` text in `path`, or "" if absent."""
+    try:
+        root = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return ""
+    node: Any = root
+    for part in ("spice", "lpe", "reduce", "binary"):
+        if not isinstance(node, dict) or part not in node:
+            return ""
+        node = node[part]
+    return node if isinstance(node, str) else ""
+
+
+def _ensure_toml_table(doc: Any, dotted: str) -> Any:
+    table: Any = doc
+    for part in dotted.split("."):
+        if part not in table:
+            table[part] = tomlkit.inline_table() if isinstance(table, InlineTable) else tomlkit.table()
+        node = table[part]
+        if not (isinstance(node, (Table, InlineTable))
+                or hasattr(node, "_tables")):
+            raise ConfigError(f"config key {part} must be a table, got {node!r}")
+        table = node
+    return table
+
+
+def _set_key_preserving_comments(table: Any, key: str, value: Any) -> None:
+    """Set `table[key] = value`, keeping new keys above trailing section comments."""
+    if key in table or isinstance(table, InlineTable):
+        table[key] = value
+        return
+    containers = ([table.value] if isinstance(table, Table)
+                  else [part.value for part in getattr(table, "_tables", ())])
+    if not containers and hasattr(table, "body"):
+        containers = [table]
+    indents = _indents(containers)
+    table[key] = value
+    for container in containers:
+        body = container.body
+        index = next((i for i, (k, _item) in enumerate(body)
+                      if k is not None and str(k).strip() == key), None)
+        if index is None:
+            continue
+        entry = body.pop(index)
+        last = max((i for i, (k, item) in enumerate(body)
+                    if k is not None and not isinstance(item, (Table, AoT))), default=-1)
+        body.insert(last + 1, entry)
+        _reindex(container)
+        break
+    for item, indent in indents:
+        item.trivia.indent = indent
+
+
+def _parse_toml_doc(path: Path, text: str) -> Any:
+    try:
+        return tomlkit.parse(text)
+    except TOMLKitError as exc:
+        raise ConfigError(f"cannot parse {path}: {exc}") from None
+
+
+def update_reduce_settings(
+    path: Path,
+    *,
+    algorithm: str,
+    tau: float,
+    max_fill: int,
+    r_threshold: float,
+    short_body_to_rail: bool,
+    binary: str | None = None,
+) -> None:
+    """Update `[spice.lpe.reduce]` in `path` preserving comments, after validation.
+
+    Validates the resulting TOML via `load_config` before creating a `.bak`
+    backup and replacing `path` atomically.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} does not exist")
+    if not os.access(path, os.W_OK):
+        raise PermissionError(f"{path} is not writable")
+    if not isinstance(algorithm, str):
+        raise ConfigError(
+            f"config key spice.lpe.reduce.algorithm must be a string, got {algorithm!r}")
+    if isinstance(tau, bool) or not isinstance(tau, (int, float)) or not math.isfinite(float(tau)):
+        raise ConfigError(
+            f"config key spice.lpe.reduce.tau must be a finite number, got {tau!r}")
+    if isinstance(max_fill, bool) or not isinstance(max_fill, int):
+        raise ConfigError(
+            f"config key spice.lpe.reduce.max_fill must be an integer, got {max_fill!r}")
+    if (isinstance(r_threshold, bool) or not isinstance(r_threshold, (int, float))
+            or not math.isfinite(float(r_threshold))):
+        raise ConfigError(
+            f"config key spice.lpe.reduce.r_threshold must be a finite number, got {r_threshold!r}")
+    if not isinstance(short_body_to_rail, bool):
+        raise ConfigError(
+            "config key spice.lpe.reduce.short_body_to_rail must be a boolean, "
+            f"got {short_body_to_rail!r}")
+    original = path.read_text(encoding="utf-8")
+    doc = _parse_toml_doc(path, original)
+    reduce_table = _ensure_toml_table(doc, "spice.lpe.reduce")
+    _set_key_preserving_comments(reduce_table, "algorithm", str(algorithm))
+    _set_key_preserving_comments(reduce_table, "tau", float(tau))
+    _set_key_preserving_comments(reduce_table, "max_fill", int(max_fill))
+    _set_key_preserving_comments(reduce_table, "r_threshold", float(r_threshold))
+    _set_key_preserving_comments(reduce_table, "short_body_to_rail", bool(short_body_to_rail))
+    if binary is not None:
+        cleaned = binary.strip()
+        if cleaned:
+            _set_key_preserving_comments(reduce_table, "binary", cleaned)
+        elif "binary" in reduce_table:
+            del reduce_table["binary"]
+    updated = tomlkit.dumps(doc)
+    # Validate inside `path.parent` so relative asset paths resolve identically.
+    fd, probe_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.validate-", suffix=".toml")
+    probe = Path(probe_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(updated.encode("utf-8"))
+        load_config(probe)
+    finally:
+        probe.unlink(missing_ok=True)
+    if updated == original:
+        return
+    _write_backup(path, original)
+    _write_file(path, updated)
+
+
+def read_raw_pi_per_span(path: Path) -> int | None:
+    """The integer `path.pi_per_span` in `path`, or None if absent/unreadable."""
+    try:
+        root = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    val = root.get("path", {}).get("pi_per_span") if isinstance(root.get("path"), dict) else None
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def update_pi_per_span(path: Path, pi_per_span: int) -> None:
+    """Update `[path].pi_per_span` in `path` preserving comments, after validation."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} does not exist")
+    if not os.access(path, os.W_OK):
+        raise PermissionError(f"{path} is not writable")
+    if isinstance(pi_per_span, bool) or not isinstance(pi_per_span, int) or pi_per_span < 1:
+        raise ConfigError(
+            f"config key path.pi_per_span must be an integer >= 1, got {pi_per_span!r}")
+    original = path.read_text(encoding="utf-8")
+    doc = _parse_toml_doc(path, original)
+    path_table = _ensure_toml_table(doc, "path")
+    _set_key_preserving_comments(path_table, "pi_per_span", int(pi_per_span))
+    updated = tomlkit.dumps(doc)
+    fd, probe_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.validate-", suffix=".toml")
+    probe = Path(probe_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(updated.encode("utf-8"))
+        load_config(probe)
+    finally:
+        probe.unlink(missing_ok=True)
+    if updated == original:
+        return
+    _write_backup(path, original)
+    _write_file(path, updated)

@@ -353,6 +353,34 @@ def _input_groups(
         ("IR drop window", f"{cfg.ir_window_start_pct:g}% – {cfg.ir_window_end_pct:g}%",
          "Output-voltage transition window over which cell-pin VDD drop is sampled"),
     ]
+    decap_obj = tech.catalog.resolve_decap(route.decap_cell) if route.decap_count > 0 else None
+    decap_name = (facts.decap_cell if facts is not None and facts.decap_cell
+                  else (decap_obj.name if decap_obj is not None else route.decap_cell))
+    decap_area = (facts.decap_area_um2 if facts is not None else 0.0)
+    if route.decap_count > 0:
+        supply_rows.append(("Decap cell", decap_name or "—", None))
+        driver_count = (
+            facts.n_stages + (1 if facts.end_kind == "restorer" else 0)
+            if facts is not None and facts.n_stages > 0 else 0
+        )
+        if decap_area > 0 and driver_count > 0:
+            decap_val = (
+                f"{route.decap_count} "
+                f"({decap_area / driver_count:.3g} µm² / stage, {decap_area:.3g} µm² total)"
+            )
+        elif decap_area > 0:
+            decap_val = f"{route.decap_count} ({decap_area:.3g} µm² total)"
+        else:
+            decap_val = str(route.decap_count)
+        supply_rows.append(("Decaps / stage", decap_val,
+                            "Per-stage decoupling capacitors tied across the instance VDD/VSS rails"))
+        supply_rows.append(("Decap R", f"{route.decap_pin_ohms:g} ohm",
+                            "VDD/VSS series resistance between the driver and each decap instance"))
+        supply_rows.append(("Decap scope",
+                            "Victim and neighbors" if route.decap_neighbors else "Victim route only",
+                            None))
+    else:
+        supply_rows.append(("Decaps / stage", "0 (none)", None))
 
     # 5. Simulator & Extraction
     sim_id = getattr(getattr(tech, "transient_backend", None), "identity", None) or ""

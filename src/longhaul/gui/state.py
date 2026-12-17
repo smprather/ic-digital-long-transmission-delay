@@ -139,6 +139,10 @@ def route_from_json(data: Mapping[str, Any]) -> RouteInputs:
         below_scale=float(data.get("below_scale", 1.0)),
         above_scale=float(data.get("above_scale", 1.0)),
         vdd_boost_pct=float(data.get("vdd_boost_pct", 0.0)),
+        decap_cell=str(data.get("decap_cell", "")),
+        decap_count=int(data.get("decap_count", 0)),
+        decap_pin_ohms=float(data.get("decap_pin_ohms", 0.0)),
+        decap_neighbors=bool(data.get("decap_neighbors", False)),
         sides=sides,
     )
 

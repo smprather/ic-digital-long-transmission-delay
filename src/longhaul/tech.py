@@ -244,6 +244,34 @@ class Tech:
         """The files whose content moved since this run's revision was taken."""
         return changed_inputs(self)
 
+    def invalidate_netlists(self) -> None:
+        """Clear memoised LPE/reduced netlists so future solves rebuild them."""
+        with self._netlists_lock:
+            self._netlists.clear()
+            self._netlists_generation += 1
+
+    def apply_cfg(self, cfg: Config, cancel: CancelToken | None = None) -> str:
+        """Adopt a modified `Config` whose cell/stack metadata is unchanged,
+        refreshing file hashes, LPE/netlist memoisation, and `revision`."""
+        with self._begin_run_lock:
+            _check_lpe(cfg, self.catalog)
+            hashes = input_file_hashes(
+                cfg, liberty_cache=self.liberty_cache,
+                wire_rc_backend=self.wire_rc_backend)
+            raise_if_cancelled(cancel)
+            self.cfg = cfg
+            self.file_hashes = hashes
+            self.invalidate_netlists()
+            self.revision = technology_revision(self)
+            return self.revision
+
+    def apply_pi_per_span(self, pi_per_span: int) -> str:
+        """Adopt a new `pi_per_span` and refresh `revision` without dropping LPE netlists."""
+        with self._begin_run_lock:
+            self.cfg = replace(self.cfg, pi_per_span=pi_per_span)
+            self.revision = technology_revision(self)
+            return self.revision
+
     def cap(self, geom: CapGeometry, cancel: CancelToken | None = None) -> CapPerUm:
         if self.cfg.magicrc is None:
             raise ConfigError("rc.magicrc is required for Magic capacitance extraction")
@@ -291,11 +319,15 @@ class Tech:
     def end_spec(self, route: RouteInputs, kind: str | None = None) -> EndSpec:
         return end_spec(self.cfg, self.catalog, route, kind)
 
-    def cells_for(self, route: RouteInputs, end: EndSpec) -> tuple[Cell, ...]:
-        """The route cell plus the end structure's cell, without duplicates."""
-        cells = [self.catalog.get(route.vth, route.family, route.drive)]
+    def cells_for(self, route: RouteInputs, end: EndSpec) -> tuple[Any, ...]:
+        """The route cell, end structure's cell, and selected decap (when N > 0), without duplicates."""
+        cells: list[Any] = [self.catalog.get(route.vth, route.family, route.drive)]
         if end.cell is not None and end.cell.name not in {c.name for c in cells}:
             cells.append(end.cell)
+        if getattr(route, "decap_count", 0) > 0:
+            decap = self.catalog.resolve_decap(getattr(route, "decap_cell", ""))
+            if decap is not None and decap.name not in {c.name for c in cells}:
+                cells.append(decap)
         return tuple(cells)
 
     def _cell_libraries(self) -> list[CellLibrary]:
@@ -512,6 +544,10 @@ def _check_restorer(cfg: Config, catalog: Catalog) -> None:
                 f"({restorer.name}); the restorer must be an inverting cell")
 
 
+def _lpe_cells(catalog: Catalog) -> list[Any]:
+    return [*catalog.cells.values(), *catalog.decaps.values()]
+
+
 def needs_gds_extraction(cfg: Config, catalog: Catalog) -> bool:
     """True when some catalog cell is in no prebuilt directory and no library.
 
@@ -522,7 +558,7 @@ def needs_gds_extraction(cfg: Config, catalog: Catalog) -> bool:
     return any(
         not any((d / f"{cell.name}.spice").is_file() for d in cfg.lpe_prebuilt)
         and find_cell(libraries, cell.name) is None
-        for cell in catalog.cells.values())
+        for cell in _lpe_cells(catalog))
 
 
 def _check_lpe(cfg: Config, catalog: Catalog) -> None:
@@ -534,7 +570,7 @@ def _check_lpe(cfg: Config, catalog: Catalog) -> None:
     here, so ambiguity, helper and port errors surface at load.
     """
     libraries = [read_library(p) for p in cfg.lpe_prebuilt_libraries]
-    for cell in catalog.cells.values():
+    for cell in _lpe_cells(catalog):
         if any((d / f"{cell.name}.spice").is_file() for d in cfg.lpe_prebuilt):
             continue
         library = find_cell(libraries, cell.name)
@@ -592,8 +628,9 @@ def _check_planes(stack: LayerStack, backend: WireRCBackend) -> None:
 
 
 def _check_models(cfg: Config, pvt: Pvt, catalog: Catalog) -> None:
-    """Every catalog Vth resolves at the run corner, checked before any probe."""
-    for vth in catalog.vths():
+    """Every catalog Vth (drivers and decaps) resolves at the run corner, checked before any probe."""
+    vths = sorted({*catalog.vths(), *(d.vth for d in catalog.decaps.values() if d.vth)})
+    for vth in vths:
         resolve_models(cfg.models, pvt.corner, [vth])
 
 

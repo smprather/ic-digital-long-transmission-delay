@@ -39,6 +39,10 @@ family = "buf"
 end_load = true
 supply_pin_ohms = 50.0
 vdd_boost_pct = 0.0
+decap_cell = "sg13cmos5l_decap_4"
+decap_count = 0
+decap_pin_ohms = 0.0
+decap_neighbors = false
 via_cuts = 1
 
 [free]

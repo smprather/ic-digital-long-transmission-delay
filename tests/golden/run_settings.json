@@ -11,6 +11,7 @@
     "min": 0.0,
     "step": 0.05
   },
+  "decap_regex": "^sg13cmos5l_decap_\\d+$",
   "deck_lines": [],
   "delay_target_swing_pct": 50.0,
   "end_load": {

@@ -20,6 +20,10 @@ SETTING_LABELS = {
     "via_cuts": "Via cuts",
     "supply_pin_ohms": "Supply R",
     "vdd_boost_pct": "VDD boost",
+    "decap_cell": "Decap cell",
+    "decap_count": "Decaps / stage",
+    "decap_pin_ohms": "Decap R",
+    "decap_neighbors": "Neighbor decaps",
     "sigma": "N sigma",
     "end_load": "End load",
 }
@@ -31,6 +35,7 @@ SETTING_UNITS = {
     "spacing_factor": "× min",
     "supply_pin_ohms": "ohm",
     "vdd_boost_pct": "%",
+    "decap_pin_ohms": "ohm",
 }
 
 _LAYER_RULE_LABELS = {

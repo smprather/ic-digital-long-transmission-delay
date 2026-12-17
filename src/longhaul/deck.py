@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import longhaul
-from longhaul.catalog import Catalog, Cell
+from longhaul.catalog import Catalog, Cell, DecapCell
 from longhaul.config import (
     Config,
     ModelInclude,
@@ -238,7 +238,12 @@ def _vias_header(route: RouteInputs, wire: WireModel, end: EndSpec,
     return _header_block("Vias", [text])
 
 
-def _supply_header(route: RouteInputs, pvt: Pvt | None = None) -> list[str]:
+def _supply_header(
+    route: RouteInputs,
+    pvt: Pvt | None = None,
+    *,
+    decap: DecapCell | None = None,
+) -> list[str]:
     if route.supply_pin_ohms > 0:
         text = (f"{_fmt_res(route.supply_pin_ohms)} in series with every cell's power "
                 f"pin and ground pin")
@@ -260,6 +265,18 @@ def _supply_header(route: RouteInputs, pvt: Pvt | None = None) -> list[str]:
                 f"(Liberty tables read directly at {_fmt_g(pvt.voltage)} V)")
         else:
             lines.append(f"{headline} (Liberty tables read directly at library voltage)")
+    if route.decap_count > 0:
+        decap_name = decap.name if decap is not None else route.decap_cell
+        if decap_name:
+            decap_line = (
+                f"{route.decap_count}x {decap_name} decap per stage driver "
+                f"on instance supply nodes"
+            )
+            if route.decap_pin_ohms > 0:
+                decap_line += f" ({_fmt_g(route.decap_pin_ohms)} ohm per rail/instance)"
+            if route.decap_neighbors:
+                decap_line += " (victim and neighbors)"
+            lines.append(decap_line)
     return _header_block("Supply", lines)
 
 
@@ -577,13 +594,34 @@ def port_nodes(cell: Cell, inp: str, out: str, power: str, ground: str) -> tuple
     return tuple(nodes)
 
 
+def decap_port_nodes(decap: DecapCell, power: str, ground: str) -> tuple[str, ...]:
+    """One node per decap `.subckt` port, tying primary and auxiliary rails."""
+    aux = dict(decap.aux_rails)
+    nodes = []
+    for port in decap.subckt_ports:
+        if port == decap.power_pin or aux.get(port) == "power":
+            nodes.append(power)
+        elif port == decap.ground_pin or aux.get(port) == "ground":
+            nodes.append(ground)
+        else:
+            raise ConfigError(
+                f"{decap.name}: .subckt port {port} has no rail mapping in "
+                f"[cells.rail_pins]")
+    return tuple(nodes)
+
+
 def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
-                rail: str, m: int | None = None) -> list[str]:
-    """One cell instance, its supply resistors and its pin mapping.
+                rail: str, m: int | None = None,
+                decap: DecapCell | None = None, decap_count: int = 0,
+                decap_ohms: float = 0.0) -> list[str]:
+    """One cell instance, its supply resistors, optional local decaps, and pin mapping.
 
     `rail` is the ideal supply it draws from: "vdd_r" for a route cell, "vddl_r"
     for a load cell. A 0 V sense source sits between the supply and each rail, so
-    the route's charge can be integrated on its own.
+    the route's charge can be integrated on its own. When `decap_ohms > 0`, each
+    of the `decap_count` decap instances sits behind `decap_ohms` on VDD and VSS
+    from `(vp, vg)`; as `N` identical parallel branches, that equals `decap_ohms / N`
+    on each rail in series with the `m=N` decap subckt.
     """
     lines = []
     if supply_ohms > 0:
@@ -597,6 +635,19 @@ def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
     if m is not None:
         line += f" m={m}"
     lines.append(line)
+    if decap is not None and decap_count > 0:
+        if decap_ohms > 0:
+            vdp, vdg = f"vdp{tag}", f"vdg{tag}"
+            r_decap = decap_ohms / decap_count
+            lines.append(f"Rvdp{tag} {vp} {vdp} {r_decap:.6g}")
+            lines.append(f"Rvdg{tag} {vdg} {vg} {r_decap:.6g}")
+        else:
+            vdp, vdg = vp, vg
+        d_nodes = decap_port_nodes(decap, vdp, vdg)
+        d_line = f"Xd{tag} " + " ".join(d_nodes) + f" {decap.name}"
+        if decap_count > 1:
+            d_line += f" m={decap_count}"
+        lines.append(d_line)
     return lines
 
 

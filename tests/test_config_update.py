@@ -1,4 +1,5 @@
 # tests/test_config_update.py
+import re
 import tomllib
 from dataclasses import replace
 
@@ -249,3 +250,131 @@ def test_an_added_key_goes_after_the_last_key_not_into_the_next_header_comment()
         "[rc.magic_layers]\n"
         "Metal1 = \"metal1\"\n")
     assert tomllib.loads(new)["rc"]["magic_layers"] == {"Metal1": "metal1"}
+
+
+def test_update_reduce_settings_preserves_comments_and_validates(tmp_path):
+    from conftest import CONFIG
+    from longhaul.config_update import read_raw_reduce_binary, update_reduce_settings
+    from longhaul.errors import ConfigError
+
+    demo_dir = CONFIG.parent
+    for name in ("ihp-sg13cmos5l", "bin"):
+        (tmp_path / name).symlink_to(demo_dir / name)
+    copy = tmp_path / "demo.toml"
+    copy.write_text(CONFIG.read_text())
+
+    assert read_raw_reduce_binary(copy) == "bin/spice-subckt-rc-reduce"
+    update_reduce_settings(
+        copy,
+        algorithm="ticer",
+        tau=1e-13,
+        max_fill=4,
+        r_threshold=25.0,
+        short_body_to_rail=False,
+        binary="bin/spice-subckt-rc-reduce",
+    )
+    updated_text = copy.read_text()
+    assert "# The vendored netlists are full-accuracy extractions" in updated_text
+    assert copy.with_name("demo.toml.bak").read_text() == CONFIG.read_text()
+    loaded = load_config(copy)
+    assert loaded.reduce_algorithm == "ticer"
+    assert loaded.reduce_tau == 1e-13
+    assert loaded.reduce_max_fill == 4
+    assert loaded.reduce_r_threshold == 25.0
+    assert loaded.reduce_short_body_to_rail is False
+
+    before = copy.read_text()
+    with pytest.raises(ConfigError, match="spice.lpe.reduce.tau"):
+        update_reduce_settings(
+            copy,
+            algorithm="ticer",
+            tau=-1.0,
+            max_fill=4,
+            r_threshold=0.0,
+            short_body_to_rail=True,
+            binary="bin/spice-subckt-rc-reduce",
+        )
+    assert copy.read_text() == before
+
+
+def test_update_reduce_and_pi_edge_cases(tmp_path):
+    from conftest import CONFIG
+    from longhaul.config_update import update_pi_per_span, update_reduce_settings
+    from longhaul.errors import ConfigError
+
+    demo_dir = CONFIG.parent
+    for name in ("ihp-sg13cmos5l", "bin"):
+        (tmp_path / name).symlink_to(demo_dir / name)
+
+    # Creating a missing [spice.lpe.reduce] table, clearing binary, and preserving trailing comments.
+    copy = tmp_path / "demo.toml"
+    raw = CONFIG.read_text()
+    # Replace [spice.lpe.reduce] with a trailing comment before [[spice.models]].
+    patched = re.sub(
+        r"^\[spice\.lpe\.reduce\].*?(?=^\[\[spice\.models\]\])",
+        "# Models follow.\n",
+        raw,
+        count=1,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    copy.write_text(patched)
+    update_reduce_settings(
+        copy,
+        algorithm="none",
+        tau=1e-12,
+        max_fill=8,
+        r_threshold=0.0,
+        short_body_to_rail=True,
+        binary="bin/spice-subckt-rc-reduce",
+    )
+    update_reduce_settings(
+        copy,
+        algorithm="none",
+        tau=1e-12,
+        max_fill=8,
+        r_threshold=0.0,
+        short_body_to_rail=True,
+        binary="",
+    )
+    assert "binary" not in tomllib.loads(copy.read_text())["spice"]["lpe"]["reduce"]
+
+    # Trailing section comment stays directly above [wire], not above inserted keys.
+    text_pi = copy.read_text()
+    text_pi = re.sub(r"^pi_per_span\s*=.*\n", "", text_pi, flags=re.MULTILINE)
+    text_pi = text_pi.replace("[wire]", "# Wire comment\n[wire]", 1)
+    copy.write_text(text_pi)
+    update_pi_per_span(copy, 5)
+    after_pi = copy.read_text()
+    assert after_pi.index("pi_per_span = 5") < after_pi.index("# Wire comment\n[wire]")
+
+    # InlineTable ancestor ([spice.lpe] as inline table under [spice]) succeeds instead of ValueError.
+    inline_cfg = tmp_path / "inline.toml"
+    inline_text = re.sub(
+        r"^\[spice\.lpe\].*?(?=^\[\[spice\.models\]\])",
+        'lpe = { gds = "ihp-sg13cmos5l/lpe/cells.gds" }\n',
+        raw,
+        count=1,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    inline_cfg.write_text(inline_text)
+    assert tomllib.loads(inline_cfg.read_text())["spice"]["lpe"] == {"gds": "ihp-sg13cmos5l/lpe/cells.gds"}
+    update_reduce_settings(
+        inline_cfg, algorithm="none", tau=1e-12, max_fill=8,
+        r_threshold=0.0, short_body_to_rail=True, binary="",
+    )
+    assert tomllib.loads(inline_cfg.read_text())["spice"]["lpe"]["reduce"]["algorithm"] == "none"
+
+    # Scalar type validation on update_reduce_settings + malformed TOML -> ConfigError.
+    with pytest.raises(ConfigError, match="max_fill"):
+        update_reduce_settings(
+            copy, algorithm="ticer", tau=1e-12, max_fill=True,
+            r_threshold=0.0, short_body_to_rail=True)
+    with pytest.raises(ConfigError, match="short_body_to_rail"):
+        update_reduce_settings(
+            copy, algorithm="ticer", tau=1e-12, max_fill=8,
+            r_threshold=0.0, short_body_to_rail="false")  # type: ignore[arg-type]
+
+    bad_toml = tmp_path / "broken.toml"
+    bad_toml.write_text("not = [valid toml\n")
+    with pytest.raises(ConfigError, match="cannot parse"):
+        update_pi_per_span(bad_toml, 4)
