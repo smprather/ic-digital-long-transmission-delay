@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul.gui.desktop import is_remote_display
-from longhaul.gui.theme import ACCENT_HOVER, BORDER, CONTROL, PLOT_STYLE
+from longhaul.gui.theme import BORDER, CONTROL, PLOT_STYLE
 
 DOT_PX = 8.0  # every dot's diameter when nothing sets the size
 DOT_MIN_PX = 5.0  # the smallest sized dot, so a tiny design stays visible
@@ -43,7 +43,10 @@ HOVER_EXIT_PX = 18.0  # ...and stays shown until the pointer leaves this radius
 CARD_OFFSET_PX = 14  # the hover card sits this far from its dot
 FIT_HEADROOM = 0.05  # fit leaves this much of the span above and right of the data
 KEY_WIDTH = 168  # the key column beside the plot
-HEAT_STOPS = ("#5263be", "#498dcb", "#55bfcf", ACCENT_HOVER)
+# Vivid plasma-style ramp (cobalt -> violet -> magenta -> orange -> gold)
+# so min-to-max reads with strong hue and luminance contrast against BASE and
+# never blends into the #73ead3 Pareto front or best-design star.
+HEAT_STOPS = ("#4b6bff", "#9b5de5", "#f15bb5", "#ff924c", "#fee440")
 HEAT_LEVELS = 64  # heat colours are quantized so a large run shares brushes
 LABELLED, UNLABELLED = 1.0, None  # a tick level's spacing tells _Axis to label it
 LOG_STEP_MIN_PX = 40.0  # a decade shorter than this gets no 2..9 lines

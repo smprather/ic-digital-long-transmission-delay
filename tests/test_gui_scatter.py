@@ -64,11 +64,19 @@ def test_the_size_key_shows_the_largest_middle_and_smallest_values():
 
 
 def test_heat_colours_span_the_scale_and_mark_a_missing_value():
+    from PyQt6.QtGui import QColor
+
     low, mid, high, missing = sc.heat_colours([0.0, 5.0, 10.0, None], 0.0, 10.0)
     assert low == sc.HEAT_STOPS[0]
     assert high == sc.HEAT_STOPS[-1]
     assert mid not in (low, high)
     assert missing == PLOT_STYLE.muted
+    # Strong contrast between low and high ends (both luminance and hue separation).
+    c_low, c_high = QColor(low), QColor(high)
+    rgb_dist = ((c_low.red() - c_high.red()) ** 2
+                + (c_low.green() - c_high.green()) ** 2
+                + (c_low.blue() - c_high.blue()) ** 2) ** 0.5
+    assert rgb_dist > 250
     # One value alone sits mid-scale rather than dividing by a zero span.
     assert sc.heat_colours([3.0], 3.0, 3.0) == [sc.heat_colour(0.5)]
 
