@@ -37,7 +37,7 @@ _SUMMARY_METRICS = (
     ("Base delay", "delay_base_s"),
     ("Late variation delay", "delay_late_s"),
     ("Arrival window", "window_s"),
-    ("Base delay / length", "delay_per_um_s"),
+    ("Late variation delay / length", "delay_per_um_s"),
     ("Stages", "n_stages"),
     ("Energy / cycle", "energy_cycle_j"),
     ("Area", "area_um2"),

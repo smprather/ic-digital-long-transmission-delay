@@ -180,10 +180,10 @@ _TRAILING_KNOB_ORDER = ("max_tran_ns", "vth")
 
 
 def _delay_per_mm(view: ScoredCandidate) -> float | None:
-    """The nominal delay divided by the route length, in ps per mm, matching outputs.py."""
-    if view.delay_worst_s is None or not view.route.length_um:
+    """The late variation delay divided by the route length, in ps per mm, matching outputs.py."""
+    if view.delay_late_s is None or not view.route.length_um:
         return None
-    return view.delay_worst_s / view.route.length_um * 1e15
+    return view.delay_late_s / view.route.length_um * 1e15
 
 
 @dataclass(frozen=True)

@@ -152,7 +152,7 @@ def test_summary_has_the_headline_metrics(capsys, tmp_path):
     assert main(["solve", "--config", str(_fast_config(tmp_path)),
                  "--set", "length_um=2000"]) == 0
     out = capsys.readouterr().out
-    for label in ("Rise delay", "Worst nominal delay", "Base delay / length",
+    for label in ("Rise delay", "Worst nominal delay", "Late variation delay / length",
                   "Worst transition", "Stages",
                   "Victim supply energy / cycle, incl. leakage", "Energy vs ideal"):
         assert label in out

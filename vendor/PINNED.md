@@ -32,7 +32,7 @@ tag `v0.1.2`, so source and binary are the same release.
 `el8.x86_64.glibc2p28/bin/spice-subckt-rc-reduce.bz2`, the EL8 build that needs
 only glibc 2.28:
 
-- sha256: `21b7a8680c66b6faf4b2152c78f70e78f61f8276d52cd1fb281585c42b011a19`
+- sha256: `af21bed796e9044e9da68941ffb2f122a241503084c94474e7822eb6ec448564`
 - BuildID: `f6eb31b3878ceef2d7d704838da7d557305bcc07`
 - It imports at most `GLIBC_2.28` (the local cargo build needed 2.34).
 - License: MIT, the same as the subtree; the source is here, so the binary can

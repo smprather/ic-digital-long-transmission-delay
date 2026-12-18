@@ -82,8 +82,8 @@ def test_derived_values(result):
     assert v["delay_worst_s"] == exact(worst)
     from longhaul.variation import summarize_probe
 
-    base = summarize_probe(result.probe, result.sigma_multiplier).base_s
-    assert v["delay_per_um_s"] == exact(base / result.route.length_um)
+    late = summarize_probe(result.probe, result.sigma_multiplier).late_s
+    assert v["delay_per_um_s"] == exact(late / result.route.length_um)
     assert v["worst_tran_s"] == exact(1.5e-11)
     assert v["worst_tran_stage"] == 3 and v["worst_tran_edge"] == "rise"
     assert v["area_per_mm_um2"] == exact(
@@ -215,6 +215,17 @@ def test_a_zero_delay_still_reports_per_length(result):
     probe = replace(result.probe, delay_rise_s=0.0, delay_fall_s=0.0)
     values = outputs.values(replace(result, probe=probe))
     assert values["delay_per_um_s"] == 0.0
+
+
+def test_delay_per_length_uses_late_variation_delay_in_ps_per_mm(result):
+    varied = sigma_result(result, n_sigma=3.0)
+    v = outputs.values(varied)
+    assert v["delay_late_s"] > v["delay_base_s"]
+    assert v["delay_per_um_s"] == exact(v["delay_late_s"] / varied.route.length_um)
+    output = outputs.by_name("delay_per_um_s")
+    assert output.label == "Late variation delay / length"
+    assert output.display == ("ps/mm", 1e15)
+    assert outputs.format_output(output, v["delay_per_um_s"]).endswith(" ps/mm")
 
 
 @pytest.mark.parametrize("value, unit, expected", [

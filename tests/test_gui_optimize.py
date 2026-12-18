@@ -1684,7 +1684,7 @@ def test_the_axes_offer_every_numeric_table_column(qtbot, pdk, tmp_path):
     assert scene.x_label == "Delay / length (ps/mm)"
     assert scene.y_label == "Area (µm²)"
     view = tab.views[0]
-    assert view.delay_worst_s / view.route.length_um * 1e15 in [
+    assert view.delay_late_s / view.route.length_um * 1e15 in [
         pytest.approx(x) for x in scene.xs]
 
 
@@ -1810,8 +1810,8 @@ def test_hover_base_delay_and_delay_per_mm_match_their_definitions(win):
     text = hover_card(view, problem, True).text()
     assert "Base delay 900 ps" in text
     assert "Late variation delay 1.02 ns" in text
-    assert "Delay / length 500.0 ps/mm" in text
-    assert _delay_per_mm(view) == pytest.approx(1.0e-9 / 2000.0 * 1e15)
+    assert "Delay / length 510.0 ps/mm" in text
+    assert _delay_per_mm(view) == pytest.approx(1.02e-9 / 2000.0 * 1e15)
 
 
 def test_every_fixed_parameter_is_editable_in_one_place(win):

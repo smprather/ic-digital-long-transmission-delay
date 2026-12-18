@@ -247,7 +247,7 @@ fn retarget_body(elem: &mut Element, rail: &str) {
     }
 }
 
-fn fet_body_node<'a>(elem: &'a Element, extra_fet_models: &BTreeSet<String>) -> Option<&'a str> {
+pub(crate) fn fet_body_node<'a>(elem: &'a Element, extra_fet_models: &BTreeSet<String>) -> Option<&'a str> {
     match elem.element_type.as_str() {
         "M" => elem.nodes.get(3).map(String::as_str),
         "X" if elem.nodes.len() == 4 => {

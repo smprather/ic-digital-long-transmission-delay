@@ -1,3 +1,4 @@
+pub mod device_merge;
 pub mod graph;
 pub mod lump;
 pub mod merge;

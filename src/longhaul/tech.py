@@ -19,7 +19,7 @@ from longhaul.cache import (
     remove_stale_staging,
     technology_revision,
 )
-from longhaul.catalog import Catalog, Cell, build_catalog
+from longhaul.catalog import Catalog, Cell, build_catalog, lef_cell_candidates
 from longhaul.compute import ComputeBudget, ComputeClient
 from longhaul.config import Config, load_config, resolve_models
 from longhaul.errors import ConfigError, RouteError
@@ -658,18 +658,24 @@ def _metadata(
     pinned by [liberty] workers or sized from available memory inside
     load_libraries."""
     raise_if_cancelled(cancel)
+    # Every LEF file is parsed once (memoized): pre-filtering candidate 1-in/1-out
+    # macros here keeps Liberty from parsing multi-input gates, flops, or non-LEF cells.
+    lef = parse_lef_files(cfg.lef_files)
+    candidates = lef_cell_candidates(cfg, lef)
+    raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Reading Liberty")
     libs, pvt, th = load_libraries(cfg, cache=liberty_cache,
                                    progress=progress, cancel=cancel,
-                                   index_dir=index_dir)
+                                   index_dir=index_dir, cells=candidates)
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Building the cell catalog")
-    # Every LEF file is parsed once: the catalog reads its macros, the layer
-    # stack its routing and cut layers.
-    lef = parse_lef_files(cfg.lef_files)
     catalog = build_catalog(cfg, libs, lef=lef)
+    if not catalog.cells:
+        raise ConfigError(
+            f"no usable buffer/inverter cells matched cells.regex {cfg.cell_regex!r} "
+            f"across LEF {[str(p) for p in cfg.lef_files]} and Liberty")
     raise_if_cancelled(cancel)
     if progress is not None:
         progress.phase("Reading the tech LEF")

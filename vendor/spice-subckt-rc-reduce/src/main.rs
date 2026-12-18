@@ -1,5 +1,6 @@
 mod explain;
 
+use rcreduce::device_merge::merge_parallel_devices;
 use rcreduce::graph::{default_ground_set, from_subcircuit, to_subcircuit};
 use rcreduce::lump::{LumpedGroup, reduce_lump_with_report};
 use rcreduce::merge::reduce_merge;
@@ -34,6 +35,7 @@ struct Args {
     short_body_to_rail: bool,
     body_max_resistance: f64,
     fet_models: BTreeSet<String>,
+    merge_devices: Option<bool>,
     approximate: bool,
     explain: bool,
     verbose: bool,
@@ -456,10 +458,16 @@ fn reduce_one(
     } else {
         (None, Vec::new())
     };
+    let merge_devices = args.merge_devices.unwrap_or_else(|| args.algorithm == "lump");
     if !report
         && args.algorithm == "lump"
         && let Some(lumped) = transformed
     {
+        let lumped = if merge_devices {
+            merge_parallel_devices(&lumped, &args.fet_models)
+        } else {
+            lumped
+        };
         // Lump already builds indexed connectivity. The general RC graph is
         // only needed for the optional before and after statistics.
         return Ok(Reduction {
@@ -509,6 +517,11 @@ fn reduce_one(
             lumped
         }
         _ => unreachable!("validated algorithm"),
+    };
+    let result = if merge_devices {
+        merge_parallel_devices(&result, &args.fet_models)
+    } else {
+        result
     };
 
     if args.explain {
@@ -568,6 +581,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut short_body_to_rail = false;
     let mut body_max_resistance = DEFAULT_BODY_MAX_RESISTANCE;
     let mut fet_models = BTreeSet::new();
+    let mut merge_devices = None;
     let mut approximate = false;
     let mut explain = false;
     let mut verbose = false;
@@ -677,6 +691,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             }
             "--short-body-to-rail" => short_body_to_rail = true,
             "--short-device-resistors" => short_device_resistors = true,
+            "--merge-devices" => merge_devices = Some(true),
+            "--no-merge-devices" => merge_devices = Some(false),
             "--approximate" => approximate = true,
             "--explain" => explain = true,
             "-v" | "--verbose" => verbose = true,
@@ -733,6 +749,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         short_body_to_rail,
         body_max_resistance,
         fet_models,
+        merge_devices,
         approximate,
         explain,
         verbose,
@@ -782,6 +799,8 @@ Options:
       --short-body-to-rail  Tie recognized FET bodies to a unique local rail
       --body-max-resistance <R>  Maximum body-tap path in ohms (default: 2500)
       --fet-models <LIST>   Additional recognized four-terminal FET wrapper names
+      --merge-devices       Combine identical parallel FETs into m=N (default in lump)
+      --no-merge-devices    Disable parallel FET merging
       --approximate        Allow approximate TICER capacitance redistribution
       --explain            Emit one JSON report per subcircuit to stdout
   -j, --jobs <N>            Subcircuits reduced in parallel (default: CPUs)

@@ -1427,7 +1427,61 @@ def test_a_look_around_cell_regex_builds_the_same_catalog(
         filtered = load_tech(path, cache_dir=tmp_path / "c")
     assert filtered.catalog.cells == tech.catalog.cells
     assert not [r for r in caplog.records if "unfiltered" in r.getMessage()]
-    assert len([r for r in caplog.records if "look-around" in r.getMessage()]) == 1
+    assert not [r for r in caplog.records if "look-around" in r.getMessage()]
+
+
+def test_lef_prefilter_narrows_liberty_cell_regex_and_ignores_non_lef_cells(
+        tmp_path, monkeypatch):
+    import re
+
+    import liberty_tools
+
+    from helpers import config_with_key
+
+    # Broad regex matches 2-input gates (and2, ebufn) as well as 1-in/1-out cells;
+    # LEF pre-filtering should pass only the 1-in/1-out LEF macros to Liberty.
+    path = config_with_key(
+        tmp_path, "cells.regex",
+        r"^sg13cmos5l_(?P<family>ebufn|buf|inv|and2)_(?P<drive>[0-9]+)$")
+    seen_patterns = []
+    real_parse = liberty_tools.parse_file
+
+    def spy(lib_path, **kwargs):
+        seen_patterns.append(kwargs.get("cell_regex"))
+        return real_parse(lib_path, **kwargs)
+
+    monkeypatch.setattr(liberty_tools, "parse_file", spy)
+    loaded = load_tech(path, cache_dir=tmp_path / "c")
+    assert len(loaded.catalog.cells) == 10
+    assert seen_patterns
+    rx = re.compile(seen_patterns[0])
+    assert rx.fullmatch("sg13cmos5l_buf_4")
+    assert rx.fullmatch("sg13cmos5l_inv_4")
+    assert not rx.fullmatch("sg13cmos5l_ebufn_4")
+    assert not rx.fullmatch("sg13cmos5l_and2_1")
+
+    # Dropping a macro from the LEF excludes it before Liberty rather than failing
+    # with "no LEF macro", while leaving the remaining LEF-present cells usable.
+    from longhaul.config import load_config
+
+    cfg = load_config(CONFIG)
+    tech_lef, cells_lef = cfg.lef_files
+    lef_text = cells_lef.read_text()
+    m = re.search(r"^MACRO sg13cmos5l_buf_2\b.*?^END sg13cmos5l_buf_2\b[^\n]*\n",
+                  lef_text, re.M | re.S)
+    assert m is not None
+    trimmed_lef = tmp_path / "trimmed.lef"
+    trimmed_lef.write_text(lef_text[:m.start()] + lef_text[m.end():])
+    trimmed_toml = tmp_path / "trimmed.toml"
+    trimmed_toml.write_text(
+        CONFIG.read_text()
+        .replace('ihp-sg13cmos5l/lef/sg13cmos5l_tech.lef', str(tech_lef))
+        .replace('ihp-sg13cmos5l/lef/sg13cmos5l_stdcell.lef', str(trimmed_lef))
+        .replace('"ihp-sg13cmos5l/', f'"{CONFIG.parent / "ihp-sg13cmos5l"}/')
+        .replace('"bin/', f'"{CONFIG.parent / "bin"}/'))
+    trimmed_tech = load_tech(trimmed_toml, cache_dir=tmp_path / "c2")
+    assert ("std", "buf", 2) not in trimmed_tech.catalog.cells
+    assert trimmed_tech.catalog.drives("std", "buf") == [1, 4, 8, 16]
 
 
 def test_load_tech_explicit_run_is_kept_without_pinning_it_globally(

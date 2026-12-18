@@ -312,6 +312,25 @@ def _lef_details(name: str, macro, in_pin: str, out_pin: str,
     return power, ground, layers.pop()
 
 
+def _is_one_in_one_out_macro(macro) -> bool:
+    """True when `macro` has exactly one signal input and one signal output pin."""
+    non_rail = [p for p in macro.pins() if p.use not in ("power", "ground")]
+    if len(non_rail) != 2:
+        return False
+    if not all(p.use in (None, "signal") for p in non_rail):
+        return False
+    return {p.direction for p in non_rail} == {"input", "output"}
+
+
+def lef_cell_candidates(cfg: Config, lef: lef_tools.LefLibrary) -> tuple[str, ...]:
+    """Macro names in `lef` matching `cells.regex` with 1 signal input and 1 signal output."""
+    rx = re.compile(cfg.cell_regex)
+    return tuple(sorted(
+        name for name in lef.macro_names()
+        if rx.fullmatch(name) is not None and _is_one_in_one_out_macro(lef.macro(name))
+    ))
+
+
 def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
                   lef: lef_tools.LefLibrary | None = None) -> Catalog:
     rx = re.compile(cfg.cell_regex)

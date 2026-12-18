@@ -873,6 +873,11 @@ class SweepTab(QWidget):
         self._plots_dirty = False
         self._flush_scheduled = False
         self._columns = 1
+        self._painted_run: RunSnapshot | None = None
+        self._painted_count = -1
+        self._painted_finished = False
+        self._painted_names: set[str] = set()
+        self._incremental_redraw = False
         self._worker: SweepWorker | None = None
         self._preview_worker: PreviewWorker | None = None
         self._preview_workers: set[PreviewWorker] = set()
@@ -1357,13 +1362,14 @@ class SweepTab(QWidget):
                 return
 
     def _on_metric_changed(self, *_args) -> None:
-        if not self.running:
-            self.refresh_plots()
-        self._mark_changed()
+        if self._loading:
+            return
+        self.refresh_plots()
+        self._refresh_draft()
 
     # -- the spec -----------------------------------------------------------------
 
-    def spec(self) -> SweepSpec:
+    def _draft_spec(self, *, require_outputs: bool = True) -> SweepSpec:
         x_param = self._x_param()
         x = self._x.axis(x_param, "sweep.x", with_count=False)
         groups = []
@@ -1379,13 +1385,16 @@ class SweepTab(QWidget):
         fixed = self._fixed([k for k in PARAMS if k not in drop])
         self.sigma()  # a bad N-sigma cell fails planning here, not mid-run
         chosen = self.chosen_metrics()
-        if not chosen:
+        if require_outputs and not chosen:
             raise PlanError("Metrics to plot: tick at least one output")
         return SweepSpec(
             name=self._name, max_points=self._max_points, x=x,
             group_by=tuple(groups), below=self.below_plane.value(),
             above=self.above_plane.value(), outputs=chosen, fixed=fixed,
             sides=self.side_settings())
+
+    def spec(self) -> SweepSpec:
+        return self._draft_spec(require_outputs=True)
 
     @staticmethod
     def _token_index(combo: QComboBox, token: str) -> int:
@@ -1734,10 +1743,8 @@ class SweepTab(QWidget):
             self._run = self._shown = self._export_run = snapshot
             self._total = plan.point_count
             self._display_plan(plan)
-            self._build_plots(spec.outputs)
+            self._build_plots(self.chosen_metrics())
             self.export_button.setEnabled(True)
-            self.enlarge_button.setEnabled(bool(self.plot_canvases))
-            self.enlarge_combo.setEnabled(bool(self.plot_canvases))
             if isinstance(run_data.get("status_text"), str):
                 self.status_label.setText(run_data["status_text"])
             self._log_path = log_path
@@ -1804,13 +1811,14 @@ class SweepTab(QWidget):
 
     @property
     def run_is_current(self) -> bool:
-        """Whether the shown run still matches the controls. A draft that has moved
-        on never relabels that run as current."""
+        """Whether the shown run still matches the sweep's simulated inputs.
+        Adding or removing plot metrics never invalidates a completed sweep."""
         run = self._shown
         if run is None:
             return False
         try:
-            return self.spec() == run.spec
+            draft = self._draft_spec(require_outputs=False)
+            return replace(draft, outputs=()) == replace(run.spec, outputs=())
         except PlanError:
             return False
 
@@ -2060,7 +2068,7 @@ class SweepTab(QWidget):
                 self.refresh_plots()
         self.run_button.setEnabled(True)
         self.export_button.setEnabled(self._export_run is not None)
-        self.enlarge_button.setEnabled(bool(self.plot_canvases))
+        self._refresh_enlarge_button()
         self.enlarge_combo.setEnabled(bool(self.plot_canvases))
         if not self.plot_canvases:
             self.enlarge_combo.setCurrentIndex(-1)
@@ -2100,29 +2108,50 @@ class SweepTab(QWidget):
         return self._columns
 
     def refresh_plots(self) -> None:
-        """Use the metrics of the displayed run, or the draft before the first run."""
-        names = self._shown.spec.outputs if self._shown is not None else self.chosen_metrics()
+        """Show the ticked metrics for the displayed run, or the draft before the first run."""
+        names = self.chosen_metrics()
         if tuple(self.plot_canvases) != tuple(names):
             self._build_plots(names)
-        self._redraw()
+        self._redraw_incremental()
+
+    def _redraw_incremental(self) -> None:
+        self._incremental_redraw = True
+        try:
+            self._redraw()
+        finally:
+            self._incremental_redraw = False
+
+    def _refresh_enlarge_button(self) -> None:
+        self.enlarge_button.setEnabled(
+            not self.running and self._shown is not None and bool(self.plot_canvases))
 
     def _build_plots(self, names) -> None:
+        wanted = list(dict.fromkeys(names))
+        wanted_set = set(wanted)
+        previous = self.plot_canvases
         while self._grid.count():
-            item = self._grid.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
+            self._grid.takeAt(0)
+        for name, canvas in previous.items():
+            if name not in wanted_set:
+                self._painted_names.discard(name)
+                canvas.removeEventFilter(self)
+                canvas.setParent(None)
+                canvas.deleteLater()
         self.plot_canvases = {}
-        for name in names:
-            canvas = FigureCanvasQTAgg(Figure(figsize=(4, 3), facecolor=PLOT_STYLE.figure))
-            canvas.installEventFilter(self)
-            canvas.setMinimumSize(MIN_PLOT_WIDTH, PLOT_MIN_HEIGHT)
-            canvas.mpl_connect("button_press_event",
-                               lambda event, n=name: self._on_click(event, n))
+        for name in wanted:
+            canvas = previous.get(name)
+            if canvas is None:
+                canvas = FigureCanvasQTAgg(Figure(figsize=(4, 3), facecolor=PLOT_STYLE.figure))
+                canvas.installEventFilter(self)
+                canvas.setMinimumSize(MIN_PLOT_WIDTH, PLOT_MIN_HEIGHT)
+                canvas.mpl_connect("button_press_event",
+                                   lambda event, n=name: self._on_click(event, n))
             self.plot_canvases[name] = canvas
         self.plot_hint.setVisible(not self.plot_canvases)
         self._plot_scroll.setVisible(bool(self.plot_canvases))
         self._relayout_plots()
         self._fill_enlarge_combo()
+        self._refresh_enlarge_button()
 
     def _relayout_plots(self) -> None:
         names = list(self.plot_canvases)
@@ -2188,7 +2217,7 @@ class SweepTab(QWidget):
         self._flush_scheduled = False
         if not self._plots_dirty or not self.isVisible():
             return
-        self._redraw()
+        self._redraw_incremental()
 
     def _on_click(self, event, name: str) -> None:
         if event.button == 1:
@@ -2225,19 +2254,36 @@ class SweepTab(QWidget):
             sync_display()
         run = self._shown
         if run is None:
+            self._painted_run = None
+            self._painted_names.clear()
             self.legend_canvas.setVisible(False)
             self._last_redraw_ms = (time.monotonic() - started) * 1000.0
             return
+        same_state = (
+            self._incremental_redraw
+            and run is self._painted_run
+            and len(run.points) == self._painted_count
+            and run.finished == self._painted_finished
+        )
+        if not same_state:
+            self._painted_names.clear()
+        self._painted_run = run
+        self._painted_count = len(run.points)
+        self._painted_finished = run.finished
         # Cleared up front and re-set by every skip below (and by _paint for
         # a hidden/zero-size canvas): dirty means "not actually painted yet",
         # so the show/resize flush owes this redraw another attempt.
         self._plots_dirty = False
         for name, canvas in self.plot_canvases.items():
+            if same_state and name in self._painted_names and self._canvas_ready(canvas):
+                continue
             self._paint(canvas.figure, name, legend=False)
             if (canvas.isVisible() and canvas.width() > 0
                     and canvas.height() > 0):
                 canvas.draw_idle()
+                self._painted_names.add(name)
             else:
+                self._painted_names.discard(name)
                 self._plots_dirty = True
         style = PLOT_STYLE
         fig = self.legend_figure
@@ -2245,7 +2291,8 @@ class SweepTab(QWidget):
         fig.set_facecolor(style.figure)
         handles, labels = legend_handles(run.plan, run.points, style=style)
         # Nothing to say yet, or only one series to name: the strip takes no space.
-        legend_shown = bool(labels) and bool(run.points) and len(run.plan.curves) > 1
+        legend_shown = (bool(self.plot_canvases) and bool(labels)
+                        and bool(run.points) and len(run.plan.curves) > 1)
         self.legend_canvas.setVisible(legend_shown)
         if handles:
             fig.legend(handles, labels, loc="center", ncols=max(1, min(len(labels), 4)),
@@ -2324,7 +2371,7 @@ class SweepTab(QWidget):
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         copy_run_files(run.directory, directory)
-        names = run.plan.spec.outputs
+        names = tuple(self.plot_canvases) or self.chosen_metrics() or run.plan.spec.outputs
         write_pngs(directory, run.plan, run.points, names, dark=False)
         write_html(directory / "index.html", run.plan, run.points, names)
 

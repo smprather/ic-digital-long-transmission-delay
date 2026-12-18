@@ -190,10 +190,10 @@ def test_metadata_forwards_workers_to_load_libraries(monkeypatch):
     real_load = tech.load_libraries
 
     def spy(cfg, workers=None, cache=None, progress=None, cancel=None,
-            index_dir=None):
+            index_dir=None, **kwargs):
         seen.append(workers)
         return real_load(cfg, workers=workers, cache=cache, progress=progress,
-                         cancel=cancel, index_dir=index_dir)
+                         cancel=cancel, index_dir=index_dir, **kwargs)
 
     monkeypatch.setattr(tech, "load_libraries", spy)
     tech._metadata(load_config(CONFIG))
@@ -303,6 +303,8 @@ def test_liberty_cell_pattern_anchors_the_cell_regex():
 
     cfg = load_config(CONFIG)
     assert liberty_cell_pattern(cfg) == f"^(?:{cfg.cell_regex})$"
+    assert liberty_cell_pattern(cfg, cells=["a.1", "b"]) == r"^(?:a\.1|b)$"
+    assert liberty_cell_pattern(cfg, cells=[]) == r"^$"
 
 
 def test_the_cell_filter_keeps_only_matching_cells(tmp_path):

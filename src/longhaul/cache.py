@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import longhaul
+from longhaul.catalog import lef_cell_candidates
 from longhaul.config import Config, dealias_path, dealias_text
 from longhaul.errors import ConfigError
-from longhaul.lef_read import lef_digests
+from longhaul.lef_read import lef_digests, parse_lef_files
 from longhaul.liberty import LibertyCache, find_libraries, liberty_cell_pattern
 from longhaul.magic_cap import technology_files
 from longhaul.measure import measure_to_json, signal_to_json
@@ -169,8 +170,9 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
     found = find_libraries(cfg)
     liberty_paths = [path for path, _vth in found]
     pinned = workers if workers else (cfg.liberty_workers or None)
+    candidates = lef_cell_candidates(cfg, parse_lef_files(cfg.lef_files))
     docs = cache.parse(liberty_paths, pinned,
-                       cell_regex=liberty_cell_pattern(cfg),
+                       cell_regex=liberty_cell_pattern(cfg, cells=candidates),
                        skip_kinds=cfg.liberty_skip_kinds,
                        index_dir=liberty_index_dir)
     hashes: dict[str, str] = {}

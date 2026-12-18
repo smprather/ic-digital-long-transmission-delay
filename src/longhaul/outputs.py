@@ -77,6 +77,12 @@ def _base_delay(result: "SolveResult") -> float | None:
     return None if summary is None else summary.base_s
 
 
+def _late_delay(result: "SolveResult") -> float | None:
+    """The late-critical edge's variation delay."""
+    summary = _edge_variation(result)
+    return None if summary is None else summary.late_s
+
+
 def _worst_tran(result: "SolveResult") -> float | None:
     p = result.probe
     if p is None or not p.tran_rise_s or not p.tran_fall_s:
@@ -479,8 +485,9 @@ REGISTRY: tuple[Output, ...] = (
     Output("sigma_late_s", "Late sigma", "s", "variation",
            _variation_field("sigma_late_s")),
     Output("window_s", "Arrival window", "s", "variation", _variation_field("window_s")),
-    Output("delay_per_um_s", "Base delay / length", "s/um", "timing",
-           lambda r: None if _base_delay(r) is None else _base_delay(r) / r.route.length_um,
+    Output("delay_per_um_s", "Late variation delay / length", "s/um", "variation",
+           lambda r: (None if (late := _late_delay(r)) is None or r.route.length_um <= 0
+                      else late / r.route.length_um),
            display=("ps/mm", 1e15)),
     Output("worst_tran_s", "Worst transition", "s", "timing", _worst_tran),
     Output("elmore_delay_s", "Elmore estimate (unrepeated)", "s", "timing", _elmore,

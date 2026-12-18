@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import warnings
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -566,9 +567,13 @@ def _parse_files(
     return result
 
 
-def liberty_cell_pattern(cfg: Config) -> str:
+def liberty_cell_pattern(cfg: Config, cells: Sequence[str] | None = None) -> str:
     """The parser's cell regex: catalog matches full names, the parser searches."""
-    return f"^(?:{cfg.cell_regex})$"
+    if cells is None:
+        return f"^(?:{cfg.cell_regex})$"
+    if not cells:
+        return r"^$"
+    return "^(?:" + "|".join(re.escape(name) for name in cells) + ")$"
 
 
 class LibertyCache:
@@ -628,7 +633,7 @@ class LibertyCache:
 def load_libraries(
     cfg: Config, workers: int | None = None, cache: LibertyCache | None = None,
     progress: LoadProgress | None = None, cancel: CancelToken | None = None,
-    index_dir: Path | None = None,
+    index_dir: Path | None = None, cells: Sequence[str] | None = None,
 ) -> tuple[list[LoadedLibrary], Pvt, Thresholds]:
     """Parse the configured libraries and check they agree on PVT/thresholds.
 
@@ -642,7 +647,7 @@ def load_libraries(
             "no Liberty file matches liberty.sources under "
             + ", ".join(str(p) for p in cfg.liberty_search_paths))
     paths = [path for path, _ in found]
-    cell_regex = liberty_cell_pattern(cfg)
+    cell_regex = liberty_cell_pattern(cfg, cells=cells)
     pinned = workers if workers else (cfg.liberty_workers or None)
     if cache is not None:
         docs = cache.parse(paths, pinned, progress, cancel, cell_regex,

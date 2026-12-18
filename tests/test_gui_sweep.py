@@ -1047,7 +1047,9 @@ def test_failed_sweep_worker_restores_the_previous_plots(win, qtbot, tmp_path, m
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert "cannot write manifest" in tab.status_label.text()
     assert tab.last_run is good
-    assert tuple(tab.plot_canvases) == good.spec.outputs
+    assert tuple(tab.plot_canvases) == ("n_stages",)
+    ax = tab.plot_canvases["n_stages"].figure.axes[0]
+    assert [a for a in ax.get_children() if a.get_gid() == "curve:1"]
     tab.export_to(tmp_path / "export")
     assert load_sweep(tmp_path / "export" / "sweep.toml").outputs == good.spec.outputs
 
@@ -1110,6 +1112,145 @@ def test_enlarge_is_an_explicit_action_that_keeps_the_output_name(win, qtbot):
     dialog = tab.findChild(QDialog)
     assert dialog is not None and dialog.isVisible()
     assert dialog.windowTitle() == outputs.by_name("n_stages").label
+
+
+def test_adding_plot_metrics_after_sweep_is_instant_without_resweep(qtbot, pdk, tmp_path):
+    calls = []
+
+    def counting_sweep_solve(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        calls.append(route)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=counting_sweep_solve)
+    qtbot.addWidget(keep_alive(w))
+    w.show()
+    qtbot.waitExposed(w)
+    w.main_tabs.setCurrentIndex(1)
+    tab = w.sweep_tab
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running and w.solve_state == "met", timeout=5000)
+    qtbot.wait(50)
+    assert len(calls) == 6
+    assert tuple(tab.plot_canvases) == ("delay_base_s",)
+    delay_canvas = tab.plot_canvases["delay_base_s"]
+    geometry_before = tab.geometry_label.text()
+    preview_before = tab.preview_label.text()
+    count_before = tab.point_count_label.text()
+    preview_height_before = tab.preview_scroll.height()
+    controls_height_before = tab.controls_scroll.height()
+
+    # Ticking extra metrics plots them immediately from the completed sweep,
+    # without triggering a re-plan or bouncing the left-column layout.
+    tab.add_metric("n_stages")
+    for i in range(tab.outputs_list.count()):
+        item = tab.outputs_list.item(i)
+        if item.data(Qt.ItemDataRole.UserRole) == "delay_per_um_s":
+            item.setCheckState(Qt.CheckState.Checked)
+            break
+    assert tab.point_count_label.text() == count_before
+    assert tab.preview_scroll.height() == preview_height_before
+    assert tab.controls_scroll.height() == controls_height_before
+    qtbot.waitUntil(lambda: not tab._plots_dirty, timeout=5000)
+    qtbot.wait(220)  # longer than COUNT_MS so any delayed re-plan bounce would show up
+
+    assert len(calls) == 6
+    assert not tab.running
+    assert tuple(tab.plot_canvases) == ("delay_base_s", "delay_per_um_s", "n_stages")
+    assert tab.plot_canvases["delay_base_s"] is delay_canvas
+    for name in ("delay_base_s", "delay_per_um_s", "n_stages"):
+        ax = tab.plot_canvases[name].figure.axes[0]
+        assert [a for a in ax.get_children() if a.get_gid() == "curve:1"], name
+    assert tab.run_is_current and tab.draft_label.text() == ""
+    assert tab.geometry_label.text() == geometry_before
+    assert tab.preview_label.text() == preview_before
+    assert tab.point_count_label.text() == count_before
+    assert tab.preview_scroll.height() == preview_height_before
+    assert tab.controls_scroll.height() == controls_height_before
+    assert not tab._count_timer.isActive()
+    assert tab.enlarge_button.isEnabled()
+    assert [tab.enlarge_combo.itemData(i) for i in range(tab.enlarge_combo.count())] == [
+        "delay_base_s", "delay_per_um_s", "n_stages"]
+
+    # Export includes the newly added plots.
+    exp_dir = tmp_path / "exp"
+    tab.export_to(exp_dir)
+    exported_names = {p.name for p in exp_dir.iterdir()}
+    assert {"delay_base_s.png", "n_stages.png", "delay_per_um_s.png", "index.html"} <= exported_names
+
+    # Unchecking all metrics hides plots and legend; re-checking restores immediately.
+    for i in range(tab.outputs_list.count()):
+        tab.outputs_list.item(i).setCheckState(Qt.CheckState.Unchecked)
+    assert tab.plot_canvases == {}
+    assert not tab.enlarge_button.isEnabled()
+    assert not tab.enlarge_combo.isEnabled()
+    assert tab.legend_canvas.isHidden()
+    assert not tab.plot_hint.isHidden()
+    assert tab.geometry_label.text() == geometry_before
+    assert tab.preview_label.text() == preview_before
+    assert tab.point_count_label.text() == count_before
+    assert tab.preview_scroll.height() == preview_height_before
+    assert tab.controls_scroll.height() == controls_height_before
+    assert tab.draft_label.text() == ""
+
+    tab.add_metric("delay_late_s")
+    qtbot.waitUntil(lambda: not tab._plots_dirty, timeout=5000)
+    assert tuple(tab.plot_canvases) == ("delay_late_s",)
+    assert tab.enlarge_button.isEnabled()
+    assert not tab.legend_canvas.isHidden()
+    ax = tab.plot_canvases["delay_late_s"].figure.axes[0]
+    assert [a for a in ax.get_children() if a.get_gid() == "curve:1"]
+    assert len(calls) == 6
+
+
+def test_adding_metric_while_running_is_included_at_completion(qtbot, pdk, tmp_path):
+    release = threading.Event()
+    fake, _ = blocking_solve(release, after=2)
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=fake)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    tab = w.sweep_tab
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: len(tab.points) == 2, timeout=5000)
+
+    tab.add_metric("n_stages")
+    assert tuple(tab.plot_canvases) == ("delay_base_s", "n_stages")
+
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tuple(tab.plot_canvases) == ("delay_base_s", "n_stages")
+    for name in ("delay_base_s", "n_stages"):
+        ax = tab.plot_canvases[name].figure.axes[0]
+        assert [a for a in ax.get_children() if a.get_gid() == "curve:1"], name
+
+
+def test_added_metrics_after_sweep_survive_capture_and_restore(qtbot, pdk, tmp_path):
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=fake_sweep_solve)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    tab = w.sweep_tab
+    configure(tab)
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+
+    tab.add_metric("n_stages")
+    state = tab.capture_state()
+
+    w2 = MainWindow(fake_tech(pdk, tmp_path / "other"), solve_fn=fake_solve, debounce_ms=0,
+                    sweep_solve_fn=fake_sweep_solve)
+    qtbot.addWidget(keep_alive(w2))
+    w2.sweep_tab.restore_state(state)
+    tab2 = w2.sweep_tab
+    assert tab2.chosen_metrics() == ("delay_base_s", "n_stages")
+    assert tuple(tab2.plot_canvases) == ("delay_base_s", "n_stages")
+    assert tab2.run_is_current and tab2.draft_label.text() == ""
+    for name in ("delay_base_s", "n_stages"):
+        ax = tab2.plot_canvases[name].figure.axes[0]
+        assert [a for a in ax.get_children() if a.get_gid() == "curve:1"], name
 
 
 def test_a_preview_for_an_older_revision_is_discarded(win, qtbot):

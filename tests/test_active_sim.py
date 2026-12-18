@@ -190,12 +190,13 @@ def test_aligned_neighbors_stay_with_the_victim(tech):
             assert abs(neighbor - victim) <= tran
 
 
-def test_entered_side_settings_are_simulated(tech):
-    plain = _route(tech, SideRoutes(), length_um=1000.0)
+def test_entered_side_settings_are_simulated(tech, tmp_path):
+    fresh = dataclasses.replace(tech, cache_dir=tmp_path)
+    plain = _route(fresh, SideRoutes(), length_um=1000.0)
     entered = dataclasses.replace(
         plain, sides=SideRoutes(7.0, Aggressor("same", 30.0, 0.2)))
-    first = simulate(tech, entered, 2)
-    second = simulate(tech, plain, 2)
+    first = simulate(fresh, entered, 2)
+    second = simulate(fresh, plain, 2)
 
     # Side routes are always simulated: entered settings answer a different
     # probe instead of canonicalizing away.
