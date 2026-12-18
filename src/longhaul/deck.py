@@ -3,6 +3,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 import longhaul
@@ -22,6 +23,11 @@ from longhaul.model import EndSpec, RouteInputs, WireModel, applied_vdd
 QUIET_S = 100e-12
 
 
+class AccuracyMode(StrEnum):
+    CONFIGURED = "configured"
+    VERY_LOW = "very_low"
+
+
 @dataclass(frozen=True)
 class Deck:
     text: str
@@ -37,6 +43,7 @@ class Deck:
     measures: tuple[Measure, ...] = ()  # simulator-neutral specs, in meas-line order
     waveform: tuple[Signal, ...] = ()  # (v(in), v(target)) written by wrdata
     optional: tuple[str, ...] = ()  # measurement names that may be absent
+    accuracy: AccuracyMode = AccuracyMode.CONFIGURED
 
 
 @dataclass(frozen=True)
@@ -68,12 +75,13 @@ class Circuit:
     deck_lines: tuple[str, ...] = ()
 
 
-def deck_from_circuit(circuit: Circuit, text: str) -> Deck:
+def deck_from_circuit(circuit: Circuit, text: str, *,
+                      accuracy: AccuracyMode = AccuracyMode.CONFIGURED) -> Deck:
     """A Deck carrying `text` (one dialect's rendering) and the circuit's identity."""
     return Deck(text, circuit.edge, circuit.n_stages, circuit.tstop_s, circuit.names,
                 circuit.derate, circuit.includes, circuit.step_ps, circuit.end,
                 models=circuit.models, measures=circuit.measures,
-                waveform=circuit.waveform, optional=circuit.optional)
+                waveform=circuit.waveform, optional=circuit.optional, accuracy=accuracy)
 
 
 def _check_edge(edge: str) -> None:
@@ -686,7 +694,8 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
                                 max_tran_ns=max_tran_ns)
 
 
-def render_shared(circuit: Circuit, *, header: bool = True) -> list[str]:
+def render_shared(circuit: Circuit, *, header: bool = True,
+                  transient: bool = True) -> list[str]:
     """The SPICE cards both simulators read, in deck order, `.tran` card last."""
     lines: list[str] = list(circuit.header) if header else []
     if circuit.model_note:
@@ -702,7 +711,8 @@ def render_shared(circuit: Circuit, *, header: bool = True) -> list[str]:
     lines += list(circuit.nodeset_note)
     lines += [f".nodeset v({node})={level:.6g}" for node, level in circuit.nodesets]
     lines += list(circuit.tran_note)
-    lines.append(f".tran {circuit.step_ps:g}p {circuit.tstop_s:.6g} 0 {circuit.step_ps:g}p")
+    if transient:
+        lines.append(f".tran {circuit.step_ps:g}p {circuit.tstop_s:.6g} 0 {circuit.step_ps:g}p")
     return lines
 
 

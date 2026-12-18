@@ -6,10 +6,17 @@ from dataclasses import replace
 import pytest
 from helpers import assert_ir_drops_match, fake_cap, fake_tech, route
 
-from longhaul.deck import build_circuit, render_ngspice, render_shared, spice_signal
+from longhaul.deck import (
+    AccuracyMode,
+    build_circuit,
+    render_ngspice,
+    render_shared,
+    spice_signal,
+)
 from longhaul.errors import ConfigError, SimulationFailed
 from longhaul.measure import saved_signals
 from longhaul.model import end_spec, wire_model
+from longhaul.ngspice import RunOutput
 from longhaul.psf import write_psf_ascii
 from longhaul.spectre import (
     SpectreTransientBackend,
@@ -17,6 +24,7 @@ from longhaul.spectre import (
     render_spectre,
     spectre_identity,
 )
+from longhaul.transient import NgspiceTransientBackend
 
 
 def _circuit(pdk):
@@ -52,6 +60,62 @@ def test_ngspice_runs_the_shared_tran_card(pdk):
     after = lines.index(render_shared(circuit)[-1]) + 1
     assert lines[after:after + 2] == [".control", "run"]
     assert not any(line.startswith("tran ") for line in lines)
+
+
+def test_ngspice_search_applies_its_preset_after_configured_options(pdk):
+    circuit = replace(_circuit(pdk), waveform=(), deck_lines=(".options reltol=1e-6",))
+    deck = NgspiceTransientBackend("fake").build_search_deck(
+        pdk.cfg, circuit, max_tran_ns=0.5, accuracy=AccuracyMode.VERY_LOW)
+    text = deck.text
+    assert deck.accuracy == AccuracyMode.VERY_LOW and deck.tran_step_ps == 40
+    assert text.index(".options reltol=1e-6") < text.index(".options reltol=0.01")
+    assert text.index("\noption reltol=0.01") < text.index("\nrun\n")
+    assert "wrdata" not in text
+
+
+def test_search_refuses_a_backend_without_the_requested_mode(pdk, monkeypatch):
+    backend = NgspiceTransientBackend("fake")
+    monkeypatch.setattr(backend, "search_accuracy_modes", frozenset())
+    with pytest.raises(ConfigError, match="does not support search accuracy 'very_low'"):
+        backend.build_search_deck(pdk.cfg, _circuit(pdk), max_tran_ns=0.5,
+                                  accuracy=AccuracyMode.VERY_LOW)
+
+
+@pytest.mark.parametrize(("configured", "search_args", "analysis_option"), [
+    (("+mt=4",), ("+mt=4",), "errpreset=liberal reltol=0.01"),
+    (("++aps=conservative", "+mt=4"), ("+mt=4", "++aps=liberal"), "errpreset=liberal"),
+    (("+preset=cx", "+mt=4", "-preset_override=reltol"),
+     ("+mt=4", "+preset=vx", "+postlpreset=vx", "-preset_override=maxstep"), ""),
+])
+def test_spectre_search_applies_its_preset_only_to_search_decks(
+        pdk, tmp_path, monkeypatch, configured, search_args, analysis_option):
+    from longhaul.deck import deck_from_circuit
+
+    monkeypatch.delenv("spectre_DEFAULTS", raising=False)
+    monkeypatch.delenv("SPECTRE_DEFAULTS", raising=False)
+    calls = []
+
+    def fake_run(_deck, _path, _cancel, simulator_args=()):
+        calls.append(simulator_args)
+        return RunOutput({}, "", 0.0)
+
+    monkeypatch.setattr("longhaul.spectre.run_spectre_deck", fake_run)
+    cfg = replace(pdk.cfg, osdi=())
+    circuit = replace(_circuit(pdk), waveform=())
+    backend = SpectreTransientBackend("fake", simulator_args=configured)
+    coarse = backend.build_search_deck(cfg, circuit, max_tran_ns=0.5,
+                                       accuracy=AccuracyMode.VERY_LOW)
+    assert coarse.accuracy == AccuracyMode.VERY_LOW and coarse.tran_step_ps == 50
+    analysis = next(line for line in coarse.text.splitlines() if line.startswith("timeSweep tran"))
+    assert "maxstep=50p" in analysis
+    if analysis_option:
+        assert analysis_option in analysis
+    else:
+        assert "errpreset" not in analysis
+    assert "\n.tran " not in coarse.text
+    backend.run_deck(coarse, tmp_path, None)
+    backend.run_deck(deck_from_circuit(circuit, render_spectre(circuit)), tmp_path, None)
+    assert calls == [search_args, configured]
 
 
 def test_spectre_adds_only_its_own_lines_after_the_shared_cards(pdk):

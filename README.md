@@ -671,6 +671,15 @@ solve record carries the estimate as `start_n` (1 when the scan started at 1).
 `solve.max_stages` caps the search; when nothing passes, the result is
 `cannot_meet` with the best `N` found.
 
+`longhaul solve --fast-seed` or `longhaul gui --fast-seed` runs a coarse
+search before configured verification. In the GUI this also applies to
+Optimize. The coarse probes keep neighbor timing, phase, and physical
+stagger. They target two π sections per span and retain mesh nodes at
+shifted repeater positions. The simulator applies its `very_low` accuracy
+mode and omits decaps for those probes. Verification uses the configured
+accuracy and decaps. Coarse probes run locally and count against Optimize's
+simulation budget. [Transient backend accuracy guide](docs/transient-backend-guide.md)
+
 ### Cell variation
 
 When the Liberty library carries LVF early/late sigma tables

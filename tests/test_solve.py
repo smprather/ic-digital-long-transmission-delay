@@ -531,6 +531,26 @@ def test_aimed_seed_below_the_answer(tmp_tech, route, monkeypatch):
     assert set(seen) == {3, 4, 6, 7}
 
 
+@pytest.mark.parametrize(("override", "start"), [(8, 8), (None, 4)])
+def test_aimed_seed_hook_changes_only_the_start(tmp_tech, route, monkeypatch, override, start):
+    from longhaul.stage_seed import StageSeed
+
+    def seed_fn(cell, wire, candidate_route, limit, max_stages):
+        assert cell.name and wire.r_ohm_per_um > 0
+        assert (candidate_route, limit, max_stages) == (route, 0.045, 8)
+        if override is not None:
+            return StageSeed(override, None, None, "compact seed")
+        return None
+
+    seen = []
+    r = solve(_seeded(monkeypatch, tmp_tech, 4), route, 0.045,
+              simulate_fn=_recording(fake(CURVE_K), seen), batch=1, seed_fn=seed_fn)
+
+    assert seen[0] == r.start_n == start
+    assert (r.status, r.n_stages) == ("met", 7)
+    assert {6, 7} <= set(seen)
+
+
 def test_aimed_seed_at_the_answer(tmp_tech, route, monkeypatch):
     seen = []
     sim = _recording(fake(CURVE_K), seen)
@@ -635,6 +655,26 @@ def test_aimed_cannot_meet_gallops_to_max_stages(tmp_tech, route, monkeypatch):
 
     assert r.status == "cannot_meet"
     assert 8 in seen and len(seen) <= 6
+
+
+def test_aimed_rounding_miss_checks_the_adjacent_count(tmp_tech, route, monkeypatch):
+    seen = []
+    sim = fake({3: 60, 4: 45 + 1e-12, 5: 44})
+    r = solve(_seeded(monkeypatch, tmp_tech, 4), route, 0.045,
+              simulate_fn=_recording(sim, seen), batch=2)
+
+    assert (r.status, r.n_stages) == ("met", 5)
+    assert set(seen) == {3, 4, 5}
+
+
+def test_aimed_infeasible_cap_does_not_skip_the_feasibility_gap(tmp_tech, route, monkeypatch):
+    tech = replace_tech(_seeded(monkeypatch, tmp_tech, 3), max_stages=6)
+    sim = fake_with_infeasible({3: 90, 4: 60, 5: 40}, infeasible_at={6})
+    seen = []
+    r = solve(tech, route, 0.045, simulate_fn=_recording(sim, seen), batch=1)
+
+    assert (r.status, r.n_stages) == ("met", 5)
+    assert seen == [3, 6, 4, 5]
 
 
 def test_aimed_hedge_failure_above_the_answer_is_ignored(tmp_tech, route, monkeypatch):

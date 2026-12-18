@@ -337,6 +337,10 @@ def _solve(args) -> int:
     solve_path = getattr(args, "solve", None)
     solve_file = load_solve(solve_path) if solve_path is not None else None
     tech = _load(args.config, run=getattr(args, "_run", None))
+    if getattr(args, "fast_seed", False):
+        from longhaul.fast_stage_seed import enable_fast_seed
+
+        enable_fast_seed(tech)
     _begin_run(tech)
     route = default_route(tech.cfg, tech.catalog, tech.stack)
     sigma = None
@@ -784,7 +788,8 @@ def _gui(args) -> int:
                          opt_path=getattr(args, "opt", None),
                          run=getattr(args, "_run", None),
                          log_path=getattr(args, "_log_path", None),
-                         resume_state=getattr(args, "_resume_state", None))
+                         resume_state=getattr(args, "_resume_state", None),
+                         **({"fast_seed": True} if getattr(args, "fast_seed", False) else {}))
     try:
         with _install_gui_sigint_handler(app, getattr(session, "request_close", session.close)):
             session.start()
@@ -828,6 +833,9 @@ def _parser() -> argparse.ArgumentParser:
                        help="launch-directory workspace umbrella "
                             "(default: $LONGHAUL_ROOT or ./longhaul)")
         p.set_defaults(handler=handler)
+        if name in ("solve", "gui"):
+            p.add_argument("--fast-seed", action="store_true",
+                           help="use very-low-accuracy probes to start configured solves")
         if name == "check":
             p.add_argument("--update", action="store_true",
                            help="add the missing options to the config at their "

@@ -98,6 +98,27 @@ class ProbeLedger:
         with self._lock:
             self._bump("hits")
 
+    def _reserve_launch(self, reserve: int = 0) -> None:
+        root = self._root
+        if self.charge:
+            if root.cap is not None and root._charged >= root.cap - reserve:
+                raise BudgetExhausted(f"the probe budget of {root.cap} new probe(s) is spent")
+            root._charged += 1
+        self._bump("launched")
+
+    def admit_search_probe(self) -> None:
+        """Charge a temporary coarse probe, leaving room for configured checks."""
+        with self._lock:
+            self._reserve_launch(reserve=2)
+
+    def finish_search_probe(self, runs: int | None) -> None:
+        """Record the simulator runs or failure of an admitted coarse probe."""
+        with self._lock:
+            if runs is None:
+                self._bump("failed")
+            else:
+                self._bump("runs", runs)
+
     def admit(self, key: str) -> tuple[_Flight, bool]:
         """Reserve `key`. Returns the flight and whether this caller owns the launch.
 
@@ -110,14 +131,9 @@ class ProbeLedger:
             if flight is not None:
                 self._bump("shared")
                 return flight, False
-            if self.charge and root.cap is not None and root._charged >= root.cap:
-                raise BudgetExhausted(
-                    f"the probe budget of {root.cap} new probe(s) is spent")
+            self._reserve_launch()
             flight = _Flight()
             root._flights[key] = flight
-            if self.charge:
-                root._charged += 1
-            self._bump("launched")
             return flight, True
 
     def settle(self, flight: _Flight, result: "ProbeResult | None" = None,

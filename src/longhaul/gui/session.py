@@ -56,11 +56,12 @@ class GuiSession:
                  root: Path | str | None = None,
                  run: RunPaths | None = None,
                  log_path: Path | None = None,
-                 resume_state: dict | None = None) -> None:
+                 resume_state: dict | None = None, *, fast_seed: bool = False) -> None:
         self.config_path = Path(config_path)
         self.solve_path = Path(solve_path) if solve_path is not None else None
         self.sweep_path = Path(sweep_path) if sweep_path is not None else None
         self.opt_path = Path(opt_path) if opt_path is not None else None
+        self.fast_seed = fast_seed
         self._resume_state: dict | None = resume_state
         self._resume_window_layout: dict | None = None
         self.liberty_cache = liberty_cache if liberty_cache is not None else LibertyCache()
@@ -159,6 +160,10 @@ class GuiSession:
         tech = load_tech(self.config_path, cache_dir=self.run.cache_dir,
                          liberty_cache=self.liberty_cache,
                          progress=progress, cancel=cancel, run=self.run)
+        if self.fast_seed:
+            from longhaul.fast_stage_seed import enable_fast_seed
+
+            enable_fast_seed(tech)
         return tech, solve_file, sweep, problem
 
     def open_window(self, loaded: Loaded | None = None, **window_kwargs):

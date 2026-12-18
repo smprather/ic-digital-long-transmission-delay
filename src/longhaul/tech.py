@@ -97,6 +97,7 @@ class Tech:
     # rebuild reuses unchanged documents.
     liberty_cache: LibertyCache = field(default_factory=LibertyCache)
     run: RunPaths | None = None
+    fast_seed: bool = False
 
     @property
     def logs_dir(self) -> Path:

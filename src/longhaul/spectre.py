@@ -14,11 +14,13 @@ import re
 import shlex
 import shutil
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from longhaul.catalog import Catalog
 from longhaul.config import Config
 from longhaul.deck import (
+    AccuracyMode,
     Circuit,
     Deck,
     build_circuit,
@@ -45,11 +47,11 @@ from longhaul.psf import Waveforms, read_psf_ascii
 from longhaul.transient import SimulationOutput, TransientSimBackend
 
 
-def render_spectre(circuit: Circuit) -> str:
+def render_spectre(circuit: Circuit, *, search_analysis: str | None = None) -> str:
     """The Spectre deck text for a circuit: shared cards, probe, options, `.end`."""
     probe = " ".join(spice_signal(s) for s in saved_signals(circuit.measures,
                                                             circuit.waveform))
-    lines = [circuit.title, *render_shared(circuit),
+    lines = [circuit.title, *render_shared(circuit, transient=search_analysis is None),
              ("* Saved signals: every node and current a measurement or the waveform "
               "reads."),
              ".option probe",
@@ -78,6 +80,8 @@ def render_spectre(circuit: Circuit) -> str:
                 lang = match.group(1).lower()
         if lang != "spice":
             lines.append("simulator lang=spice")
+    if search_analysis is not None:
+        lines += ["simulator lang=spectre", search_analysis, "simulator lang=spice"]
     lines.append(".end")
     return "\n".join(lines) + "\n"
 
@@ -187,11 +191,12 @@ def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = Non
         values = _values(deck, waveforms)
     except SimulationFailed as e:
         raise type(e)(str(e), [log]) from None
-    columns = [waveforms.signal(s) for s in deck.waveform]
-    rows = "\n".join(f"{t:.9e} " + " ".join(f"{values[i]:.9e}" for values in columns)
-                     for i, t in enumerate(waveforms.time))
-    header = "time " + " ".join(spice_signal(s) for s in deck.waveform)
-    (workdir / f"{deck.edge}_wave_full.dat").write_text(f"{header}\n{rows}\n")
+    if deck.waveform:
+        columns = [waveforms.signal(s) for s in deck.waveform]
+        rows = "\n".join(f"{t:.9e} " + " ".join(f"{values[i]:.9e}" for values in columns)
+                         for i, t in enumerate(waveforms.time))
+        header = "time " + " ".join(spice_signal(s) for s in deck.waveform)
+        (workdir / f"{deck.edge}_wave_full.dat").write_text(f"{header}\n{rows}\n")
     return RunOutput(values, out.stdout + out.stderr, out.seconds)
 
 
@@ -200,6 +205,7 @@ class SpectreTransientBackend(TransientSimBackend):
 
     requires_tools = True
     tool = "spectre"
+    search_accuracy_modes = frozenset({AccuracyMode.VERY_LOW})
 
     def __init__(self, spectre_id: str, simulator_args: Sequence[str] = ()) -> None:
         self.spectre_id = spectre_id
@@ -242,14 +248,45 @@ class SpectreTransientBackend(TransientSimBackend):
                                   end=end, netlists=netlists or {},
                                   max_tran_ns=max_tran_ns)
 
+    def _mode_switch(self) -> str | None:
+        defaults = os.environ.get("spectre_DEFAULTS") or os.environ.get("SPECTRE_DEFAULTS", "")
+        modes = ("+preset", "+fx", "+aps", "++aps")
+        return next((switch for arg in reversed((*shlex.split(defaults), *self.simulator_args))
+                     if (switch := arg.partition("=")[0]) in modes), None)
+
+    def build_search_deck(self, cfg: Config, circuit: Circuit, *,
+                          max_tran_ns: float, accuracy: AccuracyMode) -> Deck:
+        self.require_search_accuracy(accuracy)
+        if cfg.osdi:
+            raise ConfigError("spice.osdi must be empty under Spectre")
+        circuit = replace(circuit, step_ps=min(50.0, max_tran_ns * 1000 / 10))
+        analysis = f"timeSweep tran stop={circuit.tstop_s:.9g} maxstep={circuit.step_ps:g}p"
+        if self._mode_switch() not in ("+preset", "+fx"):
+            analysis += " errpreset=liberal reltol=0.01"
+        return deck_from_circuit(circuit, render_spectre(circuit, search_analysis=analysis),
+                                 accuracy=accuracy)
+
+    def _search_args(self) -> tuple[str, ...]:
+        mode = self._mode_switch()
+        if mode in ("+preset", "+fx"):
+            replaced = ("+preset", "-preset_override", "+postlpreset")
+            args = tuple(arg for arg in self.simulator_args if arg.partition("=")[0] not in replaced)
+            return (*args, "+preset=vx", "+postlpreset=vx", "-preset_override=maxstep")
+        if mode in ("+aps", "++aps"):
+            args = tuple(arg for arg in self.simulator_args
+                         if arg.partition("=")[0] not in ("+aps", "++aps"))
+            return (*args, f"{mode}=liberal")
+        return self.simulator_args
+
     def run_deck(
         self,
         deck: Deck,
         work_dir: Path,
         cancel: CancelToken | None,
     ) -> SimulationOutput:
-        out = (run_spectre_deck(deck, work_dir, cancel, simulator_args=self.simulator_args)
-               if self.simulator_args else run_spectre_deck(deck, work_dir, cancel))
+        args = self._search_args() if deck.accuracy == AccuracyMode.VERY_LOW else self.simulator_args
+        out = (run_spectre_deck(deck, work_dir, cancel, simulator_args=args)
+               if args else run_spectre_deck(deck, work_dir, cancel))
         return SimulationOutput(out.values, out.stdout, out.seconds, out.runs)
 
     def parse_output(self, work_dir: Path, deck: Deck) -> SimulationOutput:

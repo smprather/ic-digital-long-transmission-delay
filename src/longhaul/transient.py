@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from longhaul.deck import Deck
+from longhaul.deck import AccuracyMode, Circuit, Deck
+from longhaul.errors import ConfigError
 from longhaul.meas_dialect import NGSPICE, MeasDialect
 
 if TYPE_CHECKING:
@@ -54,6 +55,21 @@ class TransientSimBackend(ABC):
     meas_dialect: MeasDialect | None = None
     # Extra command-line options forwarded verbatim to the simulator.
     simulator_args: tuple[str, ...] = ()
+    search_accuracy_modes: frozenset[AccuracyMode] = frozenset()
+
+    def require_search_accuracy(self, accuracy: AccuracyMode) -> None:
+        if accuracy not in self.search_accuracy_modes:
+            raise ConfigError(f"{self.name} does not support search accuracy {accuracy.value!r}")
+
+    def build_search_deck(self, cfg: Config, circuit: Circuit, *,
+                          max_tran_ns: float, accuracy: AccuracyMode) -> Deck:
+        """Apply a backend-specific preset or reject the requested accuracy.
+
+        The circuit has the coarse mesh and crossing measurements already.
+        The backend sets numerical accuracy and tags the rendered deck with
+        the applied mode. See the transient backend guide for calibration.
+        """
+        raise ConfigError(f"{self.name} does not implement search accuracy {accuracy.value!r}")
 
     @property
     def simulator_identity(self) -> str:
@@ -161,6 +177,7 @@ class NgspiceTransientBackend(TransientSimBackend):
     requires_tools = True
     tool = "ngspice"
     meas_dialect = NGSPICE
+    search_accuracy_modes = frozenset({AccuracyMode.VERY_LOW})
 
     def __init__(self, ngspice_id: str, simulator_args: Sequence[str] = ()) -> None:
         self.ngspice_id = ngspice_id
@@ -218,6 +235,29 @@ class NgspiceTransientBackend(TransientSimBackend):
         out = (run_deck(deck, work_dir, cancel, simulator_args=self.simulator_args)
                if self.simulator_args else run_deck(deck, work_dir, cancel))
         return SimulationOutput(out.values, out.stdout, out.seconds, out.runs)
+
+    def build_search_deck(self, cfg: Config, circuit: Circuit, *,
+                          max_tran_ns: float, accuracy: AccuracyMode) -> Deck:
+        from longhaul.config import spice_token
+        from longhaul.deck import (
+            deck_from_circuit,
+            ngspice_meas_line,
+            render_shared,
+            spice_signal,
+        )
+        from longhaul.measure import saved_signals
+
+        self.require_search_accuracy(accuracy)
+        circuit = dataclasses.replace(circuit, step_ps=min(40.0, max_tran_ns * 1000 / 12))
+        signals = " ".join(spice_signal(signal) for signal in saved_signals(circuit.measures, ()))
+        options = "reltol=0.01 vntol=1e-5 abstol=1e-11 trtol=14"
+        lines = [circuit.title, ".control", "set num_threads=1",
+                 *(f"pre_osdi {spice_token(path)}" for path in cfg.osdi), ".endc",
+                 *render_shared(circuit, header=False), *circuit.deck_lines,
+                 f".options {options}", ".control", f"option {options}",
+                 f"save {signals}", "run", *(ngspice_meas_line(m) for m in circuit.measures),
+                 ".endc", ".end"]
+        return deck_from_circuit(circuit, "\n".join(lines) + "\n", accuracy=accuracy)
 
     def parse_output(self, work_dir: Path, deck: Deck) -> SimulationOutput:
         from longhaul.errors import SimulationFailed

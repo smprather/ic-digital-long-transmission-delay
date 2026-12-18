@@ -898,6 +898,20 @@ def test_a_denied_probe_never_starts_its_decks(pdk, tmp_path, monkeypatch):
     assert not list((tmp_path / "probes").glob(".staging-*"))
 
 
+def test_coarse_probes_share_the_budget_and_leave_two_configured_checks():
+    ledger = probe.ProbeLedger(cap=3)
+    scope = ledger.scope()
+    scope.admit_search_probe()
+    scope.finish_search_probe(1)
+    with pytest.raises(probe.BudgetExhausted):
+        ledger.admit_search_probe()
+    assert not ledger.exhausted and (ledger.launched, ledger.runs) == (1, 1)
+    for key in ("candidate", "predecessor"):
+        _flight, owner = ledger.admit(key)
+        assert owner
+    assert ledger.exhausted and ledger.launched == 3
+
+
 def test_a_cached_probe_is_served_at_a_spent_budget(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     patch_runner(monkeypatch, tech, good_runner())

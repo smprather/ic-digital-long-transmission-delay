@@ -3,6 +3,7 @@
 import contextvars
 import math
 import time
+import uuid
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
@@ -11,6 +12,7 @@ from datetime import UTC, datetime
 
 from longhaul import outputs, variation
 from longhaul.cache import append_jsonl, run_settings
+from longhaul.catalog import Cell
 from longhaul.compute import PREPARATION
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.execution import ProbeExecutor
@@ -19,6 +21,7 @@ from longhaul.model import (
     RouteFacts,
     RouteInputs,
     TrackGeometry,
+    WireModel,
     end_spec,
     route_facts,
     track_geometry,
@@ -260,16 +263,13 @@ def _aimed_met(done: dict[int, ProbeResult], max_tran_s: float) -> bool:
     return hi is not None and (hi == 1 or hi - 1 == lo)
 
 
-def _aimed_window_closed(done: dict[int, ProbeResult]) -> bool:
-    """True when the count just above the largest feasible one is probed
-    infeasible: the total delay has passed its minimum (it rises with N
-    from here), so still larger counts cannot settle in the window
-    either."""
-    feasible = [n for n, probe in done.items() if probe.infeasible is None]
-    if not feasible:
-        return False
-    nxt = max(feasible) + 1
-    return nxt in done and done[nxt].infeasible is not None
+def _aimed_feasibility_gap(done: dict[int, ProbeResult]) -> tuple[int, int] | None:
+    """Bracket the high end of the counts that can settle in the period."""
+    feasible = max((n for n, probe in done.items() if probe.infeasible is None), default=0)
+    infeasible_above = min((n for n in done if n > feasible), default=None)
+    if feasible and infeasible_above is not None:
+        return feasible, infeasible_above
+    return None
 
 
 def _aimed_candidate(done: dict[int, ProbeResult], lo: int, hi: int | None,
@@ -283,7 +283,7 @@ def _aimed_candidate(done: dict[int, ProbeResult], lo: int, hi: int | None,
     """
     usable = [(n, probe.worst_tran_s()) for n, probe in done.items()
               if probe.infeasible is None and math.isfinite(probe.worst_tran_s())]
-    candidate = None
+    estimate = None
     if len(usable) >= 2:
         usable.sort(key=lambda item: (abs(item[1] - max_tran_s), item[0]))
         (n1, s1), (n2, s2) = usable[0], usable[1]
@@ -291,30 +291,21 @@ def _aimed_candidate(done: dict[int, ProbeResult], lo: int, hi: int | None,
             x1, x2 = 1.0 / n1, 1.0 / n2
             x = x1 + (max_tran_s - s1) * (x2 - x1) / (s2 - s1)
             if x > 0:
-                candidate = math.ceil(1.0 / x - 1e-9)
+                estimate = 1.0 / x
     elif len(usable) == 1:
         m, s = usable[0]
-        candidate = max(1, math.ceil(m * s / max_tran_s - 1e-9))
+        estimate = m * s / max_tran_s
+    candidate = None if estimate is None else math.ceil(estimate - 1e-9)
+    if estimate is not None and estimate >= lo and candidate == lo:
+        # Rounding noise can put the crossing at a count that just missed the
+        # limit. Check the adjacent count before paying for a much bigger probe.
+        candidate = lo + 1
     if candidate is None or candidate <= lo:
         # A secant aimed at or below the largest non-passing count cannot
         # resolve anything new (every count it names is already probed);
         # gallop instead while nothing passes, bisect once something does.
-        # Infeasible counts above the feasible ones stall the secant this
-        # way: without the gallop the search would walk up one count at a
-        # time to max_stages.
         if hi is None:
-            feasible = [n for n, probe in done.items()
-                        if probe.infeasible is None]
-            if feasible and done.get(lo) is not None \
-                    and done[lo].infeasible is not None:
-                gaps = [n for n in range(max(feasible) + 1, lo + 1)
-                        if n not in done]
-                if gaps:
-                    # The first unprobed count above the feasible ones:
-                    # probing it decides whether the window has closed.
-                    return gaps[0]
-            else:
-                candidate = min(2 * max(done, default=0), max_stages)
+            candidate = min(2 * max(done, default=0), max_stages)
         else:
             candidate = (lo + hi + 1) // 2
     top = hi if hi is not None else max_stages
@@ -369,23 +360,27 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
         hi, lo = _aimed_bounds(done, max_tran_s)
         if hi is not None and (hi == 1 or hi - 1 == lo):
             return "met", done[hi], None, ()
-        # A failure matters only inside (lo, hi): under monotonicity a count
-        # outside cannot change the answer. Failures are already recorded by
-        # `note`; the ones outside the range are simply ignored.
+        upper = hi
+        gap = _aimed_feasibility_gap(done) if hi is None else None
+        if gap is not None:
+            lo, upper = gap
+        # A simulation failure inside the remaining bracket can change the answer.
         relevant = [n for n in counts if n in failures and n > lo
-                    and (hi is None or n < hi)]
+                    and (upper is None or n < upper)]
         if relevant:
             n = min(relevant)
             return ("failed", None, str(failures[n]),
                     tuple(str(x) for x in failures[n].log_paths))
-        if hi is None and max_stages in done:
+        if gap is not None:
+            if upper == lo + 1:
+                return "cannot_meet", None, None, ()
+            # An infeasible high count can miss the period while a smaller,
+            # still-unprobed count meets the slew limit and settles in time.
+            candidate = (lo + upper) // 2
+        elif hi is None and max_stages in done:
             return "cannot_meet", None, None, ()
-        if hi is None and _aimed_window_closed(done):
-            # Every count above the largest feasible one is infeasible: the
-            # delay has passed its minimum (it grows with N from here), so
-            # larger counts cannot settle either and none can pass.
-            return "cannot_meet", None, None, ()
-        candidate = _aimed_candidate(done, lo, hi, max_tran_s, max_stages)
+        else:
+            candidate = _aimed_candidate(done, lo, hi, max_tran_s, max_stages)
 
 
 def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s: float,
@@ -515,7 +510,9 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           ledger: ProbeLedger | None = None,
           executor: ProbeExecutor | None = None,
           sigma: float | None = None,
-          stop_on_failure: bool = False) -> SolveResult:
+          stop_on_failure: bool = False, *,
+          seed_fn: Callable[[Cell, WireModel, RouteInputs, float, int], StageSeed | None]
+          | None = None) -> SolveResult:
     """Return the smallest N whose worst stage-end transition is within the limit.
 
     `batch` is how many N values are probed at once; the default is half the
@@ -524,7 +521,9 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     probe when it is admitted and shares one launch between concurrent requests for
     the same key. With `stop_on_failure`, the first failed probe ends the solve at
     once as `"failed"`, cancelling the probes in flight; a user cancel still
-    reports `"cancelled"`."""
+    reports `"cancelled"`. `seed_fn` can supply a starting count for the aimed
+    search once wire preparation succeeds. Returning None uses the Liberty estimate.
+    """
     validate_route(tech.cfg, tech.catalog, tech.stack, route,
                    wire_rc_backend=getattr(tech, "wire_rc_backend", None))
     from longhaul.active_deck import check_period
@@ -554,7 +553,15 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
               route.layer, route.length_um, max_tran_ns, batch)
     # A Tech stand-in that predates the keyword still works when nothing can be cancelled.
     cancellable = {"cancel": cancel} if cancel is not None else {}
+    use_fast_seed = seed_fn is None and getattr(tech, "fast_seed", False)
+    if use_fast_seed and ledger is None:
+        ledger = ProbeLedger()
     scope = ledger.scope() if ledger is not None else None
+    if use_fast_seed:
+        from longhaul.fast_stage_seed import FastStageSeed
+
+        seed_fn = FastStageSeed(tech, tech.tmp_dir / "fast-stage-seed" / uuid.uuid4().hex,
+                                cancel=cancel, ledger=scope, batch=batch)
     cell = tech.catalog.get(route.vth, route.family, route.drive)
 
     done: dict[int, ProbeResult] = {}
@@ -587,7 +594,11 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         pass  # the token is set, so the scan below stops before its first probe
 
     if getattr(tech.cfg, "scan_start", "liberty") == "liberty":
-        seed = stage_seed(cell, wire, route, max_tran_ns, max_stages)
+        seed = None
+        if seed_fn is not None and wire is not None and not (cancel and cancel.cancelled):
+            seed = seed_fn(cell, wire, route, max_tran_ns, max_stages)
+        if seed is None:
+            seed = stage_seed(cell, wire, route, max_tran_ns, max_stages)
         say(seed.note)
         log.info(seed.note)
     else:
