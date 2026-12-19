@@ -257,12 +257,13 @@ def _smoke_copy(tmp_path: Path, prebuilt_works: bool) -> tuple[Path, Path]:
     module = copy / "vendor/spice-subckt-rc-reduce"
     module.mkdir(parents=True)
     (module / "Cargo.toml").write_text("[package]\nname = 'probe'\n")
+    prebuilt = copy / "src/longhaul/demo/bin/spice-subckt-rc-reduce"
     if prebuilt_works:
-        _write_reducer_stub(module / "bin/spice-subckt-rc-reduce", 0)
+        _write_reducer_stub(prebuilt, 0)
     else:
-        (module / "bin").mkdir()
-        (module / "bin/spice-subckt-rc-reduce").write_text("#!/bin/sh\nexit 1\n")
-        (module / "bin/spice-subckt-rc-reduce").chmod(0o755)
+        prebuilt.parent.mkdir(parents=True)
+        prebuilt.write_text("#!/bin/sh\nexit 1\n")
+        prebuilt.chmod(0o755)
 
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir()
@@ -279,8 +280,8 @@ def _smoke_copy(tmp_path: Path, prebuilt_works: bool) -> tuple[Path, Path]:
         'dir=$(dirname "$manifest")\n'
         'mkdir -p "$dir/target/release"\n'
         'printf "#!/bin/sh\\nif [ \\"$1\\" = \\"-h\\" ]; then echo usage; exit 0; fi\\n"'
-        ' > "$dir/target/release/spice-subckt-rc-reduce"\n'
-        'chmod +x "$dir/target/release/spice-subckt-rc-reduce"\n')
+        ' > "$dir/target/release/rc-reduce"\n'
+        'chmod +x "$dir/target/release/rc-reduce"\n')
     cargo.chmod(0o755)
     return copy, fakebin
 
@@ -293,7 +294,7 @@ def test_smoke_reducer_fallback_is_runnable_and_exported(tmp_path):
         env={**os.environ, "PATH": f"{fakebin}{os.pathsep}{os.environ['PATH']}",
              "LONGHAUL_SMOKE_REDUCER_CHECK": "1"})
     assert result.returncode == 0, result.stdout + result.stderr
-    fallback = copy / "vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+    fallback = copy / "vendor/spice-subckt-rc-reduce/target/release/rc-reduce"
     assert f"LONGHAUL_REDUCER={fallback.resolve()}" in result.stdout
     assert (tmp_path / "cargo-called").is_file()
     assert subprocess.run([str(fallback), "-h"], capture_output=True).returncode == 0
@@ -307,7 +308,7 @@ def test_smoke_prebuilt_reducer_stays_fast(tmp_path):
         env={**os.environ, "PATH": f"{fakebin}{os.pathsep}{os.environ['PATH']}",
              "LONGHAUL_SMOKE_REDUCER_CHECK": "1"})
     assert result.returncode == 0, result.stdout + result.stderr
-    prebuilt = copy / "vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
+    prebuilt = copy / "src/longhaul/demo/bin/spice-subckt-rc-reduce"
     assert f"LONGHAUL_REDUCER={prebuilt.resolve()}" in result.stdout
     assert not (tmp_path / "cargo-called").exists()
 

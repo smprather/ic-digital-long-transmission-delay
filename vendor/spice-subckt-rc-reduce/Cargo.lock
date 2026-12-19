@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "spice-subckt-rc-reduce"
+name = "rc-reduce"
 version = "0.1.2"

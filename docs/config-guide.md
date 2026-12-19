@@ -37,7 +37,7 @@ Start from a working reference in the repository:
 
 ### 2.1 Path Resolution & Special Characters
 - Every path key expands `~` and `$ENV_VAR`, then resolves relative paths **against the directory containing `config.toml`** (not the shell's current working directory).
-- Example: a config kept in `configs/` reaches a repo-root binary with `"../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"`.
+- Example: a config kept in `configs/` reaches the packaged binary with `"../src/longhaul/demo/bin/spice-subckt-rc-reduce"`.
 - Setting `LONGHAUL_REDUCER=/abs/path/to/spice-subckt-rc-reduce` overrides `[spice.lpe.reduce] binary` without editing `config.toml`.
 - Paths with spaces or quotes (`'`, `"`, `$`, braces) are symlink-aliased by `asset_alias` under `<run>/assets/<sha256(dir)[:16]>`, falling back to a host-local temp directory if `--root` itself contains spaces (`stage_inputs = false` farm jobs cannot read host-local fallbacks). **Caveat:** relative includes that walk *out* of an aliased directory (`../other_dir/...`) cannot traverse an alias, so avoid spaces/quotes in PDK directory names when possible.
 
@@ -98,7 +98,7 @@ Two different regexes inspect two different strings:
   1. `[spice.lpe] prebuilt`: directory list searched for `<dir>/<cell>.spice` (exact cell-named file).
   2. `[spice.lpe] prebuilt_libraries`: multi-cell extracted SPICE/DSPF files (`read_library` splits into per-cell views + transitive helpers + carried `.include`/`.lib`/`.param`/`.global`/`.model` cards). Only one library may define a given cell.
   3. `[spice.lpe] gds`: Magic LPE extraction from GDS (requires `rc.magicrc` and `magic` on `PATH`). Omit `gds` (or ensure every catalog cell is in `prebuilt` / `prebuilt_libraries`) to run completely without Magic LPE!
-- `[spice.lpe.reduce]`: `"lump"` (most reduced, default on shipped config), `"ticer"`, `"merge"`, or `"none"`. Any algorithm other than `"none"` requires a runnable `spice-subckt-rc-reduce` binary (unless disabled cleanly with `"none"`).
+- `[spice.lpe.reduce]`: `"ideal-cell"` (default in shipped configs), `"lump"`, `"ticer"`, `"merge"`, or `"none"`. `"ideal-cell"` shorts extracted wiring, combines linear capacitances in parallel or series, and combines compatible MOSFETs with `m`, including four-terminal wrappers. It rejects a resistor path that would short distinct external nodes. `"lump"` fits compact resistive paths between endpoints. Any algorithm other than `"none"` requires a runnable `spice-subckt-rc-reduce` binary (unless disabled cleanly with `"none"`).
 
 ---
 
@@ -229,11 +229,11 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `spice.lpe.gds` | No | `str` | `None` (required if any cell lacks prebuilt view) | Standard-cell GDS for Magic extraction | — |
 | `spice.lpe.prebuilt` | No | `list[str]` | `[]` | Directories checked for `<cell>.spice` first | — |
 | `spice.lpe.prebuilt_libraries` | No | `list[str]` | `[]` | Multi-cell extracted SPICE/DSPF libraries | — |
-| `spice.lpe.reduce.algorithm` | Yes | `str` | `"none"`, `"ticer"`, `"merge"`, `"lump"` | RC reduction mode per cell netlist | — |
+| `spice.lpe.reduce.algorithm` | Yes | `str` | `"none"`, `"ticer"`, `"merge"`, `"lump"`, `"ideal-cell"` | RC reduction mode per cell netlist | — |
 | `spice.lpe.reduce.tau` | Yes | `float` | finite `> 0` (e.g. `1e-14`) | Time-constant cutoff for `"ticer"` | — |
 | `spice.lpe.reduce.max_fill` | Yes | `int` | `>= 0` (e.g. `6`) | Max node fill degree for `"ticer"` | — |
 | `spice.lpe.reduce.r_threshold` | Yes | `float` | `>= 0.0` | Series merge resistance threshold (ohm) for `"merge"` | — |
-| `spice.lpe.reduce.short_body_to_rail` | Yes | `bool` | `true` / `false` | Collapse high-R body/well nets in `"lump"` | — |
+| `spice.lpe.reduce.short_body_to_rail` | Yes | `bool` | `true` / `false` | Tie supported MOS bodies to their detected rails over eligible resistor paths | — |
 | `spice.lpe.reduce.binary` | No | `str` | `None` (or `$LONGHAUL_REDUCER`) | Required when `algorithm != "none"` and env var unset | — |
 
 ### `[execution]` and `[execution.lsf]`
@@ -406,7 +406,7 @@ osdi = []   # MUST be [] under Spectre
 prebuilt_libraries = ["/pdk/tech/dspf/stdcells_cmax.dspf"]
 
 [spice.lpe.reduce]
-algorithm = "none"   # or "lump" with binary = "../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
+algorithm = "none"   # or "ideal-cell" with binary = "../src/longhaul/demo/bin/spice-subckt-rc-reduce"
 tau = 1e-14
 max_fill = 6
 r_threshold = 0.0

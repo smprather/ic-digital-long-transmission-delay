@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass, replace
 
 from longhaul.active_deck import CycleTiming, _first_problem, build_active_circuit
-from longhaul.compute import LOCAL
+from longhaul.compute import LOCAL, PREPARATION
 from longhaul.deck import (
     QUIET_S,
     AccuracyMode,
@@ -71,7 +71,15 @@ class FastStageSeed:
             self.directory.mkdir(parents=True, exist_ok=True)
             reduced = replace(route, decap_count=0, decap_neighbors=False)
             end = end_spec(tech.cfg, tech.catalog, reduced)
-            netlists = tech.cell_netlists(tech.cells_for(reduced, end), cancel=self.cancel)
+            with tech.client().slot(PREPARATION, self.cancel):
+                try:
+                    netlists = tech.cell_netlists(tech.cells_for(reduced, end),
+                                                  cancel=self.cancel, ideal_cell=True)
+                except ConfigError as error:
+                    self.fallback = str(error)
+                    logger("solve").info("using the Liberty seed after coarse cell preparation: %s",
+                                         self.fallback)
+                    return None
             timing = CycleTiming(QUIET_S, route.sides.period_ns * 1e-9)
 
             def seed_probe(tech, _route, n, cancel, *, ledger=None, **_kwargs):

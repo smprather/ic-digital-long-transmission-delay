@@ -1,7 +1,7 @@
 """Driving the vendored spice-subckt-rc-reduce over an LPE cell netlist.
 
-The reducer is a Rust binary under `vendor/spice-subckt-rc-reduce`, built with
-cargo. Its identity is the sha256 of the binary, which is also part of the
+The Rust reducer ships under `longhaul/demo/bin`, built from the upstream
+source pinned under `vendor/spice-subckt-rc-reduce`. Its identity is the sha256 of the binary, which is also part of the
 cache key, so a new build invalidates cached reductions on its own.
 """
 
@@ -29,7 +29,7 @@ _BUILD_COMMAND = ("cargo build --release --manifest-path "
 @dataclass(frozen=True)
 class ReduceSettings:
     """The `[spice.lpe.reduce]` table. `tau` and `max_fill` apply to ticer,
-    `r_threshold` to merge; lump ignores all three."""
+    `r_threshold` to merge."""
 
     algorithm: str
     tau: float

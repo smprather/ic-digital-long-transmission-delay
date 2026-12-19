@@ -1,5 +1,5 @@
 [package]
-name = "spice-subckt-rc-reduce"
+name = "rc-reduce"
 version = "0.1.2"
 edition = "2024"
 description = "RC reduction tool for SPICE subcircuit models"
@@ -10,7 +10,7 @@ name = "rcreduce"
 path = "src/lib.rs"
 
 [[bin]]
-name = "spice-subckt-rc-reduce"
+name = "rc-reduce"
 path = "src/main.rs"
 
 [profile.release]

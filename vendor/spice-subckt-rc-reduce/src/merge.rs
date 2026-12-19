@@ -15,6 +15,11 @@ pub fn reduce_merge(graph: &mut RcGraph, r_threshold: f64) {
     }
 }
 
+/// Combine linear capacitors while preserving device terminals, ports and probes.
+pub fn reduce_capacitors(graph: &mut RcGraph) {
+    while merge_parallel_capacitors(graph) | merge_series_capacitors(graph) {}
+}
+
 fn merge_parallel_resistors(graph: &mut RcGraph) -> bool {
     let mut changed = false;
     let mut visited: BTreeSet<(String, String)> = BTreeSet::new();

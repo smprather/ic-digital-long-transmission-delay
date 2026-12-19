@@ -16,6 +16,10 @@ Every CLI invocation creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (`cache/`, `
 - Private dependencies (`open-eda-file-tools==2026.12.17` EL8 wheels for Python 3.14/3.15 and `lsf-emulator==0.3.0`) live in [`vendor/wheels/`](vendor/wheels/) and are wired via `[tool.uv] find-links` in [`pyproject.toml`](pyproject.toml). See [`vendor/PINNED.md`](vendor/PINNED.md) for checksums and provenance.
 - `uv sync` works without GitHub access for those packages; airgapped builds work with `uv sync --offline --no-index --find-links /path/to/wheelhouse`.
 
+## Vendored RC Reducer
+
+Keep `vendor/spice-subckt-rc-reduce/` an exact copy of a recorded upstream commit. Make reducer changes upstream first, then sync the complete subtree after they land. Build shipping binaries from that same upstream source and keep them outside the subtree under `src/longhaul/demo/bin/`. Record the pin and binary provenance in `vendor/PINNED.md`.
+
 ## Test Tiers & Repo Hygiene
 - Fast iteration: `.venv/bin/pytest -q -m "not slow"` (~25 s; excludes ngspice/Magic).
 - Full verification: `.venv/bin/pytest -q` (includes ngspice, Magic, and LSF daemon tests; avoid overlapping heavy ngspice runs on 32 GB hosts).

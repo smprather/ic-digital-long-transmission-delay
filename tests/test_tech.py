@@ -1334,7 +1334,7 @@ def test_a_build_finishing_after_a_revision_clear_is_not_memoised(
     # The in-flight caller still gets its netlist, but the new revision
     # must not serve a netlist built from the old run's inputs.
     assert results[0] == {cell.name: prebuilt / f"{cell.name}.spice"}
-    assert cell.name not in tech._netlists
+    assert not tech._netlists
 
 
 def test_liberty_is_parsed_once_for_load_and_hashes(tmp_path, monkeypatch):

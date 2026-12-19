@@ -17,7 +17,7 @@ PYTHON=${PYTHON:-3.14}
 SCRATCH=${SMOKE_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/longhaul-smoke.XXXXXX")}
 WHEELHOUSE=${WHEELHOUSE:-}
 OFFLINE=${OFFLINE:-0}
-RECIPE="$ROOT/vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
+RECIPE="$ROOT/src/longhaul/demo/bin/spice-subckt-rc-reduce"
 
 fail() {
     echo "smoke: $*" >&2
@@ -34,7 +34,7 @@ select_reducer() {
         echo "smoke: building the vendored RC reducer"
         cargo build --release --manifest-path \
             "$ROOT/vendor/spice-subckt-rc-reduce/Cargo.toml" >/dev/null
-        RECIPE="$ROOT/vendor/spice-subckt-rc-reduce/target/release/spice-subckt-rc-reduce"
+        RECIPE="$ROOT/vendor/spice-subckt-rc-reduce/target/release/rc-reduce"
     fi
     [ -x "$RECIPE" ] || fail "the RC reducer was not built at $RECIPE"
     "$RECIPE" -h >/dev/null 2>&1 || fail "the RC reducer at $RECIPE does not run"

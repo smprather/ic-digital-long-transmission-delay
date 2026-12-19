@@ -33,7 +33,9 @@ def compact_view(cfg, cell, workdir):
     if library is None:
         raise ConfigError(f"no schematic view for {cell.name}")
     source = write_view(library, cell.name, cell.subckt_ports, workdir)
-    settings = ReduceSettings("lump", 1e-14, 0, 0.0, False, merge_devices=True)
+    # The reducer enables device merging by default for lump, including in
+    # Longhaul releases that do not expose a separate configuration flag.
+    settings = ReduceSettings("lump", 1e-14, 0, 0.0, False)
     # Accept transistor-only schematic views. The model includes supply the MOS wrappers.
     for line in source.read_text().splitlines():
         card = line.lstrip().lower()

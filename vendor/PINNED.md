@@ -1,42 +1,33 @@
 # Vendored: spice-subckt-rc-reduce
 
-The RC reducer longhaul uses for LPE cell netlists. It is a git subtree, not a
-copy, so it can be updated with `git subtree pull`.
+Longhaul uses the reducer for extracted cell netlists.
 
 - **Upstream:** https://github.com/smprather/spice-subckt-rc-reduce
-- **Commit vendored:** `48c8c05c5b5b8e229a0da9e7157978b9da1ebe76`, tag
-  `v0.1.2` ("Release 0.1.2"). It is the newest tagged release, and the one the
-  Engineering Loadout prebuilt binary is built from; upstream `main` carries
-  unreleased lump-star work, which is deliberately not vendored.
-- **First vendored:** 2026-12-05 at `8b80671` ("Add LPE lump reduction and
-  validate RC fidelity"), the commit that added `-a lump`.
-- **Synced:** 2026-12-07 to `v0.1.2` with `git subtree pull --squash`, so the
-  subtree carries one squashed commit per update rather than upstream history.
-- **Not vendored:** `target/` (build output, git-ignored). The prebuilt binary
-  is committed at `bin/spice-subckt-rc-reduce` (glibc 2.28, so it runs on EL8
-  and newer); it is the default `[spice.lpe.reduce] binary`, and
-  `$LONGHAUL_REDUCER` overrides it. Rebuild with
-  `cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml`;
-  the fresh binary lands under `target/release/`.
+- **Commit:** `194de5df11eeee87df7b0121d77a9002a8243698` ([upstream PR #3](https://github.com/smprather/spice-subckt-rc-reduce/pull/3)).
+- **Tree:** `d18426f9367b420d71fdacf85a248ff60ba7d8ed`. The entire subtree is
+  the upstream commit's source tree.
+- **Packaged executable:** `src/longhaul/demo/bin/spice-subckt-rc-reduce`.
+  It is outside the upstream subtree and comes from the same pinned commit.
+  `$LONGHAUL_REDUCER` can override the executable for an installation.
 
-If the pin ever has to move, say why here and update `reduce.reducer_id`:
-longhaul keys the reduction cache on the sha256 of the binary, so a new build
-invalidates cached reductions on its own.
+To update the pin, import the full tree of a merged upstream commit and record
+its commit, tree and build information here. Longhaul includes the binary's
+SHA-256 in the reduction cache key, so a different build refreshes the cache.
 
 ## The prebuilt binary
 
-The binary is the Engineering Loadout `el8.x86_64.glibc2p28` build of
-tag `v0.1.2`, so source and binary are the same release.
+Built for x86-64 with Rust 1.100.1 in the AlmaLinux 8 build image
+`sha256:cfafded8e8b152f660a8e771420acdf2348e05eaecaa9e4ab72d92cac95242ee`.
+The resulting binary imports at most `GLIBC_2.28`.
 
-`bin/spice-subckt-rc-reduce` was taken from the Engineering Loadout payload
-`el8.x86_64.glibc2p28/bin/spice-subckt-rc-reduce.bz2`, the EL8 build that needs
-only glibc 2.28:
+- SHA-256: `ceb2ebe3c73aa00addf154a01d1eb1d57e90fa291eeb11e7d67a30287936de42`
+- ELF Build ID: `82cf2c39d0940b7fa8b95876080ac9c2591efdf0`
+- License: MIT.
 
-- sha256: `af21bed796e9044e9da68941ffb2f122a241503084c94474e7822eb6ec448564`
-- BuildID: `f6eb31b3878ceef2d7d704838da7d557305bcc07`
-- It imports at most `GLIBC_2.28` (the local cargo build needed 2.34).
-- License: MIT, the same as the subtree; the source is here, so the binary can
-  be rebuilt rather than trusted.
+To build from source, run
+`cargo build --locked --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml`.
+Cargo writes `target/release/rc-reduce` under the reducer directory. Build on
+EL8 for the same glibc compatibility floor.
 
 # Bundled: libxcb-cursor (xcb-util-cursor)
 

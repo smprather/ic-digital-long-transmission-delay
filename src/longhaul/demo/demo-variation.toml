@@ -358,10 +358,10 @@ osdi = [
 prebuilt = ["ihp-sg13cmos5l/lpe"]
 
 # The vendored netlists are full-accuracy extractions (every R and C); the
-# demo reduces them to one lump at runtime with the vendored reducer beside
-# this file. Set algorithm = "none" to simulate the full RC network instead.
+# demo shorts cell wiring and merges transistors at runtime.
+# Set algorithm = "none" to simulate the full RC network.
 [spice.lpe.reduce]
-algorithm = "lump"
+algorithm = "ideal-cell"
 tau = 1e-14
 max_fill = 6
 r_threshold = 0.0

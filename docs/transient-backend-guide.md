@@ -1,12 +1,47 @@
 # Coarse transient accuracy
 
-`--fast-seed` asks the transient backend for `AccuracyMode.VERY_LOW`. The stage search supplies a circuit with the actual input phase, repeater placement, and neighbor topology, a coarser wire mesh, and decaps omitted. It requests just the crossings needed for stage slew, delay, and settling. A configured probe validates the selected stage count and supplies the result and optimization metrics.
+`--fast-seed` asks the transient backend for `AccuracyMode.VERY_LOW`. The stage search supplies a circuit with the actual input phase, repeater placement, and neighbor topology, a coarser wire mesh, ideal-wire cell netlists, and decaps omitted. It requests just the crossings needed for stage slew, delay, and settling. The original solver uses the coarse result as its starting count and performs its usual search and polarity checks with the configured settings. If ideal-wire reduction or the coarse search cannot supply a count, the solver starts from the Liberty estimate.
 
 ## Accuracy target
 
-Tune a backend's `very_low` preset so that **each end-to-end delay, under rising and falling input, is within 10% of a converged reference**. For this comparison, run exactly the same coarse circuit at exactly the same stage count, with the same stimulus, crossings, mesh and omitted decaps. Tighten the reference timestep and tolerances until further tightening changes delay and slew by less than 1%. Compare the relative delay error as `abs(coarse - reference) / abs(reference)`. The 10% limit qualifies the simulator settings on that circuit. The separately configured final simulation also restores the full mesh and the decaps.
+Tune a backend's `very_low` preset so that **each end-to-end delay, under rising and falling input, is within 10% of a converged reference**. For this comparison, run exactly the same coarse circuit at exactly the same stage count, with the same stimulus, crossings, mesh and omitted decaps. Tighten the reference timestep and tolerances until further tightening changes delay and slew by less than 1%. Compare the relative delay error as `abs(coarse - reference) / abs(reference)`. The 10% limit qualifies the simulator settings on that circuit. The configured search uses the configured cell views and mesh and restores decaps.
 
 On representative cases near the stage boundary, also aim for worst stage-end slew within 10% of the reference and check that both analyses agree on whether the route settles inside its measurement windows. Exercise the slow and fast ends of the site's operating range, short and long routes, input phase skew, physical stagger, and counts on both sides of the transition limit. Test at least one configured run with decaps restored. Measure total search and verification time separately from the fixed-count accuracy check.
+
+## Measuring the stage-count estimate
+
+Every solve with `--fast-seed` records a `fast_seed` object in its JSON
+result and in the run's `cache/solves.jsonl`. This includes Optimize
+candidates in the GUI. The object records the coarse `seed_n` and probe
+count, any fallback reason, whether that N passed the configured max-tran
+check (`configured_met`), and the configured search's minimum passing N
+before any polarity fix (`configured_min_n`). A missing result is JSON
+`null`, including when a speculative configured probe at N was cancelled.
+
+Pass one or more run logs to `jq` to summarize the solves.
+
+```sh
+jq -s '
+  [.[].fast_seed | select(. != null)] as $all
+  | [$all[] | select(.configured_met != null)] as $checked
+  | [$all[] | select(.seed_n != null and .configured_min_n != null)] as $compared
+  | {
+      attempts: ($all | length),
+      no_seed: ([$all[] | select(.seed_n == null)] | length),
+      checked: ($checked | length),
+      failed_checks: ([$checked[] | select(.configured_met == false)] | length),
+      compared: ($compared | length),
+      exact: ([$compared[] | select(.seed_n == .configured_min_n)] | length),
+      too_low: ([$compared[] | select(.seed_n < .configured_min_n)] | length),
+      too_high: ([$compared[] | select(.seed_n > .configured_min_n)] | length)
+    }
+' path/to/run/cache/solves.jsonl
+```
+
+A successful configured probe at the proposed N establishes that N meets
+max-tran. The `too_high` count measures how often a single passing check
+would have accepted extra stages. Use both rates when evaluating a
+one-probe verification path.
 
 ## Implementing a backend preset
 

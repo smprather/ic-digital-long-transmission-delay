@@ -35,6 +35,15 @@ from longhaul.tech import Tech
 
 
 @dataclass(frozen=True)
+class FastSeedEvaluation:
+    seed_n: int | None
+    coarse_probes: int
+    fallback: str | None
+    configured_met: bool | None
+    configured_min_n: int | None
+
+
+@dataclass(frozen=True)
 class SolveResult:
     route: RouteInputs
     max_tran_s: float
@@ -63,7 +72,8 @@ class SolveResult:
     failed: tuple[dict, ...] = ()
     sigma_multiplier: float = 0.0  # how many sigmas the variation bounds report
     geometry: TrackGeometry | None = None  # the route's track-snapped neighbor geometry
-    start_n: int = 1  # where the upward scan started (the Liberty estimate, or 1)
+    start_n: int = 1  # where the configured scan started
+    fast_seed: FastSeedEvaluation | None = None
 
     def to_json(self) -> dict:
         probe = None
@@ -100,6 +110,8 @@ class SolveResult:
             "start_n": self.start_n,
             "timestamp": datetime.now(UTC).isoformat(),
         }
+        if self.fast_seed is not None:
+            doc["fast_seed"] = asdict(self.fast_seed)
         if self.probe is not None:
             summary = variation.summarize_probe(self.probe, self.sigma_multiplier)
             doc["variation"] = {
@@ -557,11 +569,13 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     if use_fast_seed and ledger is None:
         ledger = ProbeLedger()
     scope = ledger.scope() if ledger is not None else None
+    fast_seed = None
     if use_fast_seed:
         from longhaul.fast_stage_seed import FastStageSeed
 
-        seed_fn = FastStageSeed(tech, tech.tmp_dir / "fast-stage-seed" / uuid.uuid4().hex,
-                                cancel=cancel, ledger=scope, batch=batch)
+        fast_seed = FastStageSeed(tech, tech.tmp_dir / "fast-stage-seed" / uuid.uuid4().hex,
+                                  cancel=cancel, ledger=scope, batch=batch)
+        seed_fn = fast_seed
     cell = tech.catalog.get(route.vth, route.family, route.drive)
 
     done: dict[int, ProbeResult] = {}
@@ -593,10 +607,13 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     except Cancelled:
         pass  # the token is set, so the scan below stops before its first probe
 
+    coarse_n = None
     if getattr(tech.cfg, "scan_start", "liberty") == "liberty":
         seed = None
         if seed_fn is not None and wire is not None and not (cancel and cancel.cancelled):
             seed = seed_fn(cell, wire, route, max_tran_ns, max_stages)
+            if fast_seed is not None and seed is not None:
+                coarse_n = seed.n
         if seed is None:
             seed = stage_seed(cell, wire, route, max_tran_ns, max_stages)
         say(seed.note)
@@ -662,6 +679,15 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             status = "budget"
         else:
             status = "cannot_meet"
+
+    seed_evaluation = None
+    if fast_seed is not None:
+        seed_probe = done.get(coarse_n) if coarse_n is not None else None
+        seed_evaluation = FastSeedEvaluation(
+            seed_n=coarse_n, coarse_probes=len(fast_seed.probes), fallback=fast_seed.fallback,
+            configured_met=(seed_probe.worst_tran_s() <= max_tran_s
+                            if seed_probe is not None else None),
+            configured_min_n=chosen.n_stages if chosen is not None else None)
 
     ordered = sorted(done)
     best_n = best = None
@@ -769,7 +795,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         facts=facts, polarity_fix=polarity_fix,
         polarity_delay_even_s=polarity_even, polarity_delay_restorer_s=polarity_restorer,
         warnings=tuple(warnings), sweep_id=sweep_id, failed=tuple(failed),
-        sigma_multiplier=sigma_multiplier, geometry=geometry, start_n=seed.n)
+        sigma_multiplier=sigma_multiplier, geometry=geometry, start_n=seed.n,
+        fast_seed=seed_evaluation)
     log.info("done: %s, N=%s, %.2f s, %d simulated, %d cached", status,
              result.n_stages, result.seconds, result.simulated, result.cached)
     append_jsonl(tech.cache_dir / "solves.jsonl", result.to_json())

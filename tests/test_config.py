@@ -166,14 +166,13 @@ def test_reference_config_addendum_values():
     assert (cfg.polarity_policy, cfg.restore_family, cfg.restore_drive, cfg.restore_fanout) == (
         "auto", "inv", 2, 3)
     assert cfg.lpe_gds.name == "sg13cmos5l_stdcell.gds" and cfg.lpe_gds.is_absolute()
-    assert (cfg.reduce_algorithm, cfg.reduce_tau, cfg.reduce_max_fill) == ("lump", 1e-14, 6)
+    assert (cfg.reduce_algorithm, cfg.reduce_tau, cfg.reduce_max_fill) == ("ideal-cell", 1e-14, 6)
     assert cfg.reduce_r_threshold == 0.0 and cfg.reduce_short_body_to_rail is True
-    # Relative to the config file, so it lands on the vendored reducer.
+    # Relative to the config file, so it lands on the shipping binary.
     assert cfg.reduce_binary.name == "spice-subckt-rc-reduce"
     assert cfg.reduce_binary.is_absolute()
     assert cfg.reduce_binary == (
-        REFERENCE_CONFIG.parent.parent / "vendor/spice-subckt-rc-reduce/bin/"
-                                       "spice-subckt-rc-reduce").resolve()
+        REFERENCE_CONFIG.parent.parent / "src/longhaul/demo/bin/spice-subckt-rc-reduce").resolve()
     assert cfg.tran_step_auto is True and cfg.tran_step_ps is None
     assert cfg.tran_step_scale == 1.0
 
@@ -184,6 +183,18 @@ def test_the_reducer_binary_can_be_overridden_by_environment(monkeypatch, tmp_pa
     # An empty value means unset: the shipped default stays.
     monkeypatch.setenv("LONGHAUL_REDUCER", "  ")
     assert load_config(CONFIG).reduce_binary.name == "spice-subckt-rc-reduce"
+
+
+def test_the_retired_reducer_path_falls_back_to_the_packaged_binary(monkeypatch, tmp_path):
+    from longhaul.config import resolve_reducer_binary
+
+    monkeypatch.delenv("LONGHAUL_REDUCER", raising=False)
+    old = tmp_path / "vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
+    packaged = CONFIG.parent / "bin/spice-subckt-rc-reduce"
+    assert resolve_reducer_binary(str(old), tmp_path) == packaged.resolve()
+    old.parent.mkdir(parents=True)
+    old.touch()
+    assert resolve_reducer_binary(str(old), tmp_path) == old
 
 
 def test_prebuilt_netlist_directories_are_optional(tmp_path):
@@ -277,10 +288,10 @@ def test_netlist_source_key_was_removed(tmp_path):
         load_config(bad)
 
 
-def test_version_is_2026_12_7():
-    # 2026.12.7 (CalVer YYYY.M.N): the version is part of every probe key, so
-    # records from 2026.12.6 miss and are simulated again.
-    assert longhaul.__version__ == "2026.12.7"
+def test_version_is_2026_12_8():
+    # 2026.12.8 (CalVer YYYY.M.N): the version is part of every probe key, so
+    # records from 2026.12.7 miss and are simulated again.
+    assert longhaul.__version__ == "2026.12.8"
     pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     assert pyproject["project"]["version"] == longhaul.__version__
 

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
 
-DEFAULT_BINARY = "target/release/spice-subckt-rc-reduce"
+DEFAULT_BINARY = "target/release/rc-reduce"
 TIMEOUT_SECONDS = 120
 SCOPE_DIRECTIVES = {".include", ".inc", ".model", ".param", ".func", ".global"}
 FET_MODELS = {"nmos", "pmos", "nfet", "pfet", "nch_mac", "pch_mac"}

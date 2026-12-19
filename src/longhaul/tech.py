@@ -21,7 +21,7 @@ from longhaul.cache import (
 )
 from longhaul.catalog import Catalog, Cell, build_catalog, lef_cell_candidates
 from longhaul.compute import ComputeBudget, ComputeClient
-from longhaul.config import Config, load_config, resolve_models
+from longhaul.config import PACKAGED_REDUCER, Config, load_config, resolve_models
 from longhaul.errors import ConfigError, RouteError
 from longhaul.lef_read import parse_lef_files
 from longhaul.liberty import LibertyCache, Pvt, Thresholds, load_libraries
@@ -358,47 +358,31 @@ class Tech:
                 self._cell_locks[name] = lock
             return lock
 
-    def _build_cell_netlist(self, name: str, cell: Cell,
-                            cancel: CancelToken | None = None) -> Path:
-        """Extract (or pick up) and reduce one cell's netlist. Caller holds
-        the cell's lock, so this runs once per cell however many workers
-        asked for it at the same time."""
+    def _source_cell_netlist(self, cell: Cell, cancel: CancelToken | None) -> Path:
+        """Find or extract a cell's unreduced netlist under its lock."""
+        name = cell.name
         raise_if_cancelled(cancel)
         prebuilt = next((d / f"{name}.spice" for d in self.cfg.lpe_prebuilt
                          if (d / f"{name}.spice").is_file()), None)
         if prebuilt is not None:
-            # Vendored netlists are full-accuracy extractions; reduction
-            # (when configured) still runs, and is cached like any other.
-            return _wired_netlist(
-                reduced_cell_netlist(self.cfg, self.cache_dir, prebuilt,
-                                     cancel=cancel),
-                cell)
+            return prebuilt
         library = find_cell(self._cell_libraries(), name)
         if library is not None:
-            view = write_view(library, name, cell.subckt_ports, self.cache_dir)
-            return _wired_netlist(
-                reduced_cell_netlist(self.cfg, self.cache_dir, view,
-                                     cancel=cancel),
-                cell)
+            return write_view(library, name, cell.subckt_ports, self.cache_dir)
         if self.cfg.lpe_gds is None:
             raise ConfigError(
                 f"{name}: no prebuilt netlist and no spice.lpe.gds to extract it")
         if self.cfg.magicrc is None:
             raise ConfigError(
                 "rc.magicrc is required for GDS extraction (spice.lpe.gds)")
-        generated = extract_cell_lpe(
+        return extract_cell_lpe(
             name, self.cfg.lpe_gds, self.cfg.magicrc, self.cache_dir,
             self.magic_id, cell.subckt_ports, cancel=cancel, tmp_dir=self.tmp_dir,
             assets_dir=self.assets_dir)
-        # A cancelled extraction must not start the reduction.
-        raise_if_cancelled(cancel)
-        return _wired_netlist(
-            reduced_cell_netlist(self.cfg, self.cache_dir, generated,
-                                 cancel=cancel),
-            cell)
 
     def cell_netlists(self, cells: Iterable[Cell],
-                      cancel: CancelToken | None = None) -> dict[str, Path]:
+                      cancel: CancelToken | None = None, *,
+                      ideal_cell: bool = False) -> dict[str, Path]:
         """The extracted, reduced netlist file each cell's `.subckt` comes from, for the deck.
 
         Lookup order per cell: the prebuilt directories, then the multi-cell
@@ -406,40 +390,49 @@ class Tech:
         The work is memoised per cell name, so a solve touches Magic (or the
         library parser) once per cell. Concurrent requests for the same
         cell share one build under that cell's lock (waking at once on
-        cancel); different cells still prepare in parallel.
+        cancel); different cells still prepare in parallel. The coarse search
+        can request ideal wiring with a separate cache entry per cell.
         """
-        cells = list(cells)
-        names = list(dict.fromkeys(cell.name for cell in cells))
+        override = ideal_cell and self.cfg.reduce_algorithm != "ideal-cell"
+        cfg = (replace(self.cfg, reduce_algorithm="ideal-cell", reduce_binary=PACKAGED_REDUCER)
+               if override else self.cfg)
+        cells_by_name = {}
+        for cell in cells:
+            cells_by_name.setdefault(cell.name, cell)
         out = {}
-        for name in names:
+        for name, cell in cells_by_name.items():
+            key = (name, override)
             lock = self._cell_lock(name)
             while not lock.acquire(timeout=0.05):
                 if cancel is not None:
                     cancel.wait(0.05)
                 raise_if_cancelled(cancel)
             try:
-                built = self._netlists.get(name)
+                built = self._netlists.get(key)
                 if built is None:
                     with self._netlists_lock:
                         generation = self._netlists_generation
-                    cell = next(c for c in cells if c.name == name)
                     # Pin this tech's run: extraction passes assets_dir
                     # explicitly, and reduction's own asset lookups read the
                     # ambient run.
                     with pinned_run_paths(self.run):
-                        built = self._build_cell_netlist(name, cell, cancel)
+                        source = self._source_cell_netlist(cell, cancel)
+                        raise_if_cancelled(cancel)
+                        built = _wired_netlist(
+                            reduced_cell_netlist(cfg, self.cache_dir, source, cancel=cancel),
+                            cell)
                     with self._netlists_lock:
                         # A revision clear while this build ran must not be
                         # undone by storing its (now stale) result; the
                         # in-flight caller still receives the path.
                         if generation == self._netlists_generation:
-                            self._netlists[name] = built
+                            self._netlists[key] = built
                 out[name] = built
             finally:
                 lock.release()
         return out
 
-    _netlists: dict[str, Path] = field(default_factory=dict, init=False, repr=False)
+    _netlists: dict[tuple[str, bool], Path] = field(default_factory=dict, init=False, repr=False)
     _libraries: list[CellLibrary] | None = field(default=None, init=False, repr=False)
 
 

@@ -310,10 +310,11 @@ def _reducer(root: dict, base: Path) -> Path | None:
     override = os.environ.get("LONGHAUL_REDUCER", "").strip()
     if override:
         return _asset(override, base)
-    return _optional_asset(root, "spice.lpe.reduce.binary", base)
+    return _recover_legacy_reducer(_optional_asset(root, "spice.lpe.reduce.binary", base))
 
 
-REDUCE_ALGORITHMS: tuple[str, ...] = ("none", "ticer", "merge", "lump")
+PACKAGED_REDUCER = Path(__file__).resolve().parent / "demo" / "bin" / "spice-subckt-rc-reduce"
+REDUCE_ALGORITHMS: tuple[str, ...] = ("none", "ticer", "merge", "lump", "ideal-cell")
 
 
 def resolve_reducer_binary(binary_text: str | None, base: Path) -> Path | None:
@@ -327,8 +328,16 @@ def resolve_reducer_binary(binary_text: str | None, base: Path) -> Path | None:
         return _asset(override, base)
     text = (binary_text or "").strip()
     if text:
-        return _asset(text, base)
+        return _recover_legacy_reducer(_asset(text, base))
     return None
+
+
+def _recover_legacy_reducer(path: Path | None) -> Path | None:
+    """Resolve the retired in-subtree binary path used by older configs."""
+    legacy = ("vendor", "spice-subckt-rc-reduce", "bin", "spice-subckt-rc-reduce")
+    if path is not None and path.parts[-len(legacy):] == legacy and not path.exists():
+        return PACKAGED_REDUCER
+    return path
 
 
 def _optional_asset(root: dict, dotted: str, base: Path) -> Path | None:
@@ -1154,7 +1163,7 @@ def load_config(path: Path) -> Config:
     if "netlist_source" in root.get("spice", {}):
         raise ConfigError(
             "spice.netlist_source was removed in 0.4.0: every cell netlist is extracted from "
-            '[spice.lpe] gds; vary [spice.lpe.reduce] algorithm instead ("lump" is the most '
+            '[spice.lpe] gds; vary [spice.lpe.reduce] algorithm instead ("ideal-cell" is the most '
             "reduced)")
     if isinstance(root.get("path"), dict) and "max_pi_segment_um" in root["path"]:
         raise ConfigError(
@@ -1271,7 +1280,7 @@ def load_config(path: Path) -> Config:
         lpe_prebuilt_libraries=_optional_paths(
             root, "spice.lpe.prebuilt_libraries", base),
         reduce_algorithm=_enum(
-            root, "spice.lpe.reduce.algorithm", ("none", "ticer", "merge", "lump")),
+            root, "spice.lpe.reduce.algorithm", REDUCE_ALGORITHMS),
         reduce_tau=_positive(root, "spice.lpe.reduce.tau"),
         reduce_max_fill=_at_least(root, "spice.lpe.reduce.max_fill", "int", 0),
         reduce_r_threshold=_at_least(root, "spice.lpe.reduce.r_threshold", "float", 0.0),

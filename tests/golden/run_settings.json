@@ -64,7 +64,7 @@
   "rc_corner": "hrhc",
   "rc_options": {},
   "reduce": {
-    "algorithm": "lump",
+    "algorithm": "ideal-cell",
     "binary": "<ROOT>/src/longhaul/demo/bin/spice-subckt-rc-reduce",
     "max_fill": 6,
     "r_threshold": 0.0,

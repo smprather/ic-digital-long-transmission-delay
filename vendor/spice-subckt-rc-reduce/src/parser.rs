@@ -592,7 +592,7 @@ pub(crate) fn instance_pin_count(line: &str) -> usize {
     pin_list_end(line.split_whitespace().skip(1)).saturating_sub(1)
 }
 
-fn element_node_count(etype: &str) -> Option<usize> {
+pub(crate) fn element_node_count(etype: &str) -> Option<usize> {
     match etype {
         "M" => Some(4),
         "Q" => Some(3),

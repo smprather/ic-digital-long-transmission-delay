@@ -2929,7 +2929,7 @@ def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
     qtbot.addWidget(dlg)
     page = dlg.reduce_page
     assert dlg.tabs.tabText(0) == "LPE Reducer"
-    assert page.algorithm_combo.currentData() == "lump"
+    assert page.algorithm_combo.currentData() == "ideal-cell"
     assert not page.tau_edit.isEnabled()
 
     # Switching to ticer enables tau & max_fill, disables r_threshold.

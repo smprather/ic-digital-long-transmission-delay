@@ -29,7 +29,8 @@ _ALGO_LABELS = {
     "none": "none (full unreduced RC netlist)",
     "ticer": "ticer (RC time-constant elimination)",
     "merge": "merge (collapse small resistors)",
-    "lump": "lump (single lumped capacitance)",
+    "lump": "lump (compact RC networks)",
+    "ideal-cell": "ideal-cell (short wiring and merge MOSFETs)",
 }
 
 
@@ -150,8 +151,10 @@ class ReduceSettingsPage(QWidget):
             note = "ticer reads τ and max fill."
         elif algo == "merge":
             note = "merge reads R threshold."
+        elif algo == "lump":
+            note = "lump keeps compact resistive paths between device terminals."
         else:
-            note = "lump collapses RC networks to a single capacitance per net."
+            note = "ideal-cell shorts extracted wiring and merges compatible MOSFETs and caps."
         if reducing and env_override:
             note += f" Note: $LONGHAUL_REDUCER is set ({env_override})."
         self.hint_label.setText(note)

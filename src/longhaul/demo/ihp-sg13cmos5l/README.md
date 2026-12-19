@@ -23,7 +23,7 @@ One file per catalog cell, named `<cell>.spice`, produced from
 `libs.ref/sg13cmos5l_stdcell/gds/sg13cmos5l_stdcell.gds` by Magic extraction.
 They are the full RC networks, not pre-reduced: the demo lists this directory
 under `[spice.lpe] prebuilt`, so extraction is skipped, and reduces each netlist
-to one lump at runtime with the vendored reducer in `../bin/`. The GDS itself is
+to ideal cell wiring at runtime with the vendored reducer in `../bin/`. The GDS itself is
 not needed.
 
 longhaul keys every probe on the content hash of each netlist it includes, so
@@ -42,5 +42,5 @@ objects are statically linked and need no glibc version.
 
 Everything here is text or a data table except the OSDI objects, which are
 glibc-agnostic. The vendored reducer binary (in
-`vendor/spice-subckt-rc-reduce/bin/`) needs at most glibc 2.28, so the demo runs
+`src/longhaul/demo/bin/`) needs at most glibc 2.28, so the demo runs
 on EL8.10 and newer; a test in `tests/test_packaging.py` enforces that floor.

@@ -1,4 +1,4 @@
-# spice-subckt-rc-reduce
+# rc-reduce
 
 Reduces parasitic RC networks in SPICE subcircuit (`.subckt`) models produced by
 IC layout extraction (PEX), so they simulate faster while preserving electrical
@@ -26,20 +26,20 @@ Requires Rust 1.96+ and Cargo.
 cargo build --release
 ```
 
-The binary lands at `target/release/spice-subckt-rc-reduce`.
+The binary lands at `target/release/rc-reduce`.
 
 ## Quick start
 
 One file:
 
 ```
-spice-subckt-rc-reduce cell.subckt -o cell_reduced.subckt -v
+rc-reduce cell.subckt -o cell_reduced.subckt -v
 ```
 
 A whole library in one invocation, one output per input:
 
 ```
-spice-subckt-rc-reduce cells/*.subckt --output-dir reduced/
+rc-reduce cells/*.subckt --output-dir reduced/
 ```
 
 ## Options
@@ -48,7 +48,7 @@ spice-subckt-rc-reduce cells/*.subckt --output-dir reduced/
 |---|---|---|
 | `-o, --output <FILE>` | Output file. Single input only. | — |
 | `--output-dir <DIR>` | Output directory, one file per input. Created if absent. | — |
-| `-a, --algorithm <NAME>` | `ticer`, `merge`, or `lump` | `ticer` |
+| `-a, --algorithm <NAME>` | `ticer`, `merge`, `lump`, or `ideal-cell` | `ticer` |
 | `--tau <VALUE>` | TICER elimination threshold, seconds | `1e-14` |
 | `--max-fill <N>` | TICER max fill-in edges per elimination | `6` |
 | `--r-threshold <R>` | Merge: collapse resistors below this value | `0` (off) |
@@ -59,6 +59,8 @@ spice-subckt-rc-reduce cells/*.subckt --output-dir reduced/
 | `--short-body-to-rail` | Tie recognized FET bodies to a unique local rail | off |
 | `--body-max-resistance <R>` | Maximum body-to-port path resistance in ohms | `2500` |
 | `--fet-models <LIST>` | Additional four-terminal FET wrapper names | empty |
+| `--merge-devices` | Combine compatible parallel MOSFETs by summing `m` | on for `lump` and `ideal-cell` |
+| `--no-merge-devices` | Keep parallel devices as separate instances | — |
 | `--approximate` | Allow approximate TICER capacitance redistribution | off |
 | `--explain` | Emit one JSON report per subcircuit to stdout | off |
 | `-j, --jobs <N>` | Subcircuits reduced in parallel | CPU count |
@@ -71,26 +73,26 @@ Exactly one of `-o` / `--output-dir` is required. Options accept both
 
 ```
 # Lump extracted standard-cell routing and keep coupling between nets
-spice-subckt-rc-reduce cell.pex_rc.spice -o cell_lumped.spice -a lump
+rc-reduce cell.pex_rc.spice -o cell_lumped.spice -a lump
 
 # Inspect conservative TICER decisions in a JSON report
-spice-subckt-rc-reduce cell.pex_rc.spice -o cell_reduced.spice --explain
+rc-reduce cell.pex_rc.spice -o cell_reduced.spice --explain
 
 # Algebraic series and parallel reduction
-spice-subckt-rc-reduce block.subckt -o block_reduced.subckt -a merge
+rc-reduce block.subckt -o block_reduced.subckt -a merge
 
 # Short extracted resistors below 50 ohms, including device taps
-spice-subckt-rc-reduce cell.pex_rc.spice -o cell_partial.spice \
+rc-reduce cell.pex_rc.spice -o cell_partial.spice \
     -a merge --r-threshold 50 --short-device-resistors -v
 
 # Standard-cell flow: release body nodes for elimination
-spice-subckt-rc-reduce cell.pex_rc.spice -o cell_r.spice --short-body-to-rail
+rc-reduce cell.pex_rc.spice -o cell_r.spice --short-body-to-rail
 
 # Name the supplies explicitly instead of auto-detecting
-spice-subckt-rc-reduce block.subckt -o out.subckt --power-ports VDD,VDDIO --ground-ports VSS
+rc-reduce block.subckt -o out.subckt --power-ports VDD,VDDIO --ground-ports VSS
 
 # Batch a cell library, bounded to 8 workers
-spice-subckt-rc-reduce lib/*.subckt --output-dir reduced/ --jobs 8
+rc-reduce lib/*.subckt --output-dir reduced/ --jobs 8
 ```
 
 ## How reduction works
@@ -128,24 +130,63 @@ afterward.
 
 ### Lump for LPE standard cells
 
-`-a lump` shorts ordinary resistor-connected routing islands and retargets
-device terminals to their lumped nodes. This applies to signal, power, and
-ground routing. It emits one summed linear capacitor per pair of coupled
-islands, including supply-to-supply and supply-to-ground pairs. Caps whose
-plates become equipotential are recorded in comments. Modeled or symbolic
-capacitors retain their own instance semantics.
+`-a lump` replaces resistor-connected routing islands with compact models.
+An endpoint is any intrinsic terminal of a non-RC element: a subcircuit pin,
+a transistor or diode terminal, a voltage source, or the node of a held
+capacitor. This applies to signal, power, and ground routing. It emits one
+summed linear capacitor per pair of coupled terminals, including
+supply-to-supply and supply-to-ground pairs. Caps whose plates become
+equipotential are recorded in comments. Modeled or symbolic capacitors
+retain their own instance semantics.
 
-A resistor island connecting two independent boundary pins is a feedthrough.
-A passive feedthrough becomes a π model with one DC-equivalent resistor.
-When an active tap divides the feedthrough into two resistive legs, a T
-model keeps the tap and the resistance of each leg. Coupling to other
-islands is distributed around the equivalent with its total preserved.
-Capacitance internal to the feedthrough is projected and any reduction in
-its summed value is recorded in a comment. Islands with more independent pins,
-multiple active taps, or behavior that requires the original topology stay
-intact. Ideal voltage-source terminals are kept distinct. Lump mode
-is intended for fast functional simulation where internal wire delay and
-supply droop can be approximated by ideal connections.
+An island touching one endpoint contracts to it. An island touching two
+becomes a feedthrough: a π model with one DC-equivalent resistor. An island
+touching three or more becomes a star: one center node with one spoke
+to every endpoint, fitted so that each pair's spoke sum best matches the
+island's exact effective resistance. The fit is exact for three endpoints
+and a relative least-squares approximation above that. Each star reports its
+endpoint count, worst resistance error, and unmatched capacitance in a
+comment and under `-v`.
+
+Capacitance is projected through each terminal's DC voltage weights and any
+reduction in its summed value is recorded in a comment. Islands whose
+resistance has no readable value, that span a voltage source, or that
+reference an interior node stay intact. Ideal voltage-source terminals are
+kept distinct. Lump mode is intended for fast functional simulation where
+internal wire delay and supply droop can be approximated by a compact
+resistive network.
+
+### Ideal wiring for static CMOS cells
+
+Use `-a ideal-cell` when extracted resistors represent cell wiring you want
+to treat as ideal:
+
+```sh
+rc-reduce extracted.spice -o compact.spice -a ideal-cell
+```
+
+This shorts numeric linear wiring resistors, including device taps and
+internal signal wiring. It rejects resistor islands that join distinct
+protected nodes, as well as resistors whose value or current measurement
+cannot be reduced. It sums parallel linear caps and combines series caps
+whose shared node connects only those two caps. The default MOSFET merge
+then combines compatible fingers, including four-pin MOSFET subcircuit
+instances. Use `--fet-models` for wrappers with custom model names. Distinct
+models, connections or device parameters can require separate instances.
+Use this mode for ideal-wire cell views when internal wire delay and supply
+droop can be omitted.
+
+### Parallel MOSFET merging
+
+`lump` and `ideal-cell` run this pass after reducing the routing resistors. The pass
+combines compatible primitive MOSFETs and recognized four-terminal wrappers
+that share the same terminal connections, model, and electrical parameters.
+The resulting instance retains the sum of the input multiplicities in `m`.
+Explicit positive junction areas and perimeters are weighted by input
+multiplicity. Individual current measurements protect the named devices.
+
+Use `--no-merge-devices` to retain all device instances, or
+`--merge-devices` to request merging with another reduction algorithm.
 
 ### Body shorting for standard cells
 
@@ -216,20 +257,20 @@ hierarchy and select the library corner before measurement.
 
 ```bash
 # Check settled switched charge with DC conduction subtracted.
-validation/charge-conservation.py --binary target/release/spice-subckt-rc-reduce \
+validation/charge-conservation.py --binary target/release/rc-reduce \
     --flag=--short-body-to-rail cells/*.pex_rc.spice
 
 # Select the smallest passing TICER candidate over a 100 kHz to 10 GHz band.
-validation/port-response.py --binary target/release/spice-subckt-rc-reduce \
+validation/port-response.py --binary target/release/rc-reduce \
     --start-hz 1e5 --stop-hz 1e10 --tolerance 0.01 --flag=--approximate \
     --tau-candidates 0,1e-15,1e-14,1e-13 --output-dir reduced/ cells/*.pex_rc.spice
 
 # Score the lumped approximation over the same band.
-validation/port-response.py --binary target/release/spice-subckt-rc-reduce \
+validation/port-response.py --binary target/release/rc-reduce \
     --start-hz 1e5 --stop-hz 1e10 --flag=--algorithm=lump cell.pex_rc.spice
 
 # Benchmark a passive multiport model on a synthetic coupled RC mesh.
-validation/passive-macromodel.py --binary target/release/spice-subckt-rc-reduce
+validation/passive-macromodel.py --binary target/release/rc-reduce
 ```
 
 The port-response tool measures DC and the complex AC admittance matrix,
@@ -248,7 +289,7 @@ budget with a 1 pS absolute floor:
 |---|---:|---|
 | TICER with body shorting | 942 | External pins and D/G/S taps pass through 1 GHz |
 | Approximate TICER, `τ = 1e-14` | 751 | External pins pass through 10 GHz. The D/G/S comparison fails. |
-| Lump | 29 | External pins pass through 400 MHz and fail through 1 GHz. All 532 resistors are eliminated. |
+| Lump | 468 | Worst error 2.6% at 10 GHz (VNB/X); fails the 0.1% port budget. 12 stars, 240 spokes, 228 capacitors. |
 
 These measurements isolate extracted RC. An external-pin comparison alone
 can miss changes at transistor taps.
@@ -302,7 +343,7 @@ so the kernel is inherently sequential.
 ## Development
 
 ```
-cargo test          # 69 tests
+cargo test          # 145 tests
 cargo clippy --all-targets
 cargo fmt --check
 ```
@@ -316,7 +357,8 @@ Source layout:
 | `src/value.rs` | SPICE engineering-notation parse and format |
 | `src/graph.rs` | RC network graph |
 | `src/ticer.rs` | TICER elimination |
-| `src/lump.rs` | LPE island contraction and feedthrough π and T models |
+| `src/lump.rs` | LPE island contraction, feedthrough π model, and star wiring |
+| `src/star.rs` | Effective resistances and the nonnegative star spoke fit |
 | `src/merge.rs` | Merge-rule reduction |
 | `src/ports.rs` | Supply/ground detection via resistor shorts |
 

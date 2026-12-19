@@ -2,13 +2,14 @@ mod explain;
 
 use rcreduce::device_merge::merge_parallel_devices;
 use rcreduce::graph::{default_ground_set, from_subcircuit, to_subcircuit};
-use rcreduce::lump::{LumpedGroup, reduce_lump_with_report};
-use rcreduce::merge::reduce_merge;
+use rcreduce::lump::{LumpedGroup, StarSummary, reduce_ideal_cell, reduce_lump_with_report};
+use rcreduce::merge::{reduce_capacitors, reduce_merge};
 use rcreduce::parser::{Element, SpiceFile, Subcircuit, parse_file, write_to};
 use rcreduce::ports::{
     BodyTie, DEFAULT_BODY_MAX_RESISTANCE, ResistorShorts, short_fet_bodies_with_report,
 };
 use rcreduce::ticer::{TicerOptions, reduce_ticer_with_options};
+use rcreduce::value::format_netlist_value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -28,6 +29,7 @@ struct Args {
     max_fill: usize,
     r_threshold: f64,
     short_device_resistors: bool,
+    merge_devices: Option<bool>,
     subckt: Option<String>,
     power_ports: PortList,
     ground_ports: PortList,
@@ -35,7 +37,6 @@ struct Args {
     short_body_to_rail: bool,
     body_max_resistance: f64,
     fet_models: BTreeSet<String>,
-    merge_devices: Option<bool>,
     approximate: bool,
     explain: bool,
     verbose: bool,
@@ -254,6 +255,16 @@ fn run_one(input: &str, output: &Path, args: &Args) -> Result<(), String> {
                     group.members.join(", ")
                 );
             }
+            for star in &reduction.stars {
+                println!(
+                    "  Star: {} endpoints, centre {}, worst resistance error {:.3e}, \
+                     unmatched capacitance {}",
+                    star.endpoints,
+                    star.center,
+                    star.residual,
+                    format_netlist_value(star.unmatched)
+                );
+            }
         }
     }
     let reports = args.explain.then(|| {
@@ -326,6 +337,7 @@ struct Reduction {
     retained: BTreeMap<String, &'static str>,
     body_ties: Vec<BodyTie>,
     merged_groups: Vec<LumpedGroup>,
+    stars: Vec<StarSummary>,
 }
 
 /// Reduces every selected subcircuit, in parallel when there is more than one.
@@ -450,15 +462,23 @@ fn reduce_one(
     supplies.extend(globals.iter().cloned());
 
     let subckt = shorted.as_ref().unwrap_or(original);
-    let (transformed, merged_groups) = if args.algorithm == "lump" || args.short_device_resistors {
-        let threshold = args.short_device_resistors.then_some(args.r_threshold);
-        let shorted = reduce_lump_with_report(subckt, &supplies, threshold, report)
-            .map_err(|error| format!("{}: {error}", subckt.name))?;
-        (Some(shorted.subcircuit), shorted.groups)
+    let lumped = match args.algorithm.as_str() {
+        "ideal-cell" => reduce_ideal_cell(subckt, &supplies, report).map(Some),
+        "lump" => reduce_lump_with_report(subckt, &supplies, None, report).map(Some),
+        _ if args.short_device_resistors => {
+            reduce_lump_with_report(subckt, &supplies, Some(args.r_threshold), report).map(Some)
+        }
+        _ => Ok(None),
+    }
+    .map_err(|error| format!("{}: {error}", subckt.name))?;
+    let (transformed, merged_groups, stars) = if let Some(lumped) = lumped {
+        (Some(lumped.subcircuit), lumped.groups, lumped.stars)
     } else {
-        (None, Vec::new())
+        (None, Vec::new(), Vec::new())
     };
-    let merge_devices = args.merge_devices.unwrap_or_else(|| args.algorithm == "lump");
+    let merge_devices = args
+        .merge_devices
+        .unwrap_or(matches!(args.algorithm.as_str(), "lump" | "ideal-cell"));
     if !report
         && args.algorithm == "lump"
         && let Some(lumped) = transformed
@@ -511,13 +531,19 @@ fn reduce_one(
                 to_subcircuit(&graph, subckt)
             }
         }
-        "lump" => {
+        "lump" | "ideal-cell" => {
             let lumped = transformed.expect("lump mode produced a subcircuit");
             graph = from_subcircuit(&lumped, Some(supplies));
-            lumped
+            if args.algorithm == "ideal-cell" {
+                reduce_capacitors(&mut graph);
+                to_subcircuit(&graph, &lumped)
+            } else {
+                lumped
+            }
         }
         _ => unreachable!("validated algorithm"),
     };
+
     let result = if merge_devices {
         merge_parallel_devices(&result, &args.fet_models)
     } else {
@@ -542,7 +568,7 @@ fn reduce_one(
                 "device-or-reference"
             } else if args.algorithm == "merge" {
                 "no-eligible-merge"
-            } else if args.algorithm == "lump" {
+            } else if matches!(args.algorithm.as_str(), "lump" | "ideal-cell") {
                 "lumped-representative-or-feedthrough"
             } else {
                 "no-eligible-elimination"
@@ -562,6 +588,7 @@ fn reduce_one(
         retained,
         body_ties,
         merged_groups,
+        stars,
     })
 }
 
@@ -574,6 +601,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut max_fill = 6usize;
     let mut r_threshold = 0.0;
     let mut short_device_resistors = false;
+    let mut merge_devices = None;
     let mut subckt = None;
     let mut power_ports = PortList::Auto;
     let mut ground_ports = PortList::Auto;
@@ -581,7 +609,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut short_body_to_rail = false;
     let mut body_max_resistance = DEFAULT_BODY_MAX_RESISTANCE;
     let mut fet_models = BTreeSet::new();
-    let mut merge_devices = None;
     let mut approximate = false;
     let mut explain = false;
     let mut verbose = false;
@@ -595,7 +622,10 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 "--output-dir" => output_dir = Some(value.to_string()),
                 "--algorithm" => {
                     algorithm = value.to_string();
-                    if !matches!(algorithm.as_str(), "ticer" | "merge" | "lump") {
+                    if !matches!(
+                        algorithm.as_str(),
+                        "ticer" | "merge" | "lump" | "ideal-cell"
+                    ) {
                         return Err(format!("invalid algorithm: {algorithm}"));
                     }
                 }
@@ -642,7 +672,10 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "-a" | "--algorithm" => {
                 i += 1;
                 algorithm = take_value(&args, i, "--algorithm")?;
-                if !matches!(algorithm.as_str(), "ticer" | "merge" | "lump") {
+                if !matches!(
+                    algorithm.as_str(),
+                    "ticer" | "merge" | "lump" | "ideal-cell"
+                ) {
                     return Err(format!("invalid algorithm: {algorithm}"));
                 }
             }
@@ -742,6 +775,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         max_fill,
         r_threshold,
         short_device_resistors,
+        merge_devices,
         subckt,
         power_ports,
         ground_ports,
@@ -749,7 +783,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         short_body_to_rail,
         body_max_resistance,
         fet_models,
-        merge_devices,
         approximate,
         explain,
         verbose,
@@ -780,7 +813,7 @@ fn take_value(args: &[String], index: usize, option: &str) -> Result<String, Str
 /// line's indentation, which silently flattens help text.
 fn usage() -> String {
     "\
-Usage: spice-subckt-rc-reduce <input.subckt>... (-o <file> | --output-dir <dir>) [options]
+Usage: rc-reduce <input.subckt>... (-o <file> | --output-dir <dir>) [options]
 
 Reduces parasitic RC networks in SPICE .subckt models while preserving
 behaviour at ports, device terminals and supply nets.
@@ -788,7 +821,7 @@ behaviour at ports, device terminals and supply nets.
 Options:
   -o, --output <FILE>       Output file (single input only)
       --output-dir <DIR>    Output directory, one file per input
-  -a, --algorithm <NAME>    ticer, merge, or lump (default: ticer)
+  -a, --algorithm <NAME>    ticer, merge, lump, or ideal-cell (default: ticer)
       --tau <VALUE>         TICER elimination threshold in seconds (default: 1e-14)
       --max-fill <N>        TICER max fill-in edges per elimination (default: 6)
       --r-threshold <R>     Merge: collapse resistors below this (default: 0, off)
@@ -799,7 +832,7 @@ Options:
       --short-body-to-rail  Tie recognized FET bodies to a unique local rail
       --body-max-resistance <R>  Maximum body-tap path in ohms (default: 2500)
       --fet-models <LIST>   Additional recognized four-terminal FET wrapper names
-      --merge-devices       Combine identical parallel FETs into m=N (default in lump)
+      --merge-devices       Combine compatible parallel FETs into m=N (default in lump and ideal-cell)
       --no-merge-devices    Disable parallel FET merging
       --approximate        Allow approximate TICER capacitance redistribution
       --explain            Emit one JSON report per subcircuit to stdout

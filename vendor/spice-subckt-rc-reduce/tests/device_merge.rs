@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn subckt_from_str(name: &str, body: &str, ports: &str) -> Subcircuit {
-    let path = std::env::temp_dir().join(format!("rcreduce-dm-{}-{name}.spice", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("rcreduce-dm-{}-{name}.spice", std::process::id()));
     let body = body.trim_end();
     fs::write(&path, format!(".subckt cell {ports}\n{body}\n.ends cell\n")).unwrap();
     let circuit = parse_file(&path).unwrap().subcircuits.remove(0);
@@ -15,111 +16,147 @@ fn subckt_from_str(name: &str, body: &str, ports: &str) -> Subcircuit {
     circuit
 }
 
-fn demo_lpe(cell_file: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../src/longhaul/demo/ihp-sg13cmos5l/lpe")
-        .join(cell_file)
-}
-
 fn temp_file(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("rcreduce-dm-{}-{name}", std::process::id()))
 }
 
-fn raw_model(raw_line: &str) -> Option<&str> {
-    raw_line.split_whitespace().nth(5)
-}
-
-fn raw_param<'a>(raw_line: &'a str, target: &str) -> Option<&'a str> {
-    raw_line
-        .split_whitespace()
+fn instance_param<'a>(line: &'a str, name: &str) -> &'a str {
+    line.split_whitespace()
         .skip(6)
-        .filter_map(|tok| tok.split_once('='))
-        .find(|(key, _)| key.eq_ignore_ascii_case(target))
-        .map(|(_, val)| val)
+        .filter_map(|token| token.split_once('='))
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .unwrap()
+        .1
+}
+
+fn reduce_fixture(name: &str, body: &str, options: &[&str]) -> Subcircuit {
+    let source = temp_file(&format!("{name}-input.spice"));
+    let output = temp_file(&format!("{name}-output.spice"));
+    fs::write(
+        &source,
+        format!(
+            "* Synthetic standard-cell fixture\n.subckt cell A Y VDD VSS\n{body}\n.ends cell\n"
+        ),
+    )
+    .unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
+        .arg(&source)
+        .arg("-o")
+        .arg(&output)
+        .args(options)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let circuit = parse_file(&output).unwrap().subcircuits.remove(0);
+    fs::remove_file(source).unwrap();
+    fs::remove_file(output).unwrap();
+    circuit
 }
 
 #[test]
-fn merges_sg13cmos5l_inv_16_to_two_devices_with_weighted_junctions() {
-    let src = demo_lpe("sg13cmos5l_inv_16.spice");
-    let out = temp_file("inv16-lump.spice");
-    let status = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
-        .arg(&src)
-        .arg("-o")
-        .arg(&out)
-        .args(["-a", "lump", "--short-body-to-rail"])
-        .status()
-        .unwrap();
-    assert!(status.success());
-
-    let parsed = parse_file(&out).unwrap();
-    let subckt = &parsed.subcircuits[0];
-    let fets: Vec<_> = subckt
+fn lump_combines_parallel_inverter_fingers_by_default() {
+    let body = "XN0 Y A VSS VSS sg13_lv_nmos w=1u l=0.1u m=2\n\
+                XN1 Y A VSS VSS sg13_lv_nmos w=1u l=0.1u m=3\n\
+                XP0 Y A VDD VDD sg13_lv_pmos w=2u l=0.1u ad=0.2p as=0.2p m=3\n\
+                XP1 Y A VDD VDD sg13_lv_pmos w=2u l=0.1u ad=0.4p as=0.4p m=1";
+    let merged = reduce_fixture("inv-lump", body, &["-a", "lump"]);
+    assert_eq!(merged.elements.len(), 2);
+    let found: Vec<_> = merged
         .elements
         .iter()
-        .filter(|elem| elem.element_type == "X")
+        .map(|e| instance_param(&e.raw_line, "m"))
         .collect();
-    assert_eq!(fets.len(), 2, "expected 2 merged FETs, got: {fets:#?}");
+    assert_eq!(found, ["5", "4"]);
+    let area = parse_value(instance_param(&merged.elements[1].raw_line, "ad")).unwrap();
+    assert!((area - 0.25e-12).abs() < 1e-22, "weighted area {area}");
 
-    for fet in &fets {
-        assert_eq!(parse_value(raw_param(&fet.raw_line, "m").unwrap()).unwrap(), 16.0);
-    }
-
-    let pmos = fets
-        .iter()
-        .find(|fet| raw_model(&fet.raw_line) == Some("sg13_lv_pmos"))
-        .expect("pmos present");
-    // In canonical (VDD, A, Y, VDD) orientation, 2 outer/tap junctions carry end-finger
-    // geometry (check exact weighted average against original inv_16 instance count).
-    assert_eq!(pmos.nodes, vec!["VDD", "A", "Y", "VDD"]);
-    let ad = parse_value(raw_param(&pmos.raw_line, "ad").unwrap()).unwrap();
-    let as_val = parse_value(raw_param(&pmos.raw_line, "as").unwrap()).unwrap();
-    assert!(ad > 0.2128e-12 && ad < 0.3976e-12, "ad={ad}");
-    assert!(as_val > 0.2128e-12 && as_val < 0.3976e-12, "as={as_val}");
-
-    // Opt-out preserves individual fingers.
-    let out_no_merge = temp_file("inv16-no-merge.spice");
-    let status = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
-        .arg(&src)
-        .arg("-o")
-        .arg(&out_no_merge)
-        .args(["-a", "lump", "--short-body-to-rail", "--no-merge-devices"])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let unmerged = parse_file(&out_no_merge).unwrap();
-    let unmerged_fets = unmerged.subcircuits[0]
-        .elements
-        .iter()
-        .filter(|elem| elem.element_type == "X")
-        .count();
-    assert_eq!(unmerged_fets, 32);
+    let unmerged = reduce_fixture(
+        "inv-lump-disabled",
+        body,
+        &["-a", "lump", "--no-merge-devices"],
+    );
+    assert_eq!(unmerged.elements.len(), 4);
 }
 
 #[test]
-fn merges_sg13cmos5l_buf_16_stage_transistors() {
-    let src = demo_lpe("sg13cmos5l_buf_16.spice");
-    let out = temp_file("buf16-lump.spice");
-    let status = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
-        .arg(&src)
-        .arg("-o")
-        .arg(&out)
-        .args(["-a", "lump", "--short-body-to-rail"])
-        .status()
-        .unwrap();
-    assert!(status.success());
-
-    let parsed = parse_file(&out).unwrap();
-    let fets: Vec<_> = parsed.subcircuits[0]
+fn ideal_cell_shorts_fet_taps_and_merges_linear_caps() {
+    let body = "XN0 Y0 A VSS VSS sg13_lv_nmos w=1u l=0.1u m=2\n\
+                XN1 Y1 A VSS VSS sg13_lv_nmos w=1u l=0.1u m=3\n\
+                XP0 Y0 A VDD VDD sg13_lv_pmos w=2u l=0.1u\n\
+                XP1 Y1 A VDD VDD sg13_lv_pmos w=2u l=0.1u\n\
+                R0 Y Y0 100\n\
+                R1 Y0 Y1 0\n\
+                C0 Y0 VSS 2f\n\
+                C1 Y1 VSS 3f\n\
+                C2 Y floating 4f\n\
+                C3 floating VSS 4f\n\
+                C4 Y A 4f\n\
+                C5 A VSS 4f";
+    let reduced = reduce_fixture("ideal-cell", body, &["-a", "ideal-cell"]);
+    let fets: Vec<_> = reduced
         .elements
         .iter()
-        .filter(|elem| elem.element_type == "X")
+        .filter(|e| e.element_type == "X")
         .collect();
-    assert_eq!(fets.len(), 4, "expected 4 stage FETs in buf_16, got {}", fets.len());
-    let total_m: f64 = fets
+    assert_eq!(fets.len(), 2);
+    assert!(fets.iter().all(|e| e.nodes[0] == "Y" || e.nodes[2] == "Y"));
+    assert_eq!(instance_param(&fets[0].raw_line, "m"), "5");
+    assert_eq!(instance_param(&fets[1].raw_line, "m"), "2");
+    assert!(!reduced.elements.iter().any(|e| e.element_type == "R"));
+    let caps: Vec<_> = reduced
+        .elements
         .iter()
-        .map(|fet| parse_value(raw_param(&fet.raw_line, "m").unwrap()).unwrap())
+        .filter(|e| e.element_type == "C")
+        .collect();
+    assert_eq!(caps.len(), 3); // A is a port and cannot be a series junction.
+    let combined = caps
+        .iter()
+        .find(|cap| cap.nodes.contains(&"Y".to_string()) && cap.nodes.contains(&"VSS".to_string()))
+        .unwrap();
+    assert!((combined.value.unwrap() - 7e-15).abs() < 1e-25);
+}
+
+#[test]
+fn ideal_cell_rejects_shorting_independent_ports() {
+    let source = temp_file("ideal-cell-feedthrough.spice");
+    let output = temp_file("ideal-cell-feedthrough-out.spice");
+    fs::write(&source, ".subckt cell A Y\nR0 A Y 1\n.ends cell\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
+        .arg(&source)
+        .arg("-o")
+        .arg(&output)
+        .args(["-a", "ideal-cell"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("distinct boundary nodes"));
+    fs::remove_file(source).unwrap();
+}
+
+#[test]
+fn explicit_ticer_merge_retains_four_distinct_buffer_devices() {
+    let body = "MN0 B A VSS VSS nmos w=1u l=0.1u m=1\n\
+                MN1 B A VSS VSS nmos w=1u l=0.1u m=2\n\
+                MP0 B A VDD VDD pmos w=2u l=0.1u m=1\n\
+                MP1 B A VDD VDD pmos w=2u l=0.1u m=2\n\
+                MN2 Y B VSS VSS nmos w=2u l=0.1u m=4\n\
+                MN3 Y B VSS VSS nmos w=2u l=0.1u m=1\n\
+                MP2 Y B VDD VDD pmos w=4u l=0.1u m=4\n\
+                MP3 Y B VDD VDD pmos w=4u l=0.1u m=1";
+    let baseline = reduce_fixture("buf-ticer-default", body, &["-a", "ticer"]);
+    assert_eq!(baseline.elements.len(), 8);
+    let merged = reduce_fixture(
+        "buf-ticer-enabled",
+        body,
+        &["-a", "ticer", "--merge-devices"],
+    );
+    assert_eq!(merged.elements.len(), 4);
+    let total: f64 = merged
+        .elements
+        .iter()
+        .map(|e| parse_value(instance_param(&e.raw_line, "m")).unwrap())
         .sum();
-    assert_eq!(total_m, 44.0);
+    assert_eq!(total, 16.0);
 }
 
 #[test]
@@ -135,10 +172,19 @@ fn merges_identical_finfets_and_preserves_lde_asymmetry() {
     let merged = merge_parallel_devices(&subckt, &BTreeSet::new());
     assert_eq!(merged.elements.len(), 3);
     assert_eq!(merged.elements[0].name, "X0");
-    assert_eq!(merged.elements[0].params.get("m").map(String::as_str), Some("2"));
+    assert_eq!(
+        merged.elements[0].params.get("m").map(String::as_str),
+        Some("2")
+    );
     // X0 stays nfin=4 nf=1 (never folded into nf).
-    assert_eq!(merged.elements[0].params.get("nfin").map(String::as_str), Some("4"));
-    assert_eq!(merged.elements[0].params.get("nf").map(String::as_str), Some("1"));
+    assert_eq!(
+        merged.elements[0].params.get("nfin").map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        merged.elements[0].params.get("nf").map(String::as_str),
+        Some("1")
+    );
 }
 
 #[test]
@@ -153,7 +199,10 @@ fn unknown_foundry_params_block_ds_flip_but_allow_same_orientation_merge() {
     let merged = merge_parallel_devices(&subckt, &BTreeSet::new());
     assert_eq!(merged.elements.len(), 2);
     assert_eq!(merged.elements[0].name, "X0");
-    assert_eq!(merged.elements[0].params.get("m").map(String::as_str), Some("2"));
+    assert_eq!(
+        merged.elements[0].params.get("m").map(String::as_str),
+        Some("2")
+    );
     assert_eq!(merged.elements[1].name, "X1");
     assert!(!merged.elements[1].params.contains_key("m"));
 }
@@ -209,7 +258,10 @@ fn skips_probed_devices_and_non_fet_four_pin_subckts() {
     assert_eq!(merged.elements[0].name, "X0");
     assert!(!merged.elements[0].params.contains_key("m"));
     assert_eq!(merged.elements[1].name, "X1");
-    assert_eq!(merged.elements[1].params.get("m").map(String::as_str), Some("2"));
+    assert_eq!(
+        merged.elements[1].params.get("m").map(String::as_str),
+        Some("2")
+    );
     assert_eq!(merged.elements[2].name, "X3");
     assert_eq!(merged.elements[3].name, "X4");
 

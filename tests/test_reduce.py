@@ -12,6 +12,7 @@ from longhaul.config import load_config
 from longhaul.errors import ConfigError, SimulationFailed
 from longhaul.lpe import count_elements
 from longhaul.ngspice import run_tool
+from longhaul.spice_read import parse_spice
 from longhaul.reduce import (
     ReduceSettings,
     reduce_key,
@@ -124,7 +125,7 @@ def test_a_cancelled_reduction_leaves_no_staging_behind(tmp_path):
     assert list((tmp_path / "lpe_reduced").glob("*")) == []
 
 
-def test_lump_on_a_vendored_netlist_leaves_no_resistors(tmp_path):
+def test_ideal_cell_on_a_vendored_netlist_leaves_no_resistors(tmp_path):
     cfg = load_config(CONFIG)
     out = reduced_cell_netlist(cfg, tmp_path, VENDORED)
     resistors, capacitors, devices = count_elements(out.read_text())
@@ -136,7 +137,19 @@ def test_lump_on_a_vendored_netlist_leaves_no_resistors(tmp_path):
     assert subckt.split()[:5] == [".SUBCKT", "sg13cmos5l_buf_4", "X", "A", "VDD"]
 
 
-def test_lump_is_cached(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("family", "device_count"), [("inv", 2), ("buf", 4)])
+def test_ideal_cell_merges_extracted_mosfet_wrappers(tmp_path, family, device_count):
+    cfg = load_config(CONFIG)
+    source = VENDORED.with_name(f"sg13cmos5l_{family}_16.spice")
+    reduced = reduced_cell_netlist(cfg, tmp_path, source)
+    instances = [item for view in parse_spice(reduced).subckts() for item in view.instances()]
+    assert {item.kind for item in instances} == {"C", "X"}
+    fets = [item for item in instances if item.kind == "X"]
+    assert len(fets) == device_count
+    assert all("m=" in fet.source for fet in fets)
+
+
+def test_ideal_cell_is_cached(tmp_path, monkeypatch):
     cfg = load_config(CONFIG)
     first = reduced_cell_netlist(cfg, tmp_path, VENDORED)
     before = first.stat().st_mtime_ns
@@ -328,3 +341,23 @@ def test_vendored_decaps_reduce_with_same_settings_as_driver_cells(tmp_path):
     assert unreduced[decap.name] == lpe_dir / "sg13cmos5l_decap_8.spice"
     assert count_elements(unreduced[driver.name].read_text())[0] > 0
     assert count_elements(unreduced[decap.name].read_text())[0] > 0
+
+
+def test_coarse_cell_netlists_are_independent_of_configured_reduction(tmp_path):
+    from helpers import FakeWireRCBackend, FixedTransientBackend
+    from longhaul.tech import load_tech
+
+    tech = load_tech(CONFIG, tmp_path / "cache", wire_rc_backend=FakeWireRCBackend(),
+                     transient_backend=FixedTransientBackend())
+    cell = tech.catalog.get("std", "inv", 16)
+    assert tech.cell_netlists([cell], ideal_cell=True) == tech.cell_netlists([cell])
+    tech.apply_cfg(replace(tech.cfg, reduce_algorithm="none", reduce_binary=None))
+    configured = tech.cell_netlists([cell])[cell.name]
+    coarse = tech.cell_netlists([cell], ideal_cell=True)[cell.name]
+    assert coarse != configured
+    assert {item.kind for view in parse_spice(configured).subckts()
+            for item in view.instances()} == {"R", "C", "X"}
+    instances = [item for view in parse_spice(coarse).subckts() for item in view.instances()]
+    assert {item.kind for item in instances} == {"C", "X"}
+    assert sum(item.kind == "X" for item in instances) == 2
+    assert tech.cell_netlists([cell])[cell.name] == configured

@@ -164,9 +164,9 @@ uv pip install --offline --no-index --find-links vendor/wheels --find-links /pat
 ```
 
 The RC reducer every LPE cell netlist uses ships prebuilt at
-`vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce` (glibc 2.28, so it
-runs on EL8 and newer). It is a git subtree in `vendor/`, not a package
-dependency. `$LONGHAUL_REDUCER` overrides the binary, and
+`src/longhaul/demo/bin/spice-subckt-rc-reduce` (glibc 2.28, so it
+runs on EL8 and newer). Its source is a pristine copy of the upstream
+reducer in `vendor/`. `$LONGHAUL_REDUCER` overrides the binary, and
 `[spice.lpe.reduce].binary` may point at a reducer built or installed
 elsewhere. Rebuild it with:
 
@@ -675,10 +675,13 @@ solve record carries the estimate as `start_n` (1 when the scan started at 1).
 search before configured verification. In the GUI this also applies to
 Optimize. The coarse probes keep neighbor timing, phase, and physical
 stagger. They target two π sections per span and retain mesh nodes at
-shifted repeater positions. The simulator applies its `very_low` accuracy
-mode and omits decaps for those probes. Verification uses the configured
-accuracy and decaps. Coarse probes run locally and count against Optimize's
-simulation budget. [Transient backend accuracy guide](docs/transient-backend-guide.md)
+shifted repeater positions. These probes use ideal-wire cell views with
+merged MOSFETs and caps, omit decaps, and run at the simulator's `very_low`
+accuracy. The original solver starts at the suggested count and uses the
+configured cells, accuracy, wire mesh and decaps. Coarse probes run locally
+and count against Optimize's simulation budget. The solve record tracks
+whether the suggestion passed and whether the solver found a different N.
+[Transient backend accuracy guide](docs/transient-backend-guide.md)
 
 ### Cell variation
 
@@ -786,13 +789,16 @@ deck includes it:
   reductions. On a standard cell neither changes the netlist at the shipped
   settings: every node of a cell extraction is a port or a device terminal,
   which TICER keeps, and merge is off at `r_threshold = 0`;
-- `lump` (the shipped default) shorts every resistor and keeps one lumped
-  capacitor per net pair, coupling kept as coupling. On `sg13cmos5l_buf_4` it
-  takes 44 R and 23 C to 0 R and 10 C.
+- `lump` fits compact RC networks between cell pins and device terminals.
+- `ideal-cell` (the shipped default) shorts extracted cell wiring, combines
+  linear series and parallel capacitances, and merges compatible MOSFETs into
+  instances with `m`, including MOSFET subcircuit wrappers. On the extracted
+  IHP `sg13cmos5l_inv_16` and `sg13cmos5l_buf_16` it leaves zero resistors and
+  two and four MOSFET instances, respectively.
 
 The [netlist sensitivity study](docs/superpowers/reports/2026-12-05-netlist-sensitivity.md)
-found `lump` within about 1.5% of the unreduced extraction on delay, with
-the same stage count, and about 1.8× faster.
+measured the ideal-wire reduction within about 1.5% of the unreduced
+extraction on delay, with the same stage count and about 1.8× speedup.
 
 ### Auxiliary rail pins
 
@@ -973,7 +979,7 @@ one, either make the path absolute or rewrite it relative to the config file:
 files = ["../pdk/lef/sg13cmos5l_tech.lef"]   # was "pdk/lef/sg13cmos5l_tech.lef"
 
 [spice.lpe.reduce]
-binary = "../vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
+binary = "../src/longhaul/demo/bin/spice-subckt-rc-reduce"
 ```
 
 Paths may contain spaces. They are quoted for the language that receives them:
@@ -1028,7 +1034,7 @@ carries the same excerpt beside its log path.
 
 `longhaul demo` reads the config and PDK subset inside the installed package
 (Liberty, LEF, Magic tech files, ngspice models, OSDI and full-accuracy
-extracted cell netlists), reduces the netlists to one lump at runtime and
+extracted cell netlists), reduces the netlists with ideal cell wiring at runtime and
 solves. It needs ngspice and Magic but no PDK checkout; `longhaul demo --gui`
 opens the GUI on the same config (`--set`, `--max-tran-ns` and `--json` are
 accepted by the demo parser and consumed only in non-GUI mode).
@@ -2509,7 +2515,7 @@ docs/               config-guide.md, spectre-bringup.md, design, plans and studi
   neighbours on both sides, not an isolated one. A site `rc.backend` supplies
   its own RC model instead.
 - Every solve needs a reducer binary (`[spice.lpe.reduce] algorithm` other
-  than `none`). One ships prebuilt in `vendor/`; `$LONGHAUL_REDUCER` or the
+  than `none`). One ships prebuilt with longhaul. `$LONGHAUL_REDUCER` or the
   config's `binary` can point at another, and the subtree rebuilds as shown
   above.
 - The stage count is the first that meets the transition limit, not the

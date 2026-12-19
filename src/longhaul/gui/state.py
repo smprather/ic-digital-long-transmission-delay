@@ -26,7 +26,7 @@ from longhaul.optimize import CandidateRow, OptimizeResult
 from longhaul.probe import ProbeResult
 from longhaul.run_dir import resolve_umbrella
 from longhaul.sides import Aggressor, SideRoutes
-from longhaul.solve import SolveResult
+from longhaul.solve import FastSeedEvaluation, SolveResult
 from longhaul.sweep import Point, PointResult
 
 GUI_STATE_FILENAME = "gui_state.json"
@@ -262,6 +262,7 @@ def solve_result_to_json(result: SolveResult) -> dict[str, Any]:
         "failed": list(result.failed),
         "sigma_multiplier": result.sigma_multiplier,
         "start_n": result.start_n,
+        "fast_seed": dataclasses.asdict(result.fast_seed) if result.fast_seed else None,
     }
 
 
@@ -270,6 +271,7 @@ def solve_result_from_json(data: Mapping[str, Any]) -> SolveResult:
     facts_raw = data.get("facts")
     geom_raw = data.get("geometry")
     probe_raw = data.get("probe")
+    seed_raw = data.get("fast_seed")
     return SolveResult(
         route=route_from_json(data["route"]),
         max_tran_s=float(data["max_tran_s"]),
@@ -298,6 +300,7 @@ def solve_result_from_json(data: Mapping[str, Any]) -> SolveResult:
         failed=tuple(data.get("failed", ())),
         sigma_multiplier=float(data.get("sigma_multiplier", 0.0)),
         start_n=int(data.get("start_n", 1)),
+        fast_seed=FastSeedEvaluation(**_as_mapping(seed_raw, "fast_seed")) if seed_raw else None,
     )
 
 

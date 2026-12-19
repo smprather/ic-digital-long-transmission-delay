@@ -551,6 +551,36 @@ def test_aimed_seed_hook_changes_only_the_start(tmp_tech, route, monkeypatch, ov
     assert {6, 7} <= set(seen)
 
 
+@pytest.mark.parametrize(("seed_n", "met"), [(6, False), (7, True), (8, True), (None, None)])
+def test_fast_seed_records_configured_agreement(tmp_tech, route, monkeypatch, seed_n, met):
+    from longhaul import fast_stage_seed
+    from longhaul.gui.state import solve_result_from_json, solve_result_to_json
+    from longhaul.stage_seed import StageSeed
+
+    class CoarseSearch:
+        def __init__(self, *_args, **_kwargs):
+            self.probes = [6, 7]
+            self.fallback = "cannot_meet" if seed_n is None else None
+
+        def __call__(self, *_args):
+            return None if seed_n is None else StageSeed(seed_n, None, None, "coarse seed")
+
+    monkeypatch.setattr(fast_stage_seed, "FastStageSeed", CoarseSearch)
+    tech = _seeded(monkeypatch, tmp_tech, 4)
+    tech.fast_seed = True
+    tech.tmp_dir = tech.cache_dir / "tmp"
+    result = solve(tech, route, 0.045, simulate_fn=fake(CURVE_K), batch=1)
+
+    assert (result.status, result.n_stages, result.start_n) == ("met", 7, seed_n or 4)
+    expected = {"seed_n": seed_n, "coarse_probes": 2,
+                "fallback": "cannot_meet" if seed_n is None else None,
+                "configured_met": met, "configured_min_n": 7}
+    assert result.to_json()["fast_seed"] == expected
+    saved = json.loads((tech.cache_dir / "solves.jsonl").read_text().splitlines()[-1])
+    assert saved["fast_seed"] == expected
+    assert solve_result_from_json(solve_result_to_json(result)).fast_seed == result.fast_seed
+
+
 def test_aimed_seed_at_the_answer(tmp_tech, route, monkeypatch):
     seen = []
     sim = _recording(fake(CURVE_K), seen)

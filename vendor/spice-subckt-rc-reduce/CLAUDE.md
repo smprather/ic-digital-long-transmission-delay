@@ -63,8 +63,15 @@ a milli row. Parsing still accepts `M`/`m` on input.
 TICER and merge hold ports, named rails, globals and nodes seen by devices or
 voltage expressions. Graph identities are ASCII case-insensitive. Preserve
 raw device records and reserve generated names against every original
-instance, including opaque passives. Lump mode explicitly retargets LPE
-device terminals to contracted islands.
+instance, including opaque passives.
+
+Full lump mode treats every intrinsic non-RC element terminal as an island
+endpoint: ports, MOS and diode terminals, voltage sources, and held
+capacitors. Intrinsic means the element type's node count, not
+`Element::nodes`, because the parser appends `V(...)` probe references
+there. Probe-only nodes stay observed. Threshold mode keeps the older
+boundary rule. Device record spellings are rewritten to the canonical node
+name when a terminal is retargeted.
 
 Supply detection follows bounded passive resistor paths from declared pins
 to recognized MOS bodies. Other pins end the search. Body shorting is opt-in
@@ -93,9 +100,15 @@ replacement values are finite before modifying the graph.
 Default TICER projects capacitor energy through the DC elimination weights
 and retains nodes whose projection cannot be expressed with positive
 capacitors. Approximate TICER uses conductance-weighted redistribution.
-Every named rail is an independent capacitor endpoint. Lump sums
-capacitance between contracted islands. Two-pin feedthroughs use a π
-model or retain an active tap in a T when the topology allows it.
+Every named rail is an independent capacitor endpoint. Lump projects each
+capacitor through its terminals' harmonic weights onto the island endpoints
+and reports the unrepresentable remainder per star island. Two-pin
+feedthroughs use a π model with one DC-equivalent resistor. Islands with
+three or more endpoints become a star: the
+elimination supplies the exact terminal conductance matrix, and
+`star::fit_spokes` minimises the relative squared error of `r_i + r_j`
+against the effective resistances with `r >= 0`. A fitted zero spoke is
+emitted as `1e-6` so every simulator sees a positive resistor.
 
 ### Batch handling
 

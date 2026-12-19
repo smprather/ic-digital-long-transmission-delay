@@ -110,7 +110,10 @@ struct Candidate {
 ///   fingers without mixing omitted, zero, or expression-valued junctions.
 /// - Never merges devices whose current is probed by name (`I(name)`), or lines
 ///   with `PARAMS:`, bare positional tokens, inline comments, or non-numeric `m`.
-pub fn merge_parallel_devices(subckt: &Subcircuit, extra_fet_models: &BTreeSet<String>) -> Subcircuit {
+pub fn merge_parallel_devices(
+    subckt: &Subcircuit,
+    extra_fet_models: &BTreeSet<String>,
+) -> Subcircuit {
     let observed = observed_devices(&subckt.elements);
     let extra_lower: BTreeSet<String> = extra_fet_models
         .iter()
@@ -140,7 +143,10 @@ pub fn merge_parallel_devices(subckt: &Subcircuit, extra_fet_models: &BTreeSet<S
         for member in &group[1..] {
             absorbed[member.index] = true;
         }
-        merged_at.insert(first_idx, build_merged_element(&subckt.elements[first_idx], &group));
+        merged_at.insert(
+            first_idx,
+            build_merged_element(&subckt.elements[first_idx], &group),
+        );
     }
 
     let mut elements = Vec::with_capacity(subckt.elements.len());
@@ -452,8 +458,7 @@ fn swap_ds_key(key_lower: &str) -> Option<&'static str> {
 }
 
 fn preserve_key_case(orig: &str, replacement_lower: &str) -> String {
-    if orig.chars().any(|c| c.is_ascii_uppercase())
-        && !orig.chars().any(|c| c.is_ascii_lowercase())
+    if orig.chars().any(|c| c.is_ascii_uppercase()) && !orig.chars().any(|c| c.is_ascii_lowercase())
     {
         replacement_lower.to_ascii_uppercase()
     } else {
@@ -482,8 +487,7 @@ fn build_merged_element(original: &Element, group: &[Candidate]) -> Element {
             let weighted: f64 = group
                 .iter()
                 .map(|c| {
-                    c.m * c.pos_junctions[j_idx]
-                        .expect("PositiveNumeric guarantees numeric value")
+                    c.m * c.pos_junctions[j_idx].expect("PositiveNumeric guarantees numeric value")
                 })
                 .sum();
             avg_junctions[j_idx] = Some(format_netlist_value(weighted / total_m));
@@ -546,10 +550,7 @@ fn build_merged_element(original: &Element, group: &[Candidate]) -> Element {
 
 fn format_multiplicity(total_m: f64) -> String {
     let rounded = total_m.round();
-    if rounded >= 1.0
-        && rounded <= 1e15
-        && (total_m - rounded).abs() <= 1e-12 * total_m.max(1.0)
-    {
+    if (1.0..=1e15).contains(&rounded) && (total_m - rounded).abs() <= 1e-12 * total_m.max(1.0) {
         format!("{}", rounded as u64)
     } else {
         format_netlist_value(total_m)

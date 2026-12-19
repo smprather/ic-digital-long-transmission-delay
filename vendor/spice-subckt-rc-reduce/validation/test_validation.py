@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(
-    os.environ.get("RCREDUCE_BINARY", ROOT / "target/debug/spice-subckt-rc-reduce")
+    os.environ.get("RCREDUCE_BINARY", ROOT / "target/debug/rc-reduce")
 ).resolve()
 TWO_PORT = """\
 .subckt cell a b

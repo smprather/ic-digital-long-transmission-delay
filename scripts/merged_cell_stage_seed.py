@@ -39,8 +39,10 @@ class MergedCellSeed:
         tech = self.tech
         cfg = tech.cfg
         try:
-            if cfg.reduce_algorithm != "lump" or not cfg.reduce_merge_devices:
-                raise ConfigError("the merged-cell benchmark requires lump and merge_devices")
+            if (cfg.reduce_algorithm not in ("ideal-cell", "lump")
+                    or not getattr(cfg, "reduce_merge_devices", True)):
+                raise ConfigError("the merged-cell benchmark requires ideal-cell or lump "
+                                  "with device merging enabled")
             self.directory.mkdir(parents=True, exist_ok=True)
             cells = tech.cells_for(route, end_spec(cfg, tech.catalog, route))
             configured = tech.cell_netlists(cells)

@@ -470,7 +470,7 @@ def test_run_settings_is_the_key_payload_without_route_and_n(pdk, fake_tech):
     assert s["end_load"] == {"family": "buf", "drive": 4}
     assert s["tran_step_auto"] is True and s["tran_step_ps"] is None
     assert s["polarity"] == {"policy": "auto", "family": "inv", "drive": 2, "fanout": 3}
-    assert "netlist_source" not in s and s["reduce"]["algorithm"] == "lump"
+    assert "netlist_source" not in s and s["reduce"]["algorithm"] == "ideal-cell"
     json.dumps(s)
     other = make_fake_tech(pdk, fake_tech.cache_dir)
     other.file_hashes = {"/a": "2"}
