@@ -239,3 +239,42 @@ def test_log_viewer_partial_lines_form_feed_utf8_eviction_and_invert_errors(qtbo
     assert "OLD_MATCH" not in tab.editor.toPlainText()
     assert f"0 / {MAX_BLOCKS:,} lines" in tab.stats_text()
 
+
+
+def test_reload_accounts_for_bytes_appended_during_read(qtbot, tmp_path, monkeypatch):
+    from longhaul.gui import log_viewer
+
+    log_path = tmp_path / "live.log"
+    log_path.write_text("first\n", encoding="utf-8")
+    viewer = LogViewerWindow()
+    qtbot.addWidget(viewer)
+    tab = viewer.open_log(log_path)
+    original_fstat = log_viewer.os.fstat
+
+    def append_after_stat(fd):
+        before = original_fstat(fd)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write("appended é\n")
+        return before
+
+    with monkeypatch.context() as patch:
+        patch.setattr(log_viewer.os, "fstat", append_after_stat)
+        tab.reload()
+    assert not tab.poll()
+    assert tab.editor.toPlainText().splitlines() == ["first", "appended é"]
+
+
+def test_invalid_filter_keeps_active_polarity_on_poll(qtbot, tmp_path):
+    log_path = tmp_path / "live.log"
+    log_path.write_text("keep first\ndrop first\n", encoding="utf-8")
+    viewer = LogViewerWindow()
+    qtbot.addWidget(viewer)
+    tab = viewer.open_log(log_path)
+    viewer.regex_check.setChecked(True)
+    viewer.filter_edit.setText("keep")
+    viewer.filter_edit.setText("[")
+    viewer.invert_check.setChecked(True)
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write("keep second\ndrop second\n")
+    assert tab.poll()
+    assert tab.editor.toPlainText().splitlines() == ["keep first", "keep second"]

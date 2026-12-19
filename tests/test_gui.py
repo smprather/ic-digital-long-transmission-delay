@@ -361,6 +361,20 @@ def test_page_step_follows_label_stride(qtbot):
     assert s._slider.singleStep() == 1
 
 
+def test_float_slider_page_keys_follow_visible_labels_with_nonzero_minimum(qtbot):
+    slider = FloatSlider("Width", "x min", Range(2.0, 2.0, 10.0, 0.05))
+    qtbot.addWidget(slider)
+    slider.resize(600, 60)
+    slider.show()
+    qtbot.waitExposed(slider)
+    minimum, next_value, *_ = slider.labelled_values()
+    assert slider.value() == minimum
+    qtbot.keyClick(slider._slider, Qt.Key.Key_PageUp)
+    assert slider.value() == next_value
+    qtbot.keyClick(slider._slider, Qt.Key.Key_PageDown)
+    assert slider.value() == minimum
+
+
 def test_single_value_range_is_rejected_with_a_reason(qtbot):
     s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
     qtbot.addWidget(s)
