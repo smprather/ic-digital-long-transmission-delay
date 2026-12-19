@@ -53,6 +53,8 @@ def _cell(value) -> str:
 
 def write_problem(directory: Path, problem: Problem, tech, candidates: int = 0,
                   *, sigma: float | None = None) -> Path:
+    if sigma is None:
+        sigma = problem.sigma
     prov = Provenance(
         config=str(Path(tech.cfg.path).resolve()), version=longhaul.__version__,
         settings=provenance_settings(tech, sigma=sigma), candidates=candidates)

@@ -78,6 +78,16 @@ def count_elements(text: str) -> tuple[int, int, tuple[str, ...]]:
     return resistors, capacitors, tuple(sorted(devices))
 
 
+_HEADER_MARK = re.compile(r"\"[^\"]*\"|'[^']*'|(?P<comment>\$|;)")
+
+
+def _header_tokens(line: str) -> tuple[list[str], str]:
+    for match in _HEADER_MARK.finditer(line):
+        if match.lastgroup == "comment":
+            return line[:match.start()].split(), line[match.start():]
+    return line.split(), ""
+
+
 def reorder_subckt_ports(text: str, cell: str, ports: Sequence[str]) -> str:
     """Rewrite the `.subckt <cell>` line to `ports` in order, extra ports last.
 
@@ -91,10 +101,21 @@ def reorder_subckt_ports(text: str, cell: str, ports: Sequence[str]) -> str:
     lines = text.splitlines()
     for i, line in enumerate(lines):
         if line.lower().lstrip().startswith(".subckt"):
-            tokens = line.split()
-            if len(tokens) < 2 or tokens[1].lower() != cell.lower():
+            tokens, comment = _header_tokens(line)
+            if len(tokens) < 2 or tokens[0].lower() != ".subckt" or tokens[1].lower() != cell.lower():
                 continue
-            present = tokens[2:]
+            after = i + 1
+            continuation_comments = []
+            while after < len(lines) and (follow := lines[after].lstrip()).startswith("+"):
+                more, tail = _header_tokens(follow[1:])
+                tokens.extend(more)
+                if tail:
+                    continuation_comments.append(f"* {tail}")
+                after += 1
+            first_parameter = next(
+                (j for j in range(2, len(tokens))
+                 if tokens[j].lower() == "params:" or "=" in tokens[j]), len(tokens))
+            present = tokens[2:first_parameter]
             lowered = [t.lower() for t in present]
             matched: list[str] = []
             missing: list[str] = []
@@ -114,7 +135,11 @@ def reorder_subckt_ports(text: str, cell: str, ports: Sequence[str]) -> str:
                 raise ConfigError(
                     f"LPE netlist for {cell} is missing ports {missing}; it has {present}")
             extra = [t for j, t in enumerate(present) if j not in used]
-            lines[i] = ".subckt " + " ".join([tokens[1], *matched, *extra])
+            new_header = ".subckt " + " ".join(
+                [tokens[1], *matched, *extra, *tokens[first_parameter:]])
+            if comment:
+                new_header += " " + comment
+            lines[i:after] = [new_header, *continuation_comments]
             return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
     raise ConfigError(f"LPE netlist has no .subckt {cell}")
 

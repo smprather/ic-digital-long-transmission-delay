@@ -161,11 +161,11 @@ def _begin_run(tech) -> None:
         begin()
 
 
-def _replay_guard(recorded: dict | None, tech, strict: bool) -> int:
+def _replay_guard(recorded: dict | None, tech, strict: bool, *, sigma: float | None = None) -> int:
     """Report a replay whose recorded inputs no longer match; refuse it under --strict."""
     if recorded is None:
         return 0
-    changed, pre_fingerprint = replay_report(recorded, tech)
+    changed, pre_fingerprint = replay_report(recorded, tech, sigma=sigma)
     if pre_fingerprint:
         print("warning: this study records no run fingerprint (it was written before "
               "longhaul fingerprinted its run inputs), so the stage scan and the "
@@ -259,7 +259,9 @@ def _doctor(args) -> int:
 
     if (log_path := _active_log(args)) is not None:
         emit(f"log: {log_path}")
-    return run_doctor(args.config, local_only=args.local, emit=emit)
+    cancel = CancelToken()
+    with cancel_on_signals(cancel, (signal.SIGINT, signal.SIGTERM)):
+        return run_doctor(args.config, local_only=args.local, emit=emit, cancel=cancel)
 
 
 def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
@@ -451,32 +453,23 @@ def _run_points(tech: Tech, plan, sweep_id: str, csv_out: PointsCsv) -> tuple[li
             # `solve` is read here, not bound at import, so tests can patch longhaul.cli.solve.
             for point in run_sweep(tech, plan, sweep_id, cancel=cancel, solve_fn=solve):
                 inbox.put(point)
+        except Cancelled:
+            cancel.cancel()
         except BaseException as e:  # noqa: BLE001  re-raised in the main thread
             box["error"] = e
         finally:
             inbox.put(done)
 
-    interrupted = False
-
-    def on_sigint(signum, frame) -> None:
-        # Cancel instead of raising, so Ctrl-C never lands between a point and its CSV row.
-        nonlocal interrupted
-        interrupted = True
-        cancel.cancel()
-
-    previous = signal.signal(signal.SIGINT, on_sigint)
-    try:
+    with cancel_on_signals(cancel, (signal.SIGINT, signal.SIGTERM)):
         threading.Thread(target=work, daemon=True).start()
         points: list[PointResult] = []
         while (item := inbox.get()) is not done:
             points.append(item)
             csv_out.write(item, sweep_id)
             print(_point_line(len(points), plan.point_count, item, plan.x_param), flush=True)
-    finally:
-        signal.signal(signal.SIGINT, previous)
     if "error" in box:
         raise box["error"]
-    return points, interrupted
+    return points, cancel.cancelled
 
 
 def _sweep(args) -> int:
@@ -489,7 +482,7 @@ def _sweep(args) -> int:
     tech = _load(args.config, run=getattr(args, "_run", None))
     _begin_run(tech)
     if (code := _replay_guard(spec.provenance.settings if spec.provenance else None,
-                              tech, args.strict)):
+                              tech, args.strict, sigma=spec.fixed.get("sigma"))):
         return code
     if args.max_points is not None:
         spec = replace(spec, max_points=args.max_points)
@@ -581,7 +574,7 @@ def _optimize(args) -> int:
     if args.budget_sims is not None:
         problem = replace(problem, budget_sims=args.budget_sims)
     if (code := _replay_guard(problem.provenance.settings if problem.provenance else None,
-                              tech, args.strict)):
+                              tech, args.strict, sigma=problem.sigma)):
         return code
     if args.out is not None:
         directory = args.out

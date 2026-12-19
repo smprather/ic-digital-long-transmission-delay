@@ -53,6 +53,8 @@ def parse_solve(doc: dict) -> SolveFile:
             raise PlanError("solve.over_layer was renamed solve.above_layer")
     raw = _table(raw_solve, "solve", PARAMS)
     values = {k: _coerce(k, v, f"solve.{k}") for k, v in raw.items()}
+    if "max_tran_ns" in values and values["max_tran_ns"] <= 0:
+        raise PlanError("solve.max_tran_ns must be positive")
     return SolveFile(values, sides=parse_sides_table(doc.get("sides")))
 
 

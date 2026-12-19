@@ -128,11 +128,25 @@ def test_status_words(word, status):
     assert runner.calls == [["bjobs", "-a", "-o", "JOBID STAT JOB_NAME", "123"]]
 
 
-def test_status_falls_back_to_the_plain_table_without_fields():
-    runner = Runner(ToolOutput(0, "no fields here\n", "", 0.1),
+@pytest.mark.parametrize("code", [0, 255])
+def test_status_falls_back_to_the_plain_table_without_fields(code):
+    runner = Runner(ToolOutput(code, "no fields here\n", "", 0.1),
                     ToolOutput(0, "JOBID USER STAT QUEUE\n123 mylesp RUN normal\n", "", 0.1))
     assert LsfScheduler(runner).status("123") == ("running", "")
     assert runner.calls[1] == ["bjobs", "-a", "123"]
+
+
+def test_status_accepts_gone_from_plain_fallback():
+    runner = Runner(ToolOutput(255, "", "invalid -o", 0.1),
+                    ToolOutput(255, "", "Job <123> is not found", 0.1))
+    assert LsfScheduler(runner).status("123") == ("gone", "")
+
+
+def test_pending_reason_preserves_cancellation():
+    def cancelled(*args, **kwargs):
+        raise Cancelled("cancelled")
+    with pytest.raises(Cancelled):
+        LsfScheduler(cancelled).pending_reason("123")
 
 
 def test_parse_status_short_row_has_no_name_column():
@@ -197,7 +211,7 @@ def test_find_by_name():
 
 
 def test_find_returns_none_when_absent():
-    runner = Runner(ToolOutput(255, "", "Job <1> is not found\n", 0.1))
+    runner = Runner(ToolOutput(255, "", "Job <longhaul-abc-1> is not found\n", 0.1))
     assert LsfScheduler(runner).find("longhaul-abc-1") is None
 
 
@@ -954,6 +968,19 @@ def test_lsf_response_with_an_unknown_value_is_refused(tmp_path):
     sched.on_submit = submit
     with pytest.raises(SimulationFailed, match="do not match"):
         executor(tmp_path, sched).run_probe(probe_job(), work_dir(tmp_path))
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_submitted_job_is_killed_if_progress_raises(tmp_path, error_type):
+    scheduler = FakeScheduler()
+    run = executor(tmp_path, scheduler)
+
+    def interrupt(message):
+        raise error_type("progress interrupted")
+
+    with pytest.raises(error_type):
+        run.run_probe(probe_job(), work_dir(tmp_path), progress=interrupt)
+    assert scheduler.cancelled == ["100"]
 
 
 def test_an_ambiguous_submission_is_adopted_not_resubmitted(tmp_path):

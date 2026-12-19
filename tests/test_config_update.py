@@ -252,6 +252,35 @@ def test_an_added_key_goes_after_the_last_key_not_into_the_next_header_comment()
     assert tomllib.loads(new)["rc"]["magic_layers"] == {"Metal1": "metal1"}
 
 
+def test_gui_config_write_validates_and_preserves_a_symlink(tmp_path, monkeypatch):
+    from longhaul.config_update import update_pi_per_span
+
+    config = _copy_demo(tmp_path)
+    alias = tmp_path / "alias.toml"
+    alias.symlink_to(config)
+
+    def readonly_directory(*args, **kwargs):
+        raise PermissionError("read-only directory")
+
+    monkeypatch.setattr("longhaul.config_update.tempfile.mkstemp", readonly_directory)
+    update_pi_per_span(alias, 4)
+    assert alias.is_symlink()
+    assert load_config(config).pi_per_span == 4
+
+
+def test_default_writer_preserves_dotted_and_inline_tables():
+    from longhaul.config_update import Option, _updated_text
+
+    text = '[spice]\nlpe.prebuilt = ["cells"]\n[measure]\nir_drop = { window_start_pct = 10 }\n'
+    updated = _updated_text(text, [
+        Option("spice.lpe.reduce.test", True, "Nested reducer setting."),
+        Option("measure.ir_drop.window_end_pct", 90, "Inline measurement setting."),
+    ])
+    parsed = tomllib.loads(updated)
+    assert parsed["spice"]["lpe"] == {"prebuilt": ["cells"], "reduce": {"test": True}}
+    assert parsed["measure"]["ir_drop"] == {"window_start_pct": 10, "window_end_pct": 90}
+
+
 def test_update_reduce_settings_preserves_comments_and_validates(tmp_path):
     from conftest import CONFIG
     from longhaul.config_update import read_raw_reduce_binary, update_reduce_settings

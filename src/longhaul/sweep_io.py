@@ -65,11 +65,11 @@ def lacks_fingerprint(recorded: dict) -> bool:
     return FINGERPRINT_KEY not in recorded
 
 
-def replay_report(recorded: dict, tech) -> tuple[list[str], bool]:
+def replay_report(recorded: dict, tech, *, sigma: float | None = None) -> tuple[list[str], bool]:
     """The recorded settings that no longer match, and whether the record predates
     run fingerprints. A missing fingerprint is not a changed setting - it cannot be
     compared - so the caller reports it as its own diagnostic."""
-    changed = changed_settings(recorded, provenance_settings(tech))
+    changed = changed_settings(recorded, provenance_settings(tech, sigma=sigma))
     pre_fingerprint = lacks_fingerprint(recorded)
     if pre_fingerprint:
         changed = [k for k in changed if k != FINGERPRINT_KEY]
@@ -80,11 +80,13 @@ def replay_changes(spec: SweepSpec, tech) -> list[str]:
     """The settings that differ from the ones this sweep was recorded with."""
     if spec.provenance is None:
         return []
-    return replay_report(spec.provenance.settings, tech)[0]
+    return replay_report(spec.provenance.settings, tech, sigma=spec.fixed.get("sigma"))[0]
 
 
 def write_sweep_toml(directory: Path, plan: SweepPlan, tech, sweep_id: str,
                      *, sigma: float | None = None) -> Path:
+    if sigma is None:
+        sigma = plan.spec.fixed.get("sigma")
     prov = Provenance(
         config=str(Path(tech.cfg.path).resolve()), version=longhaul.__version__,
         sweep_id=sweep_id, settings=provenance_settings(tech, sigma=sigma),

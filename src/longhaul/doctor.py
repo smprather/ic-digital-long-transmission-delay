@@ -309,6 +309,9 @@ def run_doctor(config: Path, *, local_only: bool = False,
             fail(str(e), "fix the config and rerun doctor")
         if cfg is not None:
             for key, path in _named_paths(cfg):
+                if (key == "liberty_index_dir" or key.startswith("lpe_prebuilt[")
+                        or (key == "reduce_binary" and cfg.reduce_algorithm == "none")):
+                    continue
                 if not path.exists():
                     fail(f"{key}: {path} does not exist",
                          "create the file or fix the path in the config")
@@ -389,7 +392,7 @@ def run_doctor(config: Path, *, local_only: bool = False,
                    f"worst transition {worst * 1e9:.4g} ns in {wall:.3g} s")
             except Cancelled:
                 raise
-            except (SimulationFailed, RouteError, ValueError, OSError) as e:
+            except (ConfigError, SimulationFailed, RouteError, ValueError, OSError) as e:
                 fail(f"local sample failed: {e}"
                      + (f"; staging kept at {preserved_local}"
                         if preserved_local else ""),
@@ -498,7 +501,7 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
                                      progress=lambda m: emit(m), cancel=cancel)
     except Cancelled:
         raise
-    except SimulationFailed as e:
+    except (ConfigError, SimulationFailed) as e:
         try:
             preserved = _preserve_doctor_staging(staging, run, "farm")
         except OSError:
@@ -533,7 +536,12 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
              "can lag the scheduler's DONE by more than half the grace period")
     else:
         ok(f"response visible {stats.transfer_s:.3g} s after DONE")
-    values = _measure(outcome, route, end)
+    try:
+        values = _measure(outcome, route, end)
+    except (ConfigError, SimulationFailed) as error:
+        fail(f"farm sample measurements failed: {error}")
+        _bkill_check(settings, ok, fail, cancel, work_dir=farm.work_dir, run=run)
+        return
     rise, fall, worst = values
     text = (f"job {stats.job_id} on {stats.host}: queue {stats.queue_wait_s:.3g} s, "
             f"run {stats.runtime_s:.3g} s, rise {rise * 1e9:.4g} ns, "

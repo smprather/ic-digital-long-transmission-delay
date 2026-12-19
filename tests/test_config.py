@@ -546,6 +546,19 @@ def _config_with_lsf(tmp_path, body: str) -> Path:
     return path
 
 
+@pytest.mark.parametrize(("key", "value"), [
+    ("wire.spacing_factor.min", 0.0),
+    ("wire.below_scale.min", -1.0),
+    ("wire.above_scale.min", -1.0),
+    ("wire.via_cuts.choices", [0, 1, 2, 3]),
+    ("cells.regex", "["),
+    ("liberty.pvt_regex", "no_named_capture"),
+])
+def test_config_rejects_invalid_ranges_and_regexes_at_load(tmp_path, key, value):
+    with pytest.raises(ConfigError, match=re.escape(key)):
+        load_config(config_with_key(tmp_path, key, value))
+
+
 def test_lsf_execution_settings_are_optional():
     assert load_config(CONFIG).execution_lsf is None
 
