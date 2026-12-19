@@ -96,7 +96,22 @@ grep -q 'configs/sg13cmos5l_slow.toml' "$SCRATCH/sdist-files.txt" \
     || fail "the sdist does not carry the shipped configs"
 echo "smoke: sdist carries configs/sg13cmos5l_slow.toml"
 
-select_reducer
+# The installed wheel's own reducer is Longhaul's only default, so that is the
+# one to smoke: an override is used only when it cannot run on this host.
+packaged=$(./venv/bin/python -I -c \
+    'from longhaul.config import PACKAGED_REDUCER; print(PACKAGED_REDUCER)')
+case "$(realpath -m "$packaged")" in
+    "$(realpath "$SCRATCH/venv")"/*) ;;
+    *) fail "the packaged RC reducer is not inside the install: $packaged" ;;
+esac
+[ -x "$packaged" ] || fail "the wheel does not ship an executable RC reducer at $packaged"
+if "$packaged" -h >/dev/null 2>&1; then
+    unset LONGHAUL_REDUCER
+    echo "smoke: packaged RC reducer runs at $packaged"
+else
+    echo "smoke: the packaged RC reducer does not run on this host; using an override"
+    select_reducer
+fi
 
 unset XDG_CACHE_HOME MPLCONFIGDIR
 export LONGHAUL_ROOT="$SCRATCH/core root"
