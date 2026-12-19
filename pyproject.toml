@@ -9,7 +9,7 @@ classifiers = [
 ]
 dependencies = [
     # Pre-built EL8 wheels live in vendor/wheels (see vendor/PINNED.md and [tool.uv]).
-    "open-eda-file-tools==2026.12.17",
+    "open-eda-file-tools==2026.12.19",
     # The CLI load progress bar (stderr only; nothing renders off a terminal).
     "rich",
     # Format-preserving TOML edits for the config updater (pure Python).

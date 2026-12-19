@@ -76,7 +76,7 @@ designs in batches to find the best layer, width and driver for a route.
 - Nothing extra for
   [`open-eda-file-tools`](https://github.com/smprather/open-eda-file-tools) or
   [`lsf-emulator`](https://github.com/smprather/lsf-emulator): pre-built wheels
-  (`2026.12.17` EL8 `manylinux_2_28` for Python 3.14 and 3.15, and `0.3.0` pure
+  (`2026.12.19` EL8 `manylinux_2_28` for Python 3.14 and 3.15, and `0.3.0` pure
   Python) live in `vendor/wheels/` and are wired into `[tool.uv] find-links` in
   `pyproject.toml`, so neither development syncs nor airgapped builds need
   GitHub access or Rust/cargo at install time.
@@ -175,7 +175,7 @@ cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 
 The wheel is tagged `py3-none-linux_x86_64` for the bundled reducer and demo
 OSDI modules. To run from source on a different architecture, build
-`open-eda-file-tools==2026.12.17` from its `v2026.12.17` release source
+`open-eda-file-tools==2026.12.19` from its `v2026.12.19` release source
 archive (`maturin`), build the reducer locally, set `$LONGHAUL_REDUCER` to its
 path, and use a config that names native OSDI modules for your host. Then run
 `PYTHONPATH=src python -m longhaul.cli solve --config X` from the source tree.

@@ -329,3 +329,27 @@ def test_the_demo_catalog_has_no_prefilter_warnings():
     libs, _pvt, _th = load_libraries(cfg)
     catalog = build_catalog(cfg, libs)
     assert not [w for w in catalog.warnings if "pre-filter" in w or "contributes no" in w]
+
+
+# --- Issue #61: Spectre-syntax schematic netlists give exact port lists ------
+
+
+@pytest.mark.parametrize("text", [
+    "simulator lang=spectre\nsubckt INV A Y \\\n  VDD VSS\nends INV\n",
+    "simulator lang=spectre\nsubckt INV (A Y VDD VSS) w=1u\nends INV\n",
+    "simulator lang=spectre\nsubckt INV A Y // a comment\n+ VDD VSS\nends INV\n",
+    "simulator lang=spectre\ninline subckt INV A Y VDD VSS\nends INV\n",
+    "* mixed\n.subckt BUF A X VDD VSS\n.ends\nsimulator lang=spectre\n"
+    "subckt INV A Y VDD VSS\nends INV\nsimulator lang=spice\n",
+], ids=["backslash", "parenthesised", "comment-then-plus", "inline", "mixed"])
+def test_spectre_syntax_subckts_read_with_exact_ports(tmp_path, text):
+    path = tmp_path / "cells.scs"
+    path.write_text(text)
+    subckts = read_subckts([path])
+    assert subckts["inv"] == ("A", "Y", "VDD", "VSS")
+
+
+def test_a_spectre_subckt_with_a_comment_and_no_ports_does_not_raise(tmp_path):
+    path = tmp_path / "cells.scs"
+    path.write_text("simulator lang=spectre\nsubckt INV // comment\nends INV\n")
+    assert read_subckts([path])["inv"] == ()
