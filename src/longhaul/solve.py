@@ -367,11 +367,11 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
         if stop_on_failure and failures:
             message, logs = _first_failure(failures)
             return "failed", None, message, logs
-        if spent:
-            return "budget", None, None, ()
         hi, lo = _aimed_bounds(done, max_tran_s)
         if hi is not None and (hi == 1 or hi - 1 == lo):
             return "met", done[hi], None, ()
+        if spent:
+            return "budget", None, None, ()
         upper = hi
         gap = _aimed_feasibility_gap(done) if hi is None else None
         if gap is not None:
@@ -390,7 +390,17 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
             # still-unprobed count meets the slew limit and settles in time.
             candidate = (lo + upper) // 2
         elif hi is None and max_stages in done:
-            return "cannot_meet", None, None, ()
+            if done[max_stages].infeasible is None:
+                return "cannot_meet", None, None, ()
+            # We reached the cap before finding a count that settles. A
+            # smaller count may settle and pass, and an unresolved error
+            # prevents declaring the whole range infeasible.
+            if failures:
+                message, logs = _first_failure(failures)
+                return "failed", None, message, logs
+            candidate = next((n for n in range(max_stages - 1, 0, -1) if n not in done), 0)
+            if candidate == 0:
+                return "cannot_meet", None, None, ()
         else:
             candidate = _aimed_candidate(done, lo, hi, max_tran_s, max_stages)
 

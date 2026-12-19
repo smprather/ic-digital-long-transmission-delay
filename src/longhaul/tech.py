@@ -393,8 +393,10 @@ class Tech:
         cancel); different cells still prepare in parallel. The coarse search
         can request ideal wiring with a separate cache entry per cell.
         """
-        override = ideal_cell and self.cfg.reduce_algorithm != "ideal-cell"
-        cfg = (replace(self.cfg, reduce_algorithm="ideal-cell", reduce_binary=PACKAGED_REDUCER)
+        override = ideal_cell and (self.cfg.reduce_algorithm != "ideal-cell"
+                                   or self.cfg.reduce_merge_devices is False)
+        cfg = (replace(self.cfg, reduce_algorithm="ideal-cell", reduce_binary=PACKAGED_REDUCER,
+                       reduce_merge_devices=None)
                if override else self.cfg)
         cells_by_name = {}
         for cell in cells:

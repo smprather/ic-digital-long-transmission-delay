@@ -21,7 +21,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from longhaul.config import REDUCE_ALGORITHMS, Config, resolve_reducer_binary
+from longhaul.config import (
+    REDUCE_ALGORITHMS, Config, parse_reduce_merge_options, resolve_reducer_binary,
+)
 from longhaul.config_update import read_raw_reduce_binary, update_reduce_settings
 from longhaul.errors import ConfigError
 
@@ -95,6 +97,21 @@ class ReduceSettingsPage(QWidget):
         )
         form.addRow("", self.short_body_check)
 
+        self.merge_devices_combo = QComboBox(self)
+        for label, policy in (("Algorithm default", None), ("Enabled", True), ("Disabled", False)):
+            self.merge_devices_combo.addItem(label, policy)
+        form.addRow("Parallel MOSFET merging", self.merge_devices_combo)
+        self.merge_keys_edit = QLineEdit(self)
+        self.merge_keys_edit.setPlaceholderText("Exact match")
+        self.merge_keys_edit.setToolTip("Comma-separated parameters that must match")
+        form.addRow("Merge key parameters", self.merge_keys_edit)
+        self.merge_bucket_edit = QLineEdit(self)
+        self.merge_bucket_edit.setToolTip("Maximum fingers per group. Use 0 for no limit.")
+        form.addRow("Merge bucket size", self.merge_bucket_edit)
+        self.merge_sort_edit = QLineEdit(self)
+        self.merge_sort_edit.setToolTip("Optional parameter to sort by before splitting buckets")
+        form.addRow("Merge sort parameter", self.merge_sort_edit)
+
         binary_row = QHBoxLayout()
         self.binary_edit = QLineEdit(self)
         self.binary_edit.setPlaceholderText("bin/spice-subckt-rc-reduce or $LONGHAUL_REDUCER")
@@ -122,6 +139,10 @@ class ReduceSettingsPage(QWidget):
         self.r_threshold_edit.textChanged.connect(lambda *_: self.edited.emit())
         self.short_body_check.toggled.connect(lambda *_: self.edited.emit())
         self.binary_edit.textChanged.connect(lambda *_: self.edited.emit())
+        self.merge_devices_combo.currentIndexChanged.connect(lambda *_: self.edited.emit())
+        for edit in (self.merge_keys_edit, self.merge_bucket_edit, self.merge_sort_edit):
+            edit.textChanged.connect(lambda *_: self.edited.emit())
+
 
     def _browse_binary(self) -> None:
         start_dir = str(self._cfg.config_dir)
@@ -144,6 +165,9 @@ class ReduceSettingsPage(QWidget):
         self.short_body_check.setEnabled(reducing)
         self.binary_edit.setEnabled(reducing)
         self.browse_button.setEnabled(reducing)
+        for control in (self.merge_devices_combo, self.merge_keys_edit,
+                        self.merge_bucket_edit, self.merge_sort_edit):
+            control.setEnabled(reducing)
         env_override = os.environ.get("LONGHAUL_REDUCER", "").strip()
         if not reducing:
             note = "Reduction disabled: full RC netlists will be simulated directly."
@@ -169,6 +193,11 @@ class ReduceSettingsPage(QWidget):
         self.max_fill_spin.setValue(int(cfg.reduce_max_fill))
         self.r_threshold_edit.setText(f"{cfg.reduce_r_threshold:g}")
         self.short_body_check.setChecked(bool(cfg.reduce_short_body_to_rail))
+        self.merge_devices_combo.setCurrentIndex(
+            self.merge_devices_combo.findData(cfg.reduce_merge_devices))
+        self.merge_keys_edit.setText(", ".join(cfg.reduce_merge_key_params))
+        self.merge_bucket_edit.setText(str(cfg.reduce_merge_bucket))
+        self.merge_sort_edit.setText(cfg.reduce_merge_sort_param)
         if binary_text is not None:
             raw_binary = binary_text
         else:
@@ -199,6 +228,19 @@ class ReduceSettingsPage(QWidget):
                     f"spice.lpe.reduce.r_threshold must be finite and >= 0, got {r_threshold!r}")
         else:
             r_threshold = float(self._cfg.reduce_r_threshold)
+        merge_options = self._cfg.reduce_merge_options()
+        if algorithm != "none":
+            try:
+                bucket = int(self.merge_bucket_edit.text())
+            except ValueError:
+                raise ConfigError("spice.lpe.reduce.merge_bucket must be an integer") from None
+            keys = self.merge_keys_edit.text().strip()
+            table = {"merge_bucket": bucket, "merge_key_params": keys.split(",") if keys else [],
+                     "merge_sort_param": self.merge_sort_edit.text()}
+            policy = self.merge_devices_combo.currentData()
+            if policy is not None:
+                table["merge_devices"] = policy
+            merge_options = parse_reduce_merge_options(table)
         binary_text = self.binary_edit.text().strip()
         return {
             "algorithm": algorithm,
@@ -207,6 +249,7 @@ class ReduceSettingsPage(QWidget):
             "r_threshold": r_threshold,
             "short_body_to_rail": bool(self.short_body_check.isChecked()),
             "binary_text": binary_text,
+            "merge_options": merge_options,
         }
 
 
@@ -327,6 +370,7 @@ class ConfigDialog(QDialog):
                 r_threshold=values["r_threshold"],
                 short_body_to_rail=values["short_body_to_rail"],
                 binary=values["binary_text"],
+                merge_options=values["merge_options"],
             )
             self._active_binary_text = None
             if self._on_apply is not None:

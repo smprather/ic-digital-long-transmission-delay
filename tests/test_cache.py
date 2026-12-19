@@ -477,6 +477,17 @@ def test_run_settings_is_the_key_payload_without_route_and_n(pdk, fake_tech):
     assert run_settings(other)["files_sha256"] != s["files_sha256"]
 
 
+def test_run_settings_record_effective_device_merge_options(fake_tech):
+    before = run_settings(fake_tech)["reduce"]
+    assert before["merge_devices"] is True and before["merge_key_params"] == []
+    fake_tech.cfg = dataclasses.replace(
+        fake_tech.cfg, reduce_merge_devices=False, reduce_merge_key_params=("w",),
+        reduce_merge_bucket=3, reduce_merge_sort_param="sa")
+    after = run_settings(fake_tech)["reduce"]
+    assert (after["merge_devices"], after["merge_key_params"],
+            after["merge_bucket"], after["merge_sort_param"]) == (False, ["w"], 3, "sa")
+
+
 def test_run_settings_record_rc_backend_and_options(pdk, fake_tech):
     import datetime
 

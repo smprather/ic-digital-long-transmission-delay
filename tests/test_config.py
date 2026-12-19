@@ -197,6 +197,31 @@ def test_the_retired_reducer_path_falls_back_to_the_packaged_binary(monkeypatch,
     assert resolve_reducer_binary(str(old), tmp_path) == old
 
 
+def test_reducer_merge_options_parse(tmp_path):
+    source = CONFIG.read_text().replace(
+        'algorithm = "ideal-cell"', 'algorithm = "ideal-cell"\nmerge_devices = false\n'
+        'merge_key_params = ["W", "L"]\nmerge_bucket = 2\nmerge_sort_param = "SA"')
+    path = tmp_path / "merge.toml"
+    path.write_text(source)
+    cfg = load_config(path)
+    assert cfg.reduce_merge_options() == dict(
+        merge_devices=False, merge_key_params=("l", "w"), merge_bucket=2, merge_sort_param="sa")
+
+
+@pytest.mark.parametrize(("line", "key"), [
+    ("merge_bucket = -1", "merge_bucket"),
+    ('merge_key_params = [""]', "merge_key_params"),
+    ('merge_key_params = ["W", "w"]', "merge_key_params"),
+    ('merge_key_params = ["M"]', "merge_key_params"),
+    ('merge_sort_param = "sa"', "merge_sort_param"),
+])
+def test_reducer_rejects_invalid_merge_options(tmp_path, line, key):
+    path = tmp_path / "merge.toml"
+    path.write_text(CONFIG.read_text().replace('algorithm = "ideal-cell"', f'algorithm = "ideal-cell"\n{line}'))
+    with pytest.raises(ConfigError, match=f"spice.lpe.reduce.{key}"):
+        load_config(path)
+
+
 def test_prebuilt_netlist_directories_are_optional(tmp_path):
     assert load_config(REFERENCE_CONFIG).lpe_prebuilt == ()
     text = REFERENCE_CONFIG.read_text().replace(

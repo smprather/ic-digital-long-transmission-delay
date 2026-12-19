@@ -32,8 +32,6 @@ const SYMMETRIC_FET_PARAMS: &[&str] = &[
     "xw",
     "ld",
     "wd",
-    "rgeo",
-    "geomod",
     "ngcon",
     "rgatemod",
     "rbodymod",
@@ -46,7 +44,6 @@ const SYMMETRIC_FET_PARAMS: &[&str] = &[
     "acnqsmod",
     "swgeo",
     "swgatemod",
-    "swjunasy",
     "swrgeo",
     "delvto",
     "mulu0",
@@ -57,10 +54,60 @@ const SYMMETRIC_FET_PARAMS: &[&str] = &[
     "dta",
 ];
 
+/// Mode selectors that describe the drain and source ends differently. A
+/// device carrying one may only be flipped when it is zero, which selects the
+/// symmetric case: isolated/isolated for `geomod`, no diffusion resistance for
+/// `rgeo`, and drain junctions sharing the source parameters for `swjunasy`.
+const ZERO_SYMMETRIC_FET_PARAMS: &[&str] = &["geomod", "rgeo", "swjunasy"];
+
+/// Name fragments that mark a subcircuit model as a FET wrapper, matched as the
+/// prefix of a token between non-alphanumeric separators (`nch_svt_mac`,
+/// `sg13_lv_nmos`, `sky130_fd_pr__nfet_01v8`).
+const FET_NAME_PREFIXES: &[&str] = &["nmos", "pmos", "nfet", "pfet", "nch", "pch"];
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ParamKeyValue {
     Numeric(String),
     Raw(String),
+    /// A finite number outside `--merge-key-params`, combined by m-weighted
+    /// mean. Only its presence is part of the key.
+    Averaged,
+}
+
+/// How `merge_parallel_devices_with` groups and combines fingers.
+#[derive(Clone, Debug, Default)]
+pub struct MergeOptions {
+    /// Additional four-terminal FET wrapper model names (`--fet-models`).
+    pub fet_models: BTreeSet<String>,
+    /// When set, only these parameters (case-insensitive, each also covering
+    /// its drain/source partner) must match. Other finite numeric parameters
+    /// are m-weighted averaged; other symbolic ones must still match. When
+    /// unset, every parameter outside `m` and the junctions must match.
+    pub key_params: Option<BTreeSet<String>>,
+    /// Splits each group into runs of at most this many fingers.
+    pub bucket: Option<usize>,
+    /// Orders each group by this numeric parameter before bucketing.
+    pub sort_param: Option<String>,
+}
+
+/// One merged instance: the survivor's name, every input finger it absorbed
+/// (survivor first, then input order), and the resulting multiplicity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceMerge {
+    pub survivor: String,
+    pub members: Vec<String>,
+    pub m: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceMergeResult {
+    pub subcircuit: Subcircuit,
+    pub merges: Vec<DeviceMerge>,
+}
+
+struct Context {
+    extra_lower: BTreeSet<String>,
+    key_lower: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -94,6 +141,7 @@ struct Candidate {
     params: Vec<ParamEntry>,
     m: f64,
     pos_junctions: [Option<f64>; 4],
+    averaged: BTreeMap<String, f64>,
     key: GroupKey,
 }
 
@@ -102,10 +150,14 @@ struct Candidate {
 ///
 /// Safety rules:
 /// - Never folds instances into `nf` or `ng` (always accumulates `m` cleanly).
+/// - Treats a 4-pin `X` as a FET only when its model is recognised (including
+///   `--fet-models`), or when its name looks like a FET and it carries FET
+///   geometry (`l` with `w` or `nfin`). Neither signal alone is enough.
 /// - Canonicalizes drain/source pin order (`D <-> S`, swapping `ad<->as`,
-///   `pd<->ps`, `nrd<->nrs`, `sa<->sb`) ONLY when all parameter keys belong to a
-///   known symmetric/swappable FET parameter set; devices with unfamiliar
-///   parameters keep their original `(D, S)` orientation.
+///   `pd<->ps`, `nrd<->nrs`, `sa<->sb`, `rbpd<->rbps`, `rbdb<->rbsb`) ONLY when
+///   all parameter keys belong to a known symmetric/swappable FET parameter set
+///   and any `geomod`/`rgeo`/`swjunasy` is zero; other devices keep their
+///   original `(D, S)` orientation.
 /// - Weighted-averages explicit positive `ad`/`as`/`pd`/`ps` across merged
 ///   fingers without mixing omitted, zero, or expression-valued junctions.
 /// - Never merges devices whose current is probed by name (`I(name)`), or lines
@@ -114,40 +166,103 @@ pub fn merge_parallel_devices(
     subckt: &Subcircuit,
     extra_fet_models: &BTreeSet<String>,
 ) -> Subcircuit {
+    let options = MergeOptions {
+        fet_models: extra_fet_models.clone(),
+        ..MergeOptions::default()
+    };
+    merge_parallel_devices_with(subckt, &options).subcircuit
+}
+
+/// [`merge_parallel_devices`] with configurable grouping, also returning each
+/// merge for reporting. `MergeOptions::default()` gives the strict exact-match
+/// behaviour.
+pub fn merge_parallel_devices_with(
+    subckt: &Subcircuit,
+    options: &MergeOptions,
+) -> DeviceMergeResult {
     let observed = observed_devices(&subckt.elements);
-    let extra_lower: BTreeSet<String> = extra_fet_models
-        .iter()
-        .map(|name| name.to_ascii_lowercase())
-        .collect();
+    let context = Context {
+        extra_lower: options
+            .fet_models
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect(),
+        key_lower: options.key_params.as_ref().map(|names| {
+            let mut keys = BTreeSet::new();
+            for name in names {
+                let lower = name.to_ascii_lowercase();
+                if let Some(partner) = swap_ds_key(&lower) {
+                    keys.insert(partner.to_string());
+                }
+                keys.insert(lower);
+            }
+            keys
+        }),
+    };
+    let sort_lower = options
+        .sort_param
+        .as_ref()
+        .map(|name| name.to_ascii_lowercase());
+    let bucket = options.bucket.unwrap_or(usize::MAX).max(1);
 
-    let mut groups: HashMap<GroupKey, Vec<Candidate>> = HashMap::new();
-    let mut element_group: Vec<Option<GroupKey>> = vec![None; subckt.elements.len()];
-
+    // Groups in order of first appearance, so reports are deterministic.
+    let mut group_of: HashMap<GroupKey, usize> = HashMap::new();
+    let mut groups: Vec<Vec<Candidate>> = Vec::new();
     for (index, elem) in subckt.elements.iter().enumerate() {
-        let Some(candidate) = analyze_candidate(index, elem, &observed, &extra_lower) else {
+        let Some(candidate) = analyze_candidate(index, elem, &observed, &context) else {
             continue;
         };
-        let key = candidate.key.clone();
-        element_group[index] = Some(key.clone());
-        groups.entry(key).or_default().push(candidate);
+        let slot = *group_of.entry(candidate.key.clone()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[slot].push(candidate);
     }
 
     let mut merged_at: HashMap<usize, Element> = HashMap::new();
     let mut absorbed: Vec<bool> = vec![false; subckt.elements.len()];
+    let mut merges = Vec::new();
 
-    for group in groups.into_values() {
+    for mut group in groups {
         if group.len() < 2 {
             continue;
         }
-        let first_idx = group[0].index;
-        for member in &group[1..] {
-            absorbed[member.index] = true;
+        if let Some(sort_lower) = &sort_lower {
+            // Stable, so equal values keep input order.
+            group.sort_by(|a, b| {
+                let (a, b) = (a.numeric_param(sort_lower), b.numeric_param(sort_lower));
+                match (a, b) {
+                    (Some(a), Some(b)) => a.total_cmp(&b),
+                    // Missing values sort last.
+                    (a, b) => a.is_none().cmp(&b.is_none()),
+                }
+            });
         }
-        merged_at.insert(
-            first_idx,
-            build_merged_element(&subckt.elements[first_idx], &group),
-        );
+        for chunk in group.chunks_mut(bucket) {
+            if chunk.len() < 2 {
+                continue;
+            }
+            chunk.sort_by_key(|candidate| candidate.index);
+            let first_idx = chunk[0].index;
+            for member in &chunk[1..] {
+                absorbed[member.index] = true;
+            }
+            let merged = build_merged_element(&subckt.elements[first_idx], chunk);
+            merges.push((
+                first_idx,
+                DeviceMerge {
+                    survivor: merged.name.clone(),
+                    members: chunk
+                        .iter()
+                        .map(|candidate| subckt.elements[candidate.index].name.clone())
+                        .collect(),
+                    m: merged.params.get("m").cloned().unwrap_or_default(),
+                },
+            ));
+            merged_at.insert(first_idx, merged);
+        }
     }
+    merges.sort_by_key(|(index, _)| *index);
 
     let mut elements = Vec::with_capacity(subckt.elements.len());
     for (index, elem) in subckt.elements.iter().enumerate() {
@@ -161,11 +276,24 @@ pub fn merge_parallel_devices(
         }
     }
 
-    Subcircuit {
-        name: subckt.name.clone(),
-        ports: subckt.ports.clone(),
-        elements,
-        raw_params: subckt.raw_params.clone(),
+    DeviceMergeResult {
+        subcircuit: Subcircuit {
+            name: subckt.name.clone(),
+            ports: subckt.ports.clone(),
+            elements,
+            raw_params: subckt.raw_params.clone(),
+        },
+        merges: merges.into_iter().map(|(_, merge)| merge).collect(),
+    }
+}
+
+impl Candidate {
+    fn numeric_param(&self, key_lower: &str) -> Option<f64> {
+        self.params
+            .iter()
+            .find(|entry| entry.key_lower == key_lower)
+            .and_then(|entry| parse_value(&entry.val).ok())
+            .filter(|value| value.is_finite())
     }
 }
 
@@ -187,6 +315,23 @@ struct ParsedDeviceLine {
     params: Vec<ParamEntry>,
 }
 
+fn has_fet_name(model: &str) -> bool {
+    model
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            FET_NAME_PREFIXES
+                .iter()
+                .any(|prefix| token.starts_with(prefix))
+        })
+}
+
+fn flips_symmetrically(entry: &ParamEntry) -> bool {
+    let key = entry.key_lower.as_str();
+    SYMMETRIC_FET_PARAMS.contains(&key)
+        || (ZERO_SYMMETRIC_FET_PARAMS.contains(&key) && parse_value(&entry.val) == Ok(0.0))
+}
+
 fn has_param(params: &[ParamEntry], target_lower: &str) -> bool {
     params.iter().any(|entry| entry.key_lower == target_lower)
 }
@@ -195,7 +340,7 @@ fn analyze_candidate(
     index: usize,
     elem: &Element,
     observed: &BTreeSet<String>,
-    extra_lower: &BTreeSet<String>,
+    context: &Context,
 ) -> Option<Candidate> {
     if elem.is_text_only()
         || !matches!(elem.element_type.as_str(), "M" | "X")
@@ -212,8 +357,9 @@ fn analyze_candidate(
 
     let parsed = parse_device_line(&elem.raw_line, &elem.nodes)?;
     let is_fet = elem.element_type == "M"
-        || fet_body_node(elem, extra_lower).is_some()
-        || (has_param(&parsed.params, "l")
+        || fet_body_node(elem, &context.extra_lower).is_some()
+        || (has_fet_name(&parsed.model)
+            && has_param(&parsed.params, "l")
             && (has_param(&parsed.params, "w") || has_param(&parsed.params, "nfin")));
     if !is_fet {
         return None;
@@ -228,9 +374,7 @@ fn analyze_candidate(
         elem.nodes[3].clone(),
     ];
 
-    let can_flip_ds = params
-        .iter()
-        .all(|entry| SYMMETRIC_FET_PARAMS.contains(&entry.key_lower.as_str()));
+    let can_flip_ds = params.iter().all(flips_symmetrically);
 
     if can_flip_ds && nodes[2].to_ascii_lowercase() < nodes[0].to_ascii_lowercase() {
         nodes.swap(0, 2);
@@ -244,6 +388,7 @@ fn analyze_candidate(
 
     let mut m_val = 1.0f64;
     let mut other_params = BTreeMap::new();
+    let mut averaged = BTreeMap::new();
     let mut junction_raw: [Option<String>; 4] = [None, None, None, None];
 
     for entry in &params {
@@ -255,14 +400,26 @@ fn analyze_candidate(
             m_val = parsed;
             continue;
         }
+        let is_key = context
+            .key_lower
+            .as_ref()
+            .is_none_or(|keys| keys.contains(&entry.key_lower));
         if let Some(j_idx) = JUNCTION_KEYS
             .iter()
             .position(|&name| name == entry.key_lower)
+            && (context.key_lower.is_none() || !is_key)
         {
             junction_raw[j_idx] = Some(entry.val.clone());
             continue;
         }
-        other_params.insert(entry.key_lower.clone(), normalize_param_value(&entry.val));
+        let normalized = normalize_param_value(&entry.val);
+        if !is_key && let ParamKeyValue::Numeric(_) = normalized {
+            let value = parse_value(&entry.val).expect("normalized as numeric");
+            averaged.insert(entry.key_lower.clone(), value);
+            other_params.insert(entry.key_lower.clone(), ParamKeyValue::Averaged);
+            continue;
+        }
+        other_params.insert(entry.key_lower.clone(), normalized);
     }
 
     let mut junction_keys = [
@@ -307,6 +464,7 @@ fn analyze_candidate(
         params,
         m: m_val,
         pos_junctions,
+        averaged,
         key,
     })
 }
@@ -453,6 +611,10 @@ fn swap_ds_key(key_lower: &str) -> Option<&'static str> {
         "nrs" => Some("nrd"),
         "sa" => Some("sb"),
         "sb" => Some("sa"),
+        "rbpd" => Some("rbps"),
+        "rbps" => Some("rbpd"),
+        "rbdb" => Some("rbsb"),
+        "rbsb" => Some("rbdb"),
         _ => None,
     }
 }
@@ -509,6 +671,8 @@ fn build_merged_element(original: &Element, group: &[Candidate]) -> Element {
             && let Some(avg) = &avg_junctions[j_idx]
         {
             avg.clone()
+        } else if let Some(&own) = survivor.averaged.get(&entry.key_lower) {
+            averaged_value(group, &entry.key_lower, own).unwrap_or_else(|| entry.val.clone())
         } else {
             entry.val.clone()
         };
@@ -546,6 +710,18 @@ fn build_merged_element(original: &Element, group: &[Candidate]) -> Element {
         params: params_map,
         raw_line: line,
     }
+}
+
+/// The m-weighted mean of a non-key parameter, or `None` when every finger
+/// already carries the survivor's value and its spelling can be kept.
+fn averaged_value(group: &[Candidate], key_lower: &str, own: f64) -> Option<String> {
+    let values: Vec<(f64, f64)> = group.iter().map(|c| (c.m, c.averaged[key_lower])).collect();
+    if values.iter().all(|&(_, value)| value == own) {
+        return None;
+    }
+    let total_m: f64 = values.iter().map(|&(m, _)| m).sum();
+    let mean: f64 = values.iter().map(|&(m, value)| m / total_m * value).sum();
+    Some(format_netlist_value(mean))
 }
 
 fn format_multiplicity(total_m: f64) -> String {

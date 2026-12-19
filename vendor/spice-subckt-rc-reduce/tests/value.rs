@@ -140,3 +140,30 @@ fn netlist_output_keeps_the_exact_computed_value() {
         assert_eq!(parse_value(&format_netlist_value(value)).unwrap(), value);
     }
 }
+
+#[test]
+fn parses_the_atto_suffix() {
+    // Issue #4: without atto, `100a` silently read as 100 (farads).
+    approx(parse_value("100a").unwrap(), 1e-16);
+    approx(parse_value("50aF").unwrap(), 5e-17);
+    approx(parse_value("2.5A").unwrap(), 2.5e-18);
+}
+
+#[test]
+fn atto_values_round_trip_through_netlist_output() {
+    use rcreduce::value::format_netlist_value;
+    for value in [1e-16, 3e-16, 5e-17, 2.5e-18] {
+        assert_eq!(parse_value(&format_netlist_value(value)).unwrap(), value);
+    }
+}
+
+#[test]
+fn rejects_tails_that_are_not_unit_text() {
+    // Issue #5: an expression or a digit-led model name used to parse as its
+    // leading number, so distinct values compared equal.
+    for text in [
+        "1u*2", "1f+2f", "2*nf", "2r_poly", "1u/2", "1u-2", "3(", "1u'", "1u2", "1k ohm",
+    ] {
+        assert!(parse_value(text).is_err(), "{text:?} parsed as a number");
+    }
+}

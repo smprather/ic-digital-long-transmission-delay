@@ -488,6 +488,7 @@ def update_reduce_settings(
     r_threshold: float,
     short_body_to_rail: bool,
     binary: str | None = None,
+    merge_options: dict | None = None,
 ) -> None:
     """Update `[spice.lpe.reduce]` in `path` preserving comments, after validation.
 
@@ -530,6 +531,14 @@ def update_reduce_settings(
             _set_key_preserving_comments(reduce_table, "binary", cleaned)
         elif "binary" in reduce_table:
             del reduce_table["binary"]
+    if merge_options is not None:
+        for key, value in merge_options.items():
+            if value is None:
+                if key in reduce_table:
+                    del reduce_table[key]
+            elif value or value is False or key in reduce_table:
+                _set_key_preserving_comments(
+                    reduce_table, key, list(value) if key == "merge_key_params" else value)
     updated = tomlkit.dumps(doc)
     # Validate inside `path.parent` so relative asset paths resolve identically.
     fd, probe_name = tempfile.mkstemp(

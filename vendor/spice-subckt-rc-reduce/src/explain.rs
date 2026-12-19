@@ -49,6 +49,24 @@ pub(super) fn render(input: &str, name: &str, reduction: &Reduction) -> String {
         }
         report.push_str("]}");
     }
+    report.push_str("],\"merged_devices\":[");
+    for (index, merge) in reduction.merged_devices.iter().enumerate() {
+        if index > 0 {
+            report.push(',');
+        }
+        report.push_str("{\"survivor\":");
+        push_string(&mut report, &merge.survivor);
+        report.push_str(",\"members\":[");
+        for (index, member) in merge.members.iter().enumerate() {
+            if index > 0 {
+                report.push(',');
+            }
+            push_string(&mut report, member);
+        }
+        report.push_str("],\"m\":");
+        push_string(&mut report, &merge.m);
+        report.push('}');
+    }
     report.push_str("],\"body_ties\":[");
     for (index, tie) in reduction.body_ties.iter().enumerate() {
         if index > 0 {

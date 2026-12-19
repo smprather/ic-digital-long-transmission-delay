@@ -234,7 +234,16 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `spice.lpe.reduce.max_fill` | Yes | `int` | `>= 0` (e.g. `6`) | Max node fill degree for `"ticer"` | — |
 | `spice.lpe.reduce.r_threshold` | Yes | `float` | `>= 0.0` | Series merge resistance threshold (ohm) for `"merge"` | — |
 | `spice.lpe.reduce.short_body_to_rail` | Yes | `bool` | `true` / `false` | Tie supported MOS bodies to their detected rails over eligible resistor paths | — |
+| `spice.lpe.reduce.merge_devices` | No | `bool` | on for `lump` and `ideal-cell` | Enable or disable parallel MOSFET merging | — |
+| `spice.lpe.reduce.merge_key_params` | No | `list[str]` | `[]` | Parameters that must match. An empty list requires the default exact match. | — |
+| `spice.lpe.reduce.merge_bucket` | No | `int` | `0` (`>= 0`) | Limit the number of fingers per merge group. Zero leaves groups uncapped. | — |
+| `spice.lpe.reduce.merge_sort_param` | No | `str` | `""` | Optional sort parameter for bucketing. Requires a positive bucket size. | — |
 | `spice.lpe.reduce.binary` | No | `str` | `None` (or `$LONGHAUL_REDUCER`) | Required when `algorithm != "none"` and env var unset | — |
+
+The GUI exposes these controls under **Tools → Configure config.toml → LPE
+Reducer**. Specifying merge keys allows the reducer to average other numeric
+parameters by multiplicity. Choose keys that retain the cell characteristics
+you need to preserve. Run records carry the effective merge settings.
 
 ### `[execution]` and `[execution.lsf]`
 

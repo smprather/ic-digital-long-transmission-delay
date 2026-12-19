@@ -1152,6 +1152,7 @@ class MainWindow(QMainWindow):
             reduce_r_threshold=float(settings["r_threshold"]),
             reduce_short_body_to_rail=bool(settings["short_body_to_rail"]),
             reduce_binary=binary,
+            **{f"reduce_{key}": value for key, value in settings["merge_options"].items()},
         )
 
     def validate_reduce_settings(self, settings: dict) -> None:

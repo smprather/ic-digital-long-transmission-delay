@@ -2960,12 +2960,19 @@ def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
     assert page.r_threshold_edit.isEnabled()
     page.r_threshold_edit.setText("15")
     page.short_body_check.setChecked(False)
+    page.merge_devices_combo.setCurrentIndex(page.merge_devices_combo.findData(True))
+    page.merge_keys_edit.setText("w, l")
+    page.merge_bucket_edit.setText("2")
+    page.merge_sort_edit.setText("sa")
     dlg.save_button.click()
     assert "Saved [spice.lpe.reduce]" in dlg.status_label.text()
     reloaded = load_config(copy_cfg)
     assert reloaded.reduce_algorithm == "merge"
     assert reloaded.reduce_r_threshold == 15.0
     assert reloaded.reduce_short_body_to_rail is False
+    assert reloaded.reduce_merge_devices is True
+    assert reloaded.reduce_merge_key_params == ("l", "w")
+    assert (reloaded.reduce_merge_bucket, reloaded.reduce_merge_sort_param) == (2, "sa")
     assert w.tech.cfg.reduce_algorithm == "merge"
 
 

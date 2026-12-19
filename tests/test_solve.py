@@ -757,6 +757,53 @@ def test_aimed_budget(tmp_tech, route, monkeypatch):
     assert r.status == "budget"
 
 
+def test_aimed_preserves_certified_answer_when_sibling_exhausts_budget(
+        tmp_tech, route, monkeypatch):
+    from concurrent.futures import ALL_COMPLETED, wait
+    from importlib import import_module
+
+    from longhaul.probe import BudgetExhausted
+
+    # Make both outcomes visible to the dispatcher in the same iteration.
+    monkeypatch.setattr(import_module("longhaul.solve"), "wait",
+                        lambda futures, **_: wait(futures, return_when=ALL_COMPLETED))
+    base = fake({3: 60, 4: 40})
+
+    def sim(tech, route, n, cancel=None, **extra):
+        if n == 5:
+            raise BudgetExhausted("spent")
+        return base(tech, route, n, cancel, **extra)
+
+    tech = replace_tech(_seeded(monkeypatch, tmp_tech, 4), probe_window=3)
+    r = solve(tech, route, 0.045, simulate_fn=sim, batch=3)
+
+    assert (r.status, r.n_stages) == ("met", 4)
+
+
+def test_aimed_reports_failure_below_infeasible_cap(tmp_tech, route, monkeypatch):
+    failure_log = Path("/tmp/stage-seven.log")
+    base = fake({}, fail={7: "boom"}, logs={7: [failure_log]})
+
+    def sim(*args, **kwargs):
+        return _infeasible(base(*args, **kwargs))
+
+    r = solve(_seeded(monkeypatch, tmp_tech, 8), route, 0.045,
+              simulate_fn=sim, batch=2)
+
+    assert (r.status, r.error, r.error_logs) == ("failed", "boom", (str(failure_log),))
+
+
+def test_aimed_checks_smaller_counts_when_seed_starts_at_infeasible_cap(
+        tmp_tech, route, monkeypatch):
+    seen = []
+    sim = fake_with_infeasible({4: 60, 5: 40, 6: 30}, infeasible_at={7, 8})
+    r = solve(_seeded(monkeypatch, tmp_tech, 8), route, 0.045,
+              simulate_fn=_recording(sim, seen), batch=1)
+
+    assert (r.status, r.n_stages) == ("met", 5)
+    assert seen[0] == 8
+
+
 def test_aimed_search_keeps_the_polarity_fix(tmp_tech, inv_route, monkeypatch):
     curve = {1: 50, 2: 40, 3: 18, 4: 19}
     aimed = solve(_seeded(monkeypatch, tmp_tech, 3), inv_route, 0.020,
