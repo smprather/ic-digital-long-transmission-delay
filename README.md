@@ -163,12 +163,11 @@ When installing a built `longhaul-*.whl` standalone outside the checkout, point
 uv pip install --offline --no-index --find-links vendor/wheels --find-links /path/to/wheelhouse "$(echo longhaul-*.whl)[gui,plots]"
 ```
 
-The RC reducer every LPE cell netlist uses ships prebuilt at
-`src/longhaul/demo/bin/spice-subckt-rc-reduce` (glibc 2.28, so it
-runs on EL8 and newer). Its source is a pristine copy of the upstream
-reducer in `vendor/`. `$LONGHAUL_REDUCER` overrides the binary, and
-`[spice.lpe.reduce].binary` may point at a reducer built or installed
-elsewhere. Rebuild it with:
+The RC reducer every LPE cell netlist uses ships prebuilt inside `longhaul`
+at `src/longhaul/demo/bin/spice-subckt-rc-reduce` (glibc 2.28, so it runs on
+EL8 and newer). Its source is a pristine copy of the upstream reducer in
+`vendor/`. `$LONGHAUL_REDUCER` overrides the bundled binary; the config has no
+reducer path. Rebuild it with:
 
 ```sh
 cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
@@ -966,7 +965,7 @@ and the reducer binary — is normalized when the config is loaded:
 - the result is absolute, so a run started from anywhere reads the same files.
 
 An error about a missing file still names the config key that asked for it
-(`spice.osdi`, `rc.magicrc`, `spice.lpe.reduce.binary`, …).
+(`spice.osdi`, `rc.magicrc`, `spice.lpe.gds`, …).
 
 **Migrating a config written against the launch directory.** Before this rule,
 a relative path was resolved against the current working directory, so a config
@@ -977,9 +976,6 @@ one, either make the path absolute or rewrite it relative to the config file:
 # ran from the project root before; now resolves against configs/ wherever you start
 [lef]
 files = ["../pdk/lef/sg13cmos5l_tech.lef"]   # was "pdk/lef/sg13cmos5l_tech.lef"
-
-[spice.lpe.reduce]
-binary = "../src/longhaul/demo/bin/spice-subckt-rc-reduce"
 ```
 
 Paths may contain spaces. They are quoted for the language that receives them:
@@ -1838,7 +1834,7 @@ layers too) and searches drive and width:
 [optimize]
 name = "delay-example"
 budget_sims = 400     # newly simulated probes; cached ones are free
-jobs = 12             # candidates in flight; default is half the machine's workers
+jobs = 12             # candidates in flight
 
 [objective]
 # The score is sum(weight * metric / the locked base design's metric).
@@ -1912,8 +1908,9 @@ uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
   [--jobs N] [--budget-sims N] [--out DIR] [--html] [--strict] [--json]
 ```
 
-`--jobs` overrides candidates in flight (default `farm_max_jobs(tech) or
-tech.workers // 2`), `--budget-sims` overrides the file's `budget_sims`,
+`--jobs` overrides candidates in flight. The default comes from the farm job
+cap, the explicit local cap, or half the local workers. `--budget-sims`
+overrides the file's `budget_sims`,
 `--out` chooses the output directory (refusing one that already holds
 `candidates.csv`), `--html` adds `optimize.html`, `--strict` refuses a replay
 whose recorded settings changed or lack a fingerprint, and `--json` prints only
@@ -1966,8 +1963,8 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
   launches. Failed attempts count and cache hits are free. The budget caps
   launches for candidate selection. An out-of-domain normalization reference
   has separately reported probe costs.
-- **Candidates run in waves.** One pool holds `jobs` candidates (default:
-  `farm_max_jobs(tech) or tech.workers // 2`) and each candidate's stage-count scan runs with
+- **Candidates run in waves.** One pool holds `jobs` candidates. The default is the enabled
+  farm cap, the explicit local job cap, or half the local workers. Each candidate's stage-count scan runs with
   `batch = 1`, so a probe is the unit of parallelism and the machine is never
   oversubscribed. Candidates still in the current wave can finish entirely from
   cache after the budget is spent. Candidates that need another launch report
@@ -2133,6 +2130,12 @@ Optimize inherit that study's executor. Run `longhaul doctor --config X`
 (see [Diagnosing a config](#diagnosing-a-config)) to check this setup end to
 end, including a real sample job, before a study does.
 
+In the GUI, **Tools → Configure config.toml → Execution** enables LSF and edits
+its submission options. Use `execution.local_max_jobs` to cap simultaneous
+local simulator launches independently of the farm cap. Set it to `0` for
+automatic scheduling. A positive limit lets independent local Sweep points
+run concurrently.
+
 ```toml
 [execution.lsf]
 enabled = true
@@ -2169,8 +2172,8 @@ for the current point to end. (In the GUI the cap is the window's total,
 split between the running studies; in the CLI it caps the one study.)
 Cached probes submit nothing, and cancelling
 stops new submissions, kills only this study's queued and running jobs, and
-keeps the points that already finished. Sweeps without LSF, and standalone
-Solve, keep their one-at-a-time local behavior.
+keeps the points that already finished. With automatic local scheduling, Sweep
+visits one route point at a time.
 
 An LSF Optimize likewise keeps up to `max_jobs` candidates in flight. Before its
 first probe, each point or candidate extracts its wire and cells on the submit
@@ -2514,10 +2517,9 @@ docs/               config-guide.md, spectre-bringup.md, design, plans and studi
   extraction of a three-wire test structure, so it models a wire with
   neighbours on both sides, not an isolated one. A site `rc.backend` supplies
   its own RC model instead.
-- Every solve needs a reducer binary (`[spice.lpe.reduce] algorithm` other
-  than `none`). One ships prebuilt with longhaul. `$LONGHAUL_REDUCER` or the
-  config's `binary` can point at another, and the subtree rebuilds as shown
-  above.
+- Every solve uses the bundled reducer binary when `[spice.lpe.reduce] algorithm`
+  is other than `none` (overridable with `$LONGHAUL_REDUCER`; the subtree
+  rebuilds as shown above).
 - The stage count is the first that meets the transition limit, not the
   delay-optimal one. If the limit is loose, a longer route may be able to use
   fewer, slower stages; lower the limit to explore that trade.

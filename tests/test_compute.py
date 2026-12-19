@@ -81,6 +81,33 @@ def test_an_interactive_client_is_granted_over_capacity():
         _release(held)
 
 
+def test_explicit_local_limit_applies_to_solve_and_can_change_in_place():
+    budget = window_budget(8, 6, local_max_jobs=1)
+    study = budget.client("study", interactive=False)
+    solve = budget.client("solve", interactive=True)
+    held = _hold(study, LOCAL, 1)
+    order, errors = [], []
+    study_waiter, _, study_stay = _contender(study, LOCAL, "study", order, errors)
+    solve_waiter, granted, solve_stay = _contender(solve, LOCAL, "solve", order, errors)
+    try:
+        _wait_until(lambda: _waiters(budget, LOCAL) == 2)
+        assert not granted.is_set()
+        assert budget.in_use(LOCAL) == 1
+        budget.set_launch_limits(local=2, farm=4, hard_local=True)
+        assert granted.wait(timeout=2)
+        assert order == ["solve"]
+        assert budget.in_use(LOCAL) == 2
+        assert budget.capacity(FARM) == 4
+    finally:
+        solve_stay.set()
+        study_stay.set()
+        _release(held)
+        _join(study_waiter)
+        _join(solve_waiter)
+    assert errors == []
+    assert budget.in_use(LOCAL) == 0
+
+
 def test_a_study_waits_while_the_pool_is_full():
     budget = ComputeBudget(local=2)
     interactive = budget.client("solve", interactive=True)

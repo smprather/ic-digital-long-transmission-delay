@@ -721,6 +721,53 @@ def test_two_lsf_studies_share_the_farm_cap(tmp_path):
     assert len(sched.submitted) == 8 and sched.high_water <= 4
 
 
+def test_raising_the_farm_cap_in_place_admits_waiting_jobs(tmp_path):
+    """The GUI's Execution page raises the window's farm cap mid-study."""
+    from typing import cast
+
+    from longhaul.compute import FARM, window_budget
+    from longhaul.lsf import Scheduler
+
+    sched = FakeScheduler()
+    sched.release.clear()
+    sched.on_submit = lambda spec, job_id: write_response(Path(spec.cwd))
+    budget = window_budget(8, 2)
+    exec_ = LsfExecutor(settings(tmp_path, max_jobs=2, timeout_s=30.0),
+                        simulator_id="ngspice-test", backend_identity="ngspice:test",
+                        scheduler=cast(Scheduler, sched), study_id="study",
+                        client=budget.client("study", interactive=False))
+    errors = []
+
+    def one(index):
+        try:
+            exec_.run_probe(probe_job(key=f"k{index}"), work_dir(tmp_path, f"w{index}"))
+        except BaseException as error:  # noqa: BLE001 - reported below
+            errors.append(error)
+
+    def wait_until(predicate):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.005)
+        raise AssertionError("timed out waiting for the farm cap to settle")
+
+    threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in range(4)]
+    try:
+        for thread in threads:
+            thread.start()
+        wait_until(lambda: len(sched.submitted) == 2 and len(budget._waiters[FARM]) == 2)
+        budget.set_launch_limits(local=8, farm=4, hard_local=False)
+        wait_until(lambda: len(sched.submitted) == 4)
+        assert sched.high_water == 4
+    finally:
+        sched.release.set()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert not errors
+
+
 def test_lsf_sweep_points_overlap_within_max_jobs(pdk, tmp_path):
     """Issue #7: a second sweep point submits while the first is still queued."""
     from dataclasses import replace

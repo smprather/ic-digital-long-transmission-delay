@@ -2155,7 +2155,13 @@ class SweepTab(QWidget):
 
     def _relayout_plots(self) -> None:
         names = list(self.plot_canvases)
-        self._columns = plot_columns(self.plot_viewport_width(), len(names))
+        columns = plot_columns(self.plot_viewport_width(), len(names))
+        # Matplotlib's size hint follows the canvas's current figure size. Give
+        # each occupied column equal stretch so an existing plot cannot keep
+        # most of the width when another metric is added.
+        for column in range(max(self._columns, columns)):
+            self._grid.setColumnStretch(column, int(column < columns))
+        self._columns = columns
         for canvas in self.plot_canvases.values():
             self._grid.removeWidget(canvas)
         for k, name in enumerate(names):

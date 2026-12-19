@@ -1090,6 +1090,32 @@ def test_the_plot_grid_fits_the_window_width_with_four_metrics(win, qtbot):
     assert tab.plot_grid_width() <= tab.plot_viewport_width() + 1
 
 
+def test_adding_a_second_metric_redistributes_plot_width_evenly(win, qtbot):
+    win.resize(1500, 760)
+    win.show()
+    qtbot.waitExposed(win)
+    win.main_tabs.setCurrentIndex(1)
+    tab = win.sweep_tab
+    tab.refresh_plots()
+    first = next(iter(tab.plot_canvases.values()))
+    qtbot.waitUntil(lambda: first.width() > 2 * MIN_PLOT_WIDTH)
+
+    tab.add_metric("ir_drop_pct")
+    assert len(tab.plot_canvases) == 2
+    assert tab.plot_columns() == 2
+    second = tab.plot_canvases["ir_drop_pct"]
+    qtbot.waitUntil(lambda: first.width() + second.width() <= tab.plot_viewport_width())
+    assert abs(first.width() - second.width()) <= 1
+
+    for row in range(tab.outputs_list.count()):
+        item = tab.outputs_list.item(row)
+        if item.data(Qt.ItemDataRole.UserRole) == "ir_drop_pct":
+            item.setCheckState(Qt.CheckState.Unchecked)
+            break
+    assert len(tab.plot_canvases) == 1
+    qtbot.waitUntil(lambda: first.width() > 2 * MIN_PLOT_WIDTH)
+
+
 def test_the_legend_takes_no_space_until_there_is_something_to_say(win, qtbot):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)

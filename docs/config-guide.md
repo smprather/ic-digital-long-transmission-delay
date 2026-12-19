@@ -37,8 +37,7 @@ Start from a working reference in the repository:
 
 ### 2.1 Path Resolution & Special Characters
 - Every path key expands `~` and `$ENV_VAR`, then resolves relative paths **against the directory containing `config.toml`** (not the shell's current working directory).
-- Example: a config kept in `configs/` reaches the packaged binary with `"../src/longhaul/demo/bin/spice-subckt-rc-reduce"`.
-- Setting `LONGHAUL_REDUCER=/abs/path/to/spice-subckt-rc-reduce` overrides `[spice.lpe.reduce] binary` without editing `config.toml`.
+- Setting `LONGHAUL_REDUCER=/abs/path/to/spice-subckt-rc-reduce` overrides the bundled `spice-subckt-rc-reduce` binary without editing `config.toml`.
 - Paths with spaces or quotes (`'`, `"`, `$`, braces) are symlink-aliased by `asset_alias` under `<run>/assets/<sha256(dir)[:16]>`, falling back to a host-local temp directory if `--root` itself contains spaces (`stage_inputs = false` farm jobs cannot read host-local fallbacks). **Caveat:** relative includes that walk *out* of an aliased directory (`../other_dir/...`) cannot traverse an alias, so avoid spaces/quotes in PDK directory names when possible.
 
 ### 2.2 `[liberty]`: `pvt_regex` vs `[[liberty.sources]]`
@@ -98,7 +97,7 @@ Two different regexes inspect two different strings:
   1. `[spice.lpe] prebuilt`: directory list searched for `<dir>/<cell>.spice` (exact cell-named file).
   2. `[spice.lpe] prebuilt_libraries`: multi-cell extracted SPICE/DSPF files (`read_library` splits into per-cell views + transitive helpers + carried `.include`/`.lib`/`.param`/`.global`/`.model` cards). Only one library may define a given cell.
   3. `[spice.lpe] gds`: Magic LPE extraction from GDS (requires `rc.magicrc` and `magic` on `PATH`). Omit `gds` (or ensure every catalog cell is in `prebuilt` / `prebuilt_libraries`) to run completely without Magic LPE!
-- `[spice.lpe.reduce]`: `"ideal-cell"` (default in shipped configs), `"lump"`, `"ticer"`, `"merge"`, or `"none"`. `"ideal-cell"` shorts extracted wiring, combines linear capacitances in parallel or series, and combines compatible MOSFETs with `m`, including four-terminal wrappers. It rejects a resistor path that would short distinct external nodes. `"lump"` fits compact resistive paths between endpoints. Any algorithm other than `"none"` requires a runnable `spice-subckt-rc-reduce` binary (unless disabled cleanly with `"none"`).
+- `[spice.lpe.reduce]`: `"ideal-cell"` (default in shipped configs), `"lump"`, `"ticer"`, `"merge"`, or `"none"`. `"ideal-cell"` shorts extracted wiring, combines linear capacitances in parallel or series, and combines compatible MOSFETs with `m`, including four-terminal wrappers. It rejects a resistor path that would short distinct external nodes. `"lump"` fits compact resistive paths between endpoints. Every algorithm other than `"none"` runs the bundled `spice-subckt-rc-reduce` binary (override it with `$LONGHAUL_REDUCER`).
 
 ---
 
@@ -198,7 +197,7 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `solve.max_tran_step_ns` | Yes | `float` | finite `> 0` | Slider snap step (ns) | — |
 | `solve.max_stages` | Yes | `int` | `>= 1` | Upper limit on stage-count search | — |
 | `solve.scan_start` | No | `str` | `"liberty"` (`"liberty"` or `"one"`) | Stage-search start heuristic | Yes |
-| `solve.probe_window` | No | `int` | `2` (`>= 1`) | Concurrent stage counts probed per aimed search wave | Yes |
+| `solve.probe_window` | No | `int` | `2` (`>= 1`) | Concurrent stage counts per aimed search round. In the GUI, open Tools → Configure config.toml → Stage Search. | Yes |
 | `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"` clamps estimate/20 to `1..10 ps` | — |
 | `solve.tran_step_scale` | No | `float` | `1.0` (finite `> 0`) | Scale factor on auto transient step | Yes |
 | `measure.delay_target_swing_pct` | Yes | `float` | `0 < val < 100` (e.g. `50.0`) | Target node crossing % for delay measurement | — |
@@ -238,7 +237,6 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `spice.lpe.reduce.merge_key_params` | No | `list[str]` | `[]` | Parameters that must match. An empty list requires the default exact match. | — |
 | `spice.lpe.reduce.merge_bucket` | No | `int` | `0` (`>= 0`) | Limit the number of fingers per merge group. Zero leaves groups uncapped. | — |
 | `spice.lpe.reduce.merge_sort_param` | No | `str` | `""` | Optional sort parameter for bucketing. Requires a positive bucket size. | — |
-| `spice.lpe.reduce.binary` | No | `str` | `None` (or `$LONGHAUL_REDUCER`) | Required when `algorithm != "none"` and env var unset | — |
 
 The GUI exposes these controls under **Tools → Configure config.toml → LPE
 Reducer**. Specifying merge keys allows the reducer to average other numeric
@@ -250,12 +248,13 @@ you need to preserve. Run records carry the effective merge settings.
 | Key | Req? | Type | Default / Constraint | Notes | Update? |
 |---|---|---|---|---|---|
 | `execution.abort_on_failure` | No | `bool` | `false` | Stop sweep/optimize on first failed point/candidate | Yes |
+| `execution.local_max_jobs` | No | `int` | `0` (`>= 0`) | A positive number caps simultaneous local simulator launches, including interactive Solve and coarse-stage probes. `0` uses automatic scheduling. | — |
 | `execution.lsf` | No | `table` | `None` | If present, **validated even when `enabled = false`** | — |
 | `execution.lsf.enabled` | if table | `bool` | — | Enables LSF farm dispatch for sweeps/optimize | — |
 | `execution.lsf.queue` | if table | `str` | non-empty | `-q` LSF queue | — |
 | `execution.lsf.max_jobs` | if table | `int` | `>= 1` | Concurrent pending+running farm jobs | — |
 | `execution.lsf.memory_mb` | if table | `int` | `>= 1` | `-R rusage[mem=...]` reservation (MB) | — |
-| `execution.lsf.timeout_s` | if table | `float` | finite `> 0` | Per-job timeout including queue wait | — |
+| `execution.lsf.timeout_s` | if table | `float` | finite `> 0` | Per-job timeout including queue wait. Rounded up to whole minutes for `-W`. | — |
 | `execution.lsf.project` | No | `str` | `None` | Optional `-P` LSF project | — |
 | `execution.lsf.slots` | No | `int` | `2` (`>= 1`) | Edge slots (`-n`, `-R span[hosts=1]`) | — |
 | `execution.lsf.memory_limit_mb` | No | `int` | `None` (`>= 1`) | Optional `-M` hard memory limit (MB) | — |
@@ -265,6 +264,18 @@ you need to preserve. Run records carry the effective merge settings.
 | `execution.lsf.select` | No | `str` | `None` | Bare LSF select expr (`"type==X86_64"`, **no** `select[...]`) | — |
 | `execution.lsf.stage_inputs` | No | `bool` | `true` | `true` stages inputs under run's `farm/`; `false` reads in place | — |
 
+In the GUI, open **Tools → Configure config.toml → Execution** to set the local
+cap and configure LSF. LSF applies to Sweep and Optimize. Interactive Solve
+and coarse stage probes run locally. The LSF cap counts pending and running
+jobs together across the window's studies. A positive local cap also lets
+independent local Sweep points run concurrently. The Stage Search setting
+controls how many candidate counts each aimed search round considers.
+
+The LSF launcher supports queue (`-q`), project (`-P`), slots (`-n`), resource
+selection and memory reservation (`-R`), hard memory limit (`-M`), and wall
+time (`-W`). Longhaul generates the job name (`-J`) and scheduler log path
+(`-oo`).
+
 ### Removed Keys (Hard Errors If Present)
 - `[config] prompt_before_overwrite` (removed in `0.10.0`)
 - `[experimental] pull_ohms` (removed in `0.10.0`)
@@ -273,6 +284,7 @@ you need to preserve. Run records carry the effective merge settings.
 - `[path] max_pi_segment_um` -> use `path.pi_per_span`
 - `[solve] tran_step_ps` -> use `solve.tran_step`
 - `[spice] netlist_source` (removed in `0.4.0` -> configure `[spice.lpe]` + `[spice.lpe.reduce]`)
+- `[spice.lpe.reduce] binary` (removed -> uses the bundled vendored reducer, or `$LONGHAUL_REDUCER`)
 - `[execution.lsf] work_dir` (removed -> jobs always stage under `<run>/farm/`)
 
 ---
@@ -415,7 +427,7 @@ osdi = []   # MUST be [] under Spectre
 prebuilt_libraries = ["/pdk/tech/dspf/stdcells_cmax.dspf"]
 
 [spice.lpe.reduce]
-algorithm = "none"   # or "ideal-cell" with binary = "../src/longhaul/demo/bin/spice-subckt-rc-reduce"
+algorithm = "none"   # or "ideal-cell" (runs the bundled spice-subckt-rc-reduce)
 tau = 1e-14
 max_fill = 6
 r_threshold = 0.0

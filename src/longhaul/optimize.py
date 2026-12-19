@@ -133,19 +133,19 @@ class OptimizeResult:
     aborted_by: CandidateRow | None = None  # the failing row that ended an aborting run
 
 
+def default_candidate_jobs(tech) -> int:
+    """Candidate concurrency when an optimization has no explicit jobs setting."""
+    return max(1, farm_max_jobs(tech) or getattr(tech.cfg, "local_max_jobs", 0)
+               or getattr(tech, "workers", 1) // 2)
+
+
 class Schedule:
     """One candidate pool for a run. Each candidate's N scan uses `batch=1`, so a
     probe is the unit of concurrency and the pool bounds the decks."""
 
     def __init__(self, tech, jobs: int | None = None):
         self.tech = tech
-        # A farm study defaults to its job cap: one in-flight candidate per
-        # farm slot. Local runs default to half the workers. Either way each
-        # candidate's local extraction waits for one of the Tech's preparation
-        # slots, so a large farm never starts that many Magic runs here.
-        if jobs is None:
-            jobs = farm_max_jobs(tech) or tech.workers // 2
-        self.jobs = max(1, jobs)
+        self.jobs = default_candidate_jobs(tech) if jobs is None else max(1, jobs)
         self._pool = ThreadPoolExecutor(max_workers=self.jobs)
 
     def submit(self, fn, *args, **kwargs):
