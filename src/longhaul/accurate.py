@@ -87,7 +87,7 @@ def delta_for(output: Output, current: Any, other: Any) -> Delta | None:
     rel = diff / abs(current) * 100.0 if current != 0 else None
     if rel is None:
         rel_text = EM_DASH
-    elif rel == 0:
+    elif round(rel, 1) == 0:  # no "-0.0%" for a change too small to show
         rel_text = "0.0%"
     else:
         rel_text = f"{rel:+.1f}%"

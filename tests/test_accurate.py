@@ -188,6 +188,8 @@ def test_deltas_abs_rel_and_blanks(pdk):
     assert output is not None
     zero = accurate.delta_for(output, 0.0, 1e-12)
     assert zero is not None and zero.rel_text == "\u2014"
+    tiny = accurate.delta_for(output, 1.0e-9, 0.9999e-9)
+    assert tiny is not None and tiny.rel_text == "0.0%"  # never "-0.0%"
     # Headers are rows of their own, carrying the group's title.
     assert any(row.name == "" and row.label == "Timing" for row in cmp.rows())
 

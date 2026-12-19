@@ -301,6 +301,8 @@ class AccurateWindow(QDialog):
         header = table.horizontalHeader()
         assert header is not None
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        # The metric names take the spare width, so the table fills the window.
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setStretchLastSection(False)
         self.copy_text_button.setEnabled(True)
         self.copy_json_button.setEnabled(True)
