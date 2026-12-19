@@ -158,22 +158,25 @@ def prebuilt_sources(cfg: Config) -> list[Path]:
 def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
                       workers: int | None = None,
                       wire_rc_backend=None,
-                      liberty_index_dir: Path | None = None) -> dict[str, str]:
+                      liberty_index_dir: Path | None = None,
+                      cancel=None) -> dict[str, str]:
     """Content digest of every file a simulation reads, keyed by absolute path.
 
     Liberty, LEF and SPICE collateral come from their parsers' BLAKE3 digests;
     everything else (OSDI, GDS, Magic tech files, the reducer binary) is hashed
     raw with sha256. Prebuilt LPE sources and everything they include are part
     of the snapshot: they replace an extraction, so changing one changes what a
-    cell simulates.
+    cell simulates. A fired `cancel` raises `Cancelled` between files.
     """
+    from longhaul.ngspice import raise_if_cancelled
+
     check_configured_files(cfg, wire_rc_backend)
     cache = LibertyCache() if liberty_cache is None else liberty_cache
     found = find_libraries(cfg)
     liberty_paths = [path for path, _vth in found]
     pinned = workers if workers else (cfg.liberty_workers or None)
     candidates = lef_cell_candidates(cfg, parse_lef_files(cfg.lef_files))
-    docs = cache.parse(liberty_paths, pinned,
+    docs = cache.parse(liberty_paths, pinned, cancel=cancel,
                        cell_regex=liberty_cell_pattern(cfg, cells=candidates),
                        skip_kinds=cfg.liberty_skip_kinds,
                        index_dir=liberty_index_dir)
@@ -194,6 +197,7 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
     closure = file_closure([*cfg.netlists, *(m.path for m in cfg.models),
                             *prebuilt_sources(cfg), *cfg.lpe_prebuilt_libraries])
     for path in closure:
+        raise_if_cancelled(cancel)
         add(path, parse_spice(path).digest if path.is_file() else "missing")
     raw_files = list(cfg.osdi)
     if cfg.magic_tech is not None:
@@ -206,6 +210,7 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
     if wire_rc_backend is not None:
         raw_files += [path for path, _key in wire_rc_backend.input_files()]
     for path in raw_files:
+        raise_if_cancelled(cancel)
         resolved = Path(path).resolve()
         add(resolved, _raw_digest(resolved))
     return dict(sorted(hashes.items()))
@@ -254,6 +259,13 @@ def _config_settings(tech: "Tech") -> dict:
         "polarity": {"policy": cfg.polarity_policy, "family": cfg.restore_family,
                      "drive": cfg.restore_drive, "fanout": cfg.restore_fanout},
         "decap_regex": cfg.decap_regex,
+        # Load-time metadata: these reshape the catalog or the layer stack, so
+        # the revision must move for begin_run() to reload them.
+        "liberty_skip_kinds": sorted(set(cfg.liberty_skip_kinds)),
+        "cell_regex": cfg.cell_regex,
+        "rail_pins": dict(sorted(cfg.rail_pins.items())),
+        "lef_ignore_layers": sorted(set(cfg.lef_ignore_layers)),
+        "ir_window_pct": [cfg.ir_window_start_pct, cfg.ir_window_end_pct],
         "lpe_gds": str(cfg.lpe_gds),
         "lpe_prebuilt": [str(Path(d).resolve()) for d in cfg.lpe_prebuilt],
         "lpe_prebuilt_libraries": [str(p) for p in cfg.lpe_prebuilt_libraries],
@@ -292,7 +304,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 10  # bumped for decap.regex in _config_settings
+TECH_REVISION_VERSION = 11  # load-time metadata and IR window in _config_settings
 
 
 def technology_revision(tech: "Tech") -> str:
@@ -393,7 +405,7 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
 # Bumped whenever what the probe key covers, or any post-processing code, changes.
-PROBE_KEY_VERSION = 6  # stage IR drops track the stage output edge
+PROBE_KEY_VERSION = 7  # cycle crossings checked for settling, order and signed slews
 
 
 def deck_digest(text: str) -> str:

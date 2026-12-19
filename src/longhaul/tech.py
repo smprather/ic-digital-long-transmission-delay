@@ -1,5 +1,6 @@
 """Everything read once at startup: config, libraries, cell catalog, layer stack, Magic rules."""
 
+import copy
 import importlib
 import inspect
 import math
@@ -33,12 +34,14 @@ from longhaul.magic_cap import (
     CapPerUm,
     extract_cap_per_um,
     magic_identity,
+    reset_magic_identity,
 )
 from longhaul.magic_rules import MagicRules, read_magic_rules
 from longhaul.meas_dialect import check_dialect
 from longhaul.model import (
     EndSpec,
     RcMemo,
+    RcMemoStore,
     RouteInputs,
     WireModel,
     above_choices,
@@ -59,7 +62,6 @@ from longhaul.run_dir import (
     RunPaths,
     current_run_paths,
     pinned_run_paths,
-    set_run_paths,
 )
 from longhaul.spectre import SpectreTransientBackend
 from longhaul.spice_read import first_subckt, parse_spice
@@ -143,9 +145,10 @@ class Tech:
         self._cell_locks: dict[str, threading.Lock] = {}
         self._netlists_generation = 0
         self._begin_run_lock = threading.Lock()
-        # Plan-time wire-RC answers, keyed by geometry; cleared when a run moves
-        # the revision. Shared by `for_run` copies so a search never re-asks.
-        self.rc_memo = RcMemo()
+        # Plan-time wire-RC answers, one memo per revision. Shared by `for_run`
+        # copies so a search never re-asks, and scoped by revision so one copy
+        # moving to a new revision never wipes another copy's answers.
+        self._rc_store = RcMemoStore()
 
     revision: str = field(init=False, repr=False, default="")
     # The window's shared compute budget, carried by every run copy.
@@ -159,8 +162,13 @@ class Tech:
     # Bumped whenever the memo is cleared for a new revision, so a build
     # that started under the old revision cannot memoise into the new one.
     _netlists_generation: int = field(init=False, repr=False)
-    # Geometry → RCPerUm or refusal, filled by the plan-time precheck.
-    rc_memo: RcMemo = field(init=False, repr=False)
+    _rc_store: RcMemoStore = field(init=False, repr=False)
+
+    @property
+    def rc_memo(self) -> RcMemo:
+        """Geometry → RCPerUm or refusal for this revision, filled by the plan-time
+        precheck."""
+        return self._rc_store.for_revision(self.revision)
 
     def client(self) -> ComputeClient:
         """This run's compute client, or the budget's shared default."""
@@ -171,7 +179,14 @@ class Tech:
     def for_run(self, cancel: CancelToken | None = None,
                 client: ComputeClient | None = None) -> Tech:
         """Refresh a worker's technology without changing the open window's metadata."""
+        # replace() runs __post_init__, which hashes the backends this copy
+        # shares with every other copy. Another copy's begin_run may already
+        # have refreshed them in place, so the hash would claim the new
+        # revision for netlists built under the old one: compare against the
+        # revision these netlists were actually built under.
+        previous = self.revision
         revision = replace(self)
+        revision.revision = previous
         revision._netlists.update(self._netlists)
         revision._libraries = self._libraries
         revision.compute = self.compute
@@ -181,7 +196,7 @@ class Tech:
         revision._netlists_lock = self._netlists_lock
         revision._cell_locks_guard = self._cell_locks_guard
         revision._cell_locks = self._cell_locks
-        revision.rc_memo = self.rc_memo
+        revision._rc_store = self._rc_store
         revision.begin_run(cancel)
         return revision
 
@@ -204,6 +219,11 @@ class Tech:
     def _begin_run(self, cancel: CancelToken | None = None) -> str:
         raise_if_cancelled(cancel)
         previous = self.revision
+        # Everything is staged on a shallow draft and committed only once every
+        # load and check below has succeeded, so a failure or a cancel leaves
+        # this technology exactly as the previous run left it. (The backends
+        # are shared objects and refresh in place; that is their contract.)
+        draft = copy.copy(self)
         # Refresh both backends BEFORE hashing: a dynamic backend whose
         # refresh() re-discovers its input files (added, removed, renamed)
         # must have that post-refresh set hashed, or the first probe trips
@@ -213,35 +233,44 @@ class Tech:
             transient_refresh(cancel)
         if getattr(self.transient_backend, "requires_tools", False):
             self.transient_backend.refresh_identity(cancel)
-            self.ngspice_id = getattr(self.transient_backend, "ngspice_id", "")
+            draft.ngspice_id = getattr(self.transient_backend, "ngspice_id", "")
         raise_if_cancelled(cancel)
         self.wire_rc_backend.refresh(cancel)
         if isinstance(self.wire_rc_backend, MagicWireRCBackend):
             # LPE/GDS extraction keys on Tech.magic_id, not the backend's copy.
-            self.magic_id = self.wire_rc_backend.magic_id
+            draft.magic_id = self.wire_rc_backend.magic_id
+        elif self.magic_id or needs_gds_extraction(self.cfg, self.catalog):
+            # A tool-needing site backend or GDS extraction runs Magic too.
+            reset_magic_identity()
+            draft.magic_id = magic_identity(cancel)
         raise_if_cancelled(cancel)
-        self.file_hashes = input_file_hashes(
+        draft.file_hashes = input_file_hashes(
             self.cfg, liberty_cache=self.liberty_cache,
             wire_rc_backend=self.wire_rc_backend,
-            liberty_index_dir=liberty_index_dir(self.cfg, self.cache_dir))
+            liberty_index_dir=liberty_index_dir(self.cfg, self.cache_dir), cancel=cancel)
         raise_if_cancelled(cancel)
-        revision = technology_revision(self)
+        revision = technology_revision(draft)
         if revision != previous:
-            self.rc_memo.clear()
+            draft.pvt, draft.th, draft.catalog, draft.stack, draft.rules = _metadata(
+                self.cfg, liberty_cache=self.liberty_cache, cancel=cancel,
+                index_dir=liberty_index_dir(self.cfg, self.cache_dir))
+            _check_defaults(self.cfg, draft.catalog, draft.stack, self.wire_rc_backend)
+            revision = technology_revision(draft)
+        _check_vias(self.cfg, draft.pvt, draft.stack, draft.rules, self.wire_rc_backend)
+        _check_planes(draft.stack, self.wire_rc_backend)
+        if self.transient_backend.meas_dialect is not None:
+            check_dialect(self.transient_backend.meas_dialect)
+        raise_if_cancelled(cancel)
+        if revision != previous:
             with self._netlists_lock:
                 self._netlists.clear()
                 self._netlists_generation += 1
             with self._libraries_lock:
                 self._libraries = None
-            self.pvt, self.th, self.catalog, self.stack, self.rules = _metadata(
-                self.cfg, liberty_cache=self.liberty_cache,
-                index_dir=liberty_index_dir(self.cfg, self.cache_dir))
-            _check_defaults(self.cfg, self.catalog, self.stack, self.wire_rc_backend)
-            revision = technology_revision(self)
-        _check_vias(self.cfg, self.pvt, self.stack, self.rules, self.wire_rc_backend)
-        _check_planes(self.stack, self.wire_rc_backend)
-        if self.transient_backend.meas_dialect is not None:
-            check_dialect(self.transient_backend.meas_dialect)
+        (self.ngspice_id, self.magic_id, self.file_hashes, self.pvt, self.th,
+         self.catalog, self.stack, self.rules) = (
+            draft.ngspice_id, draft.magic_id, draft.file_hashes, draft.pvt, draft.th,
+            draft.catalog, draft.stack, draft.rules)
         self.revision = revision
         return revision
 
@@ -745,14 +774,20 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
     active_run = current_run_paths() if run is None and cache_dir is None else run
     if active_run is not None:
         active_run.configure_matplotlib_env()
-    if run is not None:
-        previous_run = set_run_paths(run)
-        try:
-            cfg = load_config(config_path)
-        finally:
-            set_run_paths(previous_run)
-    else:
-        cfg = load_config(config_path)
+    with pinned_run_paths(run):
+        # Context-local, so a concurrent load in another thread keeps its own
+        # run, and every alias the load creates lands in this run's assets.
+        return _load_tech(config_path, cache_dir, workers, wire_rc_backend,
+                          transient_backend, liberty_cache, progress, cancel,
+                          active_run)
+
+
+def _load_tech(config_path: Path, cache_dir: Path | str | None, workers: int | None,
+               wire_rc_backend: WireRCBackend | None,
+               transient_backend: TransientSimBackend | None,
+               liberty_cache: LibertyCache | None, progress: LoadProgress | None,
+               cancel: CancelToken | None, active_run: RunPaths | None) -> Tech:
+    cfg = load_config(config_path)
     if wire_rc_backend is not None:
         _check_rc_backend_signature(wire_rc_backend)
     check_configured_files(cfg)
@@ -811,7 +846,9 @@ def load_tech(config_path: Path, cache_dir: Path | str | None = None,
             cfg.magicrc, cfg.magic_style, magic_id, cache_dir,
             magic_tech=cfg.magic_tech,
             tmp_dir=(active_run.tmp_dir if active_run is not None
-                     else cache_dir / "tmp"))
+                     else cache_dir / "tmp"),
+            assets_dir=(active_run.assets_dir if active_run is not None
+                        else cache_dir / "assets"))
     check_configured_files(cfg, wire_rc_backend)
     _check_defaults(cfg, catalog, stack, wire_rc_backend)
     _check_vias(cfg, pvt, stack, rules, wire_rc_backend)

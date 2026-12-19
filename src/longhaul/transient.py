@@ -120,6 +120,15 @@ class TransientSimBackend(ABC):
     ) -> Deck:
         """Generate a simulation deck for the given route and edge."""
 
+    def args_for_deck(self, deck: Deck) -> tuple[str, ...]:
+        """The simulator options `run_deck` would apply to `deck`.
+
+        A farm worker receives the deck text and these options, not the
+        deck's accuracy tag, so a backend that sets search accuracy on the
+        command line (rather than in the deck) must report it here.
+        """
+        return self.simulator_args
+
     @abstractmethod
     def run_deck(
         self,

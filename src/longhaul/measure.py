@@ -94,7 +94,16 @@ def _value_at(time: Sequence[float], values: Sequence[float], at: float) -> floa
 
 
 def _integral(time: Sequence[float], values: Sequence[float],
-              start: float, stop: float) -> float:
+              start: float, stop: float) -> float | None:
+    """The trapezoidal area over [start, stop], or None when the window reaches
+    outside the simulated interval: no area is made up from clamped ends. A
+    window edge within rounding of the first or last sample counts as inside."""
+    if not time:
+        return None
+    slack = max(1e-18, 1e-9 * abs(time[-1] - time[0]))
+    if start < time[0] - slack or stop > time[-1] + slack:
+        return None
+    start, stop = max(start, time[0]), min(stop, time[-1])
     knots = [start] + [t for t in time if start < t < stop] + [stop]
     total = 0.0
     for a, b in itertools.pairwise(knots):
@@ -143,7 +152,8 @@ def evaluate(measures: Sequence[Measure], time: Sequence[float],
             if (values is not None and start is not None and stop is not None
                     and stop > start):
                 area = _integral(times, values, start, stop)
-                value = area if measure.kind == "integ" else area / (stop - start)
+                if area is not None:
+                    value = area if measure.kind == "integ" else area / (stop - start)
         if value is not None and math.isfinite(value):
             results[measure.name] = value
     return results

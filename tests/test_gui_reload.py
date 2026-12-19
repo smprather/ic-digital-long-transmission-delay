@@ -526,3 +526,21 @@ def test_the_gui_notice_lists_the_options_the_run_uses(
     assert "prompt_before_overwrite" not in notice
     assert f"longhaul check --config {path.resolve()} --update" in notice
     assert "probe_window = 2" not in path.read_text()
+
+
+def test_the_reload_worker_is_joined_before_it_is_released(qtbot, tmp_path, monkeypatch):
+    from longhaul.gui.session import LoadWorker
+
+    joined = []
+    original = LoadWorker.wait
+
+    def spy(self, *args):
+        joined.append(args)
+        return original(self, *args)
+
+    session, window = _open(qtbot, tmp_path)
+    monkeypatch.setattr(LoadWorker, "wait", spy)
+    _reload_action(window).trigger()
+    _reloaded(qtbot, session, window)
+    assert () in joined
+    assert window._reload_worker is None

@@ -236,6 +236,26 @@ def _log_links(logs) -> str:
     return ", ".join(parts)
 
 
+def _result_revision(result: SolveResult) -> object:
+    """The technology revision `result` was computed under, or None if unrecorded."""
+    return (result.settings or {}).get("technology_revision")
+
+
+def _run_matches(section: object, key: str, revision: object, fallback: bool) -> bool:
+    """Whether a saved Sweep (`points`) or Optimize (`rows`) run was computed
+    under `revision`, read from its results' own settings. A run whose results
+    record none falls back to the snapshot-wide comparison."""
+    run = section.get("run") if isinstance(section, dict) else None
+    entries = run.get(key) if isinstance(run, dict) else None
+    seen = set()
+    for entry in entries if isinstance(entries, list) else ():
+        result = entry.get("result") if isinstance(entry, dict) else None
+        settings = result.get("settings") if isinstance(result, dict) else None
+        if isinstance(settings, dict) and "technology_revision" in settings:
+            seen.add(settings["technology_revision"])
+    return seen == {revision} if seen else fallback
+
+
 class SolveWorker(QThread):
     """Runs one solve. Every exception is captured in `error`, never raised."""
 
@@ -342,6 +362,7 @@ class MainWindow(QMainWindow):
         self._workers: list[SolveWorker] = []
         self._current: SolveWorker | None = None
         self._solve_job = None  # the job of the solve worker that is running
+        self._close_draining = False  # closeEvent is draining workers
         self._building = True
         self._closing = False
         self._cut_error: str | None = None
@@ -866,11 +887,16 @@ class MainWindow(QMainWindow):
             return
         sweep_data = snapshot.get("sweep")
         opt_data = snapshot.get("optimize")
-        same_tech = snapshot.get("technology_revision") == getattr(self.tech, "revision", None)
+        revision = getattr(self.tech, "revision", None)
+        same_tech = snapshot.get("technology_revision") == revision
+        # A Sweep or Optimize run keeps the revision it was computed under,
+        # which an in-session reducer or pi change may have moved on from.
+        sweep_same = _run_matches(sweep_data, "points", revision, same_tech)
+        opt_same = _run_matches(opt_data, "rows", revision, same_tech)
         has_sweep = bool(win_data.get("sweep_opened")) or bool(
-            same_tech and isinstance(sweep_data, dict) and sweep_data.get("run"))
+            sweep_same and isinstance(sweep_data, dict) and sweep_data.get("run"))
         has_opt = bool(win_data.get("optimize_opened")) or bool(
-            same_tech and isinstance(opt_data, dict) and opt_data.get("run"))
+            opt_same and isinstance(opt_data, dict) and opt_data.get("run"))
         # Mark opened tabs before restoring so switching tabs does not overwrite
         # restored Sweep/Optimize controls with copy_from_main().
         self._sweep_opened = has_sweep
@@ -937,10 +963,10 @@ class MainWindow(QMainWindow):
                     self._render()
 
         if isinstance(sweep_data, dict) and (has_sweep or sweep_data.get("setup_spec_toml")):
-            self.sweep_tab.restore_state(sweep_data, restore_run=same_tech)
+            self.sweep_tab.restore_state(sweep_data, restore_run=sweep_same)
 
         if isinstance(opt_data, dict) and (has_opt or opt_data.get("setup_problem_toml")):
-            self.optimize_tab.restore_state(opt_data, restore_run=same_tech)
+            self.optimize_tab.restore_state(opt_data, restore_run=opt_same)
 
         current_tab = win_data.get("current_tab")
         if (isinstance(current_tab, int) and not isinstance(current_tab, bool)
@@ -1314,10 +1340,14 @@ class MainWindow(QMainWindow):
         self._refresh_side_plan()
         if (result is not None and result.route == route
                 and result.status in SOLVE_STATES and result.status != "cancelled"
-                and math.isclose(result.max_tran_s, max_tran_ns * 1e-9, rel_tol=1e-9)):
+                and math.isclose(result.max_tran_s, max_tran_ns * 1e-9, rel_tol=1e-9)
+                and _result_revision(result) == getattr(self.tech, "revision", None)):
             # Present the cached result itself, as a finished worker would
-            # (`_on_finished`): no timer, no new solve.
+            # (`_on_finished`): no timer, no new solve. A solve still running
+            # would hold its slots, grey Netlist/Export and then overwrite this.
             self._timer.stop()
+            if self.jobs.job(SOLVE) is not None:
+                self.cancel_job(SOLVE)
             self._revision += 1
             self._accepted = result
             self._accepted_request = SolveRequest(
@@ -2676,7 +2706,9 @@ class MainWindow(QMainWindow):
         self._set_status(text, rich)
 
     def _on_reload_finished(self) -> None:
-        self._reload_worker = None
+        worker, self._reload_worker = self._reload_worker, None
+        if worker is not None:
+            worker.wait()  # finished is queued before the thread stops running
         cancel, self._reload_cancel = self._reload_cancel, None
         self._clear_reload_panel()
         if cancel is not None and cancel.cancelled:
@@ -2704,6 +2736,19 @@ class MainWindow(QMainWindow):
                     self._reload_config_notice = None
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        # _drain turns the event loop, which can deliver another close (the
+        # X again, File > Quit, the retry timer): that one must not tear the
+        # window down under the first.
+        if self._close_draining:
+            event.ignore()
+            return
+        self._close_draining = True
+        try:
+            self._close(event)
+        finally:
+            self._close_draining = False
+
+    def _close(self, event: QCloseEvent) -> None:
         self._closing = True
         self._timer.stop()
         self.jobs.close()  # cancels every job and refuses new ones

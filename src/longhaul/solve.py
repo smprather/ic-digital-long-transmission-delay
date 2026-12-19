@@ -584,7 +584,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         from longhaul.fast_stage_seed import FastStageSeed
 
         fast_seed = FastStageSeed(tech, tech.tmp_dir / "fast-stage-seed" / uuid.uuid4().hex,
-                                  cancel=cancel, ledger=scope, batch=batch)
+                                  cancel=cancel, ledger=scope, batch=batch,
+                                  executor=executor, progress=say)
         seed_fn = fast_seed
     cell = tech.catalog.get(route.vth, route.family, route.drive)
 

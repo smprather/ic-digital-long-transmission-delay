@@ -2002,3 +2002,22 @@ def test_decap_params_copy_and_sweep_across_axis_and_fixed(win):
     choose(tab.x_combo, "decap_pin_ohms")
     assert tab._x.start.text() == "0.0"
     assert tab._x.stop.text() == "500.0"
+
+
+def test_a_finished_preview_worker_is_joined_before_it_is_released(win, qtbot, monkeypatch):
+    from longhaul.gui.sweep_tab import PreviewWorker
+
+    joined = []
+    original = PreviewWorker.wait
+
+    def spy(self, *args):
+        joined.append(args)
+        return original(self, *args)
+
+    monkeypatch.setattr(PreviewWorker, "wait", spy)
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    configure(tab)
+    tab.plan_button.click()
+    qtbot.waitUntil(lambda: not tab.preview_busy and not tab._preview_workers, timeout=5000)
+    assert () in joined

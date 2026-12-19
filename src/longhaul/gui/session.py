@@ -117,8 +117,12 @@ class GuiSession:
         """
         if self._cancel_token is not None:
             self._cancel_token.cancel()
-        if self._load_worker is not None and self._load_worker.isRunning():
-            self._load_worker.wait(5000)
+        worker = self._load_worker
+        if worker is not None and worker.isRunning() and not worker.wait(5000):
+            # The cancel has fired; a long Liberty parse unwinds at its next
+            # check. Dropping a running QThread aborts the process, so wait.
+            logger("gui").info("waiting for the technology load to stop")
+            worker.wait()
         if self._retired:
             self._closing = True
             return
@@ -262,7 +266,11 @@ class GuiSession:
 
     def _on_start_finished(self) -> None:
         loading = self._loading_window
-        self._load_worker = None
+        # `finished` is queued before the thread stops running: wait for it
+        # before dropping the last reference, or Qt aborts the process.
+        worker, self._load_worker = self._load_worker, None
+        if worker is not None:
+            worker.wait()
         self._loading_window = None
         self._load_progress = None
         self._cancel_token = None

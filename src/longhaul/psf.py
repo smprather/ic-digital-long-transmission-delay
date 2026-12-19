@@ -8,6 +8,7 @@ yet been confirmed against the output of a real Spectre installation; see
 case-insensitively (Spectre lower-cases them), and the sweep becomes `time`.
 """
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -222,13 +223,21 @@ def read_psf_ascii(path: Path) -> Waveforms:
     cursor.expect_word("VALUE")
     times: list[float] = []
     traces: dict[str, list[float]] = {key: [] for key in seen}
+
+    def finite(value: float, what: str) -> float:
+        if not math.isfinite(value):
+            raise cursor.fail(f"{what} is not a finite number ({value!r})")
+        return value
     while not cursor.at_word("END"):
         if cursor.peek() is None:
             raise cursor.fail("missing or out-of-order section END")
         point = cursor.expect_string("a VALUE point name")
         if point.lower() != sweep.lower():
             raise cursor.fail(f"VALUE point {point!r} does not give every trace")
-        times.append(cursor.expect_number("the sweep value"))
+        at = finite(cursor.expect_number("the sweep value"), "the sweep value")
+        if times and at < times[-1]:
+            raise cursor.fail(f"the time axis goes backwards ({at!r} after {times[-1]!r})")
+        times.append(at)
         cursor.skip_prop()  # any value, the sweep's included, may carry one
         for kind, key, members in entries:
             entry = cursor.expect_string(f"the value of {key}")
@@ -237,7 +246,7 @@ def read_psf_ascii(path: Path) -> Waveforms:
             if kind == "trace":
                 if cursor.at_string():
                     cursor.next()  # a typed entry's type string
-                traces[key].append(cursor.expect_number(key))
+                traces[key].append(finite(cursor.expect_number(key), key))
             else:
                 if cursor.next()[0] != "(":
                     raise cursor.fail(f"group {key} entry does not open with (")
@@ -248,7 +257,7 @@ def read_psf_ascii(path: Path) -> Waveforms:
                         break
                     if token[0] != "num":
                         raise cursor.fail(f"non-numeric value {token[1]!r} in group {key}")
-                    values.append(float(token[1]))
+                    values.append(finite(float(token[1]), f"a value in group {key}"))
                 if len(values) != len(members):
                     raise cursor.fail(
                         f"group {key} gives {len(values)} values for "

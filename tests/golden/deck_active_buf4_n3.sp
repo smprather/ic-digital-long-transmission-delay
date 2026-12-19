@@ -1739,12 +1739,15 @@ meas tran a_rise when v(in)=0.54 rise=1 td=20100p
 meas tran lo1_rise when v(p1)=0.216 rise=1 td=20100p
 meas tran hi1_rise when v(p1)=0.864 rise=1 td=20100p
 meas tran at1_rise when v(p1)=0.54 rise=1 td=20100p
+meas tran pre1 when v(p1)=0.54 fall=1 td=10100p
 meas tran lo2_rise when v(p2)=0.216 rise=1 td=20100p
 meas tran hi2_rise when v(p2)=0.864 rise=1 td=20100p
 meas tran at2_rise when v(p2)=0.54 rise=1 td=20100p
+meas tran pre2 when v(p2)=0.54 fall=1 td=10100p
 meas tran lo3_rise when v(p3)=0.216 rise=1 td=20100p
 meas tran hi3_rise when v(p3)=0.864 rise=1 td=20100p
 meas tran at3_rise when v(p3)=0.54 rise=1 td=20100p
+meas tran pre3 when v(p3)=0.54 fall=1 td=10100p
 meas tran a_fall when v(in)=0.54 fall=1 td=30100p
 meas tran lo1_fall when v(p1)=0.216 fall=1 td=30100p
 meas tran hi1_fall when v(p1)=0.864 fall=1 td=30100p

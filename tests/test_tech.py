@@ -1321,7 +1321,7 @@ def test_a_build_finishing_after_a_revision_clear_is_not_memoised(
         # revision moves, and the memo is cleared under it.
         monkeypatch.setattr(tech_module, "technology_revision", lambda _tech: "v2")
         monkeypatch.setattr(tech_module, "_metadata",
-                            lambda cfg, workers=None, liberty_cache=None, index_dir=None: (
+                            lambda cfg, workers=None, liberty_cache=None, index_dir=None, cancel=None: (
                                 pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules))
         tech.begin_run()
     finally:
@@ -1518,3 +1518,153 @@ def test_load_tech_uses_active_run_paths_and_sets_mplconfigdir(tmp_path, monkeyp
     assert loaded.tmp_dir == run.tmp_dir
     assert loaded.farm_dir == run.farm_dir
     assert Path(os.environ["MPLCONFIGDIR"]) == run.mpl_config_dir
+
+
+# --- Issue #68: run copies, staged begin_run, Magic identity, run pinning -----
+
+
+def _fake_backends_tech(tmp_path):
+    return load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=FakeWireRCBackend(),
+                     transient_backend=FixedTransientBackend())
+
+
+def test_a_copy_drops_netlists_built_before_another_copy_refreshed_the_backend(tmp_path):
+    from pathlib import Path
+
+    tech = _fake_backends_tech(tmp_path)
+    tab_b = tech.for_run()
+    tab_b._netlists[("buf", False)] = Path("/tmp/buf-under-v1.spice")
+    tech.wire_rc_backend.identity_value = "magic:test-v2"  # tab A refreshes in place
+    tech.begin_run()
+    tab_b2 = tab_b.for_run()
+    assert tab_b2.revision == tech.revision
+    assert ("buf", False) not in tab_b2._netlists
+
+
+def test_another_copys_revision_move_keeps_this_copys_rc_memo(tmp_path):
+    from longhaul.model import RcGeometry
+
+    tech = _fake_backends_tech(tmp_path)
+    tab_b = tech.for_run()
+    geometry = RcGeometry("Metal4", 0.2, 0.4, "Metal3", "TopMetal1")
+    tab_b.rc_memo.put(geometry, "refused")
+    tech.wire_rc_backend.identity_value = "magic:test-v2"
+    tech.begin_run()
+    assert tech.revision != tab_b.revision
+    assert tab_b.rc_memo.get(geometry) == "refused"
+    assert tech.rc_memo.get(geometry) is None
+
+
+def test_a_failed_begin_run_leaves_the_technology_unchanged(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    import longhaul.tech as tech_module
+
+    tech = _fake_backends_tech(tmp_path)
+    tech._netlists[("buf", False)] = Path("/tmp/buf.spice")
+    tech._libraries = ["libs"]
+    before = (tech.revision, dict(tech.file_hashes), tech.catalog, tech.pvt)
+
+    def failing(*_args, **_kwargs):
+        raise ConfigError("metadata failed")
+
+    monkeypatch.setattr(tech_module, "_metadata", failing)
+    tech.wire_rc_backend.identity_value = "magic:test-v2"
+    with pytest.raises(ConfigError, match="metadata failed"):
+        tech.begin_run()
+    assert (tech.revision, tech.file_hashes, tech.catalog, tech.pvt) == before
+    assert ("buf", False) in tech._netlists and tech._libraries == ["libs"]
+
+
+def test_begin_run_hands_its_cancel_token_to_the_metadata_load(tmp_path, monkeypatch):
+    import longhaul.tech as tech_module
+    from longhaul.ngspice import Cancelled, CancelToken
+
+    tech = _fake_backends_tech(tmp_path)
+    token = CancelToken()
+    seen = []
+
+    def cancelling(*_args, cancel=None, **_kwargs):
+        seen.append(cancel)
+        assert cancel is not None
+        cancel.cancel()
+        raise Cancelled("cancelled")
+
+    monkeypatch.setattr(tech_module, "_metadata", cancelling)
+    tech.wire_rc_backend.identity_value = "magic:test-v2"
+    with pytest.raises(Cancelled):
+        tech.begin_run(token)
+    assert seen == [token]
+
+
+def test_a_tool_needing_site_backend_picks_up_a_moved_magic_id(tmp_path, monkeypatch):
+    import longhaul.tech as tech_module
+
+    class ToolSite(SiteWireRCBackend):
+        requires_tools = True
+
+    monkeypatch.setattr(tech_module, "magic_identity", lambda cancel=None: "magic-OLD")
+    tech = load_tech(CONFIG, cache_dir=tmp_path / "c", wire_rc_backend=ToolSite(),
+                     transient_backend=FixedTransientBackend())
+    assert tech.magic_id == "magic-OLD"
+    before = tech.revision
+    monkeypatch.setattr(tech_module, "magic_identity", lambda cancel=None: "magic-NEW")
+    tech.begin_run()
+    assert tech.magic_id == "magic-NEW"
+    assert tech.revision != before
+
+
+def test_load_tech_reads_metadata_inside_its_own_explicit_run(tmp_path, monkeypatch):
+    import threading
+
+    import longhaul.tech as tech_module
+    from longhaul.run_dir import RunPaths, current_run_paths
+
+    original = tech_module._metadata
+    seen = {}
+    both_inside = threading.Barrier(2, timeout=10)
+
+    def spying(cfg, *args, **kwargs):
+        name = threading.current_thread().name
+        seen[name] = current_run_paths()
+        both_inside.wait()  # the two loads overlap here
+        return original(cfg, *args, **kwargs)
+
+    monkeypatch.setattr(tech_module, "_metadata", spying)
+    runs = {name: RunPaths(root=tmp_path / name, run_id=name) for name in ("one", "two")}
+    errors = []
+
+    def load(name):
+        try:
+            load_tech(CONFIG, cache_dir=tmp_path / name / "cache",
+                      wire_rc_backend=FakeWireRCBackend(),
+                      transient_backend=FixedTransientBackend(), run=runs[name])
+        except BaseException as error:  # noqa: BLE001 - asserted below
+            errors.append(error)
+
+    threads = [threading.Thread(target=load, args=(name,), name=name) for name in runs]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert not errors
+    assert seen == runs
+
+
+def test_the_magic_backend_extracts_into_the_runs_assets(pdk, tmp_path, monkeypatch):
+    from longhaul import magic_cap
+    from longhaul.wire_rc import MagicWireRCBackend
+
+    seen = {}
+
+    def recording(*args, **kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop after the call")
+
+    monkeypatch.setattr(magic_cap, "extract_cap_per_um", recording)
+    backend = MagicWireRCBackend(tmp_path / "magicrc", "style", "id", tmp_path,
+                                 assets_dir=tmp_path / "assets")
+    with pytest.raises(RuntimeError, match="stop after the call"):
+        backend._cap_per_um(pdk.cfg, pdk.cfg.layer, 0.2, 0.4, None, None, 1.0, 1.0,
+                            pdk.stack, None)
+    assert seen["assets_dir"] == tmp_path / "assets"

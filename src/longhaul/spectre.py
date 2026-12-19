@@ -279,13 +279,16 @@ class SpectreTransientBackend(TransientSimBackend):
             return (*args, f"{mode}=liberal")
         return self.simulator_args
 
+    def args_for_deck(self, deck: Deck) -> tuple[str, ...]:
+        return self._search_args() if deck.accuracy == AccuracyMode.VERY_LOW else self.simulator_args
+
     def run_deck(
         self,
         deck: Deck,
         work_dir: Path,
         cancel: CancelToken | None,
     ) -> SimulationOutput:
-        args = self._search_args() if deck.accuracy == AccuracyMode.VERY_LOW else self.simulator_args
+        args = self.args_for_deck(deck)
         out = (run_spectre_deck(deck, work_dir, cancel, simulator_args=args)
                if args else run_spectre_deck(deck, work_dir, cancel))
         return SimulationOutput(out.values, out.stdout, out.seconds, out.runs)

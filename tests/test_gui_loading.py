@@ -170,6 +170,11 @@ def test_cancelling_a_launch_exits_130_without_an_error_box(
         loading.cancel_button.click()
     else:
         loading.close()
+        # The close is the Cancel, not the end: the window stays (the only
+        # top-level window, so accepting would end the loop with 0) until
+        # the load has unwound and the session exits with 130.
+        assert loading.isVisible()
+        assert "Cancelling" in loading.panel.heading_label.text()
 
     qtbot.waitUntil(lambda: bool(exits), timeout=20000)
     assert exits == [130]
@@ -249,3 +254,28 @@ def test_closing_the_loading_window_after_the_load_asks_no_cancel(qtbot):
     other.show()
     other.close()
     assert cancels == [True]
+
+
+def test_the_load_worker_is_joined_before_it_is_released(qtbot, tmp_path, monkeypatch):
+    from longhaul.gui.session import LoadWorker
+
+    joined = []
+    original = LoadWorker.wait
+
+    def spy(self, *args):
+        joined.append(args)
+        return original(self, *args)
+
+    monkeypatch.setattr(LoadWorker, "wait", spy)
+    exits = []
+    monkeypatch.setattr(QCoreApplication, "exit", lambda self, code=0: exits.append(code))
+
+    def cancelled(self, progress=None, cancel=None):
+        raise Cancelled("cancelled")
+
+    monkeypatch.setattr(GuiSession, "load", cancelled)
+    session = GuiSession(_demo_copy(tmp_path))
+    session.start()
+    qtbot.waitUntil(lambda: bool(exits), timeout=20000)
+    assert () in joined  # an unbounded wait() in _on_start_finished
+    assert session._load_worker is None

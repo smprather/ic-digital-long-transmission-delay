@@ -887,7 +887,9 @@ def _deck_values(deck):
             values[f"ire_{k}_{edge}"] = base + 120e-12
             values[f"irp_{k}_{edge}"] = 1.07
             values[f"irg_{k}_{edge}"] = 0.005
-    return values
+    from helpers import orient_cycle_values
+
+    return orient_cycle_values(deck, values)
 
 
 def _widen(values, deck):
@@ -897,7 +899,9 @@ def _widen(values, deck):
             k, edge = name[2:].split("_")
             values[f"lo{k}_{edge}"] = values[name] - 450e-12 * deck.derate
             values[f"hi{k}_{edge}"] = values[name] + 450e-12 * deck.derate
-    return values
+    from helpers import orient_cycle_values
+
+    return orient_cycle_values(deck, values)
 
 
 def counting_runner(calls, lock):

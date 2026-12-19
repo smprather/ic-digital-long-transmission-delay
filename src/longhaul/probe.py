@@ -536,8 +536,9 @@ def _wave_head_and_rows(
 
     Each row is the time as a float followed by the remaining column texts,
     however many waveform signals the deck wrote. A line is a sample when
-    its first token is a number (and it has a second token); it is header
-    when it is not all-numeric, `wr_vecnames` headers included. Returns
+    every token is a number (and it has a second token); it is header when
+    its first token is not a number, `wr_vecnames` headers included. A line
+    with a numeric first token and non-numeric columns is dropped. Returns
     None when the file is missing or unreadable.
     """
     try:
@@ -561,11 +562,13 @@ def _wave_head_and_rows(
         except ValueError:
             head.append(line)
             continue
-        rows.append((first, *parts[1:]))
         try:
             [float(x) for x in parts[1:]]
         except ValueError:
-            head.append(line)
+            # A numeric time with non-numeric columns (a truncated write) is
+            # neither a sample nor a header: drop it.
+            continue
+        rows.append((first, *parts[1:]))
     return head, rows
 
 
@@ -800,7 +803,13 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     A cycle that cannot settle inside its windows publishes as infeasible and
     is cached like any result.
     """
-    from longhaul.active_deck import CYCLE, CycleTiming, derive_cycle, edge_view
+    from longhaul.active_deck import (
+        CYCLE,
+        CycleTiming,
+        cycle_arrivals,
+        derive_cycle,
+        edge_view,
+    )
 
     log.debug("N=%d %s/%s %s L=%g: simulating (key %s)", n_stages, route.vth,
               route.family, route.layer, route.length_um, key[:12])
@@ -863,7 +872,8 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     timing = CycleTiming(QUIET_S, route.sides.period_ns * 1e-9)
     restorer = resolved_end.kind == "restorer"
     measured = n_stages + (1 if restorer else 0)
-    derived = derive_cycle(out.values, timing, measured, restorer=restorer)
+    derived = derive_cycle(out.values, timing, measured, restorer=restorer,
+                           arrivals=cycle_arrivals(deck.measures))
     # Energies and IR drops are reckoned at the applied supply (the rail the
     # deck actually drove), which is the Liberty voltage raised by the boost.
     vdd = applied_vdd(tech.pvt.voltage, route.vdd_boost_pct)

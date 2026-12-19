@@ -215,3 +215,25 @@ def test_measure_names_portable():
         check_measure_names([
             Measure("a", "avg", signal=V, start_at="b", stop_at="b"),
             Measure("b", "when", targ=Crossing(V, 0.5, "rise"))])
+
+
+# --- Issue #71: no area is made up outside the simulated interval -------------
+
+
+@pytest.mark.parametrize("start,stop", [(5e-9, 10e-9), (-5e-9, 1e-9), (0.5e-9, 3e-9)])
+def test_an_integral_window_outside_the_samples_is_omitted(start, stop):
+    sig = Signal("i", "VSENSE")
+    time = [0.0, 1e-9, 2e-9]
+    out = evaluate([Measure("q", "integ", signal=sig, start_s=start, stop_s=stop),
+                    Measure("i", "avg", signal=sig, start_s=start, stop_s=stop)],
+                   time, {sig: [0.0, 1.0, 1.0]})
+    assert out == {}
+
+
+def test_an_integral_window_at_the_sample_ends_is_kept():
+    sig = Signal("i", "VSENSE")
+    time = [0.0, 1e-9, 2e-9]
+    # A window edge within rounding of the last sample is still inside.
+    out = evaluate([Measure("q", "integ", signal=sig, start_s=0.0, stop_s=2e-9 * (1 + 1e-12))],
+                   time, {sig: [0.0, 1.0, 1.0]})
+    assert out["q"] == pytest.approx(1.5e-9)

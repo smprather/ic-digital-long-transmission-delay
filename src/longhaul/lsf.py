@@ -40,7 +40,7 @@ from longhaul.execution import (
     ProbeOutcome,
 )
 from longhaul.logging_setup import logger
-from longhaul.measure import measure_to_json, signal_to_json
+from longhaul.measure import measure_from_json, measure_to_json, signal_to_json
 from longhaul.ngspice import CancelToken, ToolOutput, raise_if_cancelled, run_tool
 from longhaul.run_dir import current_run_paths
 from longhaul.spice_read import parse_spice
@@ -1147,6 +1147,8 @@ class LsfExecutor(ProbeExecutor):
                         n_stages=submitted["n_stages"], tstop_s=submitted["tstop_s"],
                         names=tuple(submitted["names"]), derate=submitted["derate"],
                         tran_step_ps=submitted["tran_step_ps"],
+                        measures=tuple(measure_from_json(m)
+                                       for m in submitted.get("measures", ())),
                         optional=tuple(submitted.get("optional", ())))
             runs = item.get("runs", 1)
             seconds = item.get("seconds", 0.0)

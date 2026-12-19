@@ -344,8 +344,16 @@ def test_measures_are_windowed_and_optional(pdk):
     crossings = [m for m in circuit.measures if m.kind == "when"]
     assert {m.name for m in crossings} <= set(circuit.optional)
     for m in crossings:
+        assert m.targ is not None
+        if m.name.startswith("pre"):
+            # Settling from the first cycle's falling input, before the rise window.
+            assert m.targ.after_s == pytest.approx(timing.t0_s + 0.5 * timing.period_s)
+            continue
         edge = "rise" if m.name.endswith("_rise") else "fall"
-        assert m.targ is not None and m.targ.after_s == pytest.approx(timing.window(edge)[0])
+        assert m.targ.after_s == pytest.approx(timing.window(edge)[0])
+    assert {m.name for m in crossings if m.name.startswith("pre")} == {
+        f"pre{k}" for k in range(1, circuit.n_stages + 1)} | (
+        {f"pre{circuit.n_stages + 1}"} if circuit.end.kind == "restorer" else set())
     assert "q_rise" not in circuit.optional and "q_fall" not in circuit.optional
     assert "i_init" not in circuit.optional
     q_rise = next(m for m in circuit.measures if m.name == "q_rise")
@@ -744,3 +752,82 @@ def test_long_period_keeps_pwl_ramps_and_measurement_windows():
             tstop_s=2 * period, measures=(SimpleNamespace(stop_s=2 * period + ramp),))
         assert float(transient_stop_token(circuit)) >= circuit.measures[0].stop_s
     assert _picoseconds(100e-6) != _picoseconds(100e-6 + 1e-12)
+
+
+# --- Issue #57: aliased, out-of-order and backwards crossings are infeasible --
+
+
+def _one_stage(**changes):
+    """One measured stage, non-inverting; period 2 ns from t0 = 1 ns (rise
+    window 3-4 ns, fall window 4-5 ns); settled before the rise window."""
+    values = {"q_rise": 1e-13, "q_fall": 1e-13, "i_init": 1e-6,
+              "a_rise": 3.0e-9, "lo1_rise": 3.1e-9, "hi1_rise": 3.2e-9, "at1_rise": 3.15e-9,
+              "a_fall": 4.0e-9, "hi1_fall": 4.1e-9, "lo1_fall": 4.2e-9, "at1_fall": 4.15e-9,
+              "pre1": 2.15e-9}
+    values.update(changes)
+    return values
+
+
+_ONE_STAGE = {"rise": ("rise",), "fall": ("fall",)}
+_TIMING = CycleTiming(t0_s=1e-9, period_s=2e-9)
+
+
+def test_a_settled_cycle_reads_signed_slews_for_both_edges():
+    values = derive_cycle(_one_stage(), _TIMING, 1, arrivals=_ONE_STAGE)
+    assert values.infeasible is None
+    assert values.edges["rise"]["tr_1"] == pytest.approx(0.1e-9)
+    # A falling node crosses its upper level first: still a positive slew.
+    assert values.edges["fall"]["tr_1"] == pytest.approx(0.1e-9)
+
+
+def test_a_delay_longer_than_the_period_is_not_aliased_into_the_window():
+    # The issue's case: a real 2.3 ns delay. The first cycle's rise lands at
+    # 3.3 ns, inside the second cycle's rise window, and its fall (input fall
+    # at 2 ns) only at 4.3 ns: the node had not settled when the window opened.
+    aliased = _one_stage(lo1_rise=3.25e-9, hi1_rise=3.35e-9, at1_rise=3.3e-9,
+                         hi1_fall=4.25e-9, lo1_fall=4.35e-9, at1_fall=4.3e-9,
+                         pre1=4.3e-9)
+    values = derive_cycle(aliased, _TIMING, 1, arrivals=_ONE_STAGE)
+    assert values.edges == {}
+    assert "has not settled from the previous edge" in (values.infeasible or "")
+    missing = dict(aliased)
+    del missing["pre1"]
+    assert "has not settled" in (derive_cycle(
+        missing, _TIMING, 1, arrivals=_ONE_STAGE).infeasible or "")
+
+
+def test_out_of_order_stage_arrivals_are_infeasible():
+    values = dict(_cycle_values())
+    values["at2_rise"] = values["at1_rise"] - 0.3e-9
+    derived = derive_cycle(values, CycleTiming(QUIET_S, 20e-9), 2)
+    assert derived.edges == {}
+    assert "stage 2 end crosses its delay target before stage 1 end" in (
+        derived.infeasible or "")
+
+
+def test_a_backwards_slew_band_is_infeasible():
+    backwards = _one_stage(lo1_rise=3.2e-9, hi1_rise=3.1e-9)
+    derived = derive_cycle(backwards, _TIMING, 1, arrivals=_ONE_STAGE)
+    assert derived.edges == {}
+    assert "crosses its slew band backwards" in (derived.infeasible or "")
+
+
+def test_stage_one_may_lead_the_input_threshold():
+    # The input threshold and the delay target can be unlike levels, so a
+    # first stage reaching its target before the input reaches its own is a
+    # measurement, not an error.
+    early = _one_stage(a_rise=3.16e-9)
+    derived = derive_cycle(early, _TIMING, 1, arrivals=_ONE_STAGE)
+    assert derived.infeasible is None
+    assert derived.edges["rise"]["d_1"] == pytest.approx(-0.01e-9)
+
+
+def test_cycle_arrivals_read_each_windows_edge_from_the_deck(pdk):
+    from longhaul.active_deck import cycle_arrivals
+
+    circuit, _wire = _circuit(pdk, SideRoutes(20.0, Aggressor("opposite"),
+                                              Aggressor("opposite")))
+    arrivals = cycle_arrivals(circuit.measures)
+    assert set(arrivals) == {"rise", "fall"}
+    for rise, fall in zip(arrivals["rise"], arrivals["fall"]):
+        assert {rise, fall} == {"rise", "fall"}

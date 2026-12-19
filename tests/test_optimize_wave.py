@@ -260,7 +260,9 @@ def _values(deck):
             values[f"ire_{k}_{edge}"] = base + 120e-12
             values[f"irp_{k}_{edge}"] = 1.07
             values[f"irg_{k}_{edge}"] = 0.005
-    return values
+    from helpers import orient_cycle_values
+
+    return orient_cycle_values(deck, values)
 
 
 def counting_runner(calls, lock, fail=False):

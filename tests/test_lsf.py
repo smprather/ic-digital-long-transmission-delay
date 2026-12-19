@@ -1236,6 +1236,9 @@ def _cycle_values(deck: Deck, *, drop=None) -> dict:
             values[f"ire_{k}_{edge}"] = base + 120e-12
             values[f"irp_{k}_{edge}"] = 1.08 - (0.010 if edge == "rise" else 0.020) * k
             values[f"irg_{k}_{edge}"] = (0.005 if edge == "rise" else 0.004) * k
+    from helpers import orient_cycle_values
+
+    orient_cycle_values(deck, values)
     if drop is not None:
         values.pop(drop, None)
     return values
