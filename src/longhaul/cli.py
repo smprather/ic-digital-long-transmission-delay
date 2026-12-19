@@ -21,6 +21,7 @@ from longhaul.accurate import ACCURATE_PI_PER_SPAN, AccurateComparison, accurate
 from longhaul.calibrate import calibrate_pi, smallest_cell_width_um
 from longhaul.doctor import JOB_NAME_PLACEHOLDER, Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
+from longhaul.help_text import COMMAND_EPILOGS, TOPICS
 from longhaul.liberty import find_libraries
 from longhaul.logging_setup import attach_file_log, configure, logger
 from longhaul.model import (
@@ -837,7 +838,9 @@ def _demo(args) -> int:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="longhaul")
+    parser = argparse.ArgumentParser(
+        prog="longhaul", formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Topic help: 'longhaul help <topic>' — logs, results, config,\nstudies, agents (see 'longhaul help').")
     sub = parser.add_subparsers(dest="command", required=True)
     for name, handler, help_text in (
         ("check", _check, "validate the config and list the catalog"),
@@ -848,7 +851,9 @@ def _parser() -> argparse.ArgumentParser:
         ("optimize", _optimize, "search route designs by simulation"),
         ("gui", _gui, "open the GUI"),
     ):
-        p = sub.add_parser(name, help=help_text)
+        p = sub.add_parser(name, help=help_text,
+                           formatter_class=argparse.RawDescriptionHelpFormatter,
+                           epilog=COMMAND_EPILOGS[name])
         p.add_argument("--config", type=Path, required=(name != "gui"), default=None,
                        help="path to the TOML config"
                             + (" (optional with --resume / --resume-last)" if name == "gui" else ""))
@@ -923,7 +928,9 @@ def _parser() -> argparse.ArgumentParser:
                            help="open the Sweep tab on this sweep TOML")
             p.add_argument("--opt", type=Path, default=None,
                            help="open the Optimize tab on this optimizer problem TOML")
-    p = sub.add_parser("demo", help="solve the packaged demo route, offline")
+    p = sub.add_parser("demo", help="solve the packaged demo route, offline",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       epilog=COMMAND_EPILOGS["demo"])
     p.add_argument("--config", type=Path, default=DEMO_CONFIG,
                    help="path to the TOML config (default: the packaged demo)")
     p.add_argument("--root", type=Path, default=None,
@@ -936,6 +943,11 @@ def _parser() -> argparse.ArgumentParser:
                    help="maximum stage transition in ns (default: from config)")
     p.add_argument("--json", action="store_true", help="print the full result as JSON")
     p.set_defaults(handler=_demo)
+    p = sub.add_parser("help", help="show topic help (longhaul help <topic>)",
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("topic", nargs="?", choices=sorted(TOPICS),
+                   help="topic to show (default: list topics)")
+    p.set_defaults(handler=None)
     return parser
 
 
@@ -960,6 +972,15 @@ def main(argv: list[str] | None = None) -> int:
             ) if val is not None]
             if conflicts:
                 parser.error(f"--resume-last cannot be combined with {', '.join(conflicts)}")
+    if args.command == "help":
+        # Topic help is pure text: no run directory, no log line (as --help).
+        if args.topic is None:
+            print("longhaul help <topic> — topics:")
+            for name in sorted(TOPICS):
+                print(f"  {name:<10} {TOPICS[name].splitlines()[0]}")
+        else:
+            print(TOPICS[args.topic])
+        return 0
     previous_run = None
     run_pinned = False
     log_path = None

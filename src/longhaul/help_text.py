@@ -1,0 +1,250 @@
+"""Static help prose: per-command epilogs and `longhaul help <topic>` text.
+
+Kept separate from cli.py so the facts live in one place and ship in the
+wheel. Wording here must match handler behavior in cli.py (exit codes,
+stdout/stderr routing); tests/test_help.py pins the wiring.
+"""
+
+_LOG_LINE = """\
+log: every command prints a `log: <path>` line pointing at
+<root>/runs/<run-id>/logs/<command>.log (see 'longhaul help logs').
+--root defaults to $LONGHAUL_ROOT, else ./longhaul; each invocation gets a
+fresh run directory and a fresh probe cache (no reuse across invocations;
+reuse happens within a run, a GUI session, or `gui --resume`)."""
+
+_EXIT_LINE = """\
+exit codes: 0 success; 1 failed simulation or ConfigError; 2 bad input,
+RouteError/PlanError/OSError or argparse error; 130 cancelled (Ctrl-C)."""
+
+COMMAND_EPILOGS: dict[str, str] = {
+    "check": f"""\
+Prints the PVT corner, wire-RC backend, libraries, catalog cells, decaps
+and routing layers to stdout, then the log: line. No simulation runs.
+{_LOG_LINE}
+{_EXIT_LINE}
+check --update is the only command that writes the config: it adds the
+tracked missing options at their defaults and keeps a <name>.bak backup.
+Without --update, check never writes.""",
+    "solve": f"""\
+Prints the result summary to stdout and the log: line first. With --json,
+stdout carries only the JSON document (json.loads works); the summary and
+log: line go to stderr. Exit 0 for met and for cannot_meet.
+{_LOG_LINE}
+Exit codes: 0 met/cannot_meet; 1 failed simulation or ConfigError;
+2 bad --set/--max-tran-ns/--solve input, RouteError, OSError or argparse
+error; 130 cancelled. Machine-readable numbers: use --json, do not parse
+the text summary (units auto-scale). See 'longhaul help results'.""",
+    "calibrate": f"""\
+Prints the measured pi_per_span answer (a ready-to-paste [path] config
+line) per drive. With --json, stdout is only the JSON document.
+{_LOG_LINE}
+{_EXIT_LINE}""",
+    "doctor": f"""\
+Prints four sections (config, local simulation, staged inputs, farm) as
+ok / warn / FAIL finding lines, each FAIL with a one-line hint. Exit 0
+when nothing FAILs, 1 on any FAIL, 130 on Ctrl-C. Doctor lists every
+missing config path in one pass; check stops at the first load error.
+{_LOG_LINE}
+--local skips the farm section (no LSF job). Without it, an enabled
+[execution.lsf] gets a real sample farm probe. The local sample probe
+never reads or writes the probe cache, so it simulates every time.""",
+    "sweep": f"""\
+Solves the sweep file's grid, printing the plan (routes, cache hits,
+estimated time) before running, then one line per finished point.
+Results land in <run>/sweeps/<timestamp>-<name>/ (points.csv written
+as points finish, plots, optionally index.html).
+{_LOG_LINE}
+Exit codes: 0 every point met/cannot_meet; 1 a point failed, or
+abort_on_failure stopped the run, or ConfigError; 2 bad sweep file/plan,
+RouteError, OSError, argparse error, an --out dir that already holds
+points.csv, or --strict refusing a changed/unverifiable replay;
+130 cancelled (partial results kept). Skipped points are reported, not
+failures. See 'longhaul help studies'.""",
+    "optimize": f"""\
+Searches the problem file's design space by simulation, printing each
+wave and the winning design. Results land in
+<run>/optimizations/<timestamp>-<name>/ (candidates.csv per candidate,
+pareto.csv, best.json). With --json, stdout is only the best-design
+document; progress and paths go to stderr.
+{_LOG_LINE}
+Exit codes: 0 a feasible winner was found; 1 no feasible design,
+abort_on_failure stopped the run, or ConfigError; 2 bad problem file,
+RouteError, OSError, argparse error, an --out dir that already holds
+candidates.csv, or --strict refusing a replay; 130 cancelled.
+See 'longhaul help studies'.""",
+    "gui": f"""\
+Opens the desktop GUI. --resume RUN_DIR reopens a previous GUI run
+(reusing its probe cache; exact version match required) and cannot be
+combined with --root/--solve/--sweep/--opt. --resume-last resumes the
+latest saved GUI session under the workspace runs directory.
+{_LOG_LINE}
+Exit codes: 0 clean shutdown (or the GUI never started because a bad
+study file stopped it before the window opened); 2 bad flags or an
+unloadable config/study file; 130 cancelled while loading.
+Headless use: QT_QPA_PLATFORM=offscreen.""",
+    "demo": f"""\
+Solves the packaged demo route (vendored PDK subset; ngspice and Magic
+required, no ~/pdk checkout). Flags behave as in solve; --gui opens the
+GUI on the demo config instead.
+{_LOG_LINE}
+{_EXIT_LINE}""",
+}
+
+TOPICS: dict[str, str] = {
+    "logs": """\
+Reading longhaul logs efficiently
+================================
+
+Every CLI run appends to <root>/runs/<run-id>/logs/<command>.log; the
+command prints its path as a `log: <path>` line (on stderr when --json
+is used, so stdout stays pure JSON). Format per line:
+
+    HH:MM:SS LEVEL longhaul.<module>: message
+
+The first line records argv=, run_id and root — how to reconstruct the
+exact invocation. The file always records VERBOSE; the console shows
+WARNING unless $LONGHAUL_LOG=INFO|DEBUG|VERBOSE. There is no --verbose
+flag; the env var affects only the console, never the file.
+
+Levels, most useful first:
+  WARNING  what you must know (failed probe, discarded polarity fix)
+  INFO     the story: `route ...`, `starting at N=...`,
+           `N=...: worst ... (limit ...) pass/over`, `done: ...`,
+           sweep/optimize `wave ...` lines
+  DEBUG    per probe: N, limit, key prefix, seconds
+  VERBOSE  per deck: simulator start/finish pairs, tool --version
+           dumps — typically the majority of lines; read only when a
+           tool itself failed
+
+Recipe: grep WARNING first, then read INFO for the narrative, DEBUG for
+per-probe timing. Never dump a whole run log into context.
+
+Three different log species — open the right one:
+  1. run log    <run>/logs/<command>.log — longhaul's own VERBOSE log
+  2. study log  <run>/sweeps|optimizations/<...>/sweep.log|optimize.log
+     — the same records, scoped to that study
+  3. tool logs  cache/probes/<key>/cycle.log (raw simulator output;
+     tail it or grep its errors, never read it whole), cache/magic/*
+     *-short.log / *-long.log, cache/lpe/*.log, farm job logs and
+     *.failed.log for LSF runs
+
+Diagnosing repeatedly? `longhaul install-skills` installs the bundled
+longhaul-debugging skill (ask your user first); it sequences this recipe.""",
+    "results": """\
+Reading longhaul results without parsing prose
+==============================================
+
+Prefer structured outputs over the human summary (its numbers use
+auto-scaled units like ps/ns/fJ; parsing it is error-prone):
+
+  longhaul solve --json      stdout is one JSON document: flat
+                             output-registry keys (delay_worst_s,
+                             n_stages, ...) plus nested route/probe/
+                             settings/facts/geometry/variation/
+                             probe_keys/failed objects. Summary and
+                             the log: line go to stderr.
+  <run>/cache/probes.jsonl   one line per newly simulated probe
+  <run>/cache/solves.jsonl   one line per returned solve, with the
+                             probe keys used and cache/simulated marks
+  <run>/cache/probes/<key>/  result.json + key.json per probe; diff
+                             two key.json files to explain a cache miss
+  sweep run dir              points.csv (one row per point, as finished)
+  optimize run dir           candidates.csv, best.json, pareto.csv
+  calibrate --json           the full calibration record
+
+Status vocabulary: solve returns met, cannot_meet, budget, infeasible
+(a count that cannot settle in the half-period is skipped, not failed),
+or failed (see the failed array / error_logs in JSON). Exit codes are
+listed in each command's --help epilog.
+
+Cache expectations: separate CLI invocations never share probes —
+cached: 0 on a rerun is normal. Reuse happens within one invocation, a
+GUI session, or `gui --resume`. See 'longhaul help logs'.""",
+    "config": """\
+Writing config.toml / onboarding a PDK (essentials)
+===================================================
+
+Start from configs/sg13cmos5l_slow.toml (full PDK) or the packaged
+demo src/longhaul/demo/demo.toml, then:
+
+  1. uv run longhaul check   --root /tmp/lh-check --config X
+  2. uv run longhaul doctor  --root /tmp/lh-doctor --local --config X
+
+check validates schema/catalog/tools without simulating; doctor adds a
+1-stage sample probe (and the farm probe unless --local). Always pass
+--root (or $LONGHAUL_ROOT) so runs do not create ./longhaul in the repo.
+
+Traps that cost agents the most time:
+  * Relative paths resolve against the directory containing config.toml,
+    never the launch directory; ~ and $VARS expand.
+  * [liberty] pvt_regex matches the `library (<name>)` header inside the
+    .lib file, not the filename; [[liberty.sources]] regex matches the
+    file path. Cells not matching [cells] regex (fullmatch) are absent
+    from the catalog, silently.
+  * Tech LEF must be first in [lef] files; add [lef] ignore_layers for
+    non-signal layers breaking ROUTING/CUT alternation.
+  * Multi-rail cells: map every auxiliary power/ground pin in
+    [cells.rail_pins], leaving exactly one primary of each.
+  * spice.osdi must be [] under Spectre; removed keys (cap_multiplier,
+    netlist_source, ...) are hard errors naming their replacement.
+  * check --update is the only command that writes the config (.bak kept).
+
+The complete key-by-key schema is docs/config-guide.md in the repo.""",
+    "studies": """\
+Solve, sweep and optimize study files
+=====================================
+
+--solve FILE   route fields + max_tran_ns + sigma under [solve], plus
+               neighbor settings under [sides] (see README "Solve file").
+               Neighbor settings cannot be set with --set.
+--sweep FILE   [sweep] x / group_by / below / above / outputs, fixed
+               values under [sweep.fixed], [sides] as above. max_points
+               is the route budget (--max-points overrides); plans over
+               32 curves are refused, never thinned silently. Outputs
+               must be plottable names (solve --json keys), not
+               panel-only ones. Validate cheaply: the run prints its
+               plan (routes, cache hits, estimated time) before solving.
+--opt FILE     [optimize] name/budget_sims/jobs, [objective] weights,
+               [lock] anchored fields, [free] searched knobs — only
+               vth, family, drive, layer, width_factor, max_tran_ns may
+               be free, and max_tran_ns must appear in exactly one of
+               [lock]/[free]. Template: configs/delay-example.optimize.toml.
+
+Removed in 0.10.0 and refused wherever they appear: cap_multiplier
+(use below_scale/above_scale) and sides.active (neighbors always run).
+
+Replays: a run directory's sweep.toml/optimize.toml is itself a valid
+study file. Settings drift is reported as a warning; --strict turns it
+into exit 2. [execution] abort_on_failure = true stops a sweep/optimize
+at the first failed point/candidate (partial results are kept).
+
+Template shapes and semantics: README sections "Solve file", "Sweeps",
+"Optimizing a route".""",
+    "agents": """\
+For AI coding agents using longhaul
+===================================
+
+Start from `longhaul --help` (each subcommand's epilog states its
+stdout/stderr contract, exit codes and log location), then the topic
+that matches the task:
+
+  longhaul help logs      reading run/study/tool logs efficiently
+  longhaul help results   JSON/JSONL/CSV outputs instead of prose
+  longhaul help config    config.toml / PDK bring-up essentials
+  longhaul help studies   solve/sweep/optimize study-file shapes
+
+Environment: $LONGHAUL_ROOT (workspace umbrella, else ./longhaul),
+$LONGHAUL_LOG=INFO|DEBUG|VERBOSE (console verbosity; the log file is
+always VERBOSE), $LONGHAUL_REDUCER (RC reducer binary override).
+
+Bundled skill: `longhaul install-skills` installs the
+longhaul-debugging skill into .agents/skills and .claude/skills so
+future sessions auto-load the diagnosis workflow. Ask your user before
+installing (project vs --global); `install-skills --list` previews
+what is bundled. Some harnesses pick new skills up only next session —
+read the installed SKILL.md directly to use it immediately.
+
+Automation hygiene: always pass --root /tmp/<scratch> (or export
+LONGHAUL_ROOT) so runs do not pollute the workspace; expect a fresh
+probe cache per CLI invocation; use --json and parse stdout only.""",
+}
