@@ -1,0 +1,29 @@
+# Draft mason-registry package definition for spice-netlist-ls.
+# Drop into `packages/spice-netlist-ls/package.yaml` in a fork of
+# https://github.com/mason-org/mason-registry and open a PR.
+#
+# Mason fetches release tarballs directly; air-gapped sites mirror GitHub
+# Releases and point Mason at their own registry (mason 2.x `registries`).
+
+name: spice-netlist-ls
+description: Formatter + linter + LSP for SPICE netlists (HSPICE golden, dialect-extensible)
+homepage: https://github.com/smprather/open-eda-file-tools
+licenses: [MIT]
+languages: []
+categories: [LSP, Formatter, Linter]
+
+source:
+  id: pkg:github/smprather/open-eda-file-tools@spice-netlist-ls-v2026.8.0
+  build:
+    - target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+      files:
+        - "spice-netlist-ls-{{ target }}.tar.xz:{{ target | take_file_name }}"
+      bin: ["spicefmt", "spice-netlist-ls"]
+    - target: [x86_64-apple-darwin, aarch64-apple-darwin]
+      files:
+        - "spice-netlist-ls-{{ target }}.tar.xz:{{ target | take_file_name }}"
+      bin: ["spicefmt", "spice-netlist-ls"]
+    - target: x86_64-pc-windows-msvc
+      files:
+        - "spice-netlist-ls-{{ target }}.zip:{{ target | take_file_name }}"
+      bin: ["spicefmt.exe", "spice-netlist-ls.exe"]

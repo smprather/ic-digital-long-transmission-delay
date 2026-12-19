@@ -1,0 +1,10 @@
+Pulse RC transient (ngspice collateral generator for waveform_tools tests)
+V1 in 0 PULSE(0 1 0 1p 1p 50u 100u)
+R1 in out 1k
+C1 out 0 1n IC=0
+.tran 50n 160u UIC
+.control
+run
+write pulse_rc.raw
+.endc
+.end

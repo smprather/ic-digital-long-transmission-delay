@@ -1,0 +1,13 @@
+RC step transient (ngspice collateral generator for waveform_tools tests)
+V1 in 0 DC 5
+R1 in out 1k
+C1 out 0 1u IC=0
+.tran 50u 5m UIC
+.control
+run
+set filetype=ascii
+write rc_ascii.raw
+set filetype=binary
+write rc_binary.raw
+.endc
+.end

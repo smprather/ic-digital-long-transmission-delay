@@ -1,0 +1,11 @@
+Series RLC bandpass AC response (ngspice collateral generator for waveform_tools tests)
+V1 in 0 DC 0 AC 1
+L1 in a 100n
+C1 a out 25.3p
+R1 out 0 10
+.ac dec 200 10meg 1gig
+.control
+run
+write ac_rlc_complex.raw
+.endc
+.end

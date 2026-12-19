@@ -1,0 +1,15 @@
+# Canonical spice-netlist-syntax crate (extracted from spice-netlist-ls, MIT).
+# Consumed by path by both `core` and the federated `spice-netlist-ls/`
+# workspace in this repository, so offline and semi-online (crates.io-blocked)
+# builds share one grammar with no registry index required.
+[package]
+name = "spice-netlist-syntax"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Syntax layer (tokenizer, parser, IR, dialect detection) for Berkeley SPICE netlists"
+repository = "https://github.com/smprather/open-eda-file-tools"
+keywords = ["spice", "netlist", "parser", "eda", "syntax"]
+categories = ["parser-implementations"]
+
+[dependencies]

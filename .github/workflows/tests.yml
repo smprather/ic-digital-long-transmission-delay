@@ -1,0 +1,89 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      # Crate sources come from vendor/cargo; Python test deps may use PyPI.
+      CARGO_NET_OFFLINE: "true"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Tcl 8.6 (sdc-tools)
+        run: sudo apt-get update && sudo apt-get install -y tcl
+
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.14"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # --no-install-project: a plain `uv sync` also builds the editable
+      # extension via PEP 517, which duplicates the maturin build below
+      # (the single biggest CI cost). --no-sync on later `uv run` calls
+      # stops uv from re-syncing (and rebuilding) the project.
+      - name: Sync dependencies and build the extension
+        run: |
+          uv sync --dev --no-install-project
+          uv run --no-sync maturin develop --release
+
+      - name: Test changed components
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          TEST_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: uv run --no-sync python scripts/test_changed.py "$TEST_BASE"
+
+      - name: Rust workspace tests for release verification
+        if: github.event_name == 'workflow_dispatch'
+        run: cargo test --workspace --offline --locked
+
+      - name: Python suite for release verification
+        if: github.event_name == 'workflow_dispatch'
+        run: uv run --no-sync pytest -q
+
+      - name: Lint
+        run: uv run --no-sync ruff check .
+
+      - name: Type check
+        run: uv run --no-sync ty check
+
+  spice-netlist-ls:
+    runs-on: ubuntu-latest
+    env:
+      # Crate sources come from spice-netlist-ls/vendor/cargo.
+      CARGO_NET_OFFLINE: "true"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Verify spice-netlist-ls/vendor/cargo matches its checksum manifests
+        run: python3 scripts/check_vendored_crates.py spice-netlist-ls/vendor/cargo
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spice-netlist-ls
+          key: spice-netlist-ls
+
+      - name: Test spice-netlist-ls
+        working-directory: spice-netlist-ls
+        run: cargo test --offline --locked

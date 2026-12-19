@@ -1,0 +1,5 @@
+# Offline builds for spice-netlist-ls: inherits `[source.crates-io] replace-with`
+# from the root `.cargo/config.toml` and redirects `vendored-sources` to this
+# crate's own vendor tree. Always run cargo from inside `spice-netlist-ls/`.
+[source.vendored-sources]
+directory = "vendor/cargo"

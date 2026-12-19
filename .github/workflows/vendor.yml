@@ -1,0 +1,71 @@
+name: Vendored crates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vendor-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Verify vendor/cargo matches its checksum manifests
+        run: python3 scripts/check_vendored_crates.py
+
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          python-version: "3.14"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Cache the wheel build target directory
+        uses: actions/cache@v4
+        with:
+          path: .wheel-target
+          key: wheel-target-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            wheel-target-${{ runner.os }}-
+
+      - name: Build and smoke-test the wheel from the extracted source archive
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.wheel-target"
+          mkdir -p "$CARGO_TARGET_DIR"
+          chmod -R u+w "$CARGO_TARGET_DIR" 2>/dev/null || true
+          uv venv --python 3.14 "$scratch/build-env"
+          uv pip install --python "$scratch/build-env/bin/python" 'maturin>=1.8,<2'
+          "$scratch/build-env/bin/maturin" sdist --out "$scratch/sdist"
+          mkdir "$scratch/source" "$scratch/cargo"
+          tar -xzf "$scratch"/sdist/*.tar.gz -C "$scratch/source"
+
+          (
+            cd "$scratch"/source/open_eda_file_tools-*
+            export CARGO_HOME="$scratch/cargo" CARGO_NET_OFFLINE=true
+            python3 scripts/check_vendored_crates.py
+            cargo check --offline --locked -p open-eda-file-tools-core
+            "$scratch/build-env/bin/maturin" build --release --locked \
+              --interpreter "$scratch/build-env/bin/python" --out "$scratch/wheel"
+          )
+
+          cd "$scratch"
+          uv venv --python 3.14 "$scratch/wheel-env"
+          uv pip install --python "$scratch/wheel-env/bin/python" "$scratch"/wheel/*.whl
+          "$scratch/wheel-env/bin/python" -c '
+          from importlib.resources import files
+          import def_tools, lef_tools, liberty_tools, pex_tools, sdc_tools, viewer
+          assert files(viewer).joinpath("static", "app.js").is_file()
+          '
+          printf 'library (packaged) { cell (BUF) { area : 1; } }\n' > fixture.lib
+          "$scratch/wheel-env/bin/liberty-tools" format fixture.lib -o formatted.lib
+          "$scratch/wheel-env/bin/liberty-tools" format formatted.lib --check

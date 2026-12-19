@@ -1,0 +1,28 @@
+# Docker build context: keep generated state and local design collateral out,
+# but never filter vendor/cargo (which contains checksummed .pdf/.parquet files).
+# Do not use unanchored `target/`: vendored crates have nested target/ dirs.
+/.git/
+**/.venv/
+/target/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.ruff_cache/
+/asap5/
+/spice-netlist-ls/
+/dev.lib
+/generic80_ss_125c_1p116v_0p84v.lib
+/asap7sc7p5t_SEQ_LVT_TT_ccs_220123.lib
+/Liberty_User_Guides_and_Reference_Manual_Suite_Version_2017.06.pdf
+/liberty_spec.txt
+/liberty_spec_toc.txt
+**/*.def
+**/*.def.gz
+**/*.lef
+**/*.lef.gz
+**/*.sdc
+**/*.pdf
+**/*.parquet
+**/*.table
+**/*.ldefcache/
+liberty_tools/_native*.so
