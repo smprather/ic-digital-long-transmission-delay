@@ -1,6 +1,7 @@
 """The active (cycle) circuit: victim and neighbor wires on a common mesh."""
 
 import itertools
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -148,7 +149,17 @@ def _square_wave_points(t0_s: float, period_s: float, delay_s: float, inverted: 
 
 
 def _pwl_text(points: Sequence[tuple[float, float]]) -> str:
-    return "PWL(" + " ".join(f"{t:.6g} {v:.6g}" for t, v in points) + ")"
+    tokens = []
+    previous = -math.inf
+    for seconds, volts in points:
+        if seconds <= previous:
+            seconds = math.nextafter(previous, math.inf)
+        stamp = f"{seconds:.12g}"
+        if float(stamp) <= previous:
+            stamp = repr(seconds)
+        previous = float(stamp)
+        tokens.append(f"{stamp} {volts:.6g}")
+    return "PWL(" + " ".join(tokens) + ")"
 
 
 def _ramp(cell: Cell, th: Thresholds, edge: str, max_tran_ns: float | None) -> float:

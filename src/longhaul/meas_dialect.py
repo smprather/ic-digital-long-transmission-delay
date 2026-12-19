@@ -18,11 +18,11 @@ def _spice_signal(signal: Signal) -> str:
 
 
 def _picoseconds(seconds: float) -> str:
-    return "0" if seconds == 0 else f"{seconds * 1e12:g}p"
+    return "0" if seconds == 0 else f"{seconds * 1e12:.12g}p"
 
 
 def _seconds(seconds: float) -> str:
-    return "0" if seconds == 0 else f"{seconds:.9g}"
+    return "0" if seconds == 0 else f"{seconds:.12g}"
 
 
 class MeasDialect(ABC):

@@ -972,16 +972,43 @@ def test_an_ambiguous_submission_is_adopted_not_resubmitted(tmp_path):
     assert len(submitted) == 1 and out.farm.job_id == "100"
 
 
+@pytest.mark.parametrize("submitted", [True, False])
+def test_cancelled_submission_cleans_up_only_a_registered_job(tmp_path, submitted):
+    scheduler = FakeScheduler()
+    token = CancelToken()
+    lookups = []
+    original_submit, original_find = scheduler.submit, scheduler.find
+
+    def submit(spec, cancel=None):
+        if submitted:
+            original_submit(spec)
+        token.cancel()
+        raise Cancelled("cancelled during bsub")
+
+    def find(name, cancel=None):
+        assert cancel is None
+        lookups.append(name)
+        return original_find(name)
+
+    scheduler.submit, scheduler.find = submit, find
+    with pytest.raises(Cancelled):
+        executor(tmp_path, scheduler).run_probe(probe_job(), work_dir(tmp_path), cancel=token)
+    assert len(lookups) == 1
+    assert scheduler.cancelled == (["100"] if submitted else [])
+
+
 def test_the_environment_is_an_allowlist_not_the_submitter_s(tmp_path, monkeypatch):
     monkeypatch.setenv("LONGHAUL_TEST_SECRET", "hunter2 with spaces")
     monkeypatch.setenv("UNRELATED_SECRET", "do-not-forward")
-    exec_ = executor(tmp_path, FakeScheduler(), env=("LONGHAUL_TEST_SECRET",))
+    monkeypatch.delenv("SPECTRE_DEFAULTS", raising=False)
+    exec_ = executor(tmp_path, FakeScheduler(), env=("LONGHAUL_TEST_SECRET", "SPECTRE_DEFAULTS"))
     directory, _name, _request = exec_._prepare(probe_job())
 
     script = directory / "job.sh"
     assert "hunter2" not in script.read_text()
     assert "env -i" in script.read_text()
     assert "LONGHAUL_TEST_SECRET=" in script.read_text()
+    assert "SPECTRE_DEFAULTS" not in script.read_text()
     # The value lives in a private file the worker sources.
     env_file = directory / "worker-env.sh"
     assert env_file.stat().st_mode & 0o777 == 0o600

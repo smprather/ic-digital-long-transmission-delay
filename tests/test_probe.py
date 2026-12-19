@@ -520,7 +520,7 @@ def test_the_first_stage_starts_from_max_tran(pdk, tmp_path, monkeypatch):
     r = route(pdk, length_um=2000.0)
     first = simulate(tech, r, 2, max_tran_ns=0.25)
     ramp = max_tran_ramp_seconds(pdk.th, "rise", 0.25)
-    assert any(f"{QUIET_S + ramp:.6g}" in text for text in texts)
+    assert any(f"{QUIET_S + ramp:.12g}" in text for text in texts)
     # The limit is part of the probe: another limit is another probe.
     other = simulate(tech, r, 2, max_tran_ns=0.5)
     assert other.key != first.key
@@ -1103,6 +1103,46 @@ def test_a_cancelled_waiter_leaves_the_shared_probe_alone(pdk, tmp_path, monkeyp
     assert calls == ["cycle"] and ledger.launched == 1
 
 
+def test_uncancelled_waiter_retries_cancelled_owner_within_same_budget(
+        pdk, tmp_path, monkeypatch):
+    tech = cancellable(fake_tech(pdk, tmp_path))
+    first_started = threading.Event()
+    token = CancelToken()
+    ledger = probe.ProbeLedger(cap=1)
+    selected = route(pdk)
+    outcome = {}
+    successful = good_runner()
+
+    def runner(make_deck, workdir, cancel, **kwargs):
+        if cancel is token:
+            first_started.set()
+            assert cancel.wait(5)
+            raise Cancelled("cancelled speculative probe")
+        return successful(make_deck, workdir, cancel, **kwargs)
+
+    def run_owner():
+        with pytest.raises(Cancelled):
+            simulate(tech, selected, 1, cancel=token, ledger=ledger)
+
+    patch_runner(monkeypatch, tech, runner)
+    owner = threading.Thread(target=run_owner)
+    owner.start()
+    assert first_started.wait(5)
+    waiter = threading.Thread(target=lambda: outcome.update(
+        probe=simulate(tech, selected, 1, ledger=ledger)))
+    waiter.start()
+    try:
+        wait_until(lambda: ledger.shared == 1)
+    finally:
+        token.cancel()
+        owner.join(timeout=5)
+        waiter.join(timeout=5)
+    assert not owner.is_alive() and not waiter.is_alive()
+    assert outcome["probe"].infeasible is None
+    assert not ledger._flights and ledger.exhausted
+    assert simulate(tech, selected, 1, ledger=ledger).cached
+
+
 # --- per-stage variation ------------------------------------------------------
 
 
@@ -1252,15 +1292,9 @@ def test_ir_pairing_inverter(pdk, tmp_path, monkeypatch):
     patch_runner(monkeypatch, tech, good_runner())
     result = simulate(tech, route(pdk, family="inv", length_um=2000.0), 2)
 
-    # Drops are stored per measured window: the rise window's stage drops are
-    # 0.015 V per stage index, the fall window's 0.024 V.
-    assert result.stage_ir_out_rise_v[0] == pytest.approx(0.015, rel=1e-9, abs=0.0)
-    assert result.stage_ir_out_rise_v[1] == pytest.approx(0.030, rel=1e-9, abs=0.0)
-    assert result.stage_ir_out_fall_v[0] == pytest.approx(0.024, rel=1e-9, abs=0.0)
-    assert result.stage_ir_out_fall_v[1] == pytest.approx(0.048, rel=1e-9, abs=0.0)
-    # Each drop is VDD - (avg V(vp) - avg V(vg)).
-    assert result.stage_ir_out_rise_v[1] == pytest.approx(
-        1.08 - (1.08 - 0.020 - 0.010), rel=1e-9, abs=0.0)
+    # The first inverter flips the measured input window; the second restores it.
+    assert result.stage_ir_out_rise_v == pytest.approx((0.024, 0.030), abs=1e-12)
+    assert result.stage_ir_out_fall_v == pytest.approx((0.015, 0.048), abs=1e-12)
 
 
 def test_ir_missing_window_is_none_and_probe_succeeds(pdk, tmp_path, monkeypatch):

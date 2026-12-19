@@ -724,3 +724,23 @@ def test_active_node_rows_list_only_nodes_in_the_deck(pdk):
     check(no_up, forbid=("o<k>", "l<k>o", "r<k>o"))
     restorer = _active_deck(pdk, _ACTIVE_CASES[0][1], kind="restorer")[0]
     check(restorer, expect=("ro", "eo"))
+
+
+def test_long_period_keeps_pwl_ramps_and_measurement_windows():
+    from types import SimpleNamespace
+
+    from longhaul.active_deck import _pwl_text
+    from longhaul.deck import transient_stop_token
+    from longhaul.meas_dialect import _picoseconds
+
+    for period in (1e-9, 1e-5, 1e-3):
+        ramp = 10e-12
+        start = 1.5 * period
+        points = _pwl_text([(0.0, 0.0), (start, 0.0), (start + ramp, 1.08)])
+        clocks = [float(token) for token in points[4:-1].split()[::2]]
+        assert clocks == sorted(set(clocks))
+        assert clocks[-1] - clocks[-2] == pytest.approx(ramp, rel=0.01, abs=0.0)
+        circuit = SimpleNamespace(
+            tstop_s=2 * period, measures=(SimpleNamespace(stop_s=2 * period + ramp),))
+        assert float(transient_stop_token(circuit)) >= circuit.measures[0].stop_s
+    assert _picoseconds(100e-6) != _picoseconds(100e-6 + 1e-12)

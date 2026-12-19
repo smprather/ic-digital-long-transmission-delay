@@ -614,6 +614,7 @@ class KnobEdit(QWidget):
 
     def set_spec(self, spec) -> None:
         """Show a typed free grid (a KnobRange, a tuple or "all")."""
+        self._prefilled = True
         self._sync = True
         try:
             self.mode.setCurrentText("Search")
@@ -624,6 +625,7 @@ class KnobEdit(QWidget):
 
     def set_spec_text(self, text: str) -> None:
         """Show a grid written in the cells' own syntax."""
+        self._prefilled = True
         self._sync = True
         try:
             self.mode.setCurrentText("Search")

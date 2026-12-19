@@ -285,8 +285,8 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
                                  netlists=netlists, max_tran_ns=0.5)
     expected = {
         "cycle": (495, "b06d32d18a6c24690045c989f8f73da93bb68e06738a158f6fcf7c23b995f3d3"),
-        "active": (1641, "19243d42d1457f7a27a02d40a060d7f16dfe72775a70456e75bcb09555a6d306"),
-        "spectre": (456, "75e81c47e8e35d393f3647b42882fcf663438d79b66e6d84f1a471e2f708190c"),
+        "active": (1641, "23a49b8525363125bf56c9172bb2f5eb8d02066cc8a39e64072b92ab699f578e"),
+        "spectre": (456, "39f2c031f70e1d54ad237c896beed7a592ff8819423784eb779f09e58cb8eb4a"),
     }
     for name, built in (("cycle", lumped), ("active", active), ("spectre", spectre)):
         text = uncommented(portable(built.text))

@@ -2171,6 +2171,20 @@ def test_a_loaded_list_shows_as_ticks_and_saves_unchanged(win):
     assert tab.problem().free["drive"] == (1, 2, 16)
 
 
+def test_loaded_search_grid_survives_first_show(win, qtbot):
+    tab = win.optimize_tab
+    tab.copy_from_main()
+    original = tab.problem()
+    free = {**original.free, "drive": (1, 4), "width_factor": KnobRange(2.0, 3.0, 0.5)}
+    locked = {key: value for key, value in original.locked.items() if key not in free}
+    chosen = replace(original, free=free, locked=locked)
+    tab.set_problem(chosen)
+    win.main_tabs.setCurrentWidget(tab)
+    win.show()
+    qtbot.waitExposed(win)
+    assert tab.problem().free == chosen.free
+
+
 def test_a_list_knob_a_file_locked_still_starts_fully_ticked(win):
     tab = win.optimize_tab
     tab.copy_from_main()
