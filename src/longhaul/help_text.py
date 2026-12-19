@@ -34,7 +34,13 @@ log: line go to stderr. Exit 0 for met and for cannot_meet.
 Exit codes: 0 met/cannot_meet; 1 failed simulation, budget exhausted, or
 ConfigError; 2 bad --set/--max-tran-ns/--solve input, RouteError, OSError
 or argparse error; 130 cancelled. Machine-readable numbers: use --json, do
-not parse the text summary (units auto-scale). See 'longhaul help results'.""",
+not parse the text summary (units auto-scale). See 'longhaul help results'.
+--accurate solves twice, as configured and with unreduced cell netlists at
+>= 10 pi segments per stage (plus the configured N re-simulated accurately
+when the stage counts differ), and prints one comparison table with signed
+abs and rel deltas (* marks a change over 1%). With --json, stdout is the
+comparison document (rows with delta_abs in SI and delta_rel_pct); the
+table goes to stderr. The exit code follows the accurate solve's status.""",
     "calibrate": f"""\
 Prints the measured pi_per_span answer (a ready-to-paste [path] config
 line) per drive. With --json, stdout is only the JSON document.
@@ -163,6 +169,10 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
   sweep run dir              points.csv (one row per point, as finished)
   optimize run dir           candidates.csv, best.json, pareto.csv
   calibrate --json           the full calibration record
+  solve --accurate --json    current vs unreduced/fine-mesh results:
+                             current, accurate, accurate_at_current_n,
+                             settings, rows[].deltas[] (delta_abs SI,
+                             delta_rel_pct)
 
 Status vocabulary: solve returns met, cannot_meet, budget, or failed
 (see the failed array / error_logs in JSON). A count that cannot settle

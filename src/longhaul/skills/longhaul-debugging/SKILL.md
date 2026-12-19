@@ -76,6 +76,11 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
 - Separate CLI invocations never share probe caches: `cached: 0` on a
   rerun is normal, not a bug. Reuse happens within one run, a GUI
   session, or `gui --resume <run-dir>`.
+- Numbers that look off but no error? `longhaul solve --accurate` (the
+  Solve tab's Accurate solve button) re-solves with unreduced cell
+  netlists and >= 10 pi segments per stage and tables every metric with
+  abs/rel deltas: a large delta means the fast settings (reduction or pi
+  count) are the cause, not the route.
 - `cannot_meet`, budget stops, and half-period `infeasible` counts are
   results, not crashes — tighten `max_tran_ns`/`max_stages`, lengthen
   the `[sides]` period, or raise the optimize budget accordingly.
