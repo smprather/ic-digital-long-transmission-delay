@@ -45,9 +45,10 @@ class _Flight:
     """One admitted probe. Whoever admitted it runs the decks and settles the outcome;
     every other in-process request for the same key waits for it."""
 
-    __slots__ = ("done", "error", "result")
+    __slots__ = ("done", "error", "result", "key")
 
-    def __init__(self) -> None:
+    def __init__(self, key: str) -> None:
+        self.key = key
         self.done = threading.Event()
         self.result: "ProbeResult | None" = None
         self.error: BaseException | None = None
@@ -58,7 +59,7 @@ class ProbeLedger:
 
     A probe is admitted before its edge decks start: an uncached, unique key reserves
     one launch against the cap, atomically, so concurrent candidates cannot overshoot
-    it. A launch that fails is still a launch. Concurrent in-process requests for the
+    it. A failed launch counts against the cap; a cancellation releases its reservation. Concurrent in-process requests for the
     same key share one launch and one outcome; publication between processes stays
     atomic through the cache.
 
@@ -119,7 +120,8 @@ class ProbeLedger:
             else:
                 self._bump("runs", runs)
 
-    def admit(self, key: str) -> tuple[_Flight, bool]:
+    def admit(self, key: str, *, read_cache: Callable[[], "ProbeResult | None"] | None = None
+              ) -> tuple[_Flight, bool]:
         """Reserve `key`. Returns the flight and whether this caller owns the launch.
 
         Raises BudgetExhausted when the cap has no launch left for a key nobody has
@@ -131,8 +133,17 @@ class ProbeLedger:
             if flight is not None:
                 self._bump("shared")
                 return flight, False
+            flight = _Flight(key)
+            if read_cache is not None:
+                # A previous owner may have published after the caller's
+                # cache check and left the table before this admission.
+                cached = read_cache()
+                if cached is not None:
+                    self._bump("hits")
+                    flight.result = cached
+                    flight.done.set()
+                    return flight, False
             self._reserve_launch()
-            flight = _Flight()
             root._flights[key] = flight
             return flight, True
 
@@ -141,11 +152,15 @@ class ProbeLedger:
         """Publish the outcome of an admitted probe to everyone waiting for it."""
         with self._lock:
             flight.result, flight.error = result, error
-            if error is not None:
+            if isinstance(error, Cancelled):
+                if self.charge:
+                    self._root._charged -= 1
+            elif error is not None:
                 self._bump("failed")
             elif result is not None:
                 self._bump("runs", result.ngspice_runs)
-        flight.done.set()
+            del self._root._flights[flight.key]
+            flight.done.set()
 
     def join(self, flight: _Flight, cancel: CancelToken | None = None) -> "ProbeResult":
         """Wait for another request's probe and take its outcome, or give up on a cancel.
@@ -704,9 +719,20 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         return cached
     flight = None
     if ledger is not None:
-        flight, owner = ledger.admit(key)
-        if not owner:
-            return ledger.join(flight, cancel)
+        def read_cache():
+            return _read_cached(final, key=key, n_stages=n_stages, end=resolved_end)
+
+        while True:
+            raise_if_cancelled(cancel)
+            flight, owner = ledger.admit(key, read_cache=read_cache)
+            if owner:
+                break
+            try:
+                return ledger.join(flight, cancel)
+            except Cancelled:
+                # Another solve's speculative probe was cancelled. An active
+                # caller can take over the key with its own token.
+                raise_if_cancelled(cancel)
     if executor is None:
         client_of = getattr(tech, "client", None)
         executor = (LocalExecutor(tech.transient_backend, client=client_of())
@@ -869,7 +895,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     sigmas: dict[str, tuple] = {}
     trans: dict[str, tuple[float, ...]] = {}
     stage_delay: dict[str, tuple[float, ...]] = {}
-    ir: dict[str, tuple[float | None, ...]] = {}
+    ir: dict[str, dict[int, float | None]] = {"rise": {}, "fall": {}}
     restorer_cell = resolved_end.cell if resolved_end.kind == "restorer" else None
     for edge in ("rise", "fall"):
         view = edge_view(deck, edge, measured)
@@ -883,7 +909,8 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         drops = ir_drops(deck, out.values, vdd,
                          measured_arrivals(cell, n_stages, edge, restorer_cell),
                          suffix=f"_{edge}")
-        ir[edge] = tuple(drops[k][1] for k in range(1, measured + 1))
+        for stage, (direction, drop) in drops.items():
+            ir[direction][stage] = drop
     log.debug("N=%d: %.2f s, %d simulator run(s), rise %.4g ns fall %.4g ns", n_stages,
               seconds, out.runs, derived.edges["rise"]["delay"] * 1e9,
               derived.edges["fall"]["delay"] * 1e9)
@@ -901,6 +928,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         stage_delay_rise_s=stage_delay["rise"], stage_delay_fall_s=stage_delay["fall"],
         stage_sigma_rise_early_s=sigmas["rise"][0], stage_sigma_rise_late_s=sigmas["rise"][1],
         stage_sigma_fall_early_s=sigmas["fall"][0], stage_sigma_fall_late_s=sigmas["fall"][1],
-        stage_ir_out_rise_v=ir["rise"], stage_ir_out_fall_v=ir["fall"])
+        stage_ir_out_rise_v=tuple(ir["rise"][k] for k in range(1, measured + 1)),
+        stage_ir_out_fall_v=tuple(ir["fall"][k] for k in range(1, measured + 1)))
     return _publish(tech, route, staging, final, probes, key, n_stages, resolved_end,
                     result, outcome, parts)

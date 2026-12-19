@@ -127,10 +127,10 @@ def test_the_input_ramp_follows_the_max_transition(ctx):
         rel=1e-9, abs=0.0)
     r = ctx.route()
     d = ctx.deck(r, 2, max_tran_ns=0.1)
-    assert f"{1e-10 + ramp:.6g}" in d.text
+    assert f"{1e-10 + ramp:.12g}" in d.text
     assert d.tstop_s == pytest.approx(100e-12 + 2 * r.sides.period_ns * 1e-9)
     # Without a limit the cell's own minimum slew still sets the ramp.
-    assert f"{1e-10 + ramp_seconds(cell_of(ctx, r.family, r.drive), th, 'rise'):.6g}" in \
+    assert f"{1e-10 + ramp_seconds(cell_of(ctx, r.family, r.drive), th, 'rise'):.12g}" in \
         ctx.deck(r, 2).text
 
 
@@ -141,7 +141,7 @@ def test_a_derated_library_puts_the_limit_in_table_units(ctx):
     assert ramp == pytest.approx(
         0.2e-9 / ((th.slew_upper_rise - th.slew_lower_rise) / 100), rel=1e-9, abs=0.0)
     d = ctx.deck(ctx.route(), 2, th=th, max_tran_ns=0.1)
-    assert f"{1e-10 + ramp:.6g}" in d.text
+    assert f"{1e-10 + ramp:.12g}" in d.text
 
 
 def test_stage_edges(ctx):
@@ -196,6 +196,16 @@ def test_pi_per_span_gives_four_segments_per_span(ctx):
 def test_zero_supply_ohms_connects_directly(ctx):
     t = ctx.deck(ctx.route(supply_pin_ohms=0.0), 2).text
     assert not re.search(r"^Rv[pg]", t, re.M)
+
+
+@pytest.mark.parametrize(("copies", "ohms"), [(1, "50"), (4, "12.5")])
+@pytest.mark.parametrize("tag", ["F", "lxF"])
+def test_fanout_cell_supply_resistance_is_shared_in_parallel(ctx, copies, ohms, tag):
+    from longhaul.deck import _cell_lines
+
+    cell = ctx.catalog.get("std", "inv", 4)
+    elements = _cell_lines(cell, tag, "in", "out", 50.0, "vdd", m=copies)
+    assert elements[:2] == [f"Rvp{tag} vdd vp{tag} {ohms}", f"Rvg{tag} vg{tag} 0 {ohms}"]
 
 
 def test_delay_target_swing(ctx):

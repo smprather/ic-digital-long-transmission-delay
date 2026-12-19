@@ -86,6 +86,25 @@ def test_a_wave_runs_every_candidate_and_bounds_concurrency():
     assert (wave.simulated, wave.cached) == (6, 0)
 
 
+@pytest.mark.parametrize(("farm_enabled", "expected"), [(True, 4), (False, 1)])
+def test_narrow_generator_wave_uses_idle_farm_slots(monkeypatch, farm_enabled, expected):
+    import longhaul.optimize as optimize
+
+    tech = synthetic_tech()
+    tech.cfg.execution_lsf = SimpleNamespace(enabled=farm_enabled, max_jobs=4)
+    calls = []
+
+    def solve(tech, route, limit, *, batch, **kwargs):
+        calls.append(batch)
+        return canned_result(route, limit)
+
+    monkeypatch.setattr(optimize, "solve", solve)
+    with Schedule(tech, jobs=4) as schedule:
+        result = run_wave(schedule, ((r, 0.5) for r in [synthetic_route()]),
+                          solve_fn=solve, executor=object() if farm_enabled else None)
+    assert len(result.rows) == 1 and calls == [expected]
+
+
 def test_a_cached_candidate_costs_no_budget():
     tech = synthetic_tech()
 

@@ -27,6 +27,7 @@ from longhaul.deck import (
     deck_from_circuit,
     render_shared,
     spice_signal,
+    transient_stop_token,
 )
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.liberty import Pvt, Thresholds
@@ -260,7 +261,7 @@ class SpectreTransientBackend(TransientSimBackend):
         if cfg.osdi:
             raise ConfigError("spice.osdi must be empty under Spectre")
         circuit = replace(circuit, step_ps=min(50.0, max_tran_ns * 1000 / 10))
-        analysis = f"timeSweep tran stop={circuit.tstop_s:.9g} maxstep={circuit.step_ps:g}p"
+        analysis = f"timeSweep tran stop={transient_stop_token(circuit)} maxstep={circuit.step_ps:g}p"
         if self._mode_switch() not in ("+preset", "+fx"):
             analysis += " errpreset=liberal reltol=0.01"
         return deck_from_circuit(circuit, render_spectre(circuit, search_analysis=analysis),

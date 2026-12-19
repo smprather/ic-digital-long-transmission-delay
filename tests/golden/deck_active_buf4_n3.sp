@@ -60,9 +60,9 @@ VSENSEL vddl vddl_r 0
 VDDN vddn 0 1.08
 * Stimulus: in holds 0 V for the 100 ps quiet window (i_init), then a 50% duty square wave between 0
 * V and 1.08 V, period 20 ns; rise ramp 833.3 ps, fall ramp 833.3 ps.
-VIN in 0 PWL(0 0 1e-10 0 9.33333e-10 1.08 1.01e-08 1.08 1.09333e-08 0 2.01e-08 0 2.09333e-08 1.08 3.01e-08 1.08 3.09333e-08 0)
+VIN in 0 PWL(0 0 1e-10 0 9.33333333333e-10 1.08 1.01e-08 1.08 1.09333333333e-08 0 2.01e-08 0 2.09333333333e-08 1.08 3.01e-08 1.08 3.09333333333e-08 0)
 * Left side source (opposite, phase 0 deg, stagger 0.25): square wave.
-Vlsrc lw0 0 PWL(0 1.08 1e-10 1.08 9.33333e-10 0 1.01e-08 0 1.09333e-08 1.08 2.01e-08 1.08 2.09333e-08 0 3.01e-08 0 3.09333e-08 1.08)
+Vlsrc lw0 0 PWL(0 1.08 1e-10 1.08 9.33333333333e-10 0 1.01e-08 0 1.09333333333e-08 1.08 2.01e-08 1.08 2.09333333333e-08 0 3.01e-08 0 3.09333333333e-08 1.08)
 * Right side (shield): grounded at the taps; zero-volt nodes stand in for its waveform signals.
 Vrsrc rsrc 0 0
 Vrfar rfar 0 0

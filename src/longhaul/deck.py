@@ -634,8 +634,9 @@ def _cell_lines(cell: Cell, tag: str, inp: str, out: str, supply_ohms: float,
     lines = []
     if supply_ohms > 0:
         vp, vg = f"vp{tag}", f"vg{tag}"
-        lines.append(f"Rvp{tag} {rail} {vp} {supply_ohms:.6g}")
-        lines.append(f"Rvg{tag} {vg} 0 {supply_ohms:.6g}")
+        effective_ohms = supply_ohms / (m if m is not None and m > 1 else 1)
+        lines.append(f"Rvp{tag} {rail} {vp} {effective_ohms:.6g}")
+        lines.append(f"Rvg{tag} {vg} 0 {effective_ohms:.6g}")
     else:
         vp, vg = rail, "0"
     nodes = port_nodes(cell, inp, out, vp, vg)
@@ -694,6 +695,14 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
                                 max_tran_ns=max_tran_ns)
 
 
+def transient_stop_token(circuit: Circuit) -> str:
+    """Render a transient stop at or beyond every fixed measurement window."""
+    stop = max(circuit.tstop_s,
+               max((m.stop_s for m in circuit.measures if m.stop_s is not None), default=0.0))
+    text = f"{stop:.12g}"
+    return text if float(text) >= stop else repr(stop)
+
+
 def render_shared(circuit: Circuit, *, header: bool = True,
                   transient: bool = True) -> list[str]:
     """The SPICE cards both simulators read, in deck order, `.tran` card last."""
@@ -712,7 +721,7 @@ def render_shared(circuit: Circuit, *, header: bool = True,
     lines += [f".nodeset v({node})={level:.6g}" for node, level in circuit.nodesets]
     lines += list(circuit.tran_note)
     if transient:
-        lines.append(f".tran {circuit.step_ps:g}p {circuit.tstop_s:.6g} 0 {circuit.step_ps:g}p")
+        lines.append(f".tran {circuit.step_ps:g}p {transient_stop_token(circuit)} 0 {circuit.step_ps:g}p")
     return lines
 
 

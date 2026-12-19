@@ -228,6 +228,14 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
     by_index: dict[int, CandidateRow] = {}
     pending: dict[object, tuple[int, RouteInputs, float]] = {}
     stream = iter(candidates)
+    batch = 1
+    farm_cap = farm_max_jobs(tech)
+    if farm_cap is not None and executor is not None and solve_fn is solve:
+        # Inspect at most the number of candidates that can run together.
+        # A long or lazy wave still streams normally.
+        prefix = tuple(itertools.islice(stream, schedule.jobs))
+        stream = itertools.chain(prefix, stream)
+        batch = max(1, farm_cap // max(1, len(prefix)))
     index = 0
     ended = False
     simulated = cached = 0
@@ -293,7 +301,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
             if stop_on_failure:
                 extra["stop_on_failure"] = True
             future = schedule.submit(solve_fn, tech, route, limit,
-                                     cancel=cancel, batch=1, ledger=scope, **extra)
+                                     cancel=cancel, batch=batch, ledger=scope, **extra)
             pending[future] = (i, route, limit)
 
     fill()

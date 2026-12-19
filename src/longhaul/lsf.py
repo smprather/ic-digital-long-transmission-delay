@@ -957,6 +957,15 @@ class LsfExecutor(ProbeExecutor):
             if cancel is not None and _accepts_keyword(self.scheduler.submit, "cancel"):
                 return self.scheduler.submit(spec, cancel=cancel)
             return self.scheduler.submit(spec)
+        except Cancelled:
+            try:
+                # bsub may have accepted the job before seeing the cancellation.
+                found = self._find(name)
+                if found is not None:
+                    self._kill_owned(found, name)
+            except SimulationFailed as error:
+                logger("lsf").warning("could not check cancelled submission %s: %s", name, error)
+            raise
         except SimulationFailed:
             # bsub may have reached LSF before the call failed: adopt the job
             # instead of submitting it twice.
@@ -1048,8 +1057,8 @@ class LsfExecutor(ProbeExecutor):
         _write_atomic(directory / "request.json", json.dumps(request, indent=2))
         self._write_environment(directory)
         script = directory / "job.sh"
-        forwarded = list(dict.fromkeys(("PATH", "HOME", "PYTHONPATH",
-                                        *self.settings.env)))
+        forwarded = [name for name in dict.fromkeys(
+            ("PATH", "HOME", "PYTHONPATH", *self.settings.env)) if name in os.environ]
         assignments = " ".join(f'{name}="${{{name}:-}}"' for name in forwarded)
         script.write_text("\n".join([
             "#!/bin/sh",
