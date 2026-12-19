@@ -13,7 +13,7 @@ uv run longhaul doctor --root /tmp/lh-run --local --config path/to/config.toml
 Every CLI invocation creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (`cache/`, `logs/`, `tmp/`, `assets/`, `farm/`, `sweeps/`, `optimizations/`), defaulting to `./longhaul` in the launch directory. Always pass `--root <tmp>` (or export `LONGHAUL_ROOT`) when automating CLI runs so you don't create `./longhaul/` in the workspace and so you know where logs and study outputs land. Separate CLI runs do not share probe caches; reuse happens within one invocation, a GUI session, or `gui --resume`.
 
 ## Offline Installs & Environment
-- Private dependencies (`open-eda-file-tools==2026.12.17` EL8 wheels for Python 3.14/3.15 and `lsf-emulator==0.3.0`) live in [`vendor/wheels/`](vendor/wheels/) and are wired via `[tool.uv] find-links` in [`pyproject.toml`](pyproject.toml). See [`vendor/PINNED.md`](vendor/PINNED.md) for checksums and provenance.
+- Private dependencies (`open-eda-file-tools==2026.12.19` EL8 wheels for Python 3.14/3.15 and `lsf-emulator==0.3.0`) live in [`vendor/wheels/`](vendor/wheels/) and are wired via `[tool.uv] find-links` in [`pyproject.toml`](pyproject.toml). See [`vendor/PINNED.md`](vendor/PINNED.md) for checksums and provenance.
 - `uv sync` works without GitHub access for those packages; airgapped builds work with `uv sync --offline --no-index --find-links /path/to/wheelhouse`.
 
 ## Vendored RC Reducer

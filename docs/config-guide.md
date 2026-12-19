@@ -222,7 +222,7 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `spice.simulator` | No | `str` | `"ngspice"` (`"ngspice"` or `"spectre"`) | Transient simulator backend | Yes |
 | `spice.simulator_args` | No | `list[str]` | `[]` (no empty strings) | Extra simulator CLI flags (e.g. `["+aps", "+mt=4"]`) | Yes |
 | `spice.deck_lines` | No | `list[str]` | `[]` | Extra SPICE/Spectre lines injected before `.tran`/analysis | Yes |
-| `spice.netlists` | Yes | `list[str]` | path list | Schematic cell `.subckt` files defining port order | — |
+| `spice.netlists` | Yes | `list[str]` | path list | Schematic cell `.subckt` files defining port order (SPICE `.subckt` or Spectre `subckt` / `inline subckt` syntax) | — |
 | `spice.osdi` | Yes | `list[str]` | `[]` when unused; **must be `[]` under Spectre** | Compiled Verilog-A modules (`pre_osdi` in ngspice) | — |
 | `spice.models` | Yes | `list[table]` | `[[spice.models]]` | Allowed keys ONLY: `path`, `section`, `corner` (opt), `vth` (opt) | — |
 | `spice.lpe.gds` | No | `str` | `None` (required if any cell lacks prebuilt view) | Standard-cell GDS for Magic extraction | — |

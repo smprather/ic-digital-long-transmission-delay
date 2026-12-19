@@ -87,19 +87,21 @@ never need GitHub access or a Rust toolchain at install time (`pyproject.toml`
 configures `[tool.uv] find-links = ["vendor/wheels"]`, and the sdist includes
 `/vendor`).
 
-## `open-eda-file-tools` (`2026.12.17`)
+## `open-eda-file-tools` (`2026.12.19`)
 
 - **Upstream:** https://github.com/smprather/open-eda-file-tools
-- **Tag / Release:** `v2026.12.17` (`9abb294`), EL8 (`manylinux_2_28_x86_64`)
-  wheels built in `almalinux:8.10` (`--network none`, `GLIBC <= 2.28`),
-  matching the release assets attached to `v2026.12.17`:
-  - `open_eda_file_tools-2026.12.17-cp314-cp314-manylinux_2_28_x86_64.whl`
-    sha256: `1ed47a9890ef4c5ca3e680977624c409afbb808c1beb33a61314caa8f985e38e`
-  - `open_eda_file_tools-2026.12.17-cp315-cp315-manylinux_2_28_x86_64.whl`
-    sha256: `05a3202808cf45b68dbd88dff065d12ea2e5512dbab923ca47aabd216e8431b3`
-- **Why this pin:** Liberty memory (#53-#57): `input_info` sizing,
-  `memory="auto"` streaming of files too large to hold whole, and the
-  `index_dir` cell-range index.
+- **Tag / Release:** `v2026.12.19` (`60c7f44`), EL8 (`manylinux_2_28_x86_64`)
+  wheels (imports at most `GLIBC_2.28`), identical to the release assets
+  attached to `v2026.12.19`:
+  - `open_eda_file_tools-2026.12.19-cp314-cp314-manylinux_2_28_x86_64.whl`
+    sha256: `0579d0d389cdce24bf8dca2017190e2397abd633c9160c0b75a41b91707b16d5`
+  - `open_eda_file_tools-2026.12.19-cp315-cp315-manylinux_2_28_x86_64.whl`
+    sha256: `babb249837f809c81b9cbdc5852fb527044d7802d0bef68f4edb008048a68967`
+- **Why this pin:** Spectre-syntax subckt definitions in `spice_tools.parse()`
+  (file-tools #67, longhaul #61): `[spice] netlists` may be Spectre `.scs`
+  files. Earlier pins: `2026.12.17` for the Liberty memory work (#53-#57:
+  `input_info` sizing, `memory="auto"` streaming, the `index_dir` cell-range
+  index), which this release keeps.
 
 ## `lsf-emulator` (`0.3.0`)
 
