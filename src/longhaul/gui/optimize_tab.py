@@ -57,7 +57,6 @@ from longhaul.errors import (
     RouteError,
     SimulationFailed,
 )
-from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
 from longhaul.gui.desktop import is_remote_display, sync_display
 from longhaul.gui.filter_popup import DiscretePopup, FilterHeader, RangePopup
@@ -133,6 +132,7 @@ from longhaul.optimize import (
     Schedule,
     ScoredCandidate,
     best_of,
+    default_candidate_jobs,
     display,
     display_text,
     find_view,
@@ -1169,8 +1169,7 @@ class OptimizeTab(QWidget):
             "Names this problem when it is saved, and its run directory.")
         self.budget = self._entry(400)
         self.jobs = self._entry("")
-        auto = farm_max_jobs(tech) or max(1, getattr(tech, "workers", 1) // 2)
-        self.jobs.setPlaceholderText(f"Auto ({max(1, auto)})")
+        self.refresh_job_limit()
         self.tol = self._entry(0.1)
         self.restarts = self._entry(1)
         search_box = QWidget()
@@ -2023,6 +2022,9 @@ class OptimizeTab(QWidget):
         self._refresh_pending = False
         self._set_status_text(
             f"cancelling: {gui_format.count_noun(len(self.rows), 'candidate')} so far")
+
+    def refresh_job_limit(self) -> None:
+        self.jobs.setPlaceholderText(f"Auto ({default_candidate_jobs(self.tech)})")
 
     def _on_jobs_changed(self) -> None:
         # Cancelling from the shared footer button reaches this tab through

@@ -3,7 +3,8 @@
 Three pools (local simulators, farm jobs, preparation) with capacities;
 `None` is unlimited. Every run holds one `ComputeClient` and takes a slot
 through it for each unit of work. An interactive client (the GUI's Solve)
-is granted at once, even over capacity. A study client waits while its
+can exceed the automatic capacity. With an explicit local limit it waits
+for a slot and has priority over studies. A study client waits while its
 pool is full; when a slot frees, the waiting study holding the fewest
 slots in that pool gets it first (ties: the longest-waiting request), so
 studies converge to an equal split while remaining work-conserving.
@@ -49,9 +50,8 @@ class ComputeClient:
              cancel: CancelToken | None = None) -> Generator[None]:
         """Take one slot in `pool` for the block and release it on exit.
 
-        A study waits while the pool is full; a fired `cancel` while
-        waiting raises `Cancelled` without taking a slot. The block runs
-        with this thread's child nice level set to the client's.
+        A client waiting for a slot raises `Cancelled` if its token fires.
+        The block runs with this thread's child nice level set to the client's.
         """
         token = self._acquire(pool, cancel)
         with child_nice(self.nice):
@@ -91,12 +91,11 @@ class ComputeClient:
     def _acquire(self, pool: str, cancel: CancelToken | None) -> object:
         budget = self._budget
         with budget._condition:
-            capacity = budget._capacities[pool]
             if self._closed:
                 raise RuntimeError(f"compute client {self.name!r} is closed")
             if cancel is not None and cancel.cancelled:
                 raise Cancelled("cancelled")
-            if self.interactive or capacity is None:
+            if self._limit_locked(pool) is None:
                 return self._grant_locked(pool)
             waiter = _Waiter(budget._next_seq_locked(), self)
             budget._waiters[pool].append(waiter)
@@ -106,8 +105,10 @@ class ComputeClient:
                         raise Cancelled("cancelled")
                     if self._closed:
                         raise RuntimeError(f"compute client {self.name!r} is closed")
-                    if (budget._in_use[pool] < capacity
-                            and budget._first_waiter(pool) is waiter):
+                    capacity = self._limit_locked(pool)
+                    if capacity is None or (
+                        budget._in_use[pool] < capacity and budget._first_waiter(pool) is waiter
+                    ):
                         budget._waiters[pool].remove(waiter)
                         return self._grant_locked(pool)
                     budget._condition.wait(timeout=_POLL_S)
@@ -116,6 +117,11 @@ class ComputeClient:
                 if waiter in waiting:
                     waiting.remove(waiter)
                     budget._condition.notify_all()
+
+    def _limit_locked(self, pool: str) -> int | None:
+        if self.interactive and (pool != LOCAL or not self._budget._hard_local):
+            return None
+        return self._budget._capacities[pool]
 
     def _grant_locked(self, pool: str) -> object:
         token = object()
@@ -140,8 +146,9 @@ class ComputeBudget:
 
     def __init__(self, *, local: int | None = None, farm: int | None = None,
                  preparation: int | None = None,
-                 study_nice: int | None = None) -> None:
+                 study_nice: int | None = None, hard_local: bool = False) -> None:
         self._capacities = {LOCAL: local, FARM: farm, PREPARATION: preparation}
+        self._hard_local = hard_local
         self._study_nice = study_nice
         self._condition = threading.Condition()
         self._in_use = {pool: 0 for pool in _POOLS}
@@ -165,7 +172,20 @@ class ComputeBudget:
 
     def capacity(self, pool: str) -> int | None:
         """The pool's capacity, or None when unlimited."""
-        return self._capacities[pool]
+        with self._condition:
+            return self._capacities[pool]
+
+    def set_launch_limits(self, *, local: int, farm: int | None, hard_local: bool) -> None:
+        """Update admissions while preserving existing clients and their slots.
+
+        When LSF is disabled, existing farm studies retain their shared cap.
+        """
+        with self._condition:
+            self._capacities[LOCAL] = local
+            if farm is not None:
+                self._capacities[FARM] = farm
+            self._hard_local = hard_local
+            self._condition.notify_all()
 
     def in_use(self, pool: str) -> int:
         """Slots currently held in `pool`, across every client."""
@@ -178,11 +198,12 @@ class ComputeBudget:
 
     def _first_waiter(self, pool: str) -> _Waiter:
         return min(self._waiters[pool],
-                   key=lambda waiter: (waiter.client._held.get(pool, 0), waiter.seq))
+                   key=lambda waiter: (not waiter.client.interactive,
+                                       waiter.client._held.get(pool, 0), waiter.seq))
 
 
-def window_budget(workers: int, max_jobs: int | None) -> ComputeBudget:
-    """The GUI window's budget: local `workers`, farm `max_jobs`,
-    preparation at half the workers, and studies niced to 19."""
-    return ComputeBudget(local=workers, farm=max_jobs,
+def window_budget(workers: int, max_jobs: int | None, *, local_max_jobs: int = 0) -> ComputeBudget:
+    """The GUI window's budget, with an optional hard local simulator limit."""
+    return ComputeBudget(local=local_max_jobs or workers, farm=max_jobs,
+                         hard_local=bool(local_max_jobs),
                          preparation=max(1, workers // 2), study_nice=19)

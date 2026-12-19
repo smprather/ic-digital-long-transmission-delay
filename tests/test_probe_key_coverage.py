@@ -95,6 +95,7 @@ COVERAGE: dict[str, str] = {
     "variation_sigma": "run",
     "variation_sigma_max": "run",
     "execution_lsf": "run",
+    "local_max_jobs": "run",
     "abort_on_failure": "run",
     "rail_pins": "deck",
     "lpe_prebuilt_libraries": "path",
@@ -203,6 +204,7 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "execution_lsf": LsfSettings(
         enabled=True, queue="other", project=None,
         max_jobs=2, memory_mb=64, timeout_s=10.0),
+    "local_max_jobs": 3,
     "abort_on_failure": True,
     "scan_start": "one",
     "probe_window": 4,

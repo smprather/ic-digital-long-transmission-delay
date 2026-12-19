@@ -798,10 +798,9 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
     every solve inside it inherits that one. Closing the generator closes an
     executor the study created.
 
-    A farm executor (`allows_concurrent_points`) runs points concurrently
-    through that one executor and yields each point as it finishes; the
-    executor's own job cap bounds the farm. Every other executor, and no
-    executor, keeps the plain one-at-a-time order.
+    A farm executor (`allows_concurrent_points`) or an explicit local job limit
+    above one enables concurrent points. The shared compute budget limits the
+    actual simulator launches. Automatic local sweeps visit points one at a time.
     """
     owned = executor is None
     executor = study_executor(tech) if owned else executor
@@ -858,8 +857,9 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                 route, point, why = refused
                 yield PointResult(route, point, None, why, aborted=True)
                 return
-        concurrent = (executor is not None and len(points) > 1
-                      and getattr(executor, "allows_concurrent_points", False))
+        local_cap = getattr(tech.cfg, "local_max_jobs", 0) if executor is None else 0
+        farm_concurrent = getattr(executor, "allows_concurrent_points", False)
+        concurrent = len(points) > 1 and (local_cap > 1 or farm_concurrent)
         if not concurrent:
             for route, point, refusal in points:
                 if refusal is not None:
@@ -876,7 +876,7 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                 if done.result is not None and done.result.status == "cancelled":
                     return
             return
-        cap = getattr(executor, "max_jobs", None)
+        cap = local_cap or getattr(executor, "max_jobs", None)
         workers = max(1, min(len(points), cap)) if cap else min(len(points), 8)
         pool = ThreadPoolExecutor(max_workers=workers)
         try:

@@ -137,10 +137,10 @@ def test_failed_reduction_raises_with_the_input(tmp_path):
         reduce_netlist(binary, "lump", LUMP, src, tmp_path / "out.spice")
 
 
-def test_missing_binary_names_the_key_and_the_build_command(tmp_path):
+def test_missing_binary_names_the_env_and_the_build_command(tmp_path):
     src = tmp_path / "in.spice"
     src.write_text("* x\n")
-    with pytest.raises(ConfigError, match=r"spice\.lpe\.reduce\.binary"):
+    with pytest.raises(ConfigError, match=r"LONGHAUL_REDUCER"):
         reduce_netlist(tmp_path / "nope", "lump", LUMP, src, tmp_path / "out.spice")
 
 

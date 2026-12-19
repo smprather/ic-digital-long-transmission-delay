@@ -283,16 +283,14 @@ def test_default_writer_preserves_dotted_and_inline_tables():
 
 def test_update_reduce_settings_preserves_comments_and_validates(tmp_path):
     from conftest import CONFIG
-    from longhaul.config_update import read_raw_reduce_binary, update_reduce_settings
+    from longhaul.config_update import update_reduce_settings
     from longhaul.errors import ConfigError
 
     demo_dir = CONFIG.parent
-    for name in ("ihp-sg13cmos5l", "bin"):
-        (tmp_path / name).symlink_to(demo_dir / name)
+    (tmp_path / "ihp-sg13cmos5l").symlink_to(demo_dir / "ihp-sg13cmos5l")
     copy = tmp_path / "demo.toml"
     copy.write_text(CONFIG.read_text())
 
-    assert read_raw_reduce_binary(copy) == "bin/spice-subckt-rc-reduce"
     update_reduce_settings(
         copy,
         algorithm="ticer",
@@ -300,7 +298,7 @@ def test_update_reduce_settings_preserves_comments_and_validates(tmp_path):
         max_fill=4,
         r_threshold=25.0,
         short_body_to_rail=False,
-        binary="bin/spice-subckt-rc-reduce",
+        merge_options={"merge_devices": False},
     )
     updated_text = copy.read_text()
     assert "# The vendored netlists are full-accuracy extractions" in updated_text
@@ -311,6 +309,7 @@ def test_update_reduce_settings_preserves_comments_and_validates(tmp_path):
     assert loaded.reduce_max_fill == 4
     assert loaded.reduce_r_threshold == 25.0
     assert loaded.reduce_short_body_to_rail is False
+    assert loaded.reduce_merge_devices is False
 
     before = copy.read_text()
     with pytest.raises(ConfigError, match="spice.lpe.reduce.tau"):
@@ -321,7 +320,6 @@ def test_update_reduce_settings_preserves_comments_and_validates(tmp_path):
             max_fill=4,
             r_threshold=0.0,
             short_body_to_rail=True,
-            binary="bin/spice-subckt-rc-reduce",
         )
     assert copy.read_text() == before
 
@@ -332,10 +330,9 @@ def test_update_reduce_and_pi_edge_cases(tmp_path):
     from longhaul.errors import ConfigError
 
     demo_dir = CONFIG.parent
-    for name in ("ihp-sg13cmos5l", "bin"):
-        (tmp_path / name).symlink_to(demo_dir / name)
+    (tmp_path / "ihp-sg13cmos5l").symlink_to(demo_dir / "ihp-sg13cmos5l")
 
-    # Creating a missing [spice.lpe.reduce] table, clearing binary, and preserving trailing comments.
+    # Creating a missing [spice.lpe.reduce] table and preserving trailing comments.
     copy = tmp_path / "demo.toml"
     raw = CONFIG.read_text()
     # Replace [spice.lpe.reduce] with a trailing comment before [[spice.models]].
@@ -354,16 +351,6 @@ def test_update_reduce_and_pi_edge_cases(tmp_path):
         max_fill=8,
         r_threshold=0.0,
         short_body_to_rail=True,
-        binary="bin/spice-subckt-rc-reduce",
-    )
-    update_reduce_settings(
-        copy,
-        algorithm="none",
-        tau=1e-12,
-        max_fill=8,
-        r_threshold=0.0,
-        short_body_to_rail=True,
-        binary="",
     )
     assert "binary" not in tomllib.loads(copy.read_text())["spice"]["lpe"]["reduce"]
 
@@ -389,7 +376,7 @@ def test_update_reduce_and_pi_edge_cases(tmp_path):
     assert tomllib.loads(inline_cfg.read_text())["spice"]["lpe"] == {"gds": "ihp-sg13cmos5l/lpe/cells.gds"}
     update_reduce_settings(
         inline_cfg, algorithm="none", tau=1e-12, max_fill=8,
-        r_threshold=0.0, short_body_to_rail=True, binary="",
+        r_threshold=0.0, short_body_to_rail=True,
     )
     assert tomllib.loads(inline_cfg.read_text())["spice"]["lpe"]["reduce"]["algorithm"] == "none"
 
@@ -402,6 +389,11 @@ def test_update_reduce_and_pi_edge_cases(tmp_path):
         update_reduce_settings(
             copy, algorithm="ticer", tau=1e-12, max_fill=8,
             r_threshold=0.0, short_body_to_rail="false")  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="merge_devices"):
+        update_reduce_settings(
+            copy, algorithm="ticer", tau=1e-12, max_fill=8,
+            r_threshold=0.0, short_body_to_rail=True,
+            merge_options={"merge_devices": "false"})
 
     bad_toml = tmp_path / "broken.toml"
     bad_toml.write_text("not = [valid toml\n")

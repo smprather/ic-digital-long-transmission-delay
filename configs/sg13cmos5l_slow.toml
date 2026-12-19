@@ -373,9 +373,6 @@ tau = 1e-14
 max_fill = 6
 r_threshold = 0.0
 short_body_to_rail = true
-# Relative paths resolve against this config file's directory, so a config kept
-# in configs/ reaches the project root with ../.
-binary = "../src/longhaul/demo/bin/spice-subckt-rc-reduce"
 
 # Loaded as `.lib <path> <section>`. {corner} is the libraries' corner in
 # lower case: SS -> mos_ss.

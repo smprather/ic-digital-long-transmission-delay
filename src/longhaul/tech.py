@@ -126,13 +126,15 @@ class Tech:
 
     def __post_init__(self) -> None:
         self.revision = technology_revision(self)
-        # The CLI default budget: local simulators unlimited, the farm capped
+        # The CLI default budget: an optional local limit, the farm capped
         # at the study's `max_jobs`, preparation (local extraction before a
         # solve's first probe) at half the workers, which is the width a
         # local study runs at, and every child at nice 10 (`study_nice=None`).
         settings = getattr(self.cfg, "execution_lsf", None)
         farm = settings.max_jobs if settings is not None and settings.enabled else None
-        self.compute = ComputeBudget(preparation=max(1, self.workers // 2), farm=farm)
+        local = self.cfg.local_max_jobs or None
+        self.compute = ComputeBudget(local=local, hard_local=local is not None,
+                                     preparation=max(1, self.workers // 2), farm=farm)
         # Guards for the memoised cell work below; `for_run` shares them, so
         # copies of one technology still single-flight the same cell.
         self._libraries_lock = threading.Lock()
@@ -583,12 +585,12 @@ def _check_lpe(cfg: Config, catalog: Catalog) -> None:
     binary = cfg.reduce_binary
     if binary is None:
         raise ConfigError(
-            "no RC reducer binary: set spice.lpe.reduce.binary, $LONGHAUL_REDUCER, "
-            "or algorithm = \"none\"")
+            "no RC reducer binary: set $LONGHAUL_REDUCER "
+            "or set spice.lpe.reduce.algorithm = \"none\"")
     if not (binary.is_file() and os.access(binary, os.X_OK)):
         raise ConfigError(
             f"the RC reducer is missing or not executable: {binary} "
-            f"(spice.lpe.reduce.binary); build it with "
+            f"(override with $LONGHAUL_REDUCER); build it with "
             f"`cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml`")
 
 

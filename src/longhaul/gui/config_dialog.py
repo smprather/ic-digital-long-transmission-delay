@@ -2,19 +2,18 @@
 
 import math
 import os
-from pathlib import Path
 
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QFileDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -22,9 +21,13 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul.config import (
-    REDUCE_ALGORITHMS, Config, parse_reduce_merge_options, resolve_reducer_binary,
+    REDUCE_ALGORITHMS,
+    Config,
+    LsfSettings,
+    parse_lsf_settings,
+    parse_reduce_merge_options,
 )
-from longhaul.config_update import read_raw_reduce_binary, update_reduce_settings
+from longhaul.config_update import update_reduce_settings
 from longhaul.errors import ConfigError
 
 _ALGO_LABELS = {
@@ -34,16 +37,6 @@ _ALGO_LABELS = {
     "lump": "lump (compact RC networks)",
     "ideal-cell": "ideal-cell (short wiring and merge MOSFETs)",
 }
-
-
-def _display_binary_path(chosen: str, config_dir: Path) -> str:
-    """Prefer a config-relative path when the picked file sits inside `config_dir`."""
-    p = Path(chosen).expanduser()
-    try:
-        rel = p.resolve().relative_to(config_dir.resolve())
-        return str(rel)
-    except ValueError:
-        return chosen
 
 
 class ReduceSettingsPage(QWidget):
@@ -112,17 +105,6 @@ class ReduceSettingsPage(QWidget):
         self.merge_sort_edit.setToolTip("Optional parameter to sort by before splitting buckets")
         form.addRow("Merge sort parameter", self.merge_sort_edit)
 
-        binary_row = QHBoxLayout()
-        self.binary_edit = QLineEdit(self)
-        self.binary_edit.setPlaceholderText("bin/spice-subckt-rc-reduce or $LONGHAUL_REDUCER")
-        self.binary_edit.setToolTip(
-            "Path to spice-subckt-rc-reduce (relative paths resolve from config directory)"
-        )
-        self.browse_button = QPushButton("Browse…", self)
-        self.browse_button.clicked.connect(self._browse_binary)
-        binary_row.addWidget(self.binary_edit, 1)
-        binary_row.addWidget(self.browse_button)
-        form.addRow("Reducer binary", binary_row)
 
         self.hint_label = QLabel("")
         self.hint_label.setWordWrap(True)
@@ -138,23 +120,10 @@ class ReduceSettingsPage(QWidget):
         self.max_fill_spin.valueChanged.connect(lambda *_: self.edited.emit())
         self.r_threshold_edit.textChanged.connect(lambda *_: self.edited.emit())
         self.short_body_check.toggled.connect(lambda *_: self.edited.emit())
-        self.binary_edit.textChanged.connect(lambda *_: self.edited.emit())
         self.merge_devices_combo.currentIndexChanged.connect(lambda *_: self.edited.emit())
         for edit in (self.merge_keys_edit, self.merge_bucket_edit, self.merge_sort_edit):
             edit.textChanged.connect(lambda *_: self.edited.emit())
 
-
-    def _browse_binary(self) -> None:
-        start_dir = str(self._cfg.config_dir)
-        current = self.binary_edit.text().strip()
-        if current:
-            resolved = resolve_reducer_binary(current, self._cfg.config_dir)
-            if resolved is not None and resolved.parent.is_dir():
-                start_dir = str(resolved.parent)
-        chosen, _filter = QFileDialog.getOpenFileName(
-            self, "Select spice-subckt-rc-reduce binary", start_dir)
-        if chosen:
-            self.binary_edit.setText(_display_binary_path(chosen, self._cfg.config_dir))
 
     def _on_algo_changed(self) -> None:
         algo = self.algorithm_combo.currentData()
@@ -163,8 +132,6 @@ class ReduceSettingsPage(QWidget):
         self.max_fill_spin.setEnabled(algo == "ticer")
         self.r_threshold_edit.setEnabled(algo == "merge")
         self.short_body_check.setEnabled(reducing)
-        self.binary_edit.setEnabled(reducing)
-        self.browse_button.setEnabled(reducing)
         for control in (self.merge_devices_combo, self.merge_keys_edit,
                         self.merge_bucket_edit, self.merge_sort_edit):
             control.setEnabled(reducing)
@@ -183,8 +150,8 @@ class ReduceSettingsPage(QWidget):
             note += f" Note: $LONGHAUL_REDUCER is set ({env_override})."
         self.hint_label.setText(note)
 
-    def load_from(self, cfg: Config, *, binary_text: str | None = None) -> None:
-        """Populate controls from `cfg` and raw `config.toml` binary path."""
+    def load_from(self, cfg: Config) -> None:
+        """Populate controls from `cfg`."""
         self._cfg = cfg
         idx = self.algorithm_combo.findData(cfg.reduce_algorithm)
         if idx >= 0:
@@ -198,11 +165,6 @@ class ReduceSettingsPage(QWidget):
         self.merge_keys_edit.setText(", ".join(cfg.reduce_merge_key_params))
         self.merge_bucket_edit.setText(str(cfg.reduce_merge_bucket))
         self.merge_sort_edit.setText(cfg.reduce_merge_sort_param)
-        if binary_text is not None:
-            raw_binary = binary_text
-        else:
-            raw_binary = read_raw_reduce_binary(cfg.path) if cfg.path.is_file() else ""
-        self.binary_edit.setText(raw_binary)
         self._on_algo_changed()
 
     def values(self) -> dict:
@@ -241,16 +203,125 @@ class ReduceSettingsPage(QWidget):
             if policy is not None:
                 table["merge_devices"] = policy
             merge_options = parse_reduce_merge_options(table)
-        binary_text = self.binary_edit.text().strip()
         return {
             "algorithm": algorithm,
             "tau": tau,
             "max_fill": max_fill,
             "r_threshold": r_threshold,
             "short_body_to_rail": bool(self.short_body_check.isChecked()),
-            "binary_text": binary_text,
             "merge_options": merge_options,
         }
+
+
+class ExecutionSettingsPage(QScrollArea):
+    """Local simulator capacity and LSF settings for study jobs."""
+
+    edited = pyqtSignal()
+    _DEFAULT_LSF = LsfSettings(enabled=False, queue="", project=None, max_jobs=20,
+                               memory_mb=1024, timeout_s=600.0)
+    _FIELDS = (
+        ("queue", "Queue (-q)", str),
+        ("max_jobs", "Max pending + running jobs", int),
+        ("project", "Project (-P)", str),
+        ("slots", "Slots per job (-n)", int),
+        ("memory_mb", "Memory reservation (-R, MB)", int),
+        ("memory_limit_mb", "Memory limit (-M, MB)", int),
+        ("select", "Resource selection (-R)", str),
+        ("timeout_s", "Job timeout (-W, seconds)", float),
+        ("poll_interval_s", "Status polling (seconds)", float),
+        ("grace_s", "Shared-file grace period (seconds)", float),
+        ("env", "Forwarded environment variable names", str),
+    )
+
+    def __init__(self, cfg: Config, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        body = QWidget()
+        self.setWidget(body)
+        layout = QVBoxLayout(body)
+        local_form = QFormLayout()
+        self.local_max_jobs_edit = QLineEdit()
+        self.local_max_jobs_edit.setToolTip(
+            "0 uses automatic scheduling. A positive limit caps simultaneous "
+            "local simulator launches across Solve, Sweep and Optimize."
+        )
+        local_form.addRow("Max local jobs (0 = automatic)", self.local_max_jobs_edit)
+        layout.addLayout(local_form)
+
+        self.lsf_enabled = QCheckBox("Enable LSF for Sweep and Optimize")
+        layout.addWidget(self.lsf_enabled)
+        hint = QLabel("Interactive Solve and coarse stage probes run locally.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.lsf_fields = QWidget()
+        form = QFormLayout(self.lsf_fields)
+        form.setContentsMargins(0, 0, 0, 0)
+        self.fields = {}
+        for key, label, _ in self._FIELDS:
+            edit = QLineEdit()
+            form.addRow(label, edit)
+            self.fields[key] = edit
+            edit.textChanged.connect(self._notify_edited)
+        self.fields["queue"].setPlaceholderText("Site queue name")
+        self.fields["select"].setPlaceholderText("e.g. type==X86_64")
+        self.fields["env"].setPlaceholderText("e.g. CDS_LIC_FILE, SPICE_LIB_DIR")
+        self.fields["timeout_s"].setToolTip(
+            "Includes queue time. Longhaul rounds up to whole minutes for bsub -W."
+        )
+        self.stage_inputs = QCheckBox("Stage input files in the run’s farm directory")
+        form.addRow(self.stage_inputs)
+        layout.addWidget(self.lsf_fields)
+        layout.addStretch(1)
+
+        self.local_max_jobs_edit.textChanged.connect(self._notify_edited)
+        self.stage_inputs.toggled.connect(self._notify_edited)
+        self.lsf_enabled.toggled.connect(self.lsf_fields.setEnabled)
+        self.lsf_enabled.toggled.connect(self._notify_edited)
+        self.load_from(cfg)
+
+    def _notify_edited(self, *_args) -> None:
+        self.edited.emit()
+
+    def load_from(self, cfg: Config) -> None:
+        self._configured = cfg.execution_lsf is not None
+        lsf = cfg.execution_lsf or self._DEFAULT_LSF
+        self.local_max_jobs_edit.setText(str(cfg.local_max_jobs))
+        self.lsf_enabled.setChecked(lsf.enabled)
+        self.lsf_fields.setEnabled(lsf.enabled)
+        self.stage_inputs.setChecked(lsf.stage_inputs)
+        for key, edit in self.fields.items():
+            value = getattr(lsf, key)
+            if key == "env":
+                value = ", ".join(value)
+            edit.setText("" if value is None else str(value))
+
+    @staticmethod
+    def _number(text: str, parse, name: str):
+        try:
+            return parse(text)
+        except ValueError:
+            kind = "an integer" if parse is int else "a number"
+            raise ConfigError(f"{name} must be {kind}") from None
+
+    def values(self) -> dict:
+        local = self._number(self.local_max_jobs_edit.text(), int, "execution.local_max_jobs")
+        if local < 0:
+            raise ConfigError("execution.local_max_jobs must be at least 0")
+        enabled = self.lsf_enabled.isChecked()
+        lsf = None
+        if enabled or self._configured:
+            table = {"enabled": enabled, "stage_inputs": self.stage_inputs.isChecked()}
+            for key, _, parse in self._FIELDS:
+                text = self.fields[key].text().strip()
+                if key == "env":
+                    table[key] = text.replace(",", " ").split()
+                elif parse is str:
+                    table[key] = text
+                elif key != "memory_limit_mb" or text:
+                    table[key] = self._number(text, parse, f"execution.lsf.{key}")
+            lsf = parse_lsf_settings(table)
+        return {"local_max_jobs": local, "execution_lsf": lsf}
 
 
 class ConfigDialog(QDialog):
@@ -268,7 +339,6 @@ class ConfigDialog(QDialog):
         self._cfg = cfg
         self._on_apply = on_apply
         self._on_validate = on_validate
-        self._active_binary_text: str | None = None
 
         layout = QVBoxLayout(self)
         self.path_label = QLabel(f"Config file: {cfg.path}")
@@ -278,6 +348,26 @@ class ConfigDialog(QDialog):
         self.tabs = QTabWidget(self)
         self.reduce_page = ReduceSettingsPage(cfg, self)
         self.tabs.addTab(self.reduce_page, "LPE Reducer")
+
+        search_page = QWidget(self)
+        search_layout = QVBoxLayout(search_page)
+        search_form = QFormLayout()
+        self.probe_window_edit = QLineEdit(str(cfg.probe_window), search_page)
+        self.probe_window_edit.setToolTip("Sets solve.probe_window in config.toml")
+        search_form.addRow("Parallel stage probes", self.probe_window_edit)
+        search_layout.addLayout(search_form)
+        search_hint = QLabel(
+            "Maximum stage counts per round of the aimed search. Use 1 for sequential "
+            "probes or 2 to check N and N−1 together when both are available. "
+            "With 3 or more, the search can also check N+1. Available workers cap "
+            "parallel probes. Optimize runs one probe at a time per candidate."
+        )
+        search_hint.setWordWrap(True)
+        search_layout.addWidget(search_hint)
+        search_layout.addStretch(1)
+        self.tabs.addTab(search_page, "Stage Search")
+        self.execution_page = ExecutionSettingsPage(cfg, self)
+        self.tabs.addTab(self.execution_page, "Execution")
         layout.addWidget(self.tabs, 1)
 
         self.status_label = QLabel("")
@@ -287,7 +377,7 @@ class ConfigDialog(QDialog):
         buttons = QHBoxLayout()
         self.apply_button = QPushButton("Apply", self)
         self.apply_button.setToolTip(
-            "Apply reducer settings in memory for this session and re-solve"
+            "Apply settings in memory for this session and use them for the next solve"
         )
         self.apply_button.clicked.connect(self._apply_only)
 
@@ -313,6 +403,8 @@ class ConfigDialog(QDialog):
         layout.addLayout(buttons)
 
         self.reduce_page.edited.connect(self._clear_status)
+        self.execution_page.edited.connect(self._clear_status)
+        self.probe_window_edit.textChanged.connect(self._clear_status)
         self._refresh_save_enabled()
 
     def _refresh_save_enabled(self) -> None:
@@ -330,36 +422,47 @@ class ConfigDialog(QDialog):
     def _clear_status(self) -> None:
         self.status_label.setText("")
 
-    def refresh_from(self, cfg: Config, *, binary_text: str | None = None) -> None:
+    def refresh_from(self, cfg: Config) -> None:
         """Reload controls from `cfg`."""
         self._cfg = cfg
-        if binary_text is not None:
-            self._active_binary_text = binary_text
         self.path_label.setText(f"Config file: {cfg.path}")
-        self.reduce_page.load_from(cfg, binary_text=self._active_binary_text)
+        self.reduce_page.load_from(cfg)
+        self.execution_page.load_from(cfg)
+        self.probe_window_edit.setText(str(cfg.probe_window))
         self._refresh_save_enabled()
 
     def _reset(self) -> None:
-        self.reduce_page.load_from(self._cfg, binary_text=self._active_binary_text)
+        self.refresh_from(self._cfg)
         self.status_label.setText("Reset to current active configuration.")
+
+    def _settings(self) -> dict:
+        try:
+            probe_window = int(self.probe_window_edit.text())
+        except ValueError:
+            probe_window = 0
+        if probe_window < 1:
+            raise ConfigError("solve.probe_window must be an integer of at least 1")
+        return {**self.reduce_page.values(), **self.execution_page.values(),
+                "probe_window": probe_window}
+
+    def _apply_settings(self, values: dict) -> None:
+        if self._on_apply is not None:
+            self._on_apply(values)
+        self.reduce_applied.emit({key: value for key, value in values.items()
+                                  if key not in ("probe_window", "local_max_jobs", "execution_lsf")})
 
     def _apply_only(self) -> bool:
         try:
-            values = self.reduce_page.values()
-            if self._on_apply is not None:
-                self._on_apply(values)
-            else:
-                self._active_binary_text = values["binary_text"]
-            self.reduce_applied.emit(values)
+            self._apply_settings(self._settings())
         except (ConfigError, OSError, ValueError) as exc:
             self.status_label.setText(f"Error: {exc}")
             return False
-        self.status_label.setText("Applied reducer settings to this session.")
+        self.status_label.setText("Applied settings to this session.")
         return True
 
     def _save_and_apply(self) -> None:
         try:
-            values = self.reduce_page.values()
+            values = self._settings()
             if self._on_validate is not None:
                 self._on_validate(values)
             update_reduce_settings(
@@ -369,17 +472,14 @@ class ConfigDialog(QDialog):
                 max_fill=values["max_fill"],
                 r_threshold=values["r_threshold"],
                 short_body_to_rail=values["short_body_to_rail"],
-                binary=values["binary_text"],
                 merge_options=values["merge_options"],
+                probe_window=values["probe_window"],
+                local_max_jobs=values["local_max_jobs"],
+                execution_lsf=values["execution_lsf"],
             )
-            self._active_binary_text = None
-            if self._on_apply is not None:
-                self._on_apply(values)
-            self.reduce_applied.emit(values)
+            self._apply_settings(values)
         except (ConfigError, OSError, ValueError) as exc:
             self.status_label.setText(f"Error: {exc}")
             return
         self._refresh_save_enabled()
-        self.status_label.setText(
-            f"Saved [spice.lpe.reduce] to {self._cfg.path.name} and applied."
-        )
+        self.status_label.setText(f"Saved settings to {self._cfg.path.name} and applied.")

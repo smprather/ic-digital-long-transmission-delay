@@ -248,6 +248,26 @@ def test_a_refused_width_is_skipped_and_never_asked_at_run(pdk, tmp_path):
     assert backend.calls == before
 
 
+def test_explicit_local_job_limit_enables_overlapping_sweep_points(pdk, tmp_path):
+    from threading import Barrier
+
+    from helpers import fake_sweep_solve, fake_tech
+
+    from longhaul.sweep import run_sweep
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, local_max_jobs=2)
+    planned = plan(pdk, x={"param": "length_um", "values": [1000.0, 2000.0]})
+    active = Barrier(2, timeout=3)
+
+    def solve_together(*args, **kwargs):
+        active.wait()
+        return fake_sweep_solve(*args, **kwargs)
+
+    results = list(run_sweep(tech, planned, "parallel-local", solve_fn=solve_together))
+    assert len(results) == 2 and all(result.result is not None for result in results)
+
+
 def test_run_sweep_prechecks_a_plan_built_without_the_planner(pdk, tmp_path):
     from types import SimpleNamespace
 

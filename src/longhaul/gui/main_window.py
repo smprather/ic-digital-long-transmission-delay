@@ -60,7 +60,7 @@ from PyQt6.QtWidgets import (
 from longhaul import config_update, outputs
 from longhaul.calibrate import calibrate_pi
 from longhaul.compute import FARM, LOCAL, window_budget
-from longhaul.config import Range, resolve_reducer_binary
+from longhaul.config import Range
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
@@ -310,7 +310,8 @@ class MainWindow(QMainWindow):
         self._reload_progress: QtLoadProgress | None = None
         # The window's one compute budget, installed before any tab exists:
         # Solve, Sweep and Optimize draw their slots from it at once.
-        tech.compute = window_budget(tech.workers, farm_max_jobs(tech))
+        tech.compute = window_budget(tech.workers, farm_max_jobs(tech),
+                                     local_max_jobs=tech.cfg.local_max_jobs)
         self._solve_fn = solve_fn
         self._calibrate_fn = calibrate_fn
         self._debounce_ms = debounce_ms
@@ -334,7 +335,6 @@ class MainWindow(QMainWindow):
         self._tail_cache: tuple[Path, int, int, str] | None = None
         self._calibrate_dialog: CalibrateDialog | None = None
         self._config_dialog: ConfigDialog | None = None
-        self._applied_reduce_binary_text: str | None = None
         self._log_viewer: LogViewerWindow | None = None
         self._open_schematic_after_save = True
         self._open_report_in_browser = True
@@ -1114,11 +1114,10 @@ class MainWindow(QMainWindow):
         if self._config_dialog is None:
             self._config_dialog = ConfigDialog(
                 self, cfg=self.tech.cfg,
-                on_apply=self.apply_reduce_settings,
-                on_validate=self.validate_reduce_settings,
+                on_apply=self.apply_config_settings,
+                on_validate=self.validate_config_settings,
             )
-        self._config_dialog.refresh_from(
-            self.tech.cfg, binary_text=self._applied_reduce_binary_text)
+        self._config_dialog.refresh_from(self.tech.cfg)
         self._config_dialog.show()
         self._config_dialog.raise_()
         return self._config_dialog
@@ -1141,9 +1140,8 @@ class MainWindow(QMainWindow):
         self._log_viewer.raise_()
         return self._log_viewer
 
-    def _adopted_reduce_config(self, settings: dict):
+    def _adopted_config(self, settings: dict):
         cfg = self.tech.cfg
-        binary = resolve_reducer_binary(settings.get("binary_text"), cfg.config_dir)
         return replace(
             cfg,
             reduce_algorithm=str(settings["algorithm"]),
@@ -1151,40 +1149,51 @@ class MainWindow(QMainWindow):
             reduce_max_fill=int(settings["max_fill"]),
             reduce_r_threshold=float(settings["r_threshold"]),
             reduce_short_body_to_rail=bool(settings["short_body_to_rail"]),
-            reduce_binary=binary,
             **{f"reduce_{key}": value for key, value in settings["merge_options"].items()},
+            probe_window=settings["probe_window"],
+            local_max_jobs=settings["local_max_jobs"],
+            execution_lsf=settings["execution_lsf"],
         )
 
-    def validate_reduce_settings(self, settings: dict) -> None:
-        """Validate edited `[spice.lpe.reduce]` settings without mutating session state."""
+    def validate_config_settings(self, settings: dict) -> None:
+        """Validate edited settings without mutating session state."""
         from longhaul.tech import _check_lpe
 
-        adopted = self._adopted_reduce_config(settings)
+        adopted = self._adopted_config(settings)
         _check_lpe(adopted, self.tech.catalog)
 
-    def apply_reduce_settings(self, settings: dict) -> None:
-        """Adopt edited `[spice.lpe.reduce]` settings, invalidate LPE netlists, and re-solve."""
+    def apply_config_settings(self, settings: dict) -> None:
+        """Adopt dialog settings and schedule the next solve."""
         from longhaul.tech import _check_lpe
 
-        raw_binary_text = str(settings.get("binary_text") or "").strip()
-        adopted = self._adopted_reduce_config(settings)
+        previous = self.tech.cfg
+        adopted = self._adopted_config(settings)
         apply_cfg = getattr(self.tech, "apply_cfg", None)
-        if callable(apply_cfg):
+        reducer_changed = replace(adopted, probe_window=previous.probe_window,
+                                  local_max_jobs=previous.local_max_jobs,
+                                  execution_lsf=previous.execution_lsf) != previous
+        if not reducer_changed:
+            self.tech.cfg = adopted
+        elif callable(apply_cfg):
             apply_cfg(adopted)
         else:
             _check_lpe(adopted, self.tech.catalog)
             self.tech.cfg = adopted
-        self._applied_reduce_binary_text = raw_binary_text
+        if (adopted.local_max_jobs != previous.local_max_jobs
+                or adopted.execution_lsf != previous.execution_lsf):
+            self.tech.compute.set_launch_limits(
+                local=adopted.local_max_jobs or self.tech.workers,
+                farm=farm_max_jobs(self.tech), hard_local=bool(adopted.local_max_jobs))
         for tab in (self.sweep_tab, self.optimize_tab):
             if tab.tech is not self.tech:
                 tab.tech.cfg = adopted
                 if hasattr(self.tech, "revision") and hasattr(tab.tech, "revision"):
                     tab.tech.revision = self.tech.revision
+        self.optimize_tab.refresh_job_limit()
         if self._config_dialog is not None:
-            self._config_dialog.refresh_from(
-                self.tech.cfg, binary_text=raw_binary_text)
-        self._mark_stale()
-        self._schedule()
+            self._config_dialog.refresh_from(self.tech.cfg)
+        if reducer_changed or adopted.probe_window != previous.probe_window:
+            self._schedule()
 
     def apply_pi_per_span(self, n: int) -> None:
         """Use a calibrated pi count for every tab's future solves, and re-solve."""

@@ -16,7 +16,7 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +26,7 @@ from tomlkit import nl as toml_nl
 from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import AoT, InlineTable, Table, Whitespace
 
-from longhaul.config import load_config, load_config_text
+from longhaul.config import LsfSettings, load_config, load_config_text
 from longhaul.errors import ConfigError
 
 
@@ -428,20 +428,6 @@ def config_notice_gui(path: Path) -> str | None:
             "otherwise validates)")
 
 
-def read_raw_reduce_binary(path: Path) -> str:
-    """The literal `spice.lpe.reduce.binary` text in `path`, or "" if absent."""
-    try:
-        root = tomllib.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return ""
-    node: Any = root
-    for part in ("spice", "lpe", "reduce", "binary"):
-        if not isinstance(node, dict) or part not in node:
-            return ""
-        node = node[part]
-    return node if isinstance(node, str) else ""
-
-
 def _ensure_toml_table(doc: Any, dotted: str) -> Any:
     table: Any = doc
     for part in dotted.split("."):
@@ -499,10 +485,12 @@ def update_reduce_settings(
     max_fill: int,
     r_threshold: float,
     short_body_to_rail: bool,
-    binary: str | None = None,
     merge_options: dict | None = None,
+    probe_window: int | None = None,
+    local_max_jobs: int | None = None,
+    execution_lsf: LsfSettings | None = None,
 ) -> None:
-    """Update `[spice.lpe.reduce]` in `path` preserving comments, after validation.
+    """Write the GUI's reducer, stage search and execution settings together.
 
     Validates the resulting TOML via `load_config` before creating a `.bak`
     backup and replacing `path` atomically.
@@ -529,6 +517,16 @@ def update_reduce_settings(
         raise ConfigError(
             "config key spice.lpe.reduce.short_body_to_rail must be a boolean, "
             f"got {short_body_to_rail!r}")
+    if probe_window is not None and (
+        isinstance(probe_window, bool) or not isinstance(probe_window, int) or probe_window < 1
+    ):
+        raise ConfigError(
+            f"config key solve.probe_window must be an integer of at least 1, got {probe_window!r}")
+    if local_max_jobs is not None and (
+        isinstance(local_max_jobs, bool) or not isinstance(local_max_jobs, int) or local_max_jobs < 0
+    ):
+        raise ConfigError(
+            f"config key execution.local_max_jobs must be an integer of at least 0, got {local_max_jobs!r}")
     original = path.read_text(encoding="utf-8")
     doc = _parse_toml_doc(path, original)
     reduce_table = _ensure_toml_table(doc, "spice.lpe.reduce")
@@ -537,12 +535,6 @@ def update_reduce_settings(
     _set_key_preserving_comments(reduce_table, "max_fill", int(max_fill))
     _set_key_preserving_comments(reduce_table, "r_threshold", float(r_threshold))
     _set_key_preserving_comments(reduce_table, "short_body_to_rail", bool(short_body_to_rail))
-    if binary is not None:
-        cleaned = binary.strip()
-        if cleaned:
-            _set_key_preserving_comments(reduce_table, "binary", cleaned)
-        elif "binary" in reduce_table:
-            del reduce_table["binary"]
     if merge_options is not None:
         for key, value in merge_options.items():
             if value is None:
@@ -551,6 +543,23 @@ def update_reduce_settings(
             elif value or value is False or key in reduce_table:
                 _set_key_preserving_comments(
                     reduce_table, key, list(value) if key == "merge_key_params" else value)
+    if probe_window is not None:
+        solve_table = _ensure_toml_table(doc, "solve")
+        _set_key_preserving_comments(solve_table, "probe_window", probe_window)
+    if local_max_jobs is not None:
+        execution = _ensure_toml_table(doc, "execution")
+        if local_max_jobs or "local_max_jobs" in execution:
+            _set_key_preserving_comments(execution, "local_max_jobs", local_max_jobs)
+    if execution_lsf is not None:
+        lsf = _ensure_toml_table(doc, "execution.lsf")
+        for option in fields(execution_lsf):
+            key = option.name
+            value = getattr(execution_lsf, key)
+            if value is None:
+                if key in lsf:
+                    del lsf[key]
+            elif key in lsf or value != option.default:
+                _set_key_preserving_comments(lsf, key, list(value) if key == "env" else value)
     _write_validated_config(path, original, tomlkit.dumps(doc))
 
 

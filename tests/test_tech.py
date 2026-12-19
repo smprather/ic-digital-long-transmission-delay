@@ -256,13 +256,10 @@ def _demo_copy(tmp_path):
     return path
 
 
-def test_a_missing_reducer_binary_names_the_key_and_the_build_command(tmp_path):
+def test_a_missing_reducer_binary_names_the_env_and_the_build_command(tmp_path, monkeypatch):
     cfg = _demo_copy(tmp_path)
-    broken = re.sub(r'binary = "[^"]*"', 'binary = "/tmp/no_such_reducer"',
-                    cfg.read_text())
-    assert broken != cfg.read_text()
-    cfg.write_text(broken)
-    with pytest.raises(ConfigError, match=r"spice\.lpe\.reduce\.binary"):
+    monkeypatch.setenv("LONGHAUL_REDUCER", "/tmp/no_such_reducer")
+    with pytest.raises(ConfigError, match=r"LONGHAUL_REDUCER"):
         load_tech(cfg)
     with pytest.raises(ConfigError, match="cargo build --release"):
         load_tech(cfg)

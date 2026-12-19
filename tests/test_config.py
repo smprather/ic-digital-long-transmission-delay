@@ -185,18 +185,6 @@ def test_the_reducer_binary_can_be_overridden_by_environment(monkeypatch, tmp_pa
     assert load_config(CONFIG).reduce_binary.name == "spice-subckt-rc-reduce"
 
 
-def test_the_retired_reducer_path_falls_back_to_the_packaged_binary(monkeypatch, tmp_path):
-    from longhaul.config import resolve_reducer_binary
-
-    monkeypatch.delenv("LONGHAUL_REDUCER", raising=False)
-    old = tmp_path / "vendor/spice-subckt-rc-reduce/bin/spice-subckt-rc-reduce"
-    packaged = CONFIG.parent / "bin/spice-subckt-rc-reduce"
-    assert resolve_reducer_binary(str(old), tmp_path) == packaged.resolve()
-    old.parent.mkdir(parents=True)
-    old.touch()
-    assert resolve_reducer_binary(str(old), tmp_path) == old
-
-
 def test_reducer_merge_options_parse(tmp_path):
     source = CONFIG.read_text().replace(
         'algorithm = "ideal-cell"', 'algorithm = "ideal-cell"\nmerge_devices = false\n'
@@ -220,6 +208,16 @@ def test_reducer_rejects_invalid_merge_options(tmp_path, line, key):
     path.write_text(CONFIG.read_text().replace('algorithm = "ideal-cell"', f'algorithm = "ideal-cell"\n{line}'))
     with pytest.raises(ConfigError, match=f"spice.lpe.reduce.{key}"):
         load_config(path)
+def test_reduce_binary_key_is_refused(tmp_path):
+    text = CONFIG.read_text().replace(
+        "short_body_to_rail = true\n",
+        'short_body_to_rail = true\nbinary = "bin/spice-subckt-rc-reduce"\n',
+        1,
+    )
+    bad = tmp_path / "with_binary.toml"
+    bad.write_text(text)
+    with pytest.raises(ConfigError, match=r"spice\.lpe\.reduce\.binary was removed.*LONGHAUL_REDUCER"):
+        load_config(bad)
 
 
 def test_prebuilt_netlist_directories_are_optional(tmp_path):
@@ -405,7 +403,6 @@ _ASSET_KEYS = {
     "osdi": (r"^osdi = \[.*?\]$", "osdi", re.M | re.S),
     "gds": (r"^gds = .*$", "gds", re.M),
     "model": (r'^path = "~/pdk[^"]*cornerMOSlv\.lib"$', "path", re.M),
-    "binary": (r"^binary = .*$", "binary", re.M),
 }
 
 
@@ -428,7 +425,7 @@ def config_with_assets(directory: Path, **assets) -> Path:
 
 def _every_asset(cfg):
     return (*cfg.liberty_search_paths, *cfg.lef_files, *cfg.netlists, *cfg.osdi,
-            cfg.magic_tech, cfg.magicrc, cfg.lpe_gds, cfg.reduce_binary,
+            cfg.magic_tech, cfg.magicrc, cfg.lpe_gds,
             *(m.path for m in cfg.models))
 
 
@@ -437,7 +434,7 @@ def test_every_asset_path_is_absolute(tmp_path):
         tmp_path, search_paths='["rel/lib"]', magic_tech='"rel/tech.tech"',
         magicrc='"rel/rc"', lef_files='["rel/a.lef", "rel/b.lef"]',
         netlists='["rel/n.spice"]', osdi='["rel/o.osdi"]', gds='"rel/c.gds"',
-        model='"rel/m.lib"', binary='"rel/reducer"'))
+        model='"rel/m.lib"'))
     assert all(p.is_absolute() for p in _every_asset(cfg))
 
 
@@ -447,8 +444,7 @@ def test_relative_assets_resolve_against_the_config_directory(tmp_path, monkeypa
         conf, search_paths='["assets/lib"]', magic_tech='"assets/magic/t.tech"',
         magicrc='"assets/magic/rc"', lef_files='["assets/lef/a.lef"]',
         netlists='["assets/spice/n.spice"]', osdi='["assets/osdi/o.osdi"]',
-        gds='"assets/gds/c.gds"', model='"assets/models/m.lib"',
-        binary='"assets/bin/reducer"')
+        gds='"assets/gds/c.gds"', model='"assets/models/m.lib"')
     # A launch directory that holds a decoy with the same relative layout.
     elsewhere = tmp_path / "elsewhere"
     (elsewhere / "assets").mkdir(parents=True)
@@ -462,20 +458,19 @@ def test_relative_assets_resolve_against_the_config_directory(tmp_path, monkeypa
     assert cfg.magicrc == (conf / "assets/magic/rc").resolve()
     assert cfg.lpe_gds == (conf / "assets/gds/c.gds").resolve()
     assert cfg.models[0].path == (conf / "assets/models/m.lib").resolve()
-    assert cfg.reduce_binary == (conf / "assets/bin/reducer").resolve()
 
 
 def test_asset_paths_expand_environment_variables_and_home(tmp_path, monkeypatch):
     monkeypatch.setenv("LONGHAUL_TEST_ASSETS", str(tmp_path / "env assets"))
     cfg = load_config(config_with_assets(
         tmp_path, lef_files='["$LONGHAUL_TEST_ASSETS/a.lef"]',
-        osdi='["~/osdi/x.osdi"]', binary='"/bin/true"'))
+        osdi='["~/osdi/x.osdi"]'))
     assert cfg.lef_files == ((tmp_path / "env assets/a.lef").resolve(),)
     assert cfg.osdi == ((Path.home() / "osdi/x.osdi").resolve(),)
 
 
 def test_the_config_path_is_absolute(tmp_path, monkeypatch):
-    config = config_with_assets(tmp_path, binary='"/bin/true"')
+    config = config_with_assets(tmp_path)
     monkeypatch.chdir(tmp_path)
     cfg = load_config(Path("assets.toml"))
     assert cfg.path.is_absolute() and cfg.path == config.resolve()
@@ -1259,15 +1254,3 @@ def test_decap_requires_regex_for_explicit_cell_or_nonzero_max(tmp_path):
     p2.write_text(no_rx)
     with pytest.raises(ConfigError, match=r"decap\.count\.max requires decap\.regex"):
         load_config(p2)
-
-
-def test_resolve_reducer_binary_matches_env_precedence(monkeypatch, tmp_path):
-    from longhaul.config import resolve_reducer_binary
-
-    env_bin = tmp_path / "env-reducer"
-    cfg_bin = tmp_path / "cfg-reducer"
-    monkeypatch.setenv("LONGHAUL_REDUCER", str(env_bin))
-    assert resolve_reducer_binary(str(cfg_bin), tmp_path) == env_bin.resolve()
-    monkeypatch.delenv("LONGHAUL_REDUCER")
-    assert resolve_reducer_binary("cfg-reducer", tmp_path) == cfg_bin.resolve()
-    assert resolve_reducer_binary("", tmp_path) is None

@@ -868,7 +868,7 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--opt", type=Path, required=True,
                            help="path to the optimizer problem TOML")
             p.add_argument("--jobs", type=int, default=None,
-                           help="candidates in flight (default: half the workers, or the farm job cap)")
+                           help="candidates in flight (defaults to the configured job cap or half the workers)")
             p.add_argument("--budget-sims", type=int, default=None,
                            help="newly simulated probes allowed (overrides the file)")
             p.add_argument("--out", type=Path, default=None,

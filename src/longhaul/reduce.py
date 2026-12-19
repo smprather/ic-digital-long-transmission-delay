@@ -130,7 +130,7 @@ def reduce_netlist(binary: Path, algorithm: str, settings: ReduceSettings, src: 
     if not (binary.is_file() and os.access(binary, os.X_OK)):
         raise ConfigError(
             f"the RC reducer is missing or not executable: {binary} "
-            f"(spice.lpe.reduce.binary); build it with `{_BUILD_COMMAND}`")
+            f"(override with $LONGHAUL_REDUCER); build it with `{_BUILD_COMMAND}`")
     if not src.is_file():
         raise ConfigError(f"cannot reduce a missing netlist: {src}")
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -189,8 +189,8 @@ def reduced_cell_netlist(cfg, cache_dir: Path, src: Path,
         return Path(src)
     if cfg.reduce_binary is None:
         raise ConfigError(
-            "reduction needs a reducer binary: set spice.lpe.reduce.binary or "
-            "$LONGHAUL_REDUCER, or algorithm = \"none\"")
+            "reduction needs a reducer binary: set $LONGHAUL_REDUCER "
+            "or algorithm = \"none\"")
     binary = Path(cfg.reduce_binary)
     identity = reducer_id(binary) if binary.is_file() else "missing"
     settings = ReduceSettings(algorithm, cfg.reduce_tau, cfg.reduce_max_fill,

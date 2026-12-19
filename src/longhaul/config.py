@@ -197,6 +197,7 @@ class Config:
     scan_start: str = "liberty"
     # solve.probe_window: counts probed per aimed round; also not in the probe key.
     probe_window: int = 2
+    local_max_jobs: int = 0  # execution.local_max_jobs: 0 uses automatic scheduling
     lef_ignore_layers: tuple[str, ...] = ()  # lef.ignore_layers: tech-LEF layers to drop
     # rc.options: backend-owned settings, read-only; {} when the table is absent.
     rc_options: Mapping[str, Any] = field(
@@ -313,19 +314,20 @@ def _asset(text: str, base: Path) -> Path:
     return (path if path.is_absolute() else base / path).resolve()
 
 
-def _reducer(root: dict, base: Path) -> Path | None:
-    """The RC reducer: $LONGHAUL_REDUCER when set, else the configured binary.
+PACKAGED_REDUCER = Path(__file__).resolve().parent / "demo" / "bin" / "spice-subckt-rc-reduce"
+
+
+def _reducer(base: Path) -> Path:
+    """The RC reducer: $LONGHAUL_REDUCER when set, else the vendored binary.
 
     The override lets a machine pick its own build (a local cargo target, or a
-    distro package) without editing a shipped config. None when the config names
-    none, which only works without reduction."""
+    distro package) without editing a shipped config."""
     override = os.environ.get("LONGHAUL_REDUCER", "").strip()
     if override:
         return _asset(override, base)
-    return _recover_legacy_reducer(_optional_asset(root, "spice.lpe.reduce.binary", base))
+    return PACKAGED_REDUCER
 
 
-PACKAGED_REDUCER = Path(__file__).resolve().parent / "demo" / "bin" / "spice-subckt-rc-reduce"
 REDUCE_ALGORITHMS: tuple[str, ...] = ("none", "ticer", "merge", "lump", "ideal-cell")
 
 
@@ -376,29 +378,6 @@ def parse_reduce_merge_options(table: dict) -> dict:
         raise ConfigError(f"config key {sort_path} needs one parameter name and merge_bucket > 0")
     return dict(merge_devices=enabled, merge_key_params=tuple(sorted(keys)),
                 merge_bucket=bucket, merge_sort_param=sort_param)
-
-
-def resolve_reducer_binary(binary_text: str | None, base: Path) -> Path | None:
-    """Resolve `spice.lpe.reduce.binary`: `$LONGHAUL_REDUCER` when set, else `binary_text`.
-
-    Matches `_reducer` precedence so the GUI session applies the same binary
-    selection rule as `load_config()`.
-    """
-    override = os.environ.get("LONGHAUL_REDUCER", "").strip()
-    if override:
-        return _asset(override, base)
-    text = (binary_text or "").strip()
-    if text:
-        return _recover_legacy_reducer(_asset(text, base))
-    return None
-
-
-def _recover_legacy_reducer(path: Path | None) -> Path | None:
-    """Resolve the retired in-subtree binary path used by older configs."""
-    legacy = ("vendor", "spice-subckt-rc-reduce", "bin", "spice-subckt-rc-reduce")
-    if path is not None and path.parts[-len(legacy):] == legacy and not path.exists():
-        return PACKAGED_REDUCER
-    return path
 
 
 def _optional_asset(root: dict, dotted: str, base: Path) -> Path | None:
@@ -877,15 +856,8 @@ def _positive_float(table: dict, key: str, prefix: str, default=_MISSING,
     return value
 
 
-def _lsf_settings(root: dict, base: Path) -> LsfSettings | None:
-    """The optional [execution.lsf] table, or None when it is absent.
-
-    A present table is validated whether or not it is enabled, so a typo in a
-    parked configuration is still reported by `longhaul check`.
-    """
-    table = _optional_table(root, "execution.lsf")
-    if table is None:
-        return None
+def parse_lsf_settings(table: dict) -> LsfSettings:
+    """Validate the fields of [execution.lsf], including disabled settings."""
     prefix = "execution.lsf"
     enabled = _typed(_get(table, "enabled", prefix), "bool", f"{prefix}.enabled")
     queue = _typed(_get(table, "queue", prefix), "str", f"{prefix}.queue").strip()
@@ -1086,6 +1058,15 @@ def _probe_window(root: dict) -> int:
     return value
 
 
+def _local_max_jobs(root: dict) -> int:
+    value = _optional_scalar(root, "execution.local_max_jobs", "int")
+    if value is None:
+        return 0
+    if value < 0:
+        raise ConfigError(f"config key execution.local_max_jobs must be at least 0, got {value!r}")
+    return value
+
+
 def _liberty_workers(root: dict) -> int:
     """[liberty] workers: 0 = automatic pool sizing, else the pinned pool."""
     workers = _optional_scalar(root, "liberty.workers", "int")
@@ -1257,6 +1238,13 @@ def _config_from_root(path: Path, root: dict) -> Config:
             "spice.netlist_source was removed in 0.4.0: every cell netlist is extracted from "
             '[spice.lpe] gds; vary [spice.lpe.reduce] algorithm instead ("ideal-cell" is the most '
             "reduced)")
+    lpe = root.get("spice", {}).get("lpe")
+    if (isinstance(lpe, dict) and isinstance(lpe.get("reduce"), dict)
+            and "binary" in lpe["reduce"]):
+        raise ConfigError(
+            "spice.lpe.reduce.binary was removed: longhaul uses the vendored "
+            "spice-subckt-rc-reduce binary (override with $LONGHAUL_REDUCER if "
+            "needed); delete binary from [spice.lpe.reduce]")
     if isinstance(root.get("path"), dict) and "max_pi_segment_um" in root["path"]:
         raise ConfigError(
             "path.max_pi_segment_um was replaced by path.pi_per_span "
@@ -1302,6 +1290,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
     variation_sigma, variation_sigma_max = _variation_settings(root)
 
     merge_options = parse_reduce_merge_options(_table(root, "spice.lpe.reduce"))
+    lsf_table = _optional_table(root, "execution.lsf")
     cfg = Config(
         path=path,
         liberty_search_paths=_paths(root, "liberty.search_paths", base),
@@ -1379,7 +1368,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
         reduce_r_threshold=_at_least(root, "spice.lpe.reduce.r_threshold", "float", 0.0),
         reduce_short_body_to_rail=_scalar(
             root, "spice.lpe.reduce.short_body_to_rail", "bool"),
-        reduce_binary=_reducer(root, base),
+        reduce_binary=_reducer(base),
         **{f"reduce_{key}": value for key, value in merge_options.items()},
         osdi=_paths(root, "spice.osdi", base),
         simulator=_simulator(root),
@@ -1391,7 +1380,8 @@ def _config_from_root(path: Path, root: dict) -> Config:
         variation_sigma_max=variation_sigma_max,
         scan_start=_scan_start(root),
         probe_window=_probe_window(root),
-        execution_lsf=_lsf_settings(root, base),
+        local_max_jobs=_local_max_jobs(root),
+        execution_lsf=parse_lsf_settings(lsf_table) if lsf_table is not None else None,
         abort_on_failure=bool(_optional_scalar(
             root, "execution.abort_on_failure", "bool")),
         rail_pins=_rail_pins(root),

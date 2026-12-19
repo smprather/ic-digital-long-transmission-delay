@@ -2932,7 +2932,7 @@ def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
     calls = []
 
     def fake_fn(t, route, max_tran_ns, cancel=None, progress=None):
-        calls.append(t.cfg.reduce_algorithm)
+        calls.append((t.cfg.reduce_algorithm, t.cfg.probe_window))
         return diagram_result(route, 3)
 
     w = MainWindow(tech, solve_fn=fake_fn, debounce_ms=0)
@@ -2960,7 +2960,7 @@ def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
     assert w.tech.cfg.reduce_tau == 2e-13
     assert w.tech.cfg.reduce_max_fill == 5
     assert copy_cfg.read_text() == before_disk
-    qtbot.waitUntil(lambda: "ticer" in calls, timeout=10000)
+    qtbot.waitUntil(lambda: ("ticer", 2) in calls, timeout=10000)
 
     # Invalid tau refuses safely without changing config.
     page.tau_edit.setText("-5")
@@ -2979,7 +2979,7 @@ def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
     page.merge_bucket_edit.setText("2")
     page.merge_sort_edit.setText("sa")
     dlg.save_button.click()
-    assert "Saved [spice.lpe.reduce]" in dlg.status_label.text()
+    assert "Saved settings" in dlg.status_label.text()
     reloaded = load_config(copy_cfg)
     assert reloaded.reduce_algorithm == "merge"
     assert reloaded.reduce_r_threshold == 15.0
@@ -2988,6 +2988,98 @@ def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
     assert reloaded.reduce_merge_key_params == ("l", "w")
     assert (reloaded.reduce_merge_bucket, reloaded.reduce_merge_sort_param) == (2, "sa")
     assert w.tech.cfg.reduce_algorithm == "merge"
+    assert w.tech.cfg.reduce_merge_devices is True
+
+    # The parallel probe window applies in memory, can be reset and persists on save.
+    assert dlg.tabs.tabText(1) == "Stage Search"
+    dlg.tabs.setCurrentIndex(1)
+    saved_reducer = copy_cfg.read_text()
+    assert dlg.probe_window_edit.text() == "2"
+    dlg.probe_window_edit.setText("0")
+    dlg.save_button.click()
+    assert "solve.probe_window" in dlg.status_label.text()
+    assert w.tech.cfg.probe_window == 2
+    assert copy_cfg.read_text() == saved_reducer
+
+    dlg.probe_window_edit.setText("1")
+    dlg.apply_button.click()
+    assert w.tech.cfg.probe_window == 1
+    assert copy_cfg.read_text() == saved_reducer
+    qtbot.waitUntil(lambda: ("merge", 1) in calls, timeout=10000)
+
+    dlg.probe_window_edit.setText("4")
+    dlg.reset_button.click()
+    assert dlg.probe_window_edit.text() == "1"
+    dlg.probe_window_edit.setText("3")
+    dlg.save_button.click()
+    assert w.tech.cfg.probe_window == 3
+    assert load_config(copy_cfg).probe_window == 3
+    assert load_config(copy_cfg).reduce_algorithm == "merge"
+    assert copy_cfg.with_name("demo.toml.bak").read_text() == saved_reducer
+
+
+def test_config_dialog_applies_and_saves_launch_limits_and_lsf_options(qtbot, pdk, tmp_path):
+    from conftest import CONFIG as DEMO_CONFIG
+
+    from longhaul.compute import FARM, LOCAL
+    from longhaul.config import load_config
+    from longhaul.execution import farm_max_jobs
+    from longhaul.lsf import job_spec, submit_argv
+
+    for name in ("ihp-sg13cmos5l", "bin"):
+        (tmp_path / name).symlink_to(DEMO_CONFIG.parent / name)
+    config = tmp_path / "config.toml"
+    original = DEMO_CONFIG.read_text()
+    config.write_text(original)
+    tech = fake_tech(pdk, tmp_path / "cache")
+    tech.cfg = load_config(config)
+    w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    dialog = w.open_config_dialog()
+    qtbot.addWidget(dialog)
+    assert dialog.tabs.tabText(2) == "Execution"
+    dialog.tabs.setCurrentIndex(2)
+    page = dialog.execution_page
+    budget = tech.compute
+
+    page.local_max_jobs_edit.setText("3")
+    page.lsf_enabled.setChecked(True)
+    dialog.save_button.click()
+    assert "execution.lsf.queue" in dialog.status_label.text()
+    assert tech.cfg.local_max_jobs == 0 and config.read_text() == original
+
+    fields = {"queue": "batch", "max_jobs": "7", "project": "proj", "slots": "4",
+              "memory_mb": "2048", "memory_limit_mb": "4096", "select": "type==X86_64",
+              "timeout_s": "601", "poll_interval_s": "2", "grace_s": "3",
+              "env": "CDS_LIC_FILE, SPICE_LIB_DIR"}
+    for name, value in fields.items():
+        page.fields[name].setText(value)
+    page.stage_inputs.setChecked(False)
+    dialog.apply_button.click()
+    assert config.read_text() == original
+    assert tech.compute is budget
+    assert budget.capacity(LOCAL) == 3 and budget.capacity(FARM) == 7
+    assert w.optimize_tab.jobs.placeholderText() == "Auto (7)"
+    lsf = tech.cfg.execution_lsf
+    assert lsf.env == ("CDS_LIC_FILE", "SPICE_LIB_DIR")
+    assert (lsf.poll_interval_s, lsf.grace_s, lsf.stage_inputs) == (2, 3, False)
+    spec = job_spec(lsf, name="probe", command=("worker",),
+                    directory=tmp_path, timeout_s=lsf.timeout_s)
+    assert submit_argv(spec)[1:17] == [
+        "-q", "batch", "-P", "proj", "-J", "probe", "-n", "4",
+        "-R", "select[type==X86_64] span[hosts=1] rusage[mem=2048M]",
+        "-M", "4096M", "-W", "11", "-oo", str(tmp_path / "scheduler.log")]
+
+    dialog.save_button.click()
+    saved = load_config(config)
+    assert saved.local_max_jobs == 3 and saved.execution_lsf == lsf
+    assert config.with_name("config.toml.bak").read_text() == original
+
+    page.lsf_enabled.setChecked(False)
+    dialog.save_button.click()
+    assert farm_max_jobs(tech) is None
+    assert load_config(config).execution_lsf == dataclasses.replace(lsf, enabled=False)
+    assert w.optimize_tab.jobs.placeholderText() == "Auto (3)"
 
 
 def test_sigint_triggers_clean_window_close_and_saves_state(qtbot, qapp, pdk, tmp_path):
@@ -3080,14 +3172,13 @@ def test_gui_decap_auto_resolution_apply_pi_and_solve_report(qtbot, pdk, tmp_pat
     assert f"{3 * per_stage:.3g} µm² total" in html_active
 
 
-def test_config_dialog_binary_preserved_atomic_save_and_disabled_fields(qtbot, pdk, tmp_path, monkeypatch):
+def test_config_dialog_atomic_save_and_disabled_fields(qtbot, pdk, tmp_path, monkeypatch):
     from conftest import CONFIG as DEMO_CONFIG
     from helpers import FakeWireRCBackend
     from longhaul.config import load_config
 
     demo_dir = DEMO_CONFIG.parent
-    for name in ("ihp-sg13cmos5l", "bin"):
-        (tmp_path / name).symlink_to(demo_dir / name)
+    (tmp_path / "ihp-sg13cmos5l").symlink_to(demo_dir / "ihp-sg13cmos5l")
     copy_cfg = tmp_path / "demo.toml"
     copy_cfg.write_text(DEMO_CONFIG.read_text())
 
@@ -3106,13 +3197,9 @@ def test_config_dialog_binary_preserved_atomic_save_and_disabled_fields(qtbot, p
     dlg.reduce_page.algorithm_combo.setCurrentIndex(dlg.reduce_page.algorithm_combo.findData("merge"))
     dlg.reduce_page.r_threshold_edit.setText("10")
 
-    alt_bin = tmp_path / "custom-reducer"
-    alt_bin.write_text("#!/bin/sh\nexit 0\n")
-    alt_bin.chmod(0o755)
-    dlg.reduce_page.binary_edit.setText("custom-reducer")
     dlg.apply_button.click()
-    assert dlg.reduce_page.binary_edit.text() == "custom-reducer"
-    assert w.tech.cfg.reduce_binary == alt_bin.resolve()
+    assert w.tech.cfg.reduce_algorithm == "merge"
+    assert w.tech.cfg.reduce_r_threshold == 10.0
 
     # Atomic save: failure inside update_reduce_settings leaves session cfg untouched.
     before_cfg = w.tech.cfg
@@ -3121,6 +3208,7 @@ def test_config_dialog_binary_preserved_atomic_save_and_disabled_fields(qtbot, p
         lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")),
     )
     dlg.reduce_page.r_threshold_edit.setText("25")
+    dlg.probe_window_edit.setText("4")
     dlg.save_button.click()
     assert "Error: disk full" in dlg.status_label.text()
     assert w.tech.cfg is before_cfg

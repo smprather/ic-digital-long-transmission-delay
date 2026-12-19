@@ -366,7 +366,6 @@ tau = 1e-14
 max_fill = 6
 r_threshold = 0.0
 short_body_to_rail = true
-binary = "bin/spice-subckt-rc-reduce"
 
 # Loaded as `.lib <path> <section>`, in config order. Optional `corner` and
 # `vth` keys (a string or list) select an entry by run corner and cell Vth;
