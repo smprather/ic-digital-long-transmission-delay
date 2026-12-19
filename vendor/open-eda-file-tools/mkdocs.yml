@@ -1,0 +1,48 @@
+site_name: open-eda-file-tools
+site_description: Rust-backed parsers and CLI tools for EDA file formats.
+site_url: https://smprather.github.io/open-eda-file-tools/
+docs_dir: docs
+repo_name: smprather/open-eda-file-tools
+repo_url: https://github.com/smprather/open-eda-file-tools
+exclude_docs: |
+  superpowers/
+  pex/local/
+hooks:
+  - scripts/build_llms.py
+theme:
+  name: material
+markdown_extensions:
+  - attr_list
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+nav:
+  - Home: index.md
+  - AI Agent Reference: ai-api.md
+  - CLI Reference: cli.md
+  - Installation: installation.md
+  - Liberty: liberty.md
+  - LEF: lef.md
+  - DEF:
+      - def.md
+      - Performance: def-performance.md
+      - PG Grid and Cell LEF API: pg-grid-cell-lef-api.md
+  - SDC: sdc.md
+  - PEX:
+      - pex.md
+      - Format Notes: pex/README.md
+      - OpenTimer Parser Notes: pex/opentimer-parser-spef/README.md
+  - Waveform:
+      - waveform.md
+      - Source Notes: waveform/README.md
+  - SPICE:
+      - spice.md
+      - Source Notes: spice/README.md
+  - Timing Data:
+      - timing-data.md
+      - OTD Specification: otd.md
+      - OTD Overview: otd-overview.md
+      - OTD Tools: otd-tools.md
+      - tools.md
+  - Test Collateral: test-collateral.md

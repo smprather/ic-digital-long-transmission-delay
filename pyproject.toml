@@ -95,8 +95,18 @@ include = [
 ]
 exclude = [
     "/vendor/spice-subckt-rc-reduce/target",
+    # The open-eda-file-tools source (30 MB compressed) stays in git; the
+    # archive installs from its prebuilt wheels in /vendor/wheels.
+    "/vendor/open-eda-file-tools",
     "**/__pycache__",
 ]
+
+# Vendored upstream trees are checked in their own repositories.
+[tool.ruff]
+extend-exclude = ["vendor"]
+
+[tool.ty.src]
+exclude = ["vendor"]
 
 [tool.pytest.ini_options]
 markers = ["slow: slow tier: needs ngspice or Magic (deselect with -m \"not slow\")"]

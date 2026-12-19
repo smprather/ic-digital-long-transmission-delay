@@ -1,0 +1,32 @@
+# The plain-Rust core of open-eda-file-tools: LEF, DEF, Liberty, SPEF, and
+# DSPF readers without a Python binding layer.
+#
+# Allowed direct dependencies (keep this list minimal for air-gapped,
+# vendored-mirror consumers; no pyo3, no arrow, no parquet, no C toolchain):
+[package]
+name = "open-eda-file-tools-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "open_eda_file_tools_core"
+crate-type = ["rlib"]
+
+[dependencies]
+# `pure` keeps the offline core build independent of a C toolchain.
+blake3 = { version = "=1.8.2", features = ["pure", "rayon"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# flate2's own backend, named directly for its block-level inflate controls
+# (Z_BLOCK, inflatePrime, inflateSetDictionary) behind `__internal-api`:
+# the Liberty cell-range index restarts inflation at checkpoints. Pinned by
+# Cargo.lock with flate2's copy, so no new crate enters the build.
+zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator", "__internal-api"] }
+hashbrown = { version = "0.17", default-features = false }
+memchr = "2.8"
+rayon = "1.11"
+regex = "1.12"
+quine-mc_cluskey = "0.2.4"
+# Std-only SPICE syntax layer, originally extracted from spice-netlist-ls
+# (MIT, same author). Maintained in-tree at crates/spice-netlist-syntax as a
+# path dependency, so SPICE builds need no crates.io index or download.
+spice-netlist-syntax = { path = "../crates/spice-netlist-syntax" }

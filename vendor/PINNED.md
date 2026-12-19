@@ -29,6 +29,42 @@ To build from source, run
 Cargo writes `target/release/rc-reduce` under the reducer directory. Build on
 EL8 for the same glibc compatibility floor.
 
+# Vendored: open-eda-file-tools
+
+The Liberty/LEF/SPICE readers longhaul reads all collateral through. It is a
+git subtree, like the reducer, so it can be updated with `git subtree pull`.
+Installs still come from the prebuilt wheels in `vendor/wheels/` (below); the
+source is here so the wheels can be rebuilt offline (its own `vendor/cargo`
+holds every crate) and read without GitHub access.
+
+- **Upstream:** https://github.com/smprather/open-eda-file-tools
+- **Commit vendored:** `60c7f449a97b9711ee576a4b97b790d5b7e1a652`, tag
+  `v2026.12.19` ("release: 2026.12.19"), the commit the two vendored wheels
+  were built from. Vendored tree hash
+  `a9b17912ff8f69ee386419f72166a3de76b66740`, the same as the tag's tree, so
+  the copy is byte-for-byte upstream.
+- **First vendored:** 2026-12-19 with `git subtree add --squash`, so the
+  subtree carries one squashed commit per update rather than upstream history.
+- **Kept out:** the longhaul sdist excludes the subtree (it installs from the
+  wheels), and ruff and ty skip `vendor/`. pytest collects only `tests/`.
+- **Rebuild the wheels** from the subtree in AlmaLinux 8.10, once per Python
+  (see its `BUILD.md`, "Wheels: always RHEL 8.10-compatible"):
+
+  ```sh
+  cd vendor/open-eda-file-tools
+  WHEEL_OUT=../wheels scripts/build-wheel-el8.sh
+  PYTHON_HOME=~/.local/share/uv/python/cpython-3.14.<n>-linux-x86_64-gnu \
+      WHEEL_OUT=../wheels scripts/build-wheel-el8.sh
+  ```
+
+- **Repin:** `git subtree pull --prefix=vendor/open-eda-file-tools
+  https://github.com/smprather/open-eda-file-tools vX --squash`, replace both
+  wheels with that tag's, move the `open-eda-file-tools==` pin in
+  `pyproject.toml` and `uv lock`, then update this file and the wheel hashes
+  below. `tests/test_packaging.py` fails while the subtree version, the pin
+  and the wheel filenames disagree.
+- **License:** MIT, the same as the subtree's `LICENSE`.
+
 # Bundled: libxcb-cursor (xcb-util-cursor)
 
 Qt 6.5 and later link their X11 platform plugin against `libxcb-cursor.so.0`.
@@ -85,13 +121,13 @@ Private/GitHub-only Python dependencies are pre-built and stored in
 `vendor/wheels/` so `uv sync` and offline `--offline --no-index` builds
 never need GitHub access or a Rust toolchain at install time (`pyproject.toml`
 configures `[tool.uv] find-links = ["vendor/wheels"]`, and the sdist includes
-`/vendor`).
+`/vendor`, less the file-tools source).
 
 ## `open-eda-file-tools` (`2026.12.19`)
 
 - **Upstream:** https://github.com/smprather/open-eda-file-tools
-- **Tag / Release:** `v2026.12.19` (`60c7f44`), EL8 (`manylinux_2_28_x86_64`)
-  wheels (imports at most `GLIBC_2.28`), identical to the release assets
+- **Tag / Release:** `v2026.12.19` (`60c7f44`, the source vendored above),
+  EL8 (`manylinux_2_28_x86_64`) wheels (imports at most `GLIBC_2.28`), identical to the release assets
   attached to `v2026.12.19`:
   - `open_eda_file_tools-2026.12.19-cp314-cp314-manylinux_2_28_x86_64.whl`
     sha256: `0579d0d389cdce24bf8dca2017190e2397abd633c9160c0b75a41b91707b16d5`

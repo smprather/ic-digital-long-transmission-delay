@@ -54,6 +54,23 @@ def test_the_source_archive_carries_the_configs_and_reducer():
         assert needed in listed, f"the sdist must include {needed}"
     excluded = " ".join(build["targets"]["sdist"]["exclude"])
     assert "vendor/spice-subckt-rc-reduce/target" in excluded
+    assert "/vendor/open-eda-file-tools" in excluded, (
+        "the sdist installs file-tools from vendor/wheels, not its 160 MB source")
+
+
+def test_vendored_file_tools_source_matches_the_pin_and_wheels():
+    """The subtree, the exact pin and the wheelhouse must name one release."""
+    source = ROOT / "vendor/open-eda-file-tools"
+    version = tomllib.loads((source / "pyproject.toml").read_text())["project"]["version"]
+    dependencies = tomllib.loads(PYPROJECT.read_text())["project"]["dependencies"]
+    assert f"open-eda-file-tools=={version}" in dependencies, (
+        f"vendor/open-eda-file-tools is {version}; repin pyproject.toml to it")
+    wheels = sorted(path.name for path in (ROOT / "vendor/wheels").glob(
+        "open_eda_file_tools-*.whl"))
+    assert wheels == [
+        f"open_eda_file_tools-{version}-{tag}-{tag}-manylinux_2_28_x86_64.whl"
+        for tag in ("cp314", "cp315")], wheels
+    assert f"`v{version}`" in (ROOT / "vendor/PINNED.md").read_text()
 
 
 def test_no_git_pins_and_vendored_wheels_cover_supported_pythons():

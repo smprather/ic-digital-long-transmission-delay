@@ -79,7 +79,8 @@ designs in batches to find the best layer, width and driver for a route.
   (`2026.12.19` EL8 `manylinux_2_28` for Python 3.14 and 3.15, and `0.3.0` pure
   Python) live in `vendor/wheels/` and are wired into `[tool.uv] find-links` in
   `pyproject.toml`, so neither development syncs nor airgapped builds need
-  GitHub access or Rust/cargo at install time.
+  GitHub access or Rust/cargo at install time. The file-tools source those
+  wheels were built from is vendored at `vendor/open-eda-file-tools/`.
 - ngspice 46 and Magic 8.3
 - The IHP Open PDK at `~/pdk` (not needed for the packaged demo, which vendors
   the subset it reads)
@@ -175,8 +176,8 @@ cargo build --release --manifest-path vendor/spice-subckt-rc-reduce/Cargo.toml
 
 The wheel is tagged `py3-none-linux_x86_64` for the bundled reducer and demo
 OSDI modules. To run from source on a different architecture, build
-`open-eda-file-tools==2026.12.19` from its `v2026.12.19` release source
-archive (`maturin`), build the reducer locally, set `$LONGHAUL_REDUCER` to its
+`open-eda-file-tools==2026.12.19` from the vendored source in
+`vendor/open-eda-file-tools/` (`maturin`; see its `BUILD.md`), build the reducer locally, set `$LONGHAUL_REDUCER` to its
 path, and use a config that names native OSDI modules for your host. Then run
 `PYTHONPATH=src python -m longhaul.cli solve --config X` from the source tree.
 

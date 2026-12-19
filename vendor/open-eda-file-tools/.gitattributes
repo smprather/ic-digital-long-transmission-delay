@@ -1,0 +1,4 @@
+# Vendored crate sources are checked against .cargo-checksum.json byte for
+# byte; CRLF conversion on Windows checkouts would break every checksum.
+vendor/** -text
+spice-netlist-ls/vendor/** -text

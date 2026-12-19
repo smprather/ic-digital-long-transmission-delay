@@ -20,6 +20,10 @@ Every CLI invocation creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (`cache/`, `
 
 Keep `vendor/spice-subckt-rc-reduce/` an exact copy of a recorded upstream commit. Make reducer changes upstream first, then sync the complete subtree after they land. Build shipping binaries from that same upstream source and keep them outside the subtree under `src/longhaul/demo/bin/`. Record the pin and binary provenance in `vendor/PINNED.md`.
 
+## Vendored open-eda-file-tools
+
+Keep `vendor/open-eda-file-tools/` an exact copy of the upstream release tag that built the wheels in `vendor/wheels/`, and keep that tag, the `open-eda-file-tools==` pin in `pyproject.toml` and the wheel filenames on one version. Make file-tools changes upstream first, then repin: `git subtree pull --squash` the new tag, rebuild or download its two EL8 wheels into `vendor/wheels/`, and update `vendor/PINNED.md`. Never edit the subtree in place. Installs keep resolving from the wheels; the source is there for offline rebuilds and reading. ruff, ty and the sdist leave it out.
+
 ## Test Tiers & Repo Hygiene
 - Fast iteration: `.venv/bin/pytest -q -m "not slow"` (~25 s; excludes ngspice/Magic).
 - Full verification: `.venv/bin/pytest -q` (includes ngspice, Magic, and LSF daemon tests; avoid overlapping heavy ngspice runs on 32 GB hosts).
