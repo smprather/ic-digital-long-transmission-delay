@@ -1418,3 +1418,13 @@ def test_probe_decks_build_one_cycle_deck_for_every_route(pdk, tmp_path):
     assert list(built.decks) == ["cycle"]
     assert built.key == probe_key(tech, r, 2)
     assert built.decks["cycle"].edge == "cycle"
+
+
+def test_a_wrdata_line_with_non_numeric_columns_is_neither_sample_nor_header(tmp_path):
+    from longhaul.probe import _wave_head_and_rows
+
+    path = tmp_path / "wave.dat"
+    path.write_text("time v(in) v(out)\n0.0 0.1 0.2\n0.5 a b\n1.0 0.3 0.4\n")
+    head, rows = _wave_head_and_rows(path)
+    assert head == ["time v(in) v(out)"]
+    assert rows == [(0.0, "0.1", "0.2"), (1.0, "0.3", "0.4")]

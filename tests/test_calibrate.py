@@ -296,3 +296,41 @@ def test_real_demo_route_calibration(tech):
         assert step.delay_err_pct <= 1.0
         assert step.tran_err_pct <= 1.0
         assert step.passed
+
+
+# --- Issue #71: calibrate validates like solve before simulating -------------
+
+
+@pytest.mark.parametrize("limit", [0.0, -1.0, float("nan"), float("inf")])
+def test_a_bad_transition_limit_is_refused_before_any_simulation(pdk, limit):
+    calls: list = []
+    fake = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)}, calls)
+    with pytest.raises(ValueError, match="max_tran_ns"):
+        calibrate_pi(pdk, _route(pdk), limit, target_pct=1.0, golden_um=1.0,
+                     simulate_fn=fake)
+    assert calls == []
+
+
+def test_a_period_too_short_for_the_ramp_is_refused_before_any_simulation(pdk):
+    calls: list = []
+    fake = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)}, calls)
+    short = _route(pdk, sides=SideRoutes(period_ns=0.01))
+    with pytest.raises(RouteError, match="sides.period_ns"):
+        _calibrate(pdk, fake, route=short)
+    assert calls == []
+
+
+def test_a_plane_the_backend_cannot_model_is_refused(pdk):
+    from helpers import PlaneChoiceBackend
+
+    calls: list = []
+    fake = _fake_simulate({4: (0.5, 0.5), 16: (0.5, 0.5)}, calls)
+    route = _route(pdk)
+    backend = PlaneChoiceBackend(below={route.layer: ("FOX",)},
+                                 above={route.layer: ("none",)})
+    assert route.below_layer not in ("FOX", "none")
+    tech = SimpleNamespace(cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog,
+                           stack=pdk.stack, rules=pdk.rules, wire_rc_backend=backend)
+    with pytest.raises(RouteError, match="below"):
+        calibrate_pi(tech, route, 0.5, target_pct=1.0, golden_um=1.0, simulate_fn=fake)
+    assert calls == []

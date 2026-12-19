@@ -128,7 +128,16 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
     # Validate before any deck is built: an out-of-range route (a
     # vdd_boost_pct of -100% or worse, say) must refuse here rather than
     # generate 0 V / negative-supply decks for the simulator to chew on.
-    validate_route(tech.cfg, tech.catalog, tech.stack, route)
+    validate_route(tech.cfg, tech.catalog, tech.stack, route,
+                   wire_rc_backend=getattr(tech, "wire_rc_backend", None))
+    if not (math.isfinite(max_tran_ns) and max_tran_ns > 0):
+        raise ValueError(
+            f"calibrate: max_tran_ns must be finite and above 0, got {max_tran_ns!r}")
+    from longhaul.active_deck import check_period
+
+    # As solve() does: a period whose half-cycle cannot hold the input ramp is
+    # refused before any of the per-candidate simulations is built.
+    check_period(tech, route, max_tran_ns)
     if not (math.isfinite(target_pct) and target_pct > 0):
         raise ValueError(
             f"calibrate: target_pct must be finite and above 0, got {target_pct!r}")

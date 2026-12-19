@@ -56,3 +56,34 @@ def test_a_damaged_file_names_itself(tmp_path, cut):
     (tmp_path / "t.tran").write_text(text)
     with pytest.raises(SimulationFailed, match="t.tran"):
         read_psf_ascii(tmp_path / "t.tran")
+
+
+# --- Issue #71: non-finite values and a backwards time axis are refused -------
+
+
+def _psf(tmp_path, times, values):
+    path = tmp_path / "bad.tran"
+    lines = ["HEADER", '"PSFversion" "1.00"', "TYPE", '"V" FLOAT DOUBLE',
+             "SWEEP", '"time" "sweep"', "TRACE", '"out" "V"', "VALUE"]
+    for at, value in zip(times, values):
+        lines += [f'"time" {at}', f'"out" {value}']
+    lines.append("END")
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "1e999"])
+def test_a_non_finite_trace_value_is_refused(tmp_path, bad):
+    with pytest.raises(SimulationFailed, match="not a finite number"):
+        read_psf_ascii(_psf(tmp_path, ["0", "1e-9"], ["0", bad]))
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "1e999"])
+def test_a_non_finite_time_is_refused(tmp_path, bad):
+    with pytest.raises(SimulationFailed, match="not a finite number"):
+        read_psf_ascii(_psf(tmp_path, ["0", bad], ["0", "1"]))
+
+
+def test_a_backwards_time_axis_is_refused(tmp_path):
+    with pytest.raises(SimulationFailed, match="goes backwards"):
+        read_psf_ascii(_psf(tmp_path, ["0", "2e-9", "1e-9"], ["0", "1", "2"]))

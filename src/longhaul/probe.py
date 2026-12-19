@@ -536,8 +536,9 @@ def _wave_head_and_rows(
 
     Each row is the time as a float followed by the remaining column texts,
     however many waveform signals the deck wrote. A line is a sample when
-    its first token is a number (and it has a second token); it is header
-    when it is not all-numeric, `wr_vecnames` headers included. Returns
+    every token is a number (and it has a second token); it is header when
+    its first token is not a number, `wr_vecnames` headers included. A line
+    with a numeric first token and non-numeric columns is dropped. Returns
     None when the file is missing or unreadable.
     """
     try:
@@ -561,11 +562,13 @@ def _wave_head_and_rows(
         except ValueError:
             head.append(line)
             continue
-        rows.append((first, *parts[1:]))
         try:
             [float(x) for x in parts[1:]]
         except ValueError:
-            head.append(line)
+            # A numeric time with non-numeric columns (a truncated write) is
+            # neither a sample nor a header: drop it.
+            continue
+        rows.append((first, *parts[1:]))
     return head, rows
 
 
