@@ -73,6 +73,17 @@ def test_sweep_toml_records_provenance_and_round_trips(pdk, tmp_path):
     assert replay_changes(spec, tech) == ["ngspice_id"]
 
 
+def test_sweep_provenance_uses_and_replays_its_fixed_sigma(pdk, tmp_path):
+    from dataclasses import replace
+
+    tech = fake_tech(pdk, tmp_path)
+    plan = small_plan(pdk)
+    planned = replace(plan, spec=replace(plan.spec, fixed={**plan.spec.fixed, "sigma": 4.0}))
+    spec = load_sweep(write_sweep_toml(tmp_path, planned, tech, "local"))
+    assert spec.provenance.settings["variation_sigma"] == "4"
+    assert replay_changes(spec, tech) == []
+
+
 def test_sweep_unicode_name_round_trips(pdk, tmp_path):
     from longhaul.sweep import plan_sweep
     from longhaul.sweep_spec import dump_sweep, parse_sweep

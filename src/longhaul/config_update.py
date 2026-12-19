@@ -26,7 +26,7 @@ from tomlkit import nl as toml_nl
 from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import AoT, InlineTable, Table, Whitespace
 
-from longhaul.config import load_config
+from longhaul.config import load_config, load_config_text
 from longhaul.errors import ConfigError
 
 
@@ -283,11 +283,13 @@ def _updated_text(text: str, options: Sequence[Option]) -> str:
         groups.setdefault(tuple(parents), []).append(option)
     for parents, group in groups.items():
         table = _find_table(doc, parents)
-        if table is None:
+        if table is None and parents[0] not in doc:
             _append_table(doc, parents, group)
-        else:
-            for option in group:
-                _add_key(table, option)
+            continue
+        if table is None:
+            table = _ensure_toml_table(doc, ".".join(parents))
+        for option in group:
+            _add_key(table, option)
     return tomlkit.dumps(doc)
 
 
@@ -329,15 +331,23 @@ def apply_update(path: Path, options: Sequence[Option]) -> None:
     directory allows it, falling back to an in-place rewrite otherwise.
     Raises OSError when the file cannot be written.
     """
-    path = Path(path)
+    path = Path(path).expanduser().resolve()
     if not options:
         return
     if not os.access(path, os.W_OK):
         raise PermissionError(f"{path} is not writable")
     original = path.read_text(encoding="utf-8")
-    updated = _updated_text(original, options)
+    try:
+        updated = _updated_text(original, options)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+    _write_validated_config(path, original, updated)
+
+
+def _write_validated_config(path: Path, original: str, updated: str) -> None:
     if updated == original:
         return
+    load_config_text(path, updated)
     _write_backup(path, original)
     _write_file(path, updated)
 
@@ -436,7 +446,9 @@ def _ensure_toml_table(doc: Any, dotted: str) -> Any:
     table: Any = doc
     for part in dotted.split("."):
         if part not in table:
-            table[part] = tomlkit.inline_table() if isinstance(table, InlineTable) else tomlkit.table()
+            inline = isinstance(table, InlineTable) or (
+                isinstance(table, Table) and table.is_super_table())
+            table[part] = tomlkit.inline_table() if inline else tomlkit.table()
         node = table[part]
         if not (isinstance(node, (Table, InlineTable))
                 or hasattr(node, "_tables")):
@@ -495,7 +507,7 @@ def update_reduce_settings(
     Validates the resulting TOML via `load_config` before creating a `.bak`
     backup and replacing `path` atomically.
     """
-    path = Path(path)
+    path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"{path} does not exist")
     if not os.access(path, os.W_OK):
@@ -539,21 +551,8 @@ def update_reduce_settings(
             elif value or value is False or key in reduce_table:
                 _set_key_preserving_comments(
                     reduce_table, key, list(value) if key == "merge_key_params" else value)
-    updated = tomlkit.dumps(doc)
-    # Validate inside `path.parent` so relative asset paths resolve identically.
-    fd, probe_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.validate-", suffix=".toml")
-    probe = Path(probe_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(updated.encode("utf-8"))
-        load_config(probe)
-    finally:
-        probe.unlink(missing_ok=True)
-    if updated == original:
-        return
-    _write_backup(path, original)
-    _write_file(path, updated)
+    _write_validated_config(path, original, tomlkit.dumps(doc))
+
 
 
 def read_raw_pi_per_span(path: Path) -> int | None:
@@ -568,7 +567,7 @@ def read_raw_pi_per_span(path: Path) -> int | None:
 
 def update_pi_per_span(path: Path, pi_per_span: int) -> None:
     """Update `[path].pi_per_span` in `path` preserving comments, after validation."""
-    path = Path(path)
+    path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"{path} does not exist")
     if not os.access(path, os.W_OK):
@@ -580,17 +579,4 @@ def update_pi_per_span(path: Path, pi_per_span: int) -> None:
     doc = _parse_toml_doc(path, original)
     path_table = _ensure_toml_table(doc, "path")
     _set_key_preserving_comments(path_table, "pi_per_span", int(pi_per_span))
-    updated = tomlkit.dumps(doc)
-    fd, probe_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.validate-", suffix=".toml")
-    probe = Path(probe_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(updated.encode("utf-8"))
-        load_config(probe)
-    finally:
-        probe.unlink(missing_ok=True)
-    if updated == original:
-        return
-    _write_backup(path, original)
-    _write_file(path, updated)
+    _write_validated_config(path, original, tomlkit.dumps(doc))

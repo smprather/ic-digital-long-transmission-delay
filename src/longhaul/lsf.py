@@ -125,7 +125,9 @@ class Scheduler(Protocol):
 
 
 _SUBMITTED = re.compile(r"Job <(\d+)> is submitted")
-_NOT_FOUND = re.compile(r"Job <\d+> is not found|No (?:matching )?job found", re.I)
+_NOT_FOUND = re.compile(
+    r"Job <[^>\r\n]+> is not found|No (?:matching )?job found|Job has already finished",
+    re.I)
 
 
 def parse_submitted(text: str) -> str | None:
@@ -215,17 +217,19 @@ class LsfScheduler:
         text = out.stdout + out.stderr
         if _NOT_FOUND.search(text):
             return GONE, ""
-        if out.code != 0:
-            raise SimulationFailed(f"bjobs {job_id} failed: {text.strip() or out.code}")
-        parsed = _parse_status_fields(out.stdout, job_id)
+        parsed = _parse_status_fields(out.stdout, job_id) if out.code == 0 else None
         if parsed is not None:
             return parsed
         # A scheduler without usable -o fields still answers the plain table;
         # its status word is readable even though its name column is not.
         plain = self._call(["bjobs", "-a", job_id], "status", cancel=cancel)
-        parsed = parse_status(plain.stdout, job_id)
+        plain_text = plain.stdout + plain.stderr
+        if _NOT_FOUND.search(plain_text):
+            return GONE, ""
+        parsed = parse_status(plain.stdout, job_id) if plain.code == 0 else None
         if parsed is None:
-            raise SimulationFailed(f"bjobs {job_id} gave no job line: {text.strip()}")
+            detail = plain_text.strip() or text.strip()
+            raise SimulationFailed(f"bjobs {job_id} gave no job line: {detail}")
         return parsed
 
     def pending_reason(self, job_id: str,
@@ -245,6 +249,8 @@ class LsfScheduler:
             argv.append(job_id)
             try:
                 out = self._call(argv, "pending reason", cancel=cancel)
+            except Cancelled:
+                raise
             except SimulationFailed:
                 continue
             if out.code != 0:
@@ -744,74 +750,81 @@ class LsfExecutor(ProbeExecutor):
         raise_if_cancelled(cancel)
         job_id = self._submit(spec, name, cancel)
         submitted_flag[0] = True
-        self._say(progress, f"LSF job {job_id}: submitted as {name}")
-        reported_name = name
-        run_start = done_at = None
-        deadline = submitted + timeout_s
-        last_status = None
-        purged = False
-        pending_reason_text = None
-        pending_asked_at = None
-        while True:
-            if cancel is not None and cancel.cancelled:
-                self._kill_owned(job_id, name)
-                raise Cancelled("cancelled")
-            try:
-                status, reported = self._status(job_id, cancel)
-            except SimulationFailed as error:
-                if self.clock() >= deadline:
-                    self._kill_owned(job_id, name)
+        owned_live = True
+        try:
+            self._say(progress, f"LSF job {job_id}: submitted as {name}")
+            reported_name = name
+            run_start = done_at = None
+            deadline = submitted + timeout_s
+            last_status = None
+            purged = False
+            pending_reason_text = None
+            pending_asked_at = None
+            while True:
+                if cancel is not None and cancel.cancelled:
+                    raise Cancelled("cancelled")
+                try:
+                    status, reported = self._status(job_id, cancel)
+                except Cancelled:
+                    raise
+                except SimulationFailed as error:
+                    if self.clock() >= deadline:
+                        raise SimulationFailed(
+                            f"LSF job {job_id}: status could not be read before the "
+                            f"deadline: {error}") from None
+                    self._wait_poll(cancel)
+                    continue
+                if reported:
+                    reported_name = reported
+                if reported_name and not reported_name.startswith(self._prefix):
+                    owned_live = False
                     raise SimulationFailed(
-                        f"LSF job {job_id}: status could not be read before the "
-                        f"deadline: {error}") from None
+                        f"LSF job {job_id} does not belong to this study "
+                        f"(the scheduler reports {reported_name!r}); not touching it")
+                if status == RUNNING and run_start is None:
+                    run_start = self.clock()
+                    self._say(progress, f"LSF job {job_id}: running")
+                elif status == PENDING:
+                    if last_status != PENDING:
+                        self._say(progress, f"LSF job {job_id}: queued")
+                    if self.explain_pending:
+                        now = self.clock()
+                        if (pending_asked_at is None
+                                or now - pending_asked_at >= PENDING_REASON_INTERVAL_S):
+                            pending_asked_at = now
+                            reason = self._pending_reason(job_id, cancel)
+                            if reason and reason != pending_reason_text:
+                                pending_reason_text = reason
+                                self._say(progress,
+                                          f"LSF job {job_id}: pending: {reason}")
+                last_status = status
+                if status in (DONE, GONE):
+                    owned_live = False
+                    # Finished LSF jobs are commonly purged at once; either way, the
+                    # result is the response file, not the scheduler's word.
+                    done_at = self.clock()
+                    purged = status == GONE
+                    if purged:
+                        self._say(progress, f"LSF job {job_id}: finished (already purged)")
+                    break
+                if status == FAILED:
+                    raise SimulationFailed(
+                        f"LSF job {job_id} ended with status {status}; "
+                        f"see {directory / 'scheduler.log'}")
+                if self.clock() >= deadline:
+                    still_pending = (
+                        f" still pending: {pending_reason_text}"
+                        if last_status == PENDING and pending_reason_text else "")
+                    raise SimulationFailed(
+                        f"LSF job {job_id} timed out after {timeout_s:g} s "
+                        f"(queue wait included){still_pending}; "
+                        f"see {directory / 'scheduler.log'}")
                 self._wait_poll(cancel)
-                continue
-            if reported:
-                reported_name = reported
-            if reported_name and not reported_name.startswith(self._prefix):
-                raise SimulationFailed(
-                    f"LSF job {job_id} does not belong to this study "
-                    f"(the scheduler reports {reported_name!r}); not touching it")
-            if status == RUNNING and run_start is None:
-                run_start = self.clock()
-                self._say(progress, f"LSF job {job_id}: running")
-            elif status == PENDING:
-                if last_status != PENDING:
-                    self._say(progress, f"LSF job {job_id}: queued")
-                if self.explain_pending:
-                    now = self.clock()
-                    if (pending_asked_at is None
-                            or now - pending_asked_at >= PENDING_REASON_INTERVAL_S):
-                        pending_asked_at = now
-                        reason = self._pending_reason(job_id, cancel)
-                        if reason and reason != pending_reason_text:
-                            pending_reason_text = reason
-                            self._say(progress,
-                                      f"LSF job {job_id}: pending: {reason}")
-            last_status = status
-            if status in (DONE, GONE):
-                # Finished LSF jobs are commonly purged at once; either way, the
-                # result is the response file, not the scheduler's word.
-                done_at = self.clock()
-                purged = status == GONE
-                if purged:
-                    self._say(progress, f"LSF job {job_id}: finished (already purged)")
-                break
-            if status == FAILED:
+
+        except BaseException:
+            if owned_live:
                 self._kill_owned(job_id, name)
-                raise SimulationFailed(
-                    f"LSF job {job_id} ended with status {status}; "
-                    f"see {directory / 'scheduler.log'}")
-            if self.clock() >= deadline:
-                self._kill_owned(job_id, name)
-                still_pending = (
-                    f" still pending: {pending_reason_text}"
-                    if last_status == PENDING and pending_reason_text else "")
-                raise SimulationFailed(
-                    f"LSF job {job_id} timed out after {timeout_s:g} s "
-                    f"(queue wait included){still_pending}; "
-                    f"see {directory / 'scheduler.log'}")
-            self._wait_poll(cancel)
+            raise
 
         # A scheduler DONE is not a result: wait for the response to become
         # visible on the shared filesystem, whether the job finished or was purged.
@@ -1063,12 +1076,12 @@ class LsfExecutor(ProbeExecutor):
         script.write_text("\n".join([
             "#!/bin/sh",
             "set -eu",
-            f'cd "{directory}"',
+            f"cd {shlex.quote(str(directory))}",
             "if [ -f worker-env.sh ]; then . ./worker-env.sh; fi",
             # A clean environment: only the runtime essentials and the
             # explicitly configured names reach the worker, whatever LSF
             # forwarded to this shell.
-            f'exec env -i {assignments} "{sys.executable}" '
+            f"exec env -i {assignments} {shlex.quote(sys.executable)} "
             "-m longhaul.farm_worker request.json response.json",
         ]) + "\n")
         script.chmod(0o700)

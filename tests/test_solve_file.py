@@ -82,3 +82,9 @@ def test_route_applies_the_file_over_a_base(pdk):
     assert solved.layer == base.layer and solved.drive == base.drive
     assert solved.width_factor == base.width_factor
     assert solved.sides == entered.effective()  # the route applies the effective value
+
+
+@pytest.mark.parametrize("limit", [0.0, -1.0])
+def test_solve_file_rejects_non_positive_transition(tmp_path, limit):
+    with pytest.raises(PlanError, match=r"solve\.max_tran_ns"):
+        load_solve(_write(tmp_path, f"[solve]\nmax_tran_ns = {limit}\n"))

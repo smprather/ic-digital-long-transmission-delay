@@ -240,3 +240,11 @@ def test_dspf_coordinate_tags_are_inline_comments(tmp_path):
     assert ".subckt lh_tie a b" in view
     assert "Xh1 A VSS lh_tie $X=1.0 $Y=2.0" in view  # passed on to the simulator
     assert "R1 A Y 10 $X=0.5 $Y=0.7 $layer=M1" in view
+
+
+def test_reorder_keeps_subckt_continuation_ports_and_comments():
+    from longhaul.lpe import reorder_subckt_ports
+
+    source = ".subckt Amp Y A $ ports\n+ VSS VDD ; rails\n+ params: width=1u\n.ends Amp\n"
+    reordered = reorder_subckt_ports(source, "amp", ("A", "Y", "VDD", "VSS"))
+    assert reordered == ".subckt Amp A Y VDD VSS params: width=1u $ ports\n* ; rails\n.ends Amp\n"

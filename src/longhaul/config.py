@@ -1171,6 +1171,23 @@ def _check_values(cfg: Config) -> None:
     if cfg.default_drive < 1:
         raise ConfigError(f"config key cells.default_drive must be at least 1, "
                           f"got {cfg.default_drive}")
+    if any(cut < 1 for cut in cfg.via_cut_choices):
+        raise ConfigError("config key wire.via_cuts.choices must contain only positive integers")
+    if cfg.spacing_factor.min <= 0:
+        raise ConfigError("config key wire.spacing_factor.min must be above 0")
+    for key, bounds in (("below_scale", cfg.below_scale), ("above_scale", cfg.above_scale)):
+        if bounds.min < 0:
+            raise ConfigError(f"config key wire.{key}.min must be at least 0")
+    patterns = [("cells.regex", cfg.cell_regex), ("liberty.pvt_regex", cfg.pvt_regex)]
+    patterns += [(f"liberty.sources[{i}].regex", entry.regex)
+                 for i, entry in enumerate(cfg.liberty_sources)]
+    for key, pattern in patterns:
+        try:
+            compiled = re.compile(pattern)
+        except re.error as error:
+            raise ConfigError(f"config key {key} is invalid: {error}") from error
+        if key == "liberty.pvt_regex" and "corner" not in compiled.groupindex:
+            raise ConfigError(f"config key {key} needs a named corner group")
     if cfg.via_cuts_default not in cfg.via_cut_choices:
         raise ConfigError(f"config key wire.via_cuts.default must be one of "
                           f"{list(cfg.via_cut_choices)}, got {cfg.via_cuts_default}")
@@ -1211,6 +1228,20 @@ def load_config(path: Path) -> Config:
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
 
+    return _config_from_root(path, root)
+
+
+def load_config_text(path: Path, text: str) -> Config:
+    """Validate TOML as if it were read at path, including relative asset paths."""
+    path = Path(path).expanduser().resolve()
+    try:
+        root = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+    return _config_from_root(path, root)
+
+
+def _config_from_root(path: Path, root: dict) -> Config:
     if isinstance(root.get("config"), dict) and "prompt_before_overwrite" in root["config"]:
         raise ConfigError(
             "config.prompt_before_overwrite was removed in 0.10.0: runs never "

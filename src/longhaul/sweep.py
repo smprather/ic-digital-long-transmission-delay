@@ -806,7 +806,7 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
     owned = executor is None
     executor = study_executor(tech) if owned else executor
     abort_on_failure = bool(getattr(tech.cfg, "abort_on_failure", False))
-    run_token = CancelToken(cancel) if abort_on_failure else cancel
+    run_token = CancelToken(cancel)
 
     def route_refusal(route: RouteInputs) -> str | None:
         refuse = getattr(tech, "rc_refusal", None)
@@ -843,6 +843,8 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
         try:
             result = solve_fn(tech, route, point.max_tran_ns, cancel=run_token,
                               progress=progress, sweep_id=sweep_id, **extra)
+        except Cancelled:
+            raise
         except (ConfigError, RouteError, SimulationFailed) as e:
             return PointResult(route, point, None, str(e))
         return PointResult(route, point, result)
@@ -892,7 +894,11 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                     except (Cancelled, FuturesCancelledError):
                         pass
                     continue
-                done = future.result()
+                try:
+                    done = future.result()
+                except Cancelled:
+                    run_token.cancel()
+                    raise
                 if (abort_on_failure and point_failed(done)
                         and not (cancel is not None and cancel.cancelled)):
                     if run_token is not None:
