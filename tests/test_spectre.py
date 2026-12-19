@@ -113,9 +113,13 @@ def test_spectre_search_applies_its_preset_only_to_search_decks(
     else:
         assert "errpreset" not in analysis
     assert "\n.tran " not in coarse.text
+    fine = deck_from_circuit(circuit, render_spectre(circuit))
     backend.run_deck(coarse, tmp_path, None)
-    backend.run_deck(deck_from_circuit(circuit, render_spectre(circuit)), tmp_path, None)
+    backend.run_deck(fine, tmp_path, None)
     assert calls == [search_args, configured]
+    # A farm request carries the same options (the worker never sees the tag).
+    assert backend.args_for_deck(coarse) == search_args
+    assert backend.args_for_deck(fine) == configured
 
 
 def test_spectre_adds_only_its_own_lines_after_the_shared_cards(pdk):

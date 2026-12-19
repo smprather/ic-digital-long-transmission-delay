@@ -1,7 +1,14 @@
 """Use cheaper transient probes while retaining the actual aggressor geometry."""
 
+import hashlib
+import json
 import math
+import os
+import re
+import shutil
+import uuid
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 from longhaul.active_deck import (
     CycleTiming,
@@ -10,12 +17,13 @@ from longhaul.active_deck import (
     cycle_arrivals,
     transition,
 )
-from longhaul.compute import LOCAL, PREPARATION
+from longhaul.compute import PREPARATION
 from longhaul.deck import (
     QUIET_S,
     AccuracyMode,
 )
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
+from longhaul.execution import LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
 from longhaul.model import end_spec
 from longhaul.solve import _aimed_search
@@ -45,7 +53,10 @@ def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *, pi_per_span):
     cfg = replace(tech.cfg, pi_per_span=pi_per_span)
     circuit = build_active_circuit(cfg, tech.pvt, tech.th, tech.catalog, route, wire,
                                    n, end, netlists=netlists, max_tran_ns=limit_ns)
-    measures = tuple(m for m in circuit.measures if m.kind == "when")
+    # Only the crossings `_first_problem` and `transition` read: the IR-window
+    # crossings would put every IR node into each coarse probe's output.
+    measures = tuple(m for m in circuit.measures
+                     if m.kind == "when" and _SEED_CROSSING.fullmatch(m.name))
     names = tuple(m.name for m in measures)
     circuit = replace(circuit, edge=f"n{n}", measures=measures, names=names, optional=names,
                       waveform=(), header=(), include_notes=(), model_note="",
@@ -58,10 +69,63 @@ def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *, pi_per_span):
     return deck
 
 
+_SEED_CROSSING = re.compile(r"a_(rise|fall)|(lo|hi|at)\d+_(rise|fall)|pre\d+")
+# Bump when the stored seed values change meaning.
+SEED_CACHE_VERSION = 1
+
+
+def seed_key(tech, deck, args) -> str:
+    """The coarse probe's identity: the compiled deck, the technology
+    revision and the simulator (with the options it will be run with)."""
+    backend = tech.transient_backend
+    parts = {"version": SEED_CACHE_VERSION, "deck": deck.text,
+             "revision": getattr(tech, "revision", None),
+             "backend": backend.identity,
+             "simulator": getattr(backend, "simulator_identity", ""),
+             "args": list(args)}
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def _read_seed(path: Path) -> dict[str, float] | None:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    values = data.get("values") if isinstance(data, dict) else None
+    if not isinstance(values, dict) or not all(
+            isinstance(v, int | float) and not isinstance(v, bool) for v in values.values()):
+        return None
+    return {str(k): float(v) for k, v in values.items()}
+
+
+def _write_seed(path: Path, values) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+    staging.write_text(json.dumps({"values": dict(values)}, sort_keys=True))
+    os.replace(staging, path)
+
+
 class FastStageSeed:
-    def __init__(self, tech, directory, *, preserve_mesh=False, cancel=None, ledger=None, batch=2):
+    """The coarse transient seed for one solve.
+
+    Its probes run through the study's executor (the farm when configured),
+    their scalar crossings are cached under `cache/seed-probes/` so an
+    identical seed costs no launch, and the scratch directory is removed
+    unless a probe failed (then its logs stay for the report).
+    """
+
+    def __init__(self, tech, directory, *, preserve_mesh=False, cancel=None, ledger=None, batch=2,
+                 executor: ProbeExecutor | None = None, progress=None):
         self.tech = tech
         self.directory = directory
+        if executor is None:
+            client_of = getattr(tech, "client", None)
+            executor = LocalExecutor(tech.transient_backend,
+                                     client=client_of() if client_of is not None else None)
+        self.executor = executor
+        self.progress = progress
+        self.cached = 0
+        self.keep_directory = False
         self.pi_per_span = tech.cfg.pi_per_span if preserve_mesh else min(2, tech.cfg.pi_per_span)
         self.cancel = cancel
         self.ledger = ledger
@@ -73,6 +137,18 @@ class FastStageSeed:
         tech = self.tech
         backend = tech.transient_backend
         backend.require_search_accuracy(AccuracyMode.VERY_LOW)
+        try:
+            return self._search(cell, wire, route, limit_ns, max_stages)
+        finally:
+            if self.keep_directory:
+                logger("solve").info("coarse seed logs kept in %s", self.directory)
+            else:
+                shutil.rmtree(self.directory, ignore_errors=True)
+
+    def _search(self, cell, wire, route, limit_ns, max_stages):
+        tech = self.tech
+        backend = tech.transient_backend
+        cache = tech.cache_dir / "seed-probes"
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             reduced = replace(route, decap_count=0, decap_neighbors=False)
@@ -91,18 +167,17 @@ class FastStageSeed:
             def seed_probe(tech, _route, n, cancel, *, ledger=None, **_kwargs):
                 deck = slew_deck(tech, reduced, wire, end, netlists, n, limit_ns,
                                  pi_per_span=self.pi_per_span)
-                with tech.client().slot(LOCAL, cancel):
+                args = backend.args_for_deck(deck)
+                key = seed_key(tech, deck, args)
+                path = cache / f"{key}.json"
+                values = _read_seed(path)
+                if values is not None:
                     if ledger is not None:
-                        ledger.admit_search_probe()
-                    self.probes.append(n)
-                    runs = None
-                    try:
-                        output = backend.run_deck(deck, self.directory, cancel)
-                        runs = output.runs
-                    finally:
-                        if ledger is not None:
-                            ledger.finish_search_probe(runs)
-                values = output.values
+                        ledger.hit()
+                    self.cached += 1
+                else:
+                    values = self._run(deck, key, args, n, ledger, cancel)
+                    _write_seed(path, values)
                 arrivals = cycle_arrivals(deck.measures)
                 problem = _first_problem(values, timing, n, restorer=False,
                                          arrivals=arrivals)
@@ -123,10 +198,37 @@ class FastStageSeed:
                 return StageSeed(n, None, None, f"starting at N={n}: coarse transient seed")
             if status == "cancelled":
                 return None
+            # A failed probe's logs explain the fallback: keep them.
+            self.keep_directory = status == "failed"
             self.fallback = error or status
         except Cancelled:
             return None
         except (OSError, SimulationFailed) as error:
+            self.keep_directory = True
             self.fallback = str(error)
         logger("solve").info("using the Liberty seed after coarse search: %s", self.fallback)
         return None
+
+    def _run(self, deck, key, args, n, ledger, cancel) -> dict[str, float]:
+        """Run one coarse deck through the executor; the ledger charges it
+        with the usual reserve of two fine probes."""
+        backend = self.tech.transient_backend
+        if ledger is not None:
+            ledger.admit_search_probe()
+        self.probes.append(n)
+        work_dir = self.directory / f"n{n}-{key[:12]}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        job = ProbeJob(key=f"seed-{key}", make_deck=lambda _edge, _tstop: deck, retries=0,
+                       decks=(deck.edge,), backend_identity=backend.identity,
+                       simulator_identity=getattr(backend, "simulator_identity", ""),
+                       simulator_args=tuple(args))
+        runs = None
+        try:
+            outcome = self.executor.run_probe(job, work_dir, progress=self.progress,
+                                              cancel=cancel)
+            output = outcome.edges[deck.edge].output
+            runs = output.runs
+        finally:
+            if ledger is not None:
+                ledger.finish_search_probe(runs)
+        return dict(output.values)
