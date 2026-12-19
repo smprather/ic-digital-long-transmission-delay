@@ -35,3 +35,22 @@ def test_modified_destination_refused_without_force(tmp_path):
 def test_dry_run_writes_nothing(tmp_path):
     planned = install_skills(tmp_path, dry_run=True)
     assert planned and not (tmp_path / ".agents").exists()
+
+
+def test_refusal_leaves_the_other_agent_dir_untouched(tmp_path):
+    other = tmp_path / ".claude/skills/longhaul-debugging/SKILL.md"
+    other.parent.mkdir(parents=True)
+    other.write_text("user edits\n")
+    with pytest.raises(FileExistsError):
+        install_skills(tmp_path)
+    assert not (tmp_path / ".agents").exists()   # nothing written before refusal
+    assert other.read_text() == "user edits\n"
+
+
+def test_skill_dir_as_a_file_is_an_io_error_not_a_refusal(tmp_path):
+    blocker = tmp_path / ".agents/skills/longhaul-debugging"
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("not a directory\n")
+    with pytest.raises(OSError) as excinfo:
+        install_skills(tmp_path)
+    assert not isinstance(excinfo.value, FileExistsError)  # exit 2, not 1

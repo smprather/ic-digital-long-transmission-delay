@@ -839,7 +839,8 @@ def _demo(args) -> int:
 
 def _install_skills_cmd(args) -> int:
     """Install (or list) the bundled agent skills; creates no run directory."""
-    from longhaul.skill_install import bundled_skills, install_skills, skill_description
+    from longhaul.skill_install import (DestModifiedError, bundled_skills,
+                                        install_skills, skill_description)
 
     if args.list:
         for skill_md in bundled_skills():
@@ -848,7 +849,7 @@ def _install_skills_cmd(args) -> int:
     target = Path.home() if args.global_ else Path(args.path)
     try:
         written = install_skills(target, force=args.force, dry_run=args.dry_run)
-    except FileExistsError as e:
+    except DestModifiedError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     except OSError as e:

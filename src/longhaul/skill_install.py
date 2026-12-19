@@ -8,11 +8,16 @@ user has modified is refused unless ``force`` — the same care as
 ``check --update``.
 """
 
+import os
 import shutil
 from pathlib import Path
 
 SKILL_ROOT = Path(__file__).parent / "skills"
 AGENT_DIRS = (".agents/skills", ".claude/skills")
+
+
+class DestModifiedError(FileExistsError):
+    """An existing destination differs from the bundled skill."""
 
 
 def bundled_skills() -> list[Path]:
@@ -48,19 +53,35 @@ def install_skills(target: Path, *, force: bool = False,
     destination raises FileExistsError naming it, unless `force`.
     """
     target = Path(target)
-    written: list[Path] = []
+    # Preflight every destination before writing any: a refusal (or an odd
+    # layout) must leave the tree exactly as it was.
+    planned: list[tuple[Path, Path]] = []
     for skill_md in bundled_skills():
         content = skill_md.read_bytes()
         for agent_dir in AGENT_DIRS:
             dest = target / agent_dir / skill_md.parent.name / "SKILL.md"
-            if dest.is_file() and dest.read_bytes() == content:
-                continue
-            if dest.is_file() and not force:
-                raise FileExistsError(
-                    f"{dest} exists with different content "
-                    f"(re-run with --force to overwrite)")
-            written.append(dest)
-            if not dry_run:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(skill_md, dest)
-    return written
+            parent = dest.parent
+            while True:               # a file where a directory must go
+                if parent.exists() and not parent.is_dir():
+                    raise OSError(f"{parent} is not a directory")
+                if parent == target or parent.parent == parent:
+                    break
+                parent = parent.parent
+            if dest.is_symlink() or (dest.is_file()
+                                     and dest.read_bytes() != content):
+                if not force:
+                    raise DestModifiedError(
+                        f"{dest} exists with different content "
+                        f"(re-run with --force to overwrite)")
+            elif dest.is_file():
+                continue                          # identical: nothing to do
+            elif dest.exists():
+                raise OSError(f"{dest} is not a regular file")
+            planned.append((skill_md, dest))
+    if not dry_run:
+        for skill_md, dest in planned:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".tmp")
+            shutil.copyfile(skill_md, tmp)
+            os.replace(tmp, dest)     # replaces a symlink, never its target
+    return [dest for _, dest in planned]

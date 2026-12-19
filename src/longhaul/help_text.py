@@ -6,8 +6,9 @@ stdout/stderr routing); tests/test_help.py pins the wiring.
 """
 
 _LOG_LINE = """\
-log: every command prints a `log: <path>` line pointing at
-<root>/runs/<run-id>/logs/<command>.log (see 'longhaul help logs').
+log: every command prints a `log: <path>` line pointing at its run log:
+<root>/runs/<run-id>/logs/<command>.log, or for sweep/optimize the study
+log inside the study directory (see 'longhaul help logs').
 --root defaults to $LONGHAUL_ROOT, else ./longhaul; each invocation gets a
 fresh run directory and a fresh probe cache (no reuse across invocations;
 reuse happens within a run, a GUI session, or `gui --resume`)."""
@@ -30,10 +31,10 @@ Prints the result summary to stdout and the log: line first. With --json,
 stdout carries only the JSON document (json.loads works); the summary and
 log: line go to stderr. Exit 0 for met and for cannot_meet.
 {_LOG_LINE}
-Exit codes: 0 met/cannot_meet; 1 failed simulation or ConfigError;
-2 bad --set/--max-tran-ns/--solve input, RouteError, OSError or argparse
-error; 130 cancelled. Machine-readable numbers: use --json, do not parse
-the text summary (units auto-scale). See 'longhaul help results'.""",
+Exit codes: 0 met/cannot_meet; 1 failed simulation, budget exhausted, or
+ConfigError; 2 bad --set/--max-tran-ns/--solve input, RouteError, OSError
+or argparse error; 130 cancelled. Machine-readable numbers: use --json, do
+not parse the text summary (units auto-scale). See 'longhaul help results'.""",
     "calibrate": f"""\
 Prints the measured pi_per_span answer (a ready-to-paste [path] config
 line) per drive. With --json, stdout is only the JSON document.
@@ -42,8 +43,9 @@ line) per drive. With --json, stdout is only the JSON document.
     "doctor": f"""\
 Prints four sections (config, local simulation, staged inputs, farm) as
 ok / warn / FAIL finding lines, each FAIL with a one-line hint. Exit 0
-when nothing FAILs, 1 on any FAIL, 130 on Ctrl-C. Doctor lists every
-missing config path in one pass; check stops at the first load error.
+when nothing FAILs, 1 on any FAIL, 2 on bad flags, 130 on Ctrl-C. Doctor
+lists every missing config path in one pass; check stops at the first
+load error.
 {_LOG_LINE}
 --local skips the farm section (no LSF job). Without it, an enabled
 [execution.lsf] gets a real sample farm probe. The local sample probe
@@ -78,9 +80,8 @@ Opens the desktop GUI. --resume RUN_DIR reopens a previous GUI run
 combined with --root/--solve/--sweep/--opt. --resume-last resumes the
 latest saved GUI session under the workspace runs directory.
 {_LOG_LINE}
-Exit codes: 0 clean shutdown (or the GUI never started because a bad
-study file stopped it before the window opened); 2 bad flags or an
-unloadable config/study file; 130 cancelled while loading.
+Exit codes: 0 clean shutdown; 2 bad flags or an unloadable config/study
+file (the window never opened); 130 cancelled while loading.
 Headless use: QT_QPA_PLATFORM=offscreen.""",
     "demo": f"""\
 Solves the packaged demo route (vendored PDK subset; ngspice and Magic
@@ -163,10 +164,10 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
   optimize run dir           candidates.csv, best.json, pareto.csv
   calibrate --json           the full calibration record
 
-Status vocabulary: solve returns met, cannot_meet, budget, infeasible
-(a count that cannot settle in the half-period is skipped, not failed),
-or failed (see the failed array / error_logs in JSON). Exit codes are
-listed in each command's --help epilog.
+Status vocabulary: solve returns met, cannot_meet, budget, or failed
+(see the failed array / error_logs in JSON). A count that cannot settle
+in the half-period is skipped, not failed. Exit codes are listed in each
+command's --help epilog.
 
 Cache expectations: separate CLI invocations never share probes —
 cached: 0 on a rerun is normal. Reuse happens within one invocation, a

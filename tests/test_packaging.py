@@ -226,6 +226,7 @@ def test_the_built_wheel_carries_its_platform_tag_and_theme(tmp_path):
         assert "longhaul/gui/theme.py" in names
         assert "longhaul/gui/report_assets/report.css" in names
         assert "longhaul/gui/report_assets/netlist_viewer.js" in names
+        assert "longhaul/skills/longhaul-debugging/SKILL.md" in names
         assert any(name.endswith("demo/bin/spice-subckt-rc-reduce") for name in names)
         assert any(name.endswith(".osdi") for name in names)
         # RHEL 8 has libxcb-cursor only in EPEL; the GUI carries its own.

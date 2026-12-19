@@ -1,0 +1,46 @@
+09:00:01 VERBOSE longhaul.cli: start command=solve run_id=20261219-090000-12345 root=/tmp/lh/runs log=/tmp/lh/runs/20261219-090000-12345/logs/solve.log argv=['solve', '--config', 'configs/demo.toml', '--set', 'length_um=5000']
+09:00:01 VERBOSE longhaul.tool: ngspice startup (--version): exit 0 in 0.004 s (stdout 449 chars, stderr 0 chars)
+09:00:01 VERBOSE longhaul.tool: magic startup (--version): exit 0 in 0.010 s (stdout 8 chars, stderr 0 chars)
+09:00:02 DEBUG longhaul.solve: route std/buf Metal4 L=5000, limit 0.4 ns, batch 2
+09:00:02 INFO longhaul.solve: starting at N=21: sg13cmos5l_buf_1 reaches 0.4 ns at 62 fF; wire 239 aF/um (neighbor coupling x2)
+09:00:03 VERBOSE longhaul.ngspice: n21: simulator start, tstop 80.1 ns, step 3.3 ps
+09:00:01 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise1.log)
+09:00:01 VERBOSE longhaul.ngspice: noise1: simulator exit 0 in 0.10 s
+09:00:02 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise2.log)
+09:00:02 VERBOSE longhaul.ngspice: noise2: simulator exit 0 in 0.10 s
+09:00:03 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise3.log)
+09:00:03 VERBOSE longhaul.ngspice: noise3: simulator exit 0 in 0.10 s
+09:00:07 VERBOSE longhaul.tool: ngspice the n21 deck: exit 0 in 3.9 s (stdout 42307 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/n21.log)
+09:00:07 VERBOSE longhaul.ngspice: n21: simulator exit 0 in 3.84 s
+09:00:07 DEBUG longhaul.probe: N=21: 3.94 s, 1 simulator run(s), rise 4.576 ns fall 4.487 ns
+09:00:07 INFO longhaul.solve: N=21: worst 0.388 ns (limit 0.400) pass
+09:00:07 VERBOSE longhaul.ngspice: n20: simulator start, tstop 80.1 ns, step 3.3 ps
+09:00:04 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise4.log)
+09:00:04 VERBOSE longhaul.ngspice: noise4: simulator exit 0 in 0.10 s
+09:00:05 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise5.log)
+09:00:05 VERBOSE longhaul.ngspice: noise5: simulator exit 0 in 0.10 s
+09:00:06 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise6.log)
+09:00:06 VERBOSE longhaul.ngspice: noise6: simulator exit 0 in 0.10 s
+09:00:11 VERBOSE longhaul.tool: ngspice the n20 deck: exit 0 in 3.8 s (stdout 41002 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/n20.log)
+09:00:11 VERBOSE longhaul.ngspice: n20: simulator exit 0 in 3.80 s
+09:00:11 DEBUG longhaul.probe: N=20: 3.85 s, 1 simulator run(s), rise 4.612 ns fall 4.501 ns
+09:00:11 INFO longhaul.solve: N=20: worst 0.407 ns (limit 0.400) over
+09:00:11 VERBOSE longhaul.probe: deck written to /tmp/lh/runs/20261219-090000-12345/tmp/n19.sp
+09:00:07 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise7.log)
+09:00:07 VERBOSE longhaul.ngspice: noise7: simulator exit 0 in 0.10 s
+09:00:08 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise8.log)
+09:00:08 VERBOSE longhaul.ngspice: noise8: simulator exit 0 in 0.10 s
+09:00:09 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise9.log)
+09:00:09 VERBOSE longhaul.ngspice: noise9: simulator exit 0 in 0.10 s
+09:00:11 VERBOSE longhaul.ngspice: n19: simulator start, tstop 80.1 ns, step 3.3 ps
+09:00:00 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise10.log)
+09:00:00 VERBOSE longhaul.ngspice: noise10: simulator exit 0 in 0.10 s
+09:00:01 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise11.log)
+09:00:01 VERBOSE longhaul.ngspice: noise11: simulator exit 0 in 0.10 s
+09:00:02 VERBOSE longhaul.tool: ngspice the cycle deck: exit 0 in 0.1 s (stdout 900 chars, stderr 0 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/noise12.log)
+09:00:02 VERBOSE longhaul.ngspice: noise12: simulator exit 0 in 0.10 s
+09:00:15 VERBOSE longhaul.tool: ngspice the n19 deck: exit 1 in 4.1 s (stdout 1204 chars, stderr 312 chars; log /tmp/lh/runs/20261219-090000-12345/tmp/n19.log)
+09:00:15 VERBOSE longhaul.ngspice: n19: simulator exit 1 in 4.10 s
+09:00:15 WARNING longhaul.probe: N=19: simulation failed: ngspice exited 1 (see /tmp/lh/runs/20261219-090000-12345/tmp/n19.log)
+09:00:15 INFO longhaul.solve: done: failed, N=None, 14.2 s, 2 simulated, 0 cached
+09:00:15 VERBOSE longhaul.cli: finish command=solve exit=1
