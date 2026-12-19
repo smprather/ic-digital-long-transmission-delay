@@ -344,3 +344,10 @@ def test_locked_qt_wheels_are_manylinux_2_28():
         for url in wheels:
             assert "manylinux_2_28" in url or "manylinux2014" in url, (
                 f"{name} wheel is not EL8-compatible: {url.rsplit('/', 1)[-1]}")
+
+
+def test_bundled_debugging_skill_ships_in_the_package():
+    skill = ROOT / "src/longhaul/skills/longhaul-debugging/SKILL.md"
+    assert skill.is_file()
+    head = skill.read_text()[:600]
+    assert "name: longhaul-debugging" in head and "description:" in head

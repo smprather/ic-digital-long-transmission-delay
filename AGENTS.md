@@ -12,6 +12,10 @@ uv run longhaul doctor --root /tmp/lh-run --local --config path/to/config.toml
 ## Run Directories (`--root` / `$LONGHAUL_ROOT`)
 Every CLI invocation creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (`cache/`, `logs/`, `tmp/`, `assets/`, `farm/`, `sweeps/`, `optimizations/`), defaulting to `./longhaul` in the launch directory. Always pass `--root <tmp>` (or export `LONGHAUL_ROOT`) when automating CLI runs so you don't create `./longhaul/` in the workspace and so you know where logs and study outputs land. Separate CLI runs do not share probe caches; reuse happens within one invocation, a GUI session, or `gui --resume`.
 
+## Diagnosing Runs / Agent Help
+
+Run/study/tool log diagnosis reference is `longhaul help logs` (grep `WARNING`, then `INFO`; never read a whole VERBOSE run log or `cycle.log`). The bundled `longhaul-debugging` skill sequences diagnosis — install it for the user (ask first) with `longhaul install-skills [. | --global]`; `--list` previews it. Per-command stdout/stderr/exit-code contracts are in each subcommand's `--help` epilog; other topics: `longhaul help results|config|studies|agents`.
+
 ## Offline Installs & Environment
 - Private dependencies (`open-eda-file-tools==2026.12.19` EL8 wheels for Python 3.14/3.15 and `lsf-emulator==0.3.0`) live in [`vendor/wheels/`](vendor/wheels/) and are wired via `[tool.uv] find-links` in [`pyproject.toml`](pyproject.toml). See [`vendor/PINNED.md`](vendor/PINNED.md) for checksums and provenance.
 - `uv sync` works without GitHub access for those packages; airgapped builds work with `uv sync --offline --no-index --find-links /path/to/wheelhouse`.
