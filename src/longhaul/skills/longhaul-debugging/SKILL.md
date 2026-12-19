@@ -1,0 +1,84 @@
+---
+name: longhaul-debugging
+description: Use when a longhaul run fails, hangs, exits non-zero, is cancelled, or its results look wrong — diagnosing a run, reading its logs efficiently, choosing check vs doctor, interpreting exit codes, or deciding what to rerun.
+---
+
+# Diagnosing longhaul runs
+
+Reference facts live in `longhaul help logs` and `longhaul help results`;
+this skill is the order to apply them in. Do not dump a whole run log or
+a simulator `cycle.log` into context — real ones run to thousands of
+lines (VERBOSE deck chatter) and hundreds of KB.
+
+## 1. Find the log
+
+The command prints `log: <path>` (on stderr under `--json`). On failure
+the error also carries `(log: <path>)`. That run log is
+`<root>/runs/<run-id>/logs/<command>.log`. Its first line records
+`argv=`, run_id and root — reconstruct the exact invocation from it.
+
+## 2. Grep first, read second
+
+```sh
+grep -E " WARNING | ERROR " <run-log>     # what must be known
+grep " INFO " <run-log>                   # the narrative
+```
+
+- WARNING first: failed probes, discarded polarity fixes.
+- INFO second: `route ...`, `starting at N=...`,
+  `N=...: worst ... (limit ...) pass/over`, `done: <status> ...`,
+  sweep/optimize `wave ...` lines. This usually answers why it stopped.
+- DEBUG only for per-probe timing (N, key prefix, seconds).
+- VERBOSE (the majority of lines: simulator start/finish pairs, tool
+  `--version` dumps) only when a tool itself failed — then open the
+  simulator log the VERBOSE/error line names, tailed or grepped for
+  errors, never read whole. `cache/probes/<key>/cycle.log` is raw
+  ngspice output (can be ~1 MB); the run log's bounded excerpt plus
+  its `Error` lines are almost always enough.
+
+Levels: the file always records VERBOSE; set
+`LONGHAUL_LOG=INFO|DEBUG|VERBOSE` to raise console (stderr) verbosity.
+A piped run shows no progress bar (TTY-only) — that is not a hang;
+watch the INFO lines or the log file instead.
+
+## 3. Prefer structured outputs over prose
+
+- `longhaul solve --json` / `calibrate --json` / `optimize --json`:
+  stdout is one JSON document; parse it, never the text summary
+  (auto-scaled ps/ns/fJ units). Key meanings: `longhaul help results`.
+- `<run>/cache/probes.jsonl` (per newly simulated probe) and
+  `cache/solves.jsonl` (per returned solve, with probe keys and
+  simulated/cached marks).
+- `<run>/cache/probes/<key>/result.json` + `key.json` per probe: diff
+  two `key.json` files to explain a cache miss.
+- Sweep/optimize run dirs: `points.csv`, `candidates.csv`, `best.json`,
+  `pareto.csv` — written incrementally, safe to read after a cancel.
+
+## 4. Read the exit code before rerunning
+
+Per-command tables are in each `longhaul <cmd> --help` epilog. Short
+version: 0 success (solve also 0 for `cannot_meet`); 1 failed simulation
+or ConfigError; 2 bad input / RouteError / PlanError / OSError /
+argparse; 130 cancelled (says nothing about the route). A cancelled or
+timed-out harness kill is not a route verdict.
+
+## 5. Config problems: check, then doctor
+
+`longhaul check` (fast, no sim; lists catalog/tools/PVT) before
+`doctor --local` (adds a 1-stage sample probe) before a full `doctor`
+(adds the farm probe when `[execution.lsf]` is enabled). The error
+hint printed under a bad config names the exact `check` command.
+`longhaul help config` lists the traps; `docs/config-guide.md` in the
+repo is the full schema. Always validate with `--root /tmp/<scratch>`.
+
+## 6. Rerun expectations
+
+- Separate CLI invocations never share probe caches: `cached: 0` on a
+  rerun is normal, not a bug. Reuse happens within one run, a GUI
+  session, or `gui --resume <run-dir>`.
+- `cannot_meet`, budget stops, and half-period `infeasible` counts are
+  results, not crashes — tighten `max_tran_ns`/`max_stages`, lengthen
+  the `[sides]` period, or raise the optimize budget accordingly.
+- A simulator failure (exit ≠ 0) is a failed probe: fix the tool/model
+  cause from its log excerpt, then rerun; the same probe key means the
+  fixed deck re-simulates rather than serving the failure.
