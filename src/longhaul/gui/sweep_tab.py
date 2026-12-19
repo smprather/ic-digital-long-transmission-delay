@@ -1602,6 +1602,8 @@ class SweepTab(QWidget):
 
     def _on_preview_finished(self) -> None:
         worker = self.sender()
+        if isinstance(worker, QThread):
+            worker.wait()  # finished is queued before the thread stops running
         self._preview_workers.discard(worker)
         if worker is self._preview_worker:
             self._preview_worker = None

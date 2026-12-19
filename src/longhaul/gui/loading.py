@@ -193,7 +193,14 @@ class LoadingWindow(QMainWindow):
         self.close()
 
     def closeEvent(self, a0: QCloseEvent | None) -> None:
-        # Only a close while the load still runs is the user's Cancel.
+        # A close while the load still runs is the user's Cancel. The window
+        # stays until the load has unwound: it is the only top-level window,
+        # so accepting the close would end the event loop with 0 before the
+        # session can exit with 130. `close_finished` closes it for real.
         if not getattr(self, "_finished", False):
             self.cancel_requested.emit()
+            self.panel.set_heading("Cancelling…")
+            if a0 is not None:
+                a0.ignore()
+            return
         super().closeEvent(a0)

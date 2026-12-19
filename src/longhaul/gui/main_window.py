@@ -2676,7 +2676,9 @@ class MainWindow(QMainWindow):
         self._set_status(text, rich)
 
     def _on_reload_finished(self) -> None:
-        self._reload_worker = None
+        worker, self._reload_worker = self._reload_worker, None
+        if worker is not None:
+            worker.wait()  # finished is queued before the thread stops running
         cancel, self._reload_cancel = self._reload_cancel, None
         self._clear_reload_panel()
         if cancel is not None and cancel.cancelled:
