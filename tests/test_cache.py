@@ -1087,3 +1087,50 @@ def test_a_cell_digest_is_independent_of_set_order_and_refuses_opaque_values():
     assert _jsonable(frozenset({"b", "a", "c"})) == ["a", "b", "c"]
     with pytest.raises(TypeError, match="cannot key a cell field"):
         _jsonable(object.__new__(type("Opaque", (), {"__slots__": ()})))
+
+
+# --- Issue #54: load-time metadata and the IR window reach the revision -------
+
+
+@pytest.mark.parametrize("field,value", [
+    ("liberty_skip_kinds", ("ccsn", "ocv_sigma")),
+    ("cell_regex", r"^sg13cmos5l_inv_.*$"),
+    ("rail_pins", {"VNW": "power"}),
+    ("lef_ignore_layers", ("TopMetal1",)),
+    ("ir_window_start_pct", 25.0),
+    ("ir_window_end_pct", 90.0),
+])
+def test_a_load_time_field_moves_revision_settings_and_fingerprint(
+        pdk, tmp_path, field, value):
+    from longhaul.cache import run_fingerprint, technology_revision
+
+    tech = make_fake_tech(pdk, tmp_path)
+
+    def identity(cfg):
+        tech.cfg = cfg
+        tech.revision = technology_revision(tech)
+        return tech.revision, run_settings(tech), run_fingerprint(tech)
+
+    before = identity(pdk.cfg)
+    after = identity(replace(pdk.cfg, **{field: value}))
+    assert before[0] != after[0]
+    assert before[1] != after[1]
+    assert before[2] != after[2]
+
+
+def test_skipping_ocv_sigma_on_a_live_tech_reloads_the_catalog(tmp_path):
+    from longhaul.cache import _cell_digest
+    from longhaul.tech import load_tech
+
+    config = Path(longhaul.__file__).parent / "demo" / "demo-variation.toml"
+    tech = load_tech(config, cache_dir=tmp_path / "cache")
+    assert any(cell.variation is not None for cell in tech.catalog.cells.values())
+    name = next(iter(tech.catalog.cells))
+    stale = _cell_digest(tech.catalog.cells[name], tech.revision)
+    before = tech.revision
+
+    skip = tuple(sorted({*tech.cfg.liberty_skip_kinds, "ocv_sigma"}))
+    tech.cfg = replace(tech.cfg, liberty_skip_kinds=skip)
+    assert tech.begin_run() != before
+    assert all(cell.variation is None for cell in tech.catalog.cells.values())
+    assert _cell_digest(tech.catalog.cells[name], tech.revision) != stale
