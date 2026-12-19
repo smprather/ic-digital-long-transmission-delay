@@ -730,6 +730,28 @@ class RcMemo:
             return len(self._items)
 
 
+class RcMemoStore:
+    """One `RcMemo` per technology revision, shared by every run copy of a Tech.
+
+    A copy reads and fills the memo of its own revision, so a tab whose run
+    moved the revision starts empty without wiping the answers another tab's
+    in-flight search still relies on. The oldest revisions are dropped once
+    more than `keep` are held."""
+
+    def __init__(self, keep: int = 8) -> None:
+        self._lock = threading.Lock()
+        self._keep = keep
+        self._memos: dict[str, RcMemo] = {}
+
+    def for_revision(self, revision: str) -> RcMemo:
+        with self._lock:
+            memo = self._memos.pop(revision, None) or RcMemo()
+            self._memos[revision] = memo  # most recently used last
+            while len(self._memos) > self._keep:
+                del self._memos[next(iter(self._memos))]
+            return memo
+
+
 def rc_geometry(stack: LayerStack, route: RouteInputs,
                 wire_rc_backend=None) -> RcGeometry:
     """The backend-relevant key for `route`'s wire RC."""

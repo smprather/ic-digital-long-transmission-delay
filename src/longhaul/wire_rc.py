@@ -240,13 +240,17 @@ class MagicWireRCBackend(WireRCBackend):
 
     def __init__(self, magicrc: Path, magic_style: str, magic_id: str, cache_dir: Path,
                  magic_tech: Path | None = None,
-                 tmp_dir: Path | None = None) -> None:
+                 tmp_dir: Path | None = None,
+                 assets_dir: Path | None = None) -> None:
         self.magicrc = magicrc
         self.magic_style = magic_style
         self.magic_id = magic_id
         self.cache_dir = cache_dir
         self.magic_tech = magic_tech
         self.tmp_dir = tmp_dir
+        # Same asset tree as Tech.cap, so the plan-time precheck and the
+        # solve-time extraction alias magicrc to the same path.
+        self.assets_dir = assets_dir
 
     @property
     def name(self) -> str:
@@ -307,7 +311,8 @@ class MagicWireRCBackend(WireRCBackend):
             above_density=1.0 if above_name is None else above_density,
         )
         return extract_cap_per_um(geometry, self.magicrc, self.magic_style, self.cache_dir,
-                                  self.magic_id, cancel=cancel, tmp_dir=self.tmp_dir)
+                                  self.magic_id, cancel=cancel, tmp_dir=self.tmp_dir,
+                                  assets_dir=getattr(self, "assets_dir", None))
 
     def rc_per_um(
         self,

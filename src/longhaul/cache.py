@@ -158,22 +158,25 @@ def prebuilt_sources(cfg: Config) -> list[Path]:
 def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
                       workers: int | None = None,
                       wire_rc_backend=None,
-                      liberty_index_dir: Path | None = None) -> dict[str, str]:
+                      liberty_index_dir: Path | None = None,
+                      cancel=None) -> dict[str, str]:
     """Content digest of every file a simulation reads, keyed by absolute path.
 
     Liberty, LEF and SPICE collateral come from their parsers' BLAKE3 digests;
     everything else (OSDI, GDS, Magic tech files, the reducer binary) is hashed
     raw with sha256. Prebuilt LPE sources and everything they include are part
     of the snapshot: they replace an extraction, so changing one changes what a
-    cell simulates.
+    cell simulates. A fired `cancel` raises `Cancelled` between files.
     """
+    from longhaul.ngspice import raise_if_cancelled
+
     check_configured_files(cfg, wire_rc_backend)
     cache = LibertyCache() if liberty_cache is None else liberty_cache
     found = find_libraries(cfg)
     liberty_paths = [path for path, _vth in found]
     pinned = workers if workers else (cfg.liberty_workers or None)
     candidates = lef_cell_candidates(cfg, parse_lef_files(cfg.lef_files))
-    docs = cache.parse(liberty_paths, pinned,
+    docs = cache.parse(liberty_paths, pinned, cancel=cancel,
                        cell_regex=liberty_cell_pattern(cfg, cells=candidates),
                        skip_kinds=cfg.liberty_skip_kinds,
                        index_dir=liberty_index_dir)
@@ -194,6 +197,7 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
     closure = file_closure([*cfg.netlists, *(m.path for m in cfg.models),
                             *prebuilt_sources(cfg), *cfg.lpe_prebuilt_libraries])
     for path in closure:
+        raise_if_cancelled(cancel)
         add(path, parse_spice(path).digest if path.is_file() else "missing")
     raw_files = list(cfg.osdi)
     if cfg.magic_tech is not None:
@@ -206,6 +210,7 @@ def input_file_hashes(cfg: Config, liberty_cache: LibertyCache | None = None,
     if wire_rc_backend is not None:
         raw_files += [path for path, _key in wire_rc_backend.input_files()]
     for path in raw_files:
+        raise_if_cancelled(cancel)
         resolved = Path(path).resolve()
         add(resolved, _raw_digest(resolved))
     return dict(sorted(hashes.items()))
