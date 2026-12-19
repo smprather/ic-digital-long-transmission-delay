@@ -789,11 +789,11 @@ def test_a_delay_longer_than_the_period_is_not_aliased_into_the_window():
                          pre1=4.3e-9)
     values = derive_cycle(aliased, _TIMING, 1, arrivals=_ONE_STAGE)
     assert values.edges == {}
-    assert "has not settled from the previous edge" in values.infeasible
+    assert "has not settled from the previous edge" in (values.infeasible or "")
     missing = dict(aliased)
     del missing["pre1"]
-    assert "has not settled" in derive_cycle(
-        missing, _TIMING, 1, arrivals=_ONE_STAGE).infeasible
+    assert "has not settled" in (derive_cycle(
+        missing, _TIMING, 1, arrivals=_ONE_STAGE).infeasible or "")
 
 
 def test_out_of_order_stage_arrivals_are_infeasible():
@@ -801,14 +801,15 @@ def test_out_of_order_stage_arrivals_are_infeasible():
     values["at2_rise"] = values["at1_rise"] - 0.3e-9
     derived = derive_cycle(values, CycleTiming(QUIET_S, 20e-9), 2)
     assert derived.edges == {}
-    assert "stage 2 end crosses its delay target before stage 1 end" in derived.infeasible
+    assert "stage 2 end crosses its delay target before stage 1 end" in (
+        derived.infeasible or "")
 
 
 def test_a_backwards_slew_band_is_infeasible():
     backwards = _one_stage(lo1_rise=3.2e-9, hi1_rise=3.1e-9)
     derived = derive_cycle(backwards, _TIMING, 1, arrivals=_ONE_STAGE)
     assert derived.edges == {}
-    assert "crosses its slew band backwards" in derived.infeasible
+    assert "crosses its slew band backwards" in (derived.infeasible or "")
 
 
 def test_stage_one_may_lead_the_input_threshold():

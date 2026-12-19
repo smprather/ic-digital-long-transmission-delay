@@ -1,6 +1,7 @@
 import re
 import shutil
 from dataclasses import replace
+from typing import Any, cast
 
 import pytest
 
@@ -290,7 +291,7 @@ def test_the_lef_prefilter_accepts_clock_and_mapped_aux_rail_cells(pins, rail_pi
 def test_the_lef_prefilter_names_why_it_rejects_a_macro(pins, reason):
     from longhaul.catalog import _lef_rejection
 
-    assert reason in _lef_rejection(_Macro(*_RAILS, *pins), {})
+    assert reason in (_lef_rejection(_Macro(*_RAILS, *pins), {}) or "")
 
 
 def test_a_rejected_lef_macro_and_an_empty_liberty_are_reported(tmp_path):
@@ -298,9 +299,11 @@ def test_a_rejected_lef_macro_and_an_empty_liberty_are_reported(tmp_path):
     from longhaul.liberty import LoadedLibrary
 
     class _Lef:
-        macros = {"buf_1": _Macro(*_RAILS, _Pin("A", "input"), _Pin("Y", "output"),
-                                  _Pin("VNW", "inout", "analog")),
-                  "other": _Macro(*_RAILS, _Pin("A", "input"), _Pin("B", "input"))}
+        def __init__(self):
+            self.macros = {
+                "buf_1": _Macro(*_RAILS, _Pin("A", "input"), _Pin("Y", "output"),
+                                _Pin("VNW", "inout", "analog")),
+                "other": _Macro(*_RAILS, _Pin("A", "input"), _Pin("B", "input"))}
 
         def macro_names(self):
             return list(self.macros)
@@ -314,8 +317,8 @@ def test_a_rejected_lef_macro_and_an_empty_liberty_are_reported(tmp_path):
 
     cfg = load_config(CONFIG)
     cfg = replace(cfg, cell_regex=r"buf_\d+")
-    warnings = _prefilter_warnings(cfg, _Lef(), [LoadedLibrary(tmp_path / "lvt.lib", "lvt",
-                                                                _Doc())], {})
+    lef, doc = cast(Any, _Lef()), cast(Any, _Doc())
+    warnings = _prefilter_warnings(cfg, lef, [LoadedLibrary(tmp_path / "lvt.lib", "lvt", doc)], {})
     assert len(warnings) == 2
     assert warnings[0].startswith("buf_1 dropped by the LEF pre-filter: needs exactly two")
     assert "lvt.lib: contributes no cells" in warnings[1]

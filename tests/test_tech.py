@@ -1578,7 +1578,7 @@ def test_a_failed_begin_run_leaves_the_technology_unchanged(tmp_path, monkeypatc
 
 def test_begin_run_hands_its_cancel_token_to_the_metadata_load(tmp_path, monkeypatch):
     import longhaul.tech as tech_module
-    from longhaul.ngspice import CancelToken, Cancelled
+    from longhaul.ngspice import Cancelled, CancelToken
 
     tech = _fake_backends_tech(tmp_path)
     token = CancelToken()
@@ -1586,6 +1586,7 @@ def test_begin_run_hands_its_cancel_token_to_the_metadata_load(tmp_path, monkeyp
 
     def cancelling(*_args, cancel=None, **_kwargs):
         seen.append(cancel)
+        assert cancel is not None
         cancel.cancel()
         raise Cancelled("cancelled")
 
@@ -1651,7 +1652,7 @@ def test_load_tech_reads_metadata_inside_its_own_explicit_run(tmp_path, monkeypa
 
 
 def test_the_magic_backend_extracts_into_the_runs_assets(pdk, tmp_path, monkeypatch):
-    import longhaul.magic_cap as magic_cap
+    from longhaul import magic_cap
     from longhaul.wire_rc import MagicWireRCBackend
 
     seen = {}

@@ -6,6 +6,7 @@ against fixed golden values, so the fewest passing m is known exactly.
 
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -329,8 +330,8 @@ def test_a_plane_the_backend_cannot_model_is_refused(pdk):
     backend = PlaneChoiceBackend(below={route.layer: ("FOX",)},
                                  above={route.layer: ("none",)})
     assert route.below_layer not in ("FOX", "none")
-    tech = SimpleNamespace(cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog,
-                           stack=pdk.stack, rules=pdk.rules, wire_rc_backend=backend)
+    tech: Any = SimpleNamespace(cfg=pdk.cfg, pvt=pdk.pvt, th=pdk.th, catalog=pdk.catalog,
+                                stack=pdk.stack, rules=pdk.rules, wire_rc_backend=backend)
     with pytest.raises(RouteError, match="below"):
         calibrate_pi(tech, route, 0.5, target_pct=1.0, golden_um=1.0, simulate_fn=fake)
     assert calls == []
