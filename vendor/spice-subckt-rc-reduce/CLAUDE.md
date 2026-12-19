@@ -33,6 +33,8 @@ parallelism is built on `std::thread`, not rayon.
 - `src/merge.rs` — Series and parallel reduction
 - `src/lump.rs` — LPE island contraction and feedthrough π and T models
 - `src/ports.rs` — Body-tap paths and supply detection
+- `src/device_merge.rs` — Parallel-FET merging: strict, keyed (`--merge-key-params`) and bucketed
+- `src/explain.rs` — `--explain` JSON report rendering
 
 ## Domain Context
 
@@ -48,8 +50,12 @@ Merge and TICER use effective resistance, including supported instance
 multipliers. They hold unsupported or modeled passives in place and propagate
 simple numeric temperature coefficients only where supported.
 
-Values may carry trailing unit text (`1.5pF`, `1kohm`, `10nH`); everything after
-the SPICE scale suffix is ignored. A bare `F` is femto, not farads.
+Values may carry trailing unit text (`1.5pF`, `1kohm`, `10nH`); letters after
+the SPICE scale suffix are ignored. A bare `F` is femto, not farads, and `A` is
+atto. A tail containing anything but letters (`1u*2`, `2r_poly`) makes
+`parse_value` fail: expressions and digit-led model names must stay
+non-numeric, or distinct values compare equal and devices merge wrongly. Atto
+is parsed but never emitted; sub-femto values print in scientific notation.
 
 `format_value` never emits the milli suffix: `M` is milli in SPICE but reads as
 mega to most engineers and to some simulators, and case-insensitivity means `m`

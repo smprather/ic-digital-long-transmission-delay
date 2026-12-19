@@ -3,8 +3,8 @@
 Longhaul uses the reducer for extracted cell netlists.
 
 - **Upstream:** https://github.com/smprather/spice-subckt-rc-reduce
-- **Commit:** `194de5df11eeee87df7b0121d77a9002a8243698` ([upstream PR #3](https://github.com/smprather/spice-subckt-rc-reduce/pull/3)).
-- **Tree:** `d18426f9367b420d71fdacf85a248ff60ba7d8ed`. The entire subtree is
+- **Commit:** `1e4db71d853eb2d22719d1c0956b0f1a4044f392` ([upstream issue #9](https://github.com/smprather/spice-subckt-rc-reduce/issues/9)).
+- **Tree:** `c158e0a644400fc7d9f438f7d6068f1bcbb3361e`. The entire subtree is
   the upstream commit's source tree.
 - **Packaged executable:** `src/longhaul/demo/bin/spice-subckt-rc-reduce`.
   It is outside the upstream subtree and comes from the same pinned commit.
@@ -20,8 +20,8 @@ Built for x86-64 with Rust 1.100.1 in the AlmaLinux 8 build image
 `sha256:cfafded8e8b152f660a8e771420acdf2348e05eaecaa9e4ab72d92cac95242ee`.
 The resulting binary imports at most `GLIBC_2.28`.
 
-- SHA-256: `ceb2ebe3c73aa00addf154a01d1eb1d57e90fa291eeb11e7d67a30287936de42`
-- ELF Build ID: `82cf2c39d0940b7fa8b95876080ac9c2591efdf0`
+- SHA-256: `5d0e079dc0bd9303514f02e7a9dd70ce639c20893db1dabacea7b8ebe903dbda`
+- ELF Build ID: `4a4c006109aa07dfeaba9230cc137010205c08b8`
 - License: MIT.
 
 To build from source, run

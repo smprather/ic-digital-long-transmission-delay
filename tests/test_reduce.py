@@ -60,6 +60,56 @@ def test_argv_per_algorithm(tmp_path):
     assert float(tail[3]) == 50.0
 
 
+def test_merge_flags_follow_algorithm_defaults(tmp_path):
+    from longhaul.reduce import _argv
+
+    src, out = tmp_path / "in.sp", tmp_path / "out.sp"
+    binary = Path("reducer")
+    assert _argv(binary, "lump", replace(LUMP, merge_devices=True), src, out)[-2:] == [
+        "-a", "lump"]
+    assert _argv(binary, "merge", replace(LUMP, merge_devices=False), src, out)[-2:] == [
+        "--r-threshold", "0"]
+    policy = replace(LUMP, merge_devices=False, merge_key_params=("l", "w"),
+                     merge_bucket=2, merge_sort_param="sa")
+    assert _argv(binary, "lump", policy, src, out)[6:] == [
+        "--no-merge-devices", "--merge-key-params", "l,w",
+        "--merge-bucket", "2", "--merge-sort-param", "sa"]
+    assert _argv(binary, "ticer", replace(LUMP, merge_devices=True), src, out)[-1] == (
+        "--merge-devices")
+    src.write_text("* fixture\n")
+    default_key = reduce_key(src, LUMP, "release")
+    assert reduce_key(src, replace(LUMP, merge_devices=True), "release") == default_key
+    changes = (LUMP, replace(LUMP, merge_devices=False), replace(LUMP, merge_key_params=("l",)),
+               replace(LUMP, merge_bucket=2), replace(LUMP, merge_bucket=2, merge_sort_param="sa"))
+    assert len({reduce_key(src, settings, "release") for settings in changes}) == len(changes)
+
+
+def test_packaged_reducer_uses_configured_merge_policy(tmp_path):
+    source = tmp_path / "fingers.spice"
+    source.write_text(
+        ".subckt cell D G S B\n"
+        "M1 D G S B nch w=1u l=1u sa=1n\n"
+        "M2 D G S B nch w=1u l=1u sa=2n\n"
+        "M3 D G S B nch w=1u l=1u sa=3n\n"
+        ".ends cell\n")
+    cfg = load_config(CONFIG)
+    grouped = replace(cfg, reduce_merge_key_params=("l", "w"), reduce_merge_bucket=2,
+                      reduce_merge_sort_param="sa")
+    paths = [reduced_cell_netlist(c, tmp_path, source)
+             for c in (cfg, grouped, replace(grouped, reduce_merge_devices=False))]
+    assert len(set(paths)) == 3
+
+    def fets(path):
+        return [item.source for view in parse_spice(path).subckts()
+                for item in view.instances() if item.kind == "M"]
+
+    assert [len(fets(path)) for path in paths] == [3, 2, 3]
+    assert any("m=2" in line for line in fets(paths[1]))
+    direct = reduce_netlist(cfg.reduce_binary, "ideal-cell",
+                            replace(LUMP, merge_devices=False), source, tmp_path / "direct.spice")
+    assert paths[2].read_bytes() == direct.read_bytes()
+
+
 def test_none_returns_the_source(tmp_path):
     src = tmp_path / "in.spice"
     src.write_text("* x\n")

@@ -61,6 +61,9 @@ rc-reduce cells/*.subckt --output-dir reduced/
 | `--fet-models <LIST>` | Additional four-terminal FET wrapper names | empty |
 | `--merge-devices` | Combine compatible parallel MOSFETs by summing `m` | on for `lump` and `ideal-cell` |
 | `--no-merge-devices` | Keep parallel devices as separate instances | — |
+| `--merge-key-params <LIST>` | Only these parameters must match to merge; other numeric ones are `m`-weighted averaged | all must match |
+| `--merge-bucket <N>` | Merge at most `N` fingers into each instance | no cap |
+| `--merge-sort-param <NAME>` | Sort each group by this parameter before bucketing (needs `--merge-bucket`) | input order |
 | `--approximate` | Allow approximate TICER capacitance redistribution | off |
 | `--explain` | Emit one JSON report per subcircuit to stdout | off |
 | `-j, --jobs <N>` | Subcircuits reduced in parallel | CPU count |
@@ -185,8 +188,48 @@ The resulting instance retains the sum of the input multiplicities in `m`.
 Explicit positive junction areas and perimeters are weighted by input
 multiplicity. Individual current measurements protect the named devices.
 
+A four-pin `X` instance counts as a FET when its model is a recognized MOS
+wrapper or is listed in `--fet-models`. Otherwise it needs both a FET-like
+model name (a token starting with `nmos`, `pmos`, `nfet`, `pfet`, `nch` or
+`pch`, such as `nch_svt_mac` or `sg13_lv_nmos`) and FET geometry (`l` with `w`
+or `nfin`). Other four-pin subcircuits are never given an `m`.
+
+Fingers written with drain and source reversed are merged by swapping the
+paired parameters (`ad`/`as`, `pd`/`ps`, `nrd`/`nrs`, `sa`/`sb`, `rbpd`/`rbps`,
+`rbdb`/`rbsb`). The swap is only made when every parameter is known to be
+symmetric under it. `geomod`, `rgeo` and `swjunasy` allow it only when zero.
+Fingers with any other parameter keep their orientation, and still merge with
+fingers that have the same orientation.
+
 Use `--no-merge-devices` to retain all device instances, or
 `--merge-devices` to request merging with another reduction algorithm.
+
+#### Keyed and bucketed merging
+
+By default every parameter except `m` and the junction areas and perimeters
+must match. Extracted cells usually give each finger different layout
+parameters, so strict matching often merges nothing. Three options relax it.
+None of them names a PDK parameter; which parameters are electrically inert
+depends on the model, so the site supplies the list.
+
+- `--merge-key-params w,l,nfin,...` groups fingers that agree on the listed
+  parameters, compared case-insensitively. Listing one of a drain/source pair
+  (`sa`, `nrd`, `rbpd`, ...) also keys its partner. Other finite numeric
+  parameters are replaced by their `m`-weighted mean, so their first moment
+  over the merged fingers is preserved. A value every finger shares keeps its
+  original spelling. Other symbolic parameters must still match, and every
+  averaged parameter must be present on all fingers. Junctions left out of the
+  list keep the default positive-value averaging; listed junctions must match.
+  Integer mode selectors are averaged like any other number, so list them.
+- `--merge-bucket N` splits each group into consecutive runs of at most `N`
+  fingers. `1` merges nothing; a value at least the group size merges it whole.
+- `--merge-sort-param NAME` sorts each group by that numeric parameter before
+  bucketing, so each instance spans a narrow range of it. Ties keep input
+  order. Name the parameter explicitly: an inert one with sentinel values
+  would sort meaninglessly.
+
+Each merged instance keeps the name and position of its earliest input finger.
+`--no-merge-devices` disables merging even when these options are given.
 
 ### Body shorting for standard cells
 
@@ -212,8 +255,12 @@ C1 n1 0 1.5pF
 ```
 
 - `+` continuation lines are folded into the line they extend.
-- Values may carry unit text: `1.5pF`, `1kohm`, `10nH` all parse. Everything
-  after the SPICE scale suffix is ignored. As in SPICE, a bare `F` means femto.
+- Values may carry unit text: `1.5pF`, `1kohm`, `10nH` all parse. Letters
+  after the SPICE scale suffix are ignored. As in SPICE, a bare `F` means femto
+  and `A` means atto (`100a` is `1e-16`).
+- A value whose tail is not just letters is not a number. `1u*2`, `1f+2f` and
+  `2r_poly` are treated as expressions or model names and left unchanged, so
+  they never compare equal to a different value.
 - `MEG` is megohms; `M` on input is milli.
 
 ## Negative passives
@@ -303,6 +350,8 @@ can miss changes at transistor taps.
   case-insensitive, `m` cannot disambiguate it. Values from `0.001` to `999.9`
   are written as plain decimals — `0.6`, never `600M`. `M` is still accepted on
   input.
+- **The atto suffix is never written** either, since not every simulator
+  accepts it. Values below femto use scientific notation, such as `3e-16`.
 - **Written numeric passives round-trip** at the precision used by the reducer.
 
 ## Diagnostics and exit status
@@ -319,8 +368,10 @@ colliding destinations are rejected. The reducer atomically replaces regular
 files and preserves their permissions.
 
 `--explain` writes JSON Lines with before/after counts, detected rails, retained
-nodes and their reasons, merged groups with their survivor names, and body-tie
-outcomes. The `-v` text report also lists each merged group and its survivor.
+nodes and their reasons, merged node groups with their survivor names, merged
+devices (`merged_devices`: survivor, members and resulting `m`), and body-tie
+outcomes. The `-v` text report also lists each merged node group and each
+device merge with its survivor.
 Batch records follow input order.
 
 ## Performance

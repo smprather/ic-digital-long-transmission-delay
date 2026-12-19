@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from longhaul.cache import file_closure, spice_file_reference
-from longhaul.config import spice_include, spice_token
+from longhaul.config import reduce_merge_overrides, spice_include, spice_token
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.ngspice import CancelToken, raise_if_cancelled, run_tool
 from longhaul.spice_read import parse_spice, spice_references
@@ -36,6 +36,16 @@ class ReduceSettings:
     max_fill: int
     r_threshold: float
     short_body_to_rail: bool
+    merge_devices: bool | None = None
+    merge_key_params: tuple[str, ...] = ()
+    merge_bucket: int = 0
+    merge_sort_param: str = ""
+
+    def merge_overrides(self, algorithm: str) -> dict:
+        return reduce_merge_overrides(algorithm, merge_devices=self.merge_devices,
+                                      merge_key_params=self.merge_key_params,
+                                      merge_bucket=self.merge_bucket,
+                                      merge_sort_param=self.merge_sort_param)
 
 
 def reducer_id(binary: Path) -> str:
@@ -57,7 +67,11 @@ def reduce_key(src: Path, settings: ReduceSettings, reducer: str) -> str:
     """
     sources = {str(path): _source_digest(path)
                for path in file_closure([Path(src)])}
-    payload = {"sources": sources, "settings": vars(settings), "reducer": reducer,
+    reduction = {"algorithm": settings.algorithm, "tau": settings.tau,
+                 "max_fill": settings.max_fill, "r_threshold": settings.r_threshold,
+                 "short_body_to_rail": settings.short_body_to_rail,
+                 **settings.merge_overrides(settings.algorithm)}
+    payload = {"sources": sources, "settings": reduction, "reducer": reducer,
                "version": _REDUCTION_VERSION}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -71,6 +85,15 @@ def _argv(binary: Path, algorithm: str, settings: ReduceSettings, src: Path,
         argv += ["--r-threshold", f"{settings.r_threshold:g}"]
     if settings.short_body_to_rail:
         argv.append("--short-body-to-rail")
+    options = settings.merge_overrides(algorithm)
+    if "merge_devices" in options:
+        argv.append("--merge-devices" if options["merge_devices"] else "--no-merge-devices")
+    if settings.merge_key_params:
+        argv += ["--merge-key-params", ",".join(settings.merge_key_params)]
+    if settings.merge_bucket:
+        argv += ["--merge-bucket", str(settings.merge_bucket)]
+    if settings.merge_sort_param:
+        argv += ["--merge-sort-param", settings.merge_sort_param]
     return argv
 
 
@@ -171,7 +194,8 @@ def reduced_cell_netlist(cfg, cache_dir: Path, src: Path,
     binary = Path(cfg.reduce_binary)
     identity = reducer_id(binary) if binary.is_file() else "missing"
     settings = ReduceSettings(algorithm, cfg.reduce_tau, cfg.reduce_max_fill,
-                              cfg.reduce_r_threshold, cfg.reduce_short_body_to_rail)
+                              cfg.reduce_r_threshold, cfg.reduce_short_body_to_rail,
+                              **cfg.reduce_merge_options())
     key = reduce_key(Path(src), settings, identity)
     final = Path(cache_dir) / "lpe_reduced" / f"{key}.spice"
     cached = _read_cached(final)

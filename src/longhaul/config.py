@@ -211,6 +211,18 @@ class Config:
         default_factory=lambda: DEFAULT_DECAP_PIN_OHMS_RANGE)
     decap_neighbors_default: bool = False
     variation_sigma_max: float = 6.0
+    reduce_merge_devices: bool | None = None
+    reduce_merge_key_params: tuple[str, ...] = ()
+    reduce_merge_bucket: int = 0
+    reduce_merge_sort_param: str = ""
+
+    def reduce_merge_options(self) -> dict:
+        return {
+            "merge_devices": self.reduce_merge_devices,
+            "merge_key_params": self.reduce_merge_key_params,
+            "merge_bucket": self.reduce_merge_bucket,
+            "merge_sort_param": self.reduce_merge_sort_param,
+        }
 
     @property
     def config_dir(self) -> Path:
@@ -315,6 +327,55 @@ def _reducer(root: dict, base: Path) -> Path | None:
 
 PACKAGED_REDUCER = Path(__file__).resolve().parent / "demo" / "bin" / "spice-subckt-rc-reduce"
 REDUCE_ALGORITHMS: tuple[str, ...] = ("none", "ticer", "merge", "lump", "ideal-cell")
+
+
+def merges_devices_by_default(algorithm: str) -> bool:
+    return algorithm in ("lump", "ideal-cell")
+
+
+def reduce_merge_overrides(algorithm: str, *, merge_devices: bool | None,
+                           merge_key_params: tuple[str, ...], merge_bucket: int,
+                           merge_sort_param: str) -> dict:
+    """Non-default reducer options, suitable for command arguments and cache keys."""
+    options = {}
+    if merge_devices is not None and merge_devices != merges_devices_by_default(algorithm):
+        options["merge_devices"] = merge_devices
+    if merge_key_params:
+        options["merge_key_params"] = merge_key_params
+    if merge_bucket:
+        options["merge_bucket"] = merge_bucket
+    if merge_sort_param:
+        options["merge_sort_param"] = merge_sort_param
+    return options
+
+
+def parse_reduce_merge_options(table: dict) -> dict:
+    """Validate parallel merge settings from TOML or the GUI."""
+    prefix = "spice.lpe.reduce"
+    enabled = (_typed(table["merge_devices"], "bool", f"{prefix}.merge_devices")
+               if "merge_devices" in table else None)
+    raw_keys = table.get("merge_key_params", [])
+    key_path = f"{prefix}.merge_key_params"
+    name_pattern = r"[A-Za-z_][A-Za-z0-9_]*"
+    if not isinstance(raw_keys, list):
+        raise ConfigError(f"config key {key_path} must be a list")
+    keys = []
+    for item in raw_keys:
+        if not isinstance(item, str) or not re.fullmatch(name_pattern, item.strip()):
+            raise ConfigError(f"config key {key_path} needs parameter names, got {item!r}")
+        name = item.strip().lower()
+        if name == "m" or name in keys:
+            raise ConfigError(f"config key {key_path} cannot contain m or duplicate names: {item!r}")
+        keys.append(name)
+    bucket = _typed(table.get("merge_bucket", 0), "int", f"{prefix}.merge_bucket")
+    if bucket < 0:
+        raise ConfigError(f"config key {prefix}.merge_bucket must be at least 0, got {bucket}")
+    sort_path = f"{prefix}.merge_sort_param"
+    sort_param = _typed(table.get("merge_sort_param", ""), "str", sort_path).strip().lower()
+    if sort_param and (not bucket or not re.fullmatch(name_pattern, sort_param)):
+        raise ConfigError(f"config key {sort_path} needs one parameter name and merge_bucket > 0")
+    return dict(merge_devices=enabled, merge_key_params=tuple(sorted(keys)),
+                merge_bucket=bucket, merge_sort_param=sort_param)
 
 
 def resolve_reducer_binary(binary_text: str | None, base: Path) -> Path | None:
@@ -1209,6 +1270,7 @@ def load_config(path: Path) -> Config:
     decap_regex, decap_default_cell, decap_count_default, decap_count_max, decap_pin_ohms, decap_neighbors_default = _decap_settings(root)
     variation_sigma, variation_sigma_max = _variation_settings(root)
 
+    merge_options = parse_reduce_merge_options(_table(root, "spice.lpe.reduce"))
     cfg = Config(
         path=path,
         liberty_search_paths=_paths(root, "liberty.search_paths", base),
@@ -1287,6 +1349,7 @@ def load_config(path: Path) -> Config:
         reduce_short_body_to_rail=_scalar(
             root, "spice.lpe.reduce.short_body_to_rail", "bool"),
         reduce_binary=_reducer(root, base),
+        **{f"reduce_{key}": value for key, value in merge_options.items()},
         osdi=_paths(root, "spice.osdi", base),
         simulator=_simulator(root),
         simulator_args=_simulator_args(root),

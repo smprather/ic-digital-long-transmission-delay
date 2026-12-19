@@ -10,6 +10,7 @@ const SUFFIXES: &[(&str, f64)] = &[
     ("N", 1e-9),
     ("P", 1e-12),
     ("F", 1e-15),
+    ("A", 1e-18),
 ];
 
 /// Output bands as `(match threshold, divisor, suffix)`. The divisor is listed
@@ -18,6 +19,8 @@ const SUFFIXES: &[(&str, f64)] = &[
 /// reads as mega to most people and to some simulators, and the language is
 /// case-insensitive so `m` cannot disambiguate it. Values from 0.001 up to
 /// 999.9 are written as plain decimals instead. `M` is still accepted on input.
+/// Atto is likewise accepted on input but never emitted, because not every
+/// simulator knows the `A` suffix: values below femto use scientific notation.
 const FORMAT_TABLE: &[(f64, f64, &str)] = &[
     (1e12, 1e12, "T"),
     (1e9, 1e9, "G"),
@@ -31,12 +34,18 @@ const FORMAT_TABLE: &[(f64, f64, &str)] = &[
 ];
 
 /// Parses a SPICE value: a number, an optional scale suffix, and optional
-/// trailing unit text. Like SPICE, everything after the scale suffix is
+/// trailing unit text. Like SPICE, letters after the scale suffix are
 /// ignored, so `1.5pF`, `1kOhm` and `10nH` all parse.
+///
+/// The tail must be letters only. An operator, digit, underscore, quote or
+/// paren means the token is an expression (`1u*2`) or a model name
+/// (`2r_poly`), and reading its leading number would silently make distinct
+/// values compare equal.
 pub fn parse_value(input: &str) -> Result<f64, String> {
     let s = input.trim();
-    let (number, tail) =
-        split_number(s).ok_or_else(|| format!("Cannot parse SPICE value: {input:?}"))?;
+    let (number, tail) = split_number(s)
+        .filter(|(_, tail)| tail.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .ok_or_else(|| format!("Cannot parse SPICE value: {input:?}"))?;
 
     Ok(number * scale_of(tail))
 }

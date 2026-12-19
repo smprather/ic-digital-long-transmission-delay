@@ -85,6 +85,10 @@ COVERAGE: dict[str, str] = {
     "reduce_max_fill": "deck",
     "reduce_r_threshold": "deck",
     "reduce_short_body_to_rail": "deck",
+    "reduce_merge_devices": "deck",
+    "reduce_merge_key_params": "deck",
+    "reduce_merge_bucket": "deck",
+    "reduce_merge_sort_param": "deck",
     "reduce_binary": "deck",
     "osdi": "deck",
     "models": "deck",
@@ -157,6 +161,10 @@ EXCUSED: dict[str, str] = {
     "reduce_max_fill": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
     "reduce_r_threshold": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
     "reduce_short_body_to_rail": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
+    "reduce_merge_devices": "affects the reduced cell netlist included by the deck",
+    "reduce_merge_key_params": "affects the reduced cell netlist included by the deck",
+    "reduce_merge_bucket": "affects the reduced cell netlist included by the deck",
+    "reduce_merge_sort_param": "affects the reduced cell netlist included by the deck",
     "reduce_binary": "shapes the reduced cell netlist file the deck includes; the test technology fixes netlist files",
 }
 

@@ -19,7 +19,9 @@ from typing import TYPE_CHECKING
 
 import longhaul
 from longhaul.catalog import lef_cell_candidates
-from longhaul.config import Config, dealias_path, dealias_text
+from longhaul.config import (
+    Config, dealias_path, dealias_text, merges_devices_by_default, reduce_merge_overrides,
+)
 from longhaul.errors import ConfigError
 from longhaul.lef_read import lef_digests, parse_lef_files
 from longhaul.liberty import LibertyCache, find_libraries, liberty_cell_pattern
@@ -258,7 +260,8 @@ def _config_settings(tech: "Tech") -> dict:
         "reduce": {"algorithm": cfg.reduce_algorithm, "tau": cfg.reduce_tau,
                    "max_fill": cfg.reduce_max_fill, "r_threshold": cfg.reduce_r_threshold,
                    "short_body_to_rail": cfg.reduce_short_body_to_rail,
-                   "binary": str(cfg.reduce_binary)},
+                   "binary": str(cfg.reduce_binary),
+                   **reduce_merge_overrides(cfg.reduce_algorithm, **cfg.reduce_merge_options())},
         # Resolved sections reach the key via the deck text; contents via file_hashes.
         "models": [{"path": str(m.path), "section": m.section,
                     "corners": list(m.corners), "vths": list(m.vths)} for m in cfg.models],
@@ -275,7 +278,13 @@ def run_settings(tech: "Tech") -> dict:
     """The probe key's inputs other than the route, N and the deck digests, with the file
     hashes reduced to one digest, plus the config path. Recorded with every probe and solve."""
     backend = getattr(tech, "wire_rc_backend", None)
-    return {**_config_settings(tech), "files_sha256": _digest(tech.file_hashes),
+    settings = _config_settings(tech)
+    policy = tech.cfg.reduce_merge_options()
+    if policy["merge_devices"] is None:
+        policy["merge_devices"] = merges_devices_by_default(tech.cfg.reduce_algorithm)
+    policy["merge_key_params"] = list(policy["merge_key_params"])
+    settings["reduce"].update(policy)
+    return {**settings, "files_sha256": _digest(tech.file_hashes),
             "config": str(Path(tech.cfg.path).resolve()),
             "wire_rc_backend_identity": getattr(backend, "identity", None),
             "technology_revision": getattr(tech, "revision", None)}

@@ -1,6 +1,6 @@
 mod explain;
 
-use rcreduce::device_merge::merge_parallel_devices;
+use rcreduce::device_merge::{DeviceMerge, MergeOptions, merge_parallel_devices_with};
 use rcreduce::graph::{default_ground_set, from_subcircuit, to_subcircuit};
 use rcreduce::lump::{LumpedGroup, StarSummary, reduce_ideal_cell, reduce_lump_with_report};
 use rcreduce::merge::{reduce_capacitors, reduce_merge};
@@ -37,6 +37,7 @@ struct Args {
     short_body_to_rail: bool,
     body_max_resistance: f64,
     fet_models: BTreeSet<String>,
+    merge_options: MergeOptions,
     approximate: bool,
     explain: bool,
     verbose: bool,
@@ -255,6 +256,14 @@ fn run_one(input: &str, output: &Path, args: &Args) -> Result<(), String> {
                     group.members.join(", ")
                 );
             }
+            for merge in &reduction.merged_devices {
+                println!(
+                    "  Merged devices: {} <- {} (m={})",
+                    merge.survivor,
+                    merge.members.join(", "),
+                    merge.m
+                );
+            }
             for star in &reduction.stars {
                 println!(
                     "  Star: {} endpoints, centre {}, worst resistance error {:.3e}, \
@@ -337,6 +346,7 @@ struct Reduction {
     retained: BTreeMap<String, &'static str>,
     body_ties: Vec<BodyTie>,
     merged_groups: Vec<LumpedGroup>,
+    merged_devices: Vec<DeviceMerge>,
     stars: Vec<StarSummary>,
 }
 
@@ -484,7 +494,7 @@ fn reduce_one(
         && let Some(lumped) = transformed
     {
         let lumped = if merge_devices {
-            merge_parallel_devices(&lumped, &args.fet_models)
+            merge_parallel_devices_with(&lumped, &args.merge_options).subcircuit
         } else {
             lumped
         };
@@ -544,10 +554,11 @@ fn reduce_one(
         _ => unreachable!("validated algorithm"),
     };
 
-    let result = if merge_devices {
-        merge_parallel_devices(&result, &args.fet_models)
+    let (result, merged_devices) = if merge_devices {
+        let merged = merge_parallel_devices_with(&result, &args.merge_options);
+        (merged.subcircuit, merged.merges)
     } else {
-        result
+        (result, Vec::new())
     };
 
     if args.explain {
@@ -588,6 +599,7 @@ fn reduce_one(
         retained,
         body_ties,
         merged_groups,
+        merged_devices,
         stars,
     })
 }
@@ -609,6 +621,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut short_body_to_rail = false;
     let mut body_max_resistance = DEFAULT_BODY_MAX_RESISTANCE;
     let mut fet_models = BTreeSet::new();
+    let mut merge_key_params = None;
+    let mut merge_bucket = None;
+    let mut merge_sort_param = None;
     let mut approximate = false;
     let mut explain = false;
     let mut verbose = false;
@@ -650,6 +665,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 "--ground-ports" => ground_ports = parse_port_list(value)?,
                 "--body-max-resistance" => body_max_resistance = parse_body_resistance(value)?,
                 "--fet-models" => fet_models = parse_names(value)?,
+                "--merge-key-params" => merge_key_params = Some(parse_merge_keys(value)?),
+                "--merge-bucket" => merge_bucket = Some(parse_merge_bucket(value)?),
+                "--merge-sort-param" => merge_sort_param = Some(parse_sort_param(value)?),
                 _ => return Err(format!("unknown option: {option}")),
             }
             i += 1;
@@ -722,6 +740,30 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 i += 1;
                 fet_models = parse_names(&take_value(&args, i, "--fet-models")?)?;
             }
+            "--merge-key-params" => {
+                i += 1;
+                merge_key_params = Some(parse_merge_keys(&take_value(
+                    &args,
+                    i,
+                    "--merge-key-params",
+                )?)?);
+            }
+            "--merge-bucket" => {
+                i += 1;
+                merge_bucket = Some(parse_merge_bucket(&take_value(
+                    &args,
+                    i,
+                    "--merge-bucket",
+                )?)?);
+            }
+            "--merge-sort-param" => {
+                i += 1;
+                merge_sort_param = Some(parse_sort_param(&take_value(
+                    &args,
+                    i,
+                    "--merge-sort-param",
+                )?)?);
+            }
             "--short-body-to-rail" => short_body_to_rail = true,
             "--short-device-resistors" => short_device_resistors = true,
             "--merge-devices" => merge_devices = Some(true),
@@ -747,6 +789,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     }
     if approximate && algorithm != "ticer" {
         return Err("--approximate requires the ticer algorithm".to_string());
+    }
+    if merge_sort_param.is_some() && merge_bucket.is_none() {
+        return Err("--merge-sort-param requires --merge-bucket".to_string());
     }
 
     if inputs.is_empty() {
@@ -782,6 +827,12 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         jobs,
         short_body_to_rail,
         body_max_resistance,
+        merge_options: MergeOptions {
+            fet_models: fet_models.clone(),
+            key_params: merge_key_params,
+            bucket: merge_bucket,
+            sort_param: merge_sort_param,
+        },
         fet_models,
         approximate,
         explain,
@@ -834,6 +885,10 @@ Options:
       --fet-models <LIST>   Additional recognized four-terminal FET wrapper names
       --merge-devices       Combine compatible parallel FETs into m=N (default in lump and ideal-cell)
       --no-merge-devices    Disable parallel FET merging
+      --merge-key-params <LIST>  Only these params must match to merge; other
+                            numeric params are m-weighted averaged (default: all)
+      --merge-bucket <N>    Merge at most N fingers per instance (default: no cap)
+      --merge-sort-param <NAME>  Sort each group by this param before bucketing
       --approximate        Allow approximate TICER capacitance redistribution
       --explain            Emit one JSON report per subcircuit to stdout
   -j, --jobs <N>            Subcircuits reduced in parallel (default: CPUs)
@@ -849,6 +904,30 @@ fn parse_jobs(value: &str) -> Result<usize, String> {
         Ok(jobs) if jobs >= 1 => Ok(jobs),
         _ => Err("--jobs must be a positive integer".to_string()),
     }
+}
+
+/// `m` is the accumulated multiplicity, so it can never be a key.
+fn parse_merge_keys(value: &str) -> Result<BTreeSet<String>, String> {
+    let names = parse_names(value).map_err(|error| format!("--merge-key-params: {error}"))?;
+    if names.iter().any(|name| name.eq_ignore_ascii_case("m")) {
+        return Err("--merge-key-params cannot include m".to_string());
+    }
+    Ok(names)
+}
+
+fn parse_merge_bucket(value: &str) -> Result<usize, String> {
+    match value.parse::<usize>() {
+        Ok(bucket) if bucket >= 1 => Ok(bucket),
+        _ => Err("--merge-bucket must be a positive integer".to_string()),
+    }
+}
+
+fn parse_sort_param(value: &str) -> Result<String, String> {
+    let name = value.trim();
+    if name.is_empty() || name.contains(',') {
+        return Err("--merge-sort-param takes one parameter name".to_string());
+    }
+    Ok(name.to_string())
 }
 
 fn parse_port_list(value: &str) -> Result<PortList, String> {
