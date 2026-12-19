@@ -3,6 +3,7 @@
 import copy
 import importlib
 import inspect
+import json
 import math
 import os
 import shutil
@@ -17,6 +18,7 @@ from longhaul.cache import (
     check_configured_files,
     default_cache_dir,
     input_file_hashes,
+    reduction_settings,
     remove_stale_staging,
     technology_revision,
 )
@@ -433,8 +435,12 @@ class Tech:
         for cell in cells:
             cells_by_name.setdefault(cell.name, cell)
         out = {}
+        # Keyed by the effective reduction settings, not just the override: a
+        # shallow-copied variant (Accurate solve's unreduced one) shares this
+        # memo and must still get its own files.
+        reduction = json.dumps(reduction_settings(cfg), sort_keys=True, default=str)
         for name, cell in cells_by_name.items():
-            key = (name, override)
+            key = (name, reduction)
             lock = self._cell_lock(name)
             while not lock.acquire(timeout=0.05):
                 if cancel is not None:
@@ -465,7 +471,7 @@ class Tech:
                 lock.release()
         return out
 
-    _netlists: dict[tuple[str, bool], Path] = field(default_factory=dict, init=False, repr=False)
+    _netlists: dict[tuple[str, str], Path] = field(default_factory=dict, init=False, repr=False)
     _libraries: list[CellLibrary] | None = field(default=None, init=False, repr=False)
 
 

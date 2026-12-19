@@ -301,6 +301,28 @@ def test_cell_netlists_returns_one_vendored_file_per_cell(tmp_path):
     assert tech.cell_netlists([cell]) == nets
 
 
+
+def test_cell_netlists_memo_separates_reduction_settings(tmp_path):
+    """A shallow-copied variant with other reduction settings shares the memo
+    dict, so the memo key must carry those settings: an unreduced variant
+    must never be handed the reduced file, nor the original the unreduced one."""
+    import copy
+
+    from conftest import DEMO_CONFIG
+
+    tech = load_tech(DEMO_CONFIG, cache_dir=tmp_path / "cache", workers=2)
+    variant = copy.copy(tech)
+    object.__setattr__(variant, "cfg", replace(tech.cfg, reduce_algorithm="none"))
+    cell = tech.catalog.get("std", "buf", 4)
+    reduced = tech.cell_netlists([cell])[cell.name]
+    unreduced = variant.cell_netlists([cell])[cell.name]
+    assert reduced.parent == tmp_path / "cache" / "lpe_reduced"
+    assert unreduced != reduced
+    assert unreduced.parent != reduced.parent
+    assert [ln for ln in unreduced.read_text().splitlines() if ln[:1] in ("R", "r")]
+    assert tech.cell_netlists([cell])[cell.name] == reduced
+    assert variant.cell_netlists([cell])[cell.name] == unreduced
+
 def _bare_tech(pdk, tmp_path, prebuilt):
     from longhaul.tech import Tech
 

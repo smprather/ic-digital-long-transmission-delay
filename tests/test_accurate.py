@@ -1,0 +1,233 @@
+"""Accurate solve: the unreduced, fine-mesh variant and its comparison."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from helpers import canned_result
+
+from longhaul import accurate
+from longhaul.errors import Cancelled
+from longhaul.model import default_route
+from longhaul.ngspice import CancelToken
+from longhaul.probe import ProbeResult
+
+
+def _tech(pdk, **cfg_changes):
+    cfg = replace(pdk.cfg, **cfg_changes)
+    return SimpleNamespace(cfg=cfg, catalog=pdk.catalog, stack=pdk.stack)
+
+
+def _route(pdk):
+    return default_route(pdk.cfg, pdk.catalog, pdk.stack)
+
+
+def _probe(n, delay_s, tran_s=1e-10):
+    return ProbeResult(
+        key=f"k{n}", n_stages=n, stage_length_um=100.0,
+        delay_rise_s=delay_s, delay_fall_s=delay_s * 0.9,
+        tran_rise_s=(tran_s,) * n, tran_fall_s=(tran_s,) * n,
+        run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False)
+
+
+def _met(route, n, delay_s, **changes):
+    result = canned_result(route, 1.0, n_stages=n)
+    return replace(result, probe=_probe(n, delay_s), **changes)
+
+
+class _Solves:
+    """A stub solve: returns `results` in order and records each tech's settings."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.seen = []
+
+    def __call__(self, tech, route, max_tran_ns, cancel=None, progress=None, sigma=None):
+        self.seen.append((tech.cfg.reduce_algorithm, tech.cfg.pi_per_span))
+        return self.results.pop(0)
+
+
+def _delta(row, i=0):
+    delta = row.deltas[i]
+    assert delta is not None
+    return delta
+
+
+def _no_simulate(*args, **kwargs):
+    raise AssertionError("the same-N column must not be simulated")
+
+
+def test_accurate_cfg_floors_pi_and_unreduces(pdk):
+    cfg = replace(pdk.cfg, pi_per_span=8, reduce_algorithm="ideal-cell", reduce_tau=2e-14)
+    out = accurate.accurate_cfg(cfg)
+    assert (out.reduce_algorithm, out.pi_per_span, out.reduce_tau) == ("none", 10, 2e-14)
+    assert accurate.accurate_cfg(replace(cfg, pi_per_span=12)).pi_per_span == 12
+    assert out.max_stages == cfg.max_stages
+
+
+def test_is_already_accurate(pdk):
+    assert not accurate.is_already_accurate(replace(pdk.cfg, reduce_algorithm="lump",
+                                                    pi_per_span=20))
+    assert not accurate.is_already_accurate(replace(pdk.cfg, reduce_algorithm="none",
+                                                    pi_per_span=9))
+    assert accurate.is_already_accurate(replace(pdk.cfg, reduce_algorithm="none",
+                                                pi_per_span=10))
+
+
+def test_accurate_tech_second_solve_uses_unreduced_cfg(pdk):
+    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    route = _route(pdk)
+    solves = _Solves(_met(route, 5, 1e-9), _met(route, 5, 1.1e-9))
+    accurate.accurate_solve(tech, route, 1.0, solve_fn=solves, simulate_fn=_no_simulate)
+    assert solves.seen == [("ideal-cell", 8), ("none", 10)]
+    assert tech.cfg.reduce_algorithm == "ideal-cell"  # the original is untouched
+
+
+def test_accurate_tech_snapshot_leaves_out_the_reducer(pdk, tmp_path):
+    binary = tmp_path / "reducer"
+    tech = _tech(pdk, reduce_algorithm="ideal-cell", reduce_binary=binary)
+    tech.file_hashes = {str(binary.resolve()): "sha256:aa", "/pdk/cells.lib": "blake3:bb"}
+    variant = accurate.accurate_tech(tech)
+    assert variant.file_hashes == {"/pdk/cells.lib": "blake3:bb"}
+    assert len(tech.file_hashes) == 2  # the original keeps its snapshot
+
+
+def test_same_n_has_two_columns_and_no_extra_simulation(pdk):
+    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    route = _route(pdk)
+    cmp = accurate.accurate_solve(
+        tech, route, 1.0, solve_fn=_Solves(_met(route, 5, 1e-9), _met(route, 5, 1.1e-9)),
+        simulate_fn=_no_simulate)
+    assert cmp.accurate_at_current_n is None
+    assert [title for title, _ in cmp.columns()] == ["Current", "Accurate"]
+    assert accurate.settings_line(cmp) == (
+        "Current: ideal-cell, 8 π/stage · Accurate: none, 10 π/stage")
+
+
+def test_different_n_adds_current_n_column_with_restorer_end(pdk):
+    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    route = _route(pdk)
+    current = _met(route, 5, 1e-9, polarity_fix="restorer")
+    seen = {}
+
+    def simulate(tech, route, n, cancel=None, end=None, max_tran_ns=None):
+        seen.update(n=n, end=end, algorithm=tech.cfg.reduce_algorithm)
+        return _probe(n, 1.2e-9)
+
+    cmp = accurate.accurate_solve(tech, route, 1.0,
+                                  solve_fn=_Solves(current, _met(route, 6, 1.1e-9)),
+                                  simulate_fn=simulate)
+    assert seen["n"] == 5 and seen["algorithm"] == "none"
+    assert seen["end"].kind == "restorer"
+    same_n = cmp.accurate_at_current_n
+    assert same_n is not None and same_n.n_stages == 5 and same_n.status == "met"
+    assert same_n.polarity_fix == "restorer"
+    assert [title for title, _ in cmp.columns()] == ["Current", "Accurate", "Accurate @ N=5"]
+    stages = next(row for row in cmp.rows() if row.name == "n_stages")
+    assert stages.cells == ("5", "6", "5")
+    assert [_delta(stages, i).abs_text for i in range(2)] == ["+1", "0"]
+
+
+def test_failed_side_still_compares(pdk):
+    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    route = _route(pdk)
+    failed = canned_result(route, 1.0, status="failed")
+    cmp = accurate.accurate_solve(tech, route, 1.0,
+                                  solve_fn=_Solves(_met(route, 5, 1e-9), failed),
+                                  simulate_fn=_no_simulate)
+    assert cmp.accurate_at_current_n is None
+    rows = {row.name: row for row in cmp.rows()}
+    assert rows["status"].cells == ("met", "failed")
+    assert rows["delay_rise_s"].cells[1] == "\u2014"
+    assert rows["delay_rise_s"].deltas == (None,)
+
+
+def test_cancel_raises(pdk):
+    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    route = _route(pdk)
+    token = CancelToken()
+
+    def solve(tech, route, max_tran_ns, cancel=None, progress=None, sigma=None):
+        token.cancel()
+        return _met(route, 5, 1e-9)
+
+    with pytest.raises(Cancelled):
+        accurate.accurate_solve(tech, route, 1.0, cancel=token, solve_fn=solve,
+                                simulate_fn=_no_simulate)
+    cancelled = replace(canned_result(route, 1.0, status="cancelled"), n_stages=None)
+    with pytest.raises(Cancelled):
+        accurate.accurate_solve(tech, route, 1.0,
+                                solve_fn=_Solves(_met(route, 5, 1e-9), cancelled),
+                                simulate_fn=_no_simulate)
+
+
+def test_deltas_abs_rel_and_blanks(pdk):
+    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    route = _route(pdk)
+    current = _met(route, 5, 100e-12)
+    better = _met(route, 5, 110e-12)
+    better = replace(better, probe=replace(better.probe, delay_fall_s=current.probe.delay_fall_s
+                                           * 1.005))
+    cmp = accurate.accurate_solve(tech, route, 1.0, solve_fn=_Solves(current, better),
+                                  simulate_fn=_no_simulate)
+    rows = {row.name: row for row in cmp.rows()}
+    rise = _delta(rows["delay_rise_s"])
+    assert (rise.abs_text, rise.rel_text) == ("+10.0 ps", "+10.0%")
+    assert rise.abs_value == pytest.approx(10e-12) and rise.rel_pct == pytest.approx(10.0)
+    assert rows["delay_rise_s"].bold
+    fall = _delta(rows["delay_fall_s"])
+    assert fall.rel_text == "+0.5%" and not rows["delay_fall_s"].bold
+    assert rows["worst_tran_edge"].deltas == (None,)  # a text row
+    assert rows["worst_tran_stage"].deltas == (None,)  # a stage index
+    assert _delta(rows["worst_tran_s"]).abs_text == "0"
+    assert rows["status"].deltas == (None,)
+    # A zero current value has no relative change.
+    output = rows["delay_rise_s"].output
+    assert output is not None
+    zero = accurate.delta_for(output, 0.0, 1e-12)
+    assert zero is not None and zero.rel_text == "\u2014"
+    # Headers are rows of their own, carrying the group's title.
+    assert any(row.name == "" and row.label == "Timing" for row in cmp.rows())
+
+
+def test_to_json_and_text_shapes(pdk):
+    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    route = _route(pdk)
+    cmp = accurate.accurate_solve(
+        tech, route, 1.0, solve_fn=_Solves(_met(route, 5, 100e-12), _met(route, 5, 110e-12)),
+        simulate_fn=_no_simulate)
+    doc = json.loads(json.dumps(cmp.to_json()))
+    assert set(doc) >= {"current", "accurate", "accurate_at_current_n", "settings", "rows"}
+    assert doc["settings"]["accurate"] == {"algorithm": "none", "pi_per_span": 10}
+    rise = next(row for row in doc["rows"] if row["name"] == "delay_rise_s")
+    assert rise["values"] == [pytest.approx(100e-12), pytest.approx(110e-12)]
+    (delta,) = rise["deltas"]
+    assert delta["vs"] == "accurate"
+    assert delta["delta_abs"] == pytest.approx(10e-12)
+    assert delta["delta_rel_pct"] == pytest.approx(10.0)
+    text = cmp.text()
+    assert text.splitlines()[0] == accurate.settings_line(cmp)
+    assert "Δ abs" in text and "Δ rel" in text and "+10.0%" in text
+
+
+@pytest.mark.slow
+def test_accurate_solve_demo_runs_unreduced_fine_mesh(tech):
+    route = replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=1000.0)
+    cmp = accurate.accurate_solve(tech, route, 0.5)
+    assert cmp.current.status == "met" and cmp.accurate.status == "met"
+    accurate_settings, current_settings = cmp.accurate.settings, cmp.current.settings
+    assert accurate_settings is not None and current_settings is not None
+    assert accurate_settings["reduce"]["algorithm"] == "none"
+    assert current_settings["reduce"]["algorithm"] == tech.cfg.reduce_algorithm != "none"
+    assert accurate_settings["pi_per_span"] == max(tech.cfg.pi_per_span, 10)
+    # The accurate probes are new ones, and the deck includes the unreduced extraction.
+    current_keys = {p["key"] for p in cmp.current.probe_keys}
+    assert not current_keys & {p["key"] for p in cmp.accurate.probe_keys}
+    assert cmp.accurate.probe is not None
+    deck = (cmp.accurate.probe.run_dir / "cycle.sp").read_text()
+    assert "lpe_reduced" not in deck and "/lpe/sg13cmos5l_" in deck
+    assert f"{max(tech.cfg.pi_per_span, 10)} pi sections per stage" in deck
+    rise = next(row for row in cmp.rows() if row.name == "delay_rise_s")
+    assert _delta(rise).rel_pct is not None

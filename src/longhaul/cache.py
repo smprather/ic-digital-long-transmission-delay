@@ -235,6 +235,16 @@ def _plain(value):
     return value
 
 
+def reduction_settings(cfg: Config) -> dict:
+    """The cell-netlist reduction inputs: the probe key's `reduce` entry and the
+    Tech's netlist memo key, so a variant with other settings builds its own."""
+    return {"algorithm": cfg.reduce_algorithm, "tau": cfg.reduce_tau,
+            "max_fill": cfg.reduce_max_fill, "r_threshold": cfg.reduce_r_threshold,
+            "short_body_to_rail": cfg.reduce_short_body_to_rail,
+            "binary": str(cfg.reduce_binary),
+            **reduce_merge_overrides(cfg.reduce_algorithm, **cfg.reduce_merge_options())}
+
+
 def _config_settings(tech: "Tech") -> dict:
     """The config-only settings and tool identities that change a simulation."""
     cfg = tech.cfg
@@ -269,11 +279,7 @@ def _config_settings(tech: "Tech") -> dict:
         "lpe_gds": str(cfg.lpe_gds),
         "lpe_prebuilt": [str(Path(d).resolve()) for d in cfg.lpe_prebuilt],
         "lpe_prebuilt_libraries": [str(p) for p in cfg.lpe_prebuilt_libraries],
-        "reduce": {"algorithm": cfg.reduce_algorithm, "tau": cfg.reduce_tau,
-                   "max_fill": cfg.reduce_max_fill, "r_threshold": cfg.reduce_r_threshold,
-                   "short_body_to_rail": cfg.reduce_short_body_to_rail,
-                   "binary": str(cfg.reduce_binary),
-                   **reduce_merge_overrides(cfg.reduce_algorithm, **cfg.reduce_merge_options())},
+        "reduce": reduction_settings(cfg),
         # Resolved sections reach the key via the deck text; contents via file_hashes.
         "models": [{"path": str(m.path), "section": m.section,
                     "corners": list(m.corners), "vths": list(m.vths)} for m in cfg.models],

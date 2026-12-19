@@ -9,7 +9,9 @@ from longhaul.compute import ComputeClient
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 
 SOLVE, SWEEP, OPTIMIZE, CALIBRATE = "solve", "sweep", "optimize", "calibrate"
-_MODES = (SOLVE, SWEEP, OPTIMIZE, CALIBRATE)
+# Accurate solve: a long check beside the interactive Solve, never superseded by it.
+ACCURATE = "accurate"
+_MODES = (SOLVE, SWEEP, OPTIMIZE, CALIBRATE, ACCURATE)
 # An interactive solve is a preview: a new solve supersedes the running one.
 # A study owns its mode's slot until its worker has exited.
 INTERRUPTIBLE = frozenset({SOLVE})

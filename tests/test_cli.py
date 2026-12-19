@@ -131,6 +131,49 @@ def test_solve_reports_the_cuts_chosen_for_an_implicit_default(capsys):
     assert "via_cuts: 1 is below the 2 needed" in capsys.readouterr().err
 
 
+def _canned_comparison(route, max_tran_ns):
+    from longhaul.accurate import AccurateComparison
+
+    current = canned_result(route, max_tran_ns, n_stages=5)
+    accurate = canned_result(route, max_tran_ns, n_stages=5)
+    accurate = replace(accurate, probe=replace(accurate.probe,
+                                               delay_rise_s=accurate.probe.delay_rise_s * 1.1))
+    return AccurateComparison(current, accurate, None,
+                              {"algorithm": "ideal-cell", "pi_per_span": 8},
+                              {"algorithm": "none", "pi_per_span": 10})
+
+
+def _stub_accurate(monkeypatch, seen):
+    def accurate_solve(tech, route, max_tran_ns, cancel=None, sigma=None):
+        seen.append(route.length_um)
+        return _canned_comparison(route, max_tran_ns)
+
+    monkeypatch.setattr("longhaul.cli.accurate_solve", accurate_solve)
+
+
+def test_solve_accurate_prints_comparison(capsys, monkeypatch, tmp_path):
+    seen = []
+    _stub_accurate(monkeypatch, seen)
+    code = main(["solve", "--config", str(CONFIG), "--root", str(tmp_path),
+                 "--set", "length_um=2000", "--accurate"])
+    assert code == 0 and seen == [2000.0]
+    out = capsys.readouterr().out
+    assert "Current: ideal-cell, 8 π/stage · Accurate: none, 10 π/stage" in out
+    assert "Δ abs" in out and "Rise delay" in out and "+10.0%" in out
+
+
+def test_solve_accurate_json(capsys, monkeypatch, tmp_path):
+    _stub_accurate(monkeypatch, [])
+    code = main(["solve", "--config", str(CONFIG), "--root", str(tmp_path),
+                 "--set", "length_um=2000", "--accurate", "--json"])
+    assert code == 0
+    captured = capsys.readouterr()
+    doc = json.loads(captured.out)  # stdout is one JSON document; the table is on stderr
+    assert doc["settings"]["accurate"]["algorithm"] == "none"
+    assert any(row["name"] == "delay_rise_s" for row in doc["rows"])
+    assert "Δ abs" in captured.err
+
+
 def _fast_config(tmp_path: Path) -> Path:
     # pi_per_span=1: these tests check CLI plumbing (labels, registry, sweep
     # files), not wire accuracy; one pi segment per span is far fewer mesh

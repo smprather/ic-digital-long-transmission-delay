@@ -58,17 +58,19 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul import config_update, outputs
+from longhaul.accurate import ACCURATE_PI_PER_SPAN, accurate_solve, is_already_accurate
 from longhaul.calibrate import calibrate_pi
 from longhaul.compute import FARM, LOCAL, window_budget
 from longhaul.config import Range
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
+from longhaul.gui.accurate_window import AccurateWindow
 from longhaul.gui.calibrate_dialog import CalibrateDialog
 from longhaul.gui.config_dialog import ConfigDialog
 from longhaul.gui.log_viewer import LogViewerWindow, bind_log_links
 from longhaul.gui.desktop import open_in_desktop_browser, open_with_desktop_handler
-from longhaul.gui.jobs import OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
+from longhaul.gui.jobs import ACCURATE, OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
 from longhaul.gui.labels import error_text as gui_error_text
 from longhaul.gui.labels import setting_label, vdd_boost_readout, vdd_boost_tooltip
 from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
@@ -143,6 +145,11 @@ _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
                  "budget": "stopped: the probe budget ran out"}
 # How long a close waits for cancelled workers to unwind before it gives up on them.
 SHUTDOWN_TIMEOUT_S = 30.0
+ACCURATE_TIP = ("Re-solve with unreduced cell netlists and at least "
+                f"{ACCURATE_PI_PER_SPAN} π segments per stage, and compare every metric "
+                "with the current settings.")
+ACCURATE_ALREADY_TIP = ("The configuration is already accurate: unreduced netlists and "
+                        f"at least {ACCURATE_PI_PER_SPAN} π segments per stage.")
 # The headline numbers the Solve pane leads with; every other registry entry is Details.
 SUMMARY_METRICS = (("Base delay", "delay_base_s"), ("Late variation delay", "delay_late_s"),
                    ("Arrival window", "window_s"),
@@ -314,7 +321,8 @@ def _title(tech) -> str:
 class MainWindow(QMainWindow):
     def __init__(self, tech: Tech, solve_fn=solve, debounce_ms: int = 300,
                  sweep_solve_fn=None, optimize_search_fn=None,
-                 calibrate_fn=calibrate_pi, session=None) -> None:
+                 calibrate_fn=calibrate_pi, session=None,
+                 accurate_fn=accurate_solve) -> None:
         super().__init__()
         self.tech = tech
         # The launch session, when this window was built by one: File >
@@ -334,6 +342,8 @@ class MainWindow(QMainWindow):
                                      local_max_jobs=tech.cfg.local_max_jobs)
         self._solve_fn = solve_fn
         self._calibrate_fn = calibrate_fn
+        self._accurate_fn = accurate_fn
+        self._accurate_window: AccurateWindow | None = None
         self._debounce_ms = debounce_ms
         # The submitted input snapshot and the result accepted for the revision
         # the inputs still hold. Nothing is shown while a new solve runs.
@@ -568,6 +578,8 @@ class MainWindow(QMainWindow):
         self.run_button.setProperty("primary", True)
         self.run_button.setDefault(True)
         self.run_button.clicked.connect(self._run_now)
+        self.accurate_button = QPushButton("Accurate solve")
+        self.accurate_button.clicked.connect(self.start_accurate_solve)
         self.auto_update_check = QCheckBox("Auto update")
         self.auto_update_check.setChecked(True)
         self.auto_update_check.setToolTip(
@@ -580,6 +592,7 @@ class MainWindow(QMainWindow):
         left_column.addWidget(control_scroll, 1)
         actions = QHBoxLayout()
         actions.addWidget(self.run_button)
+        actions.addWidget(self.accurate_button)
         actions.addWidget(self.auto_update_check)
         actions.addStretch(1)
         left_column.addLayout(actions)
@@ -1134,6 +1147,28 @@ class MainWindow(QMainWindow):
         self._calibrate_dialog.show()
         self._calibrate_dialog.raise_()
         return self._calibrate_dialog
+
+    def open_accurate_window(self) -> AccurateWindow:
+        """Show the one modeless Accurate solve window, creating it on first use."""
+        if self._accurate_window is None:
+            self._accurate_window = AccurateWindow(
+                self, tech_supplier=lambda: self.tech, jobs=self.jobs,
+                accurate_fn=self._accurate_fn)
+        self._accurate_window.show()
+        self._accurate_window.raise_()
+        return self._accurate_window
+
+    def start_accurate_solve(self) -> None:
+        """The Accurate solve button: compare the inputs on screen as they are now."""
+        if self._closing or is_already_accurate(self.tech.cfg):
+            return
+        window = self.open_accurate_window()
+        try:
+            route, limit, sigma = self.route(), self.max_tran_ns(), self.sigma_override()
+        except RouteError as e:
+            window.status_label.setText(gui_error_text(str(e)))
+            return
+        window.start(route, limit, sigma)
 
     def open_config_dialog(self) -> ConfigDialog:
         """Show the one modeless config.toml settings dialog, creating it on first use."""
@@ -1966,6 +2001,11 @@ class MainWindow(QMainWindow):
         self.export_schematic_button.setEnabled(self.diagram.data is not None)
         self.export_report_button.setEnabled(
             has_current and self.jobs.job(SOLVE) is None)
+        accurate_already = is_already_accurate(self.tech.cfg)
+        self.accurate_button.setEnabled(
+            not accurate_already and self.jobs.job(ACCURATE) is None)
+        self.accurate_button.setToolTip(ACCURATE_ALREADY_TIP if accurate_already
+                                        else ACCURATE_TIP)
         text = self.activity_text
         if self.activity_label.text() != text:
             self.activity_label.setText(text)
@@ -2778,7 +2818,8 @@ class MainWindow(QMainWindow):
             return
         for window in list(self.netlist_windows):
             window.close()
-        for aux in (self._log_viewer, self._config_dialog, self._calibrate_dialog):
+        for aux in (self._log_viewer, self._config_dialog, self._calibrate_dialog,
+                    self._accurate_window):
             if aux is not None:
                 aux.close()
         self.save_session_state()

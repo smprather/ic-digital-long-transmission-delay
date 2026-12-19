@@ -1158,7 +1158,7 @@ other sections.
 ### `longhaul solve`
 
 ```sh
-uv run longhaul solve --config X [--solve FILE] [--set KEY=VALUE ...] [--max-tran-ns T] [--json]
+uv run longhaul solve --config X [--solve FILE] [--set KEY=VALUE ...] [--max-tran-ns T] [--json] [--accurate]
 ```
 
 `--set` overrides any scalar `RouteInputs` field except `sides` (the neighbor
@@ -1176,6 +1176,19 @@ objects such as `route`, `probe`, `settings`, `facts`, `geometry`, `variation`,
 `json.loads(stdout)` always works. Exit code 0 for `met` or `cannot_meet`, 1
 for a failed simulation (or a `ConfigError`), 2 for a bad input / `RouteError` /
 `PlanError` / `OSError` / argparse error, 130 on Ctrl-C/cancellation.
+
+`--accurate` checks what the fast settings cost. It solves the route as
+configured, then again with unreduced cell netlists (`[spice.lpe.reduce]
+algorithm = "none"` on the same extractions) and at least 10 π segments per
+stage, everything else unchanged. When the two stage counts differ, the
+configured N is also simulated with the accurate settings. It prints a settings
+line and one table of every metric: a column per result, then a `Δ abs`
+(accurate − current, in the row's unit) and `Δ rel` (% of current) pair per
+comparison; `*` marks a change over 1%. With `--json`, stdout carries the three
+results, the settings and every row with its `delta_abs` (SI) and
+`delta_rel_pct`; the table goes to stderr. The exit code follows the accurate
+solve's status. Unreduced decks are much heavier than reduced ones, so expect a
+longer run and more memory per simulation.
 
 ### Solve file
 
@@ -1328,7 +1341,15 @@ tooltip. Files keep `FOX`/`none`; nothing new is saved.
 Every slider moves one defined step per wheel notch: one grid step for a numeric
 slider, one choice for a discrete one. **Run solve** submits the snapshot the
 controls hold, and **Auto update** (on by default) debounces and submits the
-latest valid snapshot as the inputs settle.
+latest valid snapshot as the inputs settle. **Accurate solve**, between them,
+runs the `longhaul solve --accurate` check on the inputs as they are at the
+click: a modeless window shows its progress with its own **Cancel**, then the
+comparison table (current, accurate and, when the stage counts differ, the
+current N simulated accurately, each with a two-column Δ of abs and rel;
+rows that change by more than 1% are bold) with **Copy text** and **Copy
+JSON**. It runs as its own job, so Solve and Auto update carry on beside it.
+The button is disabled when the config already is accurate (`algorithm =
+"none"` and `pi_per_span` 10 or more).
 
 GUI values use one display format: `µm`, `µm²` and `×` for length, area and
 scale factors, auto-scaled times (`6.46 ns`, `451 ps`), and one unit per table

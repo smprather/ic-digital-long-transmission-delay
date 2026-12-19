@@ -748,3 +748,18 @@ def format_output(output: Output, value: Any) -> str:
         symbol, scale = output.display
         return f"{_render(value * scale, output.sig_digits)} {symbol}"
     return format_si(value, output.unit, output.sig_digits)
+
+
+def format_delta(output: Output, delta: float) -> str:
+    """A signed difference of two `output` values, in the unit the panel shows it."""
+    if delta == 0:
+        return "0"
+    sign = "+" if delta > 0 else ""
+    if output.kind == "integer":
+        return f"{sign}{round(delta)}"
+    if output.template is not None:
+        return sign + output.template.format(value=delta)
+    if output.display is not None:
+        symbol, scale = output.display
+        return f"{sign}{_render(delta * scale, output.sig_digits)} {symbol}"
+    return sign + format_si(delta, output.unit, output.sig_digits)

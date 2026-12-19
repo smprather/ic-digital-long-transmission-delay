@@ -10,12 +10,14 @@ import shlex
 import signal
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
 
 from longhaul import config_update, outputs
+from longhaul.accurate import ACCURATE_PI_PER_SPAN, AccurateComparison, accurate_solve
 from longhaul.calibrate import calibrate_pi, smallest_cell_width_um
 from longhaul.doctor import JOB_NAME_PLACEHOLDER, Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
@@ -264,23 +266,19 @@ def _doctor(args) -> int:
         return run_doctor(args.config, local_only=args.local, emit=emit, cancel=cancel)
 
 
-def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
-               sigma: float | None = None) -> tuple[SolveResult | None, bool]:
-    """Run solve in a worker thread; on Ctrl-C cancel it and wait. Returns (result, interrupted)."""
+def _run_cancellable[T](work: Callable[[CancelToken], T]) -> tuple[T | None, bool]:
+    """Run `work` in a worker thread; on Ctrl-C cancel its token and wait.
+    Returns (result, interrupted)."""
     cancel = CancelToken()
     box: dict = {}
 
-    def work() -> None:
+    def run() -> None:
         try:
-            if sigma is None:
-                box["result"] = solve(tech, route, max_tran_ns, cancel=cancel)
-            else:
-                box["result"] = solve(tech, route, max_tran_ns, cancel=cancel,
-                                      sigma=sigma)
+            box["result"] = work(cancel)
         except BaseException as e:  # re-raised in the main thread
             box["error"] = e
 
-    worker = threading.Thread(target=work, daemon=True)
+    worker = threading.Thread(target=run, daemon=True)
     worker.start()
     interrupted = False
     while worker.is_alive():
@@ -292,6 +290,22 @@ def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     if "error" in box:
         raise box["error"]
     return box.get("result"), interrupted
+
+
+def _run_solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
+               sigma: float | None = None) -> tuple[SolveResult | None, bool]:
+    """Run solve in a worker thread; on Ctrl-C cancel it and wait. Returns (result, interrupted)."""
+    if sigma is None:
+        return _run_cancellable(lambda cancel: solve(tech, route, max_tran_ns, cancel=cancel))
+    return _run_cancellable(lambda cancel: solve(tech, route, max_tran_ns, cancel=cancel,
+                                                 sigma=sigma))
+
+
+def _run_accurate(tech: Tech, route: RouteInputs, max_tran_ns: float,
+                  sigma: float | None = None) -> tuple[AccurateComparison | None, bool]:
+    """`_run_solve` for the accurate comparison."""
+    return _run_cancellable(lambda cancel: accurate_solve(tech, route, max_tran_ns,
+                                                          cancel=cancel, sigma=sigma))
 
 
 def _print_summary(result: SolveResult, stream=None) -> None:
@@ -358,6 +372,8 @@ def _solve(args) -> int:
     if ("via_cuts" not in overrides
             and not (solve_file is not None and "via_cuts" in solve_file.values)):
         route = promote_via_cuts(tech.cfg, tech.stack, route)
+    if getattr(args, "accurate", False):
+        return _print_accurate(args, *_run_accurate(tech, route, max_tran_ns, sigma=sigma))
     result, interrupted = _run_solve(tech, route, max_tran_ns, sigma=sigma)
     # JSON mode keeps stdout to one document; the human rendering goes to stderr.
     if (log_path := _active_log(args)) is not None:
@@ -369,6 +385,20 @@ def _solve(args) -> int:
     if interrupted:
         return 130
     return 0 if result.status in ("met", "cannot_meet") else 1
+
+
+def _print_accurate(args, comparison: AccurateComparison | None, interrupted: bool) -> int:
+    """`solve --accurate`: the comparison table, or its JSON with the table on stderr."""
+    if (log_path := _active_log(args)) is not None:
+        print(f"log: {log_path}", file=sys.stderr if args.json else sys.stdout)
+    if comparison is None:
+        return 130
+    if args.json:
+        print(json.dumps(comparison.to_json(), indent=2))
+    print(comparison.text(), file=sys.stderr if args.json else None)
+    if interrupted:
+        return 130
+    return 0 if comparison.accurate.status in ("met", "cannot_meet") else 1
 
 
 def _calibrate(args) -> int:
@@ -841,6 +871,10 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--max-tran-ns", type=float, default=None,
                            help="maximum stage transition in ns (default: from config)")
             p.add_argument("--json", action="store_true", help="print the full result as JSON")
+            p.add_argument("--accurate", action="store_true",
+                           help="also solve with unreduced cell netlists and at least "
+                                f"{ACCURATE_PI_PER_SPAN} pi segments per stage, and compare "
+                                "every metric")
         if name == "calibrate":
             p.add_argument("--solve", type=Path, default=None,
                            help="start from this Solve TOML file (see README)")
