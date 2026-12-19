@@ -246,3 +246,83 @@ def test_decap_cells_discovered_in_natural_order(catalog):
     assert decap8.name == "sg13cmos5l_decap_8"
     assert (decap8.power_pin, decap8.ground_pin) == ("VDD", "VSS")
     assert decap8.width_um > 0 and decap8.height_um > 0
+
+
+# --- Issue #61: the LEF pre-filter keeps clock and aux-rail cells, and explains --
+
+
+class _Pin:
+    def __init__(self, name, direction, use=None):
+        self.name, self.direction, self.use = name, direction, use
+
+
+class _Macro:
+    def __init__(self, *pins):
+        self._pins = pins
+
+    def pins(self):
+        return list(self._pins)
+
+
+_RAILS = (_Pin("VDD", "inout", "power"), _Pin("VSS", "inout", "ground"))
+
+
+@pytest.mark.parametrize("pins,rail_pins", [
+    ((_Pin("A", "input", "signal"), _Pin("Y", "output", "signal")), {}),
+    ((_Pin("A", "input"), _Pin("Y", "output")), {}),
+    ((_Pin("A", "input", "clock"), _Pin("Y", "output", "clock")), {}),
+    ((_Pin("A", "input"), _Pin("Y", "output"), _Pin("VNW", "inout", "analog")),
+     {"VNW": "power"}),
+    ((_Pin("A", "input"), _Pin("Y", "output"), _Pin("VPW", "inout")), {"VPW": "ground"}),
+])
+def test_the_lef_prefilter_accepts_clock_and_mapped_aux_rail_cells(pins, rail_pins):
+    from longhaul.catalog import _lef_rejection
+
+    assert _lef_rejection(_Macro(*_RAILS, *pins), rail_pins) is None
+
+
+@pytest.mark.parametrize("pins,reason", [
+    ((_Pin("A", "input"), _Pin("Y", "output"), _Pin("VNW", "inout", "analog")),
+     "found 3 (A, Y, VNW)"),
+    ((_Pin("A", "input", "analog"), _Pin("Y", "output")), "USE ANALOG"),
+    ((_Pin("A", "input"), _Pin("B", "input")), "found input, input"),
+])
+def test_the_lef_prefilter_names_why_it_rejects_a_macro(pins, reason):
+    from longhaul.catalog import _lef_rejection
+
+    assert reason in _lef_rejection(_Macro(*_RAILS, *pins), {})
+
+
+def test_a_rejected_lef_macro_and_an_empty_liberty_are_reported(tmp_path):
+    from longhaul.catalog import _prefilter_warnings
+    from longhaul.liberty import LoadedLibrary
+
+    class _Lef:
+        macros = {"buf_1": _Macro(*_RAILS, _Pin("A", "input"), _Pin("Y", "output"),
+                                  _Pin("VNW", "inout", "analog")),
+                  "other": _Macro(*_RAILS, _Pin("A", "input"), _Pin("B", "input"))}
+
+        def macro_names(self):
+            return list(self.macros)
+
+        def macro(self, name):
+            return self.macros[name]
+
+    class _Doc:
+        def cells(self):
+            return []
+
+    cfg = load_config(CONFIG)
+    cfg = replace(cfg, cell_regex=r"buf_\d+")
+    warnings = _prefilter_warnings(cfg, _Lef(), [LoadedLibrary(tmp_path / "lvt.lib", "lvt",
+                                                                _Doc())], {})
+    assert len(warnings) == 2
+    assert warnings[0].startswith("buf_1 dropped by the LEF pre-filter: needs exactly two")
+    assert "lvt.lib: contributes no cells" in warnings[1]
+
+
+def test_the_demo_catalog_has_no_prefilter_warnings():
+    cfg = load_config(CONFIG)
+    libs, _pvt, _th = load_libraries(cfg)
+    catalog = build_catalog(cfg, libs)
+    assert not [w for w in catalog.warnings if "pre-filter" in w or "contributes no" in w]

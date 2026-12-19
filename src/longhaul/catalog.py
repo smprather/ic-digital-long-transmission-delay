@@ -312,14 +312,27 @@ def _lef_details(name: str, macro, in_pin: str, out_pin: str,
     return power, ground, layers.pop()
 
 
-def _is_one_in_one_out_macro(macro) -> bool:
-    """True when `macro` has exactly one signal input and one signal output pin."""
-    non_rail = [p for p in macro.pins() if p.use not in ("power", "ground")]
+def _lef_rejection(macro, rail_pins: Mapping[str, str]) -> str | None:
+    """Why `macro` is not a 1-in/1-out repeater candidate, or None when it is.
+
+    Rails are pins with USE POWER/GROUND or named in `cells.rail_pins` (an
+    auxiliary well or body pin may carry any USE). The two remaining pins
+    must be one input and one output, with USE SIGNAL, CLOCK or none.
+    """
+    non_rail = [p for p in macro.pins()
+                if p.use not in ("power", "ground") and p.name not in rail_pins]
     if len(non_rail) != 2:
-        return False
-    if not all(p.use in (None, "signal") for p in non_rail):
-        return False
-    return {p.direction for p in non_rail} == {"input", "output"}
+        names = ", ".join(p.name for p in non_rail) or "none"
+        return (f"needs exactly two non-rail LEF pins, found {len(non_rail)} ({names}); "
+                f"map auxiliary rail pins in [cells.rail_pins]")
+    odd = [p for p in non_rail if p.use not in (None, "signal", "clock")]
+    if odd:
+        return (f"LEF pin {odd[0].name} has USE {odd[0].use.upper()}, not SIGNAL or CLOCK; "
+                f"map it in [cells.rail_pins] if it is a rail")
+    directions = sorted(str(p.direction) for p in non_rail)
+    if directions != ["input", "output"]:
+        return f"needs one LEF input and one output pin, found {', '.join(directions)}"
+    return None
 
 
 def lef_cell_candidates(cfg: Config, lef: lef_tools.LefLibrary) -> tuple[str, ...]:
@@ -327,8 +340,31 @@ def lef_cell_candidates(cfg: Config, lef: lef_tools.LefLibrary) -> tuple[str, ..
     rx = re.compile(cfg.cell_regex)
     return tuple(sorted(
         name for name in lef.macro_names()
-        if rx.fullmatch(name) is not None and _is_one_in_one_out_macro(lef.macro(name))
+        if rx.fullmatch(name) is not None
+        and _lef_rejection(lef.macro(name), cfg.rail_pins) is None
     ))
+
+
+def _prefilter_warnings(cfg: Config, lef: lef_tools.LefLibrary,
+                        libraries: list[LoadedLibrary],
+                        cells: Mapping[tuple[str, str, int], Cell]) -> list[str]:
+    """Explain what the LEF pre-filter kept out of Liberty, which never sees it."""
+    rx = re.compile(cfg.cell_regex)
+    read = {name for lib in libraries for name in lib.doc.cells()}
+    warnings = []
+    for name in sorted(lef.macro_names()):
+        if rx.fullmatch(name) is None or name in read:
+            continue  # a cell Liberty read is explained by the catalog itself
+        reason = _lef_rejection(lef.macro(name), cfg.rail_pins)
+        if reason is not None:
+            warnings.append(f"{name} dropped by the LEF pre-filter: {reason}")
+    used = {cell.name for cell in cells.values()}
+    for lib in libraries:
+        if not any(name in used for name in lib.doc.cells()):
+            warnings.append(
+                f"{lib.path}: contributes no cells; only cells matching cells.regex "
+                f"with a 1-in/1-out macro in [lef] files are read (is its LEF missing?)")
+    return warnings
 
 
 def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
@@ -426,6 +462,7 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
                 aux_rails=aux_rails,
                 transition_tables=_transition_tables(out, inp.name, time_s, cap_f))
     decaps = _build_decaps(cfg, lef, dup_macros, subckts, dup_subckts)
+    warnings += _prefilter_warnings(cfg, lef, libraries, cells)
     return Catalog(cells, warnings, decaps)
 
 
