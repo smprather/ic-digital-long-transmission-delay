@@ -20,6 +20,25 @@ def test_help_without_topic_lists_topics(capsys):
         assert topic in out
 
 
+def test_install_skills_list_writes_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert main(["install-skills", "--list"]) == 0
+    assert "longhaul-debugging" in capsys.readouterr().out
+    assert not (tmp_path / "longhaul").exists()
+    assert not (tmp_path / ".agents").exists()
+
+
+def test_install_skills_cli_roundtrip(tmp_path, capsys):
+    assert main(["install-skills", str(tmp_path)]) == 0
+    skill = tmp_path / ".agents/skills/longhaul-debugging/SKILL.md"
+    assert skill.is_file()
+    capsys.readouterr()
+    skill.write_text("user edits\n")
+    assert main(["install-skills", str(tmp_path)]) == 1
+    assert "--force" in capsys.readouterr().err
+    assert main(["install-skills", str(tmp_path), "--force"]) == 0
+
+
 def test_solve_help_epilog_states_contract(capsys):
     with pytest.raises(SystemExit) as exited:
         main(["solve", "--help"])

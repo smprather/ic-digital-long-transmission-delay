@@ -837,6 +837,33 @@ def _demo(args) -> int:
     return _solve(args)
 
 
+def _install_skills_cmd(args) -> int:
+    """Install (or list) the bundled agent skills; creates no run directory."""
+    from longhaul.skill_install import bundled_skills, install_skills, skill_description
+
+    if args.list:
+        for skill_md in bundled_skills():
+            print(f"{skill_md.parent.name} — {skill_description(skill_md)}")
+        return 0
+    target = Path.home() if args.global_ else Path(args.path)
+    try:
+        written = install_skills(target, force=args.force, dry_run=args.dry_run)
+    except FileExistsError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"error: cannot read or write {e.filename or 'a file'}: "
+              f"{e.strerror or e}", file=sys.stderr)
+        return 2
+    verb = "would write" if args.dry_run else "wrote"
+    for path in written:
+        print(f"{verb} {path}")
+    if written and not args.dry_run:
+        print("Agents: ask your user before installing; the skill loads in a "
+              "new session in some harnesses, or read the file directly now.")
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="longhaul", formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -943,6 +970,22 @@ def _parser() -> argparse.ArgumentParser:
                    help="maximum stage transition in ns (default: from config)")
     p.add_argument("--json", action="store_true", help="print the full result as JSON")
     p.set_defaults(handler=_demo)
+    p = sub.add_parser("install-skills",
+                       help="install the bundled AI-agent skill(s) for "
+                            "Claude Code/OpenCode/Codex",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       epilog=COMMAND_EPILOGS["install-skills"])
+    p.add_argument("path", nargs="?", default=".",
+                   help="project directory to install into (default: .)")
+    p.add_argument("--global", dest="global_", action="store_true",
+                   help="install into the home directory instead of path")
+    p.add_argument("--list", action="store_true",
+                   help="list the bundled skills without installing")
+    p.add_argument("--force", action="store_true",
+                   help="overwrite a differing existing skill copy")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print what would be written, writing nothing")
+    p.set_defaults(handler=None)
     p = sub.add_parser("help", help="show topic help (longhaul help <topic>)",
                        formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("topic", nargs="?", choices=sorted(TOPICS),
@@ -981,6 +1024,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(TOPICS[args.topic])
         return 0
+    if args.command == "install-skills":
+        return _install_skills_cmd(args)
     previous_run = None
     run_pinned = False
     log_path = None

@@ -88,6 +88,17 @@ required, no ~/pdk checkout). Flags behave as in solve; --gui opens the
 GUI on the demo config instead.
 {_LOG_LINE}
 {_EXIT_LINE}""",
+    "install-skills": """\
+Installs the bundled AI-agent skill(s) (SKILL.md for Claude Code /
+OpenCode / Codex) into <path>/.agents/skills/ and <path>/.claude/skills/
+(default path: the current directory; --global: your home directory).
+Ask your user before installing. A destination you have modified is
+refused (exit 1) unless --force; identical copies are skipped.
+--list previews the bundled skills without writing anything; --dry-run
+prints what would be written. Exit 0 on success, 2 on I/O error.
+Creates no run directory and prints no log: line. Some harnesses load
+new skills only next session — read the installed SKILL.md directly to
+use it immediately.""",
 }
 
 TOPICS: dict[str, str] = {
