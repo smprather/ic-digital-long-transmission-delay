@@ -684,6 +684,8 @@ class _Track(QWidget):
         column.addWidget(self.strip)
         self.slider.valueChanged.connect(lambda _: self.strip.update())
         self.strip.strideChanged.connect(self.slider.setPageStep)
+        self.strip.strideChanged.connect(
+            lambda _stride: self.slider.set_page_positions(self.strip.labelled()))
         self.slider.setPageStep(1)
 
 
@@ -909,8 +911,7 @@ class FloatSlider(_Row, QWidget):
         phase = -round(self._at(self._lo) / self._step)
         self.track.strip.set_model(texts, phase)
         # PageUp/PageDown land on labelled values rather than a fixed stride.
-        self._slider.set_page_positions(
-            [k - self._lo for k in self.track.strip.labelled()])
+        self._slider.set_page_positions(self.track.strip.labelled())
         self._sync_readout_visibility()
 
     def _sync_readout_visibility(self) -> None:

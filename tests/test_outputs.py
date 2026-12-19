@@ -180,6 +180,10 @@ def test_missing_inputs_give_none(result):
     (1.1e-18 * 500, "F/um", "550 aF/um"),
     (-1.5e-12, "s", "-1.50 ps"),
     (2.5e-15, "J", "2.50 fJ"),
+    (1e27, "m", "1.00 Rm"),
+    (-1e27, "m", "-1.00 Rm"),
+    (1e33, "m", "1.00e+03 Qm"),
+    (-999.6e-12, "s", "-1.00 ns"),
 ])
 def test_format_si(value, unit, text):
     assert outputs.format_si(value, unit) == text
@@ -229,6 +233,7 @@ def test_delay_per_length_uses_late_variation_delay_in_ps_per_mm(result):
 
 
 @pytest.mark.parametrize("value, unit, expected", [
+    (-1e27, "m", (1e-27, "Rm")), (1e30, "m", (1e-30, "Qm")),
     (7.31e-9, "s", (1e9, "ns")), (999.6e-12, "s", (1e9, "ns")),
     (3e-12, "W/GHz", (1e12, "pW/GHz")), (5.0, "x", (1.0, "x")), (0.0, "J", (1.0, "J")),
 ])

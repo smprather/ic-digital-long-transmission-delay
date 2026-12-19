@@ -19,7 +19,9 @@ if TYPE_CHECKING:
 EM_DASH = "\u2014"
 
 # Prefix ladder with "" at index 8, so a prefix index of -8..8 maps to y..Y.
-_PREFIXES = ("y", "z", "a", "f", "p", "n", "u", "m", "", "k", "M", "G", "T", "P", "E", "Z", "Y")
+_PREFIXES = ("q", "r", "y", "z", "a", "f", "p", "n", "u", "m", "",
+             "k", "M", "G", "T", "P", "E", "Z", "Y", "R", "Q")
+_UNPREFIXED_INDEX = _PREFIXES.index("")
 
 # Leading unit token -> (canonical symbol, scale to that symbol's base unit).
 _CANONICAL = {
@@ -680,12 +682,23 @@ def _render(mantissa: float, sig: int = SIG_DIGITS) -> str:
     return f"{rounded:.{decimals}f}"
 
 
+def _si_factor(value: float, scale: float, sig: int) -> tuple[float, str]:
+    exponent = math.floor((math.log10(abs(value)) + math.log10(scale)) / 3)
+    index = max(0, min(len(_PREFIXES) - 1, exponent + _UNPREFIXED_INDEX))
+    factor = scale * 10.0 ** (-3 * (index - _UNPREFIXED_INDEX))
+    if index < len(_PREFIXES) - 1 and float(f"{abs(value) * factor:.{sig}g}") >= 1000:
+        index += 1
+        factor = scale * 10.0 ** (-3 * (index - _UNPREFIXED_INDEX))
+    return factor, _PREFIXES[index]
+
+
 def format_si(value: float | None, unit: str, sig: int = SIG_DIGITS) -> str:
     """`value` with an SI prefix chosen from its magnitude, at `sig` significant digits.
 
     The leading unit token carries the prefix; a denominator such as `/um` or
     `/GHz` is left alone. A token that is not a prefixable SI unit renders
-    unprefixed. Never emits a mantissa of 1000: the prefix is bumped instead.
+    unprefixed. The prefix advances at 1000, with scientific notation beyond
+    the largest prefix.
     """
     if value is None:
         return EM_DASH
@@ -699,13 +712,10 @@ def format_si(value: float | None, unit: str, sig: int = SIG_DIGITS) -> str:
     if canonical is None:
         return f"{_render(value, sig)} {unit}"
     symbol, scale = canonical
-    base = value * scale
-    index = max(-8, min(8, math.floor(math.log10(abs(base)) / 3)))
-    mantissa = base / 10.0 ** (3 * index)
-    if float(f"{mantissa:.{sig}g}") >= 1000.0:
-        index += 1
-        mantissa = base / 10.0 ** (3 * index)
-    return f"{_render(mantissa, sig)} {_PREFIXES[index + 8]}{symbol}{suffix}"
+    factor, prefix = _si_factor(value, scale, sig)
+    mantissa = value * factor
+    text = f"{mantissa:.{sig - 1}e}" if abs(mantissa) >= 1000 else _render(mantissa, sig)
+    return f"{text} {prefix}{symbol}{suffix}"
 
 
 def si_prefix(value: float, unit: str) -> tuple[float, str]:
@@ -720,11 +730,8 @@ def si_prefix(value: float, unit: str) -> tuple[float, str]:
     if canonical is None or value == 0 or not math.isfinite(value):
         return 1.0, unit
     symbol, scale = canonical
-    base = value * scale
-    index = max(-8, min(8, math.floor(math.log10(abs(base)) / 3)))
-    if float(f"{base / 10.0 ** (3 * index):.{SIG_DIGITS}g}") >= 1000.0:
-        index += 1
-    return scale * 10.0 ** (-3 * index), f"{_PREFIXES[index + 8]}{symbol}{suffix}"
+    factor, prefix = _si_factor(value, scale, SIG_DIGITS)
+    return factor, f"{prefix}{symbol}{suffix}"
 
 
 def format_output(output: Output, value: Any) -> str:

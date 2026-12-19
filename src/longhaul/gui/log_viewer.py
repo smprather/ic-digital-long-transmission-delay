@@ -1,6 +1,7 @@
 """Modeless tabbed log viewer with syntax highlighting, live tailing, and search."""
 
 import codecs
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -301,7 +302,7 @@ class LogTab(QWidget):
             return False
         if compiled_filter is not None:
             matched = compiled_filter.search(line) is not None
-            return (not matched) if self._query.invert_filter else matched
+            return (not matched) if self._active_invert else matched
         return True
 
     def _ingest_text(self, chunk: str, *, reset: bool) -> None:
@@ -396,8 +397,8 @@ class LogTab(QWidget):
             self._set_placeholder(f"(log file not found yet: {self.path})")
             return
         try:
-            st = self.path.stat()
             with open(self.path, "rb") as handle:
+                st = os.fstat(handle.fileno())
                 if st.st_size > MAX_TAIL_READ_BYTES:
                     handle.seek(st.st_size - MAX_TAIL_READ_BYTES)
                     raw = handle.read()
@@ -405,12 +406,13 @@ class LogTab(QWidget):
                     raw = raw[nl + 1:] if nl >= 0 else b""
                 else:
                     raw = handle.read()
+                offset = handle.tell()
         except OSError as exc:
             self._set_placeholder(f"(cannot read {self.path}: {exc})")
             return
         self._placeholder = False
         self._file_id = (st.st_dev, st.st_ino)
-        self._offset = st.st_size
+        self._offset = offset
         self._ingest_text(self._decoder.decode(raw, final=False), reset=True)
 
     def poll(self) -> bool:
