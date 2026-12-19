@@ -1329,10 +1329,10 @@ Save, Save as... and Load... buttons.
 The window has three main tabs: **Solve**, **Sweep** and **Optimize**. The Solve
 tab puts the inputs and the results side by side in a draggable splitter. The
 input pane is grouped by teal section headings: **Inputs**, **Geometry**,
-**Same layer**, **Below**, **Above**, **Load** and **Supply**. **Inputs**
+**Same Layer**, **Below**, **Above**, **Load** and **Supply**. **Inputs**
 leads with **Length**, **Vth**, **Family**, **Drive**, **Routing layer**,
 **Max transition** and **N sigma**.
-**Geometry** holds Width, Spacing and Via cuts. **Same layer** holds
+**Geometry** holds Width, Spacing and Via cuts. **Same Layer** holds
 the inline `Side routes` controls (see [Side routes](#side-routes) below)
 and, on the Solve tab, the track plan drawn to scale. **Below** opens with a **Metal below**
 checkbox and the layer combo on the same row, with **Below density** and
@@ -1357,6 +1357,8 @@ rows that change by more than 1% are bold) with **Copy text** and **Copy
 JSON**. It runs as its own job, so Solve and Auto update carry on beside it.
 The button is disabled when the config already is accurate (`algorithm =
 "none"` and `pi_per_span` 10 or more).
+
+![The Accurate solve window for a 2 mm route: current and accurate columns with the abs and rel deltas, rows changing by more than 1% in bold](docs/images/accurate-solve.png)
 
 GUI values use one display format: `µm`, `µm²` and `×` for length, area and
 scale factors, auto-scaled times (`6.46 ns`, `451 ps`), and one unit per table
@@ -1580,7 +1582,7 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 ![A layer sweep with four metrics, each layer over its adjacent layers below and above](docs/images/sweep-tab.png)
 
 - Pick the x axis under **Primary axis** and up to three **Group by**
-  parameters, each with values or a range; **While layer varies** sets the
+  parameters, each with values or a range; **While Layer Varies** sets the
   adjacent-layer rules. Those rule combos carry the same **Metal below** /
   **Metal above** checkboxes as the Solve tab: unchecked is the
   `fox`/`none` rule. The fixed-values table holds every parameter the sweep
@@ -1619,17 +1621,17 @@ measured step fills the table (drive, **π count** with a tooltip naming
 `path.pi_per_span`, delay and transition error, pass) as it lands; **Cancel**
 stops the run, and the dialog takes no answer
 from a cancelled run. When the run finishes, the answer line
-(`pi_per_span = N`) is shown: **Apply to this window** adopts the count for
-every tab's future solves and re-solves, and **Copy config line** puts the
-line on the clipboard for the config file. Applying only changes this
-window's solves; the shipped config keeps its value until you edit it.
+(`pi_per_span = N`) is shown: **Apply to this session** adopts the count for
+every tab's future solves and re-solves, without touching the config file, and
+**Write to config…** picks a TOML file (the current config pre-selected) and
+writes `[path].pi_per_span` into it, keeping its comments.
 
 #### Side routes
 
 All three tabs inline the **Side routes** controls directly in the setup
 panel. There is no on/off switch: the neighbors are always simulated, and each
 does what its mode says. In the Solve and Optimize tabs the controls sit in the
-**Same layer** section; in the Sweep tab they sit just above the parameter
+**Same Layer** section; in the Sweep tab they sit just above the parameter
 table, since that table lists only what a sweep can vary. The controls hold, for
 each neighbor wire beside the victim:
 
@@ -1660,7 +1662,7 @@ and two shared fields:
   those fields, and choosing launched again restores the values typed before.
   A static0 or shield side is untouched either way.
 
-The Solve tab's **Same layer** section also draws the track plan to scale: the victim on its
+The Solve tab's **Same Layer** section also draws the track plan to scale: the victim on its
 track between the two neighbor centerlines, with the wire width, the space
 between the victim and a neighbor wire, and that space against the requested
 minimum space (`spacing_factor` times the LEF minimum spacing) —
@@ -2071,12 +2073,12 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   **Import Solve tab parameters** to replace the snapshot explicitly. The
   settings scroll; **Run optimization**
   stays pinned under them, and the file buttons and status line share the bottom
-  bar with **Apply selected** and **Apply best**. The shared footer **Cancel**
+  bar with **Solve selected** and **Solve best**. The shared footer **Cancel**
   stops the run.
-- **Fixed parameters** is a heading over every anchored field, always shown,
+- **Fixed Parameters** is a heading over every anchored field, always shown,
   in the Solve tab's section order: length and N sigma (**Inputs**);
   spacing and via cuts (**Geometry**); the inline side-routes controls
-  (**Same layer**); **Metal below** with the layer below, below density and below
+  (**Same Layer**); **Metal below** with the layer below, below density and below
   scale (**Below**); **Metal above** with the layer above, above density
   and above scale (**Above**); end load (**Load**); supply-pin resistance
   (**Supply**). The Metal
@@ -2086,33 +2088,35 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   the settings confirms it, side routes included. The detail
   panel has no Cap mult row; its Below/above row shows the density and
   scale together, e.g. `Metal3 (0.3, ×1.2)`.
-- **Objective** has the hint `Weights; delay defaults to 1. Each term is divided
-  by the fixed reference design's value.` Late variation delay starts at 1.0,
-  and the arrival window, energy and area at 0.0. Raise any term to trade it
+- **Weighted Objectives** holds one weight per term; each term is divided by
+  the fixed reference design's value. Late variation delay starts at 1.0, and
+  the arrival window, energy and area at 0.0. Raise any term to trade it
   against the others.
-- **Knobs** has the hint `Locked = one value; Search = free to optimize.` Each
-  non-monotonic knob has a typed **Locked / Search** field, including
-  **Max transition**; spacing is always locked because more spacing only helps.
-  A numeric search knob has an explicit **Range** (`min`, `max`, `step`)
-  or **List** editor; categorical knobs take a comma list or `all`. Search
-  tuning (candidates in flight, convergence criteria, restarts) is behind its
-  own collapsible control, next to the search name and new-probe budget.
+- **Search Parameters** lists every non-monotonic knob, **Max transition**
+  included; spacing is always locked because more spacing only helps. A padlock
+  leads each knob row: closed locks the knob to one value, open searches it. A
+  numeric search knob has an explicit **Range** (`min`, `max`, `step`) or
+  **List** editor; a categorical knob is a checklist of its choices.
+- **Optimization Settings** holds the search name, **Max new sims** (cache hits
+  are free), **Candidates in flight**, **Convergence criteria (%)** and
+  **Restarts**, always shown.
 - The summary above the table carries the best design with units and says how
   many candidates were rejected; the run name and state appear once in the
   header, and the bottom bar carries live progress.
 - The sortable results table keeps Pareto rows in bold and shows base delay,
   late variation delay, window and both whole-route sigmas alongside stages,
   energy and area. **Show** filters **Feasible**, **Failed** or
-  **All** rows, and a **Reason** column names the cap or failure for the rows
-  that have one.
-- **Apply selected** uses the row currently selected; **Apply best** and a
+  **All** rows; hovering a cell of a rejected or failed row names the cap or
+  failure.
+- **Solve selected** uses the row currently selected; **Solve best** and a
   double-click use the winning candidate. Both set the Solve tab to that exact
   route and **Max transition** and re-solve it.
 - The scatter under the table (drag the divider between them to trade height)
   plots any two numeric columns, late variation delay against energy by default,
-  each axis linear or **log**. **Color by** takes any column (an ordered one,
-  such as stages, as a scale) and **Size by** an optional physical magnitude; the
-  key beside the plot explains the colours, the sizes and the marks, so nothing
+  each axis linear or **log**. **Color** takes any column (an ordered one,
+  such as stages, as a scale), **Size** an optional physical magnitude and
+  **Symbol** an optional discrete column; the
+  key beside the plot explains the colours, the sizes, the symbols and the marks, so nothing
   covers the data. Hovering a dot shows a card with the plotted pair first, then
   the other measurements and the searched knobs, then the locked parameters.
 - Selecting a row rings its dot and clicking a dot selects its row, both by
@@ -2135,7 +2139,7 @@ a filter for that column: a checklist with row counts for a discrete column
 display unit for a continuous one (with an option to keep rows that have no
 value). A funnel is solid while its column is filtered. Every indicator follows
 the rows that pass: ranks and the bold front rows are recomputed over them, the
-best design (the summary, the scatter star and **Apply best shown**) is the
+best design (the summary, the scatter star and **Solve best shown**) is the
 best of them, and the summary says when the run's own winner is filtered out;
 the scatter refits and draws only them, and the status line under the table reads
 `showing 37 of 412 · 2 filters (Layer, Energy (pJ)) · bold = Pareto front over

@@ -1,0 +1,52 @@
+{
+  "longhaul_version": "2026.12.9",
+  "commit": "e46951ba86",
+  "source_dirty": false,
+  "taken": "2026-12-19",
+  "config": "src/longhaul/demo/demo.toml (packaged demo, real ngspice solves)",
+  "platform": "Qt offscreen, scripts/readme_shots.py",
+  "images": {
+    "solve-results.png": {
+      "shows": "Solve tab, Results view: the demo's default 5 mm route, Auto update solve",
+      "width": 1440,
+      "height": 900,
+      "sha256": "52ef18c1a7416d74b6093bbd0200ad17ee33f1b0bae27f3edbfbd50372d2f744"
+    },
+    "waveform.png": {
+      "shows": "Solve tab, End-of-line waveform view of the same 5 mm route",
+      "width": 1440,
+      "height": 900,
+      "sha256": "c20e0d70ec5232e7666aabf5212b0194ccee3f51bf996f51c70e02c61c2a40c4"
+    },
+    "accurate-solve.png": {
+      "shows": "Accurate solve window on the default route at 2 mm: current vs unreduced netlists at >= 10 pi/stage, with the abs/rel deltas",
+      "width": 1100,
+      "height": 860,
+      "sha256": "741b364c4095f070c38d107f2b724bcc1e0830d459e6036706cfd4f31b0edd61"
+    },
+    "sweep-tab.png": {
+      "shows": "Sweep tab: buf_4 at 2 mm, 0.5 ns, layers Metal1..TopMetal1, outputs delay_base_s, worst_tran_s, n_stages, energy_cycle_j",
+      "width": 1600,
+      "height": 1000,
+      "sha256": "d29e0584b1acd69b453f78d2b06beacca105f41af1400c27d2db7bb1116631f7"
+    },
+    "optimize-tab.png": {
+      "shows": "Optimize tab: buf, 2 mm, 0.5 ns, drive and width_factor free, delay 1.0 + energy 0.5, budget 60 sims",
+      "width": 1440,
+      "height": 900,
+      "sha256": "773d548a989bdb1b4603540b87667c4df386b79ef57e7c07148d59afcf4959e9"
+    },
+    "optimize-scatter.png": {
+      "shows": "Optimize tab: 1.5 mm, 0.5 ns, family/drive/width/layer free, delay 1.0 + energy 0.5 + area 0.25, budget 150 sims",
+      "width": 1440,
+      "height": 900,
+      "sha256": "b97fdb58f76f3ea3f7d242b56c6bb8ee8374266348f8a00b115d61a5fb8e05e2"
+    },
+    "waveform-sides.png": {
+      "shows": "Solve tab waveform: 2 mm route between two opposite-polarity neighbors",
+      "width": 1440,
+      "height": 900,
+      "sha256": "74c79180d57d519aaf87c7109949c71f3aa03123fa781f342bd277870da65f26"
+    }
+  }
+}
