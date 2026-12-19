@@ -284,8 +284,8 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
                                  pdk.catalog, r, wire, 2, "rise", end=end,
                                  netlists=netlists, max_tran_ns=0.5)
     expected = {
-        "cycle": (495, "b06d32d18a6c24690045c989f8f73da93bb68e06738a158f6fcf7c23b995f3d3"),
-        "active": (1641, "23a49b8525363125bf56c9172bb2f5eb8d02066cc8a39e64072b92ab699f578e"),
+        "cycle": (497, "5e5202238a7a4d61382ffd81b68ac1ea0e9ae7bfcd75b41f01424690a25f755b"),
+        "active": (1643, "8a310fd507eb134672b67710efb1f612e7295264dcb476b207ee08344af13947"),
         "spectre": (456, "39f2c031f70e1d54ad237c896beed7a592ff8819423784eb779f09e58cb8eb4a"),
     }
     for name, built in (("cycle", lumped), ("active", active), ("spectre", spectre)):

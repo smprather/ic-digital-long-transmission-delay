@@ -190,14 +190,15 @@ def _farm_settings(cfg, tech, config: Path, run: RunPaths) -> _Farm | None:
 
 def _measure(outcome: ProbeOutcome, route, end) -> tuple[float, float, float]:
     """Rise delay, fall delay and worst transition of one probe outcome."""
-    from longhaul.active_deck import CYCLE, CycleTiming, derive_cycle
+    from longhaul.active_deck import CYCLE, CycleTiming, cycle_arrivals, derive_cycle
     from longhaul.deck import QUIET_S
 
     edge = outcome.edges[CYCLE]
     restorer = end.kind == "restorer"
     derived = derive_cycle(edge.output.values,
                            CycleTiming(QUIET_S, route.sides.period_ns * 1e-9),
-                           1 + (1 if restorer else 0), restorer=restorer)
+                           1 + (1 if restorer else 0), restorer=restorer,
+                           arrivals=cycle_arrivals(edge.deck.measures))
     if derived.infeasible is not None:
         raise SimulationFailed(f"cycle deck: {derived.infeasible}")
     worst = max(value / edge.deck.derate

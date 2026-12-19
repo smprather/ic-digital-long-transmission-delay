@@ -195,25 +195,24 @@ def _spectre_deck(pdk, r=None):
 
 
 def _ideal_psf(pdk, tmp_path, held=False, deck=None):
-    """Ideal cycle ramps: in rises at 20.1 ns and falls at 30.1 ns, each over
-    50 ps, stage k delayed 10k ps in both windows."""
+    """Ideal cycle ramps: in rises at 0.1 and 20.1 ns and falls at 10.1 and
+    30.1 ns, each over 50 ps, stage k delayed 10k ps on every edge."""
     vdd = pdk.pvt.voltage
     times = [i * 1e-12 for i in range(41001)]
 
-    def ramp(delay_ps, edge):
-        base = 20.1e-9 if edge == "rise" else 30.1e-9
-        start = base + delay_ps * 1e-12
-        stop = start + 50e-12
-        if edge == "rise":
-            return [0.0 if t <= start else vdd if t >= stop
-                    else vdd * (t - start) / (50e-12) for t in times]
-        return [vdd if t <= start else 0.0 if t >= stop
-                else vdd * (stop - t) / (50e-12) for t in times]
+    def level(t, delay_ps):
+        edges = [(base + delay_ps * 1e-12, edge) for base, edge in
+                 ((0.1e-9, "rise"), (10.1e-9, "fall"), (20.1e-9, "rise"), (30.1e-9, "fall"))]
+        value = 0.0
+        for start, edge in edges:
+            if t <= start:
+                break
+            frac = min(1.0, (t - start) / 50e-12)
+            value = vdd * frac if edge == "rise" else vdd * (1 - frac)
+        return value
 
     def both(delay_ps):
-        rise = ramp(delay_ps, "rise")
-        fall = ramp(delay_ps, "fall")
-        return [r if t < 30.1e-9 else f for t, r, f in zip(times, rise, fall)]
+        return [level(t, delay_ps) for t in times]
 
     traces = {"in": both(0), "p1": both(10), "p2": both(20), "p3": both(30),
               "eo": both(40), "vsense:p": [1e-6] * len(times)}

@@ -219,7 +219,9 @@ def _values(deck):
             values[f"ire_{k}_{edge}"] = base + 120e-12
             values[f"irp_{k}_{edge}"] = 1.08 - 0.01 * k
             values[f"irg_{k}_{edge}"] = 0.005 * k
-    return values
+    from helpers import orient_cycle_values
+
+    return orient_cycle_values(deck, values)
 
 
 def test_probe_builds_and_runs_through_the_backend(pdk, tmp_path, monkeypatch):

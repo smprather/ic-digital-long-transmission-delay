@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from helpers import fake_tech, patch_runner, route
+from helpers import fake_tech, orient_cycle_values, patch_runner, route
 
 from longhaul import probe
 from longhaul.cache import probe_key, run_settings
@@ -171,6 +171,7 @@ def _cycle_values(deck, *, infeasible=False, q_rise=2e-13, q_fall=1.8e-13, i_ini
             values[f"ire_{k}_{edge}"] = base + 120e-12
             values[f"irp_{k}_{edge}"] = 1.08 - (0.010 if edge == "rise" else 0.020) * k
             values[f"irg_{k}_{edge}"] = (0.005 if edge == "rise" else 0.004) * k
+    orient_cycle_values(deck, values)
     if infeasible:
         del values[f"at{measured}_fall"]
     return values

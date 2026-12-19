@@ -3,7 +3,13 @@
 import math
 from dataclasses import dataclass, replace
 
-from longhaul.active_deck import CycleTiming, _first_problem, build_active_circuit
+from longhaul.active_deck import (
+    CycleTiming,
+    _first_problem,
+    build_active_circuit,
+    cycle_arrivals,
+    transition,
+)
 from longhaul.compute import LOCAL, PREPARATION
 from longhaul.deck import (
     QUIET_S,
@@ -97,10 +103,12 @@ class FastStageSeed:
                         if ledger is not None:
                             ledger.finish_search_probe(runs)
                 values = output.values
-                problem = _first_problem(values, timing, n, restorer=False)
+                arrivals = cycle_arrivals(deck.measures)
+                problem = _first_problem(values, timing, n, restorer=False,
+                                         arrivals=arrivals)
                 if problem is not None:
                     return SlewProbe(n, math.inf, problem)
-                worst = max(abs(values[f"hi{k}_{edge}"] - values[f"lo{k}_{edge}"])
+                worst = max(transition(values, edge, k, arrivals)
                             for edge in ("rise", "fall") for k in range(1, n + 1))
                 return SlewProbe(n, worst / deck.derate, None)
 

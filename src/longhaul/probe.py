@@ -800,7 +800,13 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     A cycle that cannot settle inside its windows publishes as infeasible and
     is cached like any result.
     """
-    from longhaul.active_deck import CYCLE, CycleTiming, derive_cycle, edge_view
+    from longhaul.active_deck import (
+        CYCLE,
+        CycleTiming,
+        cycle_arrivals,
+        derive_cycle,
+        edge_view,
+    )
 
     log.debug("N=%d %s/%s %s L=%g: simulating (key %s)", n_stages, route.vth,
               route.family, route.layer, route.length_um, key[:12])
@@ -863,7 +869,8 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     timing = CycleTiming(QUIET_S, route.sides.period_ns * 1e-9)
     restorer = resolved_end.kind == "restorer"
     measured = n_stages + (1 if restorer else 0)
-    derived = derive_cycle(out.values, timing, measured, restorer=restorer)
+    derived = derive_cycle(out.values, timing, measured, restorer=restorer,
+                           arrivals=cycle_arrivals(deck.measures))
     # Energies and IR drops are reckoned at the applied supply (the rail the
     # deck actually drove), which is the Liberty voltage raised by the boost.
     vdd = applied_vdd(tech.pvt.voltage, route.vdd_boost_pct)

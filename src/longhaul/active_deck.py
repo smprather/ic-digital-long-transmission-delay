@@ -678,6 +678,17 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                 measures.append(Measure(
                     name, "when", targ=Crossing(signal, level, arr, after_s=start_s)))
                 crossing_names.append(name)
+            if edge == "rise":
+                # The node's previous transition (answering the first cycle's
+                # falling input) must finish before the rise window opens.
+                # Otherwise a first-cycle edge could land inside the second
+                # cycle's window and be measured as if it answered that cycle.
+                back = _flip(arr)
+                measures.append(Measure(
+                    f"pre{k}", "when",
+                    targ=Crossing(signal, delay_target_level(cfg, vdd, back), back,
+                                  after_s=timing.t0_s + 0.5 * timing.period_s)))
+                crossing_names.append(f"pre{k}")
     sense = Signal("i", "VSENSE")
     measures.append(Measure("q_rise", "integ", signal=sense,
                             start_s=timing.window("rise")[0],
@@ -804,8 +815,49 @@ class CycleValues:
     i_init_a: float
 
 
+def cycle_arrivals(measures: Sequence[Measure]) -> dict[str, tuple[str, ...]]:
+    """Each window's arrival edge at every measured node, read from a cycle
+    deck's `at<k>_<edge>` crossings: alternating along an inverter chain."""
+    found: dict[str, dict[int, str]] = {"rise": {}, "fall": {}}
+    for measure in measures:
+        name, _, edge = measure.name.partition("_")
+        if (name.startswith("at") and name[2:].isdigit() and edge in found
+                and measure.targ is not None):
+            found[edge][int(name[2:])] = measure.targ.edge
+    return {edge: tuple(by_k[k] for k in sorted(by_k)) for edge, by_k in found.items()}
+
+
+def transition(values: Mapping[str, float], edge: str, k: int,
+               arrivals: Mapping[str, Sequence[str]] | None) -> float:
+    """Node k's slew-band time in the `edge` window. A falling node crosses its
+    upper level first, so with `arrivals` the result is signed: negative means
+    the band was crossed backwards. Without them only the magnitude is known."""
+    lo, hi = float(values[f"lo{k}_{edge}"]), float(values[f"hi{k}_{edge}"])
+    if arrivals is None:
+        return abs(hi - lo)
+    return hi - lo if arrivals[edge][k - 1] == "rise" else lo - hi
+
+
+def _subject(k: int, measured: int, restorer: bool) -> str:
+    if k == 0:
+        return "the input"
+    if restorer and k == measured:
+        return "the restorer output"
+    return f"stage {k} end"
+
+
 def _first_problem(values: Mapping[str, float], timing: CycleTiming, measured: int,
-                   restorer: bool) -> str | None:
+                   restorer: bool,
+                   arrivals: Mapping[str, Sequence[str]] | None = None) -> str | None:
+    """Why the crossings cannot describe the second cycle, or None.
+
+    Every crossing must exist inside its window, and the stage arrivals must
+    come in order (stage 1 is measured against the input's own threshold,
+    which may differ from the delay target, so only later stages are
+    ordered). With `arrivals` (from `cycle_arrivals`), every node must also
+    have settled from the previous edge before the rise window opens, and
+    every slew band must be crossed forwards.
+    """
     for edge in ("rise", "fall"):
         end_s = timing.window(edge)[1]
         checks = [(f"a_{edge}", 0, "the input threshold")]
@@ -816,30 +868,45 @@ def _first_problem(values: Mapping[str, float], timing: CycleTiming, measured: i
         for name, k, what in checks:
             at = values.get(name)
             if at is None or at > end_s:
-                if k == 0:
-                    subject = "the input"
-                elif restorer and k == measured:
-                    subject = "the restorer output"
-                else:
-                    subject = f"stage {k} end"
-                return f"{edge}-input window: {subject} does not reach {what} " \
-                       f"by {end_s * 1e9:.4g} ns"
+                return (f"{edge}-input window: {_subject(k, measured, restorer)} does not "
+                        f"reach {what} by {end_s * 1e9:.4g} ns")
+    if arrivals is not None:
+        start_s = timing.window("rise")[0]
+        for k in range(1, measured + 1):
+            settled = values.get(f"pre{k}")
+            if settled is None or settled > start_s:
+                return (f"rise-input window: {_subject(k, measured, restorer)} has not "
+                        f"settled from the previous edge by {start_s * 1e9:.4g} ns "
+                        f"(its delay exceeds half the period, so a crossing in the "
+                        f"window could belong to an earlier cycle)")
+    for edge in ("rise", "fall"):
+        for k in range(2, measured + 1):
+            if values[f"at{k}_{edge}"] < values[f"at{k - 1}_{edge}"]:
+                return (f"{edge}-input window: {_subject(k, measured, restorer)} crosses "
+                        f"its delay target before stage {k - 1} end does")
+        if arrivals is not None:
+            for k in range(1, measured + 1):
+                if transition(values, edge, k, arrivals) < 0:
+                    return (f"{edge}-input window: {_subject(k, measured, restorer)} "
+                            f"crosses its slew band backwards")
     return None
 
 
 def derive_cycle(values: Mapping[str, float], timing: CycleTiming, measured: int,
-                 *, restorer: bool = False) -> CycleValues:
+                 *, restorer: bool = False,
+                 arrivals: Mapping[str, Sequence[str]] | None = None) -> CycleValues:
     """Delay, transitions and stage delays per edge from crossing times.
 
-    A missing crossing, or one later than its window's end, makes the cycle
+    A missing or out-of-order crossing, one later than its window's end, or
+    (with `arrivals`) a node not settled before the window makes the cycle
     infeasible at this period: `edges` is empty and `infeasible` names the
-    first problem (rise window first, then stage order). The charges and
-    leakage current are still reported. `restorer` only changes how the last
-    measured node's problem is worded.
+    first problem. The charges and leakage current are still reported.
+    `restorer` only changes how the last measured node's problem is worded.
+    Production callers pass `arrivals=cycle_arrivals(deck.measures)`.
     """
     charge = {"rise": float(values["q_rise"]), "fall": float(values["q_fall"])}
     i_init = float(values["i_init"])
-    problem = _first_problem(values, timing, measured, restorer)
+    problem = _first_problem(values, timing, measured, restorer, arrivals)
     if problem is not None:
         return CycleValues(edges={}, infeasible=problem, charge_c=charge, i_init_a=i_init)
     edges: dict[str, dict[str, float]] = {}
@@ -848,8 +915,7 @@ def derive_cycle(values: Mapping[str, float], timing: CycleTiming, measured: int
         derived = {"delay": float(values[f"at{measured}_{edge}"]) - origin}
         previous = origin
         for k in range(1, measured + 1):
-            derived[f"tr_{k}"] = abs(float(values[f"hi{k}_{edge}"])
-                                     - float(values[f"lo{k}_{edge}"]))
+            derived[f"tr_{k}"] = transition(values, edge, k, arrivals)
             at = float(values[f"at{k}_{edge}"])
             derived[f"d_{k}"] = at - previous
             previous = at

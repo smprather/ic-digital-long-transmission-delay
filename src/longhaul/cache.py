@@ -405,7 +405,7 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
 # Bumped whenever what the probe key covers, or any post-processing code, changes.
-PROBE_KEY_VERSION = 6  # stage IR drops track the stage output edge
+PROBE_KEY_VERSION = 7  # cycle crossings checked for settling, order and signed slews
 
 
 def deck_digest(text: str) -> str:

@@ -919,3 +919,23 @@ def assert_ir_drops_match(got, want, vdd, *, rel=0.015, floor_v=5e-6):
         ref = vdd - (want[f"irp_{tail}"] - want[f"irg_{tail}"])
         val = vdd - (got[f"irp_{tail}"] - got[f"irg_{tail}"])
         assert abs(val - ref) <= rel * abs(ref) + floor_v, (tail, val, ref)
+
+
+def orient_cycle_values(deck, values: dict) -> dict:
+    """Make canned cycle crossings physical for `deck`: a falling node crosses
+    its upper slew level first, and every node settles from the previous edge
+    (`pre<k>`) before the rise window opens."""
+    from longhaul.active_deck import cycle_arrivals
+    from longhaul.deck import QUIET_S
+
+    arrivals = cycle_arrivals(deck.measures)
+    rise_start = QUIET_S + (deck.tstop_s - QUIET_S) / 2
+    for edge, edge_arrivals in arrivals.items():
+        for k, arrival in enumerate(edge_arrivals, start=1):
+            lo, hi = f"lo{k}_{edge}", f"hi{k}_{edge}"
+            if arrival == "fall" and lo in values and hi in values:
+                values[lo], values[hi] = (max(values[lo], values[hi]),
+                                          min(values[lo], values[hi]))
+    for k in range(1, len(arrivals["rise"]) + 1):
+        values.setdefault(f"pre{k}", rise_start - 10e-12)
+    return values
