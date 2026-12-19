@@ -6,6 +6,12 @@ from longhaul.gui.log_viewer import LogViewerWindow
 from longhaul.gui.main_window import MainWindow
 
 
+def _type(viewer, edit, text):
+    """Type into a search or filter box and let its debounce fire now."""
+    edit.setText(text)
+    viewer._flush_query()
+
+
 def test_log_viewer_highlights_tailing_and_search(qtbot, tmp_path):
     log_path = tmp_path / "run.log"
     log_path.write_text(
@@ -40,7 +46,7 @@ def test_log_viewer_highlights_tailing_and_search(qtbot, tmp_path):
     assert info_colors != err_colors
 
     # Search finds multiple matches, highlights via extra selections, and navigates.
-    viewer.search_edit.setText("longhaul")
+    _type(viewer, viewer.search_edit, "longhaul")
     assert viewer.match_label.text() == "1 / 4"
     assert len(tab.editor.extraSelections()) == 4
     viewer.next_button.click()
@@ -50,18 +56,18 @@ def test_log_viewer_highlights_tailing_and_search(qtbot, tmp_path):
 
     # Case-sensitive and regex toggles + invalid regex handling on Search.
     viewer.case_check.setChecked(True)
-    viewer.search_edit.setText("ERROR")
+    _type(viewer, viewer.search_edit, "ERROR")
     assert viewer.match_label.text() == "1 / 1"
     viewer.regex_check.setChecked(True)
-    viewer.search_edit.setText(r"n=\d+")
+    _type(viewer, viewer.search_edit, r"n=\d+")
     assert viewer.match_label.text() == "1 / 1"
-    viewer.search_edit.setText("[unclosed")
+    _type(viewer, viewer.search_edit, "[unclosed")
     assert viewer.match_label.text() == "invalid regex"
 
     # Severity checkboxes filter Info, Warn, Error, and Verbose/Other independently.
     viewer.regex_check.setChecked(False)
     viewer.case_check.setChecked(False)
-    viewer.search_edit.setText("")
+    _type(viewer, viewer.search_edit, "")
     viewer.other_check.setChecked(False)
     assert tab.editor.blockCount() == 3
     viewer.warn_check.setChecked(False)
@@ -80,16 +86,16 @@ def test_log_viewer_highlights_tailing_and_search(qtbot, tmp_path):
 
     # Independent Filter log bar + Invert + Regex + keeping last valid view on invalid regex.
     viewer.regex_check.setChecked(True)
-    viewer.filter_edit.setText(r"slew|singular")
+    _type(viewer, viewer.filter_edit, r"slew|singular")
     assert tab.editor.blockCount() == 2
     assert viewer.filter_status_label.text() == ""
 
     # Incomplete regex keeps the last valid filtered lines instead of blanking/flickering.
-    viewer.filter_edit.setText(r"[unclosed")
+    _type(viewer, viewer.filter_edit, r"[unclosed")
     assert viewer.filter_status_label.text() == "invalid regex"
     assert tab.editor.blockCount() == 2
 
-    viewer.filter_edit.setText(r"slew")
+    _type(viewer, viewer.filter_edit, r"slew")
     assert tab.editor.blockCount() == 1
     assert "high slew observed" in tab.editor.toPlainText()
 
@@ -98,7 +104,7 @@ def test_log_viewer_highlights_tailing_and_search(qtbot, tmp_path):
     assert "high slew observed" not in tab.editor.toPlainText()
 
     # Empty Filter log + Invert does not blank the whole log.
-    viewer.filter_edit.setText("")
+    _type(viewer, viewer.filter_edit, "")
     assert tab.editor.blockCount() == 4
     viewer.invert_check.setChecked(False)
     viewer.regex_check.setChecked(False)
@@ -208,24 +214,24 @@ def test_log_viewer_partial_lines_form_feed_utf8_eviction_and_invert_errors(qtbo
     assert "cap=10 µF" in tab.editor.toPlainText()
 
     # 4. Empty/0-match filter reports 0 / N lines cleanly.
-    viewer.filter_edit.setText("NOMATCH")
+    _type(viewer, viewer.filter_edit, "NOMATCH")
     assert tab.editor.toPlainText() == ""
     assert "0 / 3 lines" in tab.stats_text()
 
     # 5. Toggling Invert while Filter regex is invalid still applies once regex becomes valid.
     viewer.regex_check.setChecked(True)
-    viewer.filter_edit.setText("started")
+    _type(viewer, viewer.filter_edit, "started")
     assert tab.editor.blockCount() == 1
-    viewer.filter_edit.setText("[broken")
+    _type(viewer, viewer.filter_edit, "[broken")
     viewer.invert_check.setChecked(True)
-    viewer.filter_edit.setText("started")
+    _type(viewer, viewer.filter_edit, "started")
     assert tab.editor.blockCount() == 2
     assert "10:00:00 INFO started" not in tab.editor.toPlainText()
 
     # 6. MAX_BLOCKS eviction during poll() updates filtered views instead of leaving stale matches.
     viewer.invert_check.setChecked(False)
     viewer.regex_check.setChecked(False)
-    viewer.filter_edit.setText("OLD_MATCH")
+    _type(viewer, viewer.filter_edit, "OLD_MATCH")
     with open(log_path, "w", encoding="utf-8") as h:
         h.write("10:00:00 INFO OLD_MATCH\n")
         for i in range(MAX_BLOCKS - 1):
@@ -271,10 +277,80 @@ def test_invalid_filter_keeps_active_polarity_on_poll(qtbot, tmp_path):
     qtbot.addWidget(viewer)
     tab = viewer.open_log(log_path)
     viewer.regex_check.setChecked(True)
-    viewer.filter_edit.setText("keep")
-    viewer.filter_edit.setText("[")
+    _type(viewer, viewer.filter_edit, "keep")
+    _type(viewer, viewer.filter_edit, "[")
     viewer.invert_check.setChecked(True)
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write("keep second\ndrop second\n")
     assert tab.poll()
     assert tab.editor.toPlainText().splitlines() == ["keep first", "keep second"]
+
+
+# --- Issue #70: bounded poll, debounced queries, capped highlights ------------
+
+
+def test_a_poll_past_the_tail_bound_rereads_the_bounded_tail(qtbot, tmp_path, monkeypatch):
+    import longhaul.gui.log_viewer as lv
+
+    log = tmp_path / "run.log"
+    log.write_text("first\n")
+    viewer = LogViewerWindow()
+    qtbot.addWidget(viewer)
+    tab = viewer.open_log(log)
+    monkeypatch.setattr(lv, "MAX_TAIL_READ_BYTES", 4096)
+    reads = []
+    real_open = open
+
+    def spy(path, mode="r", *args, **kwargs):
+        handle = real_open(path, mode, *args, **kwargs)
+        if "b" in mode:
+            real_read = handle.read
+
+            def read(*a):
+                data = real_read(*a)
+                reads.append(len(data))
+                return data
+            handle.read = read
+        return handle
+
+    with real_open(log, "a") as f:
+        f.write("".join(f"line {i:06d}\n" for i in range(5000)))  # ~60 KiB
+    monkeypatch.setattr("builtins.open", spy)
+    assert tab.poll()
+    assert reads and max(reads) <= 4096
+    assert "line 004999" in tab.editor.toPlainText()
+
+
+def test_typing_a_search_is_debounced(qtbot, tmp_path, monkeypatch):
+    log = tmp_path / "run.log"
+    log.write_text("alpha\nbeta\n")
+    viewer = LogViewerWindow()
+    qtbot.addWidget(viewer)
+    viewer.open_log(log)
+    applied = []
+    real = viewer._apply_query
+    monkeypatch.setattr(viewer, "_apply_query", lambda *, jump: (applied.append(jump), real(jump=jump)))
+    for text in ("a", "al", "alp"):
+        viewer.search_edit.setText(text)
+    assert applied == []
+    qtbot.waitUntil(lambda: applied == [True], timeout=2000)
+
+
+def test_highlights_are_capped_around_the_current_match(qtbot, tmp_path, monkeypatch):
+    import longhaul.gui.log_viewer as lv
+
+    monkeypatch.setattr(lv, "MAX_HIGHLIGHTS", 50)
+    log = tmp_path / "run.log"
+    log.write_text("".join(f"event {i}\n" for i in range(400)))
+    viewer = LogViewerWindow()
+    qtbot.addWidget(viewer)
+    tab = viewer.open_log(log)
+    _type(viewer, viewer.search_edit, "e")
+    assert len(tab._matches) >= 400
+    assert len(tab.editor.extraSelections()) == 50
+    for _ in range(300):
+        tab.next_match()
+    sels = tab.editor.extraSelections()
+    assert len(sels) == 50
+    start, _length = tab._matches[tab._match_idx]
+    assert any(sel.cursor.selectionStart() == start for sel in sels)

@@ -3260,3 +3260,109 @@ def test_optimize_tab_and_spec_decap_support(qtbot, gui_tech, tmp_path):
     }
     with pytest.raises(PlanError, match=r"free\.decap_count"):
         parse_problem(bad_free)
+
+
+# --- Issue #70: Solve best, re-entrant close, per-run revisions --------------
+
+
+def _revisioned(route, limit, revision):
+    return dataclasses.replace(canned(route, limit),
+                               settings={"technology_revision": revision})
+
+
+@pytest.mark.parametrize("recorded,presented", [("rev-now", True), ("rev-old", False)])
+def test_solve_best_presents_only_a_result_of_the_current_revision(
+        qtbot, pdk, tmp_path, recorded, presented):
+    calls = []
+
+    def counting(tech, route, limit, cancel=None, progress=None, **_kw):
+        calls.append(route)
+        return _revisioned(route, limit, "rev-now")
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.revision = "rev-now"
+    w = MainWindow(tech, solve_fn=counting, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=5000)
+    calls.clear()
+    route = dataclasses.replace(w.route(), length_um=3000.0)
+    cached = _revisioned(route, 0.5, recorded)
+    w.show_route(route, 0.5, cached)
+    if presented:
+        assert calls == [] and w.last_result is cached
+    else:
+        # Computed under settings since replaced: solve again, never show it.
+        qtbot.waitUntil(lambda: bool(calls), timeout=5000)
+        qtbot.waitUntil(lambda: w.last_result is not None
+                        and w.last_result is not cached
+                        and w.last_result.route == route, timeout=5000)
+
+
+def test_solve_best_cancels_a_solve_in_flight(qtbot, pdk, tmp_path):
+    started, release = threading.Event(), threading.Event()
+
+    def slow(tech, route, limit, cancel=None, progress=None, **_kw):
+        if route.length_um == 4000.0:
+            started.set()
+            while not release.is_set() and not (cancel is not None and cancel.cancelled):
+                time.sleep(0.005)
+        return canned(route, limit)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=slow, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=5000)
+    w.show_route(dataclasses.replace(w.route(), length_um=4000.0), 0.5)
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    job = w.jobs.job("solve")
+    assert job is not None
+    route = dataclasses.replace(w.route(), length_um=3000.0)
+    cached = canned(route, 0.5)
+    w.show_route(route, 0.5, cached)
+    assert job.token.cancelled
+    qtbot.waitUntil(lambda: w.jobs.job("solve") is None, timeout=5000)
+    release.set()
+    assert w.last_result is cached  # the drained solve did not overwrite it
+    assert w.export_report_button.isEnabled()
+
+
+def test_a_close_during_the_drain_does_not_tear_down_twice(qtbot, pdk, tmp_path, monkeypatch):
+    from PyQt6.QtGui import QCloseEvent
+    from PyQt6.QtWidgets import QApplication
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0)
+    qtbot.addWidget(keep_alive(w))
+    w.show()
+    saves = []
+    monkeypatch.setattr(w, "save_session_state", lambda: saves.append(True))
+    real_drain = w._drain
+    nested = []
+
+    def drain(workers):
+        if not nested:
+            nested.append(True)
+            # A close event delivered while the drain turns the loop. Qt's own
+            # is_closing flag stops a nested close(); a sent event skips it.
+            QApplication.sendEvent(w, QCloseEvent())
+        return real_drain(workers)
+
+    monkeypatch.setattr(w, "_drain", drain)
+    w.close()
+    assert nested == [True]
+    assert saves == [True]
+    assert not w.isVisible()
+
+
+@pytest.mark.parametrize("section,key", [("sweep", "points"), ("optimize", "rows")])
+def test_a_saved_run_is_restored_only_under_its_own_revision(section, key):
+    from longhaul.gui.main_window import _run_matches
+
+    def snapshot(*revisions):
+        return {"run": {key: [{"result": {"settings": {"technology_revision": r}}}
+                              for r in revisions]}}
+
+    assert _run_matches(snapshot("a", "a"), key, "a", False)
+    assert not _run_matches(snapshot("old"), key, "a", True)
+    assert not _run_matches(snapshot("a", "old"), key, "a", True)
+    # Results that record no revision fall back to the snapshot-wide check.
+    assert _run_matches({"run": {key: [{"result": None}]}}, key, "a", True)
+    assert not _run_matches(None, key, "a", False)

@@ -44,6 +44,8 @@ from longhaul.gui.theme import (
 
 MAX_BLOCKS = 20_000
 MAX_TAIL_READ_BYTES = 16 * 1024 * 1024
+MAX_HIGHLIGHTS = 2_000  # painted matches, centred on the current one
+QUERY_DEBOUNCE_MS = 100
 POLL_INTERVAL_MS = 250
 
 
@@ -436,6 +438,11 @@ class LogTab(QWidget):
             return True
         if size == self._offset:
             return False
+        if size - self._offset > MAX_TAIL_READ_BYTES:
+            # More arrived than the view could keep: re-read the bounded tail
+            # rather than decode the whole delta on the GUI thread.
+            self.reload()
+            return True
         try:
             with open(self.path, "rb") as handle:
                 handle.seek(self._offset)
@@ -501,7 +508,12 @@ class LogTab(QWidget):
         cur_fmt = _fmt(tokens["current_fg"], bold=True, bg=tokens["current_bg"])
         doc = self.editor.document()
         sels: list[QTextEdit.ExtraSelection] = []
-        for idx, (start, length) in enumerate(self._matches):
+        # Thousands of selections stall every keystroke and poll; paint the
+        # ones around the current match (navigation still sees them all).
+        first = max(0, min(self._match_idx - MAX_HIGHLIGHTS // 2,
+                           len(self._matches) - MAX_HIGHLIGHTS))
+        for idx in range(first, min(len(self._matches), first + MAX_HIGHLIGHTS)):
+            start, length = self._matches[idx]
             sel = QTextEdit.ExtraSelection()
             cur = QTextCursor(doc)
             cur.setPosition(start)
@@ -671,13 +683,19 @@ class LogViewerWindow(QWidget):
         self._poll_timer.timeout.connect(self._poll_all)
 
         # Wire signals & keyboard shortcuts
-        self.search_edit.textChanged.connect(lambda *_: self._apply_query(jump=True))
+        # Typing is debounced: each query rescans and repaints the whole view.
+        self._query_timer = QTimer(self)
+        self._query_timer.setSingleShot(True)
+        self._query_timer.setInterval(QUERY_DEBOUNCE_MS)
+        self._query_timer.timeout.connect(self._flush_query)
+        self._query_jump = False
+        self.search_edit.textChanged.connect(lambda *_: self._queue_query(jump=True))
         self.search_edit.returnPressed.connect(self._find_next)
         self.case_check.toggled.connect(lambda *_: self._apply_query(jump=True))
         self.regex_check.toggled.connect(lambda *_: self._apply_query(jump=True))
         self.prev_button.clicked.connect(self._find_prev)
         self.next_button.clicked.connect(self._find_next)
-        self.filter_edit.textChanged.connect(lambda *_: self._apply_query(jump=False))
+        self.filter_edit.textChanged.connect(lambda *_: self._queue_query(jump=False))
         self.invert_check.toggled.connect(lambda *_: self._apply_query(jump=False))
         self.other_check.toggled.connect(lambda *_: self._apply_query(jump=False))
         self.info_check.toggled.connect(lambda *_: self._apply_query(jump=False))
@@ -771,19 +789,34 @@ class LogViewerWindow(QWidget):
             tab.set_follow_tail(bool(checked))
             self._sync_header()
 
+    def _queue_query(self, *, jump: bool) -> None:
+        self._query_jump = self._query_jump or jump
+        self._query_timer.start()
+
+    def _flush_query(self) -> None:
+        """Apply a typed query now, if one is still waiting for its debounce."""
+        if self._query_timer.isActive() or self._query_jump:
+            self._query_timer.stop()
+            jump, self._query_jump = self._query_jump, False
+            self._apply_query(jump=jump)
+
     def _apply_query(self, *, jump: bool) -> None:
+        self._query_timer.stop()
+        self._query_jump = False
         tab = self._current_tab()
         if tab is not None:
             tab.set_query(self._current_query(), jump=jump)
         self._sync_header()
 
     def _find_next(self) -> None:
+        self._flush_query()
         tab = self._current_tab()
         if tab is not None:
             tab.next_match()
             self._sync_header()
 
     def _find_prev(self) -> None:
+        self._flush_query()
         tab = self._current_tab()
         if tab is not None:
             tab.prev_match()
