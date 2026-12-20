@@ -1923,24 +1923,6 @@ def test_waveform_and_diagram_use_worker_technology_snapshot(qtbot, gui_tech, tm
     assert gui_tech.stack.layer("Metal4").min_width_um == 0.2
 
 
-def test_a_budget_stop_reports_its_reason_and_retained_logs(qtbot, gui_tech, tmp_path):
-    def spent(tech, route, max_tran_ns, cancel=None, progress=None):
-        return dataclasses.replace(
-            canned(route, max_tran_ns, "cannot_meet"), status="budget", probe=None,
-            n_stages=None, best_n=None, best_worst_tran_s=None, error=None,
-            warnings=("[polarity] the polarity fix was not evaluated: the probe budget "
-                      "ran out",),
-            failed=({"n": 4, "phase": "scan", "error": "boom", "logs": ["/tmp/n4.log"]},))
-    w = window(qtbot, gui_tech, spent)
-    qtbot.waitUntil(lambda: w.solve_state == "budget", timeout=15000)
-    assert "[polarity]" in w.status_text()
-    assert "budget" in w.summary_label.text().lower()
-    assert w.error_logs == ("/tmp/n4.log",) and "file://" in w.logs_label.text()
-    # No probe was selected, so no schematic may pass for the current result.
-    assert w.diagram.state == "budget" and w.diagram.data is None
-    assert "awaiting" not in w.diagram.accessibleName().lower()
-
-
 # --- N-sigma ---------------------------------------------------------------
 
 
@@ -2092,7 +2074,6 @@ outputs = ["delay_base_s", "n_stages"]
 PRELOAD_PROBLEM = """
 [optimize]
 name = "preloaded"
-budget_sims = 37
 
 [objective]
 delay = 1.0
@@ -2169,15 +2150,15 @@ def test_gui_opens_on_the_preloaded_studies(launch):
 
     def loaded():
         spec, study = w.sweep_tab.spec(), w.optimize_tab.problem()
-        return (spec.name, spec.x.param, study.name, study.budget_sims)
+        return (spec.name, spec.x.param, study.name, study.jobs)
 
-    assert loaded() == ("preloaded", "length_um", "preloaded", 37)
+    assert loaded() == ("preloaded", "length_um", "preloaded", None)
     assert w.main_tabs.currentWidget() is w.optimize_tab  # the last study loaded
     # Opening the tabs again must not copy the Solve route over the files.
     for tab in (w.sweep_tab, w.optimize_tab):
         w.main_tabs.setCurrentIndex(0)
         w.main_tabs.setCurrentWidget(tab)
-        assert loaded() == ("preloaded", "length_um", "preloaded", 37)
+        assert loaded() == ("preloaded", "length_um", "preloaded", None)
 
 
 def test_gui_opens_on_a_preloaded_sweep_alone(launch):

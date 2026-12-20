@@ -145,7 +145,7 @@ def test_drive_and_stages_are_discrete_and_measurements_are_not():
     problem = Problem(name="p", locked={},
                       free={"vth": "all", "drive": (1, 2), "layer": "all"},
                       weights={"delay": 1.0}, max_tran_ns=0.5, jobs=None,
-                      budget_sims=10, tol=0.1, restarts=1)
+                      tol=0.1, restarts=1)
     columns = {column.header: column for column in _column_specs(problem)}
     assert is_discrete(columns["Drive"]) and columns["Drive"].discrete
     assert is_discrete(columns["Stages"]) and columns["Stages"].discrete

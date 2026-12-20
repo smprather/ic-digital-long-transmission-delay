@@ -512,6 +512,55 @@ def test_restore_state_with_changed_technology_revision_drops_stale_runs(
     w2.close()
 
 
+def test_restore_state_loads_a_legacy_budget_key(qtbot, pdk, tmp_path, caplog):
+    import logging
+
+    exact = ("optimize.budget_sims is no longer used: the search runs until it "
+             "converges or is cancelled")
+
+    def with_legacy(text):
+        assert "budget_sims" not in text
+        return text.replace("[optimize]\n", "[optimize]\nbudget_sims = 400\n", 1)
+
+    run = create_run_paths(root=tmp_path / "umbrella", activate=False)
+    tech = fake_tech(pdk, run.cache_dir)
+    tech.run = run
+    tech.revision = "rev-1"
+
+    def simple_solve(t, route, max_tran_ns, **kwargs):
+        return canned_result(route, max_tran_ns, sweep_id=kwargs.get("sweep_id"))
+
+    w = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                   optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    opt = w.optimize_tab
+    opt.jobs.setText("3")
+    opt._set_free("layer", True)
+    opt.run_button.click()
+    qtbot.waitUntil(lambda: opt.result is not None, timeout=10000)
+    snapshot = w.capture_state()
+    opt_state = snapshot["optimize"]
+    assert opt_state["setup_problem_toml"] and opt_state["run"]["problem_toml"]
+    # An older session wrote budget_sims into both saved problem files.
+    opt_state["setup_problem_toml"] = with_legacy(opt_state["setup_problem_toml"])
+    opt_state["run"]["problem_toml"] = with_legacy(opt_state["run"]["problem_toml"])
+    w.close()
+
+    w2 = MainWindow(tech, solve_fn=simple_solve, debounce_ms=0,
+                    optimize_search_fn=_fake_search)
+    qtbot.addWidget(keep_alive(w2))
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        w2.restore_state(snapshot)
+    messages = [r.getMessage() for r in caplog.records if exact in r.getMessage()]
+    assert messages == [exact, exact]
+    restored = w2.optimize_tab
+    assert restored.problem().jobs == 3
+    assert restored._free("layer")
+    assert len(restored.rows) == 3 and restored.result is not None
+    w2.close()
+
+
 # -- CLI --resume-last ---------------------------------------------------------
 
 

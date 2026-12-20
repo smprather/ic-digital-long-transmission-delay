@@ -15,7 +15,6 @@ from longhaul.optimize import CandidateRow, OptimizeResult
 PROBLEM = """
 [optimize]
 name = "demo"
-budget_sims = 10
 
 [objective]
 delay = 1.0
@@ -152,19 +151,17 @@ def test_the_cli_refuses_an_occupied_out_directory(
     assert "already holds" in capsys.readouterr().err
 
 
-def test_overrides_replace_the_file_budget_and_jobs(
-        pdk, tmp_path, run_under, monkeypatch):
+def test_overrides_replace_the_file_jobs(pdk, tmp_path, run_under, monkeypatch):
     seen = {}
 
     def fake(schedule, problem, **kwargs):
-        seen["budget"], seen["jobs"] = problem.budget_sims, problem.jobs
+        seen["jobs"], seen["name"] = problem.jobs, problem.name
         return a_result(pdk)
 
     monkeypatch.setattr(cli, "search", fake)
     assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
-                 "--out", str(tmp_path / "run"), "--budget-sims", "7",
-                 "--jobs", "3"]) == 0
-    assert (seen["budget"], seen["jobs"]) == (7, 3)
+                 "--out", str(tmp_path / "run"), "--jobs", "3"]) == 0
+    assert (seen["jobs"], seen["name"]) == (3, "demo")
 
 
 # --- Task 5: one JSON document, dependable cancellation and typed overrides ---
@@ -198,8 +195,7 @@ def test_cancelled_json_run_without_a_winner_exits_130(
     assert "cancelled" in captured.err
 
 
-@pytest.mark.parametrize("flag,value", [("--jobs", "0"), ("--jobs", "-2"),
-                                        ("--budget-sims", "0"), ("--budget-sims", "-1")])
+@pytest.mark.parametrize("flag,value", [("--jobs", "0"), ("--jobs", "-2")])
 def test_optimize_rejects_nonpositive_cli_overrides(
         pdk, tmp_path, run_under, monkeypatch, capsys, flag, value):
     monkeypatch.setattr(cli, "search", lambda *a, **k: pytest.fail("should not run"))
@@ -365,11 +361,11 @@ def test_an_exhausted_domain_is_reported_differently(
 
 def test_the_json_document_names_the_stop_reason(
         pdk, tmp_path, run_under, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "search", lambda *a, **k: a_result(pdk, stopped="budget"))
+    monkeypatch.setattr(cli, "search", lambda *a, **k: a_result(pdk, stopped="converged"))
     assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
                  "--out", str(tmp_path / "run"), "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["stopped"] == "budget"
+    assert doc["stopped"] == "converged"
     assert doc["objective"] == 1.0
 
 

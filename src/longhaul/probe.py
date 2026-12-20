@@ -37,10 +37,6 @@ MAX_WAVE_POINTS = 2000
 WAIT_POLL_S = 0.02
 
 
-class BudgetExhausted(SimulationFailed):
-    """The run has no launch left for a new probe; it says nothing about the route."""
-
-
 class _Flight:
     """One admitted probe. Whoever admitted it runs the decks and settles the outcome;
     every other in-process request for the same key waits for it."""
@@ -55,38 +51,25 @@ class _Flight:
 
 
 class ProbeLedger:
-    """The probes one logical run may start, charged when they are admitted.
+    """The probes one logical run started, counted when they are admitted.
 
-    A probe is admitted before its edge decks start: an uncached, unique key reserves
-    one launch against the cap, atomically, so concurrent candidates cannot overshoot
-    it. A failed launch counts against the cap; a cancellation releases its reservation. Concurrent in-process requests for the
-    same key share one launch and one outcome; publication between processes stays
-    atomic through the cache.
+    Concurrent in-process requests for the same key share one launch and one
+    outcome; publication between processes stays atomic through the cache.
 
-    A scope shares the run's cap and its in-flight keys but counts on its own, so one
-    solve can report what it spent without the run losing the total.
+    A scope shares its parent's in-flight keys but counts on its own, so one
+    solve can report what it started without losing the run's total.
     """
 
-    def __init__(self, cap: int | None = None, *, charge: bool = True,
-                 _parent: "ProbeLedger | None" = None) -> None:
+    def __init__(self, *, _parent: ProbeLedger | None = None) -> None:
         self._parent = _parent
         self._root = _parent._root if _parent is not None else self
         self._lock = self._root._lock if _parent is not None else threading.Lock()
-        self.cap = cap
-        self.charge = charge
         self.launched = self.hits = self.shared = self.failed = self.runs = 0
-        self._charged = 0
         self._flights: dict[str, _Flight] = {}
 
-    def scope(self, charge: bool | None = None) -> "ProbeLedger":
-        """A child that shares this run's cap and in-flight probes."""
-        return ProbeLedger(charge=self.charge if charge is None else charge, _parent=self)
-
-    @property
-    def exhausted(self) -> bool:
-        """Whether the cap has no launch left for a new, charged probe."""
-        root = self._root
-        return root.cap is not None and root._charged >= root.cap
+    def scope(self) -> ProbeLedger:
+        """A child that shares this ledger's in-flight probes."""
+        return ProbeLedger(_parent=self)
 
     def _bump(self, name: str, amount: int = 1) -> None:
         node: "ProbeLedger | None" = self
@@ -99,18 +82,10 @@ class ProbeLedger:
         with self._lock:
             self._bump("hits")
 
-    def _reserve_launch(self, reserve: int = 0) -> None:
-        root = self._root
-        if self.charge:
-            if root.cap is not None and root._charged >= root.cap - reserve:
-                raise BudgetExhausted(f"the probe budget of {root.cap} new probe(s) is spent")
-            root._charged += 1
-        self._bump("launched")
-
     def admit_search_probe(self) -> None:
-        """Charge a temporary coarse probe, leaving room for configured checks."""
+        """Record a temporary coarse probe launch."""
         with self._lock:
-            self._reserve_launch(reserve=2)
+            self._bump("launched")
 
     def finish_search_probe(self, runs: int | None) -> None:
         """Record the simulator runs or failure of an admitted coarse probe."""
@@ -124,8 +99,8 @@ class ProbeLedger:
               ) -> tuple[_Flight, bool]:
         """Reserve `key`. Returns the flight and whether this caller owns the launch.
 
-        Raises BudgetExhausted when the cap has no launch left for a key nobody has
-        admitted yet; a key already admitted is always joinable.
+        A key another caller already admitted is joinable; an equivalent record
+        already published turns the admission into a hit.
         """
         root = self._root
         with root._lock:
@@ -143,7 +118,7 @@ class ProbeLedger:
                     flight.result = cached
                     flight.done.set()
                     return flight, False
-            self._reserve_launch()
+            self._bump("launched")
             root._flights[key] = flight
             return flight, True
 
@@ -152,12 +127,9 @@ class ProbeLedger:
         """Publish the outcome of an admitted probe to everyone waiting for it."""
         with self._lock:
             flight.result, flight.error = result, error
-            if isinstance(error, Cancelled):
-                if self.charge:
-                    self._root._charged -= 1
-            elif error is not None:
+            if error is not None and not isinstance(error, Cancelled):
                 self._bump("failed")
-            elif result is not None:
+            elif error is None and result is not None:
                 self._bump("runs", result.ngspice_runs)
             del self._root._flights[flight.key]
             flight.done.set()
@@ -700,11 +672,10 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              max_tran_ns: float | None = None) -> ProbeResult:
     """Simulate the route as `n_stages` stages, or return the cached probe.
 
-    With a `ledger`, an uncached key is admitted before the cycle deck starts:
-    admission reserves the launch against the run's cap, and a second in-process
-    request for the same key waits for the first one's outcome instead of launching
-    a duplicate probe. `executor` runs the admitted probe's decks (local by
-    default); it never sees cache hits.
+    With a `ledger`, an uncached key is admitted before the cycle deck starts
+    and a second in-process request for the same key waits for the first one's
+    outcome instead of launching a duplicate probe. `executor` runs the
+    admitted probe's decks (local by default); it never sees cache hits.
     """
     raise_if_cancelled(cancel)
     resolved_end, wire, netlists, key, parts = _probe_setup(

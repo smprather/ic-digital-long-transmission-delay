@@ -149,7 +149,6 @@ def _require_extra(feature: str, extra: str, *modules: str) -> None:
 def _check_overrides(args) -> int:
     """Refuse out-of-domain numeric overrides before any tool, schedule or run output."""
     for name, value in (("--jobs", getattr(args, "jobs", None)),
-                        ("--budget-sims", getattr(args, "budget_sims", None)),
                         ("--max-points", getattr(args, "max_points", None))):
         if value is not None and value < 1:
             return _fail(f"{name} must be an integer of at least 1, got {value}")
@@ -574,7 +573,6 @@ def _metric(value: float | None, metric: str) -> str:
 # Why a run stopped, for the human output; the token itself stays in the JSON.
 STOP_REASONS = {
     "converged": "the search converged",
-    "budget": "the probe budget ran out",
     "cancelled": "the run was cancelled",
     "no_feasible": "no feasible design was found before the search stopped",
     "infeasible": "every candidate in the domain was evaluated and none is feasible",
@@ -602,8 +600,6 @@ def _optimize(args) -> int:
     check_problem(problem, tech)
     if args.jobs is not None:
         problem = replace(problem, jobs=args.jobs)
-    if args.budget_sims is not None:
-        problem = replace(problem, budget_sims=args.budget_sims)
     if (code := _replay_guard(problem.provenance.settings if problem.provenance else None,
                               tech, args.strict, sigma=problem.sigma)):
         return code
@@ -955,8 +951,6 @@ def _parser() -> argparse.ArgumentParser:
                            help="path to the optimizer problem TOML")
             p.add_argument("--jobs", type=int, default=None,
                            help="candidates in flight (defaults to the configured job cap or half the workers)")
-            p.add_argument("--budget-sims", type=int, default=None,
-                           help="newly simulated probes allowed (overrides the file)")
             p.add_argument("--out", type=Path, default=None,
                            help="run directory (default: a new one under the "
                                 "run's optimizations directory)")

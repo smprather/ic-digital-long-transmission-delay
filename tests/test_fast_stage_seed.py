@@ -52,7 +52,7 @@ def test_the_seed_runs_through_the_executor_caches_and_cleans_up(tech, tmp_path)
     base = LocalExecutor(tech.transient_backend, client=tech.client())
 
     def run(directory):
-        executor, ledger = _Recording(base), ProbeLedger(cap=20)
+        executor, ledger = _Recording(base), ProbeLedger()
         seed = FastStageSeed(tech, directory, ledger=ledger.scope(), executor=executor)
         return seed, executor, ledger, seed(cell, wire, route, limit, max_stages)
 

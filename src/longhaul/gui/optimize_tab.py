@@ -862,8 +862,7 @@ class OptimizeWorker(QThread):
     def run(self) -> None:
         with study_log_context(self.log_path):
             log_it = logger("gui.optimize")
-            log_it.verbose("optimize start name=%s budget_sims=%s",
-                           self.problem.name, self.problem.budget_sims)
+            log_it.verbose("optimize start name=%s", self.problem.name)
             try:
                 tech = self.job.technology(self.tech)
                 if tech is not self.tech:
@@ -1176,7 +1175,6 @@ class OptimizeTab(QWidget):
         self.name_edit = QLineEdit("optimize")
         self.name_edit.setToolTip(
             "Names this problem when it is saved, and its run directory.")
-        self.budget = self._entry(400)
         self.jobs = self._entry("")
         self.refresh_job_limit()
         self.tol = self._entry(0.1)
@@ -1186,7 +1184,6 @@ class OptimizeTab(QWidget):
         search_layout.setContentsMargins(0, 0, 0, 0)
         search_layout.addWidget(SectionHeading("Optimization Settings", large=True))
         for label, widget in (("Name", self.name_edit),
-                              ("Max new sims (cache hits are free)", self.budget),
                               ("Candidates in flight", self.jobs),
                               ("Convergence criteria (%)", self.tol),
                               ("Restarts", self.restarts)):
@@ -2071,7 +2068,6 @@ class OptimizeTab(QWidget):
         for box, metric in ((self.weight_delay, "delay"), (self.weight_window, "window"),
                             (self.weight_energy, "energy"), (self.weight_area, "area")):
             box.setText(format_value(problem.weights.get(metric, 0.0)))
-        self.budget.setText(str(problem.budget_sims))
         self.jobs.setText("" if problem.jobs is None else str(problem.jobs))
         self.tol.setText(_scaled_text(problem.tol, 2))
         self.restarts.setText(str(problem.restarts))
@@ -2133,7 +2129,6 @@ class OptimizeTab(QWidget):
             weights=self._weights(),
             max_tran_ns=limit,
             jobs=_positive_integer(jobs, "optimize.jobs") if jobs else None,
-            budget_sims=_positive_integer(self.budget.text(), "optimize.budget_sims"),
             tol=self._tol(), restarts=_positive_integer(self.restarts.text(), "search.restarts"),
             seed_max=study.seed_max if study is not None else 64,
             sigma=self.sigma(),

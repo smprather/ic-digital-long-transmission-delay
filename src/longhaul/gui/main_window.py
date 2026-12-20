@@ -139,10 +139,9 @@ PANEL_ROW_PAD = 0  # px above and below the text: a dense, spreadsheet-like row
 # The states one render path draws: nothing submitted, a snapshot waiting for the
 # debounce, a worker running, and each outcome of a finished solve.
 SOLVE_STATES = ("idle", "pending", "running", "met", "cannot_meet", "failed",
-                "cancelled", "budget")
+                "cancelled")
 _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
-                 "failed": "failed", "cancelled": "was cancelled",
-                 "budget": "stopped: the probe budget ran out"}
+                 "failed": "failed", "cancelled": "was cancelled"}
 # How long a close waits for cancelled workers to unwind before it gives up on them.
 SHUTDOWN_TIMEOUT_S = 30.0
 ACCURATE_TIP = ("Re-solve with unreduced cell netlists and at least "
@@ -992,12 +991,6 @@ class MainWindow(QMainWindow):
                     if restored.status == "failed":
                         self._failure = (f"error: {restored.error}",
                                          tuple(restored.error_logs))
-                    elif restored.status == "budget":
-                        logs = tuple(
-                            log for entry in restored.failed
-                            if isinstance(entry, dict)
-                            for log in entry.get("logs", ()))
-                        self._failure = ("the probe budget ran out", logs)
                     else:
                         self._failure = None
                     self._render()
@@ -1434,11 +1427,6 @@ class MainWindow(QMainWindow):
             self._state = result.status if result.status in SOLVE_STATES else "failed"
             if result.status == "failed":
                 self._failure = (f"error: {result.error}", tuple(result.error_logs))
-            elif result.status == "budget":
-                logs = tuple(log for entry in result.failed
-                             if isinstance(entry, dict)
-                             for log in entry.get("logs", ()))
-                self._failure = ("the probe budget ran out", logs)
             else:
                 self._failure = None
             self._drawn = None  # force the panel and waveform to rebuild
@@ -1930,10 +1918,6 @@ class MainWindow(QMainWindow):
         self._state = result.status if result.status in SOLVE_STATES else "failed"
         if result.status == "failed":
             self._failure = (f"error: {result.error}", tuple(result.error_logs))
-        elif result.status == "budget":
-            # A budget stop keeps the retained failed counts' logs reachable.
-            logs = tuple(log for entry in result.failed for log in entry.get("logs", ()))
-            self._failure = ("the probe budget ran out", logs)
         else:
             self._failure = None
         self._render()
@@ -1958,7 +1942,7 @@ class MainWindow(QMainWindow):
             if result.best_n is not None:
                 return result, "best_attempt"
             return None, "no_design"
-        if result.status in ("failed", "cancelled", "budget"):
+        if result.status in ("failed", "cancelled"):
             return None, result.status
         return None, "no_design"
 
@@ -2134,8 +2118,6 @@ class MainWindow(QMainWindow):
             return "No current result — the solve failed"
         if self._state == "cancelled":
             return "No current result — the solve was cancelled"
-        if self._state == "budget":
-            return "No current result — the probe budget ran out"
         return "No current result"
 
     def _status(self) -> tuple[str, bool]:
@@ -2166,9 +2148,6 @@ class MainWindow(QMainWindow):
                 return warnings, False
             return (f"done: {result.simulated} simulated, {result.cached} cached, "
                     f"{result.seconds:.1f} s"), False
-        if state == "budget":
-            return warnings or ("budget: the probe budget ran out before a passing "
-                                "stage count was found"), False
         if state == "cannot_meet":
             if result.best_n is None:
                 return "cannot meet: no stage count was tried", False
@@ -2281,8 +2260,6 @@ class MainWindow(QMainWindow):
             text = "the solve failed: no waveform"
         elif self._state == "cancelled":
             text = "the solve was cancelled: no waveform"
-        elif self._state == "budget":
-            text = "the probe budget ran out: no waveform"
         else:
             text = "no result yet"
         return text

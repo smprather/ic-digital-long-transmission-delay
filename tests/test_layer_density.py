@@ -220,7 +220,6 @@ def test_optimize_locks_density_and_refuses_free_density(pdk, tmp_path):
     base = """
 [optimize]
 name = "t"
-budget_sims = 10
 
 [objective]
 delay = 1.0

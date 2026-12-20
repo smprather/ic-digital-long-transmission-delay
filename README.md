@@ -680,8 +680,8 @@ shifted repeater positions. These probes use ideal-wire cell views with
 merged MOSFETs and caps, omit decaps, and run at the simulator's `very_low`
 accuracy. The original solver starts at the suggested count and uses the
 configured cells, accuracy, wire mesh and decaps. Coarse probes run locally
-and count against Optimize's simulation budget. The solve record tracks
-whether the suggestion passed and whether the solver found a different N.
+and share the run's cache. The solve record tracks whether the suggestion
+passed and whether the solver found a different N.
 [Transient backend accuracy guide](docs/transient-backend-guide.md)
 
 ### Cell variation
@@ -1011,8 +1011,8 @@ finite and at least 0 (`0` disables variation).
 
 Command-line overrides are checked the same way, before any tool runs or
 candidate is scheduled (a fresh run directory and log are created by `main` at
-invocation time): `--max-tran-ns` must be finite and above 0, and `--jobs`,
-`--budget-sims` and `--max-points` must be integers of at least 1.
+invocation time): `--max-tran-ns` must be finite and above 0, and `--jobs`
+and `--max-points` must be integers of at least 1.
 
 A tool that cannot be started, exits non-zero or does not answer `--version` in
 time is a typed startup error naming the executable, the exit status or the
@@ -1104,9 +1104,8 @@ A failure is any simulation that fails, even one the stage search could have
 worked around, and any point or candidate whose solve fails. In a sweep, a
 point the wire-RC backend refuses when the run starts is one too, and the run
 stops before simulating anything. Not failures: a route that cannot meet the
-limit, an infeasible design, a spent probe budget, the points the sweep
-preview already lists as skipped, and the candidates the optimizer skips for
-breaking a rule.
+limit, an infeasible design, the points the sweep preview already lists as
+skipped, and the candidates the optimizer skips for breaking a rule.
 
 On the first failure the run cancels the work still in flight, farm jobs
 included, and keeps the results so far: the sweep's CSV and plots, or the
@@ -1901,7 +1900,6 @@ layers too) and searches drive and width:
 # configs/delay-example.optimize.toml (the shipped copy)
 [optimize]
 name = "delay-example"
-budget_sims = 400     # newly simulated probes; cached ones are free
 jobs = 12             # candidates in flight
 
 [objective]
@@ -1947,7 +1945,7 @@ width_factor = { min = 1.0, max = 4.0, step = 0.5 }
 [search]
 tol = 0.001           # relative improvement that counts as a move
 restarts = 1          # independent descents from the best distinct seeds
-seed_max = 64         # the seed factorial's candidate budget
+seed_max = 64         # the seed factorial's candidate cap
 
 # Neighbor wires beside the victim wire, always simulated. Uncomment to change
 # them (see the README's Sweep file section for what each key means).
@@ -1973,12 +1971,11 @@ in 0.10.0, as in Sweep files.
 ```sh
 uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
   --opt configs/delay-example.optimize.toml \
-  [--jobs N] [--budget-sims N] [--out DIR] [--html] [--strict] [--json]
+  [--jobs N] [--out DIR] [--html] [--strict] [--json]
 ```
 
 `--jobs` overrides candidates in flight. The default comes from the farm job
-cap, the explicit local cap, or half the local workers. `--budget-sims`
-overrides the file's `budget_sims`,
+cap, the explicit local cap, or half the local workers.
 `--out` chooses the output directory (refusing one that already holds
 `candidates.csv`), `--html` adds `optimize.html`, `--strict` refuses a replay
 whose recorded settings changed or lack a fingerprint, and `--json` prints only
@@ -1994,8 +1991,8 @@ wave 1 (reference): 1 candidates, 0 new probes, 15 cached
 wave 2 (seed): 24 candidates, 87 new probes, 425 cached, best 1174.1 ps N=3 TopMetal1 buf_16 w=1
 reference: N=15 Metal4 buf_4 w=1 s=1 late variation delay 8.56 ns window 0 ps energy 4.218 pJ area 217.7 um2
 best: N=3 TopMetal1 buf_16 w=1 s=1 | late variation delay 1.174 ns, window 0 ps, energy 2.237 pJ, area 136.1 um2, objective 0.1372
-rows: 25, new probes: 87, cached: 440, waves: 2, stopped: budget
-stop reason: the probe budget ran out
+rows: 25, new probes: 87, cached: 440, waves: 2, stopped: converged
+stop reason: the search converged
 pareto: 2 designs
 wrote /path/to/longhaul/runs/<run-id>/optimizations/<timestamp>-delay-example
 ```
@@ -2025,18 +2022,13 @@ knobs, and putting either under `[free]` is refused saying so.
 naming `below_scale` and `above_scale` as its replacement. The same rules
 apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
 
-### How the search spends its budget
+### How the search runs
 
-- **New-probe budget.** A candidate reserves a probe before its cycle deck
-  launches. Failed attempts count and cache hits are free. The budget caps
-  launches for candidate selection. An out-of-domain normalization reference
-  has separately reported probe costs.
 - **Candidates run in waves.** One pool holds `jobs` candidates. The default is the enabled
   farm cap, the explicit local job cap, or half the local workers. Each candidate's stage-count scan runs with
   `batch = 1`, so a probe is the unit of parallelism and the machine is never
-  oversubscribed. Candidates still in the current wave can finish entirely from
-  cache after the budget is spent. Candidates that need another launch report
-  a budget stop.
+  oversubscribed. Cached probes answer without launching anything, and new
+  probes are shared between concurrent candidates that need the same key.
 - **The seed wave is a factorial.** With `layer` and `drive` free it evaluates
   every combination at the current width and spacing, which is where these
   knobs interact: a narrow wire on TopMetal1 and a wide one on Metal1 are not
@@ -2046,6 +2038,10 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
   all in one wave. An improving numeric move is extended up to four more steps
   in that direction; when nothing improves, the steps halve down to one grid
   quantum, and the search stops at `converged`.
+- **The search ends on its own.** The seed factorial is capped by `seed_max`,
+  the alternatives wave is capped by `seed_max`, the pattern search stops at
+  `tol`, restarts are capped by `restarts`, and the run can be cancelled at any
+  time. There is no simulation cap.
 - **Every candidate is recorded**, including `cannot_meet`, failures and
   skipped combinations, so you can see what the search rejected.
 
@@ -2242,8 +2238,8 @@ Memory values are sent with an explicit `M` suffix, so the cluster's
 `LSF_UNIT_FOR_LIMITS` setting never has to be copied into this file.
 
 Each admitted, uncached probe is one `bsub` job with its cycle deck in it; the
-coordinator keeps cache lookup, duplicate-probe sharing, the probe budget,
-measurement validation and publication. `bjobs` tracks the job and `bkill`
+coordinator keeps cache lookup, duplicate-probe sharing, measurement
+validation and publication. `bjobs` tracks the job and `bkill`
 cancels only jobs this study submitted, including on timeout and cancellation.
 Scheduler timings (queue wait, worker runtime, transfer) are recorded as
 provenance in `probes.jsonl`, never in the numerical cache key, so local and

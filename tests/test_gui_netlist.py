@@ -72,7 +72,7 @@ def test_view_netlist_is_enabled_only_for_a_met_solve(qtbot, pdk, tmp_path):
     qtbot.waitUntil(lambda: w.solve_state == "met", timeout=5000)
     assert w.netlist_button.isEnabled()
 
-    for status in ("cannot_meet", "failed", "cancelled", "budget"):
+    for status in ("cannot_meet", "failed", "cancelled"):
         state["status"] = status
         w.run_button.click()
         qtbot.waitUntil(lambda expected=status: w.solve_state == expected, timeout=5000)

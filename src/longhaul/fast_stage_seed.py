@@ -210,8 +210,8 @@ class FastStageSeed:
         return None
 
     def _run(self, deck, key, args, n, ledger, cancel) -> dict[str, float]:
-        """Run one coarse deck through the executor; the ledger charges it
-        with the usual reserve of two fine probes."""
+        """Run one coarse deck through the executor, recording its launch and
+        runs on the ledger."""
         backend = self.tech.transient_backend
         if ledger is not None:
             ledger.admit_search_probe()

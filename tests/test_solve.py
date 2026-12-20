@@ -743,43 +743,6 @@ def test_aimed_cancel(tmp_tech, route, monkeypatch):
     assert r.status == "cancelled"
 
 
-def test_aimed_budget(tmp_tech, route, monkeypatch):
-    from longhaul.probe import BudgetExhausted
-
-    base = fake(CURVE_K)
-
-    def sim(tech_, route_, n, cancel=None, **extra):
-        if n == 6:
-            raise BudgetExhausted("spent")
-        return base(tech_, route_, n, cancel, **extra)
-
-    r = solve(_seeded(monkeypatch, tmp_tech, 4), route, 0.045, simulate_fn=sim, batch=2)
-    assert r.status == "budget"
-
-
-def test_aimed_preserves_certified_answer_when_sibling_exhausts_budget(
-        tmp_tech, route, monkeypatch):
-    from concurrent.futures import ALL_COMPLETED, wait
-    from importlib import import_module
-
-    from longhaul.probe import BudgetExhausted
-
-    # Make both outcomes visible to the dispatcher in the same iteration.
-    monkeypatch.setattr(import_module("longhaul.solve"), "wait",
-                        lambda futures, **_: wait(futures, return_when=ALL_COMPLETED))
-    base = fake({3: 60, 4: 40})
-
-    def sim(tech, route, n, cancel=None, **extra):
-        if n == 5:
-            raise BudgetExhausted("spent")
-        return base(tech, route, n, cancel, **extra)
-
-    tech = replace_tech(_seeded(monkeypatch, tmp_tech, 4), probe_window=3)
-    r = solve(tech, route, 0.045, simulate_fn=sim, batch=3)
-
-    assert (r.status, r.n_stages) == ("met", 4)
-
-
 def test_aimed_reports_failure_below_infeasible_cap(tmp_tech, route, monkeypatch):
     failure_log = Path("/tmp/stage-seven.log")
     base = fake({}, fail={7: "boom"}, logs={7: [failure_log]})
@@ -1144,30 +1107,13 @@ def test_the_even_scan_reports_an_unresolved_lower_even_count(tmp_tech, inv_rout
     assert any("N=4" in w for w in r.warnings)
 
 
-def test_a_denied_probe_stops_the_solve_with_the_budget_reason(tmp_tech, route, monkeypatch):
-    # Seed pinned at 1: the first probe is N=1 (50 ps, the best so far), and
-    # the next aimed count (3) is the denied one.
-    seen = []
-    inner = fake({1: 50, 2: 40}, seen)
-
-    def sim(tech, r, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
-        if n > 2:
-            raise probe_module.BudgetExhausted("the probe budget ran out")
-        return inner(tech, r, n, cancel)
-
-    r = solve(_seeded(monkeypatch, tmp_tech, 1), route, 0.020, simulate_fn=sim, batch=1)
-    assert r.status == "budget"
-    assert (r.n_stages, r.probe, r.error) == (None, None, None)
-    assert seen == [1] and r.best_n == 1
-
-
 def _boom_runner(make_deck, workdir, cancel, retries=3):
     deck = make_deck(None)
     (workdir / f"{deck.edge}.log").write_text("boom")
     raise SimulationFailed("measurement missing", [workdir / f"{deck.edge}.log"])
 
 
-def test_a_failing_probe_is_charged_to_the_solve(pdk, tmp_path, monkeypatch):
+def test_a_failing_probe_is_counted_by_the_solve(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     from helpers import patch_runner
     patch_runner(monkeypatch, tech, _boom_runner)
@@ -1175,7 +1121,7 @@ def test_a_failing_probe_is_charged_to_the_solve(pdk, tmp_path, monkeypatch):
     # Seed pinned at 1: the failing probe is the first count probed (N=1).
     r = solve(_seeded(monkeypatch, tech, 1), make_route(pdk), 0.5, ledger=ledger, batch=1)
     assert r.status == "failed" and r.error.startswith("cycle-input deck")
-    # The probe that failed still launched, so it is charged and its logs are kept.
+    # The probe that failed still launched, so it is counted and its logs are kept.
     assert (r.simulated, r.cached) == (ledger.launched, 0) == (1, 0)
     assert [f["n"] for f in r.failed] == [1]
     assert r.failed[0]["logs"] and r.failed[0]["phase"] == "scan"

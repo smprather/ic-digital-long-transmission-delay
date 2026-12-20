@@ -32,9 +32,9 @@ Prints the result summary to stdout and the log: line first. With --json,
 stdout carries only the JSON document (json.loads works); the summary and
 log: line go to stderr. Exit 0 for met and for cannot_meet.
 {_LOG_LINE}
-Exit codes: 0 met/cannot_meet; 1 failed simulation, budget exhausted, or
-ConfigError; 2 bad --set/--max-tran-ns/--solve input, RouteError, OSError
-or argparse error; 130 cancelled. Machine-readable numbers: use --json, do
+Exit codes: 0 met/cannot_meet; 1 failed simulation or ConfigError; 2 bad
+--set/--max-tran-ns/--solve input, RouteError, OSError or argparse error;
+130 cancelled. Machine-readable numbers: use --json, do
 not parse the text summary (units auto-scale). See 'longhaul help results'.
 --accurate solves twice, as configured and with unreduced cell netlists at
 >= 10 pi segments per stage (plus the configured N re-simulated accurately
@@ -187,7 +187,7 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
                              settings, rows[].deltas[] (delta_abs SI,
                              delta_rel_pct)
 
-Status vocabulary: solve returns met, cannot_meet, budget, or failed
+Status vocabulary: solve returns met, cannot_meet, failed or cancelled
 (see the failed array / error_logs in JSON). A count that cannot settle
 in the half-period is skipped, not failed. Exit codes are listed in each
 command's --help epilog.
@@ -251,7 +251,7 @@ Solve, sweep and optimize study files
                must be plottable names (solve --json keys), not
                panel-only ones. Validate cheaply: the run prints its
                plan (routes, cache hits, estimated time) before solving.
---opt FILE     [optimize] name/budget_sims/jobs, [objective] weights,
+--opt FILE     [optimize] name/jobs, [objective] weights,
                [lock] anchored fields, [free] searched knobs — only
                vth, family, drive, layer, width_factor, max_tran_ns may
                be free, and max_tran_ns must appear in exactly one of

@@ -32,7 +32,7 @@ def problem(**kw):
                 "below_scale": 1.0, "above_scale": 1.0, "via_cuts": 1},
         free={"layer": "all", "drive": [1, 2, 4, 8, 16], "width_factor": WIDTH},
         weights={"delay": 1.0, "energy": 0.0, "area": 0.0}, max_tran_ns=0.5,
-        budget_sims=200, jobs=2)
+        jobs=2)
     base.update(kw)
     return Problem(**base)
 
@@ -110,7 +110,7 @@ def test_pattern_search_finds_the_known_optimum(pdk, tmp_path):
     best = found.best
     assert (best.route.layer, best.route.drive, best.route.width_factor) == (
         "Metal3", 2, 2.0)
-    assert found.stopped in ("converged", "budget")
+    assert found.stopped == "converged"
     assert found.simulated >= 20
 
 
@@ -123,12 +123,20 @@ def test_locked_knobs_never_move(pdk, tmp_path):
     assert {r.route.layer for r in found.rows} == {"Metal2"}
 
 
-def test_the_budget_stops_the_run_and_reports_it(pdk, tmp_path):
+def test_a_search_with_every_knob_free_converges_on_its_own(pdk, tmp_path):
+    from longhaul.optimize_spec import KNOBS
+
     tech = fake_tech(pdk, tmp_path)
+    locked = {k: v for k, v in problem().locked.items() if k not in KNOBS}
+    p = problem(locked=locked, free={
+        "vth": ["std"], "family": ["buf"], "drive": [1, 2],
+        "layer": ["Metal2", "Metal3"], "width_factor": (1.0, 1.5),
+        "max_tran_ns": (0.4, 0.5)})
+    assert set(p.free_knobs) == set(KNOBS)
     with Schedule(tech, jobs=2) as schedule:
-        found = search(schedule, problem(budget_sims=1), solve_fn=landscape(tech))
-    assert found.stopped == "budget"
-    assert found.simulated >= 1 and found.best is not None
+        found = search(schedule, p, solve_fn=landscape(tech))
+    assert found.stopped == "converged"
+    assert found.best is not None and found.simulated > 0
 
 
 def test_cancel_keeps_the_finished_rows(pdk, tmp_path):
@@ -363,7 +371,7 @@ def test_optimizer_prechecks_widths_before_the_search(pdk, tmp_path):
     tech = _width_limit_tech(pdk, tmp_path, "Metal4", (1.0, 4.0))
     backend = tech.wire_rc_backend
     p = problem(locked={**problem().locked, "layer": "Metal4"},
-                free={"width_factor": [1.0, 4.0], "drive": [4]}, budget_sims=20)
+                free={"width_factor": [1.0, 4.0], "drive": [4]})
     check_problem(p, tech)
     before = backend.calls
     seen = set()
@@ -391,7 +399,7 @@ def test_a_run_without_a_warm_memo_still_skips_a_refused_geometry(
     tech = _width_limit_tech(pdk, tmp_path, "Metal4", (1.0, 4.0))
     backend = tech.wire_rc_backend
     p = problem(locked={**problem().locked, "layer": "Metal4"},
-                free={"width_factor": [1.0, 4.0], "drive": [4]}, budget_sims=20)
+                free={"width_factor": [1.0, 4.0], "drive": [4]})
     if mode == "cleared":
         check_problem(p, tech)  # warm, as a preview would
         tech.rc_memo.clear()    # then a revision move empties it
@@ -420,8 +428,7 @@ def test_a_layer_with_no_usable_rc_is_dropped_from_the_layer_grid(pdk, tmp_path)
 
     tech = _width_limit_tech(pdk, tmp_path, "Metal4", (1.0, 4.0))
     tech.wire_rc_backend.limit_um = 0.0  # every width on Metal4 is refused
-    p = problem(free={"layer": "all", "drive": [4], "width_factor": [1.0]},
-                budget_sims=5)
+    p = problem(free={"layer": "all", "drive": [4], "width_factor": [1.0]})
     check_problem(p, tech)
     kept = p.grid(tech, "layer").values
     assert "Metal4" not in kept and kept
@@ -433,7 +440,7 @@ def test_a_locked_layer_with_no_usable_rc_is_refused(pdk, tmp_path):
     tech = _width_limit_tech(pdk, tmp_path, None, (1.0, 4.0))
     tech.wire_rc_backend.limit_um = 0.0  # every width on every layer is refused
     p = problem(locked={**problem().locked, "layer": "Metal4"},
-                free={"width_factor": [1.0], "drive": [4]}, budget_sims=5)
+                free={"width_factor": [1.0], "drive": [4]})
     with pytest.raises(PlanError) as caught:
         check_problem(p, tech)
     message = str(caught.value)
@@ -462,7 +469,7 @@ def test_a_sparse_pair_drops_a_relative_rule_layer(pdk, tmp_path):
                       below={"Metal3": ("Metal2",)},
                       above={"Metal3": ("Metal4", "TopMetal1")},
                       pairs={"Metal3": {("Metal2", "TopMetal1")}})
-    p = problem(budget_sims=10)
+    p = problem()
     check_problem(p, tech)
     assert p.grid(tech, "layer").values == ("Metal1", "Metal2", "Metal4", "TopMetal1")
 
@@ -481,7 +488,7 @@ def test_an_all_dropped_layer_grid_names_the_rules_and_reasons(pdk, tmp_path):
                       pairs={"Metal3": {("Metal2", "TopMetal1"), ("FOX", "Metal4")}})
     p = problem(locked={**problem().locked, "below_layer": "Metal2",
                         "above_layer": "Metal4"},
-                free={"layer": ["Metal3"], "drive": [4]}, budget_sims=10)
+                free={"layer": ["Metal3"], "drive": [4]})
     with pytest.raises(PlanError) as caught:
         check_problem(p, tech)
     message = str(caught.value)
@@ -551,7 +558,7 @@ def test_restarts_that_differ_only_in_the_transition_limit(pdk, tmp_path):
     assert found.best.max_tran_ns == 0.6
 
 
-def test_a_bounded_search_without_a_feasible_design_is_not_an_exhausted_domain(
+def test_an_exhausted_domain_without_a_feasible_design_reports_infeasible(
         pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
 
@@ -563,14 +570,6 @@ def test_a_bounded_search_without_a_feasible_design_is_not_an_exhausted_domain(
         exhausted = search(schedule, problem(free={"width_factor": (1.0, 2.0)}),
                            solve_fn=never)
     assert exhausted.best is None and exhausted.stopped == "infeasible"
-
-    # A wider domain cut short by the budget is not an exhausted domain.
-    with Schedule(tech, jobs=2) as schedule:
-        bounded = search(schedule,
-                         problem(free={"layer": "all", "drive": [1, 2, 4, 8, 16]},
-                                 budget_sims=4),
-                         solve_fn=never)
-    assert bounded.best is None and bounded.stopped == "no_feasible"
 
 
 def test_a_simulator_failure_leaves_candidate_feasibility_unknown(pdk, tmp_path):
@@ -804,7 +803,7 @@ def test_a_later_neighbour_wave_completes_the_weighted_objective(pdk, tmp_path):
     assert found.best.route.width_factor == 1.0
 
 
-def test_spent_budget_can_find_a_cached_alternative(pdk, tmp_path, monkeypatch):
+def test_a_cached_alternative_can_win(pdk, tmp_path, monkeypatch):
     import re
 
     from longhaul.magic_cap import CapPerUm
@@ -834,36 +833,15 @@ def test_spent_budget_can_find_a_cached_alternative(pdk, tmp_path, monkeypatch):
     wide = replace(base, width_factor=2.0)
     simulate(tech, wide, 1, max_tran_ns=0.5)  # the normal probe path published this one
 
-    p = problem(free={"width_factor": (1.0, 2.0)}, budget_sims=1)
+    p = problem(free={"width_factor": (1.0, 2.0)})
     with Schedule(tech, jobs=2) as schedule:
         found = search(schedule, p)
     assert found.best is not None and found.best.route.width_factor == 2.0
     assert found.best.delay_worst_s == pytest.approx(80e-12, rel=1e-9, abs=0.0)
-    assert (found.simulated, found.cached) == (1, 1)
-    # Width 1 was the only launch, and it spent the whole budget.
-    assert (found.rows[0].route.width_factor, found.rows[0].simulated) == (1.0, 1)
-    assert found.stopped == "budget"
-
-
-def test_a_spent_budget_does_not_walk_the_entire_fallback_domain(pdk, tmp_path, monkeypatch):
-    tech = fake_tech(pdk, tmp_path)
-    tech.cfg = replace(tech.cfg, max_stages=1)
-    calls = []
-
-    def runner(make_deck, workdir, cancel, retries=3):
-        deck, outcome = counting_runner(calls, threading.Lock())(
-            make_deck, workdir, cancel, retries)
-        _widen(outcome.values, deck)
-        return deck, outcome
-
-    patch_runner(monkeypatch, tech, runner)
-    widths = tuple(1 + i / 10 for i in range(20))
-    p = problem(free={"width_factor": widths}, budget_sims=1, seed_max=2)
-    with Schedule(tech, jobs=2) as schedule:
-        found = search(schedule, p)
-    assert len(calls) == 1 and found.simulated == 1
-    assert [(r.route.width_factor, r.status) for r in found.rows] == [
-        (1.0, "cannot_meet"), (1.1, "budget"), (1.2, "budget")]
+    assert found.stopped == "converged"
+    # Width 2 was pre-simulated: the search serves it from cache without a launch.
+    wide_rows = [r for r in found.rows if r.route.width_factor == 2.0]
+    assert wide_rows and all(r.cached >= 1 and r.simulated == 0 for r in wide_rows)
 
 
 # --- Task 8: the run's counts are the probes it admitted ----------------------
@@ -920,8 +898,8 @@ def test_a_run_reports_the_probes_it_admitted(pdk, tmp_path, monkeypatch, jobs):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
-    ledger = probe.ProbeLedger(cap=5)
-    p = problem(free={"width_factor": (1.0, 2.0)}, budget_sims=5)
+    ledger = probe.ProbeLedger()
+    p = problem(free={"width_factor": (1.0, 2.0)})
     with Schedule(tech, jobs=jobs) as schedule:
         found = search(schedule, p, ledger=ledger)
     # Every probe is the one cycle deck; the report is the launches, not the
@@ -929,25 +907,24 @@ def test_a_run_reports_the_probes_it_admitted(pdk, tmp_path, monkeypatch, jobs):
     assert len(calls) == ledger.launched
     assert found.simulated == ledger.launched
     assert found.simulated + found.cached == ledger.launched + ledger.hits
-    assert found.simulated <= p.budget_sims
+    assert found.stopped == "converged"
     assert all(r.status == "met" for r in found.rows)
     assert found.best is not None
 
 
-def test_a_budget_exhausted_run_keeps_the_candidates_it_finished(pdk, tmp_path,
-                                                                 monkeypatch):
+def test_a_run_keeps_every_candidate_it_finished(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
-    ledger = probe.ProbeLedger(cap=2)
-    p = problem(free={"width_factor": (1.0, 2.0, 3.0, 4.0)}, budget_sims=2)
+    ledger = probe.ProbeLedger()
+    p = problem(free={"width_factor": (1.0, 2.0, 3.0, 4.0)})
     with Schedule(tech, jobs=2) as schedule:
         found = search(schedule, p, ledger=ledger)
-    assert ledger.launched == 2 and len(calls) == 2
-    assert found.simulated == 2
+    assert ledger.launched == len(calls)
+    assert found.simulated == ledger.launched
     finished = [r for r in found.rows if r.status == "met"]
     assert finished and found.best is not None
-    assert found.stopped in ("budget", "converged")
+    assert found.stopped == "converged"
 
 
 
@@ -1141,7 +1118,7 @@ def test_abort_on_failure_stops_the_search(pdk, tmp_path):
     from longhaul.errors import SimulationFailed
 
     tech = _abort_tech(pdk, tmp_path)
-    p = problem(budget_sims=50)
+    p = problem()
     lock = threading.Lock()
     counter, extras, waves = itertools.count(), [], []
 
@@ -1176,7 +1153,7 @@ def test_a_failed_reference_aborts_before_the_first_wave(pdk, tmp_path):
         raise SimulationFailed("ref boom")
 
     with Schedule(tech, jobs=2) as schedule:
-        found = search(schedule, problem(budget_sims=20), solve_fn=fake,
+        found = search(schedule, problem(), solve_fn=fake,
                        on_wave=lambda rows: waves.append(rows))
     assert found.stopped == "aborted"
     assert found.aborted_by is not None and found.aborted_by.reason == "ref boom"
@@ -1198,7 +1175,7 @@ def test_a_user_cancel_is_not_an_abort(pdk, tmp_path, outcome):
         raise SimulationFailed("boom")
 
     with Schedule(tech, jobs=2) as schedule:
-        found = search(schedule, problem(budget_sims=20), cancel=token, solve_fn=fake)
+        found = search(schedule, problem(), cancel=token, solve_fn=fake)
     assert found.stopped == "cancelled"
     if outcome == "cancelled":
         assert found.aborted_by is None

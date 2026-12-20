@@ -48,7 +48,6 @@ _STATUS_LABELS = {
     "cannot_meet": "Cannot meet",
     "failed": "Failed",
     "cancelled": "Cancelled",
-    "budget": "Budget exhausted",
 }
 
 _SVG_OPEN_RE = re.compile(r"<svg\b[^>]*>", re.DOTALL)

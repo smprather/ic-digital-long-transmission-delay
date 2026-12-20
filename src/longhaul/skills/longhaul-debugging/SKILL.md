@@ -89,9 +89,9 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
   netlists and >= 10 pi segments per stage and tables every metric with
   abs/rel deltas: a large delta means the fast settings (reduction or pi
   count) are the cause, not the route.
-- `cannot_meet`, budget stops, and half-period `infeasible` counts are
-  results, not crashes — tighten `max_tran_ns`/`max_stages`, lengthen
-  the `[sides]` period, or raise the optimize budget accordingly.
+- `cannot_meet` and half-period `infeasible` counts are results, not
+  crashes — tighten `max_tran_ns`/`max_stages` or lengthen the `[sides]`
+  period.
 - A simulator failure (exit ≠ 0) is a failed probe: fix the tool/model
   cause from its log excerpt, then rerun; the same probe key means the
   fixed deck re-simulates rather than serving the failure.

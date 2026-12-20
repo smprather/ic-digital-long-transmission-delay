@@ -1356,7 +1356,7 @@ def test_concurrent_duplicate_probes_submit_one_farm_job(pdk, tmp_path):
     assert ledger.launched == 1 and ledger.shared == 1
 
 
-def test_a_failed_farm_probe_is_charged_once(pdk, tmp_path):
+def test_a_failed_farm_probe_is_counted_once(pdk, tmp_path):
     from helpers import fake_tech, route
 
     from longhaul.probe import ProbeLedger, simulate
@@ -1365,10 +1365,10 @@ def test_a_failed_farm_probe_is_charged_once(pdk, tmp_path):
     sched = FakeScheduler(["failed"])
     farm_executor = LsfExecutor(settings(tmp_path), simulator_id="ngspice-test",
                                 backend_identity="ngspice:test", scheduler=sched)
-    ledger = ProbeLedger(cap=1)
+    ledger = ProbeLedger()
     with pytest.raises(SimulationFailed):
         simulate(tech, route(pdk), 1, ledger=ledger, executor=farm_executor)
-    assert ledger.launched == 1 and ledger.failed == 1 and ledger.exhausted
+    assert ledger.launched == 1 and ledger.failed == 1
 
 
 def test_a_failed_farm_probe_keeps_its_scheduler_log(pdk, tmp_path):

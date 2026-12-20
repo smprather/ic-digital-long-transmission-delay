@@ -160,7 +160,6 @@ code, pre, .mono {
 }
 
 .status-pill.status-cannot_meet,
-.status-pill.status-budget,
 .status-pill.status-cancelled {
   background: var(--warning-soft);
   color: var(--warning);

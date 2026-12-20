@@ -1,3 +1,4 @@
+import logging
 from dataclasses import replace
 from typing import Any
 
@@ -22,7 +23,6 @@ from longhaul.optimize_spec import (
 BASE = """
 [optimize]
 name = "t"
-budget_sims = 20
 
 [objective]
 delay = 1.0
@@ -163,6 +163,26 @@ def test_older_files_load_inactive(tmp_path):
     from longhaul.sides import SideRoutes
 
     assert load_problem(write(tmp_path, BASE)).sides == SideRoutes()
+
+
+def test_legacy_budget_key_warns_once_loads_and_is_not_written_back(pdk, tmp_path, caplog):
+    tech = fake_tech(pdk, tmp_path)
+    legacy = BASE.replace('name = "t"\n', 'name = "legacy"\nbudget_sims = 400\n')
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        problem = load_problem(write(tmp_path, legacy, "legacy.toml"))
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        ("optimize.budget_sims is no longer used: the search runs until it "
+         "converges or is cancelled")]
+    assert problem.name == "legacy"
+    check_problem(problem, tech)
+    # A written problem never contains the removed key, so reloading is silent.
+    dumped = dump_problem(problem)
+    assert "budget_sims" not in dumped
+    reloaded_path = write(tmp_path, dumped, "reloaded.toml")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        assert load_problem(reloaded_path).name == "legacy"
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
 def test_problem_candidates_carry_the_sides(pdk, tmp_path):

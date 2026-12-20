@@ -802,7 +802,6 @@ def test_loading_problem_preserves_locked_geometry_and_search_settings(win, tmp_
     assert out.weights == problem.weights
     assert out.seed_max == problem.seed_max
     assert out.jobs == problem.jobs == 12
-    assert out.budget_sims == problem.budget_sims
     assert out.tol == problem.tol
     assert out.restarts == problem.restarts
     assert out.name == problem.name
@@ -1103,12 +1102,11 @@ def test_loaded_tolerance_round_trips_exactly(win):
 def test_loaded_positive_integers_are_not_clamped(win):
     from longhaul.optimize_spec import load_problem
 
-    problem = replace(load_problem(SHIPPED_PROBLEM), budget_sims=10**10,
+    problem = replace(load_problem(SHIPPED_PROBLEM),
                       jobs=1025, restarts=65)
     tab = win.optimize_tab
     tab.set_problem(problem)
     out = tab.problem()
-    assert out.budget_sims == 10**10
     assert out.jobs == 1025
     assert out.restarts == 65
 
@@ -1764,7 +1762,7 @@ def test_a_gui_optimize_run_inherits_the_study_executor(qtbot, pdk, tmp_path):
     qtbot.addWidget(keep_alive(w))
     qtbot.waitUntil(lambda: not w.jobs.busy, timeout=5000)
     tab = w.optimize_tab
-    tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), budget_sims=3, jobs=2))
+    tab.set_problem(replace(load_problem(SHIPPED_PROBLEM), jobs=2))
     tab.run_button.click()
     qtbot.waitUntil(lambda: not tab.running, timeout=10000)
     assert seen and all(isinstance(executor, LsfExecutor) for executor in seen)
@@ -3013,24 +3011,24 @@ def test_save_as_moves_the_current_file(win, tmp_path, monkeypatch):
     tab = win.optimize_tab
     win.main_tabs.setCurrentIndex(2)
     old = _write_problem(tmp_path / "old.toml")
-    old_budget = load_problem(old).budget_sims
+    old_jobs = load_problem(old).jobs
     new = tmp_path / "new.toml"
     monkeypatch.setattr(optimize_tab_module.QFileDialog, "getOpenFileName",
                         staticmethod(lambda *a, **k: (str(old), "")))
     tab.load_button.click()
-    tab.budget.setText("77")
+    tab.jobs.setText("77")
     monkeypatch.setattr(optimize_tab_module.QFileDialog, "getSaveFileName",
                         staticmethod(lambda *a, **k: (str(new), "")))
     tab.save_button.click()
     assert tab.current_path == new.resolve()
-    assert load_problem(old).budget_sims == old_budget
-    assert load_problem(new).budget_sims == 77
-    tab.budget.setText("88")
+    assert load_problem(old).jobs == old_jobs
+    assert load_problem(new).jobs == 77
+    tab.jobs.setText("88")
     monkeypatch.setattr(optimize_tab_module.QFileDialog, "getSaveFileName",
                         staticmethod(lambda *a, **k: pytest.fail("Save opened a dialog")))
     tab.save_now_button.click()
-    assert load_problem(new).budget_sims == 88
-    assert load_problem(old).budget_sims == old_budget
+    assert load_problem(new).jobs == 88
+    assert load_problem(old).jobs == old_jobs
     assert tab.status_label.text() == f"Saved {new.resolve()}"
 
 

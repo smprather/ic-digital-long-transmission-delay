@@ -29,7 +29,7 @@ from longhaul.model import (
     via_stack_ohm,
 )
 from longhaul.ngspice import CancelToken, raise_if_cancelled
-from longhaul.probe import BudgetExhausted, ProbeLedger, ProbeResult, simulate
+from longhaul.probe import ProbeLedger, ProbeResult, simulate
 from longhaul.stage_seed import StageSeed, stage_seed
 from longhaul.tech import Tech
 
@@ -47,7 +47,7 @@ class FastSeedEvaluation:
 class SolveResult:
     route: RouteInputs
     max_tran_s: float
-    status: str  # "met", "cannot_meet", "failed", "cancelled" or "budget"
+    status: str  # "met", "cannot_meet", "failed" or "cancelled"
     n_stages: int | None
     probe: ProbeResult | None
     best_n: int | None
@@ -151,10 +151,10 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
               max_tran_ns: float | None = None):
     """Probe `counts` in ascending order, at most `batch` at a time.
 
-    Returns (cancelled, spent, leftover). Nothing new is dispatched once `stop` says
-    the answer is decided, once the token is set or once the budget refuses a probe;
-    unused probes are cancelled and drained. Only probes a later phase may need
-    are handed back, with their cancellation tokens.
+    Returns (cancelled, leftover). Nothing new is dispatched once `stop` says
+    the answer is decided or once the token is set; unused probes are cancelled
+    and drained. Only probes a later phase may need are handed back, with their
+    cancellation tokens.
     """
     queue = sorted(counts)
     pending: dict[int, tuple[Future, CancelToken]] = {}
@@ -163,7 +163,7 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
         if n in queue:
             queue.remove(n)
             pending[n] = work
-    cancelled = spent = False
+    cancelled = False
     kept = {}
     pool = ThreadPoolExecutor(max_workers=max(1, batch))
     try:
@@ -175,7 +175,7 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                 if reuse is not None:
                     kept = {n: work for n, work in pending.items() if reuse(n)}
                 break  # nothing new is dispatched once the answer is decided
-            if queue and not pending and not cancelled and not spent:
+            if queue and not pending and not cancelled:
                 first = last = None
                 while queue and len(pending) < batch:
                     n = queue.pop(0)
@@ -202,8 +202,6 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                     probe = future.result()
                 except Cancelled:
                     cancelled = True
-                except BudgetExhausted:
-                    spent = True
                 except SimulationFailed as e:
                     failures[n] = e
                     if on_failure is not None:
@@ -225,7 +223,7 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
             if not future.cancelled():
                 future.exception()  # reap work before releasing this solve's job
         pool.shutdown(wait=not kept)
-    return cancelled, spent, kept
+    return cancelled, kept
 
 
 def _first_failure(failures: dict[int, SimulationFailed]
@@ -355,7 +353,7 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
             if hi is not None:
                 return "met", done[hi], None, ()
             return "cannot_meet", None, None, ()
-        cancelled, spent, _kept = _dispatch(
+        cancelled, _kept = _dispatch(
             tech, route, counts, cancel, simulate_fn, scope, len(counts), done,
             failures, say=say, on_probe=on_probe,
             on_failure=lambda n, e: note(n, e, "scan"),
@@ -370,8 +368,6 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
         hi, lo = _aimed_bounds(done, max_tran_s)
         if hi is not None and (hi == 1 or hi - 1 == lo):
             return "met", done[hi], None, ()
-        if spent:
-            return "budget", None, None, ()
         upper = hi
         gap = _aimed_feasibility_gap(done) if hi is None else None
         if gap is not None:
@@ -430,7 +426,7 @@ def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s:
                 return k
         return None
 
-    cancelled, spent, _left = _dispatch(
+    cancelled, _left = _dispatch(
         tech, route, missing, cancel, simulate_fn, ledger, batch, done, failures,
         say=say, on_failure=lambda n, e: note(n, e, "even"),
         stop=lambda: (decided() is not None
@@ -442,7 +438,7 @@ def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s:
         return None, [], "failed"
     chosen = decided()
     if chosen is None:
-        return None, [], "budget" if spent else None
+        return None, [], None
     unresolved = [k for k in counts if k < chosen and k in failures]
     return done[chosen], unresolved, None
 
@@ -455,7 +451,7 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
                   sigma_multiplier: float = 0.0, stop_on_failure: bool = False):
     """Choose between the restorer and the next even N by late variation delay. Returns the
     fix, the probe to report, both candidate delays, any warnings, the extra probes
-    and why the phase stopped early ("cancelled" or "budget") when it did."""
+    and why the phase stopped early ("cancelled" or "failed") when it did."""
     cfg = tech.cfg
     policy = cfg.polarity_policy
     n = odd_probe.n_stages
@@ -485,8 +481,6 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
             restorer_probe = simulate_fn(tech, route, n, cancel, end=end, **accounting)
         except Cancelled:
             interrupted = "cancelled"
-        except BudgetExhausted:
-            interrupted = "budget"
         except SimulationFailed as e:
             note(n, e, "restorer")
             if stop_on_failure:
@@ -539,7 +533,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
 
     `batch` is how many N values are probed at once; the default is half the
     machine's workers. The optimizer runs many candidates at once and passes 1,
-    so its width goes to the candidate wave instead. A `ledger` charges every new
+    so its width goes to the candidate wave instead. A `ledger` counts every new
     probe when it is admitted and shares one launch between concurrent requests for
     the same key. With `stop_on_failure`, the first failed probe ends the solve at
     once as `"failed"`, cancelling the probes in flight; a user cancel still
@@ -666,7 +660,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             kind, chosen_n = verdict
             return kind == "met" and chosen_n % 2 == 1 and n > chosen_n and n % 2 == 0
 
-        cancelled, spent, inflight = _dispatch(
+        cancelled, inflight = _dispatch(
             tech, route, range(1, max_stages + 1), cancel, simulate_fn, scope, batch,
             done, failures, say=say, on_probe=on_probe,
             on_failure=lambda n, e: note(n, e, "scan"),
@@ -686,8 +680,6 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                 error_logs = tuple(str(x) for x in failures[n].log_paths)
             else:
                 status, chosen = "met", done[n]
-        elif spent:
-            status = "budget"
         else:
             status = "cannot_meet"
 
@@ -736,9 +728,6 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             warnings, extra_probes = [], []
             if interrupted == "failed" and failures:
                 error, error_logs = _first_failure(failures)
-            if interrupted == "budget":
-                warnings = ["[polarity] the polarity fix was not evaluated: the probe "
-                            "budget ran out"]
 
     if status == "cannot_meet":
         infeasible_ns = [n for n in sorted(done) if done[n].infeasible is not None]
@@ -784,7 +773,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
 
     probes = [*(done[n] for n in done), *extra_probes]
     if scope is not None:
-        # What this solve spent, counted at admission: a probe that failed still launched.
+        # What this solve started, counted at admission: a probe that failed still launched.
         simulated, cached, ngspice_runs = scope.launched, scope.hits, scope.runs
     else:
         simulated = sum(not p.cached for p in probes)

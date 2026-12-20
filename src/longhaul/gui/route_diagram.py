@@ -66,7 +66,6 @@ _STATE_MESSAGES = {
     "no_design": "no design meets the limit",
     "failed": "the solve failed",
     "cancelled": "the solve was cancelled",
-    "budget": "the probe budget ran out",
 }
 
 

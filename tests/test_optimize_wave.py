@@ -105,7 +105,7 @@ def test_narrow_generator_wave_uses_idle_farm_slots(monkeypatch, farm_enabled, e
     assert len(result.rows) == 1 and calls == [expected]
 
 
-def test_a_cached_candidate_costs_no_budget():
+def test_a_cached_candidate_records_no_launches():
     tech = synthetic_tech()
 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None, max_tran_ns=None):
@@ -239,7 +239,7 @@ def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path, monkeypatch):
     assert measured(4) == 4
 
 
-# --- Task 8: a probe is charged when it is admitted, not when it finishes ----
+# --- Task 8: a probe is counted when it is admitted, not when it finishes ----
 
 
 def _values(deck):
@@ -283,20 +283,6 @@ def four_routes(pdk):
     return [replace(make_route(pdk), length_um=1000.0 * (i + 1)) for i in range(4)]
 
 
-@pytest.mark.parametrize("jobs", [1, 2, 4])
-@pytest.mark.slow
-def test_budget_one_admits_only_one_failing_probe(pdk, tmp_path, monkeypatch, jobs):
-    tech = fake_tech(pdk, tmp_path)
-    calls, lock = [], threading.Lock()
-    patch_runner(monkeypatch, tech, counting_runner(calls, lock, fail=True))
-    with Schedule(tech, jobs=jobs) as schedule:
-        wave = run_wave(schedule, [(r, 0.5) for r in four_routes(pdk)], budget=1)
-    # One probe: the one cycle deck, and the three other candidates never launched.
-    assert sorted(calls) == ["cycle"]
-    assert (wave.simulated, wave.cached) == (1, 0)
-    assert sorted(r.status for r in wave.rows) == ["budget"] * 3 + ["failed"]
-
-
 @pytest.mark.parametrize("jobs", [1, 3])
 @pytest.mark.slow
 def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, jobs):
@@ -315,7 +301,7 @@ def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, job
 
 
 @pytest.mark.slow
-def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypatch):
+def test_a_wave_serves_a_cached_candidate_without_launching(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     # Seed pinned at 1: the scripted decks pass at their first probed count.
     _pin_seed(monkeypatch, 1)
@@ -328,34 +314,14 @@ def test_a_spent_budget_still_serves_a_cached_candidate(pdk, tmp_path, monkeypat
     solve(tech, warm, 2.0)
     with lock:
         calls.clear()
-    ledger = probe.ProbeLedger(cap=1)
+    ledger = probe.ProbeLedger()
     with Schedule(tech, jobs=1) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in routes], ledger=ledger)
-    assert [r.status for r in wave.rows] == ["met", "budget", "budget", "met"]
+    assert [r.status for r in wave.rows] == ["met"] * 4
     assert wave.rows[-1].cached == 1 and wave.rows[-1].simulated == 0
-    assert (ledger.launched, ledger.hits) == (1, 1)
-    assert (wave.simulated, wave.cached) == (1, 1)
+    assert (ledger.launched, ledger.hits) == (3, 1)
+    assert (wave.simulated, wave.cached) == (3, 1)
     assert len(calls) == ledger.launched
-
-
-@pytest.mark.slow
-def test_a_partial_wave_keeps_the_candidate_that_completed(pdk, tmp_path, monkeypatch):
-    tech = fake_tech(pdk, tmp_path)
-    # Seed pinned at 1: the scripted decks pass at their first probed count.
-    _pin_seed(monkeypatch, 1)
-    calls, lock = [], threading.Lock()
-    patch_runner(monkeypatch, tech, counting_runner(calls, lock))
-    ledger = probe.ProbeLedger(cap=1)
-    with Schedule(tech, jobs=4) as schedule:
-        wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
-    done = [r for r in wave.rows if r.status == "met"]
-    # The one admitted probe is the count it completed at: one simulated
-    # probe, no cache hits (derived from the row, not assumed to be N=1).
-    assert len(done) == 1 and (done[0].simulated, done[0].cached) == (1, 0)
-    assert done[0].n_stages is not None
-    assert done[0].delay_worst_s is not None and done[0].energy_cycle_j is not None
-    assert [r.status for r in wave.rows].count("budget") == 3
-    assert len(calls) == ledger.launched == 1
 
 
 def test_a_wave_stops_reporting_progress_once_cancelled():

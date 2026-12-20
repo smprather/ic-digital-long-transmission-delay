@@ -4,12 +4,11 @@
 #   uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
 #     --opt configs/delay-example.optimize.toml
 #
-# The budget counts newly simulated probes; cached probes are free, so a re-run
-# of the same problem is nearly instant.
+# The search runs until it converges or is cancelled; cached probes are free, so
+# a re-run of the same problem is nearly instant.
 
 [optimize]
 name = "delay-example"
-budget_sims = 400     # newly simulated probes allowed
 jobs = 12             # candidates in flight; default is half the machine's workers
 
 [objective]

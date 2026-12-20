@@ -105,12 +105,13 @@ def test_the_run_directory_holds_the_problem_the_best_and_the_front(pdk, tmp_pat
     doc = json.loads((directory / "best.json").read_text())
     assert doc["route"]["layer"] == route.layer and doc["n_stages"] == 3
     assert (directory / "optimize.toml").read_text().count("[provenance]") == 1
+    assert "budget_sims" not in (directory / "optimize.toml").read_text()
     assert best_document(best, problem)["delay_worst_s"] == best.delay_worst_s
 
 
 def test_the_best_document_can_name_the_stop_reason(pdk):
     best = a_row(make_route(pdk))
-    assert best_document(best, a_problem(), stopped="budget")["stopped"] == "budget"
+    assert best_document(best, a_problem(), stopped="converged")["stopped"] == "converged"
 
 
 def test_pareto_writes_only_the_front(pdk, tmp_path):

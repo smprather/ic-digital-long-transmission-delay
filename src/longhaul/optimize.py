@@ -124,12 +124,10 @@ class OptimizeResult:
     best: CandidateRow | None
     refs: dict[str, float]
     waves: int
-    simulated: int  # every new probe of the run, the external reference included
+    simulated: int  # every new probe of the run
     cached: int
-    # "converged", "budget", "cancelled", "aborted", "no_feasible" or "infeasible"
+    # "converged", "cancelled", "aborted", "no_feasible" or "infeasible"
     stopped: str
-    reference_simulated: int = 0  # the external reference's share of `simulated`
-    reference_cached: int = 0
     aborted_by: CandidateRow | None = None  # the failing row that ended an aborting run
 
 
@@ -202,9 +200,7 @@ def _skipped(route: RouteInputs, message: str, wave: int,
 def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]], *,
              cancel: CancelToken | None = None,
              solve_fn=solve, wave: int = 0,
-             budget: int | None = None,
              ledger: ProbeLedger | None = None,
-             charge: bool = True,
              on_row: Callable[[CandidateRow], None] | None = None,
              stop: Callable[[], bool] | None = None,
              on_progress: Callable[[str], None] | None = None,
@@ -215,16 +211,12 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
 
     A finished candidate frees its slot for the next one, and `on_row` receives
     each row the moment it settles, in completion order. The returned rows keep
-    submission order, so a search decision sees a deterministic wave. Probe
-    admission enforces the cap; after exhaustion, the built-in solver can still
-    complete candidates whose probes are already cached. `stop` is polled after
-    every completion (a wave-level cutoff), and no further candidates start once
-    it is true."""
+    submission order, so a search decision sees a deterministic wave. `stop` is
+    polled after every completion (a wave-level cutoff), and no further
+    candidates start once it is true."""
     tech = schedule.tech
     start = time.monotonic()
-    if ledger is None and budget is not None:
-        ledger = ProbeLedger(cap=budget)
-    scope = ledger.scope(charge=charge) if ledger is not None else None
+    scope = ledger.scope() if ledger is not None else None
     by_index: dict[int, CandidateRow] = {}
     pending: dict[object, tuple[int, RouteInputs, float]] = {}
     stream = iter(candidates)
@@ -239,10 +231,6 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
     index = 0
     ended = False
     simulated = cached = 0
-
-    def spent() -> bool:
-        # Injected solvers may ignore admission and launch their own probes.
-        return solve_fn is not solve and scope is not None and charge and scope.exhausted
 
     def should_stop() -> bool:
         if cancel is not None and cancel.cancelled:
@@ -265,7 +253,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
     def fill() -> None:
         nonlocal index, ended
         while len(pending) < schedule.jobs and not ended:
-            if should_stop() or spent():
+            if should_stop():
                 return
             try:
                 route, limit = next(stream)
@@ -325,9 +313,9 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
         fill()
     rows = [by_index[i] for i in sorted(by_index)]
     if scope is not None:
-        # What the wave spent, counted at admission: a probe that failed still launched,
-        # and one that raised out of its solve is not lost. A solve_fn that never charges
-        # the ledger can only report what it spent itself.
+        # What the wave started, counted at admission: a probe that failed still
+        # launched, and one that raised out of its solve is not lost. A solve_fn
+        # that never touches the ledger can only report what it started itself.
         simulated = max(scope.launched, simulated)
         cached = max(scope.hits, cached)
     return WaveResult(rows, simulated, cached, time.monotonic() - start)
@@ -718,9 +706,9 @@ def apply(problem: Problem, stack, route: RouteInputs, rules: dict | None = None
 def _limits(problem: Problem, tech) -> tuple[float, ...]:
     """The limits to try: one when locked, the grid when free, loosest first.
 
-    Loosest first is both cheaper and kinder to the budget: a loose limit usually
+    Loosest first is both cheaper and kinder to the machine: a loose limit usually
     passes at a small N, while a tight one may scan every stage count and then
-    report `cannot_meet`, spending the whole allowance on the reference."""
+    report `cannot_meet`."""
     if problem.limit_is_free:
         return tuple(sorted(problem.grid(tech, "max_tran_ns").values, reverse=True))
     return (problem.max_tran_ns,)
@@ -933,15 +921,11 @@ class _Run:
     wave: int = 0
     simulated: int = 0
     cached: int = 0
-    reference_simulated: int = 0
-    reference_cached: int = 0
     executor: ProbeExecutor | None = None
     sigma: float | None = None
     abort_on_failure: bool = False
     abort_token: CancelToken | None = None
     aborted_by: CandidateRow | None = None
-    _live_simulated: int = 0
-    _live_cached: int = 0
 
     def __post_init__(self) -> None:
         # With abort_on_failure every solve runs under a child of the user's
@@ -953,38 +937,18 @@ class _Run:
     def tech(self):
         return self.schedule.tech
 
-    @property
-    def selection_simulated(self) -> int:
-        """New probes spent choosing a design, which is what the budget governs;
-        an external reference is paid for outside it."""
-        return self.simulated - self.reference_simulated
-
-    def exhausted(self) -> bool:
-        # The ledger is the gate; the tally keeps a solve_fn that reports its own
-        # probes, and never touches the ledger, inside the budget too. Rows that
-        # have streamed in during the open wave count immediately.
-        spent = self.selection_simulated + self._live_simulated
-        return self.ledger.exhausted or spent >= self.problem.budget_sims
-
     def cancelled(self) -> bool:
         return self.abort_token is not None and self.abort_token.cancelled
 
     def wave_run(self, candidates: Iterable[Candidate], label: str, *,
-                 reference: bool = False,
                  candidate_limit: int | None = None) -> list[CandidateRow]:
         """Evaluate this wave with one full pool, streaming rows to the observer.
 
         Candidates start as slots free, so a slow candidate never holds back the
         rest of the wave. Rows are published on completion; the returned list and
         `self.rows` are restored to submission order before the wave barrier, so
-        a search decision - and the normalisers it freezes - is deterministic.
-
-        The probe ledger is the hard launch cap. The built-in solver can still
-        answer from the cache after the cap is spent, so a wave of alternatives
-        keeps its cached candidates; an injected solver that cannot prove it
-        respects the ledger is stopped at the cap instead."""
-        cache_only = self.solve_fn is solve
-        if self.cancelled() or (self.exhausted() and not cache_only):
+        a search decision - and the normalisers it freezes - is deterministic."""
+        if self.cancelled():
             return []
         stream = iter(candidates)
         seen: set[Candidate] = set()
@@ -1006,8 +970,6 @@ class _Run:
             yield from fresh
 
         def stream_row(row: CandidateRow) -> None:
-            self._live_simulated += row.simulated
-            self._live_cached += row.cached
             self.evaluated[row.identity] = row
             self.rows.append(row)  # completion order until the barrier
             if self.on_row is not None:
@@ -1022,19 +984,15 @@ class _Run:
                     self.abort_token.cancel()
 
         def stop() -> bool:
-            if self.cancelled():
-                return True
-            return not cache_only and self.exhausted()
+            return self.cancelled()
 
         self.wave += 1
         base_rows = len(self.rows)
         base_simulated, base_cached = self.simulated, self.cached
-        base_reference_simulated = self.reference_simulated
-        base_reference_cached = self.reference_cached
         result = run_wave(
             self.schedule, wave_candidates(), cancel=self.abort_token,
             solve_fn=self.solve_fn, wave=self.wave, ledger=self.ledger,
-            charge=not reference, on_row=stream_row, stop=stop,
+            on_row=stream_row, stop=stop,
             on_progress=self.progress if self.progress is not None else None,
             executor=self.executor, sigma=self.sigma,
             stop_on_failure=self.abort_on_failure)
@@ -1044,10 +1002,6 @@ class _Run:
             self.evaluated[row.identity] = row
         self.simulated = base_simulated + result.simulated
         self.cached = base_cached + result.cached
-        if reference:
-            self.reference_simulated = base_reference_simulated + result.simulated
-            self.reference_cached = base_reference_cached + result.cached
-        self._live_simulated = self._live_cached = 0
         rows = result.rows
         if not rows:
             return []
@@ -1159,7 +1113,7 @@ def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
 def _descend(run: _Run, incumbent: CandidateRow,
              steps: dict[str, float]) -> CandidateRow:
     """Pattern search: neighbourhood waves, expansion on a numeric move, coarsening."""
-    while not run.exhausted() and not run.cancelled():
+    while not run.cancelled():
         rows = run.wave_run(
             neighbours(run.problem, run.tech, (incumbent.route, incumbent.max_tran_ns),
                        steps, rules=run.rules), "neighbour")
@@ -1213,10 +1167,9 @@ def _search(schedule: Schedule, problem: Problem, *,
             sigma: float | None = None) -> OptimizeResult:
     tech = schedule.tech
     grids = {knob: problem.grid(tech, knob) for knob in problem.free_knobs}
-    # One run-scoped ledger charges every probe when it is admitted and shares a launch
-    # between concurrent requests for the same key. An external reference is paid for
-    # outside the selection budget, so its wave does not charge the cap.
-    ledger = ledger if ledger is not None else ProbeLedger(cap=problem.budget_sims)
+    # One run-scoped ledger shares a launch between concurrent requests for the
+    # same key and counts what the run started.
+    ledger = ledger if ledger is not None else ProbeLedger()
     rules = problem.rules(tech.cfg)
     run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave, ledger,
                on_row, refs if refs is not None else {}, rules, executor=executor,
@@ -1227,21 +1180,19 @@ def _search(schedule: Schedule, problem: Problem, *,
                             rules=rules)
     reference = CandidateIdentity(base, problem.max_tran_ns)
     # A design the user's domain excludes is an external reference: it is solved
-    # to normalise the scores, it is paid for outside the selection budget, and it
-    # is never eligible to win.
-    external = not in_domain(problem, reference.route, reference.max_tran_ns)
-    run.wave_run([reference], "reference", reference=external)
+    # to normalise the scores and is never eligible to win.
+    run.wave_run([reference], "reference")
 
     seed = seed_candidates(problem, tech, base, rules=rules)
     logger("optimize").info(
-        "search: %d free knob(s), %d seed candidates, budget %d new probes, %d in flight",
-        len(problem.free_knobs), len(seed), problem.budget_sims, schedule.jobs)
+        "search: %d free knob(s), %d seed candidates, %d in flight",
+        len(problem.free_knobs), len(seed), schedule.jobs)
     run.wave_run(seed, "seed")
     if not run.scored():
         # Nothing feasible yet, which is what an infeasible reference leaves
         # behind: sample a bounded wave of alternatives.
         run.wave_run(alternatives(problem, grids, tech.stack, start, rules=rules),
-                     "alternative", candidate_limit=max(problem.seed_max, problem.budget_sims))
+                     "alternative", candidate_limit=problem.seed_max)
 
     # Rank every eligible scored row, so the search starts from the best design
     # the waves so far found, and restart from a distinct candidate identity.
@@ -1254,7 +1205,7 @@ def _search(schedule: Schedule, problem: Problem, *,
             continue
         tried.add(first.identity)
         _descend(run, first, dict(steps))
-        if run.exhausted() or run.cancelled():
+        if run.cancelled():
             break
 
     # The winner is the best eligible row that was actually evaluated, whether or
@@ -1266,8 +1217,6 @@ def _search(schedule: Schedule, problem: Problem, *,
         stopped = "aborted"
     elif best is None:
         stopped = "infeasible" if run.domain_exhausted() else "no_feasible"
-    elif run.exhausted():
-        stopped = "budget"
     else:
         stopped = "converged"
     # Only met rows are plotted or shown under the default filter, so say how many
@@ -1278,6 +1227,4 @@ def _search(schedule: Schedule, problem: Problem, *,
         "%d new probes, %d cached", stopped, run.wave, len(run.rows), met,
         len(run.rows) - met, run.simulated, run.cached)
     return OptimizeResult(run.rows, best, run.refs, run.wave, run.simulated, run.cached,
-                          stopped, reference_simulated=run.reference_simulated,
-                          reference_cached=run.reference_cached,
-                          aborted_by=run.aborted_by)
+                          stopped, aborted_by=run.aborted_by)

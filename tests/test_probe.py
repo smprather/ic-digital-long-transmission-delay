@@ -883,51 +883,33 @@ def cancellable(tech):
     return tech
 
 
-def test_a_denied_probe_never_starts_its_decks(pdk, tmp_path, monkeypatch):
+def test_a_cached_probe_is_served_from_the_cache(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     calls = []
     patch_runner(monkeypatch, tech, good_runner(calls))
-    ledger = probe.ProbeLedger(cap=1)
+    ledger = probe.ProbeLedger()
     r = route(pdk)
-    simulate(tech, r, 2, ledger=ledger)
-    assert calls == ["cycle"] and ledger.launched == 1
-    assert ledger.exhausted and not ledger.hits
-    with pytest.raises(probe.BudgetExhausted):
-        simulate(tech, replace(r, length_um=r.length_um + 100.0), 2, ledger=ledger)
-    # The refused probe wrote no deck and left no staging behind.
-    assert calls == ["cycle"] and ledger.launched == 1
-    assert not list((tmp_path / "probes").glob(".staging-*"))
-
-
-def test_coarse_probes_share_the_budget_and_leave_two_configured_checks():
-    ledger = probe.ProbeLedger(cap=3)
-    scope = ledger.scope()
-    scope.admit_search_probe()
-    scope.finish_search_probe(1)
-    with pytest.raises(probe.BudgetExhausted):
-        ledger.admit_search_probe()
-    assert not ledger.exhausted and (ledger.launched, ledger.runs) == (1, 1)
-    for key in ("candidate", "predecessor"):
-        _flight, owner = ledger.admit(key)
-        assert owner
-    assert ledger.exhausted and ledger.launched == 3
-
-
-def test_a_cached_probe_is_served_at_a_spent_budget(pdk, tmp_path, monkeypatch):
-    tech = fake_tech(pdk, tmp_path)
-    patch_runner(monkeypatch, tech, good_runner())
-    r = route(pdk)
-    published = simulate(tech, r, 2)
-    ledger = probe.ProbeLedger(cap=1)
-    simulate(tech, replace(r, length_um=r.length_um + 100.0), 2, ledger=ledger)
-    assert ledger.launched == 1 and ledger.exhausted
+    published = simulate(tech, r, 2, ledger=ledger)
+    assert calls == ["cycle"] and (ledger.launched, ledger.hits) == (1, 0)
     patch_runner(monkeypatch, tech, lambda *a, **k: pytest.fail("ran"))
     again = simulate(tech, r, 2, ledger=ledger)
     assert again.cached and again.key == published.key
     assert (ledger.launched, ledger.hits) == (1, 1)
+    assert not list((tmp_path / "probes").glob(".staging-*"))
 
 
-def test_a_failing_probe_is_still_charged_at_admission(pdk, tmp_path, monkeypatch):
+def test_coarse_probes_record_their_launches_and_runs():
+    ledger = probe.ProbeLedger()
+    scope = ledger.scope()
+    scope.admit_search_probe()
+    scope.finish_search_probe(1)
+    assert (ledger.launched, ledger.runs, ledger.failed) == (1, 1, 0)
+    scope.admit_search_probe()
+    scope.finish_search_probe(None)
+    assert (ledger.launched, ledger.runs, ledger.failed) == (2, 1, 1)
+
+
+def test_a_failing_probe_is_counted_at_admission(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     patch_runner(monkeypatch, tech, failing_runner)
     ledger = probe.ProbeLedger()
@@ -1104,12 +1086,12 @@ def test_a_cancelled_waiter_leaves_the_shared_probe_alone(pdk, tmp_path, monkeyp
     assert calls == ["cycle"] and ledger.launched == 1
 
 
-def test_uncancelled_waiter_retries_cancelled_owner_within_same_budget(
+def test_uncancelled_waiter_retries_cancelled_owner_within_same_ledger(
         pdk, tmp_path, monkeypatch):
     tech = cancellable(fake_tech(pdk, tmp_path))
     first_started = threading.Event()
     token = CancelToken()
-    ledger = probe.ProbeLedger(cap=1)
+    ledger = probe.ProbeLedger()
     selected = route(pdk)
     outcome = {}
     successful = good_runner()
@@ -1140,7 +1122,7 @@ def test_uncancelled_waiter_retries_cancelled_owner_within_same_budget(
         waiter.join(timeout=5)
     assert not owner.is_alive() and not waiter.is_alive()
     assert outcome["probe"].infeasible is None
-    assert not ledger._flights and ledger.exhausted
+    assert not ledger._flights
     assert simulate(tech, selected, 1, ledger=ledger).cached
 
 

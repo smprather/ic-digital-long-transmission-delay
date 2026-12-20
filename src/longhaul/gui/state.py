@@ -388,8 +388,6 @@ def optimize_result_to_json(result: OptimizeResult, rows: list[CandidateRow]) ->
         "simulated": result.simulated,
         "cached": result.cached,
         "stopped": result.stopped,
-        "reference_simulated": result.reference_simulated,
-        "reference_cached": result.reference_cached,
         "best": ref_row(result.best),
         "aborted_by": ref_row(result.aborted_by),
     }
@@ -420,7 +418,5 @@ def optimize_result_from_json(
         simulated=int(data.get("simulated", 0)),
         cached=int(data.get("cached", 0)),
         stopped=str(data.get("stopped", "converged")),
-        reference_simulated=int(data.get("reference_simulated", 0)),
-        reference_cached=int(data.get("reference_cached", 0)),
         aborted_by=resolve(data.get("aborted_by")),
     )

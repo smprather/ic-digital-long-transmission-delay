@@ -1,7 +1,7 @@
 """Where an admitted probe's edge decks run: the executor seam.
 
-The probe coordinator keeps cache lookup, in-flight key deduplication, budget
-admission, measurement validation and result publication. An executor only runs
+The probe coordinator keeps cache lookup, in-flight key deduplication,
+measurement validation and result publication. An executor only runs
 the cycle deck of one admitted probe, so a site can plug in a farm without
 committing its queue, resource or filesystem settings to the rest of Longhaul.
 """

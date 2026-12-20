@@ -10,6 +10,7 @@ from pathlib import Path
 from longhaul import grid
 from longhaul.config import Range
 from longhaul.errors import PlanError, RouteError
+from longhaul.logging_setup import logger
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RcGeometry,
@@ -111,7 +112,6 @@ class Problem:
     weights: dict[str, float]
     max_tran_ns: float  # the locked limit, or the grid's starting value when free
     jobs: int | None = None
-    budget_sims: int = 400
     tol: float = 0.001
     restarts: int = 1
     seed_max: int = 64
@@ -764,12 +764,13 @@ def parse_problem(doc: dict) -> Problem:
 
     opt = _table(doc, "optimize")
     _only(opt, ("name", "budget_sims", "jobs", "sigma"), "optimize")
+    if "budget_sims" in opt:
+        logger("optimize").warning(
+            "optimize.budget_sims is no longer used: the search runs until it "
+            "converges or is cancelled")
     name = opt.get("name", "optimize")
     if not isinstance(name, str) or not name:
         raise PlanError("optimize.name must be a non-empty string")
-    budget = opt.get("budget_sims", 400)
-    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
-        raise PlanError("optimize.budget_sims must be an integer of at least 1")
     jobs = opt.get("jobs")
     if jobs is not None and (isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1):
         raise PlanError("optimize.jobs must be an integer of at least 1")
@@ -878,7 +879,7 @@ def parse_problem(doc: dict) -> Problem:
     # grid, and every candidate carries its own.
     return Problem(name=name, locked=locked, free=free_specs, weights=weights,
                    max_tran_ns=reference_limit(locked, free_specs), jobs=jobs,
-                   budget_sims=budget, tol=tol, restarts=restarts, seed_max=seed_max,
+                   tol=tol, restarts=restarts, seed_max=seed_max,
                    sigma=sigma, provenance=provenance,
                    sides=parse_sides_table(doc.get("sides")))
 
@@ -957,8 +958,7 @@ def _free_value(spec) -> str:
 
 
 def dump_problem(problem: Problem) -> str:
-    lines = ["[optimize]", f"name = {_toml_value(problem.name)}",
-             f"budget_sims = {problem.budget_sims}"]
+    lines = ["[optimize]", f"name = {_toml_value(problem.name)}"]
     if problem.jobs is not None:
         lines.append(f"jobs = {problem.jobs}")
     if problem.sigma is not None:
