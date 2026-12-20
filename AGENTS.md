@@ -32,6 +32,6 @@ Keep `vendor/spice-subckt-rc-reduce/` an exact copy of a recorded upstream commi
 Keep `vendor/open-eda-file-tools/` an exact copy of the upstream release tag that built the wheels in `vendor/wheels/`, and keep that tag, the `open-eda-file-tools==` pin in `pyproject.toml` and the wheel filenames on one version. Make file-tools changes upstream first, then repin: `git subtree pull --squash` the new tag, rebuild or download its two EL8 wheels into `vendor/wheels/`, and update `vendor/PINNED.md`. Never edit the subtree in place. Installs keep resolving from the wheels; the source is there for offline rebuilds and reading. ruff, ty and the sdist leave it out.
 
 ## Test Tiers & Repo Hygiene
-- Fast iteration: `.venv/bin/pytest -q -m "not slow"` (~25 s; excludes ngspice/Magic).
+- Fast iteration: `.venv/bin/pytest -q -m "not slow"` (~25 s; excludes ngspice/Magic; tool identities and simulator fixtures are faked).
 - Full verification: `.venv/bin/pytest -q` (includes ngspice, Magic, and LSF daemon tests; avoid overlapping heavy ngspice runs on 32 GB hosts).
 - Never commit or revert user-owned scratch files if present in the working tree (e.g. `.commandcode/`, root `solve.toml` / `optimize.toml` / exported report SVGs/HTMLs).

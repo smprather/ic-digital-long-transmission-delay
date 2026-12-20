@@ -98,6 +98,7 @@ def test_unused_density_for_fox_and_none_normalizes_to_same_geometry():
     assert a.below_density == 1.0 and a.above_density == 1.0
 
 
+@pytest.mark.slow
 def test_real_magic_capacitance_increases_monotonically_with_density(tech):
     base = default_route(tech.cfg, tech.catalog, tech.stack)
     fox = tech.wire(replace(base, below_layer="FOX", above_layer="none"))

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import DEMO_CONFIG
-from helpers import fake_tech, patch_runner
+from helpers import FakeWireRCBackend, fake_tech, patch_runner
 from helpers import route as make_route
 
 from longhaul.cache import probe_key
@@ -39,9 +39,12 @@ def _tech_in_new_run(tmp_path, *parts, minute=0, hour=1):
         now=datetime(2026, 12, 19, hour, minute, 0))
     set_run_paths(run)
     tech = load_tech(DEMO_CONFIG, cache_dir=run.cache_dir, run=run)
+    tech.wire_rc_backend = FakeWireRCBackend()
+    tech.drive_ohms = lambda cell, cancel=None: 1000.0
     return run, tech
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_probe_key_is_the_same_in_two_run_roots(tmp_path):
     run_a, tech_a = _tech_in_new_run(tmp_path, "a", hour=1)
     run_b, tech_b = _tech_in_new_run(

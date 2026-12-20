@@ -74,6 +74,7 @@ def _find_loading():
                 if isinstance(w, LoadingWindow))
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_loading_window_then_the_main_window(qtbot, tmp_path, monkeypatch):
     gate = threading.Event()
     _gate_load(monkeypatch, gate)
@@ -190,6 +191,7 @@ def _answer_yes(monkeypatch):
                         staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes))
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_reload_overlay_shows_then_clears(qtbot, tmp_path, monkeypatch):
     session = GuiSession(_demo_copy(tmp_path))
     window = session.open_window(solve_fn=fake_solve, debounce_ms=0)
@@ -214,6 +216,7 @@ def test_reload_overlay_shows_then_clears(qtbot, tmp_path, monkeypatch):
         gate.set()
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_reload_overlay_failure_keeps_the_window(qtbot, tmp_path, monkeypatch):
     session = GuiSession(_demo_copy(tmp_path))
     window = session.open_window(solve_fn=fake_solve, debounce_ms=0)

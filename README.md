@@ -2630,7 +2630,7 @@ inode, size, modification and change times) moves.
 ## Tests
 
 ```sh
-uv run pytest -m "not slow"   # fast tier: needs no ngspice, Magic, cargo or PDK
+uv run pytest -m "not slow"   # fast tier: needs no ngspice, Magic, cargo or PDK (tool identities are stubbed)
 uv run pytest                 # both tiers: adds the tests that run ngspice and Magic
 uv run pytest -n0 --pdb       # serially, to debug one failure
 ```
@@ -2645,8 +2645,10 @@ both before a commit. Any single test is stopped after 900 seconds
 for much slower hosts.
 
 Every fixture reads the vendored demo subset under `src/longhaul/demo/`, not
-`~/pdk`, so the fast suite runs on a machine with no IHP PDK installed. Slow
-tests still shell out to ngspice and Magic.
+`~/pdk`, so the fast suite runs on a machine with no IHP PDK installed. Only
+slow tests shell out to ngspice and Magic; the fast tier stubs tool identities
+and simulation/extraction backends (and its guard fails a non-slow test that
+tries to launch the real tools).
 
 `tests/test_packaging.py` checks that importing the CLI pulls in no Qt or
 plotting module, that those packages stay optional, that the locked PyQt6

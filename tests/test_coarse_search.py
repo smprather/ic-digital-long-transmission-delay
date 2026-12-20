@@ -22,6 +22,7 @@ def _route(tech, **changes):
                                decap_neighbors=False, **changes)
 
 
+@pytest.mark.slow
 def test_slew_deck_keeps_only_the_crossings_the_seed_reads(tech):
     route = _route(tech, supply_pin_ohms=5.0)
     end = end_spec(tech.cfg, tech.catalog, route)
@@ -89,6 +90,7 @@ def test_the_seed_runs_through_the_executor_caches_and_cleans_up(tech, tmp_path)
     assert ledger.launched == 0 and ledger.hits == again.cached > 0
 
 
+@pytest.mark.slow
 def test_a_failed_coarse_probe_keeps_its_logs_and_falls_back(tech, tmp_path):
     from longhaul.errors import SimulationFailed
 

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from helpers import (
+    FakeWireRCBackend,
     demo_cell_library,
     fake_cap,
     route,
@@ -1413,6 +1414,7 @@ def test_decap_instances_and_per_instance_series_resistors(ctx):
     assert "(victim and neighbors)" in hdr
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_probe_key_parts_normalizes_decap_aliases_and_zero_count(pdk, tmp_path):
     from conftest import CONFIG
     from longhaul.cache import probe_key_parts
@@ -1421,6 +1423,7 @@ def test_probe_key_parts_normalizes_decap_aliases_and_zero_count(pdk, tmp_path):
 
     cfg = load_config(CONFIG)
     real_tech = load_tech(cfg.path, cache_dir=tmp_path / "cache")
+    real_tech.wire_rc_backend = FakeWireRCBackend()
     real_tech.drive_ohms = lambda cell, cancel=None: 1000.0
     r_zero_a = route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_4",
                      decap_pin_ohms=0.0, decap_neighbors=False)

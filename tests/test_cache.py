@@ -1133,6 +1133,7 @@ def test_a_load_time_field_moves_revision_settings_and_fingerprint(
     assert before[2] != after[2]
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_skipping_ocv_sigma_on_a_live_tech_reloads_the_catalog(tmp_path):
     from longhaul.cache import _cell_digest
     from longhaul.tech import load_tech

@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from helpers import fake_tech
+from helpers import cycle_values, fake_tech, patch_runner
 from helpers import route as make_route
 
 from longhaul.cache import probe_key
@@ -24,8 +24,9 @@ from longhaul.sides import Aggressor, SideRoutes
 from longhaul.transient import SimulationOutput
 
 
-def test_probe_job_matches_simulate_key(tech):
-    route = replace(make_route(tech), length_um=1000.0)
+def test_probe_job_matches_simulate_key(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path / "cache")
+    route = replace(make_route(pdk), length_um=1000.0)
     resolved = end_spec(tech.cfg, tech.catalog, route)
     netlists = tech.cell_netlists(tech.cells_for(route, resolved))
     wire = tech.wire(route, end_cell=resolved.cell)
@@ -44,8 +45,9 @@ def test_probe_job_builds_a_cycle_job_for_any_route(pdk, tmp_path):
     assert job.decks == ("cycle",) and job.retries == 0
 
 
-def test_probe_job_touches_no_cache(pdk, tmp_path):
+def test_probe_job_touches_no_cache(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path / "cache")
+    patch_runner(monkeypatch, tech, _doctor_runner)
     route = replace(make_route(pdk), length_um=1000.0)
     job = probe_job(tech, route, 1, max_tran_ns=0.5)
     staging = tmp_path / "staging"
@@ -54,6 +56,20 @@ def test_probe_job_touches_no_cache(pdk, tmp_path):
     assert outcome.edges["cycle"].output.values["at1_rise"] > 0
     assert not (tmp_path / "cache" / "probes").exists()
     assert not (tmp_path / "cache" / "probes.jsonl").exists()
+
+
+def _doctor_runner(make_deck, workdir, cancel, retries=6):
+    """Canned doctor sample runner: writes the usual files, launches nothing."""
+    deck = make_deck(None)
+    (workdir / f"{deck.edge}.sp").write_text(deck.text)
+    (workdir / f"{deck.edge}.log").write_text("ok")
+    values = cycle_values(deck, 20e-12)
+    # FakeFarm's mismatch test scales every value by 1.01; keep the previous-edge
+    # crossing well inside the quiet region so the scaled sample stays feasible.
+    for name in values:
+        if name.startswith("pre"):
+            values[name] *= 0.5
+    return deck, SimulationOutput(values, "ok", 0.01, 1)
 
 
 def _attempt(edge: str, tstop_s: float) -> dict:
@@ -113,6 +129,7 @@ def _lsf_settings(**changes) -> LsfSettings:
 
 def _patch_tech(monkeypatch, pdk, tmp_path, *, lsf=None):
     tech = fake_tech(pdk, tmp_path / "cache")
+    patch_runner(monkeypatch, tech, _doctor_runner)
     if lsf is not None:
         tech.cfg = replace(tech.cfg, execution_lsf=lsf)
     monkeypatch.setattr("longhaul.doctor.load_tech", lambda *a, **k: tech)

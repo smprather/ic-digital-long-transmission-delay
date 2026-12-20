@@ -77,6 +77,7 @@ def _prebuilt_tech(pdk, tmp_path):
     tech = Tech(cfg, pdk.pvt, pdk.th, pdk.catalog, pdk.stack, pdk.rules,
                 input_file_hashes(cfg), "ngspice-test", "magic-test",
                 tmp_path / "cache", 2, FakeWireRCBackend(), FixedTransientBackend())
+    tech.drive_ohms = lambda cell, cancel=None: 1000.0
     return tech, prebuilt / "sg13cmos5l_buf_4.spice"
 
 

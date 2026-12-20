@@ -3204,12 +3204,15 @@ def test_sigint_handler_ignores_other_signals_and_restores_handler(qtbot, qapp):
     assert signal.getsignal(signal.SIGINT) == orig_sigint
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_gui_decap_auto_resolution_apply_pi_and_solve_report(qtbot, pdk, tmp_path, monkeypatch):
     from conftest import CONFIG
     from longhaul.gui.solve_report import build_solve_report_html
     from longhaul.tech import load_tech
 
     tech = load_tech(CONFIG, cache_dir=tmp_path / "cache")
+    tech.wire_rc_backend = FakeWireRCBackend()
+    tech.drive_ohms = lambda cell, cancel=None: 1000.0
     rev_before = tech.revision
     w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)
     qtbot.addWidget(keep_alive(w))

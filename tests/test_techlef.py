@@ -162,6 +162,7 @@ def test_missing_cut_between_routing_layers_raises(tmp_path):
         read_tech_lef(lef)
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_one_lef_parse_gives_the_same_stack(tmp_path, monkeypatch):
     from dataclasses import fields
 

@@ -88,6 +88,7 @@ def _reloaded(qtbot, session, old):
     return session.window
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_reload_rereads_the_config_without_reparsing_liberty(qtbot, tmp_path, monkeypatch):
     calls = _counting_parse(monkeypatch)
     session, window = _open(qtbot, tmp_path)
@@ -108,6 +109,7 @@ def test_reload_rereads_the_config_without_reparsing_liberty(qtbot, tmp_path, mo
     assert calls == []  # unchanged Liberty files are not re-parsed
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_reload_keeps_geometry_and_current_tab(qtbot, tmp_path):
     session, window = _open(qtbot, tmp_path)
     window.resize(900, 700)
@@ -122,6 +124,7 @@ def test_reload_keeps_geometry_and_current_tab(qtbot, tmp_path):
     qtbot.waitUntil(lambda: not session._retired, timeout=20000)
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_broken_config_keeps_the_old_window(qtbot, tmp_path, monkeypatch):
     session, window = _open(qtbot, tmp_path)
     shown = []
@@ -141,6 +144,7 @@ def test_a_broken_config_keeps_the_old_window(qtbot, tmp_path, monkeypatch):
     assert window.route().length_um == 5000.0  # still usable
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_reload_cancelled_while_busy_stops_nothing(qtbot, tmp_path, monkeypatch):
     session, window = _open(qtbot, tmp_path)
     job = window.jobs.acquire(SOLVE)
@@ -162,6 +166,7 @@ def test_reload_cancelled_while_busy_stops_nothing(qtbot, tmp_path, monkeypatch)
         window.jobs.release(job.id)
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_reload_twice_destroys_both_replaced_windows(qtbot, tmp_path):
     session, first = _open(qtbot, tmp_path)
     destroyed = []
@@ -180,6 +185,7 @@ def test_reload_twice_destroys_both_replaced_windows(qtbot, tmp_path):
     assert session.window is third
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_the_swap_waits_for_the_load_thread_to_finish(qtbot, tmp_path, monkeypatch):
     import threading
 
@@ -203,6 +209,7 @@ def test_the_swap_waits_for_the_load_thread_to_finish(qtbot, tmp_path, monkeypat
     _reloaded(qtbot, session, window)
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_replaced_window_survives_its_threads(qtbot, tmp_path, monkeypatch):
     import threading
 
@@ -240,6 +247,7 @@ def test_a_replaced_window_survives_its_threads(qtbot, tmp_path, monkeypatch):
     assert window not in session._retired
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_reload_reopens_the_file_loaded_in_the_tab(qtbot, tmp_path, monkeypatch):
     from longhaul.gui import main_window as main_window_module
     from longhaul.solve_file import SolveFile, dump_solve
@@ -266,6 +274,7 @@ def test_reload_action_disabled_without_a_session(qtbot, pdk, tmp_path):
     assert not _reload_action(window).isEnabled()
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_closing_during_a_reload_defers_until_the_worker_finishes(
         qtbot, tmp_path, monkeypatch):
     import threading
@@ -307,6 +316,7 @@ def test_closing_during_a_reload_defers_until_the_worker_finishes(
     assert close_calls
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_closing_twice_during_a_reload_never_crashes_on_reconnect(
         qtbot, tmp_path, monkeypatch):
     import threading
@@ -337,6 +347,7 @@ def test_closing_twice_during_a_reload_never_crashes_on_reconnect(
     qtbot.waitUntil(lambda: not window.isVisible(), timeout=10000)
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_session_close_defers_log_detach_while_a_retired_window_drains(
         qtbot, tmp_path, monkeypatch):
     import logging
@@ -530,6 +541,7 @@ def test_the_gui_notice_lists_the_options_the_run_uses(
     assert "probe_window = 2" not in path.read_text()
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_the_reload_worker_is_joined_before_it_is_released(qtbot, tmp_path, monkeypatch):
     from longhaul.gui.session import LoadWorker
 

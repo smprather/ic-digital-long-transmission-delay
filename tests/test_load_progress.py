@@ -46,6 +46,7 @@ class Recorder(LoadProgress):
         return [e[0] for e in self.events]
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_load_tech_reports_phases_and_liberty_files(tmp_path):
     rec = Recorder()
     tech = load_tech(CONFIG, cache_dir=tmp_path / "c", progress=rec)
@@ -75,6 +76,7 @@ def test_load_tech_reports_phases_and_liberty_files(tmp_path):
                for i, k in enumerate(kinds) if k in ("started", "done"))
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_reused_files_report_no_started_or_done(tmp_path):
     cache = LibertyCache()
     load_tech(CONFIG, cache_dir=tmp_path / "c1", liberty_cache=cache)
@@ -94,6 +96,7 @@ def test_a_failing_load_never_finishes(tmp_path):
     assert "finished" not in rec.kinds()
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_progress_within_each_file_is_reported(tmp_path):
     rec = Recorder()
     load_tech(CONFIG, cache_dir=tmp_path / "c", progress=rec)

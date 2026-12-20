@@ -1,5 +1,9 @@
 import json
 import os
+import shlex
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -178,6 +182,99 @@ def _no_config_update(monkeypatch):
     monkeypatch.setattr(config_update, "report_missing_cli", lambda path: None)
     monkeypatch.setattr(config_update, "config_notice_gui", lambda path: None)
     return hooks
+
+
+def _fast_tier_guard_active(config) -> bool:
+    """The guard runs only for the fast tier, or when explicitly forced.
+
+    ``LONGHAUL_FAST_TIER=1`` lets a fast-tier guard test exercise the wrapper
+    directly (and works when running a single test file without ``-m``).
+    """
+    if os.environ.get("LONGHAUL_FAST_TIER") == "1":
+        return True
+    markexpr = getattr(config.option, "markexpr", "") or ""
+    return "".join(markexpr.split()) == "notslow"
+
+
+def _real_tool_spawn(args) -> tuple[str, str] | None:
+    """Return ``(tool, resolved_path)`` when *args* launches real ngspice/Magic.
+
+    Test scripts under the temporary directory (the fake ``ngspice``/``magic``
+    executables used by the tool-protocol tests) are allowed; a real binary on
+    PATH (or an explicit non-temporary path) is not.
+    """
+    if isinstance(args, (str, bytes)):
+        try:
+            tokens = shlex.split(os.fsdecode(args))
+        except ValueError:
+            return None
+    elif isinstance(args, os.PathLike):
+        tokens = [os.fsdecode(args)]
+    else:
+        try:
+            tokens = [os.fsdecode(part) for part in args]
+        except TypeError:
+            return None
+    if not tokens:
+        return None
+    exe = tokens[0]
+    name = os.path.basename(exe)
+    if name not in ("ngspice", "magic"):
+        return None
+    if os.sep in exe or (os.altsep is not None and os.altsep in exe):
+        resolved = exe
+    else:
+        resolved = shutil.which(name)
+        if resolved is None:
+            return None
+    try:
+        path = Path(resolved).resolve()
+    except OSError:
+        path = Path(resolved)
+    try:
+        if path == Path(tempfile.gettempdir()).resolve() or path.is_relative_to(
+                Path(tempfile.gettempdir()).resolve()):
+            return None
+    except OSError:
+        pass
+    return name, str(path)
+
+
+@pytest.fixture(autouse=True)
+def _fast_tier_no_real_tools(request, monkeypatch):
+    """Fail any fast-tier test that tries to spawn real ngspice or Magic."""
+    real_popen = subprocess.Popen
+
+    def guarded_popen(*popenargs, **kwargs):
+        args = popenargs[0] if popenargs else kwargs.get("args")
+        if _fast_tier_guard_active(request.config):
+            found = _real_tool_spawn(args)
+            if found is not None:
+                tool, path = found
+                raise AssertionError(
+                    f"fast-tier guard: test tried to spawn real {tool!r} ({path}); "
+                    "use fake identities/runner or mark the test slow")
+        return real_popen(*popenargs, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", guarded_popen)
+
+
+@pytest.fixture
+def fake_tool_identities(monkeypatch):
+    """Make metadata loads independent of installed ngspice/Magic binaries.
+
+    Opt-in (used by the fast tier's version/PATH-only tests); deliberately not
+    applied to tests whose subject is the real tool or to tests that assert
+    missing-tool behaviour with their own PATH/monkeypatch.
+    """
+    from longhaul import magic_cap, spectre, tech
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/fake/{name}")
+    monkeypatch.setattr(tech, "ngspice_identity", lambda cancel=None: "ngspice-test-id")
+    monkeypatch.setattr(tech, "magic_identity", lambda cancel=None: "magic-test-id")
+    # wire_rc.MagicWireRCBackend.refresh imports magic_cap.magic_identity directly.
+    monkeypatch.setattr(magic_cap, "magic_identity", lambda cancel=None: "magic-test-id")
+    monkeypatch.setattr(spectre, "spectre_identity", lambda cancel=None: "spectre-test-id")
 
 
 @pytest.fixture(autouse=True)

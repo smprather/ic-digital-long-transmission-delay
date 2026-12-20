@@ -56,6 +56,7 @@ def test_missing_end_load_cell_named(tmp_path):
         load_tech(config_with_end_load_drive(tmp_path, 3))
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_tech_shares_and_reuses_the_plan_time_rc_memo(tmp_path):
     from helpers import WidthLimitBackend
 
@@ -77,6 +78,7 @@ def test_tech_shares_and_reuses_the_plan_time_rc_memo(tmp_path):
     assert tech.for_run().rc_memo is tech.rc_memo
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_load_tech_refuses_a_below_choice_that_pairs_with_nothing(tmp_path):
     backend = PlaneChoiceBackend(
         below={"Metal3": ("Metal2", "Metal1")},
@@ -89,6 +91,7 @@ def test_load_tech_refuses_a_below_choice_that_pairs_with_nothing(tmp_path):
     assert "no above plane pairs" in message
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_load_tech_refuses_an_above_choice_that_pairs_with_nothing(tmp_path):
     backend = PlaneChoiceBackend(
         below={"Metal3": ("Metal2", "Metal1")},
@@ -209,6 +212,7 @@ def test_one_stage_deck_runs(tech, tmp_path):
 
 
 @pytest.mark.parametrize("field,value", [("layer", "Metal9"), ("below_layer", "Metal4")])
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_bad_default_wire_named(tmp_path, field, value):
     import re
 
@@ -283,6 +287,7 @@ def test_end_spec_on_tech_matches_the_model(tech):
     assert tech.end_spec(route, "restorer").kind == "restorer"
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_cell_netlists_returns_one_vendored_file_per_cell(tmp_path):
     from conftest import DEMO_CONFIG
 
@@ -302,6 +307,7 @@ def test_cell_netlists_returns_one_vendored_file_per_cell(tmp_path):
 
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_cell_netlists_memo_separates_reduction_settings(tmp_path):
     """A shallow-copied variant with other reduction settings shares the memo
     dict, so the memo key must carry those settings: an unreduced variant
@@ -650,6 +656,7 @@ def test_prebuilt_lpe_change_invalidates_run_revision_and_probe(pdk, tmp_path, m
         simulate(tech, r, 2)  # the open run refuses the superseded identity
 
     run = tech.for_run()
+    run.drive_ohms = lambda cell, cancel=None: 1000.0
     assert run.revision != first_revision and run.changed_inputs() == ()
     second_netlist = run.cell_netlists([cell])[cell.name]
     assert second_netlist != first_netlist and second_netlist.is_file()
@@ -659,6 +666,7 @@ def test_prebuilt_lpe_change_invalidates_run_revision_and_probe(pdk, tmp_path, m
     # The identical inputs again select the original reduction and probe.
     source.write_text(original)
     again = _tech_on_prebuilt(pdk, tmp_path, [prebuilt])
+    again.drive_ohms = lambda cell, cancel=None: 1000.0
     assert again.revision == first_revision
     assert again.cell_netlists([cell])[cell.name] == first_netlist
     assert simulate(again, r, 2).cached
@@ -828,6 +836,7 @@ def test_load_accepts_a_fully_mapped_two_vth_catalog(pdk, tmp_path):
 
 
 @pytest.mark.parametrize(("workers", "slots"), [(8, 4), (3, 1), (1, 1)])
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_tech_prepares_on_half_its_workers(tmp_path, workers, slots):
     from conftest import DEMO_CONFIG
 
@@ -840,6 +849,7 @@ def test_a_tech_prepares_on_half_its_workers(tmp_path, workers, slots):
     assert tech.for_run().compute is tech.compute
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_for_run_shares_the_budget_and_carries_the_client(tmp_path):
     from conftest import DEMO_CONFIG
 
@@ -907,6 +917,7 @@ def test_concurrent_for_run_does_not_interleave_identity_refresh(tmp_path):
     assert backend.peak == 1
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_multi_cell_library_supplies_every_cell(tmp_path):
     path = config_with_libraries(tmp_path, [str(demo_cell_library(tmp_path))])
     tech = load_tech(path, cache_dir=tmp_path / "cache", wire_rc_backend=FakeWireRCBackend())
@@ -920,6 +931,7 @@ def test_a_multi_cell_library_supplies_every_cell(tmp_path):
     assert header.split()[1:] == ["sg13cmos5l_buf_4", "X", "A", "VDD", "VSS"]
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_dspf_coordinate_tags_do_not_block_reduction(tmp_path):
     # Every resistor carries DSPF's " $X=... $Y=... $layer=..." tags; the reducer
     # must still read their values, so lump leaves no resistor behind.
@@ -934,6 +946,7 @@ def test_dspf_coordinate_tags_do_not_block_reduction(tmp_path):
     assert not [line for line in net.read_text().splitlines() if line.startswith("R")]
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_library_include_survives_reduction(tmp_path):
     lib = demo_cell_library(tmp_path, include=True)
     tech = load_tech(config_with_libraries(tmp_path, [str(lib)]), cache_dir=tmp_path / "cache",
@@ -942,6 +955,7 @@ def test_a_library_include_survives_reduction(tmp_path):
     assert str((tmp_path / "extra.inc").resolve()) in net.read_text()
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_prebuilt_directories_come_before_libraries(tmp_path):
     lpe = CONFIG.parent / "ihp-sg13cmos5l" / "lpe"
     path = config_with_libraries(tmp_path, [str(demo_cell_library(tmp_path))],
@@ -966,6 +980,7 @@ def test_load_refuses_an_ambiguous_catalog_cell_at_startup(tmp_path):
                   wire_rc_backend=FakeWireRCBackend())
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_an_edited_library_is_resplit_at_the_next_run(tmp_path):
     lib = demo_cell_library(tmp_path)
     tech = load_tech(config_with_libraries(tmp_path, [str(lib)], algorithm="none"),
@@ -1058,6 +1073,7 @@ def test_begin_run_refreshes_the_spectre_identity(tmp_path, monkeypatch):
     assert run.ngspice_id == ""
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_cut_layer_without_lef_resistance_is_refused_at_load(tmp_path):
     from helpers import _config_copy
 
@@ -1224,6 +1240,7 @@ def test_gds_extraction_needs_magic_under_a_site_backend(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("spec", ["no_such_module:make", "helpers:no_such_name", "helpers:route"])
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_bad_site_backend_names_rc_backend(tmp_path, spec):
     with pytest.raises(ConfigError, match=r"rc\.backend"):
         load_tech(_site_config(tmp_path, backend=spec), cache_dir=tmp_path / "c")
@@ -1387,6 +1404,7 @@ def test_liberty_is_parsed_once_for_load_and_hashes(tmp_path, monkeypatch):
     assert len(calls) == len(find_libraries(tech.cfg))
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_load_tech_with_a_liberty_cache_parses_the_libraries_once(tmp_path, monkeypatch):
     import liberty_tools
 
@@ -1411,6 +1429,7 @@ def test_load_tech_with_a_liberty_cache_parses_the_libraries_once(tmp_path, monk
     assert first.for_run().liberty_cache is cache
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_backend_with_invalid_plane_choices_is_refused_at_load(tmp_path):
     """#17: a site backend's plane choices are checked for every layer at load,
     so a broken one fails as a config error, not inside a GUI slot."""
@@ -1421,9 +1440,11 @@ def test_a_backend_with_invalid_plane_choices_is_refused_at_load(tmp_path):
     assert "planes" in message and "Metal3" in message and "'Metal5'" in message
 
 
-def test_the_cell_filter_builds_the_same_catalog(tmp_path, monkeypatch, tech):
+@pytest.mark.usefixtures("fake_tool_identities")
+def test_the_cell_filter_builds_the_same_catalog(tmp_path, monkeypatch):
     import liberty_tools
 
+    reference = load_tech(CONFIG, cache_dir=tmp_path / "reference")
     real = liberty_tools.parse_file
 
     def unfiltered(path, **kwargs):
@@ -1432,25 +1453,28 @@ def test_the_cell_filter_builds_the_same_catalog(tmp_path, monkeypatch, tech):
 
     monkeypatch.setattr(liberty_tools, "parse_file", unfiltered)
     plain = load_tech(CONFIG, cache_dir=tmp_path / "c")
-    assert plain.catalog.cells == tech.catalog.cells
+    assert plain.catalog.cells == reference.catalog.cells
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_look_around_cell_regex_builds_the_same_catalog(
-        tmp_path, caplog, tech):
+        tmp_path, caplog):
     import logging
 
     from helpers import config_with_key
 
+    reference = load_tech(CONFIG, cache_dir=tmp_path / "reference")
     path = config_with_key(
         tmp_path, "cells.regex",
         r"(?!.*_lp)sg13cmos5l_(?P<family>buf|inv)_(?P<drive>[0-9]+)")
     with caplog.at_level(logging.WARNING, logger="longhaul.liberty"):
         filtered = load_tech(path, cache_dir=tmp_path / "c")
-    assert filtered.catalog.cells == tech.catalog.cells
+    assert filtered.catalog.cells == reference.catalog.cells
     assert not [r for r in caplog.records if "unfiltered" in r.getMessage()]
     assert not [r for r in caplog.records if "look-around" in r.getMessage()]
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_lef_prefilter_narrows_liberty_cell_regex_and_ignores_non_lef_cells(
         tmp_path, monkeypatch):
     import re
@@ -1505,6 +1529,7 @@ def test_lef_prefilter_narrows_liberty_cell_regex_and_ignores_non_lef_cells(
     assert trimmed_tech.catalog.drives("std", "buf") == [1, 4, 8, 16]
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_load_tech_explicit_run_is_kept_without_pinning_it_globally(
         tmp_path, monkeypatch):
     from longhaul.run_dir import RunPaths, current_run_paths, reset_run_paths
@@ -1525,6 +1550,7 @@ def test_load_tech_explicit_run_is_kept_without_pinning_it_globally(
         reset_run_paths()
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_load_tech_uses_active_run_paths_and_sets_mplconfigdir(tmp_path, monkeypatch):
     import os
     from pathlib import Path
@@ -1621,6 +1647,7 @@ def test_begin_run_hands_its_cancel_token_to_the_metadata_load(tmp_path, monkeyp
     assert seen == [token]
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_a_tool_needing_site_backend_picks_up_a_moved_magic_id(tmp_path, monkeypatch):
     import longhaul.tech as tech_module
 

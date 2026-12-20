@@ -132,6 +132,7 @@ def test_open_route_facts_have_no_final_down_via(pdk):
     assert f.via_down_end_ohm == 0.0
 
 
+@pytest.mark.slow
 def test_magic_split_sums_to_ground(tech):
     route_ = default_route(tech.cfg, tech.catalog, tech.stack)
     wire = tech.wire(route_)

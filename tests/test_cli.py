@@ -162,6 +162,7 @@ def _stub_accurate(monkeypatch, seen):
     monkeypatch.setattr("longhaul.cli.accurate_solve", accurate_solve)
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_solve_accurate_prints_comparison(capsys, monkeypatch, tmp_path):
     seen = []
     _stub_accurate(monkeypatch, seen)
@@ -174,6 +175,7 @@ def test_solve_accurate_prints_comparison(capsys, monkeypatch, tmp_path):
     assert "Δ abs" in out and "Rise delay" in out and "+10.0%" in out
 
 
+@pytest.mark.usefixtures("fake_tool_identities")
 def test_solve_accurate_json(capsys, monkeypatch, tmp_path):
     _stub_accurate(monkeypatch, [])
     code = main(["solve", "--config", str(CONFIG), "--root", str(tmp_path),

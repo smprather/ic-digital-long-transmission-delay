@@ -32,7 +32,12 @@ def started(tmp_path_factory):
         from PyQt6.QtWidgets import QApplication
         from longhaul import cli
         from longhaul.gui.route_diagram import RouteDiagramWidget
+        from longhaul.gui.session import GuiSession
         from longhaul.gui.theme import mono_font
+
+        # The launch is stopped at the event loop; do not let the background
+        # load resolve real tool identities in this font/desktop test.
+        GuiSession.load = lambda self, progress=None, cancel=None: None
 
         def report(*_app):
             font = QApplication.font()
