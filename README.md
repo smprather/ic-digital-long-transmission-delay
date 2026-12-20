@@ -252,9 +252,10 @@ exceeds the ceiling and noting the files that will stream.
 level in the first place — by default everything longhaul never reads
 (`ccsn`, `output_current`, `driver_waveform`, `internal_power`,
 `constraint`, `ccst`, `ccsp`, `retaining`, `receiver_capacitance`,
-`electromigration`, `dynamic_current`; it keeps `cell_delay`, `transition`,
-`ocv_sigma` and the pin capacitances) — and an empty list loads everything;
-doctor prints the active list.
+`electromigration`, `dynamic_current`, `transition`; it keeps `cell_delay`,
+`ocv_sigma` and the pin capacitances). Transition tables are always skipped:
+a configured list that omits `transition` gets it added, and an empty list
+skips nothing else. `longhaul doctor` prints the active list.
 
 While the technology loads, every CLI command run on a terminal shows a
 progress bar on stderr, except `doctor` (whose `load_tech` call does not pass a
@@ -644,15 +645,39 @@ worst stage-end transition is within the limit. It stops at the first passing
 count, not the fastest one; a longer route needs more stages, and a shorter one
 needs fewer.
 
-By default the search starts at an estimate instead of 1: the cell's Liberty
-transition tables give the largest load at which a stage driven with a
-`max_tran` input still meets `max_tran`, and spreading the route's capacitance
-over that load gives the estimate `N0`, the first candidate. Each
-neighbor's half of the coupling cap counts double, except for a
-neighbor that switches the same way with no stagger and no phase lag: it moves
-with the victim, so its half counts zero. Each round probes a candidate
-and the count below it, and the search ends when a count passes and the count
-just below it fails. Until then each round aims the next candidate from the
+There is no starting estimate from Liberty tables. Every default solve — Solve,
+Sweep, Optimize, the GUI and `longhaul demo` — first runs a coarse pass at the
+simulator's `very_low` accuracy. The coarse pass is a W-ary search over
+`[1, max_stages]`: its first round probes W counts spread geometrically across
+the range (always including 1 and `max_stages` when W >= 2), and each later
+round probes W counts spread evenly inside the open bracket until a count
+passes and the count just below it fails (or 1 passes). The bracket's high end
+is the configured search's starting count `start_n`. Coarse solves keep
+neighbor timing, phase, and physical stagger; they target two π sections per
+span, retain mesh nodes at shifted repeater positions, use ideal-wire cell
+views with merged MOSFETs and caps, omit decaps, and run at the backend's
+`very_low` preset. They use the study's executor and reuse cached results
+(`cache/seed-probes/`), including from `gui --cache-from`. A backend that
+cannot run `very_low` runs the same W-ary search at configured accuracy first
+with one INFO log line naming why.
+
+While no probed count is feasible, the infeasible counts are holes rather than
+bounds: the coarse pass refines the largest gaps (W counts per round) until a
+feasible count appears or every gap is at most 4 counts. If still no count is
+feasible, it verifies `max_stages` and the coarse count with the smallest
+partial worst transition (or `max_stages` alone) at configured accuracy. If the
+coarse pass found feasible counts but none passing, it verifies the feasible
+count with the smallest worst transition and `max_stages`. Both verified counts
+failing decides `cannot_meet`; a verified count that is feasible (the
+all-infeasible case) or passes (the feasible-but-none-passing case) falls back
+to the full configured search. The solve record carries
+`fast_seed.decision` (`coarse_start`, `coarse_cannot_meet`, or
+`configured_search`) and the verified counts (`fast_seed.verified_counts`).
+
+The configured solver starts at that suggested count and uses the configured
+cells, accuracy, wire mesh and decaps. Each round probes a candidate and the
+count below it, and the search ends when a count passes and the count just
+below it fails. Until then each round aims the next candidate from the
 measured transitions: a line through the two measurements nearest the limit,
 in 1/`N` against transition, or with one measurement the count that would
 scale it down to the limit. A first round that misses, on either side, still
@@ -664,27 +689,13 @@ ones, and a probe's cost climbs steeply as `N` grows: a
 wide first batch spends its CPU on counts the verdict then discards.
 `probe_window = 4` finishes sooner on idle cores and spends more CPU to do it.
 
-That rests on the worst transition never rising as `N` rises. Set
-`solve.scan_start = "one"` for the old exhaustive scan from `N = 1`. Without a
-usable transition table or wire model the search starts at 1 by itself. The
-solve record carries the estimate as `start_n` (1 when the scan started at 1).
+That rests on the worst transition never rising as `N` rises. The solve record
+carries the configured search's starting count as `start_n` (the coarse
+bracket's high end, the smallest verified count after a coarse cannot-meet, or
+1 when no coarse pass started the configured search).
 
 `solve.max_stages` caps the search; when nothing passes, the result is
 `cannot_meet` with the best `N` found.
-
-Every solve that starts from the Liberty estimate (`solve.scan_start =
-"liberty"`, the default) first runs a coarse search: Solve, Sweep, Optimize,
-the GUI and `longhaul demo`. The coarse solves keep neighbor timing, phase, and
-physical stagger. They target two π sections per span and retain mesh nodes at
-shifted repeater positions. They use ideal-wire cell views with merged MOSFETs
-and caps, omit decaps, and run at the simulator's `very_low` accuracy. The
-configured solver starts at the suggested count and uses the configured cells,
-accuracy, wire mesh and decaps. Coarse solves use the study's executor and reuse
-cached seed results, including from `gui --cache-from`. A backend that cannot run
-`very_low` falls back to the Liberty estimate with one INFO log line naming why.
-The solve record tracks whether the suggestion passed and whether the solver
-found a different N. `solve.scan_start = "one"` skips the coarse search and
-scans from `N = 1` as before.
 [Transient backend accuracy guide](docs/transient-backend-guide.md)
 
 ### Cell variation
@@ -902,10 +913,10 @@ series IR drop, every cell shares the same supply-pin drop, and the
 aligned-neighbor copies need the neighbor rail to track the victim's. Energy
 (`VDD * q`) and the IR drops are likewise reckoned at the applied supply.
 
-The Liberty delay, transition, capacitance and LVF variation (sigma) tables
-are read directly at the library voltage — no voltage extrapolation is
-performed, because the cell's local rail after IR drop is intended to sit
-near the library voltage.
+The Liberty delay, capacitance and LVF variation (sigma) tables are read
+directly at the library voltage — no voltage extrapolation is performed,
+because the cell's local rail after IR drop is intended to sit near the
+library voltage. Transition tables are never read.
 
 Two supply outputs report the result: `vdd_v` ("Supply VDD") is the applied
 supply behind the series resistance, and `cell_vdd_min_v` ("Cell pin VDD
@@ -1051,11 +1062,11 @@ accepted by the demo parser and consumed only in non-GUI mode).
 
 Runs never write the config. The updater tracks an explicit registry of 12
 optional keys (`config_update.OPTIONS`): `liberty.skip_kinds`,
-`liberty.workers`, `execution.abort_on_failure`,
+`liberty.index_dir`, `liberty.workers`, `execution.abort_on_failure`,
 `measure.ir_drop.window_start_pct`, `measure.ir_drop.window_end_pct`,
-`rc.backend`, `solve.scan_start`, `solve.probe_window`,
-`solve.tran_step_scale`, `spice.simulator`, `spice.simulator_args`, and
-`spice.deck_lines`. When a main config file lacks one of those, it takes its
+`rc.backend`, `solve.probe_window`, `solve.tran_step_scale`,
+`spice.simulator`, `spice.simulator_args`, and `spice.deck_lines`. When a
+main config file lacks one of those, it takes its
 default for the run, and the CLI prints `<file> was not updated. This run uses
 the default value for each missing option:` with the list, followed by the
 command that adds them; the GUI shows the same notice in its status bar. Only
@@ -1082,9 +1093,11 @@ default. Keys inside optional feature tables (`[execution.lsf]`,
 are required keys or the other untracked optional keys listed above.
 
 `longhaul check` without `--update` reports the missing tracked options and
-never writes. A config that fails validation is never updated: `check --update`
-shows the existing error instead. Whenever a command stops on a bad config it
-prints the error followed by:
+any removed keys still in the file as no longer used, and never writes.
+`--update` also deletes those lines and their comment block. A config that
+fails validation is never updated: `check --update` shows the existing error
+instead. Whenever a command stops on a bad config it prints the error followed
+by:
 
 ```
 run: longhaul check --config <path>   (lists every problem and the options this config lacks)
@@ -1340,7 +1353,7 @@ part of the probe key, so an other-version run could never hit. Same-version
 runs attach even when their config differs; the summary counts the probes
 recorded under this config's settings. Lookup tries this run's own cache
 first, then attached caches newest `probes.jsonl` first, and copies nothing
-into the own cache. Probes (`cache/probes/<key>/`), coarse seed results
+into the own cache. Probes (`cache/probes/<key>/`), coarse search results
 (`cache/seed-probes/`) and the solve journal (`cache/solves.jsonl`, used by
 the Sweep and Optimize cache estimates) are read through; wire-cap, LPE and
 reduced-netlist caches stay per run.
@@ -2416,7 +2429,7 @@ into an attached cache. The `cache/` directory holds:
   rejected runs and unreadable entries (published probe files: `cycle.sp`,
   `cycle.log`, `cycle_wave.dat`, `result.json`, `key.json`; farm runs add
   scheduler/packrat artifacts)
-- `seed-probes/<key>.json`: cached coarse-stage crossings, read through from
+- `seed-probes/<key>.json`: cached coarse-search crossings, read through from
   attached caches but only written into this run's own cache
 - `magic/<key>.json`: extracted wire capacitances
 - `lpe/<key>.spice`: LPE cell netlists extracted by Magic, one per cell

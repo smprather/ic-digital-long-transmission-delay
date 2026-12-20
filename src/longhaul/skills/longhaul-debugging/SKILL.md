@@ -27,9 +27,10 @@ grep " INFO " <run-log>                   # the narrative
 - WARNING first: failed probes, discarded polarity fixes.
 - INFO second: `route ...`, `starting at N=...`,
   `N=...: worst ... (limit ...) pass/over`, `done: <status> ...`,
-  `using the Liberty seed after coarse search: ...` (the backend cannot run
-  the default coarse search and falls back once per solve), sweep/optimize
-  `wave ...` lines. This usually answers why it stopped.
+  `coarse search unavailable; searching at configured accuracy: ...` (the
+  backend cannot run the default coarse search and runs the configured W-ary
+  search once per solve), sweep/optimize `wave ...` lines. This usually
+  answers why it stopped.
 - DEBUG only for per-probe timing (N, key prefix, seconds).
 - VERBOSE (the majority of lines: simulator start/finish pairs, tool
   `--version` dumps) only when a tool itself failed — then open the
@@ -82,7 +83,7 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
   'longhaul/runs/*'` (glob, quote it; repeatable; a plain run dir works
   and several unquoted values after one flag work too). It is read-only
   — new probes still go to this run's cache; attached
-  `cache/seed-probes/` results also seed coarse solves. Runs from another
+  `cache/seed-probes/` results also feed coarse searches. Runs from another
   longhaul version, runs with no probes, and non-run dirs are skipped
   losslessly (one summary line at launch, plus a `cache-from: N runs` status-bar
   label). `--resume` re-expands stored patterns; an explicit flag
@@ -95,10 +96,10 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
 - `cannot_meet` and half-period `infeasible` counts are results, not
   crashes — tighten `max_tran_ns`/`max_stages` or lengthen the `[sides]`
   period.
-- Default solves with a Liberty start run a coarse `very_low` search first
-  and reuse cached seed results, including those attached with `--cache-from`.
-  `solve.scan_start = "one"` skips it; a backend without `very_low` logs one
-  INFO fallback line naming why.
+- Default solves run a coarse `very_low` W-ary search first and reuse
+  cached results (`cache/seed-probes/`), including those attached with
+  `--cache-from`. A backend without `very_low` logs one INFO fallback line
+  naming why and runs the same W-ary search at configured accuracy.
 - A simulator failure (exit ≠ 0) is a failed probe: fix the tool/model
   cause from its log excerpt, then rerun; the same probe key means the
   fixed deck re-simulates rather than serving the failure.

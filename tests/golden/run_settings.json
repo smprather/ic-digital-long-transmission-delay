@@ -35,7 +35,8 @@
     "internal_power",
     "output_current",
     "receiver_capacitance",
-    "retaining"
+    "retaining",
+    "transition"
   ],
   "lpe_gds": "None",
   "lpe_prebuilt": [

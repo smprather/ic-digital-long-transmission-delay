@@ -1,16 +1,28 @@
 # Coarse transient accuracy
 
-Every solve whose start comes from the Liberty estimate (`solve.scan_start =
-"liberty"`, the default) asks the transient backend for
-`AccuracyMode.VERY_LOW` first. The coarse search supplies a circuit with the
-actual input phase, repeater placement, and neighbor topology, a coarser wire
-mesh, ideal-wire cell netlists, and decaps omitted. It requests just the
-crossings needed for stage slew, delay, and settling. The configured solver
-uses the coarse result as its starting count and performs its usual search and
-polarity checks with the configured settings. If ideal-wire reduction, the
-coarse search, or the backend's `very_low` support cannot supply a count, the
-solver starts from the Liberty estimate; an unsupported backend logs one INFO
-line naming why. `solve.scan_start = "one"` skips the coarse search.
+Every default solve — Solve, Sweep, Optimize, the GUI and `longhaul demo` — asks
+the transient backend for `AccuracyMode.VERY_LOW` first and runs a W-ary stage
+search at that accuracy over `[1, max_stages]`: the first round probes W counts
+spread geometrically across the range (including 1 and `max_stages` when
+W >= 2), later rounds spread W counts evenly inside the open bracket, and the
+search ends when the coarse bracket closes. The matching high end is the
+configured solver's starting count, `start_n`; the configured solver then
+performs its usual search and polarity checks with the configured cells,
+accuracy, wire mesh, and decaps.
+
+The coarse search supplies a circuit with the actual input phase, repeater
+placement, and neighbor topology, a coarser wire mesh, ideal-wire cell
+netlists, and decaps omitted. It requests just the crossings needed for stage
+slew, delay, and settling. If ideal-wire reduction, a coarse probe, or the
+backend's `very_low` support cannot supply a count, the configured accuracy
+runs the same W-ary search from scratch; an unsupported backend logs one INFO
+line naming why. When the coarse search finds no passing feasible count, the configured solver
+verifies the coarse-best count and `max_stages` at configured accuracy; both
+failing decides `cannot_meet`, and a passing verified count falls back to the
+full configured search. If no coarse count settled at all, the coarse pass
+first refines its largest holes until a feasible count appears or every hole
+has at most 4 counts, then verifies `max_stages` and the best partially settled
+count; any feasible verified count falls back to the full configured search.
 
 ## Accuracy target
 
@@ -22,12 +34,16 @@ On representative cases near the stage boundary, also aim for worst stage-end sl
 
 Every solve that runs the coarse search records a `fast_seed` object in its
 JSON result and in the run's `cache/solves.jsonl`. This includes Sweep points,
-Optimize candidates, and GUI solves. The object records the coarse `seed_n`
-and coarse-run count (`coarse_probes`), any fallback reason, whether that N
+Optimize candidates, and GUI solves. The object records the coarse bracket's
+high end (`seed_n`; null when the coarse pass decided a cannot-meet handover),
+the coarse-run count (`coarse_probes`), any fallback reason, whether that N
 passed the configured max-tran check (`configured_met`), and the configured
-search's minimum passing N before any polarity fix (`configured_min_n`). A
-missing result is JSON `null`, including when a speculative configured solve at
-N was cancelled.
+search's minimum passing N before any polarity fix (`configured_min_n`). It
+also records `decision` (`coarse_start`, `coarse_cannot_meet`, or
+`configured_search`) and `verified_counts`, the configured counts checked
+after a coarse cannot-meet (max_stages plus the coarse-best count). A missing
+result is JSON `null`, including when a speculative configured solve at N was
+cancelled.
 
 Pass one or more run logs to `jq` to summarize the solves.
 

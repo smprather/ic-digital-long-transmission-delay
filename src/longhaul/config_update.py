@@ -52,10 +52,11 @@ OPTIONS: tuple[Option, ...] = (
         "liberty.skip_kinds",
         ["ccsn", "output_current", "driver_waveform", "internal_power", "constraint",
          "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
-         "dynamic_current"],
+         "dynamic_current", "transition"],
         "Liberty table kinds the parser skips at the byte level: everything\n"
-        "longhaul never reads (it keeps cell_delay, transition, ocv_sigma and\n"
-        "pin capacitances). An empty list loads everything."),
+        "longhaul never reads (it keeps cell_delay, ocv_sigma and pin\n"
+        "capacitances). Transition tables are always skipped; an empty list\n"
+        "skips nothing else."),
     Option(
         "liberty.index_dir", "",
         "Directory for Liberty cell-range indexes: the first selective parse of\n"
@@ -83,10 +84,6 @@ OPTIONS: tuple[Option, ...] = (
         "rc.backend", "magic",
         'Wire RC backend: "magic", or a "module:callable" site factory.'),
     Option(
-        "solve.scan_start", "liberty",
-        'Where the stage count search starts: "liberty" estimates it from the\n'
-        'tables; "one" scans from N=1.'),
-    Option(
         "solve.probe_window", 2,
         "Counts probed per round of the stage count search (at most half the\n"
         "workers)."),
@@ -108,6 +105,13 @@ OPTIONS: tuple[Option, ...] = (
         "options blocks)."),
 )
 
+# Config keys that were removed but still load (ignored by runs): `check`
+# reports them, and `check --update` deletes their lines. Value is the reason
+# the report names.
+OBSOLETE_KEYS: tuple[tuple[str, str], ...] = (
+    ("solve.scan_start", "the stage search has one algorithm"),
+)
+
 
 @dataclass(frozen=True)
 class Missing:
@@ -123,6 +127,27 @@ def _has_key(root: dict, key: str) -> bool:
             return False
         node = node[part]
     return True
+
+
+def obsolete_options(path: Path) -> tuple[tuple[str, str], ...]:
+    """The removed keys `path` still carries, as (key, reason), in registry order."""
+    path = Path(path).expanduser().resolve()
+    try:
+        root = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        return ()
+    return tuple((key, reason) for key, reason in OBSOLETE_KEYS
+                 if _has_key(root, key))
+
+
+def obsolete_notice(path: Path, obsolete: Sequence[tuple[str, str]]) -> str:
+    """The lines naming removed keys still in `path`, and how to delete them."""
+    path = Path(path)
+    lines = [f"  no longer used: {key} ({reason})" for key, reason in obsolete]
+    lines.append(f"  run: longhaul check --config {path} --update   "
+                 "(adds missing options and deletes no-longer-used options; "
+                 "needs a config that otherwise validates)")
+    return "\n".join(lines)
 
 
 def _format_value(value: object) -> str:
@@ -382,8 +407,43 @@ def _drop_unknown_gui_columns(text: str) -> tuple[str, tuple[str, ...]]:
     return tomlkit.dumps(doc), tuple(dict.fromkeys(dropped))
 
 
+def _drop_obsolete_keys(text: str) -> tuple[str, tuple[str, ...]]:
+    """Remove removed-but-accepted keys (`OBSOLETE_KEYS`) and their comment block."""
+    doc = tomlkit.parse(text)
+    removed: list[str] = []
+    for key, _reason in OBSOLETE_KEYS:
+        *parents, leaf = key.split(".")
+        node: Any = doc
+        for part in parents:
+            if not isinstance(node, dict) or part not in node:
+                node = None
+                break
+            node = node[part]
+        if not isinstance(node, dict) or leaf not in node:
+            continue
+        container = getattr(node, "value", None)
+        body = getattr(container, "body", None)
+        if body is not None:
+            index = next((i for i, (k, _item) in enumerate(body)
+                          if k is not None and str(k).strip() == leaf), None)
+            if index is not None:
+                # The comment lines directly above an option describe it.
+                start = index
+                while start > 0 and type(body[start - 1][1]).__name__ == "Comment":
+                    start -= 1
+                del body[start:index + 1]
+                _reindex(container)
+                removed.append(key)
+                continue
+        del node[leaf]
+        removed.append(key)
+    if not removed:
+        return text, ()
+    return tomlkit.dumps(doc), tuple(removed)
+
+
 def update_config_cli(path: Path) -> None:
-    """Add missing options and drop unknown `[gui]` column ids (`check --update`).
+    """Add missing options, drop unknown `[gui]` column ids and no-longer-used keys.
 
     The only writer of a config file. A config that does not validate raises
     ConfigError and is never updated, so the caller shows that error (with
@@ -395,6 +455,7 @@ def update_config_cli(path: Path) -> None:
     original = path.read_text(encoding="utf-8")
     updated = _updated_text(original, missing.options) if missing.options else original
     updated, dropped = _drop_unknown_gui_columns(updated)
+    updated, obsolete = _drop_obsolete_keys(updated)
     if updated == original:
         print(f"{path}: no missing options")
         return
@@ -403,9 +464,17 @@ def update_config_cli(path: Path) -> None:
         print(updated_line(missing))
         if dropped:
             print(f"dropped unknown [gui] Optimize column id(s): {', '.join(dropped)}")
+        if obsolete:
+            print(f"dropped no-longer-used option(s): {', '.join(obsolete)}")
     else:
-        print(f"updated {path}: dropped unknown [gui] Optimize column id(s): "
-              f"{', '.join(dropped)} (backup {_backup_path(path).name})")
+        changes = []
+        if dropped:
+            changes.append(
+                f"dropped unknown [gui] Optimize column id(s): {', '.join(dropped)}")
+        if obsolete:
+            changes.append(f"dropped no-longer-used option(s): {', '.join(obsolete)}")
+        print(f"updated {path}: {'; '.join(changes)} "
+              f"(backup {_backup_path(path).name})")
 
 
 def _write_gui_columns(
@@ -466,34 +535,46 @@ def report_missing_cli(path: Path) -> None:
     except ConfigError:
         return
     missing = missing_options(path)
-    if not missing.options:
+    obsolete = obsolete_options(path)
+    if not missing.options and not obsolete:
         return
-    print(uses_defaults(missing), file=sys.stderr)
-    print(f"run: longhaul check --config {path} --update   "
-          "(adds the missing options at their defaults; needs a config that "
-          "otherwise validates)", file=sys.stderr)
+    if missing.options:
+        print(uses_defaults(missing), file=sys.stderr)
+    if obsolete:
+        print(f"{path}: no-longer-used option(s):", file=sys.stderr)
+        print(obsolete_notice(path, obsolete), file=sys.stderr)
+    elif missing.options:
+        print(f"run: longhaul check --config {path} --update   "
+              "(adds the missing options at their defaults; needs a config that "
+              "otherwise validates)", file=sys.stderr)
 
 
 def report_config_cli(path: Path) -> None:
-    """Report the missing options for `longhaul check`; never writes."""
+    """Report the missing and no-longer-used options for `longhaul check`; never writes."""
     path = Path(path).expanduser().resolve()
     try:
         load_config(path)
     except ConfigError:
         return
     missing = missing_options(path)
-    if not missing.options:
+    obsolete = obsolete_options(path)
+    if not missing.options and not obsolete:
         return
-    print(f"{path}: missing {len(missing.options)} new option(s):", file=sys.stderr)
-    for option in missing.options:
-        print(f"  {_value_text(option)}", file=sys.stderr)
+    if missing.options:
+        print(f"{path}: missing {len(missing.options)} new option(s):", file=sys.stderr)
+        for option in missing.options:
+            print(f"  {_value_text(option)}", file=sys.stderr)
+    if obsolete:
+        print(f"{path}: no-longer-used option(s):", file=sys.stderr)
+        for key, reason in obsolete:
+            print(f"  {key} is no longer used ({reason})", file=sys.stderr)
     print(f"  run: longhaul check --config {path} --update   "
-          "(adds the missing options at their defaults; needs a config that "
-          "otherwise validates)", file=sys.stderr)
+          "(adds missing options and deletes no-longer-used options; needs a "
+          "config that otherwise validates)", file=sys.stderr)
 
 
 def config_notice_gui(path: Path) -> str | None:
-    """The status-bar notice for the options `path` lacks, or None; never writes.
+    """The status-bar notice for the options `path` lacks or no longer uses, or None; never writes.
 
     Shown at GUI open and reload in place of the old silent update: the run
     uses each missing option's default in memory, and the notice names the
@@ -505,12 +586,20 @@ def config_notice_gui(path: Path) -> str | None:
     except ConfigError:
         return None
     missing = missing_options(path)
-    if not missing.options:
+    obsolete = obsolete_options(path)
+    if not missing.options and not obsolete:
         return None
-    return (uses_defaults(missing) + "\n"
-            f"run: longhaul check --config {path} --update   "
-            "(adds the missing options at their defaults; needs a config that "
-            "otherwise validates)")
+    lines: list[str] = []
+    if missing.options:
+        lines.append(uses_defaults(missing))
+    if obsolete:
+        lines.append(f"{path}: no-longer-used option(s):")
+        lines.append(obsolete_notice(path, obsolete))
+    if missing.options and not obsolete:
+        lines.append(f"run: longhaul check --config {path} --update   "
+                     "(adds the missing options at their defaults; needs a config "
+                     "that otherwise validates)")
+    return "\n".join(lines)
 
 
 def _ensure_toml_table(doc: Any, dotted: str) -> Any:

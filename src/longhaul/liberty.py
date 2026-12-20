@@ -200,7 +200,8 @@ class PoolPlan:
 # The floor is the decompressed text (plus the compressed bytes for gzip),
 # held whole while the cells parse, so cells.regex trims only what lies
 # above it. The text size comes from liberty_tools.input_info (the gzip
-# trailer, exact); the factors already include the gzip buffer.
+# trailer, exact); the factors already include the gzip buffer. The default
+# skip list always includes transition (the stage estimate is gone).
 _PEAK_FULL = 3.6        # no or partial skip_kinds
 _PEAK_SKIPPING = 2.7    # the default skip_kinds (or more), every cell selected
 _GZ_RATIO_UPPER = 8     # only when input_info cannot size the text
@@ -212,7 +213,8 @@ def _file_peak(path: Path, skip_kinds: tuple[str, ...] = ()) -> FilePeak:
     The upper estimate cannot see what share of cells `cells.regex` selects,
     so it assumes every cell (the selection moves the peak by at most ~1.4x
     of the decompressed size, measured). Skipping at least the default table
-    kinds lowers it from 3.6x to 2.7x of the decompressed size.
+    kinds (transition included) lowers it from 3.6x to 2.7x of the
+    decompressed size.
     """
     skipping = set(DEFAULT_LIBERTY_SKIP_KINDS) <= set(skip_kinds)
     factor = _PEAK_SKIPPING if skipping else _PEAK_FULL

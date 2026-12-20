@@ -272,6 +272,14 @@ def solve_result_from_json(data: Mapping[str, Any]) -> SolveResult:
     geom_raw = data.get("geometry")
     probe_raw = data.get("probe")
     seed_raw = data.get("fast_seed")
+    fast_seed = None
+    if seed_raw:
+        seed_map = _as_mapping(seed_raw, "fast_seed")
+        known = {field.name for field in dataclasses.fields(FastSeedEvaluation)}
+        values = {key: value for key, value in seed_map.items() if key in known}
+        if "verified_counts" in values:
+            values["verified_counts"] = tuple(values["verified_counts"])
+        fast_seed = FastSeedEvaluation(**values)
     return SolveResult(
         route=route_from_json(data["route"]),
         max_tran_s=float(data["max_tran_s"]),
@@ -300,7 +308,7 @@ def solve_result_from_json(data: Mapping[str, Any]) -> SolveResult:
         failed=tuple(data.get("failed", ())),
         sigma_multiplier=float(data.get("sigma_multiplier", 0.0)),
         start_n=int(data.get("start_n", 1)),
-        fast_seed=FastSeedEvaluation(**_as_mapping(seed_raw, "fast_seed")) if seed_raw else None,
+        fast_seed=fast_seed,
     )
 
 

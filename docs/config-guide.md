@@ -54,7 +54,7 @@ Two different regexes inspect two different strings:
 **Multi-file memory & speed:**
 - `workers = 0` auto-sizes the parallel Liberty parse pool from available RAM/cgroup headroom. A pin cannot raise the memory ceiling; a file whose decompressed text cannot fit under it streams instead, holding only the cells `cells.regex` selects (`longhaul doctor` lists each file's estimate and which files stream).
 - `index_dir` keeps a cell-range index per library: the first parse records where every cell lies, later parses read only the selected cells. Empty (default) = the run's cache; point it at a shared directory (relative paths resolve against the config) to reuse indexes across runs. An index is checked against the file's identity and rebuilt when the file changes.
-- `skip_kinds` skips unused table families at byte scan level. Set `skip_kinds = []` only if debugging Liberty ingestion; keep the default list for production.
+- `skip_kinds` skips unused table families at byte scan level. `transition` is always skipped: a configured list that omits it gets it added. Set `skip_kinds = []` only if debugging Liberty ingestion (it skips nothing else); keep the default list for production.
 
 ### 2.3 `[cells]` & `[cells.rail_pins]`
 - `cells.regex` is matched with `re.fullmatch()` against every cell name in loaded Liberty files.
@@ -114,7 +114,7 @@ All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are lis
 | `liberty.corner_names` | Yes | `table[str -> str]` | e.g. `slow = "SS"` | Maps `pvt_regex` `corner` group to canonical corner | — |
 | `liberty.sources` | Yes | `list[table]` | non-empty `[[liberty.sources]]` | Each entry has required `regex: str` (path match) and `vth: str` | — |
 | `liberty.workers` | No | `int` | `0` (`>= 0`) | `0` = auto memory-sized pool; `>0` = pinned worker count (may exceed the memory fit, with a warning; never raises the per-process memory ceiling) | Yes |
-| `liberty.skip_kinds` | No | `list[str]` | 11 unused table families | Empty `[]` loads all tables; validated against `liberty_tools` | Yes |
+| `liberty.skip_kinds` | No | `list[str]` | 12 table families (includes `transition`) | `transition` is always skipped (added automatically if omitted); an empty `[]` skips nothing else; validated against `liberty_tools` | Yes |
 | `liberty.index_dir` | No | `str` | `""` (the run's cache) | Cell-range index directory; relative to the config; shared across runs when set | Yes |
 
 ### `[cells]` and `[cells.rail_pins]`
@@ -196,7 +196,6 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `solve.default_max_tran_ns` | Yes | `float` | finite `> 0` | Default max-transition limit (ns) | — |
 | `solve.max_tran_step_ns` | Yes | `float` | finite `> 0` | Slider snap step (ns) | — |
 | `solve.max_stages` | Yes | `int` | `>= 1` | Upper limit on stage-count search | — |
-| `solve.scan_start` | No | `str` | `"liberty"` (`"liberty"` or `"one"`) | Stage-search start heuristic; `liberty` runs the coarse search first, `one` scans from N=1 | Yes |
 | `solve.probe_window` | No | `int` | `2` (`>= 1`) | Concurrent stage counts per aimed search round. In the GUI, open Tools → Configure config.toml → Stage Search. | Yes |
 | `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"` clamps estimate/20 to `1..10 ps` | — |
 | `solve.tran_step_scale` | No | `float` | `1.0` (finite `> 0`) | Scale factor on auto transient step | Yes |

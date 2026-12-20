@@ -105,8 +105,9 @@ class LsfSettings:
 
 
 # Every Liberty table kind longhaul never reads: the catalog reads only
-# cell_delay, transition and ocv_sigma tables, plus pin capacitances
-# (scalars, not tables). These are skipped at the byte level by default.
+# cell_delay and ocv_sigma tables, plus pin capacitances (scalars, not
+# tables). Transition tables are never read (the stage estimate is gone) and
+# are always skipped below. These are skipped at the byte level by default.
 # The parser's family aliases for skip_kinds (its error message lists the same).
 _SKIP_KIND_ALIASES = frozenset({
     "ccsn", "output_current", "ccst", "ccsp", "driver_waveform", "internal_power",
@@ -116,7 +117,7 @@ _SKIP_KIND_ALIASES = frozenset({
 DEFAULT_LIBERTY_SKIP_KINDS: tuple[str, ...] = (
     "ccsn", "output_current", "driver_waveform", "internal_power", "constraint",
     "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
-    "dynamic_current")
+    "dynamic_current", "transition")
 
 
 @dataclass(frozen=True)
@@ -195,8 +196,6 @@ class Config:
     deck_lines: tuple[str, ...] = ()  # spice.deck_lines: extra SPICE lines inserted in every deck
     rc_backend: str = "magic"  # rc.backend: "magic" or a "module:callable" site factory
     shield_tap_um: float = 50.0  # side_routes.shield_tap_um
-    # solve.scan_start: where the stage scan starts; not part of the probe key.
-    scan_start: str = "liberty"
     # solve.probe_window: counts probed per aimed round; also not in the probe key.
     probe_window: int = 2
     local_max_jobs: int = 0  # execution.local_max_jobs: 0 uses automatic scheduling
@@ -1069,17 +1068,6 @@ def _model_key_list(entry: dict, key: str, where: str) -> tuple[str, ...]:
         f"strings, got {value!r}")
 
 
-def _scan_start(root: dict) -> str:
-    """`solve.scan_start`: "liberty" estimates the start from the tables, "one" scans from N=1."""
-    value = _optional_scalar(root, "solve.scan_start", "str")
-    if value is None:
-        return "liberty"
-    if value not in ("liberty", "one"):
-        raise ConfigError(
-            f"config key solve.scan_start must be one of liberty, one, got {value!r}")
-    return value
-
-
 def _probe_window(root: dict) -> int:
     """`solve.probe_window`: counts probed per aimed round, at least 1."""
     value = _optional_scalar(root, "solve.probe_window", "int")
@@ -1125,8 +1113,9 @@ def _liberty_index_dir(root: dict, base: Path) -> Path | None:
 def _liberty_skip_kinds(root: dict) -> tuple[str, ...]:
     """[liberty] skip_kinds: table kinds the parser skips at the byte level.
 
-    Absent means the default set (everything longhaul never reads); an
-    explicit empty list loads everything. Unknown kinds are refused here,
+    Absent means the default set (everything longhaul never reads). The
+    transition tables are always skipped: a config's own list that omits
+    `transition` gets it added, with no error. Unknown kinds are refused here,
     at config load, with the parser's own error text: its validation runs
     before any file I/O, so a probe parse of a missing file refuses an
     unknown kind and fails on the missing file for a valid one."""
@@ -1135,6 +1124,8 @@ def _liberty_skip_kinds(root: dict) -> tuple[str, ...]:
         return DEFAULT_LIBERTY_SKIP_KINDS
     kinds = tuple(_typed(item, "str", "liberty.skip_kinds")
                   for item in _list(root, "liberty.skip_kinds"))
+    if "transition" not in kinds:
+        kinds = (*kinds, "transition")
     # Family aliases need no probe; anything else may be an exact table
     # group name, which only the parser can judge. Its validation runs
     # before any file I/O, so a probe parse of a missing file refuses an
@@ -1256,6 +1247,11 @@ def load_config_text(path: Path, text: str) -> Config:
 
 
 def _config_from_root(path: Path, root: dict) -> Config:
+    solve_table = root.get("solve")
+    if isinstance(solve_table, dict) and "scan_start" in solve_table:
+        logger("config").warning(
+            "config key solve.scan_start is no longer used: the stage search "
+            "has one algorithm; run longhaul check --update to remove it")
     if isinstance(root.get("config"), dict) and "prompt_before_overwrite" in root["config"]:
         raise ConfigError(
             "config.prompt_before_overwrite was removed in 0.10.0: runs never "
@@ -1412,7 +1408,6 @@ def _config_from_root(path: Path, root: dict) -> Config:
         models=tuple(models),
         variation_sigma=variation_sigma,
         variation_sigma_max=variation_sigma_max,
-        scan_start=_scan_start(root),
         probe_window=_probe_window(root),
         local_max_jobs=_local_max_jobs(root),
         execution_lsf=parse_lsf_settings(lsf_table) if lsf_table is not None else None,

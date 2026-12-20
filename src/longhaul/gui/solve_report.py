@@ -476,7 +476,7 @@ def _input_groups(
         "Solve effort",
         (f"{result.simulated} sim · {result.cached} cached · {result.ngspice_runs} runs · "
          f"{result.seconds:.2f} s"),
-        f"Upward scan started at N={result.start_n}",
+        f"Configured scan started at N={result.start_n}",
     ))
     prov_rows.append(("Longhaul version", longhaul.__version__, None))
 

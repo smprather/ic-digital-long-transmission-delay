@@ -984,6 +984,25 @@ def test_check_reports_missing_options_and_never_writes(
     assert f"longhaul check --config {path} --update" in err
 
 
+def test_check_reports_and_update_deletes_the_no_longer_used_scan_start(
+        fake_cli, tmp_path, capsys):
+    from helpers import _demo_text, demo_config_copy
+
+    text = _demo_text().replace(
+        "[solve]\n", '[solve]\nscan_start = "liberty"\n', 1)
+    path = demo_config_copy(tmp_path, text)
+    assert main(["check", "--config", str(path)]) == 0
+    err = capsys.readouterr().err
+    assert "solve.scan_start is no longer used" in err
+    assert f"longhaul check --config {path} --update" in err
+    assert path.read_text() == text
+    assert main(["check", "--config", str(path), "--update"]) == 0
+    out = capsys.readouterr().out
+    assert "scan_start" in out and "no-longer-used" in out
+    assert "scan_start" not in path.read_text()
+    assert path.with_name(path.name + ".bak").read_text() == text
+
+
 def test_check_update_refuses_a_config_that_does_not_validate(
         tmp_path, capsys):
     from helpers import _demo_text, demo_config_copy

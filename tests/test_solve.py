@@ -17,7 +17,18 @@ from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.model import default_route
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.probe import ProbeResult, simulate
-from longhaul.solve import solve
+from longhaul.solve import solve as _solve
+
+
+def solve(tech, route, max_tran_ns, *args, **kwargs):
+    """Call the real solve, injecting a test-pinned configured start when asked."""
+    import longhaul.solve as solve_module
+
+    seed = getattr(tech, "_test_seed", None)
+    sim = kwargs.get("simulate_fn")
+    if seed is not None and "seed_fn" not in kwargs and sim is not solve_module.simulate:
+        kwargs["seed_fn"] = lambda *_: seed
+    return _solve(tech, route, max_tran_ns, *args, **kwargs)
 
 
 @pytest.fixture
@@ -31,10 +42,16 @@ def tmp_tech(pdk, tmp_path):
     return t
 
 
+def pin_start(tech, k):
+    """A copy of the fake Tech whose configured search starts at N=k."""
+    import types
+    return types.SimpleNamespace(**{**vars(tech), "_test_seed": k})
+
+
 @pytest.fixture
 def scan_one_tech(tmp_tech):
-    """the N=1 upward scan, for tests of that scan"""
-    return replace_tech(tmp_tech, scan_start="one")
+    """A pinned start at N=1, for tests of a scan that begins at 1."""
+    return pin_start(tmp_tech, 1)
 
 
 @pytest.fixture
@@ -173,18 +190,21 @@ def test_pass_hidden_behind_later_fail(scan_one_tech, route):
     assert solve(scan_one_tech, route, 0.020, simulate_fn=fake(curve)).n_stages == 5
 
 
-def test_the_whole_batch_is_evaluated_when_nothing_in_it_passes(scan_one_tech, route):
+def test_configured_wary_cannot_meet_probes_the_geometric_round_and_stops(
+        tmp_tech, route):
     seen = []
-    r = solve(scan_one_tech, route, 0.020, simulate_fn=fake({n: 50 for n in range(1, 9)}, seen))
+    r = solve(tmp_tech, route, 0.020, simulate_fn=fake({n: 50 for n in range(1, 9)}, seen))
     assert r.status == "cannot_meet"
-    assert sorted(seen) == list(range(1, 9))
+    # Width 2 over [1, 8]: both ends fail, so max_stages fails at once.
+    assert sorted(seen) == [1, 8]
 
 
-def test_cannot_meet_after_all_counts(scan_one_tech, route):
+def test_cannot_meet_after_all_counts(tmp_tech, route):
     curve = {n: 30 - n for n in range(1, 9)}
-    r = solve(scan_one_tech, route, 0.010, simulate_fn=fake(curve))
-    assert (r.status, r.best_n, r.best_worst_tran_s) == ("cannot_meet", 8, pytest.approx(22e-12, rel=1e-9, abs=0.0))
-    assert len(r.probe_keys) == 8
+    r = solve(tmp_tech, route, 0.010, simulate_fn=fake(curve))
+    assert (r.status, r.best_n, r.best_worst_tran_s) == (
+        "cannot_meet", 8, pytest.approx(22e-12, rel=1e-9, abs=0.0))
+    assert len(r.probe_keys) == 2
     assert r.cell_count is None and r.n_stages is None
 
 
@@ -506,12 +526,8 @@ CURVE_K = {n: 300 / n for n in range(1, 9)}  # 300/N ps: answer 7 at 0.045 ns
 
 
 def _seeded(monkeypatch, tech, k):
-    """The liberty seed stubbed to k, with the liberty scan selected."""
-    from longhaul.stage_seed import StageSeed
-
-    monkeypatch.setattr("longhaul.solve.stage_seed",
-                        lambda *a: StageSeed(k, None, None, f"starting at N={k}: test"))
-    return replace_tech(tech, scan_start="liberty")
+    """Pin the configured search's start to k."""
+    return pin_start(tech, k)
 
 
 def _recording(base, seen):
@@ -531,16 +547,12 @@ def test_aimed_seed_below_the_answer(tmp_tech, route, monkeypatch):
     assert set(seen) == {3, 4, 6, 7}
 
 
-@pytest.mark.parametrize(("override", "start"), [(8, 8), (None, 4)])
+@pytest.mark.parametrize(("override", "start"), [(8, 8), (None, 1)])
 def test_aimed_seed_hook_changes_only_the_start(tmp_tech, route, monkeypatch, override, start):
-    from longhaul.stage_seed import StageSeed
-
     def seed_fn(cell, wire, candidate_route, limit, max_stages):
         assert cell.name and wire.r_ohm_per_um > 0
         assert (candidate_route, limit, max_stages) == (route, 0.045, 8)
-        if override is not None:
-            return StageSeed(override, None, None, "compact seed")
-        return None
+        return override
 
     seen = []
     r = solve(_seeded(monkeypatch, tmp_tech, 4), route, 0.045,
@@ -553,9 +565,8 @@ def test_aimed_seed_hook_changes_only_the_start(tmp_tech, route, monkeypatch, ov
 
 @pytest.mark.parametrize(("seed_n", "met"), [(6, False), (7, True), (8, True), (None, None)])
 def test_fast_seed_records_configured_agreement(tmp_tech, route, monkeypatch, seed_n, met):
-    from longhaul import fast_stage_seed
+    from longhaul import coarse_search
     from longhaul.gui.state import solve_result_from_json, solve_result_to_json
-    from longhaul.stage_seed import StageSeed
 
     class CoarseSearch:
         def __init__(self, *_args, ledger=None, **_kwargs):
@@ -567,26 +578,228 @@ def test_fast_seed_records_configured_agreement(tmp_tech, route, monkeypatch, se
             if self.ledger is not None:
                 for _ in range(50):
                     self.ledger.admit_search_probe()
-            return None if seed_n is None else StageSeed(seed_n, None, None, "coarse seed")
+            return seed_n
 
-    monkeypatch.setattr(fast_stage_seed, "FastStageSeed", CoarseSearch)
-    tech = _seeded(monkeypatch, tmp_tech, 4)
+    monkeypatch.setattr(coarse_search, "FastStageSeed", CoarseSearch)
+    tech = pin_start(tmp_tech, 4)
     tech.tmp_dir = tech.cache_dir / "tmp"
     sim = fake(CURVE_K)
     # A default solve (not an injected test double) runs the coarse pass.
     monkeypatch.setattr("longhaul.solve.simulate", sim)
     result = solve(tech, route, 0.045, simulate_fn=sim, batch=1)
 
-    assert (result.status, result.n_stages, result.start_n) == ("met", 7, seed_n or 4)
+    assert (result.status, result.n_stages, result.start_n) == (
+        "met", 7, seed_n if seed_n is not None else 1)
     expected = {"seed_n": seed_n, "coarse_probes": 2,
                 "fallback": "cannot_meet" if seed_n is None else None,
-                "configured_met": met, "configured_min_n": 7}
+                "configured_met": met, "configured_min_n": 7,
+                "decision": "configured_search" if seed_n is None else "coarse_start",
+                "verified_counts": ()}
     assert result.to_json()["fast_seed"] == expected
     # Coarse runs stay in fast_seed.coarse_probes, not in simulated.
     assert result.simulated == len(result.probe_keys) and result.cached == 0
     saved = json.loads((tech.cache_dir / "solves.jsonl").read_text().splitlines()[-1])
-    assert saved["fast_seed"] == expected
+    assert saved["fast_seed"] == {**expected,
+                                  "verified_counts": list(expected["verified_counts"])}
     assert solve_result_from_json(solve_result_to_json(result)).fast_seed == result.fast_seed
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_coarse_then_configured_grid_matches_the_true_answer(
+        tmp_tech, route, monkeypatch, batch):
+    from longhaul import coarse_search
+    from longhaul.coarse_search import SlewProbe
+    from longhaul.solve import _wary_search
+
+    max_stages = 8
+    thresholds = {"value": 1}
+
+    class FakeCoarse:
+        def __init__(self, tech, directory, **kwargs):
+            self.tech = tech
+            self.batch = kwargs.get("batch", 2)
+            self.probes = []
+            self.fallback = None
+
+        def __call__(self, cell, wire, route_, limit_ns, max_stages_):
+            done, failures = {}, {}
+            threshold = thresholds["value"]
+
+            def coarse_sim(tech, route__, n, cancel=None, **extra):
+                self.probes.append(n)
+                slew = limit_ns * 1e-9 * (0.5 if n >= threshold else 2.0)
+                return SlewProbe(n, slew, None)
+
+            width = min(self.batch, 2, self.tech.cfg.probe_window)
+            status, chosen, error, _logs = _wary_search(
+                self.tech, route_, limit_ns * 1e-9, limit_ns, max_stages_,
+                width, None, coarse_sim, None, done, failures,
+                lambda *_: None, None, None)
+            if status == "met":
+                return chosen.n_stages
+            if status == "cannot_meet":
+                self.fallback = "cannot_meet"
+                return max_stages_
+            self.fallback = error or status
+            return None
+
+    monkeypatch.setattr(coarse_search, "FastStageSeed", FakeCoarse)
+    for true_n in (*range(1, max_stages + 1), max_stages + 1):
+        thresholds["value"] = min(max_stages + 1, true_n + 1)
+        curve = {n: (10.0 if n >= true_n else 100.0)
+                 for n in range(1, max_stages + 1)}
+        sim = fake(curve)
+        monkeypatch.setattr("longhaul.solve.simulate", sim)
+        result = solve(tmp_tech, route, 0.045, simulate_fn=sim, batch=batch)
+        expected_start = min(thresholds["value"], max_stages)
+        if true_n <= max_stages:
+            assert (result.status, result.n_stages) == ("met", true_n)
+        else:
+            assert result.status == "cannot_meet"
+        assert result.start_n == expected_start
+        assert result.fast_seed is not None
+        assert result.fast_seed.seed_n == expected_start
+
+
+def test_a_solve_record_with_legacy_liberty_fields_still_loads(
+        tmp_tech, route, monkeypatch):
+    from longhaul import coarse_search
+    from longhaul.gui.state import solve_result_from_json, solve_result_to_json
+
+    class Coarse:
+        probes = (7,)
+        fallback = None
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __call__(self, *_args):
+            return 7
+
+    monkeypatch.setattr(coarse_search, "FastStageSeed", Coarse)
+    sim = fake(CURVE_K)
+    monkeypatch.setattr("longhaul.solve.simulate", sim)
+    r = solve(tmp_tech, route, 0.045, simulate_fn=sim, batch=1)
+    doc = solve_result_to_json(r)
+    # Older records may name Liberty-derived fields; unknown keys are ignored.
+    doc["liberty_estimate"] = 4
+    doc["liberty_start_n"] = 4
+    doc["fast_seed"]["liberty_estimate"] = 4
+    loaded = solve_result_from_json(doc)
+    assert loaded.start_n == 7 and loaded.fast_seed == r.fast_seed
+    # Rows from before decision/verified_counts existed still load.
+    doc["fast_seed"].pop("decision")
+    doc["fast_seed"].pop("verified_counts")
+    old = solve_result_from_json(doc)
+    assert old.fast_seed is not None
+    assert old.fast_seed.decision is None and old.fast_seed.verified_counts == ()
+
+
+def _fake_coarse_plan(monkeypatch, plan):
+    from longhaul import coarse_search
+
+    class FakeCoarse:
+        def __init__(self, tech, directory, **_kwargs):
+            self.probes = [1, 2, 3]
+            self.fallback = "cannot_meet"
+
+        def __call__(self, *_args):
+            return plan
+
+    monkeypatch.setattr(coarse_search, "FastStageSeed", FakeCoarse)
+
+
+def test_all_infeasible_coarse_verifies_two_counts_then_cannot_meet(
+        tmp_tech, route, monkeypatch):
+    from longhaul.coarse_search import CoarsePlan
+
+    _fake_coarse_plan(monkeypatch, CoarsePlan(verify=(2, 8), all_infeasible=True))
+    calls = []
+
+    def configured(tech, route_, n, cancel=None, **extra):
+        calls.append(n)
+        return _infeasible(a_probe(n, 10))
+
+    monkeypatch.setattr("longhaul.solve.simulate", configured)
+    r = solve(tmp_tech, route, 0.045, simulate_fn=configured, batch=2)
+    assert r.status == "cannot_meet" and r.n_stages is None
+    assert sorted(calls) == [2, 8]  # verification only, no full search
+    assert sorted(k["n"] for k in r.probe_keys) == [2, 8]
+    assert r.start_n == 2
+    assert r.fast_seed.decision == "coarse_cannot_meet"
+    assert r.fast_seed.verified_counts == (2, 8)
+    from longhaul.gui.state import solve_result_from_json, solve_result_to_json
+
+    loaded = solve_result_from_json(solve_result_to_json(r))
+    assert loaded.fast_seed == r.fast_seed
+    assert loaded.fast_seed is not None
+    assert loaded.fast_seed.verified_counts == (2, 8)
+
+
+def test_coarse_feasible_but_none_passing_verifies_best_and_cap(
+        tmp_tech, route, monkeypatch):
+    from longhaul.coarse_search import CoarsePlan
+
+    _fake_coarse_plan(monkeypatch, CoarsePlan(verify=(3, 8), all_infeasible=False))
+    base = fake({3: 50, 8: 60})
+    calls = []
+
+    def configured(tech, route_, n, cancel=None, **extra):
+        calls.append(n)
+        return base(tech, route_, n, cancel, **extra)
+
+    monkeypatch.setattr("longhaul.solve.simulate", configured)
+    r = solve(tmp_tech, route, 0.045, simulate_fn=configured, batch=2)
+    assert r.status == "cannot_meet" and r.n_stages is None
+    assert sorted(calls) == [3, 8]
+    assert sorted(k["n"] for k in r.probe_keys) == [3, 8]
+    assert r.start_n == 3
+    assert r.fast_seed.decision == "coarse_cannot_meet"
+    assert r.fast_seed.verified_counts == (3, 8)
+
+
+def test_all_infeasible_coarse_disagreement_falls_back_to_full_search(
+        tmp_tech, route, monkeypatch):
+    from longhaul.coarse_search import CoarsePlan
+
+    _fake_coarse_plan(monkeypatch, CoarsePlan(verify=(2, 8), all_infeasible=True))
+    curve = {n: (10.0 if n >= 5 else 60.0) for n in range(1, 9)}
+    base = fake(curve)
+    calls = []
+
+    def configured(tech, route_, n, cancel=None, **extra):
+        calls.append(n)
+        probe = base(tech, route_, n, cancel, **extra)
+        return _infeasible(probe) if n == 8 else probe
+
+    monkeypatch.setattr("longhaul.solve.simulate", configured)
+    r = solve(tmp_tech, route, 0.045, simulate_fn=configured, batch=2)
+    assert (r.status, r.n_stages) == ("met", 5)
+    assert {2, 8} <= set(calls) and len(calls) > 2
+    assert r.fast_seed.decision == "configured_search"
+    assert r.fast_seed.verified_counts == (2, 8)
+    assert r.fast_seed.configured_min_n == 5
+
+
+def test_feasible_coarse_disagreement_by_passing_verify_finds_smallest(
+        tmp_tech, route, monkeypatch):
+    from longhaul.coarse_search import CoarsePlan
+
+    _fake_coarse_plan(monkeypatch, CoarsePlan(verify=(5, 8), all_infeasible=False))
+    curve = {n: (10.0 if n >= 5 else 60.0) for n in range(1, 9)}
+    base = fake(curve)
+    calls = []
+
+    def configured(tech, route_, n, cancel=None, **extra):
+        calls.append(n)
+        return base(tech, route_, n, cancel, **extra)
+
+    monkeypatch.setattr("longhaul.solve.simulate", configured)
+    r = solve(tmp_tech, route, 0.045, simulate_fn=configured, batch=2)
+    assert (r.status, r.n_stages) == ("met", 5)
+    assert calls[:2] == [5, 8] and len(calls) > 2
+    assert r.fast_seed.decision == "configured_search"
+    assert r.fast_seed.verified_counts == (5, 8)
 
 
 def test_aimed_seed_at_the_answer(tmp_tech, route, monkeypatch):
@@ -792,24 +1005,13 @@ def test_aimed_search_is_out_of_the_probe_key(tmp_tech):
     assert run_fingerprint(two) == run_fingerprint(four)
 
 
-def test_progress_reports_the_estimate(tmp_tech, route):
+def test_progress_reports_the_configured_start(tmp_tech, route, monkeypatch):
     lines: list[str] = []
-    tech = replace_tech(tmp_tech, scan_start="liberty")
-    solve(tech, route, 0.045, simulate_fn=fake(CURVE_B), progress=lines.append)
+    tech = _seeded(monkeypatch, tmp_tech, 4)
+    solve(tech, route, 0.045, simulate_fn=fake(CURVE_K), progress=lines.append)
 
     prep = [i for i, line in enumerate(lines) if line.startswith("preparing:")]
-    assert lines[max(prep) + 1].startswith("starting at N=")
-
-
-def test_scan_start_one_keeps_todays_scan(scan_one_tech, route):
-    seen = []
-    lines: list[str] = []
-    sim = _recording(fake(CURVE_A), seen)
-    r = solve(scan_one_tech, route, 0.045, simulate_fn=sim, batch=4, progress=lines.append)
-
-    assert r.n_stages == 6 and r.start_n == 1
-    assert seen[0] == 1
-    assert not any(line.startswith("starting at") for line in lines)
+    assert lines[max(prep) + 1].startswith("starting at N=4: coarse search")
 
 
 def test_a_buffer_route_needs_no_fix(tmp_tech, route):
@@ -1061,7 +1263,7 @@ def a_probe(n, ps):
         run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2, cached=False)
 
 
-def test_a_fast_n1_cancels_and_drains_speculative_probes(scan_one_tech, route):
+def test_a_fast_n1_cancels_and_drains_speculative_probes(tmp_tech, route):
     speculative = threading.Event()
     cancelled_counts = []
     seen, lock = [], threading.Lock()
@@ -1082,7 +1284,7 @@ def test_a_fast_n1_cancels_and_drains_speculative_probes(scan_one_tech, route):
         pytest.fail("speculative probe was abandoned without cancellation")
 
     token = CancelToken()
-    result = solve(scan_one_tech, route, 0.020, cancel=token, simulate_fn=sim, batch=4)
+    result = solve(tmp_tech, route, 0.020, cancel=token, simulate_fn=sim, batch=4)
     assert (result.status, result.n_stages) == ("met", 1)
     assert cancelled_counts and set(cancelled_counts) == set(seen) - {1}
     assert not token.cancelled
@@ -1174,51 +1376,41 @@ def test_a_cancelled_speculative_probe_does_not_count_as_simulated(
     assert r.simulated + r.cached == len(r.probe_keys)
 
 
-def test_a_backend_without_coarse_accuracy_falls_back_with_one_info_line(
+def test_a_backend_without_coarse_accuracy_runs_wary_configured_with_one_info_line(
         tmp_tech, route, monkeypatch, caplog):
     import logging
 
-    from longhaul.stage_seed import StageSeed
+    from longhaul.errors import ConfigError
 
     reason = "ngspice does not support search accuracy 'very_low'"
-    monkeypatch.setattr("longhaul.solve.stage_seed",
-                        lambda *a: StageSeed(4, None, None, "starting at N=4: test"))
 
-    def stop(make_deck, workdir, cancel, retries=3):
-        raise SimulationFailed("configured probe stopped")
+    class NoCoarse:
+        def require_search_accuracy(self, accuracy):
+            raise ConfigError(reason)
 
-    patch_runner(monkeypatch, tmp_tech, stop)
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="longhaul.solve"):
-        r = solve(tmp_tech, route, 0.045, batch=1)
-    fallback_lines = [rec.getMessage() for rec in caplog.records
-                      if "using the Liberty seed" in rec.getMessage()]
-    assert len(fallback_lines) == 1
-    assert fallback_lines[0].endswith(reason)
-    assert r.start_n == 4
-    assert r.to_json()["fast_seed"]["fallback"] == reason
-    assert r.to_json()["fast_seed"]["coarse_probes"] == 0
-
-
-def test_scan_start_one_skips_the_coarse_pass(tmp_tech, route, monkeypatch):
-    from longhaul import fast_stage_seed
-
+    tech = replace_tech(tmp_tech)
+    tech.transient_backend = NoCoarse()
+    sim = fake(CURVE_K)
     calls = []
 
-    class Coarse:
-        def __init__(self, *args, **kwargs):
-            calls.append(True)
+    def configured(tech_, route_, n, cancel=None, **extra):
+        calls.append(n)
+        return sim(tech_, route_, n, cancel, **extra)
 
-    monkeypatch.setattr(fast_stage_seed, "FastStageSeed", Coarse)
-
-    def stop(make_deck, workdir, cancel, retries=3):
-        raise SimulationFailed("configured probe stopped")
-
-    one = replace_tech(tmp_tech, scan_start="one")
-    patch_runner(monkeypatch, one, stop)
-    r = solve(one, route, 0.045, batch=1)
-    assert calls == []
-    assert r.start_n == 1 and r.to_json().get("fast_seed") is None
+    monkeypatch.setattr("longhaul.solve.simulate", configured)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="longhaul.solve"):
+        r = solve(tech, route, 0.045, simulate_fn=configured, batch=1)
+    assert (r.status, r.n_stages, r.start_n) == ("met", 7, 1)
+    fallback_lines = [rec.getMessage() for rec in caplog.records
+                      if "coarse search unavailable" in rec.getMessage()]
+    assert len(fallback_lines) == 1
+    assert fallback_lines[0].endswith(reason)
+    assert r.to_json()["fast_seed"] == {
+        "seed_n": None, "coarse_probes": 0, "fallback": reason,
+        "configured_met": None, "configured_min_n": 7,
+        "decision": "configured_search", "verified_counts": ()}
+    assert calls  # the configured W-ary search really ran
 
 
 def test_every_probe_gets_the_max_transition_limit(tmp_tech, route):
@@ -1440,10 +1632,10 @@ def test_stop_on_failure_cancels_probes_in_flight(tmp_tech, route, monkeypatch):
     assert time.monotonic() - t0 < 5
 
 
-def test_stop_on_failure_with_the_n1_scan_and_an_inverting_cell(scan_one_tech, inv_route):
-    # N=3 fails while N=1 is still running, so the scan has no verdict yet: the
-    # failure alone stops it, and the even-N reuse must not ask for a verdict.
-    quick = fake({n: 30 for n in range(1, 9)}, fail={3: "boom"})
+def test_stop_on_failure_with_wary_and_an_inverting_cell(tmp_tech, inv_route):
+    # A failed probe ends the search at once while its round-mate is still
+    # running; the even-N reuse must not ask for a verdict.
+    quick = fake({n: 30 for n in range(1, 9)}, fail={8: "boom"})
 
     def sim(tech, route_, n, cancel=None, **kwargs):
         if n == 1:
@@ -1453,7 +1645,7 @@ def test_stop_on_failure_with_the_n1_scan_and_an_inverting_cell(scan_one_tech, i
         return quick(tech, route_, n, cancel, **kwargs)
 
     t0 = time.monotonic()
-    r = solve(scan_one_tech, inv_route, 0.020, simulate_fn=sim, batch=4,
+    r = solve(tmp_tech, inv_route, 0.020, simulate_fn=sim, batch=4,
               stop_on_failure=True)
     assert (r.status, r.error) == ("failed", "boom")
     assert time.monotonic() - t0 < 5

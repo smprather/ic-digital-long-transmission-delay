@@ -9,11 +9,11 @@
 # A pin cannot raise the memory ceiling, which covers every parse.
 workers = 0
 # Table kinds the parser skips at the byte level: everything longhaul never
-# reads (it keeps cell_delay, transition, ocv_sigma and pin capacitances).
-# An empty list loads everything.
+# reads (it keeps cell_delay, ocv_sigma and pin capacitances). Transition
+# tables are always skipped; an empty list skips nothing else.
 skip_kinds = ["ccsn", "output_current", "driver_waveform", "internal_power",
               "constraint", "ccst", "ccsp", "retaining", "receiver_capacitance",
-              "electromigration", "dynamic_current"]
+              "electromigration", "dynamic_current", "transition"]
 # Directory for Liberty cell-range indexes: the first selective parse of
 # a library records where each cell lies, later ones read only the cells
 # cells.regex selects. Empty = this run's cache; a shared directory keeps
@@ -254,14 +254,11 @@ default_max_tran_ns = 0.5
 max_tran_step_ns = 0.05
 
 # Upper limit on the stage count search. A limit the cell cannot meet costs
-# every probe from the Liberty estimate up to here. Past it, the cell is
-# reported as unable to meet the max transition, with the best value reached.
+# every probe up to here. Past it, the cell is reported as unable to meet
+# the max transition, with the best value reached.
 # (Placeholder.)
 max_stages = 64
 
-# Where the stage count search starts: "liberty" (the default) estimates N from
-# the cell's transition tables; "one" scans from N=1 as before.
-scan_start = "liberty"
 # Counts probed per round of the stage count search (at most half the
 # workers). 2 probes a candidate and the count below it; larger windows
 # finish sooner and use more CPU.

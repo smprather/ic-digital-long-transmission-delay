@@ -781,15 +781,18 @@ def test_asset_alias_leaves_a_safe_path_alone(tmp_path):
 # --- the variation multiplier ------------------------------------------------
 
 
-def test_scan_start_defaults_to_liberty():
-    assert load_config(CONFIG).scan_start == "liberty"
+def test_removed_scan_start_key_still_loads_once_with_a_warning(tmp_path, caplog):
+    import logging
 
-
-def test_scan_start_one_is_accepted(tmp_path):
     path = tmp_path / "s.toml"
     path.write_text(CONFIG.read_text().replace(
-        'scan_start = "liberty"', 'scan_start = "one"', 1))
-    assert load_config(path).scan_start == "one"
+        "[solve]\n", '[solve]\nscan_start = "one"\n', 1))
+    with caplog.at_level(logging.WARNING, logger="longhaul.config"):
+        cfg = load_config(path)
+    assert not hasattr(cfg, "scan_start")
+    warnings = [r.getMessage() for r in caplog.records
+                if "solve.scan_start is no longer used" in r.getMessage()]
+    assert len(warnings) == 1
 
 
 def test_probe_window_defaults_to_2():
@@ -808,14 +811,6 @@ def test_probe_window_rejects_zero_and_non_integers(tmp_path, value):
     path.write_text(CONFIG.read_text().replace(
         "probe_window = 2", f"probe_window = {value}", 1))
     with pytest.raises(ConfigError, match=r"solve\.probe_window"):
-        load_config(path)
-
-
-def test_scan_start_rejects_other_values(tmp_path):
-    path = tmp_path / "s.toml"
-    path.write_text(CONFIG.read_text().replace(
-        'scan_start = "liberty"', 'scan_start = "middle"', 1))
-    with pytest.raises(ConfigError, match=r"solve\.scan_start.*liberty, one"):
         load_config(path)
 
 
@@ -1102,17 +1097,23 @@ def test_liberty_skip_kinds_default_to_what_longhaul_never_reads():
     assert load_config(CONFIG).liberty_skip_kinds == (
         "ccsn", "output_current", "driver_waveform", "internal_power", "constraint",
         "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
-        "dynamic_current")
+        "dynamic_current", "transition")
 
 
-def test_liberty_skip_kinds_empty_list_skips_nothing(tmp_path):
+def test_liberty_skip_kinds_always_adds_transition(tmp_path):
     path = _config_with_skip_kinds(tmp_path, "skip_kinds = []")
-    assert load_config(path).liberty_skip_kinds == ()
+    assert load_config(path).liberty_skip_kinds == ("transition",)
 
 
 def test_liberty_skip_kinds_accepts_exact_group_names(tmp_path):
     path = _config_with_skip_kinds(tmp_path, 'skip_kinds = ["rise_power", "ccsn"]')
-    assert load_config(path).liberty_skip_kinds == ("rise_power", "ccsn")
+    assert load_config(path).liberty_skip_kinds == ("rise_power", "ccsn", "transition")
+
+
+def test_liberty_skip_kinds_keeps_a_listed_transition_once(tmp_path):
+    path = _config_with_skip_kinds(
+        tmp_path, 'skip_kinds = ["ccsn", "transition"]')
+    assert load_config(path).liberty_skip_kinds == ("ccsn", "transition")
 
 
 def test_liberty_skip_kinds_refuses_unknown_kinds_with_upstreams_text(tmp_path):

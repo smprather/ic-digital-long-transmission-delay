@@ -23,13 +23,6 @@ from longhaul.solve import solve
 from longhaul.wire_rc import AnalyticalWireRCBackend
 
 
-def _pin_seed(monkeypatch, k):
-    """Pin the liberty seed to k, so the first count probed is known."""
-    from longhaul.stage_seed import StageSeed
-    monkeypatch.setattr("longhaul.solve.stage_seed",
-                        lambda *a: StageSeed(k, None, None, f"starting at N={k}: test"))
-
-
 def a_fake_solve(state, delay=0.02):
     lock = threading.Lock()
 
@@ -211,8 +204,7 @@ def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
     # Raise probe_window so the batch (not the window) caps the scan width.
     tech.cfg = replace(tech.cfg, max_stages=4, probe_window=4)
-    # Seed pinned at 3: the width-4 window is then counts 1..4 (all of them).
-    _pin_seed(monkeypatch, 3)
+    # A width-4 round covers all four counts 1..4 at once.
 
     def measured(batch):
         state = {"now": 0, "max": 0}
@@ -287,8 +279,7 @@ def four_routes(pdk):
 @pytest.mark.slow
 def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, jobs):
     tech = fake_tech(pdk, tmp_path)
-    # Seed pinned at 1: the scripted decks pass at their first probed count.
-    _pin_seed(monkeypatch, 1)
+    # The scripted decks pass at their first probed count (N=1).
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     ledger = probe.ProbeLedger()
@@ -303,8 +294,7 @@ def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, job
 @pytest.mark.slow
 def test_a_wave_serves_a_cached_candidate_without_launching(pdk, tmp_path, monkeypatch):
     tech = fake_tech(pdk, tmp_path)
-    # Seed pinned at 1: the scripted decks pass at their first probed count.
-    _pin_seed(monkeypatch, 1)
+    # The scripted decks pass at their first probed count (N=1).
     calls, lock = [], threading.Lock()
     patch_runner(monkeypatch, tech, counting_runner(calls, lock))
     routes = four_routes(pdk)

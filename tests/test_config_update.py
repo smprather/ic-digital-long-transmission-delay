@@ -201,6 +201,49 @@ def test_the_removed_prompt_option_is_never_offered(tmp_path):
     assert all(o.key != "config.prompt_before_overwrite" for o in OPTIONS)
     assert all(o.key != "config.prompt_before_overwrite"
                for o in missing_options(path).options)
+    assert all(o.key != "solve.scan_start" for o in OPTIONS)
+
+
+def test_check_update_deletes_the_removed_scan_start_line(tmp_path, capsys):
+    from longhaul.config_update import (
+        obsolete_options,
+        report_config_cli,
+        update_config_cli,
+    )
+
+    demo = DEMO_CONFIG.read_text()
+    assert "scan_start" not in demo
+    text = demo.replace("[solve]\n", '[solve]\nscan_start = "one"\n', 1)
+    path = _copy_demo(tmp_path, text)
+    assert obsolete_options(path) == (
+        ("solve.scan_start", "the stage search has one algorithm"),)
+    report_config_cli(path)
+    err = capsys.readouterr().err
+    assert "solve.scan_start is no longer used" in err
+    assert f"longhaul check --config {path} --update" in err
+    assert path.read_text() == text  # reporting never writes
+    update_config_cli(path)
+    out = capsys.readouterr().out
+    assert "solve.scan_start" in out and "no-longer-used" in out
+    assert "scan_start" not in path.read_text()
+    assert load_config(path) == replace(load_config(DEMO_CONFIG), path=path.resolve())
+    assert path.with_name(path.name + ".bak").read_text() == text
+    assert obsolete_options(path) == ()
+
+
+def test_a_run_reports_and_never_deletes_a_no_longer_used_key(tmp_path, capsys,
+                                                              _no_config_update):
+    from longhaul.config_update import obsolete_options
+
+    text = DEMO_CONFIG.read_text().replace(
+        "[solve]\n", '[solve]\nscan_start = "one"\n', 1)
+    path = _copy_demo(tmp_path, text)
+    _no_config_update.cli(path)
+    err = capsys.readouterr().err
+    assert "solve.scan_start" in err and "no longer used" in err
+    assert f"longhaul check --config {path} --update" in err
+    assert path.read_text() == text
+    assert obsolete_options(path)
 
 
 def test_an_added_key_goes_after_the_last_key_not_into_the_next_header_comment():
@@ -223,7 +266,7 @@ def test_an_added_key_goes_after_the_last_key_not_into_the_next_header_comment()
         "# Introduces the layer map.\n"
         "[rc.magic_layers]\n"
         "Metal1 = \"metal1\"\n")
-    new = _updated_text(text, [by_key["solve.scan_start"], by_key["solve.probe_window"],
+    new = _updated_text(text, [by_key["solve.probe_window"],
                                by_key["rc.backend"]])
 
     def block(key: str, value: str) -> str:
@@ -235,7 +278,6 @@ def test_an_added_key_goes_after_the_last_key_not_into_the_next_header_comment()
         "# The transient step.\n"
         "tran_step = \"auto\"\n"
         "tran_step_scale = 1.0\n"
-        + block("solve.scan_start", '"liberty"')
         + block("solve.probe_window", "2")
         + "\n"
         "# Introduces [measure].\n"

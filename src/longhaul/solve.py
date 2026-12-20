@@ -1,6 +1,7 @@
-"""Stage-count solve: the smallest passing N, from a Liberty-seeded batched scan."""
+"""Stage-count solve: the smallest passing N, from a coarse-aimed batched scan."""
 
 import contextvars
+import itertools
 import math
 import time
 import uuid
@@ -10,6 +11,7 @@ from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from longhaul import outputs, variation
 from longhaul.cache import append_jsonl, run_settings
@@ -31,7 +33,6 @@ from longhaul.model import (
 )
 from longhaul.ngspice import CancelToken, raise_if_cancelled
 from longhaul.probe import ProbeLedger, ProbeResult, simulate
-from longhaul.stage_seed import StageSeed, stage_seed
 from longhaul.tech import Tech
 
 
@@ -42,6 +43,11 @@ class FastSeedEvaluation:
     fallback: str | None
     configured_met: bool | None
     configured_min_n: int | None
+    # Which path decided a coarse handover (`coarse_start`,
+    # `coarse_cannot_meet`, or `configured_search`), and the configured counts
+    # verified for a coarse cannot-meet.
+    decision: str | None = None
+    verified_counts: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,7 +79,10 @@ class SolveResult:
     failed: tuple[dict, ...] = ()
     sigma_multiplier: float = 0.0  # how many sigmas the variation bounds report
     geometry: TrackGeometry | None = None  # the route's track-snapped neighbor geometry
-    start_n: int = 1  # where the configured scan started
+    # Where the configured search started: the coarse search's hi, the
+    # smallest verified count after a coarse cannot-meet, or 1 when no coarse
+    # pass started the configured search.
+    start_n: int = 1
     fast_seed: FastSeedEvaluation | None = None
 
     def to_json(self) -> dict:
@@ -234,25 +243,6 @@ def _first_failure(failures: dict[int, SimulationFailed]
     return str(failure), tuple(str(p) for p in failure.log_paths)
 
 
-def _decide(done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
-            max_tran_s: float, max_stages: int):
-    """The scan's verdict from the outcomes so far, or None while it is still open.
-
-    A count is certified only once every smaller count has an outcome of its
-    own: a count whose probe failed blocks the answer, and a count nobody has
-    resolved yet leaves it open.
-    """
-    for n in range(1, max_stages + 1):
-        if n in failures:
-            return "failed", n
-        probe = done.get(n)
-        if probe is None:
-            return None
-        if probe.worst_tran_s() <= max_tran_s:
-            return "met", n
-    return None
-
-
 def _aimed_bounds(done: dict[int, ProbeResult], max_tran_s: float):
     """(hi, lo) for the aimed search: the smallest passing count, and the
     largest non-passing count below it (0 when there is none).
@@ -321,6 +311,215 @@ def _aimed_candidate(done: dict[int, ProbeResult], lo: int, hi: int | None,
             candidate = (lo + hi + 1) // 2
     top = hi if hi is not None else max_stages
     return min(top, max(lo + 1, candidate))
+
+
+def _geometric_counts(max_stages: int, width: int) -> list[int]:
+    """Round 1: W counts spread geometrically over [1, max_stages].
+
+    Width 1 probes 1; width 2 includes both ends; wider rounds include both
+    ends and place the rest at geometric targets, moving to the nearest unused
+    count when rounding collides.
+    """
+    if max_stages <= 1 or width <= 1:
+        return [1]
+    if width >= max_stages:
+        return list(range(1, max_stages + 1))
+    chosen = {1, max_stages}
+    interior = list(range(2, max_stages))
+    for i in range(1, width - 1):
+        target = max_stages ** (i / (width - 1))
+        free = [n for n in interior if n not in chosen]
+        chosen.add(min(free, key=lambda n: (abs(n - target), n)))
+    return sorted(chosen)
+
+
+def _even_counts(pool: list[int], width: int) -> list[int]:
+    """Round 2+: at most W counts spread evenly over the sorted `pool`."""
+    if len(pool) <= width:
+        return list(pool)
+    n = len(pool)
+    return [pool[(i * n + width) // (width + 1) - 1]
+            for i in range(1, width + 1)]
+
+
+@dataclass(frozen=True)
+class _WaryState:
+    hi: int | None
+    lo: int
+    cap: int
+    feasible: tuple[int, ...]
+    violations: tuple[int, ...]
+
+
+def _wary_bracket(done: dict[int, Any], max_tran_s: float,
+                  max_stages: int) -> _WaryState:
+    """Classify the probes so far for the W-ary bracket.
+
+    Feasible counts are settled probes. An infeasible count below the smallest
+    feasible count is too few stages (it acts as a failing count for `lo`); one
+    above the largest feasible count is too many stages (it lowers `cap`). An
+    infeasible count between two feasible counts violates the monotone
+    assumption: it is returned in `violations` and treated as failing.
+    """
+    passing, failing, infeasible = [], [], []
+    feasible_all = []
+    for n, probe in done.items():
+        if probe.infeasible is not None:
+            infeasible.append(n)
+        else:
+            feasible_all.append(n)
+            if probe.worst_tran_s() <= max_tran_s:
+                passing.append(n)
+            else:
+                failing.append(n)
+    feasible_all.sort()
+    infeasible.sort()
+    hi = min(passing) if passing else None
+    if feasible_all:
+        min_feas, max_feas = feasible_all[0], feasible_all[-1]
+        too_few = [n for n in infeasible if n < min_feas]
+        between = [n for n in infeasible if min_feas < n < max_feas]
+        too_many = [n for n in infeasible if n > max_feas]
+        fail_like = failing + too_few + between
+        lo = max((n for n in fail_like if hi is None or n < hi), default=0)
+        cap = min(too_many) - 1 if too_many else max_stages
+        violations = tuple(between)
+    else:
+        lo, cap, violations = 0, max_stages, ()
+        # While nothing settled there are no bounds yet; holes are refined.
+        cap = max_stages
+    return _WaryState(hi, lo, cap, tuple(feasible_all), violations)
+
+
+def _met_closed(done: dict[int, Any], max_tran_s: float,
+                max_stages: int) -> bool:
+    """Whether the measured counts already certify the smallest passing N."""
+    state = _wary_bracket(done, max_tran_s, max_stages)
+    return state.hi is not None and (state.hi == 1 or state.hi - 1 == state.lo)
+
+
+def _refine_counts(probed: list[int], max_stages: int,
+                   width: int) -> list[int]:
+    """Counts to probe while nothing settled: split the largest holes.
+
+    Holes are the unprobed counts between adjacent probed counts, plus the
+    tail to max_stages. Each round places up to W counts at the midpoint of
+    the largest hole. Returns [] once every hole has at most 4 counts.
+    """
+    points = sorted(set(probed))
+    counts: list[int] = []
+    for _ in range(width):
+        anchors = sorted(set(points) | set(counts))
+        bounds = anchors + [max_stages + 1]
+        gaps = [(b - a - 1, a, b) for a, b in itertools.pairwise(bounds)
+                if b - a - 1 > 0]
+        if not gaps:
+            break
+        size, a, b = max(gaps, key=lambda gap: (gap[0], -gap[1]))
+        if size <= 4:
+            break
+        counts.append((a + b) // 2)
+    return counts
+
+
+def _wary_search(tech: Tech, route: RouteInputs, max_tran_s: float,
+                 max_tran_ns: float, max_stages: int, width: int,
+                 cancel: CancelToken | None, simulate_fn, ledger, done,
+                 failures, note, on_probe, say, stop_on_failure: bool = False,
+                 on_warning=None):
+    """The W-ary bracket search for the smallest passing stage count.
+
+    Round 1 probes W counts spread geometrically over [1, max_stages]; later
+    rounds spread W counts evenly inside the open bracket. While no probed
+    count is feasible the infeasible counts are holes, not bounds, and the
+    largest holes are refined until a feasible count appears or every hole is
+    at most 4 counts. The search ends when the bracket closes, no feasible
+    count remains, or a probe inside it fails. Returns
+    (status, chosen, error, error_logs).
+    """
+    first = True
+    warned: set[int] = set()
+    while True:
+        if cancel is not None and cancel.cancelled:
+            return "cancelled", None, None, ()
+        state = _wary_bracket(done, max_tran_s, max_stages)
+        for n in state.violations:
+            if n not in warned:
+                warned.add(n)
+                message = (f"[search] N={n} did not settle between settled "
+                           f"counts; treating it as failing (monotone "
+                           f"assumption violated)")
+                logger("solve").warning(
+                    "N=%d did not settle between settled counts; treating it "
+                    "as failing (monotone assumption violated)", n)
+                if on_warning is not None:
+                    on_warning(message)
+        hi, lo, cap = state.hi, state.lo, state.cap
+        if hi is not None and (hi == 1 or hi - 1 == lo):
+            return "met", done[hi], None, ()
+        if state.feasible:
+            relevant = sorted(n for n in failures
+                              if n > lo
+                              and ((hi is None and n <= cap)
+                                   or (hi is not None and n < hi))
+                              and n <= max_stages)
+        else:
+            relevant = sorted(n for n in failures if 1 <= n <= max_stages)
+        if relevant:
+            n = relevant[0]
+            return ("failed", None, str(failures[n]),
+                    tuple(str(p) for p in failures[n].log_paths))
+        if state.feasible:
+            if hi is None and cap <= lo:
+                return "cannot_meet", None, None, ()
+        else:
+            if not first:
+                counts = _refine_counts(sorted(done), max_stages, width)
+                if not counts:
+                    return "cannot_meet", None, None, ()
+                cancelled, _kept = _dispatch(
+                    tech, route, counts, cancel, simulate_fn, ledger, len(counts),
+                    done, failures, say=say, on_probe=on_probe,
+                    on_failure=lambda n, e: note(n, e, "scan"),
+                    stop=lambda: (_met_closed(done, max_tran_s, max_stages)
+                                  or (stop_on_failure and bool(failures))),
+                    max_tran_ns=max_tran_ns)
+                if cancelled:
+                    return "cancelled", None, None, ()
+                if stop_on_failure and failures:
+                    n = min(failures)
+                    return ("failed", None, str(failures[n]),
+                            tuple(str(p) for p in failures[n].log_paths))
+                continue
+        if first:
+            counts = [n for n in _geometric_counts(max_stages, width)
+                      if n not in done and n not in failures]
+            first = False
+            if not counts:
+                continue
+        else:
+            if hi is not None:
+                pool = [n for n in range(lo + 1, hi)
+                        if n not in done and n not in failures]
+            else:
+                pool = [n for n in range(lo + 1, cap + 1)
+                        if n not in done and n not in failures]
+            counts = _even_counts(pool, width)
+        if not counts:
+            return "cannot_meet", None, None, ()
+        cancelled, _kept = _dispatch(
+            tech, route, counts, cancel, simulate_fn, ledger, len(counts),
+            done, failures, say=say, on_probe=on_probe,
+            on_failure=lambda n, e: note(n, e, "scan"),
+            stop=lambda: (_met_closed(done, max_tran_s, max_stages)
+                          or (stop_on_failure and bool(failures))),
+            max_tran_ns=max_tran_ns)
+        if cancelled:
+            return "cancelled", None, None, ()
+        if stop_on_failure and failures:
+            n = min(failures)
+            return ("failed", None, str(failures[n]),
+                    tuple(str(p) for p in failures[n].log_paths))
 
 
 def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float,
@@ -528,7 +727,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           executor: ProbeExecutor | None = None,
           sigma: float | None = None,
           stop_on_failure: bool = False, *,
-          seed_fn: Callable[[Cell, WireModel, RouteInputs, float, int], StageSeed | None]
+          seed_fn: Callable[[Cell, WireModel, RouteInputs, float, int], Any]
           | None = None) -> SolveResult:
     """Return the smallest N whose worst stage-end transition is within the limit.
 
@@ -538,8 +737,9 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     probe when it is admitted and shares one launch between concurrent requests for
     the same key. With `stop_on_failure`, the first failed probe ends the solve at
     once as `"failed"`, cancelling the probes in flight; a user cancel still
-    reports `"cancelled"`. `seed_fn` can supply a starting count for the aimed
-    search once wire preparation succeeds. Returning None uses the Liberty estimate.
+    reports `"cancelled"`. `seed_fn` can supply the starting count for the aimed
+    configured search once wire preparation succeeds. Returning None (or no
+    seed_fn) runs the W-ary search at configured accuracy instead.
     """
     validate_route(tech.cfg, tech.catalog, tech.stack, route,
                    wire_rc_backend=getattr(tech, "wire_rc_backend", None))
@@ -570,12 +770,11 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
               route.layer, route.length_um, max_tran_ns, batch)
     # A Tech stand-in that predates the keyword still works when nothing can be cancelled.
     cancellable = {"cancel": cancel} if cancel is not None else {}
-    use_fast_seed = (seed_fn is None and simulate_fn is simulate
-                     and getattr(tech.cfg, "scan_start", "liberty") == "liberty")
+    use_fast_seed = seed_fn is None and simulate_fn is simulate
     scope = ledger.scope() if ledger is not None else None
     fast_seed = None
     if use_fast_seed:
-        from longhaul.fast_stage_seed import FastStageSeed
+        from longhaul.coarse_search import FastStageSeed
 
         tmp_dir = getattr(tech, "tmp_dir", Path(tech.cache_dir) / "tmp")
         fast_seed = FastStageSeed(tech, tmp_dir / "fast-stage-seed" / uuid.uuid4().hex,
@@ -587,6 +786,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     done: dict[int, ProbeResult] = {}
     failures: dict[int, SimulationFailed] = {}
     failed: list[dict] = []
+    warnings: list[str] = []
     status = "cannot_meet"
     error: str | None = None
     error_logs: tuple[str, ...] = ()
@@ -614,18 +814,29 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         pass  # the token is set, so the scan below stops before its first probe
 
     coarse_n = None
-    if getattr(tech.cfg, "scan_start", "liberty") == "liberty":
-        seed = None
-        if seed_fn is not None and wire is not None and not (cancel and cancel.cancelled):
-            seed = seed_fn(cell, wire, route, max_tran_ns, max_stages)
-            if fast_seed is not None and seed is not None:
-                coarse_n = seed.n
-        if seed is None:
-            seed = stage_seed(cell, wire, route, max_tran_ns, max_stages)
-        say(seed.note)
-        log.info(seed.note)
-    else:
-        seed = StageSeed(1, None, None, "")
+    coarse_verify: tuple[int, ...] = ()
+    coarse_all_infeasible = False
+    if seed_fn is not None and wire is not None and not (cancel and cancel.cancelled):
+        requested = seed_fn(cell, wire, route, max_tran_ns, max_stages)
+        if requested is not None:
+            if hasattr(requested, "verify"):
+                coarse_verify = tuple(int(n) for n in getattr(requested, "verify", ()))
+                coarse_all_infeasible = bool(getattr(requested, "all_infeasible", False))
+                if not coarse_verify:
+                    start_from_coarse = getattr(requested, "start_n", None)
+                    if start_from_coarse is not None:
+                        coarse_n = max(1, min(max_stages, int(start_from_coarse)))
+            else:
+                coarse_n = max(1, min(max_stages, int(requested)))
+    if fast_seed is not None:
+        warnings.extend(getattr(fast_seed, "warnings", ()))
+    start_n = (coarse_n if coarse_n is not None
+               else min(coarse_verify) if coarse_verify else 1)
+    if coarse_n is not None:
+        seed_note = f"starting at N={coarse_n}: coarse search"
+        say(seed_note)
+        log.info(seed_note)
+
     def note(n: int, failure: SimulationFailed, phase: str) -> None:
         failed.append({"n": n, "phase": phase, "error": str(failure),
                        "logs": [str(p) for p in failure.log_paths]})
@@ -642,47 +853,61 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                  "pass" if probe.worst_tran_s() <= max_tran_s else "over")
 
     inflight = {}
-    if getattr(tech.cfg, "scan_start", "liberty") == "liberty":
-        status, chosen, error, error_logs = _aimed_search(
-            tech, route, seed.n, max_tran_s, max_tran_ns, max_stages,
-            min(batch, getattr(tech.cfg, "probe_window", 2)), cancel, simulate_fn,
-            scope, done, failures, note, on_probe, say,
-            stop_on_failure=stop_on_failure)
-    else:
-        def verdict_now():
-            return _decide(done, failures, max_tran_s, max_stages)
-
-        def reuse_for_even(n: int) -> bool:
-            if not cell.inverting or tech.cfg.polarity_policy not in ("auto", "even"):
-                return False
-            verdict = verdict_now()
-            if verdict is None:
-                return False  # stopped by a failure before any verdict
-            kind, chosen_n = verdict
-            return kind == "met" and chosen_n % 2 == 1 and n > chosen_n and n % 2 == 0
-
-        cancelled, inflight = _dispatch(
-            tech, route, range(1, max_stages + 1), cancel, simulate_fn, scope, batch,
-            done, failures, say=say, on_probe=on_probe,
-            on_failure=lambda n, e: note(n, e, "scan"),
-            stop=lambda: (verdict_now() is not None
-                          or (stop_on_failure and bool(failures))),
-            reuse=reuse_for_even, max_tran_ns=max_tran_ns)
-        verdict = verdict_now()
+    width = min(batch, getattr(tech.cfg, "probe_window", 2))
+    decision = None
+    if coarse_verify:
+        to_verify = [n for n in coarse_verify if n not in done and n not in failures]
+        cancelled = False
+        if to_verify:
+            cancelled, _kept = _dispatch(
+                tech, route, to_verify, cancel, simulate_fn, scope, len(to_verify),
+                done, failures, say=say, on_probe=on_probe,
+                on_failure=lambda n, e: note(n, e, "verify"),
+                stop=lambda: stop_on_failure and bool(failures),
+                max_tran_ns=max_tran_ns)
         if cancelled:
-            status = "cancelled"
+            status, chosen, error, error_logs = "cancelled", None, None, ()
         elif stop_on_failure and failures:
-            status = "failed"
+            status, chosen = "failed", None
             error, error_logs = _first_failure(failures)
-        elif verdict is not None:
-            kind, n = verdict
-            if kind == "failed":
-                status, error = "failed", str(failures[n])
-                error_logs = tuple(str(x) for x in failures[n].log_paths)
-            else:
-                status, chosen = "met", done[n]
         else:
-            status = "cannot_meet"
+            verify_failed = sorted(n for n in coarse_verify if n in failures)
+            if verify_failed:
+                n0 = verify_failed[0]
+                status, chosen = "failed", None
+                error = str(failures[n0])
+                error_logs = tuple(str(p) for p in failures[n0].log_paths)
+            else:
+                probes = [done[n] for n in coarse_verify if n in done]
+                if coarse_all_infeasible:
+                    disagree = any(probe.infeasible is None for probe in probes)
+                else:
+                    disagree = any(probe.infeasible is None
+                                   and probe.worst_tran_s() <= max_tran_s
+                                   for probe in probes)
+                if disagree:
+                    status, chosen, error, error_logs = _wary_search(
+                        tech, route, max_tran_s, max_tran_ns, max_stages, width,
+                        cancel, simulate_fn, scope, done, failures, note, on_probe,
+                        say, stop_on_failure=stop_on_failure,
+                        on_warning=warnings.append)
+                    decision = "configured_search"
+                else:
+                    status, chosen, error, error_logs = "cannot_meet", None, None, ()
+                    decision = "coarse_cannot_meet"
+    elif coarse_n is not None:
+        status, chosen, error, error_logs = _aimed_search(
+            tech, route, coarse_n, max_tran_s, max_tran_ns, max_stages,
+            width, cancel, simulate_fn, scope, done, failures, note, on_probe, say,
+            stop_on_failure=stop_on_failure)
+        decision = "coarse_start"
+    else:
+        status, chosen, error, error_logs = _wary_search(
+            tech, route, max_tran_s, max_tran_ns, max_stages, width, cancel,
+            simulate_fn, scope, done, failures, note, on_probe, say,
+            stop_on_failure=stop_on_failure, on_warning=warnings.append)
+        if fast_seed is not None:
+            decision = "configured_search"
 
     seed_evaluation = None
     if fast_seed is not None:
@@ -691,7 +916,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             seed_n=coarse_n, coarse_probes=len(fast_seed.probes), fallback=fast_seed.fallback,
             configured_met=(seed_probe.worst_tran_s() <= max_tran_s
                             if seed_probe is not None else None),
-            configured_min_n=chosen.n_stages if chosen is not None else None)
+            configured_min_n=chosen.n_stages if chosen is not None else None,
+            decision=decision, verified_counts=coarse_verify)
 
     ordered = sorted(done)
     best_n = best = None
@@ -706,7 +932,6 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     # Polarity. An inverting cell flips the edge once per stage, so an odd N
     # arrives inverted. The fix is either a restorer cell at B or the smallest
     # passing even N above it, whichever has the lower delay.
-    warnings: list[str] = []
     extra_probes: list[ProbeResult] = []
     polarity_fix = polarity_even = polarity_restorer = None
     if chosen is not None and cell.inverting and chosen.n_stages % 2 == 1:
@@ -796,7 +1021,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         facts=facts, polarity_fix=polarity_fix,
         polarity_delay_even_s=polarity_even, polarity_delay_restorer_s=polarity_restorer,
         warnings=tuple(warnings), sweep_id=sweep_id, failed=tuple(failed),
-        sigma_multiplier=sigma_multiplier, geometry=geometry, start_n=seed.n,
+        sigma_multiplier=sigma_multiplier, geometry=geometry, start_n=start_n,
         fast_seed=seed_evaluation)
     log.info("done: %s, N=%s, %.2f s, %d simulated, %d cached", status,
              result.n_stages, result.seconds, result.simulated, result.cached)

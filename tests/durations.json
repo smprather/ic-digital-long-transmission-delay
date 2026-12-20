@@ -69,7 +69,7 @@
   "tests/test_energy.py::test_leakage_is_small_and_positive": 10.41,
   "tests/test_energy.py::test_long_route_is_within_the_plan_bound": 8.16,
   "tests/test_energy.py::test_short_route_is_a_few_times_ideal": 11.57,
-  "tests/test_fast_stage_seed.py::test_the_seed_runs_through_the_executor_caches_and_cleans_up": 3.43,
+  "tests/test_coarse_search.py::test_the_seed_runs_through_the_executor_caches_and_cleans_up": 3.43,
   "tests/test_gui.py::test_a_result_landing_during_the_debounce_is_discarded": 1.33,
   "tests/test_gui.py::test_an_old_result_never_returns_during_the_debounce": 7.36,
   "tests/test_gui.py::test_changing_an_input_clears_the_result": 5.11,

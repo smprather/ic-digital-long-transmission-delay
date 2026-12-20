@@ -1,4 +1,4 @@
-"""Use cheaper transient probes while retaining the actual aggressor geometry."""
+"""The coarse pass: a W-ary stage search at the backend's `very_low` accuracy."""
 
 import hashlib
 import json
@@ -26,8 +26,7 @@ from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import LocalExecutor, ProbeExecutor, ProbeJob
 from longhaul.logging_setup import logger
 from longhaul.model import end_spec
-from longhaul.solve import _aimed_search
-from longhaul.stage_seed import StageSeed, stage_seed
+from longhaul.solve import _wary_search
 
 
 @dataclass(frozen=True)
@@ -35,9 +34,27 @@ class SlewProbe:
     n_stages: int
     slew_s: float
     infeasible: str | None
+    # Worst stage transition among the stages whose crossings both exist, even
+    # when the probe is infeasible; None when no stage settled partially.
+    partial_slew_s: float | None = None
 
     def worst_tran_s(self):
         return self.slew_s
+
+
+@dataclass(frozen=True)
+class CoarsePlan:
+    """What the coarse pass hands to the configured solve.
+
+    `start_n` starts the aimed configured search. Otherwise `verify` names the
+    configured counts to verify before deciding cannot_meet (path
+    `coarse_cannot_meet`); `all_infeasible` says the coarse pass saw no
+    feasible count, so any feasible verified count disagrees and falls back to
+    the full configured search.
+    """
+    start_n: int | None = None
+    verify: tuple[int, ...] = ()
+    all_infeasible: bool = False
 
 
 def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *, pi_per_span):
@@ -98,13 +115,71 @@ def _write_seed(path: Path, values) -> None:
     os.replace(staging, path)
 
 
+def _partial_worst_s(values, deck, n: int) -> float | None:
+    """Worst transition among stages with both slew-band crossings present."""
+    arrivals = cycle_arrivals(deck.measures)
+    worst = None
+    for edge in ("rise", "fall"):
+        for k in range(1, n + 1):
+            lo = values.get(f"lo{k}_{edge}")
+            hi = values.get(f"hi{k}_{edge}")
+            if lo is None or hi is None:
+                continue
+            try:
+                delta = transition(values, edge, k, arrivals)
+            except (KeyError, IndexError):
+                delta = abs(hi - lo)
+            value = delta if delta > 0 else abs(hi - lo)
+            if not math.isfinite(value) or value <= 0:
+                continue
+            worst = value if worst is None else max(worst, value)
+    return None if worst is None else worst / deck.derate
+
+
+def cannot_meet_verify(done: dict[int, SlewProbe],
+                       max_stages: int) -> tuple[tuple[int, ...], bool]:
+    """The configured counts to verify after a coarse cannot-meet.
+
+    Returns (counts, all_infeasible). With feasible coarse counts but none
+    passing, verify the feasible count with the smallest worst transition and
+    max_stages. With no feasible coarse count, verify max_stages and the
+    infeasible count with the smallest partial worst transition (max_stages
+    alone when none settled partially).
+    """
+    feasible = [(n, probe) for n, probe in done.items()
+                if probe.infeasible is None]
+    if feasible:
+        best = min(feasible, key=lambda item: (item[1].worst_tran_s(), item[0]))[0]
+        return tuple(sorted({best, max_stages})), False
+    best_partial = None
+    best_partial_s = None
+    for n, probe in done.items():
+        if probe.infeasible is None:
+            continue
+        value = probe.partial_slew_s
+        if value is None:
+            worst = probe.worst_tran_s()
+            if math.isfinite(worst):
+                value = worst
+        if value is None or not math.isfinite(value):
+            continue
+        if (best_partial_s is None or value < best_partial_s
+                or (value == best_partial_s
+                    and (best_partial is None or n < best_partial))):
+            best_partial_s, best_partial = value, n
+    counts = {max_stages}
+    if best_partial is not None:
+        counts.add(best_partial)
+    return tuple(sorted(counts)), True
+
+
 class FastStageSeed:
-    """The coarse transient seed for one solve.
+    """The coarse pass for one solve: a W-ary search at `very_low` accuracy.
 
     Its probes run through the study's executor (the farm when configured),
     their scalar crossings are cached under `cache/seed-probes/` so an
-    identical seed costs no launch, and the scratch directory is removed
-    unless a probe failed (then its logs stay for the report).
+    identical coarse probe costs no launch, and the scratch directory is
+    removed unless a probe failed (then its logs stay for the report).
     """
 
     def __init__(self, tech, directory, *, preserve_mesh=False, cancel=None, ledger=None, batch=2,
@@ -122,9 +197,15 @@ class FastStageSeed:
         self.pi_per_span = tech.cfg.pi_per_span if preserve_mesh else min(2, tech.cfg.pi_per_span)
         self.cancel = cancel
         self.ledger = ledger
-        self.width = min(batch, 2, tech.cfg.probe_window)
+        self.width = max(1, min(batch, 2, tech.cfg.probe_window))
         self.probes = []
         self.fallback = None
+        self.warnings: list[str] = []
+
+    def _unavailable(self, message: str) -> None:
+        self.fallback = message
+        logger("solve").info(
+            "coarse search unavailable; searching at configured accuracy: %s", message)
 
     def __call__(self, cell, wire, route, limit_ns, max_stages):
         tech = self.tech
@@ -132,12 +213,10 @@ class FastStageSeed:
         try:
             try:
                 backend.require_search_accuracy(AccuracyMode.VERY_LOW)
-                return self._search(cell, wire, route, limit_ns, max_stages)
             except ConfigError as error:
-                self.fallback = str(error)
-                logger("solve").info("using the Liberty seed after coarse search: %s",
-                                     self.fallback)
+                self._unavailable(str(error))
                 return None
+            return self._search(cell, wire, route, limit_ns, max_stages)
         finally:
             if self.keep_directory:
                 logger("solve").info("coarse seed logs kept in %s", self.directory)
@@ -159,9 +238,7 @@ class FastStageSeed:
                     netlists = tech.cell_netlists(tech.cells_for(reduced, end),
                                                   cancel=self.cancel, ideal_cell=True)
                 except ConfigError as error:
-                    self.fallback = str(error)
-                    logger("solve").info("using the Liberty seed after coarse cell preparation: %s",
-                                         self.fallback)
+                    self._unavailable(str(error))
                     return None
             timing = CycleTiming(QUIET_S, route.sides.period_ns * 1e-9)
 
@@ -188,31 +265,35 @@ class FastStageSeed:
                 problem = _first_problem(values, timing, n, restorer=False,
                                          arrivals=arrivals)
                 if problem is not None:
-                    return SlewProbe(n, math.inf, problem)
+                    return SlewProbe(n, math.inf, problem,
+                                     _partial_worst_s(values, deck, n))
                 worst = max(transition(values, edge, k, arrivals)
                             for edge in ("rise", "fall") for k in range(1, n + 1))
                 return SlewProbe(n, worst / deck.derate, None)
 
-            initial = stage_seed(cell, wire, route, limit_ns, max_stages)
-            status, chosen, error, _logs = _aimed_search(
-                tech, route, initial.n, limit_ns * 1e-9, limit_ns, max_stages,
-                self.width, self.cancel, seed_probe, self.ledger, {}, {},
+            done, failures = {}, {}
+            status, chosen, error, _logs = _wary_search(
+                tech, route, limit_ns * 1e-9, limit_ns, max_stages, self.width,
+                self.cancel, seed_probe, self.ledger, done, failures,
                 lambda *_: None, None, None,
+                on_warning=self.warnings.append,
             )
             if status == "met":
-                n = chosen.n_stages
-                return StageSeed(n, None, None, f"starting at N={n}: coarse transient seed")
+                return CoarsePlan(start_n=chosen.n_stages)
             if status == "cancelled":
                 return None
+            if status == "cannot_meet":
+                verify, all_infeasible = cannot_meet_verify(done, max_stages)
+                self.fallback = "cannot_meet"
+                return CoarsePlan(verify=verify, all_infeasible=all_infeasible)
             # A failed probe's logs explain the fallback: keep them.
             self.keep_directory = status == "failed"
-            self.fallback = error or status
+            self._unavailable(error or status)
         except Cancelled:
             return None
         except (OSError, SimulationFailed) as error:
             self.keep_directory = True
-            self.fallback = str(error)
-        logger("solve").info("using the Liberty seed after coarse search: %s", self.fallback)
+            self._unavailable(str(error))
         return None
 
     def _run(self, deck, key, args, n, ledger, cancel) -> dict[str, float]:

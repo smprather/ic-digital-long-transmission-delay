@@ -25,8 +25,8 @@ and routing layers to stdout, then the log: line. No simulation runs.
 {_LOG_LINE}
 {_EXIT_LINE}
 check --update is the only command that writes the config: it adds the
-tracked missing options at their defaults and keeps a <name>.bak backup.
-Without --update, check never writes.""",
+tracked missing options at their defaults, deletes no-longer-used keys,
+and keeps a <name>.bak backup. Without --update, check never writes.""",
     "solve": f"""\
 Prints the result summary to stdout and the log: line first. With --json,
 stdout carries only the JSON document (json.loads works); the summary and
@@ -42,9 +42,10 @@ when the stage counts differ), and prints one comparison table with signed
 abs and rel deltas (* marks a change over 1%). With --json, stdout is the
 comparison document (rows with delta_abs in SI and delta_rel_pct); the
 table goes to stderr. The exit code follows the accurate solve's status.
-The default Liberty-estimate scan first runs a coarse search at the backend's
-`very_low` accuracy; a backend without it falls back to the Liberty estimate
-with one INFO line, and solve.scan_start = "one" skips the coarse search.""",
+Solves first run a coarse W-ary search at the backend's `very_low`
+accuracy and start the configured search at its high end; a backend without
+`very_low` runs the same W-ary search at configured accuracy with one INFO
+line naming why.""",
     "calibrate": f"""\
 Prints the measured pi_per_span answer (a ready-to-paste [path] config
 line) per drive. With --json, stdout is only the JSON document.
@@ -233,7 +234,9 @@ Traps that cost agents the most time:
   * Multi-rail cells: map every auxiliary power/ground pin in
     [cells.rail_pins], leaving exactly one primary of each.
   * spice.osdi must be [] under Spectre; removed keys (cap_multiplier,
-    netlist_source, ...) are hard errors naming their replacement.
+    netlist_source, ...) are hard errors naming their replacement. A key
+    that still loads is reported by check as no longer used, and
+    check --update deletes its line.
   * [gui] optimize_column_order / optimize_hidden_columns are stable
     Optimize table column ids only (the Optimize tab's Columns button or
     Tools > Configure config.toml > Optimize Table); unknown ids warn once
