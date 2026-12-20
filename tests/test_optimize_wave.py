@@ -25,14 +25,31 @@ from longhaul.solve import solve
 from longhaul.wire_rc import AnalyticalWireRCBackend
 
 
-def a_fake_solve(state, delay=0.02):
+def a_fake_solve(state):
     lock = threading.Lock()
 
     def fake(tech, route, limit, cancel=None, batch=None, ledger=None, max_tran_ns=None):
         with lock:
             state["now"] += 1
             state["max"] = max(state["max"], state["now"])
-        time.sleep(delay)
+            state["now"] -= 1
+        return canned_result(route, limit)
+
+    return fake
+
+
+def a_gated_fake_solve(state, expected):
+    """Hold probes until `expected` overlap, then release and record the peak."""
+    lock = threading.Lock()
+    overlapped = threading.Event()
+
+    def fake(tech, route, limit, cancel=None, batch=None, ledger=None, max_tran_ns=None):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+            if state["now"] >= expected:
+                overlapped.set()
+        assert overlapped.wait(5), "the probes never overlapped"
         with lock:
             state["now"] -= 1
         return canned_result(route, limit)
@@ -61,7 +78,7 @@ def test_wave_rows_carry_the_solve_result_for_the_solve_tab():
     routes = [synthetic_route()]
     with Schedule(tech, jobs=1) as schedule:
         wave = run_wave(schedule, [(routes[0], 0.5)],
-                        solve_fn=a_fake_solve({"now": 0, "max": 0}, delay=0))
+                        solve_fn=a_fake_solve({"now": 0, "max": 0}))
     row = wave.rows[0]
     assert row.result is not None
     assert row.result.route == row.route
@@ -75,7 +92,7 @@ def test_a_wave_runs_every_candidate_and_bounds_concurrency():
     routes = [replace(synthetic_route(), length_um=100.0 * (i + 1)) for i in range(6)]
     with Schedule(tech, jobs=2) as schedule:
         wave = run_wave(schedule, [(r, 0.5) for r in routes],
-                        solve_fn=a_fake_solve(state))
+                        solve_fn=a_gated_fake_solve(state, 2))
     assert [r.status for r in wave.rows] == ["met"] * 6
     assert state["max"] == 2
     assert (wave.simulated, wave.cached) == (6, 0)
@@ -211,12 +228,15 @@ def test_solve_batch_sets_the_n_scan_width(pdk, tmp_path, monkeypatch):
     def measured(batch):
         state = {"now": 0, "max": 0}
         lock = threading.Lock()
+        overlapped = threading.Event()
 
         def fake(tech_, route, n, cancel=None, end=None, netlists=None, ledger=None, max_tran_ns=None):
             with lock:
                 state["now"] += 1
                 state["max"] = max(state["max"], state["now"])
-            time.sleep(0.03)
+                if state["now"] >= batch:
+                    overlapped.set()
+            assert overlapped.wait(5), "the batch probes never overlapped"
             with lock:
                 state["now"] -= 1
             return probe.ProbeResult(
@@ -480,14 +500,17 @@ def test_local_wave_splits_its_slots_across_candidates_in_flight():
     routes = [replace(synthetic_route(), length_um=1000.0 * (i + 1)) for i in range(3)]
     lock = threading.Lock()
     state = {"active": 0, "peak": 0}
+    overlapped = threading.Event()
     batches = []
 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None, **extra):
-        batches.append(batch)
         with lock:
+            batches.append(batch)
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
-        time.sleep(0.03)
+            if state["active"] >= 2:
+                overlapped.set()
+        assert overlapped.wait(5), "the candidates never overlapped"
         with lock:
             state["active"] -= 1
         return canned_result(route, limit)
@@ -506,14 +529,17 @@ def test_local_wave_never_oversubscribes_when_jobs_exceed_slots():
     routes = [replace(synthetic_route(), length_um=1000.0 * (i + 1)) for i in range(6)]
     lock = threading.Lock()
     state = {"active": 0, "peak": 0}
+    overlapped = threading.Event()
     batches = []
 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None, **extra):
-        batches.append(batch)
         with lock:
+            batches.append(batch)
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
-        time.sleep(0.02)
+            if state["active"] >= 3:
+                overlapped.set()
+        assert overlapped.wait(5), "the three slots never filled"
         with lock:
             state["active"] -= 1
         return canned_result(route, limit)
@@ -523,6 +549,7 @@ def test_local_wave_never_oversubscribes_when_jobs_exceed_slots():
     # 5 desired candidates but only 3 local slots: at most 3 candidates, one
     # probe each, so total concurrent simulations never exceed 3.
     assert state["peak"] <= 3
+    assert state["peak"] == 3
     assert batches and all(batch == 1 for batch in batches)
 
 

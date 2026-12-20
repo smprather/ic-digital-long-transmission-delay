@@ -155,6 +155,22 @@ def _worst_delay(probe: ProbeResult, sigma_multiplier: float = 0.0) -> float:
     return variation.summarize_probe(probe, sigma_multiplier).late_s
 
 
+def _decision_count(key: object) -> int | None:
+    """The stage count a round key belongs to, for pass-protection decisions."""
+    if isinstance(key, int) and not isinstance(key, bool):
+        return key
+    if (isinstance(key, tuple) and len(key) == 2
+            and key[0] in ("restorer", "even")
+            and isinstance(key[1], int) and not isinstance(key[1], bool)):
+        return key[1]
+    return None
+
+
+def _decision_protected(key: object, limit: int) -> bool:
+    count = _decision_count(key)
+    return count is not None and count <= limit
+
+
 def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
               cancel: CancelToken | None, simulate_fn, ledger: ProbeLedger | None,
               batch: int, done: dict[int, ProbeResult],
@@ -162,13 +178,17 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
               on_probe=None, on_failure=None, stop=None, reuse=None,
               inflight: dict[int, tuple[Future, CancelToken]] | None = None,
               max_tran_ns: float | None = None, drain=None, expand=None,
-              pause_on_failure: bool = True):
+              pause_on_failure: bool = True,
+              decision_limit: Callable[[], int | None] | None = None):
     """Probe `counts` in the given priority order, at most `batch` at a time.
 
     Returns (cancelled, leftover). Nothing new is dispatched once `stop` says
     the answer is decided or once the token is set; unused probes are cancelled
-    and drained. Only probes a later phase may need are handed back, with their
-    cancellation tokens.
+    and drained. When a decision is a passing count `hi` (returned by
+    `decision_limit`), only counts above `hi` may be cancelled: every count at
+    or below `hi` already dispatched or queued still finishes, so the smallest
+    passing count cannot depend on completion order. Only probes a later phase
+    may need are handed back, with their cancellation tokens.
     """
     queue = list(counts)
     pending: dict[int, tuple[Future, CancelToken]] = {}
@@ -180,19 +200,35 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
     cancelled = False
     kept = {}
     failed_here = False
+    decided = False
+    abandoned: list[tuple[Future, CancelToken]] = []
     pool = ThreadPoolExecutor(max_workers=max(1, batch))
     try:
         while True:
             if cancel is not None and cancel.cancelled:
                 cancelled = True
                 break
-            if stop is not None and stop():
-                if reuse is not None:
-                    kept = {n: work for n, work in pending.items() if reuse(n)}
-                break  # nothing new is dispatched once the answer is decided
+            if not decided and stop is not None and stop():
+                limit = None if decision_limit is None else decision_limit()
+                if limit is None:
+                    if reuse is not None:
+                        kept = {n: work for n, work in pending.items() if reuse(n)}
+                    break  # no pass to protect: cancel everything left
+                decided = True
+                for n in list(pending):
+                    if n <= limit:
+                        continue
+                    future, token = pending.pop(n)
+                    token.cancel()
+                    future.cancel()
+                    abandoned.append((future, token))
+                queue = [n for n in queue
+                         if n <= limit and n not in done and n not in failures]
+                if not pending and not queue:
+                    break
             paused = (failed_here and pause_on_failure) or (
                 drain is not None and drain())
-            if not paused and not queue and expand is not None:
+            if not decided and not paused and not queue and expand is not None:
                 try:
                     more = expand(tuple(pending))
                 except StopIteration:
@@ -240,7 +276,7 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
             if cancelled:
                 break
     finally:
-        stopped = [work for n, work in pending.items() if n not in kept]
+        stopped = abandoned + [work for n, work in pending.items() if n not in kept]
         for future, token in stopped:
             token.cancel()
             future.cancel()
@@ -500,6 +536,14 @@ def _wary_search(tech: Tech, route: RouteInputs, max_tran_s: float,
             return True
         return bool(state.feasible) and state.hi is None and state.cap <= state.lo
 
+    def decision_limit() -> int | None:
+        if stop_on_failure and failures:
+            return None
+        state = _wary_bracket(done, max_tran_s, max_stages)
+        if state.hi is not None and (state.hi == 1 or state.hi - 1 == state.lo):
+            return state.hi
+        return None
+
     def expand(pending: tuple[int, ...]) -> list[int]:
         state = _wary_bracket(done, max_tran_s, max_stages)
         report_warnings(state)
@@ -538,7 +582,7 @@ def _wary_search(tech: Tech, route: RouteInputs, max_tran_s: float,
         done, failures, say=say, on_probe=on_probe,
         on_failure=lambda n, e: note(n, e, "scan"),
         stop=stop_now, expand=expand, pause_on_failure=False,
-        max_tran_ns=max_tran_ns)
+        max_tran_ns=max_tran_ns, decision_limit=decision_limit)
     if cancelled:
         return "cancelled", None, None, ()
     state = _wary_bracket(done, max_tran_s, max_stages)
@@ -618,26 +662,47 @@ def _inverting_route(tech, route: RouteInputs) -> bool:
 
 
 def _dispatch_round(jobs, *, slots: int, cancel: CancelToken | None, stop,
-                    on_done, on_failure, say=None, drain=None):
+                    on_done, on_failure, say=None, drain=None,
+                    decision_limit: Callable[[], int | None] | None = None):
     """Run generic round jobs `(key, work(token))` with at most `slots` active.
 
     Work is submitted in the given priority order. Once `stop` returns true no
-    further work is dispatched, pending and queued work is cancelled and every
-    cancelled future is reaped before returning. Returns whether it was cancelled.
+    new work is dispatched, pending and queued work is cancelled and every
+    cancelled future is reaped before returning. When a decision is a passing
+    count `hi` (returned by `decision_limit`), only jobs belonging to counts
+    above `hi` are cancelled; jobs at or below `hi` still finish so the
+    smallest passing count cannot depend on completion order. Returns whether
+    it was cancelled.
     """
     slots = max(1, slots)
     queue = list(jobs)
     pending: dict[object, tuple[Future, CancelToken]] = {}
     cancelled = False
     failed_here = False
+    decided = False
+    abandoned: list[tuple[Future, CancelToken]] = []
     pool = ThreadPoolExecutor(max_workers=slots)
     try:
         while True:
             if cancel is not None and cancel.cancelled:
                 cancelled = True
                 break
-            if stop is not None and stop():
-                break
+            if not decided and stop is not None and stop():
+                limit = None if decision_limit is None else decision_limit()
+                if limit is None:
+                    break  # no pass to protect: cancel everything left
+                decided = True
+                queue = [(key, work) for key, work in queue
+                         if _decision_protected(key, limit)]
+                for key in list(pending):
+                    if _decision_protected(key, limit):
+                        continue
+                    future, token = pending.pop(key)
+                    token.cancel()
+                    future.cancel()
+                    abandoned.append((future, token))
+                if not pending and not queue:
+                    break
             paused = failed_here or (drain is not None and drain())
             launched = []
             if not paused:
@@ -675,7 +740,7 @@ def _dispatch_round(jobs, *, slots: int, cancel: CancelToken | None, stop,
             if cancelled:
                 break
     finally:
-        stopped = list(pending.values())
+        stopped = abandoned + list(pending.values())
         for future, token in stopped:
             token.cancel()
             future.cancel()
@@ -831,9 +896,18 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
                     return True
             return False
 
+        def decision_limit() -> int | None:
+            if stop_on_failure and failures:
+                return None
+            hi_now, lo_now = _aimed_bounds(done, max_tran_s)
+            if hi_now is not None and (hi_now == 1 or hi_now - 1 == lo_now):
+                return hi_now
+            return None
+
         cancelled = _dispatch_round(
             jobs, slots=slots, cancel=cancel, stop=stop_round,
-            on_done=on_done, on_failure=on_failure, say=say)
+            on_done=on_done, on_failure=on_failure, say=say,
+            decision_limit=decision_limit)
         if cancelled:
             return "cancelled", None, None, ()
         if stop_on_failure and failures:

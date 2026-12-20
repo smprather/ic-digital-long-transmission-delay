@@ -1324,16 +1324,13 @@ def test_a_fast_n1_cancels_and_drains_speculative_probes(tmp_tech, route):
         with lock:
             seen.append(n)
         if n == 1:
-            assert speculative.wait(2), "expected a speculative probe"
+            assert speculative.wait(5), "expected a speculative probe"
             return a_probe(n, 10)  # passes the 20 ps limit at once
         speculative.set()
-        deadline = time.monotonic() + 2
-        while not cancel.cancelled and time.monotonic() < deadline:
-            threading.Event().wait(0.01)
-        if cancel.cancelled:
-            cancelled_counts.append(n)
-            raise Cancelled("cancelled")
-        pytest.fail("speculative probe was abandoned without cancellation")
+        assert cancel is not None and cancel.wait(5), (
+            "speculative probe was abandoned without cancellation")
+        cancelled_counts.append(n)
+        raise Cancelled("cancelled")
 
     token = CancelToken()
     result = solve(tmp_tech, route, 0.020, cancel=token, simulate_fn=sim, batch=4)
@@ -1569,6 +1566,11 @@ def test_concurrent_solves_prepare_on_half_the_workers(tmp_tech, route):
     tmp_tech.client = lambda: study
     lock = threading.Lock()
     active = peak = 0
+    expected = tmp_tech.workers // 2
+    overlapped = threading.Event()
+    release = threading.Event()
+    all_started = threading.Event()
+    started_count = 0
     real_wire = tmp_tech.wire
 
     def wire(r, end_cell=None, cancel=None):
@@ -1576,18 +1578,36 @@ def test_concurrent_solves_prepare_on_half_the_workers(tmp_tech, route):
         with lock:
             active += 1
             peak = max(peak, active)
-        time.sleep(0.05)
+            if active >= expected:
+                overlapped.set()
+        assert overlapped.wait(5), "the preparation slots never overlapped"
+        assert release.wait(5), "the test never released preparation"
         with lock:
             active -= 1
         return real_wire(r, end_cell)
 
     tmp_tech.wire = wire
     sim = fake({n: 10 for n in range(1, 9)})
+
+    def run_one(_):
+        nonlocal started_count
+        with lock:
+            started_count += 1
+            if started_count == 8:
+                all_started.set()
+        return solve(tmp_tech, route, 0.05, simulate_fn=sim, batch=1)
+
     with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(
-            lambda _: solve(tmp_tech, route, 0.05, simulate_fn=sim, batch=1), range(8)))
+        futures = [pool.submit(run_one, i) for i in range(8)]
+        try:
+            assert all_started.wait(5)
+            assert overlapped.wait(5)
+            with lock:
+                assert peak == expected
+        finally:
+            release.set()
+        results = [future.result(timeout=10) for future in futures]
     assert all(r.status == "met" for r in results)
-    assert peak == tmp_tech.workers // 2
 
 
 def test_a_solve_waiting_for_a_preparation_slot_can_be_cancelled(tmp_tech, route):
@@ -1753,15 +1773,18 @@ def test_solve_decap_accounting_and_validation(tmp_tech, pdk, monkeypatch):
 # --- slot-aware search windows, early finish, and budget caps ----------------
 
 def test_default_solve_uses_all_local_slots(tmp_tech, route):
-    def concurrency(tech):
+    def concurrency(tech, expected):
         lock = threading.Lock()
         state = {"active": 0, "peak": 0}
+        overlapped = threading.Event()
 
         def sim(tech_, route_, n, cancel=None, **extra):
             with lock:
                 state["active"] += 1
                 state["peak"] = max(state["peak"], state["active"])
-            time.sleep(0.03)
+                if state["active"] >= expected:
+                    overlapped.set()
+            assert overlapped.wait(5), "the local slots never filled"
             with lock:
                 state["active"] -= 1
             return ProbeResult(
@@ -1776,10 +1799,10 @@ def test_default_solve_uses_all_local_slots(tmp_tech, route):
         return state["peak"]
 
     # tmp_tech has 4 workers and no explicit local cap: all four are used.
-    assert concurrency(tmp_tech) == 4
+    assert concurrency(tmp_tech, 4) == 4
     # An explicit hard local cap is the slot budget instead.
     capped = replace_tech(tmp_tech, local_max_jobs=3)
-    assert concurrency(capped) == 3
+    assert concurrency(capped, 3) == 3
 
 
 def test_configured_window_placement_and_priority(tmp_tech, route):
@@ -1818,9 +1841,12 @@ def test_single_solve_batch_50_resolves_16_to_28_in_two_rounds(
 def test_early_finish_cancels_slower_window_probes_and_reports_met(tmp_tech, route):
     lock = threading.Lock()
     cancelled = []
-    slow = {1, 4, 5}
+    below = {1}
+    above = {4, 5}
+    slow = below | above
     started_slow = set()
     in_flight = threading.Event()
+    above_cancelled = threading.Event()
 
     def sim(tech_, route_, n, cancel=None, **extra):
         if n in (2, 3):
@@ -1838,17 +1864,30 @@ def test_early_finish_cancels_slower_window_probes_and_reports_met(tmp_tech, rou
             started_slow.add(n)
             if started_slow == slow:
                 in_flight.set()
-        assert cancel is not None and cancel.wait(5)
-        with lock:
-            cancelled.append(n)
-        raise Cancelled("cancelled")
+        if n in above:
+            assert cancel is not None and cancel.wait(5)
+            with lock:
+                cancelled.append(n)
+            above_cancelled.set()
+            raise Cancelled("cancelled")
+        # N=1 is below the passing N=3: it must finish even though the probes
+        # above the passing count are cancelled once the bracket closes.
+        assert above_cancelled.wait(5)
+        assert cancel is not None and not cancel.cancelled
+        return ProbeResult(
+            key=f"k{n}", n_stages=n, stage_length_um=1.0,
+            delay_rise_s=1e-9, delay_fall_s=1e-9,
+            tran_rise_s=(50e-12,) * n, tran_fall_s=(50e-12,) * n,
+            run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2,
+            cached=False)
 
     result = _solve(tmp_tech, route, 0.020, simulate_fn=sim,
                     seed_fn=lambda *_: 3, batch=5)
     assert (result.status, result.n_stages) == ("met", 3)
     assert result.failed == ()
-    assert set(cancelled) == {1, 4, 5}
-    assert [k["n"] for k in result.probe_keys] == [2, 3]
+    assert set(cancelled) == above
+    assert 1 not in cancelled
+    assert [k["n"] for k in result.probe_keys] == [1, 2, 3]
 
 
 def test_cannot_meet_in_one_round_when_batch_covers_all_counts(
@@ -1906,9 +1945,12 @@ def test_coarse_wary_early_finish_cancels_slower_decks(monkeypatch):
 
     lock = threading.Lock()
     cancelled = []
-    slow = {1, 2, 5, 6, 7, 8}
+    below = {1, 2}
+    above = {5, 6, 7, 8}
+    slow = below | above
     started_slow = set()
     in_flight = threading.Event()
+    above_cancelled = threading.Event()
 
     def sim(tech, route, n, cancel=None, **extra):
         if n in (3, 4):
@@ -1921,10 +1963,16 @@ def test_coarse_wary_early_finish_cancels_slower_decks(monkeypatch):
             started_slow.add(n)
             if started_slow == slow:
                 in_flight.set()
-        assert cancel is not None and cancel.wait(5)
-        with lock:
-            cancelled.append(n)
-        raise Cancelled("cancelled")
+        if n in above:
+            assert cancel is not None and cancel.wait(5)
+            with lock:
+                cancelled.append(n)
+            above_cancelled.set()
+            raise Cancelled("cancelled")
+        # Counts below the passing N=4 must finish; above it are cancelled.
+        assert above_cancelled.wait(5)
+        assert cancel is not None and not cancel.cancelled
+        return SlewProbe(n, 60e-12, None)
 
     done, failures = {}, {}
     seen_done = {}
@@ -1936,8 +1984,9 @@ def test_coarse_wary_early_finish_cancels_slower_decks(monkeypatch):
         slots=8)
     assert (status, chosen.n_stages) == ("met", 4)
     assert error is None and logs == () and failures == {}
-    assert set(cancelled) == {1, 2, 5, 6, 7, 8}
-    assert sorted(done) == [3, 4]
+    assert set(cancelled) == above
+    assert 1 not in cancelled and 2 not in cancelled
+    assert sorted(done) == [1, 2, 3, 4]
 
 
 @pytest.mark.parametrize("true_n", [1, 2, 5, 16, 28, 50, 64, 65])
@@ -1988,6 +2037,9 @@ def test_coarse_width_16_overlaps_round_two_and_cancels_slow_64(monkeypatch):
                 cancelled.append(n)
             n64_cancelled.set()
             raise Cancelled("cancelled")
+        # Hold every faster probe until the slow N=64 deck is in flight, so a
+        # bracket decision cannot cancel it before it starts.
+        assert n64_started.wait(5), "the slow N=64 deck never started"
         slew = 20e-12 if n >= 16 else 80e-12
         return SlewProbe(n, slew, None)
 

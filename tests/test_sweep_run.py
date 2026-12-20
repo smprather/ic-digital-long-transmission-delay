@@ -395,7 +395,6 @@ def test_farm_sweep_cancel_keeps_completed_points_and_stops_submits(pdk, tmp_pat
     assert not errors
     assert got[0].status == "met"
     submits = len(farm.submitted)
-    time.sleep(0.3)
     assert len(farm.submitted) == submits
 
 
@@ -619,15 +618,18 @@ def test_local_sweep_splits_its_slots_across_points_in_flight(pdk, tmp_path):
     plan = _points_plan(pdk, [1000.0, 2000.0, 3000.0, 4000.0])
     lock = threading.Lock()
     state = {"active": 0, "peak": 0}
+    overlapped = threading.Event()
     calls = []
 
     def fake(tech_, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
              batch=None, **extra):
-        calls.append(batch)
         with lock:
+            calls.append(batch)
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
-        time.sleep(0.05)
+            if state["active"] >= 4:
+                overlapped.set()
+        assert overlapped.wait(5), "the four points never overlapped"
         with lock:
             state["active"] -= 1
         return canned_result(route, max_tran_ns, sweep_id=sweep_id)
@@ -646,15 +648,18 @@ def test_local_sweep_gives_fewer_points_more_slots_each(pdk, tmp_path):
     calls = []
     lock = threading.Lock()
     active = peak = 0
+    overlapped = threading.Event()
 
     def fake(tech_, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
              batch=None, **extra):
         nonlocal active, peak
-        calls.append(batch)
         with lock:
+            calls.append(batch)
             active += 1
             peak = max(peak, active)
-        time.sleep(0.04)
+            if active >= 2:
+                overlapped.set()
+        assert overlapped.wait(5), "both points never overlapped"
         with lock:
             active -= 1
         return canned_result(route, max_tran_ns, sweep_id=sweep_id)

@@ -946,14 +946,10 @@ def _three_routes(pdk):
 
 
 def _gated_solver(release, started, blocked=1000.0):
-    import time
-
     def fake(tech, route, limit, cancel=None, batch=None, ledger=None):
         if route.length_um == blocked:
             started.set()
-            deadline = time.monotonic() + 5
-            while not release.is_set() and time.monotonic() < deadline:
-                time.sleep(0.005)
+            assert release.wait(5), "the blocked solver was never released"
         return result(route, limit, 1e-9)
     return fake
 
@@ -963,24 +959,34 @@ def test_completed_candidates_reach_the_observer_before_a_blocked_one(pdk, tmp_p
 
     tech = fake_tech(pdk, tmp_path)
     release, started, done = threading.Event(), threading.Event(), threading.Event()
+    third_done = threading.Event()
     seen, lock = [], threading.Lock()
     routes = _three_routes(pdk)
+
+    def record(row):
+        with lock:
+            seen.append(row.route.length_um)
+            if row.route.length_um == 3000.0:
+                third_done.set()
+            done.set()
 
     def run():
         with Schedule(tech, jobs=2) as schedule:
             run_wave(schedule, [(r, 0.5) for r in routes],
                      solve_fn=_gated_solver(release, started),
-                     on_row=lambda row: (lock.acquire(), seen.append(row.route.length_um),
-                                         done.set(), lock.release()))
+                     on_row=record)
 
     worker = threading.Thread(target=run)
     worker.start()
     try:
         assert started.wait(5), "the first candidate never started"
         assert done.wait(5), "no later candidate finished while the first was blocked"
+        # The first slot is held by 1000: 2000 finishes and frees the slot for
+        # 3000, which must also complete before the blocked candidate is let go.
+        assert third_done.wait(5), "the third candidate never finished"
         with lock:
-            # The blocked first candidate has not reported; a later one has.
-            assert 1000.0 not in seen
+            # The blocked first candidate has not reported; the others have.
+            assert seen == [2000.0, 3000.0]
     finally:
         release.set()
         worker.join(10)
@@ -990,8 +996,6 @@ def test_completed_candidates_reach_the_observer_before_a_blocked_one(pdk, tmp_p
 
 
 def test_a_freed_slot_starts_the_next_candidate(pdk, tmp_path):
-    import time
-
     from longhaul.optimize import run_wave
 
     tech = fake_tech(pdk, tmp_path)
@@ -1001,8 +1005,7 @@ def test_a_freed_slot_starts_the_next_candidate(pdk, tmp_path):
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         if route.length_um == 1000.0:
             started.set()
-            while not release.is_set() and time.monotonic() < time.monotonic() + 5:
-                time.sleep(0.005)
+            assert release.wait(5), "the blocked solver was never released"
         elif route.length_um == 3000.0:
             third.set()
         return result(route, limit, 1e-9)
@@ -1328,11 +1331,8 @@ def test_max_minutes_with_a_fake_clock_ends_time_limit_and_drops_in_flight(pdk, 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         if route.shielded:
             other_started.set()
-            deadline = time.monotonic() + 5
-            while not (cancel is not None and cancel.cancelled):
-                if time.monotonic() > deadline:
-                    break
-                time.sleep(0.002)
+            assert cancel is not None and cancel.wait(5), (
+                "the time limit never cancelled the shielded probe")
             raise Cancelled("cancelled")
         assert other_started.wait(5), "the other candidate never started"
         clock[0] = 120.0  # jump past the 60 s deadline

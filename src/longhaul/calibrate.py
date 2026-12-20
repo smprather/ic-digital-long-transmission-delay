@@ -62,7 +62,7 @@ from longhaul.model import (
     validate_route,
 )
 from longhaul.ngspice import CancelToken, raise_if_cancelled
-from longhaul.probe import simulate
+from longhaul.probe import probe_decks, simulate
 from longhaul.solve import solve
 
 TOLERANCE_DEFAULT = 0.2
@@ -598,6 +598,113 @@ def _duration(metrics: Metrics) -> float:
     if math.isfinite(metrics.wall_s) and metrics.wall_s > 0:
         return metrics.wall_s
     return 0.0
+
+
+_SPICE_SCALE = {
+    "": 1.0, "s": 1.0, "t": 1e12, "g": 1e9, "meg": 1e6, "k": 1e3,
+    "m": 1e-3, "u": 1e-6, "n": 1e-9, "p": 1e-12, "f": 1e-15, "a": 1e-18,
+}
+_SPICE_NUMBER = re.compile(
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z]*)")
+_SPECTRE_STOP = re.compile(r"(?:^|\s)stop=(\S+)", re.IGNORECASE)
+_SPECTRE_MAXSTEP = re.compile(r"(?:^|\s)maxstep=(\S+)", re.IGNORECASE)
+
+
+def _spice_number(token: str) -> float | None:
+    match = _SPICE_NUMBER.fullmatch(token.strip())
+    if match is None:
+        return None
+    suffix = match.group(2).lower()
+    scale = _SPICE_SCALE.get(suffix)
+    if scale is None:
+        return None
+    return float(match.group(1)) * scale
+
+
+def _deck_node_count(text: str) -> int:
+    """Distinct non-ground circuit nodes in a rendered deck's element cards."""
+    nodes: set[str] = set()
+    in_control = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("*", "//")):
+            continue
+        lowered = line.lower()
+        if lowered.startswith(".control"):
+            in_control = True
+            continue
+        if lowered.startswith(".endc"):
+            in_control = False
+            continue
+        if in_control or line.startswith("."):
+            continue
+        tokens = line.split()
+        name = tokens[0] if tokens else ""
+        if not name or not name[0].isalpha():
+            continue
+        kind = name[0].upper()
+        if kind == "X":
+            element_nodes = tokens[1:-1]  # last token is the subcircuit model
+        elif kind in ("E", "G", "S", "W", "Q", "M"):
+            element_nodes = tokens[1:5]
+        elif kind in ("R", "C", "L", "V", "I", "D", "F", "H", "B"):
+            element_nodes = tokens[1:3]
+        else:
+            continue
+        for node in element_nodes:
+            if node and node != "0":
+                nodes.add(node)
+    return len(nodes)
+
+
+def _deck_time_points(text: str) -> float | None:
+    """Transient time points = stop / step parsed from the deck analysis card."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        lowered = line.lower()
+        if lowered.startswith(".tran"):
+            tokens = line.split()
+            if len(tokens) < 3:
+                continue
+            step = _spice_number(tokens[1])
+            stop = _spice_number(tokens[2])
+            if step is not None and stop is not None and step > 0 and stop > 0:
+                return stop / step
+        if "timesweep" in lowered and "tran" in lowered:
+            stop_match = _SPECTRE_STOP.search(line)
+            step_match = _SPECTRE_MAXSTEP.search(line)
+            if stop_match is None or step_match is None:
+                continue
+            stop = _spice_number(stop_match.group(1))
+            step = _spice_number(step_match.group(1))
+            if step is not None and stop is not None and step > 0 and stop > 0:
+                return stop / step
+    return None
+
+
+def _deck_cost(text: str) -> float:
+    """Deterministic simulation cost: deck nodes x transient time points."""
+    points = _deck_time_points(text)
+    if points is None:
+        return 0.0
+    nodes = _deck_node_count(text)
+    return float(nodes) * points
+
+
+def _candidate_cost(tech: Any, cases: Sequence[_CasePlan], di: int, fi: int) -> float:
+    """Sum the deterministic deck cost of one candidate over the layer's cases."""
+    variant = _variant_tech(tech, divisor=DIVISOR_SWEEP[di],
+                            fraction=FRACTION_SWEEP[fi])
+    total = 0.0
+    for case in sorted(cases, key=lambda item: item.index):
+        end = end_spec(variant.cfg, variant.catalog, case.route)
+        built = probe_decks(
+            variant, case.route, case.n_stages, end_kind=end.kind,
+            max_tran_ns=case.max_tran_ns,
+            coarse_tran_s={case.n_stages: case.t_worst_s})
+        for deck in built.decks.values():
+            total += _deck_cost(deck.text)
+    return total
 
 
 def _speedup(baseline: Metrics, chosen: Metrics) -> float | None:
@@ -1549,22 +1656,14 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
         passing = [ctx for ctx in candidates
                    if ctx.worst_all <= tolerance_pct]
         if passing:
-            # Use the reported simulation wall (probe seconds) when it varies;
-            # if a fake returns identical seconds, compare measured call wall.
-            base_wall = passing[0].total_wall
-            same_seconds = all(
-                math.isclose(item.total_wall, base_wall, rel_tol=1e-9,
-                             abs_tol=1e-12)
-                for item in passing)
-            elapsed = [item.total_elapsed for item in passing]
-            if same_seconds and max(elapsed) - min(elapsed) > 1e-4:
-                chosen = min(passing,
-                             key=lambda item: (item.total_elapsed,
-                                               item.worst_all, item.order))
-            else:
-                chosen = min(passing,
-                             key=lambda item: (item.total_wall, item.worst_all,
-                                               item.order))
+            chosen = min(
+                passing,
+                key=lambda item: (
+                    _candidate_cost(tech, layer_state.cases, item.di, item.fi),
+                    -item.fi,
+                    item.di,
+                    item.order,
+                ))
             assign_layer(layer_state, chosen, True)
             return
         if len(candidates) == 2:

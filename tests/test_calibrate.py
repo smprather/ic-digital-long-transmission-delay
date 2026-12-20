@@ -8,7 +8,6 @@ and fraction is predictable exactly.
 import json
 import math
 import threading
-import time
 import tomllib
 from dataclasses import replace
 from pathlib import Path
@@ -169,9 +168,9 @@ def test_layer_verdicts_sweeps_and_confirmation_escalation(pdk, tmp_path):
     assert [a["within_tolerance"] for a in by_layer["Metal2"].attempts] == [
         False, False, True]
 
-    # Metal3's initial combined (40, 0.03) fails; both single-knob steps pass
-    # with equal fake wall time, so the smaller worst-deviation candidate
-    # (finer fraction only at (40, 0.01)) is kept.
+    # Metal3's initial combined (40, 0.03) fails; both single-knob steps pass.
+    # The deterministic deck cost prefers the fraction-only step (finer mesh,
+    # coarser step) rather than measured wall or worst deviation.
     assert by_layer["Metal3"].tran_step_divisor == 40
     assert by_layer["Metal3"].mesh_rc_fraction == 0.01
     assert by_layer["Metal3"].within_tolerance
@@ -206,12 +205,12 @@ def test_layer_verdicts_sweeps_and_confirmation_escalation(pdk, tmp_path):
     assert {c["fraction"] for c in frac_sweeps} == set(FRACTION_SWEEP)
 
 
-@pytest.mark.parametrize(("div_wall", "frac_wall", "expected"), [
-    (5.0, 2.0, (20.0, 0.01)),
-    (2.0, 5.0, (40.0, 0.03)),
+@pytest.mark.parametrize(("div_wall", "frac_wall"), [
+    (5.0, 2.0),
+    (2.0, 5.0),
 ])
 def test_escalation_keeps_the_cheaper_passing_single_step(
-        pdk, tmp_path, div_wall, frac_wall, expected):
+        pdk, tmp_path, div_wall, frac_wall):
     coeffs = {"Metal1": (0.014, 0.0022)}
     # Initial (20, 0.03) fails (~1.09%); both single-knob steps pass.
     assert math.isclose(_error_pct("Metal1", 40.0, 0.03, coeffs), 0.8003, rel_tol=1e-3)
@@ -227,7 +226,10 @@ def test_escalation_keeps_the_cheaper_passing_single_step(
     result = _run(pdk, tmp_path, layers=("Metal1",), tolerance_pct=1.0,
                   simulate_fn=_fake_simulate(coeffs=coeffs, seconds=seconds))
     layer = result.layers[0]
-    assert (layer.tran_step_divisor, layer.mesh_rc_fraction) == expected
+    # The escalation tie-break uses the deterministic deck cost, not the
+    # fake reported or measured wall time: the fraction-only step wins at
+    # the same cost (finer mesh, coarser step) whichever wall it reports.
+    assert (layer.tran_step_divisor, layer.mesh_rc_fraction) == (20.0, 0.01)
     assert layer.within_tolerance
     assert [(a["tran_step_divisor"], a["mesh_rc_fraction"])
             for a in layer.attempts] == [
@@ -240,6 +242,27 @@ def test_escalation_keeps_the_cheaper_passing_single_step(
     assert len(result.to_json()["cases"][0]["confirmation_attempts"]) == 3
     for case in result.to_json()["cases"]:
         assert len(case["confirmation_attempts"]) == 3
+
+
+def test_escalation_verdict_ignores_different_fake_wall_times(pdk, tmp_path):
+    coeffs = {"Metal1": (0.014, 0.0022)}
+    verdicts = []
+    for div_wall, frac_wall in ((500.0, 0.01), (0.01, 500.0)):
+        def seconds(n_stages, divisor, fraction, div_wall=div_wall,
+                    frac_wall=frac_wall):
+            if math.isclose(divisor, 40.0) and math.isclose(fraction, 0.03):
+                return div_wall
+            if math.isclose(divisor, 20.0) and math.isclose(fraction, 0.01):
+                return frac_wall
+            return 1.0
+
+        result = _run(pdk, tmp_path / str(div_wall), layers=("Metal1",),
+                      tolerance_pct=1.0,
+                      simulate_fn=_fake_simulate(coeffs=coeffs, seconds=seconds))
+        layer = result.layers[0]
+        assert layer.within_tolerance
+        verdicts.append((layer.tran_step_divisor, layer.mesh_rc_fraction))
+    assert verdicts[0] == verdicts[1] == (20.0, 0.01)
 
 
 def test_both_single_steps_failing_steps_both_knobs(pdk, tmp_path):
@@ -659,18 +682,21 @@ def test_speedups_use_reference_and_current_walls(pdk, tmp_path):
                for case in doc["cases"])
 
 
-def _sleeping_simulate(sleep_s=0.025, coeffs=None):
+def _gated_simulate(expected, coeffs=None):
     base = _fake_simulate(coeffs=coeffs or {layer: (0.0, 0.0) for layer in LAYER_COEFFS})
     state = {"active": 0, "max": 0, "calls": 0}
     lock = threading.Lock()
+    overlapped = threading.Event()
 
     def simulate(tech, route, n_stages, **kwargs):
         with lock:
             state["active"] += 1
             state["calls"] += 1
             state["max"] = max(state["max"], state["active"])
+            if state["active"] >= expected:
+                overlapped.set()
+        assert overlapped.wait(5), "the simulations never overlapped"
         try:
-            time.sleep(sleep_s)
             return base(tech, route, n_stages, **kwargs)
         finally:
             with lock:
@@ -685,7 +711,7 @@ def test_case_points_overlap_across_cases_without_exceeding_slots(pdk, tmp_path)
     tech = _tech(pdk, tmp_path)
     tech.workers = 14
     tech.cfg = replace(tech.cfg, local_max_jobs=0)
-    simulate, state = _sleeping_simulate()
+    simulate, state = _gated_simulate(14)
     result = calibrate(
         tech, layers=("Metal1",), tolerance_pct=1.0,
         solve_fn=_fake_solve(n_by_drive={4: 2}),
@@ -703,7 +729,7 @@ def test_jobs_caps_simultaneous_case_simulations(pdk, tmp_path):
     tech.workers = 14
     from dataclasses import replace
     tech.cfg = replace(tech.cfg, local_max_jobs=0)
-    simulate, state = _sleeping_simulate()
+    simulate, state = _gated_simulate(4)
     result = calibrate(
         tech, layers=("Metal1",), tolerance_pct=1.0,
         solve_fn=_fake_solve(n_by_drive={4: 2}),

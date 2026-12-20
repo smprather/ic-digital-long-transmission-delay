@@ -2,6 +2,7 @@
 
 import dataclasses
 import math
+import threading
 from typing import Any
 
 import pytest
@@ -230,17 +231,27 @@ def test_wary_search_searches_below_infeasible_high_counts(width):
     route: Any = None
     max_stages, true_n, feasible_max = 16, 3, 11
     max_tran_s, max_tran_ns = 0.045e-9, 0.045
+    high_seen = threading.Event()
 
     def sim(tech, route, n, cancel=None, **extra):
+        # With width >= 2 the geometric first round includes max_stages. Hold
+        # the other probes until that high-count probe has been recorded, so
+        # the closing bracket cannot cancel it before it completes.
+        if width >= 2 and n <= feasible_max:
+            assert high_seen.wait(5), "the high-count probe never completed"
         if n > feasible_max:
             return SlewProbe(n, math.inf, "delay exceeds the period")
         slew = max_tran_s * (0.5 if n >= true_n else 2.0)
         return SlewProbe(n, slew, None)
 
+    def on_probe(n, _probe):
+        if n > feasible_max:
+            high_seen.set()
+
     done, failures = {}, {}
     status, chosen, _error, _logs = _wary_search(
         tech, route, max_tran_s, max_tran_ns, max_stages, width, None,
-        sim, None, done, failures, lambda *_: None, None, None)
+        sim, None, done, failures, lambda *_: None, on_probe, None)
     assert (status, chosen.n_stages) == ("met", true_n)
     if width >= 2:
         assert max(done) > feasible_max  # the high cap was seen as infeasible
