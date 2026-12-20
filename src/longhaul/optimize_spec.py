@@ -59,6 +59,9 @@ NUMERIC = ("width_factor", "spacing_factor")
 CATEGORICAL = ("vth", "family", "drive", "layer", "shielded")
 METRICS = ("delay", "window", "energy", "area", "um_per_bit")
 SEARCH_MODES = ("pattern", "batch")
+# `genetic` is selectable in a problem file and internal benchmarks only until
+# the benchmark results decide whether it joins the user-facing selectors.
+_PROBLEM_SEARCH_MODES = (*SEARCH_MODES, "genetic")
 _SEARCH_KEYS = ("seed_max",)
 _LEGACY_SEARCH_KEYS = ("tol", "restarts")
 # Range grids are materialized and sorted repeatedly during search.
@@ -826,8 +829,8 @@ def parse_problem(doc: dict) -> Problem:
         if max_minutes <= 0:
             raise PlanError("optimize.max_minutes must be above 0")
     search_mode = opt.get("search", "batch")
-    if not isinstance(search_mode, str) or search_mode not in SEARCH_MODES:
-        raise PlanError('optimize.search must be "pattern" or "batch"')
+    if not isinstance(search_mode, str) or search_mode not in _PROBLEM_SEARCH_MODES:
+        raise PlanError('optimize.search must be "pattern", "batch" or "genetic"')
     explore_fraction = _number(opt.get("explore_fraction", 0.1),
                                "optimize.explore_fraction")
     if not 0.0 <= explore_fraction <= 1.0:
@@ -992,8 +995,8 @@ def check_problem(problem: Problem, tech) -> None:
     A combination of individually valid values that only some free values can
     serve is not a bad study: the search skips those candidates."""
     _check_weights(problem.weights)
-    if problem.search not in SEARCH_MODES:
-        raise PlanError('optimize.search must be "pattern" or "batch"')
+    if problem.search not in _PROBLEM_SEARCH_MODES:
+        raise PlanError('optimize.search must be "pattern", "batch" or "genetic"')
     if (isinstance(problem.explore_fraction, bool)
             or not isinstance(problem.explore_fraction, (int, float))
             or not math.isfinite(problem.explore_fraction)

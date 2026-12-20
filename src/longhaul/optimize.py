@@ -1611,6 +1611,13 @@ def _search(schedule: Schedule, problem: Problem, *,
             len(problem.free_knobs), schedule.jobs)
         run_batch_search(run, problem, tech, grids, start, reference, rules,
                          variant=_batch_variant)
+    elif problem.search == "genetic":
+        from longhaul.genetic_search import run_genetic_search
+
+        logger("optimize").info(
+            "search: %d free knob(s), genetic steady state, %d in flight",
+            len(problem.free_knobs), schedule.jobs)
+        run_genetic_search(run, problem, tech, grids, start, reference, rules)
     else:
         seed = seed_candidates(problem, tech, base, rules=rules)
         logger("optimize").info(

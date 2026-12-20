@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Benchmark pattern vs barrier batch vs async batch optimization on cached real demo solves.
+"""Benchmark pattern vs barrier batch vs async batch vs genetic search on cached
+real demo solves.
 
 The script brute-forces one 400-point, five-knob domain of the packaged demo
 (layer, drive, width_factor, spacing_factor, shielded) with weights delay 1 and
 um_per_bit 1 into one probe cache, recording every point's real solve seconds.
-Pattern, the original wave-barrier batch, and async batch (explore_fraction 0,
-0.1 and 0.25) then run against that cache with `cache_from` and a simulated wall
-clock: every newly evaluated point is charged its recorded solve seconds,
-concurrent candidates finish on the recorded seconds and report slot use
-through the normal wave accounting.
+Pattern, the original wave-barrier batch, async batch (explore_fraction 0, 0.1
+and 0.25) and the internal genetic search then run against that cache with
+`cache_from` and a simulated wall clock: every newly evaluated point is charged
+its recorded solve seconds, concurrent candidates finish on the recorded
+seconds and report slot use through the normal wave accounting.
 
 For five problem seeds and slot budgets 16 and 50, it reports waves, points,
-simulated wall time, slot use, time to the brute-force optimum, and score gaps
-at 10%, 25%, 50% and 100% of the pattern search's time to exhaust.
+simulated wall time, slot use, time to the brute-force optimum, score gaps and
+Pareto-front recovery at 10%, 25%, 50% and 100% of the pattern search's time to
+exhaust.
 
 Run from the repository root with the demo tools available:
 
@@ -61,6 +63,8 @@ MODE_SPECS = (
      "explore_fraction": 0.1},
     {"mode": "async-0.25", "search": "batch", "variant": "async",
      "explore_fraction": 0.25},
+    {"mode": "genetic", "search": "genetic", "variant": "async",
+     "explore_fraction": 0.0},
 )
 
 
@@ -216,6 +220,8 @@ def _brute_force(problem, tech, local_slots: int, cache_dir: Path,
             "probes": int(probe_count),
             "status": row.status,
             "score": None if view is None or not view.eligible else view.score,
+            "delay_late_s": row.delay_late_s,
+            "um_per_bit": row.um_per_bit,
         }
     best_key = _identity_key(best.route, best.max_tran_ns)
     print(f"brute force done in {time.monotonic() - started:.1f} s; "
@@ -477,6 +483,67 @@ def _time_to_optimum(problem, rows, refs, completions,
     return best_time, points
 
 
+def _true_front(brute: dict, brute_cache: Path) -> list[str]:
+    """The true Pareto front of the brute-force feasible domain points over
+    delay and um_per_bit, as identity keys."""
+    points = brute.get("points") or {}
+    metrics: dict[str, tuple[float, float]] = {}
+    for key, record in points.items():
+        if record.get("score") is None:
+            continue
+        delay = record.get("delay_late_s")
+        if delay is None:
+            delay = record.get("delay_worst_s")
+        um_per_bit = record.get("um_per_bit")
+        if delay is not None and um_per_bit is not None:
+            metrics[key] = (float(delay), float(um_per_bit))
+    if not metrics:
+        # Older brute.json files only stored scores; recover the two metrics
+        # from the recorded solves, matching the same identity key format.
+        solves = brute_cache / "solves.jsonl"
+        if solves.is_file():
+            for line in solves.read_text().splitlines():
+                try:
+                    doc = json.loads(line)
+                except ValueError:
+                    continue
+                route = doc.get("route")
+                if route is None or doc.get("status") != "met":
+                    continue
+                delay = doc.get("delay_late_s")
+                if delay is None:
+                    delay = doc.get("delay_worst_s")
+                um_per_bit = doc.get("um_per_bit")
+                if delay is None or um_per_bit is None:
+                    continue
+                route_doc = dict(route)
+                route_doc["_max_tran_ns"] = round(
+                    float(doc.get("max_tran_s", 0.0)) * 1e9, 9)
+                key = json.dumps(route_doc, sort_keys=True,
+                                 separators=(",", ":"), default=str)
+                if key in points and points[key].get("score") is not None:
+                    metrics[key] = (float(delay), float(um_per_bit))
+    candidates = [(delay, um, key) for key, (delay, um) in metrics.items()]
+    front = []
+    for delay, um, key in candidates:
+        if not any(other_delay <= delay and other_um <= um
+                   and (other_delay < delay or other_um < um)
+                   for other_delay, other_um, _other_key in candidates):
+            front.append(key)
+    return sorted(front)
+
+
+def _front_recovery(front_keys: list[str], completions: dict[str, float],
+                    budget: float) -> float:
+    if not front_keys:
+        return 1.0
+    found = sum(
+        1 for key in front_keys
+        if (finish := completions.get(key)) is not None
+        and finish <= budget + 1e-9)
+    return found / len(front_keys)
+
+
 def _format(value, spec: str = ".4g") -> str:
     if value is None:
         return "n/a"
@@ -542,6 +609,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     true_score = float(brute["true_score"])
     points = brute["points"]
+    true_front = _true_front(brute, brute_cache)
+    print(f"true Pareto front (delay, um_per_bit): {len(true_front)} points",
+          flush=True)
 
     tech_by_slots = {}
     for slots in args.slots:
@@ -594,6 +664,10 @@ def main(argv: list[str] | None = None) -> int:
                     score = _best_until(problem, found.rows, found.refs,
                                         run["completions"], budget)
                     gaps.append(_gap(score, true_score))
+                frontal = [
+                    _front_recovery(true_front, run["completions"], budget)
+                    for budget in budgets
+                ]
                 elapsed = float(run["elapsed"])
                 opt_time, opt_points = _time_to_optimum(
                     problem, found.rows, found.refs, run["completions"],
@@ -615,6 +689,10 @@ def main(argv: list[str] | None = None) -> int:
                     "gap_at_25pct": gaps[1],
                     "gap_at_50pct": gaps[2],
                     "gap_at_100pct": gaps[3],
+                    "front_at_10pct": frontal[0],
+                    "front_at_25pct": frontal[1],
+                    "front_at_50pct": frontal[2],
+                    "front_at_100pct": frontal[3],
                     "time_to_optimum_s": opt_time,
                     "points_to_optimum": opt_points,
                     "stopped": found.stopped,
@@ -627,6 +705,10 @@ def main(argv: list[str] | None = None) -> int:
                     f"gap={_format(run['final_gap'])} "
                     f"gap10={_format(gaps[0])} gap25={_format(gaps[1])} "
                     f"gap50={_format(gaps[2])} gap100={_format(gaps[3])} "
+                    f"front10={_format(frontal[0], '.2f')} "
+                    f"front25={_format(frontal[1], '.2f')} "
+                    f"front50={_format(frontal[2], '.2f')} "
+                    f"front100={_format(frontal[3], '.2f')} "
                     f"opt@{_format(opt_time, '.0f')}s/{opt_points}pts "
                     f"({found.stopped})",
                     flush=True)
@@ -656,6 +738,14 @@ def main(argv: list[str] | None = None) -> int:
                 "gap_at_25pct_mean": _mean_optional(r["gap_at_25pct"] for r in group),
                 "gap_at_50pct_mean": _mean_optional(r["gap_at_50pct"] for r in group),
                 "gap_at_100pct_mean": _mean_optional(r["gap_at_100pct"] for r in group),
+                "front_at_10pct_mean": _mean_optional(
+                    r["front_at_10pct"] for r in group),
+                "front_at_25pct_mean": _mean_optional(
+                    r["front_at_25pct"] for r in group),
+                "front_at_50pct_mean": _mean_optional(
+                    r["front_at_50pct"] for r in group),
+                "front_at_100pct_mean": _mean_optional(
+                    r["front_at_100pct"] for r in group),
                 "time_to_optimum_s_mean": _mean_optional(
                     r["time_to_optimum_s"] for r in group),
                 "points_to_optimum_mean": _mean_optional(
@@ -664,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
     document = {
         "domain_points": brute["domain_points"],
         "true_score": true_score,
+        "true_front_points": len(true_front),
         "local_slots": brute.get("local_slots"),
         "slots": list(args.slots),
         "seeds": args.seeds,
@@ -687,6 +778,17 @@ def main(argv: list[str] | None = None) -> int:
             f"{_format(row['final_gap_max'], '7.4g')} "
             f"{_format(row['time_to_optimum_s_mean'], '7.0f')} "
             f"{_format(row['points_to_optimum_mean'], '6.1f')}",
+            flush=True)
+    print("\nPareto-front recovery (mean fraction of true delay/um_per_bit front):",
+          flush=True)
+    print("slots mode       front10 front25 front50 front100", flush=True)
+    for row in summary:
+        print(
+            f"{row['slots']:5d} {row['mode']:10s} "
+            f"{_format(row['front_at_10pct_mean'], '7.3f')} "
+            f"{_format(row['front_at_25pct_mean'], '7.3f')} "
+            f"{_format(row['front_at_50pct_mean'], '7.3f')} "
+            f"{_format(row['front_at_100pct_mean'], '8.3f')}",
             flush=True)
     print(f"wrote {output}", flush=True)
     return 0
