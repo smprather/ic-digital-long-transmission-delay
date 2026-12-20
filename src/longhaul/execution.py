@@ -9,6 +9,7 @@ committing its queue, resource or filesystem settings to the rest of Longhaul.
 from __future__ import annotations
 
 import contextvars
+import inspect
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from longhaul.compute import LOCAL
+from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.ngspice import CancelToken, raise_if_cancelled
@@ -29,6 +31,19 @@ if TYPE_CHECKING:
 
 # How many times a deck is rebuilt with a longer stop time before it gives up.
 DEFAULT_RETRIES = 6
+
+
+def _accepts_keyword(fn, keyword: str) -> bool:
+    """Whether `fn` can be called with `keyword=...` (a parameter or **kwargs)."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    named = parameters.get(keyword)
+    if named is not None and named.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD
+               for parameter in parameters.values())
 
 
 @dataclass(frozen=True)
@@ -44,6 +59,9 @@ class ProbeJob:
     simulator_identity: str = ""
     simulator_args: tuple[str, ...] = ()
     timeout_s: float | None = None  # None: the executor's configured deadline
+    # Per-deck simulator timeout in minutes (spice.deck_timeout_min; 0 = none).
+    # None leaves the backend/executor default.
+    deck_timeout_min: float | None = None
 
     def retry_count(self, default: int = DEFAULT_RETRIES) -> int:
         return default if self.retries is None else self.retries
@@ -118,9 +136,14 @@ class LocalExecutor:
             # retries; with no client the deck simply runs.
             slot = self.client.slot(LOCAL, cancel) if self.client is not None else nullcontext()
             with slot:
+                extra = {}
+                if (job.deck_timeout_min is not None
+                        and _accepts_keyword(self.backend.run_with_retry,
+                                             "deck_timeout_min")):
+                    extra["deck_timeout_min"] = job.deck_timeout_min
                 return self.backend.run_with_retry(
                     lambda tstop_s: job.make_deck(edge, tstop_s), work_dir, cancel,
-                    retries=job.retry_count(self.retries))
+                    retries=job.retry_count(self.retries), **extra)
 
         outcomes: dict[str, EdgeOutcome] = {}
         errors: dict[str, SimulationFailed] = {}
@@ -156,9 +179,11 @@ def _lsf_executor(settings: "LsfSettings", tech: "Tech",
     work_dir = getattr(tech, "farm_dir", None)
     sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
         getattr(tech.cfg, "simulator_args", ()))
+    deck_timeout = getattr(tech.cfg, "deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN)
     return LsfExecutor(settings, simulator_id=tech.transient_backend.simulator_identity,
                        backend_identity=tech.transient_backend.identity,
                        simulator_args=sim_args,
+                       deck_timeout_min=deck_timeout,
                        explain_pending=explain_pending, work_dir=work_dir,
                        client=client_of() if client_of is not None else None)
 

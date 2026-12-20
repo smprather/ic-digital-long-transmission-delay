@@ -21,7 +21,7 @@ When a step is confirmed, record the Spectre version (`spectre -W`) next to it i
     - `.end`.
 
   The design rule: a card both simulators read stays shared, and anything only Spectre needs goes in `render_spectre`, in the Spectre language if SPICE mode has no card for it.
-- **Command:** `spectre.run_spectre_deck` runs `spectre -format psfascii -raw <edge>.raw +log <edge>.spectre.log [*spice.simulator_args] <edge>.sp`; any configured `spice.simulator_args` (`*extra`) are inserted after `+log` and before the deck filename. A non-zero exit status is a failure.
+- **Command:** `spectre.run_spectre_deck` runs `spectre -format psfascii -raw <edge>.raw +log <edge>.spectre.log [*spice.simulator_args] <edge>.sp`; any configured `spice.simulator_args` (`*extra`) are inserted after `+log` and before the deck filename. The deck runs under `spice.deck_timeout_min` (default 10 min; `0` disables the timeout; a timeout names that key), and a non-zero exit status is a failure.
 - **Output:** `<edge>.raw/timeSweep.tran.tran` if it exists, else `<edge>.raw/timeSweep.tran`: the name Spectre gives the first SPICE `.tran`. `psf.read_psf_ascii` reads it.
 - **Measurements:** computed in Python (`measure.evaluate`) from the saved waveforms, with ngspice `meas` semantics: first crossing, linear interpolation, trapezoid integrals.
 - **Identity:** the output of `spectre -W`, the sha256 of the `spectre` on the PATH, and both `spectre_DEFAULTS` and `SPECTRE_DEFAULTS` independently when present (`spectre.spectre_identity`). It is part of every probe key, so cached results never mix Spectre versions or site default options.
@@ -136,7 +136,7 @@ Spectre's SPICE mode also accepts HSPICE `.measure` statements. Use them once as
   Each must exit non-zero, and longhaul's error must quote the log.
 - **If not:**
   - If Spectre exits 0 after errors, make `run_spectre_deck` read the log's final `spectre completes with N errors` line and fail when N > 0.
-  - Decide whether "no license" should fail at once or wait. A long license queue can run into `DECK_TIMEOUT_S` (600 s).
+  - Decide whether "no license" should fail at once or wait. A long license queue can run into `spice.deck_timeout_min` (default 10 min).
 - **Check an infeasible cycle:** set `max_tran_ns` too short for one route. Cycle probes set `retries=0` and use the fixed `CycleTiming.tstop_s` (quiet window plus two periods), so an unsettled cycle does not retry with a doubled stop time: it returns `infeasible` with its reason and is cached like any other probe result.
 
 ## 8. The farm

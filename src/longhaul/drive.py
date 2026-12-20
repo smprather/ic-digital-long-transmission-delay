@@ -11,7 +11,12 @@ import uuid
 from pathlib import Path
 
 from longhaul.cache import _digest, drive_key_parts
-from longhaul.config import resolve_models, spice_include, spice_token
+from longhaul.config import (
+    DEFAULT_DECK_TIMEOUT_MIN,
+    resolve_models,
+    spice_include,
+    spice_token,
+)
 from longhaul.deck import Deck, _cell_lines
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.logging_setup import logger
@@ -68,6 +73,10 @@ def _simulator_args(tech) -> tuple[str, ...]:
     if getattr(cfg, "simulator", "ngspice") != "ngspice":
         return ()
     return tuple(getattr(cfg, "simulator_args", ()))
+
+
+def _deck_timeout_min(tech) -> float:
+    return float(getattr(tech.cfg, "deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN))
 
 
 def _pwl(points: list[tuple[float, float]]) -> str:
@@ -244,7 +253,8 @@ def cell_drive_ohms(tech, cell, cancel: CancelToken | None = None) -> float:
         staging.mkdir()
         log = logger("drive")
         try:
-            out = run_deck(deck, staging, cancel, simulator_args=args)
+            out = run_deck(deck, staging, cancel, simulator_args=args,
+                           deck_timeout_min=_deck_timeout_min(tech))
         except Cancelled:
             shutil.rmtree(staging, ignore_errors=True)
             raise

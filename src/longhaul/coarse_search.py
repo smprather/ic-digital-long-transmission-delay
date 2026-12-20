@@ -18,6 +18,7 @@ from longhaul.active_deck import (
     transition,
 )
 from longhaul.compute import PREPARATION
+from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN
 from longhaul.deck import (
     QUIET_S,
     AccuracyMode,
@@ -320,7 +321,9 @@ class FastStageSeed:
         job = ProbeJob(key=f"seed-{key}", make_deck=lambda _edge, _tstop: deck, retries=0,
                        decks=(deck.edge,), backend_identity=backend.identity,
                        simulator_identity=getattr(backend, "simulator_identity", ""),
-                       simulator_args=tuple(args))
+                       simulator_args=tuple(args),
+                       deck_timeout_min=float(getattr(
+                           self.tech.cfg, "deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN)))
         runs = None
         try:
             outcome = self.executor.run_probe(job, work_dir, progress=self.progress,

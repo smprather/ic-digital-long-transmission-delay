@@ -177,6 +177,20 @@ def test_local_executor_takes_one_slot_per_edge_deck():
     assert client.held(LOCAL) == 0 and budget.in_use(LOCAL) == 0
 
 
+def test_local_executor_passes_the_job_deck_timeout():
+    seen = []
+
+    def run_with_retry(make_deck, work_dir, cancel, retries=6, deck_timeout_min=None):
+        seen.append(deck_timeout_min)
+        deck = make_deck(None)
+        return deck, SimulationOutput({name: 1.0 for name in deck.names}, "log", 0.1, 1)
+
+    job = ProbeJob(key="k", make_deck=lambda edge, tstop: _deck(edge, tstop or 1e-9),
+                   decks=("rise",), deck_timeout_min=0.0)
+    LocalExecutor(_backend(run_with_retry)).run_probe(job, Path("/tmp"))
+    assert seen == [0.0]
+
+
 def test_local_executor_retries_inside_one_slot():
     budget = ComputeBudget(local=4)
     client = budget.client("study", interactive=False)

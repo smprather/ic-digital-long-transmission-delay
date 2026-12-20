@@ -252,6 +252,13 @@ class ExecutionSettingsPage(QScrollArea):
             "local simulator launches across Solve, Sweep and Optimize."
         )
         local_form.addRow("Max local jobs (0 = automatic)", self.local_max_jobs_edit)
+        self.deck_timeout_edit = QLineEdit()
+        self.deck_timeout_edit.setToolTip(
+            "Sets spice.deck_timeout_min in config.toml: per-deck simulator "
+            "timeout in minutes for ngspice, Spectre and the drive measurement "
+            "(0 = no timeout)."
+        )
+        local_form.addRow("Deck timeout (min, 0 = none)", self.deck_timeout_edit)
         layout.addLayout(local_form)
 
         self.lsf_enabled = QCheckBox("Enable LSF for Sweep and Optimize")
@@ -281,6 +288,7 @@ class ExecutionSettingsPage(QScrollArea):
         layout.addStretch(1)
 
         self.local_max_jobs_edit.textChanged.connect(self._notify_edited)
+        self.deck_timeout_edit.textChanged.connect(self._notify_edited)
         self.stage_inputs.toggled.connect(self._notify_edited)
         self.lsf_enabled.toggled.connect(self.lsf_fields.setEnabled)
         self.lsf_enabled.toggled.connect(self._notify_edited)
@@ -293,6 +301,7 @@ class ExecutionSettingsPage(QScrollArea):
         self._configured = cfg.execution_lsf is not None
         lsf = cfg.execution_lsf or self._DEFAULT_LSF
         self.local_max_jobs_edit.setText(str(cfg.local_max_jobs))
+        self.deck_timeout_edit.setText(f"{cfg.deck_timeout_min:g}")
         self.lsf_enabled.setChecked(lsf.enabled)
         self.lsf_fields.setEnabled(lsf.enabled)
         self.stage_inputs.setChecked(lsf.stage_inputs)
@@ -314,6 +323,11 @@ class ExecutionSettingsPage(QScrollArea):
         local = self._number(self.local_max_jobs_edit.text(), int, "execution.local_max_jobs")
         if local < 0:
             raise ConfigError("execution.local_max_jobs must be at least 0")
+        timeout = self._number(self.deck_timeout_edit.text(), float,
+                               "spice.deck_timeout_min")
+        if not (math.isfinite(timeout) and timeout >= 0):
+            raise ConfigError(
+                f"spice.deck_timeout_min must be finite and >= 0, got {timeout!r}")
         enabled = self.lsf_enabled.isChecked()
         lsf = None
         if enabled or self._configured:
@@ -327,7 +341,8 @@ class ExecutionSettingsPage(QScrollArea):
                 elif key != "memory_limit_mb" or text:
                     table[key] = self._number(text, parse, f"execution.lsf.{key}")
             lsf = parse_lsf_settings(table)
-        return {"local_max_jobs": local, "execution_lsf": lsf}
+        return {"local_max_jobs": local, "deck_timeout_min": timeout,
+                "execution_lsf": lsf}
 
 
 class OptimizeTablePage(QWidget):
@@ -729,6 +744,7 @@ class ConfigDialog(QDialog):
                 tran_step_divisor=values["tran_step_divisor"],
                 mesh_rc_fraction=values["mesh_rc_fraction"],
                 local_max_jobs=values["local_max_jobs"],
+                deck_timeout_min=values["deck_timeout_min"],
                 execution_lsf=values["execution_lsf"],
                 optimize_column_order=values["optimize_column_order"],
                 optimize_hidden_columns=values["optimize_hidden_columns"],

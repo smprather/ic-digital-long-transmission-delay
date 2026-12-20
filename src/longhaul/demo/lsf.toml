@@ -332,6 +332,9 @@ simulator_args = []
 # Extra lines inserted into every simulated SPICE deck before the analysis
 # runs (e.g. ".option reltol=1e-4" or Spectre simulator options blocks).
 deck_lines = []
+# Per-deck simulator timeout in minutes for ngspice, Spectre and the drive
+# measurement; 0 = no timeout. Not part of the probe key.
+deck_timeout_min = 10.0
 
 # Transistor netlists: the catalog's cells and their `.subckt` port order; decks
 # include the extracted netlists, never these. Every selectable cell needs a

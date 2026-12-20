@@ -22,6 +22,7 @@ from longhaul.cache import (
     publish_atomic,
     run_settings,
 )
+from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN
 from longhaul.deck import QUIET_S, Deck, measured_arrivals
 from longhaul.errors import Cancelled, ConfigError, SimulationFailed
 from longhaul.execution import EdgeFailure, LocalExecutor, ProbeExecutor, ProbeJob
@@ -681,7 +682,9 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
         key=key, make_deck=make_deck, retries=0, decks=("cycle",),
         backend_identity=tech.transient_backend.identity,
         simulator_identity=tech.transient_backend.simulator_identity,
-        simulator_args=sim_args)
+        simulator_args=sim_args,
+        deck_timeout_min=float(getattr(
+            tech.cfg, "deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN)))
 
 
 def simulate(tech: Tech, route: RouteInputs, n_stages: int,
@@ -839,7 +842,9 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
     job = ProbeJob(key=key, make_deck=make_deck, retries=0, decks=(CYCLE,),
                    backend_identity=tech.transient_backend.identity,
                    simulator_identity=tech.transient_backend.simulator_identity,
-                   simulator_args=sim_args)
+                   simulator_args=sim_args,
+                   deck_timeout_min=float(getattr(
+                       tech.cfg, "deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN)))
     try:
         outcome = executor.run_probe(job, staging, progress=progress, cancel=cancel)
     except EdgeFailure as failure:

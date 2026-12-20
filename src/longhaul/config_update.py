@@ -127,6 +127,10 @@ OPTIONS: tuple[Option, ...] = (
         "Extra lines inserted into every simulated SPICE deck before the\n"
         "analysis runs (for example .option cards or Spectre simulator\n"
         "options blocks)."),
+    Option(
+        "spice.deck_timeout_min", 10.0,
+        "Per-deck simulator timeout in minutes for ngspice, Spectre and the\n"
+        "drive measurement; 0 = no timeout. Not part of the probe key."),
 )
 
 # Config keys that were removed but still load (ignored by runs): `check`
@@ -693,6 +697,7 @@ def update_reduce_settings(
     tran_step_divisor: object = None,
     local_max_jobs: int | None = None,
     execution_lsf: LsfSettings | None = None,
+    deck_timeout_min: float | None = None,
     optimize_column_order: Sequence[str] | None = None,
     optimize_hidden_columns: Sequence[str] | None = None,
 ) -> None:
@@ -803,6 +808,14 @@ def update_reduce_settings(
     ):
         raise ConfigError(
             f"config key execution.local_max_jobs must be an integer of at least 0, got {local_max_jobs!r}")
+    if deck_timeout_min is not None and (
+        isinstance(deck_timeout_min, bool)
+        or not isinstance(deck_timeout_min, (int, float))
+        or not (math.isfinite(float(deck_timeout_min)) and float(deck_timeout_min) >= 0)
+    ):
+        raise ConfigError(
+            "config key spice.deck_timeout_min must be finite and >= 0, "
+            f"got {deck_timeout_min!r}")
     original = path.read_text(encoding="utf-8")
     doc = _parse_toml_doc(path, original)
     reduce_table = _ensure_toml_table(doc, "spice.lpe.reduce")
@@ -844,6 +857,10 @@ def update_reduce_settings(
                 value = (fraction_setting.default if not fraction_setting.layers else
                          {"default": fraction_setting.default, **fraction_setting.layers})
                 _set_key_preserving_comments(path_table, "mesh_rc_fraction", value)
+    if deck_timeout_min is not None:
+        spice = _ensure_toml_table(doc, "spice")
+        _set_key_preserving_comments(
+            spice, "deck_timeout_min", float(deck_timeout_min))
     if local_max_jobs is not None:
         execution = _ensure_toml_table(doc, "execution")
         if local_max_jobs or "local_max_jobs" in execution:

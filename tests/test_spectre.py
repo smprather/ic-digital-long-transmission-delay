@@ -163,7 +163,7 @@ _FAKE_SPECTRE = """#!/bin/sh
 for a in "$@"; do
   if [ "$a" = "-W" ]; then echo "{banner}" {banner_to}; exit 0; fi
 done
-last=""; raw=""; prev=""
+{pause}last=""; raw=""; prev=""
 for a in "$@"; do
   if [ "$prev" = "-raw" ]; then raw="$a"; fi
   prev="$a"; last="$a"
@@ -177,12 +177,14 @@ exit {code}
 
 
 def _fake_spectre(tmp_path, monkeypatch, psf, code=0, out_name="timeSweep.tran",
-                  banner="sub-version 23.1.0.063.isr8 64bit (fake)", banner_to=""):
+                  banner="sub-version 23.1.0.063.isr8 64bit (fake)", banner_to="",
+                  pause=""):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     script = bin_dir / "spectre"
     script.write_text(_FAKE_SPECTRE.format(psf=psf, out_name=out_name, code=code,
-                                           banner=banner, banner_to=banner_to))
+                                           banner=banner, banner_to=banner_to,
+                                           pause=pause))
     script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     return script
@@ -199,6 +201,49 @@ def _spectre_deck(pdk, r=None):
     return build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "cycle", end=end,
                               netlists={c.name: cfg.netlists[0] for c in cells},
                               drive_ohms=1000.0)
+
+
+def test_spectre_deck_timeout_names_the_key_and_zero_disables(
+        pdk, tmp_path, monkeypatch):
+    deck = _spectre_deck(pdk)
+    _fake_spectre(tmp_path, monkeypatch, tmp_path / "missing.tran",
+                  pause="sleep 30\n")
+    work = tmp_path / "timeout"
+    with pytest.raises(
+            SimulationFailed,
+            match=r"timed out after 0\.01 min \(spice\.deck_timeout_min; 0 = no limit\)"
+    ) as error:
+        SpectreTransientBackend("fake", deck_timeout_min=0.01).run_deck(
+            deck, work, None)
+    assert "spectre" in str(error.value) and "cycle deck" in str(error.value)
+    assert work / "cycle.log" in error.value.log_paths
+
+    psf = _ideal_psf(pdk, tmp_path, deck=deck)
+    _fake_spectre(tmp_path, monkeypatch, psf, pause="sleep 0.25\n")
+    with pytest.raises(SimulationFailed, match=r"spice\.deck_timeout_min"):
+        SpectreTransientBackend("fake", deck_timeout_min=0.001).run_deck(
+            deck, tmp_path / "tiny", None)
+    out = SpectreTransientBackend("fake", deck_timeout_min=0).run_deck(
+        deck, tmp_path / "none", None)
+    assert out.values["at1_rise"] - out.values["a_rise"] == pytest.approx(
+        10e-12, rel=1e-6)
+
+
+def test_spectre_backend_passes_the_configured_deck_timeout(tmp_path, monkeypatch):
+    from longhaul import spectre as spectre_mod
+
+    seen = []
+
+    def fake_run(_deck, _path, _cancel, simulator_args=(), deck_timeout_min=10.0):
+        seen.append(deck_timeout_min)
+        return RunOutput({}, "", 0.0)
+
+    from longhaul.deck import Deck
+
+    monkeypatch.setattr(spectre_mod, "run_spectre_deck", fake_run)
+    deck = Deck("* x\n", "cycle", 1, 1e-9, (), 1.0)
+    SpectreTransientBackend("fake", deck_timeout_min=0).run_deck(deck, tmp_path, None)
+    assert seen == [0.0]
 
 
 def _ideal_psf(pdk, tmp_path, held=False, deck=None):
@@ -544,7 +589,7 @@ def test_spectre_retry_snapshots_attempt_files(tmp_path):
     from longhaul.transient import SimulationOutput
 
     class Flaky(SpectreTransientBackend):
-        def run_deck(self, deck, work_dir, cancel):
+        def run_deck(self, deck, work_dir, cancel, *, deck_timeout_min=None):
             (work_dir / f"{deck.edge}.sp").write_text(f"deck {deck.tstop_s}")
             (work_dir / f"{deck.edge}.log").write_text(f"log {deck.tstop_s}")
             (work_dir / f"{deck.edge}.spectre.log").write_text(

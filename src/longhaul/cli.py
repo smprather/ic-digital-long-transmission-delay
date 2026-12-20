@@ -236,6 +236,8 @@ def _check(args) -> int:
         print(f"simulator args: {shlex.join(tech.cfg.simulator_args)}")
     if tech.cfg.deck_lines:
         print(f"deck lines: {len(tech.cfg.deck_lines)} line(s)")
+    print(f"deck timeout: {tech.cfg.deck_timeout_min:g} min "
+          "(spice.deck_timeout_min; 0 = no limit)")
     lsf = getattr(tech.cfg, "execution_lsf", None)
     if lsf is not None and lsf.enabled:
         from longhaul.lsf import job_spec, submit_argv
@@ -431,13 +433,26 @@ def _calibrate(args) -> int:
             layers=args.layers, overrides=overrides,
             max_cases_per_layer=args.max_cases_per_layer, jobs=args.jobs,
             cancel=cancel, progress=say, report_dir=report_dir)
+    for entry in result.failed:
+        detail = (f"FAILED case {entry.get('case')}: {entry.get('layer')} "
+                  f"drive {entry.get('drive')}")
+        if entry.get("n_stages") is not None:
+            detail += f" N={entry['n_stages']}"
+        detail += (f" ({entry.get('phase', 'reference')}): "
+                   f"{entry.get('reason')}")
+        print(detail, file=sys.stderr, flush=True)
+        for log in entry.get("logs", ()):
+            print(f"  log: {log}", file=sys.stderr, flush=True)
     if args.json:
         print(json.dumps(result.to_json(), indent=2))
     else:
         print(result.markdown(), end="")
     if report_dir is not None:
         say(f"wrote {report_dir / 'calibration.md'} and {report_dir / 'calibration.json'}")
-    return 0
+    measured_layers = {layer.layer for layer in result.layers
+                       if layer.case_count > 0}
+    failed_layers = {entry.get("layer") for entry in result.failed}
+    return 1 if failed_layers - measured_layers else 0
 
 
 def _point_line(k: int, total: int, pr: PointResult, x_param: str) -> str:

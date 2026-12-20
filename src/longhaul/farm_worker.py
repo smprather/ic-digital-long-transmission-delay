@@ -9,7 +9,9 @@ submitter's live objects or environment.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import math
 import os
 import shutil
 import socket
@@ -17,6 +19,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN
 from longhaul.deck import Deck
 from longhaul.errors import MeasurementMissing, SimulationFailed
 from longhaul.measure import measure_from_json, signal_from_json
@@ -41,8 +44,21 @@ def _copy(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
+def _accepts_keyword(fn, keyword: str) -> bool:
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    named = parameters.get(keyword)
+    if named is not None and named.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD
+               for parameter in parameters.values())
+
+
 def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn,
-              simulator_args: tuple[str, ...] = ()) -> dict:
+              simulator_args: tuple[str, ...] = (),
+              deck_timeout_min: float | None = None) -> dict:
     """Run one edge's attempts in order, keeping the first that measures fully."""
     edge = item["edge"]
     for index, attempt in enumerate(item["attempts"]):
@@ -51,8 +67,13 @@ def _run_edge(item: dict, scratch: Path, result_dir: Path, run_deck_fn,
         if digest != attempt["sha256"]:
             raise SimulationFailed(f"{edge}: the deck text does not match its digest")
         try:
-            output = (run_deck_fn(deck, scratch, None, simulator_args=simulator_args)
-                      if simulator_args else run_deck_fn(deck, scratch, None))
+            kwargs = {}
+            if simulator_args:
+                kwargs["simulator_args"] = simulator_args
+            if (deck_timeout_min is not None
+                    and _accepts_keyword(run_deck_fn, "deck_timeout_min")):
+                kwargs["deck_timeout_min"] = deck_timeout_min
+            output = run_deck_fn(deck, scratch, None, **kwargs)
         except MeasurementMissing:
             # Keep the failed attempt's deck and logs, then retry longer.
             for suffix in ("sp", "log", "spectre.log"):
@@ -113,6 +134,13 @@ def run_request(request_path: Path, response_path: Path, *, backends=None) -> in
         print("longhaul farm worker: invalid simulator_args in request", file=sys.stderr)
         return 2
     sim_args = tuple(raw_args)
+    raw_timeout = request.get("deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN)
+    if (isinstance(raw_timeout, bool)
+            or not isinstance(raw_timeout, (int, float))
+            or not (math.isfinite(float(raw_timeout)) and float(raw_timeout) >= 0)):
+        print("longhaul farm worker: invalid deck_timeout_min in request", file=sys.stderr)
+        return 2
+    deck_timeout_min = float(raw_timeout)
     run_deck_fn, identity_fn = backends[prefix]
     result_dir = request_path.parent / "result"
     result_dir.mkdir(exist_ok=True)
@@ -122,7 +150,8 @@ def run_request(request_path: Path, response_path: Path, *, backends=None) -> in
     try:
         with ThreadPoolExecutor(max_workers=len(request["edges"]) or 1) as pool:
             futures = {item["edge"]: pool.submit(
-                _run_edge, item, scratch, result_dir, run_deck_fn, sim_args)
+                _run_edge, item, scratch, result_dir, run_deck_fn, sim_args,
+                deck_timeout_min)
                 for item in request["edges"]}
         edges = {edge: future.result() for edge, future in futures.items()}
         # This host's own identity, computed here and not echoed from the request.

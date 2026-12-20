@@ -38,7 +38,7 @@ from longhaul.active_deck import (
 )
 from longhaul.coarse_search import _partial_worst_s, slew_deck
 from longhaul.compute import PREPARATION
-from longhaul.config import DEFAULT_MESH, LayerSetting
+from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN, DEFAULT_MESH, LayerSetting
 from longhaul.deck import QUIET_S, AccuracyMode, nearest_coarse_tran
 from longhaul.errors import (
     Cancelled,
@@ -100,6 +100,8 @@ class Metrics:
     infeasible: str | None = None
     key: str | None = None
     cached: bool = False
+    failed: str | None = None
+    log_paths: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
         return {
@@ -110,6 +112,8 @@ class Metrics:
             "wall_s": _json_num(self.wall_s),
             "seconds": _json_num(self.seconds),
             "infeasible": self.infeasible,
+            "failed": self.failed,
+            "log_paths": list(self.log_paths),
             "key": self.key,
             "cached": self.cached,
         }
@@ -257,6 +261,7 @@ class CalibrationResult:
     simulations: int = 0
     report_dir: Path | None = None
     config: str | None = None
+    failed: tuple[dict[str, Any], ...] = ()
 
     def to_json(self) -> dict:
         doc = {
@@ -269,6 +274,7 @@ class CalibrationResult:
             "cases": [case.to_json() for case in self.cases],
             "layers": [layer.to_json() for layer in self.layers],
             "skipped": list(self.skipped),
+            "failed": list(self.failed),
             "verdict": self.verdict.to_json(),
             "snippet": self.snippet,
             "speedup_vs_reference": _json_num(self.verdict.speedup_vs_reference),
@@ -289,7 +295,8 @@ class CalibrationResult:
             "",
             f"- tolerance: {self.tolerance_pct:g}%",
             f"- max transition: {self.max_tran_ns:g} ns",
-            f"- cases measured: {len(self.cases)} (skipped {len(self.skipped)})",
+            (f"- cases measured: {len(self.cases)} "
+             f"(skipped {len(self.skipped)}, failed {len(self.failed)})"),
             f"- solves: {self.solves}, simulations: {self.simulations}",
             f"- wall: {_sec_text(self.wall_s)}",
             "",
@@ -364,6 +371,20 @@ class CalibrationResult:
                 if skip.get("n_stages") is not None:
                     detail += f" N={skip['n_stages']}"
                 detail += f" ({skip.get('phase', 'case')}): {skip.get('reason')}"
+                lines.append(detail)
+
+        if self.failed:
+            lines += ["", "## Failed cases", ""]
+            for failure in self.failed:
+                detail = (f"- FAILED case {failure.get('case')} "
+                          f"{failure.get('layer')} drive {failure.get('drive')}")
+                if failure.get("n_stages") is not None:
+                    detail += f" N={failure['n_stages']}"
+                detail += (f" ({failure.get('phase', 'reference')}): "
+                           f"{failure.get('reason')}")
+                logs = failure.get("logs") or []
+                if logs:
+                    detail += "; logs: " + ", ".join(logs)
                 lines.append(detail)
 
         lines += [
@@ -494,7 +515,8 @@ def _probe_worst_tran(probe: Any) -> float | None:
 
 def _metrics_from_probe(probe: Any, wall_s: float) -> Metrics:
     if probe is None:
-        return Metrics(None, None, None, None, wall_s, 0.0, "no simulation result")
+        return Metrics(None, None, None, None, wall_s, 0.0,
+                       failed="no simulation result")
     seconds = _number(_attr(probe, "seconds", _attr(probe, "wall_s", 0.0))) or 0.0
     infeasible = _attr(probe, "infeasible", None)
     key = _attr(probe, "key", None)
@@ -553,13 +575,13 @@ def _worst_deviations(deviations: Mapping[str, float]) -> float:
 
 
 def _reference_usable(metrics: Metrics) -> bool:
-    return (metrics.infeasible is None
+    return (metrics.infeasible is None and metrics.failed is None
             and all((v := _metric_value(metrics, m)) is not None
                     and math.isfinite(v) and v > 0 for m in VERDICT_METRICS))
 
 
 def _usable_metrics(metrics: Metrics) -> bool:
-    return (metrics.infeasible is None
+    return (metrics.infeasible is None and metrics.failed is None
             and all((v := _metric_value(metrics, m)) is not None
                     and math.isfinite(v) for m in VERDICT_METRICS))
 
@@ -640,6 +662,7 @@ def _variant_tech(tech: Any, *, divisor: float, fraction: float) -> Any:
         mesh_rc_fraction=LayerSetting(default=float(fraction), layers={}),
         accurate_mesh=False,
         mesh_pieces=None,
+        deck_timeout_min=0.0,
     )
     variant = copy.copy(tech)
     object.__setattr__(variant, "cfg", cfg)
@@ -880,6 +903,8 @@ def measure_coarse_tran(tech: Any, route: RouteInputs, n_stages: int,
             backend_identity=backend.identity,
             simulator_identity=getattr(backend, "simulator_identity", "") or "",
             simulator_args=tuple(args),
+            deck_timeout_min=float(getattr(
+                cfg, "deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN)),
         )
         if executor is not None:
             runner = executor
@@ -928,8 +953,9 @@ def _run_simulation(simulate_callable: Callable, tech: Any, route: RouteInputs,
         raise
     except (ConfigError, RouteError, SimulationFailed, OSError) as error:
         elapsed = time.monotonic() - started
+        logs = tuple(str(path) for path in getattr(error, "log_paths", ()))
         return replace(_metrics_from_probe(None, elapsed),
-                       infeasible=_clean_text(str(error)))
+                       failed=_clean_text(str(error)), log_paths=logs)
     elapsed = time.monotonic() - started
     if elapsed <= 0:
         elapsed = 1e-9
@@ -1038,6 +1064,12 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
         raise ValueError(f"jobs must be an integer of at least 1, got {jobs!r}")
     tolerance_pct = float(tolerance_pct)
     cfg = tech.cfg
+    # Calibration decks never use the per-deck timeout: they may legitimately
+    # run long, and the user can still stop the run with Ctrl-C.
+    if hasattr(cfg, "deck_timeout_min") and cfg.deck_timeout_min != 0:
+        cfg = replace(cfg, deck_timeout_min=0.0)
+        tech = copy.copy(tech)
+        object.__setattr__(tech, "cfg", cfg)
     limit_ns = cfg.default_max_tran_ns if max_tran_ns is None else max_tran_ns
     if (isinstance(limit_ns, bool) or not isinstance(limit_ns, (int, float))
             or not (math.isfinite(limit_ns) and limit_ns > 0)):
@@ -1136,6 +1168,7 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
     concurrency = _slots(tech, selected_executor, jobs)
     start_wall = time.monotonic()
     skipped: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
     simulations = 0
 
     route_items = [(layer, drive, routes[(layer, drive)])
@@ -1258,15 +1291,18 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
                         raise value
                     metrics = (value if isinstance(value, Metrics)
                                else replace(_metrics_from_probe(None, 0.0),
-                                            infeasible="invalid simulation result"))
+                                            failed="invalid simulation result"))
                     if kind == "reference":
                         case.reference = metrics
                         if not _reference_usable(metrics):
-                            if metrics.infeasible:
-                                reason = metrics.infeasible
+                            if metrics.infeasible is not None:
+                                abort_case(case, _clean_text(metrics.infeasible))
                             else:
-                                reason = "reference infeasible or missing metrics"
-                            abort_case(case, reason)
+                                fail_case(
+                                    case,
+                                    metrics.failed
+                                    or "reference simulation did not return usable metrics",
+                                    metrics.log_paths)
                             return
                     elif kind == "current":
                         case.current = metrics
@@ -1291,7 +1327,31 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
         skipped.append({
             "layer": case.layer, "drive": case.drive,
             "n_stages": case.n_stages, "phase": "reference",
-            "reason": reason,
+            "reason": _clean_text(reason),
+        })
+        layer_state = layer_states[case.layer]
+        layer_state.pending_cases -= 1
+        maybe_start_layer(layer_state)
+
+    def fail_case(case: _CasePlan, reason: str,
+                  log_paths: Sequence[str] = ()) -> None:
+        if case.closed:
+            return
+        case.closed = True
+        if case.cancel is not None:
+            case.cancel.cancel()
+        logs = [str(path) for path in log_paths]
+        failed.append({
+            "case": case.index,
+            "index": case.index,
+            "layer": case.layer,
+            "drive": case.drive,
+            "n_stages": case.n_stages,
+            "phase": "reference",
+            "status": "failed",
+            "reason": _clean_text(reason),
+            "logs": logs,
+            "log_paths": logs,
         })
         layer_state = layer_states[case.layer]
         layer_state.pending_cases -= 1
@@ -1303,24 +1363,24 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
         layer_state = layer_states[case.layer]
         reference = case.reference
         if reference is None or not _reference_usable(reference):
-            if isinstance(reference, Metrics) and reference.infeasible:
-                reason = reference.infeasible
+            if isinstance(reference, Metrics) and reference.infeasible is not None:
+                abort_case(case, reference.infeasible)
             elif reference is None:
-                reason = "reference simulation did not return a result"
+                fail_case(case, "reference simulation did not return a result")
             else:
-                reason = "reference infeasible or missing metrics"
-            skipped.append({
-                "layer": case.layer, "drive": case.drive,
-                "n_stages": case.n_stages, "phase": "reference",
-                "reason": reason,
-            })
+                fail_case(
+                    case,
+                    reference.failed
+                    or "reference simulation did not return usable metrics",
+                    reference.log_paths)
+            return
         else:
             for divisor in DIVISOR_SWEEP:
                 metrics = case.divisor_metrics.get(divisor)
                 if metrics is None:
                     metrics = replace(
                         _metrics_from_probe(None, 0.0),
-                        infeasible="missing sweep result")
+                        failed="missing sweep result")
                 case.divisor_worst[divisor] = _worst_deviations(
                     _deviations(metrics, reference))
             for fraction in FRACTION_SWEEP:
@@ -1328,7 +1388,7 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
                 if metrics is None:
                     metrics = replace(
                         _metrics_from_probe(None, 0.0),
-                        infeasible="missing sweep result")
+                        failed="missing sweep result")
                 case.fraction_worst[fraction] = _worst_deviations(
                     _deviations(metrics, reference))
             if case.current is not None and not _usable_metrics(case.current):
@@ -1374,7 +1434,7 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
                     metrics = (value if isinstance(value, Metrics)
                                else replace(
                                    _metrics_from_probe(None, 0.0),
-                                   infeasible="invalid simulation result"))
+                                   failed="invalid simulation result"))
                     case.combined_metrics[key] = metrics
                     ctx.metrics[case.index] = metrics
                     ctx.pending -= 1
@@ -1773,6 +1833,26 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
             seen.add(key)
             skipped_clean.append(item)
 
+        failed_clean: list[dict[str, Any]] = []
+        seen_failed: set[tuple] = set()
+        for item in sorted(
+                failed,
+                key=lambda entry: (
+                    layer_rank.get(entry.get("layer"), 1_000_000),
+                    drive_rank.get(entry.get("drive"), 1_000_000),
+                    -1 if entry.get("n_stages") is None
+                    else int(entry["n_stages"]),
+                    str(entry.get("reason", "")),
+                    tuple(entry.get("logs", ())),
+                )):
+            key = (item.get("layer"), item.get("drive"), item.get("n_stages"),
+                   item.get("phase"), item.get("reason"),
+                   tuple(item.get("logs", ())))
+            if key in seen_failed:
+                continue
+            seen_failed.add(key)
+            failed_clean.append(item)
+
         snippet, same, scalar_d, scalar_f, default_d, default_f = _snippet(
             layer_results, tolerance_pct)
         per_layer = {
@@ -1823,6 +1903,7 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
             cases=tuple(case_results),
             layers=tuple(layer_results),
             skipped=tuple(skipped_clean),
+            failed=tuple(failed_clean),
             verdict=verdict,
             snippet=snippet,
             wall_s=wall_s,

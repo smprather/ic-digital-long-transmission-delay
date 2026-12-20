@@ -337,12 +337,17 @@ def test_update_reduce_settings_writes_and_validates_the_search_keys(tmp_path):
     update_reduce_settings(
         copy, algorithm="ideal-cell", tau=1e-14, max_fill=6, r_threshold=0.0,
         short_body_to_rail=True, stimulus_ramp_ns=0.04,
-        max_tran_range_ns=(0.1, 1.5))
+        max_tran_range_ns=(0.1, 1.5), deck_timeout_min=2.5)
     loaded = load_config(copy)
     assert (loaded.stimulus_ramp_ns, loaded.max_tran_range_ns) == (0.04, (0.1, 1.5))
+    assert loaded.deck_timeout_min == 2.5
     assert "[solve]" in copy.read_text()
 
     before = copy.read_text()
+    with pytest.raises(ConfigError, match=r"spice\.deck_timeout_min"):
+        update_reduce_settings(
+            copy, algorithm="ideal-cell", tau=1e-14, max_fill=6,
+            r_threshold=0.0, short_body_to_rail=True, deck_timeout_min=-1.0)
     with pytest.raises(ConfigError, match=r"solve\.stimulus_ramp_ns"):
         update_reduce_settings(
             copy, algorithm="ideal-cell", tau=1e-14, max_fill=6,

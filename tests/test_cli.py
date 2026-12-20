@@ -1175,6 +1175,7 @@ def test_check_reports_simulator_args_and_deck_lines(pdk, tmp_path, monkeypatch,
         tech.cfg,
         simulator_args=("+aps", "+mt=2"),
         deck_lines=(".option reltol=1e-4", ".option method=gear"),
+        deck_timeout_min=0.0,
     )
     monkeypatch.setattr("longhaul.cli.load_tech", lambda *a, **k: tech)
 
@@ -1182,3 +1183,4 @@ def test_check_reports_simulator_args_and_deck_lines(pdk, tmp_path, monkeypatch,
     out = capsys.readouterr().out
     assert "simulator args: +aps +mt=2" in out
     assert "deck lines: 2 line(s)" in out
+    assert "deck timeout: 0 min (spice.deck_timeout_min; 0 = no limit)" in out

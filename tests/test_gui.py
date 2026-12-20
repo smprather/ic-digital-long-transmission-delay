@@ -3118,6 +3118,12 @@ def test_config_dialog_applies_and_saves_launch_limits_and_lsf_options(qtbot, pd
     dialog.tabs.setCurrentIndex(2)
     page = dialog.execution_page
     budget = tech.compute
+    assert page.deck_timeout_edit.text() == "10"
+    page.deck_timeout_edit.setText("-1")
+    dialog.save_button.click()
+    assert "spice.deck_timeout_min" in dialog.status_label.text()
+    assert config.read_text() == original
+    page.deck_timeout_edit.setText("0")
 
     page.local_max_jobs_edit.setText("3")
     page.lsf_enabled.setChecked(True)
@@ -3138,6 +3144,7 @@ def test_config_dialog_applies_and_saves_launch_limits_and_lsf_options(qtbot, pd
     assert budget.capacity(LOCAL) == 3 and budget.capacity(FARM) == 7
     assert w.optimize_tab.jobs.placeholderText() == "Auto (7)"
     lsf = tech.cfg.execution_lsf
+    assert tech.cfg.deck_timeout_min == 0.0
     assert lsf.env == ("CDS_LIC_FILE", "SPICE_LIB_DIR")
     assert (lsf.poll_interval_s, lsf.grace_s, lsf.stage_inputs) == (2, 3, False)
     spec = job_spec(lsf, name="probe", command=("worker",),
@@ -3149,6 +3156,7 @@ def test_config_dialog_applies_and_saves_launch_limits_and_lsf_options(qtbot, pd
 
     dialog.save_button.click()
     saved = load_config(config)
+    assert saved.deck_timeout_min == 0.0
     assert saved.local_max_jobs == 3 and saved.execution_lsf == lsf
     assert config.with_name("config.toml.bak").read_text() == original
 

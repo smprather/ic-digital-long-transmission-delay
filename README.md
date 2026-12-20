@@ -456,6 +456,11 @@ revision, and LSF farm jobs):
   `simulator lang=spectre` option blocks (if your lines leave Spectre in
   non-SPICE language mode, Longhaul switches back to `simulator lang=spice`
   before `.end`).
+- `spice.deck_timeout_min = 10.0` — per-deck timeout in minutes for
+  ngspice, Spectre and the drive measurement (`0` disables the timeout;
+  calibration always runs every deck with no timeout). It does not enter
+  the probe key. A timeout error names the key: `... timed out after X min
+  (spice.deck_timeout_min; 0 = no limit)`.
 
 ```toml
 [spice]
@@ -467,6 +472,7 @@ deck_lines = [
   "useropts options errpreset=conservative",
   "simulator lang=spice",
 ]
+deck_timeout_min = 10.0
 ```
 
 `[rc] backend` selects where wire RC and via resistance come from:
@@ -1146,14 +1152,14 @@ accepted by the demo parser and consumed only in non-GUI mode).
 
 ### Config updates
 
-Runs never write the config. The updater tracks an explicit registry of 17
+Runs never write the config. The updater tracks an explicit registry of 18
 optional keys (`config_update.OPTIONS`): `liberty.skip_kinds`,
 `liberty.index_dir`, `liberty.workers`, `execution.abort_on_failure`,
 `measure.ir_drop.window_start_pct`, `measure.ir_drop.window_end_pct`,
 `path.mesh`, `path.mesh_rc_fraction`, `rc.backend`, `solve.max_tran_range_ns`,
 `solve.probe_window`, `solve.stimulus_ramp_ns`, `solve.tran_step_divisor`,
-`solve.tran_step_scale`, `spice.simulator`, `spice.simulator_args`, and
-`spice.deck_lines`. New per-layer keys are written in scalar form. When a
+`solve.tran_step_scale`, `spice.simulator`, `spice.simulator_args`,
+`spice.deck_lines` and `spice.deck_timeout_min`. New per-layer keys are written in scalar form. When a
 main config file lacks one of those, it takes its
 default for the run, and the CLI prints `<file> was not updated. This run uses
 the default value for each missing option:` with the list, followed by the
@@ -1380,9 +1386,15 @@ largest catalog drives and the default route length. Each drive is solved at
 the limit using the current config rules to get N, producing cases at N and
 2N (faster edges, shorter stages), capped per layer by
 `--max-cases-per-layer`; skipped cap excess is listed in the report. A solve
-that returns `cannot_meet`, or a case whose coarse measurement or reference
-simulation is infeasible, is reported under skipped and does not fail the
-run; a failed simulation error exits 1. Every case measures the coarse deck's
+that returns `cannot_meet`, or a case whose coarse measurement or reference is
+really infeasible (period/slew band), is reported under skipped and does not
+fail the run. A reference that fails for any other reason (for example a
+simulator error or timeout) is a FAILED case reported in `calibration.md`,
+`calibration.json` (`failed`) and on stderr with its log path; it is never a
+silent skip, and the CLI exits 1 when failures leave any layer with fewer
+than 1 measured case. Calibration runs every deck with no timeout
+(`spice.deck_timeout_min` forced to 0; Ctrl-C still cancels the run). Every
+case measures the coarse deck's
 worst stage transition at its N (`t_worst`) — reusing the discovery solve's
 coarse measurement when it already probed that N — and supplies it to the
 auto step and mesh rules; the estimate fallback is never used as the
@@ -1442,11 +1454,13 @@ Metal1 = 0.01
 `--json` prints only the JSON document to stdout (progress lines, the `log:`
 line and report paths go to stderr); it carries `tolerance_pct`,
 `max_tran_ns`, `cases` (per-case metrics, sweeps, confirmation attempts),
-`layers` (per-layer verdicts, speedups, attempts), `skipped`, `verdict`
-(`same_values`, scalar/default values, `per_layer`, `within_tolerance`,
-`snippet`), `snippet`, counts and report paths. Progress lines name `case
-i/total ...` and never say "probe". Exit codes: 0 completed calibration
-(including skipped cases), 1 for `ConfigError` or a failed simulation, 2 for
+`layers` (per-layer verdicts, speedups, attempts), `skipped`, `failed`
+(failed cases with reasons and log paths), `verdict` (`same_values`,
+scalar/default values, `per_layer`, `within_tolerance`, `snippet`),
+`snippet`, counts and report paths. Progress lines name `case i/total ...`
+and never say "probe". Exit codes: 0 completed calibration (including
+skipped real-infeasible cases), 1 for `ConfigError`, a failed simulation, or
+any layer left with fewer than 1 measured case because of failures, 2 for
 invalid flags/`RouteError`/`PlanError`/`OSError`/argparse, and 130 on
 Ctrl-C/cancellation. Removed flags: `--target-pct` (use `--tolerance`),
 `--golden-um` (the mesh fraction and step are calibrated automatically), and
@@ -2377,7 +2391,8 @@ Table**, with **Reset / Apply / Save to config.toml / Close**). The **Stage
 Search** page edits `solve.probe_window`, `solve.stimulus_ramp_ns`,
 `solve.max_tran_range_ns`, `path.mesh`, `solve.tran_step_divisor` and
 `path.mesh_rc_fraction`. Its **Execution**
-page enables LSF and edits its submission options. Use
+page edits `spice.deck_timeout_min` (per-deck simulator timeout in minutes,
+`0` = no timeout), enables LSF and edits its submission options. Use
 `execution.local_max_jobs` to cap simultaneous local simulator launches
 independently of the farm cap. Set it to `0` for automatic scheduling. A
 positive limit lets independent local Sweep points run concurrently.

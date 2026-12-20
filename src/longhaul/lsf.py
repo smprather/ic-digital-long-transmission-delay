@@ -614,6 +614,7 @@ class LsfExecutor(ProbeExecutor):
     def __init__(self, settings: LsfSettings, *, simulator_id: str = "",
                  backend_identity: str = "",
                  simulator_args: Sequence[str] = (),
+                 deck_timeout_min: float | None = None,
                  scheduler: Scheduler | None = None,
                  study_id: str | None = None, client: ComputeClient | None = None,
                  explain_pending: bool = False, work_dir: Path | None = None,
@@ -629,6 +630,8 @@ class LsfExecutor(ProbeExecutor):
         self.simulator_id = simulator_id
         self.backend_identity = backend_identity
         self.simulator_args = tuple(simulator_args)
+        self.deck_timeout_min = (None if deck_timeout_min is None
+                                 else float(deck_timeout_min))
         self.scheduler = scheduler if scheduler is not None else LsfScheduler()
         self.study_id = study_id or uuid.uuid4().hex[:8]
         self.sleep = sleep
@@ -1067,6 +1070,10 @@ class LsfExecutor(ProbeExecutor):
                    "edges": edges}
         if sim_args:
             request["simulator_args"] = list(sim_args)
+        deck_timeout = (job.deck_timeout_min if job.deck_timeout_min is not None
+                        else self.deck_timeout_min)
+        if deck_timeout is not None:
+            request["deck_timeout_min"] = float(deck_timeout)
         _write_atomic(directory / "request.json", json.dumps(request, indent=2))
         self._write_environment(directory)
         script = directory / "job.sh"

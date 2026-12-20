@@ -336,6 +336,8 @@ def run_doctor(config: Path, *, local_only: bool = False,
                 ok(f"simulator args: {shlex.join(cfg.simulator_args)}")
             if cfg.deck_lines:
                 ok(f"deck lines: {len(cfg.deck_lines)} extra line(s)")
+            ok(f"deck timeout: {tech.cfg.deck_timeout_min:g} min "
+               "(spice.deck_timeout_min; 0 = no limit)")
             backend = tech.wire_rc_backend
             backend_summary = backend.summary(tech.cfg)
             ok(f"Wire RC: {backend.name} — {backend_summary}"

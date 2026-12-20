@@ -1244,6 +1244,7 @@ def _config_with_spice_extra(tmp_path, extra: str):
     text = CONFIG.read_text()
     text = re.sub(r"simulator_args = \[\]\n", "", text, count=1)
     text = re.sub(r"deck_lines = \[\]\n", "", text, count=1)
+    text = re.sub(r"deck_timeout_min = .*\n", "", text, count=1)
     text = text.replace('simulator = "ngspice"', f'simulator = "ngspice"\n{extra}', 1)
     path = tmp_path / "config_spice_extra.toml"
     path.write_text(text)
@@ -1254,13 +1255,34 @@ def test_spice_simulator_args_and_deck_lines_default_empty(tmp_path):
     cfg = load_config(_config_with_spice_extra(tmp_path, ""))
     assert cfg.simulator_args == ()
     assert cfg.deck_lines == ()
+    assert cfg.deck_timeout_min == 10.0
+
+
+def test_spice_deck_timeout_min_parses_zero_and_positive(tmp_path):
+    cfg = load_config(_config_with_spice_extra(tmp_path, "deck_timeout_min = 0\n"))
+    assert cfg.deck_timeout_min == 0.0
+    cfg = load_config(_config_with_spice_extra(tmp_path, "deck_timeout_min = 2.5\n"))
+    assert cfg.deck_timeout_min == 2.5
+
+
+@pytest.mark.parametrize("line", [
+    "deck_timeout_min = -1",
+    'deck_timeout_min = "10"',
+    "deck_timeout_min = nan",
+    "deck_timeout_min = inf",
+    "deck_timeout_min = true",
+])
+def test_spice_deck_timeout_min_validation(tmp_path, line):
+    with pytest.raises(ConfigError, match=r"spice\.deck_timeout_min"):
+        load_config(_config_with_spice_extra(tmp_path, line))
 
 
 def test_spice_simulator_args_and_deck_lines_parse(tmp_path):
     path = _config_with_spice_extra(
         tmp_path,
         'simulator_args = ["+aps", "+mt=4"]\n'
-        'deck_lines = [".option reltol=1e-4", "simulator lang=spectre\\nmyopts options errpreset=conservative"]',
+        'deck_lines = [".option reltol=1e-4", "simulator lang=spectre\\nmyopts options errpreset=conservative"]\n'
+        'deck_timeout_min = 2.5\n',
     )
     cfg = load_config(path)
     assert cfg.simulator_args == ("+aps", "+mt=4")
@@ -1269,6 +1291,7 @@ def test_spice_simulator_args_and_deck_lines_parse(tmp_path):
         "simulator lang=spectre",
         "myopts options errpreset=conservative",
     )
+    assert cfg.deck_timeout_min == 2.5
 
 
 @pytest.mark.parametrize("line", [

@@ -294,6 +294,33 @@ def test_a_missing_optional_crossing_keeps_the_run(tmp_path):
     assert out["edges"]["cycle"]["values"] == {"delay": 1.5}
 
 
+def test_farm_worker_forwards_deck_timeout_and_refuses_bad_ones(tmp_path):
+    doc = {"version": 3, "key": "k", "backend": "ngspice:test",
+           "simulator": "ngspice-test", "deck_timeout_min": 0.0,
+           "edges": [{"edge": "cycle", "attempts": [_attempt("cycle", 1e-9)]}]}
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(doc))
+    response = tmp_path / "response.json"
+    seen = []
+
+    def run(deck, workdir, cancel, simulator_args=(), deck_timeout_min=10.0):
+        seen.append(deck_timeout_min)
+        (workdir / f"{deck.edge}.sp").write_text(deck.text)
+        (workdir / f"{deck.edge}.log").write_text("ok")
+        (workdir / f"{deck.edge}_wave_full.dat").write_text("time v(x)\n")
+        return RunOutput({"delay": 1.5}, "ok", 0.1, runs=1)
+
+    assert run_request(request, response,
+                       backends={"ngspice": (run, lambda: "ngspice-test")}) == 0
+    assert seen == [0.0]
+
+    for bad_value in (-1, "10", True):
+        bad = tmp_path / "bad_timeout.json"
+        bad.write_text(json.dumps({**doc, "deck_timeout_min": bad_value}))
+        assert run_request(bad, tmp_path / "bad_timeout_response.json",
+                           backends={"ngspice": (run, lambda: "ngspice-test")}) == 2
+
+
 def test_farm_worker_forwards_simulator_args_and_refuses_bad_ones(tmp_path):
     doc = {"version": 3, "key": "k", "backend": "spectre:test:args=[\"+aps\"]",
            "simulator": "spectre-test",

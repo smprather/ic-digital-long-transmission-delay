@@ -1115,7 +1115,7 @@ def test_uncancelled_waiter_retries_cancelled_owner_within_same_ledger(
     outcome = {}
     successful = good_runner()
 
-    def runner(make_deck, workdir, cancel, **kwargs):
+    def runner(make_deck, workdir, cancel, deck_timeout_min=None, **kwargs):
         if cancel is token:
             first_started.set()
             assert cancel.wait(5)

@@ -18,7 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from longhaul.catalog import Catalog
-from longhaul.config import Config
+from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN, Config
 from longhaul.deck import (
     AccuracyMode,
     Circuit,
@@ -36,7 +36,6 @@ from longhaul.meas_dialect import NGSPICE
 from longhaul.measure import check_measurements, evaluate, saved_signals
 from longhaul.model import EndSpec, RouteInputs, WireModel
 from longhaul.ngspice import (
-    DECK_TIMEOUT_S,
     CancelToken,
     RunOutput,
     raise_if_cancelled,
@@ -153,9 +152,11 @@ def _values(deck: Deck, waveforms: Waveforms) -> dict[str, float]:
 
 
 def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = None,
-                     simulator_args: Sequence[str] = ()) -> RunOutput:
+                     simulator_args: Sequence[str] = (),
+                     deck_timeout_min: float = DEFAULT_DECK_TIMEOUT_MIN) -> RunOutput:
     """Run `spectre -format psfascii` on a deck and measure the PSF waveforms.
 
+    `deck_timeout_min` is the per-deck timeout in minutes; 0 means no timeout.
     Not yet run against a real Spectre installation; see `docs/spectre-bringup.md`.
     """
     workdir = Path(workdir)
@@ -174,12 +175,15 @@ def run_spectre_deck(deck: Deck, workdir: Path, cancel: CancelToken | None = Non
                    "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}",
                    f", args {shlex.join(extra)}" if extra else "")
     phase = f"the {deck.edge} deck"
+    timeout_s = deck_timeout_min * 60.0 if deck_timeout_min > 0 else None
+    timeout_label = (f"{deck_timeout_min:g} min (spice.deck_timeout_min; 0 = no limit)"
+                     if timeout_s is not None else None)
     try:
         out = run_tool(
             ["spectre", "-format", "psfascii", "-raw", f"{deck.edge}.raw",
              "+log", f"{deck.edge}.spectre.log", *extra, sp.name],
-            cwd=workdir, timeout_s=DECK_TIMEOUT_S, cancel=cancel, tool="spectre",
-            phase=phase, log=log)
+            cwd=workdir, timeout_s=timeout_s, timeout_label=timeout_label,
+            cancel=cancel, tool="spectre", phase=phase, log=log)
     except SimulationFailed as e:
         if isinstance(e, Cancelled):
             raise
@@ -211,9 +215,11 @@ class SpectreTransientBackend(TransientSimBackend):
     tool = "spectre"
     search_accuracy_modes = frozenset({AccuracyMode.VERY_LOW})
 
-    def __init__(self, spectre_id: str, simulator_args: Sequence[str] = ()) -> None:
+    def __init__(self, spectre_id: str, simulator_args: Sequence[str] = (),
+                 deck_timeout_min: float = DEFAULT_DECK_TIMEOUT_MIN) -> None:
         self.spectre_id = spectre_id
         self.simulator_args = tuple(simulator_args)
+        self.deck_timeout_min = float(deck_timeout_min)
 
     @property
     def name(self) -> str:
@@ -294,10 +300,27 @@ class SpectreTransientBackend(TransientSimBackend):
         deck: Deck,
         work_dir: Path,
         cancel: CancelToken | None,
+        *,
+        deck_timeout_min: float | None = None,
     ) -> SimulationOutput:
+        import inspect
+
         args = self.args_for_deck(deck)
-        out = (run_spectre_deck(deck, work_dir, cancel, simulator_args=args)
-               if args else run_spectre_deck(deck, work_dir, cancel))
+        timeout = self.deck_timeout_min if deck_timeout_min is None else deck_timeout_min
+        try:
+            parameters = inspect.signature(run_spectre_deck).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        accepts_timeout = (
+            "deck_timeout_min" in parameters
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD
+                   for p in parameters.values()))
+        kwargs: dict = {}
+        if args:
+            kwargs["simulator_args"] = args
+        if accepts_timeout:
+            kwargs["deck_timeout_min"] = timeout
+        out = run_spectre_deck(deck, work_dir, cancel, **kwargs)
         return SimulationOutput(out.values, out.stdout, out.seconds, out.runs)
 
     def parse_output(self, work_dir: Path, deck: Deck) -> SimulationOutput:

@@ -299,12 +299,11 @@ def test_a_deck_timeout_kills_and_reaps_the_group(tmp_path, monkeypatch):
     # A wrapper that does not exec: the deadline must take its child with it, and
     # both must be reaped rather than left behind.
     _fake_ngspice(tmp_path, monkeypatch, "sleep 30 &\necho $! > child.pid\nwait\n")
-    monkeypatch.setattr(ngspice, "DECK_TIMEOUT_S", 0.5)
     work = tmp_path / "w"
     work.mkdir()
     start = time.monotonic()
-    with pytest.raises(SimulationFailed, match=r"timed out after 0\.5 s") as e:
-        run_deck(_deck(1e-9), work, None)
+    with pytest.raises(SimulationFailed, match=r"timed out after 0\.01 min \(spice\.deck_timeout_min; 0 = no limit\)") as e:
+        run_deck(_deck(1e-9), work, None, deck_timeout_min=0.01)
     assert time.monotonic() - start < 5
     assert not isinstance(e.value, Cancelled)
     # The message names the tool, the phase and the log.
@@ -325,14 +324,55 @@ def test_a_deck_timeout_kills_and_reaps_the_group(tmp_path, monkeypatch):
 
 def test_a_cancel_kills_a_deck_before_its_timeout(tmp_path, monkeypatch):
     _fake_ngspice(tmp_path, monkeypatch, "exec sleep 30\n")
-    monkeypatch.setattr(ngspice, "DECK_TIMEOUT_S", 30.0)
     work = tmp_path / "w"
     work.mkdir()
     token = CancelToken()
     import threading
     threading.Timer(0.3, token.cancel).start()
     with pytest.raises(Cancelled):
-        run_deck(_deck(1e-9), work, token)
+        run_deck(_deck(1e-9), work, token, deck_timeout_min=0.5)
+
+
+def test_deck_timeout_zero_disables_the_limit(tmp_path, monkeypatch):
+    # A run that would time out with a tiny limit succeeds with 0 (no timeout).
+    _fake_ngspice(tmp_path, monkeypatch,
+                  "sleep 0.25\necho 'delay = 1e-10'\necho 'tr_1 = 2e-10'\n")
+    work = tmp_path / "w"
+    work.mkdir()
+    with pytest.raises(SimulationFailed, match=r"spice\.deck_timeout_min"):
+        run_deck(_deck(1e-9), work, None, deck_timeout_min=0.001)
+    work2 = tmp_path / "w2"
+    work2.mkdir()
+    out = run_deck(_deck(1e-9), work2, None, deck_timeout_min=0)
+    assert out.values["delay"] == pytest.approx(1e-10)
+
+
+def test_run_with_retry_passes_the_deck_timeout(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_run(deck, workdir, cancel, *, deck_timeout_min=10.0):
+        seen.append(deck_timeout_min)
+        return RunOutput({"delay": 1e-10}, "", 0.0)
+
+    monkeypatch.setattr(ngspice, "run_deck", fake_run)
+    run_with_retry(lambda t: _deck(t or 1e-9), tmp_path, None,
+                   deck_timeout_min=0.0)
+    assert seen == [0.0]
+
+
+def test_ngspice_backend_passes_the_configured_deck_timeout(tmp_path, monkeypatch):
+    from longhaul.transient import NgspiceTransientBackend
+
+    seen = []
+
+    def fake_run(deck, workdir, cancel, *, simulator_args=(), deck_timeout_min=10.0):
+        seen.append(deck_timeout_min)
+        return RunOutput({"delay": 1e-10, "tr_1": 2e-10}, "", 0.0)
+
+    monkeypatch.setattr(ngspice, "run_deck", fake_run)
+    backend = NgspiceTransientBackend("ng-1", deck_timeout_min=0.0)
+    backend.run_deck(_deck(1e-9), tmp_path, None)
+    assert seen == [0.0]
 
 
 @pytest.mark.slow

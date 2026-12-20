@@ -89,6 +89,7 @@ Two different regexes inspect two different strings:
 ### 2.6 `[spice]`: Simulator, Models, OSDI, & Cell LPE
 - `spice.simulator`: `"ngspice"` (default) or `"spectre"`.
   - Under `"spectre"`, **`spice.osdi` MUST be `[]`** (`ngspice` `pre_osdi` modules are refused under Spectre).
+- `spice.deck_timeout_min`: per-deck timeout in minutes (default `10`, `0` = no timeout), applied to ngspice, Spectre and the drive measurement (including farm workers). A timeout names the key in its error: `... timed out after X min (spice.deck_timeout_min; 0 = no limit)`. It does not enter the probe key or technology revision; run `longhaul calibrate` always forces it to `0` for its decks.
 - `[[spice.models]]` entries emit `.lib <path> <section>` in declared order (deduplicating identical `(path, section)` pairs).
   - `{corner}` inside `section` expands to `pvt.corner.lower()` (e.g. `"SS"` -> `"ss"`).
   - Optional `corner` (string or non-empty list) filters by **mapped canonical corner** (`corner_names` output, exact case-sensitive, e.g. `"SS"`), NOT raw regex token (`"slow"`).
@@ -103,7 +104,7 @@ Two different regexes inspect two different strings:
 
 ## 3. Complete `config.toml` Schema Reference
 
-All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are listed below. `"Required?"` states whether omitting the key raises `ConfigError` at load time (`*` = conditionally required when `rc.backend = "magic"`). `"Update?"` marks the 17 keys tracked and inserted by `longhaul check --update` (`src/longhaul/config_update.py`).
+All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are listed below. `"Required?"` states whether omitting the key raises `ConfigError` at load time (`*` = conditionally required when `rc.backend = "magic"`). `"Update?"` marks the 18 keys tracked and inserted by `longhaul check --update` (`src/longhaul/config_update.py`).
 
 ### `[liberty]` and `[[liberty.sources]]`
 
@@ -225,6 +226,7 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `spice.simulator` | No | `str` | `"ngspice"` (`"ngspice"` or `"spectre"`) | Transient simulator backend | Yes |
 | `spice.simulator_args` | No | `list[str]` | `[]` (no empty strings) | Extra simulator CLI flags (e.g. `["+aps", "+mt=4"]`) | Yes |
 | `spice.deck_lines` | No | `list[str]` | `[]` | Extra SPICE/Spectre lines injected before `.tran`/analysis | Yes |
+| `spice.deck_timeout_min` | No | `float` | `10.0` (finite, `>= 0`; 0 = no timeout) | Per-deck simulator timeout in minutes for ngspice, Spectre and the drive measurement. Not in the probe key. In the GUI, open Tools → Configure config.toml → Execution. A timeout message names this key. | Yes |
 | `spice.netlists` | Yes | `list[str]` | path list | Schematic cell `.subckt` files defining port order (SPICE `.subckt` or Spectre `subckt` / `inline subckt` syntax) | — |
 | `spice.osdi` | Yes | `list[str]` | `[]` when unused; **must be `[]` under Spectre** | Compiled Verilog-A modules (`pre_osdi` in ngspice) | — |
 | `spice.models` | Yes | `list[table]` | `[[spice.models]]` | Allowed keys ONLY: `path`, `section`, `corner` (opt), `vth` (opt) | — |
@@ -268,7 +270,8 @@ you need to preserve. Run records carry the effective merge settings.
 | `execution.lsf.stage_inputs` | No | `bool` | `true` | `true` stages inputs under run's `farm/`; `false` reads in place | — |
 
 In the GUI, open **Tools → Configure config.toml → Execution** to set the local
-cap and configure LSF. LSF applies to Sweep and Optimize. Interactive Solve
+cap, edit `spice.deck_timeout_min` (per-deck simulator timeout, `0` = no limit)
+and configure LSF. LSF applies to Sweep and Optimize. Interactive Solve
 and coarse stage solves run locally. The LSF cap counts pending and running
 jobs together across the window's studies. A positive local cap also lets
 independent local Sweep points run concurrently. The Stage Search setting `solve.probe_window` is the minimum width of a
@@ -460,6 +463,7 @@ ignore_layers = ["AP", "MTOP"]   # drop RDL/non-signal layers if needed
 simulator = "spectre"
 simulator_args = ["+aps", "+mt=4"]
 deck_lines = []
+deck_timeout_min = 10.0
 netlists = ["/pdk/tech/spice/stdcells.spi"]
 osdi = []   # MUST be [] under Spectre
 

@@ -64,8 +64,11 @@ largest drive, the default route length, and both N (from a solve at
 --max-tran-ns using the current rules) and 2N. --set KEY=VALUE pins a
 RouteInputs field (for example layer, drive, length_um); --layers L ...
 selects layers; --max-cases-per-layer N caps cases per layer (default 6,
-and skipped cases are reported). Infeasible/cannot_meet cases are
-reported and skipped. The candidate values are swept one at a time:
+and skipped cases are reported). Real infeasible/cannot_meet cases are
+reported and skipped; a reference that fails for any other reason is a
+FAILED case reported in the reports and on stderr with its log path, never
+a silent skip. Every calibration deck runs with no timeout (Ctrl-C still
+cancels). The candidate values are swept one at a time:
 tran_step_divisor {{5, 10, 20, 40, 80}} and mesh_rc_fraction
 {{0.1, 0.03, 0.01, 0.003, 0.001}}. Each layer gets the smallest divisor
 and largest fraction whose worst deviation over its cases and the worst
@@ -77,9 +80,10 @@ step to the next finer values. Smallest stage transition is reported,
 never part of the verdict. Once a case's N and coarse t_worst are known,
 its reference, current and ten sweep simulations are submitted together on
 the shared slot pool, overlapping cases; confirmations start as soon as a
-layer's cases finish. References are prioritized so an infeasible
-reference cancels that case's queued sweeps. The pool stays within the
-slot budget.
+layer's cases finish. References are prioritized so an infeasible or
+failed reference cancels that case's queued sweeps. The pool stays within
+the slot budget. Every deck is run with `spice.deck_timeout_min = 0` (no
+deck timeout; Ctrl-C still cancels).
 Prints progress lines (stderr with --json; stdout otherwise), then the
 per-case and per-layer tables, verdict, speedups vs the reference and
 current config, and a paste-ready TOML snippet. Every layer equal prints
@@ -90,9 +94,12 @@ writes the config. Writes calibration.md and calibration.json into the
 run directory <run>/; --json prints only the JSON document to stdout
 (progress, log: and report paths go to stderr). Formulas: deviation is
 abs(candidate / reference - 1) * 100 per metric. Report and JSON include
-per-case wall s, t_worst, stage geometry, r*c per um^2, deviations, and
-per-layer speedups. Uses every local slot (or the farm when enabled)
-unless --jobs N caps concurrency.
+per-case wall s, t_worst, stage geometry, r*c per um^2, deviations,
+per-layer speedups, skipped entries and FAILED cases with their reasons and
+log paths. Failed cases are also printed to stderr with their log paths.
+Uses every local slot (or the farm when enabled) unless --jobs N caps
+concurrency. Exit 1 if failures leave any layer with fewer than 1 measured
+case (as well as ConfigError or a failed simulation).
 {_LOG_LINE}
 {_EXIT_LINE}
 Removed flags: --target-pct (use --tolerance PCT), --golden-um (removed;
@@ -334,7 +341,12 @@ middle and largest drives, and the default route length; each solved at
 measured at N and 2N (up to `--max-cases-per-layer`, default 6). `--set`
 pins route fields such as `layer`, `drive` or `length_um`; neighbor rules
 cannot be set. Cases that solve to cannot_meet, or whose coarse/reference
-simulation is infeasible, are listed under skipped and do not fail the run.
+simulation is really infeasible (period/slew band), are listed under skipped
+and do not fail the run. A reference that fails for any other reason is a
+FAILED case reported in calibration.md/json and on stderr with its log
+path, never a silent skip; exit 1 if failures leave any layer with fewer
+than 1 measured case. Every calibration deck runs with no timeout
+(`spice.deck_timeout_min` forced to 0; Ctrl-C still cancels).
 The coarse deck's measured worst transition at N sizes the auto rules; the
 estimate fallback is never used as the reference.
 
@@ -354,13 +366,14 @@ confirmations start as soon as a layer's cases finish. Speedups compare
 chosen wall time with the reference and with the config's
 current values. `--json` prints one JSON document to stdout (progress, log
 line and report paths on stderr); the document carries tolerance, max
-tran, cases, layers, skipped, verdict (per_layer, same_values, defaults),
-snippet and report paths.
+tran, cases, layers, skipped, failed, verdict (per_layer, same_values,
+defaults), snippet and report paths.
 
 Removed flags: `--target-pct` -> `--tolerance`, `--golden-um` (no
 replacement: the mesh fraction and step are calibrated automatically),
-`--solve` -> `--set`. Exit 0 on a completed calibration (skipped cases
-included), 1 ConfigError/failed simulation, 2 bad input/RouteError/
+`--solve` -> `--set`. Exit 0 on a completed calibration (real-infeasible
+skipped cases included), 1 ConfigError/failed simulation or a layer left
+with fewer than 1 measured case because of failures, 2 bad input/RouteError/
 PlanError/OSError/argparse, 130 cancelled.
 """,
     "studies": """\

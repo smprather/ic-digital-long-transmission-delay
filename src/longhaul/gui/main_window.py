@@ -1224,6 +1224,8 @@ class MainWindow(QMainWindow):
             mesh_rc_fraction=settings.get(
                 "mesh_rc_fraction", cfg.mesh_rc_fraction),
             local_max_jobs=settings["local_max_jobs"],
+            deck_timeout_min=float(settings.get(
+                "deck_timeout_min", cfg.deck_timeout_min)),
             execution_lsf=settings["execution_lsf"],
             optimize_column_order=tuple(settings.get(
                 "optimize_column_order", cfg.optimize_column_order)),
@@ -1248,6 +1250,7 @@ class MainWindow(QMainWindow):
         reducer_changed = replace(
             adopted, probe_window=previous.probe_window,
             local_max_jobs=previous.local_max_jobs,
+            deck_timeout_min=previous.deck_timeout_min,
             execution_lsf=previous.execution_lsf,
             optimize_column_order=previous.optimize_column_order,
             optimize_hidden_columns=previous.optimize_hidden_columns,

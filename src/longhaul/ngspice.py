@@ -17,14 +17,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, ConfigError, MeasurementMissing, SimulationFailed
 from longhaul.logging_setup import logger
 from longhaul.measure import check_measurements
 
 _MEASURE = re.compile(r"^\s*(\w+)\s*=\s*(\S+)", re.I | re.M)
-# A hung deck must not hold a probe open forever; the stop-time retries get one each.
-DECK_TIMEOUT_S = 600.0
+# Per-deck timeout defaults to spice.deck_timeout_min; see config.py.
 # A tool that never answers `--version` must not hold startup open forever.
 IDENTITY_TIMEOUT_S = 60.0
 # How much of a tool's own complaint an error message carries.
@@ -265,7 +265,8 @@ def tool_version(exe: str, tool: str, cancel: CancelToken | None = None,
 
 
 def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
-             timeout_s: float | None = None, cancel: CancelToken | None = None,
+             timeout_s: float | None = None, timeout_label: str | None = None,
+             cancel: CancelToken | None = None,
              tool: str = "", phase: str = "", log: Path | None = None,
              env: Mapping[str, str] | None = None) -> ToolOutput:
     """Run one external tool with a deadline and a cancel token.
@@ -309,8 +310,9 @@ def run_tool(argv: Sequence[str], *, cwd: Path | None = None,
             proc.wait()
         _log_tool_run(argv, cwd, log, tool, phase, proc.returncode,
                       time.monotonic() - start, stdout, stderr)
+        after = timeout_label if timeout_label is not None else f"{timeout_s:g} s"
         raise SimulationFailed(
-            f"{tool or argv[0]} timed out after {timeout_s:g} s during {phase}"
+            f"{tool or argv[0]} timed out after {after} during {phase}"
             + (f"; log {log}" if log is not None else "")) from None
     except BaseException:
         # Cancelled (or interrupted) mid-run: kill and reap, then packrat
@@ -379,8 +381,12 @@ def parse_measurements(stdout: str, names: Sequence[str],
 
 
 def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None,
-             simulator_args: Sequence[str] = ()) -> RunOutput:
-    """Run `ngspice -b [simulator_args...] <edge>.sp` in `workdir`; output goes to `<edge>.log`."""
+             simulator_args: Sequence[str] = (),
+             deck_timeout_min: float = DEFAULT_DECK_TIMEOUT_MIN) -> RunOutput:
+    """Run `ngspice -b [simulator_args...] <edge>.sp` in `workdir`; output goes to `<edge>.log`.
+
+    `deck_timeout_min` is the per-deck timeout in minutes; 0 means no timeout.
+    """
     sp, log = workdir / f"{deck.edge}.sp", workdir / f"{deck.edge}.log"
     sp.write_text(deck.text)
     raise_if_cancelled(cancel)
@@ -391,8 +397,12 @@ def run_deck(deck: Deck, workdir: Path, cancel: CancelToken | None,
                    "auto" if deck.tran_step_ps is None else f"{deck.tran_step_ps:.3g}",
                    f", args {shlex.join(extra)}" if extra else "")
     phase = f"the {deck.edge} deck"
+    timeout_s = deck_timeout_min * 60.0 if deck_timeout_min > 0 else None
+    timeout_label = (f"{deck_timeout_min:g} min (spice.deck_timeout_min; 0 = no limit)"
+                     if timeout_s is not None else None)
     try:
-        out = run_tool(["ngspice", "-b", *extra, sp.name], cwd=workdir, timeout_s=DECK_TIMEOUT_S,
+        out = run_tool(["ngspice", "-b", *extra, sp.name], cwd=workdir, timeout_s=timeout_s,
+                       timeout_label=timeout_label,
                        cancel=cancel, tool="ngspice", phase=phase, log=log)
     except SimulationFailed as e:
         if isinstance(e, Cancelled):
@@ -422,13 +432,28 @@ def snapshot_attempt(workdir: Path, edge: str, attempt: int) -> None:
 
 
 def run_with_retry(make_deck: Callable[[float | None], Deck], workdir: Path,
-                   cancel: CancelToken | None, retries: int = 6) -> tuple[Deck, RunOutput]:
+                   cancel: CancelToken | None, retries: int = 6,
+                   deck_timeout_min: float = DEFAULT_DECK_TIMEOUT_MIN) -> tuple[Deck, RunOutput]:
     """Run the deck. While measurements are missing, rebuild it with twice the stop time, up
     to `retries` times (64x the estimate by default). Any other failure is raised at once."""
+    import inspect
+
     deck = make_deck(None)
     for attempt in range(retries + 1):
         try:
-            out = run_deck(deck, workdir, cancel)
+            try:
+                parameters = inspect.signature(run_deck).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            accepts_timeout = (
+                "deck_timeout_min" in parameters
+                or any(p.kind is inspect.Parameter.VAR_KEYWORD
+                       for p in parameters.values()))
+            if accepts_timeout:
+                out = run_deck(deck, workdir, cancel,
+                               deck_timeout_min=deck_timeout_min)
+            else:
+                out = run_deck(deck, workdir, cancel)
         except MeasurementMissing as e:
             logger("ngspice").info("%s: a measurement is missing; retry %d with tstop %.4g ns",
                                    deck.edge, attempt + 1, deck.tstop_s * 2e9)

@@ -120,6 +120,8 @@ DEFAULT_LIBERTY_SKIP_KINDS: tuple[str, ...] = (
     "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
     "dynamic_current", "cell_delay", "transition")
 
+# Per-deck simulator timeout in minutes; 0 = no timeout.
+DEFAULT_DECK_TIMEOUT_MIN = 10.0
 # Fallback automatic transient step rule before any coarse measurement exists.
 DEFAULT_TRAN_STEP_DIVISOR = 20.0
 # Calibrated mesh RC fraction: each mesh piece's RC is at most this fraction of
@@ -228,6 +230,8 @@ class Config:
     simulator: str = "ngspice"  # spice.simulator: "ngspice" or "spectre"
     simulator_args: tuple[str, ...] = ()  # spice.simulator_args: extra simulator CLI options
     deck_lines: tuple[str, ...] = ()  # spice.deck_lines: extra SPICE lines inserted in every deck
+    # spice.deck_timeout_min: per-deck simulator timeout in minutes; 0 = no timeout
+    deck_timeout_min: float = DEFAULT_DECK_TIMEOUT_MIN
     rc_backend: str = "magic"  # rc.backend: "magic" or a "module:callable" site factory
     shield_tap_um: float = 50.0  # side_routes.shield_tap_um
     # solve.probe_window: minimum width of a stage-count search round; the
@@ -1159,6 +1163,18 @@ def _deck_lines(root: dict) -> tuple[str, ...]:
     return tuple(lines)
 
 
+def _deck_timeout_min(root: dict) -> float:
+    """`spice.deck_timeout_min`: per-deck simulator timeout in minutes; 0 = none."""
+    spice = root.get("spice")
+    if not isinstance(spice, dict) or "deck_timeout_min" not in spice:
+        return DEFAULT_DECK_TIMEOUT_MIN
+    value = _typed(spice["deck_timeout_min"], "float", "spice.deck_timeout_min")
+    if not (math.isfinite(value) and value >= 0):
+        raise ConfigError(
+            f"config key spice.deck_timeout_min must be finite and >= 0, got {value!r}")
+    return value
+
+
 def _model_key_list(entry: dict, key: str, where: str) -> tuple[str, ...]:
     """A model entry's corner/vth key: absent (), a string, or a non-empty list."""
     if key not in entry:
@@ -1325,6 +1341,10 @@ def _check_values(cfg: Config) -> None:
     """Range checks on values the solve and the deck divide by or count with."""
     if cfg.max_stages < 1:
         raise ConfigError(f"config key solve.max_stages must be at least 1, got {cfg.max_stages}")
+    if not (math.isfinite(cfg.deck_timeout_min) and cfg.deck_timeout_min >= 0):
+        raise ConfigError(
+            f"config key spice.deck_timeout_min must be finite and >= 0, "
+            f"got {cfg.deck_timeout_min!r}")
     if not (cfg.mesh == DEFAULT_MESH or (
             not isinstance(cfg.mesh, bool) and isinstance(cfg.mesh, (int, float))
             and math.isfinite(cfg.mesh) and cfg.mesh > 0)):
@@ -1593,6 +1613,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
         simulator=_simulator(root),
         simulator_args=_simulator_args(root),
         deck_lines=_deck_lines(root),
+        deck_timeout_min=_deck_timeout_min(root),
         rc_backend=rc_backend,
         models=tuple(models),
         variation_sigma=variation_sigma,

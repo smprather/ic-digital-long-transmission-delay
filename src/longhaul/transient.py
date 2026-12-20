@@ -7,6 +7,7 @@ backend uses ngspice; alternate backends can use other simulators.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from longhaul.config import DEFAULT_DECK_TIMEOUT_MIN
 from longhaul.deck import AccuracyMode, Circuit, Deck
 from longhaul.errors import ConfigError
 from longhaul.meas_dialect import NGSPICE, MeasDialect
@@ -24,6 +26,19 @@ if TYPE_CHECKING:
     from longhaul.liberty import Pvt, Thresholds
     from longhaul.model import EndSpec, RouteInputs, WireModel
     from longhaul.ngspice import CancelToken
+
+
+def _accepts_keyword(fn, keyword: str) -> bool:
+    """Whether `fn` can be called with `keyword=...` (a parameter or **kwargs)."""
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    named = parameters.get(keyword)
+    if named is not None and named.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        return True
+    return any(parameter.kind is inspect.Parameter.VAR_KEYWORD
+               for parameter in parameters.values())
 
 
 @dataclass(frozen=True)
@@ -154,9 +169,14 @@ class TransientSimBackend(ABC):
         work_dir: Path,
         cancel: CancelToken | None,
         retries: int = 6,
+        deck_timeout_min: float | None = None,
     ) -> tuple[Deck, SimulationOutput]:
         """Run the deck, rebuilding with twice the stop time while a measurement is
-        missing (up to `retries` times). Any other failure is raised at once."""
+        missing (up to `retries` times). Any other failure is raised at once.
+
+        `deck_timeout_min` overrides the backend's configured per-deck timeout
+        (0 = no timeout) when the backend accepts it.
+        """
         from longhaul.errors import MeasurementMissing
         from longhaul.logging_setup import logger
         from longhaul.ngspice import raise_if_cancelled, snapshot_attempt
@@ -164,8 +184,12 @@ class TransientSimBackend(ABC):
         deck = make_deck(None)
         for attempt in range(retries + 1):
             raise_if_cancelled(cancel)
+            run_kwargs = {}
+            if (deck_timeout_min is not None
+                    and _accepts_keyword(self.run_deck, "deck_timeout_min")):
+                run_kwargs["deck_timeout_min"] = deck_timeout_min
             try:
-                out = self.run_deck(deck, work_dir, cancel)
+                out = self.run_deck(deck, work_dir, cancel, **run_kwargs)
             except MeasurementMissing as e:
                 logger("transient").info(
                     "%s: a measurement is missing; retry %d with tstop %.4g ns",
@@ -191,9 +215,11 @@ class NgspiceTransientBackend(TransientSimBackend):
     meas_dialect = NGSPICE
     search_accuracy_modes = frozenset({AccuracyMode.VERY_LOW})
 
-    def __init__(self, ngspice_id: str, simulator_args: Sequence[str] = ()) -> None:
+    def __init__(self, ngspice_id: str, simulator_args: Sequence[str] = (),
+                 deck_timeout_min: float = DEFAULT_DECK_TIMEOUT_MIN) -> None:
         self.ngspice_id = ngspice_id
         self.simulator_args = tuple(simulator_args)
+        self.deck_timeout_min = float(deck_timeout_min)
 
     @property
     def name(self) -> str:
@@ -245,11 +271,18 @@ class NgspiceTransientBackend(TransientSimBackend):
         deck: Deck,
         work_dir: Path,
         cancel: CancelToken | None,
+        *,
+        deck_timeout_min: float | None = None,
     ) -> SimulationOutput:
         from longhaul.ngspice import run_deck
 
-        out = (run_deck(deck, work_dir, cancel, simulator_args=self.simulator_args)
-               if self.simulator_args else run_deck(deck, work_dir, cancel))
+        timeout = self.deck_timeout_min if deck_timeout_min is None else deck_timeout_min
+        kwargs: dict = {}
+        if self.simulator_args:
+            kwargs["simulator_args"] = self.simulator_args
+        if _accepts_keyword(run_deck, "deck_timeout_min"):
+            kwargs["deck_timeout_min"] = timeout
+        out = run_deck(deck, work_dir, cancel, **kwargs)
         return SimulationOutput(out.values, out.stdout, out.seconds, out.runs)
 
     def build_search_deck(self, cfg: Config, circuit: Circuit, *,

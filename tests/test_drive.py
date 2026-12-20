@@ -44,7 +44,7 @@ def _linear_values(deck, *, inverting=False):
 
 def _fake_runner(calls: list | None = None, decks: list | None = None,
                  fail: bool = False):
-    def run(deck, workdir: Path, cancel, simulator_args=()):
+    def run(deck, workdir: Path, cancel, simulator_args=(), deck_timeout_min=10.0):
         if calls is not None:
             calls.append((deck, simulator_args))
         if decks is not None:
@@ -90,7 +90,7 @@ def test_an_inverting_cell_measures_from_the_opposite_predriver_edge(pdk, tmp_pa
     cell = pdk.catalog.get("std", "inv", 4)
     assert cell.inverting
 
-    def runner(deck, workdir, cancel, simulator_args=()):
+    def runner(deck, workdir, cancel, simulator_args=(), deck_timeout_min=10.0):
         assert "inverted" in deck.text.lower() or "inverting" in deck.text.lower()
         return RunOutput(_linear_values(deck, inverting=True), "ok", 0.01, 1)
 
@@ -140,7 +140,7 @@ def test_concurrent_requests_measure_a_cell_once(pdk, tmp_path, monkeypatch):
     entered = threading.Event()
     release = threading.Event()
 
-    def runner(deck, workdir, cancel, simulator_args=()):
+    def runner(deck, workdir, cancel, simulator_args=(), deck_timeout_min=10.0):
         calls.append(deck)
         entered.set()
         release.wait(5)
@@ -156,6 +156,28 @@ def test_concurrent_requests_measure_a_cell_once(pdk, tmp_path, monkeypatch):
         release.set()
         assert first.result(timeout=5) == second.result(timeout=5)
     assert len(calls) == 1
+
+
+def test_the_drive_deck_uses_the_configured_deck_timeout(pdk, tmp_path, monkeypatch):
+    seen = []
+
+    def runner(deck, workdir, cancel, simulator_args=(), deck_timeout_min=10.0):
+        seen.append(deck_timeout_min)
+        return RunOutput(_linear_values(deck), "ok", 0.01, 1)
+
+    monkeypatch.setattr(drive, "run_deck", runner)
+    tech = fake_tech(pdk, tmp_path)
+    cell = pdk.catalog.get("std", "buf", 4)
+    tech.cfg = replace(tech.cfg, deck_timeout_min=0.0)
+    drive.cell_drive_ohms(tech, cell)
+    assert seen == [0.0]
+    tech.cfg = replace(tech.cfg, deck_timeout_min=0.01)
+    drive.cell_drive_ohms(tech, pdk.catalog.get("std", "buf", 8))
+    assert seen == [0.0, 0.01]
+    # The timeout is not part of the drive cache key: a cached cell is reused.
+    tech.cfg = replace(tech.cfg, deck_timeout_min=5.0)
+    drive.cell_drive_ohms(tech, cell)
+    assert seen == [0.0, 0.01]
 
 
 def test_a_failed_measurement_is_a_config_error_naming_cell_and_log(pdk, tmp_path,

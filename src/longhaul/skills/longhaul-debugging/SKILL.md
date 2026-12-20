@@ -37,7 +37,9 @@ grep " INFO " <run-log>                   # the narrative
   simulator log the VERBOSE/error line names, tailed or grepped for
   errors, never read whole. `cache/probes/<key>/cycle.log` is raw
   ngspice output (can be ~1 MB); the run log's bounded excerpt plus
-  its `Error` lines are almost always enough.
+  its `Error` lines are almost always enough. A deck timeout names
+  `spice.deck_timeout_min` (`0` disables the limit; `longhaul calibrate`
+  always runs its decks with no timeout).
 
 Levels: the file always records VERBOSE; set
 `LONGHAUL_LOG=INFO|DEBUG|VERBOSE` to raise console (stderr) verbosity.
@@ -49,8 +51,9 @@ watch the INFO lines or the log file instead.
 - `longhaul solve --json` / `calibrate --json` / `optimize --json`:
   stdout is one JSON document; parse it, never the text summary
   (auto-scaled ps/ns/fJ units). Key meanings: `longhaul help results`.
-  `calibrate --json` also reports per-layer verdicts and its
-  `calibration.md`/`calibration.json` paths; progress goes to stderr.
+  `calibrate --json` also reports per-layer verdicts, `failed` cases with
+  their reasons and log paths, and its `calibration.md`/`calibration.json`
+  paths; progress goes to stderr.
 - `<run>/cache/probes.jsonl` (per newly simulated probe) and
   `cache/solves.jsonl` (per returned solve, with probe keys and
   simulated/cached marks).
@@ -67,8 +70,9 @@ watch the INFO lines or the log file instead.
 Per-command tables are in each `longhaul <cmd> --help` epilog. Short
 version: 0 success (solve also 0 for `cannot_meet`); 1 failed simulation
 or ConfigError; 2 bad input / RouteError / PlanError / OSError /
-argparse; 130 cancelled (says nothing about the route). A cancelled or
-timed-out harness kill is not a route verdict.
+argparse; 130 cancelled (says nothing about the route). `calibrate` exits
+1 when failures leave any layer with fewer than 1 measured case. A
+cancelled or timed-out harness kill is not a route verdict.
 
 ## 5. Config problems: check, then doctor
 

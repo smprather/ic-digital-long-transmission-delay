@@ -10,6 +10,7 @@ import math
 import threading
 import time
 import tomllib
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -373,8 +374,11 @@ def test_skipped_cannot_meet_and_infeasible_cases_are_reported(pdk, tmp_path):
     assert "cannot_meet" in result.markdown()
 
 
-def test_reference_error_is_reported_as_skipped(pdk, tmp_path):
+def test_reference_error_is_reported_as_failed_not_skipped(pdk, tmp_path):
     base = _fake_simulate()
+    log = tmp_path / "failed" / "cycle.log"
+    log.parent.mkdir()
+    log.write_text("ngspice failed")
 
     def simulate(tech, route, n_stages, **kwargs):
         if (math.isclose(float(tech.cfg.tran_step_divisor.for_layer(route.layer)),
@@ -382,15 +386,91 @@ def test_reference_error_is_reported_as_skipped(pdk, tmp_path):
                 and math.isclose(float(tech.cfg.mesh_rc_fraction.for_layer(route.layer)),
                                  REFERENCE_FRACTION)
                 and route.drive == 4 and n_stages == 3):
-            raise RouteError("reference simulation could not settle")
+            raise SimulationFailed("timeout", [log])
         return base(tech, route, n_stages, **kwargs)
 
     result = _run(pdk, tmp_path, layers=("Metal1",), simulate_fn=simulate)
-    skipped = [(s["layer"], s["drive"], s["n_stages"], s["phase"], s["reason"])
-               for s in result.skipped]
-    assert ("Metal1", 4, 3, "reference",
-            "reference simulation could not settle") in skipped
+    assert not any(s["phase"] == "reference" for s in result.skipped)
+    failed = [(f["layer"], f["drive"], f["n_stages"], f["phase"], f["reason"],
+               f["logs"]) for f in result.failed]
+    assert failed == [("Metal1", 4, 3, "reference", "timeout", [str(log)])]
     assert len(result.cases) == 5
+    md = result.markdown()
+    assert "FAILED" in md and str(log) in md
+    doc = result.to_json()
+    assert doc["failed"][0]["logs"] == [str(log)]
+    assert doc["failed"][0]["reason"] == "timeout"
+
+
+def test_calibrate_runs_every_deck_with_no_timeout(pdk, tmp_path):
+    seen = []
+    solve = _fake_solve()
+    coarse = _fake_coarse()
+    simulate = _fake_simulate()
+
+    def record_solve(tech, route, max_tran_ns, **kwargs):
+        seen.append(("solve", tech.cfg.deck_timeout_min))
+        return solve(tech, route, max_tran_ns, **kwargs)
+
+    def record_coarse(tech, route, n_stages, max_tran_ns, **kwargs):
+        seen.append(("coarse", tech.cfg.deck_timeout_min))
+        return coarse(tech, route, n_stages, max_tran_ns, **kwargs)
+
+    def record_simulate(tech, route, n_stages, **kwargs):
+        seen.append(("simulate", tech.cfg.deck_timeout_min))
+        return simulate(tech, route, n_stages, **kwargs)
+
+    tech = _tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, deck_timeout_min=10.0)
+    result = calibrate(
+        tech, layers=("Metal1",), tolerance_pct=1.0,
+        solve_fn=record_solve, simulate_fn=record_simulate,
+        measure_coarse_fn=record_coarse)
+    assert result.cases
+    phases = {phase for phase, _timeout in seen}
+    assert phases == {"solve", "coarse", "simulate"}
+    assert all(timeout == 0.0 for _phase, timeout in seen)
+
+
+def test_all_failed_cases_for_a_layer_exit_1_and_report_stderr(
+        pdk, tmp_path, monkeypatch, capsys):
+    from longhaul.cli import main
+
+    log = tmp_path / "failed" / "cycle.log"
+    log.parent.mkdir()
+    log.write_text("timeout log")
+    base = _fake_simulate()
+
+    def timeout_reference(tech, route, n_stages, **kwargs):
+        if (math.isclose(float(tech.cfg.tran_step_divisor.for_layer(route.layer)),
+                         REFERENCE_DIVISOR)
+                and math.isclose(float(tech.cfg.mesh_rc_fraction.for_layer(route.layer)),
+                                 REFERENCE_FRACTION)):
+            raise SimulationFailed(
+                "ngspice timed out after 10 min (spice.deck_timeout_min; 0 = no limit)",
+                [log])
+        return base(tech, route, n_stages, **kwargs)
+
+    tech = _tech(pdk, tmp_path)
+    monkeypatch.setattr("longhaul.cli._load", lambda *a, **k: tech)
+    monkeypatch.setattr("longhaul.calibrate.solve", _fake_solve())
+    monkeypatch.setattr("longhaul.calibrate.simulate", timeout_reference)
+    monkeypatch.setattr("longhaul.calibrate.measure_coarse_tran", _fake_coarse())
+    config = Path(__file__).parents[1] / "src/longhaul/demo/demo.toml"
+    code = main(["calibrate", "--config", str(config), "--root", str(tmp_path / "work"),
+                 "--layers", "Metal1", "--tolerance", "1.0"])
+    assert code == 1
+    captured = capsys.readouterr()
+    assert "FAILED" in captured.err and str(log) in captured.err
+    assert "spice.deck_timeout_min" in captured.err
+    assert "FAILED" in captured.out and str(log) in captured.out
+    run_dirs = list((tmp_path / "work" / "runs").iterdir())
+    assert len(run_dirs) == 1
+    md = (run_dirs[0] / "calibration.md").read_text()
+    doc = json.loads((run_dirs[0] / "calibration.json").read_text())
+    assert "FAILED" in md and str(log) in md
+    assert doc["failed"] and all(f["logs"] == [str(log)] for f in doc["failed"])
+    assert doc["cases"] == []
 
 
 def test_failed_solve_propagates_instead_of_skipping(pdk, tmp_path):

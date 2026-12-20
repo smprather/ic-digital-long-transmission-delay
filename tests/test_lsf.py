@@ -1795,6 +1795,23 @@ def test_prep_slot_wait_wakes_on_cancel(tmp_path, monkeypatch):
         thread.join(5)
 
 
+def test_executor_writes_deck_timeout_into_farm_request(tmp_path):
+    from dataclasses import replace
+
+    sched = FakeScheduler(["done"])
+    seen = []
+
+    def submit(spec_, job_id):
+        directory = Path(spec_.cwd)
+        seen.append(json.loads((directory / "request.json").read_text()))
+        write_response(directory)
+
+    sched.on_submit = submit
+    job = replace(probe_job(), deck_timeout_min=0.0)
+    executor(tmp_path, sched).run_probe(job, work_dir(tmp_path))
+    assert seen[0]["deck_timeout_min"] == 0.0
+
+
 def test_executor_writes_simulator_args_into_farm_request(tmp_path):
     from dataclasses import replace
 
