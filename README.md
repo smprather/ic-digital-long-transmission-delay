@@ -361,9 +361,9 @@ budget: Solve gets priority and skips the queue, while Sweep and Optimize
 equal-share what is left. Each edit cancels the running solve and starts a
 new one after a short debounce, so dragging a slider never queues
 simulations. The footer lists every running job, and its button acts on the tab
-in front: **Cancel** for Solve and accurate solve (which keep nothing), **Stop
-sweep** / **Stop optimization** for the studies, which keep their finished
-points/candidates.
+in front: **Cancel solve** / **Cancel accurate** for Solve and accurate solve
+(which keep nothing), **Stop sweep** / **Stop optimization** for the studies,
+which keep their finished points/candidates.
 
 **File > Reload config** (Ctrl+R) does what a restart does — it re-reads the
 config TOML and each tab's current study file (the `--solve`/`--sweep`/`--opt`
@@ -1852,7 +1852,7 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
 
 ![A layer sweep with four metrics, each layer over its adjacent layers below and above](docs/images/sweep-tab.png)
 
-- Pick the x axis under **Primary axis** and up to three **Group by**
+- Pick the x axis under **Primary Axis** and up to three **Group by**
   parameters, each with values or a range; **While Layer Varies** sets the
   adjacent-layer rules. Those rule combos carry the same **Metal below** /
   **Metal above** checkboxes as the Solve tab: unchecked is the
@@ -1874,7 +1874,7 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
   Enlarge picker is disabled with the placeholder **Plot** until plots exist.
 - The run is recorded under the run directory's `sweeps` folder, like the CLI.
 - **Save**, **Save as...** and **Load...** write and read a sweep file;
-  **Export** copies `points.csv` and `sweep.toml` and writes a PNG per output
+  **Export...** copies `points.csv` and `sweep.toml` and writes a PNG per output
   and `index.html`.
 - The Solve tab pauses while a sweep runs, shows "sweep running", and solves
   any edit made meanwhile once the sweep ends.
@@ -2426,13 +2426,11 @@ A wider search over family, drive, width and routing layer fills the scatter plo
 
 ![A wider Optimize search: 24 candidates scattered over late variation delay and energy, with the Pareto front dashed and the best design starred](docs/images/optimize-scatter.png)
 
-- The base geometry is shown above the settings — its base line names the
-  symmetric side routes, e.g. `side routes opposite` or `side routes shielded`
-  — with **Import Solve tab parameters** to replace the snapshot explicitly. The
-  settings scroll; **Run optimization**
-  stays pinned under them, and the file buttons and status line share the bottom
-  bar with **Solve selected** and **Solve best**. The shared footer **Stop
-  optimization** stops the run, keeping the finished candidates.
+- **Import Solve tab parameters** replaces the snapshot explicitly, side routes
+  included. The settings scroll; **Run optimization** stays pinned under them
+  with **Apply new weights** beside it, and the file buttons and status line
+  share the bottom bar with **Solve selected** and **Solve best**. The shared
+  footer **Stop optimization** stops the run, keeping the finished candidates.
 - **Fixed Parameters** is a heading over every anchored field, always shown,
   in the Solve tab's section order: length and N sigma (**Inputs**); via cuts
   (**Geometry**); the inline side-routes controls (**Same Layer**); **Metal
@@ -2442,10 +2440,9 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   Spacing is a searchable knob in **Search Parameters**. The Metal
   below/above checkboxes are views over `FOX`/`none` (the rules `fox`/`none`
   here): unchecked grays that plane's combo, density and scale. They are editable
-  but never searched; Import replaces the route snapshot, and the line above
-  the settings confirms it, side routes included. The detail
-  panel has no Cap mult row; its Below/above row shows the density and
-  scale together, e.g. `Metal3 (0.3, ×1.2)`.
+  but never searched; Import replaces the route snapshot, side routes included.
+  The detail panel has no Cap mult row; its Below/above row shows the density
+  and scale together, e.g. `Metal3 (0.3, ×1.2)`.
 - **Weighted Objectives** holds one weight per term; each term is divided by
   the fixed reference design's value. Each weight is a 0–1 slider (step 0.01)
   with its entry box and a live effective-share label (`w_i / Σw`) beside it;
@@ -2481,9 +2478,8 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   default, or `Pattern`), **Explore fraction** (the async batch global share in
   `[0, 1]`, default `0.1`; pattern search ignores it), **Candidates in flight**
   and **Max minutes** (optional; empty means no wall-clock limit), always shown.
-- The summary above the table carries the best design with units and says how
-  many candidates were rejected; the run name and state appear once in the
-  header, and the bottom bar carries the live status line: while running it
+- The run name, candidate count and state appear once in the header, and the
+  bottom bar carries the live status line: while running it
   reads `running: 37 points solved (12 cached) · 4 points in flight · 22/24
   simulations · 18.2 s/point` (cached omitted when 0; `— s/point` until the
   first freshly simulated point). A point is one candidate solve; the 24 is the
@@ -2536,7 +2532,7 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   candidate identity; the best design is a star, and when both axes are
   measurements a dashed staircase traces their two-axis front. The plot follows
   **Show**. Scroll zooms about the pointer, a drag pans, a right-drag zooms to a
-  box, and a double-click, `F` or **Fit** shows every point again; a zoom
+  box, and a double-click or `F` shows every point again; a zoom
   survives new waves until an axis changes. Waves are coalesced at a bounded
   rate, so a burst of updates does not rebuild the table and plot per wave;
   selection and sort order survive a newer batch. Editing the draft leaves the
@@ -2552,8 +2548,7 @@ a filter for that column: a checklist with row counts for a discrete column
 display unit for a continuous one (with an option to keep rows that have no
 value). A funnel is solid while its column is filtered. Every indicator follows
 the rows that pass: ranks and the bold front rows are recomputed over them, the
-best design (the summary, the scatter star and **Solve best shown**) is the
-best of them, and the summary says when the run's own winner is filtered out;
+best design (the scatter star and **Solve best shown**) is the best of them;
 the scatter refits and draws only them, and the status line under the table reads
 `showing 37 of 412 · 2 filters (Layer, Energy (pJ)) · bold = Pareto front over
 late variation delay, window, energy and area (eligible designs)` (or

@@ -22,13 +22,13 @@ SHOTS = {
     "solve-results.png": "Solve tab, Results view: the demo's default 5 mm route, Auto update solve",
     "waveform.png": "Solve tab, End-of-line waveform view of the same 5 mm route",
     "accurate-solve.png": "Accurate solve window on the default route at 2 mm: current vs "
-                          "unreduced netlists at >= 10 pi/stage, with the abs/rel deltas",
+                          "unreduced netlists at >= 10 mesh pieces/stage, with the abs/rel deltas",
     "sweep-tab.png": "Sweep tab: buf_4 at 2 mm, 0.5 ns, layers Metal1..TopMetal1, outputs "
                      "delay_base_s, worst_tran_s, n_stages, energy_cycle_j",
     "optimize-tab.png": "Optimize tab: buf, 2 mm, 0.5 ns, drive and width_factor free, "
-                        "delay 1.0 + energy 0.5, budget 60 sims",
+                        "delay 1.0 + energy 0.5, batch search over 25 candidates",
     "optimize-scatter.png": "Optimize tab: 1.5 mm, 0.5 ns, family/drive/width/layer free, "
-                            "delay 1.0 + energy 0.5 + area 0.25, budget 150 sims",
+                            "delay 1.0 + energy 0.5 + area 0.25, batch search over 24 candidates",
     "waveform-sides.png": "Solve tab waveform: 2 mm route between two opposite-polarity "
                           "neighbors",
 }
@@ -119,7 +119,6 @@ max_tran_ns = 0.5
 PROBLEM = """
 [optimize]
 name = "drive-and-width"
-budget_sims = 60
 
 [objective]
 delay = 1.0
@@ -234,11 +233,12 @@ pump(1.0)
 save("optimize-tab.png")
 
 # Optimize, second shot: a bigger search over family, drive, width and layer, so the
-# scatter plot fills with candidates along a visible Pareto front.
+# scatter plot fills with candidates along a visible Pareto front. The relative
+# layer rules let the free layer grid span the stack; the demo's concrete
+# below_layer = "Metal3" would otherwise keep only Metal4 in it.
 PROBLEM2 = """
 [optimize]
 name = "family-drive-width-layer"
-budget_sims = 150
 
 [objective]
 delay = 1.0
@@ -249,12 +249,14 @@ area = 0.25
 [lock]
 length_um = 1500.0
 max_tran_ns = 0.5
+below_layer = "one_below"
+above_layer = "one_above"
 
 [free]
 family = "all"
-drive = [1, 2, 4, 8, 16]
-width_factor = { min = 1.0, max = 4.0, step = 0.5 }
-layer = "all"
+drive = [4, 16]
+width_factor = { min = 1.0, max = 2.0, step = 1.0 }
+layer = ["Metal2", "Metal4", "TopMetal1"]
 """
 (work / "problem2.toml").write_text(PROBLEM2)
 w.preload(problem=load_problem(work / "problem2.toml"))
@@ -273,8 +275,7 @@ SIDES = """
 length_um = 2000.0
 
 [sides]
-left = { mode = "opposite" }
-right = { mode = "opposite" }
+mode = "opposite"
 """
 from longhaul.solve_file import load_solve  # noqa: E402
 
