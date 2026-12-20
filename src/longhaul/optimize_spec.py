@@ -33,6 +33,7 @@ from longhaul.sides import (
     legacy_sides_warning,
     parse_sides,
 )
+from longhaul.study_update import study_remedy, warn_obsolete_study_keys
 
 # The fields a search may *move*. The rest are anchored: they can be set in [lock]
 # but not freed, because every weighted criterion is monotone in them (or they are
@@ -780,16 +781,17 @@ def _free_spec(name: str, value, where: str):
 
 def load_problem(path: Path) -> Problem:
     """Parse and validate the file's shape. `check_problem` validates it against a Tech."""
+    path = Path(path)
     try:
-        doc = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
     except UnicodeDecodeError:
         raise PlanError(f"{path}: optimizer problem must be UTF-8") from None
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise PlanError(f"{path}: {e}") from None
-    return parse_problem(doc)
+    return parse_problem(doc, path)
 
 
-def parse_problem(doc: dict) -> Problem:
+def parse_problem(doc: dict, path: Path | None = None) -> Problem:
     """Parse and validate a decoded TOML optimizer problem table."""
     if "constraints" in doc:
         raise PlanError(
@@ -804,16 +806,7 @@ def parse_problem(doc: dict) -> Problem:
     _only(opt, ("name", "budget_sims", "jobs", "sigma", "max_minutes",
                 "tol", "restarts", "search", "explore_fraction",
                 "weight_changes"), "optimize")
-    if "budget_sims" in opt:
-        logger("optimize").warning(
-            "optimize.budget_sims is no longer used: the search restarts until "
-            "the domain is exhausted, cancelled, or max_minutes elapses")
-    legacy_opt = [key for key in _LEGACY_SEARCH_KEYS if key in opt]
-    if legacy_opt:
-        logger("optimize").warning(
-            "optimize.%s %s no longer used: the search restarts until the domain "
-            "is exhausted; use optimize.max_minutes for a time limit",
-            "/".join(legacy_opt), "are" if len(legacy_opt) > 1 else "is")
+    warn_obsolete_study_keys("optimize", doc, path)
     name = opt.get("name", "optimize")
     if not isinstance(name, str) or not name:
         raise PlanError("optimize.name must be a non-empty string")
@@ -896,12 +889,6 @@ def parse_problem(doc: dict) -> Problem:
 
     search = _table(doc, "search")
     _only(search, (*_SEARCH_KEYS, *_LEGACY_SEARCH_KEYS), "search")
-    legacy_search = [key for key in _LEGACY_SEARCH_KEYS if key in search]
-    if legacy_search:
-        logger("optimize").warning(
-            "search.%s %s no longer used: the search restarts until the domain "
-            "is exhausted; use optimize.max_minutes for a time limit",
-            "/".join(legacy_search), "are" if len(legacy_search) > 1 else "is")
     seed_max = search.get("seed_max", 64)
     if isinstance(seed_max, bool) or not isinstance(seed_max, int) or seed_max < 1:
         raise PlanError("search.seed_max must be an integer of at least 1")
@@ -931,7 +918,8 @@ def parse_problem(doc: dict) -> Problem:
             candidates=candidates)
 
     parsed_sides = parse_sides(doc.get("sides"))
-    warning = legacy_sides_warning(parsed_sides)
+    warning = legacy_sides_warning(
+        parsed_sides, remedy=study_remedy("optimize", path, "rewrite it"))
     if warning is not None:
         logger("sides").warning("%s", warning)
     if parsed_sides.shielded:

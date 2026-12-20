@@ -578,8 +578,8 @@ class ConfigDialog(QDialog):
         self.save_button = QPushButton("Save to config.toml", self)
         self.save_button.setProperty("primary", True)
         self.save_button.setToolTip(
-            "Write changes to config.toml (keeping comments and a .bak backup) "
-            "and apply to this session"
+            "Write changes to config.toml (keeping comments and a new numbered "
+            ".bak backup) and apply to this session"
         )
         self.save_button.clicked.connect(self._save_and_apply)
 
@@ -621,8 +621,8 @@ class ConfigDialog(QDialog):
             self.save_button.setToolTip(f"{p} does not exist or is not writable")
         else:
             self.save_button.setToolTip(
-                "Write changes to config.toml (keeping comments and a .bak backup) "
-                "and apply to this session"
+                "Write changes to config.toml (keeping comments and a new numbered "
+                ".bak backup) and apply to this session"
             )
 
     def _clear_status(self) -> None:

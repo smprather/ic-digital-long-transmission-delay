@@ -1245,6 +1245,38 @@ def test_check_reports_a_layer_plane_conflict_in_opt_and_sweep(
     assert "Metal1 dropped" in err
 
 
+def test_check_opt_update_drops_obsolete_keys_and_round_trips(
+        pdk, tmp_path, monkeypatch, capsys):
+    from helpers import fake_tech
+
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr("longhaul.cli._load", lambda *a, **k: tech)
+    opt = tmp_path / "old.toml"
+    opt.write_text(
+        '[optimize]\nname = "old"\n# budget comment\nbudget_sims = 400\n\n'
+        '[objective]\ndelay = 1.0\n\n'
+        '[lock]\nlength_um = 5000.0\nmax_tran_ns = 0.5\n\n'
+        '[free]\ndrive = [4]\n\n'
+        '[search]\nseed_max = 8\n# tol comment\ntol = 0.05\nrestarts = 3\n')
+    assert main(["check", "--config", str(CONFIG), "--opt", str(opt)]) == 0
+    first = capsys.readouterr()
+    assert "budget_sims" in first.err and "search.tol" in first.err
+    assert "--update --opt" in first.err
+    assert main(["check", "--config", str(CONFIG), "--opt", str(opt),
+                 "--update"]) == 0
+    updated = capsys.readouterr()
+    combined = updated.out + updated.err
+    assert ("dropped no-longer-used option(s): optimize.budget_sims, "
+            "search.tol, search.restarts") in combined
+    assert "(backup old.toml.bak)" in combined
+    assert "budget_sims" not in opt.read_text()
+    assert "# budget comment" not in opt.read_text()
+    assert main(["check", "--config", str(CONFIG), "--opt", str(opt)]) == 0
+    after = capsys.readouterr()
+    assert "no longer used" not in after.err
+    assert "no-longer-used" not in after.err
+
+
 def test_check_reports_and_updates_old_sides_in_study_files(pdk, tmp_path, monkeypatch, capsys):
     from longhaul.optimize_spec import load_problem
     from longhaul.solve_file import load_solve

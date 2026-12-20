@@ -16,6 +16,7 @@ from longhaul.sides import (
     legacy_sides_warning,
     parse_sides,
 )
+from longhaul.study_update import study_remedy, warn_obsolete_study_keys
 
 NUMERIC = ("length_um", "width_factor", "spacing_factor",
            "below_density", "above_density", "below_scale", "above_scale",
@@ -211,10 +212,11 @@ def _parse_provenance(raw: Any) -> Provenance:
                       lists["skipped"])
 
 
-def parse_sweep(doc: dict) -> SweepSpec:
+def parse_sweep(doc: dict, path: Path | None = None) -> SweepSpec:
     doc = _table(doc, "<file>", ("sweep", "provenance", "sides"))
     if "sweep" not in doc:
         raise PlanError("sweep: the file needs a [sweep] table")
+    warn_obsolete_study_keys("sweep", doc, path)
     raw_sw = doc["sweep"]
     if isinstance(raw_sw, dict):
         if "plane" in raw_sw:
@@ -289,7 +291,8 @@ def parse_sweep(doc: dict) -> SweepSpec:
         fixed[k] = _coerce(k, v, f"sweep.fixed.{k}")
 
     parsed = parse_sides(doc.get("sides"))
-    warning = legacy_sides_warning(parsed)
+    warning = legacy_sides_warning(
+        parsed, remedy=study_remedy("sweep", path, "rewrite it"))
     if warning is not None:
         logger("sides").warning("%s", warning)
     if parsed.shielded:
@@ -313,7 +316,7 @@ def load_sweep(path: Path) -> SweepSpec:
         raise PlanError(f"{path}: cannot be read: {exc}") from None
     except ValueError as exc:  # not UTF-8 text
         raise PlanError(f"{path}: cannot be decoded: {exc}") from None
-    return parse_sweep(doc)
+    return parse_sweep(doc, path)
 
 
 def _scalar(v: Any) -> str:

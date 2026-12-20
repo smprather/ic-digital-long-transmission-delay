@@ -3035,7 +3035,8 @@ def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
     assert w.tech.cfg.probe_window == 3
     assert load_config(copy_cfg).probe_window == 3
     assert load_config(copy_cfg).reduce_algorithm == "merge"
-    assert copy_cfg.with_name("demo.toml.bak").read_text() == saved_reducer
+    assert copy_cfg.with_name("demo.toml.bak").read_text() == DEMO_CONFIG.read_text()
+    assert copy_cfg.with_name("demo.toml.bak.1").read_text() == saved_reducer
 
     # The stimulus ramp and max-transition range live in the same tab.
     assert dlg.stimulus_ramp_edit.text() == "0.03"

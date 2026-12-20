@@ -21,6 +21,7 @@ from longhaul.sides import (
     legacy_sides_warning,
     parse_sides,
 )
+from longhaul.study_update import study_remedy, warn_obsolete_study_keys
 from longhaul.sweep_spec import PARAMS, _coerce, _scalar, _table
 
 
@@ -42,11 +43,12 @@ class SolveFile:
         return replace(base, **named, sides=self.sides)
 
 
-def parse_solve(doc: dict) -> SolveFile:
+def parse_solve(doc: dict, path: Path | None = None) -> SolveFile:
     """A parsed TOML document as a SolveFile; errors name `solve.<key>`/`sides.<key>`."""
     doc = _table(doc, "<file>", ("solve", "sides"))
     if "solve" not in doc:
         raise PlanError("solve: the file needs a [solve] table")
+    warn_obsolete_study_keys("solve", doc, path)
     raw_solve = doc["solve"]
     if isinstance(raw_solve, dict):
         if "cap_multiplier" in raw_solve:
@@ -62,7 +64,8 @@ def parse_solve(doc: dict) -> SolveFile:
     if "max_tran_ns" in values and values["max_tran_ns"] <= 0:
         raise PlanError("solve.max_tran_ns must be positive")
     parsed = parse_sides(doc.get("sides"))
-    warning = legacy_sides_warning(parsed)
+    warning = legacy_sides_warning(
+        parsed, remedy=study_remedy("solve", path, "rewrite it"))
     if warning is not None:
         logger("sides").warning("%s", warning)
     if parsed.shielded:
@@ -85,7 +88,7 @@ def load_solve(path: Path) -> SolveFile:
         raise PlanError(f"{path}: cannot be read: {exc}") from None
     except ValueError as exc:  # not UTF-8 text
         raise PlanError(f"{path}: cannot be decoded: {exc}") from None
-    return parse_solve(doc)
+    return parse_solve(doc, path)
 
 
 def dump_solve(f: SolveFile) -> str:

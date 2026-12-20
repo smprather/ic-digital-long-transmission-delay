@@ -1142,15 +1142,19 @@ def _parser() -> argparse.ArgumentParser:
         if name == "check":
             p.add_argument("--update", action="store_true",
                            help="add the missing options to the config at their "
-                                "defaults and rewrite an old [sides] left/right form "
-                                "in the given study files (the only command that "
-                                "writes the config)")
+                                "defaults, delete obsolete keys, and rewrite old "
+                                "[sides]/obsolete keys in the given study files "
+                                "(the only command that writes them; a new numbered "
+                                "backup is kept)")
             p.add_argument("--solve", type=Path, default=None,
-                           help="also check (or --update) this Solve file's [sides] form")
+                           help="also check (or --update) this Solve file's [sides] "
+                                "form and obsolete keys")
             p.add_argument("--sweep", type=Path, default=None,
-                           help="also check (or --update) this Sweep file's [sides] form")
+                           help="also check (or --update) this Sweep file's [sides] "
+                                "form and obsolete keys")
             p.add_argument("--opt", type=Path, default=None,
-                           help="also check (or --update) this Optimize file's [sides] form")
+                           help="also check (or --update) this Optimize file's [sides] "
+                                "form and obsolete keys")
         if name == "solve":
             p.add_argument("--solve", type=Path, default=None,
                            help="start from this Solve TOML file (see README)")

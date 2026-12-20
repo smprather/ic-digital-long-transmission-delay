@@ -168,11 +168,13 @@ def test_older_files_load_inactive(tmp_path):
 def test_legacy_budget_key_warns_once_loads_and_is_not_written_back(pdk, tmp_path, caplog):
     tech = fake_tech(pdk, tmp_path)
     legacy = BASE.replace('name = "t"\n', 'name = "legacy"\nbudget_sims = 400\n')
+    legacy_path = write(tmp_path, legacy, "legacy.toml")
     with caplog.at_level(logging.WARNING, logger="longhaul"):
-        problem = load_problem(write(tmp_path, legacy, "legacy.toml"))
+        problem = load_problem(legacy_path)
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
         ("optimize.budget_sims is no longer used: the search restarts until "
-         "the domain is exhausted, cancelled, or max_minutes elapses")]
+         "the domain is exhausted, cancelled, or max_minutes elapses; run "
+         f"longhaul check --update --opt {legacy_path} to remove it")]
     assert problem.name == "legacy"
     check_problem(problem, tech)
     # A written problem never contains the removed key, so reloading is silent.
@@ -698,12 +700,15 @@ def test_um_per_bit_is_an_objective_metric_and_round_trips(tmp_path):
 def test_old_tol_and_restarts_warn_once_and_do_not_round_trip(tmp_path, caplog):
     text = BASE.replace('name = "t"\n', 'name = "t"\n') + \
         "\n[search]\ntol = 0.05\nrestarts = 3\n"
+    path = write(tmp_path, text)
     with caplog.at_level(logging.WARNING, logger="longhaul"):
-        problem = load_problem(write(tmp_path, text))
+        problem = load_problem(path)
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1
     assert "search.tol/restarts" in warnings[0]
     assert "no longer used" in warnings[0] and "max_minutes" in warnings[0]
+    assert warnings[0].endswith(
+        f"; run longhaul check --update --opt {path} to remove it")
     assert not hasattr(problem, "tol") and not hasattr(problem, "restarts")
     dumped = dump_problem(problem)
     assert "tol" not in dumped and "restarts" not in dumped
@@ -713,16 +718,41 @@ def test_old_tol_and_restarts_warn_once_and_do_not_round_trip(tmp_path, caplog):
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
+@pytest.mark.parametrize("key", [
+    "optimize.budget_sims", "optimize.tol", "optimize.restarts",
+    "search.tol", "search.restarts",
+])
+def test_every_obsolete_optimize_key_warns_with_the_opt_remedy(
+        tmp_path, caplog, key):
+    table, leaf = key.split(".")
+    if table == "optimize":
+        text = BASE.replace('name = "t"\n', f'name = "t"\n{leaf} = 1\n')
+    else:
+        text = BASE + f"\n[search]\n{leaf} = 1\n"
+    path = write(tmp_path, text)
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        load_problem(path)
+    warnings = [r.getMessage() for r in caplog.records
+                if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].startswith(f"{key} ")
+    assert warnings[0].endswith(
+        f"; run longhaul check --update --opt {path} to remove it")
+
+
 def test_old_sides_identical_loads_with_one_warning(tmp_path, caplog):
     from longhaul.sides import SideRoutes
 
     text = BASE + ('\n[sides]\nperiod_ns = 5.0\n'
                    'left = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
                    'right = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n')
+    path = write(tmp_path, text)
     with caplog.at_level(logging.WARNING, logger="longhaul"):
-        problem = load_problem(write(tmp_path, text))
+        problem = load_problem(path)
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1 and "one symmetric setting" in warnings[0]
+    assert warnings[0].endswith(
+        f"; run longhaul check --update --opt {path} to rewrite it")
     assert problem.sides == SideRoutes(period_ns=5.0, mode="same",
                                        phase_deg=30.0, stagger=0.1)
     dumped = dump_problem(problem)

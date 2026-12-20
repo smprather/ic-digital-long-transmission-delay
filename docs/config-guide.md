@@ -17,7 +17,7 @@ Start from a working reference in the repository:
    ```sh
    uv run longhaul check --root /tmp/lh-check --config path/to/config.toml
    ```
-   If migrating an older config that lacks recently added optional keys in the updater registry, preview or add them safely (writes a `.bak` backup first):
+   If migrating an older config that lacks recently added optional keys in the updater registry, preview or add them safely (writes a new numbered `.bak` backup first, never overwriting an existing one):
    ```sh
    uv run longhaul check --root /tmp/lh-check --config path/to/config.toml --update
    ```

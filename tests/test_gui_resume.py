@@ -551,7 +551,8 @@ def test_restore_state_loads_a_legacy_budget_key(qtbot, pdk, tmp_path, caplog):
     import logging
 
     exact = ("optimize.budget_sims is no longer used: the search restarts until "
-             "the domain is exhausted, cancelled, or max_minutes elapses")
+             "the domain is exhausted, cancelled, or max_minutes elapses; run "
+             "longhaul check --update --opt <file> to remove it")
 
     def with_legacy(text):
         assert "budget_sims" not in text

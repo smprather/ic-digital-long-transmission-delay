@@ -29,6 +29,7 @@ from tomlkit.items import AoT, InlineTable, Table, Whitespace
 from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, known_ids
 from longhaul.config import LsfSettings, load_config, load_config_text
 from longhaul.errors import ConfigError
+from longhaul.study_update import present_study_obsolete_keys, study_remedy
 
 _GUI_COLUMN_COMMENTS = {
     "optimize_column_order": (
@@ -191,8 +192,19 @@ def _format_value(value: object) -> str:
     return repr(value)
 
 
+def _backup_candidate(path: Path, number: int) -> Path:
+    suffix = ".bak" if number == 0 else f".bak.{number}"
+    return path.with_name(path.name + suffix)
+
+
 def _backup_path(path: Path) -> Path:
-    return path.with_name(path.name + ".bak")
+    """The first free backup name beside `path`: .bak, then .bak.1, .bak.2, ..."""
+    number = 0
+    while True:
+        candidate = _backup_candidate(path, number)
+        if not candidate.exists():
+            return candidate
+        number += 1
 
 
 def _value_text(option: Option) -> str:
@@ -207,11 +219,13 @@ def missing_options(path: Path) -> Missing:
     return Missing(path, options, os.access(path, os.W_OK))
 
 
-def updated_line(missing: Missing) -> str:
+def updated_line(missing: Missing, backup: Path | str | None = None) -> str:
     n = len(missing.options)
-    backup = _backup_path(missing.path).name
-    return (f"updated {missing.path}: added {n} new option(s) at their defaults "
-            f"(backup {backup})")
+    backup_path = (Path(backup) if backup is not None
+                   else _backup_path(missing.path))
+    suffix = f" (backup {backup_path.name})"
+    return (f"updated {missing.path}: added {n} new option(s) at their defaults"
+            f"{suffix}")
 
 
 def config_hint(path: Path) -> str:
@@ -359,11 +373,24 @@ def _updated_text(text: str, options: Sequence[Option]) -> str:
     return tomlkit.dumps(doc)
 
 
-def _write_backup(path: Path, original: str) -> None:
-    try:
-        _backup_path(path).write_text(original, encoding="utf-8")
-    except OSError:
-        pass  # a read-only directory still lets the writable file itself change
+def _write_backup(path: Path, original: str) -> Path | None:
+    """Write `original` to the first free `.bak` name without overwriting.
+
+    Returns the backup path actually written, or None when the directory
+    refuses it (a read-only directory still lets the writable file itself
+    change).
+    """
+    number = 0
+    while True:
+        candidate = _backup_candidate(path, number)
+        try:
+            with candidate.open("x", encoding="utf-8") as handle:
+                handle.write(original)
+            return candidate
+        except FileExistsError:
+            number += 1
+        except OSError:
+            return None
 
 
 def _write_file(path: Path, text: str) -> None:
@@ -410,12 +437,13 @@ def apply_update(path: Path, options: Sequence[Option]) -> None:
     _write_validated_config(path, original, updated)
 
 
-def _write_validated_config(path: Path, original: str, updated: str) -> None:
+def _write_validated_config(path: Path, original: str, updated: str) -> Path | None:
     if updated == original:
-        return
+        return None
     load_config_text(path, updated)
-    _write_backup(path, original)
+    backup = _write_backup(path, original)
     _write_file(path, updated)
+    return backup
 
 
 def _drop_unknown_gui_columns(text: str) -> tuple[str, tuple[str, ...]]:
@@ -438,36 +466,38 @@ def _drop_unknown_gui_columns(text: str) -> tuple[str, tuple[str, ...]]:
     return tomlkit.dumps(doc), tuple(dict.fromkeys(dropped))
 
 
+def _delete_dotted_key(doc: Any, key: str) -> bool:
+    """Delete one dotted key from a tomlkit doc, with its directly-above comments."""
+    *parents, leaf = key.split(".")
+    node: Any = doc
+    for part in parents:
+        if not isinstance(node, dict) or part not in node:
+            return False
+        node = node[part]
+    if not isinstance(node, dict) or leaf not in node:
+        return False
+    container = getattr(node, "value", None)
+    body = getattr(container, "body", None)
+    if body is not None:
+        index = next((i for i, (k, _item) in enumerate(body)
+                      if k is not None and str(k).strip() == leaf), None)
+        if index is not None:
+            # The comment lines directly above an option describe it.
+            start = index
+            while start > 0 and type(body[start - 1][1]).__name__ == "Comment":
+                start -= 1
+            del body[start:index + 1]
+            _reindex(container)
+            return True
+    del node[leaf]
+    return True
+
+
 def _drop_obsolete_keys(text: str) -> tuple[str, tuple[str, ...]]:
     """Remove removed-but-accepted keys (`OBSOLETE_KEYS`) and their comment block."""
     doc = tomlkit.parse(text)
-    removed: list[str] = []
-    for key, _reason in OBSOLETE_KEYS:
-        *parents, leaf = key.split(".")
-        node: Any = doc
-        for part in parents:
-            if not isinstance(node, dict) or part not in node:
-                node = None
-                break
-            node = node[part]
-        if not isinstance(node, dict) or leaf not in node:
-            continue
-        container = getattr(node, "value", None)
-        body = getattr(container, "body", None)
-        if body is not None:
-            index = next((i for i, (k, _item) in enumerate(body)
-                          if k is not None and str(k).strip() == leaf), None)
-            if index is not None:
-                # The comment lines directly above an option describe it.
-                start = index
-                while start > 0 and type(body[start - 1][1]).__name__ == "Comment":
-                    start -= 1
-                del body[start:index + 1]
-                _reindex(container)
-                removed.append(key)
-                continue
-        del node[leaf]
-        removed.append(key)
+    removed = [key for key, _reason in OBSOLETE_KEYS
+               if _delete_dotted_key(doc, key)]
     if not removed:
         return text, ()
     return tomlkit.dumps(doc), tuple(removed)
@@ -490,9 +520,13 @@ def update_config_cli(path: Path) -> None:
     if updated == original:
         print(f"{path}: no missing options")
         return
-    _write_validated_config(path, original, updated)
+    backup = _write_validated_config(path, original, updated)
     if missing.options:
-        print(updated_line(missing))
+        line = (updated_line(missing, backup) if backup is not None
+                else updated_line(missing))
+        if backup is None:
+            line = line.rsplit(" (backup ", 1)[0]
+        print(line)
         if dropped:
             print(f"dropped unknown [gui] Optimize column id(s): {', '.join(dropped)}")
         if obsolete:
@@ -504,8 +538,8 @@ def update_config_cli(path: Path) -> None:
                 f"dropped unknown [gui] Optimize column id(s): {', '.join(dropped)}")
         if obsolete:
             changes.append(f"dropped no-longer-used option(s): {', '.join(obsolete)}")
-        print(f"updated {path}: {'; '.join(changes)} "
-              f"(backup {_backup_path(path).name})")
+        suffix = f" (backup {backup.name})" if backup is not None else ""
+        print(f"updated {path}: {'; '.join(changes)}{suffix}")
 
 
 def _write_gui_columns(
@@ -953,13 +987,14 @@ _STUDY_ROUTE_TABLE = {"solve": ("solve",), "sweep": ("sweep", "fixed"),
 
 
 def check_study_file(path: Path, kind: str, *, update: bool = False) -> str | None:
-    """Report or rewrite an old `[sides]` left/right table in a study file.
+    """Report or rewrite a study file's old `[sides]` form and obsolete keys.
 
     Identical old sides become one symmetric setting; both old sides
     `mode = "shield"` become `shielded = true` on the route (and the switching
-    keys are removed). Different sides or a one-sided shield raise PlanError
-    naming the difference and the new form. Returns the report line when a
-    rewrite is needed (or was done), else None.
+    keys are removed). No-longer-used keys from the shared study registry are
+    deleted with their directly-above comments. Different sides, a one-sided
+    shield, or an unsupported key raise PlanError naming the problem. Returns
+    the report line when a change is needed (or was done), else None.
     """
     from longhaul.errors import PlanError
     from longhaul.sides import parse_sides
@@ -970,58 +1005,74 @@ def check_study_file(path: Path, kind: str, *, update: bool = False) -> str | No
         root = tomllib.loads(original)
     except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
         raise PlanError(f"{path}: cannot read study file: {exc}") from None
+    obsolete = present_study_obsolete_keys(kind, root)
     raw_sides = root.get("sides")
-    if raw_sides is None:
+    parsed = parse_sides(raw_sides) if raw_sides is not None else None
+    legacy = parsed is not None and parsed.legacy
+    if not legacy and not obsolete:
         return None
-    parsed = parse_sides(raw_sides)
-    if not parsed.legacy:
-        return None
+    if not update:
+        lines = []
+        if obsolete:
+            keys = ", ".join(entry.key for entry in obsolete)
+            lines.append(f"{path}: no-longer-used option(s): {keys}; "
+                         f"{study_remedy(kind, path, 'remove it')}")
+        if legacy:
+            lines.append(
+                f"{path}: old [sides] left/right form; run longhaul check --update "
+                "--config <config> with this study option to rewrite it")
+        return "\n".join(lines)
+
     doc = tomlkit.parse(original)
-    sides = doc.get("sides")
-    if not isinstance(sides, dict):
-        raise PlanError(f"{path}: sides must be a table")
-    # Remove the old left/right entries, including the comment lines directly
-    # above them (they described the removed tables).
-    container = getattr(sides, "value", None)
-    body = getattr(container, "body", None)
-    if body is not None:
-        for leaf in ("left", "right"):
-            index = next((i for i, (k, _item) in enumerate(body)
-                          if k is not None and str(k).strip() == leaf), None)
-            if index is None:
-                continue
-            start = index
-            while start > 0 and type(body[start - 1][1]).__name__ == "Comment":
-                start -= 1
-            del body[start:index + 1]
-        _reindex(container)
-    else:
-        for leaf in ("left", "right"):
-            if leaf in sides:
-                del sides[leaf]
-    if parsed.legacy_shield:
-        # Both sides grounded: shielded = true on the route, no switching keys.
-        if "shielded" not in sides:
-            sides.pop("mode", None)
-            sides.pop("phase_deg", None)
-            sides.pop("stagger", None)
-        parents = _STUDY_ROUTE_TABLE[kind]
-        node: Any = doc
-        for part in parents:
-            if part not in node:
-                node[part] = tomlkit.table()
-            node = node[part]
-        if isinstance(node, dict):
-            current = node.get("shielded")
-            if current is False:
-                raise PlanError(
-                    f"{path}: route shielded = false conflicts with old [sides] "
-                    "left/right both mode = \"shield\" (shielded = true)")
-            node["shielded"] = True
-    else:
-        sides["mode"] = parsed.sides.mode
-        sides["phase_deg"] = float(parsed.sides.phase_deg)
-        sides["stagger"] = float(parsed.sides.stagger)
+    if legacy:
+        assert parsed is not None
+        sides = doc.get("sides")
+        if not isinstance(sides, dict):
+            raise PlanError(f"{path}: sides must be a table")
+        # Remove the old left/right entries, including the comment lines directly
+        # above them (they described the removed tables).
+        container = getattr(sides, "value", None)
+        body = getattr(container, "body", None)
+        if body is not None:
+            for leaf in ("left", "right"):
+                index = next((i for i, (k, _item) in enumerate(body)
+                              if k is not None and str(k).strip() == leaf), None)
+                if index is None:
+                    continue
+                start = index
+                while start > 0 and type(body[start - 1][1]).__name__ == "Comment":
+                    start -= 1
+                del body[start:index + 1]
+            _reindex(container)
+        else:
+            for leaf in ("left", "right"):
+                if leaf in sides:
+                    del sides[leaf]
+        if parsed.legacy_shield:
+            # Both sides grounded: shielded = true on the route, no switching keys.
+            if "shielded" not in sides:
+                sides.pop("mode", None)
+                sides.pop("phase_deg", None)
+                sides.pop("stagger", None)
+            parents = _STUDY_ROUTE_TABLE[kind]
+            node: Any = doc
+            for part in parents:
+                if part not in node:
+                    node[part] = tomlkit.table()
+                node = node[part]
+            if isinstance(node, dict):
+                current = node.get("shielded")
+                if current is False:
+                    raise PlanError(
+                        f"{path}: route shielded = false conflicts with old [sides] "
+                        "left/right both mode = \"shield\" (shielded = true)")
+                node["shielded"] = True
+        else:
+            sides["mode"] = parsed.sides.mode
+            sides["phase_deg"] = float(parsed.sides.phase_deg)
+            sides["stagger"] = float(parsed.sides.stagger)
+    removed = [entry.key for entry in obsolete
+               if _delete_dotted_key(doc, entry.key)]
     updated = tomlkit.dumps(doc)
     # Validate the rewritten file before touching disk.
     from longhaul.optimize_spec import parse_problem
@@ -1030,18 +1081,22 @@ def check_study_file(path: Path, kind: str, *, update: bool = False) -> str | No
 
     parsed_doc = tomllib.loads(updated)
     if kind == "solve":
-        again = parse_solve(parsed_doc)
-        if parsed.legacy_shield is not True and again.sides != parsed.sides:
+        again = parse_solve(parsed_doc, path)
+        if (legacy and parsed is not None and parsed.legacy_shield is not True
+                and again.sides != parsed.sides):
             raise PlanError(f"{path}: rewrite did not preserve the symmetric sides")
     elif kind == "sweep":
-        parse_sweep(parsed_doc)
+        parse_sweep(parsed_doc, path)
     elif kind == "optimize":
-        parse_problem(parsed_doc)
+        parse_problem(parsed_doc, path)
     else:
         raise PlanError(f"{path}: unknown study file kind {kind!r}")
-    if not update:
-        return (f"{path}: old [sides] left/right form; run longhaul check --update "
-                "--config <config> with this study option to rewrite it")
-    _write_backup(path, original)
+    backup = _write_backup(path, original)
     _write_file(path, updated)
-    return f"rewrote old [sides] left/right form in {path}"
+    changes = []
+    if legacy:
+        changes.append(f"rewrote old [sides] left/right form in {path}")
+    if removed:
+        changes.append(f"dropped no-longer-used option(s): {', '.join(removed)}")
+    suffix = f" (backup {backup.name})" if backup is not None else ""
+    return "; ".join(changes) + suffix

@@ -26,14 +26,18 @@ and routing layers to stdout, then the log: line. No simulation runs.
 {_EXIT_LINE}
 check --update is the only command that writes the config: it adds the
 tracked missing options at their defaults, deletes no-longer-used keys,
-and keeps a <name>.bak backup. Without --update, check never writes.
---solve FILE / --sweep FILE / --opt FILE also check those study files'
-[sides] table: an old left/right form is reported, and check --update
-rewrites it to the symmetric form (identical sides -> one setting; both
-mode = "shield" -> shielded = true with a .bak backup). --opt FILE and
---sweep FILE are also validated and planned against --config, so domain
-errors (including a free/swept routing layer that a concrete Metal below
-or above would narrow) are reported with exit 2.""",
+and keeps a new backup without overwriting an existing one (<name>.bak,
+then .bak.1, .bak.2, ... first free; messages name the one written).
+Without --update, check never writes. --solve FILE / --sweep FILE /
+--opt FILE also check those study files' [sides] table: an old left/right
+form is reported, and check --update rewrites it to the symmetric form
+(identical sides -> one setting; both mode = "shield" -> shielded = true)
+and deletes no-longer-used study keys (optimize.budget_sims,
+optimize.tol/restarts, search.tol/restarts) with their comment blocks,
+printing `dropped no-longer-used option(s): ...` and naming the new
+backup. --opt FILE and --sweep FILE are also validated and planned against
+--config, so domain errors (including a free/swept routing layer that a
+concrete Metal below or above would narrow) are reported with exit 2.""",
     "solve": f"""\
 Prints the result summary to stdout and the log: line first. With --json,
 stdout carries only the JSON document (json.loads works); the summary and
@@ -418,8 +422,12 @@ Traps that cost agents the most time:
     `· N via files` when pilots fell back).
   * Study files' old [sides] left/right form loads with one warning when
     symmetric (identical or both shield); check --update can rewrite the
-    old form. The main config has no [sides] table.
-  * check --update is the only command that writes the config (.bak kept).
+    old form and delete no-longer-used study keys (optimize.budget_sims,
+    optimize.tol/restarts, search.tol/restarts). The main config has no
+    [sides] table.
+  * check --update is the only command that writes the config; every
+    rewrite keeps a new backup (.bak, .bak.1, .bak.2, ... first free),
+    never overwriting an existing one.
 
 The complete key-by-key schema is docs/config-guide.md in the repo.""",
     "calibration": """\

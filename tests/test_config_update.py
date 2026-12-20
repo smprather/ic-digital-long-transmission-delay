@@ -579,6 +579,149 @@ def test_update_reduce_settings_writes_pilot_tcp_keys(tmp_path):
     assert "pilot_pending_limit_min" in text
 
 
+@pytest.mark.parametrize("existing, expected", [
+    ((), "demo.toml.bak"),
+    ((".bak",), "demo.toml.bak.1"),
+    ((".bak", ".bak.1"), "demo.toml.bak.2"),
+])
+def test_config_backups_are_numbered_and_never_overwrite(
+        tmp_path, capsys, existing, expected):
+    from longhaul.config_update import update_config_cli
+
+    original = _remove(DEMO_CONFIG.read_text(), "solve.probe_window")
+    path = _copy_demo(tmp_path, original)
+    kept = {}
+    for suffix in existing:
+        backup = path.with_name(path.name + suffix)
+        backup.write_text(f"keep {suffix}\n", encoding="utf-8")
+        kept[backup] = backup.read_text(encoding="utf-8")
+    update_config_cli(path)
+    written = path.with_name(expected)
+    assert written.read_text(encoding="utf-8") == original
+    for backup, text in kept.items():
+        assert backup.read_text(encoding="utf-8") == text
+    assert f"(backup {expected})" in capsys.readouterr().out
+
+
+def _old_problem_text(*, sides: bool = False) -> str:
+    text = (
+        '[optimize]\nname = "old"\n'
+        "# keep this comment\njobs = 2\n"
+        "# old budget comment\nbudget_sims = 400\n"
+        "# old optimize tol comment\ntol = 0.05\n"
+        "# old optimize restarts comment\nrestarts = 3\n\n"
+        "[objective]\ndelay = 1.0\n\n"
+        "[lock]\nlength_um = 5000.0\nmax_tran_ns = 0.5\n\n"
+        "[free]\ndrive = [4]\n\n"
+        "[search]\nseed_max = 8\n"
+        "# old search tol comment\ntol = 0.05\n"
+        "# old search restarts comment\nrestarts = 3\n")
+    if sides:
+        text += (
+            "\n[sides]\nperiod_ns = 5.0\n"
+            'left = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n'
+            'right = { mode = "same", phase_deg = 30.0, stagger = 0.1 }\n')
+    return text
+
+
+def test_check_update_drops_every_obsolete_study_key_with_comments(
+        tmp_path, caplog):
+    import logging
+
+    from longhaul.config_update import check_study_file
+    from longhaul.optimize_spec import load_problem
+
+    path = tmp_path / "opt.toml"
+    original = _old_problem_text()
+    path.write_text(original, encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        load_problem(path)
+    warnings = [r.getMessage() for r in caplog.records
+                if r.levelno >= logging.WARNING]
+    assert len(warnings) == 3
+    assert all(w.endswith(f"; run longhaul check --update --opt {path} to remove it")
+               for w in warnings)
+    result = check_study_file(path, "optimize", update=True)
+    assert result == (
+        "dropped no-longer-used option(s): optimize.budget_sims, optimize.tol, "
+        "optimize.restarts, search.tol, search.restarts (backup opt.toml.bak)")
+    new = path.read_text(encoding="utf-8")
+    assert path.with_name("opt.toml.bak").read_text(encoding="utf-8") == original
+    assert "# keep this comment" in new and "jobs = 2" in new
+    assert "seed_max = 8" in new
+    for gone in ("budget_sims", "tol =", "restarts =", "# old budget comment",
+                 "# old optimize tol comment", "# old optimize restarts comment",
+                 "# old search tol comment", "# old search restarts comment"):
+        assert gone not in new
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        load_problem(path)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("entry", [
+    ("optimize", "budget_sims"),
+    ("optimize", "tol"),
+    ("optimize", "restarts"),
+    ("search", "tol"),
+    ("search", "restarts"),
+], ids=lambda item: f"{item[0]}.{item[1]}")
+def test_each_obsolete_study_key_is_removed_with_its_comment(tmp_path, entry):
+    from longhaul.config_update import check_study_file
+
+    table, leaf = entry
+    base = (
+        '[optimize]\nname = "old"\n# keep me\njobs = 2\n'
+        "[objective]\ndelay = 1.0\n\n"
+        "[lock]\nmax_tran_ns = 0.5\n\n"
+        "[free]\n\n[search]\nseed_max = 8\n")
+    if table == "optimize":
+        text = base.replace("jobs = 2\n",
+                            f"jobs = 2\n# remove me\n{leaf} = 1\n")
+    else:
+        text = base.replace("seed_max = 8\n",
+                            f"seed_max = 8\n# remove me\n{leaf} = 1\n")
+    path = tmp_path / "opt.toml"
+    path.write_text(text, encoding="utf-8")
+    result = check_study_file(path, "optimize", update=True)
+    assert result is not None
+    assert "dropped no-longer-used option(s): " + f"{table}.{leaf}" in result
+    new = path.read_text(encoding="utf-8")
+    assert "# keep me" in new and "jobs = 2" in new and "seed_max = 8" in new
+    assert "# remove me" not in new and f"{leaf} =" not in new
+
+
+def test_study_backups_are_numbered_and_the_message_names_the_written_file(
+        tmp_path):
+    from longhaul.config_update import check_study_file
+
+    path = tmp_path / "opt.toml"
+    original = _old_problem_text(sides=True)
+    path.write_text(original, encoding="utf-8")
+    for suffix, text in ((".bak", "hand kept\n"), (".bak.1", "older backup\n")):
+        path.with_name(path.name + suffix).write_text(text, encoding="utf-8")
+    result = check_study_file(path, "optimize", update=True)
+    assert result is not None
+    assert "rewrote old [sides] left/right form" in result
+    assert "dropped no-longer-used option(s): " in result
+    assert "(backup opt.toml.bak.2)" in result
+    assert path.with_name("opt.toml.bak").read_text(encoding="utf-8") == "hand kept\n"
+    assert path.with_name("opt.toml.bak.1").read_text(encoding="utf-8") == "older backup\n"
+    assert path.with_name("opt.toml.bak.2").read_text(encoding="utf-8") == original
+
+
+def test_study_backup_uses_dot_bak_when_free(tmp_path):
+    from longhaul.config_update import check_study_file
+
+    path = tmp_path / "opt.toml"
+    original = _old_problem_text()
+    path.write_text(original, encoding="utf-8")
+    result = check_study_file(path, "optimize", update=True)
+    assert result is not None
+    assert "(backup opt.toml.bak)" in result
+    assert path.with_name("opt.toml.bak").read_text(encoding="utf-8") == original
+
+
 def test_check_update_drops_unknown_gui_column_ids(tmp_path):
     from helpers import _demo_text, demo_config_copy
 

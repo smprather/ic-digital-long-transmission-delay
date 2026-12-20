@@ -161,15 +161,18 @@ def _parse_legacy_sides(raw: Mapping, where: str) -> ParsedSides:
         legacy=True)
 
 
-def legacy_sides_warning(parsed: ParsedSides, where: str = "sides") -> str | None:
+def legacy_sides_warning(parsed: ParsedSides, where: str = "sides", *,
+                         remedy: str | None = None) -> str | None:
     """The one warning emitted when a user study file uses the old form."""
     if not parsed.legacy:
         return None
     if parsed.legacy_shield:
-        return (f"{where}: old left/right mode = \"shield\" on both sides "
+        text = (f"{where}: old left/right mode = \"shield\" on both sides "
                 "loaded as shielded = true (neighbor settings are symmetric now)")
-    return (f"{where}: old left/right neighbor tables loaded as one symmetric "
-            "setting; left and right are no longer configured separately")
+    else:
+        text = (f"{where}: old left/right neighbor tables loaded as one symmetric "
+                "setting; left and right are no longer configured separately")
+    return f"{text}; {remedy}" if remedy else text
 
 
 def parse_sides(raw: object, where: str = "sides") -> ParsedSides:

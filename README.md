@@ -1153,7 +1153,7 @@ carries the same excerpt beside its log path.
 | Command | What it does |
 |---|---|
 | `longhaul demo` | Solve the packaged demo route; needs no PDK install. Flags: `--config PATH` (defaults to the packaged demo), `--root PATH`, `--gui`, `--set KEY=VALUE` (repeatable), `--max-tran-ns T`, `--json`. |
-| `longhaul check` | Validate the config, tools, PDK and catalog, and plan any `--opt`/`--sweep` study file passed alongside `--config` (reporting its domain and layer/plane conflicts). `--update` adds tracked missing optional options at their defaults, deletes obsolete keys, and rewrites an old `[sides]` left/right table in any `--solve`/`--sweep`/`--opt` study file (the only command that writes the config; study files get a `.bak`). Without `--update` it reports the old study-file form and writes nothing. |
+| `longhaul check` | Validate the config, tools, PDK and catalog, and plan any `--opt`/`--sweep` study file passed alongside `--config` (reporting its domain and layer/plane conflicts). `--update` adds tracked missing optional options at their defaults, deletes obsolete keys, and in any `--solve`/`--sweep`/`--opt` study file rewrites an old `[sides]` left/right table and drops no-longer-used keys (`optimize.budget_sims`, `optimize.tol`/`restarts`, `search.tol`/`restarts`) with their comment blocks. It is the only command that writes the config; every rewrite keeps a new backup (`.bak`, then `.bak.1`, `.bak.2`, ... first free) and never overwrites an existing one. Without `--update` it reports the changes and writes nothing. |
 | `longhaul doctor` | Diagnose a config: missing paths, full load, local sample probe, staged-input check, and (when enabled) the same probe on the farm. |
 | `longhaul solve` | Find the repeater count and the delay for one route. |
 | `longhaul calibrate` | Find the coarsest per-layer `solve.tran_step_divisor` and `path.mesh_rc_fraction` within a tolerance of a fine reference; writes `calibration.md`/`calibration.json` in the run directory and prints a paste-ready TOML snippet (never edits the config). |
@@ -1199,8 +1199,9 @@ reported nor added by the updater.
 `longhaul check --config <file> --update` is the only command that writes the
 config: it adds each missing tracked key at its default — so loading the file
 afterwards behaves exactly as it would have before — keeping a backup of the
-old text beside it as `<name>.bak` (for example `myconfig.toml.bak`),
-replacing an older backup, and prints
+old text beside it without overwriting an existing file: `<name>.bak`, or
+`<name>.bak.1`, `.bak.2`, ... (the first free name; for example
+`myconfig.toml.bak`). Every message names the backup actually written, e.g.
 `updated <file>: added N new option(s) at their defaults (backup <name>.bak)`.
 Every other byte of the file — comments, order, spacing — is kept, and an added
 key sits at the end of its table with its comment above it.
@@ -1215,7 +1216,12 @@ are required keys or the other untracked optional keys listed above.
 any removed keys still in the file as no longer used, and never writes.
 `--update` also deletes those lines and their comment block; the retired
 `path.pi_per_span` is migrated to `path.mesh = "auto"` (or dropped when
-`path.mesh` is already present). A config that
+`path.mesh` is already present). Study files get the same cleanup:
+`check --update --solve/--sweep/--opt FILE` rewrites an old `[sides]`
+left/right table and deletes no-longer-used study keys (`optimize.budget_sims`,
+`optimize.tol`, `optimize.restarts`, `search.tol`, `search.restarts`) with
+their directly-above comments, printing `dropped no-longer-used option(s):
+...` and naming the first free backup actually written. A config that
 fails validation is never updated: `check --update` shows the existing error
 instead. Whenever a command stops on a bad config it prints the error followed
 by:
@@ -1393,9 +1399,9 @@ it was removed in 0.10.0 because coupling is never scaled — use
 in 0.10.0 — side routes are always simulated; delete the key. Old
 `[sides] left/right` tables migrate when both sides are identical (one
 symmetric setting, loaded with one warning; `check --update` rewrites the old
-form); both `mode = "shield"` load as `shielded = true` with one warning.
-Different left/right settings or a one-sided shield are refused naming the
-difference and the new symmetric form.
+form and drops no-longer-used study keys); both `mode = "shield"` load as
+`shielded = true` with one warning. Different left/right settings or a
+one-sided shield are refused naming the difference and the new symmetric form.
 
 ### Calibrating the tech node
 
@@ -2011,8 +2017,10 @@ reported infeasible rather than solved.
 Old files with `[sides] left/right` tables load when both sides are identical
 (one symmetric setting, one warning) and when both are `mode = "shield"`
 (`shielded = true`, one warning); `check --update` rewrites the old form in a
-study file. Different left/right settings or a one-sided shield are refused
-naming the difference and the new form. In Sweep files `shielded` and
+study file and drops its no-longer-used keys (`optimize.budget_sims`,
+`optimize.tol`/`restarts`, `search.tol`/`restarts`) with their comment blocks.
+Different left/right settings or a one-sided shield are refused naming the
+difference and the new form. In Sweep files `shielded` and
 `spacing_factor` may also be axes, group-by parameters, or fixed values:
 `shielded` is two-valued (`false`/`true`) and `spacing_factor` samples its
 number grid. Outputs may list `um_per_bit` ("Signal pitch", `um/bit`).
