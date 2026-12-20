@@ -196,9 +196,12 @@ def test_configured_wary_cannot_meet_probes_the_geometric_round_and_stops(
     seen = []
     r = solve(tmp_tech, route, 0.020, simulate_fn=fake({n: 50 for n in range(1, 9)}, seen))
     assert r.status == "cannot_meet"
-    # The default local slot budget is all 4 workers, so round 1 probes the
-    # four-count geometric spread; max_stages failing decides it in one round.
-    assert sorted(seen) == [1, 2, 4, 8]
+    # The default local slot budget is all 4 workers, so round 1 queues the
+    # four-count geometric spread [1, 2, 4, 8]; max_stages failing decides it.
+    # N=8 alone makes the bracket unsatisfiable, so if it finishes before other
+    # window probes start, those are cancelled before they run: which of 1/2/4
+    # get recorded is a scheduling race, but all seen counts are in the spread.
+    assert 8 in seen and set(seen) <= {1, 2, 4, 8}
 
 
 def test_cannot_meet_after_all_counts(tmp_tech, route):
@@ -206,7 +209,12 @@ def test_cannot_meet_after_all_counts(tmp_tech, route):
     r = solve(tmp_tech, route, 0.010, simulate_fn=fake(curve))
     assert (r.status, r.best_n, r.best_worst_tran_s) == (
         "cannot_meet", 8, pytest.approx(22e-12, rel=1e-9, abs=0.0))
-    assert len(r.probe_keys) == 4
+    # Four-slot initial spread is [1, 2, 4, 8]; all fail, and N=8 alone proves
+    # cannot_meet, so the other three may be cancelled before starting depending
+    # on which probe finishes first.
+    ns = {k["n"] for k in r.probe_keys}
+    assert 8 in ns and ns <= {1, 2, 4, 8}
+    assert 1 <= len(r.probe_keys) <= 4
     assert r.cell_count is None and r.n_stages is None
 
 
@@ -834,7 +842,9 @@ def test_feasible_coarse_disagreement_by_passing_verify_finds_smallest(
     monkeypatch.setattr("longhaul.solve.simulate", configured)
     r = solve(tmp_tech, route, 0.045, simulate_fn=configured, batch=2)
     assert (r.status, r.n_stages) == ("met", 5)
-    assert calls[:2] == [5, 8] and len(calls) > 2
+    # Two slots verify 5 and 8 in parallel: both must run, but their start order
+    # is a scheduling race.
+    assert set(calls[:2]) == {5, 8} and len(calls) > 2
     assert r.fast_seed.decision == "configured_search"
     assert r.fast_seed.verified_counts == (5, 8)
 
@@ -1092,8 +1102,12 @@ def test_the_even_candidate_reuses_a_probe_from_the_batch(scan_one_tech, inv_rou
     sim = fake_polarity({1: 50, 2: 40, 3: 18, 4: 19}, restorer={3: 25}, seen=seen)
     solve(scan_one_tech, inv_route, 0.020, simulate_fn=sim)
     base = [n for n, kind in seen if kind == "base"]
-    # N=4 was in the same batch as N=3, so it is never re-probed.
-    assert sorted(base) == [1, 2, 3, 4]
+    # N=2 and N=3 close the odd bracket and N=4 is the required even candidate.
+    # N=1 is the speculative width-4 window count: if 2 and 3 finish first it
+    # can be cancelled before starting, so it may or may not appear. N=4 is
+    # still probed once (never re-probed by the even scan).
+    assert sorted(n for n in base if n != 1) == [2, 3, 4]
+    assert base.count(1) <= 1 and base.count(4) == 1
 
 
 def test_the_even_scan_continues_past_a_failing_n_plus_one(tmp_tech, inv_route, monkeypatch):
@@ -1464,13 +1478,18 @@ def test_every_probe_gets_the_max_transition_limit(tmp_tech, route):
 
 
 def test_solve_records_the_sigma_multiplier(tmp_tech, route):
-    base = solve(tmp_tech, route, 0.5, simulate_fn=fake({1: 10}))
+    # This test is about the recorded sigma, not multi-slot concurrency: pin
+    # batch=1 so the probe-key lists are deterministic (with several slots the
+    # speculative window probes can race and differ between the two solves).
+    base = solve(tmp_tech, route, 0.5, simulate_fn=fake({1: 10}), batch=1)
     assert base.sigma_multiplier == tmp_tech.cfg.variation_sigma
-    one = solve(tmp_tech, route, 0.5, simulate_fn=fake({1: 10}), sigma=1.0)
+    one = solve(tmp_tech, route, 0.5, simulate_fn=fake({1: 10}), sigma=1.0,
+                batch=1)
     assert one.sigma_multiplier == 1.0
     # Variation changes no probe and no decision.
     assert [k["key"] for k in base.probe_keys] == [k["key"] for k in one.probe_keys]
     assert base.status == one.status == "met"
+    assert base.n_stages == one.n_stages == 1
 
 
 def test_a_sigma_override_refuses_an_explicit_ocv_sigma_skip(tmp_tech, route):
@@ -1799,9 +1818,15 @@ def test_single_solve_batch_50_resolves_16_to_28_in_two_rounds(
 def test_early_finish_cancels_slower_window_probes_and_reports_met(tmp_tech, route):
     lock = threading.Lock()
     cancelled = []
+    slow = {1, 4, 5}
+    started_slow = set()
+    in_flight = threading.Event()
 
     def sim(tech_, route_, n, cancel=None, **extra):
         if n in (2, 3):
+            # Hold the deciding probes until every slower window probe is in
+            # flight, so cancellation is not a thread-startup race.
+            assert in_flight.wait(5), "slower window probes never started"
             delay = 50e-12 if n == 2 else 10e-12
             return ProbeResult(
                 key=f"k{n}", n_stages=n, stage_length_um=1.0,
@@ -1809,6 +1834,10 @@ def test_early_finish_cancels_slower_window_probes_and_reports_met(tmp_tech, rou
                 tran_rise_s=(delay,) * n, tran_fall_s=(delay,) * n,
                 run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2,
                 cached=False)
+        with lock:
+            started_slow.add(n)
+            if started_slow == slow:
+                in_flight.set()
         assert cancel is not None and cancel.wait(5)
         with lock:
             cancelled.append(n)
@@ -1877,11 +1906,21 @@ def test_coarse_wary_early_finish_cancels_slower_decks(monkeypatch):
 
     lock = threading.Lock()
     cancelled = []
+    slow = {1, 2, 5, 6, 7, 8}
+    started_slow = set()
+    in_flight = threading.Event()
 
     def sim(tech, route, n, cancel=None, **extra):
         if n in (3, 4):
+            # Wait until every slower deck is in flight before deciding, so
+            # cancellation is not a probe-thread startup race.
+            assert in_flight.wait(5), "slower decks never started"
             slew = 60e-12 if n == 3 else 40e-12
             return SlewProbe(n, slew, None)
+        with lock:
+            started_slow.add(n)
+            if started_slow == slow:
+                in_flight.set()
         assert cancel is not None and cancel.wait(5)
         with lock:
             cancelled.append(n)
