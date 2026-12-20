@@ -130,7 +130,7 @@ from longhaul.gui.widgets import (
     read_length,
 )
 from longhaul.logging_setup import log_tail, logger, study_log_context
-from longhaul.model import RouteInputs, default_route
+from longhaul.model import RouteInputs, concrete_plane_error, default_route
 from longhaul.optimize import (
     CandidateRow,
     LiveWeights,
@@ -1084,6 +1084,7 @@ class OptimizeTab(QWidget):
         self._run_weights: dict[str, float] | None = None
         self._weight_changes: list[WeightChange] = []
         self._weight_notice: tuple[str, float] | None = None
+        self._validation_error: str | None = None
 
         # -- objective -------------------------------------------------------------
         self.weight_delay = _WeightSlider("Late variation delay", 1.0)
@@ -1599,6 +1600,43 @@ class OptimizeTab(QWidget):
     def _on_knob_changed(self, *_args) -> None:
         self._sync_side_routes_enabled()
         self._show_base()
+        self._validate_draft()
+
+    def _draft_plane_error(self) -> str | None:
+        """The layer/plane domain error for the draft, or None.
+
+        Only a free Routing layer meeting a concrete Metal below/above layer
+        is checked here; Run's full validation still reports every other error.
+        """
+        layer = self.knobs.get("layer")
+        if layer is None or not layer.free():
+            return None
+        try:
+            chosen = layer.chosen()
+        except PlanError:
+            return None
+        layers = (self.tech.stack.names() if chosen == "all"
+                  else tuple(chosen))
+        fixed = self._fixed_fields()
+        return concrete_plane_error(
+            layers, fixed["below_layer"], fixed["above_layer"], self.tech.stack,
+            getattr(self.tech, "wire_rc_backend", None))
+
+    def _validate_draft(self) -> None:
+        """Show or clear the inline layer/plane error and gate Run on it."""
+        error = self._draft_plane_error()
+        if error is not None:
+            shown = f"error: {gui_error_text(error)}"
+            self._validation_error = shown
+            self.status_label.setText(shown)
+            self.run_button.setEnabled(False)
+            return
+        if self._validation_error is not None:
+            if self.status_label.text() == self._validation_error:
+                self.status_label.setText("")
+            self._validation_error = None
+            if not self.running:
+                self.run_button.setEnabled(True)
 
     def _sync_side_routes_enabled(self) -> None:
         """The switching group is editable while unshielded designs are solved."""
@@ -2077,10 +2115,12 @@ class OptimizeTab(QWidget):
     def _on_below_changed(self, *_args) -> None:
         self._set_fixed("below_layer", self.below_plane.value())
         self._refresh_density_enabled()
+        self._validate_draft()
 
     def _on_above_changed(self, *_args) -> None:
         self._set_fixed("above_layer", self.above_plane.value())
         self._refresh_density_enabled()
+        self._validate_draft()
 
     def _refresh_density_enabled(self) -> None:
         supports = self._supports_density()
@@ -2262,6 +2302,7 @@ class OptimizeTab(QWidget):
         self._sync_side_routes_enabled()
         self._sync_fixed_editors()
         self._show_base()
+        self._validate_draft()
 
     def set_problem(self, problem: Problem) -> None:
         """Load a typed problem. It is refused whole, before any control moves."""
@@ -2303,6 +2344,7 @@ class OptimizeTab(QWidget):
         self._sync_side_routes_enabled()
         self._sync_fixed_editors()
         self._show_base()
+        self._validate_draft()
         self._set_sigma(problem.sigma if problem.sigma is not None
                         else self.tech.cfg.variation_sigma)
         self._prune_filters(
@@ -2481,6 +2523,9 @@ class OptimizeTab(QWidget):
         if self.running:
             return
         if not self._commit_length():
+            return
+        self._validate_draft()
+        if self._validation_error is not None:
             return
         try:
             problem = self.problem()
@@ -2845,7 +2890,7 @@ class OptimizeTab(QWidget):
                         )
                 self._refresh()
                 self._show_summary()
-        self.run_button.setEnabled(True)
+        self.run_button.setEnabled(self._validation_error is None)
         save_state = getattr(self.main, "save_session_state", None)
         if save_state is not None:
             save_state()

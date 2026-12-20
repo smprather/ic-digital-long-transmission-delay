@@ -175,32 +175,42 @@ def test_below_and_above_rules_follow_the_layer(pdk):
         ("Metal3", "none"), ("Metal4", "none")]
 
 
-# --- Task 11: a concrete layer rule is skipped, never silently replaced --------
+# --- Task 11: a concrete layer rule must serve every swept layer --------------
 
 LAYER_X = {"param": "layer", "values": ["Metal2", "Metal1", "Metal3"]}
 
 
-def test_a_concrete_below_layer_that_cannot_apply_is_skipped_with_a_reason(pdk):
-    p = plan(pdk, x=LAYER_X, below="Metal1")
-    # Only Metal2 has Metal1 immediately below it; Metal1 and Metal3 are skipped.
-    assert [(r.route.layer, r.route.below_layer) for r in p.routes] == [
-        ("Metal2", "Metal1")]
-    assert len(p.skipped) == 2
-    assert all("below_layer" in s for s in p.skipped)
-    by_layer = {rule.layer: rule for rule in p.layer_rules}
-    assert by_layer["Metal1"].below is None and not by_layer["Metal1"].usable
-    assert "below_layer" in by_layer["Metal1"].reason
-    assert by_layer["Metal2"].below == "Metal1"
-    assert by_layer["Metal3"].below is None
+def test_a_concrete_below_layer_that_cannot_apply_is_refused_with_the_fix(pdk):
+    with pytest.raises(PlanError) as caught:
+        plan(pdk, x=LAYER_X, below="Metal1")
+    assert str(caught.value) == (
+        "Routing layer is free but Metal below is fixed to Metal1, which only "
+        "Metal2 can sit on (Metal1, Metal3 dropped). Set Metal below to a rule "
+        "(one below, fox) or lock the layer.")
 
 
-def test_a_concrete_above_layer_that_cannot_apply_is_skipped_with_a_reason(pdk):
-    p = plan(pdk, x=LAYER_X, above="Metal2")
-    assert [(r.route.layer, r.route.above_layer) for r in p.routes] == [("Metal1", "Metal2")]
-    assert len(p.skipped) == 2 and all("above_layer" in s for s in p.skipped)
-    by_layer = {rule.layer: rule for rule in p.layer_rules}
-    assert by_layer["Metal2"].above is None and by_layer["Metal3"].above is None
-    assert "above_layer" in by_layer["Metal3"].reason
+def test_a_concrete_above_layer_that_cannot_apply_is_refused_with_the_fix(pdk):
+    with pytest.raises(PlanError) as caught:
+        plan(pdk, x=LAYER_X, above="Metal2")
+    assert str(caught.value) == (
+        "Routing layer is free but Metal above is fixed to Metal2, which only "
+        "Metal1 can sit under (Metal2, Metal3 dropped). Set Metal above to a "
+        "rule (one above, none) or lock the layer.")
+
+
+def test_a_concrete_plane_on_a_layer_group_axis_is_refused(pdk):
+    with pytest.raises(PlanError, match=r"Metal below is fixed to Metal1"):
+        plan(pdk, x={"param": "drive", "values": [4]},
+             group_by=[{"param": "layer", "values": ["Metal1", "Metal2"]}],
+             below="Metal1")
+
+
+def test_a_concrete_plane_compatible_with_every_swept_layer_is_allowed(pdk):
+    p = plan(pdk, x={"param": "layer", "values": ["Metal2"]},
+             below="Metal1", above="Metal3")
+    assert [(r.route.layer, r.route.below_layer, r.route.above_layer)
+            for r in p.routes] == [("Metal2", "Metal1", "Metal3")]
+    assert p.skipped == ()
 
 
 def test_the_plan_records_the_resolved_below_and_above_of_every_layer(pdk):
@@ -393,11 +403,11 @@ def test_the_described_plan_names_the_actual_below_and_above(pdk, tmp_path):
     from helpers import fake_tech
 
     from longhaul.sweep import describe, preview
-    p = plan(pdk, x=LAYER_X, below="Metal1")
+    p = plan(pdk, x={"param": "layer", "values": ["Metal2"]}, below="Metal1")
     lines = describe(p, preview(fake_tech(pdk, tmp_path), p))
     text = "\n".join(lines)
     assert "Metal2: layer below Metal1" in text
-    assert "Metal1: skipped" in text and "below_layer" in text
+    assert p.skipped == ()
 
 
 def test_wide_wires_take_the_smallest_feasible_via_cut_count(pdk):

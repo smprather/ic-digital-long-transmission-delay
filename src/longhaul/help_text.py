@@ -30,7 +30,10 @@ and keeps a <name>.bak backup. Without --update, check never writes.
 --solve FILE / --sweep FILE / --opt FILE also check those study files'
 [sides] table: an old left/right form is reported, and check --update
 rewrites it to the symmetric form (identical sides -> one setting; both
-mode = "shield" -> shielded = true with a .bak backup).""",
+mode = "shield" -> shielded = true with a .bak backup). --opt FILE and
+--sweep FILE are also validated and planned against --config, so domain
+errors (including a free/swept routing layer that a concrete Metal below
+or above would narrow) are reported with exit 2.""",
     "solve": f"""\
 Prints the result summary to stdout and the log: line first. With --json,
 stdout carries only the JSON document (json.loads works); the summary and
@@ -512,6 +515,13 @@ Solve, sweep and optimize study files
                spacing_factor = "all" uses [wire.spacing_factor];
                shielded = "all" is [false, true]. Old tol/restarts keys
                warn once and are ignored.
+
+Freeing `layer` in Optimize, or sweeping `layer` in Sweep (as an axis or
+group), with a concrete layer name in below_layer/above_layer (sweep.below/
+sweep.above) is refused when any freed layer cannot use that plane: the
+message names the dropped layers and the fix (set the plane to a rule —
+one_below/fox or one_above/none — or lock the layer). When every freed layer
+can use it, it is allowed; relative rules always apply across the stack.
 
 [sides] in any study file is symmetric: period_ns, timing (launched or
 aligned), mode (same | opposite | static0), phase_deg, stagger.

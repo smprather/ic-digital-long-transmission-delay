@@ -425,6 +425,8 @@ def test_restore_state_skips_corrupt_or_partial_sections_without_crashing(
     # Valid problem_toml paired with corrupt sort/rows/refs also skips cleanly
     # without leaving partial Optimize state.
     w.optimize_tab.copy_from_main()
+    w.optimize_tab.below_combo.setCurrentText("one_below")
+    w.optimize_tab.above_combo.setCurrentText("one_above")
     w.optimize_tab._set_free("layer", True)
     valid_problem_toml = w.optimize_tab.capture_state()["setup_problem_toml"]
     assert isinstance(valid_problem_toml, str) and valid_problem_toml
@@ -468,6 +470,8 @@ def test_restore_state_with_changed_technology_revision_drops_stale_runs(
     # Populate Optimize run
     w.main_tabs.setCurrentIndex(2)
     opt = w.optimize_tab
+    opt.below_combo.setCurrentText("one_below")
+    opt.above_combo.setCurrentText("one_above")
     opt._set_free("layer", True)
     opt.run_button.click()
     qtbot.waitUntil(lambda: opt.result is not None, timeout=10000)
@@ -567,6 +571,8 @@ def test_restore_state_loads_a_legacy_budget_key(qtbot, pdk, tmp_path, caplog):
     w.main_tabs.setCurrentIndex(2)
     opt = w.optimize_tab
     opt.jobs.setText("3")
+    opt.below_combo.setCurrentText("one_below")
+    opt.above_combo.setCurrentText("one_above")
     opt._set_free("layer", True)
     opt.run_button.click()
     qtbot.waitUntil(lambda: opt.result is not None, timeout=10000)

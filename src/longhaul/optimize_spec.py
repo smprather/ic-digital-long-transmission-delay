@@ -17,6 +17,7 @@ from longhaul.model import (
     RouteInputs,
     above_choices,
     below_choices,
+    concrete_plane_error,
     default_route,
     plane_pair_error,
     plane_pair_supported,
@@ -194,14 +195,19 @@ class Problem:
         Every rule is resolved per candidate layer, the way the route builder
         resolves it: `one_below`/`fox` clamp to FOX at the bottom,
         `one_above`/`none` to none at the top, and a concrete metal is used as
-        is. A layer survives only when its resolved below and above are both
-        among the layer's choices and the backend models that pair, so a
-        sparse backend drops the layers a relative rule would otherwise
-        nominate."""
+        is. A concrete below/above layer that cannot serve every freed layer is
+        refused rather than silently dropping layers from the search. A layer
+        survives only when its resolved below and above are both among the
+        layer's choices and the backend models that pair, so a sparse backend
+        drops the layers a relative rule would otherwise nominate."""
         stack = tech.stack
         rules = self.rules(tech.cfg)
         below_rule, above_rule = rules["below_layer"], rules["above_layer"]
         backend = getattr(tech, "wire_rc_backend", None)
+        conflict = concrete_plane_error(grid.values, below_rule, above_rule,
+                                        stack, backend)
+        if conflict is not None:
+            raise PlanError(conflict)
         kept, dropped = [], []
         for name in grid.values:
             below = resolve_below(stack, name, below_rule)

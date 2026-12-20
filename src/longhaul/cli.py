@@ -324,6 +324,13 @@ def _check(args) -> int:
         if message is not None:
             print(message, file=sys.stderr)
     tech = _load(args.config, report=False, run=getattr(args, "_run", None))
+    if getattr(args, "opt", None) is not None:
+        check_problem(load_problem(Path(args.opt)), tech)
+    if getattr(args, "sweep", None) is not None:
+        spec = load_sweep(Path(args.sweep))
+        plan_sweep(spec, tech.cfg, tech.catalog, tech.stack, tech.th,
+                   wire_rc_backend=tech.wire_rc_backend,
+                   rc_precheck=partial(rc_precheck, tech))
     pvt = tech.pvt
     print(f"PVT: {pvt.corner} {pvt.voltage:g} V {pvt.temperature:.1f} C")
     backend = tech.wire_rc_backend

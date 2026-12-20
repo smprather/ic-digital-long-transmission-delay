@@ -1520,7 +1520,7 @@ class SweepTab(QWidget):
         try:
             precheck = (partial(rc_precheck, self.tech)
                         if hasattr(self.tech, "rc_memo") else None)
-            return plan_sweep(self.spec(), self.tech.cfg, self.tech.catalog,
+            plan = plan_sweep(self.spec(), self.tech.cfg, self.tech.catalog,
                               self.tech.stack, self.tech.th,
                               wire_rc_backend=self.tech.wire_rc_backend,
                               rc_precheck=precheck)
@@ -1529,7 +1529,12 @@ class SweepTab(QWidget):
             self.geometry_label.clear()
             self._set_preview_text(gui_error_text(str(exc)))
             self.point_count_label.setText("—")
+            if not self.running:
+                self.run_button.setEnabled(False)
             return None
+        if not self.running:
+            self.run_button.setEnabled(True)
+        return plan
 
     def _preview_count(self) -> None:
         """Refresh the plan's shape (and the total point count) without the cache."""

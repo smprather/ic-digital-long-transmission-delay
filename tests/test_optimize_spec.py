@@ -413,13 +413,15 @@ def test_an_invalid_domain_value_names_its_field_and_value(pdk, tmp_path):
         check_problem(unknown, tech)
 
 
-def test_a_neighbor_only_some_free_layers_can_serve_is_not_a_problem_error(pdk, tmp_path):
+def test_a_neighbor_only_some_free_layers_can_serve_is_a_problem_error(pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
-    # Metal2 is a real layer, so it is a valid lock; it is only unusable as an
-    # above layer for the default Metal4 route, which the free layer can avoid.
+    # Metal2 is a real layer, so it is a valid lock; freeing the layer would
+    # drop every freed layer except Metal1, so the study is refused with the
+    # dropped layers and the fix named.
     text = BASE.replace('above_layer = "one_above"', 'above_layer = "Metal2"')
-    check_problem(load_problem(write(tmp_path, text, "plane.toml")), tech)
-    # With the layer locked too, nothing can avoid it: that is a real problem.
+    with pytest.raises(PlanError, match=r"Metal above is fixed to Metal2"):
+        check_problem(load_problem(write(tmp_path, text, "plane.toml")), tech)
+    # With the layer locked too, the base route itself is invalid instead.
     locked = text.replace('layer = "all"\n', "").replace(
         "max_tran_ns = 0.5\n", 'max_tran_ns = 0.5\nlayer = "Metal4"\n')
     with pytest.raises(RouteError, match="above_layer"):
@@ -470,9 +472,10 @@ def test_inherited_rules_survive_until_the_candidate_layer_is_known(pdk, tmp_pat
         "above_layer": tech.cfg.above_layer}
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     assert (base.layer, base.below_layer, base.above_layer) == ("Metal4", "Metal3", "TopMetal1")
-    # The concrete below_layer (Metal3) matches only its immediately adjacent
-    # layer above (Metal4).
-    assert problem.grid(tech, "layer").values == ("Metal4",)
+    # The concrete below_layer (Metal3) inherited from the config would drop
+    # every freed layer except Metal4, so freeing the layer is refused.
+    with pytest.raises(PlanError, match=r"Metal below is fixed to Metal3"):
+        problem.grid(tech, "layer")
 
 
 def test_a_backend_without_plane_support_refuses_one_above(pdk, tmp_path):
@@ -510,7 +513,7 @@ def test_a_step_wider_than_its_span_uses_the_same_tolerance_at_any_scale(text):
         parse_free_spec("max_tran_ns", text)
 
 
-def test_a_concrete_neighbor_bounds_the_layer_grid(pdk, tmp_path):
+def test_a_concrete_neighbor_on_a_free_layer_needs_every_layer_compatible(pdk, tmp_path):
     from longhaul.optimize_spec import Problem
 
     tech = fake_tech(pdk, tmp_path)
@@ -519,7 +522,11 @@ def test_a_concrete_neighbor_bounds_the_layer_grid(pdk, tmp_path):
                                 max_tran_ns=0.5)
     concrete = Problem(locked={"below_layer": names[1], "above_layer": names[3]},
                        **base)
-    assert concrete.grid(tech, "layer").values == names[2:3]
+    with pytest.raises(PlanError, match=r"Metal below is fixed to Metal2.*dropped"):
+        concrete.grid(tech, "layer")
+    # When every freed layer is compatible, the concrete planes are allowed.
+    compatible = replace(concrete, free={"layer": (names[2],)})
+    assert compatible.grid(tech, "layer").values == names[2:3]
     # Relative rules follow every layer (clamping at bottom/top), so none drop.
     relative = Problem(locked={"below_layer": "one_below", "above_layer": "one_above"},
                        **base)
@@ -528,8 +535,54 @@ def test_a_concrete_neighbor_bounds_the_layer_grid(pdk, tmp_path):
     assert unbounded.grid(tech, "layer").values == names
     # A below_layer at the top of the stack leaves nothing to search.
     empty = Problem(locked={"below_layer": names[-1], "above_layer": "none"}, **base)
-    with pytest.raises(PlanError, match="no layer matches"):
+    with pytest.raises(PlanError, match="no freed layer can sit on"):
         empty.grid(tech, "layer")
+
+
+def test_a_concrete_below_plane_dropping_free_layers_names_the_drop_and_fix(
+        pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    text = BASE.replace('below_layer = "one_below"', 'below_layer = "Metal3"')
+    problem = load_problem(write(tmp_path, text, "below.toml"))
+    with pytest.raises(PlanError) as caught:
+        check_problem(problem, tech)
+    assert str(caught.value) == (
+        "Routing layer is free but Metal below is fixed to Metal3, which only "
+        "Metal4 can sit on (Metal1, Metal2, Metal3, TopMetal1 dropped). Set "
+        "Metal below to a rule (one below, fox) or lock the layer.")
+
+
+def test_a_concrete_above_plane_dropping_free_layers_names_the_drop_and_fix(
+        pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    text = BASE.replace('above_layer = "one_above"', 'above_layer = "Metal3"')
+    problem = load_problem(write(tmp_path, text, "above.toml"))
+    with pytest.raises(PlanError) as caught:
+        check_problem(problem, tech)
+    assert str(caught.value) == (
+        "Routing layer is free but Metal above is fixed to Metal3, which only "
+        "Metal2 can sit under (Metal1, Metal3, Metal4, TopMetal1 dropped). Set "
+        "Metal above to a rule (one above, none) or lock the layer.")
+
+
+@pytest.mark.parametrize("below,above", [("one_below", "one_above"), ("fox", "none")])
+def test_a_planar_rule_allows_every_free_layer(pdk, tmp_path, below, above):
+    tech = fake_tech(pdk, tmp_path)
+    text = BASE.replace('below_layer = "one_below"', f'below_layer = "{below}"')
+    text = text.replace('above_layer = "one_above"', f'above_layer = "{above}"')
+    problem = load_problem(write(tmp_path, text, "rules.toml"))
+    check_problem(problem, tech)
+    assert problem.grid(tech, "layer").values == tuple(tech.stack.names())
+
+
+def test_a_concrete_plane_compatible_with_every_free_layer_is_allowed(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    text = BASE.replace('below_layer = "one_below"', 'below_layer = "Metal3"')
+    text = text.replace('above_layer = "one_above"', 'above_layer = "TopMetal1"')
+    text = text.replace('layer = "all"', 'layer = ["Metal4"]')
+    problem = load_problem(write(tmp_path, text, "compatible.toml"))
+    check_problem(problem, tech)
+    assert problem.grid(tech, "layer").values == ("Metal4",)
 
 
 def test_the_window_weight_round_trips(pdk, tmp_path):

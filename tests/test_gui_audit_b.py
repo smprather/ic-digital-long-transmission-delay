@@ -162,7 +162,7 @@ def test_sweep_preview_leaves_layer_geometry_to_the_settings(qtbot, win):
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
     choose(tab.x_combo, "layer")
-    tab._x.values.setText("Metal2, Metal1, Metal3")
+    tab._x.values.setText("Metal2")
     tab.below_combo.setCurrentText("Metal1")
     tab.plan_button.click()
     assert "Metal2: layer below Metal1" in tab.geometry_label.text()

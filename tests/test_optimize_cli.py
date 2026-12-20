@@ -133,6 +133,19 @@ def test_the_cli_exits_2_on_a_bad_problem_file(pdk, tmp_path, run_under, capsys)
     assert "error:" in capsys.readouterr().err
 
 
+def test_a_free_layer_with_a_concrete_plane_exits_2_with_the_fix(
+        pdk, tmp_path, run_under, capsys):
+    text = PROBLEM.replace('below_layer = "one_below"', 'below_layer = "Metal3"')
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG),
+                 "--opt", str(write(tmp_path, text)), "--out", str(out_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "Routing layer is free but Metal below is fixed to Metal3" in err
+    assert "Metal1, Metal2, Metal3, TopMetal1 dropped" in err
+    assert "lock the layer" in err
+    assert not out_dir.exists()
+
+
 def test_the_cli_prints_the_best_json(pdk, tmp_path, run_under, monkeypatch, capsys):
     monkeypatch.setattr(cli, "search", lambda *a, **k: a_result(pdk))
     assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),

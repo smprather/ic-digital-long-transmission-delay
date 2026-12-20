@@ -365,6 +365,40 @@ def resolve_above(stack: LayerStack, layer: str, value: str) -> str:
     return value
 
 
+def concrete_plane_error(layers: Iterable[str], below_rule: str, above_rule: str,
+                         stack: LayerStack, wire_rc_backend=None) -> str | None:
+    """Why a concrete below/above layer cannot serve every freed layer, or None.
+
+    `layers` are the routing layers a free or swept layer axis offers. A
+    relative rule (`one_below`, `fox`, `one_above`, `none`) always accepts the
+    whole stack; a concrete layer name is accepted only when every freed layer
+    can use it. If any layer is dropped, the message names the layers that
+    could use it, the dropped layers, and how to fix the rule.
+    """
+    names = tuple(layers)
+    for side, rule, label, hint, verb, choices in (
+        ("below", below_rule, "Metal below", "one below, fox", "sit on",
+         below_choices),
+        ("above", above_rule, "Metal above", "one above, none", "sit under",
+         above_choices),
+    ):
+        if rule not in stack.names():
+            continue
+        compatible = [name for name in names
+                      if rule in choices(stack, name, wire_rc_backend)]
+        dropped = [name for name in names if name not in compatible]
+        if not dropped:
+            continue
+        if compatible:
+            which = f"which only {', '.join(compatible)} can {verb}"
+        else:
+            which = f"which no freed layer can {verb}"
+        return (f"Routing layer is free but {label} is fixed to {rule}, {which} "
+                f"({', '.join(dropped)} dropped). Set {label} to a rule ({hint}) "
+                "or lock the layer.")
+    return None
+
+
 def default_route(cfg: Config, catalog: Catalog, stack: LayerStack) -> RouteInputs:
     vth = catalog.vths()[0]
     default_decap = catalog.resolve_decap(getattr(cfg, "decap_default_cell", "auto"))

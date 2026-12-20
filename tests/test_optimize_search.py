@@ -287,10 +287,9 @@ def test_a_concrete_plane_keeps_only_the_layers_it_can_serve(pdk, tmp_path):
     from longhaul.optimize_spec import check_problem
 
     tech = fake_tech(pdk, tmp_path)
-    # A concrete over layer must sit above the route's own layer, so the layer
-    # grid holds only the layers below it: never a candidate that is skipped.
+    # A concrete over layer is allowed when every freed layer can use it.
     p = problem(locked={**problem().locked, "above_layer": "Metal2"},
-                free={"layer": "all"})
+                free={"layer": ("Metal1",)})
     check_problem(p, tech)
     assert p.grid(tech, "layer").values == ("Metal1",)
     with Schedule(tech, jobs=2) as schedule:
@@ -523,10 +522,10 @@ def test_concrete_below_plane_matches_every_layer_offering_it(pdk, tmp_path):
 
     tech = _plane_tech(pdk, tmp_path, below={"Metal3": ("Metal1",)})
     p = problem(locked={**problem().locked, "below_layer": "Metal1"},
-                free={"layer": "all", "drive": [4]})
+                free={"layer": ("Metal2", "Metal3"), "drive": [4]})
     check_problem(p, tech)
     # Metal1 sits directly below Metal2 (the default) and is offered below
-    # Metal3 by the backend: both layers stay in the grid.
+    # Metal3 by the backend: both freed layers stay in the grid.
     assert p.grid(tech, "layer").values == ("Metal2", "Metal3")
 
 
@@ -653,7 +652,7 @@ def test_duplicate_values_do_not_hide_exhausted_domain(pdk, tmp_path):
 def test_a_reference_outside_the_filtered_grid_does_not_count_toward_exhaustion(
         pdk, tmp_path):
     tech = fake_tech(pdk, tmp_path)
-    p = problem(locked={**problem().locked, "above_layer": "Metal2"}, free={"layer": "all"})
+    p = problem(locked={**problem().locked, "above_layer": "Metal2"}, free={"layer": ("Metal1",)})
     assert p.grid(tech, "layer").values == ("Metal1",)
 
     def fail(*args, **kwargs):

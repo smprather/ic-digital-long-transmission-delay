@@ -581,6 +581,19 @@ def test_strict_refuses_a_replay_whose_settings_changed(fake_cli, capsys):
     assert main([*args, "--out", str(fake_cli.out.parent / "o3")]) == 0
 
 
+def test_a_sweep_layer_axis_with_a_concrete_plane_exits_2_with_the_fix(
+        fake_cli, tmp_path, capsys):
+    sweep = tmp_path / "plane.toml"
+    sweep.write_text('[sweep]\nx = { param = "layer", values = ["Metal1", "Metal2"] }\n'
+                     'below = "Metal1"\n')
+    assert main(["sweep", "--config", str(CONFIG), "--sweep", str(sweep),
+                 "--out", str(tmp_path / "out")]) == 2
+    err = capsys.readouterr().err
+    assert "Routing layer is free but Metal below is fixed to Metal1" in err
+    assert "Metal1 dropped" in err and "lock the layer" in err
+    assert fake_cli.calls == [] and not (tmp_path / "out").exists()
+
+
 def test_a_sweep_exceeding_its_budget_exits_2_before_running(fake_cli, tmp_path, capsys):
     sweep = tmp_path / "budget.toml"
     sweep.write_text('[sweep]\nmax_points = 2\n'
@@ -1207,6 +1220,29 @@ def test_cancel_on_signals_prints_once_and_a_second_signal_quits_now(capsys):
         assert token.cancelled
         assert "cancelling (Ctrl-C again to quit now)" in capsys.readouterr().err
         signal.raise_signal(signal.SIGINT)
+
+
+def test_check_reports_a_layer_plane_conflict_in_opt_and_sweep(
+        pdk, tmp_path, monkeypatch, capsys):
+    tech = fake_tech(pdk, tmp_path)
+    monkeypatch.setattr("longhaul.cli._load", lambda *a, **k: tech)
+    opt = tmp_path / "opt.toml"
+    opt.write_text(
+        '[optimize]\nname = "conflict"\n[objective]\ndelay = 1.0\n'
+        '[lock]\nmax_tran_ns = 0.5\nbelow_layer = "Metal3"\nabove_layer = "one_above"\n'
+        '[free]\nlayer = "all"\n')
+    assert main(["check", "--config", str(CONFIG), "--opt", str(opt)]) == 2
+    err = capsys.readouterr().err
+    assert "Routing layer is free but Metal below is fixed to Metal3" in err
+    assert "Metal1, Metal2, Metal3, TopMetal1 dropped" in err
+
+    sweep = tmp_path / "sweep.toml"
+    sweep.write_text('[sweep]\nx = { param = "layer", values = ["Metal1", "Metal2"] }\n'
+                     'below = "Metal1"\n')
+    assert main(["check", "--config", str(CONFIG), "--sweep", str(sweep)]) == 2
+    err = capsys.readouterr().err
+    assert "Routing layer is free but Metal below is fixed to Metal1" in err
+    assert "Metal1 dropped" in err
 
 
 def test_check_reports_and_updates_old_sides_in_study_files(pdk, tmp_path, monkeypatch, capsys):

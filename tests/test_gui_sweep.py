@@ -1027,12 +1027,30 @@ def test_the_plan_shows_the_actual_below_and_above_of_every_layer(win, qtbot):
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
     choose(tab.x_combo, "layer")
-    tab._x.values.setText("Metal2, Metal1, Metal3")
+    tab._x.values.setText("Metal2")
     tab.below_combo.setCurrentText("Metal1")
     tab.plan_button.click()
     text = tab.geometry_label.text()
     assert "Metal2: layer below Metal1" in text
-    assert "Metal1: skipped" in text and "Layer below" in text
+    assert "skipped" not in text
+
+
+def test_a_layer_axis_with_a_concrete_plane_shows_an_inline_error_and_disables_run(win):
+    tab = win.sweep_tab
+    win.main_tabs.setCurrentIndex(1)
+    choose(tab.x_combo, "layer")
+    tab._x.values.setText("Metal2, Metal1, Metal3")
+    tab.below_combo.setCurrentText("Metal1")
+    tab.plan_button.click()
+    text = tab.preview_label.text()
+    assert "Routing layer is free but Metal below is fixed to Metal1" in text
+    assert "Metal1, Metal3 dropped" in text and "lock the layer" in text
+    assert not tab.run_button.isEnabled()
+
+    tab.below_combo.setCurrentText("One below")
+    tab.plan_button.click()
+    assert "Routing layer is free" not in tab.preview_label.text()
+    assert tab.run_button.isEnabled()
 
 
 def test_a_fixed_layer_shows_its_actual_below_and_above(win):

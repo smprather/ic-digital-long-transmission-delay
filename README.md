@@ -1153,7 +1153,7 @@ carries the same excerpt beside its log path.
 | Command | What it does |
 |---|---|
 | `longhaul demo` | Solve the packaged demo route; needs no PDK install. Flags: `--config PATH` (defaults to the packaged demo), `--root PATH`, `--gui`, `--set KEY=VALUE` (repeatable), `--max-tran-ns T`, `--json`. |
-| `longhaul check` | Validate the config, tools, PDK and catalog. `--update` adds tracked missing optional options at their defaults, deletes obsolete keys, and rewrites an old `[sides]` left/right table in any `--solve`/`--sweep`/`--opt` study file passed alongside `--config` (the only command that writes the config; study files get a `.bak`). Without `--update` it reports the old study-file form and writes nothing. |
+| `longhaul check` | Validate the config, tools, PDK and catalog, and plan any `--opt`/`--sweep` study file passed alongside `--config` (reporting its domain and layer/plane conflicts). `--update` adds tracked missing optional options at their defaults, deletes obsolete keys, and rewrites an old `[sides]` left/right table in any `--solve`/`--sweep`/`--opt` study file (the only command that writes the config; study files get a `.bak`). Without `--update` it reports the old study-file form and writes nothing. |
 | `longhaul doctor` | Diagnose a config: missing paths, full load, local sample probe, staged-input check, and (when enabled) the same probe on the farm. |
 | `longhaul solve` | Find the repeater count and the delay for one route. |
 | `longhaul calibrate` | Find the coarsest per-layer `solve.tran_step_divisor` and `path.mesh_rc_fraction` within a tolerance of a fine reference; writes `calibration.md`/`calibration.json` in the run directory and prints a paste-ready TOML snippet (never edits the config). |
@@ -2030,9 +2030,11 @@ with the victim by construction.
 When `layer` varies, `below_layer` and `above_layer` cannot be swept as well:
 they follow the layer through `below` and `above`. `below` is `one_below` (the
 adjacent routing layer below, clamping to `FOX` on the bottom-most layer), `fox`,
-or a layer name that applies where it is adjacent. `above` is `one_above` (the
-adjacent routing layer above, clamping to `none` on the top-most layer), `none`,
-or a layer name. `below_density` and `above_density` (0.1 to 1.0, normalized to
+or a layer name; `above` is `one_above` (the adjacent routing layer above,
+clamping to `none` on the top-most layer), `none`, or a layer name. A concrete
+layer name is refused when any swept layer cannot use it, naming the dropped
+layers and the fix (use a rule or lock the layer); when every swept layer can
+use it, it is allowed. `below_density` and `above_density` (0.1 to 1.0, normalized to
 1.0 = every track populated at min width on pitch) can be swept when the RC
 backend supports layer density; `FOX` (substrate) is always 100% solid. A `(vth, family, drive)`
 combination missing from the catalog is skipped and listed under `skipped:`.
@@ -2273,8 +2275,10 @@ Anchoring `below_layer` and `above_layer` to `one_below` and `one_above` is
 deliberate: they then follow each candidate layer across the whole stack
 (clamping cleanly to `FOX` on the bottom-most layer and `none` on the top-most
 layer), so every candidate is compared like for like. A concrete layer in those
-keys narrows the search to the single adjacent layer it matches, and the run
-reports any skipped combinations. When a lock omits either rule, the config's
+keys is refused when freeing the routing layer would drop any freed layer,
+naming the dropped layers and the fix (set the plane to a rule — `one_below`/
+`fox` or `one_above`/`none` — or lock the layer); if every freed layer can use
+it, it is allowed. When a lock omits either rule, the config's
 raw default is inherited and keeps following each candidate layer instead of
 freezing where the base happened to resolve it. `below_density` and
 `above_density` are locked-only (never searched) because capacitance is monotonic

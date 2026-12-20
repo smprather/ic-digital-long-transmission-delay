@@ -29,6 +29,7 @@ from longhaul.liberty import Thresholds
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
     RouteInputs,
+    concrete_plane_error,
     default_route,
     plane_choices,
     plane_pair_error,
@@ -649,6 +650,12 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                             else next(v for p, v in group_vals if p == "layer"))
     rules = {layer: layer_rules(spec, layer, stack, supports_planes, wire_rc_backend)
              for layer in dict.fromkeys(swept_layers) if layer in stack.names()}
+    if "layer" in swept:
+        conflict = concrete_plane_error(
+            [layer for layer in dict.fromkeys(swept_layers) if layer in stack.names()],
+            spec.below, spec.above, stack, wire_rc_backend)
+        if conflict is not None:
+            raise PlanError(conflict)
 
     skipped: list[str] = []
     skip_groups: dict[tuple[str, str], list[str]] = {}

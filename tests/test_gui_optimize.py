@@ -119,6 +119,23 @@ def test_freeing_a_knob_fills_a_sensible_grid(win):
     assert tab.knobs["layer"].spec_text() == "all"  # every choice ticked
 
 
+def test_a_free_layer_with_a_concrete_plane_shows_an_inline_error_and_disables_run(win):
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    tab.knobs["layer"].set_mode("Search")
+    text = tab.status_label.text()
+    assert text.startswith("error: Routing layer is free but Metal below is fixed to Metal3")
+    assert "dropped" in text and "lock the layer" in text
+    assert not tab.run_button.isEnabled()
+
+    tab.below_combo.setCurrentIndex(tab.below_combo.findData("one_below"))
+    assert "Metal above is fixed to TopMetal1" in tab.status_label.text()
+    assert not tab.run_button.isEnabled()
+    tab.above_combo.setCurrentIndex(tab.above_combo.findData("one_above"))
+    assert tab.status_label.text() == ""
+    assert tab.run_button.isEnabled()
+
+
 def test_the_problem_round_trips_through_the_controls(win):
     tab = win.optimize_tab
     tab.copy_from_main()
@@ -1734,6 +1751,8 @@ def _plot_window(qtbot, pdk, tmp_path, free=()):
     qtbot.addWidget(keep_alive(w))
     w.main_tabs.setCurrentIndex(2)
     tab = w.optimize_tab
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
     tab._set_free("layer", True)
     for knob in free:
         tab._set_free(knob, True)
@@ -3429,6 +3448,8 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
         "Sigma early", "Sigma late",
     ]
 
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
     for knob in ("family", "drive", "layer", "width_factor", "max_tran_ns", "vth"):
         tab._set_free(knob, True)
     tab.run()
@@ -3543,6 +3564,8 @@ def test_symbol_combo_categories_overflow_labels_and_state_round_trip(qtbot, pdk
     qtbot.addWidget(keep_alive(w))
     tab = w.optimize_tab
     w.main_tabs.setCurrentIndex(2)
+    tab.below_combo.setCurrentText("one_below")
+    tab.above_combo.setCurrentText("one_above")
     tab._set_free("drive", True)
     tab._set_free("layer", True)
     tab.run()

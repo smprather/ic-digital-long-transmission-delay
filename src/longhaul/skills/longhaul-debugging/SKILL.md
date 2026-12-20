@@ -180,7 +180,10 @@ batched and rare (only unconnected submitted pilots, at most once per
   with one warning when symmetric (identical sides, or both `shield` ->
   `shielded = true`); different or one-sided shields are refused with the
   new symmetric form named. `check --solve/--sweep/--opt FILE` reports the
-  old form and `check --update` rewrites it.
+  old form and `check --update` rewrites it; `check --opt/--sweep` also
+  validates and plans the study, so freeing/sweeping a routing layer with a
+  concrete Metal below/above that would drop layers exits 2 naming the
+  dropped layers and the fix.
 - `cannot_meet` and half-period `infeasible` counts are results, not
   crashes — tighten `max_tran_ns`/`max_stages` or lengthen the `[sides]`
   period. The limit is part of the probe key (the stage-1 input is the
