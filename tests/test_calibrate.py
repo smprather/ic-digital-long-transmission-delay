@@ -7,6 +7,8 @@ and fraction is predictable exactly.
 
 import json
 import math
+import threading
+import time
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -154,23 +156,29 @@ def test_layer_verdicts_sweeps_and_confirmation_escalation(pdk, tmp_path):
     assert [a["tran_step_divisor"] for a in by_layer["Metal1"].attempts] == [5]
     assert [a["mesh_rc_fraction"] for a in by_layer["Metal1"].attempts] == [0.1]
 
-    # Metal2 passes each single-knob sweep at (20, 0.01) but the combined run is
-    # 1.62%; the verdict steps both one notch finer and confirms at (40, 0.003).
-    assert by_layer["Metal2"].tran_step_divisor == 40
+    # Metal2's initial combined (20, 0.01) fails; the finer-divisor-only
+    # candidate (40, 0.01) also fails, while finer-fraction-only (20, 0.003)
+    # passes and is kept.
+    assert by_layer["Metal2"].tran_step_divisor == 20
     assert by_layer["Metal2"].mesh_rc_fraction == 0.003
     assert by_layer["Metal2"].within_tolerance
     assert [(a["tran_step_divisor"], a["mesh_rc_fraction"])
-            for a in by_layer["Metal2"].attempts] == [(20, 0.01), (40, 0.003)]
-    assert by_layer["Metal2"].attempts[0]["within_tolerance"] is False
-    assert by_layer["Metal2"].attempts[1]["within_tolerance"] is True
+            for a in by_layer["Metal2"].attempts] == [
+        (20, 0.01), (40, 0.01), (20, 0.003)]
+    assert [a["within_tolerance"] for a in by_layer["Metal2"].attempts] == [
+        False, False, True]
 
-    # Metal3 needs one escalation to (80, 0.01).
-    assert by_layer["Metal3"].tran_step_divisor == 80
+    # Metal3's initial combined (40, 0.03) fails; both single-knob steps pass
+    # with equal fake wall time, so the smaller worst-deviation candidate
+    # (finer fraction only at (40, 0.01)) is kept.
+    assert by_layer["Metal3"].tran_step_divisor == 40
     assert by_layer["Metal3"].mesh_rc_fraction == 0.01
     assert by_layer["Metal3"].within_tolerance
     assert [(a["tran_step_divisor"], a["mesh_rc_fraction"])
             for a in by_layer["Metal3"].attempts] == [
-        (40, 0.03), (80, 0.01)]
+        (40, 0.03), (80, 0.03), (40, 0.01)]
+    assert [a["within_tolerance"] for a in by_layer["Metal3"].attempts] == [
+        False, True, True]
 
     assert len(result.cases) == 18  # 3 layers x 3 drives x {N, 2N}
     assert {c.n_stages for c in result.cases} == {3, 6}
@@ -178,7 +186,7 @@ def test_layer_verdicts_sweeps_and_confirmation_escalation(pdk, tmp_path):
     assert result.verdict.same_values is False
     assert result.verdict.within_tolerance is True
     assert result.verdict.per_layer["Metal1"]["tran_step_divisor"] == 5
-    assert result.verdict.per_layer["Metal2"]["tran_step_divisor"] == 40
+    assert result.verdict.per_layer["Metal2"]["tran_step_divisor"] == 20
 
     # All candidate simulations pass the coarse measurement for their N and the
     # auto rule fields, and reference simulations use (200, 1e-4).
@@ -197,6 +205,61 @@ def test_layer_verdicts_sweeps_and_confirmation_escalation(pdk, tmp_path):
     assert {c["fraction"] for c in frac_sweeps} == set(FRACTION_SWEEP)
 
 
+@pytest.mark.parametrize(("div_wall", "frac_wall", "expected"), [
+    (5.0, 2.0, (20.0, 0.01)),
+    (2.0, 5.0, (40.0, 0.03)),
+])
+def test_escalation_keeps_the_cheaper_passing_single_step(
+        pdk, tmp_path, div_wall, frac_wall, expected):
+    coeffs = {"Metal1": (0.014, 0.0022)}
+    # Initial (20, 0.03) fails (~1.09%); both single-knob steps pass.
+    assert math.isclose(_error_pct("Metal1", 40.0, 0.03, coeffs), 0.8003, rel_tol=1e-3)
+    assert math.isclose(_error_pct("Metal1", 20.0, 0.01, coeffs), 0.6465, rel_tol=1e-3)
+
+    def seconds(n_stages, divisor, fraction):
+        if math.isclose(divisor, 40.0) and math.isclose(fraction, 0.03):
+            return div_wall
+        if math.isclose(divisor, 20.0) and math.isclose(fraction, 0.01):
+            return frac_wall
+        return 1.0
+
+    result = _run(pdk, tmp_path, layers=("Metal1",), tolerance_pct=1.0,
+                  simulate_fn=_fake_simulate(coeffs=coeffs, seconds=seconds))
+    layer = result.layers[0]
+    assert (layer.tran_step_divisor, layer.mesh_rc_fraction) == expected
+    assert layer.within_tolerance
+    assert [(a["tran_step_divisor"], a["mesh_rc_fraction"])
+            for a in layer.attempts] == [
+        (20, 0.03), (40, 0.03), (20, 0.01)]
+    assert [a["within_tolerance"] for a in layer.attempts] == [
+        False, True, True]
+    assert "## Confirmation attempts" in result.markdown()
+    assert result.to_json()["layers"][0]["confirmation_attempts"] == \
+        result.to_json()["layers"][0]["confirmation_attempts"]
+    assert len(result.to_json()["cases"][0]["confirmation_attempts"]) == 3
+    for case in result.to_json()["cases"]:
+        assert len(case["confirmation_attempts"]) == 3
+
+
+def test_both_single_steps_failing_steps_both_knobs(pdk, tmp_path):
+    coeffs = {"Metal1": (0.025, 0.003)}
+    # (20, 0.03) fails; (40, 0.03) and (20, 0.01) both fail; (40, 0.01) passes.
+    assert _error_pct("Metal1", 20.0, 0.03, coeffs) > 1.0
+    assert _error_pct("Metal1", 40.0, 0.03, coeffs) > 1.0
+    assert _error_pct("Metal1", 20.0, 0.01, coeffs) > 1.0
+    assert _error_pct("Metal1", 40.0, 0.01, coeffs) < 1.0
+    result = _run(pdk, tmp_path, layers=("Metal1",), tolerance_pct=1.0,
+                  simulate_fn=_fake_simulate(coeffs=coeffs))
+    layer = result.layers[0]
+    assert (layer.tran_step_divisor, layer.mesh_rc_fraction) == (40.0, 0.01)
+    assert layer.within_tolerance
+    assert [(a["tran_step_divisor"], a["mesh_rc_fraction"])
+            for a in layer.attempts] == [
+        (20, 0.03), (40, 0.03), (20, 0.01), (40, 0.01)]
+    assert [a["within_tolerance"] for a in layer.attempts] == [
+        False, False, False, True]
+
+
 def test_per_layer_snippet_defaults_are_most_conservative(pdk, tmp_path):
     result = _run(pdk, tmp_path, tolerance_pct=1.0)
     snippet = result.snippet
@@ -205,13 +268,13 @@ def test_per_layer_snippet_defaults_are_most_conservative(pdk, tmp_path):
     assert "[path.mesh_rc_fraction]" in snippet
     parsed = tomllib.loads(snippet)
     assert parsed["solve"]["tran_step_divisor"] == {
-        "default": 80, "Metal1": 5, "Metal2": 40}
+        "default": 40, "Metal1": 5, "Metal2": 20}
     assert parsed["path"]["mesh_rc_fraction"] == {
         "default": 0.003, "Metal1": 0.1, "Metal3": 0.01}
-    assert result.verdict.default_tran_step_divisor == 80
+    assert result.verdict.default_tran_step_divisor == 40
     assert result.verdict.default_mesh_rc_fraction == 0.003
-    # Metal3's divisor already equals the default, so it is not repeated there.
-    assert "Metal3 = 80" not in snippet
+    # Metal3's divisor and Metal2's fraction both equal the defaults.
+    assert "Metal3 = 40" not in snippet and "Metal2 = 0.003" not in snippet
 
 
 def test_same_values_every_layer_use_the_scalar_snippet(pdk, tmp_path):
@@ -514,6 +577,60 @@ def test_speedups_use_reference_and_current_walls(pdk, tmp_path):
                for case in doc["cases"])
     assert all(case["current_wall_s"] == pytest.approx(2.0)
                for case in doc["cases"])
+
+
+def _sleeping_simulate(sleep_s=0.025, coeffs=None):
+    base = _fake_simulate(coeffs=coeffs or {layer: (0.0, 0.0) for layer in LAYER_COEFFS})
+    state = {"active": 0, "max": 0, "calls": 0}
+    lock = threading.Lock()
+
+    def simulate(tech, route, n_stages, **kwargs):
+        with lock:
+            state["active"] += 1
+            state["calls"] += 1
+            state["max"] = max(state["max"], state["active"])
+        try:
+            time.sleep(sleep_s)
+            return base(tech, route, n_stages, **kwargs)
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    return simulate, state
+
+
+def test_case_points_overlap_across_cases_without_exceeding_slots(pdk, tmp_path):
+    from dataclasses import replace
+
+    tech = _tech(pdk, tmp_path)
+    tech.workers = 14
+    tech.cfg = replace(tech.cfg, local_max_jobs=0)
+    simulate, state = _sleeping_simulate()
+    result = calibrate(
+        tech, layers=("Metal1",), tolerance_pct=1.0,
+        solve_fn=_fake_solve(n_by_drive={4: 2}),
+        simulate_fn=simulate, measure_coarse_fn=_fake_coarse(),
+        jobs=None)
+    assert result.verdict.within_tolerance
+    # 6 cases x 12 case simulations (reference + current + 10 sweeps) = 72
+    # tasks; more than one case's 12 points run concurrently, never over 14.
+    assert state["calls"] >= 72
+    assert 12 < state["max"] <= 14
+
+
+def test_jobs_caps_simultaneous_case_simulations(pdk, tmp_path):
+    tech = _tech(pdk, tmp_path)
+    tech.workers = 14
+    from dataclasses import replace
+    tech.cfg = replace(tech.cfg, local_max_jobs=0)
+    simulate, state = _sleeping_simulate()
+    result = calibrate(
+        tech, layers=("Metal1",), tolerance_pct=1.0,
+        solve_fn=_fake_solve(n_by_drive={4: 2}),
+        simulate_fn=simulate, measure_coarse_fn=_fake_coarse(),
+        jobs=4)
+    assert result.verdict.within_tolerance
+    assert 1 <= state["max"] <= 4
 
 
 def test_cli_writes_reports_and_json_only_to_stdout(pdk, tmp_path, monkeypatch,

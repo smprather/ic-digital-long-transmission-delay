@@ -23,7 +23,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
@@ -339,6 +339,24 @@ class CalibrationResult:
                 f"{_speedup_text(layer.speedup_vs_current)} | "
                 f"{'yes' if layer.within_tolerance else 'no'} |")
 
+        if any(layer.attempts for layer in self.layers):
+            lines += [
+                "",
+                "## Confirmation attempts",
+                "",
+                ("| Layer | Attempt | Divisor | Mesh RC fraction | "
+                "Worst deviation % | Within tolerance |"),
+                "|---|---:|---:|---:|---:|---|",
+            ]
+            for layer in self.layers:
+                for number, attempt in enumerate(layer.attempts, 1):
+                    divisor = _num_text(attempt.get("tran_step_divisor"), "g")
+                    fraction = _num_text(attempt.get("mesh_rc_fraction"), "g")
+                    lines.append(
+                        f"| {layer.layer} | {number} | {divisor} | {fraction} | "
+                        f"{_pct_text(attempt.get('worst_deviation_pct'))} | "
+                        f"{'yes' if attempt.get('within_tolerance') else 'no'} |")
+
         if self.skipped:
             lines += ["", "## Skipped", ""]
             for skip in self.skipped:
@@ -585,19 +603,22 @@ def _call_kwargs(fn: Callable, kwargs: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _slots(tech: Any, executor: ProbeExecutor | None, jobs: int | None) -> int:
-    if jobs is not None:
-        return max(1, int(jobs))
     cap = getattr(executor, "max_jobs", None) if executor is not None else None
     if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
-        return cap
-    local = getattr(getattr(tech, "cfg", None), "local_max_jobs", 0) or 0
-    if isinstance(local, int) and not isinstance(local, bool) and local > 0:
-        return local
-    try:
-        workers = int(getattr(tech, "workers", 1) or 1)
-    except (TypeError, ValueError):
-        workers = 1
-    return max(1, workers)
+        base = cap
+    else:
+        local = getattr(getattr(tech, "cfg", None), "local_max_jobs", 0) or 0
+        if isinstance(local, int) and not isinstance(local, bool) and local > 0:
+            base = local
+        else:
+            try:
+                base = int(getattr(tech, "workers", 1) or 1)
+            except (TypeError, ValueError):
+                base = 1
+            base = max(1, base)
+    if jobs is not None:
+        return max(1, min(int(jobs), base))
+    return base
 
 
 def _three_drives(drives: Sequence[int]) -> list[int]:
@@ -678,7 +699,12 @@ class _CasePlan:
     current: Metrics | None = None
     divisor_worst: dict[float, float] = field(default_factory=dict)
     fraction_worst: dict[float, float] = field(default_factory=dict)
+    divisor_metrics: dict[float, Metrics] = field(default_factory=dict)
+    fraction_metrics: dict[float, Metrics] = field(default_factory=dict)
     combined_metrics: dict[tuple[float, float], Metrics] = field(default_factory=dict)
+    pending_sim_tasks: int = 0
+    cancel: CancelToken | None = None
+    closed: bool = False
     chosen: Metrics | None = None
     chosen_divisor: float | None = None
     chosen_fraction: float | None = None
@@ -701,31 +727,110 @@ def _task_runner(fn: Callable[..., Any], label: str,
     return fn()
 
 
-def _run_batch(pool: ThreadPoolExecutor,
-               tasks: Sequence[tuple[Any, Callable[..., Any], str]],
-               progress: Callable[[str], None] | None,
-               cancel: CancelToken | None) -> dict[Any, tuple[bool, Any]]:
-    futures: dict[Any, Any] = {}
-    for key, fn, label in tasks:
-        raise_if_cancelled(cancel)
-        future = pool.submit(_task_runner, fn, label, progress, cancel)
-        futures[future] = key
-    out: dict[Any, tuple[bool, Any]] = {}
-    saw_cancel = False
-    for future in as_completed(futures):
-        key = futures[future]
-        try:
-            out[key] = (True, future.result())
-        except Cancelled as error:
-            saw_cancel = True
-            if cancel is not None:
-                cancel.cancel()
-            out[key] = (False, error)
-        except BaseException as error:  # noqa: BLE001 - re-raised by the caller
-            out[key] = (False, error)
-    if saw_cancel or (cancel is not None and cancel.cancelled):
-        raise Cancelled("cancelled")
-    return out
+@dataclass
+class _Work:
+    weight: int
+    fn: Callable[..., Any]
+    label: str
+    handle: Callable[[bool, Any], None]
+    priority: int = 10
+    case: _CasePlan | None = None
+
+
+@dataclass
+class _LayerState:
+    layer: str
+    pending_solves: int
+    pending_cases: int = 0
+    cases: list[_CasePlan] = field(default_factory=list)
+    verdict_started: bool = False
+    done: bool = False
+    d_idx: int = 0
+    f_idx: int = 0
+    attempts: list[dict] = field(default_factory=list)
+    within: bool = False
+    candidates: list[_ComboState] | None = None
+    candidate_waiting: int = 0
+
+
+@dataclass
+class _ComboState:
+    layer_state: _LayerState
+    di: int
+    fi: int
+    kind: str  # "confirm", "both" or "candidate"
+    order: int = 0
+    pending: int = 0
+    metrics: dict[int, Metrics] = field(default_factory=dict)
+    deviations: dict[int, dict[str, float]] = field(default_factory=dict)
+    attempt: dict | None = None
+    worst_all: float = math.inf
+    total_wall: float = 0.0
+    total_elapsed: float = 0.0
+
+
+def _run_work(pool: ThreadPoolExecutor, concurrency: int,
+              queue: list[_Work], progress: Callable[[str], None] | None,
+              cancel: CancelToken | None) -> None:
+    """Run the shared work queue without exceeding the slot budget."""
+    active: dict[Any, _Work] = {}
+    used = 0
+    while queue or active:
+        if cancel is not None and cancel.cancelled:
+            raise Cancelled("cancelled")
+        if queue:
+            queue[:] = [work for work in queue
+                        if work.case is None or not work.case.closed]
+            queue.sort(key=lambda work: work.priority)
+        index = 0
+        while index < len(queue) and used < concurrency:
+            work = queue[index]
+            if work.weight > concurrency - used:
+                index += 1
+                continue
+            queue.pop(index)
+            used += work.weight
+            future = pool.submit(_task_runner, work.fn, work.label,
+                                 progress, cancel)
+            active[future] = work
+        if not active:
+            if queue:
+                raise RuntimeError("calibration work item exceeds the slot budget")
+            break
+        done, _ = wait(tuple(active), timeout=0.1,
+                       return_when=FIRST_COMPLETED)
+        if not done:
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+            continue
+        for future in done:
+            work = active.pop(future)
+            used -= work.weight
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+            if work.case is not None and work.case.closed:
+                continue
+            try:
+                value = future.result()
+                ok = True
+            except Cancelled:
+                if cancel is not None and cancel.cancelled:
+                    cancel.cancel()
+                    raise
+                if work.case is not None and work.case.closed:
+                    continue
+                raise
+            except BaseException as error:  # noqa: BLE001 - re-raised by handler
+                ok = False
+                value = error
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+            try:
+                work.handle(ok, value)
+            except BaseException:
+                if cancel is not None:
+                    cancel.cancel()
+                raise
 
 
 # -- simulation plumbing ---------------------------------------------------------
@@ -1031,416 +1136,548 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
     concurrency = _slots(tech, selected_executor, jobs)
     start_wall = time.monotonic()
     skipped: list[dict[str, Any]] = []
-    solves = 0
     simulations = 0
-    solved: dict[tuple[str, int], Any] = {}
-    pool = ThreadPoolExecutor(max_workers=concurrency)
-    try:
-        route_items = [(layer, drive, routes[(layer, drive)])
-                       for layer in selected_layers for drive in drives]
-        if route_items:
-            solve_workers = max(1, min(len(route_items), concurrency))
-            solve_batch = max(1, concurrency // solve_workers)
-            solve_tasks = []
-            for i, (layer, drive, route) in enumerate(route_items, 1):
-                def solve_task(layer=layer, drive=drive, route=route):
-                    return _discovery_solve(
-                        solve_callable, tech, route, limit_ns,
-                        batch=solve_batch, executor=selected_executor,
-                        cancel=cancel, simulate_callable=simulate_callable)
-                solve_tasks.append((
-                    (layer, drive), solve_task,
-                    (f"solve {i}/{len(route_items)}: layer={layer} "
-                    f"drive={drive} max_tran={limit_ns:g} ns")))
-            solves = len(solve_tasks)
-            solve_results = _run_batch(pool, solve_tasks, progress, cancel)
-            for layer, drive, _route in route_items:
-                ok, value = solve_results[(layer, drive)]
-                if not ok:
-                    raise value
-                result = value
-                raw_simulated = _attr(result, "simulated", 0)
-                if isinstance(raw_simulated, int) and not isinstance(raw_simulated, bool) \
-                        and raw_simulated > 0:
-                    simulations += raw_simulated
-                status = _attr(result, "status", None)
-                if status == "cancelled":
-                    raise Cancelled("cancelled")
-                n_stages = _attr(result, "n_stages", None)
-                if status == "cannot_meet":
-                    skipped.append({
-                        "layer": layer, "drive": drive, "n_stages": None,
-                        "phase": "solve", "reason": "cannot_meet",
-                    })
-                    continue
-                if status == "failed":
-                    error = _attr(result, "error", None) or "solve failed"
-                    raise SimulationFailed(_clean_text(error))
-                if status != "met" or not isinstance(n_stages, int) \
-                        or isinstance(n_stages, bool) or n_stages < 1:
-                    skipped.append({
-                        "layer": layer, "drive": drive, "n_stages": None,
-                        "phase": "solve", "reason": _clean_text(status),
-                    })
-                    continue
-                solved[(layer, drive)] = result
 
-        # Build the per-layer case lists, capped per layer.
-        plans: list[_CasePlan] = []
-        for layer in selected_layers:
-            candidates: list[tuple[int, int, Any]] = []
-            for drive in drives:
-                result = solved.get((layer, drive))
-                if result is None:
-                    continue
-                base_n = int(result.n_stages)
-                for n_stages in (base_n, base_n * 2):
-                    candidates.append((drive, n_stages, result))
-            kept = candidates[:max_cases_per_layer]
-            for drive, n_stages, _result in candidates[max_cases_per_layer:]:
-                skipped.append({
-                    "layer": layer, "drive": drive, "n_stages": n_stages,
-                    "phase": "cap",
-                    "reason": f"max-cases-per-layer={max_cases_per_layer}",
-                })
-            for drive, n_stages, result in kept:
-                plans.append(_CasePlan(
-                    index=len(plans) + 1, layer=layer, drive=drive,
-                    n_stages=n_stages, route=routes[(layer, drive)],
-                    result=result, max_tran_ns=limit_ns,
-                    stage_um=routes[(layer, drive)].length_um / n_stages,
-                ))
-        total_cases = len(plans)
+    route_items = [(layer, drive, routes[(layer, drive)])
+                   for layer in selected_layers for drive in drives]
+    solves = len(route_items)
+    solve_workers = max(1, min(len(route_items), concurrency))
+    solve_batch = max(1, concurrency // solve_workers) if route_items else 1
+    solve_batch = min(concurrency, solve_batch)
 
-        # Coarse measured worst transition for every case (from the solve's
-        # coarse pass when it already measured this exact N, else one coarse
-        # deck at N). Never use the estimate fallback as the reference.
-        coarse_tasks: list[tuple[Any, Callable[..., Any], str]] = []
-        for case in plans:
-            exact = _fast_seed_map(case.result).get(case.n_stages)
-            if exact is not None:
-                case.t_worst_s = exact
-                case.t_worst_source = "coarse"
+    # Pre-plan stable case indices for progress and reports.  Cases exist only
+    # for drives whose solve met; holes remain where a solve could not meet or
+    # a case was capped/skipped.
+    slot_plan: dict[tuple[str, int], list[tuple[int, int | None, bool]]] = {}
+    next_index = 1
+    for layer in selected_layers:
+        ordinal = 0
+        for drive in drives:
+            entries: list[tuple[int, int | None, bool]] = []
+            for multiplier in (1, 2):
+                kept = ordinal < max_cases_per_layer
+                index = next_index if kept else None
+                if kept:
+                    next_index += 1
+                entries.append((multiplier, index, kept))
+                ordinal += 1
+            slot_plan[(layer, drive)] = entries
+    total_cases = next_index - 1
+    layer_states = {
+        layer: _LayerState(layer=layer, pending_solves=len(drives))
+        for layer in selected_layers
+    }
+    wire_cache: dict[tuple[str, int], float | None] = {}
+    queue: list[_Work] = []
+
+    def count_simulations(amount: int = 1) -> None:
+        nonlocal simulations
+        simulations += amount
+
+    def case_label(case: _CasePlan, what: str) -> str:
+        return (f"case {case.index}/{total_cases} {case.layer} "
+                f"drive={case.drive} N={case.n_stages}: {what}")
+
+    def wire_rc(case: _CasePlan) -> float | None:
+        key = (case.layer, case.drive)
+        if key not in wire_cache:
+            rc = None
+            wire_fn = getattr(tech, "wire", None)
+            if callable(wire_fn):
+                try:
+                    try:
+                        wire = wire_fn(case.route, cancel=cancel)
+                    except TypeError:
+                        wire = wire_fn(case.route)
+                    r = _number(getattr(wire, "r_ohm_per_um", None))
+                    c = _number(getattr(wire, "c_f_per_um", None))
+                    if r is not None and c is not None:
+                        candidate = r * c
+                        rc = candidate if math.isfinite(candidate) else None
+                except (ConfigError, RouteError, SimulationFailed, OSError,
+                        TypeError, ValueError):
+                    rc = None
+            wire_cache[key] = rc
+        return wire_cache[key]
+
+    def enqueue_case_sims(case: _CasePlan) -> None:
+        specs: list[tuple[str, Any, Callable[..., Any], str]] = []
+
+        def reference_task(case=case):
+            variant = _variant_tech(
+                tech, divisor=REFERENCE_DIVISOR, fraction=REFERENCE_FRACTION)
+            return _run_simulation(
+                simulate_callable, variant, case.route, case.n_stages,
+                max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
+                executor=selected_executor, cancel=case.cancel)
+        specs.append((
+            "reference", None, reference_task,
+            case_label(case, f"reference divisor={_num(REFERENCE_DIVISOR)} "
+                             f"mesh_rc_fraction={_num(REFERENCE_FRACTION)}")))
+
+        def current_task(case=case):
+            return _run_simulation(
+                simulate_callable, tech, case.route, case.n_stages,
+                max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
+                executor=selected_executor, cancel=case.cancel)
+        specs.append(("current", None, current_task,
+                      case_label(case, "current config")))
+
+        for divisor in DIVISOR_SWEEP:
+            def divisor_task(case=case, divisor=divisor):
+                variant = _variant_tech(
+                    tech, divisor=divisor, fraction=REFERENCE_FRACTION)
+                return _run_simulation(
+                    simulate_callable, variant, case.route, case.n_stages,
+                    max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
+                    executor=selected_executor, cancel=case.cancel)
+            specs.append((
+                "divisor", divisor, divisor_task,
+                case_label(case, f"sweep divisor={_num(divisor)}")))
+
+        for fraction in FRACTION_SWEEP:
+            def fraction_task(case=case, fraction=fraction):
+                variant = _variant_tech(
+                    tech, divisor=REFERENCE_DIVISOR, fraction=fraction)
+                return _run_simulation(
+                    simulate_callable, variant, case.route, case.n_stages,
+                    max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
+                    executor=selected_executor, cancel=case.cancel)
+            specs.append((
+                "fraction", fraction, fraction_task,
+                case_label(case, f"sweep mesh_rc_fraction={_num(fraction)}")))
+
+        case.pending_sim_tasks = len(specs)
+        count_simulations(len(specs))
+        for kind, param, fn, label in specs:
+            def make_handler(kind=kind, param=param):
+                def handle(ok: bool, value: Any) -> None:
+                    if case.closed:
+                        return
+                    if not ok:
+                        raise value
+                    metrics = (value if isinstance(value, Metrics)
+                               else replace(_metrics_from_probe(None, 0.0),
+                                            infeasible="invalid simulation result"))
+                    if kind == "reference":
+                        case.reference = metrics
+                        if not _reference_usable(metrics):
+                            if metrics.infeasible:
+                                reason = metrics.infeasible
+                            else:
+                                reason = "reference infeasible or missing metrics"
+                            abort_case(case, reason)
+                            return
+                    elif kind == "current":
+                        case.current = metrics
+                    elif kind == "divisor":
+                        case.divisor_metrics[param] = metrics
+                    else:
+                        case.fraction_metrics[param] = metrics
+                    case.pending_sim_tasks -= 1
+                    if case.pending_sim_tasks == 0:
+                        finalize_case(case)
+                return handle
+            priority = 1 if kind == "reference" else 2
+            queue.append(_Work(1, fn, label, make_handler(),
+                               priority=priority, case=case))
+
+    def abort_case(case: _CasePlan, reason: str) -> None:
+        if case.closed:
+            return
+        case.closed = True
+        if case.cancel is not None:
+            case.cancel.cancel()
+        skipped.append({
+            "layer": case.layer, "drive": case.drive,
+            "n_stages": case.n_stages, "phase": "reference",
+            "reason": reason,
+        })
+        layer_state = layer_states[case.layer]
+        layer_state.pending_cases -= 1
+        maybe_start_layer(layer_state)
+
+    def finalize_case(case: _CasePlan) -> None:
+        if case.closed:
+            return
+        layer_state = layer_states[case.layer]
+        reference = case.reference
+        if reference is None or not _reference_usable(reference):
+            if isinstance(reference, Metrics) and reference.infeasible:
+                reason = reference.infeasible
+            elif reference is None:
+                reason = "reference simulation did not return a result"
+            else:
+                reason = "reference infeasible or missing metrics"
+            skipped.append({
+                "layer": case.layer, "drive": case.drive,
+                "n_stages": case.n_stages, "phase": "reference",
+                "reason": reason,
+            })
+        else:
+            for divisor in DIVISOR_SWEEP:
+                metrics = case.divisor_metrics.get(divisor)
+                if metrics is None:
+                    metrics = replace(
+                        _metrics_from_probe(None, 0.0),
+                        infeasible="missing sweep result")
+                case.divisor_worst[divisor] = _worst_deviations(
+                    _deviations(metrics, reference))
+            for fraction in FRACTION_SWEEP:
+                metrics = case.fraction_metrics.get(fraction)
+                if metrics is None:
+                    metrics = replace(
+                        _metrics_from_probe(None, 0.0),
+                        infeasible="missing sweep result")
+                case.fraction_worst[fraction] = _worst_deviations(
+                    _deviations(metrics, reference))
+            if case.current is not None and not _usable_metrics(case.current):
+                case.current = None
+            case.rc_per_um2 = wire_rc(case)
+            layer_state.cases.append(case)
+        layer_state.pending_cases -= 1
+        maybe_start_layer(layer_state)
+
+    def start_combo(layer_state: _LayerState, di: int, fi: int, kind: str,
+                    order: int = 0,
+                    work_sink: list[_Work] | None = None) -> None:
+        ctx = _ComboState(layer_state=layer_state, di=di, fi=fi,
+                          kind=kind, order=order)
+        if kind == "candidate":
+            assert layer_state.candidates is not None
+            layer_state.candidates.append(ctx)
+        divisor = DIVISOR_SWEEP[di]
+        fraction = FRACTION_SWEEP[fi]
+        key = (divisor, fraction)
+        works: list[_Work] = []
+        for case in sorted(layer_state.cases, key=lambda item: item.index):
+            cached = case.combined_metrics.get(key)
+            if cached is not None:
+                ctx.metrics[case.index] = cached
                 continue
+            ctx.pending += 1
 
-            def coarse_task(case=case):
-                kwargs: dict[str, Any] = {"cancel": cancel}
-                if selected_executor is not None:
-                    kwargs["executor"] = selected_executor
-                accepted = _call_kwargs(coarse_callable, kwargs)
-                return coarse_callable(tech, case.route, case.n_stages,
-                                       case.max_tran_ns, **accepted)
-            coarse_tasks.append((
-                case.index, coarse_task,
-                (f"case {case.index}/{total_cases} {case.layer} drive={case.drive} "
-                f"N={case.n_stages}: coarse simulation")))
-        coarse_results: dict[Any, tuple[bool, Any]] = {}
-        if coarse_tasks:
-            simulations += len(coarse_tasks)
-            coarse_results = _run_batch(pool, coarse_tasks, progress, cancel)
-        active: list[_CasePlan] = []
-        for case in plans:
-            if case.t_worst_source:
-                active.append(case)
-                continue
-            ok, value = coarse_results.get(case.index, (False, None))
-            if not ok and isinstance(value, BaseException) \
-                    and not isinstance(value, (ConfigError, RouteError,
+            def confirm_task(case=case, divisor=divisor, fraction=fraction):
+                variant = _variant_tech(
+                    tech, divisor=divisor, fraction=fraction)
+                return _run_simulation(
+                    simulate_callable, variant, case.route, case.n_stages,
+                    max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
+                    executor=selected_executor, cancel=case.cancel)
+
+            def make_handler(case=case, key=key, ctx=ctx):
+                def handle(ok: bool, value: Any) -> None:
+                    if case.closed:
+                        return
+                    if not ok:
+                        raise value
+                    metrics = (value if isinstance(value, Metrics)
+                               else replace(
+                                   _metrics_from_probe(None, 0.0),
+                                   infeasible="invalid simulation result"))
+                    case.combined_metrics[key] = metrics
+                    ctx.metrics[case.index] = metrics
+                    ctx.pending -= 1
+                    if ctx.pending == 0:
+                        finish_combo(ctx)
+                return handle
+
+            works.append(_Work(
+                1, confirm_task,
+                case_label(case, f"confirmation divisor={_num(divisor)} "
+                                 f"mesh_rc_fraction={_num(fraction)}"),
+                make_handler(), priority=1, case=case))
+        count_simulations(len(works))
+        if work_sink is not None:
+            work_sink.extend(works)
+        elif works:
+            queue[0:0] = works
+        if ctx.pending == 0:
+            finish_combo(ctx)
+
+    def assign_layer(layer_state: _LayerState, ctx: _ComboState,
+                     within: bool) -> None:
+        divisor = DIVISOR_SWEEP[ctx.di]
+        fraction = FRACTION_SWEEP[ctx.fi]
+        for case in sorted(layer_state.cases, key=lambda item: item.index):
+            assert case.reference is not None
+            chosen = ctx.metrics[case.index]
+            case.chosen = chosen
+            case.chosen_divisor = divisor
+            case.chosen_fraction = fraction
+            case.final_deviations = (ctx.deviations.get(case.index)
+                                     or _deviations(chosen, case.reference))
+            case.confirmation_attempts = list(layer_state.attempts)
+        layer_state.d_idx = ctx.di
+        layer_state.f_idx = ctx.fi
+        layer_state.within = within
+        layer_state.done = True
+
+    def finish_combo(ctx: _ComboState) -> None:
+        layer_state = ctx.layer_state
+        group = sorted(layer_state.cases, key=lambda item: item.index)
+        metric_max: dict[str, float] = {m: 0.0 for m in VERDICT_METRICS}
+        case_worsts: list[float] = []
+        total_wall = 0.0
+        total_elapsed = 0.0
+        for case in group:
+            metrics = ctx.metrics[case.index]
+            assert case.reference is not None
+            deviations = _deviations(metrics, case.reference)
+            ctx.deviations[case.index] = deviations
+            case_worst = _worst_deviations(deviations)
+            case_worsts.append(case_worst)
+            total_wall += _duration(metrics)
+            total_elapsed += metrics.wall_s
+            for metric in VERDICT_METRICS:
+                metric_max[metric] = max(metric_max[metric],
+                                         deviations.get(metric, math.inf))
+        worst_all = max(case_worsts) if case_worsts else math.inf
+        ctx.worst_all = worst_all
+        ctx.total_wall = total_wall
+        ctx.total_elapsed = total_elapsed
+        ctx.attempt = {
+            "tran_step_divisor": _json_num(DIVISOR_SWEEP[ctx.di]),
+            "mesh_rc_fraction": _json_num(FRACTION_SWEEP[ctx.fi]),
+            "worst_deviation_pct": _json_num(worst_all),
+            "deviations_pct": {m: _json_num(v)
+                               for m, v in metric_max.items()},
+            "within_tolerance": worst_all <= tolerance_pct,
+        }
+        if ctx.kind == "candidate":
+            layer_state.candidate_waiting -= 1
+            if layer_state.candidate_waiting == 0:
+                finish_candidate_round(layer_state)
+            return
+        layer_state.attempts.append(ctx.attempt)
+        if worst_all <= tolerance_pct:
+            assign_layer(layer_state, ctx, True)
+            return
+        candidates: list[tuple[int, int]] = []
+        if ctx.di + 1 < len(DIVISOR_SWEEP):
+            candidates.append((ctx.di + 1, ctx.fi))
+        if ctx.fi + 1 < len(FRACTION_SWEEP):
+            candidates.append((ctx.di, ctx.fi + 1))
+        if not candidates:
+            assign_layer(layer_state, ctx, False)
+            return
+        layer_state.candidates = []
+        layer_state.candidate_waiting = len(candidates)
+        batches: list[list[_Work]] = [[] for _ in candidates]
+        for order, (nd, nf) in enumerate(candidates):
+            start_combo(layer_state, nd, nf, "candidate", order,
+                        work_sink=batches[order])
+        merged: list[_Work] = []
+        if len(batches) > 1:
+            width = max((len(batch) for batch in batches), default=0)
+            for index in range(width):
+                for batch in batches:
+                    if index < len(batch):
+                        merged.append(batch[index])
+        elif batches:
+            merged.extend(batches[0])
+        if merged:
+            queue[0:0] = merged
+
+    def finish_candidate_round(layer_state: _LayerState) -> None:
+        candidates = sorted(layer_state.candidates or [],
+                            key=lambda item: item.order)
+        layer_state.candidates = None
+        for ctx in candidates:
+            if ctx.attempt is not None:
+                layer_state.attempts.append(ctx.attempt)
+        passing = [ctx for ctx in candidates
+                   if ctx.worst_all <= tolerance_pct]
+        if passing:
+            # Use the reported simulation wall (probe seconds) when it varies;
+            # if a fake returns identical seconds, compare measured call wall.
+            base_wall = passing[0].total_wall
+            same_seconds = all(
+                math.isclose(item.total_wall, base_wall, rel_tol=1e-9,
+                             abs_tol=1e-12)
+                for item in passing)
+            elapsed = [item.total_elapsed for item in passing]
+            if same_seconds and max(elapsed) - min(elapsed) > 1e-4:
+                chosen = min(passing,
+                             key=lambda item: (item.total_elapsed,
+                                               item.worst_all, item.order))
+            else:
+                chosen = min(passing,
+                             key=lambda item: (item.total_wall, item.worst_all,
+                                               item.order))
+            assign_layer(layer_state, chosen, True)
+            return
+        if len(candidates) == 2:
+            nd = layer_state.d_idx + 1
+            nf = layer_state.f_idx + 1
+            layer_state.d_idx = nd
+            layer_state.f_idx = nf
+            start_combo(layer_state, nd, nf, "both")
+            return
+        if len(candidates) == 1:
+            assign_layer(layer_state, candidates[0], False)
+            return
+        layer_state.done = True
+        layer_state.within = False
+
+    def maybe_start_layer(layer_state: _LayerState) -> None:
+        if layer_state.done or layer_state.verdict_started:
+            return
+        if layer_state.pending_solves > 0 or layer_state.pending_cases > 0:
+            return
+        layer_state.verdict_started = True
+        group = sorted(layer_state.cases, key=lambda item: item.index)
+        if not group:
+            layer_state.done = True
+            layer_state.within = False
+            return
+        d_worst = {d: max(case.divisor_worst.get(d, math.inf) for case in group)
+                   for d in DIVISOR_SWEEP}
+        f_worst = {f: max(case.fraction_worst.get(f, math.inf)
+                          for case in group) for f in FRACTION_SWEEP}
+        d_idx = next((i for i, d in enumerate(DIVISOR_SWEEP)
+                      if d_worst[d] <= tolerance_pct), len(DIVISOR_SWEEP) - 1)
+        f_idx = next((i for i, f in enumerate(FRACTION_SWEEP)
+                      if f_worst[f] <= tolerance_pct), len(FRACTION_SWEEP) - 1)
+        layer_state.d_idx = d_idx
+        layer_state.f_idx = f_idx
+        start_combo(layer_state, d_idx, f_idx, "confirm")
+
+    def start_case_coarse(case: _CasePlan) -> None:
+        def coarse_task(case=case):
+            kwargs: dict[str, Any] = {"cancel": cancel}
+            if selected_executor is not None:
+                kwargs["executor"] = selected_executor
+            accepted = _call_kwargs(coarse_callable, kwargs)
+            return coarse_callable(tech, case.route, case.n_stages,
+                                   case.max_tran_ns, **accepted)
+
+        def handle(ok: bool, value: Any) -> None:
+            layer_state = layer_states[case.layer]
+            if not ok and isinstance(value, BaseException)                     and not isinstance(value, (ConfigError, RouteError,
                                                SimulationFailed, OSError)):
                 raise value
             measured = _number(value) if ok else None
             if measured is not None and measured > 0:
                 case.t_worst_s = measured
                 case.t_worst_source = "coarse"
-                active.append(case)
-                continue
-            # Fall back to a transition already measured by the solve's
-            # coarse pass (nearest N, as the auto rules do) or its probe.
+                enqueue_case_sims(case)
+                return
             cmap = _fast_seed_map(case.result)
             nearest = nearest_coarse_tran(cmap, case.n_stages) if cmap else None
             if nearest is not None and math.isfinite(nearest) and nearest > 0:
                 case.t_worst_s = float(nearest)
                 case.t_worst_source = "coarse-nearest"
-                active.append(case)
-                continue
+                enqueue_case_sims(case)
+                return
             solve_probe = _attr(case.result, "probe", None)
             worst = _probe_worst_tran(solve_probe)
             if worst is not None:
                 case.t_worst_s = worst
                 case.t_worst_source = "solve"
-                active.append(case)
-                continue
-            reason = (str(value) if not ok else "no measured transition")
+                enqueue_case_sims(case)
+                return
+            reason = str(value) if not ok else "no measured transition"
             skipped.append({
-                "layer": case.layer, "drive": case.drive, "n_stages": case.n_stages,
-                "phase": "coarse", "reason": _clean_text(reason),
+                "layer": case.layer, "drive": case.drive,
+                "n_stages": case.n_stages, "phase": "coarse",
+                "reason": _clean_text(reason),
             })
+            layer_state.pending_cases -= 1
+            maybe_start_layer(layer_state)
 
-        # Wire geometry (r*c per um^2) per case, best effort for reporting.
-        wire_cache: dict[tuple[str, int], float | None] = {}
-        for case in active:
-            key = (case.layer, case.drive)
-            if key not in wire_cache:
-                rc = None
-                wire_fn = getattr(tech, "wire", None)
-                if callable(wire_fn):
-                    try:
-                        try:
-                            wire = wire_fn(case.route, cancel=cancel)
-                        except TypeError:
-                            wire = wire_fn(case.route)
-                        r = _number(getattr(wire, "r_ohm_per_um", None))
-                        c = _number(getattr(wire, "c_f_per_um", None))
-                        if r is not None and c is not None:
-                            candidate = r * c
-                            rc = candidate if math.isfinite(candidate) else None
-                    except (ConfigError, RouteError, SimulationFailed, OSError,
-                            TypeError, ValueError):
-                        rc = None
-                wire_cache[key] = rc
-            case.rc_per_um2 = wire_cache[key]
+        count_simulations(1)
+        queue.append(_Work(
+            1, coarse_task, case_label(case, "coarse simulation"), handle,
+            priority=0, case=case))
 
-        # Reference and current-config simulation for every case.
-        ref_tasks: list[tuple[Any, Callable[..., Any], str]] = []
-        for case in active:
-            reference_tech = _variant_tech(
-                tech, divisor=REFERENCE_DIVISOR, fraction=REFERENCE_FRACTION)
-
-            def reference_task(case=case, reference_tech=reference_tech):
-                return _run_simulation(
-                    simulate_callable, reference_tech, case.route, case.n_stages,
-                    max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
-                    executor=selected_executor, cancel=cancel)
-            ref_tasks.append((
-                ("reference", case.index), reference_task,
-                (f"case {case.index}/{total_cases} {case.layer} drive={case.drive} "
-                f"N={case.n_stages}: reference divisor={_num(REFERENCE_DIVISOR)} "
-                f"mesh_rc_fraction={_num(REFERENCE_FRACTION)}")))
-            def current_task(case=case):
-                return _run_simulation(
-                    simulate_callable, tech, case.route, case.n_stages,
-                    max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
-                    executor=selected_executor, cancel=cancel)
-            ref_tasks.append((
-                ("current", case.index), current_task,
-                (f"case {case.index}/{total_cases} {case.layer} drive={case.drive} "
-                f"N={case.n_stages}: current config")))
-        simulations += len(ref_tasks)
-        ref_results = _run_batch(pool, ref_tasks, progress, cancel) if ref_tasks else {}
-        survivors: list[_CasePlan] = []
-        for case in active:
-            ok_r, reference = ref_results.get(("reference", case.index), (False, None))
-            ok_c, current = ref_results.get(("current", case.index), (False, None))
-            if not ok_r:
-                if isinstance(reference, BaseException):
-                    raise reference
-                raise RuntimeError("reference simulation did not return a result")
-            if not isinstance(reference, Metrics) or not _reference_usable(reference):
-                if isinstance(reference, Metrics) and reference.infeasible:
-                    reason = reference.infeasible
-                else:
-                    reason = "reference infeasible or missing metrics"
+    def make_solve_handler(layer: str, drive: int):
+        def handle(ok: bool, value: Any) -> None:
+            layer_state = layer_states[layer]
+            layer_state.pending_solves -= 1
+            if not ok:
+                raise value
+            result = value
+            raw_simulated = _attr(result, "simulated", 0)
+            if isinstance(raw_simulated, int)                     and not isinstance(raw_simulated, bool)                     and raw_simulated > 0:
+                count_simulations(raw_simulated)
+            status = _attr(result, "status", None)
+            if status == "cancelled":
+                raise Cancelled("cancelled")
+            if status == "cannot_meet":
                 skipped.append({
-                    "layer": case.layer, "drive": case.drive,
-                    "n_stages": case.n_stages, "phase": "reference",
-                    "reason": reason,
+                    "layer": layer, "drive": drive, "n_stages": None,
+                    "phase": "solve", "reason": "cannot_meet",
                 })
-                continue
-            case.reference = reference
-            if ok_c and isinstance(current, Metrics) and _usable_metrics(current):
-                case.current = current
-            survivors.append(case)
-        active = survivors
-
-        # One-knob sweeps with the other knob at the reference.
-        sweep_tasks: list[tuple[Any, Callable[..., Any], str]] = []
-        for case in active:
-            for divisor in DIVISOR_SWEEP:
-                variant = _variant_tech(
-                    tech, divisor=divisor, fraction=REFERENCE_FRACTION)
-
-                def divisor_task(case=case, variant=variant):
-                    return _run_simulation(
-                        simulate_callable, variant, case.route, case.n_stages,
-                        max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
-                        executor=selected_executor, cancel=cancel)
-                sweep_tasks.append((
-                    ("divisor", case.index, divisor), divisor_task,
-                    (f"case {case.index}/{total_cases} {case.layer} drive={case.drive} "
-                    f"N={case.n_stages}: sweep divisor={_num(divisor)}")))
-            for fraction in FRACTION_SWEEP:
-                variant = _variant_tech(
-                    tech, divisor=REFERENCE_DIVISOR, fraction=fraction)
-
-                def fraction_task(case=case, variant=variant):
-                    return _run_simulation(
-                        simulate_callable, variant, case.route, case.n_stages,
-                        max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
-                        executor=selected_executor, cancel=cancel)
-                sweep_tasks.append((
-                    ("fraction", case.index, fraction), fraction_task,
-                    (f"case {case.index}/{total_cases} {case.layer} drive={case.drive} "
-                    f"N={case.n_stages}: sweep mesh_rc_fraction={_num(fraction)}")))
-        simulations += len(sweep_tasks)
-        sweep_results = (_run_batch(pool, sweep_tasks, progress, cancel)
-                         if sweep_tasks else {})
-        for case in active:
-            assert case.reference is not None
-            for divisor in DIVISOR_SWEEP:
-                ok, value = sweep_results[("divisor", case.index, divisor)]
-                if not ok:
-                    raise value
-                metrics = (value if isinstance(value, Metrics)
-                           else replace(_metrics_from_probe(None, 0.0),
-                                        infeasible="invalid simulation result"))
-                case.divisor_worst[divisor] = _worst_deviations(
-                    _deviations(metrics, case.reference))
-            for fraction in FRACTION_SWEEP:
-                ok, value = sweep_results[("fraction", case.index, fraction)]
-                if not ok:
-                    raise value
-                metrics = (value if isinstance(value, Metrics)
-                           else replace(_metrics_from_probe(None, 0.0),
-                                        infeasible="invalid simulation result"))
-                case.fraction_worst[fraction] = _worst_deviations(
-                    _deviations(metrics, case.reference))
-
-        # Per-layer verdict, combined confirmation and stepping finer.
-        layer_groups: dict[str, list[_CasePlan]] = {
-            layer: [case for case in active if case.layer == layer]
-            for layer in selected_layers
-        }
-        layer_groups = {layer: group for layer, group in layer_groups.items() if group}
-        layer_state: dict[str, dict[str, Any]] = {}
-        for layer, group in layer_groups.items():
-            d_worst = {d: max(case.divisor_worst.get(d, math.inf) for case in group)
-                       for d in DIVISOR_SWEEP}
-            f_worst = {f: max(case.fraction_worst.get(f, math.inf) for case in group)
-                       for f in FRACTION_SWEEP}
-            d_idx = next((i for i, d in enumerate(DIVISOR_SWEEP)
-                          if d_worst[d] <= tolerance_pct), len(DIVISOR_SWEEP) - 1)
-            f_idx = next((i for i, f in enumerate(FRACTION_SWEEP)
-                          if f_worst[f] <= tolerance_pct), len(FRACTION_SWEEP) - 1)
-            layer_state[layer] = {
-                "group": group, "d_idx": d_idx, "f_idx": f_idx,
-                "attempts": [], "confirmed": False, "within": False,
-            }
-
-        while any(not state["confirmed"] for state in layer_state.values()):
-            confirm_tasks: list[tuple[Any, Callable[..., Any], str]] = []
-            for layer, state in layer_state.items():
-                if state["confirmed"]:
+                maybe_start_layer(layer_state)
+                return
+            if status == "failed":
+                error = _attr(result, "error", None) or "solve failed"
+                raise SimulationFailed(_clean_text(error))
+            n_stages = _attr(result, "n_stages", None)
+            if status != "met" or not isinstance(n_stages, int) \
+                    or isinstance(n_stages, bool) or n_stages < 1:
+                skipped.append({
+                    "layer": layer, "drive": drive, "n_stages": None,
+                    "phase": "solve", "reason": _clean_text(status),
+                })
+                maybe_start_layer(layer_state)
+                return
+            base_n = int(n_stages)
+            route = routes[(layer, drive)]
+            for multiplier, index, kept in slot_plan[(layer, drive)]:
+                n_case = base_n * multiplier
+                if not kept:
+                    skipped.append({
+                        "layer": layer, "drive": drive, "n_stages": n_case,
+                        "phase": "cap",
+                        "reason": f"max-cases-per-layer={max_cases_per_layer}",
+                    })
                     continue
-                divisor = DIVISOR_SWEEP[state["d_idx"]]
-                fraction = FRACTION_SWEEP[state["f_idx"]]
-                for case in state["group"]:
-                    key = (divisor, fraction)
-                    if key in case.combined_metrics:
-                        continue
-                    variant = _variant_tech(tech, divisor=divisor, fraction=fraction)
-
-                    def confirm_task(case=case, variant=variant):
-                        return _run_simulation(
-                            simulate_callable, variant, case.route, case.n_stages,
-                            max_tran_ns=case.max_tran_ns, t_worst_s=case.t_worst_s,
-                            executor=selected_executor, cancel=cancel)
-                    confirm_tasks.append((
-                        ("confirmation", case.index, divisor, fraction), confirm_task,
-                        (f"case {case.index}/{total_cases} {case.layer} "
-                        f"drive={case.drive} N={case.n_stages}: confirmation "
-                        f"divisor={_num(divisor)} "
-                        f"mesh_rc_fraction={_num(fraction)}")))
-            simulations += len(confirm_tasks)
-            confirm_results = (_run_batch(pool, confirm_tasks, progress, cancel)
-                               if confirm_tasks else {})
-            progressed = False
-            for layer, state in layer_state.items():
-                if state["confirmed"]:
-                    continue
-                divisor = DIVISOR_SWEEP[state["d_idx"]]
-                fraction = FRACTION_SWEEP[state["f_idx"]]
-                key = (divisor, fraction)
-                group: list[_CasePlan] = state["group"]
-                attempt_deviations: dict[int, dict[str, float]] = {}
-                metric_max: dict[str, float] = {m: 0.0 for m in VERDICT_METRICS}
-                case_worsts: list[float] = []
-                for case in group:
-                    metrics = case.combined_metrics.get(key)
-                    if metrics is None:
-                        ok, value = confirm_results[(
-                            "confirmation", case.index, divisor, fraction)]
-                        if not ok:
-                            raise value
-                        metrics = (value if isinstance(value, Metrics)
-                                   else replace(
-                                       _metrics_from_probe(None, 0.0),
-                                       infeasible="invalid simulation result"))
-                        case.combined_metrics[key] = metrics
-                    assert case.reference is not None
-                    deviations = _deviations(metrics, case.reference)
-                    attempt_deviations[case.index] = deviations
-                    case_worst = _worst_deviations(deviations)
-                    case_worsts.append(case_worst)
-                    for metric in VERDICT_METRICS:
-                        metric_max[metric] = max(metric_max[metric],
-                                                 deviations.get(metric, math.inf))
-                worst_all = max(case_worsts) if case_worsts else math.inf
-                attempt_doc = {
-                    "tran_step_divisor": _json_num(divisor),
-                    "mesh_rc_fraction": _json_num(fraction),
-                    "worst_deviation_pct": _json_num(worst_all),
-                    "deviations_pct": {m: _json_num(v)
-                                       for m, v in metric_max.items()},
-                    "within_tolerance": worst_all <= tolerance_pct,
-                }
-                state["attempts"].append(attempt_doc)
-                if worst_all <= tolerance_pct:
-                    state["confirmed"] = True
-                    state["within"] = True
-                    for case in group:
-                        case.chosen = case.combined_metrics[key]
-                        case.chosen_divisor = divisor
-                        case.chosen_fraction = fraction
-                        case.final_deviations = attempt_deviations[case.index]
-                        case.confirmation_attempts = list(state["attempts"])
-                    continue
-                next_d = min(state["d_idx"] + 1, len(DIVISOR_SWEEP) - 1)
-                next_f = min(state["f_idx"] + 1, len(FRACTION_SWEEP) - 1)
-                if next_d == state["d_idx"] and next_f == state["f_idx"]:
-                    state["confirmed"] = True
-                    state["within"] = False
-                    for case in group:
-                        case.chosen = case.combined_metrics[key]
-                        case.chosen_divisor = divisor
-                        case.chosen_fraction = fraction
-                        case.final_deviations = attempt_deviations[case.index]
-                        case.confirmation_attempts = list(state["attempts"])
+                assert index is not None
+                case = _CasePlan(
+                    index=index, layer=layer, drive=drive, n_stages=n_case,
+                    route=route, result=result, max_tran_ns=limit_ns,
+                    stage_um=route.length_um / n_case,
+                    cancel=(CancelToken(parent=cancel)
+                            if cancel is not None else CancelToken()),
+                )
+                layer_state.pending_cases += 1
+                exact = _fast_seed_map(result).get(n_case)
+                if exact is not None:
+                    case.t_worst_s = exact
+                    case.t_worst_source = "coarse"
+                    enqueue_case_sims(case)
                 else:
-                    state["d_idx"], state["f_idx"] = next_d, next_f
-                    progressed = True
-            if not progressed and any(not state["confirmed"]
-                                     for state in layer_state.values()):
-                # Defensive: all remaining states cannot be advanced.
-                for state in layer_state.values():
-                    if state["confirmed"]:
-                        continue
-                    divisor = DIVISOR_SWEEP[state["d_idx"]]
-                    fraction = FRACTION_SWEEP[state["f_idx"]]
-                    state["confirmed"] = True
-                    state["within"] = False
-                    for case in state["group"]:
-                        case.chosen = case.combined_metrics.get(
-                            (divisor, fraction), case.reference)
-                        case.chosen_divisor = divisor
-                        case.chosen_fraction = fraction
+                    start_case_coarse(case)
+            maybe_start_layer(layer_state)
+        return handle
+
+    for i, (layer, drive, route) in enumerate(route_items, 1):
+        def solve_task(layer=layer, drive=drive, route=route):
+            return _discovery_solve(
+                solve_callable, tech, route, limit_ns,
+                batch=solve_batch, executor=selected_executor,
+                cancel=cancel, simulate_callable=simulate_callable)
+        queue.append(_Work(
+            solve_batch, solve_task,
+            (f"solve {i}/{len(route_items)}: layer={layer} "
+             f"drive={drive} max_tran={limit_ns:g} ns"),
+            make_solve_handler(layer, drive), priority=0))
+
+    pool = ThreadPoolExecutor(max_workers=concurrency)
+    try:
+        _run_work(pool, concurrency, queue, progress, cancel)
 
         # Assemble case and layer records.
         case_results: list[CaseResult] = []
+        layer_results: list[LayerCalibration] = []
         for layer in selected_layers:
-            state = layer_state.get(layer)
-            if state is None:
+            layer_state = layer_states[layer]
+            if not layer_state.cases:
                 continue
-            for case in sorted(state["group"], key=lambda item: item.index):
+            group = sorted(layer_state.cases, key=lambda item: item.index)
+            for case in group:
                 chosen = case.chosen or case.reference
                 assert chosen is not None and case.reference is not None
                 deviations = case.final_deviations or _deviations(
@@ -1467,19 +1704,14 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
                     deviations_pct=_json_deviations(deviations),
                     worst_deviation_pct=_json_num(worst),
                     within_tolerance=worst <= tolerance_pct,
-                    divisor_sweep_pct={_num(d): _json_num(case.divisor_worst.get(d))
-                                       for d in DIVISOR_SWEEP},
-                    fraction_sweep_pct={_num(f): _json_num(case.fraction_worst.get(f))
-                                        for f in FRACTION_SWEEP},
+                    divisor_sweep_pct={
+                        _num(d): _json_num(case.divisor_worst.get(d))
+                        for d in DIVISOR_SWEEP},
+                    fraction_sweep_pct={
+                        _num(f): _json_num(case.fraction_worst.get(f))
+                        for f in FRACTION_SWEEP},
                     confirmation_attempts=case.confirmation_attempts,
                 ))
-
-        layer_results: list[LayerCalibration] = []
-        for layer in selected_layers:
-            state = layer_state.get(layer)
-            if state is None:
-                continue
-            group: list[_CasePlan] = state["group"]
             devs = [case.final_deviations for case in group]
             worst_metric = {
                 metric: max((dev.get(metric, math.inf) for dev in devs),
@@ -1499,8 +1731,8 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
             tws = [case.t_worst_s for case in group]
             layer_results.append(LayerCalibration(
                 layer=layer,
-                tran_step_divisor=float(DIVISOR_SWEEP[state["d_idx"]]),
-                mesh_rc_fraction=float(FRACTION_SWEEP[state["f_idx"]]),
+                tran_step_divisor=float(DIVISOR_SWEEP[layer_state.d_idx]),
+                mesh_rc_fraction=float(FRACTION_SWEEP[layer_state.f_idx]),
                 worst_deviation_pct=_json_num(worst_all),
                 deviations_pct={m: _json_num(v)
                                 for m, v in worst_metric.items()},
@@ -1515,13 +1747,25 @@ def calibrate(tech: Any, *, tolerance_pct: float = TOLERANCE_DEFAULT,
                 speedup_vs_current=(_json_num(current_time / chosen_time)
                                     if current_time is not None and current_time > 0
                                     and chosen_time > 0 else None),
-                attempts=list(state["attempts"]),
+                attempts=list(layer_state.attempts),
             ))
 
-        # Keep the first report of each skipped entry.
+        # Keep the first report of each skipped entry, ordered deterministically.
+        layer_rank = {name: i for i, name in enumerate(selected_layers)}
+        drive_rank = {drive: i for i, drive in enumerate(drives)}
+        phase_rank = {"solve": 0, "cap": 1, "coarse": 2, "reference": 3}
         skipped_clean: list[dict[str, Any]] = []
         seen: set[tuple] = set()
-        for item in skipped:
+        for item in sorted(
+                skipped,
+                key=lambda entry: (
+                    phase_rank.get(entry.get("phase"), 9),
+                    layer_rank.get(entry.get("layer"), 1_000_000),
+                    drive_rank.get(entry.get("drive"), 1_000_000),
+                    -1 if entry.get("n_stages") is None
+                    else int(entry["n_stages"]),
+                    str(entry.get("reason", "")),
+                )):
             key = (item.get("layer"), item.get("drive"), item.get("n_stages"),
                    item.get("phase"), item.get("reason"))
             if key in seen:

@@ -1383,10 +1383,16 @@ the limit using the current config rules to get N, producing cases at N and
 that returns `cannot_meet`, or a case whose coarse measurement or reference
 simulation is infeasible, is reported under skipped and does not fail the
 run; a failed simulation error exits 1. Every case measures the coarse deck's
-worst stage transition at
-its N (`t_worst`) — reusing the discovery solve's coarse measurement when it
-already probed that N — and supplies it to the auto step and mesh rules; the
-estimate fallback is never used as the reference.
+worst stage transition at its N (`t_worst`) — reusing the discovery solve's
+coarse measurement when it already probed that N — and supplies it to the
+auto step and mesh rules; the estimate fallback is never used as the
+reference. Once a case's N and `t_worst` are known, its reference, current
+config and all ten one-knob sweep simulations are submitted together on the
+shared slot pool; cases overlap each other, and each layer's confirmations
+start as soon as that layer's cases finish. References are prioritized in
+the shared pool so an infeasible reference cancels that case's queued
+sweeps. The pool never exceeds the slot budget (execution.local_max_jobs,
+Tech workers, farm max_jobs, or --jobs).
 
 The sweeps vary one knob at a time with the other at the reference:
 `solve.tran_step_divisor` in `{5, 10, 20, 40, 80}` (at
@@ -1398,9 +1404,12 @@ smallest stage transition is reported but never part of the verdict. Per
 layer, the verdict is the smallest divisor and largest fraction whose worst
 deviation over all of that layer's cases and verdict metrics is at most
 `--tolerance`, then one confirmation run per case with both chosen values
-together. If that combined confirmation exceeds tolerance, both values step
-to the next finer level and repeat; if even the finest pair fails, that
-layer reports `within_tolerance: false` with the finest values. Each
+together. If that combined confirmation exceeds tolerance, the two
+single-knob steps (finer divisor only and finer fraction only) are tried in
+the same wave; a passing one is kept, choosing the lower total measured
+simulation wall per layer when both pass. Only if neither passes do both
+knobs step finer and repeat. If even the finest pair fails, that layer
+reports `within_tolerance: false` with the finest values. Each
 per-case report row carries layer, drive, N, stage length, r*c per um²,
 `t_worst`, chosen/reference/current wall times, deviations and smallest stage
 transition; each per-layer verdict row adds the chosen values, worst

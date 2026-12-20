@@ -70,9 +70,16 @@ tran_step_divisor {{5, 10, 20, 40, 80}} and mesh_rc_fraction
 {{0.1, 0.03, 0.01, 0.003, 0.001}}. Each layer gets the smallest divisor
 and largest fraction whose worst deviation over its cases and the worst
 transition, rise delay and fall delay is at most --tolerance PCT (default
-0.2), confirmed with both values together; a failed confirmation steps
-both to the next finer values. Smallest stage transition is reported,
-never part of the verdict.
+0.2), confirmed with both values together. On failure the two single-knob
+steps run in one wave; a passing one is kept (lower total measured layer
+simulation wall wins when both pass), and only if neither passes do both
+step to the next finer values. Smallest stage transition is reported,
+never part of the verdict. Once a case's N and coarse t_worst are known,
+its reference, current and ten sweep simulations are submitted together on
+the shared slot pool, overlapping cases; confirmations start as soon as a
+layer's cases finish. References are prioritized so an infeasible
+reference cancels that case's queued sweeps. The pool stays within the
+slot budget.
 Prints progress lines (stderr with --json; stdout otherwise), then the
 per-case and per-layer tables, verdict, speedups vs the reference and
 current config, and a paste-ready TOML snippet. Every layer equal prints
@@ -336,9 +343,15 @@ one knob at a time against the reference: divisor in {5, 10, 20, 40, 80}
 and mesh_rc_fraction in {0.1, 0.03, 0.01, 0.003, 0.001}. Verdict metrics are
 worst transition, rise delay and fall delay; the smallest stage transition
 is reported only. Per layer, the smallest passing divisor and largest
-passing fraction are tried together once per case; while the combined
-worst deviation exceeds the tolerance the next finer values are tried.
-Speedups compare chosen wall time with the reference and with the config's
+passing fraction are tried together once per case. If the combined worst
+deviation exceeds tolerance, the two single-knob steps (finer divisor only
+and finer fraction only) run in one wave; a passing one is kept (lower
+total measured layer simulation wall wins when both pass), and only if
+neither passes do both values step finer and repeat. Each case's
+reference, current and ten sweep simulations submit together once its N and
+coarse t_worst are known, overlapping cases on the shared slot pool;
+confirmations start as soon as a layer's cases finish. Speedups compare
+chosen wall time with the reference and with the config's
 current values. `--json` prints one JSON document to stdout (progress, log
 line and report paths on stderr); the document carries tolerance, max
 tran, cases, layers, skipped, verdict (per_layer, same_values, defaults),
