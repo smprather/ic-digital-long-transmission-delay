@@ -411,7 +411,7 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
 # Bumped whenever what the probe key covers, or any post-processing code, changes.
-PROBE_KEY_VERSION = 7  # cycle crossings checked for settling, order and signed slews
+PROBE_KEY_VERSION = 8  # the run's own cache dir keys as $LONGHAUL_CACHE
 
 
 def deck_digest(text: str) -> str:
@@ -519,6 +519,24 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     decks: dict[str, dict] = {}
     spice_references_paths: list[Path] = []
     osdi_paths: list[Path] = []
+    cache_dir = getattr(tech, "cache_dir", None)
+    cache_prefix = (str(Path(cache_dir).resolve())
+                    if cache_dir is not None else None)
+
+    def cache_token_text(text: str) -> str:
+        if cache_prefix is None:
+            return text
+        return text.replace(cache_prefix, "$LONGHAUL_CACHE")
+
+    def cache_token_path(path: str) -> str:
+        if cache_prefix is None:
+            return path
+        if path == cache_prefix:
+            return "$LONGHAUL_CACHE"
+        if path.startswith(cache_prefix + os.sep):
+            return "$LONGHAUL_CACHE" + path[len(cache_prefix):]
+        return path
+
     edges = ("cycle",)
     for edge in edges:
         # Pin the tech's explicit run while the deck is built, so asset
@@ -529,7 +547,7 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
                 _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns)
         decks[edge] = {
-            "sha256": deck_digest(dealias_text(deck.text)),
+            "sha256": deck_digest(cache_token_text(dealias_text(deck.text))),
             "derate": deck.derate,
             "names": list(deck.names),
             "optional": list(deck.optional),
@@ -546,11 +564,11 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     canonical_refs = [dealias_path(path) for path in spice_references_paths]
     for path in file_closure(canonical_refs):
         canonical = dealias_path(path)
-        files[str(canonical)] = parse_spice(canonical).digest \
+        files[cache_token_path(str(canonical))] = parse_spice(canonical).digest \
             if canonical.is_file() else "missing"
     for path in osdi_paths:
         normalized = dealias_path(path.parent.resolve() / path.name)
-        files.setdefault(str(normalized), _raw_digest(normalized))
+        files.setdefault(cache_token_path(str(normalized)), _raw_digest(normalized))
     files = dict(sorted(files.items()))
 
     cell_map = {cell.name: cell for cell in tech.cells_for(route, end)}

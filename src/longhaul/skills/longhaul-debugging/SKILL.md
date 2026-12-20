@@ -76,6 +76,14 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
 - Separate CLI invocations never share probe caches: `cached: 0` on a
   rerun is normal, not a bug. Reuse happens within one run, a GUI
   session, or `gui --resume <run-dir>`.
+- To reuse earlier runs' probes in a GUI, launch `gui --cache-from
+  'longhaul/runs/*'` (glob, quote it; repeatable; a plain run dir works
+  and several unquoted values after one flag work too). It is read-only
+  — new probes still go to this run's cache. Runs from another longhaul
+  version, runs with no probes, and non-run dirs are skipped losslessly
+  (one summary line at launch, plus a `cache-from: N runs` status-bar
+  label). `--resume` re-expands stored patterns; an explicit flag
+  replaces them.
 - Numbers that look off but no error? `longhaul solve --accurate` (the
   Solve tab's Accurate solve button) re-solves with unreduced cell
   netlists and >= 10 pi segments per stage and tables every metric with

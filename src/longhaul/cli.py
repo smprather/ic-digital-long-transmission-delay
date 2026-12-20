@@ -802,18 +802,37 @@ def _gui(args) -> int:
     if app is None:
         isolate_from_desktop()
         app = QApplication([sys.argv[0]])
+    assert isinstance(app, QApplication)
     install_theme(app)
     # The study files first: a bad one needs no tools. `demo --gui` has none.
     # The loading window shows at once; a failed load exits the app with 1
     # (recorded on the session), which still maps to `_fail`'s exit code.
     # No window local: the session owns the window, so a reload can free it.
+    resume_state = getattr(args, "_resume_state", None)
+    cache_from = getattr(args, "cache_from", None)
+    if not cache_from and isinstance(resume_state, dict):
+        stored = resume_state.get("cache_from")
+        if isinstance(stored, (list, tuple)):
+            cache_from = list(stored)
     session = GuiSession(args.config, solve_path=getattr(args, "solve", None),
                          sweep_path=getattr(args, "sweep", None),
                          opt_path=getattr(args, "opt", None),
                          run=getattr(args, "_run", None),
                          log_path=getattr(args, "_log_path", None),
                          resume_state=getattr(args, "_resume_state", None),
+                         cache_from=cache_from or (),
                          **({"fast_seed": True} if getattr(args, "fast_seed", False) else {}))
+    echoed_cache_from = False
+
+    def echo_cache_from(report) -> None:
+        nonlocal echoed_cache_from
+        if echoed_cache_from:
+            return
+        echoed_cache_from = True
+        # A warning reaches stderr through the console log handler already.
+        print(report.summary(), file=sys.stderr)
+
+    session.on_cache_from_report = echo_cache_from
     try:
         with _install_gui_sigint_handler(app, getattr(session, "request_close", session.close)):
             session.start()
@@ -950,6 +969,10 @@ def _parser() -> argparse.ArgumentParser:
                            help="resume a previous GUI run directory (requires matching version)")
             p.add_argument("--resume-last", action="store_true",
                            help="resume the latest saved GUI session in the workspace runs directory")
+            p.add_argument("--cache-from", nargs="+", action="extend", default=None,
+                           metavar="PATTERN",
+                           help="read probes from other runs' caches (glob, quote it; "
+                                "repeatable); new probes still go to this run")
             p.add_argument("--solve", type=Path, default=None,
                            help="load this Solve TOML into the Solve tab at startup")
             p.add_argument("--sweep", type=Path, default=None,

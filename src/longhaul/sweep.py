@@ -13,6 +13,7 @@ from typing import Any
 
 from longhaul import grid
 from longhaul.cache import run_settings
+from longhaul.cache_from import cache_dirs
 from longhaul.catalog import Catalog
 from longhaul.config import Config
 from longhaul.errors import (
@@ -944,23 +945,34 @@ def pending_preview(plan: SweepPlan) -> PlanPreview:
 
 
 def _records(tech) -> list[dict]:
-    path = tech.cache_dir / "solves.jsonl"
-    if not path.exists():
-        return []
     out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        try:
-            doc = json.loads(line)
-        except ValueError:
+    for cache_dir in cache_dirs(tech):
+        path = cache_dir / "solves.jsonl"
+        if not path.exists():
             continue
-        if isinstance(doc, dict):
-            out.append(doc)
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            try:
+                doc = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(doc, dict):
+                out.append(doc)
     return out
 
 
 def _key(value: Any) -> str:
     """A stable key for a settings or route record, so equal values compare equal."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _settings_key(settings: dict) -> str:
+    """The key a solve record's settings are matched by: the config's path is
+    left out, so a run that used another copy of the same config still counts."""
+    return _key({name: value for name, value in settings.items() if name != "config"})
 
 
 class SolveHistory:
@@ -992,7 +1004,8 @@ class SolveHistory:
             settings = rec.get("settings")
             if not isinstance(settings, dict):
                 continue
-            self._by_route.setdefault((_key(settings), _key(route)), []).append(rec)
+            self._by_route.setdefault((_settings_key(settings), _key(route)),
+                                      []).append(rec)
 
     def uncached_limits(self, tech, settings: str, planned: PlannedRoute) -> int:
         """How many of this route's planned limits lack a live solve record.
@@ -1001,13 +1014,15 @@ class SolveHistory:
         """
         limits = {point.max_tran_ns * 1e-9 for point in planned.points}
         found: set[float] = set()
+        roots = cache_dirs(tech)
         for rec in self._by_route.get((settings, _key(asdict(planned.route))), ()):
             got = rec.get("max_tran_s")
             if not isinstance(got, (int, float)) or isinstance(got, bool):
                 continue
             keys = rec.get("probe_keys") or []
             if not keys or not all(
-                    (tech.cache_dir / "probes" / k["key"]).is_dir() for k in keys):
+                    any((root / "probes" / k["key"]).is_dir() for root in roots)
+                    for k in keys):
                 continue
             for limit in limits:
                 if abs(got - limit) <= max(abs(limit), 1e-30) * 1e-9:
@@ -1034,7 +1049,7 @@ def load_history(tech) -> SolveHistory:
 def preview(tech, plan: SweepPlan, history: SolveHistory | None = None,
             cancel: CancelToken | None = None) -> PlanPreview:
     history = load_history(tech) if history is None else history
-    settings = _key(run_settings(tech))
+    settings = _settings_key(run_settings(tech))
     overall = history.median_seconds(None)
     cached, seconds = 0, 0.0
     for planned in plan.routes:

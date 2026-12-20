@@ -89,7 +89,9 @@ def test_accurate_tech_snapshot_leaves_out_the_reducer(pdk, tmp_path):
     binary = tmp_path / "reducer"
     tech = _tech(pdk, reduce_algorithm="ideal-cell", reduce_binary=binary)
     tech.file_hashes = {str(binary.resolve()): "sha256:aa", "/pdk/cells.lib": "blake3:bb"}
+    tech.cache_from = (tmp_path / "other-run" / "cache",)
     variant = accurate.accurate_tech(tech)
+    assert variant.cache_from == tech.cache_from
     assert variant.file_hashes == {"/pdk/cells.lib": "blake3:bb"}
     assert len(tech.file_hashes) == 2  # the original keeps its snapshot
 

@@ -910,7 +910,10 @@ def test_a_change_outside_the_simulation_keeps_the_key(pdk, fake_tech, tmp_path)
     end = end_spec(fake_tech.cfg, fake_tech.catalog, r)
     netlists = {cell.name: net for cell in fake_tech.cells_for(r, end)}
     parts = probe_key_parts(fake_tech, r, 3, netlists=netlists)
-    included = next(Path(p) for p in parts["files"] if p.endswith("cell.spice"))
+    included_key = next(p for p in parts["files"] if p.endswith("cell.spice"))
+    assert included_key.startswith("$LONGHAUL_CACHE/")
+    included = Path(included_key.replace(
+        "$LONGHAUL_CACHE", str(Path(fake_tech.cache_dir).resolve()), 1))
     before = probe_key(fake_tech, r, 3, netlists=netlists)
     stamp = included.stat()
     os.utime(included, (stamp.st_atime + 100, stamp.st_mtime + 100))

@@ -10,8 +10,9 @@ log: every command prints a `log: <path>` line pointing at its run log:
 <root>/runs/<run-id>/logs/<command>.log, or for sweep/optimize the study
 log inside the study directory (see 'longhaul help logs').
 --root defaults to $LONGHAUL_ROOT, else ./longhaul; each invocation gets a
-fresh run directory and a fresh probe cache (no reuse across invocations;
-reuse happens within a run, a GUI session, or `gui --resume`)."""
+fresh run directory and a fresh probe cache (no reuse across invocations
+unless `gui --cache-from` attaches earlier runs read-only; reuse also happens
+within a run, a GUI session, or `gui --resume`)."""
 
 _EXIT_LINE = """\
 exit codes: 0 success; 1 failed simulation or ConfigError; 2 bad input,
@@ -85,6 +86,17 @@ Opens the desktop GUI. --resume RUN_DIR reopens a previous GUI run
 (reusing its probe cache; exact version match required) and cannot be
 combined with --root/--solve/--sweep/--opt. --resume-last resumes the
 latest saved GUI session under the workspace runs directory.
+--cache-from PATTERN [PATTERN ...] attaches earlier runs' probe caches
+read-only (glob, quote it; repeatable; a plain run directory or its
+cache/ works, and several unquoted values after one flag work too). New
+probes still go to this run. Skips this run, non-run dirs, runs with no
+probes, and runs whose probes are all from another longhaul version
+(lossless: version is in the probe key). Lookup is own cache then
+attached caches, newest probes.jsonl first. One summary line is printed
+to stderr and logged; the status bar shows `cache-from: N runs` with
+per-run details in its tooltip, in the warning colour when a pattern
+matched nothing or nothing attached. --resume re-expands stored patterns
+(an explicit --cache-from replaces them).
 {_LOG_LINE}
 Exit codes: 0 clean shutdown; 2 bad flags or an unloadable config/study
 file (the window never opened); 130 cancelled while loading.
@@ -125,11 +137,12 @@ WARNING unless $LONGHAUL_LOG=INFO|DEBUG|VERBOSE. There is no --verbose
 flag; the env var affects only the console, never the file.
 
 Levels, most useful first:
-  WARNING  what you must know (failed probe, discarded polarity fix)
+  WARNING  what you must know (failed probe, discarded polarity fix,
+           cache-from warning: a pattern matched nothing or nothing attached)
   INFO     the story: `route ...`, `starting at N=...`,
            `N=...: worst ... (limit ...) pass/over`, `done: ...`,
-           sweep/optimize `wave ...` lines
-  DEBUG    per probe: N, limit, key prefix, seconds
+           sweep/optimize `wave ...` lines, `cache-from '...': ...` summary
+  DEBUG    per probe: N, limit, key prefix, seconds; cache-from per-run details
   VERBOSE  per deck: simulator start/finish pairs, tool --version
            dumps — typically the majority of lines; read only when a
            tool itself failed
@@ -181,7 +194,14 @@ command's --help epilog.
 
 Cache expectations: separate CLI invocations never share probes —
 cached: 0 on a rerun is normal. Reuse happens within one invocation, a
-GUI session, or `gui --resume`. See 'longhaul help logs'.""",
+GUI session, `gui --resume`, or read-only from earlier runs with
+`gui --cache-from 'longhaul/runs/*'` (glob, quote it; repeatable; new
+probes still go to this run). It reads other runs' cache/probes.jsonl,
+cache/probes/<key>/ and cache/solves.jsonl without writing them, prints
+one summary line to stderr and logs it, and shows `cache-from: N runs`
+in the status bar (warning colour when a pattern matched nothing or
+nothing attached). Runs from another longhaul version or with no probes
+are skipped losslessly. See 'longhaul help logs'.""",
     "config": """\
 Writing config.toml / onboarding a PDK (essentials)
 ===================================================

@@ -10,7 +10,7 @@ uv run longhaul doctor --root /tmp/lh-run --local --config path/to/config.toml
 ```
 
 ## Run Directories (`--root` / `$LONGHAUL_ROOT`)
-Every CLI invocation creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (`cache/`, `logs/`, `tmp/`, `assets/`, `farm/`, `sweeps/`, `optimizations/`), defaulting to `./longhaul` in the launch directory. Always pass `--root <tmp>` (or export `LONGHAUL_ROOT`) when automating CLI runs so you don't create `./longhaul/` in the workspace and so you know where logs and study outputs land. Separate CLI runs do not share probe caches; reuse happens within one invocation, a GUI session, or `gui --resume`.
+Every CLI invocation creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (`cache/`, `logs/`, `tmp/`, `assets/`, `farm/`, `sweeps/`, `optimizations/`), defaulting to `./longhaul` in the launch directory. Always pass `--root <tmp>` (or export `LONGHAUL_ROOT`) when automating CLI runs so you don't create `./longhaul/` in the workspace and so you know where logs and study outputs land. Separate CLI runs do not share probe caches; reuse happens within one invocation, a GUI session, `gui --resume`, or `gui --cache-from` (read-only from earlier runs).
 
 ## Diagnosing Runs / Agent Help
 

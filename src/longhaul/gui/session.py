@@ -8,11 +8,14 @@ and the current tab are.
 """
 
 import html
+from collections.abc import Sequence
 from pathlib import Path
 
 from PyQt6.QtCore import QCoreApplication, Qt, QThread, pyqtSignal
 
 from longhaul import config_update
+from longhaul.cache import run_settings
+from longhaul.cache_from import attach, resolve_cache_from
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
 from longhaul.liberty import LibertyCache
 from longhaul.load_progress import LoadProgress
@@ -56,13 +59,23 @@ class GuiSession:
                  root: Path | str | None = None,
                  run: RunPaths | None = None,
                  log_path: Path | None = None,
-                 resume_state: dict | None = None, *, fast_seed: bool = False) -> None:
+                 resume_state: dict | None = None,
+                 cache_from: Sequence[str] = (), *,
+                 fast_seed: bool = False) -> None:
         self.config_path = Path(config_path)
         self.solve_path = Path(solve_path) if solve_path is not None else None
         self.sweep_path = Path(sweep_path) if sweep_path is not None else None
         self.opt_path = Path(opt_path) if opt_path is not None else None
         self.fast_seed = fast_seed
         self._resume_state: dict | None = resume_state
+        patterns = tuple(cache_from)
+        if not patterns and isinstance(resume_state, dict):
+            stored = resume_state.get("cache_from")
+            if isinstance(stored, (list, tuple)):
+                patterns = tuple(p for p in stored if isinstance(p, str))
+        self.cache_from = patterns
+        self.cache_from_report = None
+        self.on_cache_from_report = None
         self._resume_window_layout: dict | None = None
         self.liberty_cache = liberty_cache if liberty_cache is not None else LibertyCache()
         self._closing = False
@@ -164,6 +177,22 @@ class GuiSession:
         tech = load_tech(self.config_path, cache_dir=self.run.cache_dir,
                          liberty_cache=self.liberty_cache,
                          progress=progress, cancel=cancel, run=self.run)
+        if self.cache_from:
+            report = resolve_cache_from(
+                self.cache_from, run_settings(tech),
+                own_run_dir=self.run.run_dir)
+            attach(tech, report)
+            self.cache_from_report = report
+            log = logger("gui")
+            log.info(report.summary())
+            log.debug(report.details())
+            warning = report.warning()
+            if warning is not None:
+                log.warning(warning)
+            if self.on_cache_from_report is not None:
+                self.on_cache_from_report(report)
+        else:
+            self.cache_from_report = None
         if self.fast_seed:
             from longhaul.fast_stage_seed import enable_fast_seed
 
@@ -302,7 +331,7 @@ class GuiSession:
                     and all(isinstance(v, int) for v in geom)
                     and geom[2] > 0 and geom[3] > 0):
                 window.setGeometry(geom[0], geom[1], geom[2], geom[3])
-                if layout.get("maximized"):
+                if isinstance(layout, dict) and layout.get("maximized"):
                     window.showMaximized()
                 else:
                     window.show()

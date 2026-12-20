@@ -16,8 +16,9 @@ stages whose worst stage transition meets a limit you set. It reports delay,
 every stage's transition and delay, energy, cell area and the end-of-line
 waveform. Wire R and C come from Magic extraction (or a configured wire-RC
 backend) of the real stack. Probes are cached within a run and reused by a GUI
-session or `longhaul gui --resume`; separate CLI invocations get fresh isolated
-run directories and do not share probes across invocations.
+session, `longhaul gui --resume`, or `longhaul gui --cache-from` (reading other
+runs' caches read-only); separate CLI invocations get fresh isolated run
+directories and do not share probes unless attached.
 
 ```
 A ──▶ [buf 1] ──wire L/N── [buf 2] ──wire L/N── … ── [buf N] ──wire L/N── B ──▶ [load]
@@ -1027,7 +1028,7 @@ carries the same excerpt beside its log path.
 | `longhaul calibrate` | Measure the `path.pi_per_span` accuracy target for the route/config. |
 | `longhaul sweep` | Solve a grid of routes and plot the outputs. |
 | `longhaul optimize` | Search designs by simulation: layer, width, driver, N. |
-| `longhaul gui` | Open the PyQt6 interface. `--resume RUN_DIR` makes `--config` optional when the snapshot carries `config_path`; it rejects `--root`/`--solve`/`--sweep`/`--opt` together with `--resume`. `--resume-last` resumes the newest saved GUI session under the workspace's runs directory. |
+| `longhaul gui` | Open the PyQt6 interface. `--resume RUN_DIR` makes `--config` optional when the snapshot carries `config_path`; it rejects `--root`/`--solve`/`--sweep`/`--opt` together with `--resume`. `--resume-last` resumes the newest saved GUI session under the workspace's runs directory. `--cache-from PATTERN [PATTERN ...]` (glob, quote it; repeatable) attaches earlier runs' probe caches read-only. |
 | `longhaul help [TOPIC]` | Topic help: `logs`, `results`, `config`, `studies`, `agents`. No topic lists them. Each subcommand's `--help` epilog states its stdout/stderr contract, exit codes and log location. |
 | `longhaul install-skills [PATH]` | Install the bundled `longhaul-debugging` agent skill (`SKILL.md`) into `PATH/.agents/skills/` and `PATH/.claude/skills/` (default: current directory; `--global` for the home directory). `--list` previews the bundled skills and `--dry-run` prints what would be written, both without writing; a modified existing copy is refused unless `--force`. |
 
@@ -1295,6 +1296,7 @@ See [Sweeps](#sweeps).
 uv run longhaul gui --config X [--root PATH]
 uv run longhaul gui --config X --solve solve.toml --sweep sweep.toml --opt optimize.toml
 uv run longhaul gui --resume ./longhaul/runs/<run-id> [--config X]
+uv run longhaul gui --config X --cache-from 'longhaul/runs/*'
 ```
 
 `--root` chooses the workspace umbrella. `--resume` cannot be combined with
@@ -1319,6 +1321,41 @@ directory's existing probe and extraction cache. `--config` is optional with
 `--resume` (the saved config path is reused unless overridden). Exact
 Longhaul version matching is required; a snapshot from a different version is
 refused with a clear error before opening the window.
+
+`--cache-from PATTERN [PATTERN ...]` attaches earlier runs' probe caches for
+this GUI session, read-only: a probe already simulated in an attached cache
+is reused, and every new probe still goes into this run's own cache. A
+pattern is a glob (quote it so the shell does not expand it; several unquoted
+values after one `--cache-from` or repeated flags also work) or a plain run
+directory; a path naming a run's `cache/` directory normalises to the run.
+The flag is allowed with `--resume`/`--resume-last` and exists only on `gui`,
+not on `solve`, `sweep` or `optimize`.
+
+Runs are skipped, losslessly, when they are this GUI's own run, are not run
+directories (no `cache/`), recorded no probes (`cache/probes.jsonl` missing or
+empty), or have only probes from another longhaul version. The version is
+part of the probe key, so an other-version run could never hit. Same-version
+runs attach even when their config differs; the summary counts the probes
+recorded under this config's settings. Lookup tries this run's own cache
+first, then attached caches newest `probes.jsonl` first, and copies nothing
+into the own cache. Probes (`cache/probes/<key>/`) and the solve journal
+(`cache/solves.jsonl`, used by the Sweep and Optimize cache estimates) are
+read through; wire-cap, LPE and reduced-netlist caches stay per run.
+
+At launch the CLI prints one summary line to stderr and logs it, for example:
+
+```text
+cache-from 'longhaul/runs/*': 41 runs, 9 attached (3120 probes for this config); skipped 25 other version, 6 no probes, 1 this run
+```
+
+The status bar then carries a permanent `cache-from: N runs` label (N
+attached), with the summary and one line per run in its tooltip. A warning is
+logged at WARNING level and colours the label as a warning only when a
+pattern matched nothing (`cache-from: no run matched 'x'`) or nothing could
+be attached (`cache-from: no usable run; probes will all be simulated`); the
+GUI still launches. The session stores the patterns, not the expanded list,
+so `--resume` re-expands them and picks up runs finished since; an explicit
+`--cache-from` on resume replaces the stored patterns.
 
 The menu bar holds **File** (Load…, Save, Save as…, Reload config, Quit),
 **Tools** (Calibrate π segments…, below) and **Help** (About longhaul).
@@ -2343,14 +2380,18 @@ from `--root PATH`, else `$LONGHAUL_ROOT`, else `<launch-dir>/longhaul`:
 ```
 
 `run_dir.py` consults neither `$XDG_CACHE_HOME` nor `~/.cache`. Separate CLI
-invocations get separate run directories and therefore isolated probe caches;
-cache reuse happens within one invocation (e.g. repeated probes in a
-solve/sweep/optimize run), within a GUI session, or via `longhaul gui --resume`
-(which reopens the existing run directory and cache). The `cache/` directory
-holds:
+invocations get separate run directories and therefore isolated probe caches
+unless the GUI attaches them with `gui --cache-from`: cache reuse happens
+within one invocation (e.g. repeated probes in a solve/sweep/optimize run),
+within a GUI session, via `longhaul gui --resume` (which reopens the existing
+run directory and cache), or read-only from earlier runs via `longhaul gui
+--cache-from PATTERN ...` (see [`longhaul gui`](#longhaul-gui)). `cache-from`
+reads only `probes/<key>/` and `solves.jsonl`; it never writes into an
+attached cache. The `cache/` directory holds:
 
 - `probes.jsonl`: one line per newly simulated probe (route, settings, N,
-  delays, transitions, energy, plus farm execution provenance when applicable)
+  delays, transitions, energy, plus farm execution provenance when applicable);
+  `gui --cache-from` reads it (and `probes/<key>/`) from other runs, read-only
 - `solves.jsonl`: one line per solve that returns, including cancelled and
   failed ones (route, limit, status, settings, and the key of every probe used
   and whether it came from cache). A route rejected as invalid, or a solve that
@@ -2424,7 +2465,12 @@ post-processing: a byte-identical simulation hits the cache however the rest
 of the technology moved. A simulator plugin's identity is an opaque string of
 its own choosing (for example a hash of the tool binary), compared and never
 parsed; longhaul adds its own version and a key-format version
-(`PROBE_KEY_VERSION`) to the key. A deck is hashed with its comment and blank
+(`PROBE_KEY_VERSION`) to the key. The run's own cache directory (where the
+reduced cell netlists live, under `lpe_reduced/`) keys as the fixed token
+`$LONGHAUL_CACHE` in both the deck digest and the `files` map, the way asset
+aliases are dealiased; those files are content-named and their digests stay in
+the key, so two runs with identical inputs compute the same probe key and
+`gui --cache-from` can reuse it. A deck is hashed with its comment and blank
 lines removed, so adding or rewording comments never changes the key; an
 element, card or `$&` measurement line still does.
 

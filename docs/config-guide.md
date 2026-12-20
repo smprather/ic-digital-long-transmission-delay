@@ -11,7 +11,7 @@ Start from a working reference in the repository:
 
 ## 1. Agent Bring-Up Workflow (Copy -> Check -> Doctor)
 
-1. **Always isolate test runs with `--root`** (or `LONGHAUL_ROOT`): every CLI command creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (logs, cache, assets, temp files). Using `--root /tmp/lh-test` avoids creating `./longhaul/` artifacts inside a repo or workspace.
+1. **Always isolate test runs with `--root`** (or `LONGHAUL_ROOT`): every CLI command creates `<root>/runs/<YYYYMMDD-HHMMSS>-<pid>/` (logs, cache, assets, temp files). Using `--root /tmp/lh-test` avoids creating `./longhaul/` artifacts inside a repo or workspace. Those run directories are reusable probe caches: `longhaul gui --cache-from '<root>/runs/*'` attaches earlier runs read-only so their simulated probes are reused (new probes still go to the GUI's own run).
 2. **Author `config.toml`** starting from [`configs/sg13cmos5l_slow.toml`](../configs/sg13cmos5l_slow.toml) or one of the templates in [Section 4](#4-minimal-starter-templates).
 3. **Validate schema, file discovery, LEF/Liberty matching, and defaults** (fast, no ngspice/Spectre sims):
    ```sh

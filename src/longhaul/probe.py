@@ -720,6 +720,17 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
         log.debug("N=%d %s/%s %s L=%g: cache hit", n_stages, route.vth, route.family,
                   route.layer, route.length_um)
         return cached
+    for other_cache in getattr(tech, "cache_from", ()):
+        other = Path(other_cache)
+        cached = _read_cached(other / "probes" / key, key=key,
+                              n_stages=n_stages, end=resolved_end)
+        if cached is None:
+            continue
+        if ledger is not None:
+            ledger.hit()
+        log.debug("N=%d %s/%s %s L=%g: cache hit in %s", n_stages, route.vth,
+                  route.family, route.layer, route.length_um, other.parent)
+        return cached
     flight = None
     if ledger is not None:
         def read_cache():
