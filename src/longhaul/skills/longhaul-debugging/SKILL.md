@@ -30,7 +30,8 @@ grep " INFO " <run-log>                   # the narrative
   `coarse search unavailable; searching at configured accuracy: ...` (the
   backend cannot run the default coarse search and runs the configured W-ary
   search once per solve), sweep/optimize `wave ...` lines (points, slots
-  busy against the simulation slot budget, wall seconds), and `LSF pilots
+  busy against the simulation slot budget, wall seconds; optimize labels show
+  the search phase such as `seed`, `exhaustive`, `batch`, `restart`), and `LSF pilots
   ... running · ... pending` pool changes. This usually answers why it
   stopped.
 - DEBUG only for per-probe timing (N, key prefix, seconds).
@@ -66,6 +67,8 @@ watch the INFO lines or the log file instead.
   ConfigError names both).
 - Sweep/optimize run dirs: `points.csv`, `candidates.csv`, `best.json`,
   `pareto.csv` — written incrementally, safe to read after a cancel.
+  `optimize.toml` records `search = "pattern"|"batch"`, along with the
+  weights, locks, free grids and `[sides]` that produced the run.
 
 ## 4. Read the exit code before rerunning
 

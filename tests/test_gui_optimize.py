@@ -1088,6 +1088,19 @@ def test_invalid_optimizer_length_blocks_run_and_save(
     assert load_problem(target).locked["length_um"] == 3001.25
 
 
+def test_loaded_search_mode_round_trips_through_the_tab(win):
+    from longhaul.optimize_spec import load_problem
+
+    problem = replace(load_problem(SHIPPED_PROBLEM), search="batch")
+    tab = win.optimize_tab
+    tab.set_problem(problem)
+    assert tab.search.currentData() == "batch"
+    assert tab.problem().search == "batch"
+    tab.search.setCurrentIndex(tab.search.findData("pattern"))
+    assert tab.problem().search == "pattern"
+    assert tab.search.isVisibleTo(tab)
+
+
 def test_loaded_max_minutes_round_trips_exactly(win):
     from longhaul.optimize_spec import load_problem
 

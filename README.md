@@ -2095,9 +2095,10 @@ refuses it.
 
 Anchoring the things you cannot change and searching the rest is a different
 question from a sweep: instead of "what does each point do", it is "which design
-is best". `longhaul optimize` answers it by simulating candidates, in batches,
-with no surrogate model — every number it reports is a real SPICE solve. With
-`[execution] abort_on_failure = true` the run stops at the first failed
+is best". `longhaul optimize` answers it by simulating candidates, in batches:
+every number it reports is a real SPICE solve, while the optional batch search
+uses a Gaussian-process surrogate only to choose which designs to simulate.
+With `[execution] abort_on_failure = true` the run stops at the first failed
 candidate (the reference solve included), cancels the work in flight, and
 keeps the rows and best design evaluated so far.
 
@@ -2110,6 +2111,7 @@ layers too) and searches drive and width:
 # configs/delay-example.optimize.toml (the shipped copy)
 [optimize]
 name = "delay-example"
+search = "pattern"    # "pattern" (default) or "batch"
 jobs = 12             # candidates in flight
 # max_minutes = 30.0  # optional wall-clock limit
 
@@ -2183,9 +2185,11 @@ other route fields are anchored and monotonically better at a bound).
 `shielded = "all"` is two-valued (`false`, `true`) and `shielded` is also a
 regular two-value knob (`[false, true]`). The optional `[search]` table sets
 `seed_max` (default 64); old `tol` / `restarts` keys load with one warning and
-are ignored. `[optimize] sigma` overrides the config's N-sigma for the study
-(default uses `variation.sigma`); `[optimize] max_minutes` (or `--max-minutes`
-on the CLI) sets an optional wall-clock limit above 0. An optional `[sides]`
+are ignored. `[optimize] search` chooses the search strategy: `"pattern"`
+(default) or `"batch"`; `--search MODE` overrides it. `[optimize] sigma`
+overrides the config's N-sigma for the study (default uses `variation.sigma`);
+`[optimize] max_minutes` (or `--max-minutes` on the CLI) sets an optional
+wall-clock limit above 0. An optional `[sides]`
 table — the same symmetric one the Sweep file documents above — puts neighbor
 wires beside the victim wire in every candidate the search solves; a file
 without it uses the defaults (`opposite`, `launched`, 20 ns). Old left/right
@@ -2195,12 +2199,14 @@ warning); an `active` key is refused as removed in 0.10.0, as in Sweep files.
 ```sh
 uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
   --opt configs/delay-example.optimize.toml \
-  [--jobs N] [--max-minutes MIN] [--out DIR] [--html] [--strict] [--json]
+  [--search MODE] [--jobs N] [--max-minutes MIN] [--out DIR] [--html] \
+  [--strict] [--json]
 ```
 
-`--jobs` overrides candidates in flight. The default comes from the farm job
-cap, the explicit local cap, or half the local workers; the candidates in a
-wave split its full slot budget (`batch = max(1, slots // candidates in
+`--search` overrides the problem's `optimize.search` (`pattern` by default, or
+`batch`). `--jobs` overrides candidates in flight. The default comes from the
+farm job cap, the explicit local cap, or half the local workers; the candidates
+in a wave split its full slot budget (`batch = max(1, slots // candidates in
 flight)`), locally and on the farm, and the reference point runs inside the
 seed wave rather than alone before it.
 `--out` chooses the output directory (refusing one that already holds
@@ -2266,7 +2272,7 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
   every combination at the current width and spacing, which is where these
   knobs interact: a narrow wire on TopMetal1 and a wide one on Metal1 are not
   neighbours on a single axis.
-- **Then a pattern search.** Around the best design it moves one step each way
+- **Then a pattern search (default).** Around the best design it moves one step each way
   on every free numeric knob and to every value of each free categorical knob,
   all in one wave. An improving numeric move is extended up to four more steps
   in that direction; when nothing improves, the steps halve down to one grid
@@ -2274,6 +2280,24 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
   the whole domain has been evaluated, the run is cancelled, `max_minutes`
   elapses, or `abort_on_failure` stops it. There is no convergence tolerance and
   no simulation cap.
+- **Batch search (`optimize.search = "batch"` or `--search batch`).** Every wave
+  has `Q = max(1, slots // expected simulations per solve)` points, using the
+  mean fresh simulations per solve seen so far (starting at 3) or all remaining
+  domain points. A domain of at most `3*Q` points is evaluated exhaustively in
+  fixed order. Otherwise wave 1 is the reference plus the seed factorial filled
+  to `Q` with a seeded Latin-hypercube sample; later waves put the incumbent's
+  one-step pattern core first, then unclipped edge probes (`±2`, `±4`, `±8` grid
+  steps and both grid ends), then fill with joint Thompson sampling from a
+  Matern-5/2 ARD + categorical-overlap GP (500-row cap) and a feasibility GP
+  filtered at probability 0.5. Ordinal `drive`/`layer` are scaled by grid index,
+  numeric `width_factor`/`spacing_factor`/`max_tran_ns` by value, and
+  `vth`/`family`/`shielded` are one-hot. The trust region starts at side 0.5,
+  doubles after 3 improving waves (capped at 1), halves after
+  `ceil(dims/Q)+1` non-improving waves, and never ends the run: when it
+  shrinks below one grid step it restarts from fresh seeded samples until the
+  domain is exhausted, cancelled, or `max_minutes` elapses. All random draws
+  come from a hash of the problem TOML, so the same problem and cache give the
+  same wave sequence; already-evaluated identities are skipped.
 - **Stop statuses.** `exhausted` (whole domain evaluated, replaces
   `converged`), `time_limit` (label "time limit reached"; in-flight points are
   cancelled and kept out of the results), `cancelled`, `aborted`,
@@ -2381,8 +2405,9 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   checklist of its choices. The neighbor switching group is editable when
   `shielded` is free (the `shielded = false` points use it) or locked false,
   and greyed out when `shielded` is locked true.
-- **Optimization Settings** holds the search name, **Candidates in flight** and
-  **Max minutes** (optional; empty means no wall-clock limit), always shown.
+- **Optimization Settings** holds the search name, **Search** (`Pattern` by
+  default, or `Batch`), **Candidates in flight** and **Max minutes** (optional;
+  empty means no wall-clock limit), always shown.
 - The summary above the table carries the best design with units and says how
   many candidates were rejected; the run name and state appear once in the
   header, and the bottom bar carries the live status line: while running it
@@ -2913,6 +2938,7 @@ src/longhaul/
   outputs.py        one vocabulary for every number
   sweep.py          sweep planner/runner; sweep_spec.py schema; sweep_io.py exports
   optimize.py       optimizer search; optimize_spec.py schema; optimize_io.py exports
+  batch_search.py   optional batch trust-region search with a GP surrogate
   calibrate.py      per-layer tech-node step/mesh calibration
   doctor.py         config/load/probe/farm diagnostics
   variation.py      LVF sigma and variation summaries

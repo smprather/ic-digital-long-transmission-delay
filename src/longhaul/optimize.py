@@ -1377,39 +1377,47 @@ def _search(schedule: Schedule, problem: Problem, *,
     # solved first in the seed wave to normalise the scores and is never
     # eligible to win. The wave barrier keeps the seed rows' scores and every
     # search decision ordered by submission, not worker completion.
-    seed = seed_candidates(problem, tech, base, rules=rules)
-    logger("optimize").info(
-        "search: %d free knob(s), %d seed candidates, %d in flight",
-        len(problem.free_knobs), len(seed), schedule.jobs)
-    run.wave_run(itertools.chain((reference,), seed), "seed")
-    if not run.scored():
-        # Nothing feasible yet, which is what an infeasible reference leaves
-        # behind: sample a bounded wave of alternatives.
-        run.wave_run(alternatives(problem, grids, tech.stack, start, rules=rules),
-                     "alternative", candidate_limit=problem.seed_max)
+    if problem.search == "batch":
+        from longhaul.batch_search import run_batch_search
 
-    steps = initial_steps(problem, tech)
+        logger("optimize").info(
+            "search: %d free knob(s), batch trust-region, %d in flight",
+            len(problem.free_knobs), schedule.jobs)
+        run_batch_search(run, problem, tech, grids, start, reference, rules)
+    else:
+        seed = seed_candidates(problem, tech, base, rules=rules)
+        logger("optimize").info(
+            "search: %d free knob(s), %d seed candidates, %d in flight",
+            len(problem.free_knobs), len(seed), schedule.jobs)
+        run.wave_run(itertools.chain((reference,), seed), "seed")
+        if not run.scored():
+            # Nothing feasible yet, which is what an infeasible reference leaves
+            # behind: sample a bounded wave of alternatives.
+            run.wave_run(alternatives(problem, grids, tech.stack, start, rules=rules),
+                         "alternative", candidate_limit=problem.seed_max)
 
-    def descend_from(row: CandidateRow | None) -> None:
-        if row is not None:
-            _descend(run, row, dict(steps))
+        steps = initial_steps(problem, tech)
 
-    # The best design the opening waves found anchors the first local search.
-    opening = run.scored()
-    descend_from(opening[0][1] if opening else None)
+        def descend_from(row: CandidateRow | None) -> None:
+            if row is not None:
+                _descend(run, row, dict(steps))
 
-    # A local search that stops improving restarts from a new unevaluated domain
-    # point; the search ends when the whole domain is evaluated or a stop fires.
-    domain = _domain_candidates(problem, grids, tech, start, rules)
-    while not run.stop_requested():
-        next_start = next((c for c in domain if c not in run.evaluated), None)
-        if next_start is None:
-            break
-        rows = run.wave_run([next_start], "restart")
-        if run.stop_requested():
-            break
-        if rows:
-            descend_from(best_row(problem, rows, run.refs))
+        # The best design the opening waves found anchors the first local search.
+        opening = run.scored()
+        descend_from(opening[0][1] if opening else None)
+
+        # A local search that stops improving restarts from a new unevaluated domain
+        # point; the search ends when the whole domain is evaluated or a stop fires.
+        domain = _domain_candidates(problem, grids, tech, start, rules)
+        while not run.stop_requested():
+            next_start = next((c for c in domain if c not in run.evaluated), None)
+            if next_start is None:
+                break
+            rows = run.wave_run([next_start], "restart")
+            if run.stop_requested():
+                break
+            if rows:
+                descend_from(best_row(problem, rows, run.refs))
 
     # The winner is the best eligible row that was actually evaluated.
     best = best_row(problem, run.rows, run.refs)

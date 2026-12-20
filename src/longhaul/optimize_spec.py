@@ -58,6 +58,7 @@ LOCKABLE = KNOBS + FIXED_FIELDS
 NUMERIC = ("width_factor", "spacing_factor")
 CATEGORICAL = ("vth", "family", "drive", "layer", "shielded")
 METRICS = ("delay", "window", "energy", "area", "um_per_bit")
+SEARCH_MODES = ("pattern", "batch")
 _SEARCH_KEYS = ("seed_max",)
 _LEGACY_SEARCH_KEYS = ("tol", "restarts")
 # Range grids are materialized and sorted repeatedly during search.
@@ -122,6 +123,7 @@ class Problem:
     max_minutes: float | None = None
     provenance: Provenance | None = None
     sides: SideRoutes = field(default_factory=SideRoutes)
+    search: str = "pattern"
 
     @property
     def free_knobs(self) -> tuple[str, ...]:
@@ -778,7 +780,7 @@ def parse_problem(doc: dict) -> Problem:
 
     opt = _table(doc, "optimize")
     _only(opt, ("name", "budget_sims", "jobs", "sigma", "max_minutes",
-                "tol", "restarts"), "optimize")
+                "tol", "restarts", "search"), "optimize")
     if "budget_sims" in opt:
         logger("optimize").warning(
             "optimize.budget_sims is no longer used: the search restarts until "
@@ -806,6 +808,9 @@ def parse_problem(doc: dict) -> Problem:
         max_minutes = _number(max_minutes, "optimize.max_minutes")
         if max_minutes <= 0:
             raise PlanError("optimize.max_minutes must be above 0")
+    search_mode = opt.get("search", "pattern")
+    if not isinstance(search_mode, str) or search_mode not in SEARCH_MODES:
+        raise PlanError('optimize.search must be "pattern" or "batch"')
 
     obj = _table(doc, "objective")
     _only(obj, METRICS, "objective")
@@ -916,7 +921,8 @@ def parse_problem(doc: dict) -> Problem:
     return Problem(name=name, locked=locked, free=free_specs, weights=weights,
                    max_tran_ns=reference_limit(locked, free_specs), jobs=jobs,
                    seed_max=seed_max, sigma=sigma, max_minutes=max_minutes,
-                   provenance=provenance, sides=parsed_sides.sides)
+                   provenance=provenance, sides=parsed_sides.sides,
+                   search=search_mode)
 
 
 # Which free knob can change the outcome of a route error, by the field the error
@@ -933,6 +939,8 @@ def check_problem(problem: Problem, tech) -> None:
     A combination of individually valid values that only some free values can
     serve is not a bad study: the search skips those candidates."""
     _check_weights(problem.weights)
+    if problem.search not in SEARCH_MODES:
+        raise PlanError('optimize.search must be "pattern" or "batch"')
     if problem.sigma is not None and not (
             math.isfinite(problem.sigma) and problem.sigma >= 0):
         raise PlanError("optimize.sigma must be a finite number at least 0")
@@ -996,7 +1004,8 @@ def _free_value(spec) -> str:
 
 
 def dump_problem(problem: Problem) -> str:
-    lines = ["[optimize]", f"name = {_toml_value(problem.name)}"]
+    lines = ["[optimize]", f"name = {_toml_value(problem.name)}",
+             f"search = {_toml_value(problem.search)}"]
     if problem.jobs is not None:
         lines.append(f"jobs = {problem.jobs}")
     if problem.sigma is not None:

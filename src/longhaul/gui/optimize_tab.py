@@ -1267,11 +1267,18 @@ class OptimizeTab(QWidget):
         self.max_minutes.setToolTip(
             "Optional maximum wall-clock runtime in minutes; stops with "
             "'time limit reached' and keeps completed candidates.")
+        self.search = QComboBox()
+        self.search.addItem("Pattern", "pattern")
+        self.search.addItem("Batch", "batch")
+        self.search.setToolTip(
+            "Search strategy: pattern neighbourhood descent (default) or "
+            "batch trust-region search with a surrogate.")
         search_box = QWidget()
         search_layout = QVBoxLayout(search_box)
         search_layout.setContentsMargins(0, 0, 0, 0)
         search_layout.addWidget(SectionHeading("Optimization Settings", large=True))
         for label, widget in (("Name", self.name_edit),
+                              ("Search", self.search),
                               ("Candidates in flight", self.jobs),
                               ("Max minutes", self.max_minutes)):
             row = QHBoxLayout()
@@ -2194,6 +2201,7 @@ class OptimizeTab(QWidget):
         self.jobs.setText("" if problem.jobs is None else str(problem.jobs))
         self.max_minutes.setText(
             "" if problem.max_minutes is None else format_value(problem.max_minutes))
+        self.search.setCurrentIndex(max(0, self.search.findData(problem.search)))
         self._sync_side_routes_enabled()
         self._sync_fixed_editors()
         self._show_base()
@@ -2260,7 +2268,8 @@ class OptimizeTab(QWidget):
             seed_max=study.seed_max if study is not None else 64,
             sigma=self.sigma(),
             provenance=study.provenance if study is not None else None,
-            sides=self.side_settings())
+            sides=self.side_settings(),
+            search=self.search.currentData() or "pattern")
 
     # -- the run -------------------------------------------------------------------
 

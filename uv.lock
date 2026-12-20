@@ -355,6 +355,7 @@ name = "longhaul"
 version = "2026.12.9"
 source = { editable = "." }
 dependencies = [
+    { name = "numpy" },
     { name = "open-eda-file-tools" },
     { name = "rich" },
     { name = "tomlkit" },
@@ -363,14 +364,12 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "matplotlib" },
-    { name = "numpy" },
     { name = "plotly" },
     { name = "pyqt6" },
     { name = "pyqtgraph" },
 ]
 gui = [
     { name = "matplotlib" },
-    { name = "numpy" },
     { name = "pyqt6" },
     { name = "pyqtgraph" },
 ]
@@ -383,7 +382,6 @@ plots = [
 dev = [
     { name = "lsf-emulator" },
     { name = "matplotlib" },
-    { name = "numpy" },
     { name = "plotly" },
     { name = "pyqt6" },
     { name = "pyqtgraph" },
@@ -398,8 +396,7 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'all'", specifier = ">=3.10" },
     { name = "matplotlib", marker = "extra == 'gui'", specifier = ">=3.10" },
     { name = "matplotlib", marker = "extra == 'plots'", specifier = ">=3.10" },
-    { name = "numpy", marker = "extra == 'all'", specifier = ">=1.25" },
-    { name = "numpy", marker = "extra == 'gui'", specifier = ">=1.25" },
+    { name = "numpy", specifier = ">=1.25" },
     { name = "open-eda-file-tools", specifier = "==2026.12.19" },
     { name = "plotly", marker = "extra == 'all'", specifier = ">=7.2.0" },
     { name = "plotly", marker = "extra == 'plots'", specifier = ">=7.2.0" },
@@ -416,7 +413,6 @@ provides-extras = ["gui", "plots", "all"]
 dev = [
     { name = "lsf-emulator", specifier = "==0.3.0" },
     { name = "matplotlib", specifier = ">=3.10" },
-    { name = "numpy", specifier = ">=1.25" },
     { name = "plotly", specifier = ">=7.2.0" },
     { name = "pyqt6", specifier = ">=6.9,<6.10" },
     { name = "pyqtgraph", specifier = ">=0.14,<0.15" },

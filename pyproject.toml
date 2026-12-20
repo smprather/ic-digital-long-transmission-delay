@@ -10,6 +10,8 @@ classifiers = [
 dependencies = [
     # Pre-built EL8 wheels live in vendor/wheels (see vendor/PINNED.md and [tool.uv]).
     "open-eda-file-tools==2026.12.19",
+    # The batch optimizer's Gaussian-process surrogate and sampling.
+    "numpy>=1.25",
     # The CLI load progress bar (stderr only; nothing renders off a terminal).
     "rich",
     # Format-preserving TOML edits for the config updater (pure Python).
@@ -24,7 +26,6 @@ gui = [
     "matplotlib>=3.10",
     # The Optimize scatter. Pure Python, so it adds nothing to the glibc floor.
     "pyqtgraph>=0.14,<0.15",
-    "numpy>=1.25",
 ]
 plots = [
     "matplotlib>=3.10",
@@ -35,7 +36,6 @@ all = [
     "matplotlib>=3.10",
     "plotly>=7.2.0",
     "pyqtgraph>=0.14,<0.15",
-    "numpy>=1.25",
 ]
 
 [project.scripts]
@@ -49,7 +49,6 @@ dev = [
     "matplotlib>=3.10",
     "plotly>=7.2.0",
     "pyqtgraph>=0.14,<0.15",
-    "numpy>=1.25",
     # Real-daemon LSF client tests (slow); wheel lives in vendor/wheels.
     "lsf-emulator==0.3.0",
     "pytest-xdist>=3.9.0",

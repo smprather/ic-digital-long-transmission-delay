@@ -46,6 +46,13 @@ def test_gui_and_plotting_are_optional_extras():
     assert any("plotly" in dep.lower() for dep in extras["plots"])
 
 
+def test_numpy_is_a_core_dependency_for_batch_search():
+    project = tomllib.loads(PYPROJECT.read_text())["project"]
+    assert any(dep.lower().startswith("numpy") for dep in project["dependencies"])
+    assert not any(dep.lower().startswith("numpy")
+                   for dep in project["optional-dependencies"].get("gui", []))
+
+
 def test_the_source_archive_carries_the_configs_and_reducer():
     build = tomllib.loads(PYPROJECT.read_text())["tool"]["hatch"]["build"]
     listed = " ".join(build["targets"]["sdist"]["include"])

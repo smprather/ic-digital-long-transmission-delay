@@ -56,7 +56,12 @@ from longhaul.optimize_io import (
     write_problem,
 )
 from longhaul.optimize_io import write_html as write_optimize_html
-from longhaul.optimize_spec import check_problem, load_problem, parse_value
+from longhaul.optimize_spec import (
+    SEARCH_MODES,
+    check_problem,
+    load_problem,
+    parse_value,
+)
 from longhaul.run_dir import (
     RunPaths,
     create_run_paths,
@@ -252,6 +257,9 @@ def _check_overrides(args) -> int:
     max_minutes = getattr(args, "max_minutes", None)
     if max_minutes is not None and not (math.isfinite(max_minutes) and max_minutes > 0):
         return _fail(f"--max-minutes must be a finite number above 0, got {max_minutes}")
+    search = getattr(args, "search", None)
+    if search is not None and search not in SEARCH_MODES:
+        return _fail(f"--search must be one of {', '.join(SEARCH_MODES)}, got {search}")
     return 0
 
 
@@ -743,6 +751,8 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
         problem = replace(problem, jobs=args.jobs)
     if getattr(args, "max_minutes", None) is not None:
         problem = replace(problem, max_minutes=args.max_minutes)
+    if getattr(args, "search", None) is not None:
+        problem = replace(problem, search=args.search)
     if (code := _replay_guard(problem.provenance.settings if problem.provenance else None,
                               tech, args.strict, sigma=problem.sigma)):
         return code
@@ -1156,6 +1166,8 @@ def _parser() -> argparse.ArgumentParser:
                            help="candidates in flight (defaults to the configured job cap or half the workers)")
             p.add_argument("--max-minutes", type=float, default=None, metavar="MIN",
                            help="stop the search after this many wall-clock minutes")
+            p.add_argument("--search", default=None, metavar="MODE",
+                           help="search algorithm: pattern (default) or batch")
             p.add_argument("--out", type=Path, default=None,
                            help="run directory (default: a new one under the "
                                 "run's optimizations directory)")

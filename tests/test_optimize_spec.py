@@ -582,6 +582,22 @@ def test_shielded_is_a_two_value_knob(pdk, tmp_path):
         load_problem(write(tmp_path, bad, "bad.toml"))
 
 
+def test_search_mode_defaults_to_pattern_and_round_trips(tmp_path):
+    problem = load_problem(write(tmp_path, BASE))
+    assert problem.search == "pattern"
+    text = BASE.replace('name = "t"\n', 'name = "t"\nsearch = "batch"\n')
+    problem = load_problem(write(tmp_path, text, "batch.toml"))
+    assert problem.search == "batch"
+    dumped = dump_problem(problem)
+    assert 'search = "batch"' in dumped
+    again = load_problem(write(tmp_path, dumped, "again.toml"))
+    assert again.search == "batch"
+    for bad in ('"fast"', "1", "true"):
+        with pytest.raises(PlanError, match=r"optimize\.search"):
+            load_problem(write(tmp_path, BASE.replace(
+                'name = "t"\n', f'name = "t"\nsearch = {bad}\n'), "bad.toml"))
+
+
 def test_max_minutes_is_parsed_validated_and_round_trips(tmp_path):
     problem = load_problem(write(tmp_path, BASE))
     assert problem.max_minutes is None

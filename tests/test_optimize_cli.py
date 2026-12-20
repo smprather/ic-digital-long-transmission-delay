@@ -12,6 +12,7 @@ from longhaul import cli
 from longhaul.cli import main
 from longhaul.errors import Cancelled
 from longhaul.optimize import CandidateRow, OptimizeResult
+from longhaul.optimize_spec import load_problem
 
 PROBLEM = """
 [optimize]
@@ -467,6 +468,28 @@ def test_an_aborted_json_run_prints_the_best_with_stopped_aborted(
                  "--out", str(tmp_path / "run"), "--json"]) == 1
     doc = json.loads(capsys.readouterr().out)
     assert doc["stopped"] == "aborted" and doc["n_stages"] == 3
+
+
+def test_search_flag_overrides_the_problem_search_mode(
+        pdk, tmp_path, run_under, monkeypatch, capsys):
+    seen = []
+
+    def fake(schedule, problem, **kwargs):
+        seen.append(problem.search)
+        return a_result(pdk)
+
+    monkeypatch.setattr(cli, "search", fake)
+    out_dir = tmp_path / "run"
+    assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
+                 "--out", str(out_dir), "--search", "batch"]) == 0
+    assert seen == ["batch"]
+    assert load_problem(out_dir / "optimize.toml").search == "batch"
+    for bad in ("fast", "Batch", ""):
+        assert main(["optimize", "--config", str(CONFIG),
+                     "--opt", str(write(tmp_path)), "--search", bad,
+                     "--out", str(tmp_path / "bad")]) == 2
+        assert "search" in capsys.readouterr().err
+    assert not (tmp_path / "bad").exists()
 
 
 def test_max_minutes_flag_overrides_the_problem_and_rejects_bad_values(

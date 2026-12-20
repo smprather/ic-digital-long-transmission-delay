@@ -147,6 +147,10 @@ wave (points, simulation slots busy against the local or farm slot budget,
 wall seconds) and the winning design; the final line reports points solved
 (and cached), wall seconds per freshly simulated point, waves and overall
 slots busy.
+`[optimize] search` chooses the strategy (`pattern` default, or `batch`);
+--search MODE overrides it. Batch search fills each wave from the slot budget
+(exhaustive for small domains), then uses trust-region pattern/edge probes and
+a GP Thompson fill, with the same restarts/exhaustion stop statuses.
 The search restarts from new unevaluated
 starts until the whole domain is evaluated (`exhausted`), cancelled
 (`cancelled`), aborted (`aborted`), or `optimize.max_minutes` /
@@ -228,7 +232,9 @@ Levels, most useful first:
            cache-from warning: a pattern matched nothing or nothing attached)
   INFO     the story: `route ...`, `starting at N=...`,
            `N=...: worst ... (limit ...) pass/over`, `done: ...`,
-           sweep/optimize `wave ...` lines, `cache-from '...': ...` summary,
+           sweep/optimize `wave ...` lines (optimize labels name the phase,
+           e.g. `seed`, `exhaustive`, `batch`, `restart`),
+           `cache-from '...': ...` summary,
            `LSF pilots ... running · ... pending` pool changes
   DEBUG    per probe: N, limit, key prefix, seconds; cache-from per-run details
   VERBOSE  per deck: simulator start/finish pairs, tool --version
@@ -428,12 +434,15 @@ Solve, sweep and optimize study files
                must be plottable names (solve --json keys), not
                panel-only ones. Validate cheaply: the run prints its
                plan (routes, cache hits, estimated time) before solving.
---opt FILE     [optimize] name/jobs/sigma/max_minutes, [objective]
+--opt FILE     [optimize] name/search/jobs/sigma/max_minutes, [objective]
                weights (delay, window, energy, area, um_per_bit),
                [lock] anchored fields, [free] searched knobs — only
                vth, family, drive, layer, width_factor, spacing_factor,
                shielded and max_tran_ns may be free, and max_tran_ns
                must appear in exactly one of [lock]/[free].
+               search = "pattern" (default) or "batch" (--search MODE
+               overrides); batch fills waves by slot budget and GP
+               surrogate fill, pattern does neighbourhood descent.
                Template: configs/delay-example.optimize.toml.
                Search restarts until exhausted; stop statuses exhausted,
                time_limit, cancelled, aborted, no_feasible, infeasible.
