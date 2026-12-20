@@ -13,8 +13,9 @@ from __future__ import annotations
 import hashlib
 import itertools
 import math
+import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -22,7 +23,7 @@ import numpy as np
 from longhaul import optimize
 from longhaul.execution import simulation_slots
 from longhaul.logging_setup import logger
-from longhaul.optimize_spec import Grid, Problem, dump_problem
+from longhaul.optimize_spec import METRICS, Grid, Problem, dump_problem
 
 ORDINAL = ("drive", "layer")
 NUMERIC_BATCH = ("width_factor", "spacing_factor", "max_tran_ns")
@@ -100,6 +101,7 @@ class Encoding:
         ]
         self.rules = problem.rules(tech.cfg)
         self.base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        self._cache: dict[tuple, Any] = {}
 
     def slice(self, knob: str):
         start, stop, _kind = self.offsets[knob]
@@ -152,6 +154,10 @@ class Encoding:
         return min(values, key=lambda value: (abs(float(value) - target), value))
 
     def candidate(self, values: dict[str, Any]):
+        key = tuple(values[knob] for knob in self.knobs)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
         changes = {}
         limit = self.problem.max_tran_ns
         for knob in self.knobs:
@@ -164,7 +170,9 @@ class Encoding:
         if changes:
             route = optimize.apply(self.problem, self.tech.stack, route,
                                    rules=self.rules, **changes)
-        return optimize.CandidateIdentity(route, limit)
+        result = optimize.CandidateIdentity(route, limit)
+        self._cache[key] = result
+        return result
 
     def decode(self, x: np.ndarray) -> optimize.CandidateIdentity:
         values = {knob: self._decode_knob(knob, x) for knob in self.knobs}
@@ -537,7 +545,8 @@ class MixedGP:
         self.cont_ell = best_cont
         self.cat_ell = best_cat
 
-    def fit(self, X: np.ndarray, y: np.ndarray) -> MixedGP:
+    def fit(self, X: np.ndarray, y: np.ndarray, *,
+            params: tuple[np.ndarray, np.ndarray] | None = None) -> MixedGP:
         X = np.asarray(X, dtype=float)
         y = np.asarray(y, dtype=float)
         if X.ndim == 1:
@@ -549,7 +558,11 @@ class MixedGP:
         if len(y) == 0:
             return self
         z = (y - self.y_mean) / self.y_std
-        self._fit_parameters(X, z)
+        if params is None:
+            self._fit_parameters(X, z)
+        else:
+            self.cont_ell = np.asarray(params[0], dtype=float).copy()
+            self.cat_ell = np.asarray(params[1], dtype=float).copy()
         K = self._kernel(X, X)
         K[np.diag_indices_from(K)] += self.nugget
         jitter = 0.0
@@ -616,6 +629,260 @@ def _select_training_rows(rows: Sequence, encoding: Encoding,
 def _sigmoid(values: np.ndarray) -> np.ndarray:
     clipped = np.clip(values, -50.0, 50.0)
     return 1.0 / (1.0 + np.exp(-clipped))
+
+
+class MetricSurrogates:
+    """One log-metric GP per metric plus the feasibility GP.
+
+    Hyperparameters are reused between refits once enough rows exist, and fit is
+    keyed on finished rows/pending identities/refs/incumbent rather than on the
+    objective weights, so changing weights reuses the same posterior models.
+    """
+
+    OPTIMIZE_ALWAYS = 24
+    OPTIMIZE_BUCKET = 40
+
+    def __init__(self, encoding: Encoding):
+        self.encoding = encoding
+        self.fit_count = 0
+        self._signature = None
+        self.metric_gps: dict[str, MixedGP | None] = {}
+        self._metric_params: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._metric_opt_counts: dict[str, int] = {}
+        self.feasibility_gp: MixedGP | None = None
+        self._feas_params: tuple[np.ndarray, np.ndarray] | None = None
+        self._feas_opt_count = -1
+        self._refs: dict[str, float] = {}
+
+    def _encode_pending(self, pending: Sequence) -> np.ndarray:
+        if not pending:
+            return np.empty((0, self.encoding.dim), dtype=float)
+        rows = []
+        for item in pending:
+            candidate = item.identity if hasattr(item, "identity") else item
+            rows.append(self.encoding.encode(candidate))
+        return np.array(rows, dtype=float)
+
+    def _need_optimize(self, metric: str, count: int) -> bool:
+        if metric not in self._metric_params:
+            return True
+        if count <= self.OPTIMIZE_ALWAYS:
+            return True
+        last = self._metric_opt_counts.get(metric, 0)
+        return count // self.OPTIMIZE_BUCKET != last // self.OPTIMIZE_BUCKET
+
+    def _need_feas_optimize(self, count: int) -> bool:
+        if self._feas_params is None:
+            return True
+        if count <= self.OPTIMIZE_ALWAYS:
+            return True
+        return (count // self.OPTIMIZE_BUCKET
+                != self._feas_opt_count // self.OPTIMIZE_BUCKET)
+
+    def fit(self, problem: Problem, rows: Sequence, refs: dict[str, float],
+            incumbent, pending: Sequence = ()) -> bool:
+        pending = list(pending)
+        # Weight/reference changes must not force a refit: the posterior depends
+        # only on finished rows, pending identities and the incumbent used for
+        # row selection.  `refs` and `problem.weights` enter only at scoring.
+        signature = (
+            tuple((row.identity.key(), row.status) for row in rows),
+            None if incumbent is None else (
+                incumbent.identity.key() if hasattr(incumbent, "identity")
+                else incumbent.key()),
+            tuple(sorted(
+                item.identity.key() if hasattr(item, "identity")
+                else item.key() for item in pending)),
+        )
+        if signature == self._signature:
+            return False
+        self._signature = signature
+        self._refs = {k: float(v) for k, v in refs.items() if v is not None}
+        domain_rows = [row for row in rows
+                       if optimize.in_domain(problem, row.route, row.max_tran_ns)]
+        feasible = [row for row in domain_rows if row.feasible]
+        X_pending = self._encode_pending(pending)
+        self.metric_gps = {}
+        for metric in METRICS:
+            pairs = []
+            for row in feasible:
+                value = row.metric(metric)
+                if value is not None and value > 0 and math.isfinite(value):
+                    pairs.append((row, float(value)))
+            if not pairs:
+                self.metric_gps[metric] = None
+                continue
+            by_identity = {row.identity: value for row, value in pairs}
+            selected = _select_training_rows(
+                [row for row, _value in pairs], self.encoding, incumbent)
+            y = np.log(np.array([by_identity[row.identity] for row in selected],
+                                dtype=float))
+            X = _encode_rows(self.encoding, selected)
+            optimize_here = self._need_optimize(metric, len(selected))
+            params = None if optimize_here else self._metric_params[metric]
+            base = MixedGP(self.encoding).fit(X, y, params=params)
+            if params is None:
+                self._metric_params[metric] = (
+                    base.cont_ell.copy(), base.cat_ell.copy())
+                self._metric_opt_counts[metric] = len(selected)
+            gp = base
+            if len(X_pending):
+                mean, _var = base.predict(X_pending)
+                X_aug = np.vstack([X, X_pending])
+                y_aug = np.concatenate([y, mean])
+                gp = MixedGP(self.encoding).fit(
+                    X_aug, y_aug, params=(base.cont_ell, base.cat_ell))
+            self.metric_gps[metric] = gp
+
+        feas_pairs = [(row, 1.0 if row.feasible else -1.0)
+                      for row in domain_rows]
+        if feas_pairs:
+            by_identity = {row.identity: label for row, label in feas_pairs}
+            selected = _select_training_rows(
+                [row for row, _label in feas_pairs], self.encoding, incumbent)
+            y = np.array([by_identity[row.identity] for row in selected],
+                         dtype=float)
+            X = _encode_rows(self.encoding, selected)
+            optimize_here = self._need_feas_optimize(len(selected))
+            params = None if optimize_here else self._feas_params
+            base = MixedGP(self.encoding).fit(X, y, params=params)
+            if params is None:
+                self._feas_params = (base.cont_ell.copy(), base.cat_ell.copy())
+                self._feas_opt_count = len(selected)
+            gp = base
+            if len(X_pending):
+                mean, _var = base.predict(X_pending)
+                X_aug = np.vstack([X, X_pending])
+                y_aug = np.concatenate([y, mean])
+                gp = MixedGP(self.encoding).fit(
+                    X_aug, y_aug, params=(base.cont_ell, base.cat_ell))
+            self.feasibility_gp = gp
+        else:
+            self.feasibility_gp = None
+        self.fit_count += 1
+        return True
+
+    def posterior_metric_means(self,
+                               candidates: Sequence) -> dict[str, np.ndarray]:
+        if not candidates:
+            return {}
+        X = np.array([self.encoding.encode(candidate)
+                      for candidate in candidates], dtype=float)
+        out = {}
+        for metric in METRICS:
+            gp = self.metric_gps.get(metric)
+            if gp is None:
+                continue
+            mean, var = gp.predict(X)
+            out[metric] = np.exp(np.clip(mean + 0.5 * var, -50.0, 50.0))
+        return out
+
+    def sample_metric_values(self, problem: Problem, candidates: Sequence,
+                             refs: dict[str, float], rng: np.random.Generator,
+                             slots: int, *,
+                             weights: dict[str, float] | None = None
+                             ) -> dict[str, np.ndarray]:
+        if not candidates or slots <= 0:
+            return {}
+        weights = problem.weights if weights is None else weights
+        active = [metric for metric in METRICS
+                  if weights.get(metric, 0.0) > 0]
+        X = np.array([self.encoding.encode(candidate)
+                      for candidate in candidates], dtype=float)
+        count = len(candidates)
+        out = {}
+        for metric in active:
+            gp = self.metric_gps.get(metric)
+            if gp is None:
+                continue
+            mean, _var = gp.predict(X)
+            cov = gp.posterior_covariance(X)
+            cov[np.diag_indices_from(cov)] += 1e-9
+            jitter = 0.0
+            while True:
+                try:
+                    L = np.linalg.cholesky(cov + jitter * np.eye(count))
+                    break
+                except np.linalg.LinAlgError:
+                    jitter = 1e-8 if jitter == 0.0 else jitter * 10.0
+                    if jitter > 1.0:
+                        L = None
+                        break
+            samples = np.empty((slots, count), dtype=float)
+            for slot in range(slots):
+                if L is None:
+                    log_sample = mean
+                else:
+                    log_sample = mean + L @ rng.standard_normal(count)
+                samples[slot] = np.exp(np.clip(log_sample, -50.0, 50.0))
+            out[metric] = samples
+        return out
+
+    def score_samples(self, problem: Problem,
+                      metric_samples: dict[str, np.ndarray],
+                      refs: dict[str, float], *,
+                      weights: dict[str, float] | None = None) -> np.ndarray:
+        weights = problem.weights if weights is None else weights
+        if not metric_samples:
+            return np.zeros((0, 0), dtype=float)
+        shape = next(iter(metric_samples.values())).shape
+        scores = np.zeros(shape, dtype=float)
+        for metric in METRICS:
+            weight = weights.get(metric, 0.0)
+            if weight <= 0 or metric not in metric_samples:
+                continue
+            ref = refs.get(metric)
+            if ref is None or ref <= 0:
+                continue
+            scores += weight * metric_samples[metric] / ref
+        return scores
+
+    def thompson_candidates(self, problem: Problem, candidates: Sequence,
+                            refs: dict[str, float], needed: int,
+                            rng: np.random.Generator, *,
+                            weights: dict[str, float] | None = None) -> list:
+        if needed <= 0 or not candidates:
+            return []
+        weights = problem.weights if weights is None else weights
+        X = np.array([self.encoding.encode(candidate)
+                      for candidate in candidates], dtype=float)
+        if self.feasibility_gp is not None:
+            feas_mean, _var = self.feasibility_gp.predict(X)
+            probabilities = _sigmoid(feas_mean)
+        else:
+            probabilities = np.full(len(candidates), 0.5)
+        eligible_indices = [
+            index for index in range(len(candidates))
+            if probabilities[index] >= FEASIBILITY_THRESHOLD]
+        if not eligible_indices:
+            return []
+        eligible = [candidates[index] for index in eligible_indices]
+        for metric in METRICS:
+            if weights.get(metric, 0.0) <= 0:
+                continue
+            if self.metric_gps.get(metric) is None:
+                continue
+            ref = refs.get(metric)
+            if ref is None or ref <= 0:
+                return []
+        values = self.sample_metric_values(
+            problem, eligible, refs, rng, needed, weights=weights)
+        if not values:
+            return []
+        scores = self.score_samples(problem, values, refs, weights=weights)
+        chosen = []
+        used = np.zeros(len(eligible), dtype=bool)
+        for slot in range(needed):
+            available = ~used
+            if not available.any() or scores.shape[0] <= slot:
+                break
+            masked = np.where(available, scores[slot], np.inf)
+            index = int(np.argmin(masked))
+            if not math.isfinite(float(masked[index])):
+                break
+            used[index] = True
+            chosen.append(eligible[index])
+        return chosen
 
 
 def thompson_candidates(run, encoding: Encoding, incumbent, side: float,
@@ -820,6 +1087,141 @@ def _add_candidate(candidate, wave: list, blocked: set, q: int,
     wave.append(candidate)
 
 
+GLOBAL_ENUMERATE_LIMIT = 2048
+GLOBAL_SAMPLE = 512
+MAXIMIN_ENUMERATE_LIMIT = 20000
+MAXIMIN_SAMPLE = 2048
+
+
+class _ExploreMix:
+    """Cumulative global-exploration share, rounded so the long-run matches."""
+
+    def __init__(self, fraction: float):
+        self.fraction = max(0.0, min(1.0, float(fraction)))
+        self.count = 0
+        self.globals = 0
+
+    def choose(self) -> str | None:
+        """'thompson' or 'maximin' for a global proposal, else None."""
+        self.count += 1
+        if self.fraction <= 0.0:
+            return None
+        target = round(self.fraction * self.count)
+        if self.globals >= target:
+            return None
+        kind = "thompson" if self.globals % 2 == 0 else "maximin"
+        self.globals += 1
+        return kind
+
+
+def _grid_domain(encoding: Encoding, problem: Problem) -> list:
+    """Every in-domain point of the discrete grid domain, in product order."""
+    out = []
+    seen = set()
+    for combo in itertools.product(
+            *(encoding.grids[k].values for k in encoding.knobs)):
+        values = dict(zip(encoding.knobs, combo, strict=True))
+        candidate = encoding.candidate(values)
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if optimize.in_domain(problem, candidate.route, candidate.max_tran_ns):
+            out.append(candidate)
+    return out
+
+
+def _whole_domain_pool(encoding: Encoding, problem: Problem,
+                       rng: np.random.Generator, blocked: set,
+                       full_domain: Sequence | None = None) -> list:
+    """Unevaluated candidates drawn from the whole domain (no trust region)."""
+    if full_domain is not None:
+        return [c for c in full_domain if c not in blocked]
+    out = []
+    seen = set()
+    for _ in range(8):
+        for candidate in _lhs_candidates(encoding, rng, GLOBAL_SAMPLE):
+            if candidate in blocked or candidate in seen:
+                continue
+            if not optimize.in_domain(problem, candidate.route,
+                                      candidate.max_tran_ns):
+                continue
+            seen.add(candidate)
+            out.append(candidate)
+            if len(out) >= GLOBAL_SAMPLE:
+                break
+        if len(out) >= GLOBAL_SAMPLE:
+            break
+    return out
+
+
+def _maximin_candidate(encoding: Encoding, problem: Problem,
+                       rng: np.random.Generator, blocked: set,
+                       references: Sequence,
+                       full_domain: Sequence | None = None):
+    """The unevaluated domain point farthest from every evaluated/pending point.
+
+    Distance is encoded L2; ties are resolved by the seeded RNG.
+    """
+    if full_domain is not None:
+        candidates = [c for c in full_domain if c not in blocked]
+    else:
+        candidates = []
+        seen = set()
+        for _ in range(8):
+            for candidate in _lhs_candidates(encoding, rng, MAXIMIN_SAMPLE):
+                if candidate in blocked or candidate in seen:
+                    continue
+                if not optimize.in_domain(problem, candidate.route,
+                                          candidate.max_tran_ns):
+                    continue
+                seen.add(candidate)
+                candidates.append(candidate)
+                if len(candidates) >= MAXIMIN_SAMPLE:
+                    break
+            if len(candidates) >= MAXIMIN_SAMPLE:
+                break
+    if not candidates:
+        return None
+    unique_refs = []
+    seen_refs = set()
+    for item in references:
+        identity = item.identity if hasattr(item, "identity") else item
+        if identity in seen_refs:
+            continue
+        seen_refs.add(identity)
+        unique_refs.append(identity)
+    if not unique_refs:
+        return candidates[int(rng.integers(len(candidates)))]
+    X = np.array([encoding.encode(c) for c in candidates], dtype=float)
+    R = np.array([encoding.encode(c) for c in unique_refs], dtype=float)
+    d2 = (np.sum(X * X, axis=1)[:, None] + np.sum(R * R, axis=1)[None, :]
+          - 2.0 * (X @ R.T))
+    nearest = np.sqrt(np.maximum(d2, 0.0)).min(axis=1)
+    best = float(nearest.max())
+    tied = [i for i in range(len(candidates)) if nearest[i] >= best - 1e-12]
+    if len(tied) == 1:
+        return candidates[tied[0]]
+    return candidates[tied[int(rng.integers(len(tied)))]]
+
+
+def _global_explore_candidate(encoding: Encoding, problem: Problem, run,
+                              surrogate: MetricSurrogates,
+                              rng: np.random.Generator, blocked: set,
+                              full_domain: Sequence | None, kind: str):
+    """One global proposal: whole-domain Thompson argmin or maximin."""
+    if kind == "thompson":
+        pool = _whole_domain_pool(
+            encoding, problem, rng, blocked, full_domain)
+        if not pool:
+            return None
+        picked = surrogate.thompson_candidates(
+            problem, pool, run.refs, 1, rng)
+        return picked[0] if picked else None
+    references = list(run.rows) + list(blocked)
+    return _maximin_candidate(
+        encoding, problem, rng, blocked, references, full_domain)
+
+
 def _domain_seen(run, grids: dict[str, Grid]) -> int:
     values = {knob: frozenset(grid.values) for knob, grid in grids.items()}
     seen = 0
@@ -831,9 +1233,340 @@ def _domain_seen(run, grids: dict[str, Grid]) -> int:
     return seen
 
 
-def run_batch_search(run, problem: Problem, tech, grids: dict[str, Grid],
-                     start, reference, rules: dict) -> None:
-    """Run the batch search on an already constructed `_Run`."""
+class _SlotTracker:
+    """Integral of active simulations for per-reporting-wave slot use."""
+
+    def __init__(self, tech, clock):
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._client = optimize.simulation_client(tech)
+        self._active = 0
+        self._last = clock()
+        self._integral = 0.0
+        if self._client is not None and hasattr(self._client, "active_simulations"):
+            self._active = int(self._client.active_simulations())
+        if self._client is not None and hasattr(self._client, "add_listener"):
+            self._client.add_listener(self._changed)
+
+    def _changed(self, count: int) -> None:
+        now = self.clock()
+        with self._lock:
+            dt = max(0.0, now - self._last)
+            self._integral += self._active * dt
+            self._last = now
+            self._active = int(count)
+
+    def integral_now(self) -> float:
+        now = self.clock()
+        with self._lock:
+            return self._integral + self._active * max(0.0, now - self._last)
+
+    def close(self) -> None:
+        if self._client is not None and hasattr(self._client, "remove_listener"):
+            self._client.remove_listener(self._changed)
+
+
+class _AsyncBatch:
+    """Slot-filling asynchronous batch search on one full pool."""
+
+    def __init__(self, run, problem: Problem, tech, grids: dict[str, Grid],
+                 start, reference, rules: dict):
+        self.run = run
+        self.problem = problem
+        self.tech = tech
+        self.grids = grids
+        self.rules = rules
+        self.slots = max(1, int(simulation_slots(tech, run.executor)))
+        self.concurrency = max(1, min(run.schedule.jobs, self.slots))
+        self.domain_size = math.prod(len(grids[k].values)
+                                     for k in problem.free_knobs)
+        self.encoding = Encoding(problem, tech, grids)
+        self.rng = np.random.default_rng(problem_seed(problem))
+        self.fallback = _domain_cursor(run, problem, grids, tech, start, rules)
+        self.queue: list = []
+        self.queued: set = set()
+        self.inflight: dict = {}
+        self.done = False
+        self.incumbent = None
+        self.trust = TrustRegion()
+        self.surrogate = MetricSurrogates(self.encoding)
+        self.explore = _ExploreMix(problem.explore_fraction)
+        self.full_domain = (_grid_domain(self.encoding, problem)
+                            if self.domain_size <= MAXIMIN_ENUMERATE_LIMIT
+                            else None)
+        self.restart_remaining = 0
+        self.group_rows: list = []
+        self.group_count = 0
+        self.group_baseline = None
+        self.groups_completed = 0
+        self.finish_seq = 0
+        self.reference_done = False
+        self.group_started_at = run.clock()
+        self.group_last_integral = 0.0
+        self.tracker = _SlotTracker(tech, run.clock)
+        initial = []
+        ref = run.reference_identity or reference
+        if ref is not None:
+            initial.append(ref)
+        initial.extend(optimize.seed_candidates(
+            problem, tech, self.encoding.base, rules=rules))
+        self._enqueue(initial)
+
+    def _enqueue(self, candidates: Sequence, *, front: bool = False) -> list:
+        added = []
+        seen = set()
+        for candidate in candidates:
+            if (candidate in self.run.evaluated or candidate in self.inflight
+                    or candidate in self.queued or candidate in seen):
+                continue
+            seen.add(candidate)
+            added.append(candidate)
+            self.queued.add(candidate)
+        if front:
+            self.queue = added + self.queue
+        else:
+            self.queue.extend(added)
+        return added
+
+    def _priority(self, candidates: Sequence) -> None:
+        """Move new-incumbent probes to the front of the proposal queue."""
+        added = []
+        seen = set()
+        for candidate in candidates:
+            if (candidate in self.run.evaluated or candidate in self.inflight
+                    or candidate in seen):
+                continue
+            seen.add(candidate)
+            if candidate in self.queued:
+                self.queue = [item for item in self.queue if item != candidate]
+            else:
+                self.queued.add(candidate)
+            added.append(candidate)
+        if added:
+            self.queue = added + self.queue
+
+    def _progress(self, message: str) -> None:
+        if message.startswith("wave 0:"):
+            return
+        if self.run.progress is not None:
+            self.run.progress(message)
+
+    def _on_row(self, row) -> None:
+        if row.status == "cancelled":
+            self.inflight.pop(row.identity, None)
+            return
+        self.finish_seq += 1
+        row = replace(row, wave=self.run.wave + 1,
+                      finish_order=self.finish_seq)
+        self.inflight.pop(row.identity, None)
+        self.run.evaluated[row.identity] = row
+        self.run.rows.append(row)
+        if (self.run.reference_identity is not None
+                and row.identity == self.run.reference_identity):
+            self.reference_done = True
+            for metric, value in optimize.references(self.problem, row).items():
+                self.run.refs.setdefault(metric, value)
+        if self.reference_done:
+            self.run.fill_refs([row])
+        if self.run.on_row is not None:
+            self.run.on_row(row)
+        if (self.run.abort_on_failure and row.status == "failed"
+                and self.run.aborted_by is None
+                and not (self.run.cancel is not None
+                         and self.run.cancel.cancelled)):
+            self.run.aborted_by = row
+            if self.run.abort_token is not None:
+                self.run.abort_token.cancel()
+        self._finished(row)
+
+    def _finished(self, row) -> None:
+        new_best = optimize.best_row(self.problem, self.run.rows, self.run.refs)
+        if new_best is not None and (
+                self.incumbent is None
+                or new_best.identity != self.incumbent.identity):
+            self.incumbent = new_best
+            probes = (pattern_core(self.problem, self.tech, new_best.identity,
+                                   self.grids, self.rules)
+                      + edge_probes(self.problem, self.tech, new_best.identity,
+                                    self.grids, self.rules))
+            self._priority(probes)
+        self.group_rows.append(row)
+        self.group_count += 1
+        q = batch_size(self.slots, self.run.rows)
+        if self.group_count >= q:
+            self._close_group(q)
+
+    def _close_group(self, q: int, *, partial: bool = False) -> None:
+        group = self.group_rows
+        self.group_rows = []
+        self.group_count = 0
+        if not group:
+            return
+        self.run.wave += 1
+        wave_no = self.run.wave
+        now = self.run.clock()
+        elapsed = max(0.0, now - self.group_started_at)
+        integral = self.tracker.integral_now()
+        slot_integral = max(0.0, integral - self.group_last_integral)
+        capacity_seconds = self.slots * elapsed
+        slot_pct = (0.0 if capacity_seconds <= 0
+                    else 100.0 * slot_integral / capacity_seconds)
+        self.group_started_at = now
+        self.group_last_integral = integral
+        if not partial:
+            if self.groups_completed >= 1:
+                old = self.group_baseline
+                old_score = (optimize.objective(self.problem, old, self.run.refs)
+                             if old is not None else None)
+                new = self.incumbent
+                new_score = (optimize.objective(self.problem, new, self.run.refs)
+                             if new is not None else None)
+                improved = (
+                    new is not None and new_score is not None
+                    and (old is None or old_score is None
+                         or improves_score(old_score, new_score)))
+                self.trust.update(improved, dims=self.encoding.dim,
+                                  wave_size=max(1, q))
+                if (not improved
+                        and self.encoding.below_grid_steps(self.trust.side)):
+                    self.trust.reset()
+                    self.restart_remaining = max(1, len(group))
+            self.group_baseline = self.incumbent
+        self.groups_completed += 1
+        points_word = "point" if len(group) == 1 else "points"
+        message = (f"wave {wave_no} (async): {len(group)} {points_word}, "
+                   f"slots {slot_pct:.0f}% busy of {self.slots}, "
+                   f"{elapsed:.1f} s")
+        logger("optimize").info("%s", message)
+        if self.run.progress is not None:
+            self.run.progress(message)
+        if self.run.on_wave is not None:
+            self.run.on_wave(group)
+
+    def _generate(self, needed: int) -> list:
+        if needed <= 0:
+            return []
+        blocked = (set(self.run.evaluated) | set(self.inflight)
+                   | set(self.queued))
+        out = []
+        if self.restart_remaining > 0:
+            take = min(needed, self.restart_remaining)
+            fresh = _fresh_candidates(self.run, self.encoding, self.rng, take,
+                                      blocked, self.fallback)
+            out.extend(fresh)
+            self.restart_remaining -= len(fresh)
+            if not fresh:
+                self.restart_remaining = 0
+            blocked.update(fresh)
+            needed -= len(fresh)
+        if needed > 0 and self.incumbent is None:
+            fresh = _fresh_candidates(self.run, self.encoding, self.rng, needed,
+                                      blocked, self.fallback)
+            out.extend(fresh)
+            blocked.update(fresh)
+            return out
+        if needed <= 0:
+            return out
+
+        incumbent = self.incumbent
+        assert incumbent is not None
+        self.surrogate.fit(self.problem, self.run.rows, self.run.refs,
+                           incumbent.identity, list(self.inflight))
+        while needed > 0:
+            kind = self.explore.choose()
+            chosen = None
+            if kind is not None:
+                chosen = self._global_pick(kind, blocked, out)
+                if chosen is None:
+                    # One kind can be unavailable early (no surrogate yet);
+                    # try the alternate global pick before fresh sampling.
+                    other = "maximin" if kind == "thompson" else "thompson"
+                    chosen = self._global_pick(other, blocked, out)
+            else:
+                raw = _trust_region_candidates(
+                    self.encoding, incumbent.identity, self.trust.side, self.rng)
+                candidates = [
+                    candidate for candidate in raw
+                    if candidate not in blocked
+                    and optimize.in_domain(self.problem, candidate.route,
+                                           candidate.max_tran_ns)
+                ]
+                if candidates:
+                    picked = self.surrogate.thompson_candidates(
+                        self.problem, candidates, self.run.refs, 1, self.rng)
+                    if picked:
+                        chosen = picked[0]
+            if chosen is not None and chosen not in blocked:
+                out.append(chosen)
+                blocked.add(chosen)
+                needed -= 1
+                continue
+            fresh = _fresh_candidates(self.run, self.encoding, self.rng, 1,
+                                      blocked, self.fallback)
+            if not fresh:
+                break
+            candidate = fresh[0]
+            out.append(candidate)
+            blocked.add(candidate)
+            needed -= 1
+        return out
+
+    def _global_pick(self, kind: str, blocked: set, out: list):
+        return _global_explore_candidate(
+            self.encoding, self.problem, self.run, self.surrogate, self.rng,
+            blocked, self.full_domain, kind)
+
+    def _candidates(self):
+        while True:
+            if self.run.stop_requested():
+                self.done = True
+                return
+            while self.queue:
+                candidate = self.queue.pop(0)
+                self.queued.discard(candidate)
+                if candidate in self.run.evaluated or candidate in self.inflight:
+                    continue
+                self.inflight[candidate] = None
+                yield candidate
+            if self.done:
+                return
+            needed = max(1, self.concurrency - len(self.inflight))
+            added = self._generate(needed)
+            if not added:
+                self.done = True
+                return
+            self._enqueue(added)
+
+    def execute(self) -> None:
+        if self.run.stop_requested():
+            self.tracker.close()
+            return
+        base_simulated, base_cached = self.run.simulated, self.run.cached
+        try:
+            result = optimize.run_wave(
+                self.run.schedule, self._candidates(),
+                cancel=self.run.run_token, solve_fn=self.run.solve_fn,
+                wave=0, ledger=self.run.ledger, on_row=self._on_row,
+                stop=self.run.stop_requested, on_progress=self._progress,
+                executor=self.run.executor, sigma=self.run.sigma,
+                stop_on_failure=self.run.abort_on_failure,
+                on_flight=self.run.on_flight, on_fill=self.run.on_fill,
+                clock=self.run.clock)
+        finally:
+            self.tracker.close()
+        if self.group_rows:
+            self._close_group(len(self.group_rows), partial=True)
+        self.run.simulated = base_simulated + result.simulated
+        self.run.cached = base_cached + result.cached
+        self.run.slot_seconds += result.slot_seconds
+        self.run.capacity_seconds += result.capacity_seconds
+        if self.reference_done or self.run.refs:
+            self.run.fill_refs(self.run.rows)
+
+
+def _run_barrier_batch_search(run, problem: Problem, tech, grids: dict[str, Grid],
+                              start, reference, rules: dict) -> None:
+    """The original wave-barrier batch search (kept for benchmark comparison)."""
     slots = simulation_slots(tech, run.executor)
     domain_size = math.prod(len(grids[k].values) for k in problem.free_knobs)
     encoding = Encoding(problem, tech, grids)
@@ -900,13 +1633,19 @@ def run_batch_search(run, problem: Problem, tech, grids: dict[str, Grid],
     trust = TrustRegion()
     incumbent = optimize.best_row(problem, run.rows, run.refs)
     restart_next = False
+    explore = (_ExploreMix(problem.explore_fraction)
+               if problem.explore_fraction > 0 else None)
+    surrogate = MetricSurrogates(encoding) if explore is not None else None
+    full_domain = (_grid_domain(encoding, problem)
+                   if explore is not None
+                   and domain_size <= MAXIMIN_ENUMERATE_LIMIT else None)
 
     while not run.stop_requested():
         if _domain_seen(run, grids) >= domain_size:
             break
         q = batch_size(slots, run.rows)
         wave = []
-        blocked = set()
+        blocked = set(run.evaluated)
         label = "batch"
         if incumbent is None:
             wave = _fresh_candidates(run, encoding, rng, q, blocked, fallback)
@@ -933,10 +1672,48 @@ def run_batch_search(run, problem: Problem, tech, grids: dict[str, Grid],
                                              grids, rules):
                     _add_candidate(candidate, wave, blocked, q, run.evaluated)
             if len(wave) < q:
-                for candidate in thompson_candidates(
-                        run, encoding, incumbent.identity, trust.side,
-                        q - len(wave), rng, excluded=blocked):
-                    _add_candidate(candidate, wave, blocked, q, run.evaluated)
+                if explore is None:
+                    for candidate in thompson_candidates(
+                            run, encoding, incumbent.identity, trust.side,
+                            q - len(wave), rng, excluded=blocked):
+                        _add_candidate(candidate, wave, blocked, q, run.evaluated)
+                elif surrogate is not None:
+                    while len(wave) < q:
+                        kind = explore.choose()
+                        chosen = None
+                        surrogate.fit(problem, run.rows, run.refs,
+                                      incumbent.identity, [])
+                        if kind is not None:
+                            chosen = _global_explore_candidate(
+                                encoding, problem, run, surrogate, rng,
+                                blocked, full_domain, kind)
+                            if chosen is None:
+                                other = ("maximin" if kind == "thompson"
+                                         else "thompson")
+                                chosen = _global_explore_candidate(
+                                    encoding, problem, run, surrogate, rng,
+                                    blocked, full_domain, other)
+                        else:
+                            raw = _trust_region_candidates(
+                                encoding, incumbent.identity, trust.side, rng)
+                            candidates = [
+                                candidate for candidate in raw
+                                if candidate not in blocked
+                                and optimize.in_domain(
+                                    problem, candidate.route,
+                                    candidate.max_tran_ns)]
+                            if candidates:
+                                picked = surrogate.thompson_candidates(
+                                    problem, candidates, run.refs, 1, rng)
+                                if picked:
+                                    chosen = picked[0]
+                        if (chosen is None or chosen in blocked
+                                or chosen in run.evaluated):
+                            break
+                        before = len(wave)
+                        _add_candidate(chosen, wave, blocked, q, run.evaluated)
+                        if len(wave) == before:
+                            break
             if len(wave) < q:
                 wave.extend(_fresh_candidates(run, encoding, rng,
                                               q - len(wave), blocked, fallback))
@@ -968,11 +1745,32 @@ def run_batch_search(run, problem: Problem, tech, grids: dict[str, Grid],
         trust.side, run.wave)
 
 
+def run_batch_search(run, problem: Problem, tech, grids: dict[str, Grid],
+                     start, reference, rules: dict, *,
+                     variant: str = "async") -> None:
+    """Run the batch search on an already constructed `_Run`.
+
+    Small domains stay exhaustive in fixed order.  Large domains use the
+    asynchronous slot-filling scheduler unless `variant="barriers"` selects the
+    original wave-barrier batch for the benchmark.
+    """
+    if variant != "barriers":
+        slots = simulation_slots(tech, run.executor)
+        domain_size = math.prod(len(grids[k].values)
+                                for k in problem.free_knobs)
+        if domain_size > 3 * batch_size(slots, []):
+            _AsyncBatch(run, problem, tech, grids, start, reference, rules).execute()
+            return
+    _run_barrier_batch_search(run, problem, tech, grids, start, reference, rules)
+
+
 __all__ = [
     "CATEGORICAL_BATCH",
     "NUMERIC_BATCH",
     "ORDINAL",
     "Encoding",
+    "MetricSurrogates",
+    "MixedGP",
     "TrustRegion",
     "batch_size",
     "edge_probes",

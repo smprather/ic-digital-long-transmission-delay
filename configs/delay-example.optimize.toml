@@ -10,7 +10,8 @@
 
 [optimize]
 name = "delay-example"
-# search = "batch"    # "pattern" (default) or "batch"; --search overrides
+# search = "batch"    # "batch" (default, async) or "pattern"; --search overrides
+# explore_fraction = 0.1  # batch global exploration share in [0, 1]; pattern ignores
 jobs = 12             # candidates in flight; default is half the machine's workers
 # max_minutes = 30.0  # optional wall-clock limit; stop status "time_limit"
 

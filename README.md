@@ -2097,7 +2097,8 @@ Anchoring the things you cannot change and searching the rest is a different
 question from a sweep: instead of "what does each point do", it is "which design
 is best". `longhaul optimize` answers it by simulating candidates, in batches:
 every number it reports is a real SPICE solve, while the optional batch search
-uses a Gaussian-process surrogate only to choose which designs to simulate.
+uses per-metric Gaussian-process surrogates only to choose which designs to
+simulate.
 With `[execution] abort_on_failure = true` the run stops at the first failed
 candidate (the reference solve included), cancels the work in flight, and
 keeps the rows and best design evaluated so far.
@@ -2111,7 +2112,8 @@ layers too) and searches drive and width:
 # configs/delay-example.optimize.toml (the shipped copy)
 [optimize]
 name = "delay-example"
-search = "pattern"    # "pattern" (default) or "batch"
+search = "batch"    # "batch" (default, async) or "pattern"
+explore_fraction = 0.1  # batch global-exploration share in [0, 1]; pattern ignores
 jobs = 12             # candidates in flight
 # max_minutes = 30.0  # optional wall-clock limit
 
@@ -2185,8 +2187,11 @@ other route fields are anchored and monotonically better at a bound).
 `shielded = "all"` is two-valued (`false`, `true`) and `shielded` is also a
 regular two-value knob (`[false, true]`). The optional `[search]` table sets
 `seed_max` (default 64); old `tol` / `restarts` keys load with one warning and
-are ignored. `[optimize] search` chooses the search strategy: `"pattern"`
-(default) or `"batch"`; `--search MODE` overrides it. `[optimize] sigma`
+are ignored. `[optimize] search` chooses the search strategy: `"batch"`
+(default, async) or `"pattern"`; `--search MODE` overrides it. `[optimize]
+explore_fraction` (a float in `[0, 1]`, default `0.1`) sets the async batch
+search's cumulative share of global exploration proposals; pattern search
+ignores it. `[optimize] sigma`
 overrides the config's N-sigma for the study (default uses `variation.sigma`);
 `[optimize] max_minutes` (or `--max-minutes` on the CLI) sets an optional
 wall-clock limit above 0. An optional `[sides]`
@@ -2203,8 +2208,8 @@ uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
   [--strict] [--json]
 ```
 
-`--search` overrides the problem's `optimize.search` (`pattern` by default, or
-`batch`). `--jobs` overrides candidates in flight. The default comes from the
+`--search` overrides the problem's `optimize.search` (`batch` by default, or
+`pattern`). `--jobs` overrides candidates in flight. The default comes from the
 farm job cap, the explicit local cap, or half the local workers; the candidates
 in a wave split its full slot budget (`batch = max(1, slots // candidates in
 flight)`), locally and on the farm, and the reference point runs inside the
@@ -2259,20 +2264,22 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
 
 ### How the search runs
 
-- **Candidates run in waves.** One pool holds `jobs` candidates. The default is the enabled
+- **Candidates run in one pool.** One pool holds `jobs` candidates. The default is the enabled
   farm cap, the explicit local job cap, or half the local workers. Each wave
   hands its full slot budget down to the candidates in flight — locally and
   on the farm — as `batch = max(1, slots // points in the wave prefix)`, so
   the machine's local or farm cap is shared without oversubscribing. The
-  reference point runs inside the seed wave; the barrier publishes normalisers
-  and search decisions in submission order, so the run stays deterministic.
-  Cached probes answer without launching anything, and new
+  reference point runs inside the seed wave. Pattern search and the internal
+  barrier batch keep a wave barrier, publishing normalisers and decisions in
+  submission order, so they stay deterministic; async batch has no wave
+  barrier and decides by completion order with `finish_order` recorded in the
+  raw journal. Cached probes answer without launching anything, and new
   probes are shared between concurrent candidates that need the same key.
 - **The seed wave is a factorial.** With `layer` and `drive` free it evaluates
   every combination at the current width and spacing, which is where these
   knobs interact: a narrow wire on TopMetal1 and a wide one on Metal1 are not
   neighbours on a single axis.
-- **Then a pattern search (default).** Around the best design it moves one step each way
+- **Then a pattern search (`optimize.search = "pattern"`).** Around the best design it moves one step each way
   on every free numeric knob and to every value of each free categorical knob,
   all in one wave. An improving numeric move is extended up to four more steps
   in that direction; when nothing improves, the steps halve down to one grid
@@ -2280,24 +2287,39 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
   the whole domain has been evaluated, the run is cancelled, `max_minutes`
   elapses, or `abort_on_failure` stops it. There is no convergence tolerance and
   no simulation cap.
-- **Batch search (`optimize.search = "batch"` or `--search batch`).** Every wave
-  has `Q = max(1, slots // expected simulations per solve)` points, using the
-  mean fresh simulations per solve seen so far (starting at 3) or all remaining
-  domain points. A domain of at most `3*Q` points is evaluated exhaustively in
-  fixed order. Otherwise wave 1 is the reference plus the seed factorial filled
-  to `Q` with a seeded Latin-hypercube sample; later waves put the incumbent's
-  one-step pattern core first, then unclipped edge probes (`±2`, `±4`, `±8` grid
-  steps and both grid ends), then fill with joint Thompson sampling from a
-  Matern-5/2 ARD + categorical-overlap GP (500-row cap) and a feasibility GP
-  filtered at probability 0.5. Ordinal `drive`/`layer` are scaled by grid index,
-  numeric `width_factor`/`spacing_factor`/`max_tran_ns` by value, and
-  `vth`/`family`/`shielded` are one-hot. The trust region starts at side 0.5,
-  doubles after 3 improving waves (capped at 1), halves after
-  `ceil(dims/Q)+1` non-improving waves, and never ends the run: when it
-  shrinks below one grid step it restarts from fresh seeded samples until the
-  domain is exhausted, cancelled, or `max_minutes` elapses. All random draws
-  come from a hash of the problem TOML, so the same problem and cache give the
-  same wave sequence; already-evaluated identities are skipped.
+- **Batch search (`optimize.search = "batch"`, the default, or `--search batch`).** A domain of
+  at most `3*Q` points (with `Q = max(1, slots // expected simulations per
+  solve)`, starting at 3) is evaluated exhaustively in fixed order. Otherwise
+  the first wave is the reference plus the seed factorial, filled to the slot
+  budget by a seeded Latin-hypercube sample. The async scheduler then keeps the
+  slot budget full at all times: whenever a point finishes, it updates the
+  incumbent, trust-region counters and surrogates with that row and proposes a
+  replacement for every free slot immediately; the incumbent's one-step pattern
+  core and unclipped edge probes (`±2`, `±4`, `±8` grid steps and both grid
+  ends) go first in the queue. There is one Gaussian-process model per metric
+  on `log(metric)` for feasible rows plus a feasibility GP (Matern-5/2 ARD and
+  categorical-overlap kernels, 500-row cap, probability >= 0.5); a candidate's
+  score is the problem's weighted sum of reference-normalised posterior samples,
+  with independent samples per metric. In-flight identities are excluded from
+  proposals and hallucinated at the posterior mean for the fit. Of every
+  cumulative proposal share `round(explore_fraction * n)` is global,
+  alternating a whole-domain Thompson argmin (ignoring the trust region) and
+  the unevaluated domain point farthest in encoded L2 from every evaluated or
+  pending point (maximin, ties by the seeded RNG); the rest are trust-region
+  proposals as before. Trust-region updates happen per `K = Q` finished points:
+  side 0.5 starts, 3 successes double it (cap 1), `ceil(dims/Q)+1` failures
+  halve it, and below one grid step with no improvement it resets for a fresh
+  sample restart; the run never converges and ends only on the stop statuses
+  below. A wave is now only reporting: every `Q` finished points logs one
+  `wave N (async)` line and fires the wave callback. The original wave-barrier
+  batch scheduler is kept internally for the benchmark comparison.
+  Ordinal `drive`/`layer` are scaled by grid index, numeric
+  `width_factor`/`spacing_factor`/`max_tran_ns` by value, and
+  `vth`/`family`/`shielded` are one-hot. All random draws come from a hash of
+  the problem TOML, so the run is reproducible given the same completion order:
+  the raw journal records each row's `finish_order`, and a replay/resume uses
+  that completion order (the GUI resume re-sorts restored rows by `finish_order`);
+  already-evaluated identities are skipped.
 - **Stop statuses.** `exhausted` (whole domain evaluated, replaces
   `converged`), `time_limit` (label "time limit reached"; in-flight points are
   cancelled and kept out of the results), `cancelled`, `aborted`,
@@ -2345,7 +2367,9 @@ Without `--out` a run goes to
 
 - `optimize.toml`: the problem as run, with provenance (config, version,
   setting digests and the run fingerprint, candidate count)
-- `candidates.csv`: one row per evaluated candidate, written as it finishes
+- `candidates.csv`: one row per evaluated candidate, written as it finishes;
+  the raw journal carries `finish_order`, the completion sequence used to make
+  async batch decisions and to replay/resume a run in the same order
 - `pareto.csv`, `pareto.png` if Matplotlib is installed, and `optimize.html`
   when requested with `--html`
 - `best.json`: the winning route, ready to paste into `longhaul solve` or the
@@ -2405,9 +2429,10 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   checklist of its choices. The neighbor switching group is editable when
   `shielded` is free (the `shielded = false` points use it) or locked false,
   and greyed out when `shielded` is locked true.
-- **Optimization Settings** holds the search name, **Search** (`Pattern` by
-  default, or `Batch`), **Candidates in flight** and **Max minutes** (optional;
-  empty means no wall-clock limit), always shown.
+- **Optimization Settings** holds the search name, **Search** (`Batch` by
+  default, or `Pattern`), **Explore fraction** (the async batch global share in
+  `[0, 1]`, default `0.1`; pattern search ignores it), **Candidates in flight**
+  and **Max minutes** (optional; empty means no wall-clock limit), always shown.
 - The summary above the table carries the best design with units and says how
   many candidates were rejected; the run name and state appear once in the
   header, and the bottom bar carries the live status line: while running it

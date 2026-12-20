@@ -147,10 +147,15 @@ wave (points, simulation slots busy against the local or farm slot budget,
 wall seconds) and the winning design; the final line reports points solved
 (and cached), wall seconds per freshly simulated point, waves and overall
 slots busy.
-`[optimize] search` chooses the strategy (`pattern` default, or `batch`);
+`[optimize] search` chooses the strategy (`batch` default, async, or `pattern`);
 --search MODE overrides it. Batch search fills each wave from the slot budget
-(exhaustive for small domains), then uses trust-region pattern/edge probes and
-a GP Thompson fill, with the same restarts/exhaustion stop statuses.
+(exhaustive for small domains), then runs asynchronously: it keeps every slot
+busy, updating surrogates and trust-region counters and proposing replacements
+as points finish. The incumbent's pattern core and edge probes go first;
+remaining proposals are trust-region per-metric GP Thompson samples plus the
+cumulative `explore_fraction` share of global whole-domain Thompson/maximin
+picks. `optimize.explore_fraction` is in [0, 1] (default 0.1) and pattern
+search ignores it. The same restarts/exhaustion stop statuses apply.
 The search restarts from new unevaluated
 starts until the whole domain is evaluated (`exhausted`), cancelled
 (`cancelled`), aborted (`aborted`), or `optimize.max_minutes` /
@@ -233,7 +238,8 @@ Levels, most useful first:
   INFO     the story: `route ...`, `starting at N=...`,
            `N=...: worst ... (limit ...) pass/over`, `done: ...`,
            sweep/optimize `wave ...` lines (optimize labels name the phase,
-           e.g. `seed`, `exhaustive`, `batch`, `restart`),
+           e.g. `seed`, `exhaustive`, `batch`, `restart`, and `wave N (async)`
+           for each Q finished async-batch points),
            `cache-from '...': ...` summary,
            `LSF pilots ... running · ... pending` pool changes
   DEBUG    per probe: N, limit, key prefix, seconds; cache-from per-run details
@@ -275,7 +281,9 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
                              two key.json files to explain a cache miss
   <run>/cache/drive/<key>.json  one measured cell drive resistance record
   sweep run dir              points.csv (one row per point, as finished)
-  optimize run dir           candidates.csv, best.json, pareto.csv
+  optimize run dir           candidates.csv (raw journal includes finish_order,
+                             the completion sequence used for async replay/
+                             resume), best.json, pareto.csv
   calibrate --json           per-case/layer calibration record, verdict,
                              snippet and report paths
   solve --accurate --json    current vs unreduced/fine-mesh results:
@@ -434,15 +442,18 @@ Solve, sweep and optimize study files
                must be plottable names (solve --json keys), not
                panel-only ones. Validate cheaply: the run prints its
                plan (routes, cache hits, estimated time) before solving.
---opt FILE     [optimize] name/search/jobs/sigma/max_minutes, [objective]
+--opt FILE     [optimize] name/search/explore_fraction/jobs/sigma/max_minutes,
+               [objective]
                weights (delay, window, energy, area, um_per_bit),
                [lock] anchored fields, [free] searched knobs — only
                vth, family, drive, layer, width_factor, spacing_factor,
                shielded and max_tran_ns may be free, and max_tran_ns
                must appear in exactly one of [lock]/[free].
-               search = "pattern" (default) or "batch" (--search MODE
-               overrides); batch fills waves by slot budget and GP
-               surrogate fill, pattern does neighbourhood descent.
+               search = "batch" (default, async) or "pattern" (--search MODE
+               overrides); batch is async slot-filling with per-metric GP
+               surrogates, trust-region, and global exploration share
+               explore_fraction in [0,1] (default 0.1; pattern ignores it),
+               pattern does neighbourhood descent.
                Template: configs/delay-example.optimize.toml.
                Search restarts until exhausted; stop statuses exhausted,
                time_limit, cancelled, aborted, no_feasible, infeasible.

@@ -1101,6 +1101,25 @@ def test_loaded_search_mode_round_trips_through_the_tab(win):
     assert tab.search.isVisibleTo(tab)
 
 
+def test_loaded_explore_fraction_round_trips_through_the_tab(win):
+    from longhaul.optimize_spec import load_problem
+
+    problem = replace(load_problem(SHIPPED_PROBLEM), explore_fraction=0.25)
+    tab = win.optimize_tab
+    tab.set_problem(problem)
+    assert tab.explore_fraction.text() == "0.25"
+    assert tab.problem().explore_fraction == 0.25
+    assert tab.explore_fraction.isVisibleTo(tab)
+    assert "0.1" in tab.explore_fraction.toolTip()
+    assert "Pattern search ignores it" in tab.explore_fraction.toolTip()
+    assert "pattern" in tab.search.toolTip()
+    tab.explore_fraction.setText("0")
+    assert tab.problem().explore_fraction == 0.0
+    tab.explore_fraction.setText("1.5")
+    with pytest.raises(PlanError, match="explore_fraction"):
+        tab.problem()
+
+
 def test_loaded_max_minutes_round_trips_exactly(win):
     from longhaul.optimize_spec import load_problem
 

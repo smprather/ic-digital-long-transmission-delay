@@ -1167,7 +1167,7 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--max-minutes", type=float, default=None, metavar="MIN",
                            help="stop the search after this many wall-clock minutes")
             p.add_argument("--search", default=None, metavar="MODE",
-                           help="search algorithm: pattern (default) or batch")
+                           help="search algorithm: batch (default, async) or pattern")
             p.add_argument("--out", type=Path, default=None,
                            help="run directory (default: a new one under the "
                                 "run's optimizations directory)")

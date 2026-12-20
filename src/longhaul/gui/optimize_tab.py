@@ -1270,15 +1270,21 @@ class OptimizeTab(QWidget):
         self.search = QComboBox()
         self.search.addItem("Pattern", "pattern")
         self.search.addItem("Batch", "batch")
+        self.search.setCurrentIndex(self.search.findData("batch"))
         self.search.setToolTip(
-            "Search strategy: pattern neighbourhood descent (default) or "
-            "batch trust-region search with a surrogate.")
+            "Search strategy: batch async trust-region search with per-metric "
+            "surrogates (default) or pattern neighbourhood descent.")
+        self.explore_fraction = self._entry(0.1)
+        self.explore_fraction.setToolTip(
+            "Global exploration share for async batch search (0 to 1, default "
+            "0.1). Pattern search ignores it.")
         search_box = QWidget()
         search_layout = QVBoxLayout(search_box)
         search_layout.setContentsMargins(0, 0, 0, 0)
         search_layout.addWidget(SectionHeading("Optimization Settings", large=True))
         for label, widget in (("Name", self.name_edit),
                               ("Search", self.search),
+                              ("Explore fraction", self.explore_fraction),
                               ("Candidates in flight", self.jobs),
                               ("Max minutes", self.max_minutes)):
             row = QHBoxLayout()
@@ -2202,6 +2208,7 @@ class OptimizeTab(QWidget):
         self.max_minutes.setText(
             "" if problem.max_minutes is None else format_value(problem.max_minutes))
         self.search.setCurrentIndex(max(0, self.search.findData(problem.search)))
+        self.explore_fraction.setText(format_value(problem.explore_fraction))
         self._sync_side_routes_enabled()
         self._sync_fixed_editors()
         self._show_base()
@@ -2228,6 +2235,17 @@ class OptimizeTab(QWidget):
         value = parse_number(text, "optimize.max_minutes", number=locale_number)
         if value <= 0:
             raise PlanError(f"optimize.max_minutes: must be above 0, got {value}")
+        return value
+
+    def _explore_fraction(self) -> float:
+        text = self.explore_fraction.text().strip()
+        if not text:
+            raise PlanError("optimize.explore_fraction: a value is required")
+        value = parse_number(text, "optimize.explore_fraction",
+                             number=locale_number)
+        if not 0.0 <= value <= 1.0:
+            raise PlanError(
+                f"optimize.explore_fraction: must be in [0, 1], got {value}")
         return value
 
     def problem(self) -> Problem:
@@ -2269,7 +2287,8 @@ class OptimizeTab(QWidget):
             sigma=self.sigma(),
             provenance=study.provenance if study is not None else None,
             sides=self.side_settings(),
-            search=self.search.currentData() or "pattern")
+            search=self.search.currentData() or "batch",
+            explore_fraction=self._explore_fraction())
 
     # -- the run -------------------------------------------------------------------
 
@@ -3373,6 +3392,8 @@ class OptimizeTab(QWidget):
                     if not isinstance(r.get("route"), dict):
                         raise TypeError("optimize row route must be a dict")
                 rows = [candidate_row_from_json(r) for r in rows_raw]
+                if rows and all(row.finish_order > 0 for row in rows):
+                    rows.sort(key=lambda row: row.finish_order)
 
                 refs_raw = run_data.get("refs")
                 if refs_raw is None:

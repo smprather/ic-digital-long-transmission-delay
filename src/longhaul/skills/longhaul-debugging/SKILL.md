@@ -31,7 +31,8 @@ grep " INFO " <run-log>                   # the narrative
   backend cannot run the default coarse search and runs the configured W-ary
   search once per solve), sweep/optimize `wave ...` lines (points, slots
   busy against the simulation slot budget, wall seconds; optimize labels show
-  the search phase such as `seed`, `exhaustive`, `batch`, `restart`), and `LSF pilots
+  the search phase such as `seed`, `exhaustive`, `batch`, `restart`, or
+  `(async)` for each reporting wave of Q finished async-batch points), and `LSF pilots
   ... running · ... pending` pool changes. This usually answers why it
   stopped.
 - DEBUG only for per-probe timing (N, key prefix, seconds).
@@ -67,8 +68,15 @@ watch the INFO lines or the log file instead.
   ConfigError names both).
 - Sweep/optimize run dirs: `points.csv`, `candidates.csv`, `best.json`,
   `pareto.csv` — written incrementally, safe to read after a cancel.
-  `optimize.toml` records `search = "pattern"|"batch"`, along with the
-  weights, locks, free grids and `[sides]` that produced the run.
+  `optimize.toml` records `search = "pattern"|"batch"` (batch is the default,
+  async) and
+  `explore_fraction` (async batch global share in [0, 1], default 0.1;
+  pattern ignores it), along with the weights, locks, free grids and
+  `[sides]` that produced the run. The raw optimize journal's
+  `finish_order` column records async completion order; replay/resume uses
+  that order (GUI resume sorts restored rows by `finish_order`; all random
+  draws come from a hash of the problem, so the same completion order and
+  cache reproduce the same run).
 
 ## 4. Read the exit code before rerunning
 
@@ -106,7 +114,9 @@ and session close write `stop` and bkill pending/running pilots.
 
 - Separate CLI invocations never share probe caches: `cached: 0` on a
   rerun is normal, not a bug. Reuse happens within one run, a GUI
-  session, or `gui --resume <run-dir>`.
+  session, or `gui --resume <run-dir>`. Optimize resume restores rows in
+  the journal's `finish_order` completion order used by async batch
+  decisions.
 - To reuse earlier runs' probes in a GUI, launch `gui --cache-from
   'longhaul/runs/*'` (glob, quote it; repeatable; a plain run dir works
   and several unquoted values after one flag work too). It is read-only

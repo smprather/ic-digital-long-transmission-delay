@@ -33,7 +33,7 @@ def problem(**kw):
                 "below_scale": 1.0, "above_scale": 1.0, "via_cuts": 1},
         free={"layer": "all", "drive": [1, 2, 4, 8, 16], "width_factor": WIDTH},
         weights={"delay": 1.0, "energy": 0.0, "area": 0.0}, max_tran_ns=0.5,
-        jobs=2)
+        jobs=2, search="pattern")
     base.update(kw)
     return Problem(**base)
 

@@ -233,6 +233,7 @@ def test_large_domain_wave_one_is_deterministic_and_unique(pdk, tmp_path):
         seen = []
         with Schedule(tech, jobs=4) as schedule:
             found = search(schedule, p, solve_fn=fake,
+                           _batch_variant="barriers",
                            on_wave=lambda rows: seen.append(
                                [r.identity for r in rows]))
         return found, seen
@@ -330,7 +331,7 @@ def test_pattern_core_is_in_the_first_later_wave(pdk, tmp_path):
         return _result(route, limit, delay)
 
     with Schedule(tech, jobs=4) as schedule:
-        found = search(schedule, p, solve_fn=fake,
+        found = search(schedule, p, solve_fn=fake, _batch_variant="barriers",
                        on_wave=lambda rows: waves.append(rows))
     assert found.best is not None
     grids = {k: p.grid(tech, k) for k in p.free_knobs}
@@ -381,7 +382,7 @@ def test_batch_wave_sizes_follow_the_slot_budget(pdk, tmp_path):
         return _result(route, limit, delay, simulated=2)
 
     with Schedule(tech, jobs=4) as schedule:
-        found = search(schedule, p, solve_fn=fake,
+        found = search(schedule, p, solve_fn=fake, _batch_variant="barriers",
                        on_wave=lambda rows: sizes.append(len(rows)))
     assert found.stopped == "exhausted"
     # 35 domain points including the reference, which is itself in-domain:
@@ -467,7 +468,7 @@ def test_batch_cancel_keeps_finished_rows_and_stops(pdk, tmp_path):
                        on_wave=lambda rows: token.cancel())
     assert found.stopped == "cancelled"
     assert found.rows and found.best is not None
-    assert found.waves == 1
+    assert found.waves >= 1
 
 
 def test_batch_abort_on_failure_stops_the_run(pdk, tmp_path):

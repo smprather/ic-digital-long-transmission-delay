@@ -100,6 +100,7 @@ class CandidateRow:
     # instead of re-solving the route. Excluded from equality and repr: rows
     # compare by measured identity, and results are bulky.
     result: SolveResult | None = field(default=None, compare=False, repr=False)
+    finish_order: int = field(default=0, compare=False)  # completion sequence in the raw journal
 
     @property
     def feasible(self) -> bool:
@@ -270,6 +271,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
              sigma: float | None = None,
              stop_on_failure: bool = False,
              on_flight: Callable[[int], None] | None = None,
+             on_fill: Callable[[int], None] | None = None,
              clock: Callable[[], float] | None = None) -> WaveResult:
     """Evaluate a wave of candidates with a full pool of `schedule.jobs`.
 
@@ -389,8 +391,13 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
                                      cancel=cancel, batch=batch, ledger=scope, **extra)
             pending[future] = (i, route, limit)
 
+    def notify_fill() -> None:
+        if on_fill is not None:
+            on_fill(len(pending))
+
     fill()
     report_flight()
+    notify_fill()
     while pending:
         done, _ = wait(tuple(pending), return_when=FIRST_COMPLETED, timeout=0.05)
         if not done:
@@ -415,6 +422,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
             report_flight()
         fill()
         report_flight()
+        notify_fill()
     rows = [by_index[i] for i in sorted(by_index)]
     if scope is not None:
         # What the wave started, counted at admission: a probe that failed still
@@ -1077,6 +1085,7 @@ class _Run:
     clock: Callable[[], float] = time.monotonic
     run_token: CancelToken | None = None
     on_flight: Callable[[int], None] | None = None
+    on_fill: Callable[[int], None] | None = None
     started_at: float = 0.0
     slot_seconds: float = 0.0
     capacity_seconds: float = 0.0
@@ -1170,7 +1179,7 @@ class _Run:
             on_progress=self.progress if self.progress is not None else None,
             executor=self.executor, sigma=self.sigma,
             stop_on_failure=self.abort_on_failure,
-            on_flight=self.on_flight, clock=self.clock)
+            on_flight=self.on_flight, on_fill=self.on_fill, clock=self.clock)
         rows = [row for row in result.rows if row.status != "cancelled"]
         # Restore submission order for the barrier; the streamed prefix is replaced.
         self.rows[base_rows:] = rows
@@ -1315,7 +1324,9 @@ def search(schedule: Schedule, problem: Problem, *,
            sigma: float | None = None,
            clock: Callable[[], float] | None = None,
            on_flight: Callable[[int], None] | None = None,
-           on_simulations: Callable[[int], None] | None = None) -> OptimizeResult:
+           on_simulations: Callable[[int], None] | None = None,
+           _batch_variant: str = "async",
+           _on_fill: Callable[[int], None] | None = None) -> OptimizeResult:
     """Run the search, selecting the run's executor and closing what it created.
 
     Solve, Sweep, Optimize and calibrate all select the configured executor;
@@ -1332,7 +1343,8 @@ def search(schedule: Schedule, problem: Problem, *,
         return _search(schedule, problem, cancel=cancel, progress=progress,
                        solve_fn=solve_fn, on_wave=on_wave, on_row=on_row, refs=refs,
                        ledger=ledger, executor=selected, sigma=sigma, clock=clock,
-                       on_flight=on_flight)
+                       on_flight=on_flight, _batch_variant=_batch_variant,
+                       _on_fill=_on_fill)
     finally:
         if listening:
             sim_client.remove_listener(on_simulations)
@@ -1351,7 +1363,9 @@ def _search(schedule: Schedule, problem: Problem, *,
             executor: ProbeExecutor | None = None,
             sigma: float | None = None,
             clock: Callable[[], float] | None = None,
-            on_flight: Callable[[int], None] | None = None) -> OptimizeResult:
+            on_flight: Callable[[int], None] | None = None,
+            _batch_variant: str = "async",
+            _on_fill: Callable[[int], None] | None = None) -> OptimizeResult:
     tech = schedule.tech
     clock_fn = time.monotonic if clock is None else clock
     started_at = clock_fn()
@@ -1367,7 +1381,7 @@ def _search(schedule: Schedule, problem: Problem, *,
                sigma=sigma,
                abort_on_failure=bool(getattr(tech.cfg, "abort_on_failure", False)),
                deadline=deadline, clock=clock_fn, on_flight=on_flight,
-               started_at=started_at)
+               started_at=started_at, on_fill=_on_fill)
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns,
                             rules=rules)
@@ -1383,7 +1397,8 @@ def _search(schedule: Schedule, problem: Problem, *,
         logger("optimize").info(
             "search: %d free knob(s), batch trust-region, %d in flight",
             len(problem.free_knobs), schedule.jobs)
-        run_batch_search(run, problem, tech, grids, start, reference, rules)
+        run_batch_search(run, problem, tech, grids, start, reference, rules,
+                         variant=_batch_variant)
     else:
         seed = seed_candidates(problem, tech, base, rules=rules)
         logger("optimize").info(

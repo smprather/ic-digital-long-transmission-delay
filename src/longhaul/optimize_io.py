@@ -26,17 +26,19 @@ MEASURE_COLUMNS = ("delay_worst_s", "delay_base_s", "delay_late_s", "window_s",
 RAW_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
                                 "space_um", "track_pitch_um", "um_per_bit")
                + MEASURE_COLUMNS
-               + ("wave", "seconds", "simulated", "cached"))
+               + ("wave", "seconds", "simulated", "cached", "finish_order"))
 CSV_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "status", "reason", "n_stages",
                                 "space_um", "track_pitch_um", "um_per_bit")
                + MEASURE_COLUMNS
                + ("objective", "transition_met", "feasible", "eligible", "pareto",
-                  "rejections", "wave", "seconds", "simulated", "cached"))
+                  "rejections", "wave", "seconds", "simulated", "cached",
+                  "finish_order"))
 PARETO_COLUMNS = (ROUTE_COLUMNS + ("max_tran_ns", "sigma_multiplier", "n_stages",
                                    "space_um", "track_pitch_um", "um_per_bit",
                                    "delay_worst_s", "delay_base_s", "delay_late_s",
                                    "window_s", "sigma_early_s", "sigma_late_s",
-                                   "energy_cycle_j", "area_um2", "ir_drop_pct", "objective"))
+                                   "energy_cycle_j", "area_um2", "ir_drop_pct",
+                                   "objective", "finish_order"))
 
 
 def new_optimization_dir(root: Path, name: str) -> Path:
@@ -76,7 +78,8 @@ def _raw_document(row: CandidateRow) -> dict:
                worst_tran_s=row.worst_tran_s, energy_cycle_j=row.energy_cycle_j,
                area_um2=row.area_um2, ir_drop_pct=row.ir_drop_pct,
                wave=row.wave, seconds=row.seconds,
-               simulated=row.simulated, cached=row.cached)
+               simulated=row.simulated, cached=row.cached,
+               finish_order=row.finish_order)
     return doc
 
 
@@ -102,6 +105,8 @@ class CandidatesCsv:
         self._file.flush()
 
     def write(self, row: CandidateRow) -> None:
+        if row.finish_order <= 0:
+            row = replace(row, finish_order=len(self.rows) + 1)
         self.rows.append(row)
         doc = _raw_document(row)
         self._writer.writerow(_cell(doc[c]) for c in RAW_COLUMNS)
@@ -134,8 +139,10 @@ def publish_candidates(path: Path, views: Sequence[ScoredCandidate]) -> Path:
         with handle:
             writer = csv.writer(handle)
             writer.writerow(CSV_COLUMNS)
-            for view in views:
+            for order, view in enumerate(views, start=1):
                 doc = _scored_document(view)
+                if not doc.get("finish_order"):
+                    doc["finish_order"] = order
                 writer.writerow(_cell(doc[c]) for c in CSV_COLUMNS)
             handle.flush()
             os.fsync(handle.fileno())
@@ -192,9 +199,11 @@ def write_pareto(directory: Path, views: Sequence[ScoredCandidate]) -> int:
     with path.open("w", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(PARETO_COLUMNS)
-        for view in front:
+        for order, view in enumerate(front, start=1):
             doc = _raw_document(view.row)
             doc["objective"] = view.score
+            if not doc.get("finish_order"):
+                doc["finish_order"] = order
             writer.writerow(_cell(doc[c]) for c in PARETO_COLUMNS)
     if find_spec("matplotlib") is not None:
         _plot(Path(directory) / "pareto.png", views)

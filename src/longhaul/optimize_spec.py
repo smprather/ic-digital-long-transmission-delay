@@ -123,7 +123,8 @@ class Problem:
     max_minutes: float | None = None
     provenance: Provenance | None = None
     sides: SideRoutes = field(default_factory=SideRoutes)
-    search: str = "pattern"
+    search: str = "batch"
+    explore_fraction: float = 0.1
 
     @property
     def free_knobs(self) -> tuple[str, ...]:
@@ -780,7 +781,7 @@ def parse_problem(doc: dict) -> Problem:
 
     opt = _table(doc, "optimize")
     _only(opt, ("name", "budget_sims", "jobs", "sigma", "max_minutes",
-                "tol", "restarts", "search"), "optimize")
+                "tol", "restarts", "search", "explore_fraction"), "optimize")
     if "budget_sims" in opt:
         logger("optimize").warning(
             "optimize.budget_sims is no longer used: the search restarts until "
@@ -808,9 +809,13 @@ def parse_problem(doc: dict) -> Problem:
         max_minutes = _number(max_minutes, "optimize.max_minutes")
         if max_minutes <= 0:
             raise PlanError("optimize.max_minutes must be above 0")
-    search_mode = opt.get("search", "pattern")
+    search_mode = opt.get("search", "batch")
     if not isinstance(search_mode, str) or search_mode not in SEARCH_MODES:
         raise PlanError('optimize.search must be "pattern" or "batch"')
+    explore_fraction = _number(opt.get("explore_fraction", 0.1),
+                               "optimize.explore_fraction")
+    if not 0.0 <= explore_fraction <= 1.0:
+        raise PlanError("optimize.explore_fraction must be in [0, 1]")
 
     obj = _table(doc, "objective")
     _only(obj, METRICS, "objective")
@@ -922,7 +927,7 @@ def parse_problem(doc: dict) -> Problem:
                    max_tran_ns=reference_limit(locked, free_specs), jobs=jobs,
                    seed_max=seed_max, sigma=sigma, max_minutes=max_minutes,
                    provenance=provenance, sides=parsed_sides.sides,
-                   search=search_mode)
+                   search=search_mode, explore_fraction=explore_fraction)
 
 
 # Which free knob can change the outcome of a route error, by the field the error
@@ -941,6 +946,11 @@ def check_problem(problem: Problem, tech) -> None:
     _check_weights(problem.weights)
     if problem.search not in SEARCH_MODES:
         raise PlanError('optimize.search must be "pattern" or "batch"')
+    if (isinstance(problem.explore_fraction, bool)
+            or not isinstance(problem.explore_fraction, (int, float))
+            or not math.isfinite(problem.explore_fraction)
+            or not 0.0 <= problem.explore_fraction <= 1.0):
+        raise PlanError("optimize.explore_fraction must be a number in [0, 1]")
     if problem.sigma is not None and not (
             math.isfinite(problem.sigma) and problem.sigma >= 0):
         raise PlanError("optimize.sigma must be a finite number at least 0")
@@ -1005,7 +1015,8 @@ def _free_value(spec) -> str:
 
 def dump_problem(problem: Problem) -> str:
     lines = ["[optimize]", f"name = {_toml_value(problem.name)}",
-             f"search = {_toml_value(problem.search)}"]
+             f"search = {_toml_value(problem.search)}",
+             f"explore_fraction = {_toml_value(problem.explore_fraction)}"]
     if problem.jobs is not None:
         lines.append(f"jobs = {problem.jobs}")
     if problem.sigma is not None:

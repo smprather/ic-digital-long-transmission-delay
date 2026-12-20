@@ -582,20 +582,38 @@ def test_shielded_is_a_two_value_knob(pdk, tmp_path):
         load_problem(write(tmp_path, bad, "bad.toml"))
 
 
-def test_search_mode_defaults_to_pattern_and_round_trips(tmp_path):
+def test_search_mode_defaults_to_batch_and_round_trips(tmp_path):
     problem = load_problem(write(tmp_path, BASE))
-    assert problem.search == "pattern"
-    text = BASE.replace('name = "t"\n', 'name = "t"\nsearch = "batch"\n')
-    problem = load_problem(write(tmp_path, text, "batch.toml"))
     assert problem.search == "batch"
+    text = BASE.replace('name = "t"\n', 'name = "t"\nsearch = "pattern"\n')
+    problem = load_problem(write(tmp_path, text, "pattern.toml"))
+    assert problem.search == "pattern"
     dumped = dump_problem(problem)
-    assert 'search = "batch"' in dumped
+    assert 'search = "pattern"' in dumped
     again = load_problem(write(tmp_path, dumped, "again.toml"))
-    assert again.search == "batch"
+    assert again.search == "pattern"
     for bad in ('"fast"', "1", "true"):
         with pytest.raises(PlanError, match=r"optimize\.search"):
             load_problem(write(tmp_path, BASE.replace(
                 'name = "t"\n', f'name = "t"\nsearch = {bad}\n'), "bad.toml"))
+
+
+def test_explore_fraction_defaults_validates_and_round_trips(tmp_path):
+    problem = load_problem(write(tmp_path, BASE))
+    assert problem.explore_fraction == 0.1
+    text = BASE.replace('name = "t"\n',
+                        'name = "t"\nexplore_fraction = 0.25\n')
+    problem = load_problem(write(tmp_path, text, "explore.toml"))
+    assert problem.explore_fraction == 0.25
+    dumped = dump_problem(problem)
+    assert "explore_fraction = 0.25" in dumped
+    again = load_problem(write(tmp_path, dumped, "again.toml"))
+    assert again.explore_fraction == 0.25
+    for bad in ("-0.1", "1.01", "nan", "inf", '"0.5"', "true"):
+        with pytest.raises(PlanError, match=r"optimize\.explore_fraction"):
+            load_problem(write(tmp_path, BASE.replace(
+                'name = "t"\n', f'name = "t"\nexplore_fraction = {bad}\n'),
+                "bad.toml"))
 
 
 def test_max_minutes_is_parsed_validated_and_round_trips(tmp_path):

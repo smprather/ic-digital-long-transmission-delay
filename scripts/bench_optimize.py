@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Benchmark pattern vs batch optimization on cached real demo solves.
+"""Benchmark pattern vs barrier batch vs async batch optimization on cached real demo solves.
 
-The script brute-forces one 150-point, four-knob domain of the packaged demo
-(drive, width_factor, spacing_factor, shielded) into one probe cache, recording
-every point's real solve seconds.  Pattern and batch searches then run against
-that cache with `cache_from` and a simulated wall clock: every newly evaluated
-point is charged its recorded solve seconds; concurrent wave candidates finish
-on the recorded seconds and report slot use through the normal wave accounting.
+The script brute-forces one 400-point, five-knob domain of the packaged demo
+(layer, drive, width_factor, spacing_factor, shielded) with weights delay 1 and
+um_per_bit 1 into one probe cache, recording every point's real solve seconds.
+Pattern, the original wave-barrier batch, and async batch (explore_fraction 0,
+0.1 and 0.25) then run against that cache with `cache_from` and a simulated wall
+clock: every newly evaluated point is charged its recorded solve seconds,
+concurrent candidates finish on the recorded seconds and report slot use
+through the normal wave accounting.
 
-For four problem seeds and slot budgets 16 and 50, it reports waves, points,
-simulated wall time, slot use, and score gaps to the true brute-force optimum,
-including gaps at 25%, 50% and 100% of the pattern search's time to exhaust.
+For five problem seeds and slot budgets 16 and 50, it reports waves, points,
+simulated wall time, slot use, time to the brute-force optimum, and score gaps
+at 10%, 25%, 50% and 100% of the pattern search's time to exhaust.
 
 Run from the repository root with the demo tools available:
 
@@ -33,14 +35,33 @@ REPO = Path(__file__).resolve().parents[1]
 DEMO_CONFIG = REPO / "src/longhaul/demo/demo.toml"
 SHIPPED_PROBLEM = REPO / "configs/delay-example.optimize.toml"
 DOMAIN = {
+    "layer": ("Metal1", "Metal2", "Metal3", "Metal4", "TopMetal1"),
     "drive": (1, 2, 4, 8, 16),
-    "width_factor": (1.0, 1.5, 2.0, 2.5, 3.0),
-    "spacing_factor": (1.0, 1.5, 2.0),
+    "width_factor": (1.0, 1.5, 2.0, 2.5),
+    "spacing_factor": (1.0, 2.0),
     "shielded": (False, True),
 }
 DEFAULT_SLOTS = (16, 50)
 DEFAULT_SEEDS = 5
-POINT_BUDGET = 150
+POINT_BUDGET = 400
+# Benchmark v2's base/reference design starts at width_factor=2.0 and
+# spacing_factor=2.0 while both knobs remain free over the whole domain: the
+# seed factorial and reference sit away from the optimum, which the
+# delay/um_per_bit trade-off places at the narrow, dense end.
+BENCH_BASE_WIDTH_FACTOR = 2.0
+BENCH_BASE_SPACING_FACTOR = 2.0
+MODE_SPECS = (
+    {"mode": "pattern", "search": "pattern", "variant": "async",
+     "explore_fraction": 0.1},
+    {"mode": "batch", "search": "batch", "variant": "barriers",
+     "explore_fraction": 0.0},
+    {"mode": "async-0", "search": "batch", "variant": "async",
+     "explore_fraction": 0.0},
+    {"mode": "async-0.1", "search": "batch", "variant": "async",
+     "explore_fraction": 0.1},
+    {"mode": "async-0.25", "search": "batch", "variant": "async",
+     "explore_fraction": 0.25},
+)
 
 
 def _identity_key(route, limit: float) -> str:
@@ -77,14 +98,25 @@ def _check_memory(required_gb: float = 8.0) -> None:
             f"refusing brute force: free -g available {available:.1f} GiB < {required_gb:g} GiB")
 
 
-def _base_problem(search: str = "pattern", name: str = "bench-optimize"):
+def _base_problem(search: str = "pattern", name: str = "bench-optimize",
+                  explore_fraction: float = 0.1):
     from longhaul.optimize_spec import load_problem
 
     base = load_problem(SHIPPED_PROBLEM)
     locked = {key: value for key, value in base.locked.items()
               if key not in DOMAIN}
     free = {key: values for key, values in DOMAIN.items()}
-    return replace(base, name=name, locked=locked, free=free, search=search,
+    # Benchmark v2's base/reference design starts at width_factor=2.0 and
+    # spacing_factor=2.0 while both knobs remain free over the whole domain:
+    # this puts the seed factorial and the reference away from the optimum
+    # (which the delay/um_per_bit trade-off places at the narrow, dense end).
+    locked["width_factor"] = BENCH_BASE_WIDTH_FACTOR
+    locked["spacing_factor"] = BENCH_BASE_SPACING_FACTOR
+    weights = {metric: 0.0 for metric in base.weights}
+    weights["delay"] = 1.0
+    weights["um_per_bit"] = 1.0
+    return replace(base, name=name, locked=locked, free=free, weights=weights,
+                   search=search, explore_fraction=explore_fraction,
                    max_minutes=None, sigma=None)
 
 
@@ -134,7 +166,8 @@ def _true_best(problem, rows, reference):
     return refs, best, views
 
 
-def _brute_force(problem, tech, local_slots: int, cache_dir: Path):
+def _brute_force(problem, tech, local_slots: int, cache_dir: Path,
+                 reused: dict[str, dict] | None = None):
     from longhaul.execution import simulation_slots
     from longhaul.optimize import Schedule, run_wave
     from longhaul.probe import ProbeLedger
@@ -171,8 +204,15 @@ def _brute_force(problem, tech, local_slots: int, cache_dir: Path):
         probe_count = row.simulated + row.cached
         if probe_count <= 0:
             probe_count = 1 if row.status != "skipped" else 0
+        seconds = float(row.seconds)
+        if reused and key in reused:
+            old = reused[key]
+            if old.get("seconds"):
+                seconds = float(old["seconds"])
+            if old.get("probes"):
+                probe_count = int(old["probes"])
         point_map[key] = {
-            "seconds": float(row.seconds),
+            "seconds": seconds,
             "probes": int(probe_count),
             "status": row.status,
             "score": None if view is None or not view.eligible else view.score,
@@ -186,6 +226,7 @@ def _brute_force(problem, tech, local_slots: int, cache_dir: Path):
         "domain_points": len(candidates),
         "local_slots": slots,
         "domain": {key: list(values) for key, values in DOMAIN.items()},
+        "locked": dict(problem.locked),
         "refs": refs,
         "true_score": best.score,
         "true_key": best_key,
@@ -232,7 +273,14 @@ class _VirtualSimClient:
 
 
 class _VirtualClock:
-    """Virtual wall clock plus a discrete-event solver for one search run."""
+    """Discrete-event virtual wall clock for one search run.
+
+    Each solve registers a job with its recorded duration. The clock advances
+    to the earliest finish, releases every job finishing then, and waits for
+    run_wave's pending-count handshake (`on_fill`) and slot refill before
+    advancing again. Barrier waves and continuous async slot filling both see
+    the real concurrency of the slot budget.
+    """
 
     def __init__(self, slots: int):
         self.slots = int(slots)
@@ -240,9 +288,9 @@ class _VirtualClock:
         self.completions: dict[str, float] = {}
         self.client = _VirtualSimClient()
         self._cond = threading.Condition()
-        self._jobs: list[_Job] = []
-        self._target: int | None = None
-        self._state = "idle"  # idle | collecting | active | draining
+        self._active: dict[int, _Job] = {}
+        self._next_id = 0
+        self._pending_reported = 0
         self._stop = False
         self._thread = threading.Thread(target=self._run, name="bench-virtual-clock",
                                         daemon=True)
@@ -252,81 +300,44 @@ class _VirtualClock:
         return self.now
 
     def on_flight(self, count: int) -> None:
-        count = int(count)
+        return
+
+    def on_fill(self, count: int) -> None:
         with self._cond:
-            if self._state == "draining":
-                if count == 0:
-                    self._state = "idle"
-                    self._jobs = []
-                    self._target = None
-                    self._cond.notify_all()
-                return
-            if self._state == "idle":
-                if count > 0:
-                    self._state = "collecting"
-                    self._jobs = []
-                    self._target = count
-                    self._cond.notify_all()
-                return
-            if self._state == "collecting":
-                if count > 0:
-                    if self._target is None:
-                        self._target = count
-                    if len(self._jobs) >= self._target:
-                        self._state = "active"
-                        self._cond.notify_all()
-                return
-            # Wave completions report smaller counts while active; ignore them.
+            self._pending_reported = int(count)
+            self._cond.notify_all()
 
     def schedule(self, key: str, cost: float, weight: int) -> None:
         cost = max(0.0, float(cost))
         with self._cond:
-            while self._state == "draining":
-                self._cond.wait(0.05)
-            if self._state == "idle":
-                self._state = "collecting"
-                self._jobs = []
-                self._target = None
-            if self._state != "collecting":
-                raise RuntimeError("virtual wave overflow: more candidates than slots")
             job = _Job(key, self.now + cost, max(0, int(weight)))
-            self._jobs.append(job)
-            if self._target is not None and len(self._jobs) >= self._target:
-                self._state = "active"
-                self._cond.notify_all()
+            self._next_id += 1
+            self._active[self._next_id] = job
+            self.client.set_active(sum(j.weight for j in self._active.values()))
+            self._cond.notify_all()
         job.done.wait()
-
-    def _notify_active(self, count: int) -> None:
-        self.client.set_active(count)
 
     def _run(self) -> None:
         while True:
             with self._cond:
                 while not self._stop and not (
-                        self._state == "active" and self._jobs):
+                        self._active
+                        and len(self._active) == self._pending_reported):
                     self._cond.wait(0.05)
                 if self._stop:
                     return
-                jobs = list(self._jobs)
-                self._jobs = []
-                self._state = "active"
-            self._notify_active(sum(job.weight for job in jobs))
-            remaining = list(jobs)
-            while remaining:
-                next_finish = min(job.finish for job in remaining)
+                next_finish = min(job.finish for job in self._active.values())
                 self.now = max(self.now, next_finish)
-                finished = [job for job in remaining
-                            if job.finish <= self.now + 1e-12]
-                remaining = [job for job in remaining
-                             if job.finish > self.now + 1e-12]
-                self._notify_active(sum(job.weight for job in remaining))
-                for job in finished:
+                finished = [
+                    (job_id, job) for job_id, job in self._active.items()
+                    if job.finish <= self.now + 1e-12]
+                for job_id, _job in finished:
+                    del self._active[job_id]
+                for _job_id, job in finished:
                     self.completions[job.key] = self.now
-                for job in finished:
+                self.client.set_active(sum(j.weight for j in self._active.values()))
+                for _job_id, job in finished:
                     job.done.set()
-            self._notify_active(0)
-            with self._cond:
-                self._state = "draining"
                 self._cond.notify_all()
 
     def stop(self) -> None:
@@ -355,7 +366,7 @@ def _simulation_client_for(tech, coordinator: _VirtualClock):
 
 
 def _run_search(problem, tech, points: dict[str, dict], slots: int,
-                memo: dict[str, Any]):
+                memo: dict[str, Any], *, batch_variant: str = "async"):
     from longhaul.optimize import Schedule, search
     from longhaul.solve import solve
 
@@ -370,6 +381,18 @@ def _run_search(problem, tech, points: dict[str, dict], slots: int,
             raise RuntimeError(
                 f"benchmark point not in brute-force domain: {key[:120]}")
         result = memo.get(key)
+        if result is None and record.get("status") == "failed":
+            # Failed probes are not cached by solve; replay the recorded
+            # failure status directly and charge its recorded solve seconds.
+            from longhaul.solve import SolveResult
+
+            result = SolveResult(
+                route=route, max_tran_s=limit * 1e-9, status="failed",
+                n_stages=None, probe=None, best_n=None, best_worst_tran_s=None,
+                probe_keys=(), simulated=0, cached=0, ngspice_runs=0,
+                seconds=float(record.get("seconds", 0.0)), cell_count=None,
+                cell_area_um2=None, error="brute-force recorded failure")
+            memo[key] = result
         if result is None:
             # Brute force ran every route with batch=1, so its cached coarse
             # and configured probe keys come from width max(1, probe_window).
@@ -395,7 +418,8 @@ def _run_search(problem, tech, points: dict[str, dict], slots: int,
     with _simulation_client_for(tech, coordinator), Schedule(tech, jobs=slots) as schedule:
         found = search(
             schedule, problem, solve_fn=simulated_solve,
-            clock=coordinator.clock, on_flight=coordinator.on_flight)
+            clock=coordinator.clock, on_flight=coordinator.on_flight,
+            _batch_variant=batch_variant, _on_fill=coordinator.on_fill)
     coordinator.stop()
     return found, coordinator.completions
 
@@ -473,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="cap local slots used by the brute force")
     parser.add_argument("--force-brute", action="store_true",
                         help="recompute brute force even when brute.json exists")
+    parser.add_argument("--brute-only", action="store_true",
+                        help="write brute.json and stop before replay")
     args = parser.parse_args(argv)
 
     work = args.work_dir.resolve()
@@ -490,18 +516,30 @@ def main(argv: list[str] | None = None) -> int:
 
     local_cap = args.local_slots or os.cpu_count() or 1
     brute = None
+    reused = {}
+    if brute_json.is_file():
+        try:
+            previous = json.loads(brute_json.read_text())
+            if isinstance(previous.get("points"), dict):
+                reused = previous["points"]
+        except (OSError, ValueError):
+            reused = {}
     if brute_json.is_file() and not args.force_brute:
         brute = json.loads(brute_json.read_text())
-        if brute.get("domain") != {k: list(v) for k, v in DOMAIN.items()}:
+        if (brute.get("domain") != {k: list(v) for k, v in DOMAIN.items()}
+                or brute.get("locked") != _base_problem().locked):
             brute = None
     if brute is None:
         _check_memory(8.0)
         tech_bf = load_tech(DEMO_CONFIG, cache_dir=brute_cache, workers=local_cap)
         local_slots = simulation_slots(tech_bf, None)
         base_problem = _base_problem()
-        brute = _brute_force(base_problem, tech_bf, local_slots, brute_cache)
+        brute = _brute_force(base_problem, tech_bf, local_slots, brute_cache,
+                             reused=reused)
         brute_json.write_text(json.dumps(brute, indent=2, sort_keys=True) + "\n")
         print(f"wrote {brute_json}", flush=True)
+    if args.brute_only:
+        return 0
     true_score = float(brute["true_score"])
     points = brute["points"]
 
@@ -522,10 +560,15 @@ def main(argv: list[str] | None = None) -> int:
         tech = tech_by_slots[slots]
         for seed in range(args.seeds):
             runs: dict[str, dict[str, Any]] = {}
-            for mode in ("pattern", "batch"):
-                problem = _base_problem(search=mode, name=f"bench-seed-{seed}")
-                found, completions = _run_search(problem, tech, points, slots,
-                                                 solve_memo)
+            for spec in MODE_SPECS:
+                mode = str(spec["mode"])
+                problem = _base_problem(
+                    search=str(spec["search"]),
+                    name=f"bench-seed-{seed}",
+                    explore_fraction=float(spec["explore_fraction"]))
+                found, completions = _run_search(
+                    problem, tech, points, slots, solve_memo,
+                    batch_variant=str(spec["variant"]))
                 final_best = _best_until(problem, found.rows, found.refs,
                                          completions, None)
                 runs[mode] = {
@@ -535,11 +578,15 @@ def main(argv: list[str] | None = None) -> int:
                     "final_gap": _gap(final_best, true_score),
                     "elapsed": float(found.elapsed_s),
                     "slot_use": found.slot_use_pct,
+                    "spec": spec,
                 }
             pattern = runs["pattern"]
             pattern_time = float(pattern["elapsed"])
-            budgets = [0.25 * pattern_time, 0.50 * pattern_time, pattern_time]
-            for mode, run in runs.items():
+            budgets = [fraction * pattern_time
+                       for fraction in (0.10, 0.25, 0.50, 1.0)]
+            for spec in MODE_SPECS:
+                mode = str(spec["mode"])
+                run = runs[mode]
                 problem = run["problem"]
                 found = run["found"]
                 gaps = []
@@ -555,28 +602,33 @@ def main(argv: list[str] | None = None) -> int:
                     "slots": slots,
                     "seed": seed,
                     "mode": mode,
+                    "search": spec["search"],
+                    "variant": spec["variant"],
+                    "explore_fraction": spec["explore_fraction"],
                     "waves": found.waves,
                     "points": len(found.rows),
                     "simulated_wall_s": elapsed,
                     "slot_use_pct": run["slot_use"],
                     "final_gap": run["final_gap"],
                     "pattern_exhaust_s": pattern_time,
-                    "gap_at_25pct": gaps[0],
-                    "gap_at_50pct": gaps[1],
-                    "gap_at_100pct": gaps[2],
+                    "gap_at_10pct": gaps[0],
+                    "gap_at_25pct": gaps[1],
+                    "gap_at_50pct": gaps[2],
+                    "gap_at_100pct": gaps[3],
                     "time_to_optimum_s": opt_time,
                     "points_to_optimum": opt_points,
                     "stopped": found.stopped,
                 })
                 print(
-                    f"slots={slots:2d} seed={seed} {mode:7s} "
+                    f"slots={slots:2d} seed={seed} {mode:10s} "
                     f"waves={found.waves:3d} points={len(found.rows):3d} "
                     f"wall={elapsed:8.1f}s "
                     f"slots={_format(run['slot_use'], '.0f')}% "
                     f"gap={_format(run['final_gap'])} "
-                    f"gap25={_format(gaps[0])} gap50={_format(gaps[1])} "
-                    f"gap100={_format(gaps[2])} opt@{_format(opt_time, '.0f')}s/"
-                    f"{opt_points}pts ({found.stopped})",
+                    f"gap10={_format(gaps[0])} gap25={_format(gaps[1])} "
+                    f"gap50={_format(gaps[2])} gap100={_format(gaps[3])} "
+                    f"opt@{_format(opt_time, '.0f')}s/{opt_points}pts "
+                    f"({found.stopped})",
                     flush=True)
 
     by_key = {}
@@ -584,11 +636,15 @@ def main(argv: list[str] | None = None) -> int:
         by_key.setdefault((result["slots"], result["mode"]), []).append(result)
     summary = []
     for slots in args.slots:
-        for mode in ("pattern", "batch"):
+        for spec in MODE_SPECS:
+            mode = str(spec["mode"])
             group = by_key[(slots, mode)]
             summary.append({
                 "slots": slots,
                 "mode": mode,
+                "search": spec["search"],
+                "variant": spec["variant"],
+                "explore_fraction": spec["explore_fraction"],
                 "seeds": len(group),
                 "waves_mean": _mean(r["waves"] for r in group),
                 "points_mean": _mean(r["points"] for r in group),
@@ -596,6 +652,7 @@ def main(argv: list[str] | None = None) -> int:
                 "slot_use_pct_mean": _mean_ignoring_none(r["slot_use_pct"] for r in group),
                 "final_gap_max": max((r["final_gap"] for r in group
                                       if r["final_gap"] is not None), default=None),
+                "gap_at_10pct_mean": _mean_optional(r["gap_at_10pct"] for r in group),
                 "gap_at_25pct_mean": _mean_optional(r["gap_at_25pct"] for r in group),
                 "gap_at_50pct_mean": _mean_optional(r["gap_at_50pct"] for r in group),
                 "gap_at_100pct_mean": _mean_optional(r["gap_at_100pct"] for r in group),
@@ -615,14 +672,15 @@ def main(argv: list[str] | None = None) -> int:
     }
     output.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
     print("\nsummary (mean over seeds):", flush=True)
-    print("slots mode    waves points   wall_s slots%   gap25   gap50  gap100 final   opt_s optpts",
+    print("slots mode       waves points   wall_s slots%   gap10   gap25   gap50  gap100 final   opt_s optpts",
           flush=True)
     for row in summary:
         print(
-            f"{row['slots']:5d} {row['mode']:7s} "
+            f"{row['slots']:5d} {row['mode']:10s} "
             f"{row['waves_mean']:5.1f} {row['points_mean']:6.1f} "
             f"{row['simulated_wall_s_mean']:8.1f} "
             f"{_format(row['slot_use_pct_mean'], '6.1f')} "
+            f"{_format(row['gap_at_10pct_mean'], '7.4g')} "
             f"{_format(row['gap_at_25pct_mean'], '7.4g')} "
             f"{_format(row['gap_at_50pct_mean'], '7.4g')} "
             f"{_format(row['gap_at_100pct_mean'], '7.4g')} "
