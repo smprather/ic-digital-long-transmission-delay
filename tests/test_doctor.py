@@ -730,7 +730,9 @@ def test_doctor_end_to_end_on_the_emulator(tmp_path, monkeypatch):
         if status != "done":
             pytest.skip(f"emulator probe job did not complete: {status}")
 
-        cfg = _demo_copy(tmp_path, source="lsf.toml")
+        cfg = _demo_copy(tmp_path,
+                         ("poll_interval_s = 0.5", "poll_interval_s = 0.1"),
+                         source="lsf.toml")
         before = probe_cache_snapshot()
         code, lines, _rendered = _run(cfg)
         assert code == 0
@@ -745,7 +747,7 @@ def test_doctor_end_to_end_on_the_emulator(tmp_path, monkeypatch):
         demo_dir = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"
         text = (demo_dir / "lsf.toml").read_text()
         text = text.replace("poll_interval_s = 0.5",
-                            "poll_interval_s = 0.5\nstage_inputs = false")
+                            "poll_interval_s = 0.1\nstage_inputs = false")
         unstaged = tmp_path / "doctor-unstaged.toml"
         unstaged.write_text(text)
         code, lines, _rendered = _run(unstaged)

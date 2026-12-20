@@ -174,12 +174,17 @@ def test_solve_accurate_json(capsys, monkeypatch, tmp_path):
     assert "Δ abs" in captured.err
 
 
-def _fast_config(tmp_path: Path) -> Path:
+def _fast_config(tmp_path: Path, *, local_max_jobs: int | None = None) -> Path:
     # pi_per_span=1: these tests check CLI plumbing (labels, registry, sweep
     # files), not wire accuracy; one pi segment per span is far fewer mesh
     # nodes and the assertions (presence/status/sorted order) survive it.
     text = CONFIG.read_text().replace("pi_per_span = 8", "pi_per_span = 1", 1)
     assert "pi_per_span = 1" in text
+    if local_max_jobs is not None:
+        execution = "[execution]\nabort_on_failure = false"
+        assert execution in text
+        text = text.replace(
+            execution, f"{execution}\nlocal_max_jobs = {local_max_jobs}", 1)
     # The demo config's asset paths are relative to its own directory.
     for name in ("ihp-sg13cmos5l", "bin"):
         link = tmp_path / name
@@ -609,13 +614,17 @@ def test_cli_sweep_end_to_end(tmp_path):
                      '[sweep.fixed]\nmax_tran_ns = 0.5\n'
                      '\n[sides]\nperiod_ns = 12.0\n')
     out = tmp_path / "out"
-    assert main(["sweep", "--config", str(_fast_config(tmp_path)), "--sweep", str(sweep),
-                 "--out", str(out), "--html"]) == 0
+    # Six points at a 6-way local cap: the points share one run's simulator
+    # slots instead of visiting the sweep sequentially. The sequential path
+    # stays covered by the fake-solver sweep tests (local_max_jobs stays 0).
+    assert main(["sweep", "--config", str(_fast_config(tmp_path, local_max_jobs=6)),
+                 "--sweep", str(sweep), "--out", str(out), "--html"]) == 0
     rows = list(csv.DictReader((out / "points.csv").open()))
     assert len(rows) == 6 and {r["status"] for r in rows} == {"met"}
     for drive in ("1", "4"):
-        delays = [float(r["delay_worst_s"]) for r in rows
-                  if r["drive"] == drive and r["status"] == "met"]
+        delays = [float(r["delay_worst_s"]) for r in sorted(
+            (r for r in rows if r["drive"] == drive and r["status"] == "met"),
+            key=lambda r: float(r["length_um"]))]
         assert delays == sorted(delays)
     assert {p.stem for p in out.glob("*.png")} == set(outputs.plottable_names())
     assert (out / "index.html").exists()
