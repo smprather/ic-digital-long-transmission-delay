@@ -112,8 +112,11 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
   `solve.stimulus_ramp_ns` drives the pre-driver and changes the decks/keys.
 - Default solves run a coarse `very_low` W-ary search first and reuse
   cached results (`cache/seed-probes/`), including those attached with
-  `--cache-from`. A backend without `very_low` logs one INFO fallback line
-  naming why and runs the same W-ary search at configured accuracy.
+  `--cache-from`. Search width follows the solve's slots; configured rounds
+  probe a small window around the coarse high end and cancel still-running
+  probes once the bracket closes (or `max_stages` fails). A backend without
+  `very_low` logs one INFO fallback line naming why and runs the same W-ary
+  search at configured accuracy.
 - A simulator failure (exit ≠ 0) is a failed probe: fix the tool/model
   cause from its log excerpt, then rerun; the same probe key means the
   fixed deck re-simulates rather than serving the failure.

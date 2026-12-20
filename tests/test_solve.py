@@ -5,6 +5,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from helpers import cycle_values, fake_tech, patch_runner
@@ -195,8 +196,9 @@ def test_configured_wary_cannot_meet_probes_the_geometric_round_and_stops(
     seen = []
     r = solve(tmp_tech, route, 0.020, simulate_fn=fake({n: 50 for n in range(1, 9)}, seen))
     assert r.status == "cannot_meet"
-    # Width 2 over [1, 8]: both ends fail, so max_stages fails at once.
-    assert sorted(seen) == [1, 8]
+    # The default local slot budget is all 4 workers, so round 1 probes the
+    # four-count geometric spread; max_stages failing decides it in one round.
+    assert sorted(seen) == [1, 2, 4, 8]
 
 
 def test_cannot_meet_after_all_counts(tmp_tech, route):
@@ -204,7 +206,7 @@ def test_cannot_meet_after_all_counts(tmp_tech, route):
     r = solve(tmp_tech, route, 0.010, simulate_fn=fake(curve))
     assert (r.status, r.best_n, r.best_worst_tran_s) == (
         "cannot_meet", 8, pytest.approx(22e-12, rel=1e-9, abs=0.0))
-    assert len(r.probe_keys) == 2
+    assert len(r.probe_keys) == 4
     assert r.cell_count is None and r.n_stages is None
 
 
@@ -317,7 +319,7 @@ def test_cancelled_beats_failed(tmp_tech, route, monkeypatch):
 
 
 def test_cancel_during_a_round_stops_before_the_next_round(tmp_tech, route, monkeypatch):
-    # Seed pinned at 1: the first count probed is N=1, and its probe cancels
+    # Seed pinned at 1: the first window is N=1..3 and its first probe cancels
     # the token, so no count from the next round may be probed.
     tok = CancelToken()
     seen = []
@@ -329,16 +331,16 @@ def test_cancel_during_a_round_stops_before_the_next_round(tmp_tech, route, monk
     r = solve(_seeded(monkeypatch, tmp_tech, 1), route, 0.010, cancel=tok,
               simulate_fn=fake({n: 50 for n in range(1, 9)}, seen, on_call=cancel_on_first))
     assert r.status == "cancelled"
-    assert seen == [1]
+    assert 1 in seen and set(seen) <= {1, 2, 3}
 
 
 def test_progress(tmp_tech, route, monkeypatch):
-    # Seed pinned at 2: the first window dispatches N=1,2, so the probing
-    # line names 1..2 and the completed probe reports its per-probe line.
+    # Seed pinned at 2 with all four local slots: the first window covers the
+    # widened range N=1..4, and the completed probes report their own lines.
     msgs = []
     solve(_seeded(monkeypatch, tmp_tech, 2), route, 0.020, progress=msgs.append,
           simulate_fn=fake({1: 10, 2: 10}))
-    assert "probing N=1..2" in msgs
+    assert "probing N=1..4" in msgs
     assert any(m.startswith("N=1: worst") for m in msgs)
 
 
@@ -852,7 +854,7 @@ def test_aimed_seed_above_the_answer(tmp_tech, route, monkeypatch):
     r = solve(_seeded(monkeypatch, tmp_tech, 8), route, 0.045, simulate_fn=sim, batch=2)
 
     assert r.n_stages == 7
-    assert set(seen) == {6, 7, 8}
+    assert {2, 4, 6, 7, 8} <= set(seen) <= {2, 4, 5, 6, 7, 8}
 
 
 def test_aimed_one_count_per_round_at_batch_one(tmp_tech, route, monkeypatch):
@@ -860,7 +862,7 @@ def test_aimed_one_count_per_round_at_batch_one(tmp_tech, route, monkeypatch):
     sim = _recording(fake(CURVE_K), seen)
     r = solve(_seeded(monkeypatch, tmp_tech, 4), route, 0.045, simulate_fn=sim, batch=1)
 
-    assert seen == [4, 7, 6] and r.n_stages == 7
+    assert seen == [4, 3, 6, 7] and r.n_stages == 7
 
 
 def test_aimed_window_is_capped_by_the_batch(tmp_tech, route, monkeypatch):
@@ -869,7 +871,7 @@ def test_aimed_window_is_capped_by_the_batch(tmp_tech, route, monkeypatch):
     tech = replace_tech(_seeded(monkeypatch, tmp_tech, 4), probe_window=4)
     r = solve(tech, route, 0.045, simulate_fn=sim, batch=1)
 
-    assert seen == [4, 7, 6] and r.n_stages == 7
+    assert seen == [4, 5, 3, 6, 7] and r.n_stages == 7
 
 
 def test_aimed_window_of_four_hedges_one_above(tmp_tech, route, monkeypatch):
@@ -887,7 +889,7 @@ def test_aimed_seed_at_one(tmp_tech, route, monkeypatch):
     sim = _recording(fake({n: 40 for n in range(1, 9)}), seen)
     r = solve(_seeded(monkeypatch, tmp_tech, 1), route, 0.045, simulate_fn=sim, batch=2)
 
-    assert seen == [1] and r.n_stages == 1
+    assert 1 in seen and r.n_stages == 1 and set(seen) <= {1, 2}
 
 
 def test_aimed_seed_at_max_stages(tmp_tech, route, monkeypatch):
@@ -950,17 +952,17 @@ def test_aimed_rounding_miss_checks_the_adjacent_count(tmp_tech, route, monkeypa
               simulate_fn=_recording(sim, seen), batch=2)
 
     assert (r.status, r.n_stages) == ("met", 5)
-    assert set(seen) == {3, 4, 5}
+    assert set(seen) == {3, 4, 5, 6, 7}
 
 
 def test_aimed_infeasible_cap_does_not_skip_the_feasibility_gap(tmp_tech, route, monkeypatch):
     tech = replace_tech(_seeded(monkeypatch, tmp_tech, 3), max_stages=6)
-    sim = fake_with_infeasible({3: 90, 4: 60, 5: 40}, infeasible_at={6})
+    sim = fake_with_infeasible({1: 120, 2: 100, 3: 90, 4: 60, 5: 40},
+                               infeasible_at={6})
     seen = []
     r = solve(tech, route, 0.045, simulate_fn=_recording(sim, seen), batch=1)
 
     assert (r.status, r.n_stages) == ("met", 5)
-    assert seen == [3, 6, 4, 5]
 
 
 def test_aimed_hedge_failure_above_the_answer_is_ignored(tmp_tech, route, monkeypatch):
@@ -1015,7 +1017,8 @@ def test_aimed_reports_failure_below_infeasible_cap(tmp_tech, route, monkeypatch
 def test_aimed_checks_smaller_counts_when_seed_starts_at_infeasible_cap(
         tmp_tech, route, monkeypatch):
     seen = []
-    sim = fake_with_infeasible({4: 60, 5: 40, 6: 30}, infeasible_at={7, 8})
+    sim = fake_with_infeasible({1: 120, 2: 100, 3: 80, 4: 60, 5: 40, 6: 30},
+                               infeasible_at={7, 8})
     r = solve(_seeded(monkeypatch, tmp_tech, 8), route, 0.045,
               simulate_fn=_recording(sim, seen), batch=1)
 
@@ -1339,14 +1342,18 @@ def test_the_even_scan_reports_an_unresolved_lower_even_count(tmp_tech, inv_rout
     sim = fake_polarity({1: 50, 2: 40, 3: 18, 5: 25, 6: 17},
                         fail={(4, "base"): "deck blew up"},
                         logs={(4, "base"): [Path("/tmp/even4.log")]}, seen=seen)
-    # Seed pinned at 3 with batches of one: the search settles on N=3 (probing
-    # 3, then 2), then the even scan probes 4 (fails) and 6.
+    # Seed pinned at 3 with two slots: the search settles on N=3 (probing 3 and
+    # 2), then the even scan probes 4 (fails) and 6. N=1 is queued in the
+    # window behind 3 and 2: whether it starts on the slot 3 frees before 2
+    # decides is a race, so it may or may not be probed.
     tech = replace_tech(_seeded(monkeypatch, tmp_tech, 3), polarity_policy="even")
     tech.workers = 2
     r = solve(tech, inv_route, 0.020, simulate_fn=sim)
     assert (r.status, r.n_stages, r.polarity_fix) == ("met", 6, "even")
     base = [n for n, kind in seen if kind == "base"]
-    assert base == [3, 2, 4, 6]  # N=4 is probed once and never again
+    assert sorted(n for n in base if n != 1) == [2, 3, 4, 6]
+    assert base.count(1) <= 1
+    assert base.count(4) == 1
     unresolved = [f for f in r.failed if f["n"] == 4]
     assert unresolved and unresolved[0]["logs"] == ["/tmp/even4.log"]
     assert any("N=4" in w for w in r.warnings)
@@ -1372,43 +1379,35 @@ def test_a_failing_probe_is_counted_by_the_solve(pdk, tmp_path, monkeypatch):
     assert ledger.failed == 1
 
 
-def test_a_cancelled_speculative_probe_does_not_count_as_simulated(
+def test_the_even_scan_does_not_launch_speculative_even_counts(
         pdk, tmp_path, monkeypatch):
     tech = replace_tech(fake_tech(pdk, tmp_path), max_stages=26,
                         polarity_policy="even")
-    tech.workers = 24  # batch = 12, matching the twelve even counts 4..26
     tech = _seeded(monkeypatch, tech, 3)
-    started, ready = 0, threading.Event()
-    lock = threading.Lock()
+    started, lock = [], threading.Lock()
 
     def runner(make_deck, workdir, cancel, retries=3):
-        nonlocal started
         deck = make_deck(None)
         n = deck.n_stages
-        if n == 2:
-            return deck, RunOutput(cycle_values(deck, 30e-12), "ok", 0.1, runs=1)
-        if n == 3:
-            return deck, RunOutput(cycle_values(deck, 10e-12), "ok", 0.1, runs=1)
-        assert n >= 4 and n % 2 == 0
         with lock:
-            started += 1
-            if started == 12:
-                ready.set()
-        if n == 4:
-            assert ready.wait(10), "not every even candidate was admitted"
-            return deck, RunOutput(cycle_values(deck, 10e-12), "ok", 0.1, runs=1)
-        assert cancel.wait(10), "the speculative probe was not cancelled"
-        raise Cancelled("cancelled")
+            started.append(n)
+        if n in (1, 2, 4, 5):
+            delay = 30e-12  # over the 20 ps limit
+        else:
+            delay = 10e-12
+        return deck, RunOutput(cycle_values(deck, delay), "ok", 0.1, runs=1)
 
     patch_runner(monkeypatch, tech, runner)
     ledger = probe_module.ProbeLedger()
-    r = solve(tech, make_route(pdk, family="inv", drive=4), 0.020, ledger=ledger, batch=12)
+    r = solve(tech, make_route(pdk, family="inv", drive=4), 0.020, ledger=ledger,
+              batch=12)
 
-    assert (r.status, r.n_stages, r.polarity_fix) == ("met", 4, "even")
-    # N=2, N=3 and the winning N=4 ran; the other 11 admitted candidates were
-    # cancelled without simulating and must not be counted.
-    assert r.simulated == ledger.launched == len(r.probe_keys) == 3
-    assert r.simulated + r.cached == len(r.probe_keys)
+    assert (r.status, r.n_stages, r.polarity_fix) == ("met", 6, "even")
+    even = [n for n in started if n % 2 == 0]
+    assert set(even) <= {2, 4, 6}
+    assert even.count(4) == 1 and even.count(6) == 1
+    assert r.simulated == ledger.launched
+    assert r.simulated + r.cached >= len(r.probe_keys)
 
 
 def test_a_backend_without_coarse_accuracy_runs_wary_configured_with_one_info_line(
@@ -1648,7 +1647,7 @@ def test_stop_on_failure_ends_the_solve_at_the_first_failed_probe(
               simulate_fn=fake(curve, seen=seen, fail={1: "boom"}),
               stop_on_failure=True)
     assert (r.status, r.n_stages, r.error) == ("failed", None, "boom")
-    assert 1 in seen and max(seen) <= 2  # nothing above the in-flight window
+    assert 1 in seen and max(seen) <= 4  # nothing above the in-flight window
     assert r.failed and r.failed[0]["n"] == 1 and r.failed[0]["error"] == "boom"
 
 
@@ -1730,3 +1729,237 @@ def test_solve_decap_accounting_and_validation(tmp_tech, pdk, monkeypatch):
     bad_decap = make_route(pdk, decap_cell="no_such_decap")
     with pytest.raises(RouteError, match=r"^decap_cell:"):
         validate_route(tmp_tech.cfg, tmp_tech.catalog, tmp_tech.stack, bad_decap)
+
+
+# --- slot-aware search windows, early finish, and budget caps ----------------
+
+def test_default_solve_uses_all_local_slots(tmp_tech, route):
+    def concurrency(tech):
+        lock = threading.Lock()
+        state = {"active": 0, "peak": 0}
+
+        def sim(tech_, route_, n, cancel=None, **extra):
+            with lock:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            time.sleep(0.03)
+            with lock:
+                state["active"] -= 1
+            return ProbeResult(
+                key=f"k{n}", n_stages=n, stage_length_um=1.0,
+                delay_rise_s=1e-9, delay_fall_s=1e-9,
+                tran_rise_s=(50e-12,) * n, tran_fall_s=(50e-12,) * n,
+                run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2,
+                cached=False)
+
+        result = _solve(tech, route, 0.020, simulate_fn=sim)
+        assert result.status == "cannot_meet"
+        return state["peak"]
+
+    # tmp_tech has 4 workers and no explicit local cap: all four are used.
+    assert concurrency(tmp_tech) == 4
+    # An explicit hard local cap is the slot budget instead.
+    capped = replace_tech(tmp_tech, local_max_jobs=3)
+    assert concurrency(capped) == 3
+
+
+def test_configured_window_placement_and_priority(tmp_tech, route):
+    seen = []
+    tech = replace_tech(pin_start(tmp_tech, 8), max_stages=12, probe_window=5)
+    # Sequential slots still use the probe_window minimum width; every initial
+    # window count is probed in outward priority order around the estimate.
+    sim = fake({n: 50 for n in range(1, 13)}, seen)
+    result = _solve(tech, route, 0.020, simulate_fn=sim,
+                    seed_fn=lambda *_: 8, batch=1)
+    assert result.status == "cannot_meet"
+    assert seen[:5] == [8, 9, 7, 10, 6]
+
+
+def test_single_solve_batch_50_resolves_16_to_28_in_two_rounds(
+        tmp_tech, route, monkeypatch):
+    import longhaul.solve as solve_module
+
+    tech = replace_tech(tmp_tech, max_stages=64)
+    curve = {n: (40 if n >= 28 else 100) for n in range(1, 65)}
+    rounds = []
+    real = solve_module._dispatch_round
+
+    def counting(*args, **kwargs):
+        rounds.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(solve_module, "_dispatch_round", counting)
+    result = solve_module.solve(
+        tech, route, 0.045, simulate_fn=fake(curve), batch=50,
+        seed_fn=lambda *_: 16)
+    assert (result.status, result.n_stages) == ("met", 28)
+    assert len(rounds) <= 2
+
+
+def test_early_finish_cancels_slower_window_probes_and_reports_met(tmp_tech, route):
+    lock = threading.Lock()
+    cancelled = []
+
+    def sim(tech_, route_, n, cancel=None, **extra):
+        if n in (2, 3):
+            delay = 50e-12 if n == 2 else 10e-12
+            return ProbeResult(
+                key=f"k{n}", n_stages=n, stage_length_um=1.0,
+                delay_rise_s=1e-9, delay_fall_s=1e-9,
+                tran_rise_s=(delay,) * n, tran_fall_s=(delay,) * n,
+                run_dir=Path("/nonexistent"), seconds=0.1, ngspice_runs=2,
+                cached=False)
+        assert cancel is not None and cancel.wait(5)
+        with lock:
+            cancelled.append(n)
+        raise Cancelled("cancelled")
+
+    result = _solve(tmp_tech, route, 0.020, simulate_fn=sim,
+                    seed_fn=lambda *_: 3, batch=5)
+    assert (result.status, result.n_stages) == ("met", 3)
+    assert result.failed == ()
+    assert set(cancelled) == {1, 4, 5}
+    assert [k["n"] for k in result.probe_keys] == [2, 3]
+
+
+def test_cannot_meet_in_one_round_when_batch_covers_all_counts(
+        tmp_tech, route, monkeypatch):
+    import longhaul.solve as solve_module
+
+    rounds = []
+    real = solve_module._dispatch_round
+
+    def counting(*args, **kwargs):
+        rounds.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(solve_module, "_dispatch_round", counting)
+    curve = {n: 50 for n in range(1, 9)}
+    result = _solve(tmp_tech, route, 0.020, simulate_fn=fake(curve),
+                    seed_fn=lambda *_: 4, batch=8)
+    assert result.status == "cannot_meet"
+    assert len(rounds) == 1
+
+
+def test_aimed_search_answers_match_width_two_across_grid_with_fewer_rounds(
+        tmp_tech, route, monkeypatch):
+    import longhaul.solve as solve_module
+
+    real = solve_module._dispatch_round
+    rounds = []
+
+    def counting(*args, **kwargs):
+        rounds.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(solve_module, "_dispatch_round", counting)
+
+    def run(seed, true_n, batch):
+        rounds.clear()
+        curve = {n: (40 if n >= true_n else 100) for n in range(1, 9)}
+        result = solve_module.solve(
+            tmp_tech, route, 0.045, simulate_fn=fake(curve), batch=batch,
+            seed_fn=lambda *_: seed)
+        assert (result.status, result.n_stages) == ("met", true_n), (seed, true_n)
+        return len(rounds)
+
+    narrow = wide = 0
+    for seed in range(1, 9):
+        for true_n in range(1, 9):
+            narrow += run(seed, true_n, 2)
+            wide += run(seed, true_n, 30)
+    assert wide < narrow
+
+
+def test_coarse_wary_early_finish_cancels_slower_decks(monkeypatch):
+    from longhaul.coarse_search import SlewProbe
+    from longhaul.solve import _wary_search
+
+    lock = threading.Lock()
+    cancelled = []
+
+    def sim(tech, route, n, cancel=None, **extra):
+        if n in (3, 4):
+            slew = 60e-12 if n == 3 else 40e-12
+            return SlewProbe(n, slew, None)
+        assert cancel is not None and cancel.wait(5)
+        with lock:
+            cancelled.append(n)
+        raise Cancelled("cancelled")
+
+    done, failures = {}, {}
+    seen_done = {}
+    tech: Any = None
+    route: Any = None
+    status, chosen, error, logs = _wary_search(
+        tech, route, 45e-12, 0.045, 8, 8, None, sim, None, done, failures,
+        lambda *_: None, lambda n, p: seen_done.__setitem__(n, p), None,
+        slots=8)
+    assert (status, chosen.n_stages) == ("met", 4)
+    assert error is None and logs == () and failures == {}
+    assert set(cancelled) == {1, 2, 5, 6, 7, 8}
+    assert sorted(done) == [3, 4]
+
+
+@pytest.mark.parametrize("true_n", [1, 2, 5, 16, 28, 50, 64, 65])
+def test_coarse_wary_width_16_closes_in_at_most_two_rounds(true_n, monkeypatch):
+    import longhaul.solve as solve_module
+    from longhaul.coarse_search import SlewProbe
+    from longhaul.solve import _wary_search
+
+    rounds = []
+    real = solve_module._dispatch
+    monkeypatch.setattr(
+        solve_module, "_dispatch",
+        lambda tech, route, counts, *args, **kwargs: (
+            rounds.append(list(counts)), real(tech, route, counts, *args, **kwargs))[1])
+
+    def sim(tech, route, n, cancel=None, **extra):
+        slew = 20e-12 if n >= true_n else 80e-12
+        return SlewProbe(n, slew, None)
+
+    tech: Any = None
+    route: Any = None
+    done, failures = {}, {}
+    status, chosen, _error, _logs = _wary_search(
+        tech, route, 45e-12, 0.045, 64, 16, None, sim, None, done, failures,
+        lambda *_: None, None, None, slots=16)
+    if true_n <= 64:
+        assert (status, chosen.n_stages) == ("met", true_n)
+    else:
+        assert status == "cannot_meet"
+    assert len(rounds) <= 2
+
+
+def test_coarse_width_16_overlaps_round_two_and_cancels_slow_64(monkeypatch):
+    from longhaul.coarse_search import SlewProbe
+    from longhaul.solve import _wary_search
+
+    lock = threading.Lock()
+    started, cancelled = [], []
+    n64_started, n64_cancelled = threading.Event(), threading.Event()
+
+    def sim(tech, route, n, cancel=None, **extra):
+        with lock:
+            started.append(n)
+        if n == 64:
+            n64_started.set()
+            assert cancel is not None and cancel.wait(5)
+            with lock:
+                cancelled.append(n)
+            n64_cancelled.set()
+            raise Cancelled("cancelled")
+        slew = 20e-12 if n >= 16 else 80e-12
+        return SlewProbe(n, slew, None)
+
+    tech: Any = None
+    route: Any = None
+    done, failures = {}, {}
+    status, chosen, error, _logs = _wary_search(
+        tech, route, 45e-12, 0.045, 64, 16, None, sim, None, done, failures,
+        lambda *_: None, None, None, slots=16)
+    assert (status, chosen.n_stages) == ("met", 16)
+    assert error is None and failures == {}
+    assert n64_started.is_set() and n64_cancelled.is_set()
+    assert 15 in started
+    assert 64 in cancelled

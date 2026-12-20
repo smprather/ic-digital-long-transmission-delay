@@ -1,6 +1,7 @@
 """Plan a sweep: turn a sweep spec into routes to solve and the points to plot."""
 
 import contextvars
+import inspect
 import itertools
 import json
 import math
@@ -823,8 +824,41 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
         return (point_result.result.status == "failed"
                 or bool(point_result.result.failed))
 
+    # The run's local cap is explicit; a farm executor supplies its own cap and
+    # allows points to overlap. Concurrent points split the slots in flight.
+    local_cap = getattr(tech.cfg, "local_max_jobs", 0) if executor is None else 0
+    farm_concurrent = getattr(executor, "allows_concurrent_points", False)
+    concurrent = len(points) > 1 and (local_cap > 1 or farm_concurrent)
+    cap = local_cap or getattr(executor, "max_jobs", None)
+    shared_batch: int | None = None
+    workers = 1
+    if concurrent:
+        workers = max(1, min(len(points), cap)) if cap else min(len(points), 8)
+        slots = max(1, int(cap or getattr(tech, "workers", 1) or 1))
+        runnable = sum(1 for _route, _point, refusal in points if refusal is None)
+        prefix = max(1, min(runnable, workers))
+        shared_batch = max(1, slots // prefix)
+
+    def accepts_batch(fn) -> bool:
+        if fn is solve:
+            return True
+        try:
+            params = list(inspect.signature(fn).parameters.values())
+        except (TypeError, ValueError):
+            return False
+        for param in params:
+            if param.name == "batch" and param.kind in (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY):
+                return True
+        return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params)
+
+    pass_batch = shared_batch is not None and accepts_batch(solve_fn)
+
     def solve_point(route, point) -> PointResult:
         extra: dict[str, Any] = {"executor": executor} if executor is not None else {}
+        if pass_batch:
+            extra["batch"] = shared_batch
         # Precedence: the point's own sigma (swept), then the spec's fixed
         # sigma, then the study sigma this run was asked for.
         point_sigma = point.sigma
@@ -839,8 +873,17 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
         if abort_on_failure:
             extra["stop_on_failure"] = True
         try:
-            result = solve_fn(tech, route, point.max_tran_ns, cancel=run_token,
-                              progress=progress, sweep_id=sweep_id, **extra)
+            try:
+                result = solve_fn(tech, route, point.max_tran_ns, cancel=run_token,
+                                  progress=progress, sweep_id=sweep_id, **extra)
+            except TypeError as e:
+                if "batch" not in extra or (
+                        "unexpected keyword argument 'batch'" not in str(e)):
+                    raise
+                fallback = dict(extra)
+                fallback.pop("batch")
+                result = solve_fn(tech, route, point.max_tran_ns, cancel=run_token,
+                                  progress=progress, sweep_id=sweep_id, **fallback)
         except Cancelled:
             raise
         except (ConfigError, RouteError, SimulationFailed) as e:
@@ -856,9 +899,6 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                 route, point, why = refused
                 yield PointResult(route, point, None, why, aborted=True)
                 return
-        local_cap = getattr(tech.cfg, "local_max_jobs", 0) if executor is None else 0
-        farm_concurrent = getattr(executor, "allows_concurrent_points", False)
-        concurrent = len(points) > 1 and (local_cap > 1 or farm_concurrent)
         if not concurrent:
             for route, point, refusal in points:
                 if refusal is not None:
@@ -875,8 +915,6 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
                 if done.result is not None and done.result.status == "cancelled":
                     return
             return
-        cap = local_cap or getattr(executor, "max_jobs", None)
-        workers = max(1, min(len(points), cap)) if cap else min(len(points), 8)
         pool = ThreadPoolExecutor(max_workers=workers)
         try:
             for route, point, refusal in points:

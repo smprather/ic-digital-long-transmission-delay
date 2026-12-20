@@ -199,7 +199,7 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `solve.max_tran_range_ns` | No | `list[float]` | `[0.01, 2.0]` (two finite `> 0`, low `<` high) | Max-transition slider/check range in ns, snapped to `solve.max_tran_step_ns` (low up, high down); GUI/check only, not in the probe key | Yes |
 | `solve.stimulus_ramp_ns` | No | `float` | `0.03` (finite `> 0`) | Full-swing ideal ramp into the pre-driver cell copy on the no-limit deck path and in the drive measurement (ns); enters those decks/probe keys | Yes |
 | `solve.max_stages` | Yes | `int` | `>= 1` | Upper limit on stage-count search | — |
-| `solve.probe_window` | No | `int` | `2` (`>= 1`) | Concurrent stage counts per aimed search round. In the GUI, open Tools → Configure config.toml → Stage Search. | Yes |
+| `solve.probe_window` | No | `int` | `2` (`>= 1`) | Minimum width of a stage-count search round; the solve's slot budget (`max(probe_window, allocated slots)`) widens it. In the GUI, open Tools → Configure config.toml → Stage Search. | Yes |
 | `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"`: `t_worst / tran_step_divisor` ps from the coarse measured worst transition at N (or nearest coarse N, ties to the larger N), with no floor or cap. Fallback without a coarse measurement: `clamp(estimate / divisor, 1, 10) ps`. A number is a fixed step in ps. | — |
 | `solve.tran_step_divisor` | No | `float` or table | `20.0` (finite, `> 1`) | Divisor for both auto step rules (`t_worst / divisor`, or the fallback estimate / divisor). Scalar applies to all layers; a `[solve.tran_step_divisor]` table has `default` plus optional per-layer overrides by stack layer name, resolved by `route.layer`. Unknown layer names are refused by `check`. | Yes |
 | `solve.tran_step_scale` | No | `float` | `1.0` (finite `> 0`) | Multiplies the auto transient step (measured and fallback rules); fixed steps ignore it | Yes |
@@ -271,8 +271,12 @@ In the GUI, open **Tools → Configure config.toml → Execution** to set the lo
 cap and configure LSF. LSF applies to Sweep and Optimize. Interactive Solve
 and coarse stage solves run locally. The LSF cap counts pending and running
 jobs together across the window's studies. A positive local cap also lets
-independent local Sweep points run concurrently. The Stage Search setting
-controls how many candidate counts each aimed search round considers.
+independent local Sweep points run concurrently. The Stage Search setting `solve.probe_window` is the minimum width of a
+stage-count search round; the slots handed to the solve widen the round
+window. A single solve gets all local slots (or its study's shared farm
+slots); Sweep and Optimize waves split their slots across points in flight
+(`batch = max(1, slots // points in flight)`), so concurrent probes never
+exceed the local or farm cap or the GUI's shared compute budget.
 
 The LSF launcher supports queue (`-q`), project (`-P`), slots (`-n`), resource
 selection and memory reservation (`-R`), hard memory limit (`-M`), and wall

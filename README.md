@@ -673,10 +673,14 @@ needs fewer.
 There is no starting estimate from Liberty tables. Every default solve — Solve,
 Sweep, Optimize, the GUI and `longhaul demo` — first runs a coarse pass at the
 simulator's `very_low` accuracy. The coarse pass is a W-ary search over
-`[1, max_stages]`: its first round probes W counts spread geometrically across
-the range (always including 1 and `max_stages` when W >= 2), and each later
-round probes W counts spread evenly inside the open bracket until a count
-passes and the count just below it fails (or 1 passes). The bracket's high end
+`[1, max_stages]`, where W is the solve's slot budget (`max(solve.probe_window,
+allocated slots)`: `probe_window` is the minimum window width). Its first round
+probes W counts spread geometrically across the range (including 1 and
+`max_stages` when W >= 2), and each later round probes W counts spread evenly
+inside the open bracket until a count passes and the count just below it fails
+(or 1 passes). Once that bracket closes — or `max_stages` fails, deciding
+`cannot_meet` — every still-running and queued coarse probe is cancelled, so a
+slow high-N deck does not hold up the configured solve. The bracket's high end
 is the configured search's starting count `start_n`. Coarse solves keep
 neighbor timing, phase, and physical stagger; they use exactly two mesh
 pieces per stage, retain mesh nodes at shifted repeater positions, use
@@ -709,20 +713,23 @@ doctor sample probe, and the accurate solve's extra current-N re-simulation)
 use the documented fallbacks: the estimate step rule with its 1-10 ps clamps
 and 8 mesh pieces per stage.
 
-The configured solver starts at that suggested count and uses the configured
-cells, accuracy, wire mesh and decaps. Each round probes a candidate and the
-count below it, and the search ends when a count passes and the count just
-below it fails. Until then each round aims the next candidate from the
-measured transitions: a line through the two measurements nearest the limit,
-in 1/`N` against transition, or with one measurement the count that would
-scale it down to the limit. A first round that misses, on either side, still
-puts the next one close. `solve.probe_window` caps how many counts a round
-probes, and the optimizer probes one count at a time.
-
-Narrow rounds matter because probes near and above the answer are the costly
-ones, and a probe's cost climbs steeply as `N` grows: a
-wide first batch spends its CPU on counts the verdict then discards.
-`probe_window = 4` finishes sooner on idle cores and spends more CPU to do it.
+The configured solver starts at the coarse bracket's high end and uses the
+configured cells, accuracy, wire mesh and decaps. Its first round probes the
+small window `{hi-1, hi}`, plus `hi+1` and the restorer probe at `hi` for an
+odd inverting estimate, all in one slot-bounded round; extra slots widen the
+window to `[hi-2, hi+2]`, submitted in outward priority order (`hi`, `hi+1`,
+`hi-1`, `hi+2`, ...). The moment a pass at `hi` and a failure at `hi-1` (or a
+pass at 1) is known, every other probe still running or queued is cancelled
+and the result is reported; a stage-count `cannot_meet` is likewise decided as
+soon as `max_stages` fails. A first configured window that misses (every count
+fails, or every count passes with `hi-1 > 1`) extends in the failing direction
+with all W slots, spreading W counts evenly inside an open bracket or over the
+plausible range so one round closes it when W covers the gap. `solve.probe_window`
+stays the minimum window width; the actual width follows the slots the solve
+was given. The optimizer and sweep hand down only their shared slot allocation
+(`batch = max(1, slots // candidates or points in flight)`), and every solve
+caps concurrent probes at its allocation, so no surface oversubscribes the
+local or farm cap.
 
 That rests on the worst transition never rising as `N` rises. The solve record
 carries the configured search's starting count as `start_n` (the coarse
@@ -2077,7 +2084,10 @@ uv run longhaul optimize --config configs/sg13cmos5l_slow.toml \
 ```
 
 `--jobs` overrides candidates in flight. The default comes from the farm job
-cap, the explicit local cap, or half the local workers.
+cap, the explicit local cap, or half the local workers; the candidates in a
+wave split its full slot budget (`batch = max(1, slots // candidates in
+flight)`), locally and on the farm, and the reference point runs inside the
+seed wave rather than alone before it.
 `--out` chooses the output directory (refusing one that already holds
 `candidates.csv`), `--html` adds `optimize.html`, `--strict` refuses a replay
 whose recorded settings changed or lack a fingerprint, and `--json` prints only
@@ -2089,11 +2099,10 @@ lines):
 
 ```
 log: /path/to/longhaul/runs/<run-id>/logs/optimize.log
-wave 1 (reference): 1 candidates, 0 new probes, 15 cached
-wave 2 (seed): 24 candidates, 87 new probes, 425 cached, best 1174.1 ps N=3 TopMetal1 buf_16 w=1
+wave 1 (seed): 25 candidates, 87 new probes, 440 cached, best 1174.1 ps N=3 TopMetal1 buf_16 w=1
 reference: N=15 Metal4 buf_4 w=1 s=1 late variation delay 8.56 ns window 0 ps energy 4.218 pJ area 217.7 um2
 best: N=3 TopMetal1 buf_16 w=1 s=1 | late variation delay 1.174 ns, window 0 ps, energy 2.237 pJ, area 136.1 um2, objective 0.1372
-rows: 25, new probes: 87, cached: 440, waves: 2, stopped: converged
+rows: 25, new probes: 87, cached: 440, waves: 1, stopped: converged
 stop reason: the search converged
 pareto: 2 designs
 wrote /path/to/longhaul/runs/<run-id>/optimizations/<timestamp>-delay-example
@@ -2127,9 +2136,13 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
 ### How the search runs
 
 - **Candidates run in waves.** One pool holds `jobs` candidates. The default is the enabled
-  farm cap, the explicit local job cap, or half the local workers. Each candidate's stage-count scan runs with
-  `batch = 1`, so a probe is the unit of parallelism and the machine is never
-  oversubscribed. Cached probes answer without launching anything, and new
+  farm cap, the explicit local job cap, or half the local workers. Each wave
+  hands its full slot budget down to the candidates in flight — locally and
+  on the farm — as `batch = max(1, slots // points in the wave prefix)`, so
+  the machine's local or farm cap is shared without oversubscribing. The
+  reference point runs inside the seed wave; the barrier publishes normalisers
+  and search decisions in submission order, so the run stays deterministic.
+  Cached probes answer without launching anything, and new
   probes are shared between concurrent candidates that need the same key.
 - **The seed wave is a factorial.** With `layer` and `drive` free it evaluates
   every combination at the current width and spacing, which is where these
@@ -2307,7 +2320,9 @@ by default: without an `[execution.lsf]` table (or with `enabled = false`) every
 operation stays local. Standalone Solve and the GUI's Solve tab always stay
 local, even when they open the same config, because submission and queue
 latency can dominate a short interactive solve; the solves inside a Sweep or
-Optimize inherit that study's executor. Run `longhaul doctor --config X`
+Optimize inherit that study's executor. A standalone solve uses all its local
+slots (`execution.local_max_jobs` when positive, else one per worker); a
+study solve receives its share of the farm or local slots. Run `longhaul doctor --config X`
 (see [Diagnosing a config](#diagnosing-a-config)) to check this setup end to
 end, including a real sample job, before a study does.
 
@@ -2354,12 +2369,15 @@ In a Sweep, every planned point is eligible from the start: point solves run
 concurrently through the one study executor, and each point is reported as it
 finishes. `max_jobs` caps pending plus running probe jobs across the whole
 sweep, so freed slots refill from the next point's probes instead of waiting
-for the current point to end. (In the GUI the cap is the window's total,
-split between the running studies; in the CLI it caps the one study.)
+for the current point to end. Concurrent points (on the farm, or with a
+positive local cap) share the slots in flight:
+`batch = max(1, slots // runnable points in the prefix)`. (In the GUI the cap
+is the window's total, split between the running studies; in the CLI it caps
+the one study.)
 Cached probes submit nothing, and cancelling
 stops new submissions, kills only this study's queued and running jobs, and
 keeps the points that already finished. With automatic local scheduling, Sweep
-visits one route point at a time.
+visits one route point at a time and that point uses all local slots.
 
 An LSF Optimize likewise keeps up to `max_jobs` candidates in flight. Before its
 first probe, each point or candidate extracts its wire and cells on the submit

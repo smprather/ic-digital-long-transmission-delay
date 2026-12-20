@@ -43,9 +43,15 @@ abs and rel deltas (* marks a change over 1%). With --json, stdout is the
 comparison document (rows with delta_abs in SI and delta_rel_pct); the
 table goes to stderr. The exit code follows the accurate solve's status.
 Solves first run a coarse W-ary search at the backend's `very_low`
-accuracy and start the configured search at its high end; the measured
-coarse worst transition per N also sizes the auto transient step (divided
-by solve.tran_step_divisor) and auto wire mesh (path.mesh and
+accuracy and start the configured search at its high end. The width of
+both searches follows the solve's slots (`max(solve.probe_window, allocated
+slots)` for a single solve; shared across study points/candidates);
+`probe_window` is the minimum width. The configured search probes a small
+window around the coarse high end in one round, extends with the full slot
+width on a miss, and cancels still-running probes once a passing count and
+its failing predecessor decide the answer. The measured coarse worst
+transition per N also sizes the auto transient step (divided by
+solve.tran_step_divisor) and auto wire mesh (path.mesh and
 path.mesh_rc_fraction), using the nearest coarse N when needed. A backend
 without `very_low` runs the same W-ary search at configured accuracy with
 one INFO line naming why; decks without a coarse measurement use the

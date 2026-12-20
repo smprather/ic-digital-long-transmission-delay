@@ -79,7 +79,7 @@ def test_a_wave_runs_every_candidate_and_bounds_concurrency():
     assert (wave.simulated, wave.cached) == (6, 0)
 
 
-@pytest.mark.parametrize(("farm_enabled", "expected"), [(True, 4), (False, 1)])
+@pytest.mark.parametrize(("farm_enabled", "expected"), [(True, 4), (False, 2)])
 def test_narrow_generator_wave_uses_idle_farm_slots(monkeypatch, farm_enabled, expected):
     import longhaul.optimize as optimize
 
@@ -285,9 +285,12 @@ def test_a_wave_reports_the_launches_it_observed(pdk, tmp_path, monkeypatch, job
     ledger = probe.ProbeLedger()
     with Schedule(tech, jobs=jobs) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in four_routes(pdk)], ledger=ledger)
-    # Every candidate passes at its first probed count, so one probe apiece.
+    # jobs=1 gives the one candidate in flight both local slots (batch=2), so
+    # its round probes N=1 and N=64; jobs=3 splits the two slots over two
+    # candidates (batch=1) and stops once N=1 passes, leaving N=64 queued.
+    expected = 8 if jobs == 1 else 4
     assert [r.status for r in wave.rows] == ["met"] * 4
-    assert (wave.simulated, wave.cached) == (ledger.launched, 0) == (4, 0)
+    assert (wave.simulated, wave.cached) == (ledger.launched, 0) == (expected, 0)
     assert len(calls) == wave.simulated
 
 
@@ -308,9 +311,9 @@ def test_a_wave_serves_a_cached_candidate_without_launching(pdk, tmp_path, monke
     with Schedule(tech, jobs=1) as schedule:
         wave = run_wave(schedule, [(r, 2.0) for r in routes], ledger=ledger)
     assert [r.status for r in wave.rows] == ["met"] * 4
-    assert wave.rows[-1].cached == 1 and wave.rows[-1].simulated == 0
-    assert (ledger.launched, ledger.hits) == (3, 1)
-    assert (wave.simulated, wave.cached) == (3, 1)
+    assert wave.rows[-1].cached == 2 and wave.rows[-1].simulated == 0
+    assert (ledger.launched, ledger.hits) == (6, 2)
+    assert (wave.simulated, wave.cached) == (6, 2)
     assert len(calls) == ledger.launched
 
 
@@ -439,3 +442,56 @@ def test_scored_view_at_n1000_stays_fast():
         timings.append(time.monotonic() - started)
     assert len(views) == 1000
     assert min(timings) < 0.75, f"scored_view at N=1000 took {min(timings):.2f} s"
+
+
+# --- slot sharing across a wave -------------------------------------------------
+
+def test_local_wave_splits_its_slots_across_candidates_in_flight():
+    tech = synthetic_tech(workers=6)
+    routes = [replace(synthetic_route(), length_um=1000.0 * (i + 1)) for i in range(3)]
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+    batches = []
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None, **extra):
+        batches.append(batch)
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.03)
+        with lock:
+            state["active"] -= 1
+        return canned_result(route, limit)
+
+    with Schedule(tech, jobs=2) as schedule:
+        wave = run_wave(schedule, [(r, 0.5) for r in routes], solve_fn=fake)
+    assert wave.rows and all(row.status == "met" for row in wave.rows)
+    # 6 local slots, 2 candidates in flight -> 3 probes each, never > 6.
+    assert batches == [3, 3, 3]
+    assert state["peak"] == 2
+    assert state["peak"] * max(batches) <= 6
+
+
+def test_local_wave_never_oversubscribes_when_jobs_exceed_slots():
+    tech = synthetic_tech(workers=3)
+    routes = [replace(synthetic_route(), length_um=1000.0 * (i + 1)) for i in range(6)]
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+    batches = []
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None, **extra):
+        batches.append(batch)
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.02)
+        with lock:
+            state["active"] -= 1
+        return canned_result(route, limit)
+
+    with Schedule(tech, jobs=5) as schedule:
+        run_wave(schedule, [(r, 0.5) for r in routes], solve_fn=fake)
+    # 5 desired candidates but only 3 local slots: at most 3 candidates, one
+    # probe each, so total concurrent simulations never exceed 3.
+    assert state["peak"] <= 3
+    assert batches and all(batch == 1 for batch in batches)

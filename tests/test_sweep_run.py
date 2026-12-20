@@ -2,6 +2,7 @@
 import json
 import threading
 import time
+from typing import Any
 
 import pytest
 from helpers import canned_result, fake_tech, small_plan
@@ -597,3 +598,87 @@ def test_abort_off_runs_every_point(pdk, tmp_path):
     assert len(got) == plan.point_count
     assert all("stop_on_failure" not in extra for extra in extras)
     assert not any(g.aborted for g in got)
+
+
+# --- slot sharing across concurrent sweep points --------------------------------
+
+def _points_plan(pdk, values):
+    from longhaul.sweep import plan_sweep
+    from longhaul.sweep_spec import parse_sweep
+
+    return plan_sweep(parse_sweep({"sweep": {
+        "x": {"param": "length_um", "values": list(values)}}}),
+        pdk.cfg, pdk.catalog, pdk.stack, pdk.th)
+
+
+def test_local_sweep_splits_its_slots_across_points_in_flight(pdk, tmp_path):
+    from dataclasses import replace
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, local_max_jobs=4)
+    plan = _points_plan(pdk, [1000.0, 2000.0, 3000.0, 4000.0])
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+    calls = []
+
+    def fake(tech_, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             batch=None, **extra):
+        calls.append(batch)
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.05)
+        with lock:
+            state["active"] -= 1
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    got = list(run_sweep(tech, plan, "local-share", solve_fn=fake))
+    assert len(got) == 4 and calls == [1, 1, 1, 1]
+    assert state["peak"] <= 4 and state["peak"] > 1
+
+
+def test_local_sweep_gives_fewer_points_more_slots_each(pdk, tmp_path):
+    from dataclasses import replace
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.cfg = replace(tech.cfg, local_max_jobs=8)
+    plan = _points_plan(pdk, [1000.0, 2000.0])
+    calls = []
+    lock = threading.Lock()
+    active = peak = 0
+
+    def fake(tech_, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             batch=None, **extra):
+        nonlocal active, peak
+        calls.append(batch)
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.04)
+        with lock:
+            active -= 1
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    got = list(run_sweep(tech, plan, "local-share-2", solve_fn=fake))
+    assert len(got) == 2 and calls == [4, 4]
+    assert peak <= 2
+
+
+def test_farm_sweep_splits_the_farm_cap_across_points(pdk, tmp_path):
+    from types import SimpleNamespace
+
+    tech = fake_tech(pdk, tmp_path)
+    plan = _points_plan(pdk, [1000.0, 2000.0, 3000.0])
+    farm: Any = SimpleNamespace(allows_concurrent_points=True, max_jobs=6,
+                                close=lambda: None)
+    calls = []
+
+    def fake(tech_, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+             batch=None, **extra):
+        calls.append((batch, extra.get("executor")))
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    got = list(run_sweep(tech, plan, "farm-share", solve_fn=fake, executor=farm))
+    assert len(got) == 3
+    assert [batch for batch, _executor in calls] == [2, 2, 2]
+    assert all(executor is farm for _batch, executor in calls)

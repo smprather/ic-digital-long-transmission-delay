@@ -202,7 +202,8 @@ class FastStageSeed:
         self.tran_worst_s: dict[int, float] = {}
         self.cancel = cancel
         self.ledger = ledger
-        self.width = max(1, min(batch, 2, tech.cfg.probe_window))
+        self.slots = max(1, int(batch))
+        self.width = max(self.slots, int(getattr(tech.cfg, "probe_window", 2)))
         self.probes = []
         self.fallback = None
         self.warnings: list[str] = []
@@ -287,7 +288,7 @@ class FastStageSeed:
                 tech, route, limit_ns * 1e-9, limit_ns, max_stages, self.width,
                 self.cancel, seed_probe, self.ledger, done, failures,
                 lambda *_: None, None, None,
-                on_warning=self.warnings.append,
+                on_warning=self.warnings.append, slots=self.slots,
             )
             if status == "met":
                 return CoarsePlan(start_n=chosen.n_stages)

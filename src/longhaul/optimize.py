@@ -137,9 +137,24 @@ def default_candidate_jobs(tech) -> int:
                or getattr(tech, "workers", 1) // 2)
 
 
+def _wave_slots(tech, executor=None) -> int:
+    """The simulation slots a wave may share across its candidates."""
+    if executor is not None:
+        cap = getattr(executor, "max_jobs", None)
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            return cap
+        cap = farm_max_jobs(tech)
+        if cap is not None:
+            return max(1, int(cap))
+    local = getattr(getattr(tech, "cfg", None), "local_max_jobs", 0) or 0
+    if isinstance(local, int) and not isinstance(local, bool) and local > 0:
+        return local
+    return max(1, int(getattr(tech, "workers", 1) or 1))
+
+
 class Schedule:
-    """One candidate pool for a run. Each candidate's N scan uses `batch=1`, so a
-    probe is the unit of concurrency and the pool bounds the decks."""
+    """One candidate pool for a run. The pool bounds candidates in flight and
+    the wave splits its slots between them (`batch = slots // wave prefix`)."""
 
     def __init__(self, tech, jobs: int | None = None):
         self.tech = tech
@@ -220,14 +235,13 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
     by_index: dict[int, CandidateRow] = {}
     pending: dict[object, tuple[int, RouteInputs, float]] = {}
     stream = iter(candidates)
-    batch = 1
-    farm_cap = farm_max_jobs(tech)
-    if farm_cap is not None and executor is not None and solve_fn is solve:
-        # Inspect at most the number of candidates that can run together.
-        # A long or lazy wave still streams normally.
-        prefix = tuple(itertools.islice(stream, schedule.jobs))
-        stream = itertools.chain(prefix, stream)
-        batch = max(1, farm_cap // max(1, len(prefix)))
+    slots = _wave_slots(tech, executor)
+    concurrency = max(1, min(schedule.jobs, slots))
+    # Inspect at most the candidates that can run together so the batch share
+    # is known before any solve starts; a lazy generator still streams normally.
+    prefix = tuple(itertools.islice(stream, concurrency))
+    stream = itertools.chain(prefix, stream)
+    batch = max(1, slots // max(1, len(prefix)))
     index = 0
     ended = False
     simulated = cached = 0
@@ -252,7 +266,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
 
     def fill() -> None:
         nonlocal index, ended
-        while len(pending) < schedule.jobs and not ended:
+        while len(pending) < concurrency and not ended:
             if should_stop():
                 return
             try:
@@ -926,6 +940,7 @@ class _Run:
     abort_on_failure: bool = False
     abort_token: CancelToken | None = None
     aborted_by: CandidateRow | None = None
+    reference_identity: CandidateIdentity | None = None
 
     def __post_init__(self) -> None:
         # With abort_on_failure every solve runs under a child of the user's
@@ -972,6 +987,12 @@ class _Run:
         def stream_row(row: CandidateRow) -> None:
             self.evaluated[row.identity] = row
             self.rows.append(row)  # completion order until the barrier
+            if self.reference_identity is not None and row.identity == self.reference_identity:
+                # The reference is the first seed-wave candidate: its positive
+                # normalisers are final even before the ordered wave barrier,
+                # so seed rows that complete after it can score while running.
+                for metric, value in references(self.problem, row).items():
+                    self.refs.setdefault(metric, value)
             if self.on_row is not None:
                 self.on_row(row)
             if (self.abort_on_failure and row.status == "failed"
@@ -1179,15 +1200,16 @@ def _search(schedule: Schedule, problem: Problem, *,
     start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns,
                             rules=rules)
     reference = CandidateIdentity(base, problem.max_tran_ns)
-    # A design the user's domain excludes is an external reference: it is solved
-    # to normalise the scores and is never eligible to win.
-    run.wave_run([reference], "reference")
-
+    run.reference_identity = reference
+    # The design the user's domain excludes is an external reference: it is
+    # solved first in the seed wave to normalise the scores and is never
+    # eligible to win. The wave barrier keeps the seed rows' scores and every
+    # search decision ordered by submission, not worker completion.
     seed = seed_candidates(problem, tech, base, rules=rules)
     logger("optimize").info(
         "search: %d free knob(s), %d seed candidates, %d in flight",
         len(problem.free_knobs), len(seed), schedule.jobs)
-    run.wave_run(seed, "seed")
+    run.wave_run(itertools.chain((reference,), seed), "seed")
     if not run.scored():
         # Nothing feasible yet, which is what an infeasible reference leaves
         # behind: sample a bounded wave of alternatives.

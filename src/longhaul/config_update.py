@@ -100,8 +100,8 @@ OPTIONS: tuple[Option, ...] = (
         "solve.max_tran_step_ns."),
     Option(
         "solve.probe_window", 2,
-        "Counts probed per round of the stage count search (at most half the\n"
-        "workers)."),
+        "Minimum width of a stage-count search round; the solve's slots widen\n"
+        "the window."),
     Option(
         "solve.stimulus_ramp_ns", 0.03,
         "Full-swing ideal ramp into the pre-driver cell, in ns; the pre-driver\n"

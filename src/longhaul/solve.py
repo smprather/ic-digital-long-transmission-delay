@@ -161,15 +161,16 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
               failures: dict[int, SimulationFailed], *, end=None, say=None,
               on_probe=None, on_failure=None, stop=None, reuse=None,
               inflight: dict[int, tuple[Future, CancelToken]] | None = None,
-              max_tran_ns: float | None = None):
-    """Probe `counts` in ascending order, at most `batch` at a time.
+              max_tran_ns: float | None = None, drain=None, expand=None,
+              pause_on_failure: bool = True):
+    """Probe `counts` in the given priority order, at most `batch` at a time.
 
     Returns (cancelled, leftover). Nothing new is dispatched once `stop` says
     the answer is decided or once the token is set; unused probes are cancelled
     and drained. Only probes a later phase may need are handed back, with their
     cancellation tokens.
     """
-    queue = sorted(counts)
+    queue = list(counts)
     pending: dict[int, tuple[Future, CancelToken]] = {}
     for n, work in (inflight or {}).items():
         # A speculative probe that never started is left in the queue to be probed again.
@@ -178,6 +179,7 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
             pending[n] = work
     cancelled = False
     kept = {}
+    failed_here = False
     pool = ThreadPoolExecutor(max_workers=max(1, batch))
     try:
         while True:
@@ -188,8 +190,17 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                 if reuse is not None:
                     kept = {n: work for n, work in pending.items() if reuse(n)}
                 break  # nothing new is dispatched once the answer is decided
-            if queue and not pending and not cancelled:
-                first = last = None
+            paused = (failed_here and pause_on_failure) or (
+                drain is not None and drain())
+            if not paused and not queue and expand is not None:
+                try:
+                    more = expand(tuple(pending))
+                except StopIteration:
+                    more = None
+                if more:
+                    queue.extend(more)
+            if queue and not cancelled and not paused:
+                launched = []
                 while queue and len(pending) < batch:
                     n = queue.pop(0)
                     extra = {"ledger": ledger} if ledger is not None else {}
@@ -201,9 +212,9 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                     future = pool.submit(contextvars.copy_context().run,
                                          simulate_fn, tech, route, n, token, **extra)
                     pending[n] = future, token
-                    first = n if first is None else first
-                    last = n
-                if say is not None and first is not None:
+                    launched.append(n)
+                if say is not None and launched:
+                    first, last = min(launched), max(launched)
                     say(f"probing N={first}" if first == last
                         else f"probing N={first}..{last}")
             if not pending:
@@ -217,6 +228,7 @@ def _dispatch(tech: Tech, route: RouteInputs, counts: Iterable[int],
                     cancelled = True
                 except SimulationFailed as e:
                     failures[n] = e
+                    failed_here = True
                     if on_failure is not None:
                         on_failure(n, e)
                 else:
@@ -401,6 +413,15 @@ def _met_closed(done: dict[int, Any], max_tran_s: float,
     return state.hi is not None and (state.hi == 1 or state.hi - 1 == state.lo)
 
 
+def _wary_decided(done: dict[int, Any], max_tran_s: float,
+                  max_stages: int) -> bool:
+    """Whether the W-ary search already knows it met or cannot meet."""
+    state = _wary_bracket(done, max_tran_s, max_stages)
+    if state.hi is not None:
+        return state.hi == 1 or state.hi - 1 == state.lo
+    return bool(state.feasible) and state.cap <= state.lo
+
+
 def _refine_counts(probed: list[int], max_stages: int,
                    width: int) -> list[int]:
     """Counts to probe while nothing settled: split the largest holes.
@@ -429,7 +450,7 @@ def _wary_search(tech: Tech, route: RouteInputs, max_tran_s: float,
                  max_tran_ns: float, max_stages: int, width: int,
                  cancel: CancelToken | None, simulate_fn, ledger, done,
                  failures, note, on_probe, say, stop_on_failure: bool = False,
-                 on_warning=None):
+                 on_warning=None, slots: int | None = None):
     """The W-ary bracket search for the smallest passing stage count.
 
     Round 1 probes W counts spread geometrically over [1, max_stages]; later
@@ -437,15 +458,14 @@ def _wary_search(tech: Tech, route: RouteInputs, max_tran_s: float,
     count is feasible the infeasible counts are holes, not bounds, and the
     largest holes are refined until a feasible count appears or every hole is
     at most 4 counts. The search ends when the bracket closes, no feasible
-    count remains, or a probe inside it fails. Returns
+    count remains, or a probe inside it fails. `slots` is the concurrency cap
+    (defaults to `width`); early stop cancels the remaining probes. Returns
     (status, chosen, error, error_logs).
     """
-    first = True
     warned: set[int] = set()
-    while True:
-        if cancel is not None and cancel.cancelled:
-            return "cancelled", None, None, ()
-        state = _wary_bracket(done, max_tran_s, max_stages)
+    concurrency = max(1, width if slots is None else slots)
+
+    def report_warnings(state) -> None:
         for n in state.violations:
             if n not in warned:
                 warned.add(n)
@@ -457,117 +477,369 @@ def _wary_search(tech: Tech, route: RouteInputs, max_tran_s: float,
                     "as failing (monotone assumption violated)", n)
                 if on_warning is not None:
                     on_warning(message)
-        hi, lo, cap = state.hi, state.lo, state.cap
-        if hi is not None and (hi == 1 or hi - 1 == lo):
-            return "met", done[hi], None, ()
+
+    def failure_choice(state) -> int | None:
         if state.feasible:
             relevant = sorted(n for n in failures
-                              if n > lo
-                              and ((hi is None and n <= cap)
-                                   or (hi is not None and n < hi))
+                              if n > state.lo
+                              and ((state.hi is None and n <= state.cap)
+                                   or (state.hi is not None and n < state.hi))
                               and n <= max_stages)
         else:
             relevant = sorted(n for n in failures if 1 <= n <= max_stages)
-        if relevant:
-            n = relevant[0]
-            return ("failed", None, str(failures[n]),
-                    tuple(str(p) for p in failures[n].log_paths))
-        if state.feasible:
-            if hi is None and cap <= lo:
-                return "cannot_meet", None, None, ()
-        else:
-            if not first:
-                counts = _refine_counts(sorted(done), max_stages, width)
-                if not counts:
-                    return "cannot_meet", None, None, ()
-                cancelled, _kept = _dispatch(
-                    tech, route, counts, cancel, simulate_fn, ledger, len(counts),
-                    done, failures, say=say, on_probe=on_probe,
-                    on_failure=lambda n, e: note(n, e, "scan"),
-                    stop=lambda: (_met_closed(done, max_tran_s, max_stages)
-                                  or (stop_on_failure and bool(failures))),
-                    max_tran_ns=max_tran_ns)
-                if cancelled:
-                    return "cancelled", None, None, ()
-                if stop_on_failure and failures:
-                    n = min(failures)
-                    return ("failed", None, str(failures[n]),
-                            tuple(str(p) for p in failures[n].log_paths))
-                continue
-        if first:
-            counts = [n for n in _geometric_counts(max_stages, width)
-                      if n not in done and n not in failures]
-            first = False
-            if not counts:
-                continue
-        else:
-            if hi is not None:
-                pool = [n for n in range(lo + 1, hi)
-                        if n not in done and n not in failures]
-            else:
-                pool = [n for n in range(lo + 1, cap + 1)
-                        if n not in done and n not in failures]
-            counts = _even_counts(pool, width)
-        if not counts:
-            return "cannot_meet", None, None, ()
-        cancelled, _kept = _dispatch(
-            tech, route, counts, cancel, simulate_fn, ledger, len(counts),
-            done, failures, say=say, on_probe=on_probe,
-            on_failure=lambda n, e: note(n, e, "scan"),
-            stop=lambda: (_met_closed(done, max_tran_s, max_stages)
-                          or (stop_on_failure and bool(failures))),
-            max_tran_ns=max_tran_ns)
-        if cancelled:
-            return "cancelled", None, None, ()
+        return relevant[0] if relevant else None
+
+    def stop_now() -> bool:
+        state = _wary_bracket(done, max_tran_s, max_stages)
+        report_warnings(state)
+        if state.hi is not None and (state.hi == 1 or state.hi - 1 == state.lo):
+            return True
         if stop_on_failure and failures:
-            n = min(failures)
-            return ("failed", None, str(failures[n]),
-                    tuple(str(p) for p in failures[n].log_paths))
+            return True
+        if failure_choice(state) is not None:
+            return True
+        return bool(state.feasible) and state.hi is None and state.cap <= state.lo
+
+    def expand(pending: tuple[int, ...]) -> list[int]:
+        state = _wary_bracket(done, max_tran_s, max_stages)
+        report_warnings(state)
+        issued = set(done) | set(failures) | set(pending)
+        if state.hi is not None and (state.hi == 1 or state.hi - 1 == state.lo):
+            return []
+        if stop_on_failure and failures:
+            return []
+        if failure_choice(state) is not None:
+            return []
+        if pending and (state.hi is None or not all(n > state.hi for n in pending)):
+            # A pending probe below or at the current high end can still move
+            # the bracket; wait for it. Pending counts above hi cannot change
+            # the smallest passing count, so the next bracket round may overlap
+            # them (and cancel them once the bracket closes).
+            return []
+        if state.feasible:
+            if state.hi is None and state.cap <= state.lo:
+                return []
+            if state.hi is not None:
+                pool = [n for n in range(state.lo + 1, state.hi)
+                        if n not in issued]
+            else:
+                pool = [n for n in range(state.lo + 1, state.cap + 1)
+                        if n not in issued]
+            if not pool:
+                return []
+            return _even_counts(pool, width)
+        counts = _refine_counts(sorted(done), max_stages, width)
+        return [n for n in counts if n not in issued]
+
+    initial = [n for n in _geometric_counts(max_stages, width)
+               if n not in done and n not in failures]
+    cancelled, _kept = _dispatch(
+        tech, route, initial, cancel, simulate_fn, ledger, concurrency,
+        done, failures, say=say, on_probe=on_probe,
+        on_failure=lambda n, e: note(n, e, "scan"),
+        stop=stop_now, expand=expand, pause_on_failure=False,
+        max_tran_ns=max_tran_ns)
+    if cancelled:
+        return "cancelled", None, None, ()
+    state = _wary_bracket(done, max_tran_s, max_stages)
+    report_warnings(state)
+    if stop_on_failure and failures:
+        n = min(failures)
+        return ("failed", None, str(failures[n]),
+                tuple(str(p) for p in failures[n].log_paths))
+    if state.hi is not None and (state.hi == 1 or state.hi - 1 == state.lo):
+        return "met", done[state.hi], None, ()
+    n = failure_choice(state)
+    if n is not None:
+        return ("failed", None, str(failures[n]),
+                tuple(str(p) for p in failures[n].log_paths))
+    if state.feasible and state.hi is None and state.cap <= state.lo:
+        return "cannot_meet", None, None, ()
+    return "cannot_meet", None, None, ()
+
+
+def _window_priority(counts, estimate: int) -> list[int]:
+    """Submission order around an estimate: e, e+1, e-1, e+2, e-2, ..."""
+    return sorted(set(counts),
+                  key=lambda n: (abs(n - estimate), 0 if n >= estimate else 1, n))
+
+
+def _initial_window(e: int, width: int, max_stages: int,
+                    inverting: bool, policy: str) -> list[int]:
+    """The configured window around the coarse bracket's high end.
+
+    The base is `{e-1, e}` plus `e+1` for an odd inverting estimate (unless
+    the policy is restorer-only). Extra width widens it to `[e-2, e+2]` in
+    outward priority order; when the width covers every count, submit all of
+    them so cannot_meet resolves in the same round.
+    """
+    e = max(1, min(max_stages, e))
+    if width >= max_stages:
+        return _window_priority(range(1, max_stages + 1), e)
+    counts = {n for n in (e - 1, e) if 1 <= n <= max_stages}
+    if inverting and e % 2 == 1 and policy in ("auto", "even") and e + 1 <= max_stages:
+        counts.add(e + 1)
+    extras = [n for n in range(max(1, e - 2), min(max_stages, e + 2) + 1)
+              if n not in counts]
+    counts.update(_window_priority(extras, e)[:max(0, width - len(counts))])
+    return _window_priority(counts, e)
+
+
+def _spread_window(pool: list[int], width: int, estimate: int) -> list[int]:
+    """Every count in a bracket when it fits, else W evenly spaced counts."""
+    pool = sorted(set(pool))
+    if len(pool) <= width:
+        chosen = pool
+    else:
+        chosen = _even_counts(pool, width)
+    return _window_priority(chosen, estimate)
+
+
+def _plausible_upward(e: int, width: int, max_stages: int,
+                      resolved: set[int]) -> list[int]:
+    """The next upward window from `e`: `[e-1, 3e+2]`, all when it fits."""
+    e = max(1, min(max_stages, e))
+    lo, hi = max(1, e - 1), min(max_stages, 3 * e + 2)
+    window = [n for n in range(lo, hi + 1) if n not in resolved]
+    if len(window) <= width:
+        return _window_priority(window, e)
+    return _window_priority(_even_counts(window, width), e)
+
+
+def _inverting_route(tech, route: RouteInputs) -> bool:
+    catalog = getattr(tech, "catalog", None)
+    if catalog is None:
+        return False
+    try:
+        return bool(getattr(catalog.get(route.vth, route.family, route.drive),
+                            "inverting", False))
+    except Exception:  # noqa: BLE001 - a stand-in without a catalog has no polarity
+        return False
+
+
+def _dispatch_round(jobs, *, slots: int, cancel: CancelToken | None, stop,
+                    on_done, on_failure, say=None, drain=None):
+    """Run generic round jobs `(key, work(token))` with at most `slots` active.
+
+    Work is submitted in the given priority order. Once `stop` returns true no
+    further work is dispatched, pending and queued work is cancelled and every
+    cancelled future is reaped before returning. Returns whether it was cancelled.
+    """
+    slots = max(1, slots)
+    queue = list(jobs)
+    pending: dict[object, tuple[Future, CancelToken]] = {}
+    cancelled = False
+    failed_here = False
+    pool = ThreadPoolExecutor(max_workers=slots)
+    try:
+        while True:
+            if cancel is not None and cancel.cancelled:
+                cancelled = True
+                break
+            if stop is not None and stop():
+                break
+            paused = failed_here or (drain is not None and drain())
+            launched = []
+            if not paused:
+                while queue and len(pending) < slots and not cancelled:
+                    key, work = queue.pop(0)
+                    token = CancelToken(cancel)
+                    future = pool.submit(contextvars.copy_context().run, work, token)
+                    pending[key] = future, token
+                    launched.append(key)
+            if say is not None:
+                ns = [key for key in launched if isinstance(key, int)]
+                if ns:
+                    first, last = min(ns), max(ns)
+                    say(f"probing N={first}" if first == last
+                        else f"probing N={first}..{last}")
+            if not pending:
+                break
+            wait([f for f, _ in pending.values()], return_when=FIRST_COMPLETED)
+            for key in list(pending):
+                future, _token = pending.get(key, (None, None))
+                if future is None or not future.done():
+                    continue
+                del pending[key]
+                try:
+                    result = future.result()
+                except Cancelled:
+                    cancelled = True
+                except SimulationFailed as e:
+                    failed_here = True
+                    on_failure(key, e)
+                else:
+                    on_done(key, result)
+                if cancel is not None and cancel.cancelled:
+                    cancelled = True
+            if cancelled:
+                break
+    finally:
+        stopped = list(pending.values())
+        for future, token in stopped:
+            token.cancel()
+            future.cancel()
+        for future, _token in stopped:
+            if not future.cancelled():
+                future.exception()
+        pool.shutdown(wait=True)
+    return cancelled
 
 
 def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float,
                   max_tran_ns: float, max_stages: int, width: int,
                   cancel: CancelToken | None, simulate_fn, scope,
                   done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
-                  note, on_probe, say, stop_on_failure: bool = False):
-    """The aimed search: narrow rounds re-aimed from the measured transitions.
+                  note, on_probe, say, stop_on_failure: bool = False, *,
+                  slots: int | None = None, polarity_cache: dict | None = None):
+    """Configured search around the coarse bracket's high end (`seed_n`).
 
-    Each round probes the candidate and its neighbours within `width`, and
-    resolves at least one new count inside (lo, hi], so the search ends.
-    Returns (status, chosen, error, error_logs).
+    The first round probes the small configured window around `seed_n` (one
+    more count for an odd inverting candidate, and the restorer at the estimate
+    when slots remain), all through one slot-bounded pool. Once a bracket
+    exists the W counts are spread evenly inside it; a missed window extends in
+    the failing direction with all W slots. The first completed decisive pair
+    (hi passes, hi-1 fails) cancels the rest. Returns
+    (status, chosen, error, error_logs).
     """
-    candidate = seed_n
+    max_stages = int(max_stages)
+    width = max(1, int(width))
+    slots = max(1, width if slots is None else int(slots))
+    estimate = max(1, min(max_stages, int(seed_n)))
+    cache = polarity_cache if polarity_cache is not None else {}
+    inverting = _inverting_route(tech, route)
+    cfg = getattr(tech, "cfg", None)
+    policy = getattr(cfg, "polarity_policy", "auto") if cfg is not None else "auto"
+
+    restorer_end = None
+    if inverting and policy in ("auto", "restorer"):
+        try:
+            restorer_end = end_spec(tech.cfg, tech.catalog, route, "restorer")
+        except Exception:  # noqa: BLE001 - leave polarity to the configured fix step
+            restorer_end = None
+
+    def count_job(n: int):
+        def run(token: CancelToken):
+            extra = {}
+            if scope is not None:
+                extra["ledger"] = scope
+            if max_tran_ns is not None:
+                extra["max_tran_ns"] = max_tran_ns
+            return simulate_fn(tech, route, n, token, **extra)
+        return run
+
+    def restorer_job(n: int):
+        def run(token: CancelToken):
+            extra = {"end": restorer_end}
+            if scope is not None:
+                extra["ledger"] = scope
+            if max_tran_ns is not None:
+                extra["max_tran_ns"] = max_tran_ns
+            return simulate_fn(tech, route, n, token, **extra)
+        return run
+
+    counts = _initial_window(estimate, width, max_stages, inverting, policy)
     while True:
-        resolved = done.keys() | failures.keys()
-        if width == 1:
-            counts = [candidate]
-        elif width == 2:
-            counts = [candidate - 1, candidate]
-        else:
-            counts = list(range(candidate - width + 2, candidate + 2))
-        counts = [n for n in counts if 1 <= n <= max_stages and n not in resolved]
+        if cancel is not None and cancel.cancelled:
+            return "cancelled", None, None, ()
+        counts = [n for n in counts if 1 <= n <= max_stages
+                  and n not in done and n not in failures]
         if not counts:
             hi, lo = _aimed_bounds(done, max_tran_s)
-            fallback = hi - 1 if hi is not None else lo + 1
-            if 1 <= fallback <= max_stages and fallback not in resolved:
-                counts = [fallback]
-        if not counts:  # unreachable while (lo, hi] holds an unresolved count
-            hi, _lo = _aimed_bounds(done, max_tran_s)
-            if hi is not None:
+            if hi is not None and (hi == 1 or hi - 1 == lo):
                 return "met", done[hi], None, ()
+            if hi is None and max_stages in done and done[max_stages].infeasible is None:
+                return "cannot_meet", None, None, ()
+            if failures:
+                message, logs = _first_failure(failures)
+                return "failed", None, message, logs
             return "cannot_meet", None, None, ()
-        cancelled, _kept = _dispatch(
-            tech, route, counts, cancel, simulate_fn, scope, len(counts), done,
-            failures, say=say, on_probe=on_probe,
-            on_failure=lambda n, e: note(n, e, "scan"),
-            stop=lambda: (_aimed_met(done, max_tran_s)
-                          or (stop_on_failure and bool(failures))),
-            max_tran_ns=max_tran_ns)
+
+        restorers: list[int] = []
+        if restorer_end is not None and inverting and policy in ("auto", "restorer"):
+            near_odd = [n for n in range(max(1, estimate - 2),
+                                         min(max_stages, estimate + 2) + 1)
+                        if n % 2 == 1]
+            near_odd = _window_priority(near_odd, estimate)
+            for n in near_odd:
+                if n in cache or n in failures:
+                    continue
+                probe = done.get(n)
+                if probe is not None and (probe.infeasible is not None
+                                          or probe.worst_tran_s() > max_tran_s):
+                    continue
+                restorers.append(n)
+            mandatory = [estimate] if (estimate % 2 == 1
+                                       and estimate in restorers) else []
+            extra_capacity = max(0, slots - len(counts) - len(mandatory))
+            optional = [n for n in restorers if n not in mandatory][:extra_capacity]
+            restorers = mandatory + optional
+
+        jobs: list[tuple[object, object]] = []
+        added_restorers: set[int] = set()
+        for n in counts:
+            jobs.append((n, count_job(n)))
+            if n == estimate and estimate in restorers:
+                jobs.append((("restorer", n), restorer_job(n)))
+                added_restorers.add(n)
+        for n in restorers:
+            if n not in added_restorers:
+                jobs.append((("restorer", n), restorer_job(n)))
+                added_restorers.add(n)
+        round_job_keys = {key for key, _work in jobs}
+        round_failures: list[int] = []
+
+        def on_done(key, result):
+            if isinstance(key, int):
+                done[key] = result
+                if on_probe is not None:
+                    on_probe(key, result)
+            else:
+                cache[key[1]] = ("probe", result)
+
+        def on_failure(key, error, round_failures=round_failures):
+            if isinstance(key, int):
+                failures[key] = error
+                round_failures.append(key)
+                note(key, error, "scan")
+            else:
+                cache[key[1]] = ("error", error)
+
+        def stop_round(round_job_keys=round_job_keys) -> bool:
+            if stop_on_failure and failures:
+                return True
+            hi_now, lo_now = _aimed_bounds(done, max_tran_s)
+            if hi_now is not None and (hi_now == 1 or hi_now - 1 == lo_now):
+                if inverting and hi_now % 2 == 1:
+                    if (policy in ("auto", "even") and hi_now + 1 <= max_stages
+                            and hi_now + 1 in round_job_keys
+                            and hi_now + 1 not in done
+                            and hi_now + 1 not in failures):
+                        return False
+                    if (policy in ("auto", "restorer")
+                            and ("restorer", hi_now) in round_job_keys
+                            and hi_now not in cache):
+                        return False
+                return True
+            if hi_now is None:
+                gap = _aimed_feasibility_gap(done)
+                if gap is not None and gap[1] == gap[0] + 1:
+                    return True
+                if (max_stages in done
+                        and done[max_stages].infeasible is None
+                        and done[max_stages].worst_tran_s() > max_tran_s):
+                    return True
+            return False
+
+        cancelled = _dispatch_round(
+            jobs, slots=slots, cancel=cancel, stop=stop_round,
+            on_done=on_done, on_failure=on_failure, say=say)
         if cancelled:
             return "cancelled", None, None, ()
         if stop_on_failure and failures:
             message, logs = _first_failure(failures)
             return "failed", None, message, logs
+
         hi, lo = _aimed_bounds(done, max_tran_s)
         if hi is not None and (hi == 1 or hi - 1 == lo):
             return "met", done[hi], None, ()
@@ -575,33 +847,63 @@ def _aimed_search(tech: Tech, route: RouteInputs, seed_n: int, max_tran_s: float
         gap = _aimed_feasibility_gap(done) if hi is None else None
         if gap is not None:
             lo, upper = gap
-        # A simulation failure inside the remaining bracket can change the answer.
-        relevant = [n for n in counts if n in failures and n > lo
-                    and (upper is None or n < upper)]
+        relevant = [n for n in round_failures
+                    if n > lo and (upper is None or n < upper)]
         if relevant:
             n = min(relevant)
             return ("failed", None, str(failures[n]),
-                    tuple(str(x) for x in failures[n].log_paths))
+                    tuple(str(p) for p in failures[n].log_paths))
         if gap is not None:
             if upper == lo + 1:
                 return "cannot_meet", None, None, ()
-            # An infeasible high count can miss the period while a smaller,
-            # still-unprobed count meets the slew limit and settles in time.
-            candidate = (lo + upper) // 2
-        elif hi is None and max_stages in done:
-            if done[max_stages].infeasible is None:
-                return "cannot_meet", None, None, ()
-            # We reached the cap before finding a count that settles. A
-            # smaller count may settle and pass, and an unresolved error
-            # prevents declaring the whole range infeasible.
-            if failures:
+        else:
+            if hi is None and failures:
                 message, logs = _first_failure(failures)
                 return "failed", None, message, logs
-            candidate = next((n for n in range(max_stages - 1, 0, -1) if n not in done), 0)
-            if candidate == 0:
+            if hi is None and max_stages in done:
+                if done[max_stages].infeasible is None:
+                    return "cannot_meet", None, None, ()
+                if failures:
+                    message, logs = _first_failure(failures)
+                    return "failed", None, message, logs
+
+        resolved = set(done) | set(failures)
+        if gap is not None:
+            pool = [n for n in range(lo + 1, upper) if n not in resolved]
+            if not pool:
                 return "cannot_meet", None, None, ()
+            counts = _spread_window(pool, width, estimate)
+        elif hi is not None:
+            pool = [n for n in range(lo + 1, hi) if n not in resolved]
+            if not pool:
+                if hi == 1 or hi - 1 == lo:
+                    return "met", done[hi], None, ()
+                if failures:
+                    message, logs = _first_failure(failures)
+                    return "failed", None, message, logs
+                return "cannot_meet", None, None, ()
+            counts = _spread_window(pool, width, estimate)
+        elif max_stages in done and done[max_stages].infeasible is not None:
+            pool = [n for n in range(1, max_stages) if n not in resolved]
+            if not pool:
+                return "cannot_meet", None, None, ()
+            counts = _spread_window(pool, width, estimate)
         else:
-            candidate = _aimed_candidate(done, lo, hi, max_tran_s, max_stages)
+            top = max(resolved) if resolved else estimate
+            if top >= max_stages:
+                pool = [n for n in range(1, max_stages + 1) if n not in resolved]
+                if not pool:
+                    return "cannot_meet", None, None, ()
+                counts = _spread_window(pool, width, estimate)
+            else:
+                next_estimate = top + 1
+                counts = _plausible_upward(next_estimate, width, max_stages, resolved)
+                if not counts:
+                    pool = [n for n in range(top + 1, max_stages + 1)
+                            if n not in resolved]
+                    if not pool:
+                        return "cannot_meet", None, None, ()
+                    counts = _spread_window(pool, width, next_estimate)
 
 
 def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s: float,
@@ -610,36 +912,36 @@ def _even_candidate(tech: Tech, route: RouteInputs, first_even: int, max_tran_s:
                     ledger: ProbeLedger | None, batch: int, note,
                     inflight: dict[int, Future], max_tran_ns: float | None = None,
                     stop_on_failure: bool = False):
-    """The smallest passing even N above the odd one, reusing probes already made.
+    """The smallest passing even N above the odd one, probing one at a time.
 
-    Returns the probe, the even counts below it whose probe failed - the fix is
-    best-effort and says so - and why the scan stopped early when it did.
+    Probes already in `done` are reused, failures are reported but do not stop
+    the scan, and a passing count ends it at once. This probes at most N+3
+    when N+1 fails, instead of launching every even count speculatively.
+    Returns the probe, the even counts below it whose probe failed - the fix
+    is best-effort and says so - and why the scan stopped early when it did.
     """
     counts = [k for k in range(first_even, tech.cfg.max_stages + 1) if k % 2 == 0]
-    missing = [k for k in counts if k not in done and k not in failures]
-
-    def decided() -> int | None:
-        for k in counts:
-            if k in failures:
-                continue  # unresolved, reported; the scan still looks above it
+    chosen = None
+    for k in counts:
+        if k in failures:
+            continue  # unresolved, reported; the scan still looks above it
+        probe = done.get(k)
+        if probe is None:
+            cancelled, _kept = _dispatch(
+                tech, route, [k], cancel, simulate_fn, ledger, 1, done, failures,
+                say=say, on_failure=lambda n, e: note(n, e, "even"),
+                stop=lambda: stop_on_failure and bool(failures),
+                max_tran_ns=max_tran_ns)
+            if cancelled:
+                return None, [], "cancelled"
+            if stop_on_failure and failures:
+                return None, [], "failed"
             probe = done.get(k)
-            if probe is None:
-                return None
-            if probe.worst_tran_s() <= max_tran_s:
-                return k
-        return None
-
-    cancelled, _left = _dispatch(
-        tech, route, missing, cancel, simulate_fn, ledger, batch, done, failures,
-        say=say, on_failure=lambda n, e: note(n, e, "even"),
-        stop=lambda: (decided() is not None
-                      or (stop_on_failure and bool(failures))),
-        inflight=inflight, max_tran_ns=max_tran_ns)
-    if cancelled:
-        return None, [], "cancelled"
-    if stop_on_failure and failures:
-        return None, [], "failed"
-    chosen = decided()
+        if probe is None:
+            continue
+        if probe.infeasible is None and probe.worst_tran_s() <= max_tran_s:
+            chosen = k
+            break
     if chosen is None:
         return None, [], None
     unresolved = [k for k in counts if k < chosen and k in failures]
@@ -651,7 +953,8 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
                   done: dict[int, ProbeResult], failures: dict[int, SimulationFailed],
                   ledger: ProbeLedger | None, batch: int, note,
                   inflight: dict[int, Future], max_tran_ns: float | None = None,
-                  sigma_multiplier: float = 0.0, stop_on_failure: bool = False):
+                  sigma_multiplier: float = 0.0, stop_on_failure: bool = False,
+                  prefetched: dict | None = None):
     """Choose between the restorer and the next even N by late variation delay. Returns the
     fix, the probe to report, both candidate delays, any warnings, the extra probes
     and why the phase stopped early ("cancelled" or "failed") when it did."""
@@ -676,21 +979,38 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
                     f"[polarity] N={k} could not be probed ({failures[k]}), so the even "
                     f"fix at N={even_probe.n_stages} is best-effort")
     if policy in ("auto", "restorer") and interrupted is None:
-        end = end_spec(cfg, tech.catalog, route, "restorer")
-        try:
-            accounting = {"ledger": ledger} if ledger is not None else {}
-            if max_tran_ns is not None:
-                accounting["max_tran_ns"] = max_tran_ns
-            restorer_probe = simulate_fn(tech, route, n, cancel, end=end, **accounting)
-        except Cancelled:
-            interrupted = "cancelled"
-        except SimulationFailed as e:
-            note(n, e, "restorer")
-            if stop_on_failure:
-                interrupted = "failed"
+        cached = None if prefetched is None else prefetched.pop(n, None)
+        if cached is not None and cached[0] == "probe":
+            restorer_probe = cached[1]
+        elif cached is not None and cached[0] == "error":
+            error = cached[1]
+            if isinstance(error, Cancelled):
+                interrupted = "cancelled"
+            elif isinstance(error, SimulationFailed):
+                note(n, error, "restorer")
+                if stop_on_failure:
+                    interrupted = "failed"
+                else:
+                    warnings.append(f"[polarity] the restorer probe at N={n} failed: {error}")
+                restorer_probe = None
             else:
-                warnings.append(f"[polarity] the restorer probe at N={n} failed: {e}")
-            restorer_probe = None
+                raise error
+        else:
+            end = end_spec(cfg, tech.catalog, route, "restorer")
+            try:
+                accounting = {"ledger": ledger} if ledger is not None else {}
+                if max_tran_ns is not None:
+                    accounting["max_tran_ns"] = max_tran_ns
+                restorer_probe = simulate_fn(tech, route, n, cancel, end=end, **accounting)
+            except Cancelled:
+                interrupted = "cancelled"
+            except SimulationFailed as e:
+                note(n, e, "restorer")
+                if stop_on_failure:
+                    interrupted = "failed"
+                else:
+                    warnings.append(f"[polarity] the restorer probe at N={n} failed: {e}")
+                restorer_probe = None
         if restorer_probe is not None:
             extras.append(restorer_probe)
             if restorer_probe.infeasible is not None:
@@ -721,6 +1041,27 @@ def _fix_polarity(tech: Tech, route: RouteInputs, odd_probe: ProbeResult, max_tr
 
 
 
+def _solve_slots(tech: Tech, batch: int | None,
+                 executor: ProbeExecutor | None = None) -> int:
+    """The probe slots this solve may use.
+
+    An explicit `batch` is the allocation from a study wave. Otherwise a
+    standalone solve gets all the local slots the config allows: its hard
+    `execution.local_max_jobs` cap when positive, else one per worker. An
+    explicit executor that carries a job cap likewise hands its slots down.
+    """
+    if batch is not None:
+        return max(1, int(batch))
+    if executor is not None:
+        cap = getattr(executor, "max_jobs", None)
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            return cap
+    local = getattr(getattr(tech, "cfg", None), "local_max_jobs", 0) or 0
+    if isinstance(local, int) and not isinstance(local, bool) and local > 0:
+        return local
+    return max(1, int(getattr(tech, "workers", 1) or 1))
+
+
 def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           cancel: CancelToken | None = None,
           progress: Callable[[str], None] | None = None,
@@ -734,14 +1075,16 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
           | None = None) -> SolveResult:
     """Return the smallest N whose worst stage-end transition is within the limit.
 
-    `batch` is how many N values are probed at once; the default is half the
-    machine's workers. The optimizer runs many candidates at once and passes 1,
-    so its width goes to the candidate wave instead. A `ledger` counts every new
-    probe when it is admitted and shares one launch between concurrent requests for
-    the same key. With `stop_on_failure`, the first failed probe ends the solve at
-    once as `"failed"`, cancelling the probes in flight; a user cancel still
-    reports `"cancelled"`. `seed_fn` can supply the starting count for the aimed
-    configured search once wire preparation succeeds. Returning None (or no
+    `batch` is the slot budget for this solve: at most that many probes run at
+    once and the search window follows it. The default is all local slots
+    (`execution.local_max_jobs` when set, else one per worker), or the job cap
+    of an explicitly passed executor. The optimizer and sweep hand a wave's
+    shared slot allocation down. A `ledger` counts every new probe when it is
+    admitted and shares one launch between concurrent requests for the same
+    key. With `stop_on_failure`, the first failed probe ends the solve at once
+    as `"failed"`, cancelling the probes in flight; a user cancel still reports
+    `"cancelled"`. `seed_fn` can supply the starting count for the configured
+    window search once wire preparation succeeds. Returning None (or no
     seed_fn) runs the W-ary search at configured accuracy instead.
     """
     validate_route(tech.cfg, tech.catalog, tech.stack, route,
@@ -759,7 +1102,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         raise RouteError(f"sigma: must be finite and at least 0, got {sigma_multiplier}")
     check_variation_sigma(tech.cfg, sigma_multiplier)
     max_stages = tech.cfg.max_stages
-    batch = max(1, tech.workers // 2) if batch is None else max(1, batch)
+    batch = _solve_slots(tech, batch, executor)
     say = progress or (lambda _msg: None)
     default_simulate = simulate_fn is simulate
     if executor is not None:
@@ -865,14 +1208,16 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                  "pass" if probe.worst_tran_s() <= max_tran_s else "over")
 
     inflight = {}
-    width = min(batch, getattr(tech.cfg, "probe_window", 2))
+    width = max(batch, int(getattr(tech.cfg, "probe_window", 2)))
+    polarity_cache: dict = {}
     decision = None
     if coarse_verify:
         to_verify = [n for n in coarse_verify if n not in done and n not in failures]
         cancelled = False
         if to_verify:
             cancelled, _kept = _dispatch(
-                tech, route, to_verify, cancel, simulate_fn, scope, len(to_verify),
+                tech, route, to_verify, cancel, simulate_fn, scope,
+                max(1, min(batch, len(to_verify))),
                 done, failures, say=say, on_probe=on_probe,
                 on_failure=lambda n, e: note(n, e, "verify"),
                 stop=lambda: stop_on_failure and bool(failures),
@@ -902,7 +1247,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                         tech, route, max_tran_s, max_tran_ns, max_stages, width,
                         cancel, simulate_fn, scope, done, failures, note, on_probe,
                         say, stop_on_failure=stop_on_failure,
-                        on_warning=warnings.append)
+                        on_warning=warnings.append, slots=batch)
                     decision = "configured_search"
                 else:
                     status, chosen, error, error_logs = "cannot_meet", None, None, ()
@@ -911,13 +1256,15 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
         status, chosen, error, error_logs = _aimed_search(
             tech, route, coarse_n, max_tran_s, max_tran_ns, max_stages,
             width, cancel, simulate_fn, scope, done, failures, note, on_probe, say,
-            stop_on_failure=stop_on_failure)
+            stop_on_failure=stop_on_failure, slots=batch,
+            polarity_cache=polarity_cache)
         decision = "coarse_start"
     else:
         status, chosen, error, error_logs = _wary_search(
             tech, route, max_tran_s, max_tran_ns, max_stages, width, cancel,
             simulate_fn, scope, done, failures, note, on_probe, say,
-            stop_on_failure=stop_on_failure, on_warning=warnings.append)
+            stop_on_failure=stop_on_failure, on_warning=warnings.append,
+            slots=batch)
         if fast_seed is not None:
             decision = "configured_search"
 
@@ -956,7 +1303,8 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
              extra_probes, interrupted) = _fix_polarity(
                 tech, route, chosen, max_tran_s, cancel, say, simulate_fn, done,
                 failures, scope, batch, note, inflight, max_tran_ns=max_tran_ns,
-                sigma_multiplier=sigma_multiplier, stop_on_failure=stop_on_failure)
+                sigma_multiplier=sigma_multiplier, stop_on_failure=stop_on_failure,
+                prefetched=polarity_cache)
         except Cancelled:
             interrupted = "cancelled"
         # A cancel can also land while a cached candidate returns normally, so
@@ -969,6 +1317,20 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             warnings, extra_probes = [], []
             if interrupted == "failed" and failures:
                 error, error_logs = _first_failure(failures)
+
+    # Account for any other restorer probe the window prefetched. Canceled
+    # speculative probes never reach the cache; completed ones still cost a
+    # launch and belong in the recorded probes (and failures they reported).
+    known_keys = {p.key for p in done.values()} | {p.key for p in extra_probes}
+    for n, cached in polarity_cache.items():
+        kind, payload = cached
+        if kind == "probe":
+            if payload.key not in known_keys:
+                extra_probes.append(payload)
+                known_keys.add(payload.key)
+        elif kind == "error" and status != "cancelled" and isinstance(
+                payload, SimulationFailed):
+            note(n, payload, "restorer")
 
     if status == "cannot_meet":
         infeasible_ns = [n for n in sorted(done) if done[n].infeasible is not None]

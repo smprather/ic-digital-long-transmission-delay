@@ -1137,7 +1137,7 @@ def test_abort_on_failure_stops_the_search(pdk, tmp_path):
     assert found.aborted_by is not None
     assert found.aborted_by.status == "failed"
     assert found.aborted_by.reason == "boom"
-    assert found.waves == 2 and len(waves) == 2  # reference and seed only
+    assert found.waves == 1 and len(waves) == 1  # reference and seed share wave 1
     assert all(extra.get("stop_on_failure") is True for _cancel, extra in extras)
     assert extras[0][0] is not None  # solves ran under the run-local token
     assert extras[0][0].cancelled  # the first failure cancelled it
@@ -1158,7 +1158,7 @@ def test_a_failed_reference_aborts_before_the_first_wave(pdk, tmp_path):
     assert found.stopped == "aborted"
     assert found.aborted_by is not None and found.aborted_by.reason == "ref boom"
     assert found.waves == 1 and len(waves) == 1
-    assert len(found.rows) == 1
+    assert any(row.status == "failed" and row.reason == "ref boom" for row in found.rows)
 
 
 @pytest.mark.parametrize("outcome", ["cancelled", "failed"])
@@ -1179,3 +1179,48 @@ def test_a_user_cancel_is_not_an_abort(pdk, tmp_path, outcome):
     assert found.stopped == "cancelled"
     if outcome == "cancelled":
         assert found.aborted_by is None
+
+
+# --- reference shares the seed wave ---------------------------------------------
+
+def test_reference_runs_inside_the_seed_wave(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    # drive 1 is the only in-domain drive; the default drive 4 is the external
+    # reference. Both must run in the same seed wave.
+    p = problem(free={"drive": [1]})
+    waves = []
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=landscape(tech),
+                       on_wave=lambda rows: waves.append(rows))
+    assert waves
+    seed_wave = waves[0]
+    assert {row.route.drive for row in seed_wave} == {1, 4}
+    assert all(row.wave == 1 for row in seed_wave)
+    assert found.rows[0].route.drive == 4
+    assert found.rows[0].max_tran_ns == p.max_tran_ns
+    assert any(row.route.drive == 1 for row in found.rows[1:])
+
+
+def test_reference_normalisers_land_before_the_seed_wave_barrier(pdk, tmp_path):
+    tech = fake_tech(pdk, tmp_path)
+    p = problem(free={"drive": [1]}, weights={"delay": 1.0, "energy": 1.0, "area": 0.0})
+    refs = {}
+    gate = threading.Event()
+    seen = {}
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        if route.drive == 4:  # the excluded default reference
+            return measured(route, limit, 2e-9, 4e-12)
+        assert gate.wait(5), "the reference row never landed"
+        seen["refs"] = dict(refs)
+        return measured(route, limit, 1e-9, 1e-12)
+
+    def on_row(row):
+        if row.route.drive == 4:
+            gate.set()
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, p, solve_fn=fake, refs=refs, on_row=on_row)
+    assert seen["refs"].get("delay") == 2e-9
+    assert found.refs == {"delay": 2e-9, "energy": 4e-12}

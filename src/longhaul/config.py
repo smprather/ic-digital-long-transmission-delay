@@ -230,7 +230,8 @@ class Config:
     deck_lines: tuple[str, ...] = ()  # spice.deck_lines: extra SPICE lines inserted in every deck
     rc_backend: str = "magic"  # rc.backend: "magic" or a "module:callable" site factory
     shield_tap_um: float = 50.0  # side_routes.shield_tap_um
-    # solve.probe_window: counts probed per aimed round; also not in the probe key.
+    # solve.probe_window: minimum width of a stage-count search round; the
+    # solve's slot budget widens it. Also not in the probe key.
     probe_window: int = 2
     local_max_jobs: int = 0  # execution.local_max_jobs: 0 uses automatic scheduling
     lef_ignore_layers: tuple[str, ...] = ()  # lef.ignore_layers: tech-LEF layers to drop
@@ -1209,7 +1210,7 @@ def _max_tran_range_ns(root: dict) -> tuple[float, float]:
 
 
 def _probe_window(root: dict) -> int:
-    """`solve.probe_window`: counts probed per aimed round, at least 1."""
+    """`solve.probe_window`: minimum search-round width, at least 1."""
     value = _optional_scalar(root, "solve.probe_window", "int")
     if value is None:
         return 2
