@@ -360,11 +360,9 @@ def test_weak_driver_on_wide_wire_does_not_fail(tech):
     # pi_per_span=1: asserts are finiteness/status only, not wire accuracy.
     tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
     # buf_1 on a 10x-wide wire (2 cuts): the driver's R*C needs far more than the wire's RC.
-    # 500 um (not 5000) at a 14 ns period with a 1.0 ns limit: with the
-    # limit's ~1.7 ns input ramp the delay there is ~5.5 ns, so a 7 ns
-    # half-window settles (at the original 2.5 ns limit the ramp alone
-    # needs a 4.2 ns half-window on top of that delay); asserts are
-    # finiteness/status only.
+    # 500 um (not 5000) at a 14 ns period: the pre-driver's short stimulus
+    # ramp leaves a 7 ns half-window for the ~5.5 ns delay to settle; asserts
+    # are finiteness/status only.
     from longhaul.sides import SideRoutes
 
     r = replace(default_route(tech.cfg, tech.catalog, tech.stack), drive=1,
@@ -1436,6 +1434,23 @@ def test_solve_records_the_sigma_multiplier(tmp_tech, route):
     # Variation changes no probe and no decision.
     assert [k["key"] for k in base.probe_keys] == [k["key"] for k in one.probe_keys]
     assert base.status == one.status == "met"
+
+
+def test_a_sigma_override_refuses_an_explicit_ocv_sigma_skip(tmp_tech, route):
+    import types
+
+    from longhaul.config import check_variation_sigma
+    from longhaul.errors import ConfigError
+
+    cfg = replace(tmp_tech.cfg, variation_sigma=0.0,
+                  liberty_skip_kinds=tuple(sorted(
+                      {*tmp_tech.cfg.liberty_skip_kinds, "ocv_sigma"})))
+    tech = types.SimpleNamespace(**{**vars(tmp_tech), "cfg": cfg})
+    with pytest.raises(ConfigError, match=r"liberty\.skip_kinds.*longhaul check"):
+        solve(tech, route, 0.5, simulate_fn=fake({1: 10}), sigma=1.0)
+    check_variation_sigma(tech.cfg, 0.0)  # zero sigma is still allowed
+    ok = solve(tech, route, 0.5, simulate_fn=fake({1: 10}), sigma=0.0)
+    assert ok.status == "met" and ok.sigma_multiplier == 0.0
 
 
 @pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf"), True])

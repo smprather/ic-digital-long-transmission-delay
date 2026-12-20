@@ -142,7 +142,7 @@ def test_ngspice_native_matches_python_evaluation(pdk, tmp_path):
         cells.append(end.cell)
     deck = build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "rise",
                       end=end,
-                      netlists={c.name: pdk.cfg.netlists[0] for c in cells})
+                      netlists={c.name: pdk.cfg.netlists[0] for c in cells}, drive_ohms=1000.0)
     signals = saved_signals(deck.measures, deck.waveform)
     lines = deck.text.replace(
         "set wr_singlescale", "set wr_singlescale\nset numdgt=12").splitlines()

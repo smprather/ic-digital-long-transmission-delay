@@ -105,9 +105,10 @@ class LsfSettings:
 
 
 # Every Liberty table kind longhaul never reads: the catalog reads only
-# cell_delay and ocv_sigma tables, plus pin capacitances (scalars, not
-# tables). Transition tables are never read (the stage estimate is gone) and
-# are always skipped below. These are skipped at the byte level by default.
+# ocv_sigma tables (when present; skipped only if the user lists it), plus pin
+# capacitances (scalars, not tables). cell_delay and transition tables are
+# never read and are always skipped below. These are skipped at the byte level
+# by default.
 # The parser's family aliases for skip_kinds (its error message lists the same).
 _SKIP_KIND_ALIASES = frozenset({
     "ccsn", "output_current", "ccst", "ccsp", "driver_waveform", "internal_power",
@@ -117,7 +118,7 @@ _SKIP_KIND_ALIASES = frozenset({
 DEFAULT_LIBERTY_SKIP_KINDS: tuple[str, ...] = (
     "ccsn", "output_current", "driver_waveform", "internal_power", "constraint",
     "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
-    "dynamic_current", "transition")
+    "dynamic_current", "cell_delay", "transition")
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,8 @@ class Config:
     vdd_boost_pct: Range
     default_max_tran_ns: float
     max_tran_step_ns: float
+    stimulus_ramp_ns: float
+    max_tran_range_ns: tuple[float, float]
     max_stages: int
     tran_step_ps: float | None  # None when tran_step is "auto"
     tran_step_auto: bool
@@ -1068,6 +1071,42 @@ def _model_key_list(entry: dict, key: str, where: str) -> tuple[str, ...]:
         f"strings, got {value!r}")
 
 
+DEFAULT_STIMULUS_RAMP_NS = 0.03
+DEFAULT_MAX_TRAN_RANGE_NS: tuple[float, float] = (0.01, 2.0)
+
+
+def _stimulus_ramp_ns(root: dict) -> float:
+    """`solve.stimulus_ramp_ns`: full-swing ideal ramp into the pre-driver, in ns."""
+    value = _optional_positive(root, "solve.stimulus_ramp_ns", DEFAULT_STIMULUS_RAMP_NS)
+    return value
+
+
+def _max_tran_range_ns(root: dict) -> tuple[float, float]:
+    """`solve.max_tran_range_ns`: the [low, high] limit span in ns before grid rounding."""
+    solve = root.get("solve")
+    if not isinstance(solve, dict) or "max_tran_range_ns" not in solve:
+        return DEFAULT_MAX_TRAN_RANGE_NS
+    value = solve["max_tran_range_ns"]
+    if not isinstance(value, list) or len(value) != 2:
+        raise ConfigError(
+            "config key solve.max_tran_range_ns must be a list of two positive "
+            f"floats, got {value!r}")
+    bounds = []
+    for item in value:
+        if (isinstance(item, bool) or not isinstance(item, (int, float))
+                or not (math.isfinite(float(item)) and float(item) > 0)):
+            raise ConfigError(
+                "config key solve.max_tran_range_ns must hold two finite positive "
+                f"floats, got {value!r}")
+        bounds.append(float(item))
+    low, high = bounds
+    if low >= high:
+        raise ConfigError(
+            "config key solve.max_tran_range_ns must have low < high, "
+            f"got {low!r}..{high!r}")
+    return low, high
+
+
 def _probe_window(root: dict) -> int:
     """`solve.probe_window`: counts probed per aimed round, at least 1."""
     value = _optional_scalar(root, "solve.probe_window", "int")
@@ -1110,22 +1149,41 @@ def _liberty_index_dir(root: dict, base: Path) -> Path | None:
     return _asset(value, base) if value else None
 
 
+def check_variation_sigma(cfg: Config, sigma: float) -> None:
+    """Refuse a positive N-sigma when `liberty.skip_kinds` skips `ocv_sigma`.
+
+    Reading the LVF tables is the only way a positive sigma can report a
+    variation window; skipping them with a positive sigma would silently
+    report zero sigma, so it is a config error naming skip_kinds and check.
+    """
+    if sigma > 0 and "ocv_sigma" in cfg.liberty_skip_kinds:
+        raise ConfigError(
+            "liberty.skip_kinds skips 'ocv_sigma', so no Liberty variation "
+            f"tables are loaded, but the variation N sigma is {sigma:g}; "
+            "remove 'ocv_sigma' from liberty.skip_kinds or set N sigma to 0, "
+            "then run longhaul check --config "
+            f"{cfg.path}")
+
+
 def _liberty_skip_kinds(root: dict) -> tuple[str, ...]:
     """[liberty] skip_kinds: table kinds the parser skips at the byte level.
 
-    Absent means the default set (everything longhaul never reads). The
-    transition tables are always skipped: a config's own list that omits
-    `transition` gets it added, with no error. Unknown kinds are refused here,
-    at config load, with the parser's own error text: its validation runs
-    before any file I/O, so a probe parse of a missing file refuses an
-    unknown kind and fails on the missing file for a valid one."""
+    Absent means the default set. `cell_delay` and `transition` are always
+    skipped (a configured list omitting either gets it added, with no error);
+    `ocv_sigma` is skipped only when the user lists it, and a positive N sigma
+    with that skip is refused by `check_variation_sigma`. Unknown kinds are
+    refused here, at config load, with the parser's own error text: its
+    validation runs before any file I/O, so a probe parse of a missing file
+    refuses an unknown kind and fails on the missing file for a valid one."""
     table = root.get("liberty")
     if not isinstance(table, dict) or "skip_kinds" not in table:
-        return DEFAULT_LIBERTY_SKIP_KINDS
-    kinds = tuple(_typed(item, "str", "liberty.skip_kinds")
-                  for item in _list(root, "liberty.skip_kinds"))
-    if "transition" not in kinds:
-        kinds = (*kinds, "transition")
+        kinds = DEFAULT_LIBERTY_SKIP_KINDS
+    else:
+        kinds = tuple(_typed(item, "str", "liberty.skip_kinds")
+                      for item in _list(root, "liberty.skip_kinds"))
+    for kind in ("cell_delay", "transition"):
+        if kind not in kinds:
+            kinds = (*kinds, kind)
     # Family aliases need no probe; anything else may be an exact table
     # group name, which only the parser can judge. Its validation runs
     # before any file I/O, so a probe parse of a missing file refuses an
@@ -1221,6 +1279,7 @@ def _check_values(cfg: Config) -> None:
         raise ConfigError(
             f"config key variation.sigma ({cfg.variation_sigma:g}) cannot exceed "
             f"variation.sigma_max ({cfg.variation_sigma_max:g})")
+    check_variation_sigma(cfg, cfg.variation_sigma)
 
 
 def load_config(path: Path) -> Config:
@@ -1368,6 +1427,8 @@ def _config_from_root(path: Path, root: dict) -> Config:
         vdd_boost_pct=_optional_vdd_boost_range(root, "supply.vdd_boost_pct"),
         default_max_tran_ns=_positive(root, "solve.default_max_tran_ns"),
         max_tran_step_ns=_positive(root, "solve.max_tran_step_ns"),
+        stimulus_ramp_ns=_stimulus_ramp_ns(root),
+        max_tran_range_ns=_max_tran_range_ns(root),
         max_stages=_scalar(root, "solve.max_stages", "int"),
         tran_step_ps=tran_step_ps,
         tran_step_auto=tran_step_auto,

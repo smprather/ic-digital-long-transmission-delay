@@ -36,7 +36,8 @@ def _circuit(pdk):
     if end.cell is not None:
         cells.append(end.cell)
     return build_circuit(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "rise", end=end,
-                         netlists={c.name: cfg.netlists[0] for c in cells})
+                         netlists={c.name: cfg.netlists[0] for c in cells},
+                         drive_ohms=1000.0)
 
 
 def test_both_decks_carry_the_shared_cards_unchanged(pdk):
@@ -154,7 +155,8 @@ def test_osdi_modules_are_refused_under_spectre(pdk):
     cells = [pdk.catalog.get(r.vth, r.family, r.drive), end.cell]
     with pytest.raises(ConfigError, match=r"spice\.osdi"):
         build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "rise", end=end,
-                           netlists={c.name: cfg.netlists[0] for c in cells if c is not None})
+                           netlists={c.name: cfg.netlists[0] for c in cells if c is not None},
+                           drive_ohms=1000.0)
 
 
 _FAKE_SPECTRE = """#!/bin/sh
@@ -195,7 +197,8 @@ def _spectre_deck(pdk, r=None):
     if end.cell is not None:
         cells.append(end.cell)
     return build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "cycle", end=end,
-                              netlists={c.name: cfg.netlists[0] for c in cells})
+                              netlists={c.name: cfg.netlists[0] for c in cells},
+                              drive_ohms=1000.0)
 
 
 def _ideal_psf(pdk, tmp_path, held=False, deck=None):
@@ -387,7 +390,7 @@ def test_spectre_output_built_from_ngspice_waveforms_measures_like_ngspice(pdk, 
         cells.append(end.cell)
     netlists = {c.name: cfg.netlists[0] for c in cells}
     ng_deck = build_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "cycle", end=end,
-                         netlists=netlists)
+                         netlists=netlists, drive_ohms=1000.0)
     signals = saved_signals(ng_deck.measures, ng_deck.waveform)
     lines = ng_deck.text.replace("set wr_singlescale",
                                  "set wr_singlescale\nset numdgt=12").splitlines()
@@ -446,7 +449,7 @@ def test_spectre_measures_an_active_cycle_like_ngspice(pdk, tmp_path, monkeypatc
         cells.append(end.cell)
     netlists = {c.name: cfg.netlists[0] for c in cells}
     ng_deck = build_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3, "cycle", end=end,
-                         netlists=netlists)
+                         netlists=netlists, drive_ohms=1000.0)
     assert ng_deck.edge == "cycle"
     signals = saved_signals(ng_deck.measures, ng_deck.waveform)
     lines = ng_deck.text.replace("set wr_singlescale",
@@ -475,7 +478,7 @@ def test_spectre_measures_an_active_cycle_like_ngspice(pdk, tmp_path, monkeypatc
 
     sp_cfg = replace(cfg, osdi=())
     sp_deck = build_spectre_deck(sp_cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 3,
-                                 "cycle", end=end, netlists=netlists)
+                                 "cycle", end=end, netlists=netlists, drive_ohms=1000.0)
     sp_out = SpectreTransientBackend("fake").run_deck(sp_deck, tmp_path / "sp", None)
     assert set(sp_out.values) == set(ng_out.values)
     for name in ng_out.values:
@@ -571,7 +574,7 @@ def test_spectre_deck_inserts_user_deck_lines_and_restores_spice_lang(pdk):
     spice_only = replace(pdk.cfg, osdi=(), deck_lines=(".option reltol=1e-4",))
     lines = build_spectre_deck(
         spice_only, pdk.pvt, pdk.th, pdk.catalog, r, wire, 2, "cycle",
-        end=end, netlists=netlists).text.splitlines()
+        end=end, netlists=netlists, drive_ohms=1000.0).text.splitlines()
     at = lines.index("* User-configured deck lines (spice.deck_lines).")
     assert lines[at - 1] == "simulator lang=spice"
     assert lines[at + 1:] == [".option reltol=1e-4", ".end"]
@@ -582,7 +585,7 @@ def test_spectre_deck_inserts_user_deck_lines_and_restores_spice_lang(pdk):
     ))
     lines2 = build_spectre_deck(
         switched, pdk.pvt, pdk.th, pdk.catalog, r, wire, 2, "cycle",
-        end=end, netlists=netlists).text.splitlines()
+        end=end, netlists=netlists, drive_ohms=1000.0).text.splitlines()
     at2 = lines2.index("* User-configured deck lines (spice.deck_lines).")
     assert lines2[at2 + 1:] == [
         "simulator lang=spectre",

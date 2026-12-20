@@ -149,7 +149,8 @@ def end_spec(cfg: Config, catalog: Catalog, route: RouteInputs,
 
 
 def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
-                wire: WireModel, end: EndSpec, n_stages: int) -> RouteFacts:
+                wire: WireModel, end: EndSpec, n_stages: int,
+                drive_ohms: float) -> RouteFacts:
     """Wire totals, the switched capacitance and the cell facts for `n_stages` stages."""
     cell = catalog.get(route.vth, route.family, route.drive)
     r_total = wire.r_ohm_per_um * route.length_um
@@ -180,7 +181,7 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
         r_total_ohm=r_total,
         c_total_f=c_total,
         c_sw_f=c_sw,
-        drive_ohms=cell.drive_ohms,
+        drive_ohms=drive_ohms,
         via_up_ohm=wire.via_up_ohm,
         # An open end has no final via: the deck stops at the last wire node.
         via_down_end_ohm=0.0 if end.kind == "open" else wire.via_down_end_ohm,
@@ -209,12 +210,10 @@ def route_facts(cfg: Config, pvt: Pvt, catalog: Catalog, route: RouteInputs,
     )
 
 
-def tran_bounds_ns(cfg: Config, th: Thresholds, cell: Cell) -> tuple[float, float]:
-    """The .tran max-slew range (ns) for a start cell, on the max_tran_step_ns grid."""
-    scale = th.time_unit_s * 1e9
+def tran_bounds_ns(cfg: Config) -> tuple[float, float]:
+    """The max-transition slider/check range (ns), snapped to max_tran_step_ns."""
     step = cfg.max_tran_step_ns
-    low = min(cell.min_slew_rise_in, cell.min_slew_fall_in) * scale
-    high = cell.max_slew * scale
+    low, high = cfg.max_tran_range_ns
     return (grid.value_at(0.0, step, math.ceil(low / step - 1e-9)),
             grid.value_at(0.0, step, math.floor(high / step + 1e-9)))
 

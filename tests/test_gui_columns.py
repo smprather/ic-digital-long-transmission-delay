@@ -152,6 +152,8 @@ def _layout_settings(cfg, *, order=None, hidden=None):
         "short_body_to_rail": cfg.reduce_short_body_to_rail,
         "merge_options": cfg.reduce_merge_options(),
         "probe_window": cfg.probe_window,
+        "stimulus_ramp_ns": cfg.stimulus_ramp_ns,
+        "max_tran_range_ns": cfg.max_tran_range_ns,
         "local_max_jobs": cfg.local_max_jobs,
         "execution_lsf": cfg.execution_lsf,
         "optimize_column_order": list(cfg.optimize_column_order if order is None else order),

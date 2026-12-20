@@ -160,8 +160,12 @@ def _cycle_values(deck, *, infeasible=False, q_rise=2e-13, q_fall=1.8e-13, i_ini
     measured = deck.n_stages + (1 if deck.end is not None and deck.end.kind == "restorer"
                                  else 0)
     values = {"q_rise": q_rise, "q_fall": q_fall, "i_init": i_init}
+    has_input_band = any(m.name.startswith("inlo_") for m in deck.measures)
     for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
         values[f"a_{edge}"] = base + 40e-12
+        if has_input_band:
+            values[f"inlo_{edge}"] = base + 35e-12
+            values[f"inhi_{edge}"] = base + 65e-12
         for k in range(1, measured + 1):
             at = base + 40e-12 + k * 80e-12
             values[f"lo{k}_{edge}"] = at - 8e-12
@@ -524,6 +528,28 @@ def test_the_first_stage_starts_from_max_tran(pdk, tmp_path, monkeypatch):
     assert any(f"{QUIET_S + ramp:.12g}" in text for text in texts)
     # The limit is part of the probe: another limit is another probe.
     other = simulate(tech, r, 2, max_tran_ns=0.5)
+    assert other.key != first.key
+
+
+def test_without_a_limit_the_stimulus_is_the_config_predriver_ramp(
+        pdk, tmp_path, monkeypatch):
+    from longhaul.deck import QUIET_S
+
+    tech = fake_tech(pdk, tmp_path)
+    texts = []
+    base = good_runner()
+
+    def runner(make_deck, workdir, cancel, retries=3):
+        texts.append(make_deck(None).text)
+        return base(make_deck, workdir, cancel, retries)
+
+    patch_runner(monkeypatch, tech, runner)
+    r = route(pdk, length_um=2000.0)
+    first = simulate(tech, r, 2)
+    ramp = pdk.cfg.stimulus_ramp_ns * 1e-9
+    assert any(f"{QUIET_S + ramp:.12g}" in text for text in texts)
+    assert any("VIN pre 0 PWL(" in text and "XP in pre vdd 0 " in text for text in texts)
+    other = simulate(tech, r, 2, max_tran_ns=0.25)
     assert other.key != first.key
 
 
@@ -1236,6 +1262,20 @@ def test_the_first_stage_slew_is_the_limit_in_table_units(pdk, tmp_path, monkeyp
     # The physical ramp is twice as long, so the measured crossing / derate = limit.
     ramp = max_tran_ramp_seconds(tech.th, "rise", 0.25)
     assert ramp == pytest.approx(0.5e-9 / 0.6, rel=1e-9, abs=0.0)
+    assert len(p.stage_sigma_rise_late_s) == 1
+
+
+def test_the_first_stage_slew_without_a_limit_is_the_measured_predriver_output(
+        pdk, tmp_path, monkeypatch):
+    tech = fake_tech(pdk, tmp_path)
+    variation = RecordingVariation()
+    tech = _with_variation(tech, variation)
+    tech.th = replace(pdk.th, slew_derate=2.0)
+    patch_runner(monkeypatch, tech, good_runner())
+    p = simulate(tech, route(pdk, length_um=2000.0), 1)
+    # The fake pre-driver output crosses its 20-80% band over 30 ps; the
+    # library declares a 2x derate, so the table slew is 15 ps.
+    assert variation.calls[0][1] == pytest.approx(15e-12, rel=1e-12, abs=0.0)
     assert len(p.stage_sigma_rise_late_s) == 1
 
 

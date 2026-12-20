@@ -230,9 +230,10 @@ config simulates the slow corner (SS, 1.08 V, 125 °C). See the
 and PDK bring-up reference, including for coding agents. Only cells matching `[cells] regex` are parsed from each library, in
 one pass, so a cell the regex misses is absent from the catalog, not just
 unused. The libraries parse in parallel up to a memory-sized pool — the
-largest estimated peaks (2.7x each file's decompressed size with the default
-`skip_kinds`, 3.6x without; the size of a `.gz` comes from its trailer) that
-fit in 80% of the memory available to the process — under a whole-process
+largest estimated peaks (2.2x each file's decompressed size with the default
+`skip_kinds` that skip `cell_delay` too, 3.6x without; the size of a `.gz`
+comes from its trailer) that fit in 80% of the memory available to the
+process — under a whole-process
 ceiling of the memory the process already holds plus 90% of what is
 available, so a large library set cannot OOM the host. `[liberty] workers`
 pins the pool size instead (0 = automatic); a pin can run more parses than
@@ -252,10 +253,15 @@ exceeds the ceiling and noting the files that will stream.
 level in the first place — by default everything longhaul never reads
 (`ccsn`, `output_current`, `driver_waveform`, `internal_power`,
 `constraint`, `ccst`, `ccsp`, `retaining`, `receiver_capacitance`,
-`electromigration`, `dynamic_current`, `transition`; it keeps `cell_delay`,
-`ocv_sigma` and the pin capacitances). Transition tables are always skipped:
-a configured list that omits `transition` gets it added, and an empty list
-skips nothing else. `longhaul doctor` prints the active list.
+`electromigration`, `dynamic_current`, `cell_delay`, `transition`; it keeps
+`ocv_sigma` when the library carries it and the pin capacitances). `cell_delay`
+and `transition` tables are always skipped: a configured list that omits
+either gets it added. `ocv_sigma` is read whenever the library has LVF tables
+unless the user lists `ocv_sigma` in `skip_kinds`; that skip is allowed with
+`[variation] sigma = 0`, but any positive sigma (config, solve-file/override or
+GUI slider) is then an error naming `liberty.skip_kinds` and `longhaul check`,
+never a silent zero sigma. An empty list skips nothing else. `longhaul doctor`
+prints the active list.
 
 While the technology loads, every CLI command run on a terminal shows a
 progress bar on stderr, except `doctor` (whose `load_tech` call does not pass a
@@ -388,9 +394,18 @@ Every cell output is biased with a `.nodeset` at its settled pre-edge level
 operating point converge without biasing the transient; the decks do not use
 `.ic` or `uic`.
 
-The first stage starts from the run's max transition limit (`max_tran_ns`), not
-from the cell's minimum slew: the input is the worst edge the limit allows. A
-probe is therefore limit-specific, and the limit is part of its cache key.
+With a transition limit (`max_tran_ns`), the stage 1 input is driven directly
+by an ideal square-wave ramp whose full-swing rise and fall ramps are sized so
+that the derated threshold crossing is the limit; the limit is therefore part
+of the deck text and the probe key, and each limit has its own probes. Without
+a limit (the optional no-limit deck/probe API path), stage 1 input is driven by
+a pre-driver, a copy of the repeater cell (same Vth, family and drive), from an
+ideal square-wave ramp whose full-swing edge is `[solve] stimulus_ramp_ns`
+(default 0.03 ns). That pre-driver itself is inverting when the cell inverts,
+so stage 1 input (`in`, the pre-driver output) still rises in the rise window;
+launched side routes get the same pre-driver copies on the no-limit path. The
+pre-driver is not a stage: it is not counted in N, cell area or route supply
+energy, and delay starts at its output as the old ramp midpoint did.
 
 ### Simulators, wire RC and vias
 
@@ -703,7 +718,8 @@ bracket's high end, the smallest verified count after a coarse cannot-meet, or
 When the Liberty library carries LVF early/late sigma tables
 (`ocv_sigma_cell_rise`, `ocv_sigma_cell_fall`), each simulated stage is looked
 up at the operating point it actually ran at: the previous stage's measured
-transition (or `max_tran_ns` for the first stage), and the stage's load. The
+transition (the limit, or the pre-driver output's measured 20-80% transition
+when no limit is set, for stage 1), and the stage's load. The
 load is the wire segment's extracted capacitance (raw ground plus
 coupling, before any plane scale) plus the next cell's input
 capacitance; the plane scales model switching on the signal routes
@@ -724,12 +740,14 @@ edge** (the one with the largest late variation delay):
 The arrival window is late − early = N·(σ_early + σ_late). The JSON also names
 the critical edge and carries each edge's base, sigmas and bounds; the existing
 `delay_worst_s` remains the larger nominal edge even when the late-critical edge
-is the other one. `[variation] sigma` sets the default N (default 3, `0`
-disables variation); the Solve, Sweep and Optimize tabs each have their own
-control, so N can be tinkered per run. It is never an optimizer search knob.
-With `N = 0`, or a library without LVF data,
-the bounds collapse onto the base delay and the window is zero. Per-edge values
-and the per-stage sigma arrays are in the JSON.
+is the other one. `[variation] sigma` sets the default N (default 3; `0`
+reports zero sigma unless overridden); the Solve, Sweep and Optimize tabs each
+have their own control, so N can be tinkered per run. It is never an optimizer
+search knob. The LVF tables are read whenever the library has them unless
+`ocv_sigma` is listed in `[liberty] skip_kinds`; with an explicit skip, any
+positive N sigma is an error rather than silent zeros. With `N = 0`, or a
+library without LVF data, the bounds collapse onto the base delay and the
+window is zero. Per-edge values and the per-stage sigma arrays are in the JSON.
 
 The synthetic development library at
 `src/longhaul/demo/ihp-sg13cmos5l/liberty-variation/` adds 2 % early and 3 %
@@ -913,10 +931,19 @@ series IR drop, every cell shares the same supply-pin drop, and the
 aligned-neighbor copies need the neighbor rail to track the victim's. Energy
 (`VDD * q`) and the IR drops are likewise reckoned at the applied supply.
 
-The Liberty delay, capacitance and LVF variation (sigma) tables are read
-directly at the library voltage — no voltage extrapolation is performed,
-because the cell's local rail after IR drop is intended to sit near the
-library voltage. Transition tables are never read.
+The Liberty pin capacitances and (unless `ocv_sigma` is explicitly skipped)
+LVF sigma tables are read directly at the library voltage — no voltage
+extrapolation is performed, because the cell's local rail after IR drop is
+intended to sit near the library voltage. Liberty timing tables (`cell_delay`,
+`transition`) are never read. Cell drive resistance is measured once per cell
+on the local machine by one tiny ngspice deck: a pre-driver copy drives two
+copies of the cell loaded with `C1 = 4*Cin` and `C2 = 16*Cin`, the 50%-50% rise
+and fall delays give `(d2 - d1) / (C2 - C1)`, and the larger edge's slope is the
+drive resistance. The deck uses the same models, corner, temperature and rails
+as probes; the result is cached at `cache/drive/<key>.json` (canonicalised and
+readable through `--cache-from`) and feeds the auto transient-step estimate and
+the Elmore figure. The drive deck's pre-driver uses `solve.stimulus_ramp_ns`,
+independent of the route's `max_tran_ns`.
 
 Two supply outputs report the result: `vdd_v` ("Supply VDD") is the applied
 supply behind the series resistance, and `cell_vdd_min_v` ("Cell pin VDD
@@ -1016,7 +1043,8 @@ or measures against is range-checked and named in the error
 (`solve.max_stages`, `path.pi_per_span`, `path.default_length_um`,
 `cells.default_drive`, `wire.via_cuts.default`,
 `side_routes.shield_tap_um`, `rc.tc_reference_c`,
-`measure.delay_target_swing_pct`). A config still holding
+`measure.delay_target_swing_pct`, `solve.stimulus_ramp_ns`,
+`solve.max_tran_range_ns`). A config still holding
 `[experimental] pull_ohms` is refused with
 `experimental.pull_ohms was removed in 0.10.0: side routes are always simulated; delete [experimental]`.
 The delay swing target
@@ -1060,12 +1088,13 @@ accepted by the demo parser and consumed only in non-GUI mode).
 
 ### Config updates
 
-Runs never write the config. The updater tracks an explicit registry of 12
+Runs never write the config. The updater tracks an explicit registry of 14
 optional keys (`config_update.OPTIONS`): `liberty.skip_kinds`,
 `liberty.index_dir`, `liberty.workers`, `execution.abort_on_failure`,
 `measure.ir_drop.window_start_pct`, `measure.ir_drop.window_end_pct`,
-`rc.backend`, `solve.probe_window`, `solve.tran_step_scale`,
-`spice.simulator`, `spice.simulator_args`, and `spice.deck_lines`. When a
+`rc.backend`, `solve.max_tran_range_ns`, `solve.probe_window`,
+`solve.stimulus_ramp_ns`, `solve.tran_step_scale`, `spice.simulator`,
+`spice.simulator_args`, and `spice.deck_lines`. When a
 main config file lacks one of those, it takes its
 default for the run, and the CLI prints `<file> was not updated. This run uses
 the default value for each missing option:` with the list, followed by the
@@ -1147,7 +1176,7 @@ progress bar (`doctor` calls `load_tech` without passing one).
 - **local simulation** runs one sample probe — the default route truncated to
   at most 1 mm, one stage — and prints its rise and fall delay and worst
   transition; it never reads or writes the probe cache, so a second doctor run
-  simulates again.
+  simulates again. (Its first probe may write a measured `cache/drive/` entry.)
 - **staged inputs** checks that every relative companion file named by a staged
   deck resolves beside its staged copy (the same staging the farm uses), and
   reports any unresolved companion as a `FAIL`.
@@ -2398,7 +2427,7 @@ from `--root PATH`, else `$LONGHAUL_ROOT`, else `<launch-dir>/longhaul`:
 
 ```
 <root>/runs/<YYYYMMDD-HHMMSS>-<pid>/
-  cache/          # probes.jsonl, solves.jsonl, probes/<key>/, seed-probes/, magic/, lpe/, lpe_views/, lpe_reduced/
+  cache/          # probes.jsonl, solves.jsonl, probes/<key>/, drive/<key>.json, seed-probes/, magic/, lpe/, lpe_views/, lpe_reduced/
   logs/           # one log per invocation (<command>.log); GUI uses gui.log + study logs
   tmp/            # scratch, matplotlib config, doctor staging
   assets/         # space-free symlink aliases for paths containing spaces
@@ -2414,8 +2443,8 @@ within one invocation (e.g. repeated probes in a solve/sweep/optimize run),
 within a GUI session, via `longhaul gui --resume` (which reopens the existing
 run directory and cache), or read-only from earlier runs via `longhaul gui
 --cache-from PATTERN ...` (see [`longhaul gui`](#longhaul-gui)). `cache-from`
-reads only `probes/<key>/`, `seed-probes/` and `solves.jsonl`; it never writes
-into an attached cache. The `cache/` directory holds:
+reads only `probes/<key>/`, `drive/`, `seed-probes/` and `solves.jsonl`; it
+never writes into an attached cache. The `cache/` directory holds:
 
 - `probes.jsonl`: one line per newly simulated probe (route, settings, N,
   delays, transitions, energy, plus farm execution provenance when applicable);
@@ -2429,6 +2458,11 @@ into an attached cache. The `cache/` directory holds:
   rejected runs and unreadable entries (published probe files: `cycle.sp`,
   `cycle.log`, `cycle_wave.dat`, `result.json`, `key.json`; farm runs add
   scheduler/packrat artifacts)
+- `drive/<key>.json`: one measured cell's drive resistance and its delay/load
+  record, keyed by the cell and drive-deck inputs with the same alias/cache
+  canonicalisation as probes; a failed measurement moves its deck and log to
+  `drive/failed/` and names them in the `ConfigError`. `--cache-from` reads
+  these files read-only too.
 - `seed-probes/<key>.json`: cached coarse-search crossings, read through from
   attached caches but only written into this run's own cache
 - `magic/<key>.json`: extracted wire capacitances
@@ -2448,13 +2482,16 @@ A probe's cache key is the digest of four parts: the simulator's identity
 string; each deck's text and measurement/waveform metadata; the content of
 every file those decks read (the `.include`, `.lib` and `pre_osdi` closure,
 including files reached through a model library); and the post-processing
-inputs longhaul reads outside the simulator (route, N, max transition, PVT,
-thresholds, wire model, end structure and the cells used). See
+inputs longhaul reads outside the simulator (route, N, max transition limit,
+PVT, thresholds, wire model, end structure and the cells used). The stimulus
+ramp reaches the key through the no-limit pre-driver deck text;
+`solve.max_tran_range_ns` is a GUI/check range only and never enters it. See
 [Cache identity details](#cache-identity-details).
 
-The max-transition limit is part of the key (see above), so each limit's probes
-are distinct. The variation multiplier is not: changing `[variation] sigma`
-re-derives the bounds from the sigma arrays already recorded in the probe.
+The max-transition limit is part of the key (see above), so each limit's
+probes are distinct. The variation multiplier is not: changing `[variation]
+sigma` re-derives the bounds from the sigma arrays already recorded in the
+probe.
 
 ### The technology revision
 
@@ -2588,6 +2625,7 @@ src/longhaul/
   run_dir.py        launch umbrella and per-run workspace layout
   catalog.py        Liberty → selectable cells
   liberty.py        find and load Liberty sources
+  drive.py          measured cell drive resistance (cached tiny deck)
   techlef.py        LEF layers and vias
   magic_cap.py      wire R/C from Magic extraction
   magic_rules.py    Magic tech rules

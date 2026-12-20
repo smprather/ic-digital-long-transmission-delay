@@ -36,7 +36,7 @@ def _circuit(pdk, sides, n=3, length=300.0, layer="Metal4", width_factor=1.0,
         cells.append(end.cell)
     circuit = build_active_circuit(
         cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, n, end=end,
-        netlists={c.name: pdk.cfg.netlists[0] for c in cells}, max_tran_ns=max_tran_ns)
+        netlists={c.name: pdk.cfg.netlists[0] for c in cells}, max_tran_ns=max_tran_ns, drive_ohms=1000.0)
     return circuit, wire
 
 
@@ -541,6 +541,34 @@ def test_launched_decks_are_unchanged(pdk):
     assert circuit.waveform[4] == Signal("v", "rsrc")
 
 
+def test_launched_sides_get_copy_predrivers_outside_route_energy(pdk):
+    sides = SideRoutes(20.0, Aggressor("same"), Aggressor("opposite"))
+    circuit, _wire = _circuit(pdk, sides)
+    cell = pdk.catalog.get("std", "buf", 4)
+    for side in ("l", "r"):
+        pre = _element(circuit, f"V{side}src")
+        assert pre[1] == f"{side}pre"
+        xp = _element(circuit, f"X{side}P")
+        # Output is the side source node rsrc or lsrc (stagger 0).
+        assert xp[1] == f"{side}src" and xp[2] == f"{side}pre"
+        assert xp[3:] == ["vddn", "0", cell.name]
+    # The side pre-driver is not a neighbor repeater (still N repeaters per side).
+    import re
+    for side in ("l", "r"):
+        assert len([line for line in circuit.elements
+                    if re.match(rf"^X{side}\d+ ", line)
+                    and line.split()[-1] == cell.name]) == 3
+
+
+def test_shield_and_static0_sides_get_no_predriver(pdk):
+    sides = SideRoutes(20.0, Aggressor("shield"), Aggressor("static0"))
+    circuit, _wire = _circuit(pdk, sides)
+    names = [line.split()[0] for line in circuit.elements]
+    assert "XlP" not in names and "XrP" not in names
+    assert "Vlsrc" in names and "Vrsrc" in names
+    assert _element(circuit, "Vrsrc")[1:] == ["rsrc", "0", "0"]
+
+
 def test_active_deck_ir_measures_victim_only(pdk):
     sides = SideRoutes(period_ns=5.0,
                        left=Aggressor("same"), right=Aggressor("opposite"))
@@ -601,7 +629,7 @@ def _active_deck(pdk, sides, *, n=2, length=300.0, kind=None, route_edit=None,
         cells.append(end.cell)
     circuit = build_active_circuit(
         cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, n, end=end,
-        netlists={c.name: cfg.netlists[0] for c in cells}, max_tran_ns=0.5)
+        netlists={c.name: cfg.netlists[0] for c in cells}, max_tran_ns=0.5, drive_ohms=1000.0)
     return render_ngspice(circuit, ()), route, wire
 
 

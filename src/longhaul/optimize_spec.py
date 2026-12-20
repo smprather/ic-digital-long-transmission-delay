@@ -466,7 +466,8 @@ def _grid(tech, knob: str, spec, where: str) -> Grid:
         if knob == "length_um":
             raise PlanError(f"{where}: give a range or a list, not \"all\"")
         if knob == "max_tran_ns":
-            # The transition limit has no config range: it is derived from the cell.
+            # Sweeps and the GUI bound limits to solve.max_tran_range_ns, but a
+            # study's free domain is given explicitly rather than expanded here.
             raise PlanError(f"{where}: give a range or a list, not \"all\"")
         rng = getattr(cfg, knob)
         return Grid(KnobRange(rng.min, rng.max, rng.step).values(where), rng.step)

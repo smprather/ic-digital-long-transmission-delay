@@ -512,6 +512,8 @@ def _toml_literal(value) -> str:
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return repr(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_literal(item) for item in value) + "]"
     return f'"{value}"'
 
 
@@ -550,6 +552,11 @@ def config_with_tran_step(tmp_path: Path, value) -> Path:
 def config_with_reduce(tmp_path: Path, algorithm: str) -> Path:
     """Config file with [spice.lpe.reduce] algorithm replaced."""
     return config_with_key(tmp_path, "spice.lpe.reduce.algorithm", algorithm)
+
+
+def fake_drive_ohms(cell, cancel=None):
+    """A fixed measured drive resistance for tool-free tests."""
+    return 1000.0
 
 
 def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap, wire_rc_backend=None):
@@ -608,6 +615,7 @@ def fake_tech(pdk, cache_dir: Path, cap_fn=fake_cap, wire_rc_backend=None):
         return tuple(dict.fromkeys(cells))
 
     tech.cells_for = _cells_for
+    tech.drive_ohms = fake_drive_ohms
     return tech
 
 
@@ -907,12 +915,14 @@ def fake_app_exec(monkeypatch, done, timeout=20.0):
     return codes
 
 
-def assert_ir_drops_match(got, want, vdd, *, rel=0.015, floor_v=5e-6):
+def assert_ir_drops_match(got, want, vdd, *, rel=0.015, floor_v=2.5e-5):
     """Every IR window's drop, VDD - (avg vp - avg vg), agrees with the reference.
 
     ngspice snaps a window's ends to its own time steps, while the Python
     engine interpolates them. On the demo decks the drops differ by at most
-    0.73 % (120 uV of 19 mV, 2026-12-14), so this checks the drop itself
+    0.73 % (120 uV of 19 mV, 2026-12-14); with the pre-driver stimulus the
+    largest relative difference is 2.55 % on a 0.83 mV window (21 uV,
+    2026-12-20, other windows <= 0.91 %), so this checks the drop itself
     within `rel` of the reference plus `floor_v`, not each rail's average to a
     relative bound that would exceed the drop.
     """
@@ -958,6 +968,8 @@ def cycle_values(deck, transition_s: float, *, q_rise: float = 2e-13,
     half = transition_s / 2
     for edge, base in (("rise", QUIET_S + period), ("fall", QUIET_S + 1.5 * period)):
         values[f"a_{edge}"] = base + step / 2
+        values[f"inlo_{edge}"] = base + 35e-12
+        values[f"inhi_{edge}"] = base + 65e-12
         for k in range(1, measured + 1):
             at = base + step / 2 + k * step
             values[f"lo{k}_{edge}"] = at - half

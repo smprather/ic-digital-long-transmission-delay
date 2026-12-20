@@ -63,7 +63,7 @@ def test_the_active_deck_is_pinned(pdk):
     end, netlists = _active_netlists(pdk, pdk.cfg, route, None)
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
     deck = build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, 3, "cycle",
-                      end=end, netlists=netlists, max_tran_ns=0.5)
+                      end=end, netlists=netlists, max_tran_ns=0.5, drive_ohms=1000.0)
     _check("deck_active_buf4_n3.sp", _portable(deck.text))
 
 
@@ -73,7 +73,7 @@ def test_the_active_spectre_deck_is_pinned(pdk):
     end, netlists = _active_netlists(pdk, cfg, route, None)
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
     deck = build_spectre_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, 3, "cycle",
-                              end=end, netlists=netlists, max_tran_ns=0.5)
+                              end=end, netlists=netlists, max_tran_ns=0.5, drive_ohms=1000.0)
     _check("spectre_active_buf4_n3.sp", _portable(deck.text))
 
 

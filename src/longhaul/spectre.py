@@ -92,7 +92,8 @@ def build_spectre_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog,
                        tstop_s: float | None = None,
                        end: EndSpec | None = None,
                        *, netlists: Mapping[str, Path],
-                       max_tran_ns: float | None = None) -> Deck:
+                       max_tran_ns: float | None = None,
+                       drive_ohms: float) -> Deck:
     """The Spectre deck for a route, from the same circuit `build_deck` builds.
 
     OSDI modules are ngspice's, so a config that lists any is refused rather
@@ -103,7 +104,8 @@ def build_spectre_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog,
             "spice.osdi must be empty under Spectre: OSDI modules load only "
             "through ngspice's pre_osdi")
     circuit = build_circuit(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
-                            end=end, netlists=netlists, max_tran_ns=max_tran_ns)
+                            end=end, netlists=netlists, max_tran_ns=max_tran_ns,
+                            drive_ohms=drive_ohms)
     return deck_from_circuit(circuit, render_spectre(circuit))
 
 
@@ -244,10 +246,12 @@ class SpectreTransientBackend(TransientSimBackend):
         end: EndSpec | None,
         netlists: Mapping[str, Path] | None,
         max_tran_ns: float | None = None,
+        *,
+        drive_ohms: float,
     ) -> Deck:
         return build_spectre_deck(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
                                   end=end, netlists=netlists or {},
-                                  max_tran_ns=max_tran_ns)
+                                  max_tran_ns=max_tran_ns, drive_ohms=drive_ohms)
 
     def _mode_switch(self) -> str | None:
         defaults = os.environ.get("spectre_DEFAULTS") or os.environ.get("SPECTRE_DEFAULTS", "")

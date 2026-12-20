@@ -41,7 +41,6 @@ from longhaul.deck import (
     ir_measures,
     max_tran_ramp_seconds,
     measured_arrivals,
-    ramp_seconds,
     tran_step_ps,
 )
 from longhaul.errors import RouteError
@@ -63,12 +62,14 @@ CYCLE = "cycle"
 def check_period(tech, route: RouteInputs, max_tran_ns: float | None) -> None:
     """Refuse a period whose half-cycle cannot contain the input ramp.
 
-    The slower of the cell's two input ramps (at the run's transition limit)
-    must fit strictly inside half the period.
+    With a transition limit the slower of the two limit ramps must fit in
+    half a period; without one it is the pre-driver's configured stimulus ramp.
     """
-    cell = tech.catalog.get(route.vth, route.family, route.drive)
-    slower_s = max(_ramp(cell, tech.th, "rise", max_tran_ns),
-                   _ramp(cell, tech.th, "fall", max_tran_ns))
+    if max_tran_ns is None:
+        slower_s = tech.cfg.stimulus_ramp_ns * 1e-9
+    else:
+        slower_s = max(max_tran_ramp_seconds(tech.th, "rise", max_tran_ns),
+                       max_tran_ramp_seconds(tech.th, "fall", max_tran_ns))
     half_ns = route.sides.period_ns / 2
     if not half_ns * 1e-9 > slower_s:
         raise RouteError(
@@ -162,12 +163,6 @@ def _pwl_text(points: Sequence[tuple[float, float]]) -> str:
     return "PWL(" + " ".join(tokens) + ")"
 
 
-def _ramp(cell: Cell, th: Thresholds, edge: str, max_tran_ns: float | None) -> float:
-    if max_tran_ns is None:
-        return ramp_seconds(cell, th, edge)
-    return max_tran_ramp_seconds(th, edge, max_tran_ns)
-
-
 def _side_header_text(cfg: Config, aggressor: Aggressor) -> str:
     if aggressor.mode == "shield":
         return f"shield, tapped to ground every {_fmt_g(cfg.shield_tap_um)} um"
@@ -179,8 +174,15 @@ def _side_header_text(cfg: Config, aggressor: Aggressor) -> str:
 
 def _active_node_rows(cfg: Config, route: RouteInputs, wire: WireModel, end: EndSpec,
                       sides: SideRoutes, driven: Mapping[str, Aggressor],
-                      outer_sides: set[str], has_p: bool) -> list[tuple[str, str]]:
-    rows = [("in", "drive cell input (the stimulus)")]
+                      outer_sides: set[str], has_p: bool,
+                      predriver: bool = False) -> list[tuple[str, str]]:
+    if predriver:
+        rows = [
+            ("pre", "ideal stimulus ramp into the pre-driver"),
+            ("in", "stage 1 input (the pre-driver output)"),
+        ]
+    else:
+        rows = [("in", "drive cell input (the stimulus)")]
     if wire.via_up_ohm > 0:
         rows.append(("o<k>", "stage k cell output, before its up-via"))
     rows.append(("vw<j>", "victim wire mesh node"))
@@ -206,6 +208,12 @@ def _active_node_rows(cfg: Config, route: RouteInputs, wire: WireModel, end: End
     if route.supply_pin_ohms > 0:
         rows.append(("vp<k> vg<k>",
                      "stage k cell power and ground pins, behind the supply resistors"))
+    launched_pre = [f"{side}pre" for side in ("l", "r")
+                    if predriver and side in driven and sides.timing != "aligned"
+                    and (sides.left if side == "l" else sides.right).mode in ("same", "opposite")]
+    if launched_pre:
+        rows.append((" ".join(launched_pre),
+                     "launched side pre-driver inputs (ideal ramps)"))
     if end.kind == "restorer":
         rows.append(("ro eo", "restorer output, fanout load output"))
     elif end.kind == "end_load":
@@ -243,6 +251,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                          route: RouteInputs, wire: WireModel, n_stages: int,
                          end: EndSpec | None = None, *,
                          netlists: Mapping[str, Path],
+                         drive_ohms: float,
                          max_tran_ns: float | None = None):
     """The cycle circuit: victim plus both neighbor wires on one common mesh.
 
@@ -291,8 +300,13 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     # pvt.voltage (they are not re-characterized); only the stimulus, rails,
     # nodesets and thresholds (percentages of the swing) use the applied vdd.
     vdd = applied_vdd(pvt.voltage, route.vdd_boost_pct)
-    ramp_rise = _ramp(cell, th, "rise", max_tran_ns)
-    ramp_fall = _ramp(cell, th, "fall", max_tran_ns)
+    predriver = max_tran_ns is None
+    stimulus_ramp_s = cfg.stimulus_ramp_ns * 1e-9
+    if predriver:
+        ramp_rise = ramp_fall = stimulus_ramp_s
+    else:
+        ramp_rise = max_tran_ramp_seconds(th, "rise", max_tran_ns)
+        ramp_fall = max_tran_ramp_seconds(th, "fall", max_tran_ns)
     decap = (catalog.resolve_decap(route.decap_cell)
              if route.decap_count > 0 and catalog.decaps else None)
     neighbor_decap = decap if route.decap_neighbors else None
@@ -353,19 +367,33 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
 
     elements: list[str] = []
     elements += _supply_section_comments(active=True,
-                                         receiver=resolved_end.kind != "open")
+                                         receiver=resolved_end.kind != "open",
+                                         predriver=predriver)
     elements.append(f"VDD vdd 0 {vdd:.6g}")
     elements.append("VSENSE vdd vdd_r 0")
     elements.append(f"VDDL vddl 0 {vdd:.6g}")
     elements.append("VSENSEL vddl vddl_r 0")
     elements.append(f"VDDN vddn 0 {vdd:.6g}")
-    stimulus = (f"Stimulus: in holds 0 V for the {_fmt_time(QUIET_S)} quiet window "
-                f"(i_init), then a 50% duty square wave between 0 V and {_fmt_g(vdd)} V, "
-                f"period {_fmt_g(sides.period_ns)} ns; rise ramp "
-                f"{_fmt_time(ramp_rise)}, fall ramp {_fmt_time(ramp_fall)}.")
-    elements += _wrap_comment(stimulus)
-    elements.append("VIN in 0 " + _pwl_text(_square_wave_points(
-        timing.t0_s, timing.period_s, 0.0, False, ramp_rise, ramp_fall, vdd)))
+    if predriver:
+        stimulus = (f"Stimulus: pre holds its initial level for the {_fmt_time(QUIET_S)} "
+                    f"quiet window (i_init), then an ideal full-swing ramp of "
+                    f"{_fmt_time(stimulus_ramp_s)} feeds a 50% duty square wave between 0 V "
+                    f"and {_fmt_g(vdd)} V, period {_fmt_g(sides.period_ns)} ns; the "
+                    f"pre-driver XP ({cell.name}) drives stage 1 input in directly.")
+        elements += _wrap_comment(stimulus)
+        elements.append("VIN pre 0 " + _pwl_text(_square_wave_points(
+            timing.t0_s, timing.period_s, 0.0, cell.inverting,
+            stimulus_ramp_s, stimulus_ramp_s, vdd)))
+        elements.append(f"* Pre-driver: a copy of {cell.name}, outside the route supply sense.")
+        elements += _cell_lines(cell, "P", "pre", "in", 0.0, "vdd")
+    else:
+        stimulus = (f"Stimulus: in holds 0 V for the {_fmt_time(QUIET_S)} quiet window "
+                    f"(i_init), then a 50% duty square wave between 0 V and {_fmt_g(vdd)} V, "
+                    f"period {_fmt_g(sides.period_ns)} ns; rise ramp "
+                    f"{_fmt_time(ramp_rise)}, fall ramp {_fmt_time(ramp_fall)}.")
+        elements += _wrap_comment(stimulus)
+        elements.append("VIN in 0 " + _pwl_text(_square_wave_points(
+            timing.t0_s, timing.period_s, 0.0, False, ramp_rise, ramp_fall, vdd)))
     for side in ("l", "r"):
         aggressor = sides.left if side == "l" else sides.right
         prefix = f"{side}w"
@@ -388,6 +416,19 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         if aggressor.mode == "static0":
             elements.append(f"* {side_name} side source (static0): held at 0 V.")
             elements.append(f"V{side}src {source_node} 0 0")
+        elif predriver:
+            elements.append(
+                f"* {side_name} side source ({aggressor.mode}, phase "
+                f"{_fmt_g(aggressor.phase_deg)} deg, stagger "
+                f"{_fmt_g(aggressor.stagger)}): ideal ramp into a pre-driver copy.")
+            delay = aggressor.phase_deg / 360 * timing.period_s
+            source_inverted = cell.inverting != (aggressor.mode == "opposite")
+            elements.append(f"V{side}src {side}pre 0 " + _pwl_text(
+                _square_wave_points(timing.t0_s, timing.period_s, delay,
+                                    source_inverted, stimulus_ramp_s,
+                                    stimulus_ramp_s, vdd)))
+            elements += _cell_lines(cell, f"{side}P", f"{side}pre", source_node,
+                                    0.0, "vddn")
         else:
             elements.append(
                 f"* {side_name} side source ({aggressor.mode}, phase "
@@ -669,6 +710,14 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
             f"a_{edge}", "when",
             targ=Crossing(Signal("v", "in"), in_pct / 100 * vdd, edge, after_s=start_s)))
         crossing_names.append(f"a_{edge}")
+        if predriver:
+            lo_in, hi_in = (x / 100 * vdd for x in _slew_pcts(th, edge))
+            for prefix, level in (("inlo", lo_in), ("inhi", hi_in)):
+                name = f"{prefix}_{edge}"
+                measures.append(Measure(
+                    name, "when",
+                    targ=Crossing(Signal("v", "in"), level, edge, after_s=start_s)))
+                crossing_names.append(name)
         for k, (node, arr) in enumerate(zip(measured_nodes, arrivals), start=1):
             lo, hi = (x / 100 * vdd for x in _slew_pcts(th, arr))
             at = delay_target_level(cfg, vdd, arr)
@@ -740,7 +789,7 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         return Signal("v", f"{side}xfar")
 
     title = f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um cycle input"
-    step = tran_step_ps(cfg, wire, route, n_stages, cell, last_cap)
+    step = tran_step_ps(cfg, wire, route, n_stages, cell, last_cap, drive_ohms)
     rise_window = timing.window("rise")
     fall_window = timing.window("fall")
     cycle_texts = [
@@ -783,7 +832,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         *_header_block("Mesh", mesh_header_texts),
         "*",
         *_node_block(_active_node_rows(
-            cfg, route, wire, resolved_end, sides, driven, outer_sides, has_p)),
+            cfg, route, wire, resolved_end, sides, driven, outer_sides, has_p,
+            predriver=predriver)),
         "*",
     ]
     return Circuit(

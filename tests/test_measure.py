@@ -113,7 +113,7 @@ def _deck(pdk, route, n, edge, kind=None):
     if end.cell is not None:
         cells.append(end.cell)
     return build_deck(cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, n, edge, end=end,
-                      netlists={c.name: cfg.netlists[0] for c in cells})
+                      netlists={c.name: cfg.netlists[0] for c in cells}, drive_ohms=1000.0)
 
 
 def _signal_text(signal):

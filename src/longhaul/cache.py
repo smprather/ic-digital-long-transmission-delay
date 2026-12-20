@@ -13,7 +13,7 @@ import shutil
 import stat
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -254,6 +254,7 @@ def _config_settings(tech: "Tech") -> dict:
         "shield_tap_um": cfg.shield_tap_um,
         "delay_target_swing_pct": cfg.delay_target_swing_pct,
         "pi_per_span": cfg.pi_per_span,
+        "stimulus_ramp_ns": cfg.stimulus_ramp_ns,
         "tran_step_ps": cfg.tran_step_ps,
         "tran_step_auto": cfg.tran_step_auto,
         "tran_step_scale": cfg.tran_step_scale,
@@ -310,7 +311,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 11  # load-time metadata and IR window in _config_settings
+TECH_REVISION_VERSION = 12  # stimulus ramp in _config_settings
 
 
 def technology_revision(tech: "Tech") -> str:
@@ -353,7 +354,7 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
 
 # Bumped when what a run fingerprint covers changes, so a fingerprint taken by an
 # older longhaul is never compared with one taken by a newer one.
-RUN_FINGERPRINT_VERSION = 6  # bumped for decap defaults and count range
+RUN_FINGERPRINT_VERSION = 7  # bumped for stimulus ramp and limit range
 
 
 def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
@@ -376,6 +377,8 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
             "max_stages": cfg.max_stages,
             "default_max_tran_ns": cfg.default_max_tran_ns,
             "max_tran_step_ns": cfg.max_tran_step_ns,
+            "max_tran_range_ns": list(cfg.max_tran_range_ns),
+            "stimulus_ramp_ns": cfg.stimulus_ramp_ns,
         },
         "defaults": {
             "default_length_um": cfg.default_length_um,
@@ -411,7 +414,11 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
 # Bumped whenever what the probe key covers, or any post-processing code, changes.
-PROBE_KEY_VERSION = 8  # the run's own cache dir keys as $LONGHAUL_CACHE
+PROBE_KEY_VERSION = 10  # pre-driver no-limit path, measured drive, no timing tables
+
+# Bumped whenever the measured-drive deck, its measured fields or the drive
+# algorithm changes.
+DRIVE_KEY_VERSION = 1
 
 
 def deck_digest(text: str) -> str:
@@ -500,7 +507,8 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
                     wire: WireModel | None = None,
                     end=None,
                     netlists: Mapping[str, Path] | None = None,
-                    max_tran_ns: float | None = None) -> dict:
+                    max_tran_ns: float | None = None,
+                    drive_ohms: float | None = None) -> dict:
     """The plain dict a probe key is the digest of.
 
     Four parts cover exactly what determines a stored ProbeResult: the
@@ -516,6 +524,8 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
         end = end_spec(tech.cfg, tech.catalog, route)
     if netlists is None:
         netlists = tech.cell_netlists(tech.cells_for(route, end))
+    if drive_ohms is None:
+        drive_ohms = tech.drive_ohms(tech.catalog.get(route.vth, route.family, route.drive))
     decks: dict[str, dict] = {}
     spice_references_paths: list[Path] = []
     osdi_paths: list[Path] = []
@@ -545,7 +555,8 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
         with pinned_run_paths(getattr(tech, "run", None)):
             deck = tech.transient_backend.build_deck(
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-                _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns)
+                _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns,
+                drive_ohms=drive_ohms)
         decks[edge] = {
             "sha256": deck_digest(cache_token_text(dealias_text(deck.text))),
             "derate": deck.derate,
@@ -620,14 +631,74 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
     }
 
 
+def drive_key_parts(tech: Tech, cell, deck, *,
+                    simulator_args: Sequence[str] = ()) -> dict:
+    """The canonical key parts of one cell's measured drive deck.
+
+    Uses the same alias/cache canonicalisation and file-closure hashing as the
+    probe key, so a run under another root or an attached `--cache-from` run
+    computes the same key for the same cell and inputs.
+    """
+    cache_dir = getattr(tech, "cache_dir", None)
+    cache_prefix = (str(Path(cache_dir).resolve())
+                    if cache_dir is not None else None)
+
+    def cache_token_text(text: str) -> str:
+        if cache_prefix is None:
+            return text
+        return text.replace(cache_prefix, "$LONGHAUL_CACHE")
+
+    def cache_token_path(path: str) -> str:
+        if cache_prefix is None:
+            return path
+        if path == cache_prefix:
+            return "$LONGHAUL_CACHE"
+        if path.startswith(cache_prefix + os.sep):
+            return "$LONGHAUL_CACHE" + path[len(cache_prefix):]
+        return path
+
+    cache_text = cache_token_text(dealias_text(deck.text))
+    spice_paths, osdi_paths = _deck_paths(deck)
+    canonical_refs = [dealias_path(path) for path in spice_paths]
+    files: dict[str, str] = {}
+    for path in file_closure(canonical_refs):
+        canonical = dealias_path(path)
+        files[cache_token_path(str(canonical))] = parse_spice(canonical).digest \
+            if canonical.is_file() else "missing"
+    for path in osdi_paths:
+        normalized = dealias_path(path.parent.resolve() / path.name)
+        files.setdefault(cache_token_path(str(normalized)), _raw_digest(normalized))
+    files = dict(sorted(files.items()))
+    revision = getattr(tech, "revision", None)
+    return {
+        "key_version": DRIVE_KEY_VERSION,
+        "longhaul": longhaul.__version__,
+        "cell": {"name": cell.name, "digest": _cell_digest(cell, revision)},
+        "deck": {
+            "sha256": deck_digest(cache_text),
+            "edge": deck.edge,
+            "names": list(deck.names),
+            "optional": list(deck.optional),
+            "tran_step_ps": deck.tran_step_ps,
+        },
+        "files": files,
+        "pvt": dataclasses.asdict(tech.pvt),
+        "stimulus_ramp_ns": getattr(tech.cfg, "stimulus_ramp_ns", 0.03),
+        "ngspice_id": getattr(tech, "ngspice_id", ""),
+        "simulator_args": list(simulator_args),
+    }
+
+
 def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
               wire: WireModel | None = None,
               end=None,
               netlists: Mapping[str, Path] | None = None,
-              max_tran_ns: float | None = None) -> str:
+              max_tran_ns: float | None = None,
+              drive_ohms: float | None = None) -> str:
     """Cache key of a probe: the digest of `probe_key_parts(...)`."""
     return _digest(probe_key_parts(tech, route, n_stages, wire, end=end,
-                                   netlists=netlists, max_tran_ns=max_tran_ns))
+                                   netlists=netlists, max_tran_ns=max_tran_ns,
+                                   drive_ohms=drive_ohms))
 
 
 def default_cache_dir() -> Path:

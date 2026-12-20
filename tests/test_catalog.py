@@ -33,21 +33,18 @@ def test_buf4_and_inv4(catalog):
         "sg13cmos5l_buf_4", "A", "X", False)
     assert (b.power_pin, b.ground_pin, b.pin_layer) == ("VDD", "VSS", "Metal1")
     assert b.subckt_ports == ("X", "A", "VDD", "VSS")
-    assert (b.min_slew_rise_in, b.min_slew_fall_in, b.max_slew) == (
-        0.0186, 0.0186, 2.5074)
     assert b.width_um == pytest.approx(3.84)
     i = catalog.get("std", "inv", 4)
     assert (i.output_pin, i.inverting, i.width_um) == (
         "Y", True, pytest.approx(2.88))
+    # Timing tables are gone from the catalog: drive is measured, limits come
+    # from solve.max_tran_range_ns.
+    for field in ("min_slew_rise_in", "min_slew_fall_in", "max_slew", "drive_ohms"):
+        assert not hasattr(b, field)
 
 
-def test_drive_ohms_and_input_cap_from_liberty(catalog):
-    b1, b4, b16 = (catalog.get("std", "buf", d) for d in (1, 4, 16))
-    # Least-squares slope of cell_rise (the larger edge) against load at the
-    # 0.0186 ns slew row: 4.3523 ns/pF.
-    assert b1.drive_ohms == pytest.approx(4352.3, rel=1e-4)
-    assert b1.drive_ohms > b4.drive_ohms > b16.drive_ohms
-    assert catalog.get("std", "inv", 4).drive_ohms == pytest.approx(1086.1, rel=1e-4)
+def test_input_cap_from_liberty(catalog):
+    b1, b16 = (catalog.get("std", "buf", d) for d in (1, 16))
     # The largest of capacitance, rise_capacitance and fall_capacitance.
     assert b1.input_cap_f == pytest.approx(2.14982e-15, rel=1e-6, abs=0.0)
     assert b16.input_cap_f == pytest.approx(1.62359e-14, rel=1e-6, abs=0.0)

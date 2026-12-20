@@ -9,11 +9,12 @@
 # A pin cannot raise the memory ceiling, which covers every parse.
 workers = 0
 # Table kinds the parser skips at the byte level: everything longhaul never
-# reads (it keeps cell_delay, ocv_sigma and pin capacitances). Transition
-# tables are always skipped; an empty list skips nothing else.
+# reads (it keeps ocv_sigma when present and pin capacitances). cell_delay
+# and transition are always skipped; listing ocv_sigma skips LVF tables, and
+# a positive [variation] sigma then errors. An empty list skips nothing else.
 skip_kinds = ["ccsn", "output_current", "driver_waveform", "internal_power",
               "constraint", "ccst", "ccsp", "retaining", "receiver_capacitance",
-              "electromigration", "dynamic_current", "transition"]
+              "electromigration", "dynamic_current", "cell_delay", "transition"]
 # Directory for Liberty cell-range indexes: the first selective parse of
 # a library records where each cell lies, later ones read only the cells
 # cells.regex selects. Empty = this run's cache; a shared directory keeps
@@ -209,9 +210,9 @@ step = 10.0
 # liberty_voltage * (1 + vdd_boost_pct / 100). Slow-corner Liberty is
 # characterized with an ideal supply representing the rail after IR drop, so
 # boosting the source compensates for series IR drop through supply_pin_ohms;
-# Liberty delay, transition, capacitance and sigma tables are read directly at
-# the library voltage. Default 0 reproduces the library-voltage decks exactly.
-# A negative value droops the source below the library voltage.
+# Liberty capacitance and sigma tables are read directly at the library voltage.
+# Default 0 reproduces the library-voltage decks exactly. A negative value
+# droops the source below the library voltage.
 [supply.vdd_boost_pct]
 default = 0.0
 min = -10.0
@@ -244,14 +245,17 @@ step = 50.0
 abort_on_failure = false
 
 [solve]
-# Max-transition slider default, in ns. The slider's range runs from the
-# smallest to the largest input-slew index of the selected cell's Liberty
-# delay tables. (0.5 is a placeholder.)
+# Max-transition slider default, in ns. The slider/check range is
+# solve.max_tran_range_ns, snapped to solve.max_tran_step_ns.
+# (0.5 is a placeholder.)
 default_max_tran_ns = 0.5
 
 # The max-transition slider snaps to multiples of this, in ns, and a tick
 # marks every one.
 max_tran_step_ns = 0.05
+# Span of the max-transition slider/check range, in ns, before
+# solve.max_tran_step_ns grid rounding. (Placeholder.)
+max_tran_range_ns = [0.01, 2.0]
 
 # Upper limit on the stage count search. A limit the cell cannot meet costs
 # every probe up to here. Past it, the cell is reported as unable to meet
@@ -268,14 +272,16 @@ probe_window = 2
 # "auto" sizes it from the fastest stage's estimated transition:
 # clamp(estimate / 20, 1 ps, 10 ps), so a short, fast route gets 1-3 ps and a
 # long one keeps the 10 ps cap (measured: 2.0 ps at 50 um, 10 ps from 1 mm up).
-# A number is a fixed step in ps. The input ramp is not part of the formula: it
-# is a constant 31 ps for every SG13CMOS5L route, so min(ramp, estimate) would
-# pin every route to 1.55 ps (ledger ruling R3).
+# A number is a fixed step in ps. The pre-driver's stimulus ramp
+# (solve.stimulus_ramp_ns) is not part of the formula.
 tran_step = "auto"
 
 # Multiplies the auto step, applied after the 1-10 ps clamp so that halving a
 # 1 ps step is not a no-op. Only the convergence tests change it.
 tran_step_scale = 1.0
+# Full-swing duration of the ideal ramp feeding the pre-driver cell copy in
+# no-limit decks and in the drive measurement (ns). Positive float.
+stimulus_ramp_ns = 0.03
 
 # Not in the GUI. Delay ends when the target (the final loading buffer's
 # input pin, or the open wire end) has completed this much of its swing:

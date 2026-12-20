@@ -9,7 +9,8 @@ import pytest
 from conftest import Pdk, ROOT
 
 from longhaul.catalog import build_catalog
-from longhaul.config import load_config
+from longhaul.config import load_config, load_config_text
+from longhaul.errors import ConfigError
 from longhaul.liberty import load_libraries
 from longhaul.magic_rules import read_magic_rules
 from longhaul.model import end_spec
@@ -160,3 +161,35 @@ def test_a_variation_solve_reports_a_real_window(variation_pdk, tmp_path, monkey
     assert values["window_s"] > 0
     assert values["delay_early_s"] < values["delay_worst_s"] < values["delay_late_s"]
     assert values["sigma_early_s"] > 0 and values["sigma_late_s"] > 0
+
+
+def test_ocv_sigma_is_read_by_default_and_only_an_explicit_skip_removes_it():
+    base = load_config(VARIATION_CONFIG)
+    assert "ocv_sigma" not in base.liberty_skip_kinds
+    libs, _pvt, _th = load_libraries(base)
+    cat = build_catalog(base, libs)
+    assert any(cell.variation is not None for cell in cat.cells.values())
+
+    # sigma = 0 still reads the LVF tables; later sigma overrides can use them.
+    text = VARIATION_CONFIG.read_text().replace("sigma = 3.0", "sigma = 0.0", 1)
+    cfg = load_config_text(VARIATION_CONFIG, text)
+    assert "ocv_sigma" not in cfg.liberty_skip_kinds
+    libs, _pvt, _th = load_libraries(cfg)
+    cat = build_catalog(cfg, libs)
+    assert any(cell.variation is not None for cell in cat.cells.values())
+
+    # An explicit ocv_sigma skip is allowed only with sigma = 0, and removes
+    # the tables from the catalog.
+    skipped_text = text.replace('"cell_delay", "transition"]',
+                                '"cell_delay", "transition", "ocv_sigma"]', 1)
+    skipped = load_config_text(VARIATION_CONFIG, skipped_text)
+    assert "ocv_sigma" in skipped.liberty_skip_kinds
+    libs, _pvt, _th = load_libraries(skipped)
+    cat = build_catalog(skipped, libs)
+    assert all(cell.variation is None for cell in cat.cells.values())
+
+    # Positive sigma with that explicit skip is a config error naming the
+    # skip key and check, never a silent zero-sigma result.
+    with pytest.raises(ConfigError, match=r"liberty\.skip_kinds.*longhaul check"):
+        load_config_text(VARIATION_CONFIG, skipped_text.replace(
+            "sigma = 0.0", "sigma = 3.0", 1))

@@ -540,13 +540,14 @@ def test_skip_kinds_lower_the_estimate_only_when_they_cover_the_defaults(
     plain = _sparse(tmp_path, "a.lib", 10_000_000)
     gz = _gzipped(tmp_path, "b.lib.gz", 80_000_000)
     assert liberty._file_peak(plain).upper == 36_000_000
-    assert liberty._file_peak(plain, DEFAULT_LIBERTY_SKIP_KINDS).upper == 27_000_000
-    # The default set includes transition; a list missing it is partial.
-    partial = tuple(k for k in DEFAULT_LIBERTY_SKIP_KINDS if k != "transition")
-    assert liberty._file_peak(plain, partial).upper == 36_000_000
+    assert liberty._file_peak(plain, DEFAULT_LIBERTY_SKIP_KINDS).upper == 22_000_000
+    # The default set includes cell_delay and transition; missing either is partial.
+    for missing in ("cell_delay", "transition"):
+        partial = tuple(k for k in DEFAULT_LIBERTY_SKIP_KINDS if k != missing)
+        assert liberty._file_peak(plain, partial).upper == 36_000_000
     assert liberty._file_peak(plain, ("ccsn",)).upper == 36_000_000
     assert liberty._file_peak(plain).floor == 10_000_000  # held whole
-    assert liberty._file_peak(gz, DEFAULT_LIBERTY_SKIP_KINDS).upper == 216_000_000
+    assert liberty._file_peak(gz, DEFAULT_LIBERTY_SKIP_KINDS).upper == 176_000_000
     # The text plus the compressed bytes, exactly (liberty_tools.input_info).
     assert liberty._file_peak(gz).floor == 80_000_000 + gz.stat().st_size
 
@@ -781,7 +782,7 @@ def test_liberty_workers_config_pins_the_pool(tmp_path, monkeypatch):
 DEFAULT_SKIP_KINDS = ["ccsn", "output_current", "driver_waveform", "internal_power",
                       "constraint", "ccst", "ccsp", "retaining",
                       "receiver_capacitance", "electromigration", "dynamic_current",
-                      "transition"]
+                      "cell_delay", "transition"]
 
 
 def test_every_parse_gets_the_default_skip_kinds(monkeypatch):

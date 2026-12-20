@@ -1,7 +1,6 @@
 """Build the selectable-cell catalog from Liberty, LEF and SPICE netlists."""
 
 import re
-import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,12 +27,8 @@ class Cell:
     ground_pin: str
     subckt_ports: tuple[str, ...]
     pin_layer: str
-    min_slew_rise_in: float  # Liberty time units
-    min_slew_fall_in: float
-    max_slew: float
     width_um: float
     height_um: float
-    drive_ohms: float  # delay-vs-load slope at the smallest slew, the larger output edge
     input_cap_f: float  # input pin capacitance
     # LVF early/late 1σ delay spread, None when the library has no sigma tables.
     variation: CellVariation | None = None
@@ -140,50 +135,6 @@ def _classify(function: str | None, input_pin: str) -> bool | None:
     if f in (f"!{input_pin}", f"!({input_pin})", f"{input_pin}'"):
         return True
     return None
-
-
-def _slew_axis(cell_name: str, out_pin, input_pin: str, kind: str) -> list[float]:
-    arcs = out_pin.timing_arcs(related_pin=input_pin)
-    values: list[float] = []
-    for arc in arcs:
-        table = arc.table(kind)
-        if table is None:
-            continue
-        roles = table.axis_roles()
-        if "input_net_transition" not in roles:
-            raise ConfigError(
-                f"{cell_name}: {kind} table has no input_net_transition axis")
-        axis = table.index_1 if roles.index("input_net_transition") == 0 else table.index_2
-        values.extend(axis)
-    if not values:
-        raise ConfigError(f"{cell_name}: no {kind} table for pin {input_pin}")
-    return values
-
-
-def _drive_ohms(cell_name: str, out_pin, input_pin: str, kinds: Sequence[str],
-                time_s: float, cap_f: float) -> float:
-    """Driver resistance: the least-squares slope of delay against load in the row of the
-    smallest input slew, the larger over the given delay tables, in ohms."""
-    slopes = []
-    for kind in kinds:
-        for arc in out_pin.timing_arcs(related_pin=input_pin):
-            table = arc.table(kind)
-            if table is None:
-                continue
-            roles = table.axis_roles()
-            if sorted(roles) != ["input_net_transition", "total_output_net_capacitance"]:
-                raise ConfigError(f"{cell_name}: {kind} table axes are {roles}, expected "
-                                  "input_net_transition and total_output_net_capacitance")
-            by_slew = roles.index("input_net_transition") == 0
-            slews, loads = ((table.index_1, table.index_2) if by_slew
-                            else (table.index_2, table.index_1))
-            if len(loads) < 2:
-                raise ConfigError(f"{cell_name}: {kind} table has fewer than two loads")
-            row = slews.index(min(slews))
-            delays = [table.value_at(row, j) if by_slew else table.value_at(j, row)
-                      for j in range(len(loads))]
-            slopes.append(statistics.linear_regression(loads, delays).slope)
-    return max(slopes) * time_s / cap_f
 
 
 def _input_cap_f(cell_name: str, pin) -> float:
@@ -399,21 +350,12 @@ def build_catalog(cfg: Config, libraries: list[LoadedLibrary],
             aux_rails = tuple((port, cfg.rail_pins[port]) for port in ports
                               if port in cfg.rail_pins)
 
-            rise_kind, fall_kind = (
-                ("cell_fall", "cell_rise") if inverting else ("cell_rise", "cell_fall"))
-            rise_axis = _slew_axis(name, out, inp.name, rise_kind)
-            fall_axis = _slew_axis(name, out, inp.name, fall_kind)
             cells[key] = Cell(
                 name=name, vth=vth, family=family, drive=drive,
                 inverting=inverting, input_pin=inp.name, output_pin=out.name,
                 power_pin=power, ground_pin=ground, subckt_ports=ports,
                 pin_layer=layer,
-                min_slew_rise_in=min(rise_axis),
-                min_slew_fall_in=min(fall_axis),
-                max_slew=max(rise_axis + fall_axis),
                 width_um=macro.width_microns, height_um=macro.height_microns,
-                drive_ohms=_drive_ohms(name, out, inp.name, (rise_kind, fall_kind),
-                                       time_s, cap_f),
                 input_cap_f=_input_cap_f(name, inp),
                 variation=_cell_variation(name, out, inp.name, time_s, cap_f),
                 aux_rails=aux_rails)

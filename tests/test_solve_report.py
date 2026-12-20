@@ -115,7 +115,7 @@ def _rich_met_solve(
     )
     end = end_spec(tech.cfg, tech.catalog, route, "end_load")
     wire = tech.wire(route, end_cell=end.cell)
-    facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, wire, end, n_stages)
+    facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, wire, end, n_stages, 1000.0)
     geom = track_geometry(tech.stack, route)
     built = probe_decks(
         tech, route, n_stages, end_kind="end_load", max_tran_ns=max_tran_ns,

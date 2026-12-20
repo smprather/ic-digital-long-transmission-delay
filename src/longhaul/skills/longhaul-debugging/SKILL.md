@@ -54,6 +54,9 @@ watch the INFO lines or the log file instead.
   simulated/cached marks).
 - `<run>/cache/probes/<key>/result.json` + `key.json` per probe: diff
   two `key.json` files to explain a cache miss.
+- `<run>/cache/drive/<key>.json` per measured cell drive resistance
+  (failed drive decks and logs are under `cache/drive/failed/`; the
+  ConfigError names both).
 - Sweep/optimize run dirs: `points.csv`, `candidates.csv`, `best.json`,
   `pareto.csv` — written incrementally, safe to read after a cancel.
 
@@ -83,7 +86,8 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
   'longhaul/runs/*'` (glob, quote it; repeatable; a plain run dir works
   and several unquoted values after one flag work too). It is read-only
   — new probes still go to this run's cache; attached
-  `cache/seed-probes/` results also feed coarse searches. Runs from another
+  `cache/seed-probes/` and `cache/drive/` results also feed coarse
+  searches and cell drive measurements. Runs from another
   longhaul version, runs with no probes, and non-run dirs are skipped
   losslessly (one summary line at launch, plus a `cache-from: N runs` status-bar
   label). `--resume` re-expands stored patterns; an explicit flag
@@ -95,7 +99,9 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
   count) are the cause, not the route.
 - `cannot_meet` and half-period `infeasible` counts are results, not
   crashes — tighten `max_tran_ns`/`max_stages` or lengthen the `[sides]`
-  period.
+  period. The limit is part of the probe key (the stage-1 input is the
+  limit ramp, so each limit has its own probes); on the no-limit deck path
+  `solve.stimulus_ramp_ns` drives the pre-driver and changes the decks/keys.
 - Default solves run a coarse `very_low` W-ary search first and reuse
   cached results (`cache/seed-probes/`), including those attached with
   `--cache-from`. A backend without `very_low` logs one INFO fallback line

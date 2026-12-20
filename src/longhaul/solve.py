@@ -17,6 +17,7 @@ from longhaul import outputs, variation
 from longhaul.cache import append_jsonl, run_settings
 from longhaul.catalog import Cell
 from longhaul.compute import PREPARATION
+from longhaul.config import check_variation_sigma
 from longhaul.errors import Cancelled, RouteError, SimulationFailed
 from longhaul.execution import ProbeExecutor
 from longhaul.logging_setup import logger
@@ -754,6 +755,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             or not isinstance(sigma_multiplier, (int, float))
             or not (math.isfinite(sigma_multiplier) and sigma_multiplier >= 0)):
         raise RouteError(f"sigma: must be finite and at least 0, got {sigma_multiplier}")
+    check_variation_sigma(tech.cfg, sigma_multiplier)
     max_stages = tech.cfg.max_stages
     batch = max(1, tech.workers // 2) if batch is None else max(1, batch)
     say = progress or (lambda _msg: None)
@@ -995,7 +997,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                         tech.via_cut_ohm, tech.stack, end.cell.pin_layer,
                         route.layer, wire.cuts))
         facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, fact_wire, end,
-                            chosen.n_stages)
+                            chosen.n_stages, tech.drive_ohms(cell, cancel=cancel))
 
     probes = [*(done[n] for n in done), *extra_probes]
     if scope is not None:

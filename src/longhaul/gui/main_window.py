@@ -1233,6 +1233,10 @@ class MainWindow(QMainWindow):
             reduce_short_body_to_rail=bool(settings["short_body_to_rail"]),
             **{f"reduce_{key}": value for key, value in settings["merge_options"].items()},
             probe_window=settings["probe_window"],
+            stimulus_ramp_ns=float(settings.get(
+                "stimulus_ramp_ns", cfg.stimulus_ramp_ns)),
+            max_tran_range_ns=tuple(float(v) for v in settings.get(
+                "max_tran_range_ns", cfg.max_tran_range_ns)),
             local_max_jobs=settings["local_max_jobs"],
             execution_lsf=settings["execution_lsf"],
             optimize_column_order=tuple(settings.get(
@@ -1286,6 +1290,8 @@ class MainWindow(QMainWindow):
                 self._config_dialog.refresh_columns_from(self.tech.cfg)
             else:
                 self._config_dialog.refresh_from(self.tech.cfg)
+        if adopted.max_tran_range_ns != previous.max_tran_range_ns:
+            self._refresh_tran_bounds()
         if reducer_changed or adopted.probe_window != previous.probe_window:
             self._schedule()
 
@@ -1600,8 +1606,7 @@ class MainWindow(QMainWindow):
         self.drive_slider.setChoices([str(d) for d in drives], keep=str(keep))
 
     def _tran_bounds(self, vth: str, family: str, drive: int) -> tuple[float, float]:
-        return tran_bounds_ns(self.tech.cfg, self.tech.th,
-                              self.tech.catalog.get(vth, family, drive))
+        return tran_bounds_ns(self.tech.cfg)
 
     def _refresh_tran_bounds(self) -> None:
         self.tran_slider.setBounds(*self._tran_bounds(

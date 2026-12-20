@@ -19,7 +19,6 @@ from longhaul.deck import (
     auto_tran_step_ps,
     build_deck,
     max_tran_ramp_seconds,
-    ramp_seconds,
     stage_edges,
     stage_transition_estimates,
 )
@@ -69,6 +68,7 @@ class Ctx:
             if end.cell is not None:
                 cells.append(end.cell)
             kw["netlists"] = {c.name: cfg_.netlists[0] for c in cells}
+        kw.setdefault("drive_ohms", 1000.0)
         return build_deck(cfg or self.cfg, self.pvt, th or self.th, self.catalog, route,
                           self.wire(route), n_stages, edge, **kw)
 
@@ -114,12 +114,29 @@ def cell_of(ctx, family, drive=4):
     return ctx.catalog.get(ctx.route().vth, family, drive)
 
 
-def test_ramp_is_31ps(ctx):
-    assert ramp_seconds(cell_of(ctx, "buf"), ctx.th, "rise") == pytest.approx(0.0186e-9 / 0.6, rel=1e-9, abs=0.0)
+def test_the_stimulus_is_a_predriver_with_a_config_ramp(ctx):
+    r = ctx.route()
+    cell = cell_of(ctx, r.family, r.drive)
+    deck = ctx.deck(r, 2)
+    lines = deck.text.splitlines()
+    # Without a limit, the ideal source feeds the pre-driver input `pre`; XP
+    # drives stage 1 `in`.
+    source = next(line for line in lines if line.startswith("VIN "))
+    assert source.startswith("VIN pre 0 PWL(")
+    assert f"XP in pre vdd 0 {cell.name}" in lines
+    ramp = ctx.cfg.stimulus_ramp_ns * 1e-9
+    points = _pwl_points(source)
+    assert points[0] == pytest.approx((0.0, 0.0))
+    assert points[2][0] - points[1][0] == pytest.approx(ramp)
+    assert points[4][0] - points[3][0] == pytest.approx(ramp)
+    assert deck.tstop_s == pytest.approx(100e-12 + 2 * r.sides.period_ns * 1e-9)
+    cfg = replace(ctx.cfg, stimulus_ramp_ns=0.05)
+    assert ctx.deck(r, 2, cfg=cfg).text != deck.text
 
 
 def test_the_input_ramp_follows_the_max_transition(ctx):
-    # The limit is in table units; the physical crossing is limit * slew_derate.
+    # With a limit the first stage gets a direct ideal ramp whose derated
+    # crossing is the limit; only the no-limit path uses a pre-driver.
     th = ctx.th
     ramp = max_tran_ramp_seconds(th, "rise", 0.1)
     assert ramp == pytest.approx(
@@ -127,11 +144,12 @@ def test_the_input_ramp_follows_the_max_transition(ctx):
         rel=1e-9, abs=0.0)
     r = ctx.route()
     d = ctx.deck(r, 2, max_tran_ns=0.1)
+    lines = d.text.splitlines()
+    source = next(line for line in lines if line.startswith("VIN "))
+    assert source.startswith("VIN in 0 PWL(")
     assert f"{1e-10 + ramp:.12g}" in d.text
+    assert not any(line.startswith(("VIN pre", "XP ")) for line in lines)
     assert d.tstop_s == pytest.approx(100e-12 + 2 * r.sides.period_ns * 1e-9)
-    # Without a limit the cell's own minimum slew still sets the ramp.
-    assert f"{1e-10 + ramp_seconds(cell_of(ctx, r.family, r.drive), th, 'rise'):.12g}" in \
-        ctx.deck(r, 2).text
 
 
 def test_a_derated_library_puts_the_limit_in_table_units(ctx):
@@ -142,6 +160,24 @@ def test_a_derated_library_puts_the_limit_in_table_units(ctx):
         0.2e-9 / ((th.slew_upper_rise - th.slew_lower_rise) / 100), rel=1e-9, abs=0.0)
     d = ctx.deck(ctx.route(), 2, th=th, max_tran_ns=0.1)
     assert f"{1e-10 + ramp:.12g}" in d.text
+
+
+def test_the_predriver_inverts_its_source_for_an_inverting_cell(ctx):
+    r = ctx.route(family="inv", drive=4)
+    source = next(line for line in ctx.deck(r, 2).text.splitlines()
+                  if line.startswith("VIN "))
+    points = _pwl_points(source)
+    # Inverting cell: pre-driver input starts high and falls first so stage 1's
+    # input `in` rises in the rise window.
+    assert points[0][1] == pytest.approx(ctx.pvt.voltage)
+    assert points[1][1] == pytest.approx(ctx.pvt.voltage)
+    assert points[3][1] == pytest.approx(0.0)
+
+
+def _pwl_points(line):
+    inside = line[line.index("PWL(") + 4:line.rindex(")")]
+    vals = [float(x) for x in inside.split()]
+    return list(zip(vals[0::2], vals[1::2]))
 
 
 def test_stage_edges(ctx):
@@ -341,14 +377,14 @@ def test_stage_transition_estimates(ctx):
     r = ctx.route(family="inv", drive=4, end_load=True)
     w = ctx.wire(r)
     cell, load = cell_of(ctx, "inv", 4), cell_of(ctx, "buf", 4)
-    est = stage_transition_estimates(w, r, 3, cell, load.input_cap_f)
+    est = stage_transition_estimates(w, r, 3, cell, load.input_cap_f, 1000.0)
     assert len(est) == 3 and est[0] == est[1]
     # The last stage drives the end load, whose input pin is smaller than a repeater's.
     assert est[2] < est[0]
     seg = r.length_um / 3
     r_stage = w.r_ohm_per_um * seg + w.via_up_ohm + w.via_down_ohm
     c_stage = w.c_f_per_um * seg
-    assert est[0] == exact(cell.drive_ohms * (c_stage + cell.input_cap_f)
+    assert est[0] == exact(1000.0 * (c_stage + cell.input_cap_f)
                            + 0.5 * r_stage * c_stage)
 
 
@@ -364,7 +400,7 @@ def test_auto_step_short_and_long(ctx):
     # The default 5 mm route sits just under it (the demo caps are no longer
     # multiplied by 1.1).
     mid = ctx.deck(ctx.route(length_um=5000.0), 20)
-    assert 8.5 <= mid.tran_step_ps <= 9.0
+    assert 7.5 <= mid.tran_step_ps <= 8.5
 
 
 def test_auto_step_scale_halves_after_the_clamp(ctx):
@@ -385,7 +421,39 @@ def test_auto_step_matches_the_estimate(ctx):
     d = ctx.deck(r, 20)
     cell = cell_of(ctx, "buf", 4)
     assert d.tran_step_ps == exact(
-        auto_tran_step_ps(ctx.wire(r), r, 20, cell, cell.input_cap_f))
+        auto_tran_step_ps(ctx.wire(r), r, 20, cell, cell.input_cap_f, 1000.0))
+
+
+def test_the_predriver_is_not_a_stage_and_is_outside_route_energy(ctx):
+    r = ctx.route(family="buf", drive=4, length_um=2000.0)
+    for kind in ("end_load", "restorer", "open"):
+        end = end_spec(ctx.cfg, ctx.catalog, r, kind)
+        d = ctx.deck(r, 2, end=end)
+        lines = d.text.splitlines()
+        xp = next(line.split() for line in lines if line.startswith("XP "))
+        # Subckt port order X A VDD VSS: output in, input pre, power vdd (not vdd_r).
+        assert xp == ["XP", "in", "pre", "vdd", "0", r.family and xp[-1]]
+        assert xp[-1] == cell_of(ctx, "buf", 4).name
+        # Stage 1 reads the pre-driver output; delay starts there.
+        x1 = next(line.split() for line in lines if line.startswith("X1 "))
+        assert x1[2] == "in"
+        a_rise = next(m for m in d.measures if m.name == "a_rise")
+        assert a_rise.targ.signal.name == "in" and a_rise.targ.edge == "rise"
+        # The pre-driver is not a measured stage and no stage ID names it.
+        assert d.n_stages == 2
+        assert not [n for n in d.names if n.startswith(("at", "tr_")) and "P" in n]
+        assert len([line for line in lines if line.startswith("XP ")]) == 1
+
+
+def test_the_input_slew_band_is_measured_at_the_predriver_output(ctx):
+    d = ctx.deck(ctx.route(), 2)
+    by = {m.name: m for m in d.measures}
+    for edge in ("rise", "fall"):
+        for band in ("inlo", "inhi"):
+            m = by[f"{band}_{edge}"]
+            assert m.targ.signal.name == "in" and m.targ.edge == edge
+            assert m in d.measures
+            assert f"{band}_{edge}" in d.optional
 
 
 # --- Task 5: the first stop time covers the settle point ----------------------
@@ -609,7 +677,7 @@ def _six_deck(pdk, tmp_path, route, n, kind=None, edge="cycle", pi_per_span=None
         cells.append(end.cell)
     netlists = {c.name: cfg6.netlists[0] for c in cells}
     return build_deck(cfg6, pdk.pvt, pdk.th, cat6, route, wire, n, edge,
-                      end=end, netlists=netlists)
+                      end=end, netlists=netlists, drive_ohms=1000.0)
 
 
 def test_port_nodes_follow_the_four_port_order(ctx):
@@ -688,7 +756,7 @@ def _vth_deck(pdk, tmp_path, route, n, end=None, edge="cycle", pi_per_span=None)
         cells.append(resolved.cell)
     netlists = {c.name: pdk.cfg.netlists[0] for c in cells}
     return build_deck(cfg, pdk.pvt, pdk.th, cat, route, wire, n, edge,
-                      end=resolved, netlists=netlists)
+                      end=resolved, netlists=netlists, drive_ohms=1000.0)
 
 
 def test_a_deck_includes_the_sections_of_its_cells_vth(pdk, tmp_path):
@@ -864,7 +932,7 @@ def _comment_deck(ctx, route_, n, *, wire=None, cfg=None, th=None, end=None,
         cells.append(resolved.cell)
     return build_deck(cfg, ctx.pvt, th or ctx.th, ctx.catalog, route_, wire, n, edge,
                       end=resolved, netlists={c.name: cfg.netlists[0] for c in cells},
-                      max_tran_ns=max_tran_ns)
+                      max_tran_ns=max_tran_ns, drive_ohms=1000.0)
 
 
 def _nodes_rows(text):
@@ -940,6 +1008,7 @@ def test_a_cycle_deck_explains_itself(ctx):
            f"{ramp_fall_ps:.4g} ps full swing:" in lines
     assert "*          rise 20-80% and fall 20-80% each take 0.5 ns, the max-transition " \
            "limit (derate 1)" in lines
+    assert not any(line.startswith(("* VIN pre", "XP ")) for line in lines)
     assert "* Measure  delay from in at 50% to the target ro at 50% in each window; " \
            "transitions 20-80%" in lines
     flat_early = " ".join(" ".join(line.lstrip("*").strip() for line in lines
@@ -1088,14 +1157,14 @@ def test_variant_comment_wording(ctx):
     assert "* End load: XL (sg13cmos5l_buf_4) at the far end on the load rail; " \
            "its output eo is unloaded." in load_text.splitlines()
 
-    no_limit = _comment_deck(ctx, ctx.route(), 2, max_tran_ns=None).text
-    slew_ps = ctx.catalog.get("std", "buf", 4).min_slew_rise_in * \
-        ctx.th.time_unit_s * 1e12
-    flat_no_limit = " ".join(line.lstrip("*").strip() for line in no_limit.splitlines()
-                             if line.startswith("*"))
-    assert "the cell's minimum characterized input slew" in flat_no_limit
-    assert f"{slew_ps:.4g} ps (20-80%)" in flat_no_limit
-    assert "max-transition limit" not in flat_no_limit
+    default = _comment_deck(ctx, ctx.route(), 2).text
+    ramp_ps = ctx.cfg.stimulus_ramp_ns * 1e3
+    flat_default = " ".join(line.lstrip("*").strip() for line in default.splitlines()
+                            if line.startswith("*"))
+    assert "pre-driver sg13cmos5l_buf_4 (same cell) drives stage 1 input in directly" \
+        in flat_default
+    assert f"ideal ramp over {ramp_ps:g} ps full swing" in flat_default
+    assert "maximum" not in flat_default and "max-transition limit" not in flat_default
 
     inverting = _comment_deck(ctx, ctx.route(family="inv", drive=4), 2,
                               end=end_spec(ctx.cfg, ctx.catalog,
@@ -1145,7 +1214,7 @@ def test_decap_instances_and_per_instance_series_resistors(ctx):
     netlists = {c.name: ctx.cfg.netlists[0] for c in cells}
 
     d0 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_direct,
-                    ctx.wire(r_direct), 2, "cycle", end=end, netlists=netlists)
+                    ctx.wire(r_direct), 2, "cycle", end=end, netlists=netlists, drive_ohms=1000.0)
     lines0 = d0.text.splitlines()
     assert "Xd1 vp1 vg1 sg13cmos5l_decap_4 m=3" in lines0
     assert not any(line.startswith("Rvdp1 ") for line in lines0)
@@ -1153,7 +1222,7 @@ def test_decap_instances_and_per_instance_series_resistors(ctx):
     r_ser = ctx.route(
         decap_cell="sg13cmos5l_decap_4", decap_count=3, decap_pin_ohms=60.0)
     d1 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_ser,
-                    ctx.wire(r_ser), 2, "cycle", end=end, netlists=netlists)
+                    ctx.wire(r_ser), 2, "cycle", end=end, netlists=netlists, drive_ohms=1000.0)
     lines1 = d1.text.splitlines()
     assert "Rvdp1 vp1 vdp1 20" in lines1
     assert "Rvdg1 vdg1 vg1 20" in lines1
@@ -1162,7 +1231,7 @@ def test_decap_instances_and_per_instance_series_resistors(ctx):
 
     r_nbr = replace(r_ser, decap_neighbors=True)
     d2 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_nbr,
-                    ctx.wire(r_nbr), 2, "cycle", end=end, netlists=netlists)
+                    ctx.wire(r_nbr), 2, "cycle", end=end, netlists=netlists, drive_ohms=1000.0)
     lines2 = d2.text.splitlines()
     assert any(line.startswith("Xdl1 ") for line in lines2)
     assert any(line.startswith("Xdr1 ") for line in lines2)
@@ -1172,7 +1241,7 @@ def test_decap_instances_and_per_instance_series_resistors(ctx):
     r_one = ctx.route(
         decap_cell="auto", decap_count=1, decap_pin_ohms=50.0, supply_pin_ohms=0.0)
     d3 = build_deck(ctx.cfg, ctx.pvt, ctx.th, ctx.catalog, r_one,
-                    ctx.wire(r_one), 1, "cycle", end=end, netlists=netlists)
+                    ctx.wire(r_one), 1, "cycle", end=end, netlists=netlists, drive_ohms=1000.0)
     lines3 = d3.text.splitlines()
     assert "Rvdp1 vdd_r vdp1 50" in lines3
     assert "Rvdg1 vdg1 0 50" in lines3
@@ -1192,6 +1261,7 @@ def test_probe_key_parts_normalizes_decap_aliases_and_zero_count(pdk, tmp_path):
 
     cfg = load_config(CONFIG)
     real_tech = load_tech(cfg.path, cache_dir=tmp_path / "cache")
+    real_tech.drive_ohms = lambda cell, cancel=None: 1000.0
     r_zero_a = route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_4",
                      decap_pin_ohms=0.0, decap_neighbors=False)
     r_zero_b = route(pdk, decap_count=0, decap_cell="sg13cmos5l_decap_8",

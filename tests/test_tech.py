@@ -196,7 +196,7 @@ def test_one_stage_deck_runs(tech, tmp_path):
 
     def make(tstop):
         return build_deck(tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, 1, "rise", tstop,
-                          netlists=netlists)
+                          netlists=netlists, drive_ohms=1000.0)
 
     deck, out = run_with_retry(make, tmp_path, None)
     assert {"q_rise", "q_fall", "i_init"} <= set(out.values) <= set(deck.names)
@@ -415,6 +415,7 @@ def _tech_on_models(pdk, tmp_path, models):
 def _stub_preparation(tech, pdk, netlist):
     """No Magic and no reducer: the cell netlists are given; the wire stays on the backend."""
     tech.cell_netlists = lambda cells, cancel=None: {c.name: netlist for c in cells}
+    tech.drive_ohms = lambda cell, cancel=None: 1000.0
 
 
 def _runner(make_deck, workdir, cancel, retries=3):
@@ -631,6 +632,7 @@ def test_prebuilt_lpe_change_invalidates_run_revision_and_probe(pdk, tmp_path, m
     source = prebuilt / "sg13cmos5l_buf_4.spice"
     original = source.read_text()
     tech = _tech_on_prebuilt(pdk, tmp_path, [prebuilt])
+    tech.drive_ohms = lambda cell, cancel=None: 1000.0
     cell = tech.catalog.get("std", "buf", 4)
     first_netlist = tech.cell_netlists([cell])[cell.name]
     assert first_netlist.is_file() and first_netlist.parent.name == "lpe_reduced"
@@ -1197,7 +1199,7 @@ def test_spectre_with_a_site_backend_needs_neither_ngspice_nor_magic(tmp_path, m
         cells.append(end.cell)
     deck = tech.transient_backend.build_deck(
         tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, 2, "rise", None, end,
-        {c.name: tech.cfg.netlists[0] for c in cells})
+        {c.name: tech.cfg.netlists[0] for c in cells}, drive_ohms=1000.0)
     cuts = tech.stack.vias_between(
         tech.catalog.get(route.vth, route.family, route.drive).pin_layer, route.layer)
     # The demo tech LEF's per-cut RESISTANCE values, written out so the check does

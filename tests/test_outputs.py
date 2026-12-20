@@ -626,13 +626,13 @@ def test_cycle_deck_victim_caps_sum_to_the_rc_rows():
                 sides=sides)
     end = end_spec(cfg, catalog, r)
     wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
-    facts = route_facts(cfg, pdk.pvt, catalog, r, wire, end, 2)
+    facts = route_facts(cfg, pdk.pvt, catalog, r, wire, end, 2, 1000.0)
     cells = [catalog.get(r.vth, r.family, r.drive)]
     if end.cell is not None:
         cells.append(end.cell)
     deck = build_deck(
         cfg, pdk.pvt, pdk.th, catalog, r, wire, 2, "cycle", end=end,
-        netlists={c.name: cfg.netlists[0] for c in cells}, max_tran_ns=0.5)
+        netlists={c.name: cfg.netlists[0] for c in cells}, max_tran_ns=0.5, drive_ohms=1000.0)
     values = outputs.values(_deck_result(r, facts))
     ground = _sum_elements(deck.text, r"^Cgvw\d+[ab] ")
     ground_row = (values["c_below_stage_f"] + values["c_above_stage_f"]

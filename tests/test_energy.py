@@ -37,7 +37,7 @@ def _result_for(tech, route, n_stages):
     end = end_spec(tech.cfg, tech.catalog, route)
     probe = simulate(tech, route, n_stages, end=end)
     wire = tech.wire(route, end_cell=end.cell)
-    facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, wire, end, n_stages)
+    facts = route_facts(tech.cfg, tech.pvt, tech.catalog, route, wire, end, n_stages, 1000.0)
     return SolveResult(
         route=route, max_tran_s=0.5e-9, status="met", n_stages=n_stages, probe=probe,
         best_n=n_stages, best_worst_tran_s=probe.worst_tran_s(), probe_keys=(),

@@ -94,8 +94,8 @@ latest saved GUI session under the workspace runs directory.
 --cache-from PATTERN [PATTERN ...] attaches earlier runs' probe caches
 read-only (glob, quote it; repeatable; a plain run directory or its
 cache/ works, and several unquoted values after one flag work too). New
-probes still go to this run; attached cache/probes/<key>/ and
-cache/seed-probes/ results are read through. Skips this run, non-run
+probes still go to this run; attached cache/probes/<key>/, cache/drive/
+and cache/seed-probes/ results are read through. Skips this run, non-run
 dirs, runs with no probes, and runs whose probes are all from another
 longhaul version (lossless: version is in the probe key). Lookup is own
 cache then attached caches, newest probes.jsonl first. One summary line
@@ -185,6 +185,7 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
                              probe keys used and cache/simulated marks
   <run>/cache/probes/<key>/  result.json + key.json per probe; diff
                              two key.json files to explain a cache miss
+  <run>/cache/drive/<key>.json  one measured cell drive resistance record
   sweep run dir              points.csv (one row per point, as finished)
   optimize run dir           candidates.csv, best.json, pareto.csv
   calibrate --json           the full calibration record
@@ -203,8 +204,9 @@ cached: 0 on a rerun is normal. Reuse happens within one invocation, a
 GUI session, `gui --resume`, or read-only from earlier runs with
 `gui --cache-from 'longhaul/runs/*'` (glob, quote it; repeatable; new
 probes still go to this run). It reads other runs' cache/probes.jsonl,
-cache/probes/<key>/, cache/seed-probes/ and cache/solves.jsonl without
-writing them, prints one summary line to stderr and logs it, and shows
+cache/probes/<key>/, cache/drive/, cache/seed-probes/ and
+cache/solves.jsonl without writing them, prints one summary line to stderr
+and logs it, and shows
 `cache-from: N runs` in the status bar (warning colour when a pattern
 matched nothing or nothing attached). Runs from another longhaul version
 or with no probes are skipped losslessly. See 'longhaul help logs'.""",
@@ -233,6 +235,13 @@ Traps that cost agents the most time:
     non-signal layers breaking ROUTING/CUT alternation.
   * Multi-rail cells: map every auxiliary power/ground pin in
     [cells.rail_pins], leaving exactly one primary of each.
+  * [liberty] skip_kinds always skips cell_delay and transition; ocv_sigma
+    is read whenever the library has it unless listed in skip_kinds, and
+    listing it with positive [variation] sigma is an error (check reports
+    it). With a max_tran_ns the stage-1 input is the direct limit ramp and
+    probes are limit-specific; without one a pre-driver copy driven by
+    [solve] stimulus_ramp_ns feeds stage 1. [solve] max_tran_range_ns is
+    only the slider/check range.
   * spice.osdi must be [] under Spectre; removed keys (cap_multiplier,
     netlist_source, ...) are hard errors naming their replacement. A key
     that still loads is reported by check as no longer used, and

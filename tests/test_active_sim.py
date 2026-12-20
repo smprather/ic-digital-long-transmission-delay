@@ -119,7 +119,7 @@ def _deck_caps(tech, route, prefix):
     netlists = tech.cell_netlists(tech.cells_for(route, end))
     deck = tech.transient_backend.build_deck(
         tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, 2, "cycle", None,
-        end=end, netlists=netlists)
+        end=end, netlists=netlists, drive_ohms=1000.0)
     return [line.split()[-1] for line in deck.text.splitlines()
             if line.startswith(prefix)]
 

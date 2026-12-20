@@ -74,14 +74,14 @@ def test_route_facts_record_applied_and_liberty_supply(pdk):
     boosted = replace(route(pdk), vdd_boost_pct=6.0)
     wire = wire_model(*pdk.model_args, boosted, cap_fn=fake_cap)
     f = route_facts(cfg, pdk.pvt, catalog, boosted, wire,
-                    end_spec(cfg, catalog, boosted), 4)
+                    end_spec(cfg, catalog, boosted), 4, 1000.0)
     assert f.vdd == exact(applied_vdd(pdk.pvt.voltage, 6.0))
     assert f.liberty_vdd == exact(pdk.pvt.voltage)
     # At the default boost the two supplies are the same number.
     plain = route(pdk)
     f0 = route_facts(cfg, pdk.pvt, catalog, plain,
                      wire_model(*pdk.model_args, plain, cap_fn=fake_cap),
-                     end_spec(cfg, catalog, plain), 4)
+                     end_spec(cfg, catalog, plain), 4, 1000.0)
     assert plain.vdd_boost_pct == 0.0
     assert f0.vdd == f0.liberty_vdd == exact(pdk.pvt.voltage)
 
@@ -90,7 +90,7 @@ def test_route_facts_splits_and_c_sw(pdk):
     cfg, catalog = pdk.cfg, pdk.catalog
     r = route(pdk)
     wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
-    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 4)
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 4, 1000.0)
     assert f.vdd == exact(pdk.pvt.voltage)
     assert f.c_f_per_um == exact(f.c_ground_f_per_um + f.c_couple_f_per_um)
     assert f.r_total_ohm == exact(wire.r_ohm_per_um * r.length_um)
@@ -107,7 +107,7 @@ def test_route_facts_restorer_end_counts_the_fanout(pdk):
     r = route(pdk)
     wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
     end = end_spec(cfg, catalog, r, "restorer")
-    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end, 2)
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end, 2, 1000.0)
     rest = catalog.get(r.vth, cfg.restore_family, cfg.restore_drive)
     cell = catalog.get(r.vth, r.family, r.drive)
     assert f.end_input_cap_f == exact(rest.input_cap_f * (1 + cfg.restore_fanout))
@@ -119,7 +119,7 @@ def test_route_facts_open_end_charges_no_input(pdk):
     cfg, catalog = pdk.cfg, pdk.catalog
     r = replace(route(pdk), end_load=False)
     wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
-    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 2)
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 2, 1000.0)
     assert f.end_input_cap_f == 0.0
 
 
@@ -128,7 +128,7 @@ def test_open_route_facts_have_no_final_down_via(pdk):
     r = replace(route(pdk), end_load=False, length_um=50.0)
     wire = wire_model(*pdk.model_args, r, cap_fn=fake_cap)
     assert wire.via_down_end_ohm > 0  # the default receiver's pin layer is wired
-    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 1)
+    f = route_facts(cfg, pdk.pvt, catalog, r, wire, end_spec(cfg, catalog, r), 1, 1000.0)
     assert f.via_down_end_ohm == 0.0
 
 
@@ -186,7 +186,7 @@ def test_a_backend_without_a_split_still_works(pdk):
     assert (wire.below_scale, wire.above_scale) == (
         r.below_scale, r.above_scale)
     facts = route_facts(cfg, pdk.pvt, catalog, r, wire,
-                        end_spec(cfg, catalog, r), 3)
+                        end_spec(cfg, catalog, r), 3, 1000.0)
     assert facts.c_below_raw_f_per_um is None
     assert facts.c_above_raw_f_per_um is None
     assert facts.c_sub_raw_f_per_um is None
@@ -477,6 +477,6 @@ def test_validate_route_rejects_non_finite(pdk, field, value):
         validate_route(pdk.cfg, pdk.catalog, pdk.stack, route(pdk, **{field: value}))
 
 
-def test_tran_bounds_of_buf_4(pdk):
-    cell = pdk.catalog.get("std", "buf", 4)
-    assert tran_bounds_ns(pdk.cfg, pdk.th, cell) == (0.05, 2.5)
+def test_tran_bounds_come_from_the_configured_range(pdk):
+    assert pdk.cfg.max_tran_range_ns == (0.01, 2.0)
+    assert tran_bounds_ns(pdk.cfg) == (0.05, 2.0)

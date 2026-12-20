@@ -54,7 +54,7 @@ Two different regexes inspect two different strings:
 **Multi-file memory & speed:**
 - `workers = 0` auto-sizes the parallel Liberty parse pool from available RAM/cgroup headroom. A pin cannot raise the memory ceiling; a file whose decompressed text cannot fit under it streams instead, holding only the cells `cells.regex` selects (`longhaul doctor` lists each file's estimate and which files stream).
 - `index_dir` keeps a cell-range index per library: the first parse records where every cell lies, later parses read only the selected cells. Empty (default) = the run's cache; point it at a shared directory (relative paths resolve against the config) to reuse indexes across runs. An index is checked against the file's identity and rebuilt when the file changes.
-- `skip_kinds` skips unused table families at byte scan level. `transition` is always skipped: a configured list that omits it gets it added. Set `skip_kinds = []` only if debugging Liberty ingestion (it skips nothing else); keep the default list for production.
+- `skip_kinds` skips unused table families at byte scan level. `cell_delay` and `transition` are always skipped: a configured list that omits either gets it added. `ocv_sigma` is read whenever the library has LVF tables unless it is listed in `skip_kinds`; listing it is allowed with `[variation] sigma = 0`, but any positive sigma (config, override or GUI slider) then errors naming `liberty.skip_kinds` and `longhaul check`. Set `skip_kinds = []` only if debugging Liberty ingestion (it skips nothing else); keep the default list for production. Longhaul reads only pin direction/function/capacitance and (unless explicitly skipped) `ocv_sigma` tables from Liberty; cell drive resistance is measured from a tiny ngspice deck, never from `cell_delay`.
 
 ### 2.3 `[cells]` & `[cells.rail_pins]`
 - `cells.regex` is matched with `re.fullmatch()` against every cell name in loaded Liberty files.
@@ -103,7 +103,7 @@ Two different regexes inspect two different strings:
 
 ## 3. Complete `config.toml` Schema Reference
 
-All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are listed below. `"Required?"` states whether omitting the key raises `ConfigError` at load time (`*` = conditionally required when `rc.backend = "magic"`). `"Update?"` marks the 12 keys tracked and inserted by `longhaul check --update` (`src/longhaul/config_update.py`).
+All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are listed below. `"Required?"` states whether omitting the key raises `ConfigError` at load time (`*` = conditionally required when `rc.backend = "magic"`). `"Update?"` marks the 14 keys tracked and inserted by `longhaul check --update` (`src/longhaul/config_update.py`).
 
 ### `[liberty]` and `[[liberty.sources]]`
 
@@ -114,7 +114,7 @@ All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are lis
 | `liberty.corner_names` | Yes | `table[str -> str]` | e.g. `slow = "SS"` | Maps `pvt_regex` `corner` group to canonical corner | — |
 | `liberty.sources` | Yes | `list[table]` | non-empty `[[liberty.sources]]` | Each entry has required `regex: str` (path match) and `vth: str` | — |
 | `liberty.workers` | No | `int` | `0` (`>= 0`) | `0` = auto memory-sized pool; `>0` = pinned worker count (may exceed the memory fit, with a warning; never raises the per-process memory ceiling) | Yes |
-| `liberty.skip_kinds` | No | `list[str]` | 12 table families (includes `transition`) | `transition` is always skipped (added automatically if omitted); an empty `[]` skips nothing else; validated against `liberty_tools` | Yes |
+| `liberty.skip_kinds` | No | `list[str]` | 13 table families (includes `cell_delay` and `transition`) | `cell_delay` and `transition` are always skipped (added if omitted); `ocv_sigma` is read by default unless explicitly listed (positive `variation.sigma` then errors); an empty `[]` skips nothing else; validated against `liberty_tools` | Yes |
 | `liberty.index_dir` | No | `str` | `""` (the run's cache) | Cell-range index directory; relative to the config; shared across runs when set | Yes |
 
 ### `[cells]` and `[cells.rail_pins]`
@@ -194,7 +194,9 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | Key | Req? | Type | Default / Constraint | Notes | Update? |
 |---|---|---|---|---|---|
 | `solve.default_max_tran_ns` | Yes | `float` | finite `> 0` | Default max-transition limit (ns) | — |
-| `solve.max_tran_step_ns` | Yes | `float` | finite `> 0` | Slider snap step (ns) | — |
+| `solve.max_tran_step_ns` | Yes | `float` | finite `> 0` | Slider/check snap step (ns) | — |
+| `solve.max_tran_range_ns` | No | `list[float]` | `[0.01, 2.0]` (two finite `> 0`, low `<` high) | Max-transition slider/check range in ns, snapped to `solve.max_tran_step_ns` (low up, high down); GUI/check only, not in the probe key | Yes |
+| `solve.stimulus_ramp_ns` | No | `float` | `0.03` (finite `> 0`) | Full-swing ideal ramp into the pre-driver cell copy on the no-limit deck path and in the drive measurement (ns); enters those decks/probe keys | Yes |
 | `solve.max_stages` | Yes | `int` | `>= 1` | Upper limit on stage-count search | — |
 | `solve.probe_window` | No | `int` | `2` (`>= 1`) | Concurrent stage counts per aimed search round. In the GUI, open Tools → Configure config.toml → Stage Search. | Yes |
 | `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"` clamps estimate/20 to `1..10 ps` | — |
@@ -209,7 +211,7 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `polarity.restore_family` | Yes | `str` | must exist & be **inverting** for every Vth | Restorer cell family | — |
 | `polarity.restore_drive` | Yes | `int` | `>= 1`, must exist for every Vth | Restorer cell drive | — |
 | `polarity.restore_fanout` | Yes | `int` | `>= 1` | Restorer `m=` fanout load count | — |
-| `variation.sigma` | No | `float` | `3.0` (`>= 0`, `0` disables) | Sigma multiplier for early/late bounds (reporting only; not in probe key) | — |
+| `variation.sigma` | No | `float` | `3.0` (`>= 0`, `0` disables) | Sigma multiplier for early/late bounds (reporting only; not in probe key); positive with `ocv_sigma` in `liberty.skip_kinds` is an error naming `skip_kinds` and `check` | — |
 | `variation.sigma_max` | No | `float` | `6.0` (`> 0`, `>= sigma`) | GUI N-sigma slider maximum; omitted defaults to `max(6.0, sigma)` | — |
 
 ### `[lef]`, `[spice]`, `[spice.lpe]`, `[spice.lpe.reduce]`, `[[spice.models]]`
@@ -418,6 +420,8 @@ step = 50.0
 [solve]
 default_max_tran_ns = 0.3
 max_tran_step_ns = 0.05
+max_tran_range_ns = [0.01, 2.0]
+stimulus_ramp_ns = 0.03
 max_stages = 64
 tran_step = "auto"
 

@@ -28,6 +28,8 @@ def test_loads_reference_config():
     assert cfg.above_scale == Range(1.0, 0.0, 2.0, 0.05)
     assert cfg.width_factor.step == 0.5 and cfg.spacing_factor.step == 0.5
     assert cfg.supply_pin_ohms.step == 10.0 and cfg.max_tran_step_ns == 0.05
+    assert cfg.stimulus_ramp_ns == 0.03
+    assert cfg.max_tran_range_ns == (0.01, 2.0)
     assert cfg.rc_corner == "hrhc" and cfg.magic_style == "ngspice"
     assert cfg.max_stages == 64
     assert cfg.default_family == "buf" and cfg.default_drive == 4
@@ -368,6 +370,32 @@ def test_missing_max_tran_step_raises(tmp_path):
     bad = _edited(tmp_path, "max_tran_step_ns = 0.05\n", "")
     with pytest.raises(ConfigError, match=r"solve\.max_tran_step_ns"):
         load_config(bad)
+
+
+def test_stimulus_ramp_parses_a_positive_float(tmp_path):
+    cfg = load_config(config_with_key(tmp_path, "solve.stimulus_ramp_ns", 0.05))
+    assert cfg.stimulus_ramp_ns == 0.05
+
+
+@pytest.mark.parametrize("value", [0.0, -0.01, float("nan"), float("inf"), True])
+def test_bad_stimulus_ramp_names_its_key(tmp_path, value):
+    with pytest.raises(ConfigError, match=r"solve\.stimulus_ramp_ns"):
+        load_config(config_with_key(tmp_path, "solve.stimulus_ramp_ns", value))
+
+
+def test_max_tran_range_parses_two_positive_floats(tmp_path):
+    cfg = load_config(config_with_key(tmp_path, "solve.max_tran_range_ns", [0.02, 1.5]))
+    assert cfg.max_tran_range_ns == (0.02, 1.5)
+
+
+@pytest.mark.parametrize("value", [
+    [0.01], [0.01, 2.0, 3.0], [0.0, 2.0], [0.01, 0.0],
+    [2.0, 0.01], [0.5, 0.5], [0.01, "2.0"], [True, 2.0],
+    [0.01, float("nan")], [0.01, float("inf")], 0.5,
+])
+def test_bad_max_tran_range_names_its_key(tmp_path, value):
+    with pytest.raises(ConfigError, match=r"solve\.max_tran_range_ns"):
+        load_config(config_with_key(tmp_path, "solve.max_tran_range_ns", value))
 
 
 @pytest.mark.parametrize("line,value,key", [
@@ -1097,23 +1125,42 @@ def test_liberty_skip_kinds_default_to_what_longhaul_never_reads():
     assert load_config(CONFIG).liberty_skip_kinds == (
         "ccsn", "output_current", "driver_waveform", "internal_power", "constraint",
         "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
-        "dynamic_current", "transition")
+        "dynamic_current", "cell_delay", "transition")
 
 
-def test_liberty_skip_kinds_always_adds_transition(tmp_path):
+def test_liberty_skip_kinds_always_adds_cell_delay_and_transition(tmp_path):
     path = _config_with_skip_kinds(tmp_path, "skip_kinds = []")
-    assert load_config(path).liberty_skip_kinds == ("transition",)
+    assert load_config(path).liberty_skip_kinds == ("cell_delay", "transition")
+
+
+def test_ocv_sigma_is_read_by_default_even_with_variation_disabled(tmp_path):
+    path = _config_with_skip_kinds(tmp_path, "skip_kinds = []")
+    assert "ocv_sigma" not in load_config(path).liberty_skip_kinds
+    path.write_text(path.read_text().replace("sigma = 3.0", "sigma = 0.0", 1))
+    assert "ocv_sigma" not in load_config(path).liberty_skip_kinds
+
+
+def test_an_explicit_ocv_sigma_skip_is_refused_with_a_positive_sigma(tmp_path):
+    path = _config_with_skip_kinds(tmp_path, 'skip_kinds = ["ocv_sigma"]')
+    with pytest.raises(ConfigError, match=r"liberty\.skip_kinds.*longhaul check"):
+        load_config(path)
+    text = path.read_text().replace("sigma = 3.0", "sigma = 0.0", 1)
+    path.write_text(text)
+    assert load_config(path).liberty_skip_kinds == (
+        "ocv_sigma", "cell_delay", "transition")
 
 
 def test_liberty_skip_kinds_accepts_exact_group_names(tmp_path):
     path = _config_with_skip_kinds(tmp_path, 'skip_kinds = ["rise_power", "ccsn"]')
-    assert load_config(path).liberty_skip_kinds == ("rise_power", "ccsn", "transition")
+    assert load_config(path).liberty_skip_kinds == (
+        "rise_power", "ccsn", "cell_delay", "transition")
 
 
 def test_liberty_skip_kinds_keeps_a_listed_transition_once(tmp_path):
     path = _config_with_skip_kinds(
-        tmp_path, 'skip_kinds = ["ccsn", "transition"]')
-    assert load_config(path).liberty_skip_kinds == ("ccsn", "transition")
+        tmp_path, 'skip_kinds = ["ccsn", "cell_delay", "transition"]')
+    assert load_config(path).liberty_skip_kinds == (
+        "ccsn", "cell_delay", "transition")
 
 
 def test_liberty_skip_kinds_refuses_unknown_kinds_with_upstreams_text(tmp_path):

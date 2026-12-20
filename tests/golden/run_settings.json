@@ -28,6 +28,7 @@
     "ccsn",
     "ccsp",
     "ccst",
+    "cell_delay",
     "constraint",
     "driver_waveform",
     "dynamic_current",
@@ -94,6 +95,7 @@
   },
   "shield_tap_um": 50.0,
   "simulator_args": [],
+  "stimulus_ramp_ns": 0.03,
   "tc1_ppm_per_k": {
     "Metal1": 3400.0,
     "Metal2": 3500.0,

@@ -268,7 +268,7 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
     cells = [pdk.catalog.get(r.vth, r.family, r.drive), end.cell]
     netlists = {c.name: pdk.cfg.netlists[0] for c in cells if c is not None}
     lumped = deck.build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, r, wire, 2, "rise",
-                             end=end, netlists=netlists)
+                             end=end, netlists=netlists, drive_ohms=1000.0)
     sides = SideRoutes(20.0, Aggressor("opposite", 0.0, 0.25), Aggressor("shield"))
     active_route = replace(r, sides=sides)
     active_wire = fake_tech.wire(active_route)
@@ -279,12 +279,12 @@ def test_uncommented_decks_are_unchanged(pdk, fake_tech):
                        for c in active_cells if c is not None}
     active = deck.build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, active_route,
                              active_wire, 2, "cycle", end=active_end,
-                             netlists=active_netlists, max_tran_ns=0.5)
+                             netlists=active_netlists, max_tran_ns=0.5, drive_ohms=1000.0)
     spectre = build_spectre_deck(replace(pdk.cfg, osdi=()), pdk.pvt, pdk.th,
                                  pdk.catalog, r, wire, 2, "rise", end=end,
-                                 netlists=netlists, max_tran_ns=0.5)
+                                 netlists=netlists, max_tran_ns=0.5, drive_ohms=1000.0)
     expected = {
-        "cycle": (497, "5e5202238a7a4d61382ffd81b68ac1ea0e9ae7bfcd75b41f01424690a25f755b"),
+        "cycle": (504, "51391b6b9509e5942a70b411414e9cbb8617a6d0213822d1e92bff458b059a50"),
         "active": (1643, "8a310fd507eb134672b67710efb1f612e7295264dcb476b207ee08344af13947"),
         "spectre": (456, "39f2c031f70e1d54ad237c896beed7a592ff8819423784eb779f09e58cb8eb4a"),
     }
@@ -439,9 +439,9 @@ def test_probe_key_does_not_embed_the_runs_alias_location(pdk, fake_tech, tmp_pa
     net.write_text("* a\n")
     netlists = {"sg13cmos5l_buf_4": net}
     fake_tech.run = RunPaths(root=tmp_path / "umbrella-a", run_id="run-a")
-    key_a = probe_key(fake_tech, route(pdk), 2, netlists=netlists)
+    key_a = probe_key(fake_tech, route(pdk), 2, netlists=netlists, drive_ohms=1000.0)
     fake_tech.run = RunPaths(root=tmp_path / "umbrella-b", run_id="run-b")
-    key_b = probe_key(fake_tech, route(pdk), 2, netlists=netlists)
+    key_b = probe_key(fake_tech, route(pdk), 2, netlists=netlists, drive_ohms=1000.0)
     assert key_a == key_b
 
 
@@ -459,6 +459,18 @@ def test_probe_key_and_fingerprint_track_vdd_boost(pdk, fake_tech, tmp_path):
     fake_tech.cfg = replace(fake_tech.cfg,
                             vdd_boost_pct=Range(5.0, -10.0, 20.0, 1.0))
     assert run_fingerprint(fake_tech) != before
+
+
+def test_run_fingerprint_tracks_the_stimulus_ramp_and_limit_range(pdk, fake_tech):
+    from longhaul.cache import run_fingerprint
+
+    base = run_fingerprint(fake_tech)
+    fake_tech.cfg = replace(fake_tech.cfg, stimulus_ramp_ns=0.05)
+    changed_stimulus = run_fingerprint(fake_tech)
+    assert changed_stimulus != base
+    fake_tech.cfg = replace(fake_tech.cfg, stimulus_ramp_ns=pdk.cfg.stimulus_ramp_ns,
+                            max_tran_range_ns=(0.02, 1.5))
+    assert run_fingerprint(fake_tech) != base
 
 
 def test_run_settings_is_the_key_payload_without_route_and_n(pdk, fake_tech):
@@ -891,7 +903,7 @@ def test_a_change_outside_the_simulation_keeps_the_key(pdk, fake_tech, tmp_path)
     # A Liberty cell the route does not use changes; the route cell does not.
     cells = dict(pdk.catalog.cells)
     unused = next(key for key in cells if key != (r.vth, r.family, r.drive))
-    cells[unused] = replace(cells[unused], drive_ohms=cells[unused].drive_ohms * 1.5)
+    cells[unused] = replace(cells[unused], input_cap_f=cells[unused].input_cap_f * 1.5)
     other = _tech_copy(fake_tech, catalog=Catalog(cells, list(pdk.catalog.warnings)))
     assert probe_key(other, r, 3) == base
 
@@ -909,15 +921,15 @@ def test_a_change_outside_the_simulation_keeps_the_key(pdk, fake_tech, tmp_path)
 
     end = end_spec(fake_tech.cfg, fake_tech.catalog, r)
     netlists = {cell.name: net for cell in fake_tech.cells_for(r, end)}
-    parts = probe_key_parts(fake_tech, r, 3, netlists=netlists)
+    parts = probe_key_parts(fake_tech, r, 3, netlists=netlists, drive_ohms=1000.0)
     included_key = next(p for p in parts["files"] if p.endswith("cell.spice"))
     assert included_key.startswith("$LONGHAUL_CACHE/")
     included = Path(included_key.replace(
         "$LONGHAUL_CACHE", str(Path(fake_tech.cache_dir).resolve()), 1))
-    before = probe_key(fake_tech, r, 3, netlists=netlists)
+    before = probe_key(fake_tech, r, 3, netlists=netlists, drive_ohms=1000.0)
     stamp = included.stat()
     os.utime(included, (stamp.st_atime + 100, stamp.st_mtime + 100))
-    assert probe_key(fake_tech, r, 3, netlists=netlists) == before
+    assert probe_key(fake_tech, r, 3, netlists=netlists, drive_ohms=1000.0) == before
 
 
 def test_a_change_inside_the_simulation_changes_the_key(pdk, fake_tech, tmp_path):
@@ -932,9 +944,9 @@ def test_a_change_inside_the_simulation_changes_the_key(pdk, fake_tech, tmp_path
 
     end = end_spec(fake_tech.cfg, fake_tech.catalog, r)
     netlists = {cell.name: net for cell in fake_tech.cells_for(r, end)}
-    k1 = probe_key(fake_tech, r, 3, netlists=netlists)
+    k1 = probe_key(fake_tech, r, 3, netlists=netlists, drive_ohms=1000.0)
     net.write_text("* b\n")
-    assert probe_key(fake_tech, r, 3, netlists=netlists) != k1
+    assert probe_key(fake_tech, r, 3, netlists=netlists, drive_ohms=1000.0) != k1
 
     # A file reached only through a `.lib` closure.
     top = tmp_path / "top.lib"
@@ -1133,7 +1145,7 @@ def test_skipping_ocv_sigma_on_a_live_tech_reloads_the_catalog(tmp_path):
     before = tech.revision
 
     skip = tuple(sorted({*tech.cfg.liberty_skip_kinds, "ocv_sigma"}))
-    tech.cfg = replace(tech.cfg, liberty_skip_kinds=skip)
+    tech.cfg = replace(tech.cfg, liberty_skip_kinds=skip, variation_sigma=0.0)
     assert tech.begin_run() != before
     assert all(cell.variation is None for cell in tech.catalog.cells.values())
     assert _cell_digest(tech.catalog.cells[name], tech.revision) != stale

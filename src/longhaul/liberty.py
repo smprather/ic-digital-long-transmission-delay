@@ -195,15 +195,20 @@ class PoolPlan:
 # size, measured 2026-12-17 (liberty_tools 2026.12.16, fresh process, VmHWM):
 #                         ASAP7 CCS .gz   synth 500 MB   synth 500 MB .gz
 #   full parse                2.06x           3.27x           3.45x
-#   default skip_kinds        1.40x           2.44x           2.62x
+#   default skip_kinds (old)  1.40x           2.44x           2.62x
 #   + regex selecting ~0      1.26x           1.00x           1.19x
+# 2026-12-20, duplicated SG13 Liberty copies (68.4 MB text, fresh process):
+#   keeping cell_delay         2.18x (148.8 MB)
+#   skipping cell_delay        1.76x (120.7 MB), ratio 0.81
+# Scaling the old 2.7 fallback by that ratio gives the current 2.2 factor.
 # The floor is the decompressed text (plus the compressed bytes for gzip),
 # held whole while the cells parse, so cells.regex trims only what lies
 # above it. The text size comes from liberty_tools.input_info (the gzip
 # trailer, exact); the factors already include the gzip buffer. The default
-# skip list always includes transition (the stage estimate is gone).
+# skip list always includes cell_delay and transition; ocv_sigma is read
+# whenever the library carries it unless listed explicitly.
 _PEAK_FULL = 3.6        # no or partial skip_kinds
-_PEAK_SKIPPING = 2.7    # the default skip_kinds (or more), every cell selected
+_PEAK_SKIPPING = 2.2    # the default skip_kinds (or more), every cell selected
 _GZ_RATIO_UPPER = 8     # only when input_info cannot size the text
 
 
@@ -213,8 +218,8 @@ def _file_peak(path: Path, skip_kinds: tuple[str, ...] = ()) -> FilePeak:
     The upper estimate cannot see what share of cells `cells.regex` selects,
     so it assumes every cell (the selection moves the peak by at most ~1.4x
     of the decompressed size, measured). Skipping at least the default table
-    kinds (transition included) lowers it from 3.6x to 2.7x of the
-    decompressed size.
+    kinds (cell_delay and transition included) lowers it from 3.6x to 2.2x
+    of the decompressed size; skipping ocv_sigma as well is not added on top.
     """
     skipping = set(DEFAULT_LIBERTY_SKIP_KINDS) <= set(skip_kinds)
     factor = _PEAK_SKIPPING if skipping else _PEAK_FULL

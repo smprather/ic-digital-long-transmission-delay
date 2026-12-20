@@ -52,11 +52,12 @@ OPTIONS: tuple[Option, ...] = (
         "liberty.skip_kinds",
         ["ccsn", "output_current", "driver_waveform", "internal_power", "constraint",
          "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
-         "dynamic_current", "transition"],
+         "dynamic_current", "cell_delay", "transition"],
         "Liberty table kinds the parser skips at the byte level: everything\n"
-        "longhaul never reads (it keeps cell_delay, ocv_sigma and pin\n"
-        "capacitances). Transition tables are always skipped; an empty list\n"
-        "skips nothing else."),
+        "longhaul never reads (it keeps ocv_sigma when present and pin\n"
+        "capacitances). cell_delay and transition are always skipped; listing\n"
+        "ocv_sigma skips LVF tables, and a positive N sigma then errors. An\n"
+        "empty list skips nothing else."),
     Option(
         "liberty.index_dir", "",
         "Directory for Liberty cell-range indexes: the first selective parse of\n"
@@ -84,9 +85,17 @@ OPTIONS: tuple[Option, ...] = (
         "rc.backend", "magic",
         'Wire RC backend: "magic", or a "module:callable" site factory.'),
     Option(
+        "solve.max_tran_range_ns", [0.01, 2.0],
+        "Max-transition slider and check range [low, high] in ns, snapped to\n"
+        "solve.max_tran_step_ns."),
+    Option(
         "solve.probe_window", 2,
         "Counts probed per round of the stage count search (at most half the\n"
         "workers)."),
+    Option(
+        "solve.stimulus_ramp_ns", 0.03,
+        "Full-swing ideal ramp into the pre-driver cell, in ns; the pre-driver\n"
+        "drives stage 1's input pin."),
     Option(
         "solve.tran_step_scale", 1.0,
         "Multiplies the automatic transient step (convergence tests change it)."),
@@ -661,6 +670,8 @@ def update_reduce_settings(
     short_body_to_rail: bool,
     merge_options: dict | None = None,
     probe_window: int | None = None,
+    stimulus_ramp_ns: float | None = None,
+    max_tran_range_ns: Sequence[float] | None = None,
     local_max_jobs: int | None = None,
     execution_lsf: LsfSettings | None = None,
     optimize_column_order: Sequence[str] | None = None,
@@ -698,6 +709,28 @@ def update_reduce_settings(
     ):
         raise ConfigError(
             f"config key solve.probe_window must be an integer of at least 1, got {probe_window!r}")
+    if stimulus_ramp_ns is not None and (
+        isinstance(stimulus_ramp_ns, bool)
+        or not isinstance(stimulus_ramp_ns, (int, float))
+        or not (math.isfinite(float(stimulus_ramp_ns)) and float(stimulus_ramp_ns) > 0)
+    ):
+        raise ConfigError(
+            "config key solve.stimulus_ramp_ns must be finite and > 0, "
+            f"got {stimulus_ramp_ns!r}")
+    if max_tran_range_ns is not None:
+        if (isinstance(max_tran_range_ns, (str, bytes, bytearray))
+                or not isinstance(max_tran_range_ns, Sequence)
+                or len(max_tran_range_ns) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                       or not (math.isfinite(float(v)) and float(v) > 0)
+                       for v in max_tran_range_ns)):
+            raise ConfigError(
+                "config key solve.max_tran_range_ns must hold two finite positive "
+                f"numbers, got {max_tran_range_ns!r}")
+        if not float(max_tran_range_ns[0]) < float(max_tran_range_ns[1]):
+            raise ConfigError(
+                "config key solve.max_tran_range_ns must have low < high, "
+                f"got {max_tran_range_ns!r}")
     if local_max_jobs is not None and (
         isinstance(local_max_jobs, bool) or not isinstance(local_max_jobs, int) or local_max_jobs < 0
     ):
@@ -719,9 +752,17 @@ def update_reduce_settings(
             elif value or value is False or key in reduce_table:
                 _set_key_preserving_comments(
                     reduce_table, key, list(value) if key == "merge_key_params" else value)
-    if probe_window is not None:
+    if probe_window is not None or stimulus_ramp_ns is not None or max_tran_range_ns is not None:
         solve_table = _ensure_toml_table(doc, "solve")
-        _set_key_preserving_comments(solve_table, "probe_window", probe_window)
+        if probe_window is not None:
+            _set_key_preserving_comments(solve_table, "probe_window", probe_window)
+        if stimulus_ramp_ns is not None:
+            _set_key_preserving_comments(
+                solve_table, "stimulus_ramp_ns", float(stimulus_ramp_ns))
+        if max_tran_range_ns is not None:
+            _set_key_preserving_comments(
+                solve_table, "max_tran_range_ns",
+                [float(v) for v in max_tran_range_ns])
     if local_max_jobs is not None:
         execution = _ensure_toml_table(doc, "execution")
         if local_max_jobs or "local_max_jobs" in execution:

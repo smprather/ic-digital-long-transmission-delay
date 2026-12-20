@@ -727,8 +727,7 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                 if refusal is not None:
                     skip(prefix_curve, shown_x, refusal)
                     continue
-            cell = catalog.get(route.vth, route.family, route.drive)
-            lo, hi = tran_bounds_ns(cfg, th, cell)
+            lo, hi = tran_bounds_ns(cfg)
             points = []
             for limit, px in sorted(limits, key=lambda t: t[0]):
                 shown_px = sigmas[0] if xp == "sigma" else px
@@ -737,9 +736,8 @@ def plan_sweep(spec: SweepSpec, cfg: Config, catalog: Catalog, stack: LayerStack
                          else prefix_curve)
                 if not lo <= limit <= hi:
                     skip(curve, _text(shown_px),
-                         f"max_tran_ns={limit:g} outside the {lo:g}..{hi:g} ns span "
-                         f"of {cell.name}",
-                         (f"max_tran_ns outside the {lo:g}..{hi:g} ns span of {cell.name}"
+                         f"max_tran_ns={limit:g} outside the {lo:g}..{hi:g} ns span",
+                         (f"max_tran_ns outside the {lo:g}..{hi:g} ns span"
                           if xp == "max_tran_ns" else None))
                     continue
                 for sigma_value in sigmas:

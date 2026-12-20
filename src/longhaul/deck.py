@@ -324,15 +324,12 @@ def _active_input_header(cell: Cell, th: Thresholds, ramp_rise: float,
              f"{_fmt_g(hi_f)}% each take {_fmt_g(crossing_ns)} ns, the max-transition "
              f"limit (derate {_fmt_g(th.slew_derate)})"),
         ])
-    slew_r = cell.min_slew_rise_in * th.time_unit_s
-    slew_f = cell.min_slew_fall_in * th.time_unit_s
     return _header_block("Input", [
-        (f"rise ramp over {_fmt_time(ramp_rise)} full swing: the cell's minimum "
-         f"characterized input slew {_fmt_time(slew_r)} "
-         f"({_fmt_g(lo_r)}-{_fmt_g(hi_r)}%)"),
-        (f"fall ramp over {_fmt_time(ramp_fall)} full swing: the cell's minimum "
-         f"characterized input slew {_fmt_time(slew_f)} "
-         f"({_fmt_g(lo_f)}-{_fmt_g(hi_f)}%)"),
+        (f"pre-driver {cell.name} (same cell) drives stage 1 input in directly; "
+         f"its own input is an ideal ramp over {_fmt_time(ramp_rise)} full swing:"),
+        (f"in follows the cell's driven input slew across rise {_fmt_g(lo_r)}-"
+         f"{_fmt_g(hi_r)}% and fall {_fmt_g(lo_f)}-{_fmt_g(hi_f)}%; the pre-driver is "
+         f"not a stage and is outside the route supply energy"),
     ])
 
 
@@ -348,12 +345,15 @@ def _measure_header(cfg: Config, th: Thresholds, target: str, *,
     ])
 
 
-def _supply_section_comments(*, active: bool, receiver: bool = True) -> list[str]:
+def _supply_section_comments(*, active: bool, receiver: bool = True,
+                             predriver: bool = False) -> list[str]:
     lines = [
         "* Supplies. VDD feeds the route cells (drive cell, repeaters, restorer) through",
         ("* VSENSE, a 0 V source whose current is the route's supply current "
-         "(energy, i_init)."),
+         "(energy, i_init)" + (";" if predriver else ".")),
     ]
+    if predriver:
+        lines.append("* the pre-driver draws outside VSENSE, so its charge is not route energy.")
     if receiver:
         lines += [
             "* VDDL feeds the receiver's cells (end load, restorer fanout) through VSENSEL,",
@@ -362,10 +362,16 @@ def _supply_section_comments(*, active: bool, receiver: bool = True) -> list[str
     else:
         lines.append("* VDDL is the receiver's rail; the route ends open, so no cell sits on it.")
     if active:
-        lines += [
-            "* VDDN feeds the neighbor repeaters and outer routes through vddn, the",
-            "* neighbors' rail, kept out of the route's energy.",
-        ]
+        if predriver:
+            lines += [
+                "* VDDN feeds the neighbor repeaters, outer routes and side pre-drivers through",
+                "* vddn, the neighbors' rail, kept out of the route's energy.",
+            ]
+        else:
+            lines += [
+                "* VDDN feeds the neighbor repeaters and outer routes through vddn, the",
+                "* neighbors' rail, kept out of the route's energy.",
+            ]
     return lines
 
 
@@ -415,7 +421,8 @@ STEPS_PER_TRANSITION = 20.0
 
 
 def stage_transition_estimates(wire: WireModel, route: RouteInputs, n_stages: int,
-                               cell: Cell, end_cap_f: float) -> tuple[float, ...]:
+                               cell: Cell, end_cap_f: float,
+                               drive_ohms: float) -> tuple[float, ...]:
     """Rough transition time at the end of each stage, in seconds.
 
     The same driver and wire RC terms that size the first stop time: the driver
@@ -428,12 +435,12 @@ def stage_transition_estimates(wire: WireModel, route: RouteInputs, n_stages: in
     estimates = []
     for k in range(1, n_stages + 1):
         load = end_cap_f if k == n_stages else cell.input_cap_f
-        estimates.append(cell.drive_ohms * (c_stage + load) + 0.5 * r_stage * c_stage)
+        estimates.append(drive_ohms * (c_stage + load) + 0.5 * r_stage * c_stage)
     return tuple(estimates)
 
 
 def auto_tran_step_ps(wire: WireModel, route: RouteInputs, n_stages: int, cell: Cell,
-                      end_cap_f: float) -> float:
+                      end_cap_f: float, drive_ohms: float) -> float:
     """The "auto" transient step in ps, from the fastest stage's estimated transition.
 
     `clamp(fastest / 20, 1 ps, 10 ps)`. The estimate depends only on the route and
@@ -445,7 +452,8 @@ def auto_tran_step_ps(wire: WireModel, route: RouteInputs, n_stages: int, cell: 
     contradicting its own stated 1-3 ps short / 10 ps long behaviour. This uses
     the estimate alone, which reproduces that behaviour.
     """
-    fastest = min(stage_transition_estimates(wire, route, n_stages, cell, end_cap_f))
+    fastest = min(stage_transition_estimates(wire, route, n_stages, cell, end_cap_f,
+                                             drive_ohms))
     # The estimate is in seconds; the floor and cap are in ps.
     fastest_ps = fastest * 1e12
     return min(max(fastest_ps / STEPS_PER_TRANSITION, MIN_STEP_PS), MAX_STEP_PS)
@@ -453,13 +461,17 @@ def auto_tran_step_ps(wire: WireModel, route: RouteInputs, n_stages: int, cell: 
 
 def tran_step_ps(cfg: Config, wire: WireModel | None = None, route: RouteInputs | None = None,
                  n_stages: int | None = None, cell: Cell | None = None,
-                 end_cap_f: float = 0.0) -> float:
+                 end_cap_f: float = 0.0, drive_ohms: float = 0.0) -> float:
     """The transient step in ps: a fixed number, or the auto policy scaled by
     `tran_step_scale`. The scale is applied after the clamp, so halving a 1 ps
     step is not a no-op."""
     if not cfg.tran_step_auto:
         return cfg.tran_step_ps
-    return auto_tran_step_ps(wire, route, n_stages, cell, end_cap_f) * cfg.tran_step_scale
+    if wire is None or route is None or n_stages is None or cell is None:
+        raise TypeError(
+            "tran_step_ps needs wire, route, n_stages and cell when tran_step is auto")
+    return (auto_tran_step_ps(wire, route, n_stages, cell, end_cap_f, drive_ohms)
+            * cfg.tran_step_scale)
 
 
 def delay_target_level(cfg: Config, vdd: float, arrival: str) -> float:
@@ -484,13 +496,6 @@ def _slew_pcts(th: Thresholds, edge: str) -> tuple[float, float]:
     if edge == "rise":
         return th.slew_lower_rise, th.slew_upper_rise
     return th.slew_lower_fall, th.slew_upper_fall
-
-
-def ramp_seconds(cell: Cell, th: Thresholds, edge: str) -> float:
-    _check_edge(edge)
-    lower, upper = _slew_pcts(th, edge)
-    slew = cell.min_slew_rise_in if edge == "rise" else cell.min_slew_fall_in
-    return slew * th.time_unit_s * th.slew_derate / ((upper - lower) / 100)
 
 
 def max_tran_ramp_seconds(th: Thresholds, edge: str, max_tran_ns: float) -> float:
@@ -681,7 +686,8 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
                   tstop_s: float | None = None,
                   end: EndSpec | None = None,
                   *, netlists: Mapping[str, Path],
-                  max_tran_ns: float | None = None) -> Circuit:
+                  max_tran_ns: float | None = None,
+                  drive_ohms: float) -> Circuit:
     """The one circuit: victim plus neighbor routes on a common mesh.
 
     `edge` is "cycle" and `tstop_s` is ignored (the cycle timing fixes the
@@ -691,8 +697,8 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
     from longhaul.active_deck import build_active_circuit
 
     return build_active_circuit(cfg, pvt, th, catalog, route, wire, n_stages,
-                                end=end, netlists=netlists,
-                                max_tran_ns=max_tran_ns)
+                                end=end, netlists=netlists, max_tran_ns=max_tran_ns,
+                                drive_ohms=drive_ohms)
 
 
 def transient_stop_token(circuit: Circuit) -> str:
@@ -773,8 +779,10 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
                tstop_s: float | None = None,
                end: EndSpec | None = None,
                *, netlists: Mapping[str, Path],
-               max_tran_ns: float | None = None) -> Deck:
+               max_tran_ns: float | None = None,
+               drive_ohms: float) -> Deck:
     """The ngspice deck for a route: `render_ngspice` over `build_circuit`."""
     circuit = build_circuit(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
-                            end=end, netlists=netlists, max_tran_ns=max_tran_ns)
+                            end=end, netlists=netlists, max_tran_ns=max_tran_ns,
+                            drive_ohms=drive_ohms)
     return deck_from_circuit(circuit, render_ngspice(circuit, cfg.osdi))

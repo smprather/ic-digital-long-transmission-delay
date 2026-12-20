@@ -61,8 +61,10 @@ def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *, pi_per_span):
     # Resolve all crossing times from the full two-cycle stimulus. Mesh landmarks
     # still include staggered repeater positions and the configured shield taps.
     cfg = replace(tech.cfg, pi_per_span=pi_per_span)
+    cell = tech.catalog.get(route.vth, route.family, route.drive)
     circuit = build_active_circuit(cfg, tech.pvt, tech.th, tech.catalog, route, wire,
-                                   n, end, netlists=netlists, max_tran_ns=limit_ns)
+                                   n, end, netlists=netlists, max_tran_ns=limit_ns,
+                                   drive_ohms=tech.drive_ohms(cell))
     # Only the crossings `_first_problem` and `transition` read: the IR-window
     # crossings would put every IR node into each coarse probe's output.
     measures = tuple(m for m in circuit.measures

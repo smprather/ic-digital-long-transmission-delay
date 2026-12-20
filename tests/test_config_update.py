@@ -323,6 +323,41 @@ def test_default_writer_preserves_dotted_and_inline_tables():
     assert parsed["measure"]["ir_drop"] == {"window_start_pct": 10, "window_end_pct": 90}
 
 
+def test_update_reduce_settings_writes_and_validates_the_search_keys(tmp_path):
+    from conftest import CONFIG
+
+    from longhaul.config_update import update_reduce_settings
+    from longhaul.errors import ConfigError
+
+    demo_dir = CONFIG.parent
+    (tmp_path / "ihp-sg13cmos5l").symlink_to(demo_dir / "ihp-sg13cmos5l")
+    copy = tmp_path / "demo.toml"
+    copy.write_text(CONFIG.read_text())
+
+    update_reduce_settings(
+        copy, algorithm="ideal-cell", tau=1e-14, max_fill=6, r_threshold=0.0,
+        short_body_to_rail=True, stimulus_ramp_ns=0.04,
+        max_tran_range_ns=(0.1, 1.5))
+    loaded = load_config(copy)
+    assert (loaded.stimulus_ramp_ns, loaded.max_tran_range_ns) == (0.04, (0.1, 1.5))
+    assert "[solve]" in copy.read_text()
+
+    before = copy.read_text()
+    with pytest.raises(ConfigError, match=r"solve\.stimulus_ramp_ns"):
+        update_reduce_settings(
+            copy, algorithm="ideal-cell", tau=1e-14, max_fill=6,
+            r_threshold=0.0, short_body_to_rail=True, stimulus_ramp_ns=0.0)
+    with pytest.raises(ConfigError, match=r"solve\.max_tran_range_ns"):
+        update_reduce_settings(
+            copy, algorithm="ideal-cell", tau=1e-14, max_fill=6,
+            r_threshold=0.0, short_body_to_rail=True, max_tran_range_ns=(2.0, 0.1))
+    with pytest.raises(ConfigError, match=r"solve\.max_tran_range_ns"):
+        update_reduce_settings(
+            copy, algorithm="ideal-cell", tau=1e-14, max_fill=6,
+            r_threshold=0.0, short_body_to_rail=True, max_tran_range_ns=())
+    assert copy.read_text() == before
+
+
 def test_update_reduce_settings_preserves_comments_and_validates(tmp_path):
     from conftest import CONFIG
     from longhaul.config_update import update_reduce_settings

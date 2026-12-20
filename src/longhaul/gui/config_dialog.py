@@ -464,6 +464,19 @@ class ConfigDialog(QDialog):
         self.probe_window_edit = QLineEdit(str(cfg.probe_window), search_page)
         self.probe_window_edit.setToolTip("Sets solve.probe_window in config.toml")
         search_form.addRow("Parallel stage probes", self.probe_window_edit)
+        self.stimulus_ramp_edit = QLineEdit(str(cfg.stimulus_ramp_ns), search_page)
+        self.stimulus_ramp_edit.setToolTip("Sets solve.stimulus_ramp_ns in config.toml")
+        search_form.addRow("Stimulus ramp (ns)", self.stimulus_ramp_edit)
+        self.max_tran_range_low_edit = QLineEdit(
+            str(cfg.max_tran_range_ns[0]), search_page)
+        self.max_tran_range_low_edit.setToolTip(
+            "Sets the low bound of solve.max_tran_range_ns in config.toml")
+        search_form.addRow("Max-transition range low (ns)", self.max_tran_range_low_edit)
+        self.max_tran_range_high_edit = QLineEdit(
+            str(cfg.max_tran_range_ns[1]), search_page)
+        self.max_tran_range_high_edit.setToolTip(
+            "Sets the high bound of solve.max_tran_range_ns in config.toml")
+        search_form.addRow("Max-transition range high (ns)", self.max_tran_range_high_edit)
         search_layout.addLayout(search_form)
         search_hint = QLabel(
             "Maximum stage counts per round of the aimed search. Use 1 for sequential "
@@ -518,6 +531,9 @@ class ConfigDialog(QDialog):
         self.execution_page.edited.connect(self._clear_status)
         self.optimize_table_page.edited.connect(self._clear_status)
         self.probe_window_edit.textChanged.connect(self._clear_status)
+        for edit in (self.stimulus_ramp_edit, self.max_tran_range_low_edit,
+                     self.max_tran_range_high_edit):
+            edit.textChanged.connect(self._clear_status)
         self._refresh_save_enabled()
 
     def _column_label_map(self) -> dict[str, str]:
@@ -549,6 +565,9 @@ class ConfigDialog(QDialog):
         self.reduce_page.load_from(cfg)
         self.execution_page.load_from(cfg)
         self.probe_window_edit.setText(str(cfg.probe_window))
+        self.stimulus_ramp_edit.setText(f"{cfg.stimulus_ramp_ns:g}")
+        self.max_tran_range_low_edit.setText(f"{cfg.max_tran_range_ns[0]:g}")
+        self.max_tran_range_high_edit.setText(f"{cfg.max_tran_range_ns[1]:g}")
         self.optimize_table_page.load_from(cfg, self._column_label_map())
         self._refresh_save_enabled()
 
@@ -570,9 +589,37 @@ class ConfigDialog(QDialog):
             probe_window = 0
         if probe_window < 1:
             raise ConfigError("solve.probe_window must be an integer of at least 1")
+        try:
+            stimulus_ramp = float(self.stimulus_ramp_edit.text().strip())
+        except ValueError:
+            raise ConfigError(
+                "solve.stimulus_ramp_ns must be a finite positive number") from None
+        if not (math.isfinite(stimulus_ramp) and stimulus_ramp > 0):
+            raise ConfigError(
+                f"solve.stimulus_ramp_ns must be finite and > 0, got {stimulus_ramp!r}")
+        limits = []
+        for edit, which in ((self.max_tran_range_low_edit, "low"),
+                            (self.max_tran_range_high_edit, "high")):
+            try:
+                value = float(edit.text().strip())
+            except ValueError:
+                raise ConfigError(
+                    "solve.max_tran_range_ns must hold two finite positive "
+                    f"numbers, got non-number {which}") from None
+            if not (math.isfinite(value) and value > 0):
+                raise ConfigError(
+                    "solve.max_tran_range_ns must hold two finite positive "
+                    f"numbers, got {which} {value!r}")
+            limits.append(value)
+        low, high = limits
+        if low >= high:
+            raise ConfigError(
+                f"solve.max_tran_range_ns must have low < high, got {low!r}..{high!r}")
         return {**self.reduce_page.values(), **self.execution_page.values(),
                 **self.optimize_table_page.values(),
-                "probe_window": probe_window}
+                "probe_window": probe_window,
+                "stimulus_ramp_ns": stimulus_ramp,
+                "max_tran_range_ns": (low, high)}
 
     def _apply_settings(self, values: dict) -> None:
         if self._on_apply is not None:
@@ -603,6 +650,8 @@ class ConfigDialog(QDialog):
                 short_body_to_rail=values["short_body_to_rail"],
                 merge_options=values["merge_options"],
                 probe_window=values["probe_window"],
+                stimulus_ramp_ns=values["stimulus_ramp_ns"],
+                max_tran_range_ns=values["max_tran_range_ns"],
                 local_max_jobs=values["local_max_jobs"],
                 execution_lsf=values["execution_lsf"],
                 optimize_column_order=values["optimize_column_order"],

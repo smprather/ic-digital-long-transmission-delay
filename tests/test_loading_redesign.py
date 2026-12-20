@@ -167,7 +167,7 @@ def test_route_facts_carry_extracted_values_and_scales(pdk):
                        below_scale=2.0, above_scale=1.5)
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_split_cap)
     facts = route_facts(pdk.cfg, pdk.pvt, pdk.catalog, route, wire,
-                        end_spec(pdk.cfg, pdk.catalog, route), 3)
+                        end_spec(pdk.cfg, pdk.catalog, route), 3, 1000.0)
     assert (facts.below_scale, facts.above_scale) == (2.0, 1.5)
     assert not hasattr(facts, "cap_multiplier")
     assert facts.c_couple_raw_f_per_um == exact(100e-18)
@@ -467,7 +467,7 @@ def _facts_result(pdk, *, below_scale=1.0, above_scale=1.0):
                        below_scale=below_scale, above_scale=above_scale)
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_split_cap)
     facts = route_facts(pdk.cfg, pdk.pvt, pdk.catalog, route, wire,
-                        end_spec(pdk.cfg, pdk.catalog, route), 4)
+                        end_spec(pdk.cfg, pdk.catalog, route), 4, 1000.0)
     probe = ProbeResult(
         key="k", n_stages=4, stage_length_um=route.length_um / 4,
         delay_rise_s=1e-9, delay_fall_s=1e-9,
@@ -517,7 +517,7 @@ def test_cycle_deck_at_scale_one_uses_no_multiplier(pdk):
         cells.append(end.cell)
     netlists = {c.name: pdk.cfg.lpe_prebuilt[0] / f"{c.name}.spice" for c in cells}
     deck = build_deck(pdk.cfg, pdk.pvt, pdk.th, pdk.catalog, route, wire, 3, "rise",
-                      end=end, netlists=netlists, max_tran_ns=0.5)
+                      end=end, netlists=netlists, max_tran_ns=0.5, drive_ohms=1000.0)
     assert "cap multiplier" not in deck.text
     caps = []
     for line in deck.text.splitlines():

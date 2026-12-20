@@ -151,6 +151,7 @@ class Tech:
         # copies so a search never re-asks, and scoped by revision so one copy
         # moving to a new revision never wipes another copy's answers.
         self._rc_store = RcMemoStore()
+        self._drive_memo: dict[str, float] = {}
 
     revision: str = field(init=False, repr=False, default="")
     # The window's shared compute budget, carried by every run copy.
@@ -165,6 +166,7 @@ class Tech:
     # that started under the old revision cannot memoise into the new one.
     _netlists_generation: int = field(init=False, repr=False)
     _rc_store: RcMemoStore = field(init=False, repr=False)
+    _drive_memo: dict[str, float] = field(init=False, repr=False)
 
     @property
     def rc_memo(self) -> RcMemo:
@@ -199,6 +201,7 @@ class Tech:
         revision._cell_locks_guard = self._cell_locks_guard
         revision._cell_locks = self._cell_locks
         revision._rc_store = self._rc_store
+        revision._drive_memo = self._drive_memo
         revision.begin_run(cancel)
         return revision
 
@@ -317,6 +320,12 @@ class Tech:
         return extract_cap_per_um(geom, self.cfg.magicrc, self.cfg.magic_style, self.cache_dir,
                                   self.magic_id, cancel=cancel, tmp_dir=self.tmp_dir,
                                   assets_dir=self.assets_dir)
+
+    def drive_ohms(self, cell: Cell, cancel: CancelToken | None = None) -> float:
+        """The cell's lazily measured drive resistance in ohms (cached per run)."""
+        from longhaul import drive
+
+        return drive.cell_drive_ohms(self, cell, cancel=cancel)
 
     def wire(self, route: RouteInputs, end_cell: Cell | None = None,
              cancel: CancelToken | None = None) -> WireModel:

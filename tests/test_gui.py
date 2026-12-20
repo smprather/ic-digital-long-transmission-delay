@@ -198,14 +198,14 @@ def test_drive_snaps_on_family_change(qtbot, gui_tech):
     assert r.drive in gui_tech.catalog.drives(r.vth, "inv")
 
 
-def test_max_tran_range_follows_cell(qtbot, gui_tech):
-    w = window(qtbot, gui_tech)
-    r = w.route()
-    cell = gui_tech.catalog.get(r.vth, r.family, r.drive)
-    scale = gui_tech.th.time_unit_s * 1e9
-    assert w.tran_slider.maximum() == pytest.approx(
-        math.floor(cell.max_slew * scale / 0.05 + 1e-9) * 0.05)
-    assert w.max_tran_ns() == pytest.approx(gui_tech.cfg.default_max_tran_ns)
+def test_max_tran_range_comes_from_the_config(qtbot, gui_tech):
+    cfg = dataclasses.replace(gui_tech.cfg, max_tran_range_ns=(0.12, 1.37))
+    tech = SimpleNamespace(**{**vars(gui_tech), "cfg": cfg})
+    w = window(qtbot, tech)
+    # Same grid rounding as before: low up, high down on the step grid.
+    assert (w.tran_slider.minimum(), w.tran_slider.maximum()) == (
+        pytest.approx(0.15), pytest.approx(1.35))
+    assert w.max_tran_ns() == pytest.approx(cfg.default_max_tran_ns)
 
 
 def _enter(box, text):
@@ -318,7 +318,7 @@ def test_set_bounds_ignores_bad_input(qtbot):
 
 def test_max_tran_slider_on_real_catalog(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    assert (w.tran_slider.minimum(), w.tran_slider.maximum()) == (0.05, 2.5)
+    assert (w.tran_slider.minimum(), w.tran_slider.maximum()) == (0.05, 2.0)
     assert w.max_tran_ns() == 0.5
 
 
@@ -1271,9 +1271,8 @@ def test_slider_values_are_the_sweep_grid(qtbot):
 
 def test_tran_bounds_match_the_model(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
-    cell = gui_tech.catalog.get("std", "buf", 4)
     assert (w.tran_slider.minimum(), w.tran_slider.maximum()) == tran_bounds_ns(
-        gui_tech.cfg, gui_tech.th, cell)
+        gui_tech.cfg)
 
 
 def test_the_results_panel_has_two_balanced_columns(qtbot, gui_tech):
@@ -1955,6 +1954,28 @@ def test_a_changed_sigma_reaches_the_solve_and_the_panel(qtbot, gui_tech):
     w.sigma_slider.setValue(1.0)
     qtbot.waitUntil(lambda: len(calls) == 2, timeout=15000)
     assert calls[-1]["sigma"] == 1.0
+
+
+def test_positive_sigma_with_ocv_sigma_skipped_shows_the_config_error(
+        qtbot, gui_tech):
+    from longhaul.config import check_variation_sigma
+
+    skipped = tuple(sorted({*gui_tech.cfg.liberty_skip_kinds, "ocv_sigma"}))
+    gui_tech.cfg = dataclasses.replace(
+        gui_tech.cfg, variation_sigma=0.0, liberty_skip_kinds=skipped)
+
+    def checked(tech, route, max_tran_ns, cancel=None, progress=None, **extra):
+        sigma = (tech.cfg.variation_sigma if extra.get("sigma") is None
+                 else extra["sigma"])
+        check_variation_sigma(tech.cfg, sigma)
+        return fake_solve(tech, route, max_tran_ns, cancel=cancel, progress=progress)
+
+    w = window(qtbot, gui_tech, solve_fn=checked)
+    qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
+    w.sigma_slider.setValue(1.0)
+    qtbot.waitUntil(lambda: "liberty.skip_kinds" in w.status_text(), timeout=15000)
+    status = w.status_text()
+    assert "ocv_sigma" in status and "longhaul check" in status
 
 
 def test_the_window_opens_at_1700x1300(qtbot, gui_tech):
@@ -2998,6 +3019,36 @@ def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
     assert load_config(copy_cfg).reduce_algorithm == "merge"
     assert copy_cfg.with_name("demo.toml.bak").read_text() == saved_reducer
 
+    # The stimulus ramp and max-transition range live in the same tab.
+    assert dlg.stimulus_ramp_edit.text() == "0.03"
+    assert dlg.max_tran_range_low_edit.text() == "0.01"
+    assert dlg.max_tran_range_high_edit.text() == "2"
+    saved_range = copy_cfg.read_text()
+    dlg.stimulus_ramp_edit.setText("0")
+    dlg.save_button.click()
+    assert "solve.stimulus_ramp_ns" in dlg.status_label.text()
+    assert w.tech.cfg.stimulus_ramp_ns == 0.03
+    assert copy_cfg.read_text() == saved_range
+    dlg.stimulus_ramp_edit.setText("0.04")
+    dlg.max_tran_range_low_edit.setText("2")
+    dlg.max_tran_range_high_edit.setText("1")
+    dlg.save_button.click()
+    assert "solve.max_tran_range_ns" in dlg.status_label.text()
+    assert copy_cfg.read_text() == saved_range
+    dlg.max_tran_range_low_edit.setText("0.1")
+    dlg.max_tran_range_high_edit.setText("1.5")
+    dlg.apply_button.click()
+    assert w.tech.cfg.stimulus_ramp_ns == 0.04
+    assert w.tech.cfg.max_tran_range_ns == (0.1, 1.5)
+    assert w.tran_slider.maximum() == pytest.approx(1.5)
+    dlg.save_button.click()
+    saved = load_config(copy_cfg)
+    assert (saved.stimulus_ramp_ns, saved.max_tran_range_ns) == (0.04, (0.1, 1.5))
+    dlg.max_tran_range_low_edit.setText("9")
+    dlg.reset_button.click()
+    assert dlg.max_tran_range_low_edit.text() == "0.1"
+    assert dlg.stimulus_ramp_edit.text() == "0.04"
+
 
 def test_config_dialog_applies_and_saves_launch_limits_and_lsf_options(qtbot, pdk, tmp_path):
     from conftest import CONFIG as DEMO_CONFIG
@@ -3145,6 +3196,8 @@ def test_gui_decap_auto_resolution_apply_pi_and_solve_report(qtbot, pdk, tmp_pat
     facts = route_facts(
         tech.cfg, tech.pvt, tech.catalog, route_active,
         tech.wire(route_active), end_spec(tech.cfg, tech.catalog, route_active), 3,
+        tech.drive_ohms(tech.catalog.get(route_active.vth, route_active.family,
+                                         route_active.drive)),
     )
     r_active = dataclasses.replace(r_active, facts=facts)
     html_active = build_solve_report_html(tech, r_active)

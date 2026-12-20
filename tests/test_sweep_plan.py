@@ -143,11 +143,12 @@ def test_max_tran_on_x_plots_every_grid_value(pdk):
     assert [pt.x for pt in p.routes[0].points] == list(p.x_values)
 
 
-def test_limits_outside_a_cells_span_are_skipped_and_listed(pdk):
+def test_limits_outside_the_configured_span_are_skipped_and_listed(pdk):
     p = plan(pdk, x={"param": "drive", "values": [1, 4]},
              group_by=[{"param": "max_tran_ns", "values": [0.5, 3.0]}])
     assert all([pt.max_tran_ns for pt in r.points] == [0.5] for r in p.routes)
-    assert len(p.skipped) == 2 and all("3" in s and "2.5" in s for s in p.skipped)
+    assert len(p.skipped) == 2 and all(
+        "3" in s and "0.05..2 ns span" in s for s in p.skipped)
 
 
 def test_missing_cells_are_skipped_and_listed(pdk):

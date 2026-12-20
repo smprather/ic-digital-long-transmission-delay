@@ -428,20 +428,22 @@ def stage_sources(tech, route: RouteInputs, n_stages: int, wire,
 
 
 def stage_sigmas(tech, route: RouteInputs, n_stages: int, wire, end: EndSpec,
-                 deck, out, input_slew_s: float) -> tuple[tuple[float, ...],
-                                                          tuple[float, ...]]:
+                 deck, out, input_slew_s: float | None) -> tuple[tuple[float, ...],
+                                                                  tuple[float, ...]]:
     """(early, late) 1σ of every stage, looked up at that stage's own operating point.
 
-    Stage k's input slew is stage k-1's measured transition (the limit for the
-    first stage), its load is the stage's wire segment plus what it drives, and
-    its output edge is the edge it actually produces, so an inverter alternates.
+    Stage k's input slew is stage k-1's measured transition (the transition
+    limit, or the measured pre-driver output, for the first stage), its load
+    is the stage's wire segment plus what it drives, and its output edge is
+    the edge it actually produces, so an inverter alternates.
     """
     arrivals = measured_arrivals(tech.catalog.get(route.vth, route.family, route.drive),
                                  n_stages, deck.edge, end.cell if end.kind == "restorer"
                                  else None)
     early: list[float] = []
     late: list[float] = []
-    slew = input_slew_s
+    slew = (tech.cfg.stimulus_ramp_ns * 1e-9 if input_slew_s is None
+            else input_slew_s)
     for k, (cell, load_f) in enumerate(stage_sources(tech, route, n_stages, wire, end),
                                       start=1):
         variation = getattr(cell, "variation", None)
@@ -461,14 +463,23 @@ def stage_sigmas(tech, route: RouteInputs, n_stages: int, wire, end: EndSpec,
 def input_slew_s(cell, th, edge: str, max_tran_ns: float | None) -> float:
     """The first stage's input transition in the library's table units.
 
-    `max_tran_ns` already is that unit (solve compares it with the measured
-    transition divided by the derate); without a limit, the cell's minimum
-    table slew converted to seconds is the same unit.
+    With a transition limit the first stage is driven by the limit ramp, so
+    its table-unit slew is the limit itself. Without a limit the measured
+    pre-driver output transition is used instead (see `_first_stage_slew`).
     """
     if max_tran_ns is not None:
         return max_tran_ns * 1e-9
-    slew = cell.min_slew_rise_in if edge == "rise" else cell.min_slew_fall_in
-    return slew * th.time_unit_s
+    raise ValueError("without max_tran_ns, use the measured pre-driver transition")
+
+
+def _first_stage_slew(tech, cell, deck, out, edge: str,
+                      max_tran_ns: float | None) -> float | None:
+    if max_tran_ns is not None:
+        return input_slew_s(cell, tech.th, edge, max_tran_ns)
+    try:
+        return abs(out.values[f"inhi_{edge}"] - out.values[f"inlo_{edge}"]) / deck.derate
+    except KeyError:
+        return None
 
 
 def _read_cached(final: Path, *, key: str | None = None,
@@ -596,10 +607,14 @@ def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
     raise_if_cancelled(cancel)
     wire = tech.wire(route, end_cell=resolved_end.cell, **cancellable)
     raise_if_cancelled(cancel)
+    drive_ohms = tech.drive_ohms(
+        tech.catalog.get(route.vth, route.family, route.drive), cancel=cancel)
+    raise_if_cancelled(cancel)
     parts = probe_key_parts(tech, route, n_stages, wire, end=resolved_end,
-                            netlists=netlists, max_tran_ns=max_tran_ns)
+                            netlists=netlists, max_tran_ns=max_tran_ns,
+                            drive_ohms=drive_ohms)
     key = _digest(parts)
-    return resolved_end, wire, netlists, key, parts
+    return resolved_end, wire, netlists, key, parts, drive_ohms
 
 
 @dataclass(frozen=True)
@@ -621,7 +636,7 @@ def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
     shows the same top-level deck text and include paths a real run uses.
     """
     end = end_spec(tech.cfg, tech.catalog, route, end_kind)
-    resolved_end, wire, netlists, key, _parts = _probe_setup(
+    resolved_end, wire, netlists, key, _parts, drive_ohms = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=None,
         end=end, netlists=None)
     edges = ("cycle",)
@@ -630,7 +645,8 @@ def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
         with pinned_run_paths(getattr(tech, "run", None)):
             decks[edge] = tech.transient_backend.build_deck(
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-                None, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
+                None, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns,
+                drive_ohms=drive_ohms)
     return ProbeDecks(key=key, simulator=tech.transient_backend.identity,
                       simulator_name=tech.cfg.simulator, decks=decks)
 
@@ -645,7 +661,7 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
     probe cache.
     """
     raise_if_cancelled(cancel)
-    resolved_end, wire, netlists, key, _parts = _probe_setup(
+    resolved_end, wire, netlists, key, _parts, drive_ohms = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
         end=None, netlists=None)
 
@@ -653,7 +669,8 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
         with pinned_run_paths(getattr(tech, "run", None)):
             return tech.transient_backend.build_deck(
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-                tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
+                tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns,
+                drive_ohms=drive_ohms)
 
     sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
         getattr(tech.cfg, "simulator_args", ()))
@@ -680,7 +697,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     admitted probe's decks (local by default); it never sees cache hits.
     """
     raise_if_cancelled(cancel)
-    resolved_end, wire, netlists, key, parts = _probe_setup(
+    resolved_end, wire, netlists, key, parts, drive_ohms = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
         end=end, netlists=netlists)
     probes = tech.cache_dir / "probes"
@@ -727,7 +744,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     try:
         result = _probe(tech, route, n_stages, resolved_end, wire, netlists, key, final,
                         probes, cancel, log, executor=executor, progress=progress,
-                        max_tran_ns=max_tran_ns, parts=parts)
+                        max_tran_ns=max_tran_ns, parts=parts, drive_ohms=drive_ohms)
     except BaseException as e:
         if flight is not None:
             ledger.settle(flight, error=e)
@@ -780,7 +797,8 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
            wire, netlists: Mapping[str, Path], key: str, final: Path, probes: Path,
            cancel: CancelToken | None, log, *,
            executor: ProbeExecutor, progress: Callable[[str], None] | None = None,
-           max_tran_ns: float | None = None, parts: dict) -> ProbeResult:
+           max_tran_ns: float | None = None, parts: dict,
+           drive_ohms: float) -> ProbeResult:
     """Run the cycle deck of one probe and publish its measurements.
 
     Energies are the victim rail's window charge times VDD, leakage included.
@@ -807,7 +825,8 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         with pinned_run_paths(getattr(tech, "run", None)):
             return tech.transient_backend.build_deck(
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
-                tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns)
+                tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns,
+                drive_ohms=drive_ohms)
 
     sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
         getattr(tech.cfg, "simulator_args", ()))
@@ -896,7 +915,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
         edge_out = dataclasses.replace(out, values=derived.edges[edge])
         sigmas[edge] = stage_sigmas(
             tech, route, n_stages, wire, resolved_end, view, edge_out,
-            input_slew_s(cell, tech.th, edge, max_tran_ns))
+            _first_stage_slew(tech, cell, deck, out, edge, max_tran_ns))
         trans[edge] = tuple(derived.edges[edge][f"tr_{k}"] / deck.derate
                             for k in range(1, measured + 1))
         stage_delay[edge] = stage_delays(view, edge_out)
