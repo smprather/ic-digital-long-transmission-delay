@@ -39,7 +39,7 @@ from longhaul.gui.scatter import (
     Scene,
     SymbolKey,
 )
-from longhaul.optimize import CandidateRow, OptimizeResult
+from longhaul.optimize import CandidateRow, LiveWeights, OptimizeResult
 from longhaul.optimize import apply as apply_knob
 from longhaul.optimize_spec import KnobRange
 
@@ -3590,3 +3590,396 @@ def test_spacing_and_shielded_knobs_use_their_default_grids(win):
     assert tab.problem().free["shielded"] == (False,)
     tab._set_cell("spacing_factor", "1, 2")
     assert tab.problem().free["spacing_factor"] == (1.0, 2.0)
+
+
+# -- live objective weights and the 0..1 weighted-objective sliders -------------
+
+def test_weight_sliders_shares_range_growth_and_all_zero(win):
+    from longhaul.gui.widgets import FloatSlider
+    from longhaul.optimize_spec import load_problem
+
+    win.main_tabs.setCurrentIndex(2)
+    tab = win.optimize_tab
+    for slider in tab.weight_sliders.values():
+        assert isinstance(slider, FloatSlider)
+        assert slider.minimum() == 0.0
+        assert slider.maximum() == 1.0
+    # Shares update live with slider value changes.
+    tab.weight_delay.setValue(0.5)
+    tab.weight_energy.setValue(1.5)
+    assert tab.weight_energy.value() == 1.5
+    assert tab.weight_energy.maximum() >= 1.5  # >1 extended the range
+    assert tab.weight_energy._readout.text().startswith("1.5")
+    # Dragging the track updates the entry box, and the entry box updates the track.
+    tab.weight_delay._slider.setValue(25)
+    assert tab.weight_delay.value() == 0.25
+    assert tab.weight_delay._readout.text().startswith("0.25")
+    tab.weight_delay._readout.setText("0.5")
+    tab.weight_delay._readout.editingFinished.emit()
+    assert tab.weight_delay.value() == 0.5
+    assert tab.weight_delay._slider.value() == 50
+    assert tab.weight_share_labels["delay"].text() == "25.0%"
+    assert tab.weight_share_labels["energy"].text() == "75.0%"
+    assert tab.weight_share_labels["area"].text() == "0.0%"
+    assert tab.weight_delay_share.text() == "25.0%"
+    assert tab.weight_share_labels["area"].text() == "0.0%"
+    # Typing above 1 in the entry box also extends the range and updates shares.
+    tab.weight_energy._readout.setText("2")
+    tab.weight_energy._readout.editingFinished.emit()
+    assert tab.weight_energy.value() == 2.0
+    assert tab.weight_energy.maximum() >= 2.0
+    assert tab.weight_share_labels["delay"].text() == "20.0%"
+    assert tab.weight_share_labels["energy"].text() == "80.0%"
+    tab.weight_energy._readout.setText("1e308")
+    tab.weight_energy._readout.editingFinished.emit()
+    assert tab.weight_energy.value() == 2.0  # absurd input clamps, never overflows
+    # The Max box follows the standard slider pattern too.
+    tab.weight_delay._max_box.setText("3")
+    tab.weight_delay._max_box.editingFinished.emit()
+    assert tab.weight_delay.maximum() >= 3.0
+    # A problem's non-negative weights above 1 load without rescaling.
+    p = load_problem(SHIPPED_PROBLEM)
+    p = replace(p, weights={**p.weights, "delay": 0.0, "energy": 2.5})
+    tab.set_problem(p)
+    assert tab.weight_energy.value() == 2.5
+    assert tab.weight_energy.maximum() >= 2.5
+    assert tab.weight_energy._readout.text().startswith("2.5")
+    assert tab.problem().weights["energy"] == 2.5
+    # All zero: shares show no effective split; running keeps the existing error.
+    for slider in tab.weight_sliders.values():
+        slider.setValue(0.0)
+    assert all(label.text() == "—"
+               for label in tab.weight_share_labels.values())
+    tab.run_button.click()
+    assert "objective" in tab.status_label.text().lower()
+    assert not tab.running
+
+
+def _live_gui_window(qtbot, pdk, tmp_path, search_fn):
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake,
+                   debounce_ms=0, optimize_search_fn=search_fn)
+    qtbot.addWidget(keep_alive(w))
+    return w
+
+
+def test_apply_weights_reflows_immediately_and_records_only_on_launch(
+        qtbot, pdk, tmp_path):
+    import threading
+
+    from longhaul.optimize import CandidateRow
+    from longhaul.optimize_spec import load_problem
+
+    started = threading.Event()
+    release = threading.Event()
+    state: dict = {}
+
+    def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
+             on_row=None, refs=None,
+             cancel=None, progress=None, **kwargs):
+        assert live_weights is not None
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        left = base
+        right = replace(base, layer="Metal3")
+        a = CandidateRow(route=left, status="met", max_tran_ns=problem.max_tran_ns,
+                         delay_late_s=1e-9, energy_cycle_j=6e-12, n_stages=3)
+        b = CandidateRow(route=right, status="met", max_tran_ns=problem.max_tran_ns,
+                         delay_late_s=3e-9, energy_cycle_j=1e-12, n_stages=5)
+        if refs is not None:
+            refs.update({"delay": 2e-9, "energy": 1e-12})
+        state["live"] = live_weights
+        state["rows"] = (a, b)
+        # Two solves are launched under the initial weights.
+        live_weights.note_launch()
+        live_weights.note_launch()
+        if on_row is not None:
+            on_row(a)
+            on_row(b)
+        started.set()
+        assert release.wait(10)
+        state["cancelled_seen"] = cancel.cancelled if cancel is not None else False
+        # The first launch under the pending weights records the change.
+        live_weights.note_launch()
+        weights = live_weights.weights()
+        best = a if weights["delay"] > 0 else b
+        return OptimizeResult(
+            rows=[a, b], best=best, refs=dict(refs or {}), waves=1,
+            simulated=2, cached=0, stopped="exhausted",
+            weights=weights, weight_changes=live_weights.changes)
+
+    w = _live_gui_window(qtbot, pdk, tmp_path, fake)
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    now = [1000.0]
+    tab._clock = lambda: now[0]
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    tab.run_button.click()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    qtbot.waitUntil(lambda: tab.shown_best is not None, timeout=5000)
+    # The initial weights rank the delay-optimal row first.
+    first_best = tab.shown_best.identity
+    tab.weight_delay.setValue(0.0)
+    tab.weight_energy.setValue(1.2)
+    assert tab.weight_apply_button.isEnabled()
+    assert tab.weight_energy.maximum() >= 1.2
+    # Editing alone changes shares, not scoring, the running search or the table.
+    scoring_problem = tab._scoring_problem()
+    assert scoring_problem is not None
+    assert scoring_problem.weights["delay"] == 1.0
+    assert tab._run_weights["delay"] == 1.0
+    assert tab._live_weights.weights()["delay"] == 1.0
+    assert tab.shown_best.identity == first_best
+    assert tab._weight_changes == []
+    # Apply reflows scores immediately and sends the weights to the search.
+    tab.weight_apply_button.click()
+    scoring_problem = tab._scoring_problem()
+    assert scoring_problem is not None
+    assert scoring_problem.weights["energy"] == 1.2
+    assert tab._run_weights["delay"] == 0.0
+    assert tab._live_weights.weights()["energy"] == 1.2
+    assert not tab.weight_apply_button.isEnabled()
+    assert tab.shown_best.row.route.layer == "Metal3"
+    assert tab._weight_changes == []  # not yet launched under them
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert state["cancelled_seen"] is False  # in-flight point was not cancelled
+    assert len(tab._weight_changes) == 1
+    assert tab._weight_changes[0].after_points == 2
+    assert tab.result.best.route.layer == "Metal3"
+    assert "weights changed at point 2" in tab.status_label.text()
+    assert tab.weight_apply_button.isEnabled() is False
+
+
+def test_weights_notice_shows_for_ten_seconds_and_log_has_info(
+        qtbot, pdk, tmp_path, caplog):
+    import logging
+    import threading
+
+    from longhaul.optimize import OptimizeResult
+    from longhaul.optimize_spec import load_problem
+
+    started = threading.Event()
+    record_now = threading.Event()
+    release = threading.Event()
+
+    def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
+             on_row=None, refs=None,
+             cancel=None, progress=None, **kwargs):
+        assert live_weights is not None
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        row = CandidateRow(route=base, status="met",
+                           max_tran_ns=problem.max_tran_ns,
+                           delay_late_s=1e-9, energy_cycle_j=1e-12, n_stages=3)
+        if refs is not None:
+            refs.update({"delay": 1e-9, "energy": 1e-12})
+        live_weights.note_launch()
+        if on_row is not None:
+            on_row(row)
+        started.set()
+        assert record_now.wait(10)
+        live_weights.note_launch()
+        assert release.wait(10)
+        weights = live_weights.weights()
+        return OptimizeResult(rows=[row], best=row, refs=dict(refs or {}),
+                              waves=1, simulated=1, cached=0,
+                              stopped="exhausted", weights=weights,
+                              weight_changes=live_weights.changes)
+
+    w = _live_gui_window(qtbot, pdk, tmp_path, fake)
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    now = [100.0]
+    tab._clock = lambda: now[0]
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    caplog.set_level(logging.INFO, logger="optimize")
+    tab.run_button.click()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    tab.weight_energy.setValue(1.0)
+    tab.weight_apply_button.click()
+    record_now.set()
+    qtbot.waitUntil(lambda: len(tab._weight_changes) == 1, timeout=5000)
+    qtbot.waitUntil(
+        lambda: tab.status_label.text() == "weights changed at point 1", timeout=5000)
+    assert any("weights changed at point 1" in rec.getMessage()
+               for rec in caplog.records)
+    # Ten seconds later the notice expires and the running summary returns.
+    now[0] += 11.0
+    tab._on_rate_tick()
+    assert tab.status_label.text().startswith("running:")
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab._weight_changes[0].after_points == 1
+
+
+def test_two_applies_before_next_launch_record_only_the_second(
+        qtbot, pdk, tmp_path):
+    import threading
+
+    from longhaul.optimize import OptimizeResult
+    from longhaul.optimize_spec import load_problem
+
+    started = threading.Event()
+    launch = threading.Event()
+    release = threading.Event()
+
+    def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
+             on_row=None, refs=None,
+             cancel=None, progress=None, **kwargs):
+        assert live_weights is not None
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        row = CandidateRow(route=base, status="met",
+                           max_tran_ns=problem.max_tran_ns,
+                           delay_late_s=1e-9, energy_cycle_j=1e-12, n_stages=3)
+        if refs is not None:
+            refs.update({"delay": 1e-9, "energy": 1e-12})
+        live_weights.note_launch()
+        if on_row is not None:
+            on_row(row)
+        started.set()
+        assert launch.wait(10)
+        live_weights.note_launch()
+        assert release.wait(10)
+        weights = live_weights.weights()
+        return OptimizeResult(rows=[row], best=row, refs=dict(refs or {}),
+                              waves=1, simulated=1, cached=0,
+                              stopped="exhausted", weights=weights,
+                              weight_changes=live_weights.changes)
+
+    w = _live_gui_window(qtbot, pdk, tmp_path, fake)
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    now = [10.0]
+    tab._clock = lambda: now[0]
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    tab.run_button.click()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    tab.weight_delay.setValue(0.0)
+    tab.weight_energy.setValue(1.0)
+    tab.weight_apply_button.click()
+    tab.weight_energy.setValue(2.0)
+    tab.weight_apply_button.click()
+    assert len(tab._live_weights.changes) == 0
+    launch.set()
+    qtbot.waitUntil(lambda: len(tab._weight_changes) == 1, timeout=5000)
+    assert tab._weight_changes[0].weights["energy"] == 2.0
+    assert tab._weight_changes[0].after_points == 1
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert len(tab.result.weight_changes) == 1
+    assert tab.result.weight_changes[0].weights["energy"] == 2.0
+
+
+def test_apply_then_cancel_before_any_launch_records_nothing(
+        qtbot, pdk, tmp_path):
+    import threading
+
+    from longhaul.optimize import OptimizeResult
+    from longhaul.optimize_spec import load_problem
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
+             on_row=None, refs=None,
+             cancel=None, progress=None, **kwargs):
+        assert live_weights is not None
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        row = CandidateRow(route=base, status="met",
+                           max_tran_ns=problem.max_tran_ns,
+                           delay_late_s=1e-9, energy_cycle_j=1e-12, n_stages=3)
+        if refs is not None:
+            refs.update({"delay": 1e-9, "energy": 1e-12})
+        started.set()
+        assert release.wait(10)
+        return OptimizeResult(rows=[row], best=row, refs=dict(refs or {}),
+                              waves=1, simulated=0, cached=1, stopped="cancelled",
+                              weights=live_weights.weights(),
+                              weight_changes=live_weights.changes)
+
+    w = _live_gui_window(qtbot, pdk, tmp_path, fake)
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    tab.run_button.click()
+    qtbot.waitUntil(started.is_set, timeout=5000)
+    tab.weight_delay.setValue(0.0)
+    tab.weight_energy.setValue(1.0)
+    tab.weight_apply_button.click()
+    release.set()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab._weight_changes == []
+    assert tab.result.weight_changes == ()
+
+
+def test_resume_replays_recorded_weight_changes(qtbot, pdk, tmp_path):
+    from longhaul.gui.main_window import MainWindow
+    from longhaul.optimize import OptimizeResult
+    from longhaul.optimize_spec import WeightChange, load_problem
+
+    changes = [WeightChange(
+        1, {"delay": 0.0, "window": 0.0, "energy": 1.0, "area": 0.0,
+            "um_per_bit": 0.0})]
+
+    def fake(schedule, problem, *, live_weights: LiveWeights | None = None,
+             on_row=None, refs=None,
+             cancel=None, progress=None, **kwargs):
+        assert live_weights is not None
+        tech = schedule.tech
+        base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
+        moved = replace(base, layer="Metal3")
+        a = CandidateRow(route=base, status="met", max_tran_ns=problem.max_tran_ns,
+                         delay_late_s=1e-9, energy_cycle_j=6e-12, n_stages=3)
+        b = CandidateRow(route=moved, status="met", max_tran_ns=problem.max_tran_ns,
+                         delay_late_s=3e-9, energy_cycle_j=1e-12, n_stages=5)
+        if refs is not None:
+            refs.update({"delay": 2e-9, "energy": 1e-12})
+        if live_weights is not None:
+            live_weights.note_launch()
+            live_weights.apply(changes[0].weights)
+            live_weights.note_launch()
+            weights = live_weights.weights()
+            recorded = live_weights.changes
+        else:
+            weights = changes[0].weights
+            recorded = tuple(changes)
+        if on_row is not None:
+            on_row(a)
+            on_row(b)
+        return OptimizeResult(rows=[a, b], best=b, refs=dict(refs or {}),
+                              waves=1, simulated=2, cached=0,
+                              stopped="exhausted", weights=weights,
+                              weight_changes=recorded)
+
+    w = _live_gui_window(qtbot, pdk, tmp_path, fake)
+    tab = w.optimize_tab
+    w.main_tabs.setCurrentIndex(2)
+    tab.set_problem(load_problem(SHIPPED_PROBLEM))
+    tab.run_button.click()
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert len(tab._weight_changes) == 1
+    # The run's optimize.toml carries the recorded change table.
+    path = tmp_path / "saved.toml"
+    tab.save_to(path)
+    text = path.read_text()
+    assert "[[optimize.weight_changes]]" in text and "after_points = 1" in text
+    snapshot = tab.capture_state()
+    assert "[[optimize.weight_changes]]" in snapshot["run"]["problem_toml"]
+    # Restore into a fresh window: recorded changes replay to the final weights
+    # and the table/best are scored with them.
+    w2 = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                    optimize_search_fn=fake)
+    qtbot.addWidget(keep_alive(w2))
+    w2.optimize_tab.restore_state(snapshot)
+    restored = w2.optimize_tab
+    assert restored._weight_changes == changes
+    restored_problem = restored._scoring_problem()
+    assert restored_problem is not None
+    assert restored_problem.weights == changes[0].weights
+    assert restored.shown_best is not None
+    assert restored.shown_best.row.route.layer == "Metal3"
+    assert restored.result is not None
+    assert "weights changed at point 1" in restored._finished_summary_text(
+        restored.result, 1.0)

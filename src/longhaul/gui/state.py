@@ -23,6 +23,7 @@ from longhaul.gui.table_filter import ColumnFilter, Excluded
 from longhaul.gui.table_filter import Range as FilterRange
 from longhaul.model import RouteFacts, RouteInputs, TrackGeometry
 from longhaul.optimize import CandidateRow, OptimizeResult
+from longhaul.optimize_spec import METRICS, WeightChange
 from longhaul.probe import ProbeResult
 from longhaul.run_dir import resolve_umbrella
 from longhaul.sides import parse_sides
@@ -375,6 +376,22 @@ def column_filter_from_json(data: Mapping[str, Any]) -> ColumnFilter | None:
     return None
 
 
+def weight_change_to_json(change: WeightChange) -> dict[str, Any]:
+    return {"after_points": int(change.after_points),
+            "weights": {metric: float(change.weights.get(metric, 0.0))
+                        for metric in METRICS}}
+
+
+def weight_change_from_json(data: Mapping[str, Any]) -> WeightChange:
+    data = _as_mapping(data, "weight_change")
+    after = data.get("after_points")
+    if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+        raise TypeError("weight_change.after_points must be a non-negative int")
+    raw = _as_mapping(data.get("weights"), "weight_change.weights")
+    weights = {metric: float(raw.get(metric, 0.0)) for metric in METRICS}
+    return WeightChange(after_points=after, weights=weights)
+
+
 def optimize_result_to_json(result: OptimizeResult, rows: list[CandidateRow]) -> dict[str, Any]:
     def ref_row(target: CandidateRow | None) -> dict[str, Any] | None:
         if target is None:
@@ -395,6 +412,11 @@ def optimize_result_to_json(result: OptimizeResult, rows: list[CandidateRow]) ->
         "capacity_seconds": result.capacity_seconds,
         "best": ref_row(result.best),
         "aborted_by": ref_row(result.aborted_by),
+        "weights": (None if result.weights is None
+                    else {metric: float(result.weights.get(metric, 0.0))
+                          for metric in METRICS}),
+        "weight_changes": [weight_change_to_json(change)
+                           for change in result.weight_changes],
     }
 
 
@@ -415,6 +437,15 @@ def optimize_result_from_json(
         return None
 
     refs_raw = _as_mapping(data.get("refs") or {}, "optimize_result.refs")
+    raw_weights = data.get("weights")
+    weights = None
+    if raw_weights is not None:
+        mapping = _as_mapping(raw_weights, "optimize_result.weights")
+        weights = {metric: float(mapping.get(metric, 0.0)) for metric in METRICS}
+    raw_changes = data.get("weight_changes") or ()
+    if not isinstance(raw_changes, (list, tuple)):
+        raise TypeError("optimize_result.weight_changes must be a sequence")
+    changes = tuple(weight_change_from_json(item) for item in raw_changes)
     return OptimizeResult(
         rows=list(rows),
         best=resolve(data.get("best")),
@@ -427,4 +458,6 @@ def optimize_result_from_json(
         elapsed_s=float(data.get("elapsed_s", 0.0) or 0.0),
         slot_seconds=float(data.get("slot_seconds", 0.0) or 0.0),
         capacity_seconds=float(data.get("capacity_seconds", 0.0) or 0.0),
+        weights=weights,
+        weight_changes=changes,
     )

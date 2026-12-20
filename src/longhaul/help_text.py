@@ -155,7 +155,11 @@ as points finish. The incumbent's pattern core and edge probes go first;
 remaining proposals are trust-region per-metric GP Thompson samples plus the
 cumulative `explore_fraction` share of global whole-domain Thompson/maximin
 picks. `optimize.explore_fraction` is in [0, 1] (default 0.1) and pattern
-search ignores it. The same restarts/exhaustion stop statuses apply.
+search ignores it. Live weights are GUI-only: `[[optimize.weight_changes]]`
+tables (after_points, weights) record each applied change once a point is
+launched under it; replaying the file applies them in launch order and the
+final best/best.json/report list the changes.
+The same restarts/exhaustion stop statuses apply.
 The search restarts from new unevaluated
 starts until the whole domain is evaluated (`exhausted`), cancelled
 (`cancelled`), aborted (`aborted`), or `optimize.max_minutes` /
@@ -193,6 +197,12 @@ matched nothing or nothing attached. While an LSF pilot pool exists the
 status bar also shows `LSF pilots <running>/<max_jobs> running · <pending>
 pending`. --resume re-expands stored patterns
 (an explicit --cache-from replaces them).
+The Optimize tab's weighted-objective sliders (0-1, step 0.01, with entry
+boxes and live % shares) edit the objective; while a run is active the
+pinned Apply new weights button commits edits (debounced until the next
+solve launch records [[optimize.weight_changes]]; pattern rescales from the
+new best, async batch resets its trust region without refitting the
+per-metric surrogates). Resume replays the recorded changes.
 {_LOG_LINE}
 Exit codes: 0 clean shutdown; 2 bad flags or an unloadable config/study
 file (the window never opened); 130 cancelled while loading.
@@ -283,7 +293,10 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
   sweep run dir              points.csv (one row per point, as finished)
   optimize run dir           candidates.csv (raw journal includes finish_order,
                              the completion sequence used for async replay/
-                             resume), best.json, pareto.csv
+                             resume), best.json (lists final weights and
+                             weight_changes when live weights changed),
+                             pareto.csv; optimize.toml carries
+                             [[optimize.weight_changes]] on live-weight runs
   calibrate --json           per-case/layer calibration record, verdict,
                              snippet and report paths
   solve --accurate --json    current vs unreduced/fine-mesh results:
@@ -454,6 +467,8 @@ Solve, sweep and optimize study files
                surrogates, trust-region, and global exploration share
                explore_fraction in [0,1] (default 0.1; pattern ignores it),
                pattern does neighbourhood descent.
+               Optional [[optimize.weight_changes]] tables (after_points,
+               weights) replay live GUI weight changes in launch order.
                Template: configs/delay-example.optimize.toml.
                Search restarts until exhausted; stop statuses exhausted,
                time_limit, cancelled, aborted, no_feasible, infeasible.

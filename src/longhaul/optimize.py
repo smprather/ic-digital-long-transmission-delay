@@ -11,7 +11,13 @@ from dataclasses import dataclass, field, fields, replace
 from typing import NamedTuple
 
 from longhaul import outputs
-from longhaul.errors import Cancelled, ConfigError, RouteError, SimulationFailed
+from longhaul.errors import (
+    Cancelled,
+    ConfigError,
+    PlanError,
+    RouteError,
+    SimulationFailed,
+)
 from longhaul.execution import (
     ProbeExecutor,
     farm_max_jobs,
@@ -30,6 +36,7 @@ from longhaul.optimize_spec import (
     Grid,
     KnobRange,
     Problem,
+    WeightChange,
     resolve_rules,
 )
 from longhaul.probe import ProbeLedger
@@ -153,6 +160,8 @@ class OptimizeResult:
     elapsed_s: float = 0.0  # run wall seconds
     slot_seconds: float = 0.0  # integral of running simulations over the run
     capacity_seconds: float = 0.0  # integral of simulation slots over the run
+    weights: dict[str, float] | None = None  # weights in force at the end
+    weight_changes: tuple[WeightChange, ...] = ()
 
     @property
     def slot_use_pct(self) -> float | None:
@@ -272,6 +281,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
              stop_on_failure: bool = False,
              on_flight: Callable[[int], None] | None = None,
              on_fill: Callable[[int], None] | None = None,
+             on_launch: Callable[[], None] | None = None,
              clock: Callable[[], float] | None = None) -> WaveResult:
     """Evaluate a wave of candidates with a full pool of `schedule.jobs`.
 
@@ -379,6 +389,8 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
                 route.family, route.layer, route.length_um, route.width_factor,
                 route.spacing_factor, limit, wave)
             extra = {}
+            if on_launch is not None:
+                on_launch()
             if executor is not None:
                 extra["executor"] = executor
                 if on_progress is not None:
@@ -445,18 +457,145 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
 
 # -- scoring ---------------------------------------------------------------------
 
-def references(problem: Problem, row: CandidateRow | None) -> dict[str, float]:
-    """The normaliser of each weighted metric, from one reference row."""
+def references(problem: Problem, row: CandidateRow | None, *,
+               all_metrics: bool = False) -> dict[str, float]:
+    """The normaliser of each weighted metric, from one reference row.
+
+    With all_metrics, every metric that has a positive value on the row is kept
+    (the normalisers stay frozen if live objective weights later activate a
+    metric that started at weight 0).
+    """
     out = {}
     if row is None:
         return out
     for metric in METRICS:
-        if problem.weights.get(metric, 0.0) <= 0:
+        if not all_metrics and problem.weights.get(metric, 0.0) <= 0:
             continue
         value = row.metric(metric)
         if value is not None and value > 0:
             out[metric] = value
     return out
+
+
+class LiveWeights:
+    """Thread-safe live objective weights with debounced change recording.
+
+    `apply` switches the weights immediately (the GUI table reflows at once) but
+    a change is recorded only when the next solve point is actually launched:
+    `note_launch` stamps the pending weights at the number of points already
+    launched.  Applying twice before that launch records only the latest change;
+    applying the already-recorded weights back before a launch records nothing.
+    """
+
+    def __init__(self, weights: dict[str, float], *,
+                 scheduled: Sequence[WeightChange] = ()) -> None:
+        self._lock = threading.Lock()
+        self._weights = self._normalize(weights)
+        self._pending: dict[str, float] | None = None
+        self._last_recorded = dict(self._weights)
+        self._recorded: list[WeightChange] = []
+        self._scheduled = list(scheduled)
+        self._launched = 0
+        self._version = 0
+        self._listeners: list[Callable[[WeightChange], None]] = []
+
+    @staticmethod
+    def _normalize(weights: dict[str, float]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for metric in METRICS:
+            value = weights.get(metric, 0.0)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise PlanError(f"objective.{metric} must be a number")
+            value = float(value)
+            if not math.isfinite(value):
+                raise PlanError(f"objective.{metric} must be finite")
+            if value < 0:
+                raise PlanError("objective: weights must be at least 0 and not all 0")
+            out[metric] = value
+        if not any(value > 0 for value in out.values()):
+            raise PlanError("objective: weights must be at least 0 and not all 0")
+        return out
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    @property
+    def launched(self) -> int:
+        with self._lock:
+            return self._launched
+
+    def weights(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self._weights)
+
+    @property
+    def recorded_weights(self) -> dict[str, float]:
+        """The weights in force for the last recorded change (final for replay)."""
+        with self._lock:
+            return dict(self._last_recorded)
+
+    @property
+    def changes(self) -> tuple[WeightChange, ...]:
+        with self._lock:
+            return tuple(self._recorded)
+
+    def add_listener(self, callback: Callable[[WeightChange], None]) -> None:
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[WeightChange], None]) -> None:
+        with self._lock:
+            if callback in self._listeners:
+                self._listeners.remove(callback)
+
+    def apply(self, weights: dict[str, float]) -> bool:
+        """Apply new weights now; the record waits for the next launch."""
+        new = self._normalize(weights)
+        with self._lock:
+            if new == self._weights:
+                return False
+            self._weights = new
+            self._pending = dict(new)
+            self._version += 1
+            return True
+
+    def note_launch(self) -> WeightChange | None:
+        """Count one launched solve and record a pending change if needed."""
+        recorded: list[WeightChange] = []
+        listeners: list[Callable[[WeightChange], None]]
+        with self._lock:
+            while (self._scheduled
+                   and self._launched >= self._scheduled[0].after_points):
+                planned = self._scheduled.pop(0)
+                weights = self._normalize(planned.weights)
+                change = WeightChange(planned.after_points, weights)
+                self._weights = weights
+                self._version += 1
+                self._last_recorded = dict(weights)
+                self._pending = None
+                self._recorded.append(change)
+                recorded.append(change)
+            if self._pending is not None:
+                pending = self._pending
+                self._pending = None
+                if pending != self._last_recorded:
+                    change = WeightChange(self._launched, pending)
+                    self._recorded.append(change)
+                    self._last_recorded = dict(pending)
+                    recorded.append(change)
+            self._launched += 1
+            listeners = list(self._listeners)
+        for change in recorded:
+            logger("optimize").info(
+                "weights changed at point %d: %s", change.after_points,
+                ", ".join(f"{metric}={change.weights[metric]:g}"
+                          for metric in METRICS))
+            for callback in listeners:
+                callback(change)
+        return recorded[-1] if recorded else None
 
 
 def objective(problem: Problem, row: CandidateRow,
@@ -1057,6 +1196,13 @@ def _domain_candidates(problem: Problem, grids: dict[str, Grid], tech,
 
 # -- the run ---------------------------------------------------------------------
 
+
+def _sync_live_weights(run) -> bool:
+    """Call run.sync_weights when present (synthetic test runs may omit it)."""
+    sync = getattr(run, "sync_weights", None)
+    return bool(sync()) if callable(sync) else False
+
+
 @dataclass
 class _Run:
     schedule: Schedule
@@ -1086,6 +1232,10 @@ class _Run:
     run_token: CancelToken | None = None
     on_flight: Callable[[int], None] | None = None
     on_fill: Callable[[int], None] | None = None
+    weights_ctl: LiveWeights | None = None
+    live_weights: bool = False
+    weights_version: int = 0
+    weight_restart: bool = False
     started_at: float = 0.0
     slot_seconds: float = 0.0
     capacity_seconds: float = 0.0
@@ -1114,6 +1264,27 @@ class _Run:
         if self.timed_out() and self.run_token is not None and not self.run_token.cancelled:
             self.run_token.cancel()
         return self.cancelled() or self.timed_out()
+
+    def on_launch(self) -> None:
+        if self.weights_ctl is not None:
+            self.weights_ctl.note_launch()
+
+    def weights_changed(self) -> bool:
+        return (self.weights_ctl is not None
+                and self.weights_ctl.version != self.weights_version)
+
+    def sync_weights(self) -> bool:
+        """Pick up a live weight change; True when the weights moved."""
+        if self.weights_ctl is None:
+            return False
+        version = self.weights_ctl.version
+        if version == self.weights_version:
+            return False
+        self.weights_version = version
+        weights = self.weights_ctl.weights()
+        if weights != self.problem.weights:
+            self.problem = replace(self.problem, weights=weights)
+        return True
 
     def wave_run(self, candidates: Iterable[Candidate], label: str, *,
                  candidate_limit: int | None = None) -> list[CandidateRow]:
@@ -1153,7 +1324,9 @@ class _Run:
                 # The reference is the first seed-wave candidate: its positive
                 # normalisers are final even before the ordered wave barrier,
                 # so seed rows that complete after it can score while running.
-                for metric, value in references(self.problem, row).items():
+                for metric, value in references(
+                        self.problem, row,
+                        all_metrics=self.live_weights).items():
                     self.refs.setdefault(metric, value)
             if self.on_row is not None:
                 self.on_row(row)
@@ -1179,7 +1352,8 @@ class _Run:
             on_progress=self.progress if self.progress is not None else None,
             executor=self.executor, sigma=self.sigma,
             stop_on_failure=self.abort_on_failure,
-            on_flight=self.on_flight, on_fill=self.on_fill, clock=self.clock)
+            on_flight=self.on_flight, on_fill=self.on_fill,
+            on_launch=self.on_launch, clock=self.clock)
         rows = [row for row in result.rows if row.status != "cancelled"]
         # Restore submission order for the barrier; the streamed prefix is replaced.
         self.rows[base_rows:] = rows
@@ -1208,7 +1382,10 @@ class _Run:
     def fill_refs(self, rows: list[CandidateRow]) -> None:
         """Fill missing normalisers from completed rows in submission order."""
         for metric in METRICS:
-            if self.problem.weights.get(metric, 0.0) <= 0 or metric in self.refs:
+            if (not self.live_weights
+                    and self.problem.weights.get(metric, 0.0) <= 0):
+                continue
+            if metric in self.refs:
                 continue
             for row in rows:
                 value = row.metric(metric)
@@ -1256,7 +1433,9 @@ class _Run:
 def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
             steps: dict[str, float]) -> CandidateRow:
     """Continue a numeric move that improved, up to four more steps in the same
-    direction. The limit is one of those numerics when it is free."""
+    direction. The limit is one of those numerics when it is free.
+
+    A live weight change stops the move and marks weight_restart on the run."""
     changed = [k for k in run.problem.free_knobs
                if k in run.grids and (k in NUMERIC or k == "max_tran_ns")]
     numeric_moves = []
@@ -1274,6 +1453,9 @@ def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
     for _ in range(4):
         if run.stop_requested():
             break
+        if _sync_live_weights(run):
+            run.weight_restart = True
+            return incumbent
         if knob == "max_tran_ns":
             moved = step_value(grid, incumbent.max_tran_ns, delta)
             wave = [(incumbent.route, moved)] if moved is not None else []
@@ -1286,6 +1468,9 @@ def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
         if not wave:
             break
         rows = run.wave_run(wave, "expand")
+        if _sync_live_weights(run):
+            run.weight_restart = True
+            return incumbent
         better = best_row(run.problem, rows, run.refs)
         if better is None or not run.improves(better, incumbent):
             break
@@ -1295,15 +1480,33 @@ def _expand(run: _Run, incumbent: CandidateRow, previous: CandidateRow,
 
 def _descend(run: _Run, incumbent: CandidateRow,
              steps: dict[str, float]) -> CandidateRow:
-    """Pattern search: neighbourhood waves, expansion on a numeric move, coarsening."""
+    """Pattern search: neighbourhood waves, expansion on a numeric move, coarsening.
+
+    A live weight change stops the descent and marks weight_restart on the run;
+    the caller rescales all rows, takes the new best as incumbent and calls this
+    again. Already-evaluated neighbours are included for free, never re-solved."""
     while not run.stop_requested():
-        rows = run.wave_run(
-            neighbours(run.problem, run.tech, (incumbent.route, incumbent.max_tran_ns),
-                       steps, rules=run.rules), "neighbour")
-        candidate = best_row(run.problem, rows, run.refs)
+        if _sync_live_weights(run):
+            run.weight_restart = True
+            return incumbent
+        neighbours_now = neighbours(
+            run.problem, run.tech, (incumbent.route, incumbent.max_tran_ns),
+            steps, rules=run.rules)
+        fresh = [candidate for candidate in neighbours_now
+                 if candidate not in run.evaluated]
+        rows = run.wave_run(fresh, "neighbour")
+        changed = _sync_live_weights(run)
+        existing = [run.evaluated[candidate] for candidate in neighbours_now
+                    if candidate in run.evaluated]
+        if changed:
+            run.weight_restart = True
+            return incumbent
+        candidate = best_row(run.problem, rows + existing, run.refs)
         if candidate is not None and run.improves(candidate, incumbent):
             previous, incumbent = incumbent, candidate
             incumbent = _expand(run, incumbent, previous, steps)
+            if getattr(run, "weight_restart", False):
+                return incumbent
             continue
         new_steps = coarsen(steps, run.grids)
         if new_steps == steps:
@@ -1325,6 +1528,7 @@ def search(schedule: Schedule, problem: Problem, *,
            clock: Callable[[], float] | None = None,
            on_flight: Callable[[int], None] | None = None,
            on_simulations: Callable[[int], None] | None = None,
+           live_weights: LiveWeights | None = None,
            _batch_variant: str = "async",
            _on_fill: Callable[[int], None] | None = None) -> OptimizeResult:
     """Run the search, selecting the run's executor and closing what it created.
@@ -1343,8 +1547,8 @@ def search(schedule: Schedule, problem: Problem, *,
         return _search(schedule, problem, cancel=cancel, progress=progress,
                        solve_fn=solve_fn, on_wave=on_wave, on_row=on_row, refs=refs,
                        ledger=ledger, executor=selected, sigma=sigma, clock=clock,
-                       on_flight=on_flight, _batch_variant=_batch_variant,
-                       _on_fill=_on_fill)
+                       on_flight=on_flight, live_weights=live_weights,
+                       _batch_variant=_batch_variant, _on_fill=_on_fill)
     finally:
         if listening:
             sim_client.remove_listener(on_simulations)
@@ -1364,6 +1568,7 @@ def _search(schedule: Schedule, problem: Problem, *,
             sigma: float | None = None,
             clock: Callable[[], float] | None = None,
             on_flight: Callable[[int], None] | None = None,
+            live_weights: LiveWeights | None = None,
             _batch_variant: str = "async",
             _on_fill: Callable[[int], None] | None = None) -> OptimizeResult:
     tech = schedule.tech
@@ -1376,12 +1581,19 @@ def _search(schedule: Schedule, problem: Problem, *,
     # same key and counts what the run started.
     ledger = ledger if ledger is not None else ProbeLedger()
     rules = problem.rules(tech.cfg)
+    if live_weights is None:
+        weights_ctl = LiveWeights(problem.weights,
+                                  scheduled=problem.weight_changes)
+    else:
+        weights_ctl = live_weights
+    live_enabled = live_weights is not None or bool(problem.weight_changes)
     run = _Run(schedule, problem, grids, cancel, progress, solve_fn, on_wave, ledger,
                on_row, refs if refs is not None else {}, rules, executor=executor,
                sigma=sigma,
                abort_on_failure=bool(getattr(tech.cfg, "abort_on_failure", False)),
                deadline=deadline, clock=clock_fn, on_flight=on_flight,
-               started_at=started_at, on_fill=_on_fill)
+               started_at=started_at, on_fill=_on_fill, weights_ctl=weights_ctl,
+               live_weights=live_enabled, weights_version=weights_ctl.version)
     base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
     start = start_candidate(problem, grids, tech.stack, base, problem.max_tran_ns,
                             rules=rules)
@@ -1405,37 +1617,64 @@ def _search(schedule: Schedule, problem: Problem, *,
             "search: %d free knob(s), %d seed candidates, %d in flight",
             len(problem.free_knobs), len(seed), schedule.jobs)
         run.wave_run(itertools.chain((reference,), seed), "seed")
+        run.sync_weights()
         if not run.scored():
             # Nothing feasible yet, which is what an infeasible reference leaves
             # behind: sample a bounded wave of alternatives.
             run.wave_run(alternatives(problem, grids, tech.stack, start, rules=rules),
                          "alternative", candidate_limit=problem.seed_max)
-
+            run.sync_weights()
         steps = initial_steps(problem, tech)
 
-        def descend_from(row: CandidateRow | None) -> None:
-            if row is not None:
-                _descend(run, row, dict(steps))
+        def best_now() -> CandidateRow | None:
+            return best_row(run.problem, run.rows, run.refs)
 
         # The best design the opening waves found anchors the first local search.
         opening = run.scored()
-        descend_from(opening[0][1] if opening else None)
-
+        pending_start = opening[0][1] if opening else None
         # A local search that stops improving restarts from a new unevaluated domain
         # point; the search ends when the whole domain is evaluated or a stop fires.
+        # A live weight change rescales every row, picks the new best and restarts
+        # the descent from it with fresh initial steps; already-solved neighbours
+        # are checked for free.
         domain = _domain_candidates(problem, grids, tech, start, rules)
         while not run.stop_requested():
+            if _sync_live_weights(run):
+                run.weight_restart = False
+                new_best = best_now()
+                if new_best is not None:
+                    pending_start = new_best
+                continue
+            if pending_start is not None:
+                _descend(run, pending_start, dict(steps))
+                pending_start = None
+                if (getattr(run, "weight_restart", False)
+                        or _sync_live_weights(run)):
+                    run.weight_restart = False
+                    new_best = best_now()
+                    if new_best is not None:
+                        pending_start = new_best
+                continue
             next_start = next((c for c in domain if c not in run.evaluated), None)
             if next_start is None:
                 break
             rows = run.wave_run([next_start], "restart")
-            if run.stop_requested():
-                break
+            if _sync_live_weights(run):
+                run.weight_restart = False
+                new_best = best_now()
+                pending_start = new_best
+                continue
             if rows:
-                descend_from(best_row(problem, rows, run.refs))
+                pending_start = best_row(run.problem, rows, run.refs)
 
-    # The winner is the best eligible row that was actually evaluated.
-    best = best_row(problem, run.rows, run.refs)
+    run.sync_weights()
+    weight_changes = weights_ctl.changes
+    final_weights = weights_ctl.recorded_weights
+    # The winner is the best eligible row that was actually evaluated, scored
+    # with the weights in force at the end (a pending unlaunched Apply did not
+    # enter the record or any solve point).
+    final_problem = replace(run.problem, weights=final_weights)
+    best = best_row(final_problem, run.rows, run.refs)
     if cancel is not None and cancel.cancelled:
         stopped = "cancelled"  # the user's own cancel beats an abort
     elif run.aborted_by is not None:
@@ -1459,4 +1698,6 @@ def _search(schedule: Schedule, problem: Problem, *,
     return OptimizeResult(run.rows, best, run.refs, run.wave, run.simulated, run.cached,
                           stopped, aborted_by=run.aborted_by, elapsed_s=elapsed,
                           slot_seconds=run.slot_seconds,
-                          capacity_seconds=run.capacity_seconds)
+                          capacity_seconds=run.capacity_seconds,
+                          weights=final_weights,
+                          weight_changes=tuple(weight_changes))

@@ -111,6 +111,13 @@ class Provenance:
 
 
 @dataclass(frozen=True)
+class WeightChange:
+    """One live objective-weight change, recorded after `after_points` launches."""
+    after_points: int
+    weights: dict[str, float]
+
+
+@dataclass(frozen=True)
 class Problem:
     name: str
     locked: dict
@@ -125,6 +132,14 @@ class Problem:
     sides: SideRoutes = field(default_factory=SideRoutes)
     search: str = "batch"
     explore_fraction: float = 0.1
+    weight_changes: tuple[WeightChange, ...] = ()
+
+    @property
+    def final_weights(self) -> dict[str, float]:
+        """The weights in force at the end: the last recorded change, if any."""
+        if self.weight_changes:
+            return dict(self.weight_changes[-1].weights)
+        return dict(self.weights)
 
     @property
     def free_knobs(self) -> tuple[str, ...]:
@@ -781,7 +796,8 @@ def parse_problem(doc: dict) -> Problem:
 
     opt = _table(doc, "optimize")
     _only(opt, ("name", "budget_sims", "jobs", "sigma", "max_minutes",
-                "tol", "restarts", "search", "explore_fraction"), "optimize")
+                "tol", "restarts", "search", "explore_fraction",
+                "weight_changes"), "optimize")
     if "budget_sims" in opt:
         logger("optimize").warning(
             "optimize.budget_sims is no longer used: the search restarts until "
@@ -816,6 +832,7 @@ def parse_problem(doc: dict) -> Problem:
                                "optimize.explore_fraction")
     if not 0.0 <= explore_fraction <= 1.0:
         raise PlanError("optimize.explore_fraction must be in [0, 1]")
+    weight_changes = _parse_weight_changes(opt.get("weight_changes", []))
 
     obj = _table(doc, "objective")
     _only(obj, METRICS, "objective")
@@ -927,7 +944,38 @@ def parse_problem(doc: dict) -> Problem:
                    max_tran_ns=reference_limit(locked, free_specs), jobs=jobs,
                    seed_max=seed_max, sigma=sigma, max_minutes=max_minutes,
                    provenance=provenance, sides=parsed_sides.sides,
-                   search=search_mode, explore_fraction=explore_fraction)
+                   search=search_mode, explore_fraction=explore_fraction,
+                   weight_changes=weight_changes)
+
+
+def _parse_weight_changes(raw) -> tuple[WeightChange, ...]:
+    if not isinstance(raw, list):
+        raise PlanError("optimize.weight_changes must be an array of tables")
+    out: list[WeightChange] = []
+    previous = -1
+    for index, item in enumerate(raw):
+        where = f"optimize.weight_changes[{index}]"
+        if not isinstance(item, dict):
+            raise PlanError(f"{where} must be a table")
+        _only(item, ("after_points", "weights"), where)
+        if "after_points" not in item or "weights" not in item:
+            raise PlanError(f"{where} requires after_points and weights")
+        after_points = item["after_points"]
+        if (isinstance(after_points, bool)
+                or not isinstance(after_points, int) or after_points < 0):
+            raise PlanError(f"{where}.after_points must be a non-negative integer")
+        if after_points < previous:
+            raise PlanError(f"{where}.after_points must be in launch order")
+        previous = after_points
+        raw_weights = item["weights"]
+        if not isinstance(raw_weights, dict):
+            raise PlanError(f"{where}.weights must be a table")
+        _only(raw_weights, METRICS, f"{where}.weights")
+        weights = {m: _number(raw_weights.get(m, 0.0),
+                              f"{where}.weights.{m}") for m in METRICS}
+        _check_weights(weights)
+        out.append(WeightChange(after_points=after_points, weights=weights))
+    return tuple(out)
 
 
 # Which free knob can change the outcome of a route error, by the field the error
@@ -954,6 +1002,21 @@ def check_problem(problem: Problem, tech) -> None:
     if problem.sigma is not None and not (
             math.isfinite(problem.sigma) and problem.sigma >= 0):
         raise PlanError("optimize.sigma must be a finite number at least 0")
+    previous_points = -1
+    for index, change in enumerate(problem.weight_changes):
+        where = f"optimize.weight_changes[{index}]"
+        if (isinstance(change.after_points, bool)
+                or not isinstance(change.after_points, int)
+                or change.after_points < 0):
+            raise PlanError(f"{where}.after_points must be a non-negative integer")
+        if change.after_points < previous_points:
+            raise PlanError(f"{where}.after_points must be in launch order")
+        previous_points = change.after_points
+        if set(change.weights) - set(METRICS):
+            raise PlanError(f"{where}.weights has an unknown metric")
+        normalized = {m: _number(change.weights.get(m, 0.0),
+                                 f"{where}.weights.{m}") for m in METRICS}
+        _check_weights(normalized)
     if problem.max_minutes is not None and not (
             math.isfinite(problem.max_minutes) and problem.max_minutes > 0):
         raise PlanError("optimize.max_minutes must be above 0")
@@ -1032,6 +1095,12 @@ def dump_problem(problem: Problem) -> str:
         lines += [f"{k} = {_free_value(v)}" for k, v in problem.free.items()]
     lines += ["", "[search]",
               f"seed_max = {problem.seed_max}"]
+    for change in problem.weight_changes:
+        weight_text = ", ".join(
+            f"{m} = {_toml_value(change.weights.get(m, 0.0))}" for m in METRICS)
+        lines += ["", "[[optimize.weight_changes]]",
+                  f"after_points = {change.after_points}",
+                  f"weights = {{ {weight_text} }}"]
     lines += ["", *dump_sides_table(problem.sides).splitlines()]
     if problem.provenance is not None:
         prov = problem.provenance

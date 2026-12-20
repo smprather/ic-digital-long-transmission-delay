@@ -133,6 +133,7 @@ from longhaul.logging_setup import log_tail, logger, study_log_context
 from longhaul.model import RouteInputs, default_route
 from longhaul.optimize import (
     CandidateRow,
+    LiveWeights,
     OptimizeResult,
     Schedule,
     ScoredCandidate,
@@ -151,8 +152,10 @@ from longhaul.optimize_spec import (
     CATEGORICAL,
     FIXED_FIELDS,
     KNOBS,
+    METRICS,
     KnobRange,
     Problem,
+    WeightChange,
     check_problem,
     dump_problem,
     format_spec,
@@ -186,6 +189,38 @@ _PRIMARY_KNOB_ORDER = ("family", "drive", "layer", "width_factor",
 _TRAILING_KNOB_ORDER = ("max_tran_ns", "vth")
 STOP_LABELS = {"time_limit": "time limit reached"}
 TICK_MS = 1000  # rate repaint interval while a run is in progress
+WEIGHT_NOTICE_S = 10.0  # how long "weights changed at point N" stays on the status line
+WEIGHT_LABELS = (("delay", "Late variation delay"),
+                 ("window", "Arrival window"),
+                 ("energy", "Energy"),
+                 ("area", "Area"),
+                 ("um_per_bit", "Signal pitch (µm/bit)"))
+
+
+class _WeightSlider(FloatSlider):
+    """Objective-weight slider: 0..1 by 0.01, growing when a larger value is typed."""
+
+    def __init__(self, label: str, value: float):
+        super().__init__(label, "", Range(0.0, 0.0, 1.0, 0.01),
+                         grow_to_value=True)
+        self.setToolTip(
+            "Objective weight (0 to 1 by 0.01). Typing a value above 1 extends "
+            "the slider's range. Editing changes nothing until Run or Apply new "
+            "weights.")
+        self.setValue(float(value), preserve_exact=True)
+
+    # Compatibility with callers that treated the weight as a plain entry.
+    def setText(self, text: str) -> None:
+        try:
+            value = locale_number(text)
+        except ValueError:
+            return
+        if math.isfinite(value) and value >= 0.0:
+            self.setValue(value, preserve_exact=True)
+            self._refresh()
+
+    def text(self) -> str:
+        return format_value(self.value())
 
 
 def _accepts_keyword(fn, name: str) -> bool:
@@ -831,7 +866,8 @@ class OptimizeWorker(QThread):
 
     def __init__(self, search_fn, tech, problem: Problem, job: Job,
                  sigma: float | None = None, log_path: Path | None = None,
-                 clock: Callable[[], float] | None = None):
+                 clock: Callable[[], float] | None = None,
+                 live_weights: LiveWeights | None = None):
         super().__init__()
         self.search_fn = search_fn
         self.tech = tech
@@ -839,6 +875,7 @@ class OptimizeWorker(QThread):
         self.job = job
         self.token = job.token
         self.sigma = sigma
+        self.live_weights = live_weights
         self._clock = time.monotonic if clock is None else clock
         self.log_path: Path = log_path or (
             study_log_dir(tech) / f"optimize-{job.id}-{uuid.uuid4().hex[:6]}.log"
@@ -849,10 +886,13 @@ class OptimizeWorker(QThread):
         self._lock = threading.Lock()
         self._mailbox: deque = deque()
         self._row_times: deque[float] = deque()
+        self._weight_events: deque[WeightChange] = deque()
         self._latest_progress: str | None = None
         self._latest_flight: int | None = None
         self._latest_simulations: int | None = None
         self._dirty = False  # an `updated` emission is pending its drain
+        if live_weights is not None:
+            live_weights.add_listener(self.on_weight_change)
 
     def on_row(self, row: CandidateRow) -> None:
         """Buffer one finished candidate; wake the GUI only when going dirty."""
@@ -892,6 +932,22 @@ class OptimizeWorker(QThread):
         if notify:
             self._notify_updated()
 
+    def on_weight_change(self, change: WeightChange) -> None:
+        """Queue a recorded live-weight change for the GUI thread."""
+        with self._lock:
+            self._weight_events.append(change)
+            notify = not self._dirty
+            self._dirty = True
+        if notify:
+            self._notify_updated()
+
+    def drain_weight_changes(self) -> list[WeightChange]:
+        with self._lock:
+            changes = list(self._weight_events)
+            self._weight_events.clear()
+            self._dirty = False
+        return changes
+
     def _notify_updated(self) -> None:
         # Queued, so the burst that follows this first item cannot deliver
         # (and drain) mid-burst however the producer was called: only here,
@@ -925,11 +981,19 @@ class OptimizeWorker(QThread):
 
     def has_pending(self) -> bool:
         with self._lock:
-            return (bool(self._mailbox) or self._latest_progress is not None
+            return (bool(self._mailbox) or bool(self._weight_events)
+                    or self._latest_progress is not None
                     or self._latest_flight is not None
                     or self._latest_simulations is not None)
 
     def run(self) -> None:
+        try:
+            self._run_search()
+        finally:
+            if self.live_weights is not None:
+                self.live_weights.remove_listener(self.on_weight_change)
+
+    def _run_search(self) -> None:
         with study_log_context(self.log_path):
             log_it = logger("gui.optimize")
             log_it.verbose("optimize start name=%s", self.problem.name)
@@ -944,6 +1008,9 @@ class OptimizeWorker(QThread):
                         extra["on_flight"] = self.on_flight
                     if _accepts_keyword(self.search_fn, "on_simulations"):
                         extra["on_simulations"] = self.on_simulations
+                    if (self.live_weights is not None
+                            and _accepts_keyword(self.search_fn, "live_weights")):
+                        extra["live_weights"] = self.live_weights
                     self.result = self.search_fn(
                         schedule, self.problem, cancel=self.token,
                         on_row=self.on_row, progress=self.on_progress, refs=self.refs,
@@ -1013,31 +1080,54 @@ class OptimizeTab(QWidget):
         # click, so _on_section_clicked does not toggle a second time.
         self._sort_from_header = False
         self._plot_headers: tuple[str, ...] = ()
+        self._live_weights: LiveWeights | None = None
+        self._run_weights: dict[str, float] | None = None
+        self._weight_changes: list[WeightChange] = []
+        self._weight_notice: tuple[str, float] | None = None
 
         # -- objective -------------------------------------------------------------
-        self.weight_delay = self._entry(1.0)
-        self.weight_window = self._entry(0.0)
-        self.weight_energy = self._entry(0.0)
-        self.weight_area = self._entry(0.0)
-        self.weight_um_per_bit = self._entry(0.0)
+        self.weight_delay = _WeightSlider("Late variation delay", 1.0)
+        self.weight_window = _WeightSlider("Arrival window", 0.0)
+        self.weight_energy = _WeightSlider("Energy", 0.0)
+        self.weight_area = _WeightSlider("Area", 0.0)
+        self.weight_um_per_bit = _WeightSlider("Signal pitch (µm/bit)", 0.0)
+        self.weight_sliders = {
+            "delay": self.weight_delay, "window": self.weight_window,
+            "energy": self.weight_energy, "area": self.weight_area,
+            "um_per_bit": self.weight_um_per_bit,
+        }
+        self.weight_share_labels: dict[str, QLabel] = {}
         self.weighted_box = QWidget()
         weights = QVBoxLayout(self.weighted_box)
         weights.setContentsMargins(0, 0, 0, 0)
-        for label, spin in (("Late variation delay", self.weight_delay),
-                            ("Arrival window", self.weight_window),
-                            ("Energy", self.weight_energy),
-                            ("Area", self.weight_area),
-                            ("Signal pitch (µm/bit)", self.weight_um_per_bit)):
+        for metric, label in WEIGHT_LABELS:
+            slider = self.weight_sliders[metric]
+            share = QLabel("")
+            share.setMinimumWidth(54)
+            share.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            share.setToolTip("Effective share of the objective (weight / sum)")
+            self.weight_share_labels[metric] = share
+            setattr(self, f"weight_{metric}_share", share)
             row = QHBoxLayout()
-            row.addWidget(QLabel(label))
-            row.addWidget(spin, 1)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(slider, 1)
+            row.addWidget(share)
             weights.addLayout(row)
+            slider.valueChanged.connect(self._on_weight_edited)
+        self.weight_apply_button = QPushButton("Apply new weights")
+        self.weight_apply_button.setEnabled(False)
+        self.weight_apply_button.setToolTip(
+            "Apply the edited objective weights to the running search "
+            "(also enabled only while a run is active and the edited weights differ).")
+        self.weight_apply_button.clicked.connect(self.apply_weights)
         objective_box = QWidget()
         objective_layout = QVBoxLayout(objective_box)
         objective_layout.setContentsMargins(0, 0, 0, 0)
         objective_layout.addWidget(SectionHeading(
             "Weighted Objectives", large=True))
         objective_layout.addWidget(self.weighted_box)
+        self._update_weight_shares()
 
         # -- knobs -----------------------------------------------------------------
         self.knobs: dict[str, KnobEdit] = {}
@@ -1351,6 +1441,7 @@ class OptimizeTab(QWidget):
         left_layout.addWidget(self.settings_scroll, 1)
         actions = QHBoxLayout()
         actions.addWidget(self.run_button)
+        actions.addWidget(self.weight_apply_button)
         actions.addStretch(1)
         left_layout.addLayout(actions)
 
@@ -2200,10 +2291,10 @@ class OptimizeTab(QWidget):
             else:
                 row.set_locked(getattr(base, knob))
         self.name_edit.setText(problem.name)
-        for box, metric in ((self.weight_delay, "delay"), (self.weight_window, "window"),
-                            (self.weight_energy, "energy"), (self.weight_area, "area"),
-                            (self.weight_um_per_bit, "um_per_bit")):
-            box.setText(format_value(problem.weights.get(metric, 0.0)))
+        for metric, slider in self.weight_sliders.items():
+            slider.setValue(float(problem.weights.get(metric, 0.0)),
+                            preserve_exact=True)
+        self._update_weight_shares()
         self.jobs.setText("" if problem.jobs is None else str(problem.jobs))
         self.max_minutes.setText(
             "" if problem.max_minutes is None else format_value(problem.max_minutes))
@@ -2219,14 +2310,89 @@ class OptimizeTab(QWidget):
 
     def _weights(self) -> dict[str, float]:
         out = {}
-        for box, metric in ((self.weight_delay, "delay"), (self.weight_window, "window"),
-                            (self.weight_energy, "energy"), (self.weight_area, "area"),
-                            (self.weight_um_per_bit, "um_per_bit")):
-            value = parse_number(box.text(), f"weight.{metric}", number=locale_number)
+        for metric, slider in self.weight_sliders.items():
+            value = float(slider.value())
+            if not math.isfinite(value):
+                raise PlanError(f"weight.{metric}: must be finite")
             if value < 0:
                 raise PlanError(f"weight.{metric}: must be at least 0, got {value}")
             out[metric] = value
         return out
+
+    def _on_weight_edited(self, *_args) -> None:
+        """Live slider/entry feedback: shares and Apply enablement only."""
+        self._update_weight_shares()
+        self._update_weight_apply_button()
+
+    def _update_weight_shares(self) -> None:
+        try:
+            weights = self._weights()
+        except PlanError:
+            weights = {}
+        total = sum(weights.values())
+        for metric, label in self.weight_share_labels.items():
+            value = weights.get(metric, 0.0)
+            if total <= 0.0:
+                label.setText("—")
+                label.setToolTip("No objective weight set")
+            else:
+                pct = 100.0 * value / total
+                label.setText(f"{pct:.1f}%")
+                label.setToolTip(
+                    f"{value:g} / {total:g} = {pct:.1f}% of the objective")
+
+    def _update_weight_apply_button(self) -> None:
+        button = getattr(self, "weight_apply_button", None)
+        if button is None:
+            return
+        if not self.running or self._run_weights is None:
+            button.setEnabled(False)
+            return
+        try:
+            weights = self._weights()
+        except PlanError:
+            button.setEnabled(False)
+            return
+        button.setEnabled(weights != self._run_weights)
+
+    def _scoring_problem(self) -> Problem | None:
+        """The run problem with the weights currently in force."""
+        problem = self._problem
+        if problem is None:
+            return None
+        weights = self._run_weights if self._run_weights is not None else problem.weights
+        if weights != problem.weights:
+            return replace(problem, weights=dict(weights))
+        return problem
+
+    def apply_weights(self) -> None:
+        """Commit edited weights to the running search (GUI Only)."""
+        if not self.running or self._worker is None:
+            return
+        try:
+            weights = self._weights()
+        except PlanError as exc:
+            self.status_label.setText(f"error: {gui_error_text(str(exc))}")
+            return
+        if not any(value > 0 for value in weights.values()):
+            self.status_label.setText(
+                "error: objective: weights must be at least 0 and not all 0")
+            return
+        if self._run_weights is not None and weights == self._run_weights:
+            self._update_weight_apply_button()
+            return
+        self._run_weights = dict(weights)
+        if self._live_weights is not None:
+            try:
+                self._live_weights.apply(weights)
+            except PlanError as exc:
+                self.status_label.setText(f"error: {gui_error_text(str(exc))}")
+                return
+        self._update_weight_apply_button()
+        # Table, best, Pareto and plot reflow at once with the new scores;
+        # the frozen normalisers stay as they are.
+        self._refresh(resize_columns=True)
+        self._update_running_status()
 
     def _max_minutes(self) -> float | None:
         text = self.max_minutes.text().strip()
@@ -2288,7 +2454,8 @@ class OptimizeTab(QWidget):
             provenance=study.provenance if study is not None else None,
             sides=self.side_settings(),
             search=self.search.currentData() or "batch",
-            explore_fraction=self._explore_fraction())
+            explore_fraction=self._explore_fraction(),
+            weight_changes=(study.weight_changes if study is not None else ()))
 
     # -- the run -------------------------------------------------------------------
 
@@ -2350,6 +2517,12 @@ class OptimizeTab(QWidget):
         self._last_refresh_ms = 0.0
         self._columns_fitted = False
         self._problem = problem
+        self._run_weights = dict(problem.weights)
+        self._weight_changes = []
+        self._weight_notice = None
+        self._live_weights = LiveWeights(problem.weights,
+                                         scheduled=problem.weight_changes)
+        self._update_weight_shares()
         self._prune_filters({column.header for column in self._specs()})
         self.shown_best = None
         self._sync_plot_choices()
@@ -2364,11 +2537,13 @@ class OptimizeTab(QWidget):
         self.summary_label.setText("")
         self._set_run_label(f"running {problem.name!r}...")
         worker = OptimizeWorker(self.search_fn, self.tech, problem, job,
-                                sigma=self.sigma_override(), clock=self._now)
+                                sigma=self.sigma_override(), clock=self._now,
+                                live_weights=self._live_weights)
         job.worker = worker
         worker.updated.connect(self._on_updated)
         worker.finished.connect(self._on_finished)
         self._worker = worker
+        self._update_weight_apply_button()
         self._log_path = worker.log_path
         self.log_label.setToolTip("")
         self.log_label.setText(format_log_link(worker.log_path))
@@ -2463,6 +2638,7 @@ class OptimizeTab(QWidget):
         if worker is None:
             return []
         new_rows, progress, flight, simulations, times = worker.drain_all()
+        weight_events = worker.drain_weight_changes()
         if len(times) < len(new_rows):
             times = times + [self._now()] * (len(new_rows) - len(times))
         now = self._now()
@@ -2483,9 +2659,18 @@ class OptimizeTab(QWidget):
                 elif row.cached > 0:
                     self._cached_points += 1
             self._refs = worker.refs
+        if weight_events:
+            for change in weight_events:
+                self._record_weight_change(change)
+            if not worker.token.cancelled:
+                latest = weight_events[-1]
+                self._weight_notice = (
+                    f"weights changed at point {latest.after_points}",
+                    now + WEIGHT_NOTICE_S)
+                self._set_status_text(self._weight_notice[0])
         if worker.token.cancelled:
             return new_rows
-        if new_rows or flight is not None or simulations is not None:
+        if new_rows or flight is not None or simulations is not None or weight_events:
             self._pending_progress = None
             self._progress_timer.stop()
             self._update_running_status(now)
@@ -2524,7 +2709,31 @@ class OptimizeTab(QWidget):
             return f"{gui_format.EM_DASH} s/point"
         return f"{rate:.1f} s/point"
 
+    def _record_weight_change(self, change: WeightChange) -> None:
+        if any(existing.after_points == change.after_points
+               and existing.weights == change.weights
+               for existing in self._weight_changes):
+            return
+        self._weight_changes.append(change)
+        self._run_weights = dict(change.weights)
+        if self._problem is not None:
+            self._problem = replace(
+                self._problem, weight_changes=tuple(self._weight_changes))
+        self._update_weight_apply_button()
+
     def _update_running_status(self, now: float | None = None) -> None:
+        current = self._now() if now is None else now
+        notice = self._weight_notice
+        if notice is not None and current < notice[1]:
+            self._set_status_text(notice[0])
+            if self._worker is not None:
+                self.main.jobs.report(
+                    self._worker.job.id,
+                    f"{gui_format.count_noun(len(self.rows), 'point')} · "
+                    f"{self._simulations}/{self._capacity} simulations")
+            return
+        if notice is not None:
+            self._weight_notice = None
         points = len(self.rows)
         cached = self._cached_points
         cached_part = f" ({cached:,} cached)" if cached else ""
@@ -2532,7 +2741,7 @@ class OptimizeTab(QWidget):
             f"running: {gui_format.count_noun(points, 'point')} solved{cached_part} · "
             f"{gui_format.count_noun(self._in_flight, 'point')} in flight · "
             f"{self._simulations}/{self._capacity} simulations · "
-            f"{self._running_rate_text(now)}")
+            f"{self._running_rate_text(current)}")
         if self._worker is not None:
             self.main.jobs.report(
                 self._worker.job.id,
@@ -2563,6 +2772,12 @@ class OptimizeTab(QWidget):
         parts.append(gui_format.count_noun(result.waves, "wave"))
         if slot_part is not None:
             parts.append(slot_part)
+        for change in self._weight_changes:
+            weights_text = ", ".join(
+                f"{metric}={change.weights.get(metric, 0.0):g}"
+                for metric in METRICS)
+            parts.append(
+                f"weights changed at point {change.after_points}: {weights_text}")
         if (result.stopped == "aborted" and result.aborted_by is not None
                 and result.aborted_by.reason):
             parts.append(result.aborted_by.reason)
@@ -2583,8 +2798,10 @@ class OptimizeTab(QWidget):
         # Flush anything still buffered: the last coalesced `updated` may
         # not have been delivered yet, and its rows are kept either way.
         self.drain(worker, arm=False)
+        self._weight_notice = None
         self.main.jobs.release(worker.job.id)  # only the owning job frees the slot
         self._worker = None
+        self._update_weight_apply_button()
         name = self._problem.name if self._problem is not None else "run"
         if worker.error is not None:
             self.status_label.setText(f"error: {worker.error}")
@@ -2612,6 +2829,13 @@ class OptimizeTab(QWidget):
             self.result = worker.result
             self._refs = worker.result.refs if worker.result is not None else self._refs
             if self.result is not None:
+                if self.result.weight_changes:
+                    self._weight_changes = list(self.result.weight_changes)
+                if self.result.weights is not None:
+                    self._run_weights = dict(self.result.weights)
+                if self._problem is not None:
+                    self._problem = replace(
+                        self._problem, weight_changes=tuple(self._weight_changes))
                 if self.result.stopped == "aborted":
                     tail = log_tail(worker.log_path, 20)
                     self.log_label.setToolTip(tail)
@@ -2822,7 +3046,7 @@ class OptimizeTab(QWidget):
             # building the next one, so a fast compute host never pipelines
             # frames into a weak remote desktop VM.
             sync_display()
-        problem = self._problem
+        problem = self._scoring_problem()
         pruned = False
         if problem is not None:
             all_views = scored_view(problem, self.rows, self._refs)
@@ -2899,8 +3123,10 @@ class OptimizeTab(QWidget):
             if self._user_sorted and 0 <= self._sort_section < len(headers):
                 section, order = self._sort_section, self._sort_order
             else:
-                weights = (self._problem.weights if self._problem is not None
-                           else {"delay": 1.0})
+                weights = (self._run_weights
+                           if self._run_weights is not None
+                           else (self._problem.weights if self._problem is not None
+                                 else {"delay": 1.0}))
                 active = {metric for metric, weight in weights.items() if weight > 0}
                 default_name = ("Late variation delay"
                                 if active == {"delay"} else "Objective")
@@ -3202,7 +3428,8 @@ class OptimizeTab(QWidget):
         xcol, ycol, _ = self._plot_columns()
         is_best = (self.shown_best is not None
                    and view.identity == self.shown_best.identity)
-        return hover_card(view, self._problem, is_best, (xcol.menu, ycol.menu)).html()
+        return hover_card(view, self._scoring_problem(), is_best,
+                          (xcol.menu, ycol.menu)).html()
 
     def _apply_row(self, row: int, column: int) -> None:
         item = self.results.item(row, column) or self.results.item(row, 0)
@@ -3250,7 +3477,13 @@ class OptimizeTab(QWidget):
         self.main._study_path_changed("optimize", self.current_path)
 
     def save_to(self, path) -> None:
-        Path(path).write_text(dump_problem(self.problem()))
+        problem = self.problem()
+        if self._weight_changes:
+            initial_weights = (dict(self._problem.weights)
+                               if self._problem is not None else problem.weights)
+            problem = replace(problem, weights=initial_weights,
+                              weight_changes=tuple(self._weight_changes))
+        Path(path).write_text(dump_problem(problem))
 
     def load_from(self, path) -> None:
         problem = load_problem(Path(path))
@@ -3265,6 +3498,7 @@ class OptimizeTab(QWidget):
             candidate_row_to_json,
             column_filter_to_json,
             optimize_result_to_json,
+            weight_change_to_json,
         )
 
         setup_toml: str | None = None
@@ -3285,6 +3519,10 @@ class OptimizeTab(QWidget):
         if self._problem is not None and (self.rows or self.result is not None):
             run_data = {
                 "problem_toml": dump_problem(self._problem),
+                "weights": (dict(self._run_weights)
+                            if self._run_weights is not None else None),
+                "weight_changes": [weight_change_to_json(change)
+                                   for change in self._weight_changes],
                 "rows": [candidate_row_to_json(row) for row in self.rows],
                 "refs": dict(self._refs),
                 "result": (optimize_result_to_json(self.result, self.rows)
@@ -3335,6 +3573,7 @@ class OptimizeTab(QWidget):
             candidate_row_from_json,
             column_filter_from_json,
             optimize_result_from_json,
+            weight_change_from_json,
         )
         from longhaul.optimize_spec import parse_problem
 
@@ -3463,12 +3702,38 @@ class OptimizeTab(QWidget):
                 return
 
             self._problem = problem
+            raw_changes = run_data.get("weight_changes")
+            if isinstance(raw_changes, (list, tuple)):
+                changes = tuple(weight_change_from_json(item)
+                                for item in raw_changes)
+            else:
+                changes = tuple(problem.weight_changes)
+            self._weight_changes = list(changes)
+            # Replay recorded changes from the initial weights: each change
+            # replaces the objective weights in force, the last one winning.
+            replay_weights = dict(problem.weights)
+            for change in self._weight_changes:
+                replay_weights = dict(change.weights)
+            raw_weights = run_data.get("weights")
+            if isinstance(raw_weights, dict):
+                parsed_weights = {}
+                for metric in METRICS:
+                    value = raw_weights.get(metric)
+                    if value is not None:
+                        parsed_weights[metric] = float(value)
+                if parsed_weights:
+                    replay_weights = parsed_weights
+            self._run_weights = replay_weights
+            self._live_weights = None
+            self._weight_notice = None
             self.rows = rows
             self._refs = refs
             self._max_wave = max_wave
             self._simulated_total = simulated_total
             self.result = result
             self._log_path = log_path
+            self._update_weight_shares()
+            self._update_weight_apply_button()
             if self._log_path is not None and self._log_path.is_file():
                 self.log_label.setToolTip("")
                 self.log_label.setText(format_log_link(self._log_path))

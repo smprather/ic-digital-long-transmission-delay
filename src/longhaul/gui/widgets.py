@@ -762,7 +762,8 @@ class FloatSlider(_Row, QWidget):
     def __init__(self, label: str, unit: str, rng: Range,
                  grid: QGridLayout | None = None, row: int = 0, *,
                  editable_max: bool = True,
-                 editable_value: bool = True) -> None:
+                 editable_value: bool = True,
+                 grow_to_value: bool = False) -> None:
         super().__init__()
         self._unit = "× min" if unit == "x min" else unit
         self._step = rng.step
@@ -774,6 +775,7 @@ class FloatSlider(_Row, QWidget):
         self._exact: float | None = None  # a delivered value that is off the grid
         self._editable_max = editable_max
         self._editable_value = editable_value
+        self._grow_to_value = grow_to_value
 
         self.track = _Track()
         self._track = self.track  # kept for the tests that reach into it
@@ -850,7 +852,11 @@ class FloatSlider(_Row, QWidget):
         value = float(value)
         if not math.isfinite(value):
             return
+        if self._grow_to_value and value > self.maximum() and value > self.minimum():
+            self._extend_max(value)
         low, high = self._at(self._lo), self._at(self._hi)
+        if self._grow_to_value and not (low <= value <= high):
+            preserve_exact = False
         stepped = min(max(value, low), high)
         index = min(max(self._index(stepped), self._lo), self._hi)
         value = value if preserve_exact else stepped
@@ -881,6 +887,18 @@ class FloatSlider(_Row, QWidget):
         self._refresh()
         if self.value() != before:
             self.valueChanged.emit(self.value())
+
+    def _extend_max(self, value: float) -> None:
+        """Grow the top of the range to hold an entered value above it."""
+        if not math.isfinite(value):
+            return
+        if value > self._at(self._lo + MAX_STEPS):
+            return
+        index = math.ceil((value - self._anchor) / self._step - 1e-9)
+        if index <= self._hi or index - self._lo > MAX_STEPS:
+            return
+        self._hi = index
+        self._max_box.setText(f"{self.maximum():.{self._d}f}")
 
     # -- internals ----------------------------------------------------------------
 
@@ -935,6 +953,12 @@ class FloatSlider(_Row, QWidget):
             value = locale_number(text)
         except ValueError:
             value = math.nan
+        if (self._grow_to_value and math.isfinite(value)
+                and value > self.maximum() and value > self.minimum()):
+            self.setValue(value, preserve_exact=True)
+            self._refresh()
+            self._readout.setToolTip("")
+            return
         if self.minimum() <= value <= self.maximum():
             self.setValue(value, preserve_exact=True)
             self._refresh()

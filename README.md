@@ -2191,7 +2191,9 @@ are ignored. `[optimize] search` chooses the search strategy: `"batch"`
 (default, async) or `"pattern"`; `--search MODE` overrides it. `[optimize]
 explore_fraction` (a float in `[0, 1]`, default `0.1`) sets the async batch
 search's cumulative share of global exploration proposals; pattern search
-ignores it. `[optimize] sigma`
+ignores it. `[optimize] weight_changes` is the recorded array of live weight
+changes (`after_points`, `weights`) written into a run's `optimize.toml` and
+accepted when replaying that file. `[optimize] sigma`
 overrides the config's N-sigma for the study (default uses `variation.sigma`);
 `[optimize] max_minutes` (or `--max-minutes` on the CLI) sets an optional
 wall-clock limit above 0. An optional `[sides]`
@@ -2366,14 +2368,18 @@ Without `--out` a run goes to
 `<root>/runs/<run-id>/optimizations/<timestamp>-<name>/`:
 
 - `optimize.toml`: the problem as run, with provenance (config, version,
-  setting digests and the run fingerprint, candidate count)
+  setting digests and the run fingerprint, candidate count). A run whose GUI
+  weights changed while running records `[[optimize.weight_changes]]` tables
+  (`after_points`, `weights`) beside the starting `[objective]`; loading and
+  replaying the file applies them in launch order.
 - `candidates.csv`: one row per evaluated candidate, written as it finishes;
   the raw journal carries `finish_order`, the completion sequence used to make
   async batch decisions and to replay/resume a run in the same order
 - `pareto.csv`, `pareto.png` if Matplotlib is installed, and `optimize.html`
   when requested with `--html`
 - `best.json`: the winning route, ready to paste into `longhaul solve` or the
-  Solve tab
+  Solve tab; when live weights changed it is scored with the final weights and
+  also lists `weights` and `weight_changes`
 
 `--json` writes only the best design to stdout, as one document; every progress
 line, wave summary and run path goes to stderr. A run cancelled before a winner
@@ -2418,9 +2424,28 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   panel has no Cap mult row; its Below/above row shows the density and
   scale together, e.g. `Metal3 (0.3, ×1.2)`.
 - **Weighted Objectives** holds one weight per term; each term is divided by
-  the fixed reference design's value. Late variation delay starts at 1.0, and
-  the arrival window, energy, area and signal pitch (`µm/bit`) at 0.0. Raise any
-  term to trade it against the others.
+  the fixed reference design's value. Each weight is a 0–1 slider (step 0.01)
+  with its entry box and a live effective-share label (`w_i / Σw`) beside it;
+  typing a value above 1 in the entry box (or the Max box) extends the slider's
+  range. Late variation delay starts at 1.0, and the arrival window, energy,
+  area and signal pitch (`µm/bit`) at 0.0. Problem files keep any non-negative
+  weights and are not rescaled on load. All zero shows no shares (`—`) and
+  keeps the existing no-objective error. Dragging or typing while a run is
+  active edits only: the table, search and shares use the weights in force
+  until **Apply new weights** (enabled while running when the edited values
+  differ). Applying reflows the table, best and Pareto scores immediately with
+  the frozen normalisers, rescales the pattern search or resets the async
+  batch trust region around the new incumbent, and never cancels in-flight
+  points. A change is recorded only once a solve point is launched under it
+  (two Applies before the next launch record only the second; Apply then
+  cancel before any launch records nothing): the log gets one `weights changed
+  at point N` INFO line, the status line shows `weights changed at point N`
+  for 10 s, the run state and `optimize.toml` record
+  `[[optimize.weight_changes]]` `{ after_points = n, weights = { ... } }`, and
+  the final best, `best.json` and reports use the weights in force at the end
+  and list the changes. Resume replays those recorded changes to restore the
+  final scoring. The search space (locks, free knobs, grids, domain) cannot
+  change live; stop and relaunch for that (the cache makes it cheap).
 - **Search Parameters** lists every non-monotonic knob, **Max transition**,
   **Spacing** (default grid from `[wire.spacing_factor]`) and **Shielded**
   (`false, true`) included. A padlock leads each knob row: closed locks the

@@ -57,6 +57,7 @@ from longhaul.optimize_io import (
 )
 from longhaul.optimize_io import write_html as write_optimize_html
 from longhaul.optimize_spec import (
+    METRICS,
     SEARCH_MODES,
     check_problem,
     load_problem,
@@ -816,17 +817,26 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
         return 130
     # The scored view is built once, from the references the run froze, and every
     # export below reads it: an interrupted run still publishes what it finished.
-    views = scored_view(problem, result.rows if result is not None else journal.rows,
-                        result.refs if result is not None else refs)
+    result_rows = result.rows if result is not None else journal.rows
+    result_refs = result.refs if result is not None else refs
+    weight_changes = tuple(result.weight_changes) if result is not None else ()
+    final_weights = (dict(result.weights) if result is not None
+                     and result.weights is not None else problem.final_weights)
+    final_problem = replace(problem, weights=final_weights,
+                            weight_changes=weight_changes)
+    recorded_problem = replace(problem, weight_changes=weight_changes)
+    views = scored_view(final_problem, result_rows, result_refs)
     publish_candidates(directory / "candidates.csv", views)
     if interrupted:
         # A second Ctrl-C exits at once: the journal's finished rows and their
         # scored exports are kept, without waiting for in-flight work.
         if journal.rows:
-            write_problem(directory, problem, tech, candidates=len(journal.rows))
+            write_problem(directory, recorded_problem, tech,
+                          candidates=len(journal.rows))
             best_view = best_of(views)
             if best_view is not None:
-                write_best(directory, best_view, problem, stopped="cancelled")
+                write_best(directory, best_view, final_problem,
+                           stopped="cancelled")
             write_pareto(directory, views)
             if args.html:
                 write_optimize_html(directory / "optimize.html", views)
@@ -838,10 +848,11 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
             os._exit(130)
         return 130
     assert result is not None
-    write_problem(directory, problem, tech, candidates=len(result.rows))
+    write_problem(directory, recorded_problem, tech,
+                  candidates=len(result.rows))
     best = find_view(views, result.best) if result.best is not None else None
     if best is not None:
-        write_best(directory, best, problem, stopped=result.stopped)
+        write_best(directory, best, final_problem, stopped=result.stopped)
     front = write_pareto(directory, views)
     if args.html:
         write_optimize_html(directory / "optimize.html", views)
@@ -862,6 +873,11 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
             f"objective {score_text(best.score)}")
     else:
         say("no feasible design")
+    for change in weight_changes:
+        weights_text = ", ".join(
+            f"{metric}={change.weights.get(metric, 0.0):g}"
+            for metric in METRICS)
+        say(f"weights changed at point {change.after_points}: {weights_text}")
     points, cached_points, fresh_points = point_counts(result.rows)
     cached_part = f" ({cached_points:,} cached)" if cached_points else ""
     summary = [f"{points:,} point{'s' if points != 1 else ''} solved{cached_part}"]
@@ -886,7 +902,8 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
     # The document exists only when a winner does; a run cancelled before one has
     # nothing to hand a script and still exits 130.
     if args.json and best is not None:
-        print(json.dumps(best_document(best, problem, stopped=result.stopped), indent=2))
+        print(json.dumps(best_document(best, final_problem,
+                                       stopped=result.stopped), indent=2))
     if cancelled:
         return 130
     if result.stopped == "aborted":

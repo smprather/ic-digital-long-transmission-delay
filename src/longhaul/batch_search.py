@@ -685,11 +685,11 @@ class MetricSurrogates:
         # Weight/reference changes must not force a refit: the posterior depends
         # only on finished rows, pending identities and the incumbent used for
         # row selection.  `refs` and `problem.weights` enter only at scoring.
+        # Weight changes (and a new incumbent they pick) must not force a
+        # refit: the posterior depends only on finished rows and pending
+        # identities. Weights and refs enter only at scoring.
         signature = (
             tuple((row.identity.key(), row.status) for row in rows),
-            None if incumbent is None else (
-                incumbent.identity.key() if hasattr(incumbent, "identity")
-                else incumbent.key()),
             tuple(sorted(
                 item.identity.key() if hasattr(item, "identity")
                 else item.key() for item in pending)),
@@ -1310,7 +1310,33 @@ class _AsyncBatch:
             initial.append(ref)
         initial.extend(optimize.seed_candidates(
             problem, tech, self.encoding.base, rules=rules))
-        self._enqueue(initial)
+        added = self._enqueue(initial)
+        self._seed_queue = set(added)
+
+    def _sync_weights(self) -> bool:
+        """Apply a live weight change: new incumbent, reset trust region."""
+        if not self.run.sync_weights():
+            return False
+        self.problem = self.run.problem
+        self.trust = TrustRegion()
+        self.restart_remaining = 0
+        # Keep seed points not launched yet (weight-independent); discard
+        # proposals generated under the old weights.
+        self.queue = [c for c in self.queue if c in self._seed_queue]
+        self.queued = set(self.queue)
+        self.incumbent = optimize.best_row(
+            self.problem, self.run.rows, self.run.refs)
+        if self.incumbent is not None:
+            probes = (pattern_core(self.problem, self.tech,
+                                   self.incumbent.identity, self.grids,
+                                   self.rules)
+                      + edge_probes(self.problem, self.tech,
+                                    self.incumbent.identity, self.grids,
+                                    self.rules))
+            self._priority(probes)
+        self.group_baseline = self.incumbent
+        self.groups_completed = 0
+        return True
 
     def _enqueue(self, candidates: Sequence, *, front: bool = False) -> list:
         added = []
@@ -1355,6 +1381,7 @@ class _AsyncBatch:
         if row.status == "cancelled":
             self.inflight.pop(row.identity, None)
             return
+        self._sync_weights()
         self.finish_seq += 1
         row = replace(row, wave=self.run.wave + 1,
                       finish_order=self.finish_seq)
@@ -1364,7 +1391,9 @@ class _AsyncBatch:
         if (self.run.reference_identity is not None
                 and row.identity == self.run.reference_identity):
             self.reference_done = True
-            for metric, value in optimize.references(self.problem, row).items():
+            for metric, value in optimize.references(
+                    self.problem, row,
+                    all_metrics=self.run.live_weights).items():
                 self.run.refs.setdefault(metric, value)
         if self.reference_done:
             self.run.fill_refs([row])
@@ -1446,6 +1475,7 @@ class _AsyncBatch:
     def _generate(self, needed: int) -> list:
         if needed <= 0:
             return []
+        self._sync_weights()
         blocked = (set(self.run.evaluated) | set(self.inflight)
                    | set(self.queued))
         out = []
@@ -1551,7 +1581,7 @@ class _AsyncBatch:
                 executor=self.run.executor, sigma=self.run.sigma,
                 stop_on_failure=self.run.abort_on_failure,
                 on_flight=self.run.on_flight, on_fill=self.run.on_fill,
-                clock=self.run.clock)
+                on_launch=self.run.on_launch, clock=self.run.clock)
         finally:
             self.tracker.close()
         if self.group_rows:
@@ -1606,6 +1636,7 @@ def _run_barrier_batch_search(run, problem: Problem, tech, grids: dict[str, Grid
             if not wave:
                 break
             run.wave_run(wave, "exhaustive")
+            run.sync_weights()
         return
 
     fallback = _domain_cursor(run, problem, grids, tech, start, rules)
@@ -1643,6 +1674,12 @@ def _run_barrier_batch_search(run, problem: Problem, tech, grids: dict[str, Grid
     while not run.stop_requested():
         if _domain_seen(run, grids) >= domain_size:
             break
+        if run.sync_weights():
+            problem = run.problem
+            incumbent = optimize.best_row(problem, run.rows, run.refs)
+            trust = TrustRegion()
+            restart_next = False
+            continue
         q = batch_size(slots, run.rows)
         wave = []
         blocked = set(run.evaluated)
@@ -1724,6 +1761,12 @@ def _run_barrier_batch_search(run, problem: Problem, tech, grids: dict[str, Grid
         rows = run.wave_run(wave, label)
         if not rows:
             break
+        if run.sync_weights():
+            problem = run.problem
+            incumbent = optimize.best_row(problem, run.rows, run.refs)
+            trust = TrustRegion()
+            restart_next = False
+            continue
         new_best = optimize.best_row(problem, run.rows, run.refs)
         new_score = (optimize.objective(problem, new_best, run.refs)
                      if new_best is not None else None)

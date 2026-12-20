@@ -72,7 +72,10 @@ watch the INFO lines or the log file instead.
   async) and
   `explore_fraction` (async batch global share in [0, 1], default 0.1;
   pattern ignores it), along with the weights, locks, free grids and
-  `[sides]` that produced the run. The raw optimize journal's
+  `[sides]` that produced the run. Live GUI weight changes appear as
+  `[[optimize.weight_changes]]` (`after_points`, `weights`), one INFO log line
+  `weights changed at point N`, and final weights in `best.json`; the status
+  line shows `weights changed at point N` for 10 s. The raw optimize journal's
   `finish_order` column records async completion order; replay/resume uses
   that order (GUI resume sorts restored rows by `finish_order`; all random
   draws come from a hash of the problem, so the same completion order and
@@ -112,6 +115,20 @@ and session close write `stop` and bkill pending/running pilots.
 
 ## 6. Rerun expectations
 
+- Optimize GUI live weights: edit the weighted-objective sliders/entries
+  (0-1, step 0.01; typing above 1 extends the slider; the % labels show
+  effective shares) and press **Apply new weights** while running. Edits alone
+  do nothing; Apply reflows the table/best immediately. A change is recorded
+  only once the next solve point launches: the status line shows `weights
+  changed at point N` for 10 s, the log gets one INFO `weights changed at
+  point N` line, and `optimize.toml`/run state record
+  `[[optimize.weight_changes]]` (`after_points`, `weights`). The final best
+  and `best.json` score with the weights in force at the end and list the
+  changes; resume replays them. Pattern restarts descent from the new best
+  (rechecking solved neighbours for free); async batch resets the trust
+  region around the new best without refitting its per-metric surrogates.
+  Points already in flight finish. Locks, free knobs, grids and domain cannot
+  change during a run.
 - Separate CLI invocations never share probe caches: `cached: 0` on a
   rerun is normal, not a bug. Reuse happens within one run, a GUI
   session, or `gui --resume <run-dir>`. Optimize resume restores rows in
