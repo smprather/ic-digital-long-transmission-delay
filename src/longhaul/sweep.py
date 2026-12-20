@@ -24,7 +24,7 @@ from longhaul.errors import (
     RouteError,
     SimulationFailed,
 )
-from longhaul.execution import ProbeExecutor, study_executor
+from longhaul.execution import ProbeExecutor, simulation_client, study_executor
 from longhaul.liberty import Thresholds
 from longhaul.model import (
     ROUTE_SCALAR_FIELDS,
@@ -789,7 +789,8 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
               progress: Callable[[str], None] | None = None,
               solve_fn=solve,
               executor: ProbeExecutor | None = None,
-              sigma: float | None = None) -> Iterator[PointResult]:
+              sigma: float | None = None,
+              on_simulations: Callable[[int], None] | None = None) -> Iterator[PointResult]:
     """Solve every point, tightest limit first.
 
     Each limit has its own probes (the first stage starts from the limit), so the
@@ -890,6 +891,11 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
             return PointResult(route, point, None, str(e))
         return PointResult(route, point, result)
 
+    sim_client = simulation_client(tech)
+    listening = (on_simulations is not None and sim_client is not None
+                 and hasattr(sim_client, "add_listener"))
+    if listening:
+        sim_client.add_listener(on_simulations)
     try:
         if abort_on_failure:
             refused = next(((route, point, why) for route, point, why in points
@@ -954,6 +960,8 @@ def run_sweep(tech, plan: SweepPlan, sweep_id: str, cancel: CancelToken | None =
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
     finally:
+        if listening:
+            sim_client.remove_listener(on_simulations)
         if owned and executor is not None:
             executor.close()
 

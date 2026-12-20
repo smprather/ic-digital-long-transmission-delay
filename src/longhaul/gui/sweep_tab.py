@@ -47,6 +47,7 @@ from longhaul.errors import (
     RouteError,
     SimulationFailed,
 )
+from longhaul.execution import simulation_slots
 from longhaul.gui import format as gui_format
 from longhaul.gui.desktop import is_remote_display, sync_display
 from longhaul.gui.jobs import SWEEP, Job
@@ -180,12 +181,22 @@ class SweepWorker(QThread):
         self._solve_fn, self._tech, self._plan = solve_fn, tech, plan
         self._lock = threading.Lock()
         self._mailbox: deque = deque()
+        self._latest_simulations: int | None = None
         self._dirty = False  # an `updated` emission is pending its drain
 
     def on_point(self, result: PointResult) -> None:
         """Buffer one finished point; wake the GUI only when going dirty."""
         with self._lock:
             self._mailbox.append(result)
+            notify = not self._dirty
+            self._dirty = True
+        if notify:
+            self._notify_updated()
+
+    def on_simulations(self, count: int) -> None:
+        """Keep only the latest active simulation count; latest value wins."""
+        with self._lock:
+            self._latest_simulations = int(count)
             notify = not self._dirty
             self._dirty = True
         if notify:
@@ -201,17 +212,24 @@ class SweepWorker(QThread):
     def _emit_updated(self) -> None:
         self.updated.emit()
 
-    def drain(self) -> list:
-        """Take every buffered point, clearing the mailbox."""
+    def drain_all(self) -> tuple[list, int | None]:
+        """Take buffered points and the latest active simulation count."""
         with self._lock:
             points = list(self._mailbox)
             self._mailbox.clear()
+            simulations = self._latest_simulations
+            self._latest_simulations = None
             self._dirty = False
+        return points, simulations
+
+    def drain(self) -> list:
+        """Take every buffered point, clearing the mailbox."""
+        points, _simulations = self.drain_all()
         return points
 
     def has_pending(self) -> bool:
         with self._lock:
-            return bool(self._mailbox)
+            return bool(self._mailbox) or self._latest_simulations is not None
 
     def run(self) -> None:
         sweep_id = self.directory.name
@@ -239,9 +257,10 @@ class SweepWorker(QThread):
                 write_sweep_toml(self.directory, plan, tech, sweep_id, sigma=self.sigma)
                 with PointsCsv(self.directory / "points.csv") as csv_out:
                     self.has_output = True
-                    for result in run_sweep(tech, plan, sweep_id,
-                                            cancel=self.token, solve_fn=self._solve_fn,
-                                            sigma=self.sigma):
+                    for result in run_sweep(
+                            tech, plan, sweep_id, cancel=self.token,
+                            solve_fn=self._solve_fn, sigma=self.sigma,
+                            on_simulations=self.on_simulations):
                         csv_out.write(result, sweep_id)
                         self.on_point(result)
                 log_it.verbose("sweep finished id=%s", sweep_id)
@@ -882,6 +901,8 @@ class SweepTab(QWidget):
         self._preview_worker: PreviewWorker | None = None
         self._preview_workers: set[PreviewWorker] = set()
         self._total = 0
+        self._simulations = 0
+        self._capacity = 0
         self._last_redraw_ms = 0.0  # wall time of the last plot redraw
         self._dialogs: list[tuple[QDialog, Figure, str]] = []
         self._redraw_timer = QTimer(self)
@@ -1899,6 +1920,8 @@ class SweepTab(QWidget):
         self._run = self._shown = snapshot
         self._display_plan(plan)
         self._total = plan.point_count
+        self._simulations = 0
+        self._capacity = simulation_slots(self.tech)
         self._last_redraw_ms = 0.0
         self._build_plots(plan.spec.outputs)
         self._redraw()
@@ -1952,7 +1975,8 @@ class SweepTab(QWidget):
             return  # draining after Cancel: the cancelling text stands
         self.status_label.setText(
             f"running: {self._finished_count()} of "
-            f"{gui_format.count_noun(self._total, 'point')}")
+            f"{gui_format.count_noun(self._total, 'point')} · "
+            f"{self._simulations}/{self._capacity} simulations")
         run = self._run
         if run is not None:
             run.elapsed = time.monotonic() - run.started
@@ -1961,7 +1985,8 @@ class SweepTab(QWidget):
             self.main.jobs.report(
                 worker.job.id,
                 f"{self._finished_count()} of "
-                f"{gui_format.count_noun(self._total, 'point')}")
+                f"{gui_format.count_noun(self._total, 'point')} · "
+                f"{self._simulations}/{self._capacity} simulations")
 
     def _is_front_tab(self) -> bool:
         tabs = getattr(self.main, "main_tabs", None)
@@ -1994,18 +2019,20 @@ class SweepTab(QWidget):
         worker = self._worker if worker is None else worker
         if worker is None or self._run is None:
             return []
-        points = worker.drain()
+        points, simulations = worker.drain_all()
         if points:
             self._run.points.extend(points)
+        if simulations is not None:
+            self._simulations = int(simulations)
         if worker.token.cancelled:
             return points
-        if points:
+        if points or simulations is not None:
             self._set_running_status()
-            if arm and not self._redraw_timer.isActive():
-                if self._is_front_tab():
-                    self._redraw_timer.start(self._next_redraw_delay())
-                else:
-                    self._redraw_pending = True
+        if points and arm and not self._redraw_timer.isActive():
+            if self._is_front_tab():
+                self._redraw_timer.start(self._next_redraw_delay())
+            else:
+                self._redraw_pending = True
         return points
 
     # Kept for callers that drove the tab point-by-point: they now feed the

@@ -29,9 +29,9 @@ grep " INFO " <run-log>                   # the narrative
   `N=...: worst ... (limit ...) pass/over`, `done: <status> ...`,
   `coarse search unavailable; searching at configured accuracy: ...` (the
   backend cannot run the default coarse search and runs the configured W-ary
-  search once per solve), sweep/optimize `wave ...` lines (points, slot
-  use of the candidate pool, wall seconds). This usually answers why it
-  stopped.
+  search once per solve), sweep/optimize `wave ...` lines (points, slots
+  busy against the simulation slot budget, wall seconds). This usually
+  answers why it stopped.
 - DEBUG only for per-probe timing (N, key prefix, seconds).
 - VERBOSE (the majority of lines: simulator start/finish pairs, tool
   `--version` dumps) only when a tool itself failed — then open the

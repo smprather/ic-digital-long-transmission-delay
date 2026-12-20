@@ -60,6 +60,7 @@ from longhaul.errors import (
     RouteError,
     SimulationFailed,
 )
+from longhaul.execution import simulation_slots
 from longhaul.gui import format as gui_format
 from longhaul.gui.desktop import is_remote_display, sync_display
 from longhaul.gui.filter_popup import DiscretePopup, FilterHeader, RangePopup
@@ -850,6 +851,7 @@ class OptimizeWorker(QThread):
         self._row_times: deque[float] = deque()
         self._latest_progress: str | None = None
         self._latest_flight: int | None = None
+        self._latest_simulations: int | None = None
         self._dirty = False  # an `updated` emission is pending its drain
 
     def on_row(self, row: CandidateRow) -> None:
@@ -881,6 +883,15 @@ class OptimizeWorker(QThread):
         if notify:
             self._notify_updated()
 
+    def on_simulations(self, count: int) -> None:
+        """Keep only the latest running simulation count (latest value wins)."""
+        with self._lock:
+            self._latest_simulations = int(count)
+            notify = not self._dirty
+            self._dirty = True
+        if notify:
+            self._notify_updated()
+
     def _notify_updated(self) -> None:
         # Queued, so the burst that follows this first item cannot deliver
         # (and drain) mid-burst however the producer was called: only here,
@@ -891,8 +902,8 @@ class OptimizeWorker(QThread):
     def _emit_updated(self) -> None:
         self.updated.emit()
 
-    def drain_all(self) -> tuple[list, str | None, int | None, list[float]]:
-        """Take buffered rows, the latest progress, flight and row timestamps."""
+    def drain_all(self) -> tuple[list, str | None, int | None, int | None, list[float]]:
+        """Take buffered rows, progress, flight, simulations and row timestamps."""
         with self._lock:
             rows = list(self._mailbox)
             self._mailbox.clear()
@@ -902,18 +913,21 @@ class OptimizeWorker(QThread):
             self._latest_progress = None
             flight = self._latest_flight
             self._latest_flight = None
+            simulations = self._latest_simulations
+            self._latest_simulations = None
             self._dirty = False
-        return rows, progress, flight, times
+        return rows, progress, flight, simulations, times
 
     def drain(self) -> tuple[list, str | None]:
         """Take every buffered row and the latest progress, clearing the mailbox."""
-        rows, progress, _flight, _times = self.drain_all()
+        rows, progress, _flight, _sims, _times = self.drain_all()
         return rows, progress
 
     def has_pending(self) -> bool:
         with self._lock:
             return (bool(self._mailbox) or self._latest_progress is not None
-                    or self._latest_flight is not None)
+                    or self._latest_flight is not None
+                    or self._latest_simulations is not None)
 
     def run(self) -> None:
         with study_log_context(self.log_path):
@@ -928,6 +942,8 @@ class OptimizeWorker(QThread):
                         {"sigma": self.sigma} if self.sigma is not None else {})
                     if _accepts_keyword(self.search_fn, "on_flight"):
                         extra["on_flight"] = self.on_flight
+                    if _accepts_keyword(self.search_fn, "on_simulations"):
+                        extra["on_simulations"] = self.on_simulations
                     self.result = self.search_fn(
                         schedule, self.problem, cancel=self.token,
                         on_row=self.on_row, progress=self.on_progress, refs=self.refs,
@@ -971,6 +987,7 @@ class OptimizeTab(QWidget):
         self._simulated_total = 0
         self._capacity = 0
         self._in_flight = 0
+        self._simulations = 0
         self._fresh_count = 0
         self._cached_points = 0
         self._rate: PointRate | None = None
@@ -2294,10 +2311,9 @@ class OptimizeTab(QWidget):
         self._refs = {}
         self._max_wave = 0
         self._simulated_total = 0
-        self._capacity = max(
-            1, problem.jobs if problem.jobs is not None
-            else default_candidate_jobs(self.tech))
+        self._capacity = simulation_slots(self.tech)
         self._in_flight = 0
+        self._simulations = 0
         self._fresh_count = 0
         self._cached_points = 0
         self._run_started_at = self._now()
@@ -2418,12 +2434,14 @@ class OptimizeTab(QWidget):
         worker = self._worker if worker is None else worker
         if worker is None:
             return []
-        new_rows, progress, flight, times = worker.drain_all()
+        new_rows, progress, flight, simulations, times = worker.drain_all()
         if len(times) < len(new_rows):
             times = times + [self._now()] * (len(new_rows) - len(times))
         now = self._now()
         if flight is not None:
             self._in_flight = int(flight)
+        if simulations is not None:
+            self._simulations = int(simulations)
         if new_rows:
             self.rows.extend(new_rows)
             for row, stamp in zip(new_rows, times):
@@ -2439,7 +2457,7 @@ class OptimizeTab(QWidget):
             self._refs = worker.refs
         if worker.token.cancelled:
             return new_rows
-        if new_rows or flight is not None:
+        if new_rows or flight is not None or simulations is not None:
             self._pending_progress = None
             self._progress_timer.stop()
             self._update_running_status(now)
@@ -2484,13 +2502,14 @@ class OptimizeTab(QWidget):
         cached_part = f" ({cached:,} cached)" if cached else ""
         self._set_status_text(
             f"running: {gui_format.count_noun(points, 'point')} solved{cached_part} · "
-            f"{self._in_flight}/{self._capacity} in flight · "
+            f"{gui_format.count_noun(self._in_flight, 'point')} in flight · "
+            f"{self._simulations}/{self._capacity} simulations · "
             f"{self._running_rate_text(now)}")
         if self._worker is not None:
             self.main.jobs.report(
                 self._worker.job.id,
                 f"{gui_format.count_noun(points, 'point')} · "
-                f"{self._in_flight}/{self._capacity} in flight")
+                f"{self._simulations}/{self._capacity} simulations")
 
     def _cancelled_summary(self, points: int, fresh: int, elapsed: float,
                            slot_part: str | None = None) -> str:
@@ -2504,7 +2523,7 @@ class OptimizeTab(QWidget):
     def _finished_summary_text(self, result: OptimizeResult, elapsed: float) -> str:
         points, cached, fresh = point_counts(result.rows)
         slot_pct = result.slot_use_pct
-        slot_part = None if slot_pct is None else f"slots {slot_pct:.0f}% used"
+        slot_part = None if slot_pct is None else f"slots {slot_pct:.0f}% busy"
         if result.stopped == "cancelled":
             return self._cancelled_summary(points, fresh, elapsed, slot_part)
         stopped_label = STOP_LABELS.get(result.stopped, result.stopped)

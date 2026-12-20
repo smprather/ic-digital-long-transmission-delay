@@ -3,6 +3,7 @@
 import contextvars
 import itertools
 import math
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -11,7 +12,13 @@ from typing import NamedTuple
 
 from longhaul import outputs
 from longhaul.errors import Cancelled, ConfigError, RouteError, SimulationFailed
-from longhaul.execution import ProbeExecutor, farm_max_jobs, study_executor
+from longhaul.execution import (
+    ProbeExecutor,
+    farm_max_jobs,
+    simulation_client,
+    simulation_slots,
+    study_executor,
+)
 from longhaul.grid import spaced
 from longhaul.logging_setup import logger
 from longhaul.model import RouteInputs, track_geometry, validate_route
@@ -125,7 +132,7 @@ class WaveResult:
 
     @property
     def slot_use_pct(self) -> float | None:
-        """Average in-flight points as a percentage of the candidate pool width."""
+        """Average running simulations as a percentage of the simulation slots."""
         if self.capacity_seconds <= 0:
             return None
         return 100.0 * self.slot_seconds / self.capacity_seconds
@@ -143,12 +150,12 @@ class OptimizeResult:
     stopped: str
     aborted_by: CandidateRow | None = None  # the failing row that ended an aborting run
     elapsed_s: float = 0.0  # run wall seconds
-    slot_seconds: float = 0.0  # integral of points in flight over the run
-    capacity_seconds: float = 0.0  # integral of the candidate pool width over the run
+    slot_seconds: float = 0.0  # integral of running simulations over the run
+    capacity_seconds: float = 0.0  # integral of simulation slots over the run
 
     @property
     def slot_use_pct(self) -> float | None:
-        """Average in-flight points as a percentage of the candidate pool width."""
+        """Average running simulations as a percentage of the simulation slots."""
         if self.capacity_seconds <= 0:
             return None
         return 100.0 * self.slot_seconds / self.capacity_seconds
@@ -179,17 +186,7 @@ def default_candidate_jobs(tech) -> int:
 
 def _wave_slots(tech, executor=None) -> int:
     """The simulation slots a wave may share across its candidates."""
-    if executor is not None:
-        cap = getattr(executor, "max_jobs", None)
-        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
-            return cap
-        cap = farm_max_jobs(tech)
-        if cap is not None:
-            return max(1, int(cap))
-    local = getattr(getattr(tech, "cfg", None), "local_max_jobs", 0) or 0
-    if isinstance(local, int) and not isinstance(local, bool) and local > 0:
-        return local
-    return max(1, int(getattr(tech, "workers", 1) or 1))
+    return simulation_slots(tech, executor)
 
 
 class Schedule:
@@ -288,39 +285,39 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
     by_index: dict[int, CandidateRow] = {}
     pending: dict[Future[SolveResult], tuple[int, RouteInputs, float]] = {}
     stream = iter(candidates)
-    slots = _wave_slots(tech, executor)
-    capacity = max(1, int(schedule.jobs))
-    concurrency = max(1, min(capacity, slots))
+    slots = simulation_slots(tech, executor)
+    capacity = max(1, int(slots))
+    concurrency = max(1, min(schedule.jobs, capacity))
     # Inspect at most the candidates that can run together so the batch share
     # is known before any solve starts; a lazy generator still streams normally.
     prefix = tuple(itertools.islice(stream, concurrency))
     stream = itertools.chain(prefix, stream)
-    batch = max(1, slots // max(1, len(prefix)))
+    batch = max(1, capacity // max(1, len(prefix)))
     index = 0
     ended = False
     simulated = cached = 0
-    # Slot use is the time integral of the points in flight over this wave; the
-    # denominator is the same integral of the candidate pool width.
-    slot_seconds = 0.0
-    capacity_seconds = 0.0
-    last_time = start
-    last_flight = 0
     last_notified = 0
+    # Slot use is the time integral of running simulations over the integral
+    # of the simulation slots this wave may use.
+    sim_client = simulation_client(tech)
+    sim_lock = threading.Lock()
+    sim_active = 0
+    sim_last = start
+    sim_integral = 0.0
+    if sim_client is not None and hasattr(sim_client, "active_simulations"):
+        sim_active = int(sim_client.active_simulations())
 
-    def advance_time(now: float | None = None) -> float:
-        nonlocal last_time, slot_seconds, capacity_seconds
-        current = clock_fn() if now is None else now
-        dt = max(0.0, current - last_time)
-        slot_seconds += last_flight * dt
-        capacity_seconds += capacity * dt
-        last_time = current
-        return current
+    def simulation_changed(count: int) -> None:
+        nonlocal sim_active, sim_last, sim_integral
+        now = clock_fn()
+        with sim_lock:
+            dt = max(0.0, now - sim_last)
+            sim_integral += sim_active * dt
+            sim_last = now
+            sim_active = int(count)
 
-    def sample_pending() -> None:
-        """Close the interval since the last pending change, then update it."""
-        nonlocal last_flight
-        advance_time()
-        last_flight = len(pending)
+    if sim_client is not None and hasattr(sim_client, "add_listener"):
+        sim_client.add_listener(simulation_changed)
 
     def report_flight() -> None:
         """Tell the observer when the pending point count changed."""
@@ -351,7 +348,7 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
         guarded_progress(f"wave {wave}: {len(by_index)} done, {len(pending)} running")
 
     def fill() -> None:
-        nonlocal index, ended, last_flight
+        nonlocal index, ended
         while len(pending) < concurrency and not ended:
             if should_stop():
                 return
@@ -388,14 +385,9 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
                 extra["sigma"] = sigma
             if stop_on_failure:
                 extra["stop_on_failure"] = True
-            change_time = clock_fn()
             future = schedule.submit(solve_fn, tech, route, limit,
                                      cancel=cancel, batch=batch, ledger=scope, **extra)
             pending[future] = (i, route, limit)
-            # The submission timestamp is taken before submit() so a worker that
-            # starts immediately cannot move an injected clock past it.
-            advance_time(change_time)
-            last_flight = len(pending)
 
     fill()
     report_flight()
@@ -406,7 +398,6 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
             continue
         for future in done:
             i, route, limit = pending.pop(future)
-            sample_pending()
             try:
                 result = future.result()
             except Cancelled:
@@ -431,9 +422,16 @@ def run_wave(schedule: Schedule, candidates: Iterable[tuple[RouteInputs, float]]
         # that never touches the ledger can only report what it started itself.
         simulated = max(scope.launched, simulated)
         cached = max(scope.hits, cached)
-    end = advance_time()
-    return WaveResult(rows, simulated, cached, max(0.0, end - start),
-                      slot_seconds=slot_seconds, capacity_seconds=capacity_seconds,
+    end = clock_fn()
+    if sim_client is not None and hasattr(sim_client, "remove_listener"):
+        sim_client.remove_listener(simulation_changed)
+    with sim_lock:
+        sim_integral += sim_active * max(0.0, end - sim_last)
+        sim_last = end
+    elapsed = max(0.0, end - start)
+    return WaveResult(rows, simulated, cached, elapsed,
+                      slot_seconds=sim_integral,
+                      capacity_seconds=capacity * elapsed,
                       capacity=capacity)
 
 
@@ -1189,7 +1187,7 @@ class _Run:
         slot_pct = 0.0 if slot_pct is None else slot_pct
         points_word = "point" if len(rows) == 1 else "points"
         message = (f"wave {self.wave} ({label}): {len(rows)} {points_word}, "
-                   f"slot use {slot_pct:.0f}% of {result.capacity}, "
+                   f"slots {slot_pct:.0f}% busy of {result.capacity}, "
                    f"{result.seconds:.1f} s")
         logger("optimize").info("%s", message)
         if self.progress is not None:
@@ -1316,7 +1314,8 @@ def search(schedule: Schedule, problem: Problem, *,
            executor: ProbeExecutor | None = None,
            sigma: float | None = None,
            clock: Callable[[], float] | None = None,
-           on_flight: Callable[[int], None] | None = None) -> OptimizeResult:
+           on_flight: Callable[[int], None] | None = None,
+           on_simulations: Callable[[int], None] | None = None) -> OptimizeResult:
     """Run the search, selecting the study's executor and closing what it created.
 
     Only Optimize calls this, so an LSF executor configured for the study never
@@ -1324,12 +1323,19 @@ def search(schedule: Schedule, problem: Problem, *,
     """
     owned = executor is None
     selected = study_executor(schedule.tech) if owned else executor
+    sim_client = simulation_client(schedule.tech)
+    listening = (on_simulations is not None and sim_client is not None
+                 and hasattr(sim_client, "add_listener"))
+    if listening:
+        sim_client.add_listener(on_simulations)
     try:
         return _search(schedule, problem, cancel=cancel, progress=progress,
                        solve_fn=solve_fn, on_wave=on_wave, on_row=on_row, refs=refs,
                        ledger=ledger, executor=selected, sigma=sigma, clock=clock,
                        on_flight=on_flight)
     finally:
+        if listening:
+            sim_client.remove_listener(on_simulations)
         if owned and selected is not None:
             selected.close()
 

@@ -324,3 +324,26 @@ def test_a_slot_sets_the_child_nice_level(monkeypatch):
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_a_client_reports_active_simulations_and_ignores_preparation():
+    budget = ComputeBudget(local=4, farm=2)
+    client = budget.client("study", interactive=False)
+    seen = []
+    callback = seen.append
+    client.add_listener(callback)
+    try:
+        assert client.active_simulations() == 0
+        with client.slot(LOCAL), client.slot(LOCAL), client.slot(FARM):
+            assert client.active_simulations() == 3
+            with client.slot(PREPARATION):
+                assert client.active_simulations() == 3
+                assert seen == [1, 2, 3]
+        assert client.active_simulations() == 0
+        assert seen == [1, 2, 3, 2, 1, 0]
+        client.remove_listener(callback)
+        with client.slot(LOCAL):
+            pass
+        assert seen == [1, 2, 3, 2, 1, 0]
+    finally:
+        client.remove_listener(callback)

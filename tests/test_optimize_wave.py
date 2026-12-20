@@ -1,3 +1,4 @@
+import contextlib
 import threading
 import time
 from dataclasses import replace
@@ -16,7 +17,8 @@ from helpers import (
 from helpers import route as make_route
 
 from longhaul import probe
-from longhaul.errors import SimulationFailed
+from longhaul.compute import LOCAL, ComputeBudget
+from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.optimize import Schedule, run_wave
 from longhaul.solve import solve
@@ -617,13 +619,19 @@ def test_a_cancelled_wave_does_not_report_flight_changes_after_cancel():
     assert flights == [1]
 
 
-def test_a_wave_slot_use_integrates_points_in_flight_against_capacity():
-    tech = synthetic_tech(workers=8)
+def test_a_wave_slot_use_integrates_running_simulations_against_slots():
+    tech = synthetic_tech(workers=4)
+    budget = ComputeBudget(local=4)
+    client = budget.client("study", interactive=False)
+    tech.client = lambda: client
     routes = [replace(synthetic_route(), length_um=100.0 * (i + 1)) for i in range(2)]
     clock = _StepClock()
     started = [threading.Event(), threading.Event()]
     release = [threading.Event(), threading.Event()]
     one_left = threading.Event()
+    active_counts = []
+    callback = active_counts.append
+    client.add_listener(callback)
     waves = {}
 
     def on_flight(count):
@@ -632,12 +640,19 @@ def test_a_wave_slot_use_integrates_points_in_flight_against_capacity():
 
     def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
         index = round(route.length_um / 100.0) - 1
-        started[index].set()
-        assert release[index].wait(5)
-        return canned_result(route, limit)
+        stack = contextlib.ExitStack()
+        try:
+            for _ in range(batch or 1):
+                stack.enter_context(tech_.client().slot(LOCAL, cancel))
+            assert tech_.client().active_simulations() <= 4
+            started[index].set()
+            assert release[index].wait(5)
+            return canned_result(route, limit)
+        finally:
+            stack.close()
 
     def run():
-        with Schedule(tech, jobs=4) as schedule:
+        with Schedule(tech, jobs=2) as schedule:
             waves["wave"] = run_wave(
                 schedule, [(r, 0.5) for r in routes], solve_fn=fake,
                 clock=clock, on_flight=on_flight)
@@ -646,20 +661,71 @@ def test_a_wave_slot_use_integrates_points_in_flight_against_capacity():
     thread.start()
     try:
         assert started[0].wait(5) and started[1].wait(5)
+        # Two candidates in flight, batch=2 simulations each, against 4 slots.
+        assert max(active_counts) <= 4
+        assert client.active_simulations() == 4
         clock.now = 10.0
         release[0].set()
         assert one_left.wait(5)
+        assert client.active_simulations() == 2
         clock.now = 15.0
         release[1].set()
     finally:
         for event in release:
             event.set()
         thread.join(10)
+        client.remove_listener(callback)
     assert not thread.is_alive()
     wave = waves["wave"]
     assert wave.capacity == 4
     assert wave.seconds == pytest.approx(15.0)
-    # Both points were in flight 0..10 s (20 point-s), then one 10..15 s (5).
-    assert wave.slot_seconds == pytest.approx(25.0)
+    # 4 simulations for 10 s, then 2 for 5 s -> 50 simulation-seconds of 60.
+    assert wave.slot_seconds == pytest.approx(50.0)
     assert wave.capacity_seconds == pytest.approx(4 * 15.0)
-    assert wave.slot_use_pct == pytest.approx(100.0 * 25.0 / 60.0)
+    assert wave.slot_use_pct == pytest.approx(100.0 * 50.0 / 60.0)
+    assert client.active_simulations() == 0
+
+
+def test_a_cancelled_simulation_stays_counted_until_it_stops():
+    tech = synthetic_tech(workers=2)
+    budget = ComputeBudget(local=2)
+    client = budget.client("study", interactive=False)
+    tech.client = lambda: client
+    token = CancelToken()
+    started, stop = threading.Event(), threading.Event()
+    active_counts = []
+    callback = active_counts.append
+    client.add_listener(callback)
+    holder = {}
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        with tech_.client().slot(LOCAL, cancel):
+            started.set()
+            assert stop.wait(5)
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+        return canned_result(route, limit)
+
+    def run():
+        with Schedule(tech, jobs=1) as schedule:
+            holder["wave"] = run_wave(
+                schedule, [(synthetic_route(), 0.5)], solve_fn=fake,
+                cancel=token)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert started.wait(5)
+        assert client.active_simulations() == 1
+        token.cancel()
+        # Cancellation does not remove the simulation until it actually stops.
+        assert client.active_simulations() == 1
+        stop.set()
+    finally:
+        stop.set()
+        thread.join(10)
+        client.remove_listener(callback)
+    assert not thread.is_alive()
+    assert holder["wave"].rows[0].status == "cancelled"
+    assert client.active_simulations() == 0
+    assert active_counts == [1, 0]

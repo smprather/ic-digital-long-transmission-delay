@@ -199,6 +199,32 @@ def farm_max_jobs(tech: "Tech") -> int | None:
     return settings.max_jobs
 
 
+def simulation_slots(tech: Tech, executor: ProbeExecutor | None = None) -> int:
+    """The simulation slots a study may use: farm cap on LSF, else local slots."""
+    if executor is not None:
+        cap = getattr(executor, "max_jobs", None)
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap > 0:
+            return cap
+    cap = farm_max_jobs(tech)
+    if cap is not None:
+        return max(1, int(cap))
+    local = getattr(getattr(tech, "cfg", None), "local_max_jobs", 0) or 0
+    if isinstance(local, int) and not isinstance(local, bool) and local > 0:
+        return local
+    return max(1, int(getattr(tech, "workers", 1) or 1))
+
+
+def simulation_client(tech):
+    """The run's ComputeClient (its active-simulation source), or None."""
+    client_of = getattr(tech, "client", None)
+    if not callable(client_of):
+        return None
+    try:
+        return client_of()
+    except (AttributeError, TypeError):
+        return None
+
+
 def study_executor(tech: "Tech") -> ProbeExecutor | None:
     """The executor a Sweep or Optimize study selects, or None to stay local.
 

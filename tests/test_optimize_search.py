@@ -1131,11 +1131,36 @@ def test_each_wave_logs_points_slot_use_and_wall_seconds(pdk, tmp_path):
     assert wave_lines
     for line in wave_lines:
         assert re.fullmatch(
-            r"wave \d+ \([^)]+\): \d+ points?, slot use \d+% of \d+, \d+\.\d s",
+            r"wave \d+ \([^)]+\): \d+ points?, slots \d+% busy of \d+, \d+\.\d s",
             line), line
     assert found.slot_use_pct is not None
     assert found.capacity_seconds > 0
     assert found.elapsed_s >= 0.0
+
+
+def test_search_reports_bounded_active_simulations_from_the_client(pdk, tmp_path):
+    from longhaul.compute import LOCAL, ComputeBudget
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.workers = 2
+    budget = ComputeBudget(local=2)
+    client = budget.client("study", interactive=False)
+    tech.client = lambda: client
+    base = landscape(tech)
+    active = []
+
+    def fake(tech_, route, limit, cancel=None, batch=None, ledger=None):
+        with tech_.client().slot(LOCAL, cancel):
+            return base(tech_, route, limit, cancel=cancel, batch=batch, ledger=ledger)
+
+    with Schedule(tech, jobs=2) as schedule:
+        found = search(schedule, problem(free={"drive": [1]}), solve_fn=fake,
+                       on_simulations=active.append)
+    assert found.stopped == "exhausted"
+    assert active and max(active) >= 1
+    assert max(active) <= 2
+    assert active[-1] == 0
+    assert client.active_simulations() == 0
 
 
 # --- abort on failure ---------------------------------------------------------

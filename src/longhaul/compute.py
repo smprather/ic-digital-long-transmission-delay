@@ -12,7 +12,7 @@ Entering a slot also sets the thread's child nice level to the client's.
 """
 
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -44,6 +44,7 @@ class ComputeClient:
         self._held: dict[str, int] = {}
         self._tokens: dict[str, set[object]] = {pool: set() for pool in _POOLS}
         self._closed = False
+        self._listeners: list[Callable[[int], None]] = []
 
     @contextmanager
     def slot(self, pool: str,
@@ -65,6 +66,30 @@ class ComputeClient:
         with self._budget._condition:
             return self._held.get(pool, 0)
 
+    def active_simulations(self) -> int:
+        """Simulator slots this client currently holds (local + farm)."""
+        with self._budget._condition:
+            return self._simulations_locked()
+
+    def _simulations_locked(self) -> int:
+        return self._held.get(LOCAL, 0) + self._held.get(FARM, 0)
+
+    def add_listener(self, callback: Callable[[int], None]) -> None:
+        """Call `callback(active)` whenever this client's active simulations change."""
+        with self._budget._condition:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[int], None]) -> None:
+        with self._budget._condition:
+            if callback in self._listeners:
+                self._listeners.remove(callback)
+
+    def _notify_simulations_locked(self) -> None:
+        active = self._simulations_locked()
+        for callback in tuple(self._listeners):
+            callback(active)
+
     def close(self) -> None:
         """Release every slot still held, warning about the leak. Idempotent."""
         budget = self._budget
@@ -83,6 +108,8 @@ class ComputeClient:
                 budget._waiters[pool] = [w for w in budget._waiters[pool]
                                          if w.client is not self]
             budget._condition.notify_all()
+            if leaked:
+                self._notify_simulations_locked()
         if leaked:
             logger("compute").warning(
                 "compute client %r closed with slots still held (%s); releasing them",
@@ -128,6 +155,8 @@ class ComputeClient:
         self._tokens[pool].add(token)
         self._held[pool] = self._held.get(pool, 0) + 1
         self._budget._in_use[pool] += 1
+        if pool in (LOCAL, FARM):
+            self._notify_simulations_locked()
         return token
 
     def _release(self, pool: str, token: object) -> None:
@@ -139,6 +168,8 @@ class ComputeClient:
             self._held[pool] -= 1
             budget._in_use[pool] -= 1
             budget._condition.notify_all()
+            if pool in (LOCAL, FARM):
+                self._notify_simulations_locked()
 
 
 class ComputeBudget:

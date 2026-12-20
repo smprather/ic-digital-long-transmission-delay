@@ -755,7 +755,7 @@ def _optimize(args) -> int:
     summary.append(f"{result.waves:,} wave{'s' if result.waves != 1 else ''}")
     slot_pct = result.slot_use_pct
     if slot_pct is not None:
-        summary.append(f"slots {slot_pct:.0f}% used")
+        summary.append(f"slots {slot_pct:.0f}% busy")
     summary.append(f"stopped: {result.stopped}")
     say(" · ".join(summary))
     say(f"stop reason: {STOP_REASONS.get(result.stopped, result.stopped)}")

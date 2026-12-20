@@ -429,6 +429,40 @@ def test_run_streams_points_into_the_plots(win, qtbot):
     assert len((run / "points.csv").read_text().splitlines()) == 7
 
 
+def test_running_status_counts_active_simulations(qtbot, pdk, tmp_path):
+    from longhaul.compute import LOCAL, ComputeBudget
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.workers = 2
+    client = ComputeBudget(local=2).client("sweep", interactive=False)
+    tech.client = lambda: client
+    started, release = threading.Event(), threading.Event()
+
+    def solve(tech_, route, max_tran_ns, cancel=None, progress=None, sweep_id=None,
+              **kwargs):
+        with tech_.client().slot(LOCAL, cancel):
+            started.set()
+            release.wait(5)
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0, sweep_solve_fn=solve)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    try:
+        assert started.wait(5)
+        qtbot.waitUntil(
+            lambda: w.sweep_tab.status_label.text() == (
+                "running: 0 of 6 points · 1/2 simulations"),
+            timeout=5000)
+        job = w.jobs.job("sweep")
+        assert job is not None and job.progress == "0 of 6 points · 1/2 simulations"
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+
+
 def test_cancel_keeps_the_finished_points(qtbot, pdk, tmp_path):
     release = threading.Event()
     fake, _ = blocking_solve(release, after=2)

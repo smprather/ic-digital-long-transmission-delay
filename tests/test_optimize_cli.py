@@ -282,7 +282,7 @@ def test_cli_text_output_reports_points_and_overall_slot_use(
     out = capsys.readouterr().out
     assert "1 point solved" in out
     assert "10.0 s/point" in out and "1 wave" in out
-    assert "slots 64% used" in out
+    assert "slots 64% busy" in out
     assert "probe" not in out
 
 

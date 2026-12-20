@@ -2355,7 +2355,8 @@ def test_running_status_footer_and_finished_summary_report_points_rates_and_slot
     finish = threading.Event()
 
     def search(schedule, problem, *, cancel=None, progress=None, solve_fn=None,
-               on_wave=None, on_row=None, refs=None, on_flight=None):
+               on_wave=None, on_row=None, refs=None, on_flight=None,
+               on_simulations=None):
         tech = schedule.tech
         base = problem.base_route(tech.cfg, tech.catalog, tech.stack)
         cached = replace(a_row(base, max_tran_ns=problem.max_tran_ns),
@@ -2368,6 +2369,8 @@ def test_running_status_footer_and_finished_summary_report_points_rates_and_slot
             refs.update({"delay": 2e-9})
         if on_flight is not None:
             on_flight(4)
+        if on_simulations is not None:
+            on_simulations(22)
         if on_row is not None:
             on_row(cached)
             on_row(fresh1)
@@ -2375,10 +2378,14 @@ def test_running_status_footer_and_finished_summary_report_points_rates_and_slot
         assert resume_finish.wait(5)
         if on_flight is not None:
             on_flight(2)
+        if on_simulations is not None:
+            on_simulations(10)
         if on_row is not None:
             on_row(fresh2)
         if on_flight is not None:
-            on_flight(0)
+            on_flight(2)
+        if on_simulations is not None:
+            on_simulations(10)
         stage2.set()
         assert finish.wait(5)
         return OptimizeResult(
@@ -2386,21 +2393,23 @@ def test_running_status_footer_and_finished_summary_report_points_rates_and_slot
             waves=3, simulated=3, cached=3, stopped="exhausted",
             elapsed_s=0.0, slot_seconds=64.0, capacity_seconds=100.0)
 
-    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+    tech = fake_tech(pdk, tmp_path)
+    tech.workers = 24
+    w = MainWindow(tech, solve_fn=make_fake, debounce_ms=0,
                    optimize_search_fn=search, optimize_clock=lambda: clock[0])
     qtbot.addWidget(keep_alive(w))
     w.main_tabs.setCurrentIndex(2)
     tab = w.optimize_tab
-    tab.jobs.setText("16")
     tab.run_button.click()
     assert stage1.wait(5)
     qtbot.waitUntil(lambda: tab.results.rowCount() == 2, timeout=5000)
     qtbot.waitUntil(
         lambda: tab.status_label.text() == (
-            "running: 2 points solved (1 cached) · 4/16 in flight · 0.0 s/point"),
+            "running: 2 points solved (1 cached) · 4 points in flight · "
+            "22/24 simulations · 0.0 s/point"),
         timeout=5000)
     job = w.jobs.job("optimize")
-    assert job is not None and job.progress == "2 points · 4/16 in flight"
+    assert job is not None and job.progress == "2 points · 22/24 simulations"
 
     clock[0] = 30.0
     resume_finish.set()
@@ -2408,23 +2417,25 @@ def test_running_status_footer_and_finished_summary_report_points_rates_and_slot
     qtbot.waitUntil(lambda: tab.results.rowCount() == 3, timeout=5000)
     qtbot.waitUntil(
         lambda: tab.status_label.text() == (
-            "running: 3 points solved (1 cached) · 0/16 in flight · 15.0 s/point"),
+            "running: 3 points solved (1 cached) · 2 points in flight · "
+            "10/24 simulations · 15.0 s/point"),
         timeout=5000)
-    assert job.progress == "3 points · 0/16 in flight"
+    assert job.progress == "3 points · 10/24 simulations"
 
     # A 1 s tick with no new completion makes the stalled rate climb.
     clock[0] = 40.0
     tab._tick_timer.timeout.emit()
     qtbot.waitUntil(
         lambda: tab.status_label.text() == (
-            "running: 3 points solved (1 cached) · 0/16 in flight · 20.0 s/point"),
+            "running: 3 points solved (1 cached) · 2 points in flight · "
+            "10/24 simulations · 20.0 s/point"),
         timeout=5000)
 
     finish.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert tab.status_label.text() == (
         "exhausted · 3 points solved (1 cached) · 20.0 s/point · 3 waves · "
-        "slots 64% used")
+        "slots 64% busy")
 
 
 def test_finished_summary_omits_rate_without_fresh_points(qtbot, pdk, tmp_path):
