@@ -652,13 +652,35 @@ def test_optimize_second_ctrl_c_exits_at_once_and_keeps_the_journal(tmp_path):
     import signal
     import time
 
+    import threading
+
     proc, out = _start_optimize_subprocess(tmp_path, mode="ignore")
-    time.sleep(0.3)  # let the first signal start cancellation
+    # Send the second signal only once the first one has been handled (its
+    # "stopping" line is out), so host load cannot merge the two.
+    assert proc.stderr is not None and proc.stdout is not None
+    err_lines: list[str] = []
+    first_handled = threading.Event()
+
+    def read_stderr() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            err_lines.append(line)
+            if "Ctrl-C again to quit now" in line:
+                first_handled.set()
+
+    reader = threading.Thread(target=read_stderr, daemon=True)
+    reader.start()
+    assert first_handled.wait(20), "".join(err_lines)
     start = time.monotonic()
     proc.send_signal(signal.SIGINT)
-    stdout, stderr = proc.communicate(timeout=10)
+    stdout = proc.stdout.read()
+    proc.wait(timeout=10)
+    reader.join(5)
+    stderr = "".join(err_lines)
     elapsed = time.monotonic() - start
-    assert elapsed < 3.0, f"second Ctrl-C waited {elapsed:.1f}s"
+    # The fake solve ignores cancellation for 10 s; quitting well before that
+    # proves the second Ctrl-C did not wait for it.
+    assert elapsed < 7.0, f"second Ctrl-C waited {elapsed:.1f}s"
     assert proc.returncode == 130, (stdout, stderr)
     assert "stopping (Ctrl-C again to quit now)" in stderr
     rows = list(csv.DictReader((out / "candidates.csv").open()))
