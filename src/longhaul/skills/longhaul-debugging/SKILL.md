@@ -24,7 +24,9 @@ grep -E " WARNING | ERROR " <run-log>     # what must be known
 grep " INFO " <run-log>                   # the narrative
 ```
 
-- WARNING first: failed probes, discarded polarity fixes.
+- WARNING first: failed probes, discarded polarity fixes, refused
+  unauthenticated pilot peers, pilots that fell back to files, unreadable
+  collateral paths.
 - INFO second: `route ...`, `starting at N=...`,
   `N=...: worst ... (limit ...) pass/over`, `done: <status> ...`,
   `coarse search unavailable; searching at configured accuracy: ...` (the
@@ -35,7 +37,8 @@ grep " INFO " <run-log>                   # the narrative
   `(async)` for each reporting wave of Q finished async-batch points), and `LSF pilots
   ... running · ... pending` pool changes. This usually answers why it
   stopped.
-- DEBUG only for per-probe timing (N, key prefix, seconds).
+- DEBUG only for per-probe timing (N, key prefix, seconds) and every
+  scheduler call (command + count of ids).
 - VERBOSE (the majority of lines: simulator start/finish pairs, tool
   `--version` dumps) only when a tool itself failed — then open the
   simulator log the VERBOSE/error line names, tailed or grepped for
@@ -104,15 +107,27 @@ winner, 1 without), only `cancelled`/Ctrl-C is 130.
 `longhaul check` (fast, no sim; lists catalog/tools/PVT) before
 `doctor --local` (adds a 1-stage sample probe) before a full `doctor`
 (adds the farm probe when `[execution.lsf]` is enabled and reports
-`pilot_idle_min`). The error
+`pilot_idle_min`, bsub -ptl support, and for pilots the 1-pilot connect
+test, round-trip latency, fallback reason, unreadable collateral paths
+and the scheduler calls made during the sample). The error
 hint printed under a bad config names the exact `check` command.
 `longhaul help config` lists the traps; `docs/config-guide.md` in the
 repo is the full schema. Always validate with `--root /tmp/<scratch>`.
 With `[execution.lsf]` enabled, Solve/Sweep/Optimize share a pilot pool under
 `<run>/farm/pool` (`execution.lsf.pilot_idle_min` minutes idle exit; `0`
-uses one LSF job per simulation). The GUI status bar shows `LSF pilots
-<running>/<max_jobs> running · <pending> pending` while it exists; CLI exit
-and session close write `stop` and bkill pending/running pilots.
+uses one LSF job per simulation). Pilots use an authenticated TCP
+endpoint (`pilot_host`, `pilot_port`, `<pool>/endpoint.json`,
+`<pool>/secret`): the deck and run-root files travel in the work message
+(PDK collateral outside the run root must be readable at the same path
+on the execution host; the run root itself may be local disk), and a
+pilot that cannot connect/authenticate within 30 s falls back to the
+file queue with counter heartbeats (`<pool>/session.heartbeat`,
+`<pool>/claimed/<pilot>/heartbeat`; unchanged for 60 s = dead). The GUI
+status bar shows `LSF pilots <running>/<max_jobs> running · <pending>
+pending` (plus `· <n> via files` when pilots fell back); CLI exit and
+session close send `stop` and bkill pending/running pilots. `bjobs` is
+batched and rare (only unconnected submitted pilots, at most once per
+5 minutes plus once 30 s after initial fill).
 
 ## 6. Rerun expectations
 

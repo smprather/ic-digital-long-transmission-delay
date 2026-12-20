@@ -224,7 +224,8 @@ uv run longhaul check --config configs/sg13cmos5l_slow.toml
 It prints the PVT corner, the `Wire RC` backend summary, the Liberty
 libraries, every catalog cell, catalog warnings and the routing layers, plus
 `simulator args` / `deck lines` when those are set, an LSF `bsub command:`
-preview and `lsf pilots:` line when `[execution.lsf]` is enabled, and a
+preview and `lsf pilots:` / `lsf pilot tcp:` / `lsf pilot pending limit:` lines
+when `[execution.lsf]` is enabled, and a
 `log:` path. The shipped
 config simulates the slow corner (SS, 1.08 V, 125 °C). See the
 [Config authoring guide](docs/config-guide.md) for the complete `config.toml`
@@ -1265,17 +1266,24 @@ progress bar (`doctor` calls `load_tech` without passing one).
 - **farm**, when `[execution.lsf]` is enabled, checks `bsub`/`bjobs`/`bkill` on
   the PATH, that the run's farm directory
   (`<root>/runs/<run-id>/farm`) is writable (with a warning when its
-  filesystem looks local, which execution hosts usually cannot see), and that
-  every configured `env` name is set here, then runs the same sample probe as a
-  real LSF job and prints its job id, execution host, queue wait and run time
+  filesystem looks local, which execution hosts usually cannot see — the run
+  root itself may still be local disk for TCP pilots, only outside collateral
+  and the fallback/one-job paths need sharing), and that
+  every configured `env` name is set here, then runs the same sample probe on
+  the farm and prints its job id, execution host, queue wait and run time
   beside the local values: `match` when every value is within 0.1% of local,
-  otherwise a warning with the differences. It also prints the exact `bsub`
+  otherwise a warning with the differences. With pilots on (`pilot_idle_min >
+  0`) the sample is a 1-pilot pool: doctor reports the bsub `-ptl` support and
+  whether `pilot_pending_limit_min` is applied, the pilot TCP connect result,
+  round-trip latency, any file-queue fallback reason, unreadable collateral
+  paths on the execution host (FAIL, naming the path), and the scheduler calls
+  made during the sample. It also prints the exact `bsub`
   line a probe job would use, says whether inputs are staged into each job or
-  read in place (`stage_inputs = false`, which needs the same absolute paths on
-  the execution hosts), reports how long the response took to become visible
-  after the scheduler said DONE (a warning, with a hint to raise `grace_s`,
-  when that lag passes half the grace period), and finally proves `bkill`
-  works by submitting a sleeping job of its own and killing it. While the farm
+  read in place (`stage_inputs = false`, one-job path only), reports how long
+  the response took to become visible after the scheduler said DONE (a warning,
+  with a hint to raise `grace_s`, when that lag passes half the grace period),
+  and finally proves `bkill`
+  works by submitting a sleeping job of its own and killing it. While a farm
   job waits in the queue the doctor also explains why it is pending (at most
   one explanation per 10 s), and a job that never starts fails naming that
   reason. A failed farm job reports the kept job directory and the scheduler
@@ -1563,7 +1571,8 @@ cache-from 'longhaul/runs/*': 41 runs, 9 attached (3120 probes for this config);
 The status bar then carries a permanent `cache-from: N runs` label (N
 attached), with the summary and one line per run in its tooltip. While an LSF
 pilot pool exists it also shows `LSF pilots <running>/<max_jobs> running ·
-<pending> pending` (running pilots and queued requests), refreshed live and
+<pending> pending` (running TCP/file-fallback pilots and unconnected submitted
+pilots, plus `· <n> via files` when pilots fell back), refreshed live and
 hidden when the pool closes. A warning is
 logged at WARNING level and colours the label as a warning only when a
 pattern matched nothing (`cache-from: no run matched 'x'`) or nothing could
@@ -2571,7 +2580,7 @@ Search** page edits `solve.probe_window`, `solve.stimulus_ramp_ns`,
 `path.mesh_rc_fraction`. Its **Execution**
 page edits `spice.deck_timeout_min` (per-deck simulator timeout in minutes,
 `0` = no timeout), enables LSF and edits every submission option, including
-`pilot_idle_min`. Use
+`pilot_idle_min`, `pilot_host`, `pilot_port` and `pilot_pending_limit_min`. Use
 `execution.local_max_jobs` to cap simultaneous local simulator launches
 independently of the farm cap. Set it to `0` for automatic scheduling. A
 positive limit lets independent local Sweep points run concurrently.
@@ -2587,11 +2596,14 @@ timeout_s = 900                  # per simulation, queue wait included
 # slots = 2                      # edge processes on one host (default 2)
 # memory_limit_mb = 2048         # an enforced -M limit, separate from the reservation
 # poll_interval_s = 5.0
-# grace_s = 60.0                 # shared-filesystem visibility after DONE
+# grace_s = 60.0                 # shared-filesystem visibility after DONE (one-job path)
 # pilot_idle_min = 10.0          # pilot idle exit in minutes; 0 = one job per simulation
+# pilot_host = "submit-host"     # pilot TCP bind/advertise host (default: this machine's FQDN)
+# pilot_port = 0                 # 0 = OS-chosen; fixed port for firewalls
+# pilot_pending_limit_min = 0.0  # bsub -ptl minutes when supported; 0 = off
 # env = ["SPICE_LIB_DIR"]        # names forwarded to the job, never their values
 # select = "type==X86_64"        # bare expression; select[...] comes first in -R
-# stage_inputs = false           # false: jobs read the original files in place
+# stage_inputs = false           # one-job path: false reads the original files in place
 ```
 
 Memory values are sent with an explicit `M` suffix, so the cluster's
@@ -2600,37 +2612,78 @@ Memory values are sent with an explicit `M` suffix, so the cluster's
 With the default `pilot_idle_min > 0`, `[execution.lsf]` keeps up to
 `max_jobs` pilot jobs alive, one per slot, submitted in the background as soon
 as a GUI session loads the config or a CLI `solve`/`sweep`/`optimize` starts,
-so they can land while Liberty and wire setup run. Each pilot runs
-`python -m longhaul.farm_pilot <run>/farm/pool`; it claims the oldest request
-in `<pool>/queue/` by atomic rename into `<pool>/claimed/<pilot>/`, runs it
-with the same `farm_worker` code as the one-shot path, and writes its response
-atomically. It touches a heartbeat every 5 s and exits after `pilot_idle_min`
-with no claim, when `<pool>/session.heartbeat` is older than 3 x 5 s, or when
-`<pool>/stop` appears. The pool resubmits to keep `max_jobs` pilots while there
-is queued work; a pilot that exited idle is only replaced when work arrives.
-A request whose pilot stops heartbeating for more than 30 s while claimed is
-requeued once, then fails. Each pilot job uses the same `bsub` line as a
-simulation job (queue, project, memory, slots, select, environment allowlist)
-with its wall limit `max(timeout_s, 12 h)`.
+so they can land while Liberty and wire setup run. The session runs an
+authenticated TCP server on `pilot_host:pilot_port` (port `0` lets the OS pick;
+a fixed port helps firewalls): it writes `<pool>/endpoint.json`
+`{host, port, nonce}` and `<pool>/secret` (32 random bytes, mode `0600`), and
+each pilot connects and proves it knows the secret with an HMAC-SHA256
+challenge-response handshake. Messages are length-prefixed JSON plus binary
+blobs with an HMAC over their bytes, the pool nonce and per-direction sequence
+numbers; peers that fail authentication or replay a message are refused with a
+WARNING. After a pilot sends `hello` (pilot id, LSF job id, host, cpus), the
+session pushes work over the socket when a request is queued (no queue poll, so
+dispatch latency is one network round trip). Both sides heartbeat every 5 s.
+Losing the connection or 60 s without a heartbeat makes the pilot kill its
+simulation and exit at once; on the session side that requeues the running
+request once, then fails it.
 
-Requests waiting while no pilot has landed stay in `queue/`; cancelling one
-removes it from the queue if unclaimed, otherwise writes
-`<pool>/cancel/<request id>` so the pilot kills its own simulator process
-group and writes a cancelled response. Closing a GUI session or exiting a CLI
-command writes `stop` and `bkill`s every pilot still pending or running. While
-a pool exists the GUI status bar shows
-`LSF pilots 38/50 running · 12 pending` (running pilot jobs out of `max_jobs`,
-and pilot jobs still pending in the scheduler), and the run log records pool
-changes at INFO. Scheduler
+A work message carries `request.json`, the deck and every file under the run
+root the decks reference (reduced cell netlists, wire/RC subckts). The pilot
+writes them under its local `$TMPDIR` (LSF's per-job tmp, else `/tmp`),
+rewrites the include paths, runs ngspice or Spectre locally, and returns the
+measures and the small simulator log. Full artifacts (failed decks, logs, raw
+output) come back over the socket only for failures, capped at 50 MB with a
+truncation note. Files outside the run root (PDK models, `.lib`/`.include`
+collateral) are never copied into the payload: they must be readable at the
+same absolute path on the execution host, which each pilot checks and reports
+(one WARNING naming the path per unreadable path; doctor reports them as
+FAIL). **For TCP pilots the run root can therefore live on local disk** — the
+probe cache still goes where `--root`/`$LONGHAUL_ROOT` says — and only the PDK
+collateral outside it must be visible to the execution hosts.
+
+A pilot that cannot connect or authenticate within 30 s (3 tries) falls back to
+the file queue automatically: it claims requests from `<pool>/queue/` by atomic
+rename into `<pool>/claimed/<pilot>/` (re-opening the directory each poll and
+ordering by sequence number) and writes its response atomically. File-mode
+heartbeats are counters inside the files (`<pool>/session.heartbeat` and
+`<pool>/claimed/<pilot>/heartbeat`); staleness is a counter unchanged for 60 s
+of the reader's own monotonic clock, never a file time or cross-host wall clock
+comparison. The session serves TCP and file-mode pilots at once and logs one
+WARNING per pilot that fell back, with the reason. A pilot's scheduler wall
+limit is `max(timeout_s, 12 h)`; it exits after `pilot_idle_min` with no work,
+on `stop`, or when the session dies. The pool resubmits to keep `max_jobs`
+pilots while there is queued work; a pilot that exited idle is only replaced
+when work arrives. Cancelling a queued request removes it from the queue;
+cancel reaches a running pilot as a message (or `<pool>/cancel/<request id>` in
+file mode), and the pilot kills its own simulator process group and answers
+cancelled. Closing a GUI session or exiting a CLI command sends `stop` and
+`bkill`s every pilot still pending or running.
+
+`bjobs` is used only for the rare case "a submitted pilot vanished before
+connecting" (killed by an admin, `-ptl` expiry, a `bsub` that never queued):
+one batched `bjobs -a -o "JOBID STAT JOB_NAME" id1 id2 ...` (chunks of 200)
+while some submitted pilot is unconnected, at most once per 5 minutes per
+session plus once 30 s after the initial fill, and never while every pilot is
+connected; connected and file-fallback pilots cost zero scheduler calls.
+Pending needs no `bjobs`: pending = submitted − connected − known ended (a
+pilot that connected and later disconnected is ended). When
+`pilot_pending_limit_min > 0` and the LSF supports `-ptl`, pilot submissions
+add `-ptl <minutes>` (doctor reports support). While a pool exists the GUI
+status bar shows `LSF pilots 38/50 running · 12 pending`, appending
+`· 3 via files` when any pilot fell back, and the run log records pool changes
+at INFO. Every scheduler call is logged at DEBUG with its command and id
+count. Scheduler
 timings from each request are recorded as provenance in `probes.jsonl`, never
 in the numerical cache key, so local and farm runs reuse the same cached
 probes.
 
 With `pilot_idle_min = 0` the farm submits one `bsub` job per admitted,
-uncached simulation and tracks it with `bjobs`; `bkill` cancels only jobs this
-run submitted, including on timeout and cancellation. `pilot_idle_min = 0`
-keeps the one-job-per-simulation path unchanged; the same request validation,
-retry and failed-deck packrat rules apply on both paths.
+uncached simulation and tracks it with `bjobs`; all active jobs share one
+batched status call per `poll_interval_s` (chunks of 200), `bkill` cancels
+only jobs this run submitted, including on timeout and cancellation, and
+`stage_inputs` staging applies unchanged. `pilot_idle_min = 0` keeps the
+one-job-per-simulation path unchanged; the same request validation, retry and
+failed-deck packrat rules apply on both paths.
 
 In a Sweep, every planned point is eligible from the start: point solves run
 concurrently through the one run executor, and each point is reported as it
@@ -2658,31 +2711,37 @@ pilot pool always live under the run's own farm directory,
 `<root>/runs/<run-id>/farm` under the launch umbrella
 (`--root`/`$LONGHAUL_ROOT`, default `<launch-dir>/longhaul`; pilots use its
 `pool/` subdirectory) — there is no configurable staging directory any
-more (naming one in `[execution.lsf]` is a config error) — so launch from a
-directory on a shared filesystem mounted at the same absolute path on the submit
-and execution hosts: the request points the worker at staged input files by
-their absolute paths under that farm directory. Staging
-copies every file a deck references into the job directory (or request
-directory); with `stage_inputs = false` nothing is copied and decks point at
+more (naming one in `[execution.lsf]` is a config error). With TCP pilots
+(`pilot_idle_min > 0`) the run root may be on local disk: request payloads
+travel over the socket and PDK/collateral outside the run root must be
+readable at the same absolute path on the execution hosts — `longhaul doctor`
+checks that with its 1-pilot sample, including unreadable collateral paths.
+The file-queue fallback and the one-job path (`pilot_idle_min = 0`) still
+launch from a directory on a shared filesystem mounted at the same absolute
+path on the submit and execution hosts: the request points the worker at
+staged input files by their absolute paths under that farm directory. For the
+one-job path, staging
+copies every file a deck references into the job directory; with
+`stage_inputs = false` nothing is copied and decks point at
 the originals by absolute path instead, so every model file (and anything it
-includes) must be visible at the same absolute path on the execution hosts —
-`longhaul doctor` checks exactly that with its sample job. `select` adds a
+includes) must be visible at the same absolute path on the execution hosts.
+`select` adds a
 host requirement as the first term of the `-R` resource string, e.g.
 `type==X86_64` for hosts of one architecture. Each job/request directory lives
 in a private (`0700`) tree there; failed directories are kept for their
 scheduler logs and pruned after seven days, and successful ones are removed as
 soon as the result is back. When a simulator fails on the farm, the worker
-keeps that edge's deck and logs in the job's `result/` directory as
+keeps that edge's deck and logs as
 `<edge>.failed.sp`, `<edge>.failed.log` and, for Spectre,
 `<edge>.failed.spectre.log`; they are also copied back into the probe's
 quarantine under `probes/failed/`, and the error lists the logs after the
 scheduler log.
 
-Only the variables named by `env` (plus `PATH`, `HOME` and `PYTHONPATH`) reach
-the worker: the job script execs it through `env -i`, and the values are read
-from a private (`0600`) file, never written into the job spec or its log. A
-site whose LSF records the submission environment as well should restrict that
-in its own LSF policy.
+Only the variables named by `env` (plus `PATH`, `HOME`, `PYTHONPATH`, `TMPDIR`
+and `LSB_JOBID`) reach the worker: the job script execs it through `env -i`,
+and the values are read from a private (`0600`) file, never written into the
+job spec or its log. A site whose LSF records the submission environment as
+well should restrict that in its own LSF policy.
 
 Ordinary CI needs none of that: the tests drive a fake scheduler. A real smoke
 test (one probe, then a short study) is an opt-in check for a site with a farm
@@ -2987,7 +3046,9 @@ src/longhaul/
   ngspice.py        run decks, parse measurements, cancel
   execution.py      local/LSF probe executor seam and run_executor
   lsf.py            LSF scheduler client/executor
-  pilot.py          LSF pilot pool and pilot executor
+  pilot.py          LSF pilot pool (TCP server, file fallback) and executor
+  pilot_protocol.py pilot framing, HMAC challenge-response and sequence checks
+  pilot_payload.py  portable request inputs (run-root payload, include rewrite)
   farm_worker.py    one-shot farm request worker
   farm_pilot.py     long-lived pilot worker loop
   outputs.py        one vocabulary for every number

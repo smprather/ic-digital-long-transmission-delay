@@ -657,6 +657,10 @@ def test_lsf_execution_settings_parse(tmp_path):
     assert (lsf.slots, lsf.memory_limit_mb) == (2, None)
     assert (lsf.poll_interval_s, lsf.grace_s, lsf.env) == (5.0, 60.0, ())
     assert lsf.pilot_idle_min == 10.0
+    import socket
+    assert lsf.pilot_host == socket.getfqdn()
+    assert lsf.pilot_port == 0
+    assert lsf.pilot_pending_limit_min == 0.0
 
 
 def test_lsf_optional_settings_parse(tmp_path):
@@ -672,6 +676,14 @@ def test_lsf_optional_settings_parse(tmp_path):
     custom = load_config(_config_with_lsf(tmp_path, _lsf_body(
         pilot_idle_min=2.5))).execution_lsf
     assert custom is not None and custom.pilot_idle_min == 2.5
+
+    tcp = load_config(_config_with_lsf(tmp_path, _lsf_body(
+        pilot_host='"submit.example.com"', pilot_port="4567",
+        pilot_pending_limit_min="12.5"))).execution_lsf
+    assert tcp is not None
+    assert tcp.pilot_host == "submit.example.com"
+    assert tcp.pilot_port == 4567
+    assert tcp.pilot_pending_limit_min == 12.5
 
 
 def test_lsf_select_and_staging_defaults(tmp_path):
@@ -723,6 +735,14 @@ def test_lsf_project_is_optional(tmp_path):
     ({"pilot_idle_min": "-1"}, r"execution\.lsf\.pilot_idle_min"),
     ({"pilot_idle_min": "nan"}, r"execution\.lsf\.pilot_idle_min"),
     ({"pilot_idle_min": "inf"}, r"execution\.lsf\.pilot_idle_min"),
+    ({"pilot_host": '""'}, r"execution\.lsf\.pilot_host"),
+    ({"pilot_host": '123'}, r"execution\.lsf\.pilot_host"),
+    ({"pilot_port": "-1"}, r"execution\.lsf\.pilot_port"),
+    ({"pilot_port": "70000"}, r"execution\.lsf\.pilot_port"),
+    ({"pilot_port": '"80"'}, r"execution\.lsf\.pilot_port"),
+    ({"pilot_pending_limit_min": "-1"}, r"execution\.lsf\.pilot_pending_limit_min"),
+    ({"pilot_pending_limit_min": "nan"}, r"execution\.lsf\.pilot_pending_limit_min"),
+    ({"pilot_pending_limit_min": "inf"}, r"execution\.lsf\.pilot_pending_limit_min"),
     ({"env": '["not-a-name"]'}, r"execution\.lsf\.env"),
     ({"env": "[7]"}, r"execution\.lsf\.env"),
 ])

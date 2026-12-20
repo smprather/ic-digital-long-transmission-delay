@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -66,6 +66,8 @@ PENDING_REASON_INTERVAL_S = 10.0
 # file, so packratting must wait briefly for it (bounded by the remaining
 # grace period) instead of copying whatever exists at exit.
 LOG_FLUSH_S = 5.0
+_REAL_SLEEP = time.sleep
+_REAL_MONOTONIC = time.monotonic
 
 PENDING, RUNNING, DONE, FAILED, GONE, UNKNOWN = (
     "pending", "running", "done", "failed", "gone", "unknown")
@@ -92,6 +94,15 @@ class JobSpec:
     cwd: Path
     env_names: tuple[str, ...] = ()  # forwarded names; never their values
     select: str | None = None  # bare resource expression: the -R select[...] term
+    pending_limit_min: float | None = None  # bsub -ptl: pending time limit (minutes)
+
+
+@dataclass(frozen=True)
+class SchedulerCall:
+    """One scheduler command a scheduler client issued (for doctor output)."""
+
+    command: str
+    ids: int = 0
 
 
 def _accepts_keyword(fn, keyword: str) -> bool:
@@ -118,6 +129,9 @@ class Scheduler(Protocol):
 
     def status(self, job_id: str,
                cancel: CancelToken | None = None) -> tuple[str, str]: ...
+
+    def statuses(self, job_ids: Sequence[str],
+                 cancel: CancelToken | None = None) -> dict[str, tuple[str, str]]: ...
 
     def cancel(self, job_id: str) -> None: ...
 
@@ -156,36 +170,54 @@ def parse_status(text: str, job_id: str | None = None) -> tuple[str, str] | None
 
 def _parse_status_fields(text: str, job_id: str) -> tuple[str, str] | None:
     """(status, name) from `bjobs -o` output, indexed by its header row."""
+    fields = _parse_status_fields_many(text)
+    return fields.get(job_id)
+
+
+def _parse_status_fields_many(text: str) -> dict[str, tuple[str, str]]:
+    """Every job row of `bjobs -o "JOBID STAT JOB_NAME"` output, by job id."""
     lines = [line.split() for line in text.splitlines() if line.split()]
     if not lines or "STAT" not in lines[0] or "JOBID" not in lines[0]:
-        return None
+        return {}
     header = lines[0]
     stat_at = header.index("STAT")
     name_at = header.index("JOB_NAME") if "JOB_NAME" in header else None
+    job_at = header.index("JOBID")
+    parsed: dict[str, tuple[str, str]] = {}
     for parts in lines[1:]:
-        if parts[0] != job_id:
+        if len(parts) <= job_at or not parts[job_at].isdigit():
             continue
-        status = _STATUS.get(parts[stat_at].upper(), UNKNOWN) if len(parts) > stat_at else UNKNOWN
+        job_id = parts[job_at]
+        status = (_STATUS.get(parts[stat_at].upper(), UNKNOWN)
+                  if len(parts) > stat_at else UNKNOWN)
         name = parts[name_at] if name_at is not None and len(parts) > name_at else ""
-        return status, name
-    return None
+        parsed[job_id] = (status, name)
+    return parsed
 
 
 class LsfScheduler:
     """The real LSF commands, with every call bounded and parsed in one place."""
 
-    def __init__(self, runner=run_tool) -> None:
-        self.runner = runner
+    def __init__(self, runner: Callable[..., ToolOutput] = run_tool) -> None:
+        self.runner: Callable[..., ToolOutput] = runner
+        self.calls: list[SchedulerCall] = []
+        self._calls_lock = threading.Lock()
+        self._pending_limit_supported: bool | None = None
 
     def _call(self, argv: list[str], phase: str, cancel: CancelToken | None = None,
-              timeout_s: float = SCHED_CALL_TIMEOUT_S) -> ToolOutput:
-        kwargs = dict(timeout_s=timeout_s, tool="LSF", phase=phase)
+              timeout_s: float = SCHED_CALL_TIMEOUT_S, *, ids: int = 0) -> ToolOutput:
+        kwargs: dict[str, object] = {
+            "timeout_s": timeout_s, "tool": "LSF", "phase": phase}
         if cancel is not None and _accepts_keyword(self.runner, "cancel"):
             kwargs["cancel"] = cancel
         if argv and Path(argv[0]).name == "bsub" \
                 and _accepts_keyword(self.runner, "env"):
             # LSF must never email job-completion reports about our jobs.
             kwargs["env"] = {**os.environ, "LSB_JOB_REPORT_MAIL": "N"}
+        command = Path(argv[0]).name if argv else "?"
+        with self._calls_lock:
+            self.calls.append(SchedulerCall(command, ids))
+        logger("lsf").debug("scheduler call: %s (%d id(s))", command, ids)
         started = time.monotonic()
         try:
             out = self.runner(argv, **kwargs)
@@ -200,8 +232,37 @@ class LsfScheduler:
             time.monotonic() - started, argv, out.stdout, out.stderr)
         return out
 
+    def calls_text(self) -> str:
+        """A compact description of every scheduler call made so far."""
+        with self._calls_lock:
+            calls = list(self.calls)
+        if not calls:
+            return "none"
+        counts: dict[tuple[str, int], int] = {}
+        for call in calls:
+            key = (call.command, call.ids)
+            counts[key] = counts.get(key, 0) + 1
+        parts = []
+        for (command, ids), count in counts.items():
+            ids_text = f" ({ids} id{'s' if ids != 1 else ''})" if ids else ""
+            parts.append(f"{command}{ids_text} x{count}")
+        return ", ".join(parts)
+
+    def supports_pending_limit(self) -> bool:
+        """Whether this bsub documents -ptl (the pending time limit option)."""
+        if self._pending_limit_supported is None:
+            try:
+                out = self._call(["bsub", "-h", "all"], "option probe",
+                                 timeout_s=min(SCHED_CALL_TIMEOUT_S, 15.0))
+                text = out.stdout + out.stderr
+                self._pending_limit_supported = (
+                    re.search(r"(?:^|\s)-ptl(?:\s|$|<|\[)", text) is not None)
+            except (OSError, SimulationFailed, Cancelled):
+                self._pending_limit_supported = False
+        return self._pending_limit_supported
+
     def submit(self, spec: JobSpec, cancel: CancelToken | None = None) -> str:
-        out = self._call(submit_argv(spec), "submission", cancel=cancel)
+        out = self._call(submit_argv(spec), "submission", cancel=cancel, ids=0)
         job_id = parse_submitted(out.stdout + out.stderr)
         if out.code != 0 or job_id is None:
             detail = (out.stderr or out.stdout).strip()
@@ -213,7 +274,7 @@ class LsfScheduler:
     def status(self, job_id: str,
                cancel: CancelToken | None = None) -> tuple[str, str]:
         out = self._call(["bjobs", "-a", "-o", "JOBID STAT JOB_NAME", job_id], "status",
-                         cancel=cancel)
+                         cancel=cancel, ids=1)
         text = out.stdout + out.stderr
         if _NOT_FOUND.search(text):
             return GONE, ""
@@ -222,7 +283,7 @@ class LsfScheduler:
             return parsed
         # A scheduler without usable -o fields still answers the plain table;
         # its status word is readable even though its name column is not.
-        plain = self._call(["bjobs", "-a", job_id], "status", cancel=cancel)
+        plain = self._call(["bjobs", "-a", job_id], "status", cancel=cancel, ids=1)
         plain_text = plain.stdout + plain.stderr
         if _NOT_FOUND.search(plain_text):
             return GONE, ""
@@ -231,6 +292,41 @@ class LsfScheduler:
             detail = plain_text.strip() or text.strip()
             raise SimulationFailed(f"bjobs {job_id} gave no job line: {detail}")
         return parsed
+
+    def statuses(self, job_ids: Sequence[str],
+                 cancel: CancelToken | None = None) -> dict[str, tuple[str, str]]:
+        """One batched `bjobs -a -o ... id1 id2 ...` per 200 ids.
+
+        Returns one (status, name) per requested id; an id the scheduler no
+        longer lists is gone.  A scheduler without usable -o output falls back
+        to the per-job status path for the ids that did not parse.
+        """
+        requested = list(dict.fromkeys(str(job_id) for job_id in job_ids))
+        results: dict[str, tuple[str, str]] = {}
+        for start in range(0, len(requested), 200):
+            chunk = requested[start:start + 200]
+            out = self._call(
+                ["bjobs", "-a", "-o", "JOBID STAT JOB_NAME", *chunk], "status",
+                cancel=cancel, ids=len(chunk))
+            text = out.stdout + out.stderr
+            parsed = _parse_status_fields_many(out.stdout) if out.code == 0 else {}
+            for job_id, value in parsed.items():
+                if job_id in chunk:
+                    results[job_id] = value
+            missing = [job_id for job_id in chunk if job_id not in results]
+            if not missing:
+                continue
+            if _NOT_FOUND.search(text):
+                for job_id in missing:
+                    results[job_id] = (GONE, "")
+                continue
+            if out.code == 0 and not parsed:
+                # No header/rows at all on a "successful" call is not enough
+                # to call the jobs gone; consult the per-job fallback.
+                pass
+            for job_id in missing:
+                results[job_id] = self.status(job_id, cancel=cancel)
+        return results
 
     def pending_reason(self, job_id: str,
                        cancel: CancelToken | None = None) -> str | None:
@@ -248,7 +344,7 @@ class LsfScheduler:
                 argv.append("-noheader")
             argv.append(job_id)
             try:
-                out = self._call(argv, "pending reason", cancel=cancel)
+                out = self._call(argv, "pending reason", cancel=cancel, ids=1)
             except Cancelled:
                 raise
             except SimulationFailed:
@@ -264,13 +360,14 @@ class LsfScheduler:
     def cancel(self, job_id: str) -> None:
         # Uncancellable on purpose: owned jobs must still be killed, within
         # a shorter bound than a hung status call may take.
-        out = self._call(["bkill", job_id], "cancellation", timeout_s=BKILL_TIMEOUT_S)
+        out = self._call(["bkill", job_id], "cancellation", timeout_s=BKILL_TIMEOUT_S,
+                         ids=1)
         text = out.stdout + out.stderr
         if out.code != 0 and not _NOT_FOUND.search(text):
             raise SimulationFailed(f"bkill {job_id} failed: {text.strip() or out.code}")
 
     def find(self, name: str, cancel: CancelToken | None = None) -> str | None:
-        out = self._call(["bjobs", "-a", "-J", name], "lookup", cancel=cancel)
+        out = self._call(["bjobs", "-a", "-J", name], "lookup", cancel=cancel, ids=0)
         text = out.stdout + out.stderr
         if _NOT_FOUND.search(text):
             return None
@@ -302,8 +399,10 @@ def submit_argv(spec: JobSpec) -> list[str]:
     argv += ["-J", spec.name, "-n", str(spec.slots), "-R", " ".join(resource)]
     if spec.memory_limit_mb is not None:
         argv += ["-M", f"{spec.memory_limit_mb}M"]
-    argv += ["-W", str(spec.wall_minutes),
-             "-oo", str(spec.log_path),
+    argv += ["-W", str(spec.wall_minutes)]
+    if spec.pending_limit_min is not None and spec.pending_limit_min > 0:
+        argv += ["-ptl", f"{spec.pending_limit_min:g}"]
+    argv += ["-oo", str(spec.log_path),
              *spec.command]
     return argv
 
@@ -314,7 +413,8 @@ def wall_minutes(timeout_s: float) -> int:
 
 
 def job_spec(settings: LsfSettings, *, name: str, command: tuple[str, ...],
-             directory: Path, timeout_s: float) -> JobSpec:
+             directory: Path, timeout_s: float,
+             pending_limit_min: float | None = None) -> JobSpec:
     """The one JobSpec construction, shared by the executor and the doctor.
 
     The doctor prints `submit_argv` of this spec for a sample job, so the
@@ -326,7 +426,38 @@ def job_spec(settings: LsfSettings, *, name: str, command: tuple[str, ...],
         memory_limit_mb=settings.memory_limit_mb,
         wall_minutes=wall_minutes(timeout_s),
         log_path=directory / "scheduler.log", cwd=directory,
-        env_names=settings.env, select=settings.select)
+        env_names=settings.env, select=settings.select,
+        pending_limit_min=pending_limit_min)
+
+
+def scheduler_statuses(scheduler, job_ids: Sequence[str],
+                       cancel: CancelToken | None = None) -> dict[str, tuple[str, str]]:
+    """Batch status for `job_ids`, falling back to per-job `status` loops.
+
+    `Scheduler.statuses` is the batched operation; a third-party scheduler or
+    test double without a callable `statuses` (some doubles use that name for
+    a list) gets one `status` call per job, exactly as before.
+    """
+    ids = list(dict.fromkeys(str(job_id) for job_id in job_ids))
+    if not ids:
+        return {}
+    batch = getattr(scheduler, "statuses", None)
+    if callable(batch):
+        if cancel is not None and _accepts_keyword(batch, "cancel"):
+            result = batch(ids, cancel=cancel)
+        else:
+            result = batch(ids)
+        if isinstance(result, Mapping):
+            return {job_id: result[job_id] for job_id in ids if job_id in result}
+        return {}
+    out: dict[str, tuple[str, str]] = {}
+    for job_id in ids:
+        fn = scheduler.status
+        if cancel is not None and _accepts_keyword(fn, "cancel"):
+            out[job_id] = fn(job_id, cancel=cancel)
+        else:
+            out[job_id] = fn(job_id)
+    return out
 
 
 def _remove_stale_jobs(work_dir: Path, max_age_s: float = STALE_JOB_S) -> None:
@@ -657,6 +788,15 @@ def validate_response(job: ProbeJob, request: dict, path: Path, *,
         response = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise SimulationFailed(f"the LSF response is unreadable: {error}") from None
+    return validate_response_doc(
+        job, request, response, backend_identity=backend_identity,
+        simulator_id=simulator_id)
+
+
+def validate_response_doc(job: ProbeJob, request: dict, response: object, *,
+                          backend_identity: str, simulator_id: str
+                          ) -> tuple[dict[str, EdgeOutcome], str]:
+    """Validate an already-parsed response document for `request`."""
     if not isinstance(response, dict) or response.get("version") != RESPONSE_VERSION:
         raise SimulationFailed("the LSF response has an unknown version")
     if response.get("key") != job.key:
@@ -720,6 +860,123 @@ def validate_response(job: ProbeJob, request: dict, path: Path, *,
     return edges, host if isinstance(host, str) else ""
 
 
+class _StatusWaiter:
+    __slots__ = ("error", "event", "job_id", "result")
+
+    def __init__(self, job_id: str) -> None:
+        self.job_id = job_id
+        self.event = threading.Event()
+        self.result: tuple[str, str] | None = None
+        self.error: BaseException | None = None
+
+
+class _BatchStatusPoller:
+    """Coalesces every probe job's status poll into one batched call per interval.
+
+    Concurrent run_probe calls wait for a poll round; each round asks the
+    scheduler for all outstanding job ids in one `Scheduler.statuses` call
+    (or a looping fallback for third-party schedulers).  A job is never
+    polled more often than `poll_interval_s`.
+    """
+
+    def __init__(self, scheduler, poll_interval_s: float,
+                 clock: Callable[[], float], sleep: Callable[[float], None]) -> None:
+        self._scheduler = scheduler
+        self._interval = max(0.0, float(poll_interval_s))
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._waiters: list[_StatusWaiter] = []
+        self._thread: threading.Thread | None = None
+        self._last_poll: float | None = None
+        self._closed = False
+
+    def close(self) -> None:
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+
+    def status(self, job_id: str, cancel: CancelToken | None = None) -> tuple[str, str]:
+        waiter = _StatusWaiter(job_id)
+        with self._cv:
+            if self._closed:
+                raise RuntimeError("the LSF executor is closed")
+            self._waiters.append(waiter)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._loop, daemon=True,name="lsf-status-poller")
+                self._thread.start()
+            self._cv.notify_all()
+            while not waiter.event.is_set():
+                if cancel is not None and cancel.cancelled:
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        pass
+                    self._cv.notify_all()
+                    raise Cancelled("cancelled")
+                self._cv.wait(0.02)
+        if waiter.error is not None:
+            raise waiter.error
+        return waiter.result if waiter.result is not None else (UNKNOWN, "")
+
+    def _loop(self) -> None:
+        real_clock = (self._sleep is _REAL_SLEEP
+                      and self._clock is _REAL_MONOTONIC)
+        while True:
+            with self._cv:
+                if self._closed:
+                    return
+                if not self._waiters:
+                    self._cv.wait(0.2)
+                    continue
+                now = self._clock()
+                wait_s = 0.0
+                if self._last_poll is not None and self._interval > 0:
+                    due = self._last_poll + self._interval
+                    if now < due:
+                        wait_s = due - now
+                if wait_s > 0:
+                    if real_clock:
+                        self._cv.wait(timeout=min(wait_s, 0.2))
+                        continue
+                else:
+                    batch = [w for w in self._waiters if not w.event.is_set()]
+                    self._waiters = [w for w in self._waiters if w.event.is_set()]
+                    poll_time = now
+            if wait_s > 0:
+                self._sleep(wait_s)
+                continue
+            if not batch:
+                continue
+            ids = list(dict.fromkeys(w.job_id for w in batch))
+            try:
+                results = scheduler_statuses(self._scheduler, ids)
+            except BaseException as error:  # noqa: BLE001 - handed to waiters
+                for waiter in batch:
+                    if not waiter.event.is_set():
+                        waiter.error = error
+                        waiter.event.set()
+            else:
+                for waiter in batch:
+                    if waiter.event.is_set():
+                        continue
+                    value = results.get(waiter.job_id)
+                    if value is None:
+                        waiter.error = SimulationFailed(
+                            f"bjobs gave no status for job {waiter.job_id}")
+                    else:
+                        waiter.result = value
+                    waiter.event.set()
+            with self._cv:
+                self._last_poll = poll_time
+                self._cv.notify_all()
+
+
 class LsfExecutor(ProbeExecutor):
     """Run an admitted probe's edge decks as one LSF job.
 
@@ -735,8 +992,8 @@ class LsfExecutor(ProbeExecutor):
                  scheduler: Scheduler | None = None,
                  study_id: str | None = None, client: ComputeClient | None = None,
                  explain_pending: bool = False, work_dir: Path | None = None,
-                 sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic,
+                 sleep: Callable[[float], None] | None = None,
+                 clock: Callable[[], float] | None = None,
                  log_flush_s: float | None = None) -> None:
         self.settings = settings
         self._work_dir = (Path(work_dir) if work_dir is not None else
@@ -751,8 +1008,8 @@ class LsfExecutor(ProbeExecutor):
                                  else float(deck_timeout_min))
         self.scheduler = scheduler if scheduler is not None else LsfScheduler()
         self.study_id = study_id or uuid.uuid4().hex[:8]
-        self.sleep = sleep
-        self.clock = clock
+        self.sleep = time.sleep if sleep is None else sleep
+        self.clock = time.monotonic if clock is None else clock
         self.log_flush_s = LOG_FLUSH_S if log_flush_s is None else float(log_flush_s)
         self._prefix = f"{_PREFIX}{self.study_id}-"
         # The farm cap is a slot in the run's compute budget. With no shared
@@ -767,6 +1024,8 @@ class LsfExecutor(ProbeExecutor):
         self._prep_slots = threading.BoundedSemaphore(
             max(1, (os.cpu_count() or 1) - 1))
         self._closed = False
+        self._status_poller = _BatchStatusPoller(
+            self.scheduler, self.settings.poll_interval_s, self.clock, self.sleep)
         # Not 0.0: time.monotonic counts from boot, so the first job must clean up
         # even on a host booted less than CLEANUP_INTERVAL_S ago.
         self._last_cleanup = -math.inf
@@ -792,6 +1051,7 @@ class LsfExecutor(ProbeExecutor):
 
     def close(self) -> None:
         self._closed = True
+        self._status_poller.close()
 
     # -- one job --------------------------------------------------------------
 
@@ -1012,8 +1272,10 @@ class LsfExecutor(ProbeExecutor):
             duration = min(duration, max(0.0, max_s))
             if duration <= 0:
                 return
-        if cancel is not None and self.sleep is time.sleep:
+        if cancel is not None and self.sleep is _REAL_SLEEP:
             cancel.wait(duration)
+        elif self.sleep is _REAL_SLEEP:
+            time.sleep(duration)
         else:
             self.sleep(duration)
 
@@ -1075,9 +1337,7 @@ class LsfExecutor(ProbeExecutor):
 
     def _status(self, job_id: str,
                 cancel: CancelToken | None = None) -> tuple[str, str]:
-        if cancel is not None and _accepts_keyword(self.scheduler.status, "cancel"):
-            return self.scheduler.status(job_id, cancel=cancel)
-        return self.scheduler.status(job_id)
+        return self._status_poller.status(job_id, cancel=cancel)
 
     def _find(self, name: str, cancel: CancelToken | None = None) -> str | None:
         if cancel is not None and _accepts_keyword(self.scheduler.find, "cancel"):

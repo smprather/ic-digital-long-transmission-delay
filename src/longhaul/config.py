@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import tempfile
 import threading
 import tomllib
@@ -105,6 +106,9 @@ class LsfSettings:
     select: str | None = None  # bare LSF resource expression, e.g. type==X86_64
     stage_inputs: bool = True  # false: jobs read the original files in place
     pilot_idle_min: float = 10.0  # pilot jobs exit after this long without work; 0 = one job per simulation
+    pilot_host: str = field(default_factory=socket.getfqdn)  # address pilots connect to
+    pilot_port: int = 0  # 0 = OS-chosen; a fixed port for firewalls
+    pilot_pending_limit_min: float = 0.0  # bsub -ptl for pilots; 0 = off
 
 
 # Every Liberty table kind longhaul never reads: the catalog reads only
@@ -1004,6 +1008,19 @@ def parse_lsf_settings(table: dict) -> LsfSettings:
                 f"config key {prefix}.select takes the bare expression "
                 f"(no select[...] wrapper), e.g. 'type==X86_64', got {select!r}")
     stage_inputs = _typed(table.get("stage_inputs", True), "bool", f"{prefix}.stage_inputs")
+    pilot_host = table.get("pilot_host")
+    if pilot_host is None:
+        pilot_host = socket.getfqdn()
+    else:
+        pilot_host = _typed(pilot_host, "str", f"{prefix}.pilot_host").strip()
+        if not pilot_host:
+            raise ConfigError(f"config key {prefix}.pilot_host must not be empty")
+    pilot_port = 0
+    if "pilot_port" in table:
+        pilot_port = _typed(table["pilot_port"], "int", f"{prefix}.pilot_port")
+        if not 0 <= pilot_port <= 65535:
+            raise ConfigError(
+                f"config key {prefix}.pilot_port must be 0..65535, got {pilot_port!r}")
     return LsfSettings(
         enabled=enabled, queue=queue, project=project,
         max_jobs=_count(table, "max_jobs", prefix, 1),
@@ -1016,7 +1033,10 @@ def parse_lsf_settings(table: dict) -> LsfSettings:
         grace_s=_positive_float(table, "grace_s", prefix, 60.0, allow_zero=True),
         env=tuple(env), select=select, stage_inputs=stage_inputs,
         pilot_idle_min=_positive_float(table, "pilot_idle_min", prefix, 10.0,
-                                       allow_zero=True))
+                                       allow_zero=True),
+        pilot_host=pilot_host, pilot_port=pilot_port,
+        pilot_pending_limit_min=_positive_float(
+            table, "pilot_pending_limit_min", prefix, 0.0, allow_zero=True))
 
 
 def _rail_pins(root: dict) -> dict[str, str]:

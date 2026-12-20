@@ -378,7 +378,10 @@ sigma_max = 6.0
 # Same self-contained demo technology as demo.toml, with execution on LSF.
 # Needs bsub/bjobs/bkill on PATH (the lsf-emulator works) and a queue named
 # "normal". Job staging and the pilot pool land in <run-dir>/farm; probes cache
-# as usual, so a second run submits nothing. Try it with:
+# as usual, so a second run submits nothing. Pilots connect to the submit
+# host's TCP endpoint and receive the deck and run-root inputs in the work
+# message, so the run root may be local disk; PDK collateral outside it must be
+# readable on the execution hosts. Try it with:
 #   longhaul check --config src/longhaul/demo/lsf.toml
 #   longhaul solve --config src/longhaul/demo/lsf.toml --set length_um=2000
 #   longhaul sweep --config src/longhaul/demo/lsf.toml --sweep <spec> --out out
@@ -390,5 +393,8 @@ memory_mb = 1024
 timeout_s = 600
 poll_interval_s = 0.5
 # pilot_idle_min = 10.0   # minutes a pilot waits for work; 0 = one job per simulation
+# pilot_host = "submit-host.example.com"  # TCP endpoint pilots connect to (default: FQDN)
+# pilot_port = 0           # 0 = OS-chosen; fixed port for firewalls
+# pilot_pending_limit_min = 0.0  # bsub -ptl minutes when supported; 0 = off
 # select = "type==X86_64"  # bare expression; becomes select[type==X86_64], first in -R
-# stage_inputs = false     # jobs read the vendored files in place (same absolute paths)
+# stage_inputs = false     # one-job path only: read the vendored files in place

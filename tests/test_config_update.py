@@ -553,6 +553,32 @@ def test_update_reduce_settings_writes_pilot_idle_min(tmp_path):
     assert loaded.execution_lsf.pilot_idle_min == 0.0
 
 
+def test_update_reduce_settings_writes_pilot_tcp_keys(tmp_path):
+    from conftest import CONFIG
+    from longhaul.config import LsfSettings
+    from longhaul.config_update import update_reduce_settings
+
+    demo_dir = CONFIG.parent
+    (tmp_path / "ihp-sg13cmos5l").symlink_to(demo_dir / "ihp-sg13cmos5l")
+    copy = tmp_path / "demo.toml"
+    copy.write_text(CONFIG.read_text())
+    update_reduce_settings(
+        copy, algorithm="ideal-cell", tau=1e-14, max_fill=6, r_threshold=0.0,
+        short_body_to_rail=True,
+        execution_lsf=LsfSettings(
+            enabled=True, queue="batch", project=None, max_jobs=4,
+            memory_mb=256, timeout_s=60.0, pilot_host="submit.example.com",
+            pilot_port=4567, pilot_pending_limit_min=15.0))
+    loaded = load_config(copy)
+    assert loaded.execution_lsf is not None
+    assert loaded.execution_lsf.pilot_host == "submit.example.com"
+    assert loaded.execution_lsf.pilot_port == 4567
+    assert loaded.execution_lsf.pilot_pending_limit_min == 15.0
+    text = copy.read_text()
+    assert "pilot_host" in text and "pilot_port" in text
+    assert "pilot_pending_limit_min" in text
+
+
 def test_check_update_drops_unknown_gui_column_ids(tmp_path):
     from helpers import _demo_text, demo_config_copy
 

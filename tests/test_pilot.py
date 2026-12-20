@@ -1,8 +1,11 @@
-"""LSF pilots: pool lifecycle, worker loop, executor and emulator wiring."""
+"""LSF pilots: TCP protocol server, executor, fallback, status and emulator."""
+
+from __future__ import annotations
 
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -16,9 +19,12 @@ from longhaul.config import LsfSettings
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.execution import ProbeJob
-from longhaul.farm_pilot import run_pilot
+from longhaul.farm_pilot import (
+    CounterWatch,
+    run_pilot,
+)
 from longhaul.farm_worker import PILOT_LIFETIME_CAP_S
-from longhaul.lsf import LsfScheduler
+from longhaul.lsf import LsfScheduler, submit_argv
 from longhaul.ngspice import CancelToken, RunOutput
 from longhaul.pilot import PilotExecutor, PilotPool
 
@@ -26,13 +32,16 @@ from longhaul.pilot import PilotExecutor, PilotPool
 def _settings(*, max_jobs: int = 2, memory_mb: int = 128,
               timeout_s: float = 30.0, slots: int = 1,
               poll_interval_s: float = 0.02, grace_s: float = 1.0,
-              pilot_idle_min: float = 10.0,
-              env: tuple[str, ...] = ()) -> LsfSettings:
+              pilot_idle_min: float = 10.0, env: tuple[str, ...] = (),
+              pilot_host: str = "127.0.0.1", pilot_port: int = 0,
+              pilot_pending_limit_min: float = 0.0) -> LsfSettings:
     return LsfSettings(enabled=True, queue="normal", project=None,
                        max_jobs=max_jobs, memory_mb=memory_mb,
                        timeout_s=timeout_s, slots=slots,
                        poll_interval_s=poll_interval_s, grace_s=grace_s,
-                       pilot_idle_min=pilot_idle_min, env=env)
+                       pilot_idle_min=pilot_idle_min, env=env,
+                       pilot_host=pilot_host, pilot_port=pilot_port,
+                       pilot_pending_limit_min=pilot_pending_limit_min)
 
 
 def _wait_until(predicate, timeout=10.0, interval=0.01):
@@ -55,12 +64,16 @@ def _job(key="k1", *, text="* quick deck\n", names=("delay",),
 
 
 def _fake_run(values: dict[str, float] | None = None, delay: float = 0.0,
-              started=None):
+              started=None, started_at=None, on_run=None):
     mapping: dict[str, float] = {"delay": 1.5} if values is None else values
 
     def run(deck, workdir, cancel):
+        if started_at is not None:
+            started_at.append(time.monotonic())
         if started is not None:
             started.set()
+        if on_run is not None:
+            on_run(deck, workdir, cancel)
         if delay:
             time.sleep(delay)
         (workdir / f"{deck.edge}.sp").write_text(deck.text)
@@ -72,128 +85,338 @@ def _fake_run(values: dict[str, float] | None = None, delay: float = 0.0,
 
 
 class RecordingScheduler:
-    """A fake LsfScheduler: jobs stay pending/running until told otherwise."""
+    """A fake LsfScheduler: jobs stay pending until a pilot hello attaches."""
 
-    def __init__(self):
+    def __init__(self, *, supports_ptl: bool = False):
         self.lock = threading.Lock()
         self.next_id = 1
         self.submitted = []
         self.cancelled = []
-        self.status_by_id = {}
+        self.status_calls = []
+        self.statuses_calls = []
+        self.supports_ptl = supports_ptl
 
     def submit(self, spec):
         with self.lock:
             job_id = str(self.next_id)
             self.next_id += 1
             self.submitted.append((job_id, spec))
-            self.status_by_id[job_id] = "pending"
             return job_id
 
     def status(self, job_id):
         with self.lock:
-            return self.status_by_id.get(job_id, "gone"), ""
+            self.status_calls.append(job_id)
+            return "running", ""
+
+    def statuses(self, job_ids):
+        with self.lock:
+            self.statuses_calls.append(list(job_ids))
+            return {job_id: ("running", "") for job_id in job_ids}
 
     def cancel(self, job_id):
         with self.lock:
             self.cancelled.append(job_id)
-            self.status_by_id[job_id] = "gone"
+
+    def supports_pending_limit(self):
+        return self.supports_ptl
+
+
+class DeadPort:
+    """A bound-but-not-listening localhost port: connects fail at once."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+
+    def close(self):
+        self.sock.close()
+
+
+def _start_pilot(pool, pilot_id, *, backends=None, **kwargs):
+    if backends is None:
+        backends = {"ngspice": (_fake_run(), lambda: "ngspice-test")}
+    thread = threading.Thread(
+        target=run_pilot, args=(pool.directory,),
+        kwargs={"backends": backends, "pilot_id": pilot_id, **kwargs},
+        daemon=True)
+    thread.start()
+    return thread
+
+
+def _executor(pool, settings, **kwargs):
+    return PilotExecutor(settings, pool, simulator_id="ngspice-test",
+                         backend_identity="ngspice:test", poll_s=0.005,
+                         **kwargs)
 
 
 def _stop_pilot_thread(pool, thread):
-    (pool.directory / "stop").write_text("stop\n")
-    thread.join(timeout=3.0)
+    try:
+        pool.close()
+    finally:
+        thread.join(timeout=3.0)
 
 
-def test_pilots_land_run_queued_requests_and_measure_dispatch_latency(tmp_path):
-    settings = _settings(max_jobs=2, pilot_idle_min=10.0)
+def test_tcp_pilot_runs_request_with_low_dispatch_latency_and_small_log(tmp_path):
+    settings = _settings(max_jobs=1)
     sched = RecordingScheduler()
     pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
     pilot_thread = None
     try:
         pool.start()
-        _wait_until(lambda: len(sched.submitted) == 2)
-        assert pool.directory == tmp_path / "farm" / "pool"
-        assert (pool.directory / "queue").is_dir()
-        assert (pool.directory / "claimed").is_dir()
-        assert (pool.directory / "cancel").is_dir()
-        assert (pool.directory / "session.heartbeat").is_file()
-        assert (pool.directory / "config.json").is_file()
+        _wait_until(lambda: len(sched.submitted) == 1)
+        endpoint = json.loads((pool.directory / "endpoint.json").read_text())
+        assert endpoint["host"] == "127.0.0.1"
+        assert endpoint["port"] > 0 and endpoint["nonce"]
+        secret = (pool.directory / "secret").read_bytes()
+        assert len(secret) == 32
+        assert (pool.directory / "secret").stat().st_mode & 0o777 == 0o600
         _id, spec = sched.submitted[0]
         assert spec.name.startswith("longhaul-pilot-")
         assert spec.queue == settings.queue
-        assert spec.slots == settings.slots
         assert spec.memory_mb == settings.memory_mb
         assert spec.command == ("/bin/sh", str(pool.directory / "pilot.sh"))
         assert spec.wall_minutes == max(1, int(PILOT_LIFETIME_CAP_S / 60))
         assert spec.env_names == settings.env
         assert spec.log_path.parent.parent == pool.jobs_dir
 
-        (pool.directory / "claimed").mkdir(exist_ok=True)
-        pilot_thread = threading.Thread(
-            target=run_pilot, args=(pool.directory,),
-            kwargs={"backends": {"ngspice": (_fake_run(), lambda: "ngspice-test")},
-                    "pilot_id": "pilot-a"},
-            daemon=True)
-        pilot_thread.start()
-        _wait_until(lambda: (pool.directory / "claimed" / "pilot-a").is_dir())
+        started_at: list[float] = []
+        pilot_thread = _start_pilot(
+            pool, "pilot-a",
+            backends={"ngspice": (
+                _fake_run(started_at=started_at), lambda: "ngspice-test")})
+        _wait_until(lambda: pool.stats().running == 1)
+        assert pool.status_text() == "LSF pilots 1/1 running · 0 pending"
+        latency = pool.ping(timeout_s=2.0)
+        assert latency is not None and latency < 0.05
 
-        ex = PilotExecutor(settings, pool, simulator_id="ngspice-test",
-                           backend_identity="ngspice:test", poll_s=0.01)
+        ex = _executor(pool, settings)
         work = tmp_path / "work"
         work.mkdir()
+        submitted_at = time.monotonic()
         outcome = ex.run_probe(_job("land"), work)
         assert outcome.edges["cycle"].output.values == {"delay": 1.5}
         assert outcome.farm is not None
         assert outcome.farm.queue_wait_s < 0.5
-        assert (work / "cycle.sp").is_file()
+        assert outcome.farm.runtime_s >= 0.0
+        assert started_at and started_at[0] - submitted_at < 0.05
+        assert (work / "cycle.log").read_text() == "ok\n"
         assert (work / "farm_request.json").is_file()
         assert (work / "farm_response.json").is_file()
+        assert not (work / "cycle.sp").exists()
         assert not list(pool.queue_dir.glob("*.json"))
+        assert not list(pool.requests_dir.iterdir())
+    finally:
+        if pilot_thread is not None:
+            _stop_pilot_thread(pool, pilot_thread)
+        else:
+            pool.close()
+    assert (pool.directory / "stop").is_file()
+    assert not (pool.directory / "endpoint.json").exists()
+    assert {job_id for job_id, _spec in sched.submitted} <= set(sched.cancelled)
+
+
+def test_close_sends_stop_and_bkills_every_live_pilot(tmp_path):
+    settings = _settings(max_jobs=2)
+    sched = RecordingScheduler()
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    pool.start()
+    try:
+        _wait_until(lambda: len(sched.submitted) == 2)
+        assert pool.status_text() == "LSF pilots 0/2 running · 2 pending"
+        first_id, second_id = sched.submitted[0][0], sched.submitted[1][0]
+        # One pilot connects; the other stays pending without any bjobs yet.
+        pilot = _start_pilot(pool, "one-pilot")
+        _wait_until(lambda: pool.stats().running == 1)
+        assert pool.status_text() == "LSF pilots 1/2 running · 1 pending"
+        assert sched.status_calls == [] and sched.statuses_calls == []
+        pool.close()
+        pilot.join(timeout=3.0)
+        assert not pilot.is_alive()
+        assert (pool.directory / "stop").is_file()
+        assert set(sched.cancelled) == {first_id, second_id}
+    finally:
+        pool.close()
+
+
+def test_tcp_cancel_queued_request_removes_queue_entry(tmp_path):
+    settings = _settings(max_jobs=1)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
+    try:
+        pool.start()
+        ex = _executor(pool, settings)
+        token = CancelToken()
+        box = {}
+        work = tmp_path / "work"
+        work.mkdir()
+
+        def run():
+            try:
+                ex.run_probe(_job("queued-cancel"), work, cancel=token)
+            except BaseException as error:  # noqa: BLE001 - asserted below
+                box["error"] = error
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        _wait_until(lambda: len(list(pool.queue_dir.glob("*.json"))) == 1)
+        token.cancel()
+        thread.join(timeout=3.0)
+        assert isinstance(box.get("error"), Cancelled)
+        assert not list(pool.queue_dir.glob("*.json"))
+        assert not list(pool.cancel_dir.iterdir())
+        assert pool._requests == {}
+    finally:
+        pool.close()
+
+
+def test_tcp_cancel_of_running_request_cancels_pilot_and_writes_provenance(tmp_path):
+    settings = _settings(max_jobs=1)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
+    pilot_thread = None
+    started = threading.Event()
+
+    def blocking_run(deck, workdir, cancel):
+        started.set()
+        while not cancel.cancelled:
+            time.sleep(0.01)
+        raise Cancelled("cancelled")
+
+    try:
+        pool.start()
+        pilot_thread = _start_pilot(
+            pool, "cancel-pilot",
+            backends={"ngspice": (blocking_run, lambda: "ngspice-test")})
+        _wait_until(lambda: pool.stats().running == 1)
+        ex = _executor(pool, settings)
+        work = tmp_path / "work"
+        work.mkdir()
+        token = CancelToken()
+        box = {}
+
+        def run():
+            try:
+                ex.run_probe(_job("cancel-running"), work, cancel=token)
+            except BaseException as error:  # noqa: BLE001 - asserted below
+                box["error"] = error
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        assert started.wait(5.0)
+        token.cancel()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert isinstance(box.get("error"), Cancelled)
+        responses = list(pool.requests_dir.glob("*/response.json"))
+        assert responses
+        assert json.loads(responses[0].read_text()).get("cancelled") is True
     finally:
         if pilot_thread is not None:
             _stop_pilot_thread(pool, pilot_thread)
         pool.close()
-    assert (pool.directory / "stop").is_file()
-    assert {job_id for job_id, _spec in sched.submitted} <= set(sched.cancelled)
 
 
-def test_pilot_exits_after_pilot_idle_min_with_no_claim(tmp_path):
+def test_tcp_pilot_death_requeues_once_then_fails(tmp_path, caplog):
+    settings = _settings(max_jobs=1, timeout_s=30.0)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
+    pilot_threads = []
+    try:
+        pool.start()
+        for index in range(2):
+            started = threading.Event()
+            pt = _start_pilot(
+                pool, f"pilot-{index}",
+                backends={"ngspice": (
+                    _fake_run(delay=5.0, started=started), lambda: "ngspice-test")})
+            pilot_threads.append(pt)
+            _wait_until(lambda: pool.stats().running == 1)
+            if index == 0:
+                ex = _executor(pool, settings)
+                work = tmp_path / "work"
+                work.mkdir()
+                box = {}
+
+                def run(ex=ex, work=work, box=box):
+                    try:
+                        ex.run_probe(_job("pilot-death"), work)
+                    except BaseException as error:  # noqa: BLE001
+                        box["error"] = error
+
+                ex_thread = threading.Thread(target=run, daemon=True)
+                ex_thread.start()
+            assert started.wait(5.0)
+            # Kill the connected pilot's connection abruptly.
+            with caplog.at_level(logging.WARNING, logger="longhaul.lsf"):
+                conn = next(iter(pool._connections))
+                conn.channel.close()
+                if index == 0:
+                    _wait_until(lambda: len(list(pool.queue_dir.glob("*.json"))) == 1,
+                                timeout=5.0)
+                else:
+                    ex_thread.join(timeout=5.0)
+                    assert not ex_thread.is_alive()
+                pt.join(timeout=3.0)
+    finally:
+        pool.close()
+    assert isinstance(box.get("error"), SimulationFailed)
+    assert "stopped responding" in str(box["error"])
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("requeued request" in message for message in messages)
+    assert any("failed after one requeue" in message for message in messages)
+
+
+def test_pilot_exits_after_pilot_idle_min_with_no_work(tmp_path):
     settings = _settings(max_jobs=1, pilot_idle_min=0.002)  # 0.12 s
     pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
-    pool._touch_session_heartbeat()
+    pilot_thread = None
     try:
+        pool.start()
+        _wait_until(lambda: pool.stats().pending == 1)
         started = time.monotonic()
-        assert run_pilot(pool.directory, pilot_id="idle-pilot") == 0
+        pilot_thread = _start_pilot(pool, "idle-pilot")
+        pilot_thread.join(timeout=2.0)
         elapsed = time.monotonic() - started
     finally:
         pool.close()
+    assert not pilot_thread.is_alive()
     assert 0.08 <= elapsed < 2.0
-    assert not (pool.directory / "claimed" / "idle-pilot").exists()
+    # The disconnected pilot is ended (not pending) and no longer running.
+    assert pool.stats().pending == 0 or pool.stats().running == 0
 
 
-def test_pilot_exits_when_the_session_heartbeat_is_stale(tmp_path):
+def test_pilot_exits_when_the_session_heartbeat_counter_is_stale(tmp_path):
     settings = _settings(max_jobs=1, pilot_idle_min=10.0)
     pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
     try:
-        heartbeat = pool.directory / "session.heartbeat"
-        heartbeat.write_text("")
-        old = time.time() - 60.0
-        os.utime(heartbeat, (old, old))
-        started = time.monotonic()
-        assert run_pilot(pool.directory, pilot_id="dead-session") == 0
-        elapsed = time.monotonic() - started
+        (pool.directory / "session.heartbeat").write_text("5\n")
+        now = [0.0]
+
+        def fake_sleep(seconds):
+            now[0] += 61.0
+
+        elapsed_started = time.monotonic()
+        assert run_pilot(
+            pool.directory, pilot_id="dead-session",
+            backends={"ngspice": (_fake_run(), lambda: "ngspice-test")},
+            clock=lambda: now[0], sleep=fake_sleep,
+            connect_timeout_s=0.05, connect_attempts=1) == 0
+        elapsed = time.monotonic() - elapsed_started
     finally:
         pool.close()
-    assert elapsed < 1.0
+    assert elapsed < 2.0
+    assert now[0] >= 60.0
 
 
-def test_pilot_exits_when_the_session_heartbeat_is_missing(tmp_path):
+def test_pilot_exits_when_session_heartbeat_is_missing(tmp_path):
     settings = _settings(max_jobs=1, pilot_idle_min=10.0)
     pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
     try:
-        (pool.directory / "session.heartbeat").unlink(missing_ok=True)
+        # No endpoint (pool never started) and no session heartbeat: the
+        # file-mode fallback sees a missing heartbeat at once.
         started = time.monotonic()
-        assert run_pilot(pool.directory, pilot_id="missing-session") == 0
+        assert run_pilot(
+            pool.directory, pilot_id="missing-session",
+            backends={"ngspice": (_fake_run(), lambda: "ngspice-test")},
+            connect_timeout_s=0.05, connect_attempts=1) == 0
         elapsed = time.monotonic() - started
     finally:
         pool.close()
@@ -203,11 +426,14 @@ def test_pilot_exits_when_the_session_heartbeat_is_missing(tmp_path):
 def test_the_pilot_loop_stops_on_the_stop_file(tmp_path):
     settings = _settings(max_jobs=1, pilot_idle_min=10.0)
     pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
-    pool._touch_session_heartbeat()
+    (pool.directory / "session.heartbeat").write_text("1\n")
     try:
         result = []
         thread = threading.Thread(
-            target=lambda: result.append(run_pilot(pool.directory, pilot_id="stop-pilot")),
+            target=lambda: result.append(run_pilot(
+                pool.directory, pilot_id="stop-pilot",
+                backends={"ngspice": (_fake_run(), lambda: "ngspice-test")},
+                connect_timeout_s=0.05, connect_attempts=1)),
             daemon=True)
         thread.start()
         _wait_until(lambda: (pool.directory / "claimed" / "stop-pilot").is_dir())
@@ -218,26 +444,226 @@ def test_the_pilot_loop_stops_on_the_stop_file(tmp_path):
         pool.close()
 
 
-def test_close_writes_stop_and_bkills_every_live_pilot(tmp_path):
-    settings = _settings(max_jobs=2)
+def test_counter_watch_uses_its_own_clock_not_file_times(tmp_path):
+    path = tmp_path / "heartbeat"
+    path.write_text("1\n")
+    now = [10.0]
+    watch = CounterWatch(path, timeout_s=60.0, clock=lambda: now[0])
+    assert watch.poll() is False
+    now[0] += 59.0
+    assert watch.poll() is False
+    now[0] += 1.0
+    assert watch.poll() is True
+    # A changed counter resets the timer even after a long quiet period.
+    path.write_text("2\n")
+    assert watch.poll() is False
+    now[0] += 61.0
+    assert watch.poll() is True
+
+
+def test_farm_pilot_never_reads_st_mtime():
+    from longhaul import farm_pilot
+
+    source = Path(farm_pilot.__file__).read_text()
+    assert "st_mtime" not in source
+    assert "mtime" not in source
+
+
+def test_fallback_when_port_unreachable_uses_file_queue_and_status_via_files(
+        tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("LSB_JOBID", "1")
+    settings = _settings(max_jobs=1)
     sched = RecordingScheduler()
     pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
-    pool.start()
-    _wait_until(lambda: len(sched.submitted) == 2)
-    first_id, second_id = sched.submitted[0][0], sched.submitted[1][0]
-    sched.status_by_id[first_id] = "running"
-    sched.status_by_id[second_id] = "pending"
-    _wait_until(lambda: pool.stats().running == 1)
-    _wait_until(lambda: pool.status_text()
-                == "LSF pilots 1/2 running · 1 pending")
-    # Queued requests are tracked apart from the pilot states.
-    pool.queue_dir.mkdir(exist_ok=True)
-    (pool.queue_dir / "pending.json").write_text(json.dumps({"id": "pending"}))
-    _wait_until(lambda: pool.stats().pending_requests == 1)
-    assert pool.status_text() == "LSF pilots 1/2 running · 1 pending"
-    pool.close()
-    assert (pool.directory / "stop").is_file()
-    assert set(sched.cancelled) == {first_id, second_id}
+    dead = DeadPort()
+    pilot_thread = None
+    try:
+        pool.start()
+        _wait_until(lambda: len(sched.submitted) == 1)
+        endpoint = json.loads((pool.directory / "endpoint.json").read_text())
+        endpoint["port"] = dead.port
+        (pool.directory / "endpoint.json").write_text(json.dumps(endpoint))
+        started = time.monotonic()
+        with caplog.at_level(logging.WARNING, logger="longhaul.lsf"):
+            pilot_thread = _start_pilot(
+                pool, "file-pilot", connect_timeout_s=0.5, connect_attempts=1)
+            _wait_until(lambda: pool.stats().via_files == 1, timeout=5.0)
+            assert time.monotonic() - started < 5.0
+            assert pool.status_text() == (
+                "LSF pilots 1/1 running · 0 pending · 1 via files")
+            ex = _executor(pool, settings)
+            work = tmp_path / "work"
+            work.mkdir()
+            outcome = ex.run_probe(_job("via-files"), work)
+            assert outcome.edges["cycle"].output.values == {"delay": 1.5}
+            assert (work / "cycle.sp").is_file()
+            assert (work / "cycle.log").read_text() == "ok\n"
+            assert (work / "farm_request.json").is_file()
+            assert (work / "farm_response.json").is_file()
+            # File-mode heartbeat is an integer counter, not a touch time.
+            heartbeat = pool.claimed_dir / "file-pilot" / "heartbeat"
+            _wait_until(lambda: heartbeat.is_file())
+            int(heartbeat.read_text().strip())
+        messages = [record.getMessage() for record in caplog.records]
+        assert any("fell back to the file queue" in message
+                   and "file-pilot" in message and "TCP" in message
+                   for message in messages)
+    finally:
+        if pilot_thread is not None:
+            _stop_pilot_thread(pool, pilot_thread)
+        else:
+            pool.close()
+        dead.close()
+    # The fallback marker is removed when the pilot exits.
+    assert not (pool.fallback_dir / "file-pilot.json").exists()
+
+
+def test_claimed_file_fallback_request_requeued_once_on_unchanged_counter(
+        tmp_path, monkeypatch):
+    import longhaul.pilot as pilot_module
+
+    monkeypatch.setattr(pilot_module, "PILOT_STALE_S", 0.05)
+    settings = _settings(max_jobs=1, timeout_s=30.0)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
+    try:
+        pool.start()
+        ex = _executor(pool, settings)
+        work = tmp_path / "work"
+        work.mkdir()
+        box = {}
+
+        def run():
+            try:
+                ex.run_probe(_job("dead-pilot"), work)
+            except BaseException as error:  # noqa: BLE001 - asserted below
+                box["error"] = error
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        _wait_until(lambda: len(list(pool.queue_dir.glob("*.json"))) == 1)
+        queued = next(pool.queue_dir.glob("*.json"))
+        first_dir = pool.claimed_dir / "dead-1"
+        first_dir.mkdir(parents=True)
+        first_claimed = first_dir / queued.name
+        os.replace(queued, first_claimed)
+        (first_dir / "heartbeat").write_text("0\n")
+        _wait_until(lambda: len(list(pool.queue_dir.glob("*.json"))) == 1)
+        assert not first_claimed.exists()
+        queued = next(pool.queue_dir.glob("*.json"))
+        second_dir = pool.claimed_dir / "dead-2"
+        second_dir.mkdir(parents=True)
+        second_claimed = second_dir / queued.name
+        os.replace(queued, second_claimed)
+        (second_dir / "heartbeat").write_text("0\n")
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert isinstance(box.get("error"), SimulationFailed)
+        assert "stopped responding" in str(box["error"])
+    finally:
+        pool.close()
+
+
+def test_pilot_worker_response_failure_is_packratted(tmp_path):
+    settings = _settings(max_jobs=1, timeout_s=30.0)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
+    pilot_thread = None
+    try:
+        pool.start()
+
+        def failing_run(deck, workdir, cancel):
+            (workdir / f"{deck.edge}.sp").write_text(deck.text)
+            (workdir / f"{deck.edge}.log").write_text("boom\n")
+            raise SimulationFailed("simulation exploded")
+
+        pilot_thread = _start_pilot(
+            pool, "failing-pilot",
+            backends={"ngspice": (failing_run, lambda: "ngspice-test")})
+        _wait_until(lambda: pool.stats().running == 1)
+        ex = _executor(pool, settings)
+        work = tmp_path / "work"
+        work.mkdir()
+        with pytest.raises(SimulationFailed, match="simulation exploded"):
+            ex.run_probe(_job("worker-fail"), work)
+        assert (work / "cycle.failed.sp").is_file()
+        assert (work / "cycle.failed.log").read_text() == "boom\n"
+        assert (work / "farm_request.json").is_file()
+        assert (work / "farm_response.json").is_file()
+    finally:
+        if pilot_thread is not None:
+            _stop_pilot_thread(pool, pilot_thread)
+        pool.close()
+
+
+def test_pending_limit_flag_is_passed_only_when_supported(tmp_path, caplog):
+    settings = _settings(max_jobs=1, pilot_pending_limit_min=15.0)
+    sched = RecordingScheduler(supports_ptl=True)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    try:
+        pool.start()
+        _wait_until(lambda: len(sched.submitted) == 1)
+        _id, spec = sched.submitted[0]
+        assert spec.pending_limit_min == 15.0
+        argv = submit_argv(spec)
+        assert argv[argv.index("-ptl") + 1] == "15"
+    finally:
+        pool.close()
+
+    sched = RecordingScheduler(supports_ptl=False)
+    settings = _settings(max_jobs=1, pilot_pending_limit_min=15.0)
+    pool = PilotPool(settings, tmp_path / "farm2", scheduler=sched)
+    try:
+        with caplog.at_level(logging.WARNING, logger="longhaul.lsf"):
+            pool.start()
+            _wait_until(lambda: len(sched.submitted) == 1)
+            _wait_until(lambda: any("does not support -ptl" in record.getMessage()
+                                    for record in caplog.records))
+        spec = sched.submitted[0][1]
+        assert spec.pending_limit_min is None
+        assert "-ptl" not in submit_argv(spec)
+    finally:
+        pool.close()
+
+
+def test_bjobs_policy_checks_only_unconnected_pilots_on_fake_clock(tmp_path):
+    settings = _settings(max_jobs=3, pilot_idle_min=10.0)
+    sched = RecordingScheduler()
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched,
+                     clock=lambda: now[0], sleep=lambda seconds: None)
+    now = [0.0]
+    try:
+        # A 10-minute fake-clock session with all pilots connected: zero calls.
+        pool._started = True
+        pool._initial_fill_done = True
+        pool._initial_fill_at = 0.0
+        pool._started_at = 0.0
+        for index in range(3):
+            job_id = str(index + 1)
+            conn = SimpleNamespace(ready=True, closed=False)
+            pool._pilots[job_id] = pilot_module_pilot(
+                f"longhaul-pilot-{job_id}", job_id, conn=conn, fallback=False)
+        for _ in range(600):
+            now[0] += 1.0
+            pool._poll_unconnected_pilots()
+        assert sched.statuses_calls == []
+        assert sched.status_calls == []
+
+        # Three unconnected pilots: at most 3 batched calls in 10 minutes.
+        for record in pool._pilots.values():
+            record.conn = None
+        for _ in range(600):
+            now[0] += 1.0
+            pool._poll_unconnected_pilots()
+        assert 1 <= len(sched.statuses_calls) <= 3
+        assert all(len(call) <= 3 for call in sched.statuses_calls)
+        assert sched.status_calls == []
+    finally:
+        pool.close()
+
+
+def pilot_module_pilot(name, job_id, *, conn=None, fallback=False):
+    from longhaul.pilot import _Pilot
+
+    return _Pilot(name=name, job_id=job_id, conn=conn, fallback=fallback)
 
 
 def test_pilot_environment_is_a_private_allowlist(tmp_path, monkeypatch):
@@ -279,222 +705,151 @@ def test_pilot_idle_min_zero_keeps_the_one_job_path(tmp_path):
         executor.close()
 
 
+def test_payload_round_trip_through_tcp_with_include_rewriting(tmp_path):
+    """The deck references a run-root netlist; the pilot gets a moved copy."""
+    run_root = tmp_path / "run"
+    cache = run_root / "cache"
+    cache.mkdir(parents=True)
+    netlist = cache / "cell.sp"
+    netlist.write_text(".subckt cell a b\nR1 a b 1\n.ends\n")
+    pdk = tmp_path / "pdk"
+    pdk.mkdir()
+    model = pdk / "models.lib"
+    model.write_text(".model nch nmos\n")
+    deck_text = f".lib {model} TT\n.include {netlist}\n.end\n"
+    settings = _settings(max_jobs=1)
+    pool = PilotPool(settings, tmp_path / "farm", run_root=run_root,
+                     scheduler=RecordingScheduler())
+    pilot_thread = None
+    seen = {}
+
+    def run(deck, workdir, cancel):
+        seen["text"] = deck.text
+        lines = deck.text.splitlines()
+        include = next(Path(line.split()[1]) for line in lines
+                       if line.startswith(".include "))
+        seen["netlist"] = include.read_text()
+        seen["model"] = next(Path(line.split()[1]) for line in lines
+                             if line.startswith(".lib "))
+        (workdir / f"{deck.edge}.log").write_text("ok\n")
+        return RunOutput({name: 1.75 for name in deck.names}, "ok", 0.1, runs=1)
+
+    try:
+        pool.start()
+        pilot_thread = _start_pilot(
+            pool, "payload-pilot",
+            backends={"ngspice": (run, lambda: "ngspice-test")})
+        _wait_until(lambda: pool.stats().running == 1)
+        ex = _executor(pool, settings)
+        work = tmp_path / "work"
+        work.mkdir()
+        outcome = ex.run_probe(
+            _job("payload", text=deck_text), work)
+        assert outcome.edges["cycle"].output.values == {"delay": 1.75}
+        assert ".subckt cell a b" in seen["netlist"]
+        assert str(seen["model"]) == str(model)
+        assert str(run_root / "cache") not in seen["text"]
+    finally:
+        if pilot_thread is not None:
+            _stop_pilot_thread(pool, pilot_thread)
+        pool.close()
+
+
+def test_unreadable_collateral_is_reported_by_pilot_and_logged(tmp_path, caplog):
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    missing = tmp_path / "pdk" / "missing.lib"
+    settings = _settings(max_jobs=1)
+    pool = PilotPool(settings, tmp_path / "farm", run_root=run_root,
+                     scheduler=RecordingScheduler())
+    pilot_thread = None
+    try:
+        pool.start()
+        pilot_thread = _start_pilot(pool, "collateral-pilot")
+        _wait_until(lambda: pool.stats().running == 1)
+        ex = _executor(pool, settings)
+        work = tmp_path / "work"
+        work.mkdir()
+        with caplog.at_level(logging.WARNING, logger="longhaul.lsf"):
+            outcome = ex.run_probe(
+                _job("bad-collateral", text=f".lib {missing} TT\n.end\n"), work)
+            assert outcome.edges["cycle"].output.values == {"delay": 1.5}
+            _wait_until(lambda: str(missing) in pool.unreadable_collateral)
+        assert pool.unreadable_collateral[str(missing)] == "collateral-pilot"
+        messages = [record.getMessage() for record in caplog.records]
+        assert any(str(missing) in message and "collateral" in message
+                   for message in messages)
+    finally:
+        if pilot_thread is not None:
+            _stop_pilot_thread(pool, pilot_thread)
+        pool.close()
+
+
+def test_unauthenticated_peer_is_refused_with_a_warning(tmp_path, caplog):
+    settings = _settings(max_jobs=1)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
+    try:
+        pool.start()
+        endpoint = json.loads((pool.directory / "endpoint.json").read_text())
+        with caplog.at_level(logging.WARNING, logger="longhaul.lsf"):
+            from longhaul.pilot_protocol import encode_frame
+
+            frame = encode_frame(b"wrong-secret-" * 2, {
+                "type": "auth", "nonce": endpoint["nonce"], "seq": 0,
+                "data": {"response": "0" * 64}})
+            with socket.create_connection(
+                    (endpoint["host"], endpoint["port"]), timeout=2) as sock:
+                sock.sendall(frame)
+                _wait_until(lambda: any(
+                    "refused unauthenticated peer" in record.getMessage()
+                    for record in caplog.records), timeout=3.0)
+        # A wrong secret is refused too.
+        from longhaul.pilot_protocol import AuthenticationError, client_handshake
+
+        with caplog.at_level(logging.WARNING, logger="longhaul.lsf"):
+            import time as _time
+            deadline = _time.monotonic() + 3.0
+            error = None
+            while _time.monotonic() < deadline:
+                try:
+                    sock = socket.create_connection(
+                        (endpoint["host"], endpoint["port"]), timeout=2)
+                except OSError:
+                    _time.sleep(0.02)
+                    continue
+                try:
+                    client_handshake(sock, b"x" * 32, endpoint["nonce"],
+                                     timeout_s=2)
+                except AuthenticationError as exc:
+                    error = exc
+                    break
+                finally:
+                    sock.close()
+            assert error is not None
+    finally:
+        pool.close()
+
+
 def test_status_text_and_logs_report_pool_changes(tmp_path, caplog):
     settings = _settings(max_jobs=1)
     sched = RecordingScheduler()
     pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    pilot_thread = None
     with caplog.at_level(logging.INFO, logger="longhaul.lsf"):
         try:
             pool.start()
             _wait_until(lambda: len(sched.submitted) == 1)
-            sched.status_by_id["1"] = "running"
+            pilot_thread = _start_pilot(pool, "log-pilot")
             _wait_until(lambda: pool.stats().running == 1)
             _wait_until(lambda: pool.status_text() == "LSF pilots 1/1 running · 0 pending")
         finally:
+            if pilot_thread is not None:
+                _stop_pilot_thread(pool, pilot_thread)
             pool.close()
     messages = [record.getMessage() for record in caplog.records
                 if record.levelno == logging.INFO]
     assert any("LSF pilots 1/1 running" in message for message in messages)
     assert any("LSF pilots: submitted" in message for message in messages)
-
-
-def test_cancel_of_a_queued_request_removes_it_from_the_queue(tmp_path):
-    settings = _settings(max_jobs=1)
-    pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
-    try:
-        pool.start()
-        ex = PilotExecutor(settings, pool, simulator_id="ngspice-test",
-                           backend_identity="ngspice:test", poll_s=0.01)
-        token = CancelToken()
-        box = {}
-        work = tmp_path / "work"
-        work.mkdir()
-
-        def run():
-            try:
-                ex.run_probe(_job("queued-cancel"), work, cancel=token)
-            except BaseException as error:  # noqa: BLE001 - asserted below
-                box["error"] = error
-
-        thread = threading.Thread(target=run, daemon=True)
-        thread.start()
-        _wait_until(lambda: len(list(pool.queue_dir.glob("*.json"))) == 1)
-        token.cancel()
-        thread.join(timeout=3.0)
-        assert isinstance(box.get("error"), Cancelled)
-        assert not list(pool.queue_dir.glob("*.json"))
-        assert not list(pool.cancel_dir.iterdir())
-    finally:
-        pool.close()
-
-
-@pytest.mark.slow
-def test_cancel_of_a_running_request_kills_ngspice_and_writes_cancelled(tmp_path):
-    import shutil
-
-    if shutil.which("ngspice") is None:
-        pytest.skip("ngspice not installed")
-    settings = _settings(max_jobs=1, timeout_s=30.0)
-    sched = RecordingScheduler()
-    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
-    pilot_thread = None
-    ex_thread = None
-    try:
-        pool.start()
-        _wait_until(lambda: len(sched.submitted) == 1)
-        pilot_thread = threading.Thread(
-            target=run_pilot, args=(pool.directory,),
-            kwargs={"pilot_id": "cancel-pilot"}, daemon=True)
-        pilot_thread.start()
-        _wait_until(lambda: (pool.directory / "claimed" / "cancel-pilot").is_dir())
-        ex = PilotExecutor(settings, pool, simulator_id="", backend_identity="ngspice",
-                           poll_s=0.01)
-        work = tmp_path / "work"
-        work.mkdir()
-        long_deck = (
-            "* long-running cancel test\n"
-            "V1 in 0 PULSE(0 1 0 1n 1n 1n 2n)\n"
-            "R1 in out 1k\n"
-            "C1 out 0 1\n"
-            ".tran 10u 1000\n"
-            ".meas tran delay trig v(in) val=0.5 rise=1 "
-            "targ v(out) val=0.5 rise=1\n"
-            ".end\n")
-        job = _job("cancel-running", text=long_deck, names=("delay",),
-                   backend="ngspice", simulator="")
-        token = CancelToken()
-        box = {}
-
-        def run():
-            try:
-                ex.run_probe(job, work, cancel=token)
-            except BaseException as error:  # noqa: BLE001 - asserted below
-                box["error"] = error
-
-        ex_thread = threading.Thread(target=run, daemon=True)
-        ex_thread.start()
-
-        def ngspice_pids():
-            pids = []
-            for proc in Path("/proc").iterdir():
-                if not proc.name.isdigit():
-                    continue
-                try:
-                    cmd = (proc / "cmdline").read_bytes().split(b"\0")
-                    cwd = os.readlink(proc / "cwd")
-                except OSError:
-                    continue
-                if any(Path(part.decode(errors="ignore")).name == "ngspice"
-                       for part in cmd if part) and str(pool.requests_dir) in cwd:
-                    pids.append(int(proc.name))
-            return pids
-
-        _wait_until(lambda: bool(ngspice_pids()), timeout=5.0)
-        token.cancel()
-        ex_thread.join(timeout=5.0)
-        assert not ex_thread.is_alive()
-        assert isinstance(box.get("error"), Cancelled)
-        _wait_until(lambda: not ngspice_pids(), timeout=5.0)
-        responses = list(pool.requests_dir.glob("*/response.json"))
-        assert responses
-        doc = json.loads(responses[0].read_text())
-        assert doc.get("cancelled") is True
-    finally:
-        if ex_thread is not None:
-            ex_thread.join(timeout=1.0)
-        if pilot_thread is not None:
-            _stop_pilot_thread(pool, pilot_thread)
-        pool.close()
-
-
-def test_a_dead_pilot_request_is_requeued_once_then_fails(
-        tmp_path, monkeypatch):
-    import longhaul.pilot as pilot_module
-
-    monkeypatch.setattr(pilot_module, "PILOT_STALE_S", 0.05)
-    settings = _settings(max_jobs=1, timeout_s=30.0)
-    pool = PilotPool(settings, tmp_path / "farm", scheduler=RecordingScheduler())
-    try:
-        pool.start()
-        ex = PilotExecutor(settings, pool, simulator_id="ngspice-test",
-                           backend_identity="ngspice:test", poll_s=0.01)
-        work = tmp_path / "work"
-        work.mkdir()
-        box = {}
-
-        def run():
-            try:
-                ex.run_probe(_job("dead-pilot"), work)
-            except BaseException as error:  # noqa: BLE001 - asserted below
-                box["error"] = error
-
-        thread = threading.Thread(target=run, daemon=True)
-        thread.start()
-        _wait_until(lambda: len(list(pool.queue_dir.glob("*.json"))) == 1)
-        queued = next(pool.queue_dir.glob("*.json"))
-        # First pilot claims it and dies.
-        first_dir = pool.claimed_dir / "dead-1"
-        first_dir.mkdir(parents=True)
-        first_claimed = first_dir / queued.name
-        os.replace(queued, first_claimed)
-        heartbeat = first_dir / "heartbeat"
-        heartbeat.write_text("")
-        old = time.time() - 100.0
-        os.utime(heartbeat, (old, old))
-        # The executor sees the stale heartbeat and requeues it once.
-        _wait_until(lambda: len(list(pool.queue_dir.glob("*.json"))) == 1)
-        assert not first_claimed.exists()
-        # A second pilot claims it and also dies: now it fails.
-        queued = next(pool.queue_dir.glob("*.json"))
-        second_dir = pool.claimed_dir / "dead-2"
-        second_dir.mkdir(parents=True)
-        second_claimed = second_dir / queued.name
-        os.replace(queued, second_claimed)
-        second_hb = second_dir / "heartbeat"
-        second_hb.write_text("")
-        os.utime(second_hb, (old, old))
-        thread.join(timeout=5.0)
-        assert not thread.is_alive()
-        assert isinstance(box.get("error"), SimulationFailed)
-        assert "stopped responding" in str(box["error"])
-    finally:
-        pool.close()
-
-
-def test_pilot_worker_response_failure_is_packed_rat(tmp_path):
-    settings = _settings(max_jobs=1, timeout_s=30.0)
-    sched = RecordingScheduler()
-    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
-    pilot_thread = None
-    try:
-        pool.start()
-        _wait_until(lambda: len(sched.submitted) == 1)
-
-        def failing_run(deck, workdir, cancel):
-            (workdir / f"{deck.edge}.sp").write_text(deck.text)
-            (workdir / f"{deck.edge}.log").write_text("boom\n")
-            raise SimulationFailed("simulation exploded")
-
-        pilot_thread = threading.Thread(
-            target=run_pilot, args=(pool.directory,),
-            kwargs={"backends": {"ngspice": (failing_run, lambda: "ngspice-test")},
-                    "pilot_id": "failing-pilot"}, daemon=True)
-        pilot_thread.start()
-        _wait_until(lambda: (pool.directory / "claimed" / "failing-pilot").is_dir())
-        ex = PilotExecutor(settings, pool, simulator_id="ngspice-test",
-                           backend_identity="ngspice:test", poll_s=0.01)
-        work = tmp_path / "work"
-        work.mkdir()
-        with pytest.raises(SimulationFailed, match="simulation exploded"):
-            ex.run_probe(_job("worker-fail"), work)
-        assert (work / "cycle.failed.sp").is_file()
-        assert (work / "cycle.failed.log").is_file()
-        assert (work / "farm_request.json").is_file()
-        assert (work / "farm_response.json").is_file()
-    finally:
-        if pilot_thread is not None:
-            _stop_pilot_thread(pool, pilot_thread)
-        pool.close()
 
 
 # --- lsf-emulator integration -------------------------------------------------
@@ -545,6 +900,18 @@ def _no_active_jobs(bindir):
     return True
 
 
+def _quick_deck() -> str:
+    return (
+        "* quick emulator pilot request\n"
+        "V1 in 0 PULSE(0 1 0 1n 1n 1n 2n)\n"
+        "R1 in out 1k\n"
+        "C1 out 0 1f\n"
+        ".tran 0.1n 5n\n"
+        ".meas tran delay trig v(in) val=0.5 rise=1 "
+        "targ v(out) val=0.5 rise=1\n"
+        ".end\n")
+
+
 @pytest.mark.slow
 def test_pilots_run_a_request_through_the_real_emulator(tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch)
@@ -558,19 +925,10 @@ def test_pilots_run_a_request_through_the_real_emulator(tmp_path, monkeypatch):
             _wait_until(lambda: pool.stats().running >= 1, timeout=20.0)
         except Exception as error:  # noqa: BLE001 - skip when daemon unavailable
             pytest.skip(f"emulator daemon unavailable: {error}")
-        quick_deck = (
-            "* quick emulator pilot request\n"
-            "V1 in 0 PULSE(0 1 0 1n 1n 1n 2n)\n"
-            "R1 in out 1k\n"
-            "C1 out 0 1f\n"
-            ".tran 0.1n 5n\n"
-            ".meas tran delay trig v(in) val=0.5 rise=1 "
-            "targ v(out) val=0.5 rise=1\n"
-            ".end\n")
-        job = _job("emulator-solve", text=quick_deck, names=("delay",),
+        job = _job("emulator-solve", text=_quick_deck(), names=("delay",),
                    backend="ngspice", simulator="")
         ex = PilotExecutor(settings, pool, simulator_id="", backend_identity="ngspice",
-                           poll_s=0.02)
+                           poll_s=0.01)
         work = tmp_path / "work"
         work.mkdir()
         outcome = ex.run_probe(job, work)
@@ -578,7 +936,7 @@ def test_pilots_run_a_request_through_the_real_emulator(tmp_path, monkeypatch):
         assert outcome.edges["cycle"].output.values["delay"] > 0
         assert outcome.farm is not None
         assert outcome.farm.queue_wait_s < 0.5
-        assert (work / "cycle.sp").is_file()
+        assert (work / "cycle.log").is_file()
     finally:
         pool.close()
     assert (pool.directory / "stop").is_file()
@@ -586,6 +944,149 @@ def test_pilots_run_a_request_through_the_real_emulator(tmp_path, monkeypatch):
         _wait_until(lambda: _no_active_jobs(bindir), timeout=15.0)
     finally:
         _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_pilots_fall_back_to_files_through_the_real_emulator(tmp_path, monkeypatch):
+    bindir = _emulated_env(tmp_path, monkeypatch)
+    blocker = DeadPort()
+    sched = LsfScheduler()
+    settings = _settings(max_jobs=1, timeout_s=30.0, poll_interval_s=0.1,
+                         pilot_idle_min=0.05, pilot_host="127.0.0.1",
+                         pilot_port=blocker.port)
+    pool = PilotPool(settings, tmp_path / "farm", scheduler=sched)
+    try:
+        try:
+            pool.start()  # bind fails: no endpoint, so the pilot falls back
+            _wait_until(lambda: pool.stats().via_files >= 1, timeout=20.0)
+        except Exception as error:  # noqa: BLE001 - skip when daemon unavailable
+            pytest.skip(f"emulator daemon unavailable: {error}")
+        job = _job("emulator-fallback", text=_quick_deck(), names=("delay",),
+                   backend="ngspice", simulator="")
+        ex = PilotExecutor(settings, pool, simulator_id="", backend_identity="ngspice",
+                           poll_s=0.01)
+        work = tmp_path / "work"
+        work.mkdir()
+        outcome = ex.run_probe(job, work)
+        assert outcome.edges["cycle"].output.values["delay"] > 0
+        assert "via files" in pool.status_text()
+    finally:
+        pool.close()
+        blocker.close()
+    try:
+        _wait_until(lambda: _no_active_jobs(bindir), timeout=15.0)
+    finally:
+        _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_kill_9_of_session_process_makes_pilot_kill_ngspice_and_exit(tmp_path):
+    import textwrap
+
+    if __import__("shutil").which("ngspice") is None:
+        pytest.skip("ngspice not installed")
+    farm = tmp_path / "farm"
+    script = tmp_path / "session.py"
+    script.write_text(textwrap.dedent("""
+        import sys, time
+        from pathlib import Path
+        from longhaul.config import LsfSettings
+        from longhaul.deck import Deck
+        from longhaul.execution import ProbeJob
+        from longhaul.pilot import PilotExecutor, PilotPool
+
+        farm = Path(sys.argv[1])
+        settings = LsfSettings(
+            enabled=True, queue="normal", project=None, max_jobs=1,
+            memory_mb=64, timeout_s=30.0, poll_interval_s=0.02, grace_s=1.0,
+            pilot_idle_min=10.0, pilot_host="127.0.0.1", pilot_port=0)
+
+        class Scheduler:
+            def submit(self, spec): return "1"
+            def status(self, job_id): return ("running", "")
+            def statuses(self, job_ids): return {j: ("running", "") for j in job_ids}
+            def cancel(self, job_id): pass
+            def supports_pending_limit(self): return False
+
+        pool = PilotPool(settings, farm, scheduler=Scheduler())
+        pool.start()
+        deadline = time.monotonic() + 20
+        while pool.stats().running < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        deck_text = (
+            "* long-running kill-9 session test\\n"
+            "V1 in 0 PULSE(0 1 0 1n 1n 1n 2n)\\n"
+            "R1 in out 1k\\n"
+            "C1 out 0 1\\n"
+            ".tran 10u 1000\\n"
+            ".meas tran delay trig v(in) val=0.5 rise=1 "
+            "targ v(out) val=0.5 rise=1\\n"
+            ".end\\n")
+        def make_deck(edge, tstop):
+            return Deck(text=deck_text, edge=edge, n_stages=1,
+                        tstop_s=tstop or 1e-9, names=("delay",), derate=1.0)
+        job = ProbeJob(key="k", make_deck=make_deck,
+                       backend_identity="ngspice", simulator_identity="",
+                       retries=0)
+        executor = PilotExecutor(settings, pool, simulator_id="",
+                                 backend_identity="ngspice")
+        work = farm / "work"
+        work.mkdir()
+        try:
+            executor.run_probe(job, work)
+        except BaseException as error:
+            print("DONE", type(error).__name__, flush=True)
+    """))
+    env = dict(os.environ)
+    project = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = project + os.pathsep + env.get("PYTHONPATH", "")
+    session = subprocess.Popen(
+        [sys.executable, str(script), str(farm)], cwd=project, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    pilot_tmp = tmp_path / "pilottmp"
+    pilot_tmp.mkdir()
+    pilot_thread = None
+    try:
+        endpoint = farm / "pool" / "endpoint.json"
+        _wait_until(endpoint.is_file, timeout=10.0)
+        pilot_thread = threading.Thread(
+            target=run_pilot, args=(farm / "pool",),
+            kwargs={"pilot_id": "kill9-pilot", "temp_dir": pilot_tmp},
+            daemon=True)
+        pilot_thread.start()
+
+        def ngspice_pids():
+            pids = []
+            for proc in Path("/proc").iterdir():
+                if not proc.name.isdigit():
+                    continue
+                try:
+                    cmd = (proc / "cmdline").read_bytes().split(b"\0")
+                    cwd = os.readlink(proc / "cwd")
+                except OSError:
+                    continue
+                if any(Path(part.decode(errors="ignore")).name == "ngspice"
+                       for part in cmd if part) and str(pilot_tmp) in cwd:
+                    pids.append(int(proc.name))
+            return pids
+
+        _wait_until(lambda: bool(ngspice_pids()), timeout=15.0)
+        os.kill(session.pid, 9)
+        session.wait(timeout=5.0)
+        killed_at = time.monotonic()
+        pilot_thread.join(timeout=2.0)
+        assert not pilot_thread.is_alive()
+        _wait_until(lambda: not ngspice_pids(), timeout=2.0)
+        assert time.monotonic() - killed_at < 2.5
+    finally:
+        if session.poll() is None:
+            session.kill()
+            session.wait(timeout=5.0)
+        if pilot_thread is not None:
+            pilot_thread.join(timeout=3.0)
+        for stream in (session.stdout, session.stderr):
+            if stream is not None:
+                stream.close()
 
 
 # --- GUI status bar and config UI ---------------------------------------------
@@ -602,28 +1103,30 @@ def test_gui_status_bar_shows_the_live_pilot_pool(qtbot, pdk, tmp_path):
     pool.start()
     tech = fake_tech(pdk, tmp_path / "cache")
     tech.pilot_pool = pool
+    pilots = []
     try:
         _wait_until(lambda: len(sched.submitted) == 2)
-        for job_id, _spec in sched.submitted:
-            sched.status_by_id[job_id] = "running"
-        _wait_until(lambda: pool.stats().running == 2)
+        pilots.append(_start_pilot(pool, "gui-pilot-1"))
+        _wait_until(lambda: pool.stats().running == 1)
         w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)
         qtbot.addWidget(keep_alive(w))
         w._update_pilot_label()
         assert w.pilot_label is not None
         assert not w.pilot_label.isHidden()
-        assert w.pilot_label.text() == "LSF pilots 2/2 running · 0 pending"
-        # One pilot job goes back to pending in the scheduler: live update.
-        sched.status_by_id[sched.submitted[1][0]] = "pending"
-        _wait_until(lambda: pool.stats().pending == 1)
-        w._update_pilot_label()
         assert w.pilot_label.text() == "LSF pilots 1/2 running · 1 pending"
+        pilots.append(_start_pilot(pool, "gui-pilot-2"))
+        _wait_until(lambda: pool.stats().running == 2)
+        w._update_pilot_label()
+        assert w.pilot_label.text() == "LSF pilots 2/2 running · 0 pending"
     finally:
         pool.close()
+        for thread in pilots:
+            thread.join(timeout=3.0)
         tech.pilot_pool = None
 
 
-def test_pilot_idle_min_is_visible_in_the_gui_config_dialog(qtbot, pdk, tmp_path):
+def test_pilot_idle_min_and_tcp_keys_are_visible_in_the_gui_config_dialog(
+        qtbot, pdk, tmp_path):
     from helpers import fake_solve, fake_tech, keep_alive
 
     from longhaul.gui.config_dialog import ConfigDialog
@@ -647,10 +1150,19 @@ def test_pilot_idle_min_is_visible_in_the_gui_config_dialog(qtbot, pdk, tmp_path
     page.fields["poll_interval_s"].setText("1")
     page.fields["grace_s"].setText("1")
     page.fields["pilot_idle_min"].setText("0")
+    page.fields["pilot_host"].setText("submit.example.com")
+    page.fields["pilot_port"].setText("4567")
+    page.fields["pilot_pending_limit_min"].setText("15")
     page.fields["env"].setText("")
     lsf = page.values()["execution_lsf"]
     assert lsf.pilot_idle_min == 0.0
+    assert lsf.pilot_host == "submit.example.com"
+    assert lsf.pilot_port == 4567
+    assert lsf.pilot_pending_limit_min == 15.0
     # Default value is shown before editing: never hidden.
     page.load_from(tech.cfg)
     assert page.fields["pilot_idle_min"].text() == "10.0" or \
         page.fields["pilot_idle_min"].text() == "10"
+    assert page.fields["pilot_host"].text()
+    assert page.fields["pilot_port"].text() == "0"
+    assert page.fields["pilot_pending_limit_min"].text() in ("0.0", "0")

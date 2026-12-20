@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -11,15 +12,16 @@ from longhaul.config import LsfSettings
 from longhaul.deck import Deck
 from longhaul.errors import Cancelled, SimulationFailed
 from longhaul.execution import ProbeJob
-from longhaul.lsf import JobSpec, LsfExecutor, LsfScheduler
+from longhaul.lsf import JobSpec, LsfExecutor, LsfScheduler, Scheduler
 from longhaul.ngspice import CancelToken, RunOutput, ToolOutput
 
 
 def spec(**changes) -> JobSpec:
-    base = dict(name="longhaul-abc-1", command=("/bin/sh", "/shared/j/job.sh"),
-                queue="batch", project="proj", slots=2, memory_mb=1024,
-                memory_limit_mb=2048, wall_minutes=15,
-                log_path=Path("/shared/j/scheduler.log"), cwd=Path("/shared/j"))
+    base: dict[str, object] = {
+        "name": "longhaul-abc-1", "command": ("/bin/sh", "/shared/j/job.sh"),
+        "queue": "batch", "project": "proj", "slots": 2, "memory_mb": 1024,
+        "memory_limit_mb": 2048, "wall_minutes": 15,
+        "log_path": Path("/shared/j/scheduler.log"), "cwd": Path("/shared/j")}
     base.update(changes)
     return JobSpec(**base)
 
@@ -213,6 +215,143 @@ def test_find_by_name():
 def test_find_returns_none_when_absent():
     runner = Runner(ToolOutput(255, "", "Job <longhaul-abc-1> is not found\n", 0.1))
     assert LsfScheduler(runner).find("longhaul-abc-1") is None
+
+
+def test_statuses_batches_one_bjobs_call_and_parses_every_row():
+    runner = Runner(ToolOutput(
+        0, "JOBID STAT JOB_NAME\n1 RUN longhaul-a\n2 PEND longhaul-b\n", "", 0.1))
+    got = LsfScheduler(runner).statuses(["1", "2"])
+    assert got == {"1": ("running", "longhaul-a"),
+                   "2": ("pending", "longhaul-b")}
+    assert runner.calls == [[
+        "bjobs", "-a", "-o", "JOBID STAT JOB_NAME", "1", "2"]]
+
+
+def test_statuses_chunks_more_than_200_ids():
+    ids = [str(i) for i in range(1, 202)]
+    rows = "JOBID STAT JOB_NAME\n" + "\n".join(
+        f"{i} RUN longhaul-{i}" for i in ids)
+    runner = Runner(ToolOutput(0, rows, "", 0.1), ToolOutput(0, rows, "", 0.1))
+    got = LsfScheduler(runner).statuses(ids)
+    assert len(got) == 201 and got["201"] == ("running", "longhaul-201")
+    assert len(runner.calls) == 2
+    assert len(runner.calls[0]) == 4 + 200
+    assert runner.calls[0][-1] == "200"
+    assert runner.calls[1][4:] == ["201"]
+
+
+def test_statuses_reports_a_missing_id_as_gone_without_a_second_call():
+    runner = Runner(ToolOutput(
+        0, "JOBID STAT JOB_NAME\n1 RUN longhaul-a\n",
+        "Job <2> is not found\n", 0.1))
+    got = LsfScheduler(runner).statuses(["1", "2"])
+    assert got["1"] == ("running", "longhaul-a")
+    assert got["2"] == ("gone", "")
+    assert len(runner.calls) == 1
+
+
+def test_scheduler_calls_are_logged_at_debug_with_id_counts(caplog):
+    import logging
+
+    runner = Runner(ToolOutput(0, "Job <5> is submitted.\n", "", 0.1),
+                    ToolOutput(0, "JOBID STAT JOB_NAME\n1 RUN x\n2 RUN y\n", "", 0.1))
+    scheduler = LsfScheduler(runner)
+    with caplog.at_level(logging.DEBUG, logger="longhaul.lsf"):
+        assert scheduler.submit(spec()) == "5"
+        scheduler.statuses(["1", "2"])
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("scheduler call: bsub (0 id(s))" in message for message in messages)
+    assert any("scheduler call: bjobs (2 id(s))" in message for message in messages)
+    assert "bsub" in scheduler.calls_text() and "bjobs" in scheduler.calls_text()
+
+
+def test_supports_pending_limit_probes_bsub_help():
+    runner = Runner(ToolOutput(
+        0, "usage: bsub [options]\n  -ptl minutes  pending time limit\n", "", 0.1))
+    scheduler = LsfScheduler(runner)
+    assert scheduler.supports_pending_limit() is True
+    assert runner.calls == [["bsub", "-h", "all"]]
+    # Cached: probing again issues no second command.
+    assert scheduler.supports_pending_limit() is True
+    assert len(runner.calls) == 1
+    unsupported = Runner(ToolOutput(0, "usage: bsub [options]\n", "", 0.1))
+    assert LsfScheduler(unsupported).supports_pending_limit() is False
+
+
+def test_pending_limit_adds_ptl_to_bsub_argv():
+    from longhaul.lsf import submit_argv
+
+    argv = submit_argv(spec(pending_limit_min=12.5))
+    assert argv[argv.index("-ptl") + 1] == "12.5"
+    assert "-ptl" not in submit_argv(spec())
+
+
+def test_executor_batches_concurrent_job_statuses(tmp_path):
+    class BatchingScheduler:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.next_id = 1
+            self.names = {}
+            self.submitted = []
+            self.batch_calls = []
+            self.seen = set()
+
+        def submit(self, spec_):
+            with self.lock:
+                job_id = str(self.next_id)
+                self.next_id += 1
+                self.names[job_id] = spec_.name
+                self.submitted.append(job_id)
+                return job_id
+
+        def statuses(self, job_ids):
+            with self.lock:
+                self.batch_calls.append(list(job_ids))
+                self.seen.update(job_ids)
+                done = len(self.seen) >= 3
+                return {job_id: ("done" if done else "pending",
+                                 self.names.get(job_id, "")) for job_id in job_ids}
+
+        def status(self, job_id):
+            raise AssertionError("the executor must batch through statuses()")
+
+        def cancel(self, job_id):
+            pass
+
+        def find(self, name):
+            return None
+
+    errors = []
+
+    class RespondingScheduler(BatchingScheduler):
+        def submit(self, spec_):
+            job_id = super().submit(spec_)
+            directory = Path(spec_.cwd)
+            write_response(directory)
+            return job_id
+
+    sched = RespondingScheduler()
+    ex = LsfExecutor(settings(tmp_path, max_jobs=3, poll_interval_s=0.02),
+                     simulator_id="ngspice-test", backend_identity="ngspice:test",
+                     scheduler=cast(Scheduler, sched), study_id="batch")
+    threads = []
+    for index in range(3):
+        def run(i=index):
+            try:
+                ex.run_probe(probe_job(key=f"k{i}"), work_dir(tmp_path, f"w{i}"))
+            except BaseException as error:  # noqa: BLE001
+                errors.append(error)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        threads.append(thread)
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    ex.close()
+    assert not errors
+    assert sched.batch_calls
+    assert any(len(call) >= 2 for call in sched.batch_calls)
+    assert len(sched.batch_calls) <= 5
 
 
 def test_stage_inputs_copies_the_include_tree_and_osdi_modules(tmp_path):
@@ -410,9 +549,10 @@ def test_a_lib_section_header_in_a_model_file_is_left_alone(tmp_path):
 
 
 def settings(tmp_path, **changes) -> LsfSettings:
-    base = dict(enabled=True, queue="batch", project=None,
-                max_jobs=2, memory_mb=512, timeout_s=1.0,
-                poll_interval_s=0.01, grace_s=0.2)
+    base: dict[str, object] = {
+        "enabled": True, "queue": "batch", "project": None,
+        "max_jobs": 2, "memory_mb": 512, "timeout_s": 1.0,
+        "poll_interval_s": 0.01, "grace_s": 0.2}
     base.update(changes)
     return LsfSettings(**base)
 

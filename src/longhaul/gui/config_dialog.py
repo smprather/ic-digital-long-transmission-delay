@@ -237,6 +237,10 @@ class ExecutionSettingsPage(QScrollArea):
         ("poll_interval_s", "Status polling (seconds)", float),
         ("grace_s", "Shared-file grace period (seconds)", float),
         ("pilot_idle_min", "Pilot idle exit (min, 0 = one job per simulation)", float),
+        ("pilot_host", "Pilot TCP host (default: this machine's FQDN)", str),
+        ("pilot_port", "Pilot TCP port (0 = OS-chosen; fixed for firewalls)", int),
+        ("pilot_pending_limit_min",
+         "Pilot pending time limit (-ptl, min; 0 = off)", float),
         ("env", "Forwarded environment variable names", str),
     )
 
@@ -288,6 +292,19 @@ class ExecutionSettingsPage(QScrollArea):
         self.fields["pilot_idle_min"].setToolTip(
             "Minutes a pilot job waits for its next simulation before exiting. "
             "0 disables pilots and submits one LSF job per simulation."
+        )
+        self.fields["pilot_host"].setToolTip(
+            "Host name or address the pilot TCP server binds to and pilots "
+            "connect to (default: this machine's fully qualified host name)."
+        )
+        self.fields["pilot_port"].setToolTip(
+            "TCP port for pilot connections. 0 lets the OS choose one (written "
+            "to <pool>/endpoint.json); set a fixed port where a firewall allows "
+            "only specific ports."
+        )
+        self.fields["pilot_pending_limit_min"].setToolTip(
+            "Minutes a pilot may stay pending before LSF cancels it (bsub -ptl). "
+            "0 leaves it off; applied only when this LSF supports -ptl."
         )
         self.stage_inputs = QCheckBox("Stage input files in the run’s farm directory")
         form.addRow(self.stage_inputs)

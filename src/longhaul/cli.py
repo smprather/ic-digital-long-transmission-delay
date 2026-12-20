@@ -370,6 +370,11 @@ def _check(args) -> int:
         print(f"lsf pilots: {lsf.max_jobs} slot(s), idle exit after "
               f"pilot_idle_min = {lsf.pilot_idle_min:g} min "
               "(0 = one job per simulation)")
+        print(f"lsf pilot tcp: pilot_host = {lsf.pilot_host}, "
+              f"pilot_port = {lsf.pilot_port} (0 = OS-chosen)")
+        print(f"lsf pilot pending limit: pilot_pending_limit_min = "
+              f"{lsf.pilot_pending_limit_min:g} min "
+              "(-ptl when supported; 0 = off)")
     if (log_path := _active_log(args)) is not None:
         print(f"log: {log_path}")
     return 0

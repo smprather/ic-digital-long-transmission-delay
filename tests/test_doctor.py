@@ -360,8 +360,8 @@ def test_missing_bsub_fails(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     monkeypatch.setattr("longhaul.doctor.shutil.which",
                         lambda name: None if name == "bsub" else f"/usr/bin/{name}")
-    monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech, **k: FakeFarm(tech.transient_backend))
+    monkeypatch.setattr("longhaul.doctor._farm_executor",
+                        lambda settings, tech, **k: (FakeFarm(tech.transient_backend), None))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 1
     assert any("bsub" in c.text for c in _checks(lines, "FAIL"))
@@ -374,8 +374,8 @@ def test_unwritable_farm_dir_fails(pdk, tmp_path, monkeypatch):
     run.farm_dir.parent.mkdir(parents=True, exist_ok=True)
     run.farm_dir.write_text("x")  # a file where the farm dir must be created
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
-    monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech, **k: FakeFarm(tech.transient_backend))
+    monkeypatch.setattr("longhaul.doctor._farm_executor",
+                        lambda settings, tech, **k: (FakeFarm(tech.transient_backend), None))
     code, lines, _rendered = _run(_demo_copy(tmp_path), run=run)
     assert code == 1
     assert any("farm dir" in c.text for c in _checks(lines, "FAIL"))
@@ -386,8 +386,8 @@ def test_unset_env_name_warns(pdk, tmp_path, monkeypatch):
     monkeypatch.delenv(name, raising=False)
     _patch_tech(monkeypatch, pdk, tmp_path,
                 lsf=_lsf_settings(env=(name,)))
-    monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech, **k: FakeFarm(tech.transient_backend))
+    monkeypatch.setattr("longhaul.doctor._farm_executor",
+                        lambda settings, tech, **k: (FakeFarm(tech.transient_backend), None))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 0
     assert any(name in c.text for c in _checks(lines, "warn"))
@@ -401,8 +401,8 @@ def test_local_filesystem_warns(pdk, tmp_path, monkeypatch):
     monkeypatch.setattr(
         "longhaul.doctor._mounts_text",
         lambda: f"proc /proc proc rw 0 0\n/dev/sda1 {tmp_path} ext4 rw 0 0\n")
-    monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech, **k: FakeFarm(tech.transient_backend))
+    monkeypatch.setattr("longhaul.doctor._farm_executor",
+                        lambda settings, tech, **k: (FakeFarm(tech.transient_backend), None))
     code, lines, _rendered = _run(_demo_copy(tmp_path), run=run)
     assert code == 0
     assert any("ext4" in c.text and "farm dir" in c.text
@@ -411,8 +411,9 @@ def test_local_filesystem_warns(pdk, tmp_path, monkeypatch):
 
 def test_farm_sample_matches_local(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
-    monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech_, **k: FakeFarm(tech_.transient_backend))
+    monkeypatch.setattr("longhaul.doctor._farm_executor",
+                        lambda settings, tech_, **k: (
+                            FakeFarm(tech_.transient_backend), None))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 0
     farm_line = next(c.text for c in _checks(lines, "ok") if "job 77" in c.text)
@@ -422,8 +423,9 @@ def test_farm_sample_matches_local(pdk, tmp_path, monkeypatch):
 def test_farm_sample_mismatch_warns(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     monkeypatch.setattr(
-        "longhaul.doctor._lsf_executor",
-        lambda settings, tech, **k: FakeFarm(tech.transient_backend, scale=1.01))
+        "longhaul.doctor._farm_executor",
+        lambda settings, tech, **k: (
+            FakeFarm(tech.transient_backend, scale=1.01), None))
     code, lines, _rendered = _run(_demo_copy(tmp_path))
     assert code == 0
     warned = next(c.text for c in _checks(lines, "warn") if "job 77" in c.text)
@@ -443,10 +445,11 @@ def test_farm_sample_failure_shows_job_dir_and_log_tail(pdk, tmp_path, monkeypat
             (job_dir / "scheduler.log").write_text(
                 "".join(f"log line {i}\n" for i in range(1, 26)))
 
-        return FakeFarm(tech.transient_backend, on_run=on_run,
-                        error=SimulationFailed("the farm job produced no response"))
+        return (FakeFarm(tech.transient_backend, on_run=on_run,
+                         error=SimulationFailed("the farm job produced no response")),
+                None)
 
-    monkeypatch.setattr("longhaul.doctor._lsf_executor", fail)
+    monkeypatch.setattr("longhaul.doctor._farm_executor", fail)
     code, lines, _rendered = _run(_demo_copy(tmp_path), run=run)
     assert code == 1
     failed = next(c.text for c in _checks(lines, "FAIL") if "no response" in c.text)
@@ -467,8 +470,9 @@ def test_doctor_stages_under_the_run_and_packrats_a_failed_farm_sample(
             (Path(work_dir) / "staging-marker.txt").write_text("keep me\n")
             raise SimulationFailed("the farm job produced no response")
 
-    monkeypatch.setattr("longhaul.doctor._lsf_executor",
-                        lambda settings, tech, **k: FailingFarm(tech.transient_backend))
+    monkeypatch.setattr(
+        "longhaul.doctor._farm_executor",
+        lambda settings, tech, **k: (FailingFarm(tech.transient_backend), None))
     with caplog.at_level(5, logger="longhaul.doctor"):
         code, lines, _r = _run(_demo_copy(tmp_path), run=run)
 
@@ -505,11 +509,20 @@ def test_doctor_uses_the_run_farm_dir(pdk, tmp_path, monkeypatch):
 class FakeKillScheduler:
     """A scripted LsfScheduler for the bkill round-trip: job 55, canned states."""
 
-    def __init__(self, statuses=(), on_submit=None):
+    def __init__(self, statuses=(), on_submit=None, *, calls_text: str = "",
+                 supports_ptl: bool = False):
         self.statuses = list(statuses)
         self.on_submit = on_submit
         self.submitted = []
         self.cancelled = []
+        self._calls_text = calls_text
+        self._supports_ptl = supports_ptl
+
+    def supports_pending_limit(self) -> bool:
+        return self._supports_ptl
+
+    def calls_text(self) -> str:
+        return self._calls_text
 
     def submit(self, spec, cancel=None):
         self.submitted.append(spec)
@@ -534,8 +547,9 @@ def _patch_kill(monkeypatch, sched, present=("bsub", "bjobs", "bkill")):
 def _patch_farm(monkeypatch, pdk, tmp_path, settings, **farm_kwargs):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=settings)
     monkeypatch.setattr(
-        "longhaul.doctor._lsf_executor",
-        lambda s, tech, **k: FakeFarm(tech.transient_backend, **farm_kwargs))
+        "longhaul.doctor._farm_executor",
+        lambda s, tech, **k: (FakeFarm(tech.transient_backend, **farm_kwargs),
+                              None))
 
 
 def test_doctor_shows_the_bsub_command(pdk, tmp_path, monkeypatch):
@@ -654,9 +668,10 @@ def test_bkill_check_cancel_still_kills(pdk, tmp_path, monkeypatch):
 def test_bkill_check_runs_after_a_failed_sample(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_kill_settings())
     monkeypatch.setattr(
-        "longhaul.doctor._lsf_executor",
-        lambda s, tech, **k: FakeFarm(tech.transient_backend,
-                                 error=SimulationFailed("the farm job produced no response")))
+        "longhaul.doctor._farm_executor",
+        lambda s, tech, **k: (FakeFarm(
+            tech.transient_backend,
+            error=SimulationFailed("the farm job produced no response")), None))
     sched = FakeKillScheduler(["failed"])
     _patch_kill(monkeypatch, sched)
     code, lines, _r = _run(_demo_copy(tmp_path))
@@ -677,11 +692,11 @@ def test_doctor_turns_pending_explanations_on(pdk, tmp_path, monkeypatch):
     _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
     seen = []
 
-    def make(settings, tech, explain_pending=False):
+    def make(settings, tech, explain_pending=False, **kwargs):
         seen.append(explain_pending)
-        return FakeFarm(tech.transient_backend)
+        return FakeFarm(tech.transient_backend), None
 
-    monkeypatch.setattr("longhaul.doctor._lsf_executor", make)
+    monkeypatch.setattr("longhaul.doctor._farm_executor", make)
     code, _lines, _r = _run(_demo_copy(tmp_path))
     assert code == 0
     assert seen == [True]
@@ -701,12 +716,124 @@ def test_doctor_cancel_kills_only_its_job(pdk, tmp_path, monkeypatch):
     def make(settings, tech, **kwargs):
         farm.backend = tech.transient_backend
         farm.on_run = on_run
-        return farm
+        return farm, None
 
-    monkeypatch.setattr("longhaul.doctor._lsf_executor", make)
+    monkeypatch.setattr("longhaul.doctor._farm_executor", make)
     code, _lines, _rendered = _run(_demo_copy(tmp_path), cancel=CancelToken())
     assert code == 130
     assert farm.seen_cancel is not None and farm.seen_cancel.cancelled
+
+
+def test_doctor_reports_bsub_ptl_support_and_scheduler_calls(
+        pdk, tmp_path, monkeypatch):
+    _patch_farm(monkeypatch, pdk, tmp_path,
+                _lsf_settings(pilot_pending_limit_min=10.0))
+    sched = FakeKillScheduler(
+        ["failed"], calls_text="bsub (0 ids) x1, bjobs (1 id) x1",
+        supports_ptl=True)
+    monkeypatch.setattr("longhaul.doctor.LsfScheduler", lambda *a, **k: sched)
+    code, lines, _rendered = _run(_demo_copy(tmp_path))
+    assert code == 0
+    assert any("bsub -ptl: supported" in c.text and "pilots get -ptl 10 min" in c.text
+               for c in _checks(lines, "ok"))
+    assert any(c.text.startswith("scheduler calls during the sample:")
+               and "bjobs (1 id) x1" in c.text
+               for c in _checks(lines, "ok"))
+
+
+def test_doctor_warns_when_ptl_is_unsupported(pdk, tmp_path, monkeypatch):
+    _patch_farm(monkeypatch, pdk, tmp_path,
+                _lsf_settings(pilot_pending_limit_min=10.0))
+    sched = FakeKillScheduler(["failed"])
+    monkeypatch.setattr("longhaul.doctor.LsfScheduler", lambda *a, **k: sched)
+    code, lines, _rendered = _run(_demo_copy(tmp_path))
+    assert code == 0
+    warned = next(c for c in _checks(lines, "warn")
+                  if "does not support -ptl" in c.text)
+    assert "pilot_pending_limit_min" in warned.text
+
+
+def test_doctor_reports_pilot_connect_latency_and_unreadable_collateral(
+        pdk, tmp_path, monkeypatch):
+    from longhaul.pilot import PilotStats
+
+    class FakePool:
+        def __init__(self, *, via_files=0, reason=None, unreadable=None):
+            self._via = via_files
+            self._reason = reason
+            self.unreadable_collateral = unreadable or {}
+
+        def stats(self):
+            return PilotStats(running=1, total=1, pending=0, via_files=self._via)
+
+        def fallback_reasons(self):
+            return {"pilot-1": self._reason} if self._reason else {}
+
+        def ping(self, timeout_s=2.0):
+            return 0.0004
+
+    _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
+    pool = FakePool(unreadable={"/pdk/missing.lib": "pilot-1"})
+    monkeypatch.setattr(
+        "longhaul.doctor._farm_executor",
+        lambda s, tech, **k: (FakeFarm(tech.transient_backend), pool))
+    code, lines, _rendered = _run(_demo_copy(tmp_path))
+    assert code == 1
+    assert any("pilot connect: TCP connected" in c.text
+               for c in _checks(lines, "ok"))
+    assert any("pilot round-trip latency" in c.text and "0.4 ms" in c.text
+               for c in _checks(lines, "ok"))
+    failed = next(c for c in _checks(lines, "FAIL")
+                  if "collateral path unreadable" in c.text)
+    assert "/pdk/missing.lib" in failed.text
+
+    fallback_dir = tmp_path / "fallback"
+    fallback_dir.mkdir()
+    _patch_tech(monkeypatch, pdk, fallback_dir, lsf=_lsf_settings())
+    pool = FakePool(via_files=1, reason="TCP connect failed: refused")
+    monkeypatch.setattr(
+        "longhaul.doctor._farm_executor",
+        lambda s, tech, **k: (FakeFarm(tech.transient_backend), pool))
+    code, lines, _rendered = _run(_demo_copy(fallback_dir))
+    assert code == 0
+    warned = next(c for c in _checks(lines, "warn")
+                  if "fell back to files" in c.text)
+    assert "TCP connect failed: refused" in warned.text
+
+
+def test_doctor_farm_executor_uses_one_pilot_pool_when_pilots_are_on(
+        pdk, tmp_path, monkeypatch):
+    from longhaul.doctor import _Farm, _farm_executor
+    from longhaul.run_dir import RunPaths
+
+    created = {}
+
+    class FakePool:
+        def __init__(self, settings, farm_dir, **kwargs):
+            created["settings"] = settings
+            created["farm_dir"] = farm_dir
+            created["pool_kwargs"] = kwargs
+
+        def start(self):
+            created["started"] = True
+
+    class FakePilotExecutor:
+        def __init__(self, settings, pool, **kwargs):
+            created["executor_settings"] = settings
+            created["pool"] = pool
+
+    monkeypatch.setattr("longhaul.pilot.PilotPool", FakePool)
+    monkeypatch.setattr("longhaul.pilot.PilotExecutor", FakePilotExecutor)
+    tech = _patch_tech(monkeypatch, pdk, tmp_path, lsf=_lsf_settings())
+    run = RunPaths(root=tmp_path / "umbrella", run_id="doctor-test")
+    executor, pool = _farm_executor(
+        tech.cfg.execution_lsf, tech, farm=_Farm(True, run.farm_dir, ()),
+        run=run, scheduler=object(), explain_pending=True)
+    assert isinstance(executor, FakePilotExecutor)
+    assert pool is created["pool"]
+    assert created["settings"].max_jobs == 1
+    assert created["started"] is True
+    assert created["farm_dir"] == run.farm_dir
 
 
 @pytest.mark.slow
@@ -968,12 +1095,35 @@ def _vendored_pdk():
 
 
 @pytest.mark.slow
-def test_doctor_hidden_pdk_staged_passes(tmp_path, monkeypatch):
+def test_doctor_hidden_pdk_pilot_fails_naming_unreadable_collateral(
+        tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch, hidden=(_vendored_pdk(),))
     try:
         cfg = _emulated_cfg(tmp_path,
                             ("poll_interval_s = 0.5",
                              "poll_interval_s = 0.5\nstage_inputs = true"))
+        code, lines, _r = _run(cfg)
+        assert code == 1
+        unreadable = [c for c in _checks(lines, "FAIL")
+                      if "collateral path unreadable" in c.text]
+        assert unreadable
+        assert any("cornerMOSlv.lib" in c.text for c in unreadable)
+        failed = next(c for c in _checks(lines, "FAIL")
+                      if "farm sample job failed" in c.text)
+        assert "farm directory" in failed.hint
+    finally:
+        _stop_emulator(bindir)
+
+
+@pytest.mark.slow
+def test_doctor_hidden_pdk_staged_passes_on_the_one_job_path(
+        tmp_path, monkeypatch):
+    bindir = _emulated_env(tmp_path, monkeypatch, hidden=(_vendored_pdk(),))
+    try:
+        cfg = _emulated_cfg(tmp_path,
+                            ("poll_interval_s = 0.5",
+                             "poll_interval_s = 0.5\nstage_inputs = true"),
+                            ("# pilot_idle_min = 10.0", "pilot_idle_min = 0.0"))
         code, lines, _r = _run(cfg)
         assert code == 0
         assert "match" in _farm_ok_line(lines)

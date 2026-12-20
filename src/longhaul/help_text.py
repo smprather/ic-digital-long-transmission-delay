@@ -124,7 +124,11 @@ load error.
 {_LOG_LINE}
 --local skips the farm section (no LSF job). Without it, an enabled
 [execution.lsf] gets a real sample farm probe and reports the
-pilot_idle_min setting alongside the sample bsub line. The local sample
+pilot_idle_min setting alongside the sample bsub line. With pilots on
+the sample is a 1-pilot connect test: it reports TCP connect, round-trip
+latency, any file-queue fallback reason, unreadable collateral paths on
+the execution host, bsub -ptl support, and the scheduler calls made
+during the sample. The local sample
 probe never reads or writes the probe cache, so it simulates every time.""",
     "sweep": f"""\
 Solves the sweep file's grid, printing the plan (routes, cache hits,
@@ -197,7 +201,8 @@ is printed to stderr and logged; the status bar shows `cache-from: N runs`
 with per-run details in its tooltip, in the warning colour when a pattern
 matched nothing or nothing attached. While an LSF pilot pool exists the
 status bar also shows `LSF pilots <running>/<max_jobs> running · <pending>
-pending`. --resume re-expands stored patterns
+pending` (and `· <n> via files` when pilots fell back to the file queue).
+--resume re-expands stored patterns
 (an explicit --cache-from replaces them).
 The Optimize tab's weighted-objective sliders (0-1, step 0.01, with entry
 boxes and live % shares) edit the objective; while a run is active the
@@ -248,7 +253,9 @@ flag; the env var affects only the console, never the file.
 
 Levels, most useful first:
   WARNING  what you must know (failed probe, discarded polarity fix,
-           cache-from warning: a pattern matched nothing or nothing attached)
+           cache-from warning: a pattern matched nothing or nothing attached,
+           an unauthenticated pilot peer refused, a pilot that fell back
+           to files, an unreadable collateral path)
   INFO     the story: `route ...`, `starting at N=...`,
            `N=...: worst ... (limit ...) pass/over`, `done: ...`,
            sweep/optimize `wave ...` lines (optimize labels name the phase,
@@ -256,7 +263,8 @@ Levels, most useful first:
            for each Q finished async-batch points),
            `cache-from '...': ...` summary,
            `LSF pilots ... running · ... pending` pool changes
-  DEBUG    per probe: N, limit, key prefix, seconds; cache-from per-run details
+  DEBUG    per probe: N, limit, key prefix, seconds; cache-from per-run
+           details; every scheduler call (command + count of ids)
   VERBOSE  per deck: simulator start/finish pairs, tool --version
            dumps — typically the majority of lines; read only when a
            tool itself failed
@@ -378,9 +386,26 @@ Traps that cost agents the most time:
     cache keys or the technology revision.
   * [execution.lsf] enables farm execution for Solve, Sweep, Optimize and
     calibrate. pilot_idle_min (default 10 minutes, 0 = one job per
-    simulation) keeps max_jobs long-lived pilot jobs in `<run>/farm/pool`;
-    session close/CLI exit writes `stop` and bkills them. The GUI status
-    bar shows `LSF pilots R/M running · P pending`.
+    simulation) keeps max_jobs long-lived pilot jobs in `<run>/farm/pool`.
+    Pilots connect over an authenticated TCP endpoint
+    (pilot_host default socket.getfqdn(), pilot_port default 0 =
+    OS-chosen; secret in `<pool>/secret`, endpoint in
+    `<pool>/endpoint.json`), receive the deck and every run-root file in
+    the work message, and return measures plus the small log (full
+    artifacts only for failures, capped at 50 MB). PDK/.lib collateral
+    outside the run root must be readable at the same absolute path on
+    the execution host (pilot reports unreadable paths, logged WARNING
+    and doctor FAIL); the run root itself can live on local disk for TCP
+    pilots. A pilot that cannot connect/authenticate in 30 s (3 tries)
+    falls back to the file queue with counter heartbeats (session and
+    pilot heartbeat files, unchanged for 60 s of the reader's own clock).
+    bjobs is rare: one batched call only while some submitted pilot is
+    unconnected, at most once per 5 minutes plus once 30 s after initial
+    fill; never while all are connected. pilot_pending_limit_min (default
+    0 = off) passes bsub -ptl for pilots when supported (doctor reports
+    support). session close/CLI exit sends stop and bkills them. The GUI
+    status bar shows `LSF pilots R/M running · P pending` (appending
+    `· N via files` when pilots fell back).
   * Study files' old [sides] left/right form loads with one warning when
     symmetric (identical or both shield); check --update can rewrite the
     old form. The main config has no [sides] table.

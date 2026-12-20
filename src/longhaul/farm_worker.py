@@ -29,11 +29,14 @@ from longhaul.spectre import run_spectre_deck, spectre_identity
 REQUEST_VERSION = 3
 RESPONSE_VERSION = 3
 
-# Pilot pool timing. The protocol is shared by the session (pilot.py) and the
+# Pilot timing. The protocol is shared by the session (pilot.py) and the
 # worker host (farm_pilot.py), so both read these constants.
 PILOT_HEARTBEAT_S = 5.0
-SESSION_HEARTBEAT_STALE_S = 3 * PILOT_HEARTBEAT_S  # 15 s without a session heartbeat
-PILOT_STALE_S = 30.0  # a pilot claimed a request but stopped heartbeating
+# A peer whose heartbeat counter/message does not advance for this long is
+# dead: the pilot kills its simulation, the session requeues the request.
+HEARTBEAT_TIMEOUT_S = 60.0
+SESSION_HEARTBEAT_STALE_S = HEARTBEAT_TIMEOUT_S
+PILOT_STALE_S = HEARTBEAT_TIMEOUT_S
 PILOT_LIFETIME_CAP_S = 12 * 3600.0  # pilot wall limit floor: at least 12 h
 
 

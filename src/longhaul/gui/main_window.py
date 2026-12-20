@@ -887,7 +887,8 @@ class MainWindow(QMainWindow):
         label.setToolTip(
             f"{stats.running} of {stats.total} pilot slots running, "
             f"{stats.pending} pending pilot(s), {stats.active_pilots} active, "
-            f"{stats.pending_requests} queued request(s)")
+            f"{stats.pending_requests} queued request(s)"
+            + (f", {stats.via_files} via files" if stats.via_files else ""))
         label.setVisible(True)
         if not self._pilot_timer.isActive():
             self._pilot_timer.start()

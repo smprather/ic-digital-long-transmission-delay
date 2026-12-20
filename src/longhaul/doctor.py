@@ -34,6 +34,7 @@ from longhaul.lsf import (
     GONE,
     LsfScheduler,
     job_spec,
+    scheduler_statuses,
     stage_inputs,
     submit_argv,
 )
@@ -467,16 +468,175 @@ def run_doctor(config: Path, *, local_only: bool = False,
         if job is None:
             emit("skipped (local sample failed)")
             return 1 if failed else 0
+        scheduler = LsfScheduler()
+        settings = tech.cfg.execution_lsf
+        assert settings is not None
+        if shutil.which("bsub") is not None:
+            _report_pilot_support(settings, scheduler, ok, warn)
         _farm_sample(tech, job, local_values, farm, emit, ok, warn, fail, cancel,
-                     route, end_spec(cfg, tech.catalog, route), run)
+                     route, end_spec(cfg, tech.catalog, route), run,
+                     scheduler=scheduler)
     except Cancelled:
         emit("cancelled")
         return 130
     return 1 if failed else 0
 
 
+def _report_pilot_support(settings, scheduler, ok, warn) -> None:
+    """Report whether this bsub documents -ptl and whether it will be used."""
+    value = float(getattr(settings, "pilot_pending_limit_min", 0.0) or 0.0)
+    supported = False
+    probe = getattr(scheduler, "supports_pending_limit", None)
+    if callable(probe):
+        try:
+            supported = bool(probe())
+        except Exception:  # noqa: BLE001 - diagnostics only
+            supported = False
+    if supported:
+        suffix = (f"; pilots get -ptl {value:g} min" if value > 0
+                  else " (pilot_pending_limit_min is off)")
+        ok(f"bsub -ptl: supported{suffix}")
+    elif value > 0:
+        warn(
+            f"pilot_pending_limit_min = {value:g} min is set, but this bsub "
+            "does not support -ptl; the limit is ignored",
+            "upgrade LSF or set execution.lsf.pilot_pending_limit_min = 0")
+    else:
+        ok("bsub -ptl: not supported by this bsub (pilot_pending_limit_min is off)")
+
+
+def _scheduler_calls_text(scheduler) -> str | None:
+    fmt = getattr(scheduler, "calls_text", None)
+    if not callable(fmt):
+        return None
+    try:
+        return str(fmt()) or None
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return None
+
+
+def _report_scheduler_calls(text: str | None, ok) -> None:
+    if text is not None:
+        ok(f"scheduler calls during the sample: {text}")
+
+
+def _report_pilot_diagnostics(pool, ok, warn, fail) -> None:
+    """Report the 1-pilot sample's connection, latency, fallback and collateral."""
+    if pool is None:
+        return
+    stats = pool.stats()
+    reasons_fn = getattr(pool, "fallback_reasons", None)
+    reasons = reasons_fn() if callable(reasons_fn) else {}
+    if stats.via_files:
+        detail = "; ".join(f"{pilot}: {reason}"
+                           for pilot, reason in sorted(reasons.items()))
+        if not detail:
+            detail = "unknown reason"
+        warn(
+            f"pilot connect: {stats.via_files} pilot(s) fell back to files "
+            f"({detail})",
+            "check pilot_host/pilot_port reachability and the firewall between "
+            "the submit and execution hosts")
+    elif stats.running:
+        ok(f"pilot connect: TCP connected ({stats.running} pilot(s))")
+        ping = getattr(pool, "ping", None)
+        latency = ping(timeout_s=2.0) if callable(ping) else None
+        if latency is not None:
+            ok(f"pilot round-trip latency: {latency * 1000:.3g} ms")
+        else:
+            warn("pilot round-trip latency: no answer to ping")
+    else:
+        warn("pilot connect: no pilot connected",
+             "check bsub, queue, project and select, and pilot_host/pilot_port")
+    unreadable_attr = getattr(pool, "unreadable_collateral", None)
+    unreadable = (unreadable_attr() if callable(unreadable_attr)
+                  else (unreadable_attr or {}))
+    if unreadable:
+        for path in sorted(unreadable):
+            fail(
+                f"collateral path unreadable on the execution host: {path}",
+                "make the file readable at the same absolute path on every "
+                "execution host (PDK models and .lib/.include collateral are "
+                "never copied into pilot payloads)")
+
+
+def _farm_executor(settings, tech, *, farm: _Farm, run: RunPaths,
+                   scheduler=None, explain_pending: bool = False):
+    """The executor for the sample probe, and the pilot pool when one is used."""
+    if getattr(settings, "pilot_idle_min", 10.0) > 0:
+        from longhaul.pilot import PilotExecutor, PilotPool
+
+        sample_settings = replace(settings, max_jobs=1)
+        work_dir = farm.work_dir if farm.work_dir is not None else run.farm_dir
+        pool = PilotPool(sample_settings, work_dir, scheduler=scheduler,
+                         run_root=run.run_dir)
+        pool.start()
+        sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
+            getattr(tech.cfg, "simulator_args", ()))
+        executor = PilotExecutor(
+            sample_settings, pool,
+            simulator_id=tech.transient_backend.simulator_identity,
+            backend_identity=tech.transient_backend.identity,
+            simulator_args=sim_args,
+            deck_timeout_min=getattr(tech.cfg, "deck_timeout_min", None),
+            owns_pool=True)
+        return executor, pool
+    return _lsf_executor(settings, tech, explain_pending=explain_pending,
+                         scheduler=scheduler), None
+
+
+def _wait_pilot_start(pool, scheduler, settings, emit, cancel):
+    """Give the 1-pilot sample a moment to connect, or fail fast if it ended.
+
+    Returns the pending reason text when the pilot is still queued after the
+    short grace period (the sample then waits in the queue as configured).
+    """
+    deadline = time.monotonic() + min(1.0, max(0.05, float(settings.timeout_s)))
+    while time.monotonic() < deadline:
+        if cancel is not None and cancel.cancelled:
+            raise Cancelled("cancelled")
+        stats = pool.stats()
+        if stats.running > 0 or stats.via_files > 0:
+            return None
+        time.sleep(0.05)
+    ids_fn = getattr(pool, "unconnected_pilots", None)
+    if not callable(ids_fn) or scheduler is None:
+        return None
+    pilots = ids_fn()
+    if not pilots:
+        return None
+    ids = [job_id for job_id, _name in pilots]
+    try:
+        statuses = scheduler_statuses(scheduler, ids)
+    except Exception:  # noqa: BLE001 - diagnostics only
+        return None
+    for job_id, name in pilots:
+        status, _reported = statuses.get(job_id, ("unknown", ""))
+        if status in (DONE, FAILED, GONE):
+            raise SimulationFailed(
+                f"the LSF pilot job {job_id} ({name}) ended ({status}) "
+                "before connecting")
+    asked = getattr(scheduler, "pending_reason", None)
+    if not callable(asked):
+        return None
+    for job_id, _name in pilots:
+        try:
+            reason = asked(job_id, cancel=cancel)
+        except TypeError:
+            try:
+                reason = asked(job_id)
+            except Exception:  # noqa: BLE001
+                reason = None
+        except Exception:  # noqa: BLE001
+            reason = None
+        if reason:
+            emit(f"LSF pilot job {job_id}: pending: {reason}")
+            return str(reason)
+    return None
+
+
 def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
-                 cancel, route, end, run: RunPaths) -> None:
+                 cancel, route, end, run: RunPaths, scheduler=None) -> None:
     """Run the sample probe on the farm and compare it with the local one."""
     settings = tech.cfg.execution_lsf
     assert settings is not None
@@ -488,41 +648,88 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
     if settings.pilot_idle_min > 0:
         ok(f"LSF pilots: up to {settings.max_jobs} concurrent, idle exit after "
            f"pilot_idle_min = {settings.pilot_idle_min:g} min, "
-           f"wall cap {PILOT_LIFETIME_CAP_S / 3600:g} h")
+           f"wall cap {PILOT_LIFETIME_CAP_S / 3600:g} h; TCP "
+           f"{settings.pilot_host}:{settings.pilot_port or 'OS-chosen'}")
     else:
         ok("LSF pilots: disabled (pilot_idle_min = 0: one job per simulation)")
     # Shown before the run, so a bsub refusal (queue, project, select) has it
     # beside the error. The name and directory are generated per job.
+    shown_pending_limit = None
+    if settings.pilot_idle_min > 0 and settings.pilot_pending_limit_min > 0:
+        probe = getattr(scheduler, "supports_pending_limit", None)
+        if callable(probe):
+            try:
+                if probe():
+                    shown_pending_limit = settings.pilot_pending_limit_min
+            except Exception as error:  # noqa: BLE001 - diagnostics only
+                logger("doctor").debug("bsub -ptl probe failed: %s", error)
     shown = job_spec(settings, name=JOB_NAME_PLACEHOLDER,
                      command=("/bin/sh", "<job script>"),
                      directory=(farm.work_dir or Path(".")) / JOB_NAME_PLACEHOLDER,
-                     timeout_s=settings.timeout_s)
+                     timeout_s=settings.timeout_s,
+                     pending_limit_min=shown_pending_limit)
     bsub_line = f"bsub command: {shlex.join(submit_argv(shown))}"
     emit(bsub_line)
     logger("doctor").info("%s", bsub_line)
-    executor = _lsf_executor(settings, tech, explain_pending=True)
+    executor, pool = _farm_executor(
+        settings, tech, farm=farm, run=run, scheduler=scheduler,
+        explain_pending=True)
     before = set(farm.work_dir.iterdir()) if farm.work_dir is not None \
         and farm.work_dir.is_dir() else set()
     staging = _doctor_staging(run)
     outcome = None
+    failure = None
+    pending_reason_text = None
     preserved = None
-    try:
-        outcome = executor.run_probe(job, staging,
-                                     progress=lambda m: emit(m), cancel=cancel)
-    except Cancelled:
-        raise
-    except (ConfigError, SimulationFailed) as e:
+    if pool is not None:
         try:
-            preserved = _preserve_doctor_staging(staging, run, "farm")
-        except OSError:
-            preserved = None
-        kept = _kept_job_dir(farm.work_dir, before)
+            pending_reason_text = _wait_pilot_start(
+                pool, scheduler, settings, emit, cancel)
+        except Cancelled:
+            _report_pilot_diagnostics(pool, ok, warn, fail)
+            close = getattr(executor, "close", None)
+            if callable(close):
+                close()
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        except SimulationFailed as error:
+            failure = error
+    if failure is None:
+        try:
+            outcome = executor.run_probe(job, staging,
+                                         progress=lambda m: emit(m), cancel=cancel)
+        except Cancelled:
+            _report_pilot_diagnostics(pool, ok, warn, fail)
+            close = getattr(executor, "close", None)
+            if callable(close):
+                close()
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        except (ConfigError, SimulationFailed) as error:
+            failure = error
+            try:
+                preserved = _preserve_doctor_staging(staging, run, "farm")
+            except OSError:
+                preserved = None
+    calls_text = _scheduler_calls_text(scheduler)
+    _report_pilot_diagnostics(pool, ok, warn, fail)
+    kept = _kept_job_dir(farm.work_dir, before) if failure is not None else None
+    close = getattr(executor, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception as error:  # noqa: BLE001 - shutdown diagnostics only
+            logger("doctor").debug("closing the sample executor failed: %s", error)
+    shutil.rmtree(staging, ignore_errors=True)
+    if failure is not None:
         tail = _log_tail(kept)
-        named = ([f"farm sample job failed: {e}"]
+        message = str(failure)
+        if pending_reason_text and pending_reason_text not in message:
+            message = f"{message} (still pending: {pending_reason_text})"
+        named = ([f"farm sample job failed: {message}"]
                  + ([f"(kept in {kept})"] if kept is not None else [])
                  + ([f"staging kept at {preserved}"] if preserved else [])
                  + ([f"scheduler log:\n{tail}"] if tail else []))
-        message = str(e)
         if "pending" in message:
             hint = "the job never started: check queue, project and select"
         else:
@@ -534,10 +741,11 @@ def _farm_sample(tech, job, local_values, farm: _Farm, emit, ok, warn, fail,
                 hint += (", or an input is not at the same path there "
                          "(stage_inputs = false)")
         fail(" ".join(named), hint)
+        _report_scheduler_calls(calls_text, ok)
         _bkill_check(settings, ok, fail, cancel, work_dir=farm.work_dir, run=run)
         return
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+    _report_scheduler_calls(calls_text, ok)
+    assert outcome is not None
     stats = outcome.farm
     assert stats is not None
     if stats.transfer_s > settings.grace_s / 2:

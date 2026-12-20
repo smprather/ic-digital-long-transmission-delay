@@ -172,7 +172,7 @@ class LocalExecutor:
 
 
 def _lsf_executor(settings: LsfSettings, tech: Tech,
-                  explain_pending: bool = False) -> ProbeExecutor:
+                  explain_pending: bool = False, scheduler=None) -> ProbeExecutor:
     from longhaul.lsf import LsfExecutor
 
     client_of = getattr(tech, "client", None)
@@ -181,12 +181,14 @@ def _lsf_executor(settings: LsfSettings, tech: Tech,
     sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
         getattr(tech.cfg, "simulator_args", ()))
     deck_timeout = getattr(tech.cfg, "deck_timeout_min", DEFAULT_DECK_TIMEOUT_MIN)
+    extra = {"scheduler": scheduler} if scheduler is not None else {}
     return LsfExecutor(settings, simulator_id=tech.transient_backend.simulator_identity,
                        backend_identity=tech.transient_backend.identity,
                        simulator_args=sim_args,
                        deck_timeout_min=deck_timeout,
                        explain_pending=explain_pending, work_dir=work_dir,
-                       client=client_of() if client_of is not None else None)
+                       client=client_of() if client_of is not None else None,
+                       **extra)
 
 
 def _pilot_executor(settings: LsfSettings, tech: Tech) -> ProbeExecutor:
