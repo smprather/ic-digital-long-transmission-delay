@@ -136,10 +136,11 @@ Exit codes: 0 every point met/cannot_meet; 1 a point failed, or
 abort_on_failure stopped the run, or ConfigError; 2 bad sweep file/plan,
 RouteError, OSError, argparse error, an --out dir that already holds
 points.csv, or --strict refusing a changed/unverifiable replay;
-130 cancelled (partial results kept). The first Ctrl-C cancels and prints
-`cancelling (Ctrl-C again to quit now)`; a second exits at once with 130,
-killing in-flight work and keeping the journal of finished rows. Skipped
-points are reported, not failures. Default solves include the coarse search.
+130 stopped (partial results kept; point status stays `cancelled` in
+points.csv). The first Ctrl-C stops the run and prints `stopping (Ctrl-C
+again to quit now)`; a second exits at once with 130, killing in-flight
+work and keeping the finished points. Skipped points are reported, not
+failures. Default solves include the coarse search.
 See 'longhaul help studies'.""",
     "optimize": f"""\
 Searches the problem file's design space by simulation, printing each
@@ -161,8 +162,9 @@ launched under it; replaying the file applies them in launch order and the
 final best/best.json/report list the changes.
 The same restarts/exhaustion stop statuses apply.
 The search restarts from new unevaluated
-starts until the whole domain is evaluated (`exhausted`), cancelled
-(`cancelled`), aborted (`aborted`), or `optimize.max_minutes` /
+starts until the whole domain is evaluated (`exhausted`), stopped
+(`cancelled` in CSV/JSON; shown as "stopped" in the GUI), aborted
+(`aborted`), or `optimize.max_minutes` /
 --max-minutes elapses (`time_limit`, label "time limit reached";
 in-flight points cancelled and kept out of the results). Statuses also
 include `no_feasible` and `infeasible`. Results land in
@@ -173,10 +175,10 @@ document; progress and paths go to stderr.
 Exit codes: 0 a feasible winner was found; 1 no feasible design,
 abort_on_failure stopped the run, or ConfigError; 2 bad problem file,
 RouteError, OSError, argparse error, an --out dir that already holds
-candidates.csv, or --strict refusing a replay; 130 cancelled or Ctrl-C
-(first Ctrl-C prints `cancelling (Ctrl-C again to quit now)` and cancels;
-a second Ctrl-C exits at once with 130, killing in-flight work and
-keeping the journal of finished rows).
+candidates.csv, or --strict refusing a replay; 130 stopped/cancelled or
+Ctrl-C (first Ctrl-C stops the run and prints `stopping (Ctrl-C again to
+quit now)`; a second Ctrl-C exits at once with 130, killing in-flight
+work and keeping the journal of finished rows).
 Its default solves include the coarse search. See 'longhaul help studies'.""",
     "gui": f"""\
 Opens the desktop GUI. --resume RUN_DIR reopens a previous GUI run
@@ -202,7 +204,9 @@ boxes and live % shares) edit the objective; while a run is active the
 pinned Apply new weights button commits edits (debounced until the next
 solve launch records [[optimize.weight_changes]]; pattern rescales from the
 new best, async batch resets its trust region without refitting the
-per-metric surrogates). Resume replays the recorded changes.
+per-metric surrogates). Resume replays the recorded changes. The footer
+button says Stop sweep / Stop optimization for studies (finished work is
+kept) and Cancel for Solve, accurate solve and loading (nothing is kept).
 {_LOG_LINE}
 Exit codes: 0 clean shutdown; 2 bad flags or an unloadable config/study
 file (the window never opened); 130 cancelled while loading.
@@ -307,10 +311,10 @@ auto-scaled units like ps/ns/fJ; parsing it is error-prone):
 Status vocabulary: solve returns met, cannot_meet, failed or cancelled
 (see the failed array / error_logs in JSON). A count that cannot settle
 in the half-period is skipped, not failed. Optimize stop statuses are
-exhausted, time_limit (label "time limit reached"), cancelled, aborted,
-no_feasible and infeasible. `um_per_bit` ("Signal pitch", um/bit) is a
-flat solve JSON key, a Sweep output/CSV column, and an Optimize metric
-and table column. Exit codes are listed in each command's --help epilog.
+exhausted, time_limit (label "time limit reached"), cancelled (shown as
+"stopped" in the GUI), aborted, no_feasible and infeasible. `um_per_bit`
+("Signal pitch", um/bit) is a flat solve JSON key, a Sweep output/CSV
+column, and an Optimize metric and table column. Exit codes are listed in each command's --help epilog.
 
 Cache expectations: separate CLI invocations never share probes —
 cached: 0 on a rerun is normal. Reuse happens within one invocation, a
@@ -471,7 +475,8 @@ Solve, sweep and optimize study files
                weights) replay live GUI weight changes in launch order.
                Template: configs/delay-example.optimize.toml.
                Search restarts until exhausted; stop statuses exhausted,
-               time_limit, cancelled, aborted, no_feasible, infeasible.
+               time_limit, cancelled (shown as stopped in the GUI), aborted,
+               no_feasible, infeasible.
                spacing_factor = "all" uses [wire.spacing_factor];
                shielded = "all" is [false, true]. Old tol/restarts keys
                warn once and are ignored.

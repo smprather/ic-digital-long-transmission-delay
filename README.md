@@ -359,8 +359,10 @@ the same search as `longhaul optimize`. The three tabs can run at once on one sh
 budget: Solve gets priority and skips the queue, while Sweep and Optimize
 equal-share what is left. Each edit cancels the running solve and starts a
 new one after a short debounce, so dragging a slider never queues
-simulations. The footer lists every running job, and its Cancel button acts
-on the tab in front.
+simulations. The footer lists every running job, and its button acts on the tab
+in front: **Cancel** for Solve and accurate solve (which keep nothing), **Stop
+sweep** / **Stop optimization** for the studies, which keep their finished
+points/candidates.
 
 **File > Reload config** (Ctrl+R) does what a restart does — it re-reads the
 config TOML and each tab's current study file (the `--solve`/`--sweep`/`--opt`
@@ -1759,9 +1761,9 @@ external CDN or network dependencies.
 
 The Sweep tab shows the plan's total point count as the draft changes; it does
 not expose a planning budget, so nothing is thinned silently. A large plan is
-not blocked or confirmed: **Run sweep** starts it, the shared footer **Cancel**
-stops it, and solved points are cached for the rerun. A sweep file can still
-set `max_points` for the CLI or a replay.
+not blocked or confirmed: **Run sweep** starts it, the shared footer **Stop
+sweep** stops it (keeping the finished points), and solved points are cached
+for the rerun. A sweep file can still set `max_points` for the CLI or a replay.
 
 The results area has two tabs:
 
@@ -1844,10 +1846,10 @@ The **Sweep** tab runs the same sweeps as `longhaul sweep`:
   table size to their content, and the preview collapses when empty.
 - **Plan** previews the routes, points, cache hits and time, while the
   per-layer geometry stays in the settings pane. **Run sweep** starts the sweep
-  on a worker thread and the footer **Cancel** stops it, keeping the finished
+  on a worker thread and the footer **Stop sweep** stops it, keeping the finished
   points. The status line reads `running: k of M points · X/Y simulations`
   (active simulator slots over the run's simulation slots), then `done`,
-  `cancelled after k of M points` or `error`; counts of one use the singular.
+  `stopped after k of M points` or `error`; counts of one use the singular.
 - One plot per ticked output fills in live (redrawn at most every 200 ms). A
   legend sits above the plots when there is more than one series. Click a plot,
   or pick it beside **Enlarge**, to open it enlarged in its own window; the
@@ -2086,10 +2088,11 @@ refuses it.
 - 2: a sweep file/`PlanError`, `RouteError`, `OSError`, an argparse error, an
   out-of-domain override, an `--out` directory that already holds a
   `points.csv`, or `--strict` refusing a changed or unverifiable replay
-- 130: Ctrl-C; the run is cancelled and the partial results are written. The
-  first Ctrl-C cancels and prints `cancelling (Ctrl-C again to quit now)`; a
+- 130: Ctrl-C; the run is stopped and the partial results are written. The
+  first Ctrl-C stops the run and prints `stopping (Ctrl-C again to quit now)`; a
   second Ctrl-C exits at once with 130, killing in-flight work and keeping the
-  journal of finished rows
+  finished points. The CSV point status for an interrupted point stays
+  `cancelled`.
 
 ## Optimizing a route
 
@@ -2286,7 +2289,7 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
   all in one wave. An improving numeric move is extended up to four more steps
   in that direction; when nothing improves, the steps halve down to one grid
   quantum. Then the search restarts from a new unevaluated domain point, until
-  the whole domain has been evaluated, the run is cancelled, `max_minutes`
+  the whole domain has been evaluated, the run is stopped, `max_minutes`
   elapses, or `abort_on_failure` stops it. There is no convergence tolerance and
   no simulation cap.
 - **Batch search (`optimize.search = "batch"`, the default, or `--search batch`).** A domain of
@@ -2324,14 +2327,16 @@ apply in the GUI's fixed geometry, in a saved problem file, and in a Run.
   already-evaluated identities are skipped.
 - **Stop statuses.** `exhausted` (whole domain evaluated, replaces
   `converged`), `time_limit` (label "time limit reached"; in-flight points are
-  cancelled and kept out of the results), `cancelled`, `aborted`,
-  `no_feasible` and `infeasible` (whole domain evaluated, none feasible).
-  `max_minutes` is a wall-clock limit in minutes; `[optimize] max_minutes` or
-  `--max-minutes MIN` overrides it.
-- **Ctrl-C.** The first Ctrl-C cancels and prints `cancelling (Ctrl-C again to
-  quit now)`; finished rows stay and the run exits 130 after publishing
+  cancelled and kept out of the results), `cancelled` (shown as "stopped" in the
+  GUI; the CSV/JSON field stays `cancelled`), `aborted`, `no_feasible` and
+  `infeasible` (whole domain evaluated, none feasible). `max_minutes` is a
+  wall-clock limit in minutes; `[optimize] max_minutes` or `--max-minutes MIN`
+  overrides it.
+- **Ctrl-C.** The first Ctrl-C stops the run and prints `stopping (Ctrl-C again
+  to quit now)`; finished rows stay and the run exits 130 after publishing
   candidates/best/pareto. A second Ctrl-C exits at once with 130, killing
-  in-flight work and keeping the journal of finished rows.
+  in-flight work and keeping the journal of finished rows. The human output
+  ends with `stopped`; the stop status in CSV/JSON stays `cancelled`.
 - **Every candidate is recorded**, including `cannot_meet`, failures and
   skipped combinations, so you can see what the search rejected.
 
@@ -2382,16 +2387,16 @@ Without `--out` a run goes to
   also lists `weights` and `weight_changes`
 
 `--json` writes only the best design to stdout, as one document; every progress
-line, wave summary and run path goes to stderr. A run cancelled before a winner
+line, wave summary and run path goes to stderr. A run stopped before a winner
 exists writes no document at all and still exits 130.
 
-Exit codes: 0 when a feasible winner was found and the run was not cancelled or
+Exit codes: 0 when a feasible winner was found and the run was not stopped or
 aborted; 1 when no feasible design was found, when `abort_on_failure` stopped
 the run as `"aborted"` (even if a winner exists), or for a `ConfigError`; 2 for
 a bad problem file/`PlanError`, an out-of-domain `RouteError`, `OSError`, an
 argparse error, an `--out` directory that already holds `candidates.csv`, or a
-refused replay under `--strict`; 130 on Ctrl-C or a cancelled search, winner or
-not (a `time_limit` stop is normal: exit 0 with a winner, 1 without).
+refused replay under `--strict`; 130 on Ctrl-C or a `cancelled` search, winner
+or not (a `time_limit` stop is normal: exit 0 with a winner, 1 without).
 
 ### The Optimize tab
 
@@ -2408,8 +2413,8 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   — with **Import Solve tab parameters** to replace the snapshot explicitly. The
   settings scroll; **Run optimization**
   stays pinned under them, and the file buttons and status line share the bottom
-  bar with **Solve selected** and **Solve best**. The shared footer **Cancel**
-  stops the run.
+  bar with **Solve selected** and **Solve best**. The shared footer **Stop
+  optimization** stops the run, keeping the finished candidates.
 - **Fixed Parameters** is a heading over every anchored field, always shown,
   in the Solve tab's section order: length and N sigma (**Inputs**); via cuts
   (**Geometry**); the inline side-routes controls (**Same Layer**); **Metal
@@ -2437,8 +2442,8 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   the frozen normalisers, rescales the pattern search or resets the async
   batch trust region around the new incumbent, and never cancels in-flight
   points. A change is recorded only once a solve point is launched under it
-  (two Applies before the next launch record only the second; Apply then
-  cancel before any launch records nothing): the log gets one `weights changed
+  (two Applies before the next launch record only the second; Apply then Stop
+  before any launch records nothing): the log gets one `weights changed
   at point N` INFO line, the status line shows `weights changed at point N`
   for 10 s, the run state and `optimize.toml` record
   `[[optimize.weight_changes]]` `{ after_points = n, weights = { ... } }`, and
@@ -2468,7 +2473,7 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   else the local workers; on LSF `execution.lsf.max_jobs` — the same budget
   `run_wave` splits among points in flight). The 22 is simulations running
   right now, counted from start to end (cached answers are not simulations;
-  cancelled simulations count until they stop). The footer job report reads
+  stopped simulations count until they stop). The footer job report reads
   `37 points · 22/24 simulations`. A 1 s tick recomputes the recent rate over
   the last 10 freshly simulated points (cached and skipped points are instant
   and excluded), so a stall raises the reported seconds per point. The finished
@@ -2476,7 +2481,7 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   3 waves · slots 91% busy` (`s/point` is run wall seconds divided by fresh
   points, omitted when there are 0 fresh; `slots` is the integral of running
   simulations over the integral of simulation slots, omitted when there is no
-  timing data); cancelled reads `cancelled: 52 points kept · 21.0 s/point`;
+  timing data); stopped reads `stopped: 52 points kept · 21.0 s/point`;
   aborted keeps its reason suffix.
 - The sortable results table keeps Pareto rows in bold and shows base delay,
   late variation delay, window and both whole-route sigmas alongside stages,
@@ -2499,8 +2504,8 @@ A wider search over family, drive, width and routing layer fills the scatter plo
 - **Solve selected** uses the row currently selected; **Solve best** and a
   double-click use the winning candidate. Both set the Solve tab to that exact
   route and **Max transition** and re-solve it. The status line shows the stop
-  status (`exhausted`, `time_limit` as "time limit reached", `cancelled`,
-  `aborted`, `no_feasible`, `infeasible`).
+  status (`exhausted`, `time_limit` as "time limit reached", `cancelled` as
+  "stopped", `aborted`, `no_feasible`, `infeasible`).
 - The scatter under the table (drag the divider between them to trade height)
   plots any two numeric columns, late variation delay against energy by default,
   each axis linear or **log**. **Color** takes any column (an ordered one,

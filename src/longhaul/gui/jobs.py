@@ -15,6 +15,9 @@ _MODES = (SOLVE, SWEEP, OPTIMIZE, ACCURATE)
 # An interactive solve is a preview: a new solve supersedes the running one.
 # A study owns its mode's slot until its worker has exited.
 INTERRUPTIBLE = frozenset({SOLVE})
+# Studies keep their finished work when stopped; a solve or accurate solve
+# keeps nothing, so its button says Cancel.
+STOP_MODES = frozenset({SWEEP, OPTIMIZE})
 
 
 @dataclass(eq=False)
@@ -138,7 +141,8 @@ class JobCoordinator(QObject):
             return False
         job.token.cancel()
         job.cancelling = True
-        job.progress = f"{job.mode} cancelling…"
+        word = "stopping" if job.mode in STOP_MODES else "cancelling"
+        job.progress = f"{job.mode} {word}…"
         self.changed.emit()
         return True
 

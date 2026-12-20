@@ -194,7 +194,8 @@ def test_cancelled_json_run_without_a_winner_exits_130(
                  "--out", str(tmp_path / "run"), "--json"]) == 130
     captured = capsys.readouterr()
     assert captured.out.strip() == ""
-    assert "cancelled" in captured.err
+    assert "the run was stopped" in captured.err
+    assert "stopped: cancelled" in captured.err
 
 
 @pytest.mark.parametrize("flag,value", [("--jobs", "0"), ("--jobs", "-2")])
@@ -297,7 +298,7 @@ def test_an_interrupted_run_still_publishes_the_rows_it_finished(
     out_dir = tmp_path / "run"
     assert main(["optimize", "--config", str(CONFIG), "--opt", str(write(tmp_path)),
                  "--out", str(out_dir)]) == 130
-    assert "cancelled" in capsys.readouterr().err
+    assert "stopped" in capsys.readouterr().err
     rows = list(csv.DictReader((out_dir / "candidates.csv").open()))
     assert len(rows) == 1 and rows[0]["status"] == "met"
     # No normaliser was ever frozen, so the score is unavailable, not zero.
@@ -624,9 +625,9 @@ def test_optimize_ctrl_c_writes_finished_rows_and_exits_130(tmp_path):
     proc, out = _start_optimize_subprocess(tmp_path, mode="cancel")
     stdout, stderr = proc.communicate(timeout=20)
     assert proc.returncode == 130, (stdout, stderr)
-    assert "cancelling (Ctrl-C again to quit now)" in stderr
-    assert "cancelled" in stdout
-    assert "the run was cancelled" in stdout
+    assert "stopping (Ctrl-C again to quit now)" in stderr
+    assert "the run was stopped" in stdout
+    assert "\nstopped\n" in stdout
     assert (out / "best.json").exists() and (out / "pareto.csv").exists()
     rows = list(csv.DictReader((out / "candidates.csv").open()))
     assert rows and all(row["status"] == "met" for row in rows)
@@ -646,7 +647,7 @@ def test_optimize_second_ctrl_c_exits_at_once_and_keeps_the_journal(tmp_path):
     elapsed = time.monotonic() - start
     assert elapsed < 3.0, f"second Ctrl-C waited {elapsed:.1f}s"
     assert proc.returncode == 130, (stdout, stderr)
-    assert "cancelling (Ctrl-C again to quit now)" in stderr
+    assert "stopping (Ctrl-C again to quit now)" in stderr
     rows = list(csv.DictReader((out / "candidates.csv").open()))
     assert rows and all(row["status"] == "met" for row in rows)
     assert not any(row["status"] == "cancelled" for row in rows)

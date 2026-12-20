@@ -96,12 +96,14 @@ class _QuitNow(KeyboardInterrupt):
 
 
 @contextlib.contextmanager
-def cancel_on_signals(cancel: CancelToken, signums: tuple[int, ...]):
+def cancel_on_signals(cancel: CancelToken, signums: tuple[int, ...], *,
+                      word: str = "cancelling"):
     """Cancel `cancel` on the first of `signums` and keep what was finished.
 
     A second signal raises KeyboardInterrupt immediately: in-flight work is
     killed through `cancel` and the main thread returns 130 at once. Yields a
-    state dict whose `interrupted` is True once a signal arrived."""
+    state dict whose `interrupted` is True once a signal arrived. Studies that
+    keep their finished work pass `word="stopping"`."""
     state = {"interrupted": False, "count": 0}
 
     def handler(signum, frame) -> None:
@@ -109,7 +111,7 @@ def cancel_on_signals(cancel: CancelToken, signums: tuple[int, ...]):
         if state["count"] == 1:
             state["interrupted"] = True
             cancel.cancel()
-            print("cancelling (Ctrl-C again to quit now)", file=sys.stderr, flush=True)
+            print(f"{word} (Ctrl-C again to quit now)", file=sys.stderr, flush=True)
         else:
             raise _QuitNow()
 
@@ -620,7 +622,8 @@ def _run_points(tech: Tech, plan, sweep_id: str, csv_out: PointsCsv) -> tuple[li
         finally:
             inbox.put(done)
 
-    with cancel_on_signals(cancel, (signal.SIGINT, signal.SIGTERM)) as state:
+    with cancel_on_signals(cancel, (signal.SIGINT, signal.SIGTERM),
+                           word="stopping") as state:
         threading.Thread(target=work, daemon=True).start()
         points: list[PointResult] = []
         while (item := inbox.get()) is not done:
@@ -684,7 +687,7 @@ def _sweep(args) -> int:
               f"failed {count['failed']}, cancelled {count['cancelled']}")
         aborted_point = next((p for p in points if p.aborted), None)
         if interrupted:
-            print(f"cancelled after {len(points) - count['cancelled']} of "
+            print(f"stopped after {len(points) - count['cancelled']} of "
                   f"{plan.point_count} points")
         elif aborted_point is not None:
             done = points.index(aborted_point) + 1
@@ -711,7 +714,7 @@ def _metric(value: float | None, metric: str) -> str:
 STOP_REASONS = {
     "exhausted": "the whole domain was evaluated",
     "time_limit": "time limit reached",
-    "cancelled": "the run was cancelled",
+    "cancelled": "the run was stopped",
     "no_feasible": "no feasible design was found before the search stopped",
     "infeasible": "every candidate in the domain was evaluated and none is feasible",
     "aborted": "a candidate failed and [execution] abort_on_failure is set",
@@ -790,7 +793,7 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
         refs: dict[str, float] = {}
         cancel = CancelToken()
         schedule = Schedule(tech, problem.jobs)
-        with cancel_on_signals(cancel, (signal.SIGINT,)):
+        with cancel_on_signals(cancel, (signal.SIGINT,), word="stopping"):
             try:
                 result = search(
                     schedule, problem, cancel=cancel, progress=say, refs=refs,
@@ -813,7 +816,7 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
         journal.close()
     if interrupted and not journal.rows:
         journal.path.unlink(missing_ok=True)
-        print("cancelled", file=sys.stderr)
+        print("stopped", file=sys.stderr)
         return 130
     # The scored view is built once, from the references the run froze, and every
     # export below reads it: an interrupted run still publishes what it finished.
@@ -840,7 +843,7 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
             write_pareto(directory, views)
             if args.html:
                 write_optimize_html(directory / "optimize.html", views)
-        print("cancelled", file=sys.stderr, flush=True)
+        print("stopped", file=sys.stderr, flush=True)
         if hard_exit:
             pool_scope.close()
             sys.stdout.flush()
@@ -898,7 +901,7 @@ def _run_optimize(args, problem, pool_scope: _PilotPoolScope) -> int:
     say(f"wrote {directory}")
     cancelled = result.stopped == "cancelled"
     if cancelled:
-        say("cancelled")
+        say("stopped")
     # The document exists only when a winner does; a run cancelled before one has
     # nothing to hand a script and still exits 130.
     if args.json and best is not None:

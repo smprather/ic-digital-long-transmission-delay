@@ -617,7 +617,9 @@ def test_ctrl_c_cancels_and_keeps_the_partial_results(fake_cli, monkeypatch, cap
     rows = list(csv.DictReader((fake_cli.out / "points.csv").open()))
     assert [r["status"] for r in rows] == ["met", "cancelled"]
     assert (fake_cli.out / "delay_base_s.png").exists()
-    assert "cancelled after 1 of 3 points" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "stopped after 1 of 3 points" in captured.out
+    assert "stopping (Ctrl-C again to quit now)" in captured.err
 
 
 @pytest.mark.slow

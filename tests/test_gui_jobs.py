@@ -190,13 +190,42 @@ def test_the_footer_cancel_targets_the_front_tab(qtbot, pdk, tmp_path):
 
     w.main_tabs.setCurrentIndex(1)
     assert not w.cancel_button.isHidden()
-    assert w.cancel_button.text() == "Cancel sweep"
+    assert w.cancel_button.text() == "Stop sweep"
     w.cancel_button.click()
     assert sweep.token.cancelled and not optimize.token.cancelled
+    assert w.cancel_button.text() == "Stopping…"
+    assert sweep.progress == "sweep stopping…"
+    assert w.activity_text == "sweep stopping… | optimize running"
 
     w.main_tabs.setCurrentIndex(0)
     assert w.cancel_button.isHidden()
     for job in (optimize, sweep):
+        job.finish()
+        w.jobs.release(job.id)
+
+
+@pytest.mark.parametrize(("mode", "tab_index", "label", "stopping"), [
+    (SOLVE, 0, "Cancel solve", "Cancelling…"),
+    (SWEEP, 1, "Stop sweep", "Stopping…"),
+    (OPTIMIZE, 2, "Stop optimization", "Stopping…"),
+])
+def test_the_footer_button_names_the_front_mode(
+        qtbot, pdk, tmp_path, mode, tab_index, label, stopping):
+    w = _window(qtbot, pdk, tmp_path)
+    job = w.jobs.acquire(mode)
+    assert job is not None
+    w.main_tabs.setCurrentIndex(tab_index)
+    try:
+        assert not w.cancel_button.isHidden()
+        assert w.cancel_button.text() == label
+        w.cancel_button.click()
+        assert job.token.cancelled
+        assert w.cancel_button.text() == stopping
+        assert not w.cancel_button.isEnabled()
+        word = "stopping" if mode in (SWEEP, OPTIMIZE) else "cancelling"
+        assert job.progress == f"{mode} {word}…"
+        assert w.activity_text == f"{mode} {word}…"
+    finally:
         job.finish()
         w.jobs.release(job.id)
 

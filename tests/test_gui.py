@@ -1528,7 +1528,7 @@ def test_the_activity_and_cancel_live_outside_the_tabs(qtbot, pdk, tmp_path):
     assert not w.main_tabs.isAncestorOf(w.activity_label)
     w.main_tabs.setCurrentIndex(2)
     assert not w.cancel_button.isHidden()
-    assert w.cancel_button.text() == "Cancel optimize"
+    assert w.cancel_button.text() == "Stop optimization"
     w.cancel_button.click()
     release.set()
     qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
@@ -2598,14 +2598,14 @@ def test_progress_reports_update_only_the_activity_line(qtbot, gui_tech):
     assert renders == []
     assert w.activity_label.text() == "optimize running · wave 1 · 3 candidates"
     assert w.jobs.cancel(job.id) is True
-    assert job.progress == "optimize cancelling…"
-    assert w.activity_text == "optimize cancelling…"
-    assert w.activity_label.text() == "optimize cancelling…"
-    assert w.cancel_button.text() == "Cancelling…"
+    assert job.progress == "optimize stopping…"
+    assert w.activity_text == "optimize stopping…"
+    assert w.activity_label.text() == "optimize stopping…"
+    assert w.cancel_button.text() == "Stopping…"
     assert not w.cancel_button.isEnabled()
-    # Once cancelling, further progress reports are ignored.
+    # Once stopping, further progress reports are ignored.
     assert w.jobs.report(job.id, "wave 2 · 4 candidates") is False
-    assert job.progress == "optimize cancelling…"
+    assert job.progress == "optimize stopping…"
     w.jobs.release(job.id)
     assert w.cancel_button.text() == "Cancel"
 

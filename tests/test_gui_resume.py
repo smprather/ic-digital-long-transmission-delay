@@ -282,8 +282,8 @@ def test_resume_preserves_partial_cancelled_optimize_rows(qtbot, pdk, tmp_path):
     opt._refs = {"delay": 2.1e-9}
     opt.result = None  # simulates a cancelled mid-run state
     opt._refresh()
-    opt.status_label.setText("cancelled: 1 candidate kept")
-    opt.run_label.setText("run 'optimize': cancelled")
+    opt.status_label.setText("stopped: 1 candidate kept")
+    opt.run_label.setText("run 'optimize': stopped")
 
     snapshot = w.capture_state()
     w.close()
@@ -294,7 +294,7 @@ def test_resume_preserves_partial_cancelled_optimize_rows(qtbot, pdk, tmp_path):
     w2.restore_state(snapshot)
     assert len(w2.optimize_tab.rows) == 1
     assert w2.optimize_tab.result is None
-    assert w2.optimize_tab.status_label.text() == "cancelled: 1 candidate kept"
+    assert w2.optimize_tab.status_label.text() == "stopped: 1 candidate kept"
     assert w2.optimize_tab.apply_button.isEnabled()
     w2.close()
 

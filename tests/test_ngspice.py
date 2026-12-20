@@ -333,6 +333,67 @@ def test_a_cancel_kills_a_deck_before_its_timeout(tmp_path, monkeypatch):
         run_deck(_deck(1e-9), work, token, deck_timeout_min=0.5)
 
 
+@pytest.mark.slow
+def test_a_cancel_kills_a_real_ngspice_process_within_two_seconds(tmp_path, monkeypatch):
+    import threading
+
+    procs = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(ngspice.subprocess, "Popen", recording_popen)
+    # A real transient far too long to finish: 1 ns step over 5 s.
+    text = ("* slow\nV1 in 0 SIN(0 1 1Meg)\nR1 in out 1k\nC1 out 0 1u\n"
+            ".tran 1n 5\n.control\nrun\n.endc\n.end\n")
+    deck = Deck(text, "rise", 1, 5.0, ("delay",), 1.0)
+    work = tmp_path / "w"
+    work.mkdir()
+    token = CancelToken()
+    result = {}
+
+    def run():
+        try:
+            run_deck(deck, work, token, deck_timeout_min=0)
+        except BaseException as exc:  # noqa: BLE001 - read back in the test thread
+            result["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not procs and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert procs, "ngspice never started"
+        proc = procs[0]
+        deadline = time.monotonic() + 2
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert proc.poll() is None, "the slow deck exited before cancel"
+        start = time.monotonic()
+        token.cancel()
+        thread.join(2.0)
+        elapsed = time.monotonic() - start
+        assert not thread.is_alive(), "run_deck did not return after cancel"
+        assert elapsed < 2.0
+        assert isinstance(result.get("error"), Cancelled)
+        deadline = time.monotonic() + 2
+        while _alive(proc.pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not _alive(proc.pid), "the ngspice process survived cancel"
+    finally:
+        token.cancel()
+        if procs and procs[0].poll() is None:
+            try:
+                os.killpg(procs[0].pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            procs[0].wait()
+
+
 def test_deck_timeout_zero_disables_the_limit(tmp_path, monkeypatch):
     # A run that would time out with a tiny limit succeeds with 0 (no timeout).
     _fake_ngspice(tmp_path, monkeypatch,

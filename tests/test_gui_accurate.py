@@ -140,6 +140,7 @@ def test_accurate_cancel_frees_the_slot(qtbot, gui_tech):
     w.start_accurate_solve()
     assert started.wait(5)
     window = w._accurate_window
+    assert window.cancel_button.text() == "Cancel"
     assert window.cancel_button.isEnabled()
     qtbot.mouseClick(window.cancel_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: window.status_label.text() == "Cancelled")

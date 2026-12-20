@@ -167,6 +167,7 @@ def test_cancelling_a_launch_exits_130_without_an_error_box(
     session = GuiSession(_demo_copy(tmp_path))
     session.start()
     loading = _find_loading()
+    assert loading.cancel_button.text() == "Cancel"
     if cancels == "button":
         loading.cancel_button.click()
     else:

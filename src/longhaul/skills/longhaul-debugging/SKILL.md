@@ -88,15 +88,16 @@ version: 0 success (solve also 0 for `cannot_meet`); 1 failed simulation
 or ConfigError; 2 bad input / RouteError / PlanError / OSError /
 argparse; 130 cancelled (says nothing about the route). `calibrate` exits
 1 when failures leave any layer with fewer than 1 measured case. A
-cancelled or timed-out harness kill is not a route verdict. On solve,
-sweep and optimize the first Ctrl-C cancels and prints `cancelling
-(Ctrl-C again to quit now)`; a second Ctrl-C exits at once with 130
-(journal of finished rows kept). Optimize stop statuses: `exhausted`
+cancelled or timed-out harness kill is not a route verdict. On solve the
+first Ctrl-C cancels and prints `cancelling (Ctrl-C again to quit now)`;
+on sweep and optimize it stops the run and prints `stopping (Ctrl-C again
+to quit now)`. A second Ctrl-C exits at once with 130 (journal of finished
+rows kept). Optimize stop statuses: `exhausted`
 (whole domain evaluated), `time_limit` (label "time limit reached";
 `max_minutes` elapsed, in-flight points cancelled and excluded),
-`cancelled`, `aborted`, `no_feasible`, `infeasible`; `time_limit` is a
-normal stop (exit 0 with a winner, 1 without), only `cancelled`/Ctrl-C is
-130.
+`cancelled` (shown as "stopped" in the GUI/human output), `aborted`,
+`no_feasible`, `infeasible`; `time_limit` is a normal stop (exit 0 with a
+winner, 1 without), only `cancelled`/Ctrl-C is 130.
 
 ## 5. Config problems: check, then doctor
 

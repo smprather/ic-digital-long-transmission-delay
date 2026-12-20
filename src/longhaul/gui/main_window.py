@@ -68,7 +68,15 @@ from longhaul.gui.accurate_window import AccurateWindow
 from longhaul.gui.config_dialog import ConfigDialog
 from longhaul.gui.log_viewer import LogViewerWindow, bind_log_links
 from longhaul.gui.desktop import open_in_desktop_browser, open_with_desktop_handler
-from longhaul.gui.jobs import ACCURATE, OPTIMIZE, SOLVE, SWEEP, Job, JobCoordinator
+from longhaul.gui.jobs import (
+    ACCURATE,
+    OPTIMIZE,
+    SOLVE,
+    STOP_MODES,
+    SWEEP,
+    Job,
+    JobCoordinator,
+)
 from longhaul.gui.labels import error_text as gui_error_text
 from longhaul.gui.labels import setting_label, vdd_boost_readout, vdd_boost_tooltip
 from longhaul.gui.loading import LoadProgressPanel, QtLoadProgress
@@ -1748,7 +1756,8 @@ class MainWindow(QMainWindow):
         items = []
         for job in self.jobs.jobs():
             if job.cancelling or job.token.cancelled:
-                items.append(f"{job.mode} cancelling…")
+                word = "stopping" if job.mode in STOP_MODES else "cancelling"
+                items.append(f"{job.mode} {word}…")
                 continue
             detail = f" · {job.progress}" if job.progress else ""
             held = (job.client.held(LOCAL) + job.client.held(FARM)
@@ -2046,9 +2055,14 @@ class MainWindow(QMainWindow):
         cancelling = front is not None and (front.cancelling or front.token.cancelled)
         self.cancel_button.setVisible(front is not None)
         self.cancel_button.setEnabled(front is not None and not cancelling)
-        self.cancel_button.setText(
-            "Cancelling…" if cancelling
-            else f"Cancel {front.mode}" if front is not None else "Cancel")
+        if front is not None and front.mode in STOP_MODES:
+            stopping = "Stopping…" if cancelling else (
+                "Stop optimization" if front.mode == OPTIMIZE else "Stop sweep")
+            self.cancel_button.setText(stopping)
+        else:
+            self.cancel_button.setText(
+                "Cancelling…" if cancelling
+                else f"Cancel {front.mode}" if front is not None else "Cancel")
         text, rich = self._status()
         self._set_status(text, rich)
 

@@ -747,6 +747,41 @@ def test_a_solve_runs_and_finishes_during_an_optimize(qtbot, pdk, tmp_path):
     qtbot.waitUntil(lambda: not w.optimize_tab.running, timeout=5000)
 
 
+def test_stop_kills_an_in_flight_simulation(qtbot, pdk, tmp_path):
+    from longhaul.errors import Cancelled
+    from longhaul.optimize import search as real_search
+
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def gated(tech, route, limit, cancel=None, **kwargs):
+        started.set()
+        deadline = time.monotonic() + 5
+        while not (cancel is not None and cancel.cancelled) \
+                and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if cancel is not None and cancel.cancelled:
+            cancelled.set()
+            raise Cancelled("stopped")
+        return canned_result(route, limit)
+
+    def search(schedule, problem, **kwargs):
+        return real_search(schedule, problem, solve_fn=gated, **kwargs)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=make_fake, debounce_ms=0,
+                   optimize_search_fn=search)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(2)
+    tab = w.optimize_tab
+    tab.run_button.click()
+    assert started.wait(5)
+    assert w.cancel_button.text() == "Stop optimization"
+    w.cancel_button.click()
+    assert cancelled.wait(2), "the in-flight simulation did not see its cancel token set"
+    qtbot.waitUntil(lambda: not tab.running, timeout=5000)
+    assert tab.status_label.text().startswith("stopped")
+
+
 def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path):
     started, release = threading.Event(), threading.Event()
 
@@ -776,8 +811,8 @@ def test_a_cancelled_optimization_keeps_its_completed_rows(qtbot, pdk, tmp_path)
     w.cancel_button.click()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    # Cancel is its own outcome, and the rows that finished stay on screen.
-    assert tab.status_label.text().startswith("cancelled:")
+    # Stop is its own outcome, and the rows that finished stay on screen.
+    assert tab.status_label.text().startswith("stopped:")
     assert "2 points kept" in tab.status_label.text()
     assert len(tab.rows) == 2 and tab.results.rowCount() == 2
 
@@ -2325,11 +2360,11 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     tab = w.optimize_tab
     w.cancel_button.click()
     # Feedback is synchronous with the click, while the worker still drains.
-    assert tab.status_label.text().startswith("cancelling")
+    assert tab.status_label.text().startswith("stopping")
     assert not tab._refresh_timer.isActive()
     assert not w.cancel_button.isEnabled()
-    assert w.cancel_button.text() == "Cancelling…"
-    assert w.activity_text == "optimize cancelling…"
+    assert w.cancel_button.text() == "Stopping…"
+    assert w.activity_text == "optimize stopping…"
     # Later progress from the dying worker must not overwrite any of that.
     job = w.jobs.job("optimize")
     assert job is not None
@@ -2338,12 +2373,12 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     assert worker is not None
     worker.on_progress("wave 9")
     qtbot.wait(100)
-    assert tab.status_label.text().startswith("cancelling")
-    assert w.activity_text == "optimize cancelling…"
+    assert tab.status_label.text().startswith("stopping")
+    assert w.activity_text == "optimize stopping…"
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert w.cancel_button.text() == "Cancel" and not w.cancel_button.isEnabled()
-    assert tab.status_label.text().startswith("cancelled:")
+    assert tab.status_label.text().startswith("stopped:")
     assert "2 points kept" in tab.status_label.text()
     assert len(tab.rows) == 2 and tab.results.rowCount() == 2
 
@@ -2353,8 +2388,8 @@ def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
     w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
     tab = w.optimize_tab
     w.cancel_button.click()
-    # The tab owned by the cancelled job hears about it too, synchronously.
-    assert tab.status_label.text().startswith("cancelling")
+    # The tab owned by the stopped job hears about it too, synchronously.
+    assert tab.status_label.text().startswith("stopping")
     assert not tab._refresh_timer.isActive()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)

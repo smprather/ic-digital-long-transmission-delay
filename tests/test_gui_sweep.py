@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from dataclasses import replace
 
 import pytest
@@ -463,6 +464,35 @@ def test_running_status_counts_active_simulations(qtbot, pdk, tmp_path):
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
 
 
+def test_stop_kills_an_in_flight_simulation(qtbot, pdk, tmp_path):
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def gated(tech, route, max_tran_ns, cancel=None, progress=None, sweep_id=None):
+        started.set()
+        deadline = time.monotonic() + 5
+        while not (cancel is not None and cancel.cancelled) \
+                and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if cancel is not None and cancel.cancelled:
+            cancelled.set()
+            raise Cancelled("stopped")
+        return canned_result(route, max_tran_ns, sweep_id=sweep_id)
+
+    w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
+                   sweep_solve_fn=gated)
+    qtbot.addWidget(keep_alive(w))
+    w.main_tabs.setCurrentIndex(1)
+    configure(w.sweep_tab)
+    w.sweep_tab.run_button.click()
+    assert started.wait(5)
+    assert w.cancel_button.text() == "Stop sweep"
+    w.cancel_button.click()
+    assert cancelled.wait(2), "the in-flight simulation did not see its cancel token set"
+    qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
+    assert w.sweep_tab.status_label.text().startswith("stopped after 0")
+
+
 def test_cancel_keeps_the_finished_points(qtbot, pdk, tmp_path):
     release = threading.Event()
     fake, _ = blocking_solve(release, after=2)
@@ -477,7 +507,7 @@ def test_cancel_keeps_the_finished_points(qtbot, pdk, tmp_path):
     release.set()
     qtbot.waitUntil(lambda: not w.sweep_tab.running, timeout=5000)
     assert [p.status for p in w.sweep_tab.points][:2] == ["met", "met"]
-    assert w.sweep_tab.status_label.text() == "cancelled after 2 of 6 points"
+    assert w.sweep_tab.status_label.text() == "stopped after 2 of 6 points"
 
 
 def test_the_main_tab_solves_during_a_sweep(qtbot, pdk, tmp_path):
@@ -1511,7 +1541,7 @@ def test_cancelling_a_run_during_estimation_keeps_the_previous_run(win, qtbot, m
     finally:
         finished.set()
         qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.status_label.text().startswith("cancelled after 0")
+    assert tab.status_label.text().startswith("stopped after 0")
     assert tab.last_run is previous
 
 
@@ -1784,27 +1814,27 @@ def test_cancel_gives_immediate_feedback(qtbot, pdk, tmp_path):
     tab = w.sweep_tab
     w.cancel_button.click()
     # Feedback is synchronous with the click, while the worker still drains.
-    assert tab.status_label.text().startswith("cancelling")
+    assert tab.status_label.text().startswith("stopping")
     assert not tab._redraw_timer.isActive()
     assert not w.cancel_button.isEnabled()
-    assert w.cancel_button.text() == "Cancelling…"
-    assert "sweep cancelling…" in w.activity_text
+    assert w.cancel_button.text() == "Stopping…"
+    assert "sweep stopping…" in w.activity_text
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
     assert w.cancel_button.text() == "Cancel" and not w.cancel_button.isEnabled()
-    assert tab.status_label.text() == "cancelled after 2 of 6 points"
+    assert tab.status_label.text() == "stopped after 2 of 6 points"
 
 
 def test_cancelling_from_the_main_button_updates_the_tab(qtbot, pdk, tmp_path):
     w, release = _blocking_sweep_window(qtbot, pdk, tmp_path)
     tab = w.sweep_tab
     w.cancel_button.click()
-    # The tab owned by the cancelled job hears about it too, synchronously.
-    assert tab.status_label.text().startswith("cancelling")
+    # The tab owned by the stopped job hears about it too, synchronously.
+    assert tab.status_label.text().startswith("stopping")
     assert not tab._redraw_timer.isActive()
     release.set()
     qtbot.waitUntil(lambda: not tab.running, timeout=5000)
-    assert tab.status_label.text() == "cancelled after 2 of 6 points"
+    assert tab.status_label.text() == "stopped after 2 of 6 points"
 
 
 def test_abort_on_failure_shows_the_status(qtbot, pdk, tmp_path):

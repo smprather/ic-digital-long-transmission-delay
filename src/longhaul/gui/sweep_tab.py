@@ -1956,7 +1956,7 @@ class SweepTab(QWidget):
         overwrite the cancelling state."""
         self._redraw_timer.stop()
         self.status_label.setText(
-            f"cancelling: {self._finished_count()} of "
+            f"stopping: {self._finished_count()} of "
             f"{gui_format.count_noun(self._total, 'point')} so far")
 
     def _on_jobs_changed(self) -> None:
@@ -2081,7 +2081,7 @@ class SweepTab(QWidget):
             text = (f"aborted at the first failure after {done} of "
                     f"{gui_format.count_noun(self._total, 'point')}: {reason}")
         elif worker.token.cancelled and done < self._total:
-            text = (f"cancelled after {done} of "
+            text = (f"stopped after {done} of "
                     f"{gui_format.count_noun(self._total, 'point')}")
         else:
             results = [p.result for p in self.points if p.result is not None]
@@ -2110,7 +2110,10 @@ class SweepTab(QWidget):
             run.finished = True
             run.elapsed = time.monotonic() - run.started
             if run.plan is self._displayed_plan and run.preview is None:
-                self._show_preview(run.plan, worker.error or "cancelled")
+                self._show_preview(
+                    run.plan,
+                    worker.error or ("stopped" if worker.token.cancelled
+                                     else "cancelled"))
             # A run that failed before it produced anything leaves the previous
             # completed run's plots and export alone.
             if run.points or (worker.error is None and worker.has_output):

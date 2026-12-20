@@ -187,7 +187,7 @@ MEASUREMENT_COLUMNS = ("Rank", "Stages", "Late variation delay (ps)",
 _PRIMARY_KNOB_ORDER = ("family", "drive", "layer", "width_factor",
                        "spacing_factor", "shielded")
 _TRAILING_KNOB_ORDER = ("max_tran_ns", "vth")
-STOP_LABELS = {"time_limit": "time limit reached"}
+STOP_LABELS = {"time_limit": "time limit reached", "cancelled": "stopped"}
 TICK_MS = 1000  # rate repaint interval while a run is in progress
 WEIGHT_NOTICE_S = 10.0  # how long "weights changed at point N" stays on the status line
 WEIGHT_LABELS = (("delay", "Late variation delay"),
@@ -2569,7 +2569,7 @@ class OptimizeTab(QWidget):
         self._pending_progress = None
         self._refresh_pending = False
         self._set_status_text(
-            f"cancelling: {gui_format.count_noun(len(self.rows), 'candidate')} so far")
+            f"stopping: {gui_format.count_noun(len(self.rows), 'candidate')} so far")
 
     def refresh_job_limit(self) -> None:
         self.jobs.setPlaceholderText(f"Auto ({default_candidate_jobs(self.tech)})")
@@ -2750,7 +2750,7 @@ class OptimizeTab(QWidget):
 
     def _cancelled_summary(self, points: int, fresh: int, elapsed: float,
                            slot_part: str | None = None) -> str:
-        parts = [f"cancelled: {gui_format.count_noun(points, 'point')} kept"]
+        parts = [f"stopped: {gui_format.count_noun(points, 'point')} kept"]
         if fresh > 0:
             parts.append(f"{elapsed / fresh:.1f} s/point")
         if slot_part is not None:
@@ -2821,9 +2821,9 @@ class OptimizeTab(QWidget):
                 self.status_label.setText(
                     self._cancelled_summary(len(self.rows), self._fresh_count, elapsed))
             else:
-                self.status_label.setText("cancelled before the first wave")
+                self.status_label.setText("stopped before the first wave")
             self.summary_label.setText("")
-            self._set_run_label(f"run {name!r}: cancelled")
+            self._set_run_label(f"run {name!r}: stopped")
             self._refresh()
         else:
             self.result = worker.result
