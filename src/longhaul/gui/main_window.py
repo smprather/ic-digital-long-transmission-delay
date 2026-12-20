@@ -58,10 +58,10 @@ from PyQt6.QtWidgets import (
 )
 
 from longhaul import config_update, outputs
-from longhaul.accurate import ACCURATE_PI_PER_SPAN, accurate_solve, is_already_accurate
+from longhaul.accurate import accurate_solve, is_already_accurate
 from longhaul.calibrate import calibrate_pi
 from longhaul.compute import FARM, LOCAL, window_budget
-from longhaul.config import Range
+from longhaul.config import ACCURATE_MESH_PIECES, Range
 from longhaul.errors import ConfigError, PlanError, RouteError, SimulationFailed
 from longhaul.execution import farm_max_jobs
 from longhaul.gui import format as gui_format
@@ -145,10 +145,10 @@ _STATUS_WORDS = {"met": "met the limit", "cannot_meet": "cannot meet the limit",
 # How long a close waits for cancelled workers to unwind before it gives up on them.
 SHUTDOWN_TIMEOUT_S = 30.0
 ACCURATE_TIP = ("Re-solve with unreduced cell netlists and at least "
-                f"{ACCURATE_PI_PER_SPAN} π segments per stage, and compare every metric "
-                "with the current settings.")
+                f"{ACCURATE_MESH_PIECES} mesh pieces per stage, and compare every "
+                "metric with the current settings.")
 ACCURATE_ALREADY_TIP = ("The configuration is already accurate: unreduced netlists and "
-                        f"at least {ACCURATE_PI_PER_SPAN} π segments per stage.")
+                        f"at least {ACCURATE_MESH_PIECES} mesh pieces per stage.")
 # The headline numbers the Solve pane leads with; every other registry entry is Details.
 SUMMARY_METRICS = (("Base delay", "delay_base_s"), ("Late variation delay", "delay_late_s"),
                    ("Arrival window", "window_s"),
@@ -1162,7 +1162,7 @@ class MainWindow(QMainWindow):
                 self, tech=self.tech, jobs=self.jobs,
                 calibrate_fn=self._calibrate_fn,
                 route_supplier=self.route, max_tran_supplier=self.max_tran_ns)
-            self._calibrate_dialog.apply_requested.connect(self.apply_pi_per_span)
+            self._calibrate_dialog.apply_requested.connect(self.apply_mesh)
         self._calibrate_dialog.refresh_route()
         self._calibrate_dialog.show()
         self._calibrate_dialog.raise_()
@@ -1237,6 +1237,11 @@ class MainWindow(QMainWindow):
                 "stimulus_ramp_ns", cfg.stimulus_ramp_ns)),
             max_tran_range_ns=tuple(float(v) for v in settings.get(
                 "max_tran_range_ns", cfg.max_tran_range_ns)),
+            mesh=settings.get("mesh", cfg.mesh),
+            tran_step_divisor=settings.get(
+                "tran_step_divisor", cfg.tran_step_divisor),
+            mesh_rc_fraction=settings.get(
+                "mesh_rc_fraction", cfg.mesh_rc_fraction),
             local_max_jobs=settings["local_max_jobs"],
             execution_lsf=settings["execution_lsf"],
             optimize_column_order=tuple(settings.get(
@@ -1295,24 +1300,24 @@ class MainWindow(QMainWindow):
         if reducer_changed or adopted.probe_window != previous.probe_window:
             self._schedule()
 
-    def apply_pi_per_span(self, n: int) -> None:
-        """Use a calibrated pi count for every tab's future solves, and re-solve."""
+    def apply_mesh(self, mesh: float | str) -> None:
+        """Use a calibrated mesh setting for every tab's future solves, and re-solve."""
         from longhaul.cache import technology_revision
 
-        apply_pi = getattr(self.tech, "apply_pi_per_span", None)
-        if callable(apply_pi):
-            apply_pi(n)
+        apply_mesh = getattr(self.tech, "apply_mesh", None)
+        if callable(apply_mesh):
+            apply_mesh(mesh)
             adopted = self.tech.cfg
         else:
-            adopted = replace(self.tech.cfg, pi_per_span=n)
+            adopted = replace(self.tech.cfg, mesh=mesh)
             self.tech.cfg = adopted
             if all(hasattr(self.tech, attr) for attr in ("revision", "ngspice_id", "magic_id", "file_hashes")):
                 self.tech.revision = technology_revision(self.tech)
         for tab in (self.sweep_tab, self.optimize_tab):
             if tab.tech is not self.tech:
-                tab_apply = getattr(tab.tech, "apply_pi_per_span", None)
+                tab_apply = getattr(tab.tech, "apply_mesh", None)
                 if callable(tab_apply):
-                    tab_apply(n)
+                    tab_apply(mesh)
                 else:
                     tab.tech.cfg = adopted
                     if hasattr(self.tech, "revision") and hasattr(tab.tech, "revision"):
@@ -2506,10 +2511,14 @@ class MainWindow(QMainWindow):
         tech = self._accepted_tech or self.tech
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
+            coarse_tran_s = (dict(result.fast_seed.tran_worst_s)
+                             if result.fast_seed is not None
+                             and result.fast_seed.tran_worst_s else None)
             built = probe_decks(
                 tech, request.route, result.probe.n_stages,
                 end_kind=result.probe.end_kind,
-                max_tran_ns=request.max_tran_ns)
+                max_tran_ns=request.max_tran_ns,
+                coarse_tran_s=coarse_tran_s)
         except Exception as exc:  # noqa: BLE001 - any rebuild failure is reported
             self._set_status(f"cannot rebuild the netlist: {exc}")
             return

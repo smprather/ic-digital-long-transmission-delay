@@ -3,6 +3,7 @@ import csv
 import json
 import sys
 import time
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,8 +148,10 @@ def _canned_comparison(route, max_tran_ns):
     accurate = replace(accurate, probe=replace(accurate.probe,
                                                delay_rise_s=accurate.probe.delay_rise_s * 1.1))
     return AccurateComparison(current, accurate, None,
-                              {"algorithm": "ideal-cell", "pi_per_span": 8},
-                              {"algorithm": "none", "pi_per_span": 10})
+                              {"algorithm": "ideal-cell", "mesh": "auto",
+                               "min_mesh_pieces": 0},
+                              {"algorithm": "none", "mesh": "auto",
+                               "min_mesh_pieces": 10})
 
 
 def _stub_accurate(monkeypatch, seen):
@@ -166,7 +169,8 @@ def test_solve_accurate_prints_comparison(capsys, monkeypatch, tmp_path):
                  "--set", "length_um=2000", "--accurate"])
     assert code == 0 and seen == [2000.0]
     out = capsys.readouterr().out
-    assert "Current: ideal-cell, 8 π/stage · Accurate: none, 10 π/stage" in out
+    assert ("Current: ideal-cell, mesh auto · Accurate: none, mesh auto "
+            "(>= 10 pieces/stage)") in out
     assert "Δ abs" in out and "Rise delay" in out and "+10.0%" in out
 
 
@@ -183,11 +187,11 @@ def test_solve_accurate_json(capsys, monkeypatch, tmp_path):
 
 
 def _fast_config(tmp_path: Path, *, local_max_jobs: int | None = None) -> Path:
-    # pi_per_span=1: these tests check CLI plumbing (labels, registry, sweep
-    # files), not wire accuracy; one pi segment per span is far fewer mesh
-    # nodes and the assertions (presence/status/sorted order) survive it.
-    text = CONFIG.read_text().replace("pi_per_span = 8", "pi_per_span = 1", 1)
-    assert "pi_per_span = 1" in text
+    # Two mesh pieces per stage: these tests check CLI plumbing (labels,
+    # registry, sweep files), not wire accuracy, and two pieces per stage is
+    # far fewer mesh nodes; the presence/status/sorted-order assertions survive.
+    text = CONFIG.read_text().replace('mesh = "auto"', "mesh = 10000.0", 1)
+    assert "mesh = 10000.0" in text
     if local_max_jobs is not None:
         execution = "[execution]\nabort_on_failure = false"
         assert execution in text
@@ -1000,6 +1004,32 @@ def test_check_reports_and_update_deletes_the_no_longer_used_scan_start(
     out = capsys.readouterr().out
     assert "scan_start" in out and "no-longer-used" in out
     assert "scan_start" not in path.read_text()
+    assert path.with_name(path.name + ".bak").read_text() == text
+
+
+def test_check_reports_and_update_migrates_pi_per_span(
+        pdk, tmp_path, monkeypatch, capsys):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul.config import load_config
+
+    text = _demo_text().replace('mesh = "auto"\n', "pi_per_span = 8\n", 1)
+    path = demo_config_copy(tmp_path, text)
+    monkeypatch.setattr("longhaul.cli.load_tech",
+                        lambda *a, **k: fake_tech(pdk, tmp_path / "cache"))
+    assert main(["check", "--config", str(path)]) == 0
+    err = capsys.readouterr().err
+    assert "path.pi_per_span is no longer used" in err
+    assert 'path.mesh = "auto"' in err
+    assert f"longhaul check --config {path} --update" in err
+    assert path.read_text() == text  # reporting never writes
+    assert main(["check", "--config", str(path), "--update"]) == 0
+    out = capsys.readouterr().out
+    assert "path.pi_per_span" in out and "no-longer-used" in out
+    data = tomllib.loads(path.read_text())
+    assert data["path"]["mesh"] == "auto"
+    assert "pi_per_span" not in data["path"]
+    assert load_config(path).mesh == "auto"
     assert path.with_name(path.name + ".bak").read_text() == text
 
 

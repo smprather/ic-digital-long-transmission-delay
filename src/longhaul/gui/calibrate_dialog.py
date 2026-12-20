@@ -34,7 +34,7 @@ from longhaul.calibrate import (
     calibrate_pi,
     smallest_cell_width_um,
 )
-from longhaul.config_update import read_raw_pi_per_span, update_pi_per_span
+from longhaul.config_update import read_raw_mesh, update_mesh
 from longhaul.errors import (
     Cancelled,
     ConfigError,
@@ -118,7 +118,7 @@ class CalibrateWorker(QThread):
 class CalibrateDialog(QDialog):
     """The modeless calibration window; the window reuses one instance."""
 
-    apply_requested = pyqtSignal(int)
+    apply_requested = pyqtSignal(float)
 
     def __init__(self, parent, *, tech: Tech, jobs: JobCoordinator,
                  calibrate_fn=calibrate_pi,
@@ -151,7 +151,7 @@ class CalibrateDialog(QDialog):
         form = QFormLayout()
         self.current_pi_label = QLabel("")
         self.current_pi_label.setWordWrap(True)
-        form.addRow("Current π / span", self.current_pi_label)
+        form.addRow("Current mesh", self.current_pi_label)
         self.target_spin = QDoubleSpinBox(self)
         self.target_spin.setRange(0.01, 100.0)
         self.target_spin.setDecimals(2)
@@ -175,7 +175,7 @@ class CalibrateDialog(QDialog):
             ["Drive", "π count", "Delay err %", "Tran err %", "Pass"])
         count_header = self.table.horizontalHeaderItem(1)
         if count_header is not None:
-            count_header.setToolTip("Number of π segments per span (path.pi_per_span)")
+            count_header.setToolTip("Number of π segments per span (measured)")
         header = self.table.horizontalHeader()
         assert header is not None
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -210,7 +210,7 @@ class CalibrateDialog(QDialog):
         self.apply_button = QPushButton("Apply to this session")
         self.apply_button.setEnabled(False)
         self.apply_button.setToolTip(
-            "Use the calibrated pi_per_span in memory for this GUI session "
+            'Use the calibrated path.mesh in memory for this GUI session '
             "without modifying config.toml"
         )
         self.apply_button.clicked.connect(self._apply)
@@ -218,7 +218,7 @@ class CalibrateDialog(QDialog):
         self.write_button.setEnabled(False)
         self.write_button.setToolTip(
             "Choose a .toml config file (current config pre-selected) and write "
-            "[path].pi_per_span"
+            "[path].mesh"
         )
         self.write_button.clicked.connect(self._write_config)
         close_button = QPushButton("Close")
@@ -231,15 +231,19 @@ class CalibrateDialog(QDialog):
         layout.addLayout(buttons)
         self.refresh_route()
 
+    @staticmethod
+    def _mesh_text(value: str | float) -> str:
+        return "auto" if isinstance(value, str) else f"{value:g} um"
+
     def _refresh_current_pi(self) -> None:
         cfg = self._tech.cfg
-        session_val = int(cfg.pi_per_span)
-        text = f"{session_val} (this session)"
+        session_val = cfg.mesh
+        text = f"{self._mesh_text(session_val)} (this session)"
         cfg_path = getattr(cfg, "path", None)
         if cfg_path is not None and Path(cfg_path).is_file():
-            disk_val = read_raw_pi_per_span(Path(cfg_path))
+            disk_val = read_raw_mesh(Path(cfg_path))
             if disk_val is not None and disk_val != session_val:
-                text += f" · {Path(cfg_path).name}: {disk_val}"
+                text += f" · {Path(cfg_path).name}: {self._mesh_text(disk_val)}"
         self.current_pi_label.setText(text)
 
     def _refresh_golden_hint(self) -> None:
@@ -378,13 +382,13 @@ class CalibrateDialog(QDialog):
 
     def _apply(self) -> None:
         if self._result is not None:
-            self.apply_requested.emit(self._result.answer)
+            self.apply_requested.emit(float(self._result.mesh_um))
             self._refresh_current_pi()
 
     def _ask_write_config(self) -> str:
         chosen, _filter = QFileDialog.getOpenFileName(
             self,
-            "Write pi_per_span to config",
+            "Write mesh to config",
             str(self._tech.cfg.path),
             "TOML configs (*.toml)",
         )
@@ -398,13 +402,13 @@ class CalibrateDialog(QDialog):
             return
         dest = Path(chosen)
         try:
-            update_pi_per_span(dest, self._result.answer)
+            update_mesh(dest, self._result.mesh_um)
         except (ConfigError, OSError, ValueError) as exc:
             self.answer_label.setText(f"error: {exc}")
             return
         active = getattr(self._tech.cfg, "path", None)
         if active is not None and dest.resolve() == Path(active).resolve():
-            self.apply_requested.emit(self._result.answer)
+            self.apply_requested.emit(float(self._result.mesh_um))
         self._refresh_current_pi()
         self.answer_label.setText(
             f"Answer: {self._result.config_line()} · wrote to {dest.name}")

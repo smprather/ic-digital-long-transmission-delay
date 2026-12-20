@@ -17,7 +17,8 @@ from importlib.util import find_spec
 from pathlib import Path
 
 from longhaul import config_update, outputs
-from longhaul.accurate import ACCURATE_PI_PER_SPAN, AccurateComparison, accurate_solve
+from longhaul.accurate import AccurateComparison, accurate_solve
+from longhaul.config import ACCURATE_MESH_PIECES
 from longhaul.calibrate import calibrate_pi, smallest_cell_width_um
 from longhaul.doctor import JOB_NAME_PLACEHOLDER, Check, run_doctor
 from longhaul.errors import Cancelled, ConfigError, PlanError, RouteError
@@ -433,7 +434,7 @@ def _calibrate(args) -> int:
         print(f"target {args.target_pct:g}%, golden pi {golden_um:g} um{golden_of}, "
               f"golden count {result.golden_count}")
         for drive in result.drives:
-            print(f"drive {drive.drive} (golden pi_per_span = {result.golden_count}):")
+            print(f"drive {drive.drive} (golden pieces/route = {result.golden_count}):")
             print(f"  {'m':>4}  {'delay err %':>12}  {'tran err %':>12}  pass")
             for s in drive.steps:
                 verdict = "yes" if s.passed else "no"
@@ -913,7 +914,7 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument("--json", action="store_true", help="print the full result as JSON")
             p.add_argument("--accurate", action="store_true",
                            help="also solve with unreduced cell netlists and at least "
-                                f"{ACCURATE_PI_PER_SPAN} pi segments per stage, and compare "
+                                f"{ACCURATE_MESH_PIECES} mesh pieces per stage, and compare "
                                 "every metric")
         if name == "calibrate":
             p.add_argument("--solve", type=Path, default=None,

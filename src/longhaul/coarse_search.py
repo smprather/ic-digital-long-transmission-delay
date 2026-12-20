@@ -57,10 +57,12 @@ class CoarsePlan:
     all_infeasible: bool = False
 
 
-def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *, pi_per_span):
+def slew_deck(tech, route, wire, end, netlists, n, limit_ns, *,
+              mesh_pieces: int | None = 2):
     # Resolve all crossing times from the full two-cycle stimulus. Mesh landmarks
     # still include staggered repeater positions and the configured shield taps.
-    cfg = replace(tech.cfg, pi_per_span=pi_per_span)
+    cfg = (tech.cfg if mesh_pieces is None else
+           replace(tech.cfg, mesh_pieces=int(mesh_pieces), accurate_mesh=False))
     cell = tech.catalog.get(route.vth, route.family, route.drive)
     circuit = build_active_circuit(cfg, tech.pvt, tech.th, tech.catalog, route, wire,
                                    n, end, netlists=netlists, max_tran_ns=limit_ns,
@@ -196,7 +198,8 @@ class FastStageSeed:
         self.progress = progress
         self.cached = 0
         self.keep_directory = False
-        self.pi_per_span = tech.cfg.pi_per_span if preserve_mesh else min(2, tech.cfg.pi_per_span)
+        self.mesh_pieces = None if preserve_mesh else 2
+        self.tran_worst_s: dict[int, float] = {}
         self.cancel = cancel
         self.ledger = ledger
         self.width = max(1, min(batch, 2, tech.cfg.probe_window))
@@ -246,7 +249,7 @@ class FastStageSeed:
 
             def seed_probe(tech, _route, n, cancel, *, ledger=None, **_kwargs):
                 deck = slew_deck(tech, reduced, wire, end, netlists, n, limit_ns,
-                                 pi_per_span=self.pi_per_span)
+                                 mesh_pieces=self.mesh_pieces)
                 args = backend.args_for_deck(deck)
                 key = seed_key(tech, deck, args)
                 path = cache / f"{key}.json"
@@ -267,11 +270,17 @@ class FastStageSeed:
                 problem = _first_problem(values, timing, n, restorer=False,
                                          arrivals=arrivals)
                 if problem is not None:
-                    return SlewProbe(n, math.inf, problem,
-                                     _partial_worst_s(values, deck, n))
-                worst = max(transition(values, edge, k, arrivals)
-                            for edge in ("rise", "fall") for k in range(1, n + 1))
-                return SlewProbe(n, worst / deck.derate, None)
+                    probe = SlewProbe(n, math.inf, problem,
+                                      _partial_worst_s(values, deck, n))
+                else:
+                    worst = max(transition(values, edge, k, arrivals)
+                                for edge in ("rise", "fall") for k in range(1, n + 1))
+                    probe = SlewProbe(n, worst / deck.derate, None)
+                measured = (probe.slew_s if math.isfinite(probe.slew_s)
+                            else probe.partial_slew_s)
+                if measured is not None and math.isfinite(measured) and measured > 0:
+                    self.tran_worst_s[n] = measured
+                return probe
 
             done, failures = {}, {}
             status, chosen, error, _logs = _wary_search(

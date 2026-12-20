@@ -37,18 +37,24 @@ Exit codes: 0 met/cannot_meet; 1 failed simulation or ConfigError; 2 bad
 130 cancelled. Machine-readable numbers: use --json, do
 not parse the text summary (units auto-scale). See 'longhaul help results'.
 --accurate solves twice, as configured and with unreduced cell netlists at
->= 10 pi segments per stage (plus the configured N re-simulated accurately
+>= 10 mesh pieces per stage (plus the configured N re-simulated accurately
 when the stage counts differ), and prints one comparison table with signed
 abs and rel deltas (* marks a change over 1%). With --json, stdout is the
 comparison document (rows with delta_abs in SI and delta_rel_pct); the
 table goes to stderr. The exit code follows the accurate solve's status.
 Solves first run a coarse W-ary search at the backend's `very_low`
-accuracy and start the configured search at its high end; a backend without
-`very_low` runs the same W-ary search at configured accuracy with one INFO
-line naming why.""",
+accuracy and start the configured search at its high end; the measured
+coarse worst transition per N also sizes the auto transient step (divided
+by solve.tran_step_divisor) and auto wire mesh (path.mesh and
+path.mesh_rc_fraction), using the nearest coarse N when needed. A backend
+without `very_low` runs the same W-ary search at configured accuracy with
+one INFO line naming why; decks without a coarse measurement use the
+estimate-step and 8-piece fallbacks.""",
     "calibrate": f"""\
-Prints the measured pi_per_span answer (a ready-to-paste [path] config
-line) per drive. With --json, stdout is only the JSON document.
+Prints the measured pi segments-per-span answer and a ready-to-paste
+[path] config line (an explicit path.mesh maximum piece length for the
+calibrated route) per drive. With --json, stdout is only the JSON
+document.
 {_LOG_LINE}
 {_EXIT_LINE}""",
     "doctor": f"""\
@@ -245,7 +251,15 @@ Traps that cost agents the most time:
   * spice.osdi must be [] under Spectre; removed keys (cap_multiplier,
     netlist_source, ...) are hard errors naming their replacement. A key
     that still loads is reported by check as no longer used, and
-    check --update deletes its line.
+    check --update deletes its line; path.pi_per_span is migrated to
+    path.mesh = "auto" (or dropped if mesh is already set).
+  * path.mesh is "auto" (auto mesh pieces from the coarse worst transition
+    at N, L <= sqrt(fraction * t_worst / (r * c)), fallback 8 pieces per
+    stage) or a max piece length in um. solve.tran_step = "auto" uses
+    t_worst / solve.tran_step_divisor ps (fallback clamp(estimate /
+    divisor, 1-10 ps)). Both keys accept scalar or per-layer tables
+    ([path.mesh_rc_fraction], [solve.tran_step_divisor]: default plus
+    layer names; unknown layers error and suggest check).
   * [gui] optimize_column_order / optimize_hidden_columns are stable
     Optimize table column ids only (the Optimize tab's Columns button or
     Tools > Configure config.toml > Optimize Table); unknown ids warn once

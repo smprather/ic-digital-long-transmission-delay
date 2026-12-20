@@ -593,7 +593,8 @@ def _decimate_waveforms(staging: Path) -> None:
 
 def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
                  max_tran_ns: float | None, cancel: CancelToken | None,
-                 end: EndSpec | None, netlists: Mapping[str, Path] | None):
+                 end: EndSpec | None, netlists: Mapping[str, Path] | None,
+                 coarse_tran_s: Mapping[int, float] | None = None):
     """Resolve the end, netlists, wire and probe key one probe needs.
 
     Shared by `simulate` and `probe_job`, so both derive the identical key.
@@ -612,7 +613,7 @@ def _probe_setup(tech: Tech, route: RouteInputs, n_stages: int, *,
     raise_if_cancelled(cancel)
     parts = probe_key_parts(tech, route, n_stages, wire, end=resolved_end,
                             netlists=netlists, max_tran_ns=max_tran_ns,
-                            drive_ohms=drive_ohms)
+                            drive_ohms=drive_ohms, coarse_tran_s=coarse_tran_s)
     key = _digest(parts)
     return resolved_end, wire, netlists, key, parts, drive_ohms
 
@@ -628,7 +629,8 @@ class ProbeDecks:
 
 
 def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
-                end_kind: str, max_tran_ns: float | None) -> ProbeDecks:
+                end_kind: str, max_tran_ns: float | None,
+                coarse_tran_s: Mapping[int, float] | None = None) -> ProbeDecks:
     """Rebuild the decks a probe would simulate, as its first attempt builds them.
 
     The setup is the probe's own (end, netlists, wire, key); each deck is built
@@ -638,7 +640,7 @@ def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
     end = end_spec(tech.cfg, tech.catalog, route, end_kind)
     resolved_end, wire, netlists, key, _parts, drive_ohms = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=None,
-        end=end, netlists=None)
+        end=end, netlists=None, coarse_tran_s=coarse_tran_s)
     edges = ("cycle",)
     decks: dict[str, Deck] = {}
     for edge in edges:
@@ -646,14 +648,15 @@ def probe_decks(tech: Tech, route: RouteInputs, n_stages: int, *,
             decks[edge] = tech.transient_backend.build_deck(
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
                 None, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns,
-                drive_ohms=drive_ohms)
+                drive_ohms=drive_ohms, coarse_tran_s=coarse_tran_s)
     return ProbeDecks(key=key, simulator=tech.transient_backend.identity,
                       simulator_name=tech.cfg.simulator, decks=decks)
 
 
 def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
               max_tran_ns: float | None = None,
-              cancel: CancelToken | None = None) -> ProbeJob:
+              cancel: CancelToken | None = None,
+              coarse_tran_s: Mapping[int, float] | None = None) -> ProbeJob:
     """The probe job `simulate` would run, with no cache access.
 
     The key, end, netlists and wire are exactly `simulate`'s; handing the
@@ -663,14 +666,14 @@ def probe_job(tech: Tech, route: RouteInputs, n_stages: int, *,
     raise_if_cancelled(cancel)
     resolved_end, wire, netlists, key, _parts, drive_ohms = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
-        end=None, netlists=None)
+        end=None, netlists=None, coarse_tran_s=coarse_tran_s)
 
     def make_deck(edge: str, tstop_s: float | None):
         with pinned_run_paths(getattr(tech, "run", None)):
             return tech.transient_backend.build_deck(
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
                 tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns,
-                drive_ohms=drive_ohms)
+                drive_ohms=drive_ohms, coarse_tran_s=coarse_tran_s)
 
     sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
         getattr(tech.cfg, "simulator_args", ()))
@@ -688,7 +691,8 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
              ledger: ProbeLedger | None = None,
              executor: ProbeExecutor | None = None,
              progress: Callable[[str], None] | None = None,
-             max_tran_ns: float | None = None) -> ProbeResult:
+             max_tran_ns: float | None = None,
+             coarse_tran_s: Mapping[int, float] | None = None) -> ProbeResult:
     """Simulate the route as `n_stages` stages, or return the cached probe.
 
     With a `ledger`, an uncached key is admitted before the cycle deck starts
@@ -699,7 +703,7 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     raise_if_cancelled(cancel)
     resolved_end, wire, netlists, key, parts, drive_ohms = _probe_setup(
         tech, route, n_stages, max_tran_ns=max_tran_ns, cancel=cancel,
-        end=end, netlists=netlists)
+        end=end, netlists=netlists, coarse_tran_s=coarse_tran_s)
     probes = tech.cache_dir / "probes"
     final = probes / key
     cached = _read_cached(final, key=key, n_stages=n_stages, end=resolved_end)
@@ -744,7 +748,8 @@ def simulate(tech: Tech, route: RouteInputs, n_stages: int,
     try:
         result = _probe(tech, route, n_stages, resolved_end, wire, netlists, key, final,
                         probes, cancel, log, executor=executor, progress=progress,
-                        max_tran_ns=max_tran_ns, parts=parts, drive_ohms=drive_ohms)
+                        max_tran_ns=max_tran_ns, parts=parts, drive_ohms=drive_ohms,
+                        coarse_tran_s=coarse_tran_s)
     except BaseException as e:
         if flight is not None:
             ledger.settle(flight, error=e)
@@ -798,7 +803,8 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
            cancel: CancelToken | None, log, *,
            executor: ProbeExecutor, progress: Callable[[str], None] | None = None,
            max_tran_ns: float | None = None, parts: dict,
-           drive_ohms: float) -> ProbeResult:
+           drive_ohms: float,
+           coarse_tran_s: Mapping[int, float] | None = None) -> ProbeResult:
     """Run the cycle deck of one probe and publish its measurements.
 
     Energies are the victim rail's window charge times VDD, leakage included.
@@ -826,7 +832,7 @@ def _probe(tech: Tech, route: RouteInputs, n_stages: int, resolved_end: EndSpec,
             return tech.transient_backend.build_deck(
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
                 tstop_s, end=resolved_end, netlists=netlists, max_tran_ns=max_tran_ns,
-                drive_ohms=drive_ohms)
+                drive_ohms=drive_ohms, coarse_tran_s=coarse_tran_s)
 
     sim_args = tuple(getattr(tech.transient_backend, "simulator_args", ())) or tuple(
         getattr(tech.cfg, "simulator_args", ()))

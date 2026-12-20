@@ -32,13 +32,13 @@ def _fake_simulate(errors_by_drive, calls=None, *, delay_rise=GOLDEN_DELAY_RISE,
     def fake(tech, route, n_stages, cancel=None, max_tran_ns=None):
         if calls is not None:
             calls.append(SimpleNamespace(
-                drive=route.drive, m=tech.cfg.pi_per_span, n_stages=n_stages,
+                drive=route.drive, m=tech.cfg.mesh_pieces, n_stages=n_stages,
                 length_um=route.length_um, period_ns=route.sides.period_ns))
         if cancel_on_call is not None and calls is not None and token is not None \
                 and len(calls) == cancel_on_call:
             token.cancel()
         delay_err, tran_err = errors_by_drive[route.drive]
-        m = tech.cfg.pi_per_span
+        m = tech.cfg.mesh_pieces
         return SimpleNamespace(
             infeasible=None,
             delay_rise_s=delay_rise * (1 + delay_err / 100 / m**2),
@@ -118,7 +118,7 @@ def test_the_strongest_drive_is_also_run(pdk):
     assert [d.drive for d in result.drives] == [4, 16]
     assert [_drive(result, 4).answer, _drive(result, 16).answer] == [1, 3]
     assert result.answer == 3
-    assert result.config_line() == "pi_per_span = 3"
+    assert result.config_line() == f"mesh = {1000.0 / 3:.12g}"
 
 
 def test_golden_count_caps_the_search(pdk):
@@ -222,7 +222,7 @@ def test_cli_calibrate_prints_the_record(pdk, tmp_path, monkeypatch, capsys):
                 golden_tran_fall_s=(0.3e-9,),
                 steps=(PiStep(1, 6.0, 6.0, False), PiStep(3, 0.5, 0.5, True)),
                 answer=3),),
-            answer=3)
+            answer=3, length_um=3000.0)
 
     monkeypatch.setattr("longhaul.cli.calibrate_pi", fake_calibrate)
     assert main(["calibrate", "--config", "cfg.toml",
@@ -231,7 +231,7 @@ def test_cli_calibrate_prints_the_record(pdk, tmp_path, monkeypatch, capsys):
 
     record = json.loads(capsys.readouterr().out)
     assert record["answer"] == 3
-    assert record["config_line"] == "pi_per_span = 3"
+    assert record["config_line"] == "mesh = 1000"
     assert seen["target_pct"] == 5.0
     assert seen["golden_um"] == pytest.approx(smallest_cell_width_um(tech.catalog))
 
@@ -269,7 +269,7 @@ def test_cli_calibrate_table_has_a_header_and_aligned_columns(pdk, tmp_path,
                 golden_tran_fall_s=(0.3e-9,),
                 steps=(PiStep(1, 6.0, 17.0, False), PiStep(3, 0.5, 0.25, True)),
                 answer=3),),
-            answer=3)
+            answer=3, length_um=3000.0)
 
     monkeypatch.setattr("longhaul.cli.calibrate_pi", fake_calibrate)
     assert main(["calibrate", "--config", "cfg.toml"]) == 0
@@ -279,7 +279,7 @@ def test_cli_calibrate_table_has_a_header_and_aligned_columns(pdk, tmp_path,
     assert "max tran" in out
     assert "target" in out and "golden" in out and smallest.name in out
     assert re.search(r"(?m)^\s+3\s+0\.500\s+0\.250\s+yes$", out)
-    assert "answer: pi_per_span = 3" in out
+    assert "answer: mesh = 1000" in out
 
 
 @pytest.mark.slow

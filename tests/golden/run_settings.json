@@ -5,6 +5,7 @@
     "min": 0.0,
     "step": 0.05
   },
+  "accurate_mesh": false,
   "below_scale": {
     "default": 1.0,
     "max": 2.0,
@@ -60,6 +61,12 @@
     "Via2": "via2",
     "Via3": "via3"
   },
+  "mesh": "auto",
+  "mesh_pieces": null,
+  "mesh_rc_fraction": {
+    "default": 0.01,
+    "layers": {}
+  },
   "models": [
     {
       "corners": [],
@@ -69,7 +76,6 @@
     }
   ],
   "ngspice_id": "ngspice-test",
-  "pi_per_span": 8,
   "polarity": {
     "drive": 2,
     "family": "inv",
@@ -105,6 +111,10 @@
   },
   "tc_reference_c": 26.85,
   "tran_step_auto": true,
+  "tran_step_divisor": {
+    "default": 20.0,
+    "layers": {}
+  },
   "tran_step_ps": null,
   "tran_step_scale": 1.0
 }

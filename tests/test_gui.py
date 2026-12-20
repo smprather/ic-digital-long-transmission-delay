@@ -705,8 +705,8 @@ def test_cancelled_worker_does_not_update_result(qtbot, gui_tech):
 
 @pytest.mark.slow
 def test_real_solve_in_gui(qtbot, tech):
-    # pi_per_span=1: asserts only that the window solves to "met".
-    tech = dataclasses.replace(tech, cfg=dataclasses.replace(tech.cfg, pi_per_span=1))
+    # mesh=1e6: asserts only that the window solves to "met".
+    tech = dataclasses.replace(tech, cfg=dataclasses.replace(tech.cfg, mesh=1e6))
     w = MainWindow(tech, debounce_ms=0)
     # 2000 um at a 10 ns period: the solved delay there is ~3.3 ns, so a
     # 5 ns half-window settles in about half the sim time per probe.
@@ -3050,6 +3050,51 @@ def test_config_dialog_reducer_apply_and_save(qtbot, pdk, tmp_path):
     assert dlg.stimulus_ramp_edit.text() == "0.04"
 
 
+def test_config_dialog_mesh_and_step_rule_fields(qtbot, pdk, tmp_path):
+    from conftest import CONFIG as DEMO_CONFIG
+
+    from longhaul.config import load_config
+
+    for name in ("ihp-sg13cmos5l", "bin"):
+        (tmp_path / name).symlink_to(DEMO_CONFIG.parent / name)
+    copy_cfg = tmp_path / "demo.toml"
+    copy_cfg.write_text(DEMO_CONFIG.read_text())
+    tech = SimpleNamespace(
+        cfg=load_config(copy_cfg), catalog=pdk.catalog, stack=pdk.stack,
+        pvt=pdk.pvt, th=pdk.th, workers=2, cache_dir=tmp_path / "cache",
+        wire_rc_backend=FakeWireRCBackend())
+    w = MainWindow(tech, solve_fn=fake_solve, debounce_ms=0)  # ty: ignore[invalid-argument-type]
+    qtbot.addWidget(keep_alive(w))
+    dlg = w.open_config_dialog()
+    qtbot.addWidget(dlg)
+    assert dlg.mesh_edit.text() == "auto"
+    assert dlg.tran_step_divisor_edit.text() == "20"
+    assert dlg.mesh_rc_fraction_edit.text() == "0.01"
+    before = copy_cfg.read_text()
+    dlg.mesh_edit.setText("0")
+    dlg.save_button.click()
+    assert "path.mesh" in dlg.status_label.text()
+    dlg.mesh_edit.setText("250")
+    dlg.tran_step_divisor_edit.setText("40")
+    dlg.mesh_rc_fraction_edit.setText("0.02")
+    dlg.apply_button.click()
+    assert w.tech.cfg.mesh == 250.0
+    assert w.tech.cfg.tran_step_divisor.default == 40.0
+    assert w.tech.cfg.mesh_rc_fraction.default == 0.02
+    assert copy_cfg.read_text() == before  # apply is in memory only
+    dlg.save_button.click()
+    saved = load_config(copy_cfg)
+    assert saved.mesh == 250.0
+    assert saved.tran_step_divisor.default == 40.0
+    assert saved.mesh_rc_fraction.default == 0.02
+    assert dlg.tran_step_divisor_edit.text() == "40"
+    dlg.mesh_edit.setText("auto")
+    dlg.reset_button.click()
+    assert dlg.mesh_edit.text() == "250"
+    assert dlg.tran_step_divisor_edit.text() == "40"
+    assert dlg.mesh_rc_fraction_edit.text() == "0.02"
+
+
 def test_config_dialog_applies_and_saves_launch_limits_and_lsf_options(qtbot, pdk, tmp_path):
     from conftest import CONFIG as DEMO_CONFIG
 
@@ -3175,9 +3220,9 @@ def test_gui_decap_auto_resolution_apply_pi_and_solve_report(qtbot, pdk, tmp_pat
     w.show_route(route_auto, w.max_tran_ns())
     assert w.decap_combo.currentText() == "sg13cmos5l_decap_4"
 
-    # apply_pi_per_span updates tech.revision in sync with Tech.
-    w.apply_pi_per_span(4)
-    assert tech.cfg.pi_per_span == 4
+    # apply_mesh updates tech.revision in sync with Tech.
+    w.apply_mesh(4.0)
+    assert tech.cfg.mesh == 4.0
     assert tech.revision != rev_before
 
     # solve_report: hidden detailed decap rows when N=0; accurate per-stage + total area when N>0.

@@ -90,7 +90,7 @@ def test_gui_optimize_and_calibrate_write_study_logs(qtbot, pdk, tmp_path):
                 drive=route.drive, golden_delay_rise_s=1e-9, golden_delay_fall_s=1e-9,
                 golden_tran_rise_s=(1e-10,), golden_tran_fall_s=(1e-10,),
                 steps=(PiStep(1, 0.2, 0.2, True),), answer=1),),
-            answer=1,
+            answer=1, length_um=1000.0,
         )
 
     win = MainWindow(tech, solve_fn=lambda *a, **k: canned_result(a[1], a[2]),

@@ -49,6 +49,8 @@ class FastSeedEvaluation:
     # verified for a coarse cannot-meet.
     decision: str | None = None
     verified_counts: tuple[int, ...] = ()
+    # Per-N worst stage transitions measured by the coarse pass, in seconds.
+    tran_worst_s: tuple[tuple[int, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -759,6 +761,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
     max_stages = tech.cfg.max_stages
     batch = max(1, tech.workers // 2) if batch is None else max(1, batch)
     say = progress or (lambda _msg: None)
+    default_simulate = simulate_fn is simulate
     if executor is not None:
         # A study's executor and progress ride along with every probe of this
         # solve. An injected solver sees them only when a study selected one.
@@ -772,7 +775,7 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
               route.layer, route.length_um, max_tran_ns, batch)
     # A Tech stand-in that predates the keyword still works when nothing can be cancelled.
     cancellable = {"cancel": cancel} if cancel is not None else {}
-    use_fast_seed = seed_fn is None and simulate_fn is simulate
+    use_fast_seed = seed_fn is None and default_simulate
     scope = ledger.scope() if ledger is not None else None
     fast_seed = None
     if use_fast_seed:
@@ -832,6 +835,13 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
                 coarse_n = max(1, min(max_stages, int(requested)))
     if fast_seed is not None:
         warnings.extend(getattr(fast_seed, "warnings", ()))
+        coarse_map = dict(getattr(fast_seed, "tran_worst_s", {}) or {})
+        if coarse_map:
+            inner_simulate = simulate_fn
+
+            def simulate_fn(tech, route, n, cancel=None, **extra):
+                extra.setdefault("coarse_tran_s", coarse_map)
+                return inner_simulate(tech, route, n, cancel, **extra)
     start_n = (coarse_n if coarse_n is not None
                else min(coarse_verify) if coarse_verify else 1)
     if coarse_n is not None:
@@ -919,7 +929,10 @@ def solve(tech: Tech, route: RouteInputs, max_tran_ns: float,
             configured_met=(seed_probe.worst_tran_s() <= max_tran_s
                             if seed_probe is not None else None),
             configured_min_n=chosen.n_stages if chosen is not None else None,
-            decision=decision, verified_counts=coarse_verify)
+            decision=decision, verified_counts=coarse_verify,
+            tran_worst_s=tuple(sorted(
+                (int(n), float(v))
+                for n, v in (getattr(fast_seed, "tran_worst_s", {}) or {}).items())))
 
     ordered = sorted(done)
     best_n = best = None

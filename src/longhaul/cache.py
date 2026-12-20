@@ -253,11 +253,17 @@ def _config_settings(tech: "Tech") -> dict:
         "above_scale": dataclasses.asdict(cfg.above_scale),
         "shield_tap_um": cfg.shield_tap_um,
         "delay_target_swing_pct": cfg.delay_target_swing_pct,
-        "pi_per_span": cfg.pi_per_span,
+        "mesh": cfg.mesh,
+        "mesh_rc_fraction": {"default": cfg.mesh_rc_fraction.default,
+                             "layers": dict(cfg.mesh_rc_fraction.layers)},
+        "mesh_pieces": cfg.mesh_pieces,
+        "accurate_mesh": cfg.accurate_mesh,
         "stimulus_ramp_ns": cfg.stimulus_ramp_ns,
         "tran_step_ps": cfg.tran_step_ps,
         "tran_step_auto": cfg.tran_step_auto,
         "tran_step_scale": cfg.tran_step_scale,
+        "tran_step_divisor": {"default": cfg.tran_step_divisor.default,
+                              "layers": dict(cfg.tran_step_divisor.layers)},
         "rc_corner": cfg.rc_corner,
         "rc_backend": cfg.rc_backend,
         "rc_options": _plain(cfg.rc_options),
@@ -311,7 +317,7 @@ def run_settings(tech: "Tech") -> dict:
 
 # Bumped when what a technology revision covers changes, so a revision taken by
 # an older longhaul can never be compared with one taken by a newer one.
-TECH_REVISION_VERSION = 12  # stimulus ramp in _config_settings
+TECH_REVISION_VERSION = 13  # mesh and step rule settings
 
 
 def technology_revision(tech: "Tech") -> str:
@@ -354,7 +360,7 @@ def changed_inputs(tech: "Tech") -> tuple[str, ...]:
 
 # Bumped when what a run fingerprint covers changes, so a fingerprint taken by an
 # older longhaul is never compared with one taken by a newer one.
-RUN_FINGERPRINT_VERSION = 7  # bumped for stimulus ramp and limit range
+RUN_FINGERPRINT_VERSION = 8  # bumped for mesh and step rule keys
 
 
 def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
@@ -414,7 +420,7 @@ def run_fingerprint(tech: "Tech", *, sigma: float | None = None) -> str:
 # (or a retry's longer stop time) does not change the key.
 _KEY_TSTOP_S = 1.0
 # Bumped whenever what the probe key covers, or any post-processing code, changes.
-PROBE_KEY_VERSION = 10  # pre-driver no-limit path, measured drive, no timing tables
+PROBE_KEY_VERSION = 11  # measured coarse step/mesh rules
 
 # Bumped whenever the measured-drive deck, its measured fields or the drive
 # algorithm changes.
@@ -508,7 +514,8 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
                     end=None,
                     netlists: Mapping[str, Path] | None = None,
                     max_tran_ns: float | None = None,
-                    drive_ohms: float | None = None) -> dict:
+                    drive_ohms: float | None = None,
+                    coarse_tran_s: Mapping[int, float] | None = None) -> dict:
     """The plain dict a probe key is the digest of.
 
     Four parts cover exactly what determines a stored ProbeResult: the
@@ -556,7 +563,7 @@ def probe_key_parts(tech: Tech, route: RouteInputs, n_stages: int,
             deck = tech.transient_backend.build_deck(
                 tech.cfg, tech.pvt, tech.th, tech.catalog, route, wire, n_stages, edge,
                 _KEY_TSTOP_S, end=end, netlists=netlists, max_tran_ns=max_tran_ns,
-                drive_ohms=drive_ohms)
+                drive_ohms=drive_ohms, coarse_tran_s=coarse_tran_s)
         decks[edge] = {
             "sha256": deck_digest(cache_token_text(dealias_text(deck.text))),
             "derate": deck.derate,
@@ -694,11 +701,13 @@ def probe_key(tech: "Tech", route: RouteInputs, n_stages: int,
               end=None,
               netlists: Mapping[str, Path] | None = None,
               max_tran_ns: float | None = None,
-              drive_ohms: float | None = None) -> str:
+              drive_ohms: float | None = None,
+              coarse_tran_s: Mapping[int, float] | None = None) -> str:
     """Cache key of a probe: the digest of `probe_key_parts(...)`."""
     return _digest(probe_key_parts(tech, route, n_stages, wire, end=end,
                                    netlists=netlists, max_tran_ns=max_tran_ns,
-                                   drive_ohms=drive_ohms))
+                                   drive_ohms=drive_ohms,
+                                   coarse_tran_s=coarse_tran_s))
 
 
 def default_cache_dir() -> Path:

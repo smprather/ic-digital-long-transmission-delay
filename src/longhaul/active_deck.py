@@ -41,7 +41,8 @@ from longhaul.deck import (
     ir_measures,
     max_tran_ramp_seconds,
     measured_arrivals,
-    tran_step_ps,
+    mesh_rule,
+    tran_step_rule,
 )
 from longhaul.errors import RouteError
 from longhaul.liberty import Pvt, Thresholds
@@ -117,12 +118,15 @@ def mesh_positions(length_um: float, stage_um: float, staggers: Sequence[float],
             marks.add(grid((k + stagger) * stage_um))
     for tap in taps_um:
         marks.add(grid(tap))
-    piece = grid(max_piece_um)
     positions: set[int] = set()
     ordered = sorted(marks)
     for start, stop in itertools.pairwise(ordered):
         span = stop - start
-        pieces = max(1, -(-span // piece)) if piece > 0 else 1
+        if max_piece_um > 0:
+            span_um = span / GRID_PER_UM
+            pieces = max(1, math.ceil(span_um / max_piece_um - 1e-9))
+        else:
+            pieces = 1
         for i in range(pieces):
             positions.add(start + i * span // pieces)
     positions.add(grid(length_um))
@@ -252,7 +256,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
                          end: EndSpec | None = None, *,
                          netlists: Mapping[str, Path],
                          drive_ohms: float,
-                         max_tran_ns: float | None = None):
+                         max_tran_ns: float | None = None,
+                         coarse_tran_s: Mapping[int, float] | None = None):
     """The cycle circuit: victim plus both neighbor wires on one common mesh.
 
     A same/opposite neighbor also carries an outer route the shields never
@@ -331,7 +336,8 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     tap_um = cfg.shield_tap_um
     taps = ([i * tap_um for i in range(int(length // tap_um) + 1)] + [length]
             if any(a.mode == "shield" for a in (sides.left, sides.right)) else [])
-    max_piece_um = stage_um / cfg.pi_per_span
+    mesh = mesh_rule(cfg, route, wire, n_stages, coarse_tran_s=coarse_tran_s)
+    max_piece_um = mesh.max_piece_um
     positions = mesh_positions(length, stage_um,
                                [a.stagger for a in driven.values()], taps,
                                max_piece_um)
@@ -789,7 +795,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         return Signal("v", f"{side}xfar")
 
     title = f"* longhaul {cell.name} x{n_stages} L={route.length_um:g}um cycle input"
-    step = tran_step_ps(cfg, wire, route, n_stages, cell, last_cap, drive_ohms)
+    step_rule = tran_step_rule(cfg, wire, route, n_stages, cell, last_cap, drive_ohms,
+                               coarse_tran_s=coarse_tran_s)
+    step = step_rule.step_ps
     rise_window = timing.window("rise")
     fall_window = timing.window("fall")
     cycle_texts = [
@@ -809,9 +817,28 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
          f"right: {_side_header_text(cfg, sides.right)}"),
         timing_text,
     ]
+    if mesh.kind == "auto":
+        assert mesh.l_max_um is not None and mesh.fraction is not None
+        assert mesh.t_worst_s is not None
+        mesh_rule_text = (
+            f"auto mesh: L_max {_fmt_g(mesh.l_max_um)} um from "
+            f"{_fmt_g(mesh.fraction)} x t_worst {_fmt_g(mesh.t_worst_s * 1e12)} ps / "
+            f"(R {wire.r_ohm_per_um:.4g} ohm/um x C {wire.c_f_per_um * 1e15:.4g} fF/um)")
+    elif mesh.kind == "fallback":
+        mesh_rule_text = (
+            "auto mesh fallback: no coarse measurement, 8 pieces per stage")
+    elif mesh.kind == "explicit":
+        mesh_rule_text = (
+            f"explicit mesh: max piece {_fmt_g(float(cfg.mesh))} um")
+    else:
+        mesh_rule_text = f"mesh: {mesh.pieces_per_stage} pieces per stage"
+    if cfg.accurate_mesh and mesh.pieces_per_stage >= 10:
+        mesh_rule_text += ", at least 10 pieces per stage (accurate)"
     mesh_header_texts = [
-        (f"victim and neighbor wires share {len(positions)} mesh points (pieces of at "
-         f"most {_fmt_g(max_piece_um)} um);"),
+        (f"victim and neighbor wires share {len(positions)} mesh points "
+         f"({mesh.pieces_per_stage} pieces per stage, pieces of at most "
+         f"{_fmt_g(max_piece_um)} um);"),
+        mesh_rule_text + ";",
         (f"coupling {wire.c_couple_f_per_um * 1e15:.4g} fF/um as extracted "
          f"(never scaled: the neighbors are explicit), split between "
          f"the two neighbors as lateral caps"),
@@ -819,7 +846,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
     has_p = any(node.startswith("p") for node in ends)
     header = [
         *_top_header("cycle input"),
-        *_route_header(route, wire, cfg, cell, n_stages),
+        *_route_header(route, wire, cfg, cell, n_stages,
+                       pieces_per_stage=mesh.pieces_per_stage,
+                       max_piece_um=max_piece_um),
         *_wire_header(route, wire),
         *_vias_header(route, wire, resolved_end, n_stages),
         *_supply_header(route, pvt, decap=decap),
@@ -850,7 +879,9 @@ def build_active_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog
         end=resolved_end, optional=tuple(optional_names),
         header=tuple(header), include_notes=include_notes, model_note=model_note,
         nodeset_note=_nodeset_note(),
-        tran_note=_tran_note(cfg, step, timing.tstop_s, period_ns=sides.period_ns),
+        tran_note=_tran_note(cfg, step, timing.tstop_s, period_ns=sides.period_ns,
+                             measured_s=step_rule.measured_s,
+                             divisor=step_rule.divisor),
         measure_notes=_active_measure_notes(cfg, th, route.supply_pin_ohms > 0),
         deck_lines=cfg.deck_lines)
 

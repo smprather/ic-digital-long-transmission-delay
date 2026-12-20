@@ -13,14 +13,20 @@ from helpers import (
     two_vth_models,
 )
 
+from longhaul.config import DEFAULT_MESH_PIECES, LayerSetting
 from longhaul.deck import (
+    MAX_STEP_PS,
+    MIN_STEP_PS,
     Deck,
     _supply_header,
     auto_tran_step_ps,
     build_deck,
     max_tran_ramp_seconds,
+    mesh_rule,
+    nearest_coarse_tran,
     stage_edges,
     stage_transition_estimates,
+    tran_step_rule,
 )
 from longhaul.model import end_spec, wire_model
 
@@ -222,10 +228,10 @@ def test_two_stage_buf_structure(ctx):
     assert re.search(r"^XL .*\beo\b", t, re.M) and "p2" in re.search(r"^XL .*$", t, re.M).group()
 
 
-def test_pi_per_span_gives_four_segments_per_span(ctx):
-    cfg = replace(ctx.cfg, pi_per_span=4)
+def test_explicit_mesh_gives_four_segments_per_span(ctx):
+    cfg = replace(ctx.cfg, mesh=250.0)
     t = ctx.deck(ctx.route(length_um=3000.0), 3, cfg=cfg).text
-    # The mesh pieces are pi_per_span per stage span, stagger-free here.
+    # 1000 um stages with a 250 um max piece: four pieces per stage span.
     assert len(re.findall(r"^Rvw\d+ ", t, re.MULTILINE)) == 12
 
 
@@ -422,6 +428,160 @@ def test_auto_step_matches_the_estimate(ctx):
     cell = cell_of(ctx, "buf", 4)
     assert d.tran_step_ps == exact(
         auto_tran_step_ps(ctx.wire(r), r, 20, cell, cell.input_cap_f, 1000.0))
+
+
+def test_measured_auto_step_uses_the_coarse_worst_transition(ctx):
+    r = ctx.route(length_um=5000.0)
+    cell = cell_of(ctx, "buf", 4)
+    coarse = {20: 363.4e-12}
+    rule = tran_step_rule(ctx.cfg, ctx.wire(r), r, 20, cell, cell.input_cap_f,
+                          1000.0, coarse_tran_s=coarse)
+    assert rule.measured_s == pytest.approx(363.4e-12)
+    assert rule.divisor == 20.0
+    assert rule.step_ps == pytest.approx(363.4e-12 * 1e12 / 20.0)
+    d = ctx.deck(r, 20, coarse_tran_s=coarse)
+    assert d.tran_step_ps == pytest.approx(rule.step_ps)
+    assert "coarse worst transition 363.4 ps / 20" in d.text
+    assert re.search(rf"^\.tran {d.tran_step_ps:g}p ", d.text, re.MULTILINE)
+    # No floor or cap for the measured rule: tiny and huge transitions scale
+    # linearly, and tran_step_scale multiplies the measured rule.
+    tiny = ctx.deck(r, 20, coarse_tran_s={20: 10e-12})
+    huge = ctx.deck(r, 20, coarse_tran_s={20: 10e-9})
+    assert tiny.tran_step_ps == pytest.approx(0.5)
+    assert huge.tran_step_ps == pytest.approx(500.0)
+    scaled = ctx.deck(r, 20, cfg=replace(ctx.cfg, tran_step_scale=0.5),
+                      coarse_tran_s={20: 400e-12})
+    assert scaled.tran_step_ps == pytest.approx(10.0)
+
+
+def test_nearest_coarse_transition_and_ties(ctx):
+    assert nearest_coarse_tran(None, 5) is None
+    assert nearest_coarse_tran({}, 5) is None
+    assert nearest_coarse_tran({5: 2e-10}, 5) == 2e-10
+    assert nearest_coarse_tran({4: 1e-10, 8: 3e-10}, 5) == 1e-10
+    assert nearest_coarse_tran({4: 1e-10, 8: 3e-10}, 7) == 3e-10
+    # Equidistant coarse counts resolve to the larger N.
+    assert nearest_coarse_tran({4: 1e-10, 6: 3e-10}, 5) == 3e-10
+    # Invalid entries are ignored; all-invalid falls back.
+    assert nearest_coarse_tran({4: -1.0, 5: math.inf, 6: 0.0}, 5) is None
+    assert nearest_coarse_tran({4: float("nan"), 6: 2e-10}, 5) == 2e-10
+    r = ctx.route(length_um=3000.0)
+    cell = cell_of(ctx, "buf", 4)
+    # Configured deck uses the nearest coarse count, ties to the larger N.
+    rule = tran_step_rule(ctx.cfg, ctx.wire(r), r, 5, cell, cell.input_cap_f,
+                          1000.0, coarse_tran_s={4: 100e-12, 6: 300e-12})
+    assert rule.measured_s == 300e-12
+    assert rule.step_ps == pytest.approx(15.0)
+
+
+def test_step_rule_uses_fallback_clamps_without_coarse_data(ctx):
+    r = ctx.route(length_um=5000.0)
+    cell = cell_of(ctx, "buf", 4)
+    wire = ctx.wire(r)
+    rule = tran_step_rule(ctx.cfg, wire, r, 20, cell, cell.input_cap_f, 1000.0)
+    assert rule.measured_s is None
+    assert MIN_STEP_PS <= rule.step_ps <= MAX_STEP_PS
+    assert rule.step_ps == pytest.approx(
+        auto_tran_step_ps(wire, r, 20, cell, cell.input_cap_f, 1000.0))
+    d = ctx.deck(r, 20)
+    assert "auto fallback: fastest stage estimate / 20, clamped to 1-10 ps" in d.text
+    assert d.tran_step_ps == pytest.approx(rule.step_ps)
+    # Clamp boundaries still hold in the fallback path.
+    tiny = auto_tran_step_ps(wire, replace(r, length_um=0.001), 1, cell,
+                             cell.input_cap_f, 1000.0)
+    assert tiny == pytest.approx(MIN_STEP_PS)
+    long = ctx.deck(ctx.route(length_um=10000.0), 20)
+    assert long.tran_step_ps == pytest.approx(MAX_STEP_PS)
+    short = ctx.deck(ctx.route(length_um=50.0, family="inv", drive=4), 1)
+    assert MIN_STEP_PS <= short.tran_step_ps <= MAX_STEP_PS
+    # The configured divisor replaces 20 in both measured and fallback paths.
+    cfg = replace(ctx.cfg, tran_step_divisor=LayerSetting(40.0))
+    assert tran_step_rule(cfg, wire, r, 20, cell, cell.input_cap_f, 1000.0).step_ps == pytest.approx(
+        auto_tran_step_ps(wire, r, 20, cell, cell.input_cap_f, 1000.0, divisor=40.0))
+    assert ctx.deck(r, 20, cfg=cfg).text.count("estimate / 40") == 1
+
+
+def test_tran_step_divisor_per_layer_and_fixed(ctx):
+    r = ctx.route(length_um=3000.0)
+    cell = cell_of(ctx, "buf", 4)
+    wire = ctx.wire(r)
+    cfg = replace(ctx.cfg, tran_step_divisor=LayerSetting(
+        20.0, {"Metal4": 40.0, "Metal1": 10.0}), tran_step_scale=2.0)
+    coarse = {5: 400e-12}
+    # Default route layer Metal4 -> 400 ps / 40 * 2 = 20 ps.
+    assert tran_step_rule(cfg, wire, r, 5, cell, cell.input_cap_f, 1000.0,
+                          coarse_tran_s=coarse).step_ps == pytest.approx(20.0)
+    # Metal1 override -> 400 / 10 * 2 = 80 ps.
+    m1 = replace(r, layer="Metal1")
+    assert tran_step_rule(cfg, wire, m1, 5, cell, cell.input_cap_f, 1000.0,
+                          coarse_tran_s=coarse).step_ps == pytest.approx(80.0)
+    # Other layers take the default divisor.
+    m2 = replace(r, layer="Metal2")
+    assert tran_step_rule(cfg, wire, m2, 5, cell, cell.input_cap_f, 1000.0,
+                          coarse_tran_s=coarse).step_ps == pytest.approx(40.0)
+    # A fixed number is used as-is even with coarse data and scale.
+    fixed = replace(cfg, tran_step_auto=False, tran_step_ps=7.5)
+    d = ctx.deck(r, 5, cfg=fixed, coarse_tran_s=coarse)
+    assert d.tran_step_ps == pytest.approx(7.5)
+    assert ".tran 7.5p" in d.text
+
+
+def test_mesh_rule_auto_uses_coarse_measurement_and_layer_fraction(ctx):
+    r = ctx.route(length_um=3000.0)
+    wire = ctx.wire(r)
+    stage_um = 1000.0
+    t_worst = 400e-12
+    expected_l = math.sqrt(ctx.cfg.mesh_rc_fraction.for_layer(r.layer) * t_worst
+                           / (wire.r_ohm_per_um * wire.c_f_per_um))
+    expected_pieces = max(2, math.ceil(stage_um / expected_l - 1e-9))
+    rule = mesh_rule(ctx.cfg, r, wire, 3, coarse_tran_s={3: t_worst})
+    assert rule.kind == "auto"
+    assert rule.l_max_um == pytest.approx(expected_l)
+    assert rule.pieces_per_stage == expected_pieces
+    assert rule.max_piece_um == pytest.approx(stage_um / expected_pieces)
+    d = ctx.deck(r, 3, coarse_tran_s={3: t_worst})
+    assert f"{expected_pieces} pieces per stage" in " ".join(d.text.split())
+    assert "auto mesh: L_max" in d.text and "t_worst 400 ps" in d.text
+    # Per-layer fraction override changes the auto mesh for that route layer.
+    cfg = replace(ctx.cfg, mesh_rc_fraction=LayerSetting(
+        0.01, {"Metal4": 0.04, "Metal1": 0.001}))
+    m4 = mesh_rule(cfg, r, wire, 3, coarse_tran_s={3: t_worst})
+    m1 = mesh_rule(cfg, replace(r, layer="Metal1"), wire, 3, coarse_tran_s={3: t_worst})
+    assert m4.l_max_um == pytest.approx(2 * expected_l)
+    assert m1.l_max_um == pytest.approx(expected_l / math.sqrt(10))
+    # Nearest coarse N is used when this N was not probed.
+    near = mesh_rule(ctx.cfg, r, wire, 3, coarse_tran_s={2: 100e-12, 4: 400e-12})
+    # N=2 and N=4 are equidistant from 3: the larger N's value wins.
+    assert near.t_worst_s == pytest.approx(400e-12)
+
+
+def test_mesh_rule_fallback_explicit_and_accurate(ctx):
+    r = ctx.route(length_um=3000.0)
+    wire = ctx.wire(r)
+    # No coarse measurement: today's 8 pieces per stage.
+    fallback = mesh_rule(ctx.cfg, r, wire, 3)
+    assert fallback.kind == "fallback"
+    assert fallback.pieces_per_stage == DEFAULT_MESH_PIECES == 8
+    assert fallback.max_piece_um == pytest.approx(1000.0 / 8)
+    d = ctx.deck(r, 3)
+    assert "auto mesh fallback: no coarse measurement, 8 pieces per stage" in d.text
+    assert "8 mesh pieces per stage (max 125 um)" in " ".join(d.text.split())
+    # Explicit max piece length: max(2, ceil(stage_um / number)).
+    explicit = mesh_rule(replace(ctx.cfg, mesh=250.0), r, wire, 3)
+    assert (explicit.kind, explicit.pieces_per_stage, explicit.max_piece_um) == (
+        "explicit", 4, pytest.approx(250.0))
+    huge_piece = mesh_rule(replace(ctx.cfg, mesh=1e6), r, wire, 3)
+    assert huge_piece.pieces_per_stage == 2
+    assert huge_piece.max_piece_um == pytest.approx(500.0)
+    # Accurate keeps at least 10 pieces per stage, including the fallback.
+    accurate = replace(ctx.cfg, accurate_mesh=True)
+    assert mesh_rule(accurate, r, wire, 3).pieces_per_stage == 10
+    assert mesh_rule(replace(accurate, mesh=1e6), r, wire, 3).pieces_per_stage == 10
+    fine = replace(accurate, mesh=50.0)  # 1000 / 50 = 20 pieces/stage
+    assert mesh_rule(fine, r, wire, 3).pieces_per_stage == 20
+    # Internal exact piece override is what calibration and the coarse deck use.
+    exact = replace(ctx.cfg, mesh_pieces=1)
+    assert mesh_rule(exact, r, wire, 3).pieces_per_stage == 1
 
 
 def test_the_predriver_is_not_a_stage_and_is_outside_route_energy(ctx):
@@ -627,7 +787,7 @@ def test_a_deck_with_spaced_asset_paths_runs(ctx, tmp_path):
     shutil.copy2(ctx.cfg.netlists[0], assets / "cells.spice")
     model = assets / "models" / f"spaced {ctx.cfg.models[0].path.name}"
     shutil.copy2(assets / "models" / ctx.cfg.models[0].path.name, model)
-    cfg = replace(ctx.cfg, pi_per_span=1,
+    cfg = replace(ctx.cfg, mesh=250.0,
                   models=(ModelLib(model, ctx.cfg.models[0].section),),
                   osdi=tuple(assets / "osdi" / f"spaced {p.name}" for p in ctx.cfg.osdi))
     r = ctx.route(length_um=1000.0, supply_pin_ohms=10.0)
@@ -661,14 +821,14 @@ def _x(deck, tag):
     return line.split()
 
 
-def _six_deck(pdk, tmp_path, route, n, kind=None, edge="cycle", pi_per_span=None):
+def _six_deck(pdk, tmp_path, route, n, kind=None, edge="cycle", mesh=None):
     from longhaul.catalog import build_catalog
     from longhaul.config import load_config
     from longhaul.liberty import load_libraries
 
     cfg6 = load_config(six_port_config(tmp_path))
-    if pi_per_span is not None:
-        cfg6 = replace(cfg6, pi_per_span=pi_per_span)
+    if mesh is not None:
+        cfg6 = replace(cfg6, mesh=mesh)
     cat6 = build_catalog(cfg6, load_libraries(cfg6)[0])
     wire = wire_model(*pdk.model_args, route, cap_fn=fake_cap)
     end = end_spec(cfg6, cat6, route, kind)
@@ -722,10 +882,10 @@ def test_a_six_port_cell_simulates_like_its_four_port_original(ctx, pdk, tmp_pat
 
     r = route(pdk, length_um=1000.0, family="buf", drive=4, supply_pin_ohms=10.0,
               end_load=True)
-    # pi_per_span=1 on both decks: the comparison is six-vs-four agreement,
-    # which a single pi per span preserves at a fraction of the mesh.
-    four = ctx.deck(r, 2, cfg=replace(ctx.cfg, pi_per_span=1))
-    six = _six_deck(pdk, tmp_path, r, 2, pi_per_span=1)
+    # A modest mesh on both decks: the comparison is six-vs-four agreement,
+    # which the same mesh preserves at a fraction of the runtime.
+    four = ctx.deck(r, 2, cfg=replace(ctx.cfg, mesh=250.0))
+    six = _six_deck(pdk, tmp_path, r, 2, mesh=250.0)
     results = {}
     for name, deck in (("four", four), ("six", six)):
         work = tmp_path / name
@@ -745,9 +905,9 @@ def _libs(deck):
     return [line for line in deck.text.splitlines() if line.startswith(".lib ")]
 
 
-def _vth_deck(pdk, tmp_path, route, n, end=None, edge="cycle", pi_per_span=None):
+def _vth_deck(pdk, tmp_path, route, n, end=None, edge="cycle", mesh=None):
     cfg = replace(pdk.cfg, models=two_vth_models(tmp_path),
-                  **({"pi_per_span": pi_per_span} if pi_per_span else {}))
+                  **({"mesh": mesh} if mesh is not None else {}))
     cat = two_vth_catalog(pdk.catalog)
     wire = wire_model(pdk.cfg, pdk.pvt, cat, pdk.stack, pdk.rules, route, cap_fn=fake_cap)
     resolved = end if end is not None else end_spec(cfg, cat, route)
@@ -785,8 +945,8 @@ def test_a_two_section_vth_library_runs_in_ngspice(pdk, ctx, tmp_path):
     from longhaul.ngspice import run_with_retry
 
     r_std = route(pdk, length_um=1000.0, family="buf", drive=4, supply_pin_ohms=10.0)
-    std = ctx.deck(r_std, 2, cfg=replace(ctx.cfg, pi_per_span=1))
-    lvt = _vth_deck(pdk, tmp_path, replace(r_std, vth="lvt"), 2, pi_per_span=1)
+    std = ctx.deck(r_std, 2, cfg=replace(ctx.cfg, mesh=250.0))
+    lvt = _vth_deck(pdk, tmp_path, replace(r_std, vth="lvt"), 2, mesh=250.0)
     results = {}
     for name, deck in (("std", std), ("lvt", lvt)):
         work = tmp_path / name
@@ -807,7 +967,7 @@ def test_a_library_view_simulates_like_its_per_cell_file(ctx, tmp_path):
                   end_load=True)
     cell = ctx.catalog.get("std", "buf", 4)
     per_cell = ctx.cfg.lpe_prebuilt[0] / "sg13cmos5l_buf_4.spice"
-    fast = replace(ctx.cfg, pi_per_span=1)
+    fast = replace(ctx.cfg, mesh=250.0)
     dir_deck = ctx.deck(r, 2, cfg=fast, netlists={cell.name: per_cell})
     library = read_library(demo_cell_library(tmp_path))
     view = write_view(library, cell.name, cell.subckt_ports, tmp_path / "cache")
@@ -984,7 +1144,7 @@ def test_a_cycle_deck_explains_itself(ctx):
     assert f"* Route    {cell.name} ({r.family}, drive {r.drive}, vth {r.vth}), " \
            f"non-inverting" in lines
     assert f"*          2 stages x 1000 um = 2000 um on {r.layer}, " \
-           f"{ctx.cfg.pi_per_span} pi sections per stage" in lines
+           f"8 mesh pieces per stage (max 125 um)" in lines
     assert f"*          width {wire.width_um:g} um (x{r.width_factor:g} min), " \
            f"spacing {wire.spacing_um:g} um (x{r.spacing_factor:g} min)" in lines
     assert f"*          neighbors: {r.below_layer} below at " \
@@ -1132,11 +1292,11 @@ def test_stage_comments_scale_with_stages_not_sections(ctx):
         d = _comment_deck(ctx, ctx.route(length_um=2000.0), n, cfg=cfg)
         return sum(1 for line in d.text.splitlines() if line.startswith("*"))
 
-    c8_n2 = count(replace(ctx.cfg, pi_per_span=8), 2)
-    c16_n2 = count(replace(ctx.cfg, pi_per_span=16), 2)
+    c8_n2 = count(replace(ctx.cfg, mesh=125.0), 2)
+    c16_n2 = count(replace(ctx.cfg, mesh=62.5), 2)
     assert c8_n2 == c16_n2
-    c8_n3 = count(replace(ctx.cfg, pi_per_span=8), 3)
-    c16_n3 = count(replace(ctx.cfg, pi_per_span=16), 3)
+    c8_n3 = count(replace(ctx.cfg, mesh=125.0), 3)
+    c16_n3 = count(replace(ctx.cfg, mesh=62.5), 3)
     assert c8_n3 - c8_n2 == c16_n3 - c16_n2
     assert c8_n3 > c8_n2
 

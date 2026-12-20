@@ -74,6 +74,16 @@ OPTIONS: tuple[Option, ...] = (
         "Stop a sweep or optimize run at its first failure instead of\n"
         "finishing the rest; results so far are kept."),
     Option(
+        "path.mesh", "auto",
+        'Wire mesh: "auto" sizes each piece from the coarse measured worst\n'
+        "transition (at most 1% RC; fallback 8 pieces per stage), or a number\n"
+        "is the maximum mesh piece length in um (at least 2 pieces per stage)."),
+    Option(
+        "path.mesh_rc_fraction", 0.01,
+        "Auto mesh RC fraction: each piece's RC <= fraction x t_worst, in\n"
+        "(0, 1); scalar or a [path.mesh_rc_fraction] table with default and\n"
+        "per-layer overrides. 0.01 is calibrated (100 um Metal1 <= 0.08% error)."),
+    Option(
         "measure.ir_drop.window_start_pct", 10.0,
         "Start of the IR self-drop window, as the input's percentage of the\n"
         "supply swing."),
@@ -100,6 +110,11 @@ OPTIONS: tuple[Option, ...] = (
         "solve.tran_step_scale", 1.0,
         "Multiplies the automatic transient step (convergence tests change it)."),
     Option(
+        "solve.tran_step_divisor", 20.0,
+        "Auto transient step: coarse worst transition / divisor, in ps; fallback\n"
+        "estimate / divisor clamped to 1-10 ps. Scalar or a [solve.\n"
+        "tran_step_divisor] table with default and per-layer overrides."),
+    Option(
         "spice.simulator", "ngspice",
         'The transient simulator: "ngspice" or "spectre".'),
     Option(
@@ -119,6 +134,7 @@ OPTIONS: tuple[Option, ...] = (
 # the report names.
 OBSOLETE_KEYS: tuple[tuple[str, str], ...] = (
     ("solve.scan_start", "the stage search has one algorithm"),
+    ("path.pi_per_span", "the wire mesh is set by path.mesh"),
 )
 
 
@@ -672,6 +688,9 @@ def update_reduce_settings(
     probe_window: int | None = None,
     stimulus_ramp_ns: float | None = None,
     max_tran_range_ns: Sequence[float] | None = None,
+    mesh: str | float | None = None,
+    mesh_rc_fraction: object = None,
+    tran_step_divisor: object = None,
     local_max_jobs: int | None = None,
     execution_lsf: LsfSettings | None = None,
     optimize_column_order: Sequence[str] | None = None,
@@ -731,6 +750,54 @@ def update_reduce_settings(
             raise ConfigError(
                 "config key solve.max_tran_range_ns must have low < high, "
                 f"got {max_tran_range_ns!r}")
+    from longhaul.config import DEFAULT_MESH, LayerSetting
+
+    def check_layer_setting(name: str, value: object, requirement: str, valid):
+        if value is None:
+            return None
+        if isinstance(value, LayerSetting):
+            items = {"default": value.default, **value.layers}
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            items = {"default": float(value)}
+        else:
+            raise ConfigError(
+                f"config key {name} must be a finite number {requirement}, got {value!r}")
+        numbers = {}
+        for part, item in items.items():
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise ConfigError(
+                    f"config key {name}.{part} must be a finite number {requirement}, "
+                    f"got {item!r}")
+            number = float(item)
+            if not (math.isfinite(number) and valid(number)):
+                raise ConfigError(
+                    f"config key {name}.{part} must be a finite number {requirement}, "
+                    f"got {item!r}")
+            numbers[part] = number
+        return LayerSetting(numbers["default"], {k: v for k, v in numbers.items()
+                                                if k != "default"})
+
+    divisor_setting = check_layer_setting(
+        "solve.tran_step_divisor", tran_step_divisor, "> 1", lambda v: v > 1)
+    fraction_setting = check_layer_setting(
+        "path.mesh_rc_fraction", mesh_rc_fraction, "strictly between 0 and 1",
+        lambda v: 0 < v < 1)
+    if mesh is not None:
+        if isinstance(mesh, str):
+            if mesh != DEFAULT_MESH:
+                raise ConfigError(
+                    f'config key path.mesh must be "auto" or a finite number of um '
+                    f"above 0, got {mesh!r}")
+            mesh_value: str | float = mesh
+        elif (isinstance(mesh, bool) or not isinstance(mesh, (int, float))
+              or not (math.isfinite(float(mesh)) and float(mesh) > 0)):
+            raise ConfigError(
+                f'config key path.mesh must be "auto" or a finite number of um '
+                f"above 0, got {mesh!r}")
+        else:
+            mesh_value = float(mesh)
+    else:
+        mesh_value = None
     if local_max_jobs is not None and (
         isinstance(local_max_jobs, bool) or not isinstance(local_max_jobs, int) or local_max_jobs < 0
     ):
@@ -752,7 +819,9 @@ def update_reduce_settings(
             elif value or value is False or key in reduce_table:
                 _set_key_preserving_comments(
                     reduce_table, key, list(value) if key == "merge_key_params" else value)
-    if probe_window is not None or stimulus_ramp_ns is not None or max_tran_range_ns is not None:
+    if (probe_window is not None or stimulus_ramp_ns is not None
+            or max_tran_range_ns is not None or divisor_setting is not None
+            or mesh_value is not None or fraction_setting is not None):
         solve_table = _ensure_toml_table(doc, "solve")
         if probe_window is not None:
             _set_key_preserving_comments(solve_table, "probe_window", probe_window)
@@ -763,6 +832,18 @@ def update_reduce_settings(
             _set_key_preserving_comments(
                 solve_table, "max_tran_range_ns",
                 [float(v) for v in max_tran_range_ns])
+        if divisor_setting is not None:
+            value = (divisor_setting.default if not divisor_setting.layers else
+                     {"default": divisor_setting.default, **divisor_setting.layers})
+            _set_key_preserving_comments(solve_table, "tran_step_divisor", value)
+        if mesh_value is not None or fraction_setting is not None:
+            path_table = _ensure_toml_table(doc, "path")
+            if mesh_value is not None:
+                _set_key_preserving_comments(path_table, "mesh", mesh_value)
+            if fraction_setting is not None:
+                value = (fraction_setting.default if not fraction_setting.layers else
+                         {"default": fraction_setting.default, **fraction_setting.layers})
+                _set_key_preserving_comments(path_table, "mesh_rc_fraction", value)
     if local_max_jobs is not None:
         execution = _ensure_toml_table(doc, "execution")
         if local_max_jobs or "local_max_jobs" in execution:
@@ -798,28 +879,49 @@ def update_reduce_settings(
 
 
 
-def read_raw_pi_per_span(path: Path) -> int | None:
-    """The integer `path.pi_per_span` in `path`, or None if absent/unreadable."""
+def read_raw_mesh(path: Path) -> str | float | None:
+    """The raw `path.mesh` in `path`, or None if absent/unreadable."""
+    from longhaul.config import DEFAULT_MESH
+
     try:
         root = tomllib.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
         return None
-    val = root.get("path", {}).get("pi_per_span") if isinstance(root.get("path"), dict) else None
-    return val if isinstance(val, int) and not isinstance(val, bool) else None
+    table = root.get("path")
+    if not isinstance(table, dict) or "mesh" not in table:
+        return DEFAULT_MESH
+    val = table["mesh"]
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        return val if val == DEFAULT_MESH else None
+    return float(val) if isinstance(val, (int, float)) else None
 
 
-def update_pi_per_span(path: Path, pi_per_span: int) -> None:
-    """Update `[path].pi_per_span` in `path` preserving comments, after validation."""
+def update_mesh(path: Path, mesh: str | float) -> None:
+    """Update `[path].mesh` in `path` preserving comments, after validation."""
+    from longhaul.config import DEFAULT_MESH
+
     path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"{path} does not exist")
     if not os.access(path, os.W_OK):
         raise PermissionError(f"{path} is not writable")
-    if isinstance(pi_per_span, bool) or not isinstance(pi_per_span, int) or pi_per_span < 1:
+    if isinstance(mesh, str):
+        if mesh != DEFAULT_MESH:
+            raise ConfigError(
+                f'config key path.mesh must be "auto" or a finite number of um '
+                f"above 0, got {mesh!r}")
+        value: str | float = mesh
+    elif (isinstance(mesh, bool) or not isinstance(mesh, (int, float))
+          or not (math.isfinite(float(mesh)) and float(mesh) > 0)):
         raise ConfigError(
-            f"config key path.pi_per_span must be an integer >= 1, got {pi_per_span!r}")
+            f'config key path.mesh must be "auto" or a finite number of um '
+            f"above 0, got {mesh!r}")
+    else:
+        value = float(mesh)
     original = path.read_text(encoding="utf-8")
     doc = _parse_toml_doc(path, original)
     path_table = _ensure_toml_table(doc, "path")
-    _set_key_preserving_comments(path_table, "pi_per_span", int(pi_per_span))
+    _set_key_preserving_comments(path_table, "mesh", value)
     _write_validated_config(path, original, tomlkit.dumps(doc))

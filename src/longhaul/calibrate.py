@@ -71,15 +71,22 @@ class PiCalibration:
     golden_count: int
     drives: tuple[DriveCalibration, ...]
     answer: int
+    length_um: float
+
+    @property
+    def mesh_um(self) -> float:
+        """The explicit path.mesh max piece length reproducing `answer` at length_um."""
+        return self.length_um / self.answer
 
     def config_line(self) -> str:
-        return f"pi_per_span = {self.answer}"
+        return f"mesh = {self.mesh_um:.12g}"
 
     def to_json(self) -> dict:
         return {"target_pct": self.target_pct, "golden_um": self.golden_um,
                 "golden_count": self.golden_count,
                 "drives": [d.to_json() for d in self.drives],
-                "answer": self.answer, "config_line": self.config_line()}
+                "answer": self.answer, "length_um": self.length_um,
+                "config_line": self.config_line()}
 
 
 def smallest_cell_width_um(catalog: Catalog) -> float:
@@ -89,9 +96,10 @@ def smallest_cell_width_um(catalog: Catalog) -> float:
     return min(cell.width_um for cell in catalog.cells.values())
 
 
-def _with_pi(tech: Tech, m: int) -> Tech:
+def _with_pieces(tech: Tech, m: int) -> Tech:
     variant = copy.copy(tech)
-    object.__setattr__(variant, "cfg", replace(tech.cfg, pi_per_span=m))
+    object.__setattr__(variant, "cfg", replace(tech.cfg, mesh_pieces=m,
+                                               accurate_mesh=False))
     return variant
 
 
@@ -117,7 +125,7 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
     its family's strongest.
 
     Every simulation is one stage over the route's full length through
-    `simulate_fn`, with `pi_per_span` set on a copy of the tech. The golden
+    `simulate_fn`, with an exact `mesh_pieces` override on a copy of the tech. The golden
     first runs at the route's period; while it is infeasible the period
     doubles (at most six doublings), and once it is feasible a period under
     ten times the golden's slower delay is raised to ten times that delay,
@@ -152,7 +160,7 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
 
     def probe(one_route: RouteInputs, m: int):
         raise_if_cancelled(cancel)
-        return simulate_fn(_with_pi(tech, m), one_route, 1,
+        return simulate_fn(_with_pieces(tech, m), one_route, 1,
                            cancel=cancel, max_tran_ns=max_tran_ns)
 
     period_ns = route.sides.period_ns
@@ -189,7 +197,8 @@ def calibrate_pi(tech: Tech, route: RouteInputs, max_tran_ns: float, *,
         for drive in drives)
     return PiCalibration(
         target_pct=target_pct, golden_um=golden_um, golden_count=golden_count,
-        drives=calibrated, answer=max(d.answer for d in calibrated))
+        drives=calibrated, answer=max(d.answer for d in calibrated),
+        length_um=route.length_um)
 
 
 def _calibrate_drive(drive: int, route: RouteInputs, golden_count: int,

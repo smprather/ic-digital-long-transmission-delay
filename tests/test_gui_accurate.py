@@ -19,7 +19,7 @@ from longhaul.gui.main_window import ACCURATE_ALREADY_TIP, ACCURATE_TIP, MainWin
 
 @pytest.fixture
 def gui_tech(pdk):
-    return SimpleNamespace(cfg=replace(pdk.cfg, reduce_algorithm="ideal-cell", pi_per_span=8),
+    return SimpleNamespace(cfg=replace(pdk.cfg, reduce_algorithm="ideal-cell"),
                            catalog=pdk.catalog, stack=pdk.stack, pvt=pdk.pvt, th=pdk.th,
                            workers=2, wire_rc_backend=FakeWireRCBackend())
 
@@ -34,8 +34,10 @@ def canned_comparison(route, max_tran_ns, *, accurate_n=5):
         same_n = replace(current, probe=replace(
             current.probe, delay_rise_s=current.probe.delay_rise_s * 1.05))
     return AccurateComparison(current, accurate, same_n,
-                              {"algorithm": "ideal-cell", "pi_per_span": 8},
-                              {"algorithm": "none", "pi_per_span": 10})
+                              {"algorithm": "ideal-cell", "mesh": "auto",
+                               "min_mesh_pieces": 0},
+                              {"algorithm": "none", "mesh": "auto",
+                               "min_mesh_pieces": 10})
 
 
 def instant_accurate(accurate_n=5):
@@ -88,7 +90,8 @@ def test_accurate_button_opens_window_with_columns_and_deltas(qtbot, gui_tech):
     assert window is not None and not window.isModal()
     qtbot.waitUntil(lambda: window.comparison is not None)
     assert window.settings_label.text() == (
-        "Current: ideal-cell, 8 π/stage · Accurate: none, 10 π/stage")
+        "Current: ideal-cell, mesh auto · Accurate: none, mesh auto "
+        "(>= 10 pieces/stage)")
     table = window.table
     assert table.columnCount() == 1 + 2 + 2
     assert _texts(table, 0)[:4] == ["Metric", "Current", "Accurate", "Δ"]
@@ -145,7 +148,7 @@ def test_accurate_cancel_frees_the_slot(qtbot, gui_tech):
 
 
 def test_accurate_button_disabled_when_already_accurate(qtbot, gui_tech):
-    gui_tech.cfg = replace(gui_tech.cfg, reduce_algorithm="none", pi_per_span=10)
+    gui_tech.cfg = replace(gui_tech.cfg, reduce_algorithm="none", accurate_mesh=True)
     w = make_window(qtbot, gui_tech)
     w._render()
     assert not w.accurate_button.isEnabled()
@@ -161,7 +164,8 @@ def test_accurate_copy_json_round_trips(qtbot, gui_tech):
     assert clipboard is not None
     qtbot.mouseClick(window.copy_json_button, Qt.MouseButton.LeftButton)
     doc = json.loads(clipboard.text())
-    assert doc["settings"]["accurate"] == {"algorithm": "none", "pi_per_span": 10}
+    assert doc["settings"]["accurate"] == {
+        "algorithm": "none", "mesh": "auto", "min_mesh_pieces": 10}
     assert any(row["name"] == "delay_rise_s" for row in doc["rows"])
     qtbot.mouseClick(window.copy_text_button, Qt.MouseButton.LeftButton)
     assert clipboard.text().startswith("Current: ideal-cell")

@@ -305,10 +305,24 @@ class Tech:
             self.revision = technology_revision(self)
             return self.revision
 
-    def apply_pi_per_span(self, pi_per_span: int) -> str:
-        """Adopt a new `pi_per_span` and refresh `revision` without dropping LPE netlists."""
+    def apply_mesh(self, mesh: str | float) -> str:
+        """Adopt a new `path.mesh` and refresh `revision` without dropping LPE netlists."""
+        from longhaul.config import DEFAULT_MESH
+
+        if isinstance(mesh, str):
+            if mesh != DEFAULT_MESH:
+                raise ConfigError(
+                    f'config key path.mesh must be "auto" or a finite number of um '
+                    f"above 0, got {mesh!r}")
+        elif (isinstance(mesh, bool) or not isinstance(mesh, (int, float))
+              or not (math.isfinite(float(mesh)) and float(mesh) > 0)):
+            raise ConfigError(
+                f'config key path.mesh must be "auto" or a finite number of um '
+                f"above 0, got {mesh!r}")
+        else:
+            mesh = float(mesh)
         with self._begin_run_lock:
-            self.cfg = replace(self.cfg, pi_per_span=pi_per_span)
+            self.cfg = replace(self.cfg, mesh=mesh)
             self.revision = technology_revision(self)
             return self.revision
 
@@ -511,6 +525,20 @@ def _wired_netlist(path: Path, cell: Cell) -> Path:
             f"wires {cell.subckt_ports}; the netlist must declare the catalog's "
             f"ports in the catalog's order")
     return path
+
+
+def _check_layer_names(cfg: Config, stack: LayerStack) -> None:
+    """Refuse per-layer setting names that are not layers of the stack."""
+    known = set(stack.names())
+    names = ", ".join(stack.names())
+    for key, setting in (("solve.tran_step_divisor", cfg.tran_step_divisor),
+                         ("path.mesh_rc_fraction", cfg.mesh_rc_fraction)):
+        unknown = sorted(name for name in setting.layers if name not in known)
+        if unknown:
+            raise ConfigError(
+                f"config key {key} names unknown layer(s) {', '.join(unknown)}; "
+                f"the stack layers are {names}. Fix the layer name and run "
+                f"longhaul check --config {cfg.path}")
 
 
 def _check_mappings(cfg: Config, stack: LayerStack) -> None:
@@ -726,6 +754,7 @@ def _metadata(
         key=lambda layer: (layer.routing_order is None, layer.routing_order or 0))]
     _check_ignored_layers(cfg, routing_names)
     stack = layer_stack(lef, ignore_layers=cfg.lef_ignore_layers)
+    _check_layer_names(cfg, stack)
     rules = None
     if cfg.magic_tech is not None:
         if cfg.magic_style is None:

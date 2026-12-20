@@ -1,6 +1,7 @@
 """Shared deck helpers and renderers. The circuit is the cycle deck
 (`active_deck.build_active_circuit`): victim and neighbors on one mesh."""
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -9,6 +10,11 @@ from pathlib import Path
 import longhaul
 from longhaul.catalog import Catalog, Cell, DecapCell
 from longhaul.config import (
+    ACCURATE_MESH_PIECES,
+    DEFAULT_MESH,
+    DEFAULT_MESH_PIECES,
+    DEFAULT_MESH_RC_FRACTION,
+    DEFAULT_TRAN_STEP_DIVISOR,
     Config,
     ModelInclude,
     spice_include,
@@ -182,15 +188,19 @@ def _include_notes(cells: Sequence[Cell], netlists: Mapping[str, Path],
 
 
 def _route_header(route: RouteInputs, wire: WireModel, cfg: Config, cell: Cell,
-                  n_stages: int) -> list[str]:
+                  n_stages: int, *, pieces_per_stage: int | None = None,
+                  max_piece_um: float | None = None) -> list[str]:
     station = "stage" if n_stages == 1 else "stages"
     polarity = ("inverting: stage outputs alternate" if cell.inverting
                 else "non-inverting")
+    mesh_text = ""
+    if pieces_per_stage is not None and max_piece_um is not None:
+        mesh_text = (f", {pieces_per_stage} mesh pieces per stage "
+                     f"(max {_fmt_g(max_piece_um)} um)")
     return _header_block("Route", [
         f"{cell.name} ({route.family}, drive {route.drive}, vth {route.vth}), {polarity}",
         (f"{n_stages} {station} x {_fmt_g(route.length_um / n_stages)} um = "
-         f"{_fmt_g(route.length_um)} um on {route.layer}, {cfg.pi_per_span} pi sections "
-         f"per stage"),
+         f"{_fmt_g(route.length_um)} um on {route.layer}{mesh_text}"),
         (f"width {_fmt_g(wire.width_um)} um (x{_fmt_g(route.width_factor)} min), "
          f"spacing {_fmt_g(wire.spacing_um)} um (x{_fmt_g(route.spacing_factor)} min)"),
         (f"neighbors: {route.below_layer} below at "
@@ -383,12 +393,18 @@ def _nodeset_note() -> tuple[str, ...]:
 
 
 def _tran_note(cfg: Config, step_ps: float, tstop_s: float,
-               period_ns: float | None = None) -> tuple[str, ...]:
+               period_ns: float | None = None, *, measured_s: float | None = None,
+               divisor: float | None = None) -> tuple[str, ...]:
     if cfg.tran_step_auto:
         scale = ("" if cfg.tran_step_scale == 1
                  else f", x {_fmt_g(cfg.tran_step_scale)}")
-        first = (f"Transient: {_fmt_g(step_ps)} ps step (auto: the fastest stage's "
-                 f"estimated transition / 20, clamped to 1-10 ps{scale})")
+        div = _fmt_g(DEFAULT_TRAN_STEP_DIVISOR if divisor is None else divisor)
+        if measured_s is not None:
+            first = (f"Transient: {_fmt_g(step_ps)} ps step (auto: coarse worst "
+                     f"transition {_fmt_time(measured_s)} / {div}{scale})")
+        else:
+            first = (f"Transient: {_fmt_g(step_ps)} ps step (auto fallback: fastest "
+                     f"stage estimate / {div}, clamped to 1-10 ps{scale})")
     else:
         first = f"Transient: {_fmt_g(step_ps)} ps step (fixed by solve.tran_step)"
     if period_ns is not None:
@@ -413,11 +429,13 @@ def _end_section_comment(end: EndSpec) -> list[str]:
     return _wrap_comment(text)
 
 
-# The auto step's floor and cap, in ps.
+# The fallback auto step's floor and cap, in ps. They apply only when no
+# coarse measurement exists; the measured auto rule is t_worst / divisor.
 MIN_STEP_PS = 1.0
 MAX_STEP_PS = 10.0
-# A step of a twentieth of the transition resolves an edge cleanly.
-STEPS_PER_TRANSITION = 20.0
+# The mesh RC fraction default is MESH_RC_FRACTION, a config key now;
+# DEFAULT_MESH_RC_FRACTION is its default value.
+MESH_RC_FRACTION = DEFAULT_MESH_RC_FRACTION
 
 
 def stage_transition_estimates(wire: WireModel, route: RouteInputs, n_stages: int,
@@ -439,39 +457,150 @@ def stage_transition_estimates(wire: WireModel, route: RouteInputs, n_stages: in
     return tuple(estimates)
 
 
+def nearest_coarse_tran(coarse_tran_s: Mapping[int, float] | None,
+                        n_stages: int) -> float | None:
+    """The measured worst transition used for N: same N, else the nearest coarse N.
+
+    Ties resolve to the larger N. Non-finite or non-positive entries are ignored;
+    None means no coarse measurement exists and the estimate fallback applies.
+    """
+    if not coarse_tran_s:
+        return None
+    usable: list[tuple[int, float]] = []
+    for key, raw in coarse_tran_s.items():
+        if isinstance(raw, bool):
+            continue
+        try:
+            value = float(raw)
+            n = int(key)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value) and value > 0:
+            usable.append((n, value))
+    if not usable:
+        return None
+    for n, value in usable:
+        if n == n_stages:
+            return value
+    _n, value = min(usable, key=lambda item: (abs(item[0] - n_stages), -item[0]))
+    return value
+
+
 def auto_tran_step_ps(wire: WireModel, route: RouteInputs, n_stages: int, cell: Cell,
-                      end_cap_f: float, drive_ohms: float) -> float:
-    """The "auto" transient step in ps, from the fastest stage's estimated transition.
+                      end_cap_f: float, drive_ohms: float, *,
+                      divisor: float = DEFAULT_TRAN_STEP_DIVISOR) -> float:
+    """Fallback "auto" step in ps from the fastest stage's estimated transition.
 
-    `clamp(fastest / 20, 1 ps, 10 ps)`. The estimate depends only on the route and
-    N, never on the max-transition limit. The limit is separate in the probe key.
-
-    The addendum writes this as `min(ramp, est) / 20`, but the input ramp is a
-    constant (31 ps for SG13CMOS5L) while the estimate spans 39 ps to 398 ps, so
-    that form sits on the ramp for every route and never reaches the cap —
-    contradicting its own stated 1-3 ps short / 10 ps long behaviour. This uses
-    the estimate alone, which reproduces that behaviour.
+    `clamp(fastest / divisor, 1 ps, 10 ps)`, used only when no coarse
+    measurement exists. The estimate depends only on the route and N, never on
+    the max-transition limit. The limit is separate in the probe key.
     """
     fastest = min(stage_transition_estimates(wire, route, n_stages, cell, end_cap_f,
                                              drive_ohms))
     # The estimate is in seconds; the floor and cap are in ps.
     fastest_ps = fastest * 1e12
-    return min(max(fastest_ps / STEPS_PER_TRANSITION, MIN_STEP_PS), MAX_STEP_PS)
+    return min(max(fastest_ps / divisor, MIN_STEP_PS), MAX_STEP_PS)
+
+
+@dataclass(frozen=True)
+class StepRule:
+    """The resolved transient step and which rule supplied it."""
+
+    step_ps: float
+    measured_s: float | None  # coarse worst transition, None on the estimate fallback
+    divisor: float
+
+
+def tran_step_rule(cfg: Config, wire: WireModel | None = None,
+                   route: RouteInputs | None = None, n_stages: int | None = None,
+                   cell: Cell | None = None, end_cap_f: float = 0.0,
+                   drive_ohms: float = 0.0, *,
+                   coarse_tran_s: Mapping[int, float] | None = None) -> StepRule:
+    """Resolve the transient step in ps and its source.
+
+    A fixed number ignores scaling. Auto uses the coarse deck's worst measured
+    transition for this N (or the nearest coarse N) divided by the layer's
+    solve.tran_step_divisor, with no clamp. Only when no coarse measurement
+    exists does it use the estimate rule and its 1-10 ps clamps. Both auto
+    paths multiply by solve.tran_step_scale.
+    """
+    if not cfg.tran_step_auto:
+        if cfg.tran_step_ps is None:
+            raise TypeError("tran_step_ps needs a fixed number when tran_step is not auto")
+        return StepRule(float(cfg.tran_step_ps), None, 0.0)
+    if wire is None or route is None or n_stages is None or cell is None:
+        raise TypeError(
+            "tran_step_ps needs wire, route, n_stages and cell when tran_step is auto")
+    divisor = cfg.tran_step_divisor.for_layer(route.layer)
+    measured = nearest_coarse_tran(coarse_tran_s, n_stages)
+    if measured is not None:
+        step_ps = measured * 1e12 / divisor * cfg.tran_step_scale
+    else:
+        step_ps = (auto_tran_step_ps(wire, route, n_stages, cell, end_cap_f,
+                                     drive_ohms, divisor=divisor)
+                   * cfg.tran_step_scale)
+    return StepRule(step_ps, measured, divisor)
 
 
 def tran_step_ps(cfg: Config, wire: WireModel | None = None, route: RouteInputs | None = None,
                  n_stages: int | None = None, cell: Cell | None = None,
-                 end_cap_f: float = 0.0, drive_ohms: float = 0.0) -> float:
-    """The transient step in ps: a fixed number, or the auto policy scaled by
-    `tran_step_scale`. The scale is applied after the clamp, so halving a 1 ps
-    step is not a no-op."""
-    if not cfg.tran_step_auto:
-        return cfg.tran_step_ps
-    if wire is None or route is None or n_stages is None or cell is None:
-        raise TypeError(
-            "tran_step_ps needs wire, route, n_stages and cell when tran_step is auto")
-    return (auto_tran_step_ps(wire, route, n_stages, cell, end_cap_f, drive_ohms)
-            * cfg.tran_step_scale)
+                 end_cap_f: float = 0.0, drive_ohms: float = 0.0, *,
+                 coarse_tran_s: Mapping[int, float] | None = None) -> float:
+    """The transient step in ps: a fixed number or the auto/Scaled rule."""
+    return tran_step_rule(cfg, wire, route, n_stages, cell, end_cap_f, drive_ohms,
+                          coarse_tran_s=coarse_tran_s).step_ps
+
+
+@dataclass(frozen=True)
+class MeshRule:
+    """The resolved mesh piece count per stage and its source."""
+
+    pieces_per_stage: int
+    max_piece_um: float
+    kind: str  # "auto", "fallback", "explicit" or "override"
+    l_max_um: float | None = None
+    fraction: float | None = None
+    t_worst_s: float | None = None
+
+
+def mesh_rule(cfg: Config, route: RouteInputs, wire: WireModel, n_stages: int, *,
+              coarse_tran_s: Mapping[int, float] | None = None) -> MeshRule:
+    """Resolve path.mesh to pieces per stage and the effective max piece length.
+
+    "auto": L_max = sqrt(fraction * t_worst / (r_ohm_per_um * c_f_per_um)) in um,
+    with t_worst from the coarse measurement at N (else nearest coarse N) and
+    pieces = max(2, ceil(stage_um / L_max)). Without a coarse measurement the
+    fallback is today's 8 pieces per stage. An explicit number is a max piece
+    length in um with the same max(2, ceil(stage_um / number)) count. Accurate
+    solve keeps at least ACCURATE_MESH_PIECES (10) pieces per stage.
+    """
+    if n_stages < 1:
+        raise ValueError("n_stages must be at least 1")
+    stage_um = route.length_um / n_stages
+    if cfg.mesh_pieces is not None:
+        pieces = max(1, int(cfg.mesh_pieces))
+        return MeshRule(pieces, stage_um / pieces, "override")
+    fraction = cfg.mesh_rc_fraction.for_layer(route.layer)
+    l_max = None
+    t_worst = None
+    if cfg.mesh == DEFAULT_MESH:
+        t_worst = nearest_coarse_tran(coarse_tran_s, n_stages)
+        denom = wire.r_ohm_per_um * wire.c_f_per_um
+        if t_worst is not None and denom > 0 and math.isfinite(denom):
+            l_max = math.sqrt(fraction * t_worst / denom)
+            pieces = max(2, math.ceil(stage_um / l_max - 1e-9))
+            kind = "auto"
+        else:
+            pieces = DEFAULT_MESH_PIECES
+            kind = "fallback"
+    else:
+        l_max = float(cfg.mesh)
+        pieces = max(2, math.ceil(stage_um / l_max - 1e-9))
+        kind = "explicit"
+    if cfg.accurate_mesh:
+        pieces = max(pieces, ACCURATE_MESH_PIECES)
+    return MeshRule(pieces, stage_um / pieces, kind, l_max_um=l_max,
+                    fraction=fraction, t_worst_s=t_worst)
 
 
 def delay_target_level(cfg: Config, vdd: float, arrival: str) -> float:
@@ -687,7 +816,8 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
                   end: EndSpec | None = None,
                   *, netlists: Mapping[str, Path],
                   max_tran_ns: float | None = None,
-                  drive_ohms: float) -> Circuit:
+                  drive_ohms: float,
+                  coarse_tran_s: Mapping[int, float] | None = None) -> Circuit:
     """The one circuit: victim plus neighbor routes on a common mesh.
 
     `edge` is "cycle" and `tstop_s` is ignored (the cycle timing fixes the
@@ -698,7 +828,7 @@ def build_circuit(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route
 
     return build_active_circuit(cfg, pvt, th, catalog, route, wire, n_stages,
                                 end=end, netlists=netlists, max_tran_ns=max_tran_ns,
-                                drive_ohms=drive_ohms)
+                                drive_ohms=drive_ohms, coarse_tran_s=coarse_tran_s)
 
 
 def transient_stop_token(circuit: Circuit) -> str:
@@ -780,9 +910,10 @@ def build_deck(cfg: Config, pvt: Pvt, th: Thresholds, catalog: Catalog, route: R
                end: EndSpec | None = None,
                *, netlists: Mapping[str, Path],
                max_tran_ns: float | None = None,
-               drive_ohms: float) -> Deck:
+               drive_ohms: float,
+               coarse_tran_s: Mapping[int, float] | None = None) -> Deck:
     """The ngspice deck for a route: `render_ngspice` over `build_circuit`."""
     circuit = build_circuit(cfg, pvt, th, catalog, route, wire, n_stages, edge, tstop_s,
                             end=end, netlists=netlists, max_tran_ns=max_tran_ns,
-                            drive_ohms=drive_ohms)
+                            drive_ohms=drive_ohms, coarse_tran_s=coarse_tran_s)
     return deck_from_circuit(circuit, render_ngspice(circuit, cfg.osdi))

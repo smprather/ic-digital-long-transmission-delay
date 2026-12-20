@@ -35,7 +35,7 @@ def canned_calibration(drive=4, answer=3):
             golden_tran_rise_s=(0.3e-9,), golden_tran_fall_s=(0.3e-9,),
             steps=(PiStep(1, 6.0, 6.0, False), PiStep(3, 0.5, 0.25, True)),
             answer=answer),),
-        answer=answer)
+        answer=answer, length_um=300.0)
 
 
 def instant_calibrate(tech, route, max_tran_ns, *, target_pct, golden_um,
@@ -85,14 +85,14 @@ def test_start_runs_and_fills_the_table(qtbot, gui_tech):
     w = make_window(qtbot, gui_tech)
     dialog = w.open_calibrate_dialog()
     qtbot.mouseClick(dialog.start_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: "pi_per_span = 3" in dialog.answer_label.text())
+    qtbot.waitUntil(lambda: "mesh = 100" in dialog.answer_label.text())
     assert dialog.table.rowCount() == 2
     assert dialog.table.item(0, 0).text() == "4"
     assert dialog.table.item(0, 1).text() == "1"
     assert dialog.table.item(1, 4).text() == "yes"
     assert dialog.apply_button.text() == "Apply to this session"
     assert dialog.write_button.text() == "Write to config…"
-    assert dialog.current_pi_label.text().startswith("8 (this session)")
+    assert dialog.current_pi_label.text().startswith("auto (this session)")
     assert dialog.apply_button.isEnabled()
     assert dialog.write_button.isEnabled()
     assert w.jobs.job(CALIBRATE) is None  # slot released
@@ -156,23 +156,23 @@ def test_a_solve_runs_alongside_a_calibration(qtbot, gui_tech):
                     and w.jobs.job(SOLVE) is None)
 
 
-def test_apply_sets_pi_per_span_everywhere_and_resolves(qtbot, gui_tech):
+def test_apply_sets_mesh_everywhere_and_resolves(qtbot, gui_tech):
     seen = []
 
     def recording_solve(tech, route, max_tran_ns, cancel=None, progress=None):
-        seen.append(tech.cfg.pi_per_span)
+        seen.append(tech.cfg.mesh)
         return fake_solve(tech, route, max_tran_ns, cancel=cancel)
 
     w = make_window(qtbot, gui_tech, solve_fn=recording_solve)
     dialog = w.open_calibrate_dialog()
     qtbot.mouseClick(dialog.start_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: "pi_per_span = 3" in dialog.answer_label.text())
+    qtbot.waitUntil(lambda: "mesh = 100" in dialog.answer_label.text())
     qtbot.mouseClick(dialog.apply_button, Qt.MouseButton.LeftButton)
-    assert w.tech.cfg.pi_per_span == 3
-    assert w.sweep_tab.tech.cfg.pi_per_span == 3
-    assert w.optimize_tab.tech.cfg.pi_per_span == 3
-    assert dialog.current_pi_label.text().startswith("3 (this session)")
-    qtbot.waitUntil(lambda: seen and seen[-1] == 3)  # re-solve triggered
+    assert w.tech.cfg.mesh == 100.0
+    assert w.sweep_tab.tech.cfg.mesh == 100.0
+    assert w.optimize_tab.tech.cfg.mesh == 100.0
+    assert dialog.current_pi_label.text().startswith("100 um (this session)")
+    qtbot.waitUntil(lambda: seen and seen[-1] == 100.0)  # re-solve triggered
 
 
 def test_write_to_config_updates_selected_toml_file(qtbot, pdk, tmp_path, monkeypatch):
@@ -192,11 +192,11 @@ def test_write_to_config_updates_selected_toml_file(qtbot, pdk, tmp_path, monkey
     w = make_window(qtbot, local_tech)
     dialog = w.open_calibrate_dialog()
     qtbot.mouseClick(dialog.start_button, Qt.MouseButton.LeftButton)
-    qtbot.waitUntil(lambda: "pi_per_span = 3" in dialog.answer_label.text())
+    qtbot.waitUntil(lambda: "mesh = 100" in dialog.answer_label.text())
     monkeypatch.setattr(dialog, "_ask_write_config", lambda: str(copy_cfg))
     qtbot.mouseClick(dialog.write_button, Qt.MouseButton.LeftButton)
     assert "wrote to demo.toml" in dialog.answer_label.text()
     assert copy_cfg.with_name("demo.toml.bak").read_text() == CONFIG.read_text()
-    assert load_config(copy_cfg).pi_per_span == 3
-    assert w.tech.cfg.pi_per_span == 3
-    assert dialog.current_pi_label.text() == "3 (this session)"
+    assert load_config(copy_cfg).mesh == 100.0
+    assert w.tech.cfg.mesh == 100.0
+    assert dialog.current_pi_label.text() == "100 um (this session)"

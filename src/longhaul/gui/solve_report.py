@@ -385,7 +385,8 @@ def _input_groups(
     sim_id = getattr(getattr(tech, "transient_backend", None), "identity", None) or ""
     sim_first = sim_id.splitlines()[0].strip() if sim_id else ""
     if cfg.tran_step_auto:
-        step_cfg = f"auto (× {cfg.tran_step_scale:g})"
+        divisor = cfg.tran_step_divisor.for_layer(route.layer)
+        step_cfg = f"auto (÷ {divisor:g}, × {cfg.tran_step_scale:g})"
     else:
         step_cfg = f"{cfg.tran_step_ps:g} ps"
     if probe is not None and probe.tran_step_ps is not None:
@@ -414,9 +415,13 @@ def _input_groups(
         lpe_text = "Schematic netlists (no LPE)"
         lpe_detail = None
 
+    mesh_text = ("auto" if cfg.mesh == "auto"
+                 else f"{cfg.mesh:g} um max piece")
+    mesh_detail = (f"RC fraction {cfg.mesh_rc_fraction.for_layer(route.layer):g} "
+                   f"of the coarse worst transition")
     sim_rows: list[tuple[str, str, str | None]] = [
         ("Simulator", cfg.simulator, sim_id or None),
-        ("Pi segments / span", str(cfg.pi_per_span), None),
+        ("Wire mesh", mesh_text, mesh_detail),
         ("Transient step", step_cfg, None),
         ("Delay target swing", f"{cfg.delay_target_swing_pct:g} %", None),
         ("RC backend", rc_desc, str(rc_backend_id) if rc_backend_id else None),
@@ -913,10 +918,14 @@ def build_solve_report_html(
     if (built_decks is None and include_netlist
             and result.status == "met" and result.probe is not None):
         try:
+            coarse_tran_s = (dict(result.fast_seed.tran_worst_s)
+                             if result.fast_seed is not None
+                             and result.fast_seed.tran_worst_s else None)
             built_decks = probe_decks(
                 tech, route, result.probe.n_stages,
                 end_kind=result.probe.end_kind,
                 max_tran_ns=effective_max_tran_ns,
+                coarse_tran_s=coarse_tran_s,
             )
         except Exception as exc:  # noqa: BLE001
             rebuild_error = str(exc)

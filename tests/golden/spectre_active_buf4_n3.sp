@@ -4,7 +4,7 @@
 * Comment lines are documentation only; the probe cache key ignores them.
 *
 * Route    sg13cmos5l_buf_4 (buf, drive 4, vth std), non-inverting
-*          3 stages x 1666.67 um = 5000 um on Metal4, 8 pi sections per stage
+*          3 stages x 1666.67 um = 5000 um on Metal4, 8 mesh pieces per stage (max 208.333 um)
 *          width 0.2 um (x1 min), spacing 0.28 um (x1 min)
 *          neighbors: Metal3 below at 30% density, TopMetal1 above at 30% density
 * Wire     per um: R 0.6919 ohm, C 0.54 fF = 0.04 fF ground + 0.5 fF coupling
@@ -19,7 +19,9 @@
 *          (rise window 20.1-30.1 ns, fall window 30.1-40.1 ns)
 * Sides    left: opposite, phase 0 deg, stagger 0.25; right: shield, tapped to ground every 50 um
 *          timing launched (neighbors driven by their own sources)
-* Mesh     victim and neighbor wires share 105 mesh points (pieces of at most 208.333 um);
+* Mesh     victim and neighbor wires share 105 mesh points (8 pieces per stage, pieces of at most
+*          208.333 um);
+*          auto mesh fallback: no coarse measurement, 8 pieces per stage;
 *          coupling 0.5 fF/um as extracted (never scaled: the neighbors are explicit), split between
 *          the two neighbors as lateral caps
 *
@@ -1719,7 +1721,7 @@ XlxL lxeo lxp3 vplxL vglxL sg13cmos5l_buf_4
 .nodeset v(lx2o)=0
 .nodeset v(lx3o)=0
 .nodeset v(lxeo)=0
-* Transient: 10 ps step (auto: the fastest stage's estimated transition / 20, clamped to 1-10 ps)
+* Transient: 10 ps step (auto fallback: fastest stage estimate / 20, clamped to 1-10 ps)
 * stop 40.1 ns: the 100 ps quiet window plus two cycles at 20 ns.
 .tran 10p 4.01e-08 0 10p
 * Saved signals: every node and current a measurement or the waveform reads.

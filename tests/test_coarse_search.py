@@ -26,7 +26,7 @@ def test_slew_deck_keeps_only_the_crossings_the_seed_reads(tech):
     route = _route(tech, supply_pin_ohms=5.0)
     end = end_spec(tech.cfg, tech.catalog, route)
     netlists = tech.cell_netlists(tech.cells_for(route, end), ideal_cell=True)
-    deck = slew_deck(tech, route, tech.wire(route), end, netlists, 3, 0.5, pi_per_span=2)
+    deck = slew_deck(tech, route, tech.wire(route), end, netlists, 3, 0.5, mesh_pieces=2)
     names = set(deck.names)
     assert not [n for n in names if n.startswith(("irs_", "ire_"))]
     expected = {"a_rise", "a_fall", "pre1", "pre2", "pre3"} | {
@@ -136,11 +136,10 @@ def test_attached_caches_are_read_for_coarse_seeds_without_writing(
     attached_cache = tmp_path / "attached" / "cache"
     seed_dir = attached_cache / "seed-probes"
     seed_dir.mkdir(parents=True)
-    pi_per_span = min(2, tech.cfg.pi_per_span)
     # The monotone coarse curve passes from N=3 on; any W-ary probe is cached.
     for n in range(1, max_stages + 1):
         deck = slew_deck(tech, route, wire, end, netlists, n, limit_ns,
-                         pi_per_span=pi_per_span)
+                         mesh_pieces=2)
         key = seed_key(tech, deck, tech.transient_backend.args_for_deck(deck))
         transition_s = 10e-12 if n >= 3 else 30e-12
         (seed_dir / f"{key}.json").write_text(
@@ -164,6 +163,9 @@ def test_attached_caches_are_read_for_coarse_seeds_without_writing(
     assert found.start_n == 3
     assert executor.calls == 0 and seed.probes == []
     assert seed.cached > 0
+    # The cached coarse probes still supply their per-N measured transitions.
+    assert seed.tran_worst_s and set(seed.tran_worst_s) <= set(range(1, max_stages + 1))
+    assert all(value > 0 for value in seed.tran_worst_s.values())
     assert {path.name: path.read_bytes() for path in seed_dir.iterdir()} == before
     assert not (tech.cache_dir / "seed-probes").exists()
 

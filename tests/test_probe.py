@@ -688,8 +688,8 @@ def test_losing_publish_race_appends_nothing(pdk, tmp_path, monkeypatch):
 
 @pytest.mark.slow
 def test_probe_runs_the_cycle_deck_and_caches(tech):
-    # pi_per_span=1: asserts are bounds/cache behavior, not wire accuracy.
-    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
+    # mesh=1e6: asserts are bounds/cache behavior, not wire accuracy.
+    tech = replace(tech, cfg=replace(tech.cfg, mesh=1e6))
     r = replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=2000.0)
     p = simulate(tech, r, 2)
     assert not p.cached and p.ngspice_runs >= 1 and len(p.tran_rise_s) == len(p.tran_fall_s) == 2
@@ -817,8 +817,8 @@ def test_restorer_probe_keeps_its_end_structure(pdk, tmp_path, monkeypatch):
 
 @pytest.mark.slow
 def test_probe_publishes_energy_and_decimated_waveforms(tech):
-    # pi_per_span=1: asserts are sign/shape/cache behavior, not wire accuracy.
-    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
+    # mesh=1e6: asserts are sign/shape/cache behavior, not wire accuracy.
+    tech = replace(tech, cfg=replace(tech.cfg, mesh=1e6))
     r = replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=2000.0)
     p = simulate(tech, r, 2)
     assert p.energy_rise_j > 0 and p.energy_fall_j > 0
@@ -858,8 +858,8 @@ def test_the_restorer_output_transition_reaches_the_probe(pdk, tmp_path, monkeyp
 @pytest.mark.parametrize("family, n, restorer", [("buf", 3, False), ("inv", 3, False),
                                                    ("inv", 3, True)])
 def test_stage_delays_sum_to_the_route_delay(tech, family, n, restorer):
-    # pi_per_span=1: stage delays sum to the total by construction at any pi.
-    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
+    # mesh=1e6: stage delays sum to the total by construction at any pi.
+    tech = replace(tech, cfg=replace(tech.cfg, mesh=1e6))
     route = replace(default_route(tech.cfg, tech.catalog, tech.stack), family=family,
                     length_um=3000.0)
     end = end_spec(tech.cfg, tech.catalog, route, "restorer") if restorer else None

@@ -94,9 +94,17 @@ repo is the full schema. Always validate with `--root /tmp/<scratch>`.
   replaces them.
 - Numbers that look off but no error? `longhaul solve --accurate` (the
   Solve tab's Accurate solve button) re-solves with unreduced cell
-  netlists and >= 10 pi segments per stage and tables every metric with
-  abs/rel deltas: a large delta means the fast settings (reduction or pi
-  count) are the cause, not the route.
+  netlists and >= 10 mesh pieces per stage and tables every metric with
+  abs/rel deltas: a large delta means the fast settings (reduction or
+  mesh spacing) are the cause, not the route.
+- Auto transient step (`solve.tran_step = "auto"`, divided by
+  `solve.tran_step_divisor`) and auto mesh (`path.mesh = "auto"`, RC <=
+  `path.mesh_rc_fraction` of the worst transition) use the coarse pass's
+  measured worst transition per N (or nearest coarse N). Probes with no
+  coarse measurement (calibrate, doctor sample, accurate's same-N rerun)
+  use the estimate-step/8-piece fallbacks; check reports
+  `path.pi_per_span` as obsolete and `check --update` migrates it to
+  `mesh = "auto"`.
 - `cannot_meet` and half-period `infeasible` counts are results, not
   crashes — tighten `max_tran_ns`/`max_stages` or lengthen the `[sides]`
   period. The limit is part of the probe key (the stage-1 input is the

@@ -140,7 +140,7 @@ def test_aligned_neighbors_stay_with_the_victim(tech):
     from longhaul.active_deck import CycleTiming
     from longhaul.deck import QUIET_S
 
-    # 2 mm at a 12 ns period with pi_per_span=1 (the solved delay is
+    # 2 mm at a 12 ns period with mesh=1e6 (the solved delay is
     # ~4.6 ns, so a 6 ns half-window settles; one pi per span preserves the
     # alignment construction and only widens the transition tolerance).
     # Launched neighbors drift about
@@ -148,7 +148,7 @@ def test_aligned_neighbors_stay_with_the_victim(tech):
     # at the same N=8), over three times the ~0.25 ns end-of-line transition;
     # aligned neighbors stay within one transition. (At 5 mm the aligned
     # delay misses the 20 ns windows entirely, and the solve takes minutes.)
-    tech = dataclasses.replace(tech, cfg=dataclasses.replace(tech.cfg, pi_per_span=1))
+    tech = dataclasses.replace(tech, cfg=dataclasses.replace(tech.cfg, mesh=1e6))
     sides = SideRoutes(period_ns=12.0, timing="aligned",
                        left=Aggressor("opposite"), right=Aggressor("opposite"))
     result = solve(tech, _route(tech, sides, length_um=2000.0), 0.5, batch=2)

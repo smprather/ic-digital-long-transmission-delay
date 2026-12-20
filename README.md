@@ -381,8 +381,18 @@ Each probe writes one cycle deck for `N` stages: the victim wire and its
 two neighbor wires switch through two cycles (a quiet window, then the
 measured second cycle), and the rise and fall delays are read from the
 two windows. A stage is one standard-cell instance driving one wire run of
-`length_um / N`, modelled as `path.pi_per_span` mesh pieces (more where
-neighbor repeaters or shield taps land). The deck also carries via
+`length_um / N`, modelled as `path.mesh` mesh pieces (more where neighbor
+repeaters or shield taps land). `path.mesh = "auto"` (default) sizes each
+stage's pieces from the coarse pass's worst measured transition at this N
+(or the nearest coarse N, ties to the larger): each piece's RC is at most
+`path.mesh_rc_fraction` (default `0.01`) of `t_worst`, giving
+`L_max = sqrt(fraction * t_worst / (r_ohm_per_um * c_f_per_um))` in um and
+`pieces = max(2, ceil(stage_um / L_max))`. The 0.01 default is calibrated:
+100 um pieces on Metal1 are 1.1% of the transition and keep error at or
+below 0.08%. Without a coarse measurement the fallback is 8 pieces per
+stage. An explicit number is a maximum piece length in um with the same
+`max(2, ceil(stage_um / number))` rule. Accurate solve keeps at least 10
+pieces per stage. The deck also carries via
 resistance, the supply-pin resistance, the neighbor repeaters and outer
 routes, and the end structure: an open wire end, a load cell, or a
 restorer. There is no lumped deck and no off switch for the neighbors:
@@ -668,13 +678,13 @@ the range (always including 1 and `max_stages` when W >= 2), and each later
 round probes W counts spread evenly inside the open bracket until a count
 passes and the count just below it fails (or 1 passes). The bracket's high end
 is the configured search's starting count `start_n`. Coarse solves keep
-neighbor timing, phase, and physical stagger; they target two π sections per
-span, retain mesh nodes at shifted repeater positions, use ideal-wire cell
-views with merged MOSFETs and caps, omit decaps, and run at the backend's
-`very_low` preset. They use the study's executor and reuse cached results
-(`cache/seed-probes/`), including from `gui --cache-from`. A backend that
-cannot run `very_low` runs the same W-ary search at configured accuracy first
-with one INFO log line naming why.
+neighbor timing, phase, and physical stagger; they use exactly two mesh
+pieces per stage, retain mesh nodes at shifted repeater positions, use
+ideal-wire cell views with merged MOSFETs and caps, omit decaps, and run at
+the backend's `very_low` preset. They use the study's executor and reuse
+cached results (`cache/seed-probes/`), including from `gui --cache-from`.
+A backend that cannot run `very_low` runs the same W-ary search at configured
+accuracy first with one INFO log line naming why.
 
 While no probed count is feasible, the infeasible counts are holes rather than
 bounds: the coarse pass refines the largest gaps (W counts per round) until a
@@ -688,6 +698,16 @@ all-infeasible case) or passes (the feasible-but-none-passing case) falls back
 to the full configured search. The solve record carries
 `fast_seed.decision` (`coarse_start`, `coarse_cannot_meet`, or
 `configured_search`) and the verified counts (`fast_seed.verified_counts`).
+
+The coarse pass also hands the configured solver the worst stage transition
+it measured at every N it probed (`fast_seed.tran_worst_s`). A configured
+probe at N uses that N's value, or the nearest coarse N's value (ties to the
+larger N), to size its automatic transient step and automatic wire mesh;
+saved solve records keep the mapping so the GUI can rebuild the same decks.
+Probes outside a solve that have no coarse measurement (calibrate, the
+doctor sample probe, and the accurate solve's extra current-N re-simulation)
+use the documented fallbacks: the estimate step rule with its 1-10 ps clamps
+and 8 mesh pieces per stage.
 
 The configured solver starts at that suggested count and uses the configured
 cells, accuracy, wire mesh and decaps. Each round probes a candidate and the
@@ -974,13 +994,38 @@ published probe directory holds `cycle.sp`, `cycle.log`, the decimated
 absent; it does not fail the probe, and the GUI's waveform tab says "no
 waveform recorded".
 
-### Transient step
+### Transient step and wire mesh
 
-`[solve] tran_step` is either `"auto"` or a fixed step in ps. `"auto"` sizes
-the step from the fastest stage's estimated transition as
-`clamp(estimate / 20, 1 ps, 10 ps)`, so a short, fast route gets 1–3 ps and a
-long one keeps the 10 ps cap. `[solve] tran_step_scale` multiplies the result
-after the clamp; only the convergence tests change it.
+`[solve] tran_step` is either `"auto"` or a fixed step in ps. `"auto"` uses
+the coarse pass's worst measured stage transition `t_worst` at this N (or at
+the nearest coarse N, ties to the larger N):
+`step = t_worst / solve.tran_step_divisor` ps, with no floor or cap.
+`solve.tran_step_divisor` defaults to `20` and must be finite and above 1.
+`solve.tran_step_scale` multiplies both automatic rules; only the convergence
+tests change it. When no coarse measurement exists, the fallback is
+`clamp(fastest_stage_estimate / divisor, 1 ps, 10 ps)`. A fixed number is
+used unchanged. The step reaches the probe key through the deck text.
+
+Both `solve.tran_step_divisor` and `path.mesh_rc_fraction` accept either a
+scalar for all layers or a per-layer table by stack layer name, resolved by
+`route.layer` (unknown layer names are refused at load by `check`):
+
+```toml
+[solve.tran_step_divisor]
+default = 20
+Metal1 = 40
+
+[path.mesh_rc_fraction]
+default = 0.01
+TopMetal1 = 0.02
+```
+
+`path.mesh` is either `"auto"` or an explicit maximum piece length in um
+(see [The deck](#the-deck)). Its automatic formula uses the route layer's
+`path.mesh_rc_fraction`, the coarse transition at N, and the victim's total
+per-um capacitance as the deck header prints it. Neighbour and outer routes
+share the victim's mesh breakpoints, and the resulting piece count and
+maximum piece length reach the probe key through the deck text.
 
 ## Commands
 
@@ -1040,11 +1085,14 @@ runs: a key that must be a
 table has to be a table (`spice = 3` is refused naming `spice`), a value has to
 have its declared type, and every number that a solve divides by, counts with
 or measures against is range-checked and named in the error
-(`solve.max_stages`, `path.pi_per_span`, `path.default_length_um`,
+(`solve.max_stages`, `path.mesh`, `path.mesh_rc_fraction`,
+`solve.tran_step_divisor`, `path.default_length_um`,
 `cells.default_drive`, `wire.via_cuts.default`,
 `side_routes.shield_tap_um`, `rc.tc_reference_c`,
 `measure.delay_target_swing_pct`, `solve.stimulus_ramp_ns`,
-`solve.max_tran_range_ns`). A config still holding
+`solve.max_tran_range_ns`). Per-layer setting names are checked against the
+loaded stack and an unknown name names the key and suggests `check`. A config
+still holding
 `[experimental] pull_ohms` is refused with
 `experimental.pull_ohms was removed in 0.10.0: side routes are always simulated; delete [experimental]`.
 The delay swing target
@@ -1067,7 +1115,7 @@ carries the same excerpt beside its log path.
 | `longhaul check` | Validate the config, tools, PDK and catalog. `--update` adds tracked missing optional options at their defaults (the only command that writes the config). |
 | `longhaul doctor` | Diagnose a config: missing paths, full load, local sample probe, staged-input check, and (when enabled) the same probe on the farm. |
 | `longhaul solve` | Find the repeater count and the delay for one route. |
-| `longhaul calibrate` | Measure the `path.pi_per_span` accuracy target for the route/config. |
+| `longhaul calibrate` | Measure the π segments per span a route needs; the config line is an explicit `path.mesh` maximum piece length. |
 | `longhaul sweep` | Solve a grid of routes and plot the outputs. |
 | `longhaul optimize` | Search designs by simulation: layer, width, driver, N. |
 | `longhaul gui` | Open the PyQt6 interface. `--resume RUN_DIR` makes `--config` optional when the snapshot carries `config_path`; it rejects `--root`/`--solve`/`--sweep`/`--opt` together with `--resume`. `--resume-last` resumes the newest saved GUI session under the workspace's runs directory. `--cache-from PATTERN [PATTERN ...]` (glob, quote it; repeatable) attaches earlier runs' probe caches read-only. |
@@ -1088,13 +1136,14 @@ accepted by the demo parser and consumed only in non-GUI mode).
 
 ### Config updates
 
-Runs never write the config. The updater tracks an explicit registry of 14
+Runs never write the config. The updater tracks an explicit registry of 17
 optional keys (`config_update.OPTIONS`): `liberty.skip_kinds`,
 `liberty.index_dir`, `liberty.workers`, `execution.abort_on_failure`,
 `measure.ir_drop.window_start_pct`, `measure.ir_drop.window_end_pct`,
-`rc.backend`, `solve.max_tran_range_ns`, `solve.probe_window`,
-`solve.stimulus_ramp_ns`, `solve.tran_step_scale`, `spice.simulator`,
-`spice.simulator_args`, and `spice.deck_lines`. When a
+`path.mesh`, `path.mesh_rc_fraction`, `rc.backend`, `solve.max_tran_range_ns`,
+`solve.probe_window`, `solve.stimulus_ramp_ns`, `solve.tran_step_divisor`,
+`solve.tran_step_scale`, `spice.simulator`, `spice.simulator_args`, and
+`spice.deck_lines`. New per-layer keys are written in scalar form. When a
 main config file lacks one of those, it takes its
 default for the run, and the CLI prints `<file> was not updated. This run uses
 the default value for each missing option:` with the list, followed by the
@@ -1123,7 +1172,9 @@ are required keys or the other untracked optional keys listed above.
 
 `longhaul check` without `--update` reports the missing tracked options and
 any removed keys still in the file as no longer used, and never writes.
-`--update` also deletes those lines and their comment block. A config that
+`--update` also deletes those lines and their comment block; the retired
+`path.pi_per_span` is migrated to `path.mesh = "auto"` (or dropped when
+`path.mesh` is already present). A config that
 fails validation is never updated: `check --update` shows the existing error
 instead. Whenever a command stops on a bad config it prints the error followed
 by:
@@ -1231,7 +1282,7 @@ for a failed simulation (or a `ConfigError`), 2 for a bad input / `RouteError` /
 
 `--accurate` checks what the fast settings cost. It solves the route as
 configured, then again with unreduced cell netlists (`[spice.lpe.reduce]
-algorithm = "none"` on the same extractions) and at least 10 π segments per
+algorithm = "none"` on the same extractions) and at least 10 mesh pieces per
 stage, everything else unchanged. When the two stage counts differ, the
 configured N is also simulated with the accurate settings. It prints a settings
 line and one table of every metric: a column per result, then a `Δ abs`
@@ -1287,11 +1338,12 @@ it was removed in 0.10.0 because coupling is never scaled — use
 `active` key in `[sides]` is likewise refused, true or false, as removed
 in 0.10.0 — side routes are always simulated; delete the key.
 
-### Calibrating the π count
+### Calibrating the mesh
 
-`path.pi_per_span` sets how finely each wire span between repeaters is
-modelled. `longhaul calibrate` measures the count a percent accuracy target
-needs on this technology, against a fine golden:
+`path.mesh` sets how finely each wire span between repeaters is modelled
+(`"auto"` uses the measured-transition rule; a number is a maximum piece
+length in um). `longhaul calibrate` measures how many π segments per span a
+percent accuracy target needs on this technology, against a fine golden:
 
 ```sh
 uv run longhaul calibrate --config X [--solve F] [--max-tran-ns X] \
@@ -1313,14 +1365,17 @@ doublings, after which calibration refuses naming the golden run
 infeasible. Once it is feasible, if ten times its slower delay exceeds
 the period, the period is set to that ten-times value and the golden
 reruns at it; that period is used for every later calibration run. The printed
-answer line goes in the config's `[path]` table:
+answer line is an explicit `path.mesh` maximum piece length for the calibrated
+route length (`length_um / answer` um), ready for the config's `[path]` table:
 
 ```toml
 [path]
-pi_per_span = 8
+mesh = "auto"
+mesh_rc_fraction = 0.01
 ```
 
-`--json` prints the full record: target, golden length and count, the
+`--json` prints the full record: target, golden length and count, route
+length, the
 golden delays and transitions and every step per drive, and the answer.
 Exit codes: 0 on success, 1 for a `ConfigError`, 2 for invalid flags
 (`--target-pct`, `--golden-um`, `--max-tran-ns`) or a `RouteError`/`PlanError`/
@@ -1438,7 +1493,7 @@ current N simulated accurately, each with a two-column Δ of abs and rel;
 rows that change by more than 1% are bold) with **Copy text** and **Copy
 JSON**. It runs as its own job, so Solve and Auto update carry on beside it.
 The button is disabled when the config already is accurate (`algorithm =
-"none"` and `pi_per_span` 10 or more).
+"none"` with the accurate mesh minimum active).
 
 ![The Accurate solve window for a 2 mm route: current and accurate columns with the abs and rel deltas, rows changing by more than 1% in bold](docs/images/accurate-solve.png)
 
@@ -1699,14 +1754,15 @@ to 1%, and the golden π length is prefilled with the smallest cell width in
 the catalog (the cell is named beside the field). **Run calibration** runs the
 calibration as a background job — a solve can run alongside it, and the
 footer's shared compute budget still gives the solve priority. Each
-measured step fills the table (drive, **π count** with a tooltip naming
-`path.pi_per_span`, delay and transition error, pass) as it lands; **Cancel**
-stops the run, and the dialog takes no answer
+measured step fills the table (drive, **π count** as a measured per-span
+count with a tooltip naming that, delay and transition error, pass) as it
+lands; **Cancel** stops the run, and the dialog takes no answer
 from a cancelled run. When the run finishes, the answer line
-(`pi_per_span = N`) is shown: **Apply to this session** adopts the count for
-every tab's future solves and re-solves, without touching the config file, and
-**Write to config…** picks a TOML file (the current config pre-selected) and
-writes `[path].pi_per_span` into it, keeping its comments.
+(`mesh = <length_um / answer> um`) is shown: **Apply to this session** adopts
+that `path.mesh` value for every tab's future solves and re-solves, without
+touching the config file, and **Write to config…** picks a TOML file (the
+current config pre-selected) and writes `[path].mesh` into it, keeping its
+comments.
 
 #### Side routes
 
@@ -2257,7 +2313,10 @@ end, including a real sample job, before a study does.
 
 In the GUI, **Tools → Configure config.toml** opens the modeless settings
 dialog (pages **LPE Reducer**, **Stage Search**, **Execution** and **Optimize
-Table**, with **Reset / Apply / Save to config.toml / Close**). Its **Execution**
+Table**, with **Reset / Apply / Save to config.toml / Close**). The **Stage
+Search** page edits `solve.probe_window`, `solve.stimulus_ramp_ns`,
+`solve.max_tran_range_ns`, `path.mesh`, `solve.tran_step_divisor` and
+`path.mesh_rc_fraction`. Its **Execution**
 page enables LSF and edits its submission options. Use
 `execution.local_max_jobs` to cap simultaneous local simulator launches
 independently of the farm cap. Set it to `0` for automatic scheduling. A
@@ -2484,7 +2543,9 @@ every file those decks read (the `.include`, `.lib` and `pre_osdi` closure,
 including files reached through a model library); and the post-processing
 inputs longhaul reads outside the simulator (route, N, max transition limit,
 PVT, thresholds, wire model, end structure and the cells used). The stimulus
-ramp reaches the key through the no-limit pre-driver deck text;
+ramp reaches the key through the no-limit pre-driver deck text; the resolved
+automatic transient step and mesh piece count reach it through the deck text
+too (including the layer-resolved values and coarse-measurement lookup);
 `solve.max_tran_range_ns` is a GUI/check range only and never enters it. See
 [Cache identity details](#cache-identity-details).
 

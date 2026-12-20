@@ -220,7 +220,7 @@ def test_a_changed_technology_shows_the_key_warning(qtbot, pdk, tmp_path, monkey
     w = _window(qtbot, tech, _met_solver(records))
     result, request = _solve(w, qtbot)
     old_key = result.probe.key
-    tech.cfg = replace(tech.cfg, pi_per_span=4)
+    tech.cfg = replace(tech.cfg, mesh=250.0)
     expected = probe_decks(tech, request.route, result.probe.n_stages,
                            end_kind=result.probe.end_kind,
                            max_tran_ns=request.max_tran_ns)

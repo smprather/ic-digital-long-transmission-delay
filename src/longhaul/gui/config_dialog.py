@@ -25,8 +25,10 @@ from PyQt6.QtWidgets import (
 
 from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, arrange
 from longhaul.config import (
+    DEFAULT_MESH,
     REDUCE_ALGORITHMS,
     Config,
+    LayerSetting,
     LsfSettings,
     parse_lsf_settings,
     parse_reduce_merge_options,
@@ -467,6 +469,34 @@ class ConfigDialog(QDialog):
         self.stimulus_ramp_edit = QLineEdit(str(cfg.stimulus_ramp_ns), search_page)
         self.stimulus_ramp_edit.setToolTip("Sets solve.stimulus_ramp_ns in config.toml")
         search_form.addRow("Stimulus ramp (ns)", self.stimulus_ramp_edit)
+        self.mesh_edit = QLineEdit(
+            "auto" if cfg.mesh == DEFAULT_MESH else f"{cfg.mesh:g}", search_page)
+        self.mesh_edit.setToolTip(
+            'Sets path.mesh in config.toml: "auto" sizes pieces from the coarse '
+            "measured worst transition, or enter a maximum piece length in um")
+        search_form.addRow("Wire mesh (auto or max um)", self.mesh_edit)
+        self.tran_step_divisor_edit = QLineEdit(
+            f"{cfg.tran_step_divisor.default:g}", search_page)
+        divisor_note = ""
+        if cfg.tran_step_divisor.layers:
+            divisor_note = "; per-layer overrides: " + ", ".join(
+                f"{name}={value:g}" for name, value in sorted(
+                    cfg.tran_step_divisor.layers.items()))
+        self.tran_step_divisor_edit.setToolTip(
+            "Sets solve.tran_step_divisor in config.toml (step = coarse worst "
+            "transition / divisor, > 1)" + divisor_note)
+        search_form.addRow("Tran step divisor", self.tran_step_divisor_edit)
+        self.mesh_rc_fraction_edit = QLineEdit(
+            f"{cfg.mesh_rc_fraction.default:g}", search_page)
+        fraction_note = ""
+        if cfg.mesh_rc_fraction.layers:
+            fraction_note = "; per-layer overrides: " + ", ".join(
+                f"{name}={value:g}" for name, value in sorted(
+                    cfg.mesh_rc_fraction.layers.items()))
+        self.mesh_rc_fraction_edit.setToolTip(
+            "Sets path.mesh_rc_fraction in config.toml (auto mesh RC fraction, "
+            "0 < f < 1)" + fraction_note)
+        search_form.addRow("Mesh RC fraction", self.mesh_rc_fraction_edit)
         self.max_tran_range_low_edit = QLineEdit(
             str(cfg.max_tran_range_ns[0]), search_page)
         self.max_tran_range_low_edit.setToolTip(
@@ -532,7 +562,8 @@ class ConfigDialog(QDialog):
         self.optimize_table_page.edited.connect(self._clear_status)
         self.probe_window_edit.textChanged.connect(self._clear_status)
         for edit in (self.stimulus_ramp_edit, self.max_tran_range_low_edit,
-                     self.max_tran_range_high_edit):
+                     self.max_tran_range_high_edit, self.mesh_edit,
+                     self.tran_step_divisor_edit, self.mesh_rc_fraction_edit):
             edit.textChanged.connect(self._clear_status)
         self._refresh_save_enabled()
 
@@ -568,6 +599,10 @@ class ConfigDialog(QDialog):
         self.stimulus_ramp_edit.setText(f"{cfg.stimulus_ramp_ns:g}")
         self.max_tran_range_low_edit.setText(f"{cfg.max_tran_range_ns[0]:g}")
         self.max_tran_range_high_edit.setText(f"{cfg.max_tran_range_ns[1]:g}")
+        self.mesh_edit.setText(
+            "auto" if cfg.mesh == DEFAULT_MESH else f"{cfg.mesh:g}")
+        self.tran_step_divisor_edit.setText(f"{cfg.tran_step_divisor.default:g}")
+        self.mesh_rc_fraction_edit.setText(f"{cfg.mesh_rc_fraction.default:g}")
         self.optimize_table_page.load_from(cfg, self._column_label_map())
         self._refresh_save_enabled()
 
@@ -615,11 +650,49 @@ class ConfigDialog(QDialog):
         if low >= high:
             raise ConfigError(
                 f"solve.max_tran_range_ns must have low < high, got {low!r}..{high!r}")
+        mesh_text = self.mesh_edit.text().strip()
+        if mesh_text == DEFAULT_MESH:
+            mesh: str | float = DEFAULT_MESH
+        else:
+            try:
+                mesh = float(mesh_text)
+            except ValueError:
+                raise ConfigError(
+                    'config key path.mesh must be "auto" or a finite number of um '
+                    f"above 0, got {mesh_text!r}") from None
+            if not (math.isfinite(mesh) and mesh > 0):
+                raise ConfigError(
+                    'config key path.mesh must be "auto" or a finite number of um '
+                    f"above 0, got {mesh_text!r}")
+        try:
+            divisor = float(self.tran_step_divisor_edit.text().strip())
+        except ValueError:
+            raise ConfigError(
+                "config key solve.tran_step_divisor must be a finite number > 1") from None
+        if not (math.isfinite(divisor) and divisor > 1):
+            raise ConfigError(
+                f"config key solve.tran_step_divisor must be a finite number > 1, "
+                f"got {divisor!r}")
+        try:
+            fraction = float(self.mesh_rc_fraction_edit.text().strip())
+        except ValueError:
+            raise ConfigError(
+                "config key path.mesh_rc_fraction must be a finite number strictly "
+                "between 0 and 1") from None
+        if not (math.isfinite(fraction) and 0 < fraction < 1):
+            raise ConfigError(
+                "config key path.mesh_rc_fraction must be a finite number strictly "
+                f"between 0 and 1, got {fraction!r}")
         return {**self.reduce_page.values(), **self.execution_page.values(),
                 **self.optimize_table_page.values(),
                 "probe_window": probe_window,
                 "stimulus_ramp_ns": stimulus_ramp,
-                "max_tran_range_ns": (low, high)}
+                "max_tran_range_ns": (low, high),
+                "mesh": mesh,
+                "tran_step_divisor": LayerSetting(
+                    divisor, dict(self._cfg.tran_step_divisor.layers)),
+                "mesh_rc_fraction": LayerSetting(
+                    fraction, dict(self._cfg.mesh_rc_fraction.layers))}
 
     def _apply_settings(self, values: dict) -> None:
         if self._on_apply is not None:
@@ -652,6 +725,9 @@ class ConfigDialog(QDialog):
                 probe_window=values["probe_window"],
                 stimulus_ramp_ns=values["stimulus_ramp_ns"],
                 max_tran_range_ns=values["max_tran_range_ns"],
+                mesh=values["mesh"],
+                tran_step_divisor=values["tran_step_divisor"],
+                mesh_rc_fraction=values["mesh_rc_fraction"],
                 local_max_jobs=values["local_max_jobs"],
                 execution_lsf=values["execution_lsf"],
                 optimize_column_order=values["optimize_column_order"],

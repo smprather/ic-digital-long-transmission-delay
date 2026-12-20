@@ -120,6 +120,35 @@ DEFAULT_LIBERTY_SKIP_KINDS: tuple[str, ...] = (
     "ccst", "ccsp", "retaining", "receiver_capacitance", "electromigration",
     "dynamic_current", "cell_delay", "transition")
 
+# Fallback automatic transient step rule before any coarse measurement exists.
+DEFAULT_TRAN_STEP_DIVISOR = 20.0
+# Calibrated mesh RC fraction: each mesh piece's RC is at most this fraction of
+# the worst measured stage transition (Metal1: 100 um pieces = 1.1% -> <=0.08%
+# error; default 0.01).
+DEFAULT_MESH_RC_FRACTION = 0.01
+MESH_RC_FRACTION = DEFAULT_MESH_RC_FRACTION
+DEFAULT_MESH = "auto"
+DEFAULT_MESH_PIECES = 8  # fallback auto mesh pieces per stage without coarse data
+ACCURATE_MESH_PIECES = 10  # accurate solve's minimum pieces per stage
+
+
+@dataclass(frozen=True)
+class LayerSetting:
+    """A numeric setting shared by all layers, with optional per-layer overrides.
+
+    Config files write either a scalar (`key = 20`) or a table whose `default`
+    entry applies to layers without an override:
+        [solve.tran_step_divisor]
+        default = 20
+        Metal1 = 40
+    """
+
+    default: float
+    layers: dict[str, float] = field(default_factory=dict)
+
+    def for_layer(self, layer: str) -> float:
+        return self.layers.get(layer, self.default)
+
 
 @dataclass(frozen=True)
 class Config:
@@ -132,7 +161,8 @@ class Config:
     default_family: str
     default_drive: int
     default_length_um: float
-    pi_per_span: int
+    mesh: str | float
+    mesh_rc_fraction: LayerSetting
     length_step_um: float
     layer: str
     below_layer: str
@@ -163,6 +193,7 @@ class Config:
     tran_step_ps: float | None  # None when tran_step is "auto"
     tran_step_auto: bool
     tran_step_scale: float
+    tran_step_divisor: LayerSetting
     delay_target_swing_pct: float
     ir_window_start_pct: float
     ir_window_end_pct: float
@@ -223,6 +254,10 @@ class Config:
     # [gui]: Optimize results table columns; never part of the simulation or keys.
     optimize_column_order: tuple[str, ...] = ()
     optimize_hidden_columns: tuple[str, ...] = ()
+    # Internal mesh overrides (never TOML keys): accurate solve's >=10 pieces
+    # per stage, and the exact pieces per stage coarse/calibration decks use.
+    accurate_mesh: bool = False
+    mesh_pieces: int | None = None
 
     def reduce_merge_options(self) -> dict:
         return {
@@ -699,6 +734,72 @@ def _step_policy(root: dict, dotted: str) -> tuple[float | None, bool]:
     if not (math.isfinite(step) and step > 0):
         raise ConfigError(f"config key {dotted} must be finite and > 0, got {value!r}")
     return step, False
+
+
+def _layer_setting(root: dict, dotted: str, *, default: float, requirement: str,
+                   valid) -> LayerSetting:
+    """Parse a scalar-or-per-layer table numeric setting.
+
+    The scalar form applies to every layer; a table carries `default` plus
+    optional layer-name overrides. Unknown layer names are checked against the
+    loaded stack in tech._check_layer_names.
+    """
+    *parents, leaf = dotted.split(".")
+    node: Any = root
+    for index, part in enumerate(parents):
+        if not isinstance(node, dict) or part not in node:
+            return LayerSetting(float(default), {})
+        node = node[part]
+        if not isinstance(node, dict):
+            raise ConfigError(
+                f"config key {'.'.join(parents[:index + 1])} must be a table, got {node!r}")
+    if leaf not in node:
+        return LayerSetting(float(default), {})
+    raw = node[leaf]
+
+    def parse(value: Any, where: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(
+                f"config key {where} must be a finite number {requirement}, got {value!r}")
+        number = float(value)
+        if not (math.isfinite(number) and valid(number)):
+            raise ConfigError(
+                f"config key {where} must be a finite number {requirement}, got {value!r}")
+        return number
+
+    if isinstance(raw, dict):
+        if "default" not in raw:
+            raise ConfigError(
+                f"config key {dotted} table must include a default value")
+        default_value = parse(raw["default"], f"{dotted}.default")
+        layers = {str(layer): parse(value, f"{dotted}.{layer}")
+                  for layer, value in raw.items() if layer != "default"}
+        return LayerSetting(default_value, layers)
+    return LayerSetting(parse(raw, dotted), {})
+
+
+def _mesh_policy(root: dict, dotted: str = "path.mesh") -> str | float:
+    """`path.mesh`: "auto" (measured RC rule) or a positive max piece length in um."""
+    table = root.get("path")
+    if not isinstance(table, dict):
+        raise ConfigError(f"config key path must be a table, got {table!r}")
+    raw = table.get("mesh", DEFAULT_MESH)
+    if isinstance(raw, str):
+        if raw != DEFAULT_MESH:
+            raise ConfigError(
+                f'config key {dotted} must be "auto" or a finite number of um above 0, '
+                f"got {raw!r}")
+        return raw
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigError(
+            f'config key {dotted} must be "auto" or a finite number of um above 0, '
+            f"got {raw!r}")
+    value = float(raw)
+    if not (math.isfinite(value) and value > 0):
+        raise ConfigError(
+            f'config key {dotted} must be "auto" or a finite number of um above 0, '
+            f"got {raw!r}")
+    return value
 
 
 def _optional_positive(root: dict, dotted: str, default: float) -> float:
@@ -1223,10 +1324,22 @@ def _check_values(cfg: Config) -> None:
     """Range checks on values the solve and the deck divide by or count with."""
     if cfg.max_stages < 1:
         raise ConfigError(f"config key solve.max_stages must be at least 1, got {cfg.max_stages}")
-    if cfg.pi_per_span < 1:
+    if not (cfg.mesh == DEFAULT_MESH or (
+            not isinstance(cfg.mesh, bool) and isinstance(cfg.mesh, (int, float))
+            and math.isfinite(cfg.mesh) and cfg.mesh > 0)):
         raise ConfigError(
-            f"config key path.pi_per_span must be at least 1, "
-            f"got {cfg.pi_per_span}")
+            f'config key path.mesh must be "auto" or a finite number of um above 0, '
+            f"got {cfg.mesh!r}")
+    if not (math.isfinite(cfg.tran_step_divisor.default)
+            and cfg.tran_step_divisor.default > 1):
+        raise ConfigError(
+            "config key solve.tran_step_divisor must be a finite number > 1, "
+            f"got {cfg.tran_step_divisor.default!r}")
+    if not (math.isfinite(cfg.mesh_rc_fraction.default)
+            and 0 < cfg.mesh_rc_fraction.default < 1):
+        raise ConfigError(
+            "config key path.mesh_rc_fraction must be a finite number strictly "
+            f"between 0 and 1, got {cfg.mesh_rc_fraction.default!r}")
     if not (math.isfinite(cfg.default_length_um) and cfg.default_length_um > 0):
         raise ConfigError(
             f"config key path.default_length_um must be finite and above 0, "
@@ -1311,6 +1424,11 @@ def _config_from_root(path: Path, root: dict) -> Config:
         logger("config").warning(
             "config key solve.scan_start is no longer used: the stage search "
             "has one algorithm; run longhaul check --update to remove it")
+    if isinstance(root.get("path"), dict) and "pi_per_span" in root["path"]:
+        logger("config").warning(
+            "config key path.pi_per_span is no longer used: the wire mesh is "
+            'set by path.mesh; run longhaul check --update to replace it with '
+            'mesh = "auto"')
     if isinstance(root.get("config"), dict) and "prompt_before_overwrite" in root["config"]:
         raise ConfigError(
             "config.prompt_before_overwrite was removed in 0.10.0: runs never "
@@ -1335,8 +1453,8 @@ def _config_from_root(path: Path, root: dict) -> Config:
             "needed); delete binary from [spice.lpe.reduce]")
     if isinstance(root.get("path"), dict) and "max_pi_segment_um" in root["path"]:
         raise ConfigError(
-            "path.max_pi_segment_um was replaced by path.pi_per_span "
-            "(π segments per span)")
+            "path.max_pi_segment_um was replaced by path.mesh "
+            '(maximum mesh piece length in um, or "auto")')
     wire = root.get("wire")
     if isinstance(wire, dict) and "cap_multiplier" in wire:
         raise ConfigError(
@@ -1372,6 +1490,13 @@ def _config_from_root(path: Path, root: dict) -> Config:
     for c in cuts:
         _typed(c, "int", "wire.via_cuts.choices")
     tran_step_ps, tran_step_auto = _step_policy(root, "solve.tran_step")
+    tran_step_divisor = _layer_setting(
+        root, "solve.tran_step_divisor", default=DEFAULT_TRAN_STEP_DIVISOR,
+        requirement="> 1", valid=lambda value: value > 1)
+    mesh_rc_fraction = _layer_setting(
+        root, "path.mesh_rc_fraction", default=DEFAULT_MESH_RC_FRACTION,
+        requirement="strictly between 0 and 1", valid=lambda value: 0 < value < 1)
+    mesh = _mesh_policy(root)
     rc_backend = _rc_backend(root)
     magic_keys = rc_backend == "magic"
     decap_regex, decap_default_cell, decap_count_default, decap_count_max, decap_pin_ohms, decap_neighbors_default = _decap_settings(root)
@@ -1393,7 +1518,8 @@ def _config_from_root(path: Path, root: dict) -> Config:
         default_family=_scalar(root, "cells.default_family", "str"),
         default_drive=_scalar(root, "cells.default_drive", "int"),
         default_length_um=_scalar(root, "path.default_length_um", "float"),
-        pi_per_span=_scalar(root, "path.pi_per_span", "int"),
+        mesh=mesh,
+        mesh_rc_fraction=mesh_rc_fraction,
         length_step_um=_positive(root, "path.length_step_um"),
         layer=_scalar(root, "wire.layer", "str"),
         below_layer=_wire_neighbor_layer(root, "below_layer", "ground_plane"),
@@ -1433,6 +1559,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
         tran_step_ps=tran_step_ps,
         tran_step_auto=tran_step_auto,
         tran_step_scale=_optional_positive(root, "solve.tran_step_scale", 1.0),
+        tran_step_divisor=tran_step_divisor,
         delay_target_swing_pct=_scalar(
             root, "measure.delay_target_swing_pct", "float"),
         ir_window_start_pct=_optional_number(

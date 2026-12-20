@@ -8,7 +8,7 @@ import pytest
 from helpers import fake_tech, route
 
 from longhaul.cache import probe_key
-from longhaul.config import Config, LsfSettings, Range
+from longhaul.config import Config, LayerSetting, LsfSettings, Range
 from longhaul.model import end_spec
 from longhaul.sides import Aggressor, SideRoutes
 
@@ -37,7 +37,8 @@ COVERAGE: dict[str, str] = {
     "default_family": "run",
     "default_drive": "run",
     "default_length_um": "run",
-    "pi_per_span": "deck",
+    "mesh": "deck",
+    "mesh_rc_fraction": "deck",
     "length_step_um": "run",
     "layer": "run",
     "below_layer": "run",
@@ -68,6 +69,7 @@ COVERAGE: dict[str, str] = {
     "tran_step_ps": "deck",
     "tran_step_auto": "deck",
     "tran_step_scale": "deck",
+    "tran_step_divisor": "deck",
     "delay_target_swing_pct": "deck",
     "ir_window_start_pct": "deck",
     "ir_window_end_pct": "deck",
@@ -111,18 +113,24 @@ COVERAGE: dict[str, str] = {
     "optimize_hidden_columns": "run",
     "lef_ignore_layers": "post",
     "rc_options": "post",
+    "accurate_mesh": "deck",
+    "mesh_pieces": "deck",
 }
 
 _RESTORER_FIELDS = {"restore_family", "restore_drive", "restore_fanout"}
 
 # Deck/post fields whose value on the demo technology changes the key.
+_COARSE = {3: 1e-8}
+
 PERTURBATIONS: dict[str, object] = {
-    "pi_per_span": 4,
+    "mesh": 250.0,
+    "mesh_rc_fraction": LayerSetting(0.02),
     "shield_tap_um": 25.0,
     "stimulus_ramp_ns": 0.02,
     "tran_step_auto": False,
-    "tran_step_ps": 5.0,
+    "tran_step_ps": 7.0,
     "tran_step_scale": 0.5,
+    "tran_step_divisor": LayerSetting(40.0),
     "delay_target_swing_pct": 40.0,
     "ir_window_start_pct": 20.0,
     "ir_window_end_pct": 80.0,
@@ -140,6 +148,8 @@ PERTURBATIONS: dict[str, object] = {
     "osdi": lambda cfg: (cfg.osdi[1],),
     "simulator_args": ("-n",),
     "deck_lines": (".option reltol=1e-4",),
+    "accurate_mesh": True,
+    "mesh_pieces": 3,
 }
 
 # Deck/post fields a config-only perturbation of the fixed demo technology
@@ -224,11 +234,11 @@ def _key(tech, r, field):
     if field in _RESTORER_FIELDS:
         end = end_spec(tech.cfg, tech.catalog, r, "restorer")
         wire = tech.wire(r, end_cell=end.cell)
-        return probe_key(tech, r, 3, wire=wire, end=end)
+        return probe_key(tech, r, 3, wire=wire, end=end, coarse_tran_s=_COARSE)
     if field == "shield_tap_um":
         active = replace(r, sides=SideRoutes(left=Aggressor("shield")))
-        return probe_key(tech, active, 3)
-    return probe_key(tech, r, 3)
+        return probe_key(tech, active, 3, coarse_tran_s=_COARSE)
+    return probe_key(tech, r, 3, coarse_tran_s=_COARSE)
 
 
 def _apply(tech, field, value):
@@ -239,7 +249,7 @@ def _apply(tech, field, value):
         tech.cfg = replace(tech.cfg, tran_step_ps=value, tran_step_auto=False)
     elif field == "tran_step_auto":
         tech.cfg = replace(tech.cfg, tran_step_auto=value,
-                           tran_step_ps=5.0 if value is False else None)
+                           tran_step_ps=7.0 if value is False else None)
     else:
         tech.cfg = replace(tech.cfg, **{field: value})
 
@@ -264,6 +274,25 @@ def test_a_deck_or_post_field_changes_the_key(pdk, tmp_path, field, value):
     changed = fake_tech(pdk, tmp_path)
     _apply(changed, field, value)
     assert _key(changed, r, field) != base
+
+
+def test_per_layer_rules_reach_the_key_through_the_deck_text(pdk, tmp_path):
+    r = route(pdk)
+    base = fake_tech(pdk, tmp_path)
+    assert r.layer == "Metal4"
+    base_key = probe_key(base, r, 3, coarse_tran_s=_COARSE)
+    changed = fake_tech(pdk, tmp_path)
+    changed.cfg = replace(
+        changed.cfg,
+        tran_step_divisor=LayerSetting(20.0, {"Metal4": 40.0}),
+        mesh_rc_fraction=LayerSetting(0.01, {"Metal4": 0.02}))
+    changed_key = probe_key(changed, r, 3, coarse_tran_s=_COARSE)
+    assert changed_key != base_key
+    # Ties: coarse N=2 and N=4 are equidistant from N=3, so the larger N wins.
+    n2 = probe_key(changed, r, 3, coarse_tran_s={2: 50e-12, 4: 200e-12})
+    n4 = probe_key(changed, r, 3, coarse_tran_s={4: 200e-12})
+    assert n2 == n4
+    assert probe_key(base, r, 3, coarse_tran_s=_COARSE) == base_key
 
 
 def test_a_route_vdd_boost_changes_the_key(pdk, tmp_path):

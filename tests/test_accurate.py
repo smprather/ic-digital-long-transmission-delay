@@ -45,7 +45,8 @@ class _Solves:
         self.seen = []
 
     def __call__(self, tech, route, max_tran_ns, cancel=None, progress=None, sigma=None):
-        self.seen.append((tech.cfg.reduce_algorithm, tech.cfg.pi_per_span))
+        self.seen.append((tech.cfg.reduce_algorithm, tech.cfg.mesh,
+                          tech.cfg.accurate_mesh))
         return self.results.pop(0)
 
 
@@ -59,29 +60,32 @@ def _no_simulate(*args, **kwargs):
     raise AssertionError("the same-N column must not be simulated")
 
 
-def test_accurate_cfg_floors_pi_and_unreduces(pdk):
-    cfg = replace(pdk.cfg, pi_per_span=8, reduce_algorithm="ideal-cell", reduce_tau=2e-14)
+def test_accurate_cfg_marks_fine_mesh_and_unreduces(pdk):
+    cfg = replace(pdk.cfg, mesh=8.0, reduce_algorithm="ideal-cell", reduce_tau=2e-14)
     out = accurate.accurate_cfg(cfg)
-    assert (out.reduce_algorithm, out.pi_per_span, out.reduce_tau) == ("none", 10, 2e-14)
-    assert accurate.accurate_cfg(replace(cfg, pi_per_span=12)).pi_per_span == 12
+    assert (out.reduce_algorithm, out.accurate_mesh, out.reduce_tau) == (
+        "none", True, 2e-14)
+    assert out.mesh == cfg.mesh
     assert out.max_stages == cfg.max_stages
+    assert cfg.accurate_mesh is False
 
 
 def test_is_already_accurate(pdk):
     assert not accurate.is_already_accurate(replace(pdk.cfg, reduce_algorithm="lump",
-                                                    pi_per_span=20))
+                                                    accurate_mesh=True))
     assert not accurate.is_already_accurate(replace(pdk.cfg, reduce_algorithm="none",
-                                                    pi_per_span=9))
+                                                    accurate_mesh=False))
     assert accurate.is_already_accurate(replace(pdk.cfg, reduce_algorithm="none",
-                                                pi_per_span=10))
+                                                accurate_mesh=True))
 
 
 def test_accurate_tech_second_solve_uses_unreduced_cfg(pdk):
-    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    tech = _tech(pdk, reduce_algorithm="ideal-cell")
     route = _route(pdk)
     solves = _Solves(_met(route, 5, 1e-9), _met(route, 5, 1.1e-9))
     accurate.accurate_solve(tech, route, 1.0, solve_fn=solves, simulate_fn=_no_simulate)
-    assert solves.seen == [("ideal-cell", 8), ("none", 10)]
+    assert [(alg, accurate_mesh) for alg, _mesh, accurate_mesh in solves.seen] == [
+        ("ideal-cell", False), ("none", True)]
     assert tech.cfg.reduce_algorithm == "ideal-cell"  # the original is untouched
 
 
@@ -97,7 +101,7 @@ def test_accurate_tech_snapshot_leaves_out_the_reducer(pdk, tmp_path):
 
 
 def test_same_n_has_two_columns_and_no_extra_simulation(pdk):
-    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    tech = _tech(pdk, reduce_algorithm="ideal-cell")
     route = _route(pdk)
     cmp = accurate.accurate_solve(
         tech, route, 1.0, solve_fn=_Solves(_met(route, 5, 1e-9), _met(route, 5, 1.1e-9)),
@@ -105,11 +109,12 @@ def test_same_n_has_two_columns_and_no_extra_simulation(pdk):
     assert cmp.accurate_at_current_n is None
     assert [title for title, _ in cmp.columns()] == ["Current", "Accurate"]
     assert accurate.settings_line(cmp) == (
-        "Current: ideal-cell, 8 π/stage · Accurate: none, 10 π/stage")
+        "Current: ideal-cell, mesh auto · Accurate: none, mesh auto "
+        "(>= 10 pieces/stage)")
 
 
 def test_different_n_adds_current_n_column_with_restorer_end(pdk):
-    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    tech = _tech(pdk, reduce_algorithm="ideal-cell")
     route = _route(pdk)
     current = _met(route, 5, 1e-9, polarity_fix="restorer")
     seen = {}
@@ -133,7 +138,7 @@ def test_different_n_adds_current_n_column_with_restorer_end(pdk):
 
 
 def test_failed_side_still_compares(pdk):
-    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    tech = _tech(pdk, reduce_algorithm="ideal-cell")
     route = _route(pdk)
     failed = canned_result(route, 1.0, status="failed")
     cmp = accurate.accurate_solve(tech, route, 1.0,
@@ -147,7 +152,7 @@ def test_failed_side_still_compares(pdk):
 
 
 def test_cancel_raises(pdk):
-    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    tech = _tech(pdk, reduce_algorithm="ideal-cell")
     route = _route(pdk)
     token = CancelToken()
 
@@ -166,7 +171,7 @@ def test_cancel_raises(pdk):
 
 
 def test_deltas_abs_rel_and_blanks(pdk):
-    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    tech = _tech(pdk, reduce_algorithm="ideal-cell")
     route = _route(pdk)
     current = _met(route, 5, 100e-12)
     better = _met(route, 5, 110e-12)
@@ -197,14 +202,15 @@ def test_deltas_abs_rel_and_blanks(pdk):
 
 
 def test_to_json_and_text_shapes(pdk):
-    tech = _tech(pdk, reduce_algorithm="ideal-cell", pi_per_span=8)
+    tech = _tech(pdk, reduce_algorithm="ideal-cell")
     route = _route(pdk)
     cmp = accurate.accurate_solve(
         tech, route, 1.0, solve_fn=_Solves(_met(route, 5, 100e-12), _met(route, 5, 110e-12)),
         simulate_fn=_no_simulate)
     doc = json.loads(json.dumps(cmp.to_json()))
     assert set(doc) >= {"current", "accurate", "accurate_at_current_n", "settings", "rows"}
-    assert doc["settings"]["accurate"] == {"algorithm": "none", "pi_per_span": 10}
+    assert doc["settings"]["accurate"] == {
+        "algorithm": "none", "mesh": "auto", "min_mesh_pieces": 10}
     rise = next(row for row in doc["rows"] if row["name"] == "delay_rise_s")
     assert rise["values"] == [pytest.approx(100e-12), pytest.approx(110e-12)]
     (delta,) = rise["deltas"]
@@ -225,13 +231,16 @@ def test_accurate_solve_demo_runs_unreduced_fine_mesh(tech):
     assert accurate_settings is not None and current_settings is not None
     assert accurate_settings["reduce"]["algorithm"] == "none"
     assert current_settings["reduce"]["algorithm"] == tech.cfg.reduce_algorithm != "none"
-    assert accurate_settings["pi_per_span"] == max(tech.cfg.pi_per_span, 10)
+    assert accurate_settings["accurate_mesh"] is True
+    assert current_settings["accurate_mesh"] is False
+    assert accurate_settings["mesh"] == tech.cfg.mesh
     # The accurate probes are new ones, and the deck includes the unreduced extraction.
     current_keys = {p["key"] for p in cmp.current.probe_keys}
     assert not current_keys & {p["key"] for p in cmp.accurate.probe_keys}
     assert cmp.accurate.probe is not None
     deck = (cmp.accurate.probe.run_dir / "cycle.sp").read_text()
     assert "lpe_reduced" not in deck and "/lpe/sg13cmos5l_" in deck
-    assert f"{max(tech.cfg.pi_per_span, 10)} pi sections per stage" in deck
+    assert "10 mesh pieces per stage" in " ".join(deck.split())
+    assert "at least 10 pieces per stage (accurate)" in " ".join(deck.split())
     rise = next(row for row in cmp.rows() if row.name == "delay_rise_s")
     assert _delta(rise).rel_pct is not None

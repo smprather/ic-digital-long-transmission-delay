@@ -66,13 +66,13 @@ def test_short_route_is_a_few_times_ideal(energy_tech):
 def test_long_route_is_within_the_plan_bound(energy_tech):
     from longhaul.sides import SideRoutes
 
-    # 2000 um at a 10 ns period with pi_per_span=1: the solved delay there
+    # 2000 um at a 10 ns period with mesh=1e6: the solved delay there
     # is ~3.3 ns, so a 5 ns half-window settles; the plan bound (0.8..6x
     # ideal) is wide and the leakage change over the shorter window is
     # negligible against it, so neither the shortening nor one pi per
     # span moves the ratio near either edge.
     energy_tech = dataclasses.replace(
-        energy_tech, cfg=dataclasses.replace(energy_tech.cfg, pi_per_span=1))
+        energy_tech, cfg=dataclasses.replace(energy_tech.cfg, mesh=1e6))
     route = dataclasses.replace(default_route(energy_tech.cfg, energy_tech.catalog,
                                               energy_tech.stack), length_um=2000.0,
                                 sides=SideRoutes(period_ns=10.0))

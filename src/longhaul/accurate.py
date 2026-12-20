@@ -1,9 +1,9 @@
 """Accurate solve: re-solve with unreduced cell netlists and a fine wire mesh.
 
 The interactive settings trade accuracy for speed: cell netlists reduced by
-the RC reducer and a few π segments per stage. This check re-solves the same
+the RC reducer and a coarse auto-sized wire mesh. This check re-solves the same
 route with `[spice.lpe.reduce] algorithm = "none"` (the same extractions,
-unreduced) and at least `ACCURATE_PI_PER_SPAN` π segments per stage, and lays
+unreduced) and at least `ACCURATE_MESH_PIECES` mesh pieces per stage, and lays
 every result metric side by side with the current answer, with signed
 absolute and relative differences. When the stage counts differ, the current
 count is also simulated accurately, so the answer's move and the model error
@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from longhaul import outputs
-from longhaul.config import Config
+from longhaul.config import ACCURATE_MESH_PIECES, Config
 from longhaul.errors import Cancelled
 from longhaul.model import RouteInputs, end_spec
 from longhaul.ngspice import CancelToken, raise_if_cancelled
@@ -26,19 +26,18 @@ from longhaul.outputs import EM_DASH, Output
 from longhaul.probe import simulate
 from longhaul.solve import SolveResult, solve
 
-ACCURATE_PI_PER_SPAN = 10
+ACCURATE_PI_PER_SPAN = ACCURATE_MESH_PIECES
 # A row whose relative change exceeds this, in either comparison, is emphasised.
 BOLD_REL_PCT = 1.0
 
 
 def accurate_cfg(cfg: Config) -> Config:
-    """`cfg` with unreduced cell netlists and at least ACCURATE_PI_PER_SPAN π per stage."""
-    return replace(cfg, reduce_algorithm="none",
-                   pi_per_span=max(cfg.pi_per_span, ACCURATE_PI_PER_SPAN))
+    """`cfg` with unreduced cell netlists and at least 10 mesh pieces per stage."""
+    return replace(cfg, reduce_algorithm="none", accurate_mesh=True)
 
 
 def is_already_accurate(cfg: Config) -> bool:
-    return cfg.reduce_algorithm == "none" and cfg.pi_per_span >= ACCURATE_PI_PER_SPAN
+    return cfg.reduce_algorithm == "none" and cfg.accurate_mesh
 
 
 def accurate_tech(tech):
@@ -61,7 +60,8 @@ def accurate_tech(tech):
 
 
 def _settings(cfg: Config) -> dict:
-    return {"algorithm": cfg.reduce_algorithm, "pi_per_span": cfg.pi_per_span}
+    return {"algorithm": cfg.reduce_algorithm, "mesh": cfg.mesh,
+            "min_mesh_pieces": ACCURATE_MESH_PIECES if cfg.accurate_mesh else 0}
 
 
 @dataclass(frozen=True)
@@ -215,10 +215,19 @@ class AccurateComparison:
         return "\n".join(out)
 
 
+def _mesh_label(settings: dict) -> str:
+    mesh = settings["mesh"]
+    text = "mesh auto" if mesh == "auto" else f"mesh {mesh:g} um"
+    minimum = settings.get("min_mesh_pieces", 0)
+    if minimum:
+        text += f" (>= {minimum} pieces/stage)"
+    return text
+
+
 def settings_line(cmp: AccurateComparison) -> str:
     cur, acc = cmp.current_settings, cmp.accurate_settings
-    return (f"Current: {cur['algorithm']}, {cur['pi_per_span']} π/stage · "
-            f"Accurate: {acc['algorithm']}, {acc['pi_per_span']} π/stage")
+    return (f"Current: {cur['algorithm']}, {_mesh_label(cur)} · "
+            f"Accurate: {acc['algorithm']}, {_mesh_label(acc)}")
 
 
 def _checked(result: SolveResult, cancel: CancelToken | None) -> SolveResult:

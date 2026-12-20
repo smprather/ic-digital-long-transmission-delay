@@ -78,12 +78,12 @@ def test_mesh_positions(length, stage, staggers, taps, piece, expected):
     assert mesh_positions(length, stage, staggers, taps, piece) == pytest.approx(expected)
 
 
-def test_every_victim_span_keeps_pi_per_span_pieces(pdk):
+def test_every_victim_span_keeps_four_pieces(pdk):
     # Stagger marks and shield taps subdivide the mesh further, but no victim
-    # span may drop below pi_per_span pieces.
+    # span may drop below four pieces with a 25 um max piece on 100 um stages.
     sides = SideRoutes(20.0, Aggressor("opposite", stagger=0.5),
                        Aggressor("shield"))
-    cfg = replace(pdk.cfg, pi_per_span=4)
+    cfg = replace(pdk.cfg, mesh=25.0)
     circuit, _wire = _circuit(pdk, sides, cfg=cfg)
     taps = tuple(i * cfg.shield_tap_um
                  for i in range(int(300.0 // cfg.shield_tap_um) + 1)) + (300.0,)
@@ -146,7 +146,7 @@ def test_an_outer_route_copies_the_victim_chain(pdk):
                  if line.split()[0] == "Xlx1")
     assert "in" in first[1:-1]
 
-    positions = mesh_positions(300.0, 100.0, (0.5,), (), 100.0 / pdk.cfg.pi_per_span)
+    positions = mesh_positions(300.0, 100.0, (0.5,), (), 100.0 / 8)
     victim_at = [next(i for i, p in enumerate(positions) if abs(p - k * 100.0) < 1e-9)
                  for k in range(3)]
     ups = _parts(circuit, "Ruplx")
@@ -197,7 +197,7 @@ def test_the_outer_end_cell_sits_behind_the_last_via_like_the_victims(pdk):
 def test_the_cycle_waveform_saves_both_outer_far_ends(pdk):
     sides = SideRoutes(20.0, Aggressor("opposite"), Aggressor("shield"))
     circuit, _wire = _circuit(pdk, sides)
-    positions = mesh_positions(300.0, 100.0, (0.0,), (), 100.0 / pdk.cfg.pi_per_span)
+    positions = mesh_positions(300.0, 100.0, (0.0,), (), 100.0 / 8)
     last = len(positions) - 1
     assert circuit.waveform[6] == Signal("v", f"lxw{last}")
     assert circuit.waveform[7] == Signal("v", "rxfar")
@@ -207,7 +207,7 @@ def test_the_cycle_waveform_saves_both_outer_far_ends(pdk):
 def test_aggressor_repeater_positions(pdk):
     sides = SideRoutes(20.0, Aggressor("opposite", 0.0, 0.5), Aggressor("shield"))
     circuit, _wire = _circuit(pdk, sides)
-    positions = mesh_positions(300.0, 100.0, (0.5,), (), 100.0 / pdk.cfg.pi_per_span)
+    positions = mesh_positions(300.0, 100.0, (0.5,), (), 100.0 / 8)
     ups = [p for p in _parts(circuit, "Rupl") if p[0] in ("Rupl1", "Rupl2", "Rupl3")]
     assert len(ups) == 3
     landed = [positions[int(p[2][2:].removesuffix("b"))] for p in ups]
@@ -235,7 +235,7 @@ def test_stagger_half_with_one_stage(pdk):
 def test_shield_taps(pdk):
     sides = SideRoutes(20.0, Aggressor("shield"), Aggressor("shield"))
     short, _wire = _circuit(pdk, sides, n=1, length=30.0,
-                            cfg=replace(pdk.cfg, pi_per_span=1))
+                            cfg=replace(pdk.cfg, shield_tap_um=15.0, mesh=15.0))
     # Shorter than one tap interval: tied at A and B only, nothing between.
     assert _parts(short, "Rlw") == []
     assert all(p[2] == "0" for p in _parts(short, "Cllw"))
@@ -243,7 +243,7 @@ def test_shield_taps(pdk):
     # constant-zero nodes (the hand ngspice run showed v(0) breaks wrdata).
     assert "Vlsrc lsrc 0 0" in short.elements
     assert "Vlfar lfar 0 0" in short.elements
-    cfg = replace(pdk.cfg, pi_per_span=2)  # 25 um pieces on a 50 um stage
+    cfg = replace(pdk.cfg, mesh=25.0)  # 25 um pieces on a 50 um stage
     long, _w = _circuit(pdk, sides, n=3, length=150.0, cfg=cfg)
     series = _parts(long, "Rlw")
     grounded = [p for p in series if "0" in p[1:3]]

@@ -344,10 +344,10 @@ def test_progress(tmp_tech, route, monkeypatch):
 
 @pytest.mark.slow
 def test_real_solve_meets_limit(tech):
-    # pi_per_span=1: the asserts are relative (chosen N meets the limit,
+    # mesh=1e6: the asserts are relative (chosen N meets the limit,
     # N-1 does not), not absolute delays, and one pi per span is much
     # cheaper to simulate.
-    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
+    tech = replace(tech, cfg=replace(tech.cfg, mesh=1e6))
     r = solve(tech, replace(default_route(tech.cfg, tech.catalog, tech.stack), length_um=3000.0), 0.5)
     assert r.status == "met" and r.probe.worst_tran_s() <= 0.5e-9
     if r.n_stages > 1:
@@ -357,8 +357,8 @@ def test_real_solve_meets_limit(tech):
 
 @pytest.mark.slow
 def test_weak_driver_on_wide_wire_does_not_fail(tech):
-    # pi_per_span=1: asserts are finiteness/status only, not wire accuracy.
-    tech = replace(tech, cfg=replace(tech.cfg, pi_per_span=1))
+    # mesh=1e6: asserts are finiteness/status only, not wire accuracy.
+    tech = replace(tech, cfg=replace(tech.cfg, mesh=1e6))
     # buf_1 on a 10x-wide wire (2 cuts): the driver's R*C needs far more than the wire's RC.
     # 500 um (not 5000) at a 14 ns period: the pre-driver's short stimulus
     # ramp leaves a 7 ns half-window for the ~5.5 ns delay to settle; asserts
@@ -592,14 +592,51 @@ def test_fast_seed_records_configured_agreement(tmp_tech, route, monkeypatch, se
                 "fallback": "cannot_meet" if seed_n is None else None,
                 "configured_met": met, "configured_min_n": 7,
                 "decision": "configured_search" if seed_n is None else "coarse_start",
-                "verified_counts": ()}
+                "verified_counts": (), "tran_worst_s": ()}
     assert result.to_json()["fast_seed"] == expected
     # Coarse runs stay in fast_seed.coarse_probes, not in simulated.
     assert result.simulated == len(result.probe_keys) and result.cached == 0
     saved = json.loads((tech.cache_dir / "solves.jsonl").read_text().splitlines()[-1])
     assert saved["fast_seed"] == {**expected,
-                                  "verified_counts": list(expected["verified_counts"])}
+                                  "verified_counts": list(expected["verified_counts"]),
+                                  "tran_worst_s": list(expected["tran_worst_s"])}
     assert solve_result_from_json(solve_result_to_json(result)).fast_seed == result.fast_seed
+
+
+def test_coarse_measurements_reach_configured_decks_and_persist(
+        tmp_tech, route, monkeypatch):
+    from longhaul import coarse_search
+    from longhaul.gui.state import solve_result_from_json, solve_result_to_json
+
+    measured = {4: 4e-10, 5: 5e-10}
+
+    class CoarseSearch:
+        def __init__(self, *_args, **_kwargs):
+            self.probes = [4, 5]
+            self.fallback = None
+            self.tran_worst_s = dict(measured)
+            self.warnings = []
+
+        def __call__(self, *_args):
+            return 4
+
+    monkeypatch.setattr(coarse_search, "FastStageSeed", CoarseSearch)
+    seen = []
+    inner = fake(CURVE_K)
+
+    def configured(tech, route_, n, cancel=None, **extra):
+        seen.append(extra.pop("coarse_tran_s", None))
+        return inner(tech, route_, n, cancel, **extra)
+
+    monkeypatch.setattr("longhaul.solve.simulate", configured)
+    r = solve(tmp_tech, route, 0.045, simulate_fn=configured, batch=1)
+    assert r.status == "met"
+    assert seen and all(mapping == measured for mapping in seen)
+    assert r.fast_seed is not None
+    assert r.fast_seed.tran_worst_s == ((4, 4e-10), (5, 5e-10))
+    loaded = solve_result_from_json(json.loads(json.dumps(solve_result_to_json(r))))
+    assert loaded.fast_seed is not None
+    assert loaded.fast_seed.tran_worst_s == r.fast_seed.tran_worst_s
 
 
 @pytest.mark.parametrize("batch", [1, 2])
@@ -1407,7 +1444,8 @@ def test_a_backend_without_coarse_accuracy_runs_wary_configured_with_one_info_li
     assert r.to_json()["fast_seed"] == {
         "seed_n": None, "coarse_probes": 0, "fallback": reason,
         "configured_met": None, "configured_min_n": 7,
-        "decision": "configured_search", "verified_counts": ()}
+        "decision": "configured_search", "verified_counts": (),
+        "tran_worst_s": ()}
     assert calls  # the configured W-ary search really ran
 
 

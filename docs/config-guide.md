@@ -97,13 +97,13 @@ Two different regexes inspect two different strings:
   1. `[spice.lpe] prebuilt`: directory list searched for `<dir>/<cell>.spice` (exact cell-named file).
   2. `[spice.lpe] prebuilt_libraries`: multi-cell extracted SPICE/DSPF files (`read_library` splits into per-cell views + transitive helpers + carried `.include`/`.lib`/`.param`/`.global`/`.model` cards). Only one library may define a given cell.
   3. `[spice.lpe] gds`: Magic LPE extraction from GDS (requires `rc.magicrc` and `magic` on `PATH`). Omit `gds` (or ensure every catalog cell is in `prebuilt` / `prebuilt_libraries`) to run completely without Magic LPE!
-- `[spice.lpe.reduce]`: `"ideal-cell"` (default in shipped configs), `"lump"`, `"ticer"`, `"merge"`, or `"none"`. `"ideal-cell"` shorts extracted wiring, combines linear capacitances in parallel or series, and combines compatible MOSFETs with `m`, including four-terminal wrappers. It rejects a resistor path that would short distinct external nodes. `"lump"` fits compact resistive paths between endpoints. Every algorithm other than `"none"` runs the bundled `spice-subckt-rc-reduce` binary (override it with `$LONGHAUL_REDUCER`). Accurate solve (`longhaul solve --accurate`, the Solve tab button) overrides this to `"none"` and `path.pi_per_span` to at least 10 for its comparison only; the config is not changed.
+- `[spice.lpe.reduce]`: `"ideal-cell"` (default in shipped configs), `"lump"`, `"ticer"`, `"merge"`, or `"none"`. `"ideal-cell"` shorts extracted wiring, combines linear capacitances in parallel or series, and combines compatible MOSFETs with `m`, including four-terminal wrappers. It rejects a resistor path that would short distinct external nodes. `"lump"` fits compact resistive paths between endpoints. Every algorithm other than `"none"` runs the bundled `spice-subckt-rc-reduce` binary (override it with `$LONGHAUL_REDUCER`). Accurate solve (`longhaul solve --accurate`, the Solve tab button) overrides this to `"none"` and its mesh to at least 10 pieces per stage for its comparison only; the config is not changed.
 
 ---
 
 ## 3. Complete `config.toml` Schema Reference
 
-All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are listed below. `"Required?"` states whether omitting the key raises `ConfigError` at load time (`*` = conditionally required when `rc.backend = "magic"`). `"Update?"` marks the 14 keys tracked and inserted by `longhaul check --update` (`src/longhaul/config_update.py`).
+All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are listed below. `"Required?"` states whether omitting the key raises `ConfigError` at load time (`*` = conditionally required when `rc.backend = "magic"`). `"Update?"` marks the 17 keys tracked and inserted by `longhaul check --update` (`src/longhaul/config_update.py`).
 
 ### `[liberty]` and `[[liberty.sources]]`
 
@@ -132,7 +132,8 @@ All keys parsed by [`src/longhaul/config.py`](../src/longhaul/config.py) are lis
 |---|---|---|---|---|---|
 | `path.default_length_um` | Yes | `float` | finite `> 0` | Default route length (um) | — |
 | `path.length_step_um` | Yes | `float` | finite `> 0` | Snap grid for sweep lengths (um) | — |
-| `path.pi_per_span` | Yes | `int` | `>= 1` | Pi RC segments per wire span between driver and receiver | — |
+| `path.mesh` | No | `str` or `float` | `"auto"` (default) or finite `> 0` (um) | Wire mesh. `"auto"`: `L_max = sqrt(path.mesh_rc_fraction * t_worst / (r_ohm_per_um * c_f_per_um))` um from the coarse measured worst stage transition at N (or nearest coarse N, ties to the larger N); `pieces/stage = max(2, ceil(stage_um / L_max))`; fallback without a coarse measurement is 8 pieces/stage. A number is a maximum piece length in um with `max(2, ceil(stage_um / number))` pieces/stage. Neighbor/side routes share victim breakpoints; accurate solve keeps at least 10 pieces/stage. | Yes |
+| `path.mesh_rc_fraction` | No | `float` or table | `0.01` (finite, strictly between 0 and 1) | Auto mesh RC fraction: each piece's RC is at most this fraction of `t_worst` (0.01 calibrated: 100 um Metal1 pieces are 1.1% -> <=0.08% error). Scalar applies to all layers; a `[path.mesh_rc_fraction]` table has `default` plus optional per-layer overrides by stack layer name, resolved by `route.layer`. Unknown layer names are refused by `check`. | Yes |
 
 ### `[wire]` and `[side_routes]`
 
@@ -199,8 +200,9 @@ Optional section configuring decoupling-capacitor cells placed on each repeater 
 | `solve.stimulus_ramp_ns` | No | `float` | `0.03` (finite `> 0`) | Full-swing ideal ramp into the pre-driver cell copy on the no-limit deck path and in the drive measurement (ns); enters those decks/probe keys | Yes |
 | `solve.max_stages` | Yes | `int` | `>= 1` | Upper limit on stage-count search | — |
 | `solve.probe_window` | No | `int` | `2` (`>= 1`) | Concurrent stage counts per aimed search round. In the GUI, open Tools → Configure config.toml → Stage Search. | Yes |
-| `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"` clamps estimate/20 to `1..10 ps` | — |
-| `solve.tran_step_scale` | No | `float` | `1.0` (finite `> 0`) | Scale factor on auto transient step | Yes |
+| `solve.tran_step` | Yes | `str` or `float` | `"auto"` or finite `> 0` (ps) | `"auto"`: `t_worst / tran_step_divisor` ps from the coarse measured worst transition at N (or nearest coarse N, ties to the larger N), with no floor or cap. Fallback without a coarse measurement: `clamp(estimate / divisor, 1, 10) ps`. A number is a fixed step in ps. | — |
+| `solve.tran_step_divisor` | No | `float` or table | `20.0` (finite, `> 1`) | Divisor for both auto step rules (`t_worst / divisor`, or the fallback estimate / divisor). Scalar applies to all layers; a `[solve.tran_step_divisor]` table has `default` plus optional per-layer overrides by stack layer name, resolved by `route.layer`. Unknown layer names are refused by `check`. | Yes |
+| `solve.tran_step_scale` | No | `float` | `1.0` (finite `> 0`) | Multiplies the auto transient step (measured and fallback rules); fixed steps ignore it | Yes |
 | `measure.delay_target_swing_pct` | Yes | `float` | `0 < val < 100` (e.g. `50.0`) | Target node crossing % for delay measurement | — |
 | `measure.ir_drop.window_start_pct` | No | `float` | `10.0` (`0 <= start < end <= 100`) | Input crossing % starting IR self-drop window | Yes |
 | `measure.ir_drop.window_end_pct` | No | `float` | `75.0` (`0 <= start < end <= 100`) | Output crossing % ending IR self-drop window | Yes |
@@ -310,7 +312,8 @@ config.toml persists it.
 - `[experimental] pull_ohms` (removed in `0.10.0`)
 - `[wire] ground_plane` -> use `wire.below_layer`; `[wire] over_layer` -> use `wire.above_layer`
 - `[wire] cap_multiplier` (removed in `0.10.0` -> use `wire.below_scale` / `wire.above_scale`)
-- `[path] max_pi_segment_um` -> use `path.pi_per_span`
+- `[path] max_pi_segment_um` -> use `path.mesh`
+- `[path] pi_per_span` (removed) -> still loads ignored and `check` reports it as no longer used; `check --update` migrates it to `path.mesh = "auto"` (or drops it when `path.mesh` is already set)
 - `[solve] tran_step_ps` -> use `solve.tran_step`
 - `[spice] netlist_source` (removed in `0.4.0` -> configure `[spice.lpe]` + `[spice.lpe.reduce]`)
 - `[spice.lpe.reduce] binary` (removed -> uses the bundled vendored reducer, or `$LONGHAUL_REDUCER`)
@@ -365,7 +368,8 @@ VPW = "ground"
 [path]
 default_length_um = 3000.0
 length_step_um = 100.0
-pi_per_span = 8
+mesh = "auto"
+mesh_rc_fraction = 0.01
 
 [wire]
 layer = "M4"
@@ -424,6 +428,7 @@ max_tran_range_ns = [0.01, 2.0]
 stimulus_ramp_ns = 0.03
 max_stages = 64
 tran_step = "auto"
+tran_step_divisor = 20.0
 
 [variation]
 sigma = 3.0

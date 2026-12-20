@@ -279,6 +279,9 @@ def solve_result_from_json(data: Mapping[str, Any]) -> SolveResult:
         values = {key: value for key, value in seed_map.items() if key in known}
         if "verified_counts" in values:
             values["verified_counts"] = tuple(values["verified_counts"])
+        if "tran_worst_s" in values:
+            values["tran_worst_s"] = tuple(
+                (int(n), float(value)) for n, value in values["tran_worst_s"])
         fast_seed = FastSeedEvaluation(**values)
     return SolveResult(
         route=route_from_json(data["route"]),

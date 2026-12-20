@@ -2,7 +2,7 @@
 
 It opens when the run starts, shows progress with its own Cancel, then fills
 a table with every result metric for the current settings, the accurate
-settings (unreduced cell netlists, at least 10 π per stage) and, when the
+settings (unreduced cell netlists, at least 10 mesh pieces per stage) and, when the
 stage counts differ, the current count simulated accurately, each compared
 with the current answer by a signed absolute and relative difference.
 """

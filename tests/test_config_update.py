@@ -295,7 +295,7 @@ def test_an_added_key_goes_after_the_last_key_not_into_the_next_header_comment()
 
 
 def test_gui_config_write_validates_and_preserves_a_symlink(tmp_path, monkeypatch):
-    from longhaul.config_update import update_pi_per_span
+    from longhaul.config_update import update_mesh
 
     config = _copy_demo(tmp_path)
     alias = tmp_path / "alias.toml"
@@ -305,9 +305,9 @@ def test_gui_config_write_validates_and_preserves_a_symlink(tmp_path, monkeypatc
         raise PermissionError("read-only directory")
 
     monkeypatch.setattr("longhaul.config_update.tempfile.mkstemp", readonly_directory)
-    update_pi_per_span(alias, 4)
+    update_mesh(alias, 4.0)
     assert alias.is_symlink()
-    assert load_config(config).pi_per_span == 4
+    assert load_config(config).mesh == 4.0
 
 
 def test_default_writer_preserves_dotted_and_inline_tables():
@@ -401,9 +401,9 @@ def test_update_reduce_settings_preserves_comments_and_validates(tmp_path):
     assert copy.read_text() == before
 
 
-def test_update_reduce_and_pi_edge_cases(tmp_path):
+def test_update_reduce_and_mesh_edge_cases(tmp_path):
     from conftest import CONFIG
-    from longhaul.config_update import update_pi_per_span, update_reduce_settings
+    from longhaul.config_update import update_mesh, update_reduce_settings
     from longhaul.errors import ConfigError
 
     demo_dir = CONFIG.parent
@@ -432,13 +432,13 @@ def test_update_reduce_and_pi_edge_cases(tmp_path):
     assert "binary" not in tomllib.loads(copy.read_text())["spice"]["lpe"]["reduce"]
 
     # Trailing section comment stays directly above [wire], not above inserted keys.
-    text_pi = copy.read_text()
-    text_pi = re.sub(r"^pi_per_span\s*=.*\n", "", text_pi, flags=re.MULTILINE)
-    text_pi = text_pi.replace("[wire]", "# Wire comment\n[wire]", 1)
-    copy.write_text(text_pi)
-    update_pi_per_span(copy, 5)
-    after_pi = copy.read_text()
-    assert after_pi.index("pi_per_span = 5") < after_pi.index("# Wire comment\n[wire]")
+    text_mesh = copy.read_text()
+    text_mesh = re.sub(r"^mesh\s*=.*\n", "", text_mesh, flags=re.MULTILINE)
+    text_mesh = text_mesh.replace("[wire]", "# Wire comment\n[wire]", 1)
+    copy.write_text(text_mesh)
+    update_mesh(copy, 5.0)
+    after_mesh = copy.read_text()
+    assert after_mesh.index("mesh = 5") < after_mesh.index("# Wire comment\n[wire]")
 
     # InlineTable ancestor ([spice.lpe] as inline table under [spice]) succeeds instead of ValueError.
     inline_cfg = tmp_path / "inline.toml"
@@ -475,7 +475,48 @@ def test_update_reduce_and_pi_edge_cases(tmp_path):
     bad_toml = tmp_path / "broken.toml"
     bad_toml.write_text("not = [valid toml\n")
     with pytest.raises(ConfigError, match="cannot parse"):
-        update_pi_per_span(bad_toml, 4)
+        update_mesh(bad_toml, 4.0)
+    with pytest.raises(ConfigError, match=r"path\.mesh"):
+        update_mesh(copy, 0.0)
+
+
+def test_pi_per_span_is_reported_and_check_update_migrates_it_to_mesh_auto(
+        tmp_path, capsys):
+    from helpers import _demo_text
+
+    from longhaul.config_update import (
+        obsolete_options,
+        report_config_cli,
+        update_config_cli,
+    )
+
+    text = _demo_text().replace('mesh = "auto"\n', "pi_per_span = 8\n", 1)
+    # Also drop the new keys so check --update writes them in scalar form.
+    text = text.replace("mesh_rc_fraction = 0.01\n", "", 1)
+    text = text.replace("tran_step_divisor = 20.0\n", "", 1)
+    path = _copy_demo(tmp_path, text)
+    assert obsolete_options(path) == (
+        ("path.pi_per_span", "the wire mesh is set by path.mesh"),)
+    report_config_cli(path)
+    err = capsys.readouterr().err
+    assert "path.pi_per_span is no longer used" in err
+    assert "path.mesh = \"auto\"" in err
+    assert "path.mesh_rc_fraction = 0.01" in err
+    assert "solve.tran_step_divisor = 20.0" in err
+    assert f"longhaul check --config {path} --update" in err
+    assert path.read_text() == text  # reporting never writes
+    update_config_cli(path)
+    out = capsys.readouterr().out
+    assert "path.pi_per_span" in out and "no-longer-used" in out
+    new = path.read_text()
+    assert "pi_per_span" not in new
+    data = tomllib.loads(new)
+    assert data["path"]["mesh"] == "auto"
+    assert data["path"]["mesh_rc_fraction"] == 0.01
+    assert data["solve"]["tran_step_divisor"] == 20.0
+    assert load_config(path) == replace(load_config(DEMO_CONFIG), path=path.resolve())
+    assert path.with_name(path.name + ".bak").read_text() == text
+    assert obsolete_options(path) == ()
 
 
 def test_check_update_drops_unknown_gui_column_ids(tmp_path):

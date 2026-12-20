@@ -21,7 +21,9 @@ from longhaul.errors import ConfigError
 def test_loads_reference_config():
     cfg = load_config(REFERENCE_CONFIG)
     assert cfg.default_length_um == 5000.0
-    assert cfg.pi_per_span == 8
+    assert cfg.mesh == "auto"
+    assert cfg.mesh_rc_fraction.default == 0.01 and cfg.mesh_rc_fraction.layers == {}
+    assert cfg.tran_step_divisor.default == 20.0 and cfg.tran_step_divisor.layers == {}
     assert cfg.length_step_um == 100.0
     assert cfg.via_cut_choices == (1, 2, 4) and cfg.via_cuts_default == 1
     assert cfg.below_scale == Range(1.0, 0.0, 2.0, 0.05)
@@ -359,10 +361,10 @@ def test_bad_step_names_key(tmp_path, old, new, key):
 
 
 def test_max_pi_segment_um_was_replaced(tmp_path):
-    bad = _edited(tmp_path, "pi_per_span = 8",
-                  "pi_per_span = 8\nmax_pi_segment_um = 50.0")
+    bad = _edited(tmp_path, 'mesh = "auto"',
+                  'mesh = "auto"\nmax_pi_segment_um = 50.0')
     with pytest.raises(ConfigError, match=r"path\.max_pi_segment_um was replaced "
-                                          r"by path\.pi_per_span"):
+                                          r"by path\.mesh"):
         load_config(bad)
 
 
@@ -400,11 +402,19 @@ def test_bad_max_tran_range_names_its_key(tmp_path, value):
 
 @pytest.mark.parametrize("line,value,key", [
     ("max_stages = 64", "0", r"solve\.max_stages"),
-    ("pi_per_span = 8", "0", r"path\.pi_per_span"),
+    ('mesh = "auto"', "0", r"path\.mesh"),
+    ('mesh = "auto"', "-1", r"path\.mesh"),
+    ('mesh = "auto"', "true", r"path\.mesh"),
+    ('mesh = "auto"', '"auto2"', r"path\.mesh"),
+    ('mesh = "auto"', "inf", r"path\.mesh"),
     ("length_step_um = 100.0", "0.0", r"path\.length_step_um"),
-    ("pi_per_span = 8", "-1", r"path\.pi_per_span"),
-    ("pi_per_span = 8", "2.5", r"path\.pi_per_span"),
-    ("pi_per_span = 8", "true", r"path\.pi_per_span"),
+    ("tran_step_divisor = 20.0", "1.0", r"solve\.tran_step_divisor"),
+    ("tran_step_divisor = 20.0", "0.5", r"solve\.tran_step_divisor"),
+    ("tran_step_divisor = 20.0", "true", r"solve\.tran_step_divisor"),
+    ("mesh_rc_fraction = 0.01", "0.0", r"path\.mesh_rc_fraction"),
+    ("mesh_rc_fraction = 0.01", "1.0", r"path\.mesh_rc_fraction"),
+    ("mesh_rc_fraction = 0.01", "1.5", r"path\.mesh_rc_fraction"),
+    ("mesh_rc_fraction = 0.01", "true", r"path\.mesh_rc_fraction"),
     ('tran_step = "auto"', "0.0", r"solve\.tran_step"),
     ('tran_step = "auto"', "inf", r"solve\.tran_step"),
     ('tran_step = "auto"', '"auto2"', r"solve\.tran_step"),
@@ -417,6 +427,57 @@ def test_out_of_range_value_names_key(tmp_path, line, value, key):
     bad.write_text(text.replace(line, f"{line.split(' = ')[0]} = {value}"))
     with pytest.raises(ConfigError, match=key):
         load_config(bad)
+
+
+def test_per_layer_step_divisor_and_mesh_fraction_parse_and_resolve(tmp_path):
+    text = CONFIG.read_text()
+    text = text.replace("tran_step_divisor = 20.0\n", "", 1)
+    text = text.replace("mesh_rc_fraction = 0.01\n", "", 1)
+    text += (
+        "\n[solve.tran_step_divisor]\n"
+        "default = 20.0\n"
+        "Metal1 = 40\n"
+        "TopMetal1 = 10\n"
+        "\n[path.mesh_rc_fraction]\n"
+        "default = 0.01\n"
+        "Metal1 = 0.02\n")
+    path = tmp_path / "layers.toml"
+    path.write_text(text)
+    cfg = load_config(path)
+    assert cfg.tran_step_divisor.default == 20.0
+    assert cfg.tran_step_divisor.layers == {"Metal1": 40.0, "TopMetal1": 10.0}
+    assert cfg.tran_step_divisor.for_layer("Metal1") == 40.0
+    assert cfg.tran_step_divisor.for_layer("Metal4") == 20.0
+    assert cfg.mesh_rc_fraction.default == 0.01
+    assert cfg.mesh_rc_fraction.layers == {"Metal1": 0.02}
+    assert cfg.mesh_rc_fraction.for_layer("Metal1") == 0.02
+    assert cfg.mesh_rc_fraction.for_layer("Metal4") == 0.01
+
+
+def test_per_layer_table_requires_default_and_valid_numbers(tmp_path):
+    text = CONFIG.read_text().replace("tran_step_divisor = 20.0\n", "", 1)
+    text += "\n[solve.tran_step_divisor]\nMetal1 = 40\n"
+    bad = tmp_path / "nodefault.toml"
+    bad.write_text(text)
+    with pytest.raises(ConfigError, match=r"solve\.tran_step_divisor table"):
+        load_config(bad)
+    text = CONFIG.read_text().replace("mesh_rc_fraction = 0.01\n", "", 1)
+    text += "\n[path.mesh_rc_fraction]\ndefault = 0.01\nMetal1 = 2\n"
+    bad.write_text(text)
+    with pytest.raises(ConfigError, match=r"path\.mesh_rc_fraction\.Metal1"):
+        load_config(bad)
+
+
+def test_unknown_layer_names_are_refused_with_a_check_hint(tmp_path, pdk):
+    from longhaul.tech import _check_layer_names
+
+    text = CONFIG.read_text().replace("tran_step_divisor = 20.0\n", "", 1) + (
+        "\n[solve.tran_step_divisor]\ndefault = 20.0\nMetl1 = 40\n")
+    path = tmp_path / "badlayer.toml"
+    path.write_text(text)
+    cfg = load_config(path)
+    with pytest.raises(ConfigError, match=r"Metl1.*longhaul check --config"):
+        _check_layer_names(cfg, pdk.stack)
 
 
 # --- Task 4: asset paths follow the config file, not the launch directory -----

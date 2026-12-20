@@ -90,11 +90,11 @@ def test_farm_response_carries_the_host(tmp_path):
 def _demo_copy(tmp_path, *replacements, source="demo.toml"):
     demo_dir = Path(__file__).resolve().parent.parent / "src" / "longhaul" / "demo"
     text = (demo_dir / source).read_text()
-    # pi_per_span=1 unless the test itself replaces it: doctor checks plumbing
-    # (report lines, farm/local agreement), not wire accuracy, and one pi per
-    # span simulates far faster.
-    if not any("pi_per_span" in old for old, _new in replacements):
-        text = text.replace("pi_per_span = 8", "pi_per_span = 1", 1)
+    # Two mesh pieces per stage unless the test itself replaces it: doctor
+    # checks plumbing (report lines, farm/local agreement), not wire accuracy,
+    # and two pieces per stage simulates far faster.
+    if not any("mesh" in old for old, _new in replacements):
+        text = text.replace('mesh = "auto"', "mesh = 1000000.0", 1)
     for old, new in replacements:
         assert old in text
         text = text.replace(old, new, 1)
@@ -183,7 +183,7 @@ def test_missing_paths_all_reported(tmp_path):
 
 
 def test_load_failure_skips_sims_keeps_farm_static_checks(tmp_path):
-    cfg = _demo_copy(tmp_path, ("pi_per_span = 8", "pi_per_span = 0"),
+    cfg = _demo_copy(tmp_path, ('mesh = "auto"', "mesh = 0.0"),
                      source="lsf.toml")
     code, _lines, rendered = _run(cfg)
     assert code == 1
