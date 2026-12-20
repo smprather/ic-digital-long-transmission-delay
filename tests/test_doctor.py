@@ -890,9 +890,9 @@ def test_doctor_select_unsatisfiable(tmp_path, monkeypatch):
     bindir = _emulated_env(tmp_path, monkeypatch)
     try:
         cfg = _emulated_cfg(tmp_path,
-                            ("timeout_s = 600", "timeout_s = 20"),
+                            ("timeout_s = 600", "timeout_s = 3"),
                             ("poll_interval_s = 0.5",
-                             'poll_interval_s = 0.5\nselect = "type==SPARC"'))
+                             'poll_interval_s = 0.1\nselect = "type==SPARC"'))
         code, lines, _r = _run(cfg)
         assert code == 1
         pending = [ln for ln in lines if isinstance(ln, str) and ": pending:" in ln]

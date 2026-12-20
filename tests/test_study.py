@@ -20,8 +20,10 @@ def test_two_point_matrix_writes_a_csv_and_a_report(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     import netlist_study
 
+    text = _demo_text().replace("pi_per_span = 8", "pi_per_span = 1", 1)
+    assert "pi_per_span = 1" in text
     cfg = tmp_path / "demo.toml"
-    cfg.write_text(_demo_text())
+    cfg.write_text(text)
     assert netlist_study.main([
         "--config", str(cfg), "--out", str(tmp_path), "--points", "2",
         "--jobs", "1"]) == 0

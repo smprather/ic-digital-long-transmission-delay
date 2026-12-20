@@ -25,8 +25,8 @@ def test_log_viewer_highlights_tailing_and_search(qtbot, tmp_path):
     viewer = LogViewerWindow()
     qtbot.addWidget(viewer)
     tab = viewer.open_log(log_path)
-    viewer.show()
-    qtbot.waitExposed(viewer)
+    with qtbot.waitExposed(viewer):
+        viewer.show()
 
     # Opening the same path reuses its tab cleanly.
     assert viewer.open_log(log_path) is tab

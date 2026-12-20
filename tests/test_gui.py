@@ -338,8 +338,8 @@ def test_float_slider_labels_are_absolute_multiples(qtbot):
     s = FloatSlider("Max tran", "ns", Range(0.5, 0.05, 2.5, 0.05))
     qtbot.addWidget(s)
     s.resize(600, 60)
-    s.show()
-    qtbot.waitExposed(s)
+    with qtbot.waitExposed(s):
+        s.show()
     labelled = s.labelled_values()
     # Every label is an exact multiple of the step, so the grid reads as 0.05,
     # 0.10, ... with no float noise and no offset.
@@ -355,8 +355,8 @@ def test_page_step_follows_label_stride(qtbot):
     s = FloatSlider("Width", "x min", Range(1.0, 1.0, 10.0, 0.5))
     qtbot.addWidget(s)
     s.resize(160, 60)
-    s.show()
-    qtbot.waitExposed(s)
+    with qtbot.waitExposed(s):
+        s.show()
     assert s._slider.pageStep() == s.track.strip.stride() > 1
     assert s._slider.singleStep() == 1
 
@@ -365,8 +365,8 @@ def test_float_slider_page_keys_follow_visible_labels_with_nonzero_minimum(qtbot
     slider = FloatSlider("Width", "x min", Range(2.0, 2.0, 10.0, 0.05))
     qtbot.addWidget(slider)
     slider.resize(600, 60)
-    slider.show()
-    qtbot.waitExposed(slider)
+    with qtbot.waitExposed(slider):
+        slider.show()
     minimum, next_value, *_ = slider.labelled_values()
     assert slider.value() == minimum
     qtbot.keyClick(slider._slider, Qt.Key.Key_PageUp)
@@ -392,8 +392,8 @@ def test_page_keys_land_on_labelled_values(qtbot):
     s = FloatSlider("Cap", "x", Range(1.0, 1.0, 2.0, 0.05))
     qtbot.addWidget(s)
     s.resize(160, 60)
-    s.show()
-    qtbot.waitExposed(s)
+    with qtbot.waitExposed(s):
+        s.show()
     s.setValue(1.13)
     labelled = s.labelled_values()
     assert labelled and s.value() not in labelled
@@ -408,8 +408,8 @@ def test_paint_is_not_linear_in_steps(qtbot):
     s = FloatSlider("Width", "x min", Range(1.0, 1.0, 501.0, 0.05))
     qtbot.addWidget(s)
     s.resize(600, 60)
-    s.show()
-    qtbot.waitExposed(s)
+    with qtbot.waitExposed(s):
+        s.show()
     strip = s.track.strip
     assert len(strip._texts) == 10_001
     # One pixel per step or less: ticks must be strided, not drawn per step.
@@ -426,8 +426,8 @@ def test_tick_marks_stay_about_ten_and_keep_both_ends(qtbot):
     s = FloatSlider("Spacing", "x min", Range(1.0, 1.0, 5.0, 0.1))
     qtbot.addWidget(s)
     s.resize(600, 60)
-    s.show()
-    qtbot.waitExposed(s)
+    with qtbot.waitExposed(s):
+        s.show()
     strip = s.track.strip
     assert strip._px_per_step() >= MIN_DRAWN_TICK_PX
     labelled, minor = strip.labelled(), strip.minor_ticks()
@@ -453,8 +453,8 @@ def test_interior_labels_sit_on_multiples_of_the_label_spacing(qtbot):
     s = FloatSlider("Max tran", "ns", Range(0.5, 0.05, 2.5, 0.05))
     qtbot.addWidget(s)
     s.resize(900, 60)
-    s.show()
-    qtbot.waitExposed(s)
+    with qtbot.waitExposed(s):
+        s.show()
     stride = s.track.strip.stride()
     spacing = stride * 0.05
     interior = s.labelled_values()[1:-1]
@@ -465,8 +465,8 @@ def test_interior_labels_sit_on_multiples_of_the_label_spacing(qtbot):
 def test_choice_slider_labels_every_drive(qtbot, gui_tech):
     w = window(qtbot, gui_tech)
     w.resize(1100, 800)
-    w.show()
-    qtbot.waitExposed(w)
+    with qtbot.waitExposed(w):
+        w.show()
     r = w.route()
     assert w.drive_slider.labelled_choices() == [
         str(d) for d in gui_tech.catalog.drives(r.vth, r.family)]
@@ -477,8 +477,8 @@ def test_choice_slider_thins_but_keeps_ends(qtbot):
     c = ChoiceSlider("Layer", names)
     qtbot.addWidget(c)
     c.resize(260, 60)
-    c.show()
-    qtbot.waitExposed(c)
+    with qtbot.waitExposed(c):
+        c.show()
     got = c.labelled_choices()
     assert got[0] == names[0] and got[-1] == names[-1] and len(got) < len(names)
 
@@ -791,8 +791,8 @@ def test_startup_error_dialog(tmp_path, monkeypatch, capsys, qapp):
 
 def _shown(qtbot, widget, width):
     widget.resize(width, 70)
-    widget.show()
-    qtbot.waitExposed(widget)
+    with qtbot.waitExposed(widget):
+        widget.show()
     widget.resize(width, 70)
     qtbot.wait(20)
 
@@ -878,9 +878,9 @@ def test_selected_tick_stays_visible_between_thinned_ticks(qtbot):
     qtbot.addWidget(widget)
     track = widget.track
     accent = QColor("#ff00ff")
-    palette = track.palette()
+    palette = track.strip.palette()
     palette.setColor(QPalette.ColorRole.Accent, accent)
-    track.setPalette(palette)
+    track.strip.setPalette(palette)
     _shown(qtbot, widget, 650)
     labels = set(track.strip.labelled()) | set(track.strip.minor_ticks())
     index = next(k for k in range(5000, 5200) if k not in labels)
@@ -1035,8 +1035,8 @@ def test_the_legend_is_clear_of_the_bars_and_the_label_inside(qtbot, gui_tech, t
     w = window(qtbot, gui_tech, solve_fn=canned_with(tmp_path))
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     w.resize(600, 500)
-    w.show()
-    qtbot.waitExposed(w)
+    with qtbot.waitExposed(w):
+        w.show()
     qtbot.waitUntil(lambda: w.last_result is not None, timeout=15000)
     assert not w.tabs.isAncestorOf(w.diagram)
     assert (w.diagram.mapTo(w, QPoint(0, 0)).y()
@@ -1750,8 +1750,8 @@ def test_a_narrow_schematic_elides_the_middle_stages(qtbot, pdk):
     qtbot.addWidget(widget)
     widget.set_data(data, state="current")
     widget.resize(460, 120)
-    widget.show()
-    qtbot.waitExposed(widget)
+    with qtbot.waitExposed(widget):
+        widget.show()
     qtbot.wait(20)
     assert len(widget.data.cells) == 13  # the model keeps every stage
     captions = [p.caption for p in widget.parts if isinstance(p, DiagramCell)]
@@ -1769,8 +1769,8 @@ def test_a_wide_schematic_draws_every_stage(qtbot, pdk):
     qtbot.addWidget(widget)
     widget.set_data(data, state="current")
     widget.resize(1400, 120)
-    widget.show()
-    qtbot.waitExposed(widget)
+    with qtbot.waitExposed(widget):
+        widget.show()
     qtbot.wait(20)
     assert widget.omissions() == ()
     assert [p.caption for p in widget.parts if isinstance(p, DiagramCell)] == [

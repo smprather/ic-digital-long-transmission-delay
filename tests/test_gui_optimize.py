@@ -294,8 +294,8 @@ def _shown_plot(tab, qtbot):
     """Show the tab's window so the plot is laid out, and return the scatter."""
     window = tab.window()
     window.resize(1400, 900)
-    window.show()
-    qtbot.waitExposed(window)
+    with qtbot.waitExposed(window):
+        window.show()
     settle_layout(tab.plot)
     return tab.plot
 
@@ -2038,8 +2038,8 @@ def test_the_drive_knob_prototypes_a_padlock_toggle_and_locked_dropdown(win, qtb
     from PyQt6.QtWidgets import QComboBox
 
     tab = win.optimize_tab
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     win.main_tabs.setCurrentIndex(2)
     tab.copy_from_main()
     drive = tab.knobs["drive"]
@@ -2114,8 +2114,8 @@ def test_every_knob_is_separated_from_the_one_above(win, qtbot):
     # air above it, not just Drive.
     from longhaul.optimize_spec import KNOBS
 
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     win.main_tabs.setCurrentIndex(2)
     tab = win.optimize_tab
     rows = [tab.knobs[name] for name in KNOBS]
@@ -2127,15 +2127,15 @@ def test_every_knob_is_separated_from_the_one_above(win, qtbot):
 def test_an_empty_run_label_takes_no_space_above_show(win, qtbot):
     # The freed space above the Show row must actually be freed: a run label
     # with nothing to say holds no line.
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     win.main_tabs.setCurrentIndex(2)
     assert not win.optimize_tab.run_label.isVisible()
 
 
 def test_the_width_unit_sits_beside_the_name_in_grey(win, qtbot):
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     win.main_tabs.setCurrentIndex(2)
     row = win.optimize_tab.knobs["width_factor"]
     qtbot.waitUntil(lambda: row.locked.x() > 0)
@@ -2180,8 +2180,8 @@ def test_loaded_search_grid_survives_first_show(win, qtbot):
     chosen = replace(original, free=free, locked=locked)
     tab.set_problem(chosen)
     win.main_tabs.setCurrentWidget(tab)
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     assert tab.problem().free == chosen.free
 
 
@@ -2377,8 +2377,8 @@ def test_live_sorting_stays_off_and_header_clicks_resort(qtbot, pdk, tmp_path):
     w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
     tab = w.optimize_tab
     window = tab.window()
-    window.show()
-    qtbot.waitExposed(window)
+    with qtbot.waitExposed(window):
+        window.show()
     # While the search runs, Qt sorting is off: rows arrive pre-sorted.
     assert not tab.results.isSortingEnabled()
     delay_column = _column(tab, "Base delay (ns)")
@@ -2787,8 +2787,8 @@ def test_show_failed_lists_failures_without_changing_the_best(qtbot, pdk, tmp_pa
 
 
 def _show_tab(qtbot, w):
-    w.show()
-    qtbot.waitExposed(w)
+    with qtbot.waitExposed(w):
+        w.show()
     settle_layout(w.optimize_tab.plot)
 
 
@@ -2823,8 +2823,8 @@ def test_a_header_click_outside_the_funnel_still_sorts(qtbot, pdk, tmp_path):
     captured, started, release = {}, threading.Event(), threading.Event()
     w = _burst_window(qtbot, pdk, tmp_path, captured, started, release)
     tab = w.optimize_tab
-    w.show()
-    qtbot.waitExposed(w)
+    with qtbot.waitExposed(w):
+        w.show()
     header = tab.results.horizontalHeader()
     delay_column = _column(tab, "Base delay (ns)")
 
@@ -3257,8 +3257,8 @@ def test_optimize_table_column_order_and_frozen_rank(qtbot, pdk, tmp_path):
 
     window = tab.window()
     window.resize(450, 700)
-    window.show()
-    qtbot.waitExposed(window)
+    with qtbot.waitExposed(window):
+        window.show()
     QApplication.processEvents()
 
     overlay = tab._rank_overlay

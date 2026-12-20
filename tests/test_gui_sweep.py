@@ -804,8 +804,8 @@ def test_many_skips_do_not_squeeze_the_controls(win, qtbot):
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
     win.resize(1400, 900)
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     choose(tab.x_combo, "length_um")
     tab.x_from.setText("1000")
     tab.x_to.setText("3000")
@@ -1076,8 +1076,8 @@ def test_a_cancelled_run_exports_its_partial_output(qtbot, pdk, tmp_path):
 
 def test_the_plot_grid_fits_the_window_width_with_four_metrics(win, qtbot):
     win.resize(1200, 760)
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     tab = win.sweep_tab
     win.main_tabs.setCurrentIndex(1)
     for name in ("delay_base_s", "n_stages", "energy_cycle_j", "area_um2"):
@@ -1092,8 +1092,8 @@ def test_the_plot_grid_fits_the_window_width_with_four_metrics(win, qtbot):
 
 def test_adding_a_second_metric_redistributes_plot_width_evenly(win, qtbot):
     win.resize(1500, 760)
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
     tab.refresh_plots()
@@ -1150,8 +1150,8 @@ def test_adding_plot_metrics_after_sweep_is_instant_without_resweep(qtbot, pdk, 
     w = MainWindow(fake_tech(pdk, tmp_path), solve_fn=fake_solve, debounce_ms=0,
                    sweep_solve_fn=counting_sweep_solve)
     qtbot.addWidget(keep_alive(w))
-    w.show()
-    qtbot.waitExposed(w)
+    with qtbot.waitExposed(w):
+        w.show()
     w.main_tabs.setCurrentIndex(1)
     tab = w.sweep_tab
     configure(tab)

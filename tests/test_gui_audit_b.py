@@ -40,8 +40,8 @@ def win(qtbot, pdk, tmp_path):
 
 
 def test_slider_value_boxes_shrink_and_discrete_values_align(qtbot, win):
-    win.show()
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
     grid = win.tran_slider._readout.parentWidget().layout()
     assert grid.columnStretch(COL_TRACK) == 1
     assert win.tran_slider.track.width() > win.tran_slider._readout.width()
@@ -63,8 +63,8 @@ def test_every_slider_track_has_at_most_ten_non_overlapping_ticks(qtbot):
     for widget in widgets:
         qtbot.addWidget(widget)
         widget.resize(900, 60)
-        widget.show()
-        qtbot.waitExposed(widget)
+        with qtbot.waitExposed(widget):
+            widget.show()
         strip = widget.track.strip
         labelled, minor = strip.labelled(), strip.minor_ticks()
         assert 0 < len(labelled) + len(minor) <= MAX_TRACK_TICKS
@@ -78,9 +78,9 @@ def test_every_slider_track_has_at_most_ten_non_overlapping_ticks(qtbot):
 
 def test_sweep_lists_and_parameter_table_fit_their_content(qtbot, win):
     win.resize(1400, 900)
-    win.show()
-    win.main_tabs.setCurrentIndex(1)
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
+        win.main_tabs.setCurrentIndex(1)
     tab = win.sweep_tab
     for widget in (tab.outputs_list, tab.fixed_table):
         assert widget.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
@@ -97,9 +97,9 @@ def test_sweep_lists_and_parameter_table_fit_their_content(qtbot, win):
 def test_sweep_preview_collapses_when_empty_and_caps_when_full(qtbot, win):
     tab = win.sweep_tab
     assert tab.preview_scroll.isHidden() and tab.preview_scroll.height() == 0
-    win.show()
-    win.main_tabs.setCurrentIndex(1)
-    qtbot.waitExposed(win)
+    with qtbot.waitExposed(win):
+        win.show()
+        win.main_tabs.setCurrentIndex(1)
     tab._set_preview_text("\n".join(f"line {i}" for i in range(80)))
     assert not tab.preview_scroll.isHidden()
     assert tab.preview_scroll.height() == PREVIEW_HEIGHT
@@ -260,8 +260,8 @@ def test_empty_scatter_has_no_ticks_and_message_above_the_grid(qtbot):
     view = sc.ScatterView()
     qtbot.addWidget(view)
     view.resize(800, 420)
-    view.show()
-    qtbot.waitExposed(view)
+    with qtbot.waitExposed(view):
+        view.show()
     view.set_scene(sc.Scene(message="no feasible candidate yet"))
     for name in ("left", "bottom"):
         axis = view.plot_item.getAxis(name)
@@ -334,8 +334,8 @@ def test_side_editor_says_period_and_keeps_right_edge(qtbot):
     editor = SideRoutesEditor(plan=True)
     qtbot.addWidget(editor)
     editor.resize(400, 420)
-    editor.show()
-    qtbot.waitExposed(editor)
+    with qtbot.waitExposed(editor):
+        editor.show()
     labels = {label.text() for label in editor.findChildren(QLabel)}
     assert "Period" in labels and "Period (ns)" not in labels
     right = editor.mode_combo["right"].geometry().right()

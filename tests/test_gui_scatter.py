@@ -114,8 +114,8 @@ def view(qtbot):
     widget = sc.ScatterView(hover_html=lambda item: f"<b>{item}</b>")
     qtbot.addWidget(widget)
     widget.resize(800, 420)
-    widget.show()
-    qtbot.waitExposed(widget)
+    with qtbot.waitExposed(widget):
+        widget.show()
     widget.set_scene(a_scene())
     settle_layout(widget)
     return widget

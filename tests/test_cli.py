@@ -417,6 +417,39 @@ def test_sweep_and_optimize_help_describe_the_run_defaults(capsys):
         assert "under the cache" not in out
 
 
+def _save_gui_app_state(app):
+    from PyQt6.QtCore import Qt
+
+    return {
+        "palette": app.palette(),
+        "stylesheet": app.styleSheet(),
+        "style": app.style().objectName(),
+        "font": app.font(),
+        "native_dialogs": app.testAttribute(
+            Qt.ApplicationAttribute.AA_DontUseNativeDialogs),
+    }
+
+
+def _restore_gui_app_state(app, state):
+    from PyQt6.QtCore import Qt
+
+    app.setStyleSheet(state["stylesheet"])
+    app.styleHints().unsetColorScheme()
+    app.setAttribute(
+        Qt.ApplicationAttribute.AA_DontUseNativeDialogs, state["native_dialogs"])
+    app.setStyle(state["style"])
+    app.setPalette(state["palette"])
+    app.setFont(state["font"])
+
+
+@pytest.fixture(autouse=True)
+def _preserve_gui_app_state(qapp):
+    """Undo QApplication-wide state left by in-process `longhaul gui` calls."""
+    state = _save_gui_app_state(qapp)
+    yield
+    _restore_gui_app_state(qapp, state)
+
+
 def test_demo_gui_passes_the_demo_log_path_to_the_session(qtbot, tmp_path, monkeypatch):
     from PyQt6.QtWidgets import QApplication
 
@@ -445,6 +478,34 @@ def test_demo_gui_passes_the_demo_log_path_to_the_session(qtbot, tmp_path, monke
     run = captured["run"]
     assert captured["log_path"] == run.logs_dir / "demo.log"
     assert captured.get("closed") is True
+
+
+def test_an_in_process_gui_call_restores_the_application_state(
+        tmp_path, monkeypatch, qapp):
+    class FakeSession:
+        def __init__(self, config, **kwargs):
+            self.startup_error = None
+
+        def start(self):
+            from PyQt6.QtCore import QTimer
+            from PyQt6.QtWidgets import QApplication
+
+            QTimer.singleShot(0, lambda: QApplication.instance().exit(0))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("longhaul.gui.session.GuiSession", FakeSession)
+    state = _save_gui_app_state(qapp)
+    try:
+        assert main(["demo", "--gui", "--root", str(tmp_path / "umb")]) == 0
+        assert qapp.styleSheet() != state["stylesheet"]
+    finally:
+        _restore_gui_app_state(qapp, state)
+    assert qapp.styleSheet() == state["stylesheet"] == ""
+    assert qapp.palette() == state["palette"]
+    assert qapp.style().objectName() == state["style"]
+    assert qapp.font() == state["font"]
 
 
 def test_gui_reports_the_missing_gui_extra(monkeypatch, capsys):

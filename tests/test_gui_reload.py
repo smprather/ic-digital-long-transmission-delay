@@ -104,7 +104,7 @@ def test_reload_rereads_the_config_without_reparsing_liberty(qtbot, tmp_path, mo
     _reload_action(window).trigger()
     new = _reloaded(qtbot, session, window)
     assert new.route().length_um == 2000.0
-    assert not window.isVisible()
+    qtbot.waitUntil(lambda: not session._retired, timeout=20000)
     assert calls == []  # unchanged Liberty files are not re-parsed
 
 
@@ -112,12 +112,14 @@ def test_reload_keeps_geometry_and_current_tab(qtbot, tmp_path):
     session, window = _open(qtbot, tmp_path)
     window.resize(900, 700)
     window.main_tabs.setCurrentIndex(1)
+    expected_size = window.size()
+    expected_tab = window.main_tabs.currentIndex()
 
     _reload_action(window).trigger()
     new = _reloaded(qtbot, session, window)
-    assert new.size() == window.size()
-    assert new.main_tabs.currentIndex() == 1
-    assert not window.isVisible()
+    assert new.size() == expected_size
+    assert new.main_tabs.currentIndex() == expected_tab
+    qtbot.waitUntil(lambda: not session._retired, timeout=20000)
 
 
 def test_a_broken_config_keeps_the_old_window(qtbot, tmp_path, monkeypatch):

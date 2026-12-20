@@ -111,9 +111,12 @@ exclude = ["vendor"]
 [tool.pytest.ini_options]
 markers = ["slow: slow tier: needs ngspice or Magic (deselect with -m \"not slow\")"]
 testpaths = ["tests"]
-# Parallel by default (pytest-xdist): one worker per physical core, as counted in
-# tests/conftest.py. `-n0` runs serially, e.g. with --pdb.
-addopts = "-n auto --dist worksteal"
+# Parallel by default (pytest-xdist): tests run longest-first from
+# tests/durations.json (regenerate with scripts/test_durations.py), then
+# load-scheduled one at a time; conftest.py starts the heaviest tests on
+# distinct workers. 16 workers (4/3 physical cores) measured fastest on the
+# 12-core/24-thread host; `-n0` runs serially, e.g. with --pdb.
+addopts = "-n auto --dist load --maxschedchunk 1"
 # No test may run forever. The slowest legitimate test takes about a minute on a
 # fast idle machine; 900 s leaves 14x for the much slower hosts this suite runs on
 # downstream. A hang dumps every thread's stack (the thread method works for a

@@ -663,8 +663,8 @@ def test_clicking_a_stage_hitbox_selects_it_and_moves_the_zoom(qtbot, pdk):
     qtbot.addWidget(widget)
     widget.set_data(data, state="current")
     widget.resize(1200, 420)
-    widget.show()
-    qtbot.waitExposed(widget)
+    with qtbot.waitExposed(widget):
+        widget.show()
     qtbot.waitUntil(lambda: widget.scene is not None, timeout=5000)
 
     selected = []
