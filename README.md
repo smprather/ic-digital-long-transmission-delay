@@ -2145,6 +2145,19 @@ A wider search over family, drive, width and routing layer fills the scatter plo
   energy and area. **Show** filters **Feasible**, **Failed** or
   **All** rows; hovering a cell of a rejected or failed row names the cap or
   failure.
+- **Columns…** (after **Remove filters**) opens **Tools → Configure config.toml**
+  on its **Optimize Table** page: a checkable, drag-to-reorder list of every
+  table column (knob columns included) in configured order, with **Rank** always
+  first and always shown. **Apply** changes the session; **Save to
+  config.toml** writes `[gui] optimize_column_order` and
+  `optimize_hidden_columns`. Dragging a column header reorders the table, and
+  right-clicking a header opens a checkable column menu; both change the same
+  in-memory layout, and Rank cannot be dragged or dropped past. The last
+  visible non-Rank column cannot be unchecked. Hiding affects only the table:
+  the scatter's X/Y/Color/Size/Symbol still list every column, filters on
+  hidden columns keep applying and stay named in the status line, and sorting a
+  hidden column falls back to Rank. The layout never affects probe keys,
+  `run_settings` or the technology revision.
 - **Solve selected** uses the row currently selected; **Solve best** and a
   double-click use the winning candidate. Both set the Solve tab to that exact
   route and **Max transition** and re-solve it.
@@ -2200,11 +2213,13 @@ Optimize inherit that study's executor. Run `longhaul doctor --config X`
 (see [Diagnosing a config](#diagnosing-a-config)) to check this setup end to
 end, including a real sample job, before a study does.
 
-In the GUI, **Tools → Configure config.toml → Execution** enables LSF and edits
-its submission options. Use `execution.local_max_jobs` to cap simultaneous
-local simulator launches independently of the farm cap. Set it to `0` for
-automatic scheduling. A positive limit lets independent local Sweep points
-run concurrently.
+In the GUI, **Tools → Configure config.toml** opens the modeless settings
+dialog (pages **LPE Reducer**, **Stage Search**, **Execution** and **Optimize
+Table**, with **Reset / Apply / Save to config.toml / Close**). Its **Execution**
+page enables LSF and edits its submission options. Use
+`execution.local_max_jobs` to cap simultaneous local simulator launches
+independently of the farm cap. Set it to `0` for automatic scheduling. A
+positive limit lets independent local Sweep points run concurrently.
 
 ```toml
 [execution.lsf]

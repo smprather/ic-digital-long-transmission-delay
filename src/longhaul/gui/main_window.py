@@ -1204,6 +1204,7 @@ class MainWindow(QMainWindow):
                 self, cfg=self.tech.cfg,
                 on_apply=self.apply_config_settings,
                 on_validate=self.validate_config_settings,
+                column_labels=self.optimize_tab.column_labels,
             )
         self._config_dialog.refresh_from(self.tech.cfg)
         self._config_dialog.show()
@@ -1241,6 +1242,10 @@ class MainWindow(QMainWindow):
             probe_window=settings["probe_window"],
             local_max_jobs=settings["local_max_jobs"],
             execution_lsf=settings["execution_lsf"],
+            optimize_column_order=tuple(settings.get(
+                "optimize_column_order", cfg.optimize_column_order)),
+            optimize_hidden_columns=tuple(settings.get(
+                "optimize_hidden_columns", cfg.optimize_hidden_columns)),
         )
 
     def validate_config_settings(self, settings: dict) -> None:
@@ -1250,16 +1255,20 @@ class MainWindow(QMainWindow):
         adopted = self._adopted_config(settings)
         _check_lpe(adopted, self.tech.catalog)
 
-    def apply_config_settings(self, settings: dict) -> None:
+    def apply_config_settings(self, settings: dict, *, from_columns: bool = False) -> None:
         """Adopt dialog settings and schedule the next solve."""
         from longhaul.tech import _check_lpe
 
         previous = self.tech.cfg
         adopted = self._adopted_config(settings)
         apply_cfg = getattr(self.tech, "apply_cfg", None)
-        reducer_changed = replace(adopted, probe_window=previous.probe_window,
-                                  local_max_jobs=previous.local_max_jobs,
-                                  execution_lsf=previous.execution_lsf) != previous
+        reducer_changed = replace(
+            adopted, probe_window=previous.probe_window,
+            local_max_jobs=previous.local_max_jobs,
+            execution_lsf=previous.execution_lsf,
+            optimize_column_order=previous.optimize_column_order,
+            optimize_hidden_columns=previous.optimize_hidden_columns,
+        ) != previous
         if not reducer_changed:
             self.tech.cfg = adopted
         elif callable(apply_cfg):
@@ -1278,8 +1287,12 @@ class MainWindow(QMainWindow):
                 if hasattr(self.tech, "revision") and hasattr(tab.tech, "revision"):
                     tab.tech.revision = self.tech.revision
         self.optimize_tab.refresh_job_limit()
+        self.optimize_tab.apply_column_layout()
         if self._config_dialog is not None:
-            self._config_dialog.refresh_from(self.tech.cfg)
+            if from_columns:
+                self._config_dialog.refresh_columns_from(self.tech.cfg)
+            else:
+                self._config_dialog.refresh_from(self.tech.cfg)
         if reducer_changed or adopted.probe_window != previous.probe_window:
             self._schedule()
 

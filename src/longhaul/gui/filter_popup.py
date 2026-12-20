@@ -3,6 +3,7 @@
 from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
+    QContextMenuEvent,
     QHelpEvent,
     QMouseEvent,
     QPainter,
@@ -48,6 +49,7 @@ class FilterHeader(QHeaderView):
     """
 
     funnelClicked = pyqtSignal(int, QPoint)
+    contextMenuRequested = pyqtSignal(QPoint)
 
     def __init__(self, orientation: Qt.Orientation = Qt.Orientation.Horizontal,
                  parent: QWidget | None = None) -> None:
@@ -117,6 +119,10 @@ class FilterHeader(QHeaderView):
         return size
 
     def viewportEvent(self, e: QEvent | None) -> bool:
+        if e is not None and e.type() == QEvent.Type.ContextMenu \
+                and isinstance(e, QContextMenuEvent):
+            self.contextMenuRequested.emit(e.globalPos())
+            return True
         if e is not None and e.type() == QEvent.Type.ToolTip and isinstance(e, QHelpEvent):
             section = self.logicalIndexAt(e.pos())
             if section in self._filterable and self.funnel_rect(section).contains(e.pos()):

@@ -106,6 +106,8 @@ COVERAGE: dict[str, str] = {
     "shield_tap_um": "deck",
     "scan_start": "run",
     "probe_window": "run",
+    "optimize_column_order": "run",
+    "optimize_hidden_columns": "run",
     "lef_ignore_layers": "post",
     "rc_options": "post",
 }
@@ -208,6 +210,8 @@ RUN_PERTURBATIONS: dict[str, object] = {
     "abort_on_failure": True,
     "scan_start": "one",
     "probe_window": 4,
+    "optimize_column_order": ("vth", "family"),
+    "optimize_hidden_columns": ("sigma_late_s",),
     "liberty_workers": 3,
     "liberty_skip_kinds": ("ccsn",),
     "liberty_index_dir": Path("/tmp/longhaul-liberty-index"),

@@ -276,6 +276,34 @@ selection and memory reservation (`-R`), hard memory limit (`-M`), and wall
 time (`-W`). Longhaul generates the job name (`-J`) and scheduler log path
 (`-oo`).
 
+### `[gui]` (Optimize results-table columns)
+
+| Key | Req? | Type | Default / Constraint | Notes | Update? |
+|---|---|---|---|---|---|
+| `gui.optimize_column_order` | No | `list[str]` | `[]` (default order) | Stable Optimize table column ids, first to last. Unknown ids are ignored with one warning; `check --update` removes them. Ids missing from the list go right after their nearest preceding default-order column. | No |
+| `gui.optimize_hidden_columns` | No | `list[str]` | `[]` (all shown) | Stable Optimize table column ids hidden from the table. Unknown ids are ignored with one warning; `check --update` removes them. At least one non-Rank column stays shown. | No |
+
+`[gui]` is optional; absent keys mean the default order and all columns shown.
+These are view-only settings: they never enter `run_settings`, the technology
+revision or the probe key, so changing them never causes a cache miss.
+
+Stable column ids, in default order (`Rank` is the frozen overlay column and
+is not in the list):
+
+```
+family, drive, layer, width_factor,
+n_stages, delay_late_s, ir_drop_pct, energy_cycle_j, area_um2, objective,
+window_s, delay_base_s, delay_per_um_s, sigma_early_s, sigma_late_s,
+max_tran_ns, vth
+```
+
+In the GUI, **Tools → Configure config.toml → Optimize Table** (also opened by
+the Optimize tab's **Columns…** button) edits the same two lists with a
+checkable, drag-to-reorder column list and the dialog's Reset / Apply / Save to
+config.toml buttons. Dragging a results-table header or using the header
+right-click column menu updates the in-memory layout the same way; Save to
+config.toml persists it.
+
 ### Removed Keys (Hard Errors If Present)
 - `[config] prompt_before_overwrite` (removed in `0.10.0`)
 - `[experimental] pull_ohms` (removed in `0.10.0`)

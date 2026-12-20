@@ -229,6 +229,11 @@ Traps that cost agents the most time:
     [cells.rail_pins], leaving exactly one primary of each.
   * spice.osdi must be [] under Spectre; removed keys (cap_multiplier,
     netlist_source, ...) are hard errors naming their replacement.
+  * [gui] optimize_column_order / optimize_hidden_columns are stable
+    Optimize table column ids only (the Optimize tab's Columns button or
+    Tools > Configure config.toml > Optimize Table); unknown ids warn once
+    and are ignored, check --update removes them, and [gui] never enters
+    cache keys or the technology revision.
   * check --update is the only command that writes the config (.bak kept).
 
 The complete key-by-key schema is docs/config-guide.md in the repo.""",

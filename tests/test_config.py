@@ -1254,3 +1254,79 @@ def test_decap_requires_regex_for_explicit_cell_or_nonzero_max(tmp_path):
     p2.write_text(no_rx)
     with pytest.raises(ConfigError, match=r"decap\.count\.max requires decap\.regex"):
         load_config(p2)
+
+
+def _with_gui_section(tmp_path, body):
+    path = tmp_path / "gui_config.toml"
+    path.write_text(_demo_text() + body)
+    return path
+
+
+def test_gui_optimize_column_keys_parse_and_default(tmp_path):
+    cfg = load_config(CONFIG)
+    assert cfg.optimize_column_order == ()
+    assert cfg.optimize_hidden_columns == ()
+    path = _with_gui_section(tmp_path, (
+        "\n[gui]\n"
+        'optimize_column_order = ["delay_late_s", "family"]\n'
+        'optimize_hidden_columns = ["sigma_early_s", "area_um2"]\n'
+    ))
+    loaded = load_config(path)
+    assert loaded.optimize_column_order == ("delay_late_s", "family")
+    assert loaded.optimize_hidden_columns == ("sigma_early_s", "area_um2")
+
+
+def test_gui_optimize_column_keys_validation(tmp_path):
+    order = _with_gui_section(tmp_path, '\n[gui]\noptimize_column_order = "family"\n')
+    with pytest.raises(ConfigError, match=r"gui\.optimize_column_order"):
+        load_config(order)
+    hidden = tmp_path / "bad_hidden.toml"
+    hidden.write_text(_demo_text() + '\n[gui]\noptimize_hidden_columns = [1]\n')
+    with pytest.raises(ConfigError, match=r"gui\.optimize_hidden_columns"):
+        load_config(hidden)
+    table = tmp_path / "bad_gui.toml"
+    table.write_text("gui = 3\n\n" + _demo_text())
+    with pytest.raises(ConfigError, match=r"gui must be a table"):
+        load_config(table)
+
+
+def test_gui_unknown_optimize_column_ids_warn_once_and_are_dropped(tmp_path, caplog):
+    import logging
+
+    path = _with_gui_section(tmp_path, (
+        "\n[gui]\n"
+        'optimize_column_order = ["bogus", "family", "also_bad"]\n'
+        'optimize_hidden_columns = ["sigma_early_s", "bogus"]\n'
+    ))
+    with caplog.at_level(logging.WARNING, logger="longhaul"):
+        cfg = load_config(path)
+    assert cfg.optimize_column_order == ("family",)
+    assert cfg.optimize_hidden_columns == ("sigma_early_s",)
+    warnings = [record for record in caplog.records
+                if record.levelno == logging.WARNING and record.name.startswith("longhaul")]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "bogus" in message and "also_bad" in message
+
+
+def test_gui_column_layout_is_not_part_of_cache_identity(pdk, tmp_path):
+    from dataclasses import replace
+
+    from helpers import fake_tech, route
+
+    from longhaul.cache import probe_key, run_settings, technology_revision
+
+    tech = fake_tech(pdk, tmp_path)
+    tech.file_hashes = {"/a": "1"}
+    r = route(pdk)
+    tech.cfg = replace(pdk.cfg, optimize_column_order=(),
+                       optimize_hidden_columns=())
+    baseline = (run_settings(tech), technology_revision(tech),
+                probe_key(tech, r, 2))
+    tech.cfg = replace(
+        pdk.cfg,
+        optimize_column_order=("vth", "delay_late_s", "family"),
+        optimize_hidden_columns=("sigma_early_s", "area_um2"),
+    )
+    assert (run_settings(tech), technology_revision(tech),
+            probe_key(tech, r, 2)) == baseline

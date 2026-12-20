@@ -26,8 +26,18 @@ from tomlkit import nl as toml_nl
 from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import AoT, InlineTable, Table, Whitespace
 
+from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, known_ids
 from longhaul.config import LsfSettings, load_config, load_config_text
 from longhaul.errors import ConfigError
+
+_GUI_COLUMN_COMMENTS = {
+    "optimize_column_order": (
+        "Optimize results table column ids, first to last.\n"
+        "Ids left out keep their default order."),
+    "optimize_hidden_columns": (
+        "Optimize results table column ids hidden from view\n"
+        "(Rank is always shown)."),
+}
 
 
 @dataclass(frozen=True)
@@ -352,8 +362,28 @@ def _write_validated_config(path: Path, original: str, updated: str) -> None:
     _write_file(path, updated)
 
 
+def _drop_unknown_gui_columns(text: str) -> tuple[str, tuple[str, ...]]:
+    """Remove unknown ids from `[gui]` Optimize column lists, keeping the rest."""
+    doc = tomlkit.parse(text)
+    gui = doc.get("gui")
+    if not isinstance(gui, dict):
+        return text, ()
+    dropped: list[str] = []
+    for key in ("optimize_column_order", "optimize_hidden_columns"):
+        if key not in gui or not isinstance(gui[key], list):
+            continue
+        values = [str(item) for item in gui[key]]
+        kept, unknown = known_ids(values, OPTIMIZE_COLUMN_IDS)
+        if unknown:
+            dropped.extend(unknown)
+            _set_key_preserving_comments(gui, key, list(kept))
+    if not dropped:
+        return text, ()
+    return tomlkit.dumps(doc), tuple(dict.fromkeys(dropped))
+
+
 def update_config_cli(path: Path) -> None:
-    """Add the missing options to `path` at their defaults (`check --update`).
+    """Add missing options and drop unknown `[gui]` column ids (`check --update`).
 
     The only writer of a config file. A config that does not validate raises
     ConfigError and is never updated, so the caller shows that error (with
@@ -362,11 +392,66 @@ def update_config_cli(path: Path) -> None:
     path = Path(path).expanduser().resolve()
     load_config(path)  # validate first; ConfigError propagates
     missing = missing_options(path)
-    if not missing.options:
+    original = path.read_text(encoding="utf-8")
+    updated = _updated_text(original, missing.options) if missing.options else original
+    updated, dropped = _drop_unknown_gui_columns(updated)
+    if updated == original:
         print(f"{path}: no missing options")
         return
-    apply_update(path, missing.options)
-    print(updated_line(missing))
+    _write_validated_config(path, original, updated)
+    if missing.options:
+        print(updated_line(missing))
+        if dropped:
+            print(f"dropped unknown [gui] Optimize column id(s): {', '.join(dropped)}")
+    else:
+        print(f"updated {path}: dropped unknown [gui] Optimize column id(s): "
+              f"{', '.join(dropped)} (backup {_backup_path(path).name})")
+
+
+def _write_gui_columns(
+    doc: Any, order: Sequence[str], hidden: Sequence[str]
+) -> None:
+    """Set the two `[gui]` Optimize column lists, adding comments for new keys."""
+    order_values = list(order)
+    hidden_values = list(hidden)
+    for key, values in (("optimize_column_order", order_values),
+                        ("optimize_hidden_columns", hidden_values)):
+        if not all(isinstance(item, str) for item in values):
+            raise ConfigError(f"config key gui.{key} must be a list of strings")
+    if "gui" not in doc:
+        _append_table(doc, ("gui",), [
+            Option("gui.optimize_column_order", order_values,
+                   _GUI_COLUMN_COMMENTS["optimize_column_order"]),
+            Option("gui.optimize_hidden_columns", hidden_values,
+                   _GUI_COLUMN_COMMENTS["optimize_hidden_columns"]),
+        ])
+        return
+    gui = _ensure_toml_table(doc, "gui")
+    for key, values in (("optimize_column_order", order_values),
+                        ("optimize_hidden_columns", hidden_values)):
+        if key in gui:
+            gui[key] = values
+        else:
+            _add_key(gui, Option(f"gui.{key}", values,
+                                 _GUI_COLUMN_COMMENTS[key]))
+
+
+def update_gui_columns(
+    path: Path,
+    *,
+    optimize_column_order: Sequence[str],
+    optimize_hidden_columns: Sequence[str],
+) -> None:
+    """Write `[gui]` Optimize table columns, keeping comments and a `.bak`."""
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} does not exist")
+    if not os.access(path, os.W_OK):
+        raise PermissionError(f"{path} is not writable")
+    original = path.read_text(encoding="utf-8")
+    doc = _parse_toml_doc(path, original)
+    _write_gui_columns(doc, optimize_column_order, optimize_hidden_columns)
+    _write_validated_config(path, original, tomlkit.dumps(doc))
 
 
 def report_missing_cli(path: Path) -> None:
@@ -489,8 +574,10 @@ def update_reduce_settings(
     probe_window: int | None = None,
     local_max_jobs: int | None = None,
     execution_lsf: LsfSettings | None = None,
+    optimize_column_order: Sequence[str] | None = None,
+    optimize_hidden_columns: Sequence[str] | None = None,
 ) -> None:
-    """Write the GUI's reducer, stage search and execution settings together.
+    """Write the GUI's reducer, stage search, execution and table settings together.
 
     Validates the resulting TOML via `load_config` before creating a `.bak`
     backup and replacing `path` atomically.
@@ -560,6 +647,23 @@ def update_reduce_settings(
                     del lsf[key]
             elif key in lsf or value != option.default:
                 _set_key_preserving_comments(lsf, key, list(value) if key == "env" else value)
+    if optimize_column_order is not None or optimize_hidden_columns is not None:
+        gui = doc.get("gui")
+        existing_order = (list(gui["optimize_column_order"])
+                          if isinstance(gui, dict)
+                          and isinstance(gui.get("optimize_column_order"), list)
+                          else [])
+        existing_hidden = (list(gui["optimize_hidden_columns"])
+                           if isinstance(gui, dict)
+                           and isinstance(gui.get("optimize_hidden_columns"), list)
+                           else [])
+        _write_gui_columns(
+            doc,
+            existing_order if optimize_column_order is None
+            else list(optimize_column_order),
+            existing_hidden if optimize_hidden_columns is None
+            else list(optimize_hidden_columns),
+        )
     _write_validated_config(path, original, tomlkit.dumps(doc))
 
 

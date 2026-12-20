@@ -465,7 +465,7 @@ def test_demo_gui_passes_the_demo_log_path_to_the_session(qtbot, tmp_path, monke
         def start(self):
             from PyQt6.QtCore import QTimer
 
-            QTimer.singleShot(0, lambda: QApplication.instance().exit(0))
+            QTimer.singleShot(0, lambda: QApplication.exit(0))
 
         def close(self):
             captured["closed"] = True
@@ -490,7 +490,7 @@ def test_an_in_process_gui_call_restores_the_application_state(
             from PyQt6.QtCore import QTimer
             from PyQt6.QtWidgets import QApplication
 
-            QTimer.singleShot(0, lambda: QApplication.instance().exit(0))
+            QTimer.singleShot(0, lambda: QApplication.exit(0))
 
         def close(self):
             pass

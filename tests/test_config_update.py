@@ -399,3 +399,23 @@ def test_update_reduce_and_pi_edge_cases(tmp_path):
     bad_toml.write_text("not = [valid toml\n")
     with pytest.raises(ConfigError, match="cannot parse"):
         update_pi_per_span(bad_toml, 4)
+
+
+def test_check_update_drops_unknown_gui_column_ids(tmp_path):
+    from helpers import _demo_text, demo_config_copy
+
+    from longhaul.config_update import update_config_cli
+
+    text = _demo_text() + (
+        "\n[gui]\n"
+        'optimize_column_order = ["family", "bogus", "delay_late_s"]\n'
+        'optimize_hidden_columns = ["sigma_early_s", "gone"]\n'
+    )
+    path = demo_config_copy(tmp_path, text)
+    update_config_cli(path)
+    data = tomllib.loads(path.read_text())
+    assert data["gui"]["optimize_column_order"] == ["family", "delay_late_s"]
+    assert data["gui"]["optimize_hidden_columns"] == ["sigma_early_s"]
+    assert "bogus" not in path.read_text() and "gone" not in path.read_text()
+    assert path.with_name(path.name + ".bak").read_text() == text
+    assert load_config(path).optimize_hidden_columns == ("sigma_early_s",)

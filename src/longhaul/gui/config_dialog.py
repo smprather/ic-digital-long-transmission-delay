@@ -2,8 +2,9 @@
 
 import math
 import os
+from collections.abc import Mapping
 
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -12,6 +13,8 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -20,6 +23,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, arrange
 from longhaul.config import (
     REDUCE_ALGORITHMS,
     Config,
@@ -324,13 +328,117 @@ class ExecutionSettingsPage(QScrollArea):
         return {"local_max_jobs": local, "execution_lsf": lsf}
 
 
+class OptimizeTablePage(QWidget):
+    """Settings page for `[gui]` Optimize results table columns."""
+
+    edited = pyqtSignal()
+
+    HINT = "Drag to reorder; uncheck to hide. Rank is always first."
+
+    def __init__(self, cfg: Config, parent: QWidget | None = None,
+                 labels: Mapping[str, str] | None = None) -> None:
+        super().__init__(parent)
+        self._loading = False
+        self._labels: dict[str, str] = dict(labels or {})
+        layout = QVBoxLayout(self)
+        intro = QLabel("Choose which columns the <b>Optimize</b> results table "
+                       "shows, and their order.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        self.list = QListWidget(self)
+        self.list.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        self.list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        self.list.setCursor(Qt.CursorShape.OpenHandCursor)
+        viewport = self.list.viewport()
+        assert viewport is not None
+        viewport.setCursor(Qt.CursorShape.OpenHandCursor)
+        layout.addWidget(self.list, 1)
+        self.hint_label = QLabel(self.HINT)
+        self.hint_label.setWordWrap(True)
+        layout.addWidget(self.hint_label)
+        self.load_from(cfg, labels)
+        self.list.itemChanged.connect(self._on_item_changed)
+        model = self.list.model()
+        assert model is not None
+        model.rowsMoved.connect(self._on_rows_moved)
+
+    def _emit_edited(self) -> None:
+        if not self._loading:
+            self.edited.emit()
+
+    def _on_rows_moved(self, *_args) -> None:
+        self._emit_edited()
+
+    def _on_item_changed(self, item: QListWidgetItem | None) -> None:
+        if self._loading or item is None:
+            return
+        checked = 0
+        for index in range(self.list.count()):
+            entry = self.list.item(index)
+            assert entry is not None
+            if entry.checkState() == Qt.CheckState.Checked:
+                checked += 1
+        if checked == 0 and item.checkState() != Qt.CheckState.Checked:
+            self.list.blockSignals(True)
+            try:
+                item.setCheckState(Qt.CheckState.Checked)
+            finally:
+                self.list.blockSignals(False)
+        self._emit_edited()
+
+    def load_from(self, cfg: Config, labels: Mapping[str, str] | None = None) -> None:
+        if labels is not None:
+            self._labels = dict(labels)
+        self._loading = True
+        try:
+            self.list.blockSignals(True)
+            self.list.clear()
+            order, hidden = arrange(
+                OPTIMIZE_COLUMN_IDS, OPTIMIZE_COLUMN_IDS,
+                cfg.optimize_column_order, cfg.optimize_hidden_columns)
+            hidden = set(hidden)
+            if order and not (set(order) - hidden):
+                hidden.discard(order[0])
+            for key in order:
+                item = QListWidgetItem(self._labels.get(key, key))
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                item.setFlags(
+                    item.flags() | Qt.ItemFlag.ItemIsUserCheckable
+                    | Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsDropEnabled)
+                item.setCheckState(
+                    Qt.CheckState.Unchecked if key in hidden
+                    else Qt.CheckState.Checked)
+                item.setToolTip("Drag to reorder; uncheck to hide")
+                self.list.addItem(item)
+        finally:
+            self.list.blockSignals(False)
+            self._loading = False
+
+    def values(self) -> dict:
+        order: list[str] = []
+        hidden: list[str] = []
+        for index in range(self.list.count()):
+            item = self.list.item(index)
+            assert item is not None
+            key = str(item.data(Qt.ItemDataRole.UserRole))
+            order.append(key)
+            if item.checkState() != Qt.CheckState.Checked:
+                hidden.append(key)
+        return {
+            "optimize_column_order": order,
+            "optimize_hidden_columns": hidden,
+        }
+
+
 class ConfigDialog(QDialog):
     """Modeless dialog for editing `config.toml` settings in sections."""
 
     reduce_applied = pyqtSignal(dict)
 
     def __init__(self, parent, *, cfg: Config,
-                 on_apply=None, on_validate=None) -> None:
+                 on_apply=None, on_validate=None,
+                 column_labels=None) -> None:
         super().__init__(parent)
         self.setObjectName("configDialog")
         self.setModal(False)
@@ -339,6 +447,7 @@ class ConfigDialog(QDialog):
         self._cfg = cfg
         self._on_apply = on_apply
         self._on_validate = on_validate
+        self._column_labels = column_labels
 
         layout = QVBoxLayout(self)
         self.path_label = QLabel(f"Config file: {cfg.path}")
@@ -368,6 +477,9 @@ class ConfigDialog(QDialog):
         self.tabs.addTab(search_page, "Stage Search")
         self.execution_page = ExecutionSettingsPage(cfg, self)
         self.tabs.addTab(self.execution_page, "Execution")
+        self.optimize_table_page = OptimizeTablePage(
+            cfg, self, labels=self._column_label_map())
+        self.tabs.addTab(self.optimize_table_page, "Optimize Table")
         layout.addWidget(self.tabs, 1)
 
         self.status_label = QLabel("")
@@ -404,8 +516,16 @@ class ConfigDialog(QDialog):
 
         self.reduce_page.edited.connect(self._clear_status)
         self.execution_page.edited.connect(self._clear_status)
+        self.optimize_table_page.edited.connect(self._clear_status)
         self.probe_window_edit.textChanged.connect(self._clear_status)
         self._refresh_save_enabled()
+
+    def _column_label_map(self) -> dict[str, str]:
+        if callable(self._column_labels):
+            return dict(self._column_labels())
+        if isinstance(self._column_labels, Mapping):
+            return dict(self._column_labels)
+        return {}
 
     def _refresh_save_enabled(self) -> None:
         p = self._cfg.path
@@ -429,6 +549,14 @@ class ConfigDialog(QDialog):
         self.reduce_page.load_from(cfg)
         self.execution_page.load_from(cfg)
         self.probe_window_edit.setText(str(cfg.probe_window))
+        self.optimize_table_page.load_from(cfg, self._column_label_map())
+        self._refresh_save_enabled()
+
+    def refresh_columns_from(self, cfg: Config) -> None:
+        """Reload only the Optimize Table page, keeping other tabs' edits."""
+        self._cfg = cfg
+        self.path_label.setText(f"Config file: {cfg.path}")
+        self.optimize_table_page.load_from(cfg, self._column_label_map())
         self._refresh_save_enabled()
 
     def _reset(self) -> None:
@@ -443,6 +571,7 @@ class ConfigDialog(QDialog):
         if probe_window < 1:
             raise ConfigError("solve.probe_window must be an integer of at least 1")
         return {**self.reduce_page.values(), **self.execution_page.values(),
+                **self.optimize_table_page.values(),
                 "probe_window": probe_window}
 
     def _apply_settings(self, values: dict) -> None:
@@ -476,6 +605,8 @@ class ConfigDialog(QDialog):
                 probe_window=values["probe_window"],
                 local_max_jobs=values["local_max_jobs"],
                 execution_lsf=values["execution_lsf"],
+                optimize_column_order=values["optimize_column_order"],
+                optimize_hidden_columns=values["optimize_hidden_columns"],
             )
             self._apply_settings(values)
         except (ConfigError, OSError, ValueError) as exc:

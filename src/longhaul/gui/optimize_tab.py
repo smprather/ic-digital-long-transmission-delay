@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSplitter,
@@ -49,6 +50,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, arrange
 from longhaul.config import Range
 from longhaul.errors import (
     Cancelled,
@@ -61,7 +63,6 @@ from longhaul.gui import format as gui_format
 from longhaul.gui.desktop import is_remote_display, sync_display
 from longhaul.gui.filter_popup import DiscretePopup, FilterHeader, RangePopup
 from longhaul.gui.jobs import OPTIMIZE, Job
-from longhaul.gui.log_viewer import bind_log_links
 from longhaul.gui.labels import (
     SETTING_UNITS,
     layer_choice_label,
@@ -73,6 +74,7 @@ from longhaul.gui.labels import (
 from longhaul.gui.labels import (
     error_text as gui_error_text,
 )
+from longhaul.gui.log_viewer import bind_log_links
 from longhaul.gui.scatter import (
     DOT_PX,
     CategoryKey,
@@ -201,6 +203,7 @@ class _Column:
     lower_better: bool = False
     discrete: bool = False
     integer: bool = False
+    key: str = ""  # stable id for [gui] column layout; empty for menu-only columns
 
     @property
     def menu(self) -> str:
@@ -221,7 +224,7 @@ _SIZE_MENUS = ("Area", "Energy", "Late variation delay", "Base delay", "Window",
                "IR drop", "Drive", "Width")
 
 
-def _time_column(base: str, getter, views, *, heat: bool = True,
+def _time_column(base: str, key: str, getter, views, *, heat: bool = True,
                  lower_better: bool = True) -> _Column:
     values = [getter(v) for v in (views or ()) if getter(v) is not None]
     unit, scale = gui_format.time_column_unit(max(values, default=None))
@@ -237,30 +240,30 @@ def _time_column(base: str, getter, views, *, heat: bool = True,
         return None if g(view) is None else g(view) * s
 
     return _Column(f"{base} ({unit})", text, getter, plot, heat=heat,
-                   lower_better=lower_better)
+                   lower_better=lower_better, key=key)
 
 
 def _knob_column(knob: str) -> _Column | None:
     if knob == "vth":
-        return _Column(setting_label("vth"), lambda v: v.route.vth)
+        return _Column(setting_label("vth"), lambda v: v.route.vth, key=knob)
     if knob == "family":
-        return _Column(setting_label("family"), lambda v: v.route.family)
+        return _Column(setting_label("family"), lambda v: v.route.family, key=knob)
     if knob == "drive":
         return _Column(setting_label("drive"), lambda v: str(v.route.drive),
                        lambda v: v.route.drive, lambda v: v.route.drive,
-                       discrete=True)
+                       discrete=True, key=knob)
     if knob == "layer":
-        return _Column(setting_label("layer"), lambda v: v.route.layer)
+        return _Column(setting_label("layer"), lambda v: v.route.layer, key=knob)
     if knob == "width_factor":
         return _Column("Width (× min)",
                        lambda v: f"{v.route.width_factor:.1f}",
                        lambda v: v.route.width_factor,
-                       lambda v: v.route.width_factor, heat=True)
+                       lambda v: v.route.width_factor, heat=True, key=knob)
     if knob == "max_tran_ns":
         return _Column("Max transition (ns)",
                        lambda v: f"{v.max_tran_ns:.1f}",
                        lambda v: v.max_tran_ns, lambda v: v.max_tran_ns,
-                       heat=True)
+                       heat=True, key=knob)
     return None
 
 
@@ -279,31 +282,36 @@ def _column_specs(problem: Problem | None, views=None) -> list[_Column]:
     # Stages is a count with an order, so it colours by a scale like a measurement.
     specs.append(_Column("Stages", lambda v: "" if v.n_stages is None else str(v.n_stages),
                          lambda v: v.n_stages, lambda v: v.n_stages, heat=True,
-                         discrete=True, integer=True))
+                         discrete=True, integer=True, key="n_stages"))
     specs.extend((
-        _time_column("Late variation delay", lambda v: v.delay_late_s, views),
+        _time_column("Late variation delay", "delay_late_s",
+                     lambda v: v.delay_late_s, views),
         _Column("IR drop (%)",
                 lambda v: ("" if getattr(v, "ir_drop_pct", None) is None
                            else f"{v.ir_drop_pct:.2f}"),
                 lambda v: getattr(v, "ir_drop_pct", None),
                 lambda v: getattr(v, "ir_drop_pct", None),
-                heat=True, lower_better=True),
+                heat=True, lower_better=True, key="ir_drop_pct"),
         _Column("Energy (pJ)", lambda v: display_text("energy", v.energy_cycle_j, ".3g"),
                 lambda v: v.energy_cycle_j,
                 lambda v: None if v.energy_cycle_j is None else v.energy_cycle_j * 1e12,
-                heat=True, lower_better=True),
+                heat=True, lower_better=True, key="energy_cycle_j"),
         _Column("Area (µm²)", lambda v: "" if v.area_um2 is None else f"{v.area_um2:.4g}",
                 lambda v: v.area_um2, lambda v: v.area_um2, heat=True,
-                lower_better=True),
+                lower_better=True, key="area_um2"),
         _Column("Objective", lambda v: "" if v.score is None else score_text(v.score),
-                lambda v: v.score, lambda v: v.score, heat=True, lower_better=True),
-        _time_column("Window", lambda v: v.window_s, views),
-        _time_column("Base delay", lambda v: v.delay_base_s, views),
+                lambda v: v.score, lambda v: v.score, heat=True, lower_better=True,
+                key="objective"),
+        _time_column("Window", "window_s", lambda v: v.window_s, views),
+        _time_column("Base delay", "delay_base_s", lambda v: v.delay_base_s, views),
         _Column("Delay / length (ps/mm)",
                 lambda v: "" if _delay_per_mm(v) is None else f"{_delay_per_mm(v):.1f}",
-                _delay_per_mm, _delay_per_mm, heat=True, lower_better=True),
-        _time_column("Sigma early", lambda v: v.sigma_early_s, views, heat=False),
-        _time_column("Sigma late", lambda v: v.sigma_late_s, views, heat=False),
+                _delay_per_mm, _delay_per_mm, heat=True, lower_better=True,
+                key="delay_per_um_s"),
+        _time_column("Sigma early", "sigma_early_s",
+                     lambda v: v.sigma_early_s, views, heat=False),
+        _time_column("Sigma late", "sigma_late_s",
+                     lambda v: v.sigma_late_s, views, heat=False),
     ))
     for knob in _TRAILING_KNOB_ORDER:
         if knob in free_set:
@@ -913,6 +921,7 @@ class OptimizeTab(QWidget):
         self._defaults: dict = {}
         self._base_source = "the Solve tab"
         self._filling = False
+        self._applying_column_layout = False
         self._user_sorted = False
         self._sort_section = 0
         self._sort_order = Qt.SortOrder.AscendingOrder
@@ -1194,6 +1203,9 @@ class OptimizeTab(QWidget):
         self.apply_selected_button = QPushButton("Solve selected")
         self.remove_filters_button = QPushButton("Remove filters")
         self.remove_filters_button.setEnabled(False)
+        self.columns_button = QPushButton("Columns…")
+        self.columns_button.setToolTip(
+            "Choose and order the Optimize results table columns")
         self.save_now_button = QPushButton("Save")
         self.save_now_button.setEnabled(False)
         self.save_now_button.setToolTip("Load a file or use Save as first")
@@ -1207,6 +1219,7 @@ class OptimizeTab(QWidget):
         self.apply_button.clicked.connect(self.apply_best)
         self.apply_selected_button.clicked.connect(self.apply_selected)
         self.remove_filters_button.clicked.connect(self.remove_filters)
+        self.columns_button.clicked.connect(self.open_columns_dialog)
         self.save_now_button.clicked.connect(self.save_now)
         self.save_button.clicked.connect(self._save_dialog)
         self.load_button.clicked.connect(self._load_dialog)
@@ -1286,9 +1299,12 @@ class OptimizeTab(QWidget):
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setResizeContentsPrecision(RESIZE_ROWS)
         header.setSortIndicatorShown(True)
+        header.setSectionsMovable(True)
+        header.sectionMoved.connect(self._on_column_section_moved)
         header.sortIndicatorChanged.connect(self._on_sort_indicator)
         header.sectionClicked.connect(self._on_section_clicked)
         header.funnelClicked.connect(self._open_filter_popup)
+        header.contextMenuRequested.connect(self._show_column_context_menu)
         self._init_frozen_rank_column()
         # Built once, shared by every bold (pareto) cell of every fill.
         self._bold_font = QFont()
@@ -1302,6 +1318,7 @@ class OptimizeTab(QWidget):
         result_actions.addWidget(QLabel("Show:"))
         result_actions.addWidget(self.filter_combo)
         result_actions.addWidget(self.remove_filters_button)
+        result_actions.addWidget(self.columns_button)
         result_actions.addStretch(1)
         right = QWidget()
         right_layout = QVBoxLayout(right)
@@ -1376,6 +1393,7 @@ class OptimizeTab(QWidget):
         self._refresh_density_enabled()
         self._sync_plot_choices()
         self._refresh()
+        self.apply_column_layout()
 
     # -- construction helpers -------------------------------------------------------
 
@@ -1535,6 +1553,200 @@ class OptimizeTab(QWidget):
         if overlay.geometry() != target:
             overlay.setGeometry(target)
             overlay.raise_()
+
+    # -- column layout -------------------------------------------------------------
+
+    def _layout_specs(self) -> tuple[list[_Column], list[str], set[str]]:
+        """Present specs and the configured visual order / hidden keys for them."""
+        specs = self._specs()
+        present = [column.key for column in specs]
+        cfg = self.tech.cfg
+        order, hidden = arrange(
+            present, OPTIMIZE_COLUMN_IDS,
+            cfg.optimize_column_order, cfg.optimize_hidden_columns)
+        hidden = set(hidden)
+        # At least one non-Rank column stays shown.
+        if order and not (set(order) - hidden):
+            hidden.discard(order[0])
+        return specs, order, hidden
+
+    def apply_column_layout(self) -> None:
+        """Apply the in-memory config's column order and hidden set to the table."""
+        if self._applying_column_layout:
+            return
+        header = self.results.horizontalHeader()
+        if header is None:
+            return
+        specs, order, hidden = self._layout_specs()
+        if len(specs) + 1 != self.results.columnCount():
+            return
+        by_key = {column.key: index + 1 for index, column in enumerate(specs)}
+        desired = [0] + [by_key[key] for key in order if key in by_key]
+        hidden_sections = {by_key[key] for key in hidden if key in by_key}
+        self._applying_column_layout = True
+        previous_blocked = header.blockSignals(True)
+        try:
+            for position, section in enumerate(desired):
+                current = header.visualIndex(section)
+                if current != position:
+                    header.moveSection(current, position)
+            if header.visualIndex(0) != 0:
+                header.moveSection(header.visualIndex(0), 0)
+            for section in range(1, self.results.columnCount()):
+                header.setSectionHidden(section, section in hidden_sections)
+            header.setSectionHidden(0, False)
+        finally:
+            header.blockSignals(previous_blocked)
+            self._applying_column_layout = False
+        sort_reset = self._ensure_visible_sort_column()
+        self._sync_filter_controls()
+        self._sync_frozen_rank()
+        if sort_reset and not self._filling:
+            self._fill_table(self.views)
+            self._update_filter_status(self.results.rowCount())
+
+    def _ensure_visible_sort_column(self) -> bool:
+        """Fall back to Rank when the sort column is hidden or gone."""
+        header = self.results.horizontalHeader()
+        assert header is not None
+        section = self._sort_section
+        invalid = not 0 <= section < self.results.columnCount() or (
+            section != 0 and header.isSectionHidden(section))
+        if not invalid:
+            return False
+        self._sort_section = 0
+        self._user_sorted = True
+        previous_blocked = header.blockSignals(True)
+        try:
+            header.setSortIndicator(0, self._sort_order)
+        finally:
+            header.blockSignals(previous_blocked)
+        self._sync_rank_sort_indicator(0, self._sort_order)
+        return True
+
+    def _layout_settings(self, order, hidden) -> dict:
+        cfg = self.tech.cfg
+        return {
+            "algorithm": cfg.reduce_algorithm,
+            "tau": cfg.reduce_tau,
+            "max_fill": cfg.reduce_max_fill,
+            "r_threshold": cfg.reduce_r_threshold,
+            "short_body_to_rail": cfg.reduce_short_body_to_rail,
+            "merge_options": cfg.reduce_merge_options(),
+            "probe_window": cfg.probe_window,
+            "local_max_jobs": cfg.local_max_jobs,
+            "execution_lsf": cfg.execution_lsf,
+            "optimize_column_order": list(order),
+            "optimize_hidden_columns": list(hidden),
+        }
+
+    def _store_column_layout(self, order, hidden) -> None:
+        """Adopt a layout through the same path the Configure dialog's Apply uses."""
+        apply = getattr(self.main, "apply_config_settings", None)
+        if callable(apply):
+            apply(self._layout_settings(order, hidden), from_columns=True)
+            return
+        self.tech.cfg = replace(
+            self.tech.cfg,
+            optimize_column_order=tuple(order),
+            optimize_hidden_columns=tuple(hidden),
+        )
+        self.apply_column_layout()
+
+    def _on_column_section_moved(self, logical: int, old: int, new: int) -> None:
+        """Header drag: Rank stays first; other moves update the in-memory config."""
+        if self._applying_column_layout:
+            return
+        header = self.results.horizontalHeader()
+        assert header is not None
+        if old == 0 or new == 0 or logical == 0:
+            self._applying_column_layout = True
+            previous_blocked = header.blockSignals(True)
+            try:
+                header.moveSection(new, old)
+                if header.visualIndex(0) != 0:
+                    header.moveSection(header.visualIndex(0), 0)
+            finally:
+                header.blockSignals(previous_blocked)
+                self._applying_column_layout = False
+            return
+        specs = self._specs()
+        if len(specs) + 1 != self.results.columnCount():
+            return
+        cfg = self.tech.cfg
+        present = [column.key for column in specs]
+        full_order, _ = arrange(
+            OPTIMIZE_COLUMN_IDS, OPTIMIZE_COLUMN_IDS,
+            cfg.optimize_column_order, cfg.optimize_hidden_columns)
+        by_logical = {index + 1: column.key for index, column in enumerate(specs)}
+        new_present = []
+        for visual in range(header.count()):
+            section = header.logicalIndex(visual)
+            if section in by_logical:
+                new_present.append(by_logical[section])
+        if len(new_present) != len(present) or set(new_present) != set(present):
+            seen = set(new_present)
+            new_present.extend(key for key in present if key not in seen)
+        present_set = set(present)
+        remaining = iter(new_present)
+        new_full = [next(remaining) if key in present_set else key
+                    for key in full_order]
+        hidden_set = set(cfg.optimize_hidden_columns)
+        hidden_list = [key for key in new_full if key in hidden_set]
+        self._store_column_layout(new_full, hidden_list)
+
+    def _build_column_menu(self) -> QMenu:
+        menu = QMenu(self)
+        header = self.results.horizontalHeader()
+        assert header is not None
+        specs = self._specs()
+        by_logical = {index + 1: column for index, column in enumerate(specs)}
+        actions = []
+        for visual in range(header.count()):
+            logical = header.logicalIndex(visual)
+            column = by_logical.get(logical)
+            if column is None:
+                continue
+            action = menu.addAction(column.header)
+            assert action is not None
+            action.setCheckable(True)
+            action.setChecked(not header.isSectionHidden(logical))
+            action.toggled.connect(
+                lambda checked, key=column.key: self._on_column_menu_toggled(key, checked))
+            actions.append(action)
+        checked = [action for action in actions if action.isChecked()]
+        if len(checked) == 1:
+            checked[0].setEnabled(False)
+        return menu
+
+    def _show_column_context_menu(self, global_pos: QPoint) -> None:
+        menu = self._build_column_menu()
+        menu.exec(global_pos)
+        menu.deleteLater()
+
+    def _on_column_menu_toggled(self, key: str, checked: bool) -> None:
+        if self._applying_column_layout:
+            return
+        cfg = self.tech.cfg
+        specs = self._specs()
+        present = [column.key for column in specs]
+        order, hidden = arrange(
+            present, OPTIMIZE_COLUMN_IDS,
+            cfg.optimize_column_order, cfg.optimize_hidden_columns)
+        hidden_present = set(hidden)
+        visible = [item for item in order if item not in hidden_present]
+        if not checked and key in visible and len(visible) <= 1:
+            return
+        full_order, _ = arrange(
+            OPTIMIZE_COLUMN_IDS, OPTIMIZE_COLUMN_IDS,
+            cfg.optimize_column_order, cfg.optimize_hidden_columns)
+        hidden_full = set(cfg.optimize_hidden_columns)
+        if checked:
+            hidden_full.discard(key)
+        else:
+            hidden_full.add(key)
+        hidden_list = [item for item in full_order if item in hidden_full]
+        self._store_column_layout(full_order, hidden_list)
 
     def _on_sort_indicator(self, section: int, order: Qt.SortOrder) -> None:
         if self._filling:
@@ -2277,8 +2489,28 @@ class OptimizeTab(QWidget):
     def _specs(self) -> list[_Column]:
         return _column_specs(self._problem, self.all_views)
 
+    def column_labels(self) -> dict[str, str]:
+        """Every stable column id with its current header label (display units)."""
+        labels = {column.key: column.header for column in self._specs()}
+        for key in OPTIMIZE_COLUMN_IDS:
+            if key in labels:
+                continue
+            knob = _knob_column(key)
+            labels[key] = knob.header if knob is not None else key
+        return labels
+
+    def open_columns_dialog(self):
+        opener = getattr(self.main, "open_config_dialog", None)
+        if not callable(opener):
+            return None
+        dialog = opener()
+        dialog.tabs.setCurrentWidget(dialog.optimize_table_page)
+        return dialog
+
     def _filter_order(self) -> list[str]:
-        return [column.header for column in self._specs()]
+        specs, order, _hidden = self._layout_specs()
+        by_key = {column.key: column.header for column in specs}
+        return [by_key[key] for key in order if key in by_key]
 
     def _open_filter_popup(self, section: int, global_pos: QPoint) -> None:
         specs = self._specs()
@@ -2331,7 +2563,9 @@ class OptimizeTab(QWidget):
         self.apply_button.setText("Solve best shown" if active else "Solve best")
         header = self.results.horizontalHeader()
         if isinstance(header, FilterHeader):
-            header.set_filterable(set(range(1, self.results.columnCount())))
+            header.set_filterable({
+                section for section in range(1, self.results.columnCount())
+                if not header.isSectionHidden(section)})
             header.set_active({
                 1 + index for index, column in enumerate(self._specs())
                 if column.header in self._column_filters})
@@ -2428,36 +2662,6 @@ class OptimizeTab(QWidget):
         ranked = sorted((v for v in views if v.eligible and v.score is not None),
                         key=lambda v: (v.score, v.identity.key()))
         ranks = {id(v): rank for rank, v in enumerate(ranked, start=1)}
-        if self._user_sorted and 0 <= self._sort_section < len(headers):
-            section, order = self._sort_section, self._sort_order
-        else:
-            weights = self._problem.weights if self._problem is not None else {"delay": 1.0}
-            active = {metric for metric, weight in weights.items() if weight > 0}
-            default_name = ("Late variation delay" if active == {"delay"} else "Objective")
-            section = next((i for i, header in enumerate(headers)
-                            if header.split(" (", 1)[0] == default_name),
-                           headers.index("Objective"))
-            order = Qt.SortOrder.AscendingOrder
-
-        def sort_key(view: ScoredCandidate):
-            # Mirrors _ResultItem ordering: a missing value sorts after
-            # every real one, and a text-only column compares by text.
-            if section == 0:
-                value = ranks.get(id(view))
-                text = "" if value is None else str(value)
-            else:
-                column = specs[section - 1]
-                value = column.sort(view) if column.sort else None
-                text = column.text(view)
-            # Text breaks ties only where there is no value to compare;
-            # equal values keep stable order, as _ResultItem.__lt__ does.
-            return (value is None, value if value is not None else 0,
-                    text if value is None else "")
-
-        # Rows are populated in indicator order, so Qt never has to sort
-        # a freshly filled table (least of all on every live tick).
-        shown = sorted(shown, key=sort_key,
-                       reverse=(order == Qt.SortOrder.DescendingOrder))
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         self._filling = True
         self.results.setUpdatesEnabled(False)
@@ -2473,6 +2677,39 @@ class OptimizeTab(QWidget):
                 if isinstance(header, FilterHeader):
                     # Before the fit, so every filterable column makes room for its funnel.
                     header.set_filterable(set(range(1, len(headers))))
+                self.apply_column_layout()
+            if self._user_sorted and 0 <= self._sort_section < len(headers):
+                section, order = self._sort_section, self._sort_order
+            else:
+                weights = (self._problem.weights if self._problem is not None
+                           else {"delay": 1.0})
+                active = {metric for metric, weight in weights.items() if weight > 0}
+                default_name = ("Late variation delay"
+                                if active == {"delay"} else "Objective")
+                section = next((i for i, header in enumerate(headers)
+                                if header.split(" (", 1)[0] == default_name),
+                               headers.index("Objective"))
+                order = Qt.SortOrder.AscendingOrder
+
+            def sort_key(view: ScoredCandidate):
+                # Mirrors _ResultItem ordering: a missing value sorts after
+                # every real one, and a text-only column compares by text.
+                if section == 0:
+                    value = ranks.get(id(view))
+                    text = "" if value is None else str(value)
+                else:
+                    column = specs[section - 1]
+                    value = column.sort(view) if column.sort else None
+                    text = column.text(view)
+                # Text breaks ties only where there is no value to compare;
+                # equal values keep stable order, as _ResultItem.__lt__ does.
+                return (value is None, value if value is not None else 0,
+                        text if value is None else "")
+
+            # Rows are populated in indicator order, so Qt never has to sort
+            # a freshly filled table (least of all on every live tick).
+            shown = sorted(shown, key=sort_key,
+                           reverse=(order == Qt.SortOrder.DescendingOrder))
             self.results.setRowCount(len(shown))
 
             def place(r: int, c: int, text: str, sort_value, reason: str,
@@ -2547,6 +2784,10 @@ class OptimizeTab(QWidget):
             self._clear_current_index()
             return
         column = max(0, min(column, self.results.columnCount() - 1))
+        header = self.results.horizontalHeader()
+        assert header is not None
+        if column and header.isSectionHidden(column):
+            column = 0
         for row in range(self.results.rowCount()):
             item = self.results.item(row, 0)
             candidate = None if item is None else item.data(Qt.ItemDataRole.UserRole)
@@ -2680,6 +2921,10 @@ class OptimizeTab(QWidget):
             candidate = None if item is None else item.data(Qt.ItemDataRole.UserRole)
             if candidate is not None and candidate.identity == view.identity:
                 column = max(0, self.results.currentColumn())
+                header = self.results.horizontalHeader()
+                assert header is not None
+                if column and header.isSectionHidden(column):
+                    column = 0
                 self.results.setCurrentCell(row, column)
                 self.results.scrollToItem(self.results.item(row, column))
                 return

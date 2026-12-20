@@ -16,7 +16,9 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from longhaul.column_layout import OPTIMIZE_COLUMN_IDS, known_ids
 from longhaul.errors import ConfigError
+from longhaul.logging_setup import logger
 from longhaul.run_dir import current_run_paths
 
 
@@ -216,6 +218,9 @@ class Config:
     reduce_merge_key_params: tuple[str, ...] = ()
     reduce_merge_bucket: int = 0
     reduce_merge_sort_param: str = ""
+    # [gui]: Optimize results table columns; never part of the simulation or keys.
+    optimize_column_order: tuple[str, ...] = ()
+    optimize_hidden_columns: tuple[str, ...] = ()
 
     def reduce_merge_options(self) -> dict:
         return {
@@ -976,6 +981,34 @@ def _rc_options(root: dict) -> Mapping[str, Any]:
     return MappingProxyType(deepcopy(options))
 
 
+def _gui_column_list(table: dict, key: str, dotted: str) -> tuple[str, ...]:
+    if key not in table:
+        return ()
+    value = table[key]
+    if not isinstance(value, list):
+        raise ConfigError(f"config key {dotted} must be a list")
+    return tuple(_typed(item, "str", dotted) for item in value)
+
+
+def _gui_columns(root: dict) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """`[gui]` Optimize column order and hidden ids; unknown ids are dropped."""
+    table = _optional_table(root, "gui")
+    if table is None:
+        return (), ()
+    order = _gui_column_list(table, "optimize_column_order",
+                             "gui.optimize_column_order")
+    hidden = _gui_column_list(table, "optimize_hidden_columns",
+                              "gui.optimize_hidden_columns")
+    known_order, unknown_order = known_ids(order, OPTIMIZE_COLUMN_IDS)
+    known_hidden, unknown_hidden = known_ids(hidden, OPTIMIZE_COLUMN_IDS)
+    unknown = tuple(dict.fromkeys((*unknown_order, *unknown_hidden)))
+    if unknown:
+        logger("config").warning(
+            "config [gui] ignores unknown Optimize column id(s): %s",
+            ", ".join(unknown))
+    return known_order, known_hidden
+
+
 def _lef_ignore_layers(root: dict) -> tuple[str, ...]:
     """`lef.ignore_layers`: tech-LEF layer names to drop; absent means none."""
     lef = root.get("lef")
@@ -1291,6 +1324,7 @@ def _config_from_root(path: Path, root: dict) -> Config:
 
     merge_options = parse_reduce_merge_options(_table(root, "spice.lpe.reduce"))
     lsf_table = _optional_table(root, "execution.lsf")
+    optimize_column_order, optimize_hidden_columns = _gui_columns(root)
     cfg = Config(
         path=path,
         liberty_search_paths=_paths(root, "liberty.search_paths", base),
@@ -1393,6 +1427,8 @@ def _config_from_root(path: Path, root: dict) -> Config:
         decap_count_max=decap_count_max,
         decap_pin_ohms=decap_pin_ohms,
         decap_neighbors_default=decap_neighbors_default,
+        optimize_column_order=optimize_column_order,
+        optimize_hidden_columns=optimize_hidden_columns,
     )
     _check_values(cfg)
     return cfg
